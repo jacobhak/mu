@@ -88,7 +88,7 @@ These overlays open on top of any tab:
 
 ## Reviewing it
 
-1. **Screenshots:** one per tab per palette, on each platform. You take them, or the sketch saves them if GPUI's screen capture proves easy.
+1. **Screenshots:** one per tab per palette, on each platform. You take them, or the sketch saves them if GPUI's screen capture proves easy. The first review from them is [gui-sketch-audit.md](gui-sketch-audit.md).
 2. **For each tab, look at:**
    - readability of prose next to monospace;
    - density (lines per screen against the TUI);

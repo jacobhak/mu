@@ -9,6 +9,7 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **Visual design is not the agent's call.** "Please do not use your own judgement for visual design decisions. Use me." (S)
 - **The TUI is the reference.** "When in doubt, the way the tui works is how the gui should work." (S) The GUI uses the TUI's palette keys and roles and does not invent colours, tints or styles the TUI lacks. (E)
 - **Sizes are derived, not voted on.** The question is not how many text sizes there should be but how many the UI needs, and they are not decided "based on nothing". Lists of numbers to pick from are useless. (S)
+- **The audit of the sketch is agreed** ([gui-sketch-audit.md](gui-sketch-audit.md)): its findings and its rework order. The choices it lists as open are still open. (S)
 - **Where a reference is needed, find real implementations.** For Catppuccin: "catppuccin looks ridiculously bad in the tui too, so you shouldn't use that as a reference. Find good catpuccin implementation screenshots instead." (S)
 
 ## Decided
