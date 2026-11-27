@@ -53,17 +53,20 @@ Today an agent serves one client (`src/run/serve.rs`: `client: Option<Client>`).
 
 ## Shared crate
 
-Working name `mu-front`. It depends on `mu-base` only, never on `mu-tools` or `mu-provider`, so building `mu-gui` does not compile the agent. The app only ever attaches over the wire, so it never needs `LocalHost`, which stays in mu-tui.
+Working name `mu-front`. Of mu's crates it depends on `mu-base` and `mu-common` only, never on `mu-tools` or `mu-provider`, so building `mu-gui` does not compile the agent. The app only ever attaches over the wire, so it never needs `LocalHost`, which stays in mu-tui.
 
 What moves there for the first milestone:
 
+- **Types the client needs that live in agent-side crates,** moved down to mu-base: `todo` and the chart spec and `tools::summary` from mu-tools (the transcript draws them), `KeyState` from mu-provider, `LiveSession` and `ClientInfo` from mu-session, and the plain data and validators the flows need (MCP, web search, keys, custom endpoints).
 - **The client side of the wire.**
-  - The attach driver, from `src/run/attach.rs`.
+  - The attach driver, from `src/run/attach.rs`, without its terminal prompts; the version it sends becomes a parameter (today `env!("MU_VERSION")`, which only the root crate defines).
+  - Unlocking a sealed agent, `src/run/unlock.rs`, which runs on every attach.
   - `RemoteHost` and the `Host` trait, from `crates/mu-tui/src/host/`.
-  - `host/completion.rs` and `host/models.rs` import UI types; that coupling has to be cut first.
+  - The payload types of the host calls (`host/*`: state, startup, completion, models, sessions, files, plans, cwd, mcp and the sign-in flows). Their handlers stay with `LocalHost`.
+  - `host/completion.rs` and `host/models.rs` import UI types (the builtin command table, `Tier`); that coupling has to be cut first.
   - `ClientAdapter` needs a Tokio runtime. The app runs one on background threads and bridges its channels to GPUI's executor.
-- **The event reducer** (`AgentView::on_event` and `Effect`, `crates/mu-tui/src/app/agent_view.rs`), without its terminal-size argument and its terminal effects (bell, clear screen).
-- **The dialog queue and answer models:** `pickers.rs`, plus the ask and approval state in `widgets/overlay.rs`.
+- **The event reducer** (`AgentView::on_event` and `Effect`, `crates/mu-tui/src/app/agent_view.rs`), without its terminal-size argument and its terminal effects (bell, clear screen); its pty view becomes the shared terminal model.
+- **The dialog queue and answer models:** `pickers.rs`, plus the ask and approval state in `widgets/overlay.rs`, and the state and key handling of `Select` and `Editor` (`widgets/`), which those dialogs are built on.
 - **Semantic transcript blocks.** Today the transcript stores lines already wrapped to the terminal width (`chat/transcript.rs`), and block renderers are functions of `(data, width)` (`chat/blocks.rs`).
   - The new model is width-free: a user prompt, prose as parsed markdown, a tool call, a tool result, a diff, thinking.
   - The TUI lays the blocks out into lines when it commits them; the app lays them out natively and reflows on resize.
@@ -71,8 +74,13 @@ What moves there for the first milestone:
 - **Styles as theme roles.** Spans carry a semantic role (heading, code, added, removed, link, muted, …) plus attributes, instead of crossterm's `ContentStyle`. Each UI resolves roles through the shared palette, so the app can, for example, set prose in a proportional font.
 - **The keymap,** with a neutral key type instead of crossterm's `KeyCode`/`KeyModifiers`.
 - **The composer's actions:** submit, history, steer, completion.
+- **The flows that own input** (`Active` in `app/mod.rs`): `/web` setup, ChatGPT and MCP sign-in, `/mcp add`, API keys and the custom endpoints panel, as state machines that return effects; each UI draws them.
+  - Their host calls change so that a key travels only client to host, in a request, and no reply can carry one; a stored `!command` and other tools' MCP tokens stay on the agent's host.
+- **A terminal model** (today `panels/ptyview.rs`, on vt100), drawn by both UIs: for `bash` with `pty: true`, for programs the UI runs (`$EDITOR`), and for gateway login, which moves to the agent's host.
 
-Process-wide globals (the theme, the keymap, host facts) are passed in explicitly, because the app has several windows and sessions.
+Process-wide globals (the theme, the keymap, host facts in `FACTS`, session sources in `SOURCES`, the plan hand-out list) are passed in explicitly, because the app has several windows and sessions.
+
+The steps are in [gui-plan.md](gui-plan.md).
 
 ## Keyboard
 
@@ -92,8 +100,10 @@ Process-wide globals (the theme, the keymap, host facts) are passed in explicitl
 
 ## Interactive `bash`
 
-- **v1 declines it.** A `bash` call with `pty: true` asks the client for a terminal (`WireEvent::PtyOpen`). The first version answers `WireCommand::Dropped`, and the tool falls back to running non-interactively.
-- **Later: an embedded terminal** (alacritty_terminal in GPUI, as in Zed), shown as a block in the transcript that can take keyboard focus.
+- **The app accepts it from the first milestone.** A `bash` call with `pty: true` asks the client for a terminal (`WireEvent::PtyOpen`). The app answers as the TUI does and shows the call as a terminal block in the transcript that can take keyboard focus; Esc kills the program, as in the TUI.
+- **One terminal model for both UIs,** in the shared crate (today the TUI's vt100 view, `panels/ptyview.rs`). The TUI draws its rows; the app draws its cell grid.
+- **Gateway login runs on the agent's host,** in a pty there, streamed to whichever UI asked and shown in the same terminal block, so it works against a remote agent too.
+- **The same terminal serves programs the UI runs:** `$EDITOR` on the composer, a plan or a memory file, and `/open` copies. The TUI hands them its whole terminal as today; the app runs them in a pty on its machine and shows them in a terminal tile. `mu take` and `mu --attach` from the jobs panel open a new tile in the app, attached natively, instead of a nested TUI.
 
 ## Notifications
 
@@ -123,14 +133,20 @@ One session, end to end:
 - start a local `mu agent`, or attach to a running one;
 - a streaming transcript built from semantic blocks;
 - the composer;
-- approvals and asks;
-- keyboard navigation between them.
+- approvals, asks and plan review;
+- unlocking a sealed agent, with a passphrase dialog;
+- the wizards and sign-in flows (`/mcp add`, API keys, ChatGPT and MCP sign-in, `/web` setup, custom endpoints), and gateway login on the agent's host, which then works against a remote agent too;
+- taking over a `-p` run through a tunnel;
+- the terminal: `bash` calls with `pty: true` as transcript blocks, and programs the UI runs (`$EDITOR`) in a terminal tile;
+- keyboard navigation between them, with key sequences (`ctrl-x …`).
 
 What it needs first:
 
 - the shared crate, with the client side of the wire, the reducer, dialogs and keymap;
 - semantic blocks and style roles in the TUI;
 - the neutral key type.
+
+The refactor's steps are in [gui-plan.md](gui-plan.md); what the milestone builds on top of it, beyond the app's own views, is in [gui-milestone.md](gui-milestone.md).
 
 It has no agent list, observers or remote agents yet.
 
@@ -143,11 +159,11 @@ It has no agent list, observers or remote agents yet.
    - Quit from the tray stops the app's agents;
    - the idle timeout.
 3. Sidebar/tabs and splits; attaching to remote agents through session sources.
-4. Embedded terminal; actionable notifications with a signed bundle; the multiplexing contract.
+4. Actionable notifications with a signed bundle; the multiplexing contract.
 
 ## Open questions
 
 - The exact hello fields for role and attending, and how `Busy`/`take` read in them.
 - How the TUI's take-over question changes once a connection can stay as an observer.
-- The semantic block set, and how the TUI keeps its streaming reveal (`chat/transcript.rs`) on top of it.
+- The semantic block set, and how the TUI keeps its streaming reveal (`chat/transcript.rs`) on top of it: proposed in [gui-plan.md](gui-plan.md), phase 5.
 - Accessibility: GPUI's screen-reader support (AccessKit) needs deliberate work.
