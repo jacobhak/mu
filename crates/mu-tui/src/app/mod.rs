@@ -12,6 +12,8 @@ mod chatgpt;
 mod child;
 mod commands;
 mod custom_providers;
+#[cfg(test)]
+mod flow_pins;
 mod gateway_login;
 mod hostcall;
 mod keys;
@@ -25,6 +27,8 @@ mod schedule;
 #[cfg(test)]
 mod services;
 mod slash;
+#[cfg(test)]
+mod transcript_golden;
 mod transfer;
 mod ui_msgs;
 mod web;

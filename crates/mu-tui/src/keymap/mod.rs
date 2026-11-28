@@ -212,9 +212,19 @@ pub fn with_keys<R>(entries: &[(&str, &str, &[&str])], f: impl FnOnce() -> R) ->
     f()
 }
 
+/// Every bind (`context.action`) with a default chord that `k` matches.
+#[cfg(test)]
+pub(crate) fn default_hits(k: &KeyEvent) -> Vec<String> {
+    let km = Keymap::defaults();
+    all().filter(|b| km.hit(b, k)).map(|b| format!("{}.{}", b.ctx, b.name)).collect()
+}
+
 /// `KeyModifiers` that matter to a chord.
 const CHORD_MODS: KeyModifiers =
     KeyModifiers::CONTROL.union(KeyModifiers::ALT).union(KeyModifiers::SHIFT).union(KeyModifiers::SUPER);
+
+#[cfg(test)]
+mod pinned;
 
 #[cfg(test)]
 mod tests {

@@ -153,6 +153,9 @@ pub fn encode_key(k: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+mod pinned;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -3,6 +3,8 @@
 pub mod app;
 pub(crate) mod chat;
 pub(crate) mod custom;
+#[cfg(test)]
+pub(crate) mod golden;
 pub mod host;
 pub(crate) mod keymap;
 pub mod labels;

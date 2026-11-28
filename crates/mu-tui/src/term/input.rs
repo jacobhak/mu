@@ -535,6 +535,9 @@ impl Paste5522 {
 }
 
 #[cfg(test)]
+mod keys_pinned;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

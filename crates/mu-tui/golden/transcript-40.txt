@@ -1,0 +1,110 @@
+000: ¶
+001: «fg=#7aa2f7 bg=#13141c|▎»«bg=#13141c|                                       »¶
+002: «fg=#7aa2f7 bg=#13141c|▎»«fg=#c0caf5 bg=#13141c|Make the parser incremental, then run»«bg=#13141c|  »¶
+003: «fg=#7aa2f7 bg=#13141c|▎»«fg=#c0caf5 bg=#13141c|the tests.»«bg=#13141c|                             »¶
+004: «fg=#7aa2f7 bg=#13141c|▎»«bg=#13141c|                                       »¶
+005: «fg=#7aa2f7 bg=#13141c|▎»«fg=#c0caf5 bg=#13141c|Keep the public API.»«bg=#13141c|                   »¶
+006: «fg=#7aa2f7 bg=#13141c|▎»«bg=#13141c|                                       »¶
+007: ¶
+008:  «fg=#565f89 italic|Let me look at the parser first.»¶
+009:  ¶
+010:  «fg=#565f89 italic|Then I will plan the change.»¶
+011: ¶
+012: «fg=#565f89 bold|## »«fg=#ad8ee6 bold|Plan»¶
+013: ¶
+014: The parser re-reads the «bold|whole input» on¶
+015: every call, which is «italic|slow». See «fg=#76afc9 underline link=https://example.com/notes|the notes»¶
+016: «fg=#565f89|(»«fg=#565f89 link=https://example.com/notes|https://example.com/notes»«fg=#565f89|)» and¶
+017: «fg=#c0caf5|Parser::next».¶
+018: ¶
+019: «fg=#76afc9|• »first, make it incremental¶
+020: «fg=#76afc9|• »then keep the old API¶
+021:   «fg=#76afc9|• »with a shim¶
+022: «fg=#76afc9|1. »measure¶
+023: «fg=#76afc9|2. »change¶
+024: «fg=#76afc9|3. »measure again¶
+025: ¶
+026: «fg=#393c4d|▏ »«fg=#777d98 italic|A quote that is long enough to wrap»¶
+027: «fg=#393c4d|▏ »«fg=#777d98 italic|onto a second row at width forty.»¶
+028: ¶
+029: «fg=#393c4d|```»«fg=#565f89|rust»¶
+030:   «fg=#ad8ee6|fn» «fg=#7aa2f7|next»«fg=#8c93b3|(»&«fg=#ad8ee6|mut» self«fg=#8c93b3|)» -> «fg=#0db9d7|Option»«fg=#8c93b3|<»«fg=#0db9d7|Token»«fg=#8c93b3|>» «fg=#8c93b3|{»¶
+031:       «fg=#ad8ee6|let» t = self«fg=#8c93b3|.»«fg=#7aa2f7|peek»«fg=#8c93b3|()»?«fg=#8c93b3|;»¶
+032:       self«fg=#8c93b3|.»pos += «fg=#eb927b|1»«fg=#8c93b3|;»¶
+033:       «fg=#7aa2f7|Some»«fg=#8c93b3|(»t«fg=#8c93b3|)»¶
+034:   «fg=#8c93b3|}»¶
+035: «fg=#393c4d|```»¶
+036: ¶
+037: «fg=#393c4d|┌──────┬──────┐»¶
+038: «fg=#393c4d|│» «bold|step» «fg=#393c4d|│» «bold|cost» «fg=#393c4d|│»¶
+039: «fg=#393c4d|├──────┼──────┤»¶
+040: «fg=#393c4d|│» read «fg=#393c4d|│» 3 ms «fg=#393c4d|│»¶
+041: «fg=#393c4d|├──────┼──────┤»¶
+042: «fg=#393c4d|│» lex  «fg=#393c4d|│» 9 ms «fg=#393c4d|│»¶
+043: «fg=#393c4d|└──────┴──────┘»¶
+044: ¶
+045: Done reading; now the edit.¶
+046: ¶
+047: «fg=#565f89|● »«fg=#ad8ee6 bold|Read»«fg=#ad8ee6| src/parser.rs»¶
+048: «fg=#777d98|  3 lines»¶
+049: ¶
+050: «fg=#565f89|● »«fg=#ad8ee6 bold|Grep»«fg=#ad8ee6| peek»¶
+051: «fg=#777d98|  2 matches»¶
+052: ¶
+053: «fg=#393c4d|╭─» «fg=#ad8ee6|✎ Edit»«fg=#565f89|: »«fg=#ad8ee6|src/parser.rs»«fg=#565f89| ⟦»«fg=#9ece6a|+1»«fg=#565f89|/»«fg=#f7768e|-1»«fg=#565f89|⟧» «fg=#393c4d|──────╮»¶
+054: «fg=#393c4d|│ »«fg=#565f89|  9»«fg=#393c4d|│»«fg=#ad8ee6|fn» «fg=#7aa2f7|next»«fg=#8c93b3|(»&«fg=#ad8ee6|mut» self«fg=#8c93b3|)» «fg=#8c93b3|{»            «fg=#393c4d| │»¶
+055: «fg=#393c4d|│ »«fg=#f7768e|-10»«fg=#393c4d|│»«fg=#f7768e|    self.pos »«fg=#f7768e reverse|= 0»«fg=#f7768e|;»               «fg=#393c4d| │»¶
+056: «fg=#393c4d|│ »«fg=#9ece6a|+10»«fg=#393c4d|│»«fg=#9ece6a|    self.pos »«fg=#9ece6a reverse|+= 1»«fg=#9ece6a|;»              «fg=#393c4d| │»¶
+057: «fg=#393c4d|│ »«fg=#565f89| 11»«fg=#393c4d|│»«fg=#8c93b3|}»                               «fg=#393c4d| │»¶
+058: «fg=#393c4d|╰──────────────────────────────────────╯»¶
+059: ¶
+060: «fg=#393c4d|╭──────────────────────────────────────╮»¶
+061: «fg=#393c4d|│ »«fg=#565f89|$ »«fg=#7aa2f7|cargo test --lib parser»           «fg=#393c4d| │»¶
+062: «fg=#393c4d|├─» «fg=#ad8ee6|Output» «fg=#393c4d|─────────────────────────────┤»¶
+063: «fg=#393c4d|│ »«fg=#565f89|… 4 more lines»                      «fg=#393c4d| │»¶
+064: «fg=#393c4d|│ »«fg=#777d98|test case_5 ... ok»                  «fg=#393c4d| │»¶
+065: «fg=#393c4d|│ »«fg=#777d98|test case_6 ... ok»                  «fg=#393c4d| │»¶
+066: «fg=#393c4d|│ »«fg=#777d98|test case_7 ... ok»                  «fg=#393c4d| │»¶
+067: «fg=#393c4d|│ »«fg=#777d98|test case_8 ... ok»                  «fg=#393c4d| │»¶
+068: «fg=#393c4d|│ »«fg=#777d98|test case_9 ... ok»                  «fg=#393c4d| │»¶
+069: «fg=#393c4d|│ »«fg=#777d98|test case_10 ... ok»                 «fg=#393c4d| │»¶
+070: «fg=#393c4d|│ »«fg=#777d98|test case_11 ... ok»                 «fg=#393c4d| │»¶
+071: «fg=#393c4d|│ »«fg=#777d98|test case_12 ... ok»                 «fg=#393c4d| │»¶
+072: «fg=#393c4d|│ »«fg=#777d98|test case_13 ... ok»                 «fg=#393c4d| │»¶
+073: «fg=#393c4d|│ »«fg=#777d98|test case_14 ... ok»                 «fg=#393c4d| │»¶
+074: «fg=#393c4d|╰─» «fg=#565f89|Wall: 1.5s» «fg=#393c4d|─────────────────────────╯»¶
+075: ¶
+076: «fg=#944d5f|╭──────────────────────────────────────╮»¶
+077: «fg=#944d5f|│ »«fg=#565f89|$ »«fg=#7aa2f7|cargo build 2>&1»                  «fg=#944d5f| │»¶
+078: «fg=#944d5f|├─» «fg=#ad8ee6|Output» «fg=#944d5f|─────────────────────────────┤»¶
+079: «fg=#944d5f|│ »«fg=#777d98|error[E0308]: mismatched types»      «fg=#944d5f| │»¶
+080: «fg=#944d5f|│ »«fg=#777d98| --> src/parser.rs:10:5»             «fg=#944d5f| │»¶
+081: «fg=#944d5f|│ »«fg=#777d98|  |»                                 «fg=#944d5f| │»¶
+082: «fg=#944d5f|│ »«fg=#777d98|10|     self.pos = "x";»             «fg=#944d5f| │»¶
+083: «fg=#944d5f|│ »«fg=#777d98|  |              ^^^ expected usize» «fg=#944d5f| │»¶
+084: «fg=#944d5f|╰─» «fg=#565f89|Wall: 0.4s»«fg=#393c4d| · »«fg=#f7768e|Exit: 101» «fg=#944d5f|─────────────╯»¶
+085: ¶
+086: «fg=#565f89|● »«fg=#ad8ee6 bold|Bash»«fg=#ad8ee6| sleep 5»¶
+087: ¶
+088: «fg=#565f89|● »«fg=#ad8ee6 bold|Todo»«fg=#565f89| · 1/5»¶
+089: «fg=#777d98|  Parser»¶
+090: «fg=#9ece6a|    ✓ »«fg=#565f89|read the parser»¶
+091: «fg=#e0af68|    ▸ make it incremental»¶
+092: «fg=#565f89|    ○ »«fg=#777d98|update the callers»¶
+093: «fg=#f7768e|    ! »«fg=#777d98|publish»«fg=#565f89| (needs review)»¶
+094: «fg=#777d98|  Docs»¶
+095: «fg=#565f89|    ○ »«fg=#777d98|write the changelog entry»¶
+096: ¶
+097: «fg=#9ece6a|  ✓ »worker-1«fg=#777d98| · worker · anthropic/claude · 7 tools · ran the tests»¶
+098: «fg=#f7768e|  ✗ »worker-2«fg=#777d98| · worker · anthropic/claude · 7 tools · ran the tests»¶
+099: «fg=#393c4d|╭──────────────────────────────────────╮»¶
+100: «fg=#393c4d|│ »«fg=#565f89|$ »«fg=#7aa2f7|sleep 5»                           «fg=#393c4d| │»¶
+101: «fg=#393c4d|╰─» «fg=#565f89|Wall: 95.0s» «fg=#393c4d|────────────────────────╯»¶
+102: «dim|↻ retrying in 2s (overloaded) [attempt 1/3]»¶
+103: Back again after the retry.¶
+104: ¶
+105: «dim|a notice»¶
+106: «dim|over two lines»¶
+107: «fg=#f7768e|provider failed: 529 overloaded»¶
+108: «fg=#f7768e|request id req_123»¶
+109: «dim|[aborted]»¶

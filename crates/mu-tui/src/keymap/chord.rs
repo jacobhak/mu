@@ -44,6 +44,11 @@ impl Chord {
         Self::canonical(k.code, k.modifiers)
     }
 
+    #[cfg(test)]
+    pub(super) fn event(&self) -> KeyEvent {
+        KeyEvent::new(self.code, self.mods)
+    }
+
     /// `ctrl+shift+a`, `alt+enter`, `f5`, `?`: modifiers joined by `+` (case-insensitive), then one
     /// key: a named key (`enter`, `esc`, `tab`, `space`, `up`, `pageup`, `plus`, `f1`..`f24`, ...)
     /// or one character.

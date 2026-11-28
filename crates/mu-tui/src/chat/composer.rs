@@ -945,6 +945,9 @@ fn image_marker_spans(text: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 #[cfg(test)]
+mod pinned;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mu_testutil::key_mods as key;

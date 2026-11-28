@@ -337,6 +337,9 @@ fn private_temp_file(content: &str) -> std::io::Result<PathBuf> {
 }
 
 #[cfg(test)]
+mod then_pinned;
+
+#[cfg(test)]
 mod remote_program_tests {
     use super::*;
     use crate::app::keys::tests::{in_local, test_app_with_commands};
