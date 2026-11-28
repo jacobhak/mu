@@ -18,6 +18,7 @@ pub mod palette;
 pub mod partial_json;
 pub mod plans;
 pub mod recent;
+pub mod select;
 pub mod stream;
 pub mod style;
 pub mod terminal;

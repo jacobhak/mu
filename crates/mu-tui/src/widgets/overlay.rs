@@ -16,7 +16,7 @@ use crate::panels::reply::{ReplyPicker, ReplyResult};
 use crate::panels::theme_picker::{ThemeAction, ThemePicker};
 use crate::widgets::frame::free_rows;
 use crate::widgets::picker::{HasSelect, Pick, Picker};
-use crate::widgets::select::{Item, Select, SelectResult};
+use crate::widgets::select::{Item, Select, SelectResult, SelectView};
 use mu_base::events::{ActionChoice, Answer, AskQuestion};
 use mu_base::model_config::RoleMeta;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
@@ -567,7 +567,7 @@ impl AskState {
 
     fn key(mut self, k: KeyEvent, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
         let n = self.qs.len();
-        let res = self.sel.on_key(k, km);
+        let res = self.sel.on_term_key(k, km);
         if matches!(res, SelectResult::Pending) {
             return self.keep();
         }
@@ -773,7 +773,7 @@ impl ApproveState {
                 return self.keep();
             }
         }
-        match sel.on_key(k, km) {
+        match sel.on_term_key(k, km) {
             SelectResult::Pending => {
                 self.step = Some(Step::Width(sel));
                 self.keep()
@@ -819,7 +819,7 @@ impl ApproveState {
 
     fn pattern_key(mut self, k: KeyEvent, sel: Select, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
         let mut sel = sel;
-        match sel.on_key(k, km) {
+        match sel.on_term_key(k, km) {
             SelectResult::Text(text) => {
                 let patterns: Vec<String> =
                     text.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect();
@@ -866,7 +866,7 @@ impl ApproveState {
                 return self.keep();
             }
         }
-        match sel.on_key(k, km) {
+        match sel.on_term_key(k, km) {
             SelectResult::Pending => {
                 self.step = Some(Step::Scope { patterns, sel });
                 self.keep()
@@ -1056,17 +1056,17 @@ impl Overlay {
                 Pick::Dismissed => (None, Some(OverlayEvent::Key { provider, choice: KeyOption::Cancel })),
             },
             Overlay::Logout { pick } => pick_one(pick, k, |pick| Overlay::Logout { pick }, OverlayEvent::Logout, km),
-            Overlay::Mcp { mut sel, pick } => match sel.on_key(k, km) {
+            Overlay::Mcp { mut sel, pick } => match sel.on_term_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::Mcp { sel, pick }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::Mcp(pick, i.first().copied()))),
                 _ => (None, Some(OverlayEvent::Mcp(pick, None))),
             },
-            Overlay::Web { mut sel } => match sel.on_key(k, km) {
+            Overlay::Web { mut sel } => match sel.on_term_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::Web { sel }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::Web(i.first().copied()))),
                 _ => (None, Some(OverlayEvent::Web(None))),
             },
-            Overlay::Custom { mut sel } => match sel.on_key(k, km) {
+            Overlay::Custom { mut sel } => match sel.on_term_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::Custom { sel }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::Custom(PanelPick::Row(i.first().copied())))),
                 SelectResult::Text(t) => (None, Some(OverlayEvent::Custom(PanelPick::Text(t)))),
@@ -1075,7 +1075,7 @@ impl Overlay {
             Overlay::ModelSet { pick } => {
                 pick_one(pick, k, |pick| Overlay::ModelSet { pick }, OverlayEvent::ModelSet, km)
             }
-            Overlay::ModelImport { mut sel, sources } => match sel.on_key(k, km) {
+            Overlay::ModelImport { mut sel, sources } => match sel.on_term_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::ModelImport { sel, sources }), None),
                 SelectResult::Chosen(i) => {
                     let source = i.first().and_then(|i| sources.get(*i)).cloned();
@@ -1083,7 +1083,7 @@ impl Overlay {
                 }
                 _ => (None, Some(OverlayEvent::ModelImport(None))),
             },
-            Overlay::McpTrust { mut sel, files } => match sel.on_key(k, km) {
+            Overlay::McpTrust { mut sel, files } => match sel.on_term_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::McpTrust { sel, files }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::McpTrust(i.first() == Some(&0), files))),
                 _ => (None, Some(OverlayEvent::McpTrust(false, files))),

@@ -4,7 +4,7 @@
 use crossterm::event::KeyEvent;
 
 use crate::keymap::Keymap;
-use crate::widgets::select::{Item, Select, SelectResult};
+use crate::widgets::select::{Item, Select, SelectResult, SelectView};
 
 /// Something that has a `Select` to draw and type into.
 pub trait HasSelect {
@@ -78,7 +78,7 @@ impl<T> Picker<T> {
 
 impl<T: Clone> Picker<T> {
     pub fn on_key(&mut self, k: KeyEvent, km: &Keymap) -> Pick<T> {
-        match self.sel.on_key(k, km) {
+        match self.sel.on_term_key(k, km) {
             SelectResult::Pending => Pick::Pending,
             SelectResult::Chosen(rows) => Pick::Chosen(rows.first().and_then(|&i| self.values.get(i)).cloned()),
             _ => Pick::Dismissed,

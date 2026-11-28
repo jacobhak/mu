@@ -6,7 +6,7 @@ use mu_base::models::{Thinking, split_level};
 use mu_base::roles::{self, RoleView};
 
 use crate::keymap::Keymap;
-use crate::widgets::select::{Item, Select, SelectResult};
+use crate::widgets::select::{Item, Select, SelectResult, SelectView};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RoleEditorAction {
@@ -451,7 +451,7 @@ impl RoleEditor {
         if key.kind == KeyEventKind::Release {
             return RoleEditorAction::Pending;
         }
-        match self.select.on_key(key, km) {
+        match self.select.on_term_key(key, km) {
             SelectResult::Cancelled | SelectResult::Back => match self.screen {
                 Screen::Roles => return RoleEditorAction::Close,
                 Screen::Edit => self.cancel_edit(),

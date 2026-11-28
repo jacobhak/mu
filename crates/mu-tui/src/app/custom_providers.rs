@@ -322,6 +322,7 @@ mod tests {
     use super::*;
     use crate::text::line::line_text;
     use crate::widgets::overlay::{LoginTarget, OverlayEvent};
+    use crate::widgets::select::SelectView;
     use crossterm::event::{KeyCode, KeyModifiers};
     use mu_base::config::Configs;
     use mu_base::events::Command;

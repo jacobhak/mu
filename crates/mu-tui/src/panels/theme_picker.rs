@@ -116,6 +116,7 @@ impl HasSelect for ThemePicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::select::SelectView;
     use crossterm::event::KeyCode;
     use mu_testutil::key;
 

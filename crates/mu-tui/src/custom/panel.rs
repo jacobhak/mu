@@ -1265,6 +1265,7 @@ fn limits_of(row: &CustomRow) -> String {
 mod tests {
     use super::*;
     use crate::text::line::line_text;
+    use crate::widgets::select::SelectView;
 
     fn panel() -> Panel {
         Panel::new(Destinations { providers: "/p/providers.toml".into(), auth: "/p/auth.json".into() }, |id| {

@@ -1,13 +1,15 @@
 //! How a `Select` draws: title and context, the filtered list, the described layout.
 
 use super::preview::{INDENT, PREVIEW_MAX_LINES, indented, preview_box};
-use super::{Mode, Row, Select};
+use super::{Mode, Row, Select, SelectResult, SelectView};
 use crate::keymap::{self, Keymap};
+use crate::term::input::key_of;
 use crate::text::accent;
 use crate::text::line::{self, Line, bold, dim, span};
 use crate::text::markdown::words;
 use crate::theme::{self, Role};
 use crate::widgets::editor;
+use crossterm::event::KeyEvent;
 use crossterm::style::ContentStyle;
 use mu_front::style::Attrs;
 
@@ -32,14 +34,13 @@ fn text_hint(km: &Keymap) -> String {
     )
 }
 
-impl Select {
-    /// Lines (title, input, rows) fitted to `max_rows`, and the cursor (row, col).
-    pub fn render(&self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize)) {
+impl SelectView for Select {
+    fn render(&self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize)) {
         let (lines, cursor, _) = self.render_inner(width, max_rows, km);
         (lines, cursor)
     }
 
-    pub fn render_with_hint(
+    fn render_with_hint(
         &self,
         width: usize,
         max_rows: usize,
@@ -50,6 +51,22 @@ impl Select {
         (lines, cursor, hint)
     }
 
+    fn on_term_key(&mut self, key: KeyEvent, km: &Keymap) -> SelectResult {
+        key_of(&key).map_or(SelectResult::Pending, |k| self.on_key(k, km))
+    }
+}
+
+/// The drawing steps behind `SelectView::render`.
+trait Lay {
+    fn render_inner(&self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize), bool);
+    fn detail_rows(&self, row: Option<Row>, width: usize, cap: usize) -> Vec<Line>;
+    fn title_rows(&self, width: usize, max_rows: usize) -> Vec<Line>;
+    fn described_list(&self, rows: &[Row], sel: usize, width: usize, avail: usize) -> Vec<Line>;
+    fn free_label(&self) -> String;
+    fn row_line(&self, row: Row, selected: bool, width: usize) -> Line;
+}
+
+impl Lay for Select {
     fn render_inner(&self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize), bool) {
         let width = width.max(1);
         if max_rows == 0 {
