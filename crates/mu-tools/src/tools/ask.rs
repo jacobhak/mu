@@ -131,7 +131,11 @@ impl Tools {
             return ToolOutput::err("Ask cancelled");
         };
         let lines: Vec<String> = a.questions.iter().zip(&answers).map(|(q, ans)| format_answer(q, ans)).collect();
-        ToolOutput::ok(format!("User answers:\n{}", lines.join("\n")))
+        let mut out = ToolOutput::ok(format!("User answers:\n{}", lines.join("\n")));
+        out.meta = Some(mu_base::tool::ToolMeta::Ask(mu_base::tool::AskMeta {
+            answers: lines.into_iter().map(Some).collect(),
+        }));
+        out
     }
 }
 

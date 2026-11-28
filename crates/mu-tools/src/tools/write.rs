@@ -78,7 +78,7 @@ impl Tools {
         let mut out = ToolOutput::ok(format!("[{disp}#{tag}]\nSuccessfully wrote {} bytes to {disp}", a.content.len()));
         let suffix = format!("-{}.md", mode.map_or("plan", |m| m.noun()));
         let plan = a.path.starts_with("local://") && a.path.ends_with(&suffix);
-        out.meta = Some(ToolMeta::File(FileMeta { path: disp.clone(), tag: Some(tag), plan }));
+        out.meta = Some(ToolMeta::File(FileMeta { path: disp.clone(), tag: Some(tag), plan, ..Default::default() }));
         // A large old file was not read, so there is no text to diff against.
         if !too_big {
             let d = diff::unified(old.as_deref().unwrap_or_default(), &a.content);

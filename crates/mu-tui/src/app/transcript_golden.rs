@@ -28,7 +28,7 @@ fn tool(v: &mut Agent, id: &str, name: &str, args: Value, out: ToolOutput, w: us
 
 fn file(path: &str, out: &str) -> ToolOutput {
     let mut o = ToolOutput::ok(out);
-    o.meta = Some(ToolMeta::File(FileMeta { path: path.into(), tag: None, plan: false }));
+    o.meta = Some(ToolMeta::File(FileMeta { path: path.into(), ..Default::default() }));
     o
 }
 

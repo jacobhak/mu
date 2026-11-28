@@ -438,7 +438,7 @@ mod tests {
 
     fn file(path: &str, plan: bool, text: &str) -> ToolOutput {
         let mut o = ToolOutput::ok(text);
-        o.meta = Some(ToolMeta::File(FileMeta { path: path.into(), tag: None, plan }));
+        o.meta = Some(ToolMeta::File(FileMeta { path: path.into(), plan, ..Default::default() }));
         o
     }
 

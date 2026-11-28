@@ -398,7 +398,8 @@ mod tests {
     fn plan_write_is_one_line() {
         let mut out = ToolOutput::ok("ok");
         out.display = Some("+a\n+b\n+c".into());
-        out.meta = Some(ToolMeta::File(FileMeta { path: "local://x-plan.md".into(), tag: None, plan: true }));
+        out.meta =
+            Some(ToolMeta::File(FileMeta { path: "local://x-plan.md".into(), plan: true, ..Default::default() }));
         let args = json!({"path": "local://x-plan.md", "content": "a\nb\nc\n"});
         assert_eq!(texts(&tool_result("write", &args, &out, false, 60)), ["● Write local://x-plan.md · 3 lines"]);
     }

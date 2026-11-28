@@ -108,13 +108,21 @@ fn grep_blocking(cwd: &std::path::Path, root: PathBuf, prefix: Option<String>, a
         }
     }
     if out.is_empty() {
-        return ToolOutput::ok("No matches found");
+        return search_result("No matches found".into(), "matches");
     }
     if !notices.is_empty() {
         out.push(String::new());
         out.extend(notices);
     }
-    ToolOutput::ok(out.join("\n"))
+    search_result(out.join("\n"), "matches")
+}
+
+/// The result text, with how many rows it lists recorded for the UI.
+fn search_result(text: String, what: &str) -> ToolOutput {
+    let n = text.lines().count();
+    let mut out = ToolOutput::ok(text);
+    out.meta = Some(mu_base::tool::ToolMeta::Search(mu_base::tool::SearchMeta { what: what.into(), n }));
+    out
 }
 
 #[cfg(test)]

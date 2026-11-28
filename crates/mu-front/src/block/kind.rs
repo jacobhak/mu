@@ -138,6 +138,20 @@ impl ToolKind {
         match self {
             ToolKind::Read { path, .. } => {
                 let path = file_path.unwrap_or(path);
+                // What the tool recorded; the text parse is for sessions written before it did.
+                if let Some(ToolMeta::File(f)) = &out.meta {
+                    if let Some(i) = &f.image {
+                        return ToolKind::Read {
+                            path,
+                            lines: 0,
+                            image: Some((i.mime.clone(), i.bytes)),
+                            odd_image: None,
+                        };
+                    }
+                    if let Some(lines) = f.lines {
+                        return ToolKind::Read { path, lines, image: None, odd_image: None };
+                    }
+                }
                 match image_of(&out.text) {
                     Some(Ok(image)) => ToolKind::Read { path, lines: 0, image: Some(image), odd_image: None },
                     Some(Err(note)) => ToolKind::Read { path, lines: 0, image: None, odd_image: Some(note) },
@@ -183,8 +197,8 @@ impl ToolKind {
                     ToolKind::Other { name: "bash".into(), text: out.text.clone(), target: summary("bash", args, None) }
                 }
             },
-            ToolKind::Grep { pattern, .. } => ToolKind::Grep { pattern, n: out.text.lines().count() },
-            ToolKind::Glob { pattern, .. } => ToolKind::Glob { pattern, n: out.text.lines().count() },
+            ToolKind::Grep { pattern, .. } => ToolKind::Grep { pattern, n: searched(out) },
+            ToolKind::Glob { pattern, .. } => ToolKind::Glob { pattern, n: searched(out) },
             ToolKind::Todo { .. } => ToolKind::Todo { phases: todo_phases(out.details.as_ref()).unwrap_or_default() },
             ToolKind::Ask { questions, .. } => {
                 let ids: Vec<&str> = args["questions"]
@@ -193,11 +207,19 @@ impl ToolKind {
                     .flatten()
                     .map(|q| q["id"].as_str().unwrap_or(""))
                     .collect();
-                ToolKind::Ask { questions, answers: answer_blocks(&ids, &out.text) }
+                let answers = match &out.meta {
+                    Some(ToolMeta::Ask(a)) if a.answers.len() == ids.len() => a.answers.clone(),
+                    _ => answer_blocks(&ids, &out.text),
+                };
+                ToolKind::Ask { questions, answers }
             }
-            ToolKind::Review { .. } => {
-                ToolKind::Review { body: out.text.clone(), needs_fixes: out.text.starts_with("## Review: NEEDS FIXES") }
-            }
+            ToolKind::Review { .. } => ToolKind::Review {
+                body: out.text.clone(),
+                needs_fixes: match &out.meta {
+                    Some(ToolMeta::Review(r)) => r.needs_fixes,
+                    _ => out.text.starts_with("## Review: NEEDS FIXES"),
+                },
+            },
             ToolKind::Task { .. } => ToolKind::Task { text: out.text.clone() },
             ToolKind::Other { name, target, .. } => ToolKind::Other { name, text: out.text.clone(), target },
             chart @ ToolKind::Chart(_) => chart,
@@ -266,6 +288,14 @@ impl ToolKind {
     }
 }
 
+/// How many rows a `grep` or `glob` result lists: as recorded, else counted from the text.
+fn searched(out: &ToolOutput) -> usize {
+    match &out.meta {
+        Some(ToolMeta::Search(s)) => s.n,
+        _ => out.text.lines().count(),
+    }
+}
+
 /// `Image: path (mime, n bytes)` as the read tool writes it: the mime and the size, or the note
 /// as it stands when it does not read so.
 pub(super) fn image_of(text: &str) -> Option<Result<(String, u64), String>> {
@@ -288,4 +318,59 @@ fn ask_questions(args: &Value) -> Vec<AskQ> {
             context: q["context"].as_str().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mu_base::tool::{AskMeta, FileMeta, ImageMeta, ReviewMeta, SearchMeta};
+    use serde_json::json;
+
+    fn with(meta: ToolMeta, text: &str) -> ToolOutput {
+        let mut o = ToolOutput::ok(text);
+        o.meta = Some(meta);
+        o
+    }
+
+    fn read(out: &ToolOutput) -> ToolKind {
+        ToolKind::from_call("read", true, &json!({"path": "a"})).from_result(&json!({}), out)
+    }
+
+    #[test]
+    fn an_old_text_only_result_still_classifies() {
+        let args = json!({"questions": [{"id": "a", "question": "Q?"}]});
+        let classify =
+            |name: &str, args: &Value, out: &ToolOutput| ToolKind::from_call(name, true, args).from_result(args, out);
+        let img = classify("read", &json!({}), &ToolOutput::ok("Image: x.png (image/png, 16 bytes)"));
+        assert!(matches!(img, ToolKind::Read { image: Some((m, 16)), .. } if m == "image/png"));
+        assert!(matches!(read(&ToolOutput::ok("p\na\nb")), ToolKind::Read { lines: 2, .. }));
+        assert!(matches!(classify("grep", &json!({}), &ToolOutput::ok("a\nb")), ToolKind::Grep { n: 2, .. }));
+        assert!(matches!(
+            classify("review", &json!({}), &ToolOutput::ok("## Review: NEEDS FIXES\n- x")),
+            ToolKind::Review { needs_fixes: true, .. }
+        ));
+        let ask = classify("ask", &args, &ToolOutput::ok("User answers:\na: yes"));
+        assert!(matches!(ask, ToolKind::Ask { answers, .. } if answers == [Some("a: yes".to_string())]));
+    }
+
+    #[test]
+    fn a_recorded_fact_wins_over_the_text() {
+        let file = |lines, image| ToolMeta::File(FileMeta { path: "p".into(), lines, image, ..Default::default() });
+        let out = with(file(Some(7), None), "p\nonly one line");
+        assert!(matches!(read(&out), ToolKind::Read { lines: 7, .. }));
+        let image = Some(ImageMeta { mime: "image/jpeg".into(), bytes: 9 });
+        let out = with(file(None, image), "no note in the text");
+        assert!(matches!(read(&out), ToolKind::Read { image: Some((m, 9)), .. } if m == "image/jpeg"));
+        let search = ToolMeta::Search(SearchMeta { what: "matches".into(), n: 5 });
+        let grep = ToolKind::from_call("grep", true, &json!({})).from_result(&json!({}), &with(search, "a\nb"));
+        assert!(matches!(grep, ToolKind::Grep { n: 5, .. }));
+        let review = ToolMeta::Review(ReviewMeta { needs_fixes: true });
+        let r =
+            ToolKind::from_call("review", true, &json!({})).from_result(&json!({}), &with(review, "## Review: PASS"));
+        assert!(matches!(r, ToolKind::Review { needs_fixes: true, .. }));
+        let args = json!({"questions": [{"id": "a", "question": "Q?"}]});
+        let ask = ToolMeta::Ask(AskMeta { answers: vec![Some("a: recorded".into())] });
+        let a = ToolKind::from_call("ask", true, &args).from_result(&args, &with(ask, "User answers:\na: other"));
+        assert!(matches!(a, ToolKind::Ask { answers, .. } if answers == [Some("a: recorded".to_string())]));
+    }
 }

@@ -25,8 +25,9 @@ use tokio::sync::{mpsc, oneshot};
 /// custom-endpoint probe and save; 10: `custom_get` answers an `EndpointDef` and a `KeyStatus`, and
 /// `custom_save` takes an `EndpointDef`; 11: `key_rows` answers the rows of the key list, and a
 /// `key_target` carries the notices shown after a key is saved; 12: `ToolCallStart` and `ToolStart`
-/// say whether the agent runs a built-in tool of that name).
-pub const WIRE: u32 = 12;
+/// say whether the agent runs a built-in tool of that name; 13: `ToolMeta` records a read's lines and
+/// image, a search's count, a review's verdict and an ask's answers).
+pub const WIRE: u32 = 13;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]

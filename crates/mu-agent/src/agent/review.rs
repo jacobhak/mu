@@ -90,7 +90,10 @@ impl Agent {
         if let Err(e) = self.write_local_file(&report_uri, &md) {
             self.error(format!("cannot save the review to {report_uri}: {e}"));
         }
-        let output = ToolOutput::ok(md.clone());
+        let mut output = ToolOutput::ok(md.clone());
+        output.meta = Some(mu_base::tool::ToolMeta::Review(mu_base::tool::ReviewMeta {
+            needs_fixes: md.starts_with("## Review: NEEDS FIXES"),
+        }));
         self.emit(AgentEvent::ToolEnd { id: "review".into(), name: "review".into(), output });
         let plan_uri = scope.plan_uri.as_deref();
         let Some(report) = report else {

@@ -29,6 +29,40 @@ pub enum ToolMeta {
     Bash(BashMeta),
     /// `read`, `write` and `edit`: the file the call touched.
     File(FileMeta),
+    /// `grep` and `glob`: how many matches or files the result lists.
+    Search(SearchMeta),
+    /// `review`: how the reviewer ruled.
+    Review(ReviewMeta),
+    /// `ask`: each question's answer, in question order (`None` for one not answered).
+    Ask(AskMeta),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchMeta {
+    /// What `n` counts: `matches` (grep) or `files` (glob).
+    pub what: String,
+    pub n: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewMeta {
+    pub needs_fixes: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskMeta {
+    pub answers: Vec<Option<String>>,
+}
+
+/// An image a tool read: what the model was sent.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageMeta {
+    pub mime: String,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -66,6 +100,12 @@ pub struct FileMeta {
     pub tag: Option<String>,
     /// A plan file (`local://<slug>-plan.md`): shown as a line count, not a diff.
     pub plan: bool,
+    /// `read`: the lines the result shows after its header line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+    /// `read` of an image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageMeta>,
 }
 
 /// One file a tool wrote, with its text before and after, for front ends that show a real diff.
