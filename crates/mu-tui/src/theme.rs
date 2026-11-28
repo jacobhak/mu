@@ -33,35 +33,9 @@ const PALETTES: &[(&str, &str)] = &[
     ("white", include_str!("palettes/white.toml")),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Role {
-    Strong,
-    Muted,
-    Faint,
-    Thinking,
-    Line,
-    LineFaint,
-    /// Recessed panel behind cards and the user prompt: the palette's `dark_background`.
-    Surface,
-    Selected,
-    Accent,
-    AccentSoft,
-    Ok,
-    Warn,
-    Err,
-    ErrSoft,
-    Literal,
-    Tool,
-    SynKeyword,
-    SynFunction,
-    SynString,
-    SynNumber,
-    SynType,
-    SynComment,
-    SynPunct,
-}
+pub use mu_front::style::Role;
 
-const ROLE_COUNT: usize = Role::SynPunct as usize + 1;
+const ROLE_COUNT: usize = Role::COUNT;
 
 #[derive(Clone, Copy)]
 enum Fb {

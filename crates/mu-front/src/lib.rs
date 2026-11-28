@@ -13,5 +13,6 @@ pub mod keys;
 pub mod partial_json;
 pub mod plans;
 pub mod recent;
+pub mod style;
 pub mod time;
 pub mod unlock;
