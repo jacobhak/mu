@@ -586,6 +586,9 @@ pub enum AgentEvent {
     ToolCallStart {
         id: String,
         name: String,
+        /// The agent runs its own built-in tool of this name (not a plugin's or an MCP tool's).
+        #[serde(default)]
+        builtin: bool,
     },
     /// Raw JSON fragment of a streaming tool call's arguments.
     ToolCallDelta {
@@ -596,6 +599,9 @@ pub enum AgentEvent {
         id: String,
         name: String,
         args: Value,
+        /// As on `ToolCallStart`.
+        #[serde(default)]
+        builtin: bool,
     },
     /// For a pty call the chunk is raw terminal text, escape sequences included.
     ToolOutput {

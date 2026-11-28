@@ -6,7 +6,7 @@
 use crate::bell::WokenBell;
 pub use crate::block::TAIL_MAX;
 use crate::block::{
-    Block, BlockId, Call, CallState, Entry, Fold, JobBlock, Key, LiveOutput, NoticeTone, Origin, State, ToolBlock,
+    Block, BlockId, Call, CallState, Entry, Fold, JobBlock, Key, LiveOutput, NoticeTone, Origin, State, ToolKind,
 };
 use crate::partial_json::Partial;
 use crate::recent::{note_mentioned, note_recent};
@@ -253,6 +253,7 @@ impl AgentView {
             if let (Some(v), Some(i)) = (value, self.open_call(&id)) {
                 if let Block::Call(c) = &mut self.entries[i].block {
                     c.args = v;
+                    c.kind = ToolKind::from_call(&c.name, c.builtin, &c.args);
                 }
                 self.touch(i);
             }
@@ -399,7 +400,7 @@ impl AgentView {
     pub fn set_default_fold(&mut self, f: Fold) {
         self.default_fold = f;
         for i in 0..self.entries.len() {
-            if matches!(self.entries[i].block, Block::Tools(_) | Block::Tool(_) | Block::Job(_)) {
+            if matches!(self.entries[i].block, Block::Result { .. } | Block::Tool(_) | Block::Job(_)) {
                 self.refold(i, f);
             }
         }
@@ -476,9 +477,9 @@ impl AgentView {
                 self.stream.queue_reveal(Kind::Thinking, s);
                 self.drain();
             }
-            AgentEvent::ToolCallStart { id, name } => {
+            AgentEvent::ToolCallStart { id, name, builtin } => {
                 self.finish_thinking();
-                self.open_call_entry(id.clone(), name, json!({}), CallState::Streaming);
+                self.open_call_entry(id.clone(), name, json!({}), CallState::Streaming, builtin);
                 self.streaming.insert(id, StreamingArgs { json: Default::default(), stale: false });
             }
             AgentEvent::ToolCallDelta { id, json } => {
@@ -493,7 +494,7 @@ impl AgentView {
                 self.stream.end_block();
                 self.drain();
             }
-            AgentEvent::ToolStart { id, name, args } => {
+            AgentEvent::ToolStart { id, name, args, builtin } => {
                 self.streaming.remove(&id);
                 self.finish_thinking();
                 if name == "bash"
@@ -507,13 +508,15 @@ impl AgentView {
                         if let Block::Call(c) = &mut self.entries[i].block {
                             c.name = name;
                             c.args = args;
+                            c.builtin = builtin;
+                            c.kind = ToolKind::from_call(&c.name, builtin, &c.args);
                             c.state = CallState::Running;
                             c.started = Instant::now();
                         }
                         self.touch(i);
                     }
                     None => {
-                        self.open_call_entry(id, name, args, CallState::Running);
+                        self.open_call_entry(id, name, args, CallState::Running, builtin);
                     }
                 }
             }
@@ -700,18 +703,33 @@ impl AgentView {
         }
     }
 
-    fn open_call_entry(&mut self, id: String, name: String, args: Value, state: CallState) {
-        let call = Call { id: id.clone(), name, args, state, started: Instant::now(), live: LiveOutput::default() };
+    fn open_call_entry(&mut self, id: String, name: String, args: Value, state: CallState, builtin: bool) {
+        let kind = ToolKind::from_call(&name, builtin, &args);
+        let call = Call {
+            id: id.clone(),
+            name,
+            args,
+            builtin,
+            kind,
+            state,
+            started: Instant::now(),
+            live: LiveOutput::default(),
+        };
         let block_id = self.next_entry(Some(Key::Call(id.clone())), State::Open, Fold::Folded, Block::Call(call));
         self.open_calls.insert(id, block_id);
     }
 
     /// The call ended: its entry (or a new one) becomes the result and closes.
     fn finish_tool_result(&mut self, open: Option<usize>, name: &str, args: &Value, output: &ToolOutput) {
+        let builtin = match open.map(|i| &self.entries[i].block) {
+            Some(Block::Call(c)) => c.builtin,
+            _ => true,
+        };
         if let Some(mu_base::tool::ToolMeta::File(f)) = &output.meta {
             note_recent(&mut self.recent_files, &f.path);
         }
-        let block = Block::Tools(ToolBlock::result(name, args, output));
+        let kind = ToolKind::from_call(name, builtin, args).from_result(args, output);
+        let block = Block::Result { blocks: kind.blocks(name, args, output), kind };
         let fold = self.default_fold;
         match open {
             Some(i) => {
@@ -758,6 +776,14 @@ mod tests {
         let cx = LayoutCx::new(80, &SYNTAX);
         let closed = v.entries().iter().filter(|e| e.state == State::Closed);
         closed.flat_map(|e| e.layout(&cx)).map(|l| line_text(&l)).collect::<Vec<_>>().join("\n")
+    }
+
+    fn start(id: &str, name: &str, args: Value) -> AgentEvent {
+        AgentEvent::ToolStart { id: id.into(), name: name.into(), args, builtin: true }
+    }
+
+    fn call_start(id: &str, name: &str) -> AgentEvent {
+        AgentEvent::ToolCallStart { id: id.into(), name: name.into(), builtin: true }
     }
 
     /// How many entries are closed.
@@ -810,9 +836,9 @@ mod tests {
     #[test]
     fn a_block_folds_on_its_own_and_the_default_refolds_every_block() {
         let mut v = view();
-        v.on_event(AgentEvent::ToolStart { id: "t1".into(), name: "bash".into(), args: json!({"command": "ls"}) });
+        v.on_event(start("t1", "bash", json!({"command": "ls"})));
         v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: output("ok") });
-        v.on_event(AgentEvent::ToolStart { id: "t2".into(), name: "bash".into(), args: json!({"command": "ls"}) });
+        v.on_event(start("t2", "bash", json!({"command": "ls"})));
         v.on_event(AgentEvent::ToolEnd { id: "t2".into(), name: "bash".into(), output: output("ok") });
         v.take_changes();
         let (a, b) = (v.entries()[0].id, v.entries()[1].id);
@@ -826,7 +852,7 @@ mod tests {
         assert!(v.take_changes().is_empty(), "no change, no event");
         v.set_default_fold(Fold::Expanded);
         assert_eq!(v.take_changes(), [Change::Changed(b)]);
-        v.on_event(AgentEvent::ToolStart { id: "t3".into(), name: "bash".into(), args: json!({"command": "ls"}) });
+        v.on_event(start("t3", "bash", json!({"command": "ls"})));
         v.on_event(AgentEvent::ToolEnd { id: "t3".into(), name: "bash".into(), output: output("ok") });
         assert_eq!(v.entries()[2].fold, Fold::Expanded, "a block opened later takes the default");
     }
@@ -853,7 +879,7 @@ mod tests {
     fn changes_come_in_commit_order() {
         let mut v = view();
         v.on_event(AgentEvent::UserPrompt("go".into()));
-        v.on_event(AgentEvent::ToolStart { id: "t1".into(), name: "bash".into(), args: json!({"command": "ls"}) });
+        v.on_event(start("t1", "bash", json!({"command": "ls"})));
         v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: output("ok") });
         v.on_event(AgentEvent::Text("done".into()));
         v.on_event(AgentEvent::BlockEnd);
@@ -870,8 +896,75 @@ mod tests {
             ]
         );
         assert!(matches!(v.entries()[0].block, Block::UserPrompt { .. }));
-        assert!(matches!(v.entries()[1].block, Block::Tools(_)));
+        assert!(matches!(&v.entries()[1].block, Block::Result { .. }));
         assert!(matches!(v.entries()[2].block, Block::Prose { .. }));
+    }
+
+    #[test]
+    fn a_result_carries_what_the_call_was_as_facts() {
+        use mu_base::tool::BashMeta;
+        let mut v = view();
+        v.on_event(start("t1", "bash", json!({"command": "make", "timeout": 30})));
+        let (_, c) = v.open_calls()[0];
+        assert!(matches!(&c.kind, ToolKind::Bash { command, timeout: Some(t), .. } if command == "make" && *t == 30.0));
+        let mut out = output("done\nWall time: 2 seconds");
+        out.meta = Some(ToolMeta::Bash(BashMeta {
+            output_end: 5,
+            exit_code: Some(2),
+            wall_secs: Some(2.0),
+            ..Default::default()
+        }));
+        v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: out });
+        let Block::Result { kind, .. } = &v.entries()[0].block else { panic!("a result") };
+        assert!(matches!(kind, ToolKind::Bash { output, exit: Some(2), failed: true, .. } if output == &["done"]));
+        // A tool the agent does not run itself is `Other`, whatever its name.
+        v.on_event(AgentEvent::ToolStart {
+            id: "t2".into(),
+            name: "read".into(),
+            args: json!({"path": "x"}),
+            builtin: false,
+        });
+        let (_, c) = v.open_calls()[0];
+        assert!(matches!(&c.kind, ToolKind::Other { name, .. } if name == "read"));
+    }
+
+    #[test]
+    fn a_stored_call_replays_with_whether_it_was_a_built_in() {
+        use mu_base::message::{Message, history_events};
+        use serde::Deserialize;
+
+        let call = |id: &str| {
+            Message::deserialize(json!({"role":"assistant","content":[{"type":"toolCall",
+                "id":id,"name":"read","arguments":{"path":"a"}}],"api":"a","provider":"p","model":"m",
+                "usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"total":0.0}},
+                "stopReason":"toolUse","timestamp":2}))
+            .unwrap()
+        };
+        let result = |id: &str, details: Value| {
+            Message::deserialize(json!({"role":"toolResult","toolCallId":id,"toolName":"read",
+                "content":[{"type":"text","text":"a\nx"}],"isError":false,"timestamp":3,"details":details}))
+            .unwrap()
+        };
+        let events = history_events(&[
+            call("own"),
+            result("own", json!({"muBuiltin": true})),
+            call("plugin"),
+            result("plugin", json!({"muBuiltin": false})),
+            call("old"),
+            result("old", json!({})),
+        ]);
+        let builtins: Vec<(String, bool)> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolStart { id, builtin, .. } => Some((id, builtin)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            builtins,
+            [("own".to_string(), true), ("plugin".to_string(), false), ("old".to_string(), true)],
+            "a session written before the flag classifies by name"
+        );
     }
 
     #[test]
@@ -976,7 +1069,7 @@ mod tests {
     #[test]
     fn a_tool_runs_from_start_through_output_to_end() {
         let mut v = view();
-        v.on_event(AgentEvent::ToolStart { id: "t1".into(), name: "bash".into(), args: json!({"command": "ls -l"}) });
+        v.on_event(start("t1", "bash", json!({"command": "ls -l"})));
         assert_eq!(v.bash_cmds, ["ls -l"]);
         assert_eq!(v.open_calls().len(), 1);
         v.on_event(AgentEvent::ToolOutput { id: "t1".into(), chunk: "one\ntwo\npart".into() });
@@ -994,7 +1087,7 @@ mod tests {
     #[test]
     fn live_output_is_kept_whole_up_to_the_cap() {
         let mut v = view();
-        v.on_event(AgentEvent::ToolStart { id: "t1".into(), name: "bash".into(), args: json!({"command": "yes"}) });
+        v.on_event(start("t1", "bash", json!({"command": "yes"})));
         let chunk: String = (0..crate::block::LIVE_CAP + 50).map(|i| format!("l{i}\n")).collect();
         v.on_event(AgentEvent::ToolOutput { id: "t1".into(), chunk });
         let (_, t) = v.open_calls()[0];
@@ -1010,7 +1103,7 @@ mod tests {
         v.on_event(AgentEvent::JobOutput { id: "bg_1".into(), tail: "job output".into() });
         v.on_event(AgentEvent::Jobs(vec![job("bg_1", SubagentState::Done, JobKind::Bash)]));
         assert!(pending(&v).contains("job output"));
-        v.on_event(AgentEvent::ToolStart { id: "t1".into(), name: "bash".into(), args: json!({"command": "ls"}) });
+        v.on_event(start("t1", "bash", json!({"command": "ls"})));
         let mut out = output("own output");
         out.meta = Some(ToolMeta::Bash(BashMeta { output_end: "own output".len(), ..Default::default() }));
         v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: out });
@@ -1055,12 +1148,12 @@ mod tests {
     #[test]
     fn a_streaming_call_is_dropped_when_its_tool_starts() {
         let mut v = view();
-        v.on_event(AgentEvent::ToolCallStart { id: "c1".into(), name: "write".into() });
+        v.on_event(call_start("c1", "write"));
         v.on_event(AgentEvent::ToolCallDelta { id: "c1".into(), json: "{\"path\"".into() });
         v.refresh_call_args();
         let (_, c) = v.open_calls()[0];
         assert_eq!((c.state, c.args["path"].is_null()), (CallState::Streaming, true));
-        v.on_event(AgentEvent::ToolStart { id: "c1".into(), name: "write".into(), args: json!({}) });
+        v.on_event(start("c1", "write", json!({})));
         let calls = v.open_calls();
         assert_eq!(calls.len(), 1, "one entry for the call, not a second one");
         assert_eq!(calls[0].1.state, CallState::Running);
@@ -1069,7 +1162,7 @@ mod tests {
     #[test]
     fn a_retry_drops_the_calls_still_streaming() {
         let mut v = view();
-        v.on_event(AgentEvent::ToolCallStart { id: "c1".into(), name: "write".into() });
+        v.on_event(call_start("c1", "write"));
         v.take_changes();
         v.on_event(AgentEvent::Retry {
             attempt: 1,
@@ -1079,7 +1172,7 @@ mod tests {
         });
         assert!(v.open_calls().is_empty());
         assert!(v.take_changes().contains(&Change::Removed(BlockId(0))));
-        v.on_event(AgentEvent::ToolStart { id: "c2".into(), name: "bash".into(), args: json!({}) });
+        v.on_event(start("c2", "bash", json!({})));
         v.on_event(AgentEvent::TurnEnd { aborted: true });
         assert!(v.open_calls().is_empty(), "a call the turn left behind goes with it");
     }
@@ -1122,7 +1215,7 @@ mod tests {
     #[test]
     fn errors_and_retries_are_printed() {
         let mut v = view();
-        v.on_event(AgentEvent::ToolCallStart { id: "c".into(), name: "x".into() });
+        v.on_event(call_start("c", "x"));
         v.on_event(AgentEvent::Error("boom".into()));
         assert!(pending(&v).contains("boom"));
         v.on_event(AgentEvent::Retry {

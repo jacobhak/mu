@@ -26,7 +26,7 @@ pub fn lines(messages: &[Message], width: usize, home: Option<&str>) -> Vec<Line
             AgentEvent::BlockEnd => out.push(Vec::new()),
             AgentEvent::Thinking(_) => out.push(styled("◇ thinking", |_| dim())),
             AgentEvent::Notice(s) => out.push(styled(s, |_| dim())),
-            AgentEvent::ToolStart { id, name, args } => open.push((id, name, args)),
+            AgentEvent::ToolStart { id, name, args, .. } => open.push((id, name, args)),
             AgentEvent::ToolEnd { id, name, output } => {
                 let args = match open.iter().position(|(i, ..)| *i == id) {
                     Some(at) => open.remove(at).2,

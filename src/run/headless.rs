@@ -137,7 +137,7 @@ pub async fn print_mode_with(
                 stop_over_cap(&cmd, max_cost, acc.cost + relayed(), &mut capped, &mut code);
             }
             AgentEvent::ToolSkipped { id } => skipped = Some((id, String::new())),
-            AgentEvent::ToolStart { id, name, args } => match &mut skipped {
+            AgentEvent::ToolStart { id, name, args, .. } => match &mut skipped {
                 // One line for a call that will not run, printed with its reason at `ToolEnd`.
                 Some((sid, head)) if *sid == id => *head = format!("{name} {}", summary(&name, &args)),
                 _ => eprintln!("● {name} {}", summary(&name, &args)),
@@ -661,7 +661,12 @@ mod tests {
         for e in [
             status(0.0, None),
             status(0.0, Some("/s/a.jsonl")),
-            AgentEvent::ToolStart { id: "1".into(), name: "read".into(), args: serde_json::json!({"path": "x"}) },
+            AgentEvent::ToolStart {
+                id: "1".into(),
+                name: "read".into(),
+                args: serde_json::json!({"path": "x"}),
+                builtin: true,
+            },
             status(0.1, Some("/s/a.jsonl")),
             AgentEvent::Exit,
         ] {

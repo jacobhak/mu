@@ -770,11 +770,12 @@ impl Server {
                     update(sid, u);
                 }
             }
-            AgentEvent::ToolStart { id, name, args } => {
+            AgentEvent::ToolStart { id, name, args, builtin } => {
                 if s.mode_tools.contains(&name) {
                     s.plan_call = Some(id.clone());
                 }
-                for u in translate_with(&s.cwd, AgentEvent::ToolStart { id, name, args }, true, &s.mode_tools) {
+                let start = AgentEvent::ToolStart { id, name, args, builtin };
+                for u in translate_with(&s.cwd, start, true, &s.mode_tools) {
                     update(sid, u);
                 }
             }

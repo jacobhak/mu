@@ -243,6 +243,12 @@ impl Tools {
         self.mode_tools.borrow().iter().any(|(t, _)| t == name)
     }
 
+    /// Whether a call of `name` runs one of the agent's own built-in tools (a mode's exit tool
+    /// and a plugin's or an MCP tool's are not, whatever they are called).
+    pub fn runs_builtin(&self, name: &str) -> bool {
+        is_builtin(name) && !self.is_mode_tool(name)
+    }
+
     /// How the permission gate judges a tool: a built-in's own declaration, a plugin's manifest, and
     /// anything else (an MCP tool, an unknown name) as one that may change things.
     pub(crate) fn access(&self, name: &str) -> Access {

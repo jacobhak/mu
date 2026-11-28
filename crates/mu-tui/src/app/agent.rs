@@ -73,7 +73,7 @@ impl Agent {
             let shown_thinking = matches!(&e.block, Block::Thinking { secs: None, .. });
             let kind_gaps = match &e.block {
                 Block::UserPrompt { .. } => (true, true),
-                Block::Prose { .. } | Block::Tools(_) => (false, true),
+                Block::Prose { .. } | Block::Result { .. } => (false, true),
                 _ => (false, false),
             };
             if self.thinking_open {

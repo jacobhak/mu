@@ -24,8 +24,9 @@ use tokio::sync::{mpsc, oneshot};
 /// 9: a key travels as a write-only `KeyChoice` in the arguments of `check_key`, `save_key` and the
 /// custom-endpoint probe and save; 10: `custom_get` answers an `EndpointDef` and a `KeyStatus`, and
 /// `custom_save` takes an `EndpointDef`; 11: `key_rows` answers the rows of the key list, and a
-/// `key_target` carries the notices shown after a key is saved).
-pub const WIRE: u32 = 11;
+/// `key_target` carries the notices shown after a key is saved; 12: `ToolCallStart` and `ToolStart`
+/// say whether the agent runs a built-in tool of that name).
+pub const WIRE: u32 = 12;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -724,9 +725,9 @@ mod tests {
             AgentEvent::ThinkingLevel(crate::models::Thinking::Low),
             AgentEvent::PermissionMode(PermissionMode::Yolo),
             AgentEvent::BlockEnd,
-            AgentEvent::ToolCallStart { id: "1".into(), name: "read".into() },
+            AgentEvent::ToolCallStart { id: "1".into(), name: "read".into(), builtin: true },
             AgentEvent::ToolCallDelta { id: "1".into(), json: "{\"a".into() },
-            AgentEvent::ToolStart { id: "1".into(), name: "read".into(), args: json!({"path": "a"}) },
+            AgentEvent::ToolStart { id: "1".into(), name: "read".into(), args: json!({"path": "a"}), builtin: true },
             AgentEvent::ToolOutput { id: "1".into(), chunk: "\u{1b}[0mx".into() },
             AgentEvent::Todo(json!([{"name": "p"}])),
             AgentEvent::ToolSkipped { id: "1".into() },

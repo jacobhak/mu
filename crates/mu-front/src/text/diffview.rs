@@ -201,6 +201,13 @@ fn emphasize(code: &str, role: Role, range: Option<&Range<usize>>) -> Line {
     out
 }
 
+/// The added and removed line counts of `diff`.
+pub fn counts(diff: &str) -> (usize, usize) {
+    let parsed = parse(diff);
+    let count = |k: Kind| parsed.iter().filter(|r| matches!(r, Row::Code { kind, .. } if *kind == k)).count();
+    (count(Kind::Added), count(Kind::Removed))
+}
+
 /// Card rows for `diff`, highlighted as `lang` (a name or file extension; empty for none), with the
 /// added and removed line counts.
 pub fn rows(diff: &str, lang: &str, cx: &LayoutCx) -> (Vec<Line>, usize, usize) {

@@ -100,6 +100,8 @@ pub struct ToolOutput {
 
 /// Key under which `meta` is stored in a persisted tool result's `details`.
 pub(crate) const META_KEY: &str = "muMeta";
+/// Key under which a persisted tool result says its call ran a built-in tool.
+const BUILTIN_KEY: &str = "muBuiltin";
 /// Larger display diffs are not persisted; a resumed session shows the result text instead.
 const STORED_DIFF_MAX: usize = 64 * 1024;
 
@@ -148,6 +150,23 @@ impl ToolOutput {
             d["diff"] = Value::String(diff.clone());
         }
         Some(d)
+    }
+
+    /// `stored_details`, plus whether the call ran a built-in tool (a replay classifies by it).
+    pub fn stored_details_with_origin(&self, builtin: bool) -> Option<Value> {
+        let mut d = match self.stored_details() {
+            Some(Value::Object(m)) => Value::Object(m),
+            None | Some(Value::Null) => Value::Object(Default::default()),
+            Some(other) => return Some(other),
+        };
+        d[BUILTIN_KEY] = Value::Bool(builtin);
+        Some(d)
+    }
+
+    /// Whether a stored result says its call ran a built-in tool. A session written before it
+    /// said so has no answer: the replay then classifies by name.
+    pub fn stored_builtin(details: Option<&Value>) -> Option<bool> {
+        details?.get(BUILTIN_KEY)?.as_bool()
     }
 
     /// The reverse of `stored_details`: a result rebuilt from a stored message.

@@ -361,6 +361,18 @@ pub fn is_dismissal(m: &Message) -> bool {
 pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
     let mut out = Vec::new();
     let mut after_reminder = false;
+    // A call is a built-in's unless its stored result says otherwise (older sessions say nothing).
+    let plugin_calls: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult { tool_call_id, details, .. }
+                if ToolOutput::stored_builtin(details.as_ref()) == Some(false) =>
+            {
+                Some(tool_call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
     for m in messages {
         let reminded = std::mem::replace(
             &mut after_reminder,
@@ -386,6 +398,7 @@ pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
                                 id: id.clone(),
                                 name: name.clone(),
                                 args: arguments.clone(),
+                                builtin: !plugin_calls.contains(id.as_str()),
                             });
                         }
                         _ => {}

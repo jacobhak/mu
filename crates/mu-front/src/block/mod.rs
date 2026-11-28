@@ -5,6 +5,7 @@
 //! A tool result is a short list of `ToolBlock`s: usually a `Header`, then what the tool shows
 //! under it. `Plan` and `Todo` add to the header's row; `Diff` and a foreground `Bash` stand in
 //! for the header and draw their own card.
+pub mod kind;
 pub mod layout;
 pub mod parts;
 
@@ -18,7 +19,8 @@ use std::collections::VecDeque;
 use std::time::{Instant, SystemTime};
 
 use crate::text::markdown::Markdown;
-use parts::{Fact, answer_blocks, bash_facts, exit_fact, job_secs, summary, todo_phases};
+pub use kind::ToolKind;
+use parts::{Fact, exit_fact, job_secs};
 
 /// How a card is framed: running, finished well, or failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +134,10 @@ pub struct Call {
     pub id: String,
     pub name: String,
     pub args: Value,
+    /// The agent runs its own built-in tool of this name.
+    pub builtin: bool,
+    /// What the arguments so far say the call is.
+    pub kind: ToolKind,
     pub state: CallState,
     /// When the call began executing, for its elapsed time.
     #[serde(skip, default = "Instant::now")]
@@ -188,8 +194,11 @@ pub enum Block {
     Tool(ToolBlock),
     /// A tool call in progress.
     Call(Call),
-    /// A finished tool call: the blocks `ToolBlock::result` gives.
-    Tools(Vec<ToolBlock>),
+    /// A finished tool call: its facts, and the blocks a terminal draws for them.
+    Result {
+        kind: ToolKind,
+        blocks: Vec<ToolBlock>,
+    },
     Job(JobBlock),
     /// A live pty, drawn from the terminal model.
     Terminal {
@@ -366,107 +375,10 @@ impl Block {
 }
 
 impl ToolBlock {
-    /// The blocks of one finished tool call.
+    /// The blocks of one finished tool call, as the terminal draws them.
     pub fn result(name: &str, args: &Value, out: &ToolOutput) -> Vec<ToolBlock> {
-        let header = |failed: bool| ToolBlock::Header {
-            name: name.to_string(),
-            args: args.clone(),
-            meta: out.meta.clone(),
-            failed,
-        };
-        if name == "bash"
-            && let Some(ToolMeta::Bash(m)) = &out.meta
-        {
-            if let Some(id) = &m.background {
-                return vec![header(false), ToolBlock::BashBackground { id: id.clone() }];
-            }
-            // The command's own output ends where the tool said; nothing after it is parsed.
-            let end = m.output_end.min(out.text.len());
-            let mut body: Vec<&str> = out.text.get(..end).unwrap_or_default().lines().collect();
-            while body.last().is_some_and(|l| l.trim().is_empty()) {
-                body.pop();
-            }
-            return vec![ToolBlock::Bash {
-                command: args["command"].as_str().unwrap_or("").to_string(),
-                output: body.into_iter().map(str::to_string).collect(),
-                tone: if out.is_error || m.failed() { Tone::Error } else { Tone::Success },
-                facts: bash_facts(m),
-                timeout: args["timeout"].as_f64(),
-            }];
-        }
-        let mut blocks = vec![header(out.is_error)];
-        if out.is_error {
-            blocks.push(ToolBlock::Error { text: out.text.clone() });
-            return blocks;
-        }
-        let text = |heading: bool| ToolBlock::Text { text: out.text.clone(), heading };
-        let body = match name {
-            "write" if matches!(&out.meta, Some(ToolMeta::File(f)) if f.plan) => {
-                ToolBlock::Plan { lines: args["content"].as_str().map_or(0, |c| c.lines().count()) }
-            }
-            "edit" | "write" if out.display.is_some() => {
-                let path = summary(name, args, out.meta.as_ref());
-                let lang = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-                blocks.clear();
-                ToolBlock::Diff {
-                    path,
-                    lang,
-                    diff: out.display.clone().unwrap_or_default(),
-                    kind: if name == "edit" { DiffKind::Edit } else { DiffKind::Write },
-                }
-            }
-            "read" => match image_of(&out.text) {
-                Some(Ok((mime, bytes))) => ToolBlock::Image { mime, bytes },
-                // An image read whose note does not parse still shows as one line.
-                Some(Err(kind)) => ToolBlock::Text { text: format!("image ({kind}"), heading: false },
-                None => ToolBlock::Read { lines: out.text.lines().count().saturating_sub(1) },
-            },
-            "grep" => ToolBlock::Count { what: Counted::Matches, n: out.text.lines().count() },
-            "glob" => ToolBlock::Count { what: Counted::Files, n: out.text.lines().count() },
-            "review" => {
-                ToolBlock::Review { md: out.text.clone(), needs_fixes: out.text.starts_with("## Review: NEEDS FIXES") }
-            }
-            "ask" => ask_of(args, &out.text),
-            "chart" => match mu_base::chart::parse(args) {
-                Ok(c) => ToolBlock::Chart(c),
-                Err(_) => text(false),
-            },
-            "task" => text(true),
-            "todo" => match todo_phases(out.details.as_ref()) {
-                Some(phases) => ToolBlock::Todo { phases },
-                None => text(false),
-            },
-            _ => text(false),
-        };
-        blocks.push(body);
-        blocks
-    }
-}
-
-/// `Image: path (mime, n bytes)` as the read tool writes it: the mime and the size, or the note
-/// as it stands when it does not read so.
-fn image_of(text: &str) -> Option<Result<(String, u64), String>> {
-    let (_, kind) = text.strip_prefix("Image: ")?.rsplit_once(" (")?;
-    let parsed = kind.strip_suffix(" bytes)").and_then(|k| k.rsplit_once(", ")).and_then(|(mime, n)| {
-        let bytes = n.parse().ok()?;
-        Some((mime.to_string(), bytes))
-    });
-    Some(parsed.ok_or_else(|| kind.to_string()))
-}
-
-fn ask_of(args: &Value, text: &str) -> ToolBlock {
-    let questions: Vec<&Value> = args["questions"].as_array().into_iter().flatten().collect();
-    let ids: Vec<&str> = questions.iter().map(|q| q["id"].as_str().unwrap_or("")).collect();
-    ToolBlock::Ask {
-        answers: answer_blocks(&ids, text),
-        questions: questions
-            .iter()
-            .map(|q| AskQ {
-                header: q["header"].as_str().filter(|h| !h.is_empty()).map(str::to_string),
-                question: q["question"].as_str().unwrap_or("").to_string(),
-                context: q["context"].as_str().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string),
-            })
-            .collect(),
+        let kind = ToolKind::from_call(name, true, args).from_result(args, out);
+        kind.blocks(name, args, out)
     }
 }
 

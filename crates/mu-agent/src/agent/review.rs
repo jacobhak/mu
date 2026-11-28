@@ -203,6 +203,7 @@ impl Agent {
         let hint = job.as_deref().map(|id| format!(" · job {id} (Alt+J)")).unwrap_or_default();
         self.emit(AgentEvent::ToolStart {
             id: "review".into(),
+            builtin: true,
             name: "review".into(),
             args: json!({"scope": format!(
                 "{} files +{}/−{} vs {} · {}{hint}",

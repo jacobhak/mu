@@ -55,7 +55,7 @@ impl Block {
             Block::Thinking { md, secs } => thinking(md, *secs, cx),
             Block::Notice { text, tone } => notice(text, *tone),
             Block::Tool(t) => tool(std::slice::from_ref(t), cx),
-            Block::Tools(t) => tool(t, cx),
+            Block::Result { blocks, .. } => tool(blocks, cx),
             Block::Call(c) => tool(&[c.live_block()], cx),
             Block::Job(j) => job(j, cx),
             Block::Terminal { .. } => Vec::new(),

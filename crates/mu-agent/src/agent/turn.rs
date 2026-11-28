@@ -385,13 +385,16 @@ impl Agent {
                 session_id: Some(&sid),
             };
             let tx = self.ports.events.clone();
+            let tools = &self.tools;
             let mut ev = |e: StreamEvent| {
                 let e = match e {
                     StreamEvent::Text(t) => AgentEvent::Text(t.into()),
                     StreamEvent::Thinking(t) => AgentEvent::Thinking(t.into()),
-                    StreamEvent::ToolCallStart { id, name } => {
-                        AgentEvent::ToolCallStart { id: id.into(), name: name.into() }
-                    }
+                    StreamEvent::ToolCallStart { id, name } => AgentEvent::ToolCallStart {
+                        id: id.into(),
+                        name: name.into(),
+                        builtin: tools.runs_builtin(name),
+                    },
                     StreamEvent::ToolCallDelta { id, json } => {
                         AgentEvent::ToolCallDelta { id: id.into(), json: json.into() }
                     }

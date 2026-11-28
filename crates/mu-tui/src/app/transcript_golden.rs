@@ -22,7 +22,7 @@ const PROSE: &[&str] = &[
 ];
 
 fn tool(v: &mut Agent, id: &str, name: &str, args: Value, out: ToolOutput, w: usize) {
-    v.on_event(AgentEvent::ToolStart { id: id.into(), name: name.into(), args }, w);
+    v.on_event(AgentEvent::ToolStart { id: id.into(), name: name.into(), args, builtin: true }, w);
     v.on_event(AgentEvent::ToolEnd { id: id.into(), name: name.into(), output: out }, w);
 }
 
