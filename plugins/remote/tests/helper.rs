@@ -51,7 +51,8 @@ esac
             .spawn()
             .unwrap();
         let mut input = child.stdin.take().unwrap();
-        input.write_all(stdin).unwrap();
+        // The helper may refuse and exit before reading its stdin.
+        let _ = input.write_all(stdin);
         drop(input);
         child.wait_with_output().unwrap()
     }

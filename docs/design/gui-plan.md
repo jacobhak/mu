@@ -1,6 +1,6 @@
 # Desktop app: the mu-front refactor
 
-Status: plan only, drafted 2026-11-27. Nothing here is built yet. It turns [Shared crate](gui.md#shared-crate) into ordered steps that move code from mu-tui into mu-front without changing what the TUI does: the client side of the wire, the reducer, the dialogs, semantic blocks with style roles, the keymap, the composer's actions, the flows that own input, and the terminal model. What the app and the first milestone build on top of it is in [gui-milestone.md](gui-milestone.md).
+Status: implemented on `docs/gui-design` (phases 0–10, one commit per step; not yet merged). Remaining process-wide state in mu-tui: the theme and `HYPERLINKS` (the TUI's own, per the rule above), and on the host side `WANTED`, `FAILURES` and a test seam. It turns [Shared crate](gui.md#shared-crate) into ordered steps that move code from mu-tui into mu-front without changing what the TUI does: the client side of the wire, the reducer, the dialogs, semantic blocks with style roles, the keymap, the composer's actions, the flows that own input, and the terminal model. What the app and the first milestone build on top of it is in [gui-milestone.md](gui-milestone.md).
 
 ## Rules for every step
 
