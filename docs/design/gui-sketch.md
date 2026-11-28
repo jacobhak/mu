@@ -139,7 +139,7 @@ Native pieces are bound to keys rather than drawn: the macOS menu bar (always on
 
 ### Not verified yet
 
-- **The full screenshot pass:** the screen locked during it, so `shoot-all.sh` has to be run again; each slice was checked by eye in palettes 0 and 2 while it was built.
+- **The full screenshot pass** reached the scenes up to `Setup: passphrase` in all four palettes before the screen locked; the rest (the last setup scenes, the App scenes and the Settings panes) were checked only in palettes 0 and 2, while each slice was built. Run `shoot-all.sh` again for the whole set.
 - **The native alerts and the file chooser** were not pressed, and the Settings window does not follow `C-x c`.
 - **Linux:** not compiled (`offload` is not installed on the Mac this was built on).
 

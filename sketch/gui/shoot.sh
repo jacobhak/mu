@@ -49,8 +49,11 @@ for p in "${palettes[@]}"; do
   sleep 1.5
   name="$label-p$p.png"
   if [ -n "$id" ]; then
-    screencapture -x -o -l "$id" "$out/$name"
-    echo "$out/$name"
+    if screencapture -x -o -l "$id" "$out/$name"; then
+      echo "$out/$name"
+    else
+      echo "shoot: no image of $spec in palette $p (is the screen locked?)" >&2
+    fi
   else
     echo "shoot: no window for $spec in palette $p" >&2
   fi
