@@ -1,8 +1,8 @@
 //! The `/web` setup flow as a state machine: choose where searches go, approve a keyless third
 //! party, or add the key first. Pure: the app shows each `Step` and feeds back an `Answer`.
 
-use mu_provider::auth::store::now;
-use mu_provider::auth::web::{SearchBackend, WebSearch, about, key_id, label};
+use mu_base::web_search::{SearchBackend, WebSearch, about, key_id, label};
+use mu_common::time::now;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickItem {

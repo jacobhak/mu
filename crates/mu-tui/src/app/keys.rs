@@ -43,7 +43,7 @@ pub(super) struct KeyFlow {
     pub(super) chat: Option<bool>,
     pub(super) then: Option<KeyThen>,
     /// The `/web` wizard that asked for this key; it is active again when the flow ends.
-    pub(super) web: Option<Box<WebWizard>>,
+    pub(super) web: Option<WebFlow>,
     pub(super) typing: Option<Typing>,
     /// The key a check could not confirm, waiting for "save anyway"; a typed key is zeroized when dropped.
     pub(super) pending: Option<KeyChoice>,
@@ -475,6 +475,21 @@ impl App {
                     };
                     self.prompt.composer.set_text(&text);
                 }
+                Effect::Notice(text) => self.notice(&text),
+                Effect::Error(text) => self.error(&text),
+                Effect::HostCall { tag, name, args } => self.flow_call(tag, name, args),
+                Effect::Screen(FlowScreen::WebPick { title, context, items }) => {
+                    let about = items.iter().map(|i| Some(i.about.clone()).filter(|a| !a.is_empty())).collect();
+                    let rows = items.into_iter().map(|i| Item { label: i.label, detail: i.detail }).collect();
+                    self.open_overlay(Overlay::Web { sel: Select::new(&title, rows).context(&context).details(about) });
+                }
+                // A key added here serves web search only; chat use is a separate, explicit choice.
+                Effect::AddKey(id) => {
+                    self.host_call(host::keys::KEY_TARGET, &id, |app, r: Result<Option<KeyInfo>, String>| match r {
+                        Ok(Some(t)) => app.start_key_flow(t, Some(false), Some(KeyThen::WebWizard)),
+                        _ => app.web_key_done(false),
+                    })
+                }
                 Effect::WebSetupDone(ready) => {
                     if let Some(tx) = self.flows.web_waiter.take() {
                         let _ = tx.send(ready);
@@ -529,7 +544,7 @@ impl App {
 
     fn key_flow_ended(&mut self, then: Option<KeyThen>, saved: bool) {
         match then {
-            Some(KeyThen::WebWizard) => self.web_wizard_key_done(saved),
+            Some(KeyThen::WebWizard) => self.web_key_done(saved),
             None => {}
         }
     }
@@ -619,7 +634,7 @@ impl App {
         let (label, id, hint, url) =
             (target.label.clone(), target.id.clone(), target.env_hint.clone(), target.key_url.clone());
         let env_set = target.env_set;
-        let web = if then == Some(KeyThen::WebWizard) { self.flows.end_web() } else { None };
+        let web = if then == Some(KeyThen::WebWizard) { self.flows.active.take_web() } else { None };
         self.begin_flow(Active::Key(Box::new(KeyFlow {
             id: self.flows.key_flow_seq,
             target,
@@ -1046,6 +1061,7 @@ pub(super) mod tests {
                 pick_deliver: false,
                 active: FlowSlot::Idle,
                 web_waiter: None,
+                web_seq: 0,
                 key_flow_seq: 0,
                 chatgpt_seq: 0,
                 mcp_login_seq: 0,
