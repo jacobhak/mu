@@ -2,6 +2,7 @@
 //! and the flows that own input. It depends on `mu-base` and `mu-common` only (checked by
 //! `scripts/check-front-deps.sh`) and draws nothing.
 
+pub mod attach;
 pub mod bell;
 pub mod commands;
 pub mod host;
