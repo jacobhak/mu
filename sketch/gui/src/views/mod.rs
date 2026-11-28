@@ -11,9 +11,11 @@ use gpui::{AnyElement, Div, Hsla, Svg, div, px, svg};
 pub mod agents;
 pub mod composer;
 pub mod diff;
+pub mod files;
 pub mod jobs;
 pub mod markdown;
 pub mod palette;
+pub mod plan;
 pub mod request;
 pub mod review;
 pub mod session;
@@ -175,6 +177,7 @@ pub enum Icon {
     Play,
     Save,
     TextCursor,
+    AtSign,
 }
 
 impl Icon {
@@ -259,6 +262,7 @@ impl Icon {
             Icon::Play => "play",
             Icon::Save => "save",
             Icon::TextCursor => "text-cursor-input",
+            Icon::AtSign => "at-sign",
         }
     }
 }

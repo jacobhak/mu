@@ -1,5 +1,7 @@
-//! The agent list: narrow (in a bar, like a sidebar) and wide (as a table in a tile). `c.wide` selects the table.
-use super::{Icon, ViewCtx, dim, icon, meta, row, row_fg, row_state_icon, small, ui};
+//! The agent list: narrow (in a bar, like a sidebar) and wide (as a table in a tile). `c.wide` selects the table. Its
+//! modes are the keys' states: `n` puts a message field under the selected row, `/` filters the rows by a query.
+use super::palette::key_hint;
+use super::{Icon, ViewCtx, dim, icon, meta, prose, row, row_fg, row_state_icon, separator, small, text_field, ui};
 use crate::data::{AgentRow, AgentState, RecentRow};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
@@ -7,8 +9,21 @@ use gpui::{AnyElement, Div, div, px};
 
 const HEADERS: [&str; 6] = ["Kind", "Host", "Branch", "Attached", "Ran", "Cost"];
 
-pub fn view(c: &ViewCtx) -> AnyElement {
-    if c.wide { wide(c) } else { narrow(c) }
+/// The list's state set by a key: none, a message field under the selected row, or a find query that filters the
+/// rows. The jobs view takes the same type: a finished job's result (`Diff`) or a running job's port (`Forwarded`),
+/// by the job's index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListMode {
+    #[default]
+    Plain,
+    Message,
+    Find(&'static str),
+    Diff(usize),
+    Forwarded(usize),
+}
+
+pub fn view_mode(c: &ViewCtx, mode: ListMode) -> AnyElement {
+    if c.wide { wide(c, mode) } else { narrow(c, mode) }
 }
 
 fn div_col() -> Div {
@@ -28,7 +43,49 @@ fn kind_label(r: &AgentRow) -> String {
     if r.state == AgentState::NeedsYou { format!("{} waiting", r.kind) } else { r.kind.to_string() }
 }
 
-fn find_field(t: &Theme) -> Div {
+/// The query a mode filters by; empty when it does not.
+fn query(mode: ListMode) -> &'static str {
+    match mode {
+        ListMode::Find(q) => q,
+        _ => "",
+    }
+}
+
+/// Whether `title` holds the query, ignoring case; an empty query holds everything.
+fn hit(title: &str, q: &str) -> bool {
+    q.is_empty() || title.to_lowercase().contains(&q.to_lowercase())
+}
+
+/// A row shows when its title or a subagent's holds the query, so a match keeps its parent in the list.
+fn shows(r: &AgentRow, q: &str) -> bool {
+    hit(r.title, q) || r.subs.iter().any(|s| hit(s.title, q))
+}
+
+/// The message field under the selected row, in `Message` mode.
+fn message_below(c: &ViewCtx, r: &AgentRow, mode: ListMode) -> Option<Div> {
+    (r.current && mode == ListMode::Message).then(|| {
+        let t = c.t;
+        div_col()
+            .flex_none()
+            .gap(px(metrics::GRID))
+            .px(px(metrics::GRID))
+            .pb(px(metrics::GRID))
+            .child(text_field(t, "", &format!("Message {}…", r.title), true, false))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(metrics::STACK))
+                    .child(key_hint(t, "Enter", "Send"))
+                    .child(key_hint(t, "Esc", "Cancel")),
+            )
+    })
+}
+
+/// The find field: its query with a caret while it takes the keys, or "Find" when nothing is typed.
+fn find_field(t: &Theme, q: &str, focused: bool) -> Div {
+    let typed = if q.is_empty() { small(t).child("Find") } else { prose(t).truncate().child(q.to_string()) };
+    let caret = div().flex_none().w(px(metrics::DIVIDER)).h(px(ty::BODY.line)).bg(t.accent);
     div()
         .flex()
         .items_center()
@@ -38,7 +95,7 @@ fn find_field(t: &Theme) -> Div {
         .rounded(px(metrics::capsule(metrics::CONTROL_H)))
         .bg(t.fill)
         .child(icon(Icon::Search, ty::SUBHEADLINE, t.tertiary))
-        .child(small(t).child("Find"))
+        .child(div().flex().items_center().flex_1().min_w_0().child(typed).when(focused, |d| d.child(caret)))
 }
 
 fn group_label(t: &Theme, mark: Option<Icon>, text: &'static str) -> Div {
@@ -65,33 +122,40 @@ fn cell(d: Div, w: f32) -> Div {
 
 // ---------------------------------------------------------------- narrow
 
-fn narrow(c: &ViewCtx) -> AnyElement {
+fn narrow(c: &ViewCtx, mode: ListMode) -> AnyElement {
     let t = c.t;
+    let q = query(mode);
     let mut body = div_col().flex_none();
-    if !c.data.needs_you.is_empty() {
+    let needs: Vec<&AgentRow> = c.data.needs_you.iter().filter(|r| shows(r, q)).collect();
+    if !needs.is_empty() {
         body = body.child(group_label(t, None, "Needs You"));
-        for r in &c.data.needs_you {
-            body = body.child(narrow_row(c, r, false));
+        for r in needs {
+            body = body.child(narrow_row(c, r, false)).children(message_below(c, r, mode));
         }
     }
     for g in &c.data.groups {
+        let rows: Vec<&AgentRow> = g.rows.iter().filter(|r| shows(r, q)).collect();
+        let recent: Vec<&RecentRow> = g.recent.iter().filter(|r| hit(r.title, q)).collect();
+        if rows.is_empty() && recent.is_empty() {
+            continue;
+        }
         body = body.child(group_label(t, Some(Icon::Folder), g.name));
-        for r in &g.rows {
-            body = body.child(narrow_row(c, r, false));
-            for s in &r.subs {
+        for r in rows {
+            body = body.child(narrow_row(c, r, false)).children(message_below(c, r, mode));
+            for s in r.subs.iter().filter(|s| hit(s.title, q)) {
                 body = body.child(narrow_row(c, s, true));
             }
         }
-        if !g.recent.is_empty() {
+        if !recent.is_empty() {
             body = body.child(group_label(t, None, "Recent"));
-            for r in &g.recent {
+            for r in recent {
                 body = body.child(narrow_recent(c, r));
             }
         }
     }
     let root = div_col()
         .size_full()
-        .child(div_col().flex_none().p(px(metrics::PAD)).child(find_field(t)))
+        .child(div_col().flex_none().p(px(metrics::PAD)).child(find_field(t, q, matches!(mode, ListMode::Find(_)))))
         .child(shell_col(c, "agents-scroll").px(px(metrics::PAD)).pb(px(metrics::PAD)).child(body));
     dim(c, root).into_any_element()
 }
@@ -165,8 +229,9 @@ fn widths(c: &ViewCtx) -> Widths {
     Widths { kind: em(0), host: em(1), branch: em(2), attached: em(3), ran: em(4), cost: em(5) }
 }
 
-fn wide(c: &ViewCtx) -> AnyElement {
+fn wide(c: &ViewCtx, mode: ListMode) -> AnyElement {
     let t = c.t;
+    let q = query(mode);
     let total = count(&c.data.needs_you) + c.data.groups.iter().map(|g| count(&g.rows)).sum::<usize>();
     let w = widths(c);
     let top = div()
@@ -174,7 +239,7 @@ fn wide(c: &ViewCtx) -> AnyElement {
         .items_center()
         .gap(px(metrics::STACK))
         .p(px(metrics::PAD))
-        .child(find_field(t).flex_1().min_w_0())
+        .child(find_field(t, q, matches!(mode, ListMode::Find(_))).flex_1().min_w_0())
         .child(small(t).flex().items_center().gap(px(metrics::GRID)).flex_none().child("Group: project").child(icon(
             Icon::ChevronDown,
             ty::SUBHEADLINE,
@@ -184,26 +249,34 @@ fn wide(c: &ViewCtx) -> AnyElement {
 
     let mut body = div_col().flex_none().child(header_row(t, w));
     let mut n = 0usize;
-    if !c.data.needs_you.is_empty() {
+    let needs: Vec<&AgentRow> = c.data.needs_you.iter().filter(|r| shows(r, q)).collect();
+    if !needs.is_empty() {
         body = body.child(group_label(t, None, "Needs You"));
-        for r in &c.data.needs_you {
+        for r in needs {
             body = body.child(table_row(c, r, w, false, n % 2 == 1));
             n += 1;
+            body = body.children(message_below(c, r, mode));
         }
     }
     for g in &c.data.groups {
+        let rows: Vec<&AgentRow> = g.rows.iter().filter(|r| shows(r, q)).collect();
+        let recent: Vec<&RecentRow> = g.recent.iter().filter(|r| hit(r.title, q)).collect();
+        if rows.is_empty() && recent.is_empty() {
+            continue;
+        }
         body = body.child(group_label(t, Some(Icon::Folder), g.name));
-        for r in &g.rows {
+        for r in rows {
             body = body.child(table_row(c, r, w, false, n % 2 == 1));
             n += 1;
-            for s in &r.subs {
+            body = body.children(message_below(c, r, mode));
+            for s in r.subs.iter().filter(|s| hit(s.title, q)) {
                 body = body.child(table_row(c, s, w, true, n % 2 == 1));
                 n += 1;
             }
         }
-        if !g.recent.is_empty() {
+        if !recent.is_empty() {
             body = body.child(group_label(t, None, "Recent"));
-            for r in &g.recent {
+            for r in recent {
                 body = body.child(table_recent(c, r, w, n % 2 == 1));
                 n += 1;
             }
@@ -211,7 +284,20 @@ fn wide(c: &ViewCtx) -> AnyElement {
     }
 
     let body = shell_col(c, "agents-table-scroll").px(px(metrics::PAD)).pb(px(metrics::PAD)).child(body);
-    dim(c, div_col().size_full().child(top).child(body)).into_any_element()
+    let footer = div()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(metrics::STACK))
+        .px(px(metrics::PAD))
+        .py(px(metrics::GRID))
+        .child(key_hint(t, "Enter", "Open"))
+        .child(key_hint(t, "n", "Message"))
+        .child(key_hint(t, "S-s", "Terminate"))
+        .child(key_hint(t, "t", "Take"))
+        .child(key_hint(t, "/", "Find"));
+    dim(c, div_col().size_full().child(top).child(body).child(separator(t)).child(footer)).into_any_element()
 }
 
 fn header_row(t: &Theme, w: Widths) -> Div {

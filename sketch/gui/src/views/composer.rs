@@ -1,12 +1,12 @@
 //! The composer: queue rows above one card that holds the typed text, the image chip and the session bar. The `/`
-//! menu opens above the whole block, so it covers the transcript and never the queue.
-use super::{Icon, ViewCtx, icon, prose, row, row_fg, shortcut, small, ui};
-use crate::data::{ContextWindow, QueueRow, Session, SlashMenu};
+//! menu opens above the whole block, so it covers the transcript and never the queue. Its states: a masked field
+//! (bullets), "Editing in <app>…" while an external editor has the prompt, a grown composer that fills its tile, and
+//! the session bar's chips, each opening its picker above itself.
+use super::{Icon, MenuItem, ViewCtx, button, icon, menu, prose, row, row_fg, separator, shortcut, small, text, ui};
+use crate::data::{Chip, ContextWindow, QueueRow, Session, SlashMenu};
 use crate::theme::{Theme, metrics, ty};
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    AnyElement, Div, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _, Styled as _, div, px,
-};
+use gpui::prelude::*;
+use gpui::{AnyElement, Div, Hsla, div, px};
 
 /// The `[status]` defaults (`MuStatus`). A level is reached at its percent or its token count, whichever is
 /// lower, as the TUI's `context_color` does.
@@ -21,11 +21,38 @@ pub fn view(c: &ViewCtx) -> AnyElement {
     if !s.queue.is_empty() {
         block = block.child(queue(t, &s.queue));
     }
-    block = block.child(input(c));
-    if let Some(menu) = &s.composer.slash {
-        block = block.child(slash_menu(c, menu));
+    block = block.child(input(c, false));
+    if let Some(m) = &s.composer.slash {
+        block = block.child(slash_menu(c, m));
     }
     block.into_any_element()
+}
+
+/// The grown composer (Ctrl+G): the tile's header, then the queue and a card that fills the rest of the tile.
+pub fn grown(c: &ViewCtx) -> AnyElement {
+    let (t, s) = (c.t, c.s());
+    let header = text(t, ty::BODY)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::ROW_H))
+        .px(px(metrics::PAD))
+        .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(s.title))
+        .child(div().flex_none().text_color(t.secondary).child(s.host));
+    let mut block = div().flex_1().min_h_0().flex().flex_col().gap(px(metrics::STACK)).p(px(metrics::PAD));
+    if !s.queue.is_empty() {
+        block = block.child(queue(t, &s.queue));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .min_h_0()
+        .child(header)
+        .child(separator(t))
+        .child(block.child(input(c, true)))
+        .into_any_element()
 }
 
 /// One row per queued message. Indented by the card's padding, so the queued text lines up with the typed text.
@@ -51,26 +78,25 @@ fn capitalised(s: &str) -> String {
     it.next().map(|f| f.to_uppercase().chain(it).collect()).unwrap_or_default()
 }
 
-/// The input card: the typed text, the image chip and the session bar. It floats over the transcript (the owner's
-/// decision): its own layer, a border, the overlay shadow. The border is the focus ring while it has the keys; while
-/// a request waits it recedes, with its text in `tertiary`.
-fn input(c: &ViewCtx) -> Div {
+/// The input card: the typed text (or its state), the image chip and the session bar. It floats over the transcript
+/// (the owner's decision): its own layer, a border, the overlay shadow. The border is the focus ring while it has the
+/// keys; while a request waits it recedes, with its text in `tertiary`. `grown` fills the tile.
+fn input(c: &ViewCtx, grown: bool) -> Div {
     let (t, s) = (c.t, c.s());
     let cm = &s.composer;
-    let keys = c.composer_has_keys();
+    let editing = cm.editing;
+    let keys = c.composer_has_keys() && editing.is_none();
     let waiting = s.request.is_some();
-    let empty = cm.before.is_empty() && cm.after.is_empty();
-    let caret = || div().flex_none().w(px(metrics::DIVIDER)).h(px(ty::BODY.line)).bg(t.accent);
-    let field = prose(t).flex().flex_wrap().items_center().when(waiting, |d| d.text_color(t.tertiary));
-    let field = if empty && cm.ghost.is_empty() {
-        let hint = if waiting { t.tertiary } else { t.secondary };
-        field.children(keys.then(caret)).child(div().text_color(hint).child(cm.placeholder))
-    } else {
-        field
-            .child(div().child(cm.before))
-            .children(keys.then(caret))
-            .child(div().child(cm.after))
-            .child(div().text_color(t.tertiary).child(cm.ghost))
+    let content: AnyElement = match editing {
+        Some(app) => editing_row(c, app).into_any_element(),
+        None if grown => div()
+            .id(("composer-field", c.session))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(field(c, keys, waiting))
+            .into_any_element(),
+        None => field(c, keys, waiting).into_any_element(),
     };
     let mut body = div()
         .flex()
@@ -82,11 +108,70 @@ fn input(c: &ViewCtx) -> Div {
         .shadow(t.overlay_shadow())
         .p(px(metrics::PAD))
         .gap(px(metrics::STACK))
-        .child(field);
+        .when(grown, |d| d.flex_1().min_h_0())
+        .child(content);
     if let Some((name, size)) = cm.image {
         body = body.child(image_chip(t, name, size));
     }
     body.child(session_bar(c))
+}
+
+/// The typed text: what is before the cursor, the caret, what follows it and the prediction. A masked field shows
+/// bullets only.
+fn field(c: &ViewCtx, keys: bool, waiting: bool) -> Div {
+    let (t, cm) = (c.t, &c.s().composer);
+    let caret = || div().flex_none().w(px(metrics::DIVIDER)).h(px(ty::BODY.line)).bg(t.accent);
+    if cm.before.is_empty() && cm.after.is_empty() && cm.ghost.is_empty() {
+        let hint = if waiting { t.tertiary } else { t.secondary };
+        return prose(t)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .when(waiting, |d| d.text_color(t.tertiary))
+            .children(keys.then(caret))
+            .child(div().text_color(hint).child(cm.placeholder));
+    }
+    let shown = |x: &str| if cm.masked { "•".repeat(x.chars().count()) } else { x.to_string() };
+    let lines: Vec<&str> = cm.before.split('\n').collect();
+    let last = lines.last().copied().unwrap_or("");
+    let mut col = prose(t).flex().flex_col().min_w_0();
+    for l in &lines[..lines.len() - 1] {
+        col = col.child(line(t, l, shown(l)));
+    }
+    col.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .child(div().child(shown(last)))
+            .children(keys.then(caret))
+            .child(div().child(shown(cm.after)))
+            .child(div().text_color(t.tertiary).child(cm.ghost)),
+    )
+}
+
+/// A line of the typed text. A quoted line (`> `, the reply picker's quote) is muted, as a markdown quote is; a blank
+/// one keeps its height.
+fn line(t: &Theme, raw: &str, shown: String) -> Div {
+    let quoted = raw.starts_with("> ");
+    div().min_h(px(ty::BODY.line)).when(quoted, |d| d.text_color(t.secondary)).child(if shown.is_empty() {
+        " ".to_string()
+    } else {
+        shown
+    })
+}
+
+/// "Editing in TextEdit…" with a spinner and Cancel, in place of the field while an external editor has the prompt.
+fn editing_row(c: &ViewCtx, app: &'static str) -> Div {
+    let t = c.t;
+    div()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .min_h(px(metrics::CONTROL_H))
+        .child(icon(Icon::Loader, ty::BODY, t.accent))
+        .child(ui(t).flex_1().min_w_0().truncate().text_color(t.secondary).child(format!("Editing in {app}…")))
+        .child(button(t, "Cancel", false))
 }
 
 fn image_chip(t: &Theme, name: &'static str, size: &'static str) -> Div {
@@ -118,8 +203,8 @@ fn ctx_colour(t: &Theme, c: &ContextWindow) -> Hsla {
     }
 }
 
-/// The session bar in small text: the turn timer, model and thinking, mode, branch with its git counts on the
-/// left; the context share, cost and the stop control on the right. Hue marks only the state.
+/// The session bar in small text: the turn timer, then the model, thinking and mode chips and the branch with its
+/// git counts on the left; the context share, cost and the stop control on the right. Hue marks only the state.
 fn session_bar(c: &ViewCtx) -> Div {
     let (t, s): (&Theme, &Session) = (c.t, c.s());
     let g = s.git;
@@ -141,8 +226,9 @@ fn session_bar(c: &ViewCtx) -> Div {
         );
     }
     left = left
-        .child(div().flex_none().whitespace_nowrap().child(format!("{} ({})", s.model, s.thinking)))
-        .child(div().flex_none().child(s.mode))
+        .child(chip(c, Chip::Model, s.model))
+        .child(chip(c, Chip::Thinking, s.thinking))
+        .child(chip(c, Chip::Mode, s.mode))
         .child(
             div()
                 .flex()
@@ -171,6 +257,70 @@ fn session_bar(c: &ViewCtx) -> Div {
         bar = bar.child(stop_button(t));
     }
     bar
+}
+
+/// A session bar chip, as a macOS pop-up button: its value and a chevron on `fill`. Its picker opens above it while
+/// the composer says it is open.
+fn chip(c: &ViewCtx, which: Chip, value: &'static str) -> Div {
+    let t = c.t;
+    let open = c.s().composer.chip == Some(which);
+    div()
+        .relative()
+        .flex_none()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(metrics::GRID))
+                .h(px(metrics::CONTROL_H_SM))
+                .px(px(metrics::GRID))
+                .rounded(px(metrics::RADIUS))
+                .bg(t.fill)
+                .child(value)
+                .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary)),
+        )
+        .when(open, |d| d.child(chip_menu(c, which)))
+}
+
+/// The chip's picker, the `/` menu's popover above the chip: the checkmark and highlight on the current value. The
+/// model list is `/switch`'s: roles first, then the models; thinking and modes are `/thinking` and `/permissions`.
+fn chip_menu(c: &ViewCtx, which: Chip) -> Div {
+    let (t, s, ch) = (c.t, c.s(), &c.data.choices);
+    let items: Vec<MenuItem> = match which {
+        Chip::Model => ch
+            .models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let on = *m == s.model;
+                MenuItem {
+                    label: *m,
+                    checked: on,
+                    selected: on,
+                    separator: i > 0 && i == ch.roles,
+                    ..MenuItem::default()
+                }
+            })
+            .collect(),
+        Chip::Thinking => ch
+            .thinking
+            .iter()
+            .map(|m| {
+                let on = *m == s.thinking;
+                MenuItem { label: *m, checked: on, selected: on, ..MenuItem::default() }
+            })
+            .collect(),
+        Chip::Mode => ch
+            .modes
+            .iter()
+            .map(|m| {
+                let on = *m == s.mode;
+                MenuItem { label: *m, checked: on, selected: on, ..MenuItem::default() }
+            })
+            .collect(),
+    };
+    div().absolute().bottom_full().left_0().pb(px(metrics::GRID)).child(menu(t, &items))
 }
 
 /// The stop control while a turn runs: a control-height hit area around a small filled square.

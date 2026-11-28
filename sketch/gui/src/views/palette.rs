@@ -1,8 +1,13 @@
-//! The agent palette, the full palette and the floating panel's frame.
+//! The agent palette, the full palette, the palette narrowed to one list (the view and layout pickers), the menu
+//! bar's popovers and the floating panel's frame.
 //!
 //! The shell draws the scrim and centres what these return; the palettes place themselves near the top of the window.
-use super::{Icon, ViewCtx, button, icon, meta, prose, row, row_fg, row_state_icon, separator, shortcut, small, ui};
+use super::{
+    Icon, MenuItem, ViewCtx, button, icon, menu, meta, prose, row, row_fg, row_state_icon, separator, shortcut, small,
+    ui,
+};
 use crate::data::{Data, EntryKind, PaletteEntry};
+use crate::menus::MENUS;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, div, px};
@@ -104,6 +109,63 @@ pub fn picker(
         .into_any_element()
 }
 
+/// The views the view picker offers, in the order `shell` opens them (session, agent list, jobs, review, plan, files).
+pub fn views_picker(t: &Theme, selected: usize) -> AnyElement {
+    let rows = [
+        PickerRow::new(Some(Icon::Terminal), "Session", "the last session focused"),
+        PickerRow::new(Some(Icon::Bot), "Agent list", "every session, grouped by project"),
+        PickerRow::new(Some(Icon::Hourglass), "Jobs", "background jobs and their results"),
+        PickerRow::new(Some(Icon::FileText), "Review", "the branch's diff"),
+        PickerRow::new(Some(Icon::Plan), "Plan", "the plan document"),
+        PickerRow::new(Some(Icon::Folder), "Files", "touched and mentioned files, and the outline"),
+    ];
+    picker(t, "", "Open a view in the tile", &rows, selected, &[("RET", "Open"), ("Esc", "Cancel")])
+}
+
+/// The named layouts, to save over (`save`, with the name typed in `query`) or to switch to.
+pub fn layouts_picker(t: &Theme, data: &Data, selected: usize, query: &str, save: bool) -> AnyElement {
+    let mut rows: Vec<PickerRow> =
+        data.palette.layouts.iter().map(|(n, d)| PickerRow::new(Some(Icon::LayoutGrid), n, d)).collect();
+    if let Some(first) = rows.first_mut() {
+        first.section = Some("Layouts");
+    }
+    let (placeholder, ok) = if save { ("Name the layout", "Save") } else { ("Switch to a layout", "Switch") };
+    picker(t, query, placeholder, &rows, selected, &[("RET", ok), ("Esc", "Cancel")])
+}
+
+/// The menu bar's menus as the tab bar's menu button opens them: the titles, with the items of `sub`'s menu (of
+/// `top`) beside them when a submenu is open. Positioned at the window's top right, under the tab bar.
+pub fn menu_popovers(t: &Theme, top: usize, sub: Option<usize>) -> AnyElement {
+    let titles: Vec<MenuItem> = MENUS
+        .iter()
+        .enumerate()
+        .map(|(i, m)| MenuItem { label: m.title, selected: i == top, ..MenuItem::default() })
+        .collect();
+    let mut popovers = div()
+        .absolute()
+        .top(px(metrics::TITLE_BAR_H + metrics::GRID))
+        .right(px(metrics::PAD))
+        .flex()
+        .items_start()
+        .gap(px(metrics::GRID));
+    if let Some(s) = sub {
+        let items: Vec<MenuItem> = MENUS[top]
+            .items
+            .iter()
+            .enumerate()
+            .map(|(j, it)| MenuItem {
+                label: it.label,
+                key: it.key,
+                separator: it.separator,
+                selected: j == s,
+                ..MenuItem::default()
+            })
+            .collect();
+        popovers = popovers.child(menu(t, &items));
+    }
+    popovers.child(menu(t, &titles)).into_any_element()
+}
+
 /// The entries whose label holds the query as a case-insensitive subsequence (spaces ignored), in data order.
 pub fn full_matches(data: &Data) -> Vec<&PaletteEntry> {
     let q = data.palette.query;
@@ -197,7 +259,8 @@ fn footer(t: &Theme) -> Div {
         .child(key_hint(t, "Esc", "Close"))
 }
 
-fn key_hint(t: &Theme, keys: &str, what: &'static str) -> Div {
+/// A key and what it does, the keys drawn as macOS menus draw them.
+pub fn key_hint(t: &Theme, keys: &str, what: &'static str) -> Div {
     div()
         .flex()
         .items_center()

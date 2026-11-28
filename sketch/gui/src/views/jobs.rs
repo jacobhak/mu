@@ -1,5 +1,8 @@
-//! The jobs view: running and finished jobs as a table, with the selected one's details below it.
-use super::{Icon, ViewCtx, card, dim, icon, mono, row, row_fg, separator, small, text, ui};
+//! The jobs view: running and finished jobs as a table, with the selected one's details below it. In a bar it is a
+//! list with the same details. Its modes show a finished job's result (`d`) or a running job's forwarded port (`o`).
+use super::agents::ListMode;
+use super::palette::key_hint;
+use super::{Icon, ViewCtx, card, diff, dim, icon, meta, mono, row, row_fg, separator, small, text, ui};
 use crate::data::{JobRow, JobState};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
@@ -63,11 +66,29 @@ fn widths(jobs: &[JobRow]) -> Widths {
     Widths { agent: em(0), tools: em(1), elapsed: em(2), cost: em(3), ports: em(4), last: em(5) }
 }
 
-pub fn view(c: &ViewCtx) -> AnyElement {
+pub fn view_mode(c: &ViewCtx, mode: ListMode) -> AnyElement {
+    if c.wide { wide(c, mode) } else { narrow(c, mode) }
+}
+
+/// The job the view selects: the mode's job, else the data's.
+fn selected(c: &ViewCtx, mode: ListMode) -> usize {
+    match mode {
+        ListMode::Diff(i) | ListMode::Forwarded(i) => i,
+        _ => c.data.job_selected,
+    }
+}
+
+/// (running, finished) counts for the header.
+fn counts(jobs: &[JobRow]) -> (usize, usize) {
+    let running = jobs.iter().filter(|j| j.state == JobState::Running).count();
+    (running, jobs.len() - running)
+}
+
+fn wide(c: &ViewCtx, mode: ListMode) -> AnyElement {
     let t = c.t;
     let d = c.data;
-    let running = d.jobs.iter().filter(|j| j.state == JobState::Running).count();
-    let finished = d.jobs.len() - running;
+    let at = selected(c, mode);
+    let (running, finished) = counts(&d.jobs);
 
     let header = div()
         .flex()
@@ -80,14 +101,79 @@ pub fn view(c: &ViewCtx) -> AnyElement {
     let w = widths(&d.jobs);
     let mut table = div().flex().flex_col().flex_none().px(px(metrics::PAD)).pb(px(metrics::PAD)).child(head_row(t, w));
     for (i, j) in d.jobs.iter().enumerate() {
-        table = table.child(job_row(c, j, w, i == d.job_selected, i % 2 == 1));
+        table = table.child(job_row(c, j, w, i == at, i % 2 == 1));
     }
 
     let mut root = div().flex().flex_col().size_full().child(header).child(table);
-    if let Some(j) = d.jobs.get(d.job_selected) {
-        root = root.child(separator(t)).child(details(c, j));
+    if let Some(j) = d.jobs.get(at) {
+        root = root.child(separator(t)).child(details(c, j, mode));
+    }
+    root = root.child(separator(t)).child(footer(t));
+    dim(c, root).into_any_element()
+}
+
+/// In a bar: the jobs as a list above the selected job's details.
+fn narrow(c: &ViewCtx, mode: ListMode) -> AnyElement {
+    let t = c.t;
+    let d = c.data;
+    let at = selected(c, mode);
+    let (running, finished) = counts(&d.jobs);
+    let mut list = div().flex().flex_col().flex_none().px(px(metrics::PAD)).pb(px(metrics::GRID));
+    for (i, j) in d.jobs.iter().enumerate() {
+        list = list.child(narrow_row(c, j, i == at));
+    }
+    let mut root = div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(metrics::STACK))
+                .p(px(metrics::PAD))
+                .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Jobs"))
+                .child(small(t).truncate().child(format!("{running} running · {finished} finished"))),
+        )
+        .child(div().id(("jobs-list", c.session)).flex_1().min_h_0().overflow_y_scroll().child(list));
+    if let Some(j) = d.jobs.get(at) {
+        root = root.child(separator(t)).child(details(c, j, mode));
     }
     dim(c, root).into_any_element()
+}
+
+/// A job in the bar: its state icon and name, then a meta line (agent, elapsed, cost).
+fn narrow_row(c: &ViewCtx, j: &JobRow, selected: bool) -> Div {
+    let t = c.t;
+    let (i, color) = job_icon(t, j.state);
+    let (sel, foc) = (selected, c.focused);
+    let title = ui(t).truncate().text_color(row_fg(t, sel, foc, t.label)).child(j.name);
+    let line = format!("{} · {} · {}", j.agent, j.elapsed, j.cost);
+    let detail = meta(t).truncate().text_color(row_fg(t, sel, foc, t.secondary)).child(line);
+    row(t, sel, foc)
+        .items_start()
+        .py(px(metrics::GRID))
+        .child(icon(i, ty::BODY, row_fg(t, sel, foc, color)))
+        .child(div().flex_1().min_w_0().child(title).child(detail))
+}
+
+/// The keys the jobs view takes, as their macOS shortcuts.
+fn footer(t: &Theme) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(metrics::STACK))
+        .px(px(metrics::PAD))
+        .py(px(metrics::GRID))
+        .child(key_hint(t, "Enter", "Open"))
+        .child(key_hint(t, "x", "Cancel"))
+        .child(key_hint(t, "S-x", "Cancel all"))
+        .child(key_hint(t, "d", "Diff"))
+        .child(key_hint(t, "a", "Apply"))
+        .child(key_hint(t, "o", "Ports"))
 }
 
 fn head_row(t: &Theme, w: Widths) -> Div {
@@ -127,9 +213,9 @@ fn job_row(c: &ViewCtx, j: &JobRow, w: Widths, selected: bool, odd: bool) -> Div
         .child(cell(small(t).text_color(muted), w.last).child(j.last))
 }
 
-/// The selected job: its name with the state icon, label and value pairs, then the output in a card that
-/// takes the rest of the height.
-fn details(c: &ViewCtx, j: &JobRow) -> Div {
+/// The selected job: its name with the state icon, label and value pairs, then its output in a card that takes the
+/// rest of the height, or its result's diff in `Diff` mode, and a forwarded port's line in `Forwarded` mode.
+fn details(c: &ViewCtx, j: &JobRow, mode: ListMode) -> Div {
     let t = c.t;
     let (i, color) = job_icon(t, j.state);
     let ports = port_list(j);
@@ -141,6 +227,9 @@ fn details(c: &ViewCtx, j: &JobRow) -> Div {
         ("Cost", j.cost.to_string()),
         ("Last activity", j.last.to_string()),
     ];
+    if j.changes.is_some() {
+        pairs.push(("Result", if j.applied { "applied" } else { "not applied" }.to_string()));
+    }
     if !ports.is_empty() {
         pairs.push(("Ports", ports));
     }
@@ -164,15 +253,44 @@ fn details(c: &ViewCtx, j: &JobRow) -> Div {
         .child(icon(i, ty::HEADLINE, color))
         .child(j.name);
 
-    let mut lines = mono(t).flex().flex_col();
-    if j.output.is_empty() {
-        lines = lines.text_color(t.tertiary).child("(no output yet)");
-    }
-    for l in &j.output {
-        lines = lines.child(div().min_w_0().child(*l));
-    }
-    let out =
-        card(t).id(("jobs-output", c.session)).flex_1().min_h_0().overflow_y_scroll().p(px(metrics::PAD)).child(lines);
+    let body: AnyElement = match (mode, &j.changes) {
+        (ListMode::Diff(_), Some(d)) => div()
+            .id(("jobs-diff", c.session))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(diff::card(t, d))
+            .into_any_element(),
+        _ => {
+            let mut lines = mono(t).flex().flex_col();
+            if j.output.is_empty() {
+                lines = lines.text_color(t.tertiary).child("(no output yet)");
+            }
+            for l in &j.output {
+                lines = lines.child(div().min_w_0().child(*l));
+            }
+            card(t)
+                .id(("jobs-output", c.session))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(metrics::PAD))
+                .child(lines)
+                .into_any_element()
+        }
+    };
+
+    let forwarded = match (mode, j.ports.first()) {
+        (ListMode::Forwarded(_), Some(p)) => Some(
+            meta(t)
+                .flex()
+                .items_center()
+                .gap(px(metrics::GRID))
+                .child(icon(Icon::ExternalLink, ty::CALLOUT, t.secondary))
+                .child(format!("forwarded {p} → localhost:{p}")),
+        ),
+        _ => None,
+    };
 
     div()
         .flex()
@@ -183,5 +301,6 @@ fn details(c: &ViewCtx, j: &JobRow) -> Div {
         .p(px(metrics::PAD))
         .child(name)
         .child(rows)
-        .child(out)
+        .children(forwarded)
+        .child(body)
 }
