@@ -8,14 +8,19 @@ use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
-use crate::keymap::{self, Keymap, KeymapExt as _};
+use crate::keymap::Keymap;
+use crate::term::input::key_of;
 use crate::widgets::complete::{self, Entry};
-use crate::widgets::editor::{Edit, Editor, edit_key, normalize_paste};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::widgets::editor::{Edit, Editor, normalize_paste};
+#[cfg(test)]
+use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyEvent, KeyEventKind};
 use mu_base::image;
 use mu_base::message::{Image, UserInput};
 use mu_common::secret::Secret;
-use mu_front::keys::{self as front, Key};
+pub use mu_front::composer::Action;
+use mu_front::composer::{self as front_composer, Cursor, Gate, Menu, MenuStep, PlainStep, Resolved, Step};
+use mu_front::keys::{Key, KeyCode as FrontCode};
 
 const HISTORY_MAX: usize = 1000;
 /// The history file is rewritten down to `HISTORY_MAX` lines once it passes this many.
@@ -93,35 +98,8 @@ fn load_history(path: &std::path::Path) -> Vec<Vec<u8>> {
     lines
 }
 
-/// ASCII punctuation plus the general-punctuation dashes, quotes and ellipsis.
-fn is_punctuation(c: char) -> bool {
-    c.is_ascii_punctuation() || ('\u{2010}'..='\u{2027}').contains(&c)
-}
-
 const PASTE_MAX_LINES: usize = 10;
 const PASTE_MAX_CHARS: usize = 1000;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    None,
-    Submit(UserInput),
-    QueueFollowUp(UserInput),
-    PasteImage,
-    Abort,
-    CycleThinking,
-    ToggleThinking,
-    ToggleExpanded,
-    ModelPicker,
-    EditExternal,
-    Reply,
-    Jobs,
-    /// Move the marker over the running jobs: `1` is down, `-1` up.
-    JobFocus(i8),
-    /// Cancel the marked job, or the only running one.
-    JobCancel,
-    PopQueue,
-    Redraw,
-}
 
 /// First of the private-use chars that stand for pasted blocks in the editor, so a block is one
 /// char: the cursor cannot enter it and one delete removes it (review B7).
@@ -218,22 +196,6 @@ pub struct Composer {
     closed: bool,
 }
 
-/// Slash-command menu. `items` are completion tokens (command or argument names).
-struct Menu {
-    items: Vec<String>,
-    descs: Vec<String>,
-    needs_arg: Vec<bool>,
-    sel: usize,
-    /// Completing an argument of `cmd`.
-    arg: Option<String>,
-    /// The typed token already equals an exact command (or argument).
-    exact: bool,
-    /// The arguments are directories (`Entry::paths`).
-    paths: bool,
-    /// The selection was moved by key: Enter then takes it even where the typed text would do.
-    moved: bool,
-}
-
 impl Composer {
     pub fn new(history_path: Option<PathBuf>) -> Self {
         let mut history: Vec<String> = history_path
@@ -317,63 +279,52 @@ impl Composer {
         text
     }
 
-    pub fn on_key(&mut self, key: KeyEvent, running: bool, commands: &[Entry], km: &Keymap) -> Action {
-        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+    pub fn on_key(&mut self, ev: KeyEvent, running: bool, commands: &[Entry], km: &Keymap) -> Action {
+        if ev.kind == KeyEventKind::Release {
             return Action::None;
         }
-        let mut ghost = self.ghost.take();
-        if std::mem::take(&mut self.magic_space) && self.takes_magic_space_back(&key, km) {
-            self.buf.key(&Key::plain(front::KeyCode::Backspace), true, km);
-            ghost = None;
-        }
-        let action = 'act: {
-            if self.menu.is_some() {
-                if let Some(a) = self.menu_key(&key, km) {
-                    break 'act a;
-                }
-            } else if km.hit_event(&keymap::COMPLETE, &key) {
-                break 'act match ghost {
-                    Some(g) => {
-                        let a = self.accept_ghost(&g);
-                        if !g.ends_with(char::is_whitespace) {
-                            self.buf.insert_str(" ");
-                            self.magic_space = true;
-                        }
-                        a
-                    }
-                    None => Action::None,
-                };
-            } else if let Some(g) = ghost.as_deref()
-                && km.hit_event(&keymap::ACCEPT_GHOST, &key)
-                && self.at_end()
-            {
-                break 'act self.accept_ghost(g);
-            }
-            let a = self.on_key_inner(key, running, km);
-            if let (KeyCode::Char(c), Some(g)) = (key.code, ghost.as_deref())
-                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                && let Some(rest) = g.strip_prefix(c).filter(|r| !r.is_empty())
-            {
-                self.ghost = Some(rest.to_owned());
-            }
-            a
+        // A key no bind can name still ends the ghost text and a Tab's space, as any other key does.
+        let key = key_of(&ev).unwrap_or(Key::plain(FrontCode::F(0)));
+        let gate = Gate {
+            menu: self.menu.as_ref(),
+            ghost: self.ghost.is_some(),
+            magic_space: self.magic_space,
+            masked: self.buf.masked,
+            locked: self.locked(),
         };
+        let resolved = front_composer::resolve(&key, &Cursor::of(&self.buf.ed), &gate, running, km);
+        let action = self.apply(resolved, &key, km);
         self.refresh_menu(commands);
         action
     }
 
-    /// Whether `key` should first remove the space a Tab completion appended: punctuation or a
-    /// submit/newline, with the cursor still right after that space.
-    fn takes_magic_space_back(&self, key: &KeyEvent, km: &Keymap) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let takes = match key.code {
-            KeyCode::Char(c) if !ctrl && !alt && is_punctuation(c) => true,
-            _ if km.hit_event(&keymap::QUEUE, key) => true,
-            _ if km.hit_event(&keymap::SUBMIT, key) => self.menu.is_none(),
-            _ => false,
-        };
-        takes && self.at_end() && self.buf.lines[self.buf.row].ends_with(' ')
+    fn apply(&mut self, r: Resolved, key: &Key, km: &Keymap) -> Action {
+        let mut ghost = self.ghost.take();
+        self.magic_space = false;
+        if r.drop_space {
+            self.buf.key(&Key::plain(FrontCode::Backspace), true, km);
+            ghost = None;
+        }
+        match r.step {
+            Step::Menu(s) => self.apply_menu(s),
+            Step::Complete => match ghost {
+                Some(g) => {
+                    let a = self.accept_ghost(&g);
+                    if !g.ends_with(char::is_whitespace) {
+                        self.buf.insert_str(" ");
+                        self.magic_space = true;
+                    }
+                    a
+                }
+                None => Action::None,
+            },
+            Step::AcceptGhost => ghost.map_or(Action::None, |g| self.accept_ghost(&g)),
+            Step::Plain(p) => {
+                let a = self.apply_plain(p, key, km);
+                self.ghost = ghost.as_deref().and_then(|g| front_composer::ghost_after(key, g));
+                a
+            }
+        }
     }
 
     fn at_end(&self) -> bool {
@@ -410,64 +361,34 @@ impl Composer {
         self.ghost.is_some()
     }
 
-    /// Menu keys; `None` falls through to normal handling.
-    fn menu_key(&mut self, key: &KeyEvent, km: &Keymap) -> Option<Action> {
-        let m = self.menu.as_mut()?;
+    fn apply_menu(&mut self, s: MenuStep) -> Action {
+        let Some(m) = self.menu.as_mut() else { return Action::None };
         let n = m.items.len();
-        match key {
-            k if km.hit_event(&keymap::MENU_PREV, k) => {
+        match s {
+            MenuStep::Prev => {
                 m.sel = (m.sel + n - 1) % n;
                 m.moved = true;
             }
-            k if km.hit_event(&keymap::MENU_NEXT, k) => {
+            MenuStep::Next => {
                 m.sel = (m.sel + 1) % n;
                 m.moved = true;
             }
-            k if km.hit_event(&keymap::COMPLETE, k) => {
-                let text = self.menu_text(true);
+            MenuStep::Complete => {
+                let text = m.text(true);
                 self.set_text(&text);
                 self.magic_space = text.ends_with(' ');
             }
-            k if km.hit_event(&keymap::SUBMIT, k) => {
-                let (exact, arg, needs) = (m.exact && !(m.paths && m.moved), m.arg.is_some(), m.needs_arg[m.sel]);
-                if exact {
-                    return None;
-                }
-                if arg {
-                    let text = self.menu_text(false);
-                    self.set_text(&text);
-                } else if needs {
-                    let text = self.menu_text(true);
-                    self.set_text(&text);
-                    return Some(Action::Redraw);
-                } else {
-                    let text = self.menu_text(false);
-                    self.set_text(&text);
-                }
-                return Some(self.submit(false));
+            MenuStep::Accept { space, submit } => {
+                let text = m.text(space);
+                self.set_text(&text);
+                return if submit { self.submit(false) } else { Action::Redraw };
             }
-            k if km.hit_event(&keymap::MENU_CLOSE, k) => {
+            MenuStep::Close => {
                 self.menu_closed_for = Some(self.text());
                 self.menu = None;
             }
-            _ => return None,
         }
-        Some(Action::Redraw)
-    }
-
-    /// The selected completion as buffer text, optionally with a trailing space.
-    fn menu_text(&self, space: bool) -> String {
-        let m = self.menu.as_ref().expect("menu open");
-        let item = &m.items[m.sel];
-        let mut t = match &m.arg {
-            Some(cmd) => format!("/{cmd} {item}"),
-            None => format!("/{item}"),
-        };
-        // A directory is gone into, not finished: the next name continues it.
-        if space && !(m.paths && item.ends_with('/')) {
-            t.push(' ');
-        }
-        t
+        Action::Redraw
     }
 
     /// Rebuilds the menu after `commands` changed under it (a path argument's directories arrived).
@@ -545,73 +466,36 @@ impl Composer {
         (!items.is_empty()).then_some(Menu { items, descs, needs_arg, sel: 0, arg, exact, paths, moved: false })
     }
 
-    fn on_key_inner(&mut self, key: KeyEvent, running: bool, km: &Keymap) -> Action {
-        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-            return Action::None;
-        }
-        let k = &key;
-        if km.hit_event(&keymap::DELETE, k) && self.is_empty() {
-            Action::None
-        } else if km.hit_event(&keymap::NEWLINE, k) && !self.buf.masked {
-            self.edit(|b| b.newline())
-        } else if km.hit_event(&keymap::SUBMIT, k) {
-            self.submit(false)
-        } else if km.hit_event(&keymap::QUEUE, k) {
-            self.submit(running)
-        } else if km.hit_event(&keymap::POP_QUEUE, k) {
-            Action::PopQueue
-        } else if km.hit_event(&keymap::ABORT, k) {
-            if self.buf.masked {
+    fn apply_plain(&mut self, p: PlainStep, key: &Key, km: &Keymap) -> Action {
+        match p {
+            PlainStep::Out(a) => a,
+            PlainStep::Newline => self.edit(|b| b.newline()),
+            PlainStep::Submit { queue } => self.submit(queue),
+            PlainStep::ClearMasked => {
                 self.clear();
                 Action::Redraw
-            } else if running {
-                Action::Abort
-            } else {
-                Action::None
             }
-        } else if km.hit_event(&keymap::CYCLE_THINKING, k) {
-            Action::CycleThinking
-        } else if km.hit_event(&keymap::TOGGLE_THINKING, k) {
-            Action::ToggleThinking
-        } else if km.hit_event(&keymap::TOGGLE_EXPANDED, k) {
-            Action::ToggleExpanded
-        } else if km.hit_event(&keymap::MODEL_PICKER, k) {
-            Action::ModelPicker
-        } else if km.hit_event(&keymap::EDIT_EXTERNAL, k) && !self.locked() {
-            Action::EditExternal
-        } else if km.hit_event(&keymap::REPLY, k) && self.menu.is_none() && !self.locked() {
-            Action::Reply
-        } else if km.hit_event(&keymap::JOBS, k) {
-            Action::Jobs
-        } else if km.hit_event(&keymap::JOB_CANCEL, k) {
-            Action::JobCancel
-        } else if km.hit_event(&keymap::JOB_NEXT, k) {
-            Action::JobFocus(1)
-        } else if km.hit_event(&keymap::JOB_PREV, k) {
-            Action::JobFocus(-1)
-        } else if km.hit_event(&keymap::HISTORY_PREV, k) {
-            if self.buf.row == 0 {
-                self.history_prev();
-            } else {
-                edit_key(&mut self.buf, &key, true, km);
+            PlainStep::HistoryPrev { walk } => {
+                if walk {
+                    self.history_prev();
+                } else {
+                    self.buf.key(key, true, km);
+                }
+                Action::Redraw
             }
-            Action::Redraw
-        } else if km.hit_event(&keymap::HISTORY_NEXT, k) {
-            if self.buf.row + 1 == self.buf.lines.len() {
-                self.history_next();
-            } else {
-                edit_key(&mut self.buf, &key, true, km);
+            PlainStep::HistoryNext { walk } => {
+                if walk {
+                    self.history_next();
+                } else {
+                    self.buf.key(key, true, km);
+                }
+                Action::Redraw
             }
-            Action::Redraw
-        } else if km.hit_event(&keymap::PASTE_IMAGE, k) && !self.locked() {
-            Action::PasteImage
-        } else {
-            let multiline = !self.buf.masked;
-            match edit_key(&mut self.buf, &key, multiline, km) {
+            PlainStep::Edit { multiline } => match self.buf.key(key, multiline, km) {
                 Edit::Changed => self.edit(|_| {}),
                 Edit::Moved => Action::Redraw,
                 Edit::Unhandled => Action::None,
-            }
+            },
         }
     }
 

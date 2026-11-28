@@ -5,17 +5,9 @@ use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::keymap::Keymap;
-use crate::term::input::key_of;
 use crate::text::line::{self, Line, plain};
-use crossterm::event::KeyEvent;
 use mu_base::text::grapheme_width;
 pub use mu_front::editor::{Edit, Editor, normalize_paste};
-
-/// Applies a terminal key to `e`; a key with no neutral form is not an editing key.
-pub fn edit_key(e: &mut Editor, key: &KeyEvent, multiline: bool, km: &Keymap) -> Edit {
-    key_of(key).map_or(Edit::Unhandled, |k| e.key(&k, multiline, km))
-}
 
 /// The text as drawn: a masked buffer shows one `•` per char, so columns stay char indices.
 fn drawn(e: &Editor) -> Cow<'_, [String]> {
@@ -101,6 +93,7 @@ pub fn view_line(e: &Editor, first: &str, width: usize) -> (Line, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keymap::Keymap;
     use mu_front::keys::{Key, KeyCode, Mods};
 
     fn at(text: &str) -> Editor {

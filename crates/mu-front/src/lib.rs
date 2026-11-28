@@ -9,6 +9,7 @@ pub mod attach;
 pub mod bell;
 pub mod block;
 pub mod commands;
+pub mod composer;
 pub mod dialogs;
 pub mod editor;
 #[cfg(test)]
