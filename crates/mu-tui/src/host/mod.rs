@@ -40,7 +40,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -135,6 +135,9 @@ pub trait Host {
         false
     }
     fn call(&self, name: &str, args: Value) -> Answer;
+    /// A file the agent offered for editing (a plan under review): `read_file` and `write_file` answer
+    /// for it from now on. A host on another machine keeps its own list, so it ignores this.
+    fn hand_out(&self, _path: &Path) {}
     /// The stream of pushed values. Taken once, by the UI, when it starts.
     fn pushed(&self) -> Option<UnboundedReceiver<Pushed>>;
 }
@@ -172,6 +175,10 @@ impl<H: Host> Host for Deferred<H> {
             })),
             pending => pending,
         }
+    }
+
+    fn hand_out(&self, path: &Path) {
+        self.0.hand_out(path)
     }
 
     fn pushed(&self) -> Option<UnboundedReceiver<Pushed>> {

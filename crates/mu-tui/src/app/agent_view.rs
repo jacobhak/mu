@@ -425,9 +425,6 @@ impl AgentView {
             }
             AgentEvent::Review { request, reply } => {
                 self.ring_if_attention(&mut fx);
-                if let Some(file) = &request.file {
-                    crate::host::plans::hand_out(file);
-                }
                 fx.push(Effect::Review { request, reply });
             }
             AgentEvent::PlanParked { id, path } => {
@@ -686,6 +683,9 @@ impl App {
             Effect::Approve { request, reply } => self.start_approve(request, reply),
             Effect::WebSetup { reply } => self.start_web_wizard(Some(reply)),
             Effect::Review { request, reply } => {
+                if let Some(file) = &request.file {
+                    self.host.hand_out(file);
+                }
                 self.set_aside_approval();
                 let context = self
                     .agent

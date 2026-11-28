@@ -390,7 +390,6 @@ mod remote_program_tests {
 mod host_edit_tests {
     use super::*;
     use crate::app::keys::tests::{in_local, test_app_with_commands, transcript_text};
-    use crate::host::plans::hand_out;
     use crate::host::{Deferred, local::LocalHost};
     use std::os::unix::process::ExitStatusExt;
     use std::time::Duration;
@@ -457,11 +456,12 @@ mod host_edit_tests {
     fn a_handed_out_file_reads_and_a_missing_one_reads_empty_only_when_asked() {
         let (dir, file) = scratch("the plan");
         let absent = dir.join("absent.md");
-        hand_out(&file);
-        hand_out(&absent);
         let read = |path: PathBuf, missing_ok: bool| {
+            let (file, absent) = (file.clone(), absent.clone());
             both_hosts(
                 move |app| {
+                    app.host.hand_out(&file);
+                    app.host.hand_out(&absent);
                     let args = ReadFile { path: path.clone(), missing_ok };
                     app.host_call(READ_FILE, &args, |app, r: Result<String, String>| {
                         app.notice(&format!("{r:?}"));
@@ -476,7 +476,7 @@ mod host_edit_tests {
         let (now, later) = read(absent.clone(), true);
         assert!(now.contains("Ok(\"\")"), "{now}");
         assert_eq!(now, later);
-        let (now, later) = read(absent, false);
+        let (now, later) = read(absent.clone(), false);
         assert!(now.contains("Err("), "{now}");
         assert_eq!(now, later);
         let _ = std::fs::remove_dir_all(dir);
@@ -485,11 +485,11 @@ mod host_edit_tests {
     #[test]
     fn a_successful_edit_is_written_back_and_other_outcomes_are_not() {
         let (dir, file) = scratch("before");
-        hand_out(&file);
         let run = |code: i32, text: &'static str, wait_for: &'static str| {
             let file = file.clone();
             both_hosts(
                 move |app| {
+                    app.host.hand_out(&file);
                     std::fs::write(&file, "before").unwrap();
                     let tmp = private_temp_file(text).unwrap();
                     let status = std::process::ExitStatus::from_raw(code << 8);

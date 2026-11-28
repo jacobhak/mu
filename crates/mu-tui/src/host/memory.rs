@@ -36,7 +36,7 @@ fn plugin_request(l: &Rc<Local>, args: Value) -> Answer {
             for key in ["files", "notes"] {
                 for f in reply[key].as_array().into_iter().flatten() {
                     if let Some(path) = f["path"].as_str() {
-                        super::plans::hand_out(std::path::Path::new(path));
+                        l.handed_out.hand_out(std::path::Path::new(path));
                     }
                 }
             }

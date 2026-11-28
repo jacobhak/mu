@@ -6,9 +6,7 @@
 use super::local::{Local, Registry};
 use super::{Answer, ready};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 pub const READ_FILE: &str = "read_file";
@@ -28,31 +26,14 @@ pub struct WriteFile {
     pub text: String,
 }
 
-thread_local! {
-    static HANDED_OUT: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
-}
-
-/// Records a path the host sent to the UI, so that `read_file` and `write_file` answer for it.
-pub fn hand_out(path: &Path) {
-    HANDED_OUT.with(|h| h.borrow_mut().insert(path.to_path_buf()));
-}
-
-fn check(path: &Path) -> Result<(), String> {
-    if HANDED_OUT.with(|h| h.borrow().contains(path)) {
-        Ok(())
-    } else {
-        Err(format!("{} is not a file the host offered for editing", path.display()))
-    }
-}
-
 pub(super) fn register(r: &mut Registry) {
     r.add(READ_FILE, read_file);
     r.add(WRITE_FILE, write_file);
 }
 
-fn read_file(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn read_file(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: ReadFile| {
-        check(&a.path)?;
+        l.handed_out.check(&a.path)?;
         match std::fs::read_to_string(&a.path) {
             Err(e) if a.missing_ok && e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             r => r.map_err(|e| e.to_string()),
@@ -60,9 +41,9 @@ fn read_file(_: &Rc<Local>, args: serde_json::Value) -> Answer {
     })
 }
 
-fn write_file(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn write_file(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: WriteFile| {
-        check(&a.path)?;
+        l.handed_out.check(&a.path)?;
         std::fs::write(&a.path, a.text).map_err(|e| e.to_string())
     })
 }

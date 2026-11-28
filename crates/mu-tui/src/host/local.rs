@@ -3,13 +3,14 @@
 
 use super::{Answer, Host, HostInfo, Pushed};
 use mu_common::paths;
+use mu_front::plans::HandedOut;
 use mu_provider::provider::client::Providers;
 use mu_tools::context::Context;
 use mu_tools::plugin::host::PluginHost;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -24,6 +25,8 @@ pub struct Local {
     pub profile_home: PathBuf,
     /// Where a handler's background task sends values the UI did not ask for.
     pub push: UnboundedSender<Pushed>,
+    /// The files this connection offered the UI for editing.
+    pub handed_out: HandedOut,
 }
 
 impl Local {
@@ -110,6 +113,7 @@ impl LocalHost {
                 cwd_seq: Cell::new(0),
                 profile_home: info.profile_home.clone(),
                 push,
+                handed_out: HandedOut::default(),
             }),
             info,
             handlers: registry.0,
@@ -128,6 +132,10 @@ impl Host for LocalHost {
             Some(h) => h(&self.local, args),
             None => Answer::Ready(Err(format!("the host has no call {name}"))),
         }
+    }
+
+    fn hand_out(&self, path: &Path) {
+        self.local.handed_out.hand_out(path);
     }
 
     fn pushed(&self) -> Option<UnboundedReceiver<Pushed>> {
@@ -186,6 +194,7 @@ mod tests {
             cwd_seq: Cell::new(0),
             profile_home: profile_dir.to_path_buf(),
             push: l.push.clone(),
+            handed_out: HandedOut::default(),
         });
         TestHost { host: h, _dirs: [auth_dir, profile_dir] }
     }
