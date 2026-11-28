@@ -341,7 +341,7 @@ impl Select {
             }
             SelectResult::Pending
         } else {
-            if self.filterable && self.filter.key(key, false, km) == editor::Edit::Changed {
+            if self.filterable && editor::edit_key(&mut self.filter, &key, false, km) == editor::Edit::Changed {
                 self.sel = 0;
             }
             SelectResult::Pending
@@ -362,7 +362,7 @@ impl Select {
                 SelectResult::Text(self.text.text())
             }
         } else {
-            self.text.key(key, true, km);
+            editor::edit_key(&mut self.text, &key, true, km);
             SelectResult::Pending
         }
     }
@@ -379,7 +379,7 @@ impl Select {
             let rows = self.rows();
             self.choose(&rows)
         } else {
-            self.note.key(key, true, km);
+            editor::edit_key(&mut self.note, &key, true, km);
             SelectResult::Pending
         }
     }

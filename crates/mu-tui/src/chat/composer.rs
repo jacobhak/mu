@@ -12,11 +12,12 @@ use crate::keymap::{self, Keymap, KeymapExt as _};
 use crate::text::line::{self, Line, plain, span};
 use crate::theme::{self, Role};
 use crate::widgets::complete::{self, Entry};
-use crate::widgets::editor::{Edit, Editor, normalize_paste};
+use crate::widgets::editor::{self, Edit, Editor, edit_key, normalize_paste};
 use crossterm::style::ContentStyle;
 use mu_base::image;
 use mu_base::message::{Image, UserInput};
 use mu_common::secret::Secret;
+use mu_front::keys::{self as front, Key};
 
 const HISTORY_MAX: usize = 1000;
 /// The history file is rewritten down to `HISTORY_MAX` lines once it passes this many.
@@ -331,7 +332,7 @@ impl Composer {
         }
         let mut ghost = self.ghost.take();
         if std::mem::take(&mut self.magic_space) && self.takes_magic_space_back(&key, km) {
-            self.buf.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), true, km);
+            self.buf.key(&Key::plain(front::KeyCode::Backspace), true, km);
             ghost = None;
         }
         let action = 'act: {
@@ -601,21 +602,21 @@ impl Composer {
             if self.buf.row == 0 {
                 self.history_prev();
             } else {
-                self.buf.key(key, true, km);
+                edit_key(&mut self.buf, &key, true, km);
             }
             Action::Redraw
         } else if km.hit_event(&keymap::HISTORY_NEXT, k) {
             if self.buf.row + 1 == self.buf.lines.len() {
                 self.history_next();
             } else {
-                self.buf.key(key, true, km);
+                edit_key(&mut self.buf, &key, true, km);
             }
             Action::Redraw
         } else if km.hit_event(&keymap::PASTE_IMAGE, k) && !self.locked() {
             Action::PasteImage
         } else {
             let multiline = !self.buf.masked;
-            match self.buf.key(key, multiline, km) {
+            match edit_key(&mut self.buf, &key, multiline, km) {
                 Edit::Changed => self.edit(|_| {}),
                 Edit::Moved => Action::Redraw,
                 Edit::Unhandled => Action::None,
@@ -671,7 +672,7 @@ impl Composer {
     /// An empty buffer shows a placeholder.
     pub fn render(&self, width: usize) -> (Vec<Line>, (usize, usize)) {
         let avail = width.saturating_sub(PAD + PREFIX_W).max(1);
-        let (rows, cursor) = self.buf.shown().wrap(avail);
+        let (rows, cursor) = editor::wrap(&self.buf.shown(), avail);
         let pad = " ".repeat(PAD);
         let accent = theme::get().fg(Role::Accent);
         let mut body: Vec<Line> = rows

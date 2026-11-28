@@ -7,6 +7,7 @@ use crate::text::accent;
 use crate::text::line::{self, Line, bold, dim, span};
 use crate::text::markdown::words;
 use crate::theme::{self, Role};
+use crate::widgets::editor;
 use crossterm::style::ContentStyle;
 use mu_front::style::Attrs;
 
@@ -66,7 +67,7 @@ impl Select {
             Mode::Text => {
                 let hint = room >= 2;
                 has_hint = hint;
-                let (lines, cur) = self.text.view("› ", width, room - usize::from(hint));
+                let (lines, cur) = editor::view(&self.text, "› ", width, room - usize::from(hint));
                 cursor = (out.len() + cur.0, cur.1);
                 out.extend(lines);
                 if hint {
@@ -81,7 +82,7 @@ impl Select {
                 if let (1, Some(&row)) = (hl, rows.get(sel)) {
                     out.push(self.row_line(row, true, width));
                 }
-                let (lines, cur) = self.note.view("note › ", width, body - hl);
+                let (lines, cur) = editor::view(&self.note, "note › ", width, body - hl);
                 cursor = (out.len() + cur.0, cur.1);
                 out.extend(lines);
                 if hint {
@@ -92,7 +93,7 @@ impl Select {
                 // Without a filter the cursor rests at the start of the list.
                 cursor = (out.len(), 0);
                 if self.filterable {
-                    let (line, col) = self.filter.view_line("› ", width);
+                    let (line, col) = editor::view_line(&self.filter, "› ", width);
                     cursor = (out.len(), col);
                     out.push(line);
                 }

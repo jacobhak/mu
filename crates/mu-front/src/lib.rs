@@ -7,6 +7,7 @@ pub mod attach;
 pub mod bell;
 pub mod block;
 pub mod commands;
+pub mod editor;
 #[cfg(test)]
 mod golden;
 pub mod host;
