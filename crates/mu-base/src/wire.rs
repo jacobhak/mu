@@ -20,8 +20,12 @@ use tokio::sync::{mpsc, oneshot};
 /// starts (4: plain JSON lines behind the hello; encrypting the pipe is up to whatever carries it;
 /// 5: the plan dialog became a generic document review; 6: the `read_bytes` and `write_bytes` host
 /// calls, and listening `ports` on a job; 7: session rows carry `helper`, `state_key` and `actions`;
-/// the `remote_action` host call; 8: the `new_agent` host call, and `targets` in the live sessions).
-pub const WIRE: u32 = 8;
+/// the `remote_action` host call; 8: the `new_agent` host call, and `targets` in the live sessions;
+/// 9: a key travels as a write-only `KeyChoice` in the arguments of `check_key`, `save_key` and the
+/// custom-endpoint probe and save; 10: `custom_get` answers an `EndpointDef` and a `KeyStatus`, and
+/// `custom_save` takes an `EndpointDef`; 11: `key_rows` answers the rows of the key list, and a
+/// `key_target` carries the notices shown after a key is saved).
+pub const WIRE: u32 = 11;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]

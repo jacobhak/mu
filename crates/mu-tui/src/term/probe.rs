@@ -1,15 +1,6 @@
 //! Asks the terminal for its colours with OSC 10/11/17/4 queries, ended by a DA1 request.
+pub use mu_front::palette::{Answers, Rgb};
 use std::time::{Duration, Instant};
-
-pub type Rgb = (u8, u8, u8);
-
-#[derive(Default, Debug, PartialEq)]
-pub struct Answers {
-    pub fg: Option<Rgb>,
-    pub bg: Option<Rgb>,
-    pub selection: Option<Rgb>,
-    pub slots: [Option<Rgb>; 16],
-}
 
 /// Queries the controlling terminal; needs raw mode. Returns whatever arrived before `timeout`.
 pub fn query(timeout: Duration) -> Answers {

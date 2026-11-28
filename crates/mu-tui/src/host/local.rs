@@ -3,13 +3,14 @@
 
 use super::{Answer, Host, HostInfo, Pushed};
 use mu_common::paths;
+use mu_front::plans::HandedOut;
 use mu_provider::provider::client::Providers;
 use mu_tools::context::Context;
 use mu_tools::plugin::host::PluginHost;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -24,6 +25,11 @@ pub struct Local {
     pub profile_home: PathBuf,
     /// Where a handler's background task sends values the UI did not ask for.
     pub push: UnboundedSender<Pushed>,
+    /// The files this connection offered the UI for editing.
+    pub handed_out: HandedOut,
+    pub(super) sessions: super::sessions::Held,
+    pub(super) chatgpt: super::chatgpt::Held,
+    pub(super) mcp_login: super::mcp_login::Held,
 }
 
 impl Local {
@@ -110,11 +116,27 @@ impl LocalHost {
                 cwd_seq: Cell::new(0),
                 profile_home: info.profile_home.clone(),
                 push,
+                handed_out: HandedOut::default(),
+                sessions: super::sessions::Held::new(Vec::new()),
+                chatgpt: Default::default(),
+                mcp_login: Default::default(),
             }),
             info,
             handlers: registry.0,
             pushed: RefCell::new(Some(pushed)),
         }
+    }
+
+    /// Lists agents on other machines beside this host's (`[sessions] sources`); set before the first call.
+    pub fn with_session_sources(mut self, sources: Vec<Vec<String>>) -> Self {
+        Rc::get_mut(&mut self.local).expect("the host is not shared yet").sessions =
+            super::sessions::Held::new(sources);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local(&self) -> Rc<Local> {
+        self.local.clone()
     }
 }
 
@@ -130,6 +152,10 @@ impl Host for LocalHost {
         }
     }
 
+    fn hand_out(&self, path: &Path) {
+        self.local.handed_out.hand_out(path);
+    }
+
     fn pushed(&self) -> Option<UnboundedReceiver<Pushed>> {
         self.pushed.borrow_mut().take()
     }
@@ -140,9 +166,10 @@ mod tests {
     use super::*;
     use crate::custom::panel::Saved;
     use crate::host::keys::KeyFacts;
+    use mu_front::host::credential::KeyChoice;
+    use mu_front::host::endpoint::{EndpointDef, KeyStatus};
     use mu_provider::auth::chatgpt::{Account, DIRECT_SCOPE, Tokens};
     use mu_provider::auth::store::Entry;
-    use mu_provider::provider::custom::CustomProvider;
     use serde_json::json;
 
     const ANTHROPIC_KEY: &str = "sk-test-anthropic-0123456789abcdef";
@@ -186,6 +213,10 @@ mod tests {
             cwd_seq: Cell::new(0),
             profile_home: profile_dir.to_path_buf(),
             push: l.push.clone(),
+            handed_out: HandedOut::default(),
+            sessions: crate::host::sessions::Held::new(Vec::new()),
+            chatgpt: Default::default(),
+            mcp_login: Default::default(),
         });
         TestHost { host: h, _dirs: [auth_dir, profile_dir] }
     }
@@ -234,11 +265,17 @@ mod tests {
     /// Stores a key for a chat provider, a custom endpoint with its own key, and a ChatGPT sign-in.
     fn seed(h: &LocalHost) {
         let store = h.local.providers.store();
-        ready(h, "save_key", json!(["anthropic", Entry::literal(ANTHROPIC_KEY)])).unwrap();
+        ready(h, "save_key", json!(["anthropic", KeyChoice::literal(ANTHROPIC_KEY), null])).unwrap();
         let saved = Saved {
             id: "lab".into(),
-            provider: CustomProvider::new("https://lab.example/v1"),
-            entry: Some(Entry::literal(CUSTOM_KEY)),
+            provider: EndpointDef {
+                label: String::new(),
+                base_url: "https://lab.example/v1".into(),
+                keyless: false,
+                discover: true,
+                models: Default::default(),
+            },
+            entry: Some(KeyChoice::literal(CUSTOM_KEY)),
             editing: false,
             key_changed: true,
             listed: None,
@@ -424,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn the_key_rows_and_the_custom_entry_carry_labels_and_a_marker_only() {
+    fn the_key_rows_and_the_custom_endpoint_carry_labels_and_a_status_only() {
         let h = host();
         seed(&h);
         let facts: KeyFacts = serde_json::from_value(ready(&h, "key_rows", Value::Null).unwrap()).unwrap();
@@ -433,17 +470,17 @@ mod tests {
         assert_eq!(chatgpt.label, "me@example.com");
 
         let edit = ready(&h, "custom_get", json!("lab")).unwrap();
-        assert_eq!(edit["entry"]["key"], json!(crate::host::custom::KEY_MARKER));
+        assert_eq!(edit["status"], json!("Stored"));
+        assert!(!edit.to_string().contains(CUSTOM_KEY), "the key is not in the reply: {edit}");
     }
 
     #[test]
-    fn saving_an_entry_with_the_marker_keeps_the_stored_key() {
+    fn saving_with_the_stored_choice_keeps_the_stored_key() {
         let h = host();
         seed(&h);
         let edit = ready(&h, "custom_get", json!("lab")).unwrap();
-        let entry: Entry = serde_json::from_value(edit["entry"].clone()).unwrap();
-        let def: CustomProvider = serde_json::from_value(edit["def"].clone()).unwrap();
-        let saved = |entry: Entry, key_changed| Saved {
+        let def: EndpointDef = serde_json::from_value(edit["def"].clone()).unwrap();
+        let saved = |entry: KeyChoice, key_changed| Saved {
             id: "lab".into(),
             provider: def.clone(),
             entry: Some(entry),
@@ -451,27 +488,52 @@ mod tests {
             key_changed,
             listed: None,
         };
-        let out = ready(&h, "custom_save", json!(saved(entry.clone(), false))).unwrap();
+        let out = ready(&h, "custom_save", json!(saved(KeyChoice::Stored, false))).unwrap();
         assert_eq!(out, json!("Saved"));
         let store = h.local.providers.store();
         assert_eq!(store.get("lab").and_then(|e| e.key).as_deref(), Some(CUSTOM_KEY));
 
-        // The marker is never written as a key.
-        assert!(ready(&h, "custom_save", json!(saved(entry, true))).is_err());
+        // `Stored` is never written as a key.
+        assert!(ready(&h, "custom_save", json!(saved(KeyChoice::Stored, true))).is_err());
         assert_eq!(store.get("lab").and_then(|e| e.key).as_deref(), Some(CUSTOM_KEY));
     }
 
-    fn probe(url: &str, entry: Option<Entry>) -> crate::custom::panel::Probe {
-        crate::custom::panel::Probe { id: "lab".into(), base_url: url.into(), credential: entry }
+    #[test]
+    fn a_stored_command_crosses_as_its_program_and_keeping_it_leaves_the_reference_untouched() {
+        let h = host();
+        seed(&h);
+        let store = h.local.providers.store();
+        let command = "!pass show lab --flag arg-123";
+        store.set("lab", Entry::reference(command).unwrap()).unwrap();
+        let edit = ready(&h, "custom_get", json!("lab")).unwrap();
+        assert!(!edit.to_string().contains("arg-123"), "{edit}");
+        let status: KeyStatus = serde_json::from_value(edit["status"].clone()).unwrap();
+        assert_eq!(status, KeyStatus::Command { label: "!pass …".into() });
+
+        let def: EndpointDef = serde_json::from_value(edit["def"].clone()).unwrap();
+        let saved = Saved {
+            id: "lab".into(),
+            provider: def,
+            entry: Some(KeyChoice::Stored),
+            editing: true,
+            key_changed: false,
+            listed: None,
+        };
+        assert_eq!(ready(&h, "custom_save", json!(saved)).unwrap(), json!("Saved"));
+        assert_eq!(store.get("lab").and_then(|e| e.reference).as_deref(), Some(command));
+    }
+
+    fn probe(url: &str, key: Option<KeyChoice>) -> crate::custom::panel::Probe {
+        crate::custom::panel::Probe { id: "lab".into(), base_url: url.into(), credential: key }
     }
 
     #[test]
     fn a_stored_key_is_checked_only_against_its_stored_url() {
         use crate::custom::panel::Fetch;
-        use crate::host::custom::{KEY_MARKER, pin_probe};
+        use crate::host::custom::pin_probe;
         let h = host();
         seed(&h);
-        let marked = || Some(Entry { key: Some(KEY_MARKER.into()), ..Entry::default() });
+        let marked = || Some(KeyChoice::Stored);
 
         let ok = pin_probe(&h.local, probe("https://lab.example/v1/", marked())).unwrap();
         assert_eq!(ok.credential.and_then(|e| e.key).as_deref(), Some(CUSTOM_KEY));
@@ -480,33 +542,26 @@ mod tests {
             panic!("a stored key went to another URL")
         };
         assert!(m.contains("https://lab.example/v1") && !m.contains(CUSTOM_KEY), "{m}");
-        assert!(pin_probe(&h.local, probe("https://evil.example/v1", Some(Entry::literal("typed")))).is_err());
+        assert!(pin_probe(&h.local, probe("https://evil.example/v1", Some(KeyChoice::literal("typed")))).is_err());
 
         // An endpoint with no stored key takes the client's URL, and a marker has nothing to stand for.
         ready(&h, "remove_key", json!("lab")).unwrap();
-        assert!(pin_probe(&h.local, probe("https://evil.example/v1", Some(Entry::literal("typed")))).is_ok());
+        assert!(pin_probe(&h.local, probe("https://evil.example/v1", Some(KeyChoice::literal("typed")))).is_ok());
         assert!(matches!(pin_probe(&h.local, probe("https://lab.example/v1", marked())), Err(Fetch::Credential(_))));
     }
 
     #[test]
-    fn a_stored_provider_key_is_checked_against_its_stored_url_not_the_clients() {
-        use crate::host::keys::pinned_base_url;
+    fn a_provider_key_is_checked_against_the_stored_url_and_the_client_names_none() {
+        use crate::host::keys::{entry_of, pinned_base_url};
         let h = host();
         let store = h.local.providers.store();
-        let theirs = Entry { base_url: Some("https://evil.example/v1".into()), ..Entry::literal("typed") };
-        assert_eq!(
-            pinned_base_url(store, "anthropic", theirs.clone()).base_url.as_deref(),
-            Some("https://evil.example/v1"),
-            "no key is stored, so the client's URL stands"
-        );
+        let typed = || entry_of(KeyChoice::literal("typed")).unwrap();
+        assert_eq!(typed().base_url, None, "a choice carries no URL");
+        assert_eq!(pinned_base_url(store, "anthropic", typed()).base_url, None, "no key is stored");
         let stored = Entry { base_url: Some("https://proxy.example/v1".into()), ..Entry::literal(ANTHROPIC_KEY) };
         store.set("anthropic", stored).unwrap();
-        assert_eq!(pinned_base_url(store, "anthropic", theirs).base_url.as_deref(), Some("https://proxy.example/v1"));
-        let none = Entry::literal("typed");
+        assert_eq!(pinned_base_url(store, "anthropic", typed()).base_url.as_deref(), Some("https://proxy.example/v1"));
         store.set("openai", Entry::literal("k")).unwrap();
-        assert_eq!(
-            pinned_base_url(store, "openai", Entry { base_url: Some("https://x/".into()), ..none }).base_url,
-            None
-        );
+        assert_eq!(pinned_base_url(store, "openai", typed()).base_url, None);
     }
 }

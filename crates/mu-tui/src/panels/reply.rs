@@ -10,7 +10,7 @@ use crossterm::style::{Attribute, ContentStyle};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::keymap;
+use crate::keymap::{self, Keymap, KeymapExt as _};
 use crate::text::accent;
 use crate::text::line::{self, Line, dim, span};
 use crate::theme::{self, Role};
@@ -530,7 +530,7 @@ enum Mv {
 }
 
 /// The cursor move a key stands for.
-fn motion(k: &KeyEvent) -> Option<Mv> {
+fn motion(k: &KeyEvent, km: &Keymap) -> Option<Mv> {
     let table: [(&keymap::Bind, Mv); 22] = [
         (&keymap::REPLY_UP, Mv::Up(false)),
         (&keymap::REPLY_DOWN, Mv::Down(false)),
@@ -555,7 +555,7 @@ fn motion(k: &KeyEvent) -> Option<Mv> {
         (&keymap::REPLY_BLOCK_PREV, Mv::Block(-1)),
         (&keymap::REPLY_BLOCK_NEXT, Mv::Block(1)),
     ];
-    table.into_iter().find(|(b, _)| b.hit(k)).map(|(_, mv)| mv)
+    table.into_iter().find(|(b, _)| km.hit_event(b, k)).map(|(_, mv)| mv)
 }
 
 /// What a key did to the picker.
@@ -597,7 +597,7 @@ impl View {
         self.doc.unit_span[u]
     }
 
-    fn key(&mut self, k: KeyEvent) -> ReplyResult {
+    fn key(&mut self, k: KeyEvent, km: &Keymap) -> ReplyResult {
         let pending_g = std::mem::take(&mut self.pending_g);
         if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             && let KeyCode::Char(d @ '0'..='9') = k.code
@@ -608,35 +608,35 @@ impl View {
         }
         let had_count = self.count > 0;
         let n = std::mem::take(&mut self.count).max(1);
-        if keymap::REPLY_CANCEL.hit(&k) {
+        if km.hit_event(&keymap::REPLY_CANCEL, &k) {
             // Cancel first drops a pending count or selection, then closes.
             return if self.anchor.take().is_none() && !had_count { ReplyResult::Close } else { ReplyResult::Pending };
         }
-        if keymap::REPLY_QUOTE.hit(&k) {
+        if km.hit_event(&keymap::REPLY_QUOTE, &k) {
             self.take_selection();
             return ReplyResult::Quote(self.quotes());
         }
-        if keymap::REPLY_GOTO_PREFIX.hit(&k) && !pending_g {
+        if km.hit_event(&keymap::REPLY_GOTO_PREFIX, &k) && !pending_g {
             self.pending_g = true;
             return ReplyResult::Pending;
         }
-        if keymap::REPLY_MARK.hit(&k) {
+        if km.hit_event(&keymap::REPLY_MARK, &k) {
             if !self.take_selection() {
                 self.toggle_unit();
             }
             return ReplyResult::Pending;
         }
-        if keymap::REPLY_CLEAR.hit(&k) {
+        if km.hit_event(&keymap::REPLY_CLEAR, &k) {
             self.marks.clear();
             self.anchor = None;
             return ReplyResult::Pending;
         }
-        if keymap::REPLY_CLOSE.hit(&k) {
+        if km.hit_event(&keymap::REPLY_CLOSE, &k) {
             return ReplyResult::Close;
         }
-        let mv = if keymap::REPLY_GOTO_PREFIX.hit(&k) {
+        let mv = if km.hit_event(&keymap::REPLY_GOTO_PREFIX, &k) {
             Mv::Top(false)
-        } else if let Some(mv) = motion(&k) {
+        } else if let Some(mv) = motion(&k, km) {
             mv
         } else {
             return ReplyResult::Pending;
@@ -918,7 +918,13 @@ impl View {
     /// Renders the reply: a titled rule, the window of body rows that keeps the cursor's unit
     /// visible, a closing rule and a two-row footer when there is room. `which` is
     /// `(index, count)` for the title.
-    fn render(&mut self, width: usize, max_rows: usize, which: (usize, usize)) -> (Vec<Line>, (usize, usize)) {
+    fn render(
+        &mut self,
+        width: usize,
+        max_rows: usize,
+        which: (usize, usize),
+        km: &Keymap,
+    ) -> (Vec<Line>, (usize, usize)) {
         let mut frame = Frame::default();
         if max_rows >= 3 {
             let selecting = if self.anchor.is_some() { " · selecting" } else { "" };
@@ -930,9 +936,9 @@ impl View {
             frame.footer.push(rule(None, width));
         }
         if max_rows >= 9 {
-            let mark = keymap::REPLY_MARK.label();
-            let quote = keymap::REPLY_QUOTE.label();
-            let cancel = keymap::REPLY_CANCEL.label();
+            let mark = km.label(&keymap::REPLY_MARK);
+            let quote = km.label(&keymap::REPLY_QUOTE);
+            let cancel = km.label(&keymap::REPLY_CANCEL);
             let (a, b) = if self.anchor.is_some() {
                 (
                     format!("Shift+←→ word · Shift+↑↓ unit · {mark} mark"),
@@ -943,7 +949,7 @@ impl View {
                     "↑↓ jk unit · ←→ hl word · Shift+move select · gg G { } ^D ^U ^N ^P ^F ^B".to_string(),
                     format!(
                         "{mark} mark · {} clear · {quote} quote · [ ] Tab reply (3[ jumps) · {cancel} close",
-                        keymap::REPLY_CLEAR.label()
+                        km.label(&keymap::REPLY_CLEAR)
                     ),
                 )
             };
@@ -1080,16 +1086,16 @@ impl ReplyPicker {
         Some(ReplyPicker { views, at })
     }
 
-    pub fn on_key(&mut self, k: KeyEvent) -> ReplyResult {
+    pub fn on_key(&mut self, k: KeyEvent, km: &Keymap) -> ReplyResult {
         if k.kind == KeyEventKind::Release {
             return ReplyResult::Pending;
         }
-        let dir: isize = if keymap::REPLY_PREV_REPLY.hit(&k) {
+        let dir: isize = if km.hit_event(&keymap::REPLY_PREV_REPLY, &k) {
             -1
-        } else if keymap::REPLY_NEXT_REPLY.hit(&k) {
+        } else if km.hit_event(&keymap::REPLY_NEXT_REPLY, &k) {
             1
         } else {
-            return self.views[self.at].key(k);
+            return self.views[self.at].key(k, km);
         };
         let view = &mut self.views[self.at];
         // A count (`3[`) jumps that many replies.
@@ -1100,10 +1106,10 @@ impl ReplyPicker {
         ReplyResult::Pending
     }
 
-    pub fn render(&mut self, width: usize, max_rows: usize) -> (Vec<Line>, (usize, usize)) {
+    pub fn render(&mut self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize)) {
         let n = self.views.len();
         let at = self.at;
-        self.views[at].render(width, max_rows, (at + 1, n))
+        self.views[at].render(width, max_rows, (at + 1, n), km)
     }
 }
 
@@ -1115,11 +1121,11 @@ mod tests {
     use mu_testutil::key;
 
     fn press(p: &mut ReplyPicker, c: KeyCode) -> ReplyResult {
-        p.on_key(key(c))
+        p.on_key(key(c), &Keymap::defaults())
     }
 
     fn shift(p: &mut ReplyPicker, c: KeyCode) -> ReplyResult {
-        p.on_key(KeyEvent::new(c, KeyModifiers::SHIFT))
+        p.on_key(KeyEvent::new(c, KeyModifiers::SHIFT), &Keymap::defaults())
     }
 
     fn picker(md: &str) -> ReplyPicker {
@@ -1376,7 +1382,7 @@ mod tests {
             press(&mut p, KeyCode::Down);
         }
         for h in 1..=12 {
-            let (lines, cur) = p.render(40, h);
+            let (lines, cur) = p.render(40, h, &Keymap::defaults());
             let t: Vec<String> = lines.iter().map(line_text).collect();
             assert!(lines.len() <= h, "h={h}: {t:?}");
             assert!(t.iter().any(|l| l.starts_with("❯ ") && l.contains("Para 8")), "h={h}: {t:?}");
@@ -1391,7 +1397,7 @@ mod tests {
         for _ in 0..30 {
             press(&mut p, KeyCode::Right);
         }
-        let (lines, cur) = p.render(20, 4);
+        let (lines, cur) = p.render(20, 4, &Keymap::defaults());
         assert!(lines.len() <= 4);
         assert!(cur.0 < 4, "{cur:?}");
         assert!(lines.iter().any(|l| line_text(l).starts_with("❯ ")));
@@ -1401,7 +1407,7 @@ mod tests {
     fn wide_characters_wrap_within_the_width() {
         let md = "日本語の文章です。次の文章です。最後の文です。";
         let mut p = picker(md);
-        let (lines, _) = p.render(12, 12);
+        let (lines, _) = p.render(12, 12, &Keymap::defaults());
         assert!(
             lines.iter().all(|l| line::line_width(l) <= 12),
             "{:?}",
@@ -1425,41 +1431,42 @@ mod tests {
         press(&mut p, KeyCode::Char(' '));
         assert_eq!(press(&mut p, KeyCode::Char('[')), ReplyResult::Pending);
         assert_eq!(p.at, 0);
-        let (lines, _) = p.render(60, 10);
+        let (lines, _) = p.render(60, 10, &Keymap::defaults());
         assert!(line_text(&lines[0]).starts_with("── reply 1/2 · 0 marked"), "{:?}", line_text(&lines[0]));
         press(&mut p, KeyCode::Char('['));
         assert_eq!(p.at, 0, "stops at the oldest");
         press(&mut p, KeyCode::Char(']'));
         press(&mut p, KeyCode::Char(']'));
         assert_eq!(p.at, 1, "stops at the newest");
-        let (lines, _) = p.render(60, 10);
+        let (lines, _) = p.render(60, 10, &Keymap::defaults());
         assert!(line_text(&lines[0]).starts_with("── reply 2/2 · 1 marked"), "{:?}", line_text(&lines[0]));
         assert!(lines.iter().any(|l| line_text(l).contains("Enter quote")));
     }
 
     #[test]
     fn rebinding_moves_keys_and_frees_the_old_ones() {
-        crate::keymap::with_keys(
-            &[("reply", "down", &["f5"]), ("reply", "next_reply", &["f6"]), ("reply", "quote", &["f7"])],
-            || {
-                let mut p = picker(ALPHA);
-                press(&mut p, KeyCode::F(5));
-                assert_eq!(at_unit(&p), 1);
-                press(&mut p, KeyCode::Char('j'));
-                press(&mut p, KeyCode::Down);
-                assert_eq!(at_unit(&p), 1, "the old chords are free");
-                assert_eq!(press(&mut p, KeyCode::Enter), ReplyResult::Pending);
-                assert!(matches!(press(&mut p, KeyCode::F(7)), ReplyResult::Quote(_)));
-                let mut p = five();
-                press(&mut p, KeyCode::Char('['));
-                press(&mut p, KeyCode::Tab);
-                assert_eq!(p.at, 3, "Tab no longer switches");
-                press(&mut p, KeyCode::F(6));
-                assert_eq!(p.at, 4);
-                let (lines, _) = p.render(80, 10);
-                assert!(lines.iter().any(|l| line_text(l).contains("F7 quote")));
-            },
-        );
+        let km = Keymap::with_overrides(&[
+            ("reply", "down", &["f5"]),
+            ("reply", "next_reply", &["f6"]),
+            ("reply", "quote", &["f7"]),
+        ]);
+        let press = |p: &mut ReplyPicker, c: KeyCode| p.on_key(key(c), &km);
+        let mut p = picker(ALPHA);
+        press(&mut p, KeyCode::F(5));
+        assert_eq!(at_unit(&p), 1);
+        press(&mut p, KeyCode::Char('j'));
+        press(&mut p, KeyCode::Down);
+        assert_eq!(at_unit(&p), 1, "the old chords are free");
+        assert_eq!(press(&mut p, KeyCode::Enter), ReplyResult::Pending);
+        assert!(matches!(press(&mut p, KeyCode::F(7)), ReplyResult::Quote(_)));
+        let mut p = five();
+        press(&mut p, KeyCode::Char('['));
+        press(&mut p, KeyCode::Tab);
+        assert_eq!(p.at, 3, "Tab no longer switches");
+        press(&mut p, KeyCode::F(6));
+        assert_eq!(p.at, 4);
+        let (lines, _) = p.render(80, 10, &km);
+        assert!(lines.iter().any(|l| line_text(l).contains("F7 quote")));
     }
 
     fn five() -> ReplyPicker {
@@ -1498,18 +1505,20 @@ mod tests {
     fn altgr_brackets_switch_replies_but_ctrl_or_alt_alone_do_not() {
         let mut p = five();
         let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
-        p.on_key(KeyEvent::new(KeyCode::Char('['), both));
+        let km = Keymap::defaults();
+        p.on_key(KeyEvent::new(KeyCode::Char('['), both), &km);
         assert_eq!(p.at, 3);
-        p.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::ALT));
-        p.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL));
+        p.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::ALT), &km);
+        p.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL), &km);
         assert_eq!(p.at, 3);
     }
 
     #[test]
     fn the_title_names_the_switch_keys_only_with_several_replies() {
-        let (lines, _) = five().render(80, 10);
+        let km = Keymap::defaults();
+        let (lines, _) = five().render(80, 10, &km);
         assert!(line_text(&lines[0]).contains("[ ] Tab replies"), "{:?}", line_text(&lines[0]));
-        let (lines, _) = picker(ALPHA).render(80, 10);
+        let (lines, _) = picker(ALPHA).render(80, 10, &km);
         assert!(!line_text(&lines[0]).contains("Tab"), "{:?}", line_text(&lines[0]));
     }
 
@@ -1518,11 +1527,11 @@ mod tests {
     }
 
     fn ctrl(p: &mut ReplyPicker, c: char) -> ReplyResult {
-        p.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+        p.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL), &Keymap::defaults())
     }
 
     fn alt(p: &mut ReplyPicker, c: char) -> ReplyResult {
-        p.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT))
+        p.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT), &Keymap::defaults())
     }
 
     fn ch(p: &mut ReplyPicker, c: char) -> ReplyResult {
@@ -1619,7 +1628,7 @@ mod tests {
     fn half_and_full_pages_move_by_the_body_height() {
         let md: String = (1..=30).map(|k| format!("Para {k} sentence.\n\n")).collect();
         let mut p = picker(&md);
-        p.render(40, 12);
+        p.render(40, 12, &Keymap::defaults());
         ctrl(&mut p, 'd');
         let half = at_unit(&p);
         assert!(half > 0, "{half}");
@@ -1635,7 +1644,7 @@ mod tests {
     fn the_window_gets_a_rule_above_and_below_and_uses_all_the_rows_it_is_given() {
         let md: String = (1..=40).map(|k| format!("Para {k} sentence.\n\n")).collect();
         let mut p = picker(&md);
-        let (lines, _) = p.render(100, 30);
+        let (lines, _) = p.render(100, 30, &Keymap::defaults());
         let t: Vec<String> = lines.iter().map(line_text).collect();
         assert_eq!(t.len(), 30, "{t:?}");
         assert!(t[0].starts_with("── reply 1/1") && t[0].ends_with('─'), "{:?}", t[0]);

@@ -1,0 +1,142 @@
+app.quit: Ctrl+C
+chat.queue: Ctrl+Q
+chat.abort: Esc
+chat.pop_queue: Shift+Up
+chat.cycle_thinking: Shift+Tab
+chat.toggle_thinking: Ctrl+T
+chat.toggle_expanded: Ctrl+O
+chat.model_picker: Alt+m
+chat.edit_external: Ctrl+G
+chat.reply: Ctrl+R
+chat.jobs: Alt+j
+chat.job_cancel: Alt+k
+chat.job_next: Alt+Down
+chat.job_prev: Alt+Up
+chat.job_mark_cancel: k, x
+chat.job_unmark: Esc
+chat.history_prev: Up, Ctrl+P
+chat.history_next: Down, Ctrl+N
+chat.paste_image: Ctrl+V
+chat.complete: Tab
+chat.accept_ghost: Right
+chat.menu_prev: Up, Ctrl+P
+chat.menu_next: Down, Ctrl+N
+chat.menu_close: Esc
+editor.submit: Enter
+editor.newline: Shift+Enter, Alt+Enter, Ctrl+Enter, Ctrl+J
+editor.left: Left, Ctrl+B
+editor.right: Right, Ctrl+F
+editor.word_left: Alt+b
+editor.word_right: Alt+f
+editor.home: Home, Ctrl+A
+editor.end: End, Ctrl+E
+editor.up: Up, Ctrl+P
+editor.down: Down, Ctrl+N
+editor.backspace: Backspace, Ctrl+H
+editor.delete: Delete, Ctrl+D
+editor.delete_word_back: Alt+Backspace, Ctrl+W
+editor.delete_word_fwd: Alt+d
+editor.kill_eol: Ctrl+K
+editor.kill_bol: Ctrl+U
+editor.yank: Ctrl+Y
+jobs.close: Esc, q
+jobs.down: Down, j, Ctrl+N
+jobs.up: Up, k, Ctrl+P
+jobs.top: Home, g
+jobs.bottom: End, G
+jobs.page_down: PageDown
+jobs.page_up: PageUp
+jobs.open: Enter
+jobs.switch_tab: Tab, Shift+Tab
+jobs.kill: x
+jobs.kill_all: X
+jobs.diff: d
+jobs.apply: a
+jobs.message: n
+jobs.stop: s
+jobs.terminate: S
+jobs.take: t
+jobs.open_port: o
+jobs_view.close: Esc, q
+jobs_view.down: Down, j, Ctrl+N
+jobs_view.up: Up, k, Ctrl+P
+jobs_view.page_down: PageDown, Ctrl+F
+jobs_view.page_up: PageUp, Ctrl+B
+jobs_view.half_page_down: Ctrl+D
+jobs_view.half_page_up: Ctrl+U
+jobs_view.top: Home, g
+jobs_view.bottom: End, G
+jobs_view.follow: f
+jobs_view.kill: x
+jobs_input.cancel: Esc
+jobs_input.backspace: Backspace
+jobs_input.clear: Ctrl+U
+jobs_input.delete_word_back: Ctrl+W
+jobs_confirm.confirm: y
+wizard.cancel: Esc
+reply.cancel: Esc, Ctrl+G
+reply.close: q
+reply.up: Up, k, Ctrl+P
+reply.down: Down, j, Ctrl+N
+reply.left: Left, h, b, Ctrl+B, Alt+b
+reply.right: Right, l, w, e, Ctrl+F, Alt+f
+reply.extend_up: Shift+Up, K
+reply.extend_down: Shift+Down, J
+reply.extend_left: Shift+Left, H, B
+reply.extend_right: Shift+Right, L, W, E
+reply.page_up: PageUp, Alt+v
+reply.page_down: PageDown, Ctrl+V
+reply.extend_page_up: Shift+PageUp
+reply.extend_page_down: Shift+PageDown
+reply.half_up: Ctrl+U
+reply.half_down: Ctrl+D
+reply.top: Home, Alt+<
+reply.bottom: End, G, Alt+>
+reply.extend_top: Shift+Home
+reply.extend_bottom: Shift+End
+reply.goto_prefix: g
+reply.unit_start: 0, ^, Ctrl+A
+reply.unit_end: $, Ctrl+E
+reply.block_prev: {
+reply.block_next: }
+reply.mark: Space
+reply.clear: c
+reply.quote: Enter
+reply.prev_reply: [, Shift+Tab, Ctrl+Alt+[
+reply.next_reply: ], Tab, Ctrl+Alt+]
+review.cancel: Esc, Ctrl+C
+review.feedback_back: Esc
+review.copy: c
+review.edit: Ctrl+G
+review.note: n
+review.toggle_focus: Tab, Shift+Tab
+review.page_up: PageUp
+review.page_down: PageDown
+review.top: Home
+review.bottom: End
+review.scroll_up: Up, k
+review.scroll_down: Down, j
+review.doc_top: g
+review.doc_bottom: G
+review.to_actions: Enter, Right, l
+review.select_prev: Up, k
+review.select_next: Down, j
+review.tier_prev: Left
+review.tier_next: Right
+review.slider_prev: h
+review.slider_next: l
+review.confirm: Enter
+terminal.kill: Esc
+select.cancel: Esc
+select.back: Shift+Tab
+select.back_empty: Left
+select.move_up: Up, Ctrl+P
+select.move_down: Down, Ctrl+N
+select.choose: Enter
+select.note: Tab
+select.note_empty: Right
+select.toggle: Space
+select.context_up: PageUp
+select.context_down: PageDown
+overlay.approval_pattern: e
+overlay.memory_revert: r

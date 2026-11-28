@@ -1,0 +1,796 @@
+//! The terminal's side of the agent's screen: `AgentView` reduces events into blocks without a width;
+//! `Agent` lays them out at the width of the moment they are committed (and never re-wraps them),
+//! draws the live rows and the todo HUD, and carries out the effects the reducer leaves for `App`.
+
+use super::App;
+use super::ui_msgs::UiMsg;
+use crate::chat::blocks;
+use crate::chat::transcript::Transcript;
+use crate::host::cwd::{SET_CWD, Switched};
+use crate::host::sessions::{self, Spend, SubagentRef, TreeArgs};
+use crate::keymap::Keymap;
+use crate::text::line::{Line, dim, styled};
+use crate::theme::{self, Role};
+use crate::widgets::overlay::Overlay;
+use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
+use mu_base::text::truncate_text as trunc;
+use mu_base::todo::{Status, Task};
+use mu_front::agent_view::{AgentView, Effect, TAIL_MAX};
+use mu_front::block::{Block, Commit, JobBlock, NoticeTone};
+use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime};
+
+/// The reducer and the lines it has committed.
+pub(super) struct Agent {
+    view: AgentView,
+    pub(super) tr: Transcript,
+}
+
+impl Deref for Agent {
+    type Target = AgentView;
+
+    fn deref(&self) -> &AgentView {
+        &self.view
+    }
+}
+
+impl DerefMut for Agent {
+    fn deref_mut(&mut self) -> &mut AgentView {
+        &mut self.view
+    }
+}
+
+impl Agent {
+    pub(super) fn new(view: AgentView) -> Self {
+        Self { view, tr: Transcript::default() }
+    }
+
+    /// Applies one agent event; what it commits is laid out at `w` columns.
+    pub(super) fn on_event(&mut self, e: AgentEvent, w: usize) -> Vec<Effect> {
+        let restarts = matches!(e, AgentEvent::Replay(true));
+        let fx = self.view.on_event(e);
+        if restarts {
+            self.tr = Transcript::default();
+        }
+        self.lay_out(w);
+        fx
+    }
+
+    fn lay_out(&mut self, w: usize) {
+        let home = self.view.home().map(str::to_string);
+        for c in self.view.take_commits() {
+            self.tr.commit(blocks::commit_lines(&c, w, home.as_deref()));
+        }
+    }
+
+    pub(super) fn advance_reveal(&mut self, w: usize) {
+        self.view.advance_reveal();
+        self.lay_out(w);
+    }
+
+    pub(super) fn toggle_thinking(&mut self, w: usize) {
+        self.view.toggle_thinking();
+        self.lay_out(w);
+    }
+
+    pub(super) fn commit(&mut self, c: Commit, w: usize) {
+        self.view.commit(c);
+        self.lay_out(w);
+    }
+
+    /// The rows of what is happening now: open text, running tools, streaming calls and running
+    /// jobs. Also returns where the pty's cursor is, when a pty is open.
+    pub(super) fn live_lines(&self, w: usize, spin: char, km: &Keymap) -> (Vec<Line>, Option<(usize, usize)>) {
+        let v = &self.view;
+        let mut pty_cursor = None;
+        let mut out: Vec<Line> = Vec::new();
+        out.extend(self.tr.live_lines(&v.stream, w, spin));
+        for t in &v.tools {
+            if let Some(p) = v.pty.as_ref().filter(|p| p.id == t.id) {
+                let screen = p.screen();
+                let rows = screen.text_rows();
+                let (lines, c) =
+                    blocks::pty_live(&t.args, &rows, screen.cursor, t.started.elapsed().as_secs(), p.waiting, w);
+                pty_cursor = c.map(|c| (out.len() + c.0, c.1));
+                out.extend(lines);
+                continue;
+            }
+            let mut tail: Vec<String> = t.tail.iter().cloned().collect();
+            if !t.partial.is_empty() {
+                tail.push(t.partial.clone());
+            }
+            let tail = &tail[tail.len().saturating_sub(TAIL_MAX)..];
+            out.extend(blocks::tool_live(&t.name, &t.args, tail, spin, t.started.elapsed().as_secs(), w));
+        }
+        for c in &v.calls {
+            out.extend(blocks::tool_streaming(&c.name, &c.args, spin, w));
+        }
+        for j in v.jobs.iter().filter(|j| j.state == SubagentState::Running) {
+            let now = SystemTime::now();
+            let cost = j.session.as_ref().and_then(|p| v.child_costs.get(p)).copied();
+            let focused = (v.job_focus.as_deref() == Some(j.name.as_str())).then_some(km);
+            out.extend(blocks::job_live(j, now, spin, cost, !v.expanded, focused, w));
+            if v.expanded {
+                out.extend(blocks::job_details(j, now, v.job_out.get(&j.name).map(String::as_str), w));
+            }
+        }
+        if v.compacting {
+            out.push(styled(format!("{spin} Compacting context…"), |_| theme::get().fg(Role::Warn)));
+        }
+        if let Some((until, attempt, max)) = v.retry_wait.filter(|(u, ..)| *u > Instant::now()) {
+            let left = mu_base::events::wait_text(until - Instant::now());
+            let text = format!("{spin} Retrying in {left} (attempt {attempt}/{max}) · Esc cancels");
+            out.push(styled(trunc(&text, w), |_| theme::get().fg(Role::Warn)));
+        }
+        (out, pty_cursor)
+    }
+
+    /// The todo list in a few rows above the composer: the counts, the task in progress and the next ones.
+    pub(super) fn todo_hud(&self, w: usize) -> Vec<Line> {
+        let todo = &self.view.todo;
+        let all: Vec<&Task> = todo.iter().flat_map(|p| p.tasks.iter()).collect();
+        if all.is_empty() {
+            return vec![];
+        }
+        let open = |t: &Task| matches!(t.status, Status::Pending | Status::InProgress);
+        let Some(phase) = todo.iter().find(|p| p.tasks.iter().any(open)) else { return vec![] };
+        let done = all.iter().filter(|t| matches!(t.status, Status::Completed | Status::Abandoned)).count();
+        let mut out = vec![styled(trunc(&format!("todo {done}/{} · {}", all.len(), phase.name), w), |_| dim())];
+        for t in phase.tasks.iter().filter(|t| t.status == Status::InProgress).take(1) {
+            out.push(styled(trunc(&format!("  ▸ {}", t.content), w), |_| theme::get().fg(Role::Warn)));
+        }
+        for t in phase.tasks.iter().filter(|t| t.status == Status::Pending).take(3) {
+            out.push(styled(trunc(&format!("  ○ {}", t.content), w), |_| dim()));
+        }
+        out.truncate(6);
+        out
+    }
+}
+
+impl App {
+    /// Streamed text and thinking go to the transcript; this applies one agent event to the
+    /// view and carries out the effects it leaves.
+    pub(super) fn on_agent(&mut self, e: AgentEvent) {
+        self.screen.dirty = true;
+        // A new session path or a job's progress can change what the subagents have spent.
+        let spend = matches!(e, AgentEvent::Status(_) | AgentEvent::Jobs(_));
+        let fx = self.agent.on_event(e, self.screen.renderer.size().0);
+        for effect in fx {
+            self.apply(effect);
+        }
+        self.close_stale_dialogs();
+        self.open_next_dialog();
+        if spend {
+            self.poll_spend();
+        }
+        self.drop_finished_forwards();
+    }
+
+    /// A job's forwarded ports go when it stops: they name a process that is gone.
+    fn drop_finished_forwards(&mut self) {
+        let running: Vec<&str> =
+            self.agent.jobs.iter().filter(|j| j.state == SubagentState::Running).map(|j| j.name.as_str()).collect();
+        for job in self.forwards.stale(|j| running.contains(&j)) {
+            let forwards = self.forwards.take_job(&job);
+            self.unforward(forwards);
+        }
+    }
+
+    /// The working directory changed: this view's copy, the host's copy and its context follow. The
+    /// host reloads the context where it runs, so an attached client whose agent is on another
+    /// machine asks that machine, and a directory this one cannot read only changes the display.
+    fn on_cwd(&mut self, cwd: PathBuf) {
+        if cwd == self.cwd {
+            return;
+        }
+        self.prompt.composer.set_cwd(&cwd);
+        self.cwd = cwd.clone();
+        let quiet = self.agent.catching_up;
+        self.host_call(SET_CWD, &cwd, move |app, r: Result<Switched, String>| match r {
+            Ok(s) => {
+                if s.applied {
+                    app.refresh_commands();
+                }
+                if s.untrusted_mcp > 0 && !quiet {
+                    app.notice("this directory's MCP servers are off until you trust them: /mcp trust");
+                }
+            }
+            Err(e) if !quiet => app.error(&format!("cannot reload the context for the new directory: {e}")),
+            Err(_) => {}
+        });
+    }
+
+    /// Asks the host for what the subagents have spent; it reads their session files when that is
+    /// due and answers with the total.
+    pub(super) fn poll_spend(&mut self) {
+        if self.agent.spend.asked {
+            self.agent.spend.again = true;
+            return;
+        }
+        let root = self.agent.status.session_path.as_deref().map(PathBuf::from);
+        let children: Vec<SubagentRef> = self
+            .agent
+            .jobs
+            .iter()
+            .filter(|j| j.kind == JobKind::Subagent)
+            .filter_map(|j| Some(SubagentRef { path: j.session.clone()?, running: j.state == SubagentState::Running }))
+            .collect();
+        self.agent.spend.asked = true;
+        self.agent.spend.last = Some(Instant::now());
+        self.host_call(sessions::TREE_COST, &TreeArgs { root, children }, |app, r: Result<Spend, String>| {
+            app.agent.spend.asked = false;
+            if let Ok(s) = r {
+                app.agent.subagent_cost = s.total;
+                app.agent.child_costs = s.costs.into_iter().collect();
+            }
+            // The jobs or the session may have moved on while the files were read.
+            if std::mem::take(&mut app.agent.spend.again) {
+                app.poll_spend();
+            }
+        });
+    }
+
+    /// Shows a finished subagent's row with what its session cost (`None` when that is unknown).
+    fn commit_subagent(&mut self, row: SubagentStatus, cost: Option<f64>) {
+        let w = self.width();
+        self.agent.commit(Commit::Block(Block::Job(JobBlock::row(&row, SystemTime::now(), cost))), w);
+    }
+
+    fn apply(&mut self, effect: Effect) {
+        match effect {
+            Effect::Attention => {
+                if !self.agent.catching_up {
+                    self.ring();
+                }
+            }
+            Effect::Restarted => {
+                let _ = self.screen.renderer.clear_all();
+            }
+            Effect::Cwd(p) => self.on_cwd(p),
+            Effect::Ask { questions, reply } => self.start_ask(questions, reply),
+            Effect::Approve { request, reply } => self.start_approve(request, reply),
+            Effect::WebSetup { reply } => self.start_web_wizard(Some(reply)),
+            Effect::Review { request, reply } => {
+                if let Some(file) = &request.file {
+                    self.host.hand_out(file);
+                }
+                self.set_aside_approval();
+                let context = self
+                    .agent
+                    .status
+                    .context_tokens
+                    .filter(|_| self.agent.status.context_window > 0)
+                    .map(|t| (t, self.agent.status.context_window as u64));
+                self.with_plan_tiers(move |app, tiers| {
+                    let review = crate::panels::doc_review::DocReview::new(request, context, tiers);
+                    app.open_overlay(Overlay::Review { review: Box::new(review), reply: Some(reply) });
+                });
+            }
+            Effect::PlanList(list) => self.show_plans(list),
+            Effect::RewindPoints(list) => self.show_rewind(list),
+            Effect::SubagentCost(row) => match row.session.clone() {
+                Some(p) => self.host_call(sessions::SESSION_COST, &p, |app, r: Result<f64, String>| {
+                    app.commit_subagent(row, r.ok())
+                }),
+                None => {
+                    let _ = self.ui_tx.send(UiMsg::Host(Box::new(move |app| app.commit_subagent(row, None))));
+                }
+            },
+            Effect::JobsChanged => {
+                if let Some(Overlay::Jobs { st }) = &mut self.dialogs.shown {
+                    st.set_jobs(self.agent.jobs.clone());
+                }
+            }
+            Effect::JobOutput(id) => {
+                if let (Some(Overlay::Jobs { st }), Some(tail)) = (&mut self.dialogs.shown, self.agent.job_out.get(&id))
+                {
+                    st.set_output(&id, tail);
+                }
+            }
+            Effect::TurnEnded { aborted } => {
+                self.agent.turn_aborted = aborted;
+                // A cancelled turn drops its approval: close a dialog nobody will answer.
+                if matches!(&self.dialogs.shown, Some(Overlay::Approve(a)) if a.reply_closed()) {
+                    self.dialogs.shown = None;
+                }
+                // Prompts whose deadline passed during the turn go out now.
+                self.deliver_scheduled();
+            }
+            Effect::Restore { queued } => {
+                if !self.agent.turn_aborted {
+                    self.notice("queued messages were not sent; they are back in the composer");
+                }
+                self.restore_queued(queued);
+            }
+            Effect::Popped(p) => self.restore_queued(vec![p]),
+        }
+    }
+}
+
+fn notice_block(s: &str, tone: NoticeTone) -> Block {
+    Block::Notice { text: s.to_string(), tone }
+}
+
+/// Lines of a notice: dim.
+pub(super) fn notice_lines(s: &str) -> Vec<Line> {
+    blocks::block_lines(&notice_block(s, NoticeTone::Info), 0)
+}
+
+/// Lines of an error: the error colour.
+pub(super) fn error_lines(s: &str) -> Vec<Line> {
+    blocks::block_lines(&notice_block(s, NoticeTone::Error), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::keys::tests::test_app;
+    use super::*;
+    use crate::text::line::line_text;
+    use mu_base::events::{JobKind, StatusSnapshot};
+    use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    const W: usize = 80;
+
+    fn agent() -> Agent {
+        Agent::new(AgentView::new(true, false))
+    }
+
+    fn pending(a: &Agent) -> String {
+        a.tr.pending.iter().map(line_text).collect::<Vec<_>>().join("\n")
+    }
+
+    fn job(name: &str, state: SubagentState, kind: JobKind) -> SubagentStatus {
+        SubagentStatus {
+            name: name.into(),
+            agent: "task".into(),
+            tools: 0,
+            last: String::new(),
+            state,
+            kind,
+            cwd: PathBuf::from("/"),
+            task: "do it".into(),
+            started: SystemTime::now(),
+            ended: None,
+            delivered: false,
+            note: None,
+            session: None,
+            model: None,
+            changes: None,
+            progress: None,
+            ports: Vec::new(),
+        }
+    }
+
+    fn live(a: &Agent) -> String {
+        a.live_lines(W, '*', &Keymap::defaults()).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn committed_blocks_are_laid_out_when_they_arrive_and_never_again() {
+        let mut a = agent();
+        a.on_event(AgentEvent::Notice("a notice that is quite long, long enough to wrap at twenty".into()), 20);
+        let at_20 = a.tr.pending.clone();
+        a.on_event(AgentEvent::Notice("x".into()), 80);
+        assert_eq!(a.tr.pending[..at_20.len()], at_20[..], "a later, wider layout leaves the earlier rows alone");
+        assert_eq!(a.tr.pending.len(), at_20.len() + 1);
+    }
+
+    #[test]
+    fn open_text_is_live_rows_until_it_is_committed() {
+        let mut a = agent();
+        assert!(a.on_event(AgentEvent::Text("Hello".into()), W).is_empty());
+        assert!(live(&a).contains("Hello"), "{}", live(&a));
+        a.on_event(AgentEvent::BlockEnd, W);
+        assert!(pending(&a).contains("Hello"));
+        assert!(!live(&a).contains("Hello"));
+    }
+
+    #[test]
+    fn a_replay_start_drops_what_was_committed_before() {
+        let mut a = agent();
+        a.on_event(AgentEvent::Notice("old".into()), W);
+        a.on_event(AgentEvent::Replay(true), W);
+        assert!(a.tr.pending.is_empty());
+    }
+
+    #[test]
+    fn a_long_retry_wait_counts_down_until_it_ends() {
+        let mut a = agent();
+        let retry = |attempt, secs| AgentEvent::Retry {
+            attempt,
+            max_attempts: 3,
+            delay: Duration::from_secs(secs),
+            reason: "429".into(),
+        };
+        a.on_event(retry(1, 3600), W);
+        assert!(pending(&a).contains("retrying in 1h"));
+        assert!(live(&a).contains("Retrying in 59m") && live(&a).contains("(attempt 1/3)"), "{}", live(&a));
+        assert!(live(&a).contains("Esc cancels"), "{}", live(&a));
+        a.on_event(AgentEvent::TurnEnd { aborted: true }, W);
+        assert!(!live(&a).contains("Retrying"));
+        // A short wait only gets the notice.
+        a.on_event(retry(1, 4), W);
+        assert!(!live(&a).contains("Retrying"));
+    }
+
+    #[test]
+    fn the_todo_list_shows_above_the_composer() {
+        use mu_base::todo::Phase;
+        let phase = Phase {
+            name: "Build".into(),
+            tasks: vec![Task { content: "compile".into(), status: Status::InProgress, blocker: None }],
+        };
+        let mut a = agent();
+        a.on_event(AgentEvent::Todo(serde_json::to_value(vec![phase]).unwrap()), W);
+        assert!(a.todo_hud(80).iter().any(|l| line_text(l).contains("compile")));
+        a.on_event(AgentEvent::Todo(json!([])), W);
+        assert!(a.todo_hud(80).is_empty());
+    }
+
+    #[test]
+    fn a_running_job_has_a_live_row() {
+        let mut a = agent();
+        a.on_event(AgentEvent::Jobs(vec![job("j2", SubagentState::Running, JobKind::Subagent)]), W);
+        assert!(a.tr.pending.is_empty());
+        assert!(live(&a).contains("j2"));
+    }
+
+    #[test]
+    fn expanding_adds_detail_rows_under_a_running_job() {
+        let mut a = agent();
+        a.on_event(AgentEvent::Jobs(vec![job("b1", SubagentState::Running, JobKind::Bash)]), W);
+        a.on_event(AgentEvent::JobOutput { id: "b1".into(), tail: "compiling\n".into() }, W);
+        let rows = |a: &Agent| a.live_lines(80, ' ', &Keymap::defaults()).0.len();
+        let collapsed = rows(&a);
+        a.expanded = true;
+        assert!(rows(&a) > collapsed);
+        assert!(live(&a).contains("compiling"));
+    }
+
+    #[test]
+    fn the_marked_job_shows_the_marker_and_its_keys() {
+        let mut a = agent();
+        let jobs = ["a", "b"].map(|n| job(n, SubagentState::Running, JobKind::Bash)).to_vec();
+        a.on_event(AgentEvent::Jobs(jobs), W);
+        a.focus_job(1);
+        assert!(live(&a).contains("▸") && live(&a).contains("k cancel"), "{}", live(&a));
+    }
+
+    fn approval(tool: &str, body: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            tool: tool.into(),
+            call_id: "c1".into(),
+            title: format!("{tool}: {body}"),
+            reason: "ask mode: bash needs approval".into(),
+            body: body.into(),
+            from: None,
+            grant: Some(mu_base::permissions::Grant {
+                tool: tool.into(),
+                patterns: vec!["touch *".into()],
+                wider: vec![
+                    mu_base::permissions::GrantWidth {
+                        label: "its directory".into(),
+                        patterns: vec!["touch dir/*".into()],
+                    },
+                    mu_base::permissions::GrantWidth { label: "everything".into(), patterns: vec!["touch /*".into()] },
+                ],
+            }),
+            models: Vec::new(),
+        }
+    }
+
+    fn open_approval(app: &mut App, req: ApprovalRequest) -> oneshot::Receiver<ApprovalDecision> {
+        let (tx, rx) = oneshot::channel();
+        app.on_agent(AgentEvent::Approve { request: req, reply: tx });
+        rx
+    }
+
+    fn press(app: &mut App, code: crossterm::event::KeyCode) {
+        app.overlay_key(mu_testutil::key(code));
+    }
+
+    #[test]
+    fn an_approval_opens_and_y_enter_allows_once() {
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))));
+        press(&mut app, crossterm::event::KeyCode::Char('y'));
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        assert!(app.dialogs.shown.is_none());
+        assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, .. })));
+    }
+
+    #[test]
+    fn a_model_row_answers_yes_on_that_model_and_no_stays_last() {
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let mut req = approval("enter_mode", "plan");
+        req.grant = None;
+        req.models = ["@smol", "@slow"]
+            .map(|s| mu_base::permissions::ModelChoice {
+                label: format!("Yes, on {s}"),
+                detail: "a/b".into(),
+                selector: s.into(),
+            })
+            .to_vec();
+        let mut rx = open_approval(&mut app, req.clone());
+        press(&mut app, crossterm::event::KeyCode::Char('3'));
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        match rx.try_recv() {
+            Ok(ApprovalDecision::Allow { scope: ApprovalScope::Once, model: Some(m), .. }) => assert_eq!(m, "@slow"),
+            other => panic!("expected yes on @slow, got {other:?}"),
+        }
+        let mut rx = open_approval(&mut app, req.clone());
+        press(&mut app, crossterm::event::KeyCode::Char('y'));
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        assert!(
+            matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { model: None, .. })),
+            "plain yes keeps the default"
+        );
+        let mut rx = open_approval(&mut app, req);
+        press(&mut app, crossterm::event::KeyCode::Char('n'));
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
+    }
+
+    #[test]
+    fn a_width_then_a_scope_grants_the_directory() {
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        // Widths: once, the exact call, its directory, everything, then No.
+        let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
+        press(&mut app, crossterm::event::KeyCode::Char('3'));
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))), "the scope step comes next");
+        press(&mut app, crossterm::event::KeyCode::Char('1'));
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        match rx.try_recv() {
+            Ok(ApprovalDecision::Allow { scope: ApprovalScope::Session, patterns: Some(p), .. }) => {
+                assert_eq!(p, ["touch dir/*"])
+            }
+            other => panic!("expected the session's directory, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_typed_pattern_is_asked_for_and_grants_what_it_names() {
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
+        press(&mut app, crossterm::event::KeyCode::Char('e'));
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        press(&mut app, crossterm::event::KeyCode::Char('2'));
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        match rx.try_recv() {
+            Ok(ApprovalDecision::Allow { scope: ApprovalScope::Project, patterns: Some(p), .. }) => {
+                assert_eq!(p, ["touch dir/*"], "the prefill is kept when it is submitted untouched")
+            }
+            other => panic!("expected the project scope for the typed pattern, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn esc_at_the_scope_step_goes_back_to_the_widths() {
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
+        press(&mut app, crossterm::event::KeyCode::Char('3'));
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        press(&mut app, crossterm::event::KeyCode::Esc);
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))), "back on the widths, nothing answered");
+        assert!(rx.try_recv().is_err());
+        press(&mut app, crossterm::event::KeyCode::Esc);
+        assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })), "Esc on the widths denies");
+    }
+
+    #[test]
+    fn esc_denies_without_a_note() {
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
+        press(&mut app, crossterm::event::KeyCode::Esc);
+        assert!(app.dialogs.shown.is_none());
+        assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pending_list_without_the_request_closes_its_dialog_through_the_wire() {
+        use mu_base::wire::{ClientAdapter, Incoming, WireEvent};
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let (out, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let adapter = ClientAdapter::new(out);
+        let feed = |app: &mut App, w: WireEvent| match adapter.incoming(w) {
+            Incoming::Event(e) => app.on_agent(e),
+            Incoming::Skip => {}
+            _ => panic!("not an event"),
+        };
+        feed(&mut app, WireEvent::Approve { id: 7, request: approval("bash", "touch a.txt") });
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))));
+
+        feed(&mut app, WireEvent::Pending { ids: vec![7] });
+        tokio::task::yield_now().await;
+        feed(&mut app, WireEvent::Event(AgentEvent::Notice("x".into())));
+        assert!(
+            matches!(app.dialogs.shown, Some(Overlay::Approve(_))),
+            "a request the agent still waits on stays open"
+        );
+
+        feed(&mut app, WireEvent::Pending { ids: vec![] });
+        tokio::task::yield_now().await;
+        feed(&mut app, WireEvent::Event(AgentEvent::Notice("y".into())));
+        assert!(app.dialogs.shown.is_none(), "a request the agent forgot closes its dialog");
+        assert!(sent.try_recv().is_err(), "and the agent is not told: it no longer has the request");
+    }
+
+    #[test]
+    fn n_then_a_note_denies_with_the_reason() {
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let mut rx = open_approval(&mut app, approval("write", "b.txt"));
+        press(&mut app, crossterm::event::KeyCode::Char('n'));
+        press(&mut app, crossterm::event::KeyCode::Tab);
+        for c in "why".chars() {
+            press(&mut app, crossterm::event::KeyCode::Char(c));
+        }
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        assert!(app.dialogs.shown.is_none());
+        match rx.try_recv() {
+            Ok(ApprovalDecision::Deny { note: Some(n) }) => assert_eq!(n, "why"),
+            other => panic!("expected a deny with a note, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_second_approval_waits_until_the_first_is_answered() {
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let mut first = open_approval(&mut app, approval("bash", "touch a.txt"));
+        let mut second = open_approval(&mut app, approval("bash", "touch b.txt"));
+        assert_eq!(app.dialogs.approvals_len(), 1);
+        press(&mut app, crossterm::event::KeyCode::Esc);
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))), "the queued one takes over");
+        assert!(matches!(first.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
+        press(&mut app, crossterm::event::KeyCode::Esc);
+        assert!(app.dialogs.shown.is_none() && app.dialogs.approvals_len() == 0);
+        assert!(matches!(second.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
+    }
+
+    #[test]
+    fn a_picker_opened_over_an_approval_waits_and_the_approval_is_not_answered() {
+        use crate::widgets::picker::Picker;
+        use crate::widgets::select::Select;
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
+        let picker = || Overlay::Logout { pick: Picker::placeholder(vec![], |items| Select::new("t", items)) };
+        app.open_overlay(picker());
+        app.open_overlay(picker());
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))), "the approval stays on screen");
+        assert_eq!(app.dialogs.parked_len(), 1, "one picker per kind is kept");
+        assert!(rx.try_recv().is_err(), "the approval is unanswered");
+        press(&mut app, crossterm::event::KeyCode::Esc);
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Logout { .. })), "the queued picker opens next");
+        assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
+    }
+
+    #[test]
+    fn a_cwd_event_moves_the_app_and_reloads_the_hosts_context_with_either_host() {
+        for deferred in [false, true] {
+            let mut app = test_app(std::env::temp_dir().join("mu-cwd-history.jsonl"));
+            let mut rx = with_host(&mut app, deferred);
+            let dir = std::env::temp_dir().join(format!("mu-cwd-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            super::super::keys::tests::in_local(async {
+                app.on_agent(AgentEvent::Cwd(dir.clone()));
+                assert_eq!(app.cwd, dir);
+                assert!(app.prompt.commands.is_empty(), "the list is rebuilt once the context is loaded");
+                // The switch's answer asks for the completion list; a host may answer that inline or as a second message.
+                while app.prompt.commands.is_empty() {
+                    let m = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+                    app.on_ui(m);
+                }
+            });
+            assert!(!app.prompt.commands.is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_cwd_event_for_the_directory_already_held_asks_nothing_of_the_host() {
+        let mut app = test_app(std::env::temp_dir().join("mu-cwd-same-history.jsonl"));
+        let mut rx = with_host(&mut app, true);
+        app.on_agent(AgentEvent::Cwd(app.cwd.clone()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cd_sends_the_directory_and_bare_cd_shows_the_current_one() {
+        use super::super::keys::tests::{test_app_with_commands, transcript_text};
+        use mu_base::events::Command;
+        let (mut app, mut cmds) = test_app_with_commands(std::env::temp_dir().join("mu-cd-history.jsonl"));
+        app.cwd = PathBuf::from("/work/here");
+        app.submit("/cd /elsewhere".into(), false);
+        assert!(matches!(cmds.try_recv(), Ok(Command::SetCwd(p)) if p == std::path::Path::new("/elsewhere")));
+        app.submit("/cd sub".into(), false);
+        assert!(matches!(cmds.try_recv(), Ok(Command::SetCwd(p)) if p == std::path::Path::new("/work/here/sub")));
+        app.submit("/cd".into(), false);
+        assert!(cmds.try_recv().is_err());
+        assert!(transcript_text(&app).contains("/work/here"));
+    }
+
+    #[test]
+    fn retry_sends_the_retry_command_and_echoes_nothing() {
+        use super::super::keys::tests::{test_app_with_commands, transcript_text};
+        use mu_base::events::Command;
+        let (mut app, mut cmds) = test_app_with_commands(std::env::temp_dir().join("mu-retry-history.jsonl"));
+        app.submit("/retry".into(), false);
+        assert!(matches!(cmds.try_recv(), Ok(Command::Retry)));
+        assert!(!app.agent.running, "the agent's turn start marks it running");
+        assert!(!transcript_text(&app).contains("retry"), "the command leaves no line behind");
+    }
+
+    fn subagent_session(cost: f64) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mu-subcost-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("2026-01-01T00-00-01-000Z_kid.jsonl");
+        let reply = json!({"role":"assistant","content":[],"usage":{"input":1,"output":1,"cacheRead":0,
+            "cacheWrite":0,"totalTokens":2,"cost":{"total":cost}},"stopReason":"stop","timestamp":1});
+        let entry = json!({"type":"message","id":"a","parentId":null,"message":reply});
+        std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"kid\"}}\n{entry}\n")).unwrap();
+        path
+    }
+
+    fn with_host(app: &mut App, deferred: bool) -> tokio::sync::mpsc::UnboundedReceiver<UiMsg> {
+        use crate::host::{Deferred, local::LocalHost};
+        use std::rc::Rc;
+        let local = LocalHost::new(app.services.providers.clone(), app.ctx.clone(), app.plugins.clone(), "/".into());
+        app.host = if deferred { Rc::new(Deferred(local)) } else { Rc::new(local) };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.ui_tx = tx;
+        rx
+    }
+
+    #[test]
+    fn a_finished_subagents_cost_is_read_through_the_host_with_either_host() {
+        for deferred in [false, true] {
+            let mut app = test_app(std::env::temp_dir().join("mu-subcost-history.jsonl"));
+            let mut rx = with_host(&mut app, deferred);
+            let row = SubagentStatus {
+                session: Some(subagent_session(0.25)),
+                state: SubagentState::Done,
+                ..job("scout", SubagentState::Done, JobKind::Subagent)
+            };
+            super::super::keys::tests::in_local(async {
+                app.apply(Effect::SubagentCost(row));
+                while !pending(&app.agent).contains("0.25") {
+                    let m = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+                    app.on_ui(m);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_subagent_spend_comes_back_through_the_host_and_one_read_is_out_at_a_time() {
+        use mu_base::events::AgentEvent;
+        let kid = subagent_session(0.25);
+        let root = kid.with_file_name("2026-01-01T00-00-00-000Z_root.jsonl");
+        std::fs::write(&root, "{\"type\":\"session\",\"id\":\"root\"}\n").unwrap();
+        let mut app = test_app(std::env::temp_dir().join("mu-spend-history.jsonl"));
+        let mut rx = with_host(&mut app, true);
+        let child = SubagentStatus {
+            session: Some(kid),
+            state: SubagentState::Done,
+            ..job("scout", SubagentState::Done, JobKind::Subagent)
+        };
+        super::super::keys::tests::in_local(async {
+            let status =
+                StatusSnapshot { session_path: Some(root.to_string_lossy().into_owned()), ..Default::default() };
+            app.on_agent(AgentEvent::Status(status));
+            assert!(app.agent.spend.asked, "the read is out");
+            app.on_agent(AgentEvent::Jobs(vec![child]));
+            while app.agent.subagent_cost == 0.0 {
+                let m = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+                app.on_ui(m);
+            }
+        });
+        assert!((app.agent.subagent_cost - 0.25).abs() < 1e-9);
+        assert!(!app.agent.spend.asked);
+    }
+}

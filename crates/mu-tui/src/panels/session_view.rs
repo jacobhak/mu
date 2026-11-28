@@ -12,14 +12,14 @@ use mu_base::message::{Message, history_events};
 
 /// `messages` drawn at `width` columns. A tool call without a result yet (the subagent is still
 /// running it) shows as a call in progress.
-pub fn lines(messages: &[Message], width: usize) -> Vec<Line> {
+pub fn lines(messages: &[Message], width: usize, home: Option<&str>) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     let mut open: Vec<(String, String, Value)> = Vec::new();
     for e in history_events(messages) {
         match e {
             AgentEvent::UserPrompt(t) => {
                 out.push(Vec::new());
-                out.extend(blocks::user_prompt(&t, width));
+                out.extend(blocks::user_prompt(&t, width, home));
                 out.push(Vec::new());
             }
             AgentEvent::Text(t) => out.extend(markdown::render(&t, width)),
@@ -85,7 +85,7 @@ mod tests {
             result("c1", "fn main() {}"),
             assistant(json!([{"type":"text","text":"Found **it**."}])),
         ];
-        let t = text(&lines(&ms, 80));
+        let t = text(&lines(&ms, 80, None));
         assert!(t.contains("Find the bug"), "{t}");
         assert!(t.contains("Looking."), "{t}");
         assert!(t.contains("Read src/a.rs"), "{t}");
@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn a_call_without_a_result_is_shown_as_running() {
         let ms = vec![user("go"), assistant(json!([call("c1", "src/b.rs")]))];
-        let t = text(&lines(&ms, 80));
+        let t = text(&lines(&ms, 80, None));
         assert!(t.contains("◌") && t.contains("src/b.rs"), "{t}");
     }
 
@@ -119,7 +119,7 @@ mod tests {
                 "content":[{"type":"text","text":"the output\nexit 3"}],"isError":false,"timestamp":3,
                 "details":stored})),
         ];
-        let t = text(&lines(&ms, 80));
+        let t = text(&lines(&ms, 80, None));
         assert!(t.contains("the output"), "no historical job snapshot is needed: {t}");
         assert!(t.contains("artifact://2") && t.contains("Exit: 3"), "{t}");
     }
@@ -127,16 +127,16 @@ mod tests {
     #[test]
     fn thinking_is_a_marker_not_the_text() {
         let ms = vec![assistant(json!([{"type":"thinking","thinking":"secret plans"},{"type":"text","text":"ok"}]))];
-        let t = text(&lines(&ms, 80));
+        let t = text(&lines(&ms, 80, None));
         assert!(t.contains("◇ thinking") && !t.contains("secret plans"), "{t}");
     }
 
     #[test]
     fn nothing_is_wider_than_the_width_and_empty_input_is_empty() {
-        assert!(lines(&[], 40).is_empty());
+        assert!(lines(&[], 40, None).is_empty());
         let ms = vec![user(&"word ".repeat(50)), assistant(json!([{"type":"text","text":"x ".repeat(80)}]))];
         for w in [10, 30, 80] {
-            for l in lines(&ms, w) {
+            for l in lines(&ms, w, None) {
                 assert!(line_width(&l) <= w, "width {w}: {:?}", line_text(&l));
             }
         }

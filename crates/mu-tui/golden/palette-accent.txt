@@ -1,0 +1,12 @@
+Some("#112233") truecolor=true cards=Filled
+  Accent fg=#112233
+  AccentSoft fg=#172031
+  Selected fg=#45475a
+Some("magenta") truecolor=true cards=Filled
+  Accent fg=#f5c2e7
+  AccentSoft fg=#947894
+  Selected fg=#45475a
+Some("magenta") truecolor=false cards=Filled
+  Accent fg=ansi5
+  AccentSoft fg=ansi5
+  Selected fg=ansi8

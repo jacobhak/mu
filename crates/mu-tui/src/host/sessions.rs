@@ -4,107 +4,30 @@
 
 use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
-use mu_base::message::Message;
 use mu_session::session::control;
 use mu_session::session::inbox;
 use mu_session::session::list;
 use mu_session::session::owner::{self, LiveSession, Owner};
 use mu_session::session::runs::{RunDir, SessionSource};
 use mu_session::session::tail::Tail;
-use mu_session::session::tree_cost::{self, Child, TreeCost};
+use mu_session::session::tree_cost::{self, TreeCost};
 use mu_tools::tools::changes;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-pub const RECENT_SESSIONS: &str = "recent_sessions";
-pub const SESSION_OWNER: &str = "session_owner";
-pub const SESSION_EXISTS: &str = "session_exists";
-pub const LIVE_SESSIONS: &str = "live_sessions";
-pub const TAIL_READ: &str = "tail_read";
-pub const SESSION_COST: &str = "session_cost";
-pub const TREE_COST: &str = "tree_cost";
-pub const SEND_MESSAGE: &str = "send_message";
-pub const STOP_SESSION: &str = "stop_session";
-pub const TERMINATE_SESSION: &str = "terminate_session";
-pub const REMOTE_ACTION: &str = "remote_action";
-pub const NEW_AGENT: &str = "new_agent";
+pub use mu_front::host::sessions::{
+    AttachTarget, Exists, LIVE_SESSIONS, Live, LiveArgs, LiveRow, MessageArgs, NEW_AGENT, NewAgentArgs,
+    RECENT_SESSIONS, REMOTE_ACTION, RemoteActionArgs, SEND_MESSAGE, SESSION_COST, SESSION_EXISTS, SESSION_OWNER,
+    STOP_SESSION, Spend, StopArgs, SubagentRef, TAIL_READ, TERMINATE_SESSION, TREE_COST, TailArgs, TailDelta,
+    TerminateArgs, TreeArgs,
+};
 
 /// Most sessions the resume picker lists.
 const RECENT_MAX: usize = 200;
-
-/// The reply of `session_exists`: whether the file is there, and the `--profile` flag a resume hint needs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Exists {
-    pub exists: bool,
-    pub profile_flag: String,
-}
-
-/// `live_sessions` arguments: sessions whose title the caller has (not read again), and paths to
-/// canonicalise on the host.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct LiveArgs {
-    pub titled: Vec<PathBuf>,
-    pub canon: Vec<PathBuf>,
-}
-
-/// One live session with what the Sessions tab shows of it, read on the host.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LiveRow {
-    pub live: LiveSession,
-    /// The spawning session's path, canonicalised.
-    pub parent: Option<PathBuf>,
-    /// When the session file was last written.
-    pub modified: Option<SystemTime>,
-    /// Its title, else its first prompt; `None` when the caller has it already or there is none.
-    pub title: Option<String>,
-    /// The machine it runs on, for a row that is not on this host.
-    #[serde(default)]
-    pub host: Option<String>,
-    /// How to open a row that is not on this host, shown in the Sessions tab's status line.
-    #[serde(default)]
-    pub hint: Option<String>,
-    /// A shell command that opens it: `mu --attach` runs it, as a take-over's nested client does.
-    #[serde(default)]
-    pub attach: Option<String>,
-    /// A shell command line that becomes `MU_ATTACH_HELPER` for that attach.
-    #[serde(default)]
-    pub helper: Option<String>,
-    /// The private key file passed as `--state-key` for that attach.
-    #[serde(default)]
-    pub state_key: Option<String>,
-    /// The actions the row offers (`stop`, `cancel`, `notify`, in that order); their commands stay on the host.
-    #[serde(default)]
-    pub actions: Vec<String>,
-}
-
-impl LiveRow {
-    /// `here` for a row of this host, else the machine's name.
-    pub fn host_label(&self) -> &str {
-        self.host.as_deref().unwrap_or("here")
-    }
-
-    /// The id commands take: what the source gave for a row of another machine (its file stem, whole),
-    /// else the session id.
-    pub fn agent_id(&self) -> String {
-        match self.host {
-            Some(_) => self.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-            None => list::id_of(&self.live.path),
-        }
-    }
-}
-
-/// What `mu --attach` is started with for a row of another machine.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AttachTarget {
-    pub command: String,
-    pub helper: Option<String>,
-    pub state_key: Option<String>,
-}
 
 /// A command a source gives, as an argument vector (each word quoted for `sh`; preferred) or as a shell
 /// line that is run as written.
@@ -162,11 +85,29 @@ impl Actions {
     }
 }
 
-/// The commands of the rows of the last refresh, by (host, id).
-static ACTIONS: LazyLock<Mutex<HashMap<(String, String), Actions>>> = LazyLock::new(Mutex::default);
+/// What one host keeps between calls about sessions.
+pub(super) struct Held {
+    /// Commands that list agents on other machines (`[sessions] sources`), listed beside this host's.
+    /// Fixed at construction; they block, so they run off the UI thread.
+    sources: Vec<Vec<String>>,
+    /// The commands of the rows of the last refresh, by (host, id).
+    actions: RefCell<HashMap<(String, String), Actions>>,
+    /// The `new` commands of the last refresh, by the remote's name.
+    targets: RefCell<HashMap<String, Vec<String>>>,
+    /// The reader of the subagents' session files: its state lives on the host between calls.
+    spend: RefCell<Option<TreeCost>>,
+}
 
-/// The `new` commands of the last refresh, by the remote's name.
-static TARGETS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Mutex::default);
+impl Held {
+    pub(super) fn new(sources: Vec<Vec<String>>) -> Self {
+        Self {
+            sources: sources.into_iter().filter(|s| !s.is_empty()).collect(),
+            actions: RefCell::default(),
+            targets: RefCell::default(),
+            spend: RefCell::new(Some(TreeCost::default())),
+        }
+    }
+}
 
 /// An array of strings with a non-blank first word; anything else is no command, and not a bad row.
 fn argv_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
@@ -273,24 +214,12 @@ fn source_targets(out: &str) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// Commands that list agents on other machines (`[sessions] sources`), listed beside this host's.
-/// Set once at start-up; they block, so they run off the UI thread.
-static SOURCES: std::sync::OnceLock<Vec<Vec<String>>> = std::sync::OnceLock::new();
-
-pub fn set_session_sources(sources: Vec<Vec<String>>) {
-    let _ = SOURCES.set(sources.into_iter().filter(|s| !s.is_empty()).collect());
-}
-
-fn has_sources() -> bool {
-    SOURCES.get().is_some_and(|s| !s.is_empty())
-}
-
 /// Runs every source at once and returns what they print as rows and the names of the remotes that can
 /// start an agent, and keeps their commands for `remote_action` and `new_agent`. A source that fails or is
 /// slow adds none.
-async fn remote_rows() -> (Vec<LiveRow>, Vec<String>) {
+async fn remote_rows(l: &Local) -> (Vec<LiveRow>, Vec<String>) {
     let mut runs = tokio::task::JoinSet::new();
-    for argv in SOURCES.get().into_iter().flatten().cloned() {
+    for argv in l.sessions.sources.iter().cloned() {
         runs.spawn(async move {
             let mut cmd = tokio::process::Command::new(&argv[0]);
             cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
@@ -312,10 +241,10 @@ async fn remote_rows() -> (Vec<LiveRow>, Vec<String>) {
         }
         targets.extend(news);
     }
-    *ACTIONS.lock().unwrap_or_else(|e| e.into_inner()) = actions;
+    *l.sessions.actions.borrow_mut() = actions;
     let mut names: Vec<String> = targets.keys().cloned().collect();
     names.sort();
-    *TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = targets;
+    *l.sessions.targets.borrow_mut() = targets;
     (rows, names)
 }
 
@@ -357,93 +286,6 @@ async fn run_action(
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Live {
-    pub rows: Vec<LiveRow>,
-    /// Each of `LiveArgs::canon` with its canonical form.
-    pub canon: Vec<(PathBuf, PathBuf)>,
-    /// A line the tab shows under the list: worker results kept because nobody applied them.
-    #[serde(default)]
-    pub notice: Option<String>,
-    /// The remotes the sources say can start an agent, sorted.
-    #[serde(default)]
-    pub targets: Vec<String>,
-}
-
-/// `tail_read` arguments: the session file, how far the caller has read it, and whether it was caught up.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TailArgs {
-    pub path: PathBuf,
-    pub offset: u64,
-    pub caught_up: bool,
-    /// False when only the totals are wanted.
-    pub messages: bool,
-}
-
-/// What was appended to a session file since `from`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct TailDelta {
-    /// The offset the read started from, as the caller sent it.
-    pub from: u64,
-    /// The file shrank: everything before is void and `messages` and the totals start from the top.
-    pub reset: bool,
-    pub messages: Vec<Message>,
-    /// Where the next read starts.
-    pub offset: u64,
-    pub cost: f64,
-    pub tokens: u64,
-    pub caught_up: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TreeArgs {
-    pub root: Option<PathBuf>,
-    pub children: Vec<Child>,
-}
-
-/// What the subagents of the root session have spent.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Spend {
-    pub total: f64,
-    pub costs: Vec<(PathBuf, f64)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MessageArgs {
-    pub session: PathBuf,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StopArgs {
-    pub session: PathBuf,
-    pub pid: u32,
-    pub started: String,
-    pub kind: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TerminateArgs {
-    pub session: PathBuf,
-    pub pid: u32,
-    pub started: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RemoteActionArgs {
-    pub host: String,
-    pub id: String,
-    pub action: String,
-    pub text: Option<String>,
-}
-
-/// `new_agent` arguments: the remote, and the words typed after its name, which go to the source's command.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NewAgentArgs {
-    pub remote: String,
-    pub args: Vec<String>,
-}
-
 pub(super) fn register(r: &mut Registry) {
     r.add(RECENT_SESSIONS, recent_sessions);
     r.add(SESSION_OWNER, session_owner);
@@ -460,8 +302,6 @@ pub(super) fn register(r: &mut Registry) {
 }
 
 thread_local! {
-    /// The reader of the subagents' session files: its state lives on the host between calls.
-    static SPEND: RefCell<Option<TreeCost>> = RefCell::new(Some(TreeCost::default()));
     /// Where the live sessions come from in a test, instead of this profile's run directory.
     #[cfg(test)]
     pub(crate) static TEST_SOURCE: RefCell<Option<Rc<dyn SessionSource>>> = const { RefCell::new(None) };
@@ -529,13 +369,14 @@ fn live_sessions(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         live.notice = changes::unapplied_notice(&l.cwd(), changes::KEPT_AFTER);
         live
     };
-    if !has_sources() {
+    if l.sessions.sources.is_empty() {
         return ready(args, |a: LiveArgs| Ok::<_, String>(local(a)));
     }
+    let l = l.clone();
     pending(args, |a: LiveArgs| {
         let mut live = local(a);
         async move {
-            let (rows, targets) = remote_rows().await;
+            let (rows, targets) = remote_rows(&l).await;
             live.rows.extend(rows);
             live.targets = targets;
             Ok::<_, String>(live)
@@ -573,28 +414,30 @@ fn spend_of(t: &TreeCost) -> Spend {
 }
 
 /// Answers at once when the reader has nothing to do; otherwise reads on a blocking thread.
-fn tree_cost(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn tree_cost(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     let a: TreeArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => return Answer::Ready(Err(format!("bad arguments: {e}"))),
     };
-    let Some(mut t) = SPEND.with(|s| s.borrow_mut().take()) else {
+    let Some(mut t) = l.sessions.spend.borrow_mut().take() else {
         return Answer::Ready(Err("the subagent cost reader is busy".into()));
     };
-    if !t.due(a.root.as_deref(), &a.children) {
+    let children: Vec<_> = a.children.into_iter().map(|c| (c.path, c.running)).collect();
+    if !t.due(a.root.as_deref(), &children) {
         let out = spend_of(&t);
-        SPEND.with(|s| *s.borrow_mut() = Some(t));
+        *l.sessions.spend.borrow_mut() = Some(t);
         return Answer::Ready(serde_json::to_value(out).map_err(|e| e.to_string()));
     }
+    let l = l.clone();
     Answer::Pending(Box::pin(async move {
         let t = tokio::task::spawn_blocking(move || {
-            t.poll(a.root.as_deref(), &a.children);
+            t.poll(a.root.as_deref(), &children);
             t
         })
         .await
         .unwrap_or_default();
         let out = spend_of(&t);
-        SPEND.with(|s| *s.borrow_mut() = Some(t));
+        *l.sessions.spend.borrow_mut() = Some(t);
         serde_json::to_value(out).map_err(|e| e.to_string())
     }))
 }
@@ -611,13 +454,10 @@ fn terminate_session(_: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: TerminateArgs| control::terminate_session(&a.session, a.pid, &a.started).map_err(|e| e.to_string()))
 }
 
-fn remote_action(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn remote_action(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |a: RemoteActionArgs| {
-        let argv = ACTIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(a.host.clone(), a.id.clone()))
-            .and_then(|x| x.argv(&a.action).cloned());
+        let argv =
+            l.sessions.actions.borrow().get(&(a.host.clone(), a.id.clone())).and_then(|x| x.argv(&a.action).cloned());
         async move {
             let Some(argv) = argv else {
                 return Err(format!("this row offers no {}; the list may be out of date", a.action));
@@ -633,8 +473,9 @@ fn remote_action(_: &Rc<Local>, args: serde_json::Value) -> Answer {
 /// so that the caller can attach to it.
 fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |a: NewAgentArgs| {
-        let argv = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get(&a.remote).cloned();
+        let argv = l.sessions.targets.borrow().get(&a.remote).cloned();
         let dir = l.cwd();
+        let l = l.clone();
         async move {
             let Some(mut argv) = argv else {
                 return Err(format!("{} does not offer to start agents; the list may be out of date", a.remote));
@@ -646,7 +487,7 @@ fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             let (row, actions) = row.row(&a.remote);
             if let Some(host) = row.host.clone() {
                 let id = row.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).insert((host, id), actions);
+                l.sessions.actions.borrow_mut().insert((host, id), actions);
             }
             Ok(row)
         }
@@ -656,8 +497,10 @@ fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Serialize;
     use serde::de::DeserializeOwned;
     use serde_json::json;
+    use std::time::SystemTime;
 
     fn round<T: Serialize + DeserializeOwned>(v: T) {
         let sent = serde_json::to_value(&v).unwrap();
@@ -705,7 +548,7 @@ mod tests {
         });
         round(TailDelta { from: 3, reset: true, messages: vec![], offset: 9, cost: 0.5, tokens: 12, caught_up: true });
         round(Spend { total: 0.75, costs: vec![("/s/k.jsonl".into(), 0.75)] });
-        round(TreeArgs { root: None, children: vec![Child { path: "/s/k.jsonl".into(), running: true }] });
+        round(TreeArgs { root: None, children: vec![SubagentRef { path: "/s/k.jsonl".into(), running: true }] });
         round(Owner::Live { pid: 1, print_run: true, inbox: false, started: "s".into() });
         round(Owner::Unknown);
     }

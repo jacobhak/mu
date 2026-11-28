@@ -4,68 +4,26 @@
 use super::local::{Local, Registry};
 use super::{Answer, Pushed, encode, ready};
 use mu_tools::plugin::McpLoginEvent;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
-pub const MCP_LOGIN_START: &str = "mcp_login_start";
-pub const MCP_LOGIN_PASTE: &str = "mcp_login_paste";
-pub const MCP_LOGIN_CANCEL: &str = "mcp_login_cancel";
-
-/// Pushed: the sign-in link of a waiting login (`Url`).
-pub const URL: &str = "mcp_login_url";
-/// Pushed: a line the waiting login reports (`Notice`).
-pub const NOTICE: &str = "mcp_login_notice";
-/// Pushed: the login ended (`Done`).
-pub const DONE: &str = "mcp_login_done";
-
-/// Starts a login for a server; the UI picks the id and tells a late result from the current flow's by it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Start {
-    pub flow: u64,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Flow {
-    pub flow: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Url {
-    pub flow: u64,
-    pub url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Notice {
-    pub flow: u64,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Done {
-    pub flow: u64,
-    /// Why the login did not finish; none when it did.
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Paste {
-    pub flow: u64,
-    pub text: String,
-}
+pub use mu_front::host::mcp_login::{
+    DONE, Done, Flow, MCP_LOGIN_CANCEL, MCP_LOGIN_PASTE, MCP_LOGIN_START, NOTICE, Notice, Paste, Start, URL, Url,
+};
 
 struct Running {
     cancel: CancellationToken,
     paste: UnboundedSender<String>,
 }
 
-thread_local! {
-    static RUNNING: RefCell<HashMap<u64, Running>> = RefCell::new(HashMap::new());
+/// The logins this host has running, by flow.
+#[derive(Default)]
+pub(super) struct Held {
+    running: RefCell<HashMap<u64, Running>>,
 }
 
 pub(super) fn register(r: &mut Registry) {
@@ -84,8 +42,8 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let cancel = CancellationToken::new();
         let (paste, paste_rx) = unbounded_channel();
         let (events, mut events_rx) = unbounded_channel();
-        RUNNING.with(|r| r.borrow_mut().insert(flow, Running { cancel: cancel.clone(), paste }));
-        let (plugins, tx) = (l.plugins.clone(), l.push.clone());
+        l.mcp_login.running.borrow_mut().insert(flow, Running { cancel: cancel.clone(), paste });
+        let (plugins, tx, l) = (l.plugins.clone(), l.push.clone(), l.clone());
         tokio::task::spawn_local(async move {
             let forward = {
                 let tx = tx.clone();
@@ -101,7 +59,7 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             let r = plugins.mcp_login(&name, events, paste_rx, cancel).await;
             // The events end with the login; deliver them before its result.
             let _ = forward.await;
-            RUNNING.with(|r| r.borrow_mut().remove(&flow));
+            l.mcp_login.running.borrow_mut().remove(&flow);
             push(&tx, DONE, &Done { flow, error: r.err() });
         });
         Ok(())
@@ -109,20 +67,18 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 }
 
 /// The redirect URL typed by the user, for a browser that cannot reach this machine.
-fn paste(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn paste(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: Paste| {
-        RUNNING.with(|r| {
-            if let Some(f) = r.borrow().get(&a.flow) {
-                let _ = f.paste.send(a.text);
-            }
-        });
+        if let Some(f) = l.mcp_login.running.borrow().get(&a.flow) {
+            let _ = f.paste.send(a.text);
+        }
         Ok(())
     })
 }
 
-fn cancel(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn cancel(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: Flow| {
-        if let Some(f) = RUNNING.with(|r| r.borrow_mut().remove(&a.flow)) {
+        if let Some(f) = l.mcp_login.running.borrow_mut().remove(&a.flow) {
             f.cancel.cancel();
         }
         Ok(())

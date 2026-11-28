@@ -1,26 +1,29 @@
-//! The custom-endpoint panel: `/login custom`, or the `/login` row that adds one.
-//! One screen of fields reads like the `providers.toml` table it writes; the app shows each step of
-//! `custom::panel`, takes the key in the masked composer, runs the one `/models` check it asks for
-//! and carries out its Save. Only Save writes (the definition, the key, then the listing); every
-//! other way out writes nothing and gives the composer back its text. A typed key stays in the
-//! composer's masked input and in the panel's draft, and is registered for redaction as soon as
-//! it is checked.
+//! The custom-endpoint panel: `/login custom`, or the `/login` row that adds one. The panel and its
+//! steps live in `mu_front::flow::custom`; this shows each screen as a picker, takes the key in the
+//! masked composer and hands answers back, carrying out the effects the slot returns.
 
 use super::*;
-use crate::custom::panel::{self, Action, Answer, Fetch, Probe, Saved, Step};
-use crate::host::custom::{CUSTOM_ENV, CUSTOM_FETCH, CUSTOM_GET, CUSTOM_OPEN, CUSTOM_SAVE, Edit, Open, Outcome};
+use crate::custom::panel::{Answer, View, Want};
+use crate::keymap::KeymapExt as _;
 use crate::widgets::overlay::PanelPick;
+use crate::widgets::select::Select;
 use crossterm::event::KeyEvent;
-use mu_provider::provider::custom;
+use mu_common::secret::Secret;
 
-/// The panel in progress, and the composer text it displaced (put back when it ends).
-pub(super) struct CustomFlow {
-    /// Tells a late check result from this panel's.
-    id: u64,
-    panel: panel::Panel,
-    draft: String,
-    /// A `/models` read or a host question is running; keys wait for its answer.
-    checking: bool,
+/// The panel's screen as the picker draws it.
+pub(super) fn select_of(view: View) -> Select {
+    let View { title, context, hint, rows, want, back, preselect } = view;
+    let mut sel = Select::new(&title, rows).context(&context).back_keys(back);
+    if let Some(row) = preselect {
+        sel = sel.preselect(row);
+    }
+    if let Some(hint) = hint {
+        sel = sel.hint(hint);
+    }
+    match want {
+        Want::Text { label, text } => sel.free_text(&label).edit_text(&text),
+        Want::Pick | Want::Key => sel,
+    }
 }
 
 impl App {
@@ -30,12 +33,12 @@ impl App {
 
     /// Whether the composer is locked to the panel: it takes the key, or a check runs.
     pub(super) fn custom_typing(&self) -> bool {
-        self.flows.custom().is_some_and(|f| f.panel.awaits_key() || f.checking)
+        self.flows.custom().is_some_and(|f| f.typing())
     }
 
     /// Whether a check is running; nothing typed or pasted goes anywhere until it answers.
     pub(super) fn custom_busy(&self) -> bool {
-        self.flows.custom().is_some_and(|f| f.checking)
+        self.flows.custom().is_some_and(|f| f.busy())
     }
 
     /// Opens the panel at its fields. One that is already open is left alone.
@@ -43,156 +46,85 @@ impl App {
         if self.custom_wizard_active() {
             return;
         }
-        self.host_call(CUSTOM_OPEN, &(), |app, r: Result<Open, String>| match r {
-            Ok(Open { names, keys, dests }) => {
-                let taken = move |id: &str| names.iter().chain(&keys).any(|n| n == id);
-                app.open_custom_panel(panel::Panel::new(dests, taken));
-            }
-            Err(e) => app.error(&e),
-        });
+        self.flows.custom_wizard_seq += 1;
+        let fx = self.flows.active.start_custom(self.flows.custom_wizard_seq);
+        self.run_effects(fx);
     }
 
     /// Opens the panel on an existing endpoint: its definition, models and reasoning as saved, and
     /// the key it takes now. Save replaces the definition; the key is written only when it is chosen.
     pub(super) fn start_custom_edit(&mut self, id: &str) {
-        let id = id.to_string();
-        self.host_call(CUSTOM_GET, &id.clone(), move |app, r: Result<Edit, String>| match r {
-            Ok(Edit { def: Some(mut def), entry, dests }) => {
-                // The id is the table's key, not a field, so it does not travel with the definition.
-                def.id = id;
-                app.open_custom_panel(panel::Panel::edited(dests, &def, entry));
-            }
-            Ok(Edit { def: None, dests, .. }) => app.error(&format!(
-                "no custom endpoint `{id}` in {}; `+ Add a custom endpoint…` starts a new one",
-                dests.providers
-            )),
-            Err(e) => app.error(&e),
-        });
-    }
-
-    /// Shows `panel` as the flow on screen, taking the composer's draft aside until it ends.
-    fn open_custom_panel(&mut self, panel: panel::Panel) {
-        self.leave_custom_wizard();
         self.flows.custom_wizard_seq += 1;
-        let id = self.flows.custom_wizard_seq;
-        let draft = self.prompt.composer.take_secret();
-        self.prompt.composer.set_private(true);
-        self.prompt.composer.set_closed(true);
-        self.flows.begin(Active::Custom(Box::new(CustomFlow { id, panel, draft, checking: false })));
-        self.custom_show();
+        let fx = self.flows.active.start_custom_edit(self.flows.custom_wizard_seq, id);
+        self.run_effects(fx);
     }
 
-    /// Shows the panel's current step.
-    fn custom_show(&mut self) {
-        if let Some(name) = self.flows.custom().and_then(|f| f.panel.env_wanted()) {
-            return self.custom_ask_env(name);
-        }
-        self.custom_notes();
-        // The previous step's screen is replaced or dropped, never left on display.
-        if matches!(self.overlay, Some(Overlay::Custom { .. })) {
-            self.overlay = None;
-        }
-        let Some(f) = self.flows.custom() else { return };
-        let step = f.panel.step();
-        match step {
-            Step::Pick(sel) => {
-                self.prompt.composer.set_masked(false);
-                self.open_overlay(Overlay::Custom { sel: *sel });
-            }
-            Step::Key => {
-                self.prompt.composer.set_masked(true);
-                self.notice(&format!(
-                    "paste the key and press {} (shown as bullets; {} goes back)",
-                    crate::keymap::SUBMIT.label(),
-                    crate::keymap::WIZARD_CANCEL.label()
-                ));
-            }
-        }
+    /// The composer's text, taken aside until the panel ends; the panel then locks the composer.
+    pub(super) fn custom_take_draft(&mut self) {
+        let draft = self.prompt.composer.take_secret().expose().to_owned();
+        let fx = self.flows.active.custom_draft(draft);
+        self.run_effects(fx);
     }
 
-    /// Asks the host whether the variable the auth screen names is set, then shows the screen.
-    fn custom_ask_env(&mut self, name: String) {
-        let Some(flow) = self.flows.custom_mut().map(|f| {
-            f.checking = true;
-            f.id
-        }) else {
-            return;
-        };
-        self.host_call(CUSTOM_ENV, &name.clone(), move |app, r: Result<bool, String>| {
-            let Some(f) = app.flows.custom_mut().filter(|f| f.id == flow) else { return };
-            f.checking = false;
-            f.panel.env_known(&name, r.unwrap_or(false));
-            app.custom_show();
-        });
-    }
-
-    /// Prints what the panel has to say; it is drained whenever the panel moves on.
-    fn custom_notes(&mut self) {
-        let Some(f) = self.flows.custom_mut() else { return };
-        let notes = f.panel.take_notes();
-        if !notes.is_empty() {
-            self.notice(&notes.join("\n"));
-        }
+    /// The key is asked for in the masked composer.
+    pub(super) fn custom_ask_key(&mut self) {
+        self.prompt.composer.set_masked(true);
+        self.notice(&format!(
+            "paste the key and press {} (shown as bullets; {} goes back)",
+            self.keys.label(&crate::keymap::SUBMIT),
+            self.keys.label(&crate::keymap::WIZARD_CANCEL)
+        ));
     }
 
     /// Keys the panel takes before the composer and the overlay. True when the key was used up here.
     pub(super) fn custom_key(&mut self, k: KeyEvent) -> bool {
         let Some(f) = self.flows.custom() else { return false };
         // A check is running: Esc gives up on it, and its late answer is ignored.
-        if f.checking {
-            if crate::keymap::WIZARD_CANCEL.hit(&k) {
+        if f.busy() {
+            if self.keys.hit_event(&crate::keymap::WIZARD_CANCEL, &k) {
                 self.custom_cancel();
             }
             return true;
         }
-        if f.panel.awaits_key() {
-            if crate::keymap::WIZARD_CANCEL.hit(&k) {
+        if f.awaits_key() {
+            if self.keys.hit_event(&crate::keymap::WIZARD_CANCEL, &k) {
                 self.custom_key_cancelled();
                 return true;
             }
-            if crate::keymap::SUBMIT.hit(&k) {
-                let text = self.prompt.composer.secret_text();
-                self.custom_key_typed(&text);
+            if self.keys.hit_event(&crate::keymap::SUBMIT, &k) {
+                let key = self.prompt.composer.secret_text();
+                self.custom_key_typed(&key);
                 return true;
             }
             return false;
         }
         // Esc in a field's editor leaves the field, rather than a list of one empty row.
-        if crate::keymap::WIZARD_CANCEL.hit(&k)
-            && let Some(Overlay::Custom { sel }) = &self.overlay
+        if self.keys.hit_event(&crate::keymap::WIZARD_CANCEL, &k)
+            && let Some(Overlay::Custom { sel }) = &self.dialogs.shown
             && sel.is_editing()
         {
-            self.overlay = None;
+            self.dialogs.shown = None;
             self.custom_answer(Answer::Back);
             return true;
         }
         // A picker step: its overlay takes the keys. Another flow that replaced it ends this one,
         // so the keys reach that flow and never the composer.
-        if !matches!(self.overlay, Some(Overlay::Custom { .. })) {
+        if !matches!(self.dialogs.shown, Some(Overlay::Custom { .. })) {
             self.custom_cancel();
         }
         false
     }
 
-    /// The key or command the panel asked for: Enter in the masked composer.
-    fn custom_key_typed(&mut self, text: &str) {
-        let Some(f) = self.flows.custom_mut() else { return };
-        match f.panel.key_typed(text) {
-            Ok(()) => {
-                self.prompt.composer.take_secret();
-                self.prompt.composer.set_masked(false);
-                self.custom_show();
-            }
-            // The key stays in the composer, so it can be corrected.
-            Err(e) => self.error(&e),
-        }
+    /// The key the panel asked for: Enter in the masked composer.
+    fn custom_key_typed(&mut self, key: &Secret) {
+        let fx = self.flows.active.custom_key(key);
+        self.run_effects(fx);
     }
 
     /// Esc while the key is typed: back to the choice of how the endpoint takes one.
     fn custom_key_cancelled(&mut self) {
-        self.prompt.composer.take_secret();
-        self.prompt.composer.set_masked(false);
-        self.custom_answer(Answer::Back);
+        let fx = self.flows.active.custom_key_cancelled();
+        self.run_effects(fx);
     }
 
     /// The overlay's answer: the row chosen, the text typed in a field, or neither when dismissed.
@@ -207,110 +139,14 @@ impl App {
 
     /// Feeds one answer to the panel and carries out what it asks for.
     fn custom_answer(&mut self, a: Answer) {
-        let Some(f) = self.flows.custom_mut() else { return };
-        let action = f.panel.answer(a);
-        match action {
-            Action::Pending => self.custom_show(),
-            Action::Close => self.custom_cancel(),
-            Action::Refused(m) => {
-                // The panel keeps the field open on what was typed.
-                self.custom_show();
-                self.error(&m);
-            }
-            Action::Fetch(probe) => {
-                self.custom_show();
-                self.custom_check(probe);
-            }
-            Action::Save(saved) => self.custom_save(*saved),
-        }
-    }
-
-    /// A `/models` check answered. Only the panel that started it hears the answer.
-    pub(super) fn on_custom_fetched(&mut self, flow: u64, r: Fetch) {
-        let Some(f) = self.flows.custom_mut().filter(|f| f.id == flow) else { return };
-        f.checking = false;
-        let action = f.panel.fetched(r);
-        match action {
-            Action::Fetch(probe) => self.custom_check(probe),
-            _ => self.custom_show(),
-        }
+        let fx = self.flows.active.custom_answer(a);
+        self.run_effects(fx);
     }
 
     /// Esc: nothing is written.
     pub(super) fn custom_cancel(&mut self) {
-        if self.end_custom_wizard() {
-            self.notice("cancelled; nothing was saved");
-        }
-    }
-
-    /// Ends the panel without a notice, for a flow that opens over it.
-    pub(super) fn leave_custom_wizard(&mut self) {
-        self.end_custom_wizard();
-    }
-
-    /// Ends the panel: its screen goes, and the composer gets its modes and its text back. Writes
-    /// nothing. False when no panel was open.
-    fn end_custom_wizard(&mut self) -> bool {
-        let Some(flow) = self.flows.end_custom() else { return false };
-        if matches!(self.overlay, Some(Overlay::Custom { .. })) {
-            self.overlay = None;
-        }
-        self.unlock_composer();
-        let rest = self.prompt.composer.text();
-        let text = match (flow.draft.is_empty(), rest.trim().is_empty()) {
-            (true, _) => rest,
-            (false, true) => flow.draft,
-            (false, false) => format!("{}\n\n{rest}", flow.draft),
-        };
-        self.prompt.composer.set_text(&text);
-        true
-    }
-
-    /// Starts the check: the draft key is registered for redaction, then the endpoint's `/models`
-    /// is read in the background. The answer comes back as `UiMsg::CustomFetched`.
-    fn custom_check(&mut self, probe: Probe) {
-        let Some(flow) = self.flows.custom_mut().map(|f| {
-            f.checking = true;
-            f.id
-        }) else {
-            return;
-        };
-        if let Some(key) = probe.credential.as_ref().and_then(|e| e.key.as_deref()) {
-            mu_base::secrets::register_stored(&custom::env_hint(&probe.id), key);
-        }
-        self.notice(&format!("checking {}/models…", probe.base_url));
-        self.host_call(CUSTOM_FETCH, &probe, move |app, r: Result<Fetch, String>| {
-            app.on_custom_fetched(flow, r.unwrap_or_else(Fetch::Failed));
-        });
-    }
-
-    /// Only Save reaches here. The definition and key are written, then the listing is cached.
-    fn custom_save(&mut self, saved: Saved) {
-        self.end_custom_wizard();
-        let editing = saved.editing;
-        self.host_call(CUSTOM_SAVE, &saved, move |app, r: Result<Outcome, String>| match r {
-            Ok(Outcome::Saved) => {
-                app.notice(if editing {
-                    "Endpoint updated; use /switch to try it or /model to save a role."
-                } else {
-                    "Provider configured; use /switch to try it or /model to save a role."
-                });
-                app.custom_written();
-            }
-            Ok(Outcome::Failed { message, written }) => {
-                // A definition saved without its key still counts as configured.
-                app.error(&message);
-                if written {
-                    app.custom_written();
-                }
-            }
-            Err(e) => app.error(&e),
-        });
-    }
-
-    fn custom_written(&mut self) {
-        self.refresh_commands();
-        self.send(Command::RefreshModel);
+        let fx = self.flows.active.custom_cancel();
+        self.run_effects(fx);
     }
 }
 
@@ -318,12 +154,17 @@ impl App {
 mod tests {
     use super::super::keys::tests::{in_local, press, test_providers, transcript_text};
     use super::*;
+    use crate::custom::panel::{Fetch, Probe, Saved};
+    use crate::host::custom::{CUSTOM_ENV, Outcome, custom_provider, model_def};
     use crate::text::line::line_text;
     use crate::widgets::overlay::{LoginTarget, OverlayEvent};
+    use crate::widgets::select::SelectView;
     use crossterm::event::{KeyCode, KeyModifiers};
     use mu_base::config::Configs;
     use mu_base::events::Command;
-    use mu_provider::provider::custom::{AuthMode, CustomModel, CustomProvider};
+    use mu_front::host::credential::KeyChoice;
+    use mu_front::host::endpoint::EndpointDef;
+    use mu_provider::provider::custom::{AuthMode, CustomModel, CustomProvider, Reasoning};
     use mu_provider::provider::endpoint::{GatewaySource, start_fn};
     use mu_testutil::Reply;
     use std::collections::BTreeMap;
@@ -351,15 +192,15 @@ mod tests {
 
     /// The picker's text as drawn.
     fn screen(app: &App) -> String {
-        let Some(sel) = app.overlay.as_ref().and_then(|o| o.select()) else { return String::new() };
-        sel.render(120, 60).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
+        let Some(sel) = app.dialogs.shown.as_ref().and_then(|o| o.select()) else { return String::new() };
+        sel.render(120, 60, &app.keys).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
     }
 
     /// The row at `index` of the screen on show, chosen with the arrow keys. A screen may open with
     /// another row highlighted, so the arrows move until this one is.
     fn choose(app: &mut App, index: usize) {
         for _ in 0..40 {
-            let at = app.overlay.as_ref().and_then(|o| o.select()).and_then(|s| s.highlighted());
+            let at = app.dialogs.shown.as_ref().and_then(|o| o.select()).and_then(|s| s.highlighted());
             if at == Some(index) {
                 break;
             }
@@ -427,7 +268,7 @@ mod tests {
             esc(&mut app); // back to the fields
             choose(&mut app, 5); // Save
             assert!(
-                !app.custom_wizard_active() && app.overlay.is_none(),
+                !app.custom_wizard_active() && app.dialogs.shown.is_none(),
                 "saved, and the panel is done; screen:\n{}\n{}",
                 screen(&app),
                 transcript_text(&app)
@@ -452,7 +293,7 @@ mod tests {
             // The discovered listing is cached, so both pickers show it.
             app.request_models();
             assert!(screen(&app).contains("modal/org/model"), "{}", screen(&app));
-            app.overlay = None;
+            app.dialogs.shown = None;
             app.open_model_roles(Some("default".into()));
             app.on_overlay_event(OverlayEvent::LoadRoleModels);
             assert!(screen(&app).contains("modal/org/model"), "{}", screen(&app));
@@ -468,7 +309,7 @@ mod tests {
 
     /// Nothing was written, and the composer is as it was.
     fn assert_nothing_written(app: &App, draft: &str, name: &str) {
-        assert!(!app.custom_wizard_active() && app.overlay.is_none(), "{name}");
+        assert!(!app.custom_wizard_active() && app.dialogs.shown.is_none(), "{name}");
         assert!(!app.typing(), "{name}: the composer is unlocked");
         assert_eq!(app.prompt.composer.text(), draft, "{name}: the draft is back");
         assert!(!app.services.providers.custom_registry().path().exists(), "{name}: no definition");
@@ -566,7 +407,7 @@ mod tests {
             if let Ok(Some(m)) = tokio::time::timeout(Duration::from_secs(5), ui.recv()).await {
                 app.on_ui(m);
             }
-            assert!(app.overlay.is_none() && !app.custom_wizard_active());
+            assert!(app.dialogs.shown.is_none() && !app.custom_wizard_active());
             assert!(!app.services.providers.custom_registry().path().exists());
         });
     }
@@ -584,10 +425,13 @@ mod tests {
             app.login("custom");
             let new = app.flows.custom_wizard_seq;
             assert_ne!(old, new);
-            app.on_custom_fetched(old, Fetch::Listed(vec![]));
-            app.on_custom_fetched(old, Fetch::Rejected("late".into()));
+            let late = |app: &mut App, f: Fetch| {
+                app.on_flow_reply(FlowTag::owned(old, mu_front::flow::custom::FETCH), Ok(crate::host::encode(&f)));
+            };
+            late(&mut app, Fetch::Listed(vec![]));
+            late(&mut app, Fetch::Rejected("late".into()));
             assert_eq!(app.flows.custom().map(|f| f.id), Some(new), "the new panel survives");
-            assert!(app.overlay.is_some() && !app.custom_typing(), "still at its fields");
+            assert!(app.dialogs.shown.is_some() && !app.custom_typing(), "still at its fields");
             assert!(!app.services.providers.custom_registry().path().exists());
             assert!(!transcript_text(&app).contains("late"));
         });
@@ -705,11 +549,11 @@ mod tests {
             app.request_models();
             // Before any network answer: the row is already listed.
             assert!(
-                matches!(&app.overlay, Some(Overlay::Model { pick, .. }) if pick.values().contains(&"modal/x/b".to_string()))
+                matches!(&app.dialogs.shown, Some(Overlay::Model { pick, .. }) if pick.values().contains(&"modal/x/b".to_string()))
             );
             settle(&mut app, &mut ui, |a| transcript_text(a).contains("gateway models unavailable")).await;
             assert!(screen(&app).contains("modal/x/b"), "a failed refresh keeps the rows");
-            assert!(matches!(&app.overlay, Some(Overlay::Model { .. })));
+            assert!(matches!(&app.dialogs.shown, Some(Overlay::Model { .. })));
         });
     }
 
@@ -723,7 +567,7 @@ mod tests {
         let shown = screen(&app);
         assert!(shown.contains("providers.toml"), "{shown}");
         assert!(shown.contains("fix"), "{shown}");
-        assert!(matches!(&app.overlay, Some(Overlay::Model { .. })), "the picker still opens");
+        assert!(matches!(&app.dialogs.shown, Some(Overlay::Model { .. })), "the picker still opens");
         let rows = app.api_key_rows();
         assert!(rows.iter().any(|(_, t)| *t == LoginTarget::CustomProvider(None)), "the add row needs no valid file");
         assert!(rows.len() >= 2);
@@ -747,9 +591,9 @@ mod tests {
         // A keyless endpoint takes no key: its row says so instead of opening a key flow.
         app.login("lab");
         assert!(transcript_text(&app).contains("takes no key"));
-        assert!(app.overlay.is_none());
+        assert!(app.dialogs.shown.is_none());
         app.login("modal");
-        assert!(matches!(&app.overlay, Some(Overlay::KeyChoice { provider, .. }) if provider == "modal"));
+        assert!(matches!(&app.dialogs.shown, Some(Overlay::KeyChoice { provider, .. }) if provider == "modal"));
     }
 
     #[test]
@@ -788,7 +632,7 @@ mod tests {
             esc(&mut app); // models → fields
             choose(&mut app, 4); // Save
 
-            assert!(!app.custom_wizard_active() && app.overlay.is_none(), "{}", transcript_text(&app));
+            assert!(!app.custom_wizard_active() && app.dialogs.shown.is_none(), "{}", transcript_text(&app));
             assert!(transcript_text(&app).contains("Endpoint updated"), "{}", transcript_text(&app));
             let def = registry.get("modal").unwrap().expect("still there");
             assert_eq!(def.base_url, base, "the address is kept");
@@ -905,7 +749,7 @@ mod tests {
 
             app.login("custom nosuch");
             settle(&mut app, &mut ui, |a| transcript_text(a).contains("no custom endpoint `nosuch`")).await;
-            assert!(app.overlay.is_none());
+            assert!(app.dialogs.shown.is_none());
         });
     }
 
@@ -927,29 +771,46 @@ mod tests {
 
     #[test]
     fn the_panel_types_survive_the_wire() {
-        use mu_provider::auth::store::Entry;
         use mu_provider::model::discovery::CustomRow;
         fn round<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(v: T) {
             let back: T = serde_json::from_value(serde_json::to_value(&v).unwrap()).unwrap();
             assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&v).unwrap());
         }
         let row = CustomRow { id: "m".into(), context_length: Some(8), max_completion_tokens: None };
-        let mut provider = CustomProvider::new("http://127.0.0.1:9");
-        let mut model = CustomModel { context_window: Some(8192), ..Default::default() };
+        let mut model = CustomModel {
+            name: Some("M".into()),
+            images: true,
+            context_window: Some(8192),
+            reasoning: Reasoning::Template,
+            ..Default::default()
+        };
+        model.compat.max_tokens_field = "max_completion_tokens".into();
         model.extra_body = serde_json::from_value(serde_json::json!({"a": {"b": true, "n": 3, "x": 1.5}})).unwrap();
-        provider.models.insert("org/m".into(), model.clone());
-        let provider = provider.validated("modal").unwrap();
-        let wire: CustomProvider = serde_json::from_value(serde_json::to_value(&provider).unwrap()).unwrap();
-        assert_eq!(wire.models["org/m"], model, "a definition's nested switches survive JSON");
+        model.extra_body_on = serde_json::from_value(serde_json::json!({"t": {"think": true}})).unwrap();
+        model.extra_body_off = serde_json::from_value(serde_json::json!({"t": {"think": false}})).unwrap();
+        let provider = EndpointDef {
+            label: "Modal".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            keyless: false,
+            discover: true,
+            models: BTreeMap::from([("org/m".to_string(), model_def(&model))]),
+        };
+        let wire: EndpointDef = serde_json::from_value(serde_json::to_value(&provider).unwrap()).unwrap();
+        assert_eq!(wire, provider);
+        assert_eq!(
+            custom_provider(wire).unwrap().models["org/m"],
+            model,
+            "what the panel does not edit, and nested switches, survive JSON and the opaque map"
+        );
         round(Probe {
             id: "modal".into(),
             base_url: "http://x".into(),
-            credential: Some(Entry::literal("k-1234567890")),
+            credential: Some(KeyChoice::literal("k-1234567890")),
         });
         round(Saved {
             id: "modal".into(),
             provider,
-            entry: Some(Entry::reference("$MODAL_KEY").unwrap()),
+            entry: Some(KeyChoice::Env("MODAL_KEY".into())),
             editing: true,
             key_changed: false,
             listed: Some(vec![row.clone()]),
@@ -1004,7 +865,7 @@ mod tests {
         app.prompt.composer.set_text("kept");
         app.login("custom");
         assert!(app.custom_wizard_active());
-        app.start_key_flow(crate::host::keys::KeyInfo::builtin("anthropic").unwrap(), None, None);
+        app.start_key_flow(crate::host::keys::builtin_info("anthropic").unwrap(), None, None);
         assert!(!app.custom_wizard_active(), "the key flow replaces it");
         assert_eq!(app.prompt.composer.text(), "kept", "the draft comes back");
     }

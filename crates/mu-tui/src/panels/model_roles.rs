@@ -5,7 +5,8 @@ use mu_base::model_config::{RoleMeta, valid_set_name};
 use mu_base::models::{Thinking, split_level};
 use mu_base::roles::{self, RoleView};
 
-use crate::widgets::select::{Item, Select, SelectResult};
+use crate::keymap::Keymap;
+use crate::widgets::select::{Item, Select, SelectResult, SelectView};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RoleEditorAction {
@@ -446,11 +447,11 @@ impl RoleEditor {
         self.open_roles();
     }
 
-    pub fn on_key(&mut self, key: KeyEvent) -> RoleEditorAction {
+    pub fn on_key(&mut self, key: KeyEvent, km: &Keymap) -> RoleEditorAction {
         if key.kind == KeyEventKind::Release {
             return RoleEditorAction::Pending;
         }
-        match self.select.on_key(key) {
+        match self.select.on_term_key(key, km) {
             SelectResult::Cancelled | SelectResult::Back => match self.screen {
                 Screen::Roles => return RoleEditorAction::Close,
                 Screen::Edit => self.cancel_edit(),
@@ -626,7 +627,7 @@ mod tests {
     }
 
     fn press(e: &mut RoleEditor, code: KeyCode) -> RoleEditorAction {
-        e.on_key(KeyEvent::new(code, KeyModifiers::NONE))
+        e.on_key(KeyEvent::new(code, KeyModifiers::NONE), &Keymap::defaults())
     }
 
     fn down(e: &mut RoleEditor, n: usize) {
@@ -644,7 +645,7 @@ mod tests {
     }
 
     fn texts(e: &RoleEditor) -> Vec<String> {
-        let (lines, _) = e.select().render(80, 40);
+        let (lines, _) = e.select().render(80, 40, &Keymap::defaults());
         lines.iter().map(|l| crate::text::line::line_text(l).trim_end().to_string()).collect()
     }
 

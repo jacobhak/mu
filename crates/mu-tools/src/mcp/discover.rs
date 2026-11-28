@@ -3,7 +3,6 @@
 
 use super::config::{Entry, Kind, connection_key, parse_entry};
 use super::store::check_name;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -16,19 +15,7 @@ pub struct Roots {
     pub agent_dir: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Found {
-    /// Human label of the source: `Claude Code`, `omp (profile work)`, `Codex`, ...
-    pub tool: String,
-    pub file: PathBuf,
-    pub name: String,
-    /// Converted to omp's format, with an explicit `type` (`stdio` or `http`).
-    pub entry: Value,
-    /// `stdio` or `http`.
-    pub kind: String,
-    /// What it runs or talks to, safe to display: the command, or `scheme://host` of the url.
-    pub target: String,
-}
+pub use mu_base::mcp::Found;
 
 type Servers = Vec<(String, Value)>;
 

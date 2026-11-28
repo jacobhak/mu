@@ -8,7 +8,6 @@ use super::{Answer, ready};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use mu_common::sealed::{self, Dk, Kind, SealedError, Wrapped};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -18,12 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-pub const STATE_STATUS: &str = "state_status";
-pub const STATE_WRAPPED: &str = "state_wrapped";
-pub const STATE_UNLOCK: &str = "state_unlock";
-pub const STATE_INIT: &str = "state_init";
-pub const STATE_ADD_RECIPIENT: &str = "state_add_recipient";
-pub const STATE_REMOVE_RECIPIENT: &str = "state_remove_recipient";
+pub use mu_front::host::state::{
+    AddArgs, InitArgs, Recipient, RemoveArgs, STATE_ADD_RECIPIENT, STATE_INIT, STATE_REMOVE_RECIPIENT, STATE_STATUS,
+    STATE_UNLOCK, STATE_WRAPPED, StateStatus, UnlockArgs,
+};
 
 /// Wrong keys tolerated per window before `state_unlock` refuses to try.
 const MAX_FAILURES: usize = 5;
@@ -35,49 +32,6 @@ static FAILURES: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
 /// The agent's configuration asks for state encryption (`[agent] state_key` or a key source).
 pub fn set_wanted(wanted: bool) {
     WANTED.store(wanted, Ordering::SeqCst);
-}
-
-/// `enabled`: encryption is on or asked for. `initialised`: a state key exists. `locked`: it exists and
-/// nothing has unlocked it. A client sets one up when `enabled && !initialised`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StateStatus {
-    pub enabled: bool,
-    pub initialised: bool,
-    pub locked: bool,
-    pub kind: Option<Kind>,
-}
-
-impl StateStatus {
-    pub fn needs_init(&self) -> bool {
-        self.enabled && !self.initialised
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct UnlockArgs {
-    pub dk: String,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct InitArgs {
-    pub recipients: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct AddArgs {
-    pub recipient: String,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct RemoveArgs {
-    pub fingerprint: String,
-}
-
-/// A recipient of the state key: its public key and fingerprint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Recipient {
-    pub key: String,
-    pub fingerprint: String,
 }
 
 pub fn status(profile_home: &Path) -> StateStatus {

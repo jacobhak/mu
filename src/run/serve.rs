@@ -337,7 +337,7 @@ impl Server {
         if let AgentEvent::Review { request, .. } = &ev
             && let Some(file) = &request.file
         {
-            mu_tui::host::plans::hand_out(file);
+            self.host.hand_out(file);
         }
         let line = self.catchup.event(ev);
         if let Some(c) = &self.client {

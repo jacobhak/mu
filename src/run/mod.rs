@@ -10,6 +10,7 @@ mod serve;
 pub mod setup;
 mod signals;
 mod state;
+#[cfg(test)]
 mod unlock;
 
 use crate::cli::Cli;
@@ -133,12 +134,6 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
     }
     if let Some(command) = &cli.attach {
         return attach::run(attach::Link::new(command.clone(), cli.state_key.clone()), false);
-    }
-    if Mode::interactive(cli, plan.is_some()) && !agent {
-        let sources = mu_base::config::Configs::load().mu.sessions.sources;
-        if !sources.is_empty() {
-            mu_tui::host::sessions::set_session_sources(sources);
-        }
     }
     // `terminal`: the TUI. `interactive`: someone can answer a question or an approval, here or
     // through a client (the TUI and `mu agent`).
@@ -485,7 +480,8 @@ async fn tui(
     notice_rx: UnboundedReceiver<String>,
 ) -> i32 {
     host.set_interactive();
-    let local = mu_tui::host::local::LocalHost::new(ui.providers.clone(), ui.ctx.clone(), host.clone(), ui.cwd.clone());
+    let local = mu_tui::host::local::LocalHost::new(ui.providers.clone(), ui.ctx.clone(), host.clone(), ui.cwd.clone())
+        .with_session_sources(ui.cfgs.mu.sessions.sources.clone());
     // Loopback: every host call answers later, as a remote host's do.
     let host_for_ui: Rc<dyn mu_tui::host::Host> =
         if mu_base::wire::loopback_on() { Rc::new(mu_tui::host::Deferred(local)) } else { Rc::new(local) };

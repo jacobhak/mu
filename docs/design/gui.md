@@ -53,17 +53,20 @@ Today an agent serves one client (`src/run/serve.rs`: `client: Option<Client>`).
 
 ## Shared crate
 
-Working name `mu-front`. It depends on `mu-base` only, never on `mu-tools` or `mu-provider`, so building `mu-gui` does not compile the agent. The app only ever attaches over the wire, so it never needs `LocalHost`, which stays in mu-tui.
+Working name `mu-front`. Of mu's crates it depends on `mu-base` and `mu-common` only, never on `mu-tools` or `mu-provider`, so building `mu-gui` does not compile the agent. The app only ever attaches over the wire, so it never needs `LocalHost`, which stays in mu-tui.
 
 What moves there for the first milestone:
 
+- **Types the client needs that live in agent-side crates,** moved down to mu-base: `todo` and the chart spec and `tools::summary` from mu-tools (the transcript draws them), `KeyState` from mu-provider, `LiveSession` and `ClientInfo` from mu-session, and the plain data and validators the flows need (MCP, web search, keys, custom endpoints).
 - **The client side of the wire.**
-  - The attach driver, from `src/run/attach.rs`.
+  - The attach driver, from `src/run/attach.rs`, without its terminal prompts; the version it sends becomes a parameter (today `env!("MU_VERSION")`, which only the root crate defines).
+  - Unlocking a sealed agent, `src/run/unlock.rs`, which runs on every attach.
   - `RemoteHost` and the `Host` trait, from `crates/mu-tui/src/host/`.
-  - `host/completion.rs` and `host/models.rs` import UI types; that coupling has to be cut first.
+  - The payload types of the host calls (`host/*`: state, startup, completion, models, sessions, files, plans, cwd, mcp and the sign-in flows). Their handlers stay with `LocalHost`.
+  - `host/completion.rs` and `host/models.rs` import UI types (the builtin command table, `Tier`); that coupling has to be cut first.
   - `ClientAdapter` needs a Tokio runtime. The app runs one on background threads and bridges its channels to GPUI's executor.
-- **The event reducer** (`AgentView::on_event` and `Effect`, `crates/mu-tui/src/app/agent_view.rs`), without its terminal-size argument and its terminal effects (bell, clear screen).
-- **The dialog queue and answer models:** `pickers.rs`, plus the ask and approval state in `widgets/overlay.rs`.
+- **The event reducer** (`AgentView::on_event` and `Effect`, `crates/mu-tui/src/app/agent_view.rs`), without its terminal-size argument and its terminal effects (bell, clear screen); its pty view becomes the shared terminal model.
+- **The dialog queue and answer models:** `pickers.rs`, plus the ask and approval state in `widgets/overlay.rs`, and the state and key handling of `Select` and `Editor` (`widgets/`), which those dialogs are built on.
 - **Semantic transcript blocks.** Today the transcript stores lines already wrapped to the terminal width (`chat/transcript.rs`), and block renderers are functions of `(data, width)` (`chat/blocks.rs`).
   - The new model is width-free: a user prompt, prose as parsed markdown, a tool call, a tool result, a diff, thinking.
   - The TUI lays the blocks out into lines when it commits them; the app lays them out natively and reflows on resize.
@@ -71,8 +74,13 @@ What moves there for the first milestone:
 - **Styles as theme roles.** Spans carry a semantic role (heading, code, added, removed, link, muted, …) plus attributes, instead of crossterm's `ContentStyle`. Each UI resolves roles through the shared palette, so the app can, for example, set prose in a proportional font.
 - **The keymap,** with a neutral key type instead of crossterm's `KeyCode`/`KeyModifiers`.
 - **The composer's actions:** submit, history, steer, completion.
+- **The flows that own input** (`Active` in `app/mod.rs`): `/web` setup, ChatGPT and MCP sign-in, `/mcp add`, API keys and the custom endpoints panel, as state machines that return effects; each UI draws them.
+  - Their host calls change so that a key travels only client to host, in a request, and no reply can carry one; a stored `!command` and other tools' MCP tokens stay on the agent's host.
+- **A terminal model** (today `panels/ptyview.rs`, on vt100), drawn by both UIs: for `bash` with `pty: true`, for programs the UI runs (`$EDITOR`), and for gateway login, which moves to the agent's host.
 
-Process-wide globals (the theme, the keymap, host facts) are passed in explicitly, because the app has several windows and sessions.
+Process-wide globals (the theme, the keymap, host facts in `FACTS`, session sources in `SOURCES`, the plan hand-out list) are passed in explicitly, because the app has several windows and sessions.
+
+The steps are in [gui-plan.md](gui-plan.md).
 
 ## Keyboard
 
@@ -93,8 +101,11 @@ Process-wide globals (the theme, the keymap, host facts) are passed in explicitl
 
 ## Interactive `bash`
 
-- **An embedded terminal is in v1** (the owner's decision): alacritty_terminal in GPUI, as in Zed. A `bash` call with `pty: true` asks the client for a terminal (`WireEvent::PtyOpen`), and the app shows it as a block in the transcript that can take keyboard focus.
-- **Setup never shows a terminal** (the owner's decision). Gateway sign-in runs its program in a hidden pty and shows its prompts as native steps; files are edited in the app or, by an action, in an external GUI editor ([wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft)).
+- **An embedded terminal is in v1** (the owner's decision). A `bash` call with `pty: true` asks the client for a terminal (`WireEvent::PtyOpen`). The app answers as the TUI does and shows the call as a terminal block in the transcript that can take keyboard focus; Esc kills the program, as in the TUI.
+- **One terminal model for both UIs,** in the shared crate (`mu-front`'s `terminal::Terminal`, on vt100). The TUI draws its rows; the app draws its cell grid.
+- **Setup never shows a terminal** (the owner's decision). Files are edited in the app or, by an action, in an external editor ([wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft)).
+- **Gateway sign-in runs on the agent's host.** `omp login` runs in a hidden pty there, and both UIs show its steps natively (the address, a prompt, a result), so it works against a remote agent too.
+- **Programs the UI runs** (`$EDITOR` on the composer, a plan or a memory file, `/open` copies): a GUI editor when `$VISUAL` is set, launched and awaited; otherwise `$EDITOR` in a terminal tile (the TUI hands it its whole terminal as today). `mu take` and `mu --attach` from the jobs view open a native tile in the app instead of a nested TUI.
 
 ## Notifications
 
@@ -117,38 +128,22 @@ Process-wide globals (the theme, the keymap, host facts) are passed in explicitl
 - **Linux:** freedesktop notifications over D-Bus (`notify-rust`), with action buttons where the notification server supports them.
 - **macOS:** plain notifications until a signed bundle exists. Approve and reply from the notification need UNUserNotificationCenter, which only works in a `.app` with a bundle identifier.
 
-## First milestone
+## Build order
 
-One session, end to end:
+There is no milestone split: v1 is the whole app, built in phases that each ship on their own and pass the checks. The steps are in the implementation plan (the phase titles below); [gui-plan.md](gui-plan.md) and [gui-milestone.md](gui-milestone.md) hold the refactor's history and detail.
 
-- start a local `mu agent`, or attach to a running one;
-- a streaming transcript built from semantic blocks;
-- the composer;
-- approvals and asks;
-- keyboard navigation between them.
-
-What it needs first:
-
-- the shared crate, with the client side of the wire, the reducer, dialogs and keymap;
-- semantic blocks and style roles in the TUI;
-- the neutral key type.
-
-It has no agent list, observers, remote agents or setup flows yet; keys and models are set up with the TUI or the CLI, which act on the same agent.
-
-## Order after that (sketch)
-
-1. Observers, roles and attending in the agent (wire bump). A socket for sessions the TUI hosts, and connections listed in the owner record.
-2. The cockpit:
-   - the agent list (local records and session sources);
-   - badges, notifications and the `[notify]` section;
-   - Quit stops the app's agents;
-   - the idle timeout.
-3. Sidebar/tabs and splits; attaching to remote agents through session sources.
-4. The embedded terminal; setup flows and the Settings window ([wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft)); actionable notifications with a signed bundle; the multiplexing contract.
+0. One branch, consistent docs.
+1. The transcript model in mu-front (TUI output unchanged unless marked).
+2. The `mu-gui` crate, toolchain and CI.
+3. One session, end to end.
+4. Window shell and the other views.
+5. Several connections per agent (agent side and wire, one WIRE bump).
+6. Cockpit.
+7. Setup flows and the Settings window.
+8. Packaging and user docs.
 
 ## Open questions
 
 - The exact hello fields for role and attending, and how `Busy`/`take` read in them.
 - How the TUI's take-over question changes once a connection can stay as an observer.
-- The semantic block set: drafted in [gui-blocks.md](gui-blocks.md), with its own open questions.
 - Accessibility: GPUI's screen-reader support (AccessKit) needs deliberate work.

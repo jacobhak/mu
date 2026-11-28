@@ -3,7 +3,8 @@
 
 use crossterm::event::KeyEvent;
 
-use crate::widgets::select::{Item, Select, SelectResult};
+use crate::keymap::Keymap;
+use crate::widgets::select::{Item, Select, SelectResult, SelectView};
 
 /// Something that has a `Select` to draw and type into.
 pub trait HasSelect {
@@ -76,8 +77,8 @@ impl<T> Picker<T> {
 }
 
 impl<T: Clone> Picker<T> {
-    pub fn on_key(&mut self, k: KeyEvent) -> Pick<T> {
-        match self.sel.on_key(k) {
+    pub fn on_key(&mut self, k: KeyEvent, km: &Keymap) -> Pick<T> {
+        match self.sel.on_term_key(k, km) {
             SelectResult::Pending => Pick::Pending,
             SelectResult::Chosen(rows) => Pick::Chosen(rows.first().and_then(|&i| self.values.get(i)).cloned()),
             _ => Pick::Dismissed,
@@ -101,22 +102,23 @@ mod tests {
 
     #[test]
     fn a_choice_returns_the_value_of_its_row() {
+        let km = Keymap::defaults();
         let mut p = picker();
         assert_eq!(p.highlighted(), Some(&10));
-        assert_eq!(p.on_key(key(KeyCode::Down)), Pick::Pending);
+        assert_eq!(p.on_key(key(KeyCode::Down), &km), Pick::Pending);
         assert_eq!(p.highlighted(), Some(&20));
-        assert_eq!(p.on_key(key(KeyCode::Enter)), Pick::Chosen(Some(20)));
+        assert_eq!(p.on_key(key(KeyCode::Enter), &km), Pick::Chosen(Some(20)));
     }
 
     #[test]
     fn escape_dismisses() {
-        assert_eq!(picker().on_key(key(KeyCode::Esc)), Pick::Dismissed);
+        assert_eq!(picker().on_key(key(KeyCode::Esc), &Keymap::defaults()), Pick::Dismissed);
     }
 
     #[test]
     fn a_placeholder_chooses_nothing() {
         let mut p: Picker<u32> = Picker::placeholder(vec![item("Loading…")], |items| Select::new("t", items));
         assert!(p.is_empty());
-        assert_eq!(p.on_key(key(KeyCode::Enter)), Pick::Chosen(None));
+        assert_eq!(p.on_key(key(KeyCode::Enter), &Keymap::defaults()), Pick::Chosen(None));
     }
 }

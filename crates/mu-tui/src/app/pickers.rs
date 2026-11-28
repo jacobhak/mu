@@ -11,7 +11,7 @@ use crate::panels::jobs_panel::{JobsPanel, Want};
 use crate::panels::model_roles::RoleEditor;
 use crate::panels::reply::ReplyPicker;
 use crate::text::markdown;
-use crate::widgets::overlay::{ApproveState, LoginTarget, OverlayEvent};
+use crate::widgets::overlay::{LoginTarget, OverlayEvent};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
 use crossterm::event::KeyEvent;
@@ -22,16 +22,7 @@ use mu_session::session::list::SessionInfo;
 use mu_session::session::owner::Owner;
 use tokio::sync::oneshot;
 
-/// How long ago `t` was, in words for the session picker.
-pub(super) fn ago(t: std::time::SystemTime) -> String {
-    let s = t.elapsed().map_or(0, |d| d.as_secs());
-    match s {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", s / 60),
-        3600..=86399 => format!("{}h ago", s / 3600),
-        _ => format!("{}d ago", s / 86400),
-    }
-}
+pub(super) use mu_front::time::ago;
 
 /// The picker's rows for the host's model list: the label and what is said beside it, and the ids.
 fn model_items(rows: Vec<ModelRow>) -> (Vec<Item>, Vec<String>) {
@@ -71,55 +62,30 @@ impl App {
     /// on screen is not replaced (and its reply is not dropped). One queued dialog per kind,
     /// except asks and reviews, which each keep a reply.
     pub(super) fn open_overlay(&mut self, ov: Overlay) {
-        if !matches!(self.overlay, Some(Overlay::Approve(_) | Overlay::Ask(_) | Overlay::Review { .. })) {
-            self.overlay = Some(ov);
-            return;
-        }
-        let replies = matches!(ov, Overlay::Ask(_) | Overlay::Review { .. });
-        match self.parked.iter_mut().find(|p| !replies && std::mem::discriminant(*p) == std::mem::discriminant(&ov)) {
-            Some(p) => *p = ov,
-            None => self.parked.push_back(ov),
-        }
+        self.dialogs.open(ov);
     }
 
     /// Queues an approval and shows it unless another dialog is up.
     pub(super) fn start_approve(&mut self, request: ApprovalRequest, reply: oneshot::Sender<ApprovalDecision>) {
-        self.approvals.push_back((request, reply));
-        self.open_next_dialog();
+        self.dialogs.start_approve(request, reply);
     }
 
     /// Closes the dialogs whose request is gone (answered on another client, or not asked again after a
     /// reconnect).
     pub(super) fn close_stale_dialogs(&mut self) {
-        if self.overlay.as_ref().is_some_and(Overlay::request_gone) {
-            self.overlay = None;
-        }
-        self.parked.retain(|o| !o.request_gone());
+        self.dialogs.close_stale();
     }
 
     /// Shows the next queued dialog once none is up: a queued picker, ask or review first, then
     /// the oldest approval (those whose turn is over are dropped).
     pub(super) fn open_next_dialog(&mut self) {
-        self.approvals.retain(|(_, reply)| !reply.is_closed());
-        if self.overlay.is_some() {
-            return;
-        }
-        if let Some(ov) = self.parked.pop_front() {
-            self.overlay = Some(ov);
-        } else if let Some((req, reply)) = self.approvals.pop_front() {
-            self.overlay = Some(Overlay::Approve(Box::new(ApproveState::new(req, reply))));
-        }
+        self.dialogs.open_next();
     }
 
     /// An approval on screen gives way to another dialog: it goes back to the front of the queue
     /// unanswered, so it reopens when that dialog closes.
     pub(super) fn set_aside_approval(&mut self) {
-        if matches!(self.overlay, Some(Overlay::Approve(_)))
-            && let Some(Overlay::Approve(st)) = self.overlay.take()
-            && let Some(pending) = st.into_pending()
-        {
-            self.approvals.push_front(pending);
-        }
+        self.dialogs.set_aside_approval();
     }
 
     /// Opens the session picker at once with the rows already known (cached gateway models,
@@ -127,7 +93,8 @@ impl App {
     pub(super) fn request_models(&mut self) {
         self.flows.model_request_seq += 1;
         let request = self.flows.model_request_seq;
-        self.leave_custom_wizard();
+        let fx = self.flows.active.yield_screen();
+        self.run_effects(fx);
         self.open_session_model_picker(request);
         self.fetch_models(request);
     }
@@ -135,7 +102,7 @@ impl App {
     fn request_role_models(&mut self) {
         self.flows.model_request_seq += 1;
         let request = self.flows.model_request_seq;
-        if let Some(Overlay::ModelRoles { st }) = &mut self.overlay {
+        if let Some(Overlay::ModelRoles { st }) = &mut self.dialogs.shown {
             st.begin_models(request);
         } else {
             return;
@@ -162,7 +129,7 @@ impl App {
             }
         };
         let (items, ids) = model_items(r.rows);
-        match &mut self.overlay {
+        match &mut self.dialogs.shown {
             Some(Overlay::ModelRoles { st }) => st.models_loaded(request, items, ids, r.error.as_deref()),
             _ => false,
         }
@@ -185,7 +152,8 @@ impl App {
     /// One source answered: the picker for `request` rebuilds its rows from what the host has now.
     pub(super) fn on_models_refreshed(&mut self, request: u64, diag: Option<String>) {
         self.host_call(models_host::MODEL_ROWS, &(), move |app, r: Result<ModelRows, String>| {
-            let session = matches!(&app.overlay, Some(Overlay::Model { request: active, .. }) if *active == request);
+            let session =
+                matches!(&app.dialogs.shown, Some(Overlay::Model { request: active, .. }) if *active == request);
             if session {
                 app.fill_session_model_picker(request, r);
             } else if !app.fill_role_models(request, r) {
@@ -210,7 +178,7 @@ impl App {
             Ok(r) => r,
             Err(e) => return self.error(&format!("cannot list models: {e}")),
         };
-        let kept = match &self.overlay {
+        let kept = match &self.dialogs.shown {
             Some(Overlay::Model { pick, .. }) => pick.highlighted().cloned(),
             _ => None,
         };
@@ -267,11 +235,11 @@ impl App {
 
     pub(super) fn show_sessions(&mut self, list: Vec<SessionInfo>) {
         // Only fill in a picker that is still the loading one.
-        if !matches!(&self.overlay, Some(Overlay::Session { pick }) if pick.is_empty()) {
+        if !matches!(&self.dialogs.shown, Some(Overlay::Session { pick }) if pick.is_empty()) {
             return;
         }
         if list.is_empty() {
-            self.overlay = None;
+            self.dialogs.shown = None;
             self.notice("no sessions for this directory");
             return;
         }
@@ -330,13 +298,13 @@ impl App {
             })
             .collect();
         let title = if deliver { "Deliver plan" } else { "Parked plans" };
-        self.overlay =
+        self.dialogs.shown =
             Some(Overlay::Plans { pick: Picker::from_rows(rows, |items| Select::new(title, items)), deliver });
     }
 
     /// Opens the reply picker on the newest reply, or says there is none.
     pub(super) fn open_reply(&mut self) {
-        match ReplyPicker::open(&self.agent.tr.replies) {
+        match ReplyPicker::open(self.agent.replies()) {
             Some(st) => self.open_overlay(Overlay::Reply { st: Box::new(st) }),
             None => self.notice("no reply to quote yet"),
         }
@@ -345,7 +313,7 @@ impl App {
     pub(super) fn open_copy_picker(&mut self) {
         let first = |s: &str| s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         let mut rows = Vec::new();
-        for r in self.agent.tr.replies.iter().rev().take(20) {
+        for r in self.agent.replies().iter().rev().take(20) {
             let item = Item {
                 label: format!("Reply: {}", trunc(&first(r), 60)),
                 detail: format!("{} lines", r.lines().count()),
@@ -410,12 +378,12 @@ impl App {
 
     /// Makes the reads the open jobs panel waits for; each reply goes back into the panel.
     pub(super) fn service_panel(&mut self) {
-        let Some(Overlay::Jobs { st }) = &mut self.overlay else { return };
+        let Some(Overlay::Jobs { st }) = &mut self.dialogs.shown else { return };
         for want in st.take_wants() {
             match want {
                 Want::Sessions(args) => {
                     self.host_call(sessions::LIVE_SESSIONS, &args, |app, r: Result<Live, String>| {
-                        if let Some(Overlay::Jobs { st }) = &mut app.overlay {
+                        if let Some(Overlay::Jobs { st }) = &mut app.dialogs.shown {
                             st.on_live(r);
                         }
                         app.service_panel();
@@ -424,7 +392,7 @@ impl App {
                 Want::Tail { target, args } => {
                     let path = args.path.clone();
                     self.host_call(sessions::TAIL_READ, &args, move |app, r: Result<TailDelta, String>| {
-                        if let Some(Overlay::Jobs { st }) = &mut app.overlay {
+                        if let Some(Overlay::Jobs { st }) = &mut app.dialogs.shown {
                             st.on_tail(target, &path, r);
                         }
                     })
@@ -435,7 +403,7 @@ impl App {
 
     /// Says what a panel action did, in the panel when it is open.
     fn panel_status(&mut self, msg: String) {
-        match &mut self.overlay {
+        match &mut self.dialogs.shown {
             Some(Overlay::Jobs { st }) => st.set_status(msg),
             _ => self.notice(&msg),
         }
@@ -454,9 +422,9 @@ impl App {
     }
 
     pub(super) fn overlay_key(&mut self, k: KeyEvent) {
-        let Some(ov) = self.overlay.take() else { return };
-        let (rest, event) = ov.on_key(k);
-        self.overlay = rest;
+        let Some(ov) = self.dialogs.shown.take() else { return };
+        let (rest, event) = ov.on_key(k, &self.keys);
+        self.dialogs.shown = rest;
         if let Some(e) = event {
             self.on_overlay_event(e);
         }
@@ -512,7 +480,7 @@ impl App {
         self.host_call(models_host::ROLE_TABLE, &(), |app, r: Result<RoleTable, String>| {
             match r {
                 Ok(t) => {
-                    if let Some(Overlay::ModelRoles { st }) = &mut app.overlay {
+                    if let Some(Overlay::ModelRoles { st }) = &mut app.dialogs.shown {
                         st.saved(t.set, t.roles);
                     }
                 }
@@ -641,7 +609,7 @@ impl App {
             OverlayEvent::DiffResult { job, result } => {
                 self.host_call(RESULT_DIFF, &result, move |app, r: Result<String, String>| match r {
                     Ok(diff) => {
-                        if let Some(Overlay::Jobs { st }) = &mut app.overlay {
+                        if let Some(Overlay::Jobs { st }) = &mut app.dialogs.shown {
                             st.show_diff(&job, &diff);
                         }
                     }
@@ -652,13 +620,13 @@ impl App {
                 self.host_call(RESULT_APPLY, &result, move |app, r: Result<Applied, String>| {
                     let msg = match r {
                         Ok(a) if a.conflicts.is_empty() => {
-                            if let Some(Overlay::Jobs { st }) = &mut app.overlay {
+                            if let Some(Overlay::Jobs { st }) = &mut app.dialogs.shown {
                                 st.mark_applied(&job);
                             }
                             format!("applied {} files of {job}", a.files)
                         }
                         Ok(a) => {
-                            if let Some(Overlay::Jobs { st }) = &mut app.overlay {
+                            if let Some(Overlay::Jobs { st }) = &mut app.dialogs.shown {
                                 st.mark_applied(&job);
                             }
                             format!("applied {job} with conflicts in {}", a.conflicts.join(", "))
@@ -732,10 +700,14 @@ mod session_tests {
     }
 
     fn panel_text(app: &mut App) -> String {
-        match &mut app.overlay {
-            Some(Overlay::Jobs { st }) => {
-                st.render(120, 20, std::time::SystemTime::now()).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
-            }
+        match &mut app.dialogs.shown {
+            Some(Overlay::Jobs { st }) => st
+                .render(120, 20, std::time::SystemTime::now(), &app.keys)
+                .0
+                .iter()
+                .map(line_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
             _ => String::new(),
         }
     }
@@ -779,14 +751,18 @@ mod session_tests {
             in_local(async {
                 app.open_session_picker();
                 pump(&mut app, &mut rx, |a| transcript_text(a).contains("no sessions for this directory")).await;
-                assert!(app.overlay.is_none(), "{deferred}");
+                assert!(app.dialogs.shown.is_none(), "{deferred}");
             });
             session_file(&mu_common::paths::session_dir(&cwd), "abc", &cwd, "Fix the flaky test", 0.5);
             in_local(async {
                 app.open_session_picker();
-                pump(&mut app, &mut rx, |a| matches!(&a.overlay, Some(Overlay::Session { pick }) if !pick.is_empty()))
-                    .await;
-                let Some(Overlay::Session { pick }) = &app.overlay else { panic!("no picker") };
+                pump(
+                    &mut app,
+                    &mut rx,
+                    |a| matches!(&a.dialogs.shown, Some(Overlay::Session { pick }) if !pick.is_empty()),
+                )
+                .await;
+                let Some(Overlay::Session { pick }) = &app.dialogs.shown else { panic!("no picker") };
                 assert_eq!(pick.values().len(), 1, "{deferred}");
             });
         }

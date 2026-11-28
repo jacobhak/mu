@@ -19,12 +19,8 @@ const SCAN_EVERY: Duration = Duration::from_secs(3);
 /// Passes over a finished child that is not read to the end in one call (each reads up to 1 MiB).
 const CATCH_UP: usize = 16;
 
-/// A subagent this session started, as its jobs list knows it.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Child {
-    pub path: PathBuf,
-    pub running: bool,
-}
+/// A subagent this session started, as its jobs list knows it: its session file and whether it runs.
+pub type Child = (PathBuf, bool);
 
 #[derive(Default)]
 pub struct TreeCost {
@@ -72,7 +68,9 @@ impl TreeCost {
         if self.root.as_deref() != root {
             return true;
         }
-        if children.iter().any(|c| !self.tails.contains_key(&c.path) || (!c.running && !self.settled.contains(&c.path)))
+        if children
+            .iter()
+            .any(|(path, running)| !self.tails.contains_key(path) || (!running && !self.settled.contains(path)))
         {
             return true;
         }
@@ -86,12 +84,12 @@ impl TreeCost {
             let parents = std::mem::take(&mut self.parents);
             *self = Self { root: root.map(Path::to_path_buf), parents, ..Self::default() };
         }
-        let paths: Vec<PathBuf> = children.iter().map(|c| c.path.clone()).collect();
+        let paths: Vec<PathBuf> = children.iter().map(|(p, _)| p.clone()).collect();
         if self.scanned.is_none_or(|t| t.elapsed() >= SCAN_EVERY) || self.scanned_for != paths {
             self.scan(paths);
         }
         let members = self.members(children);
-        let finished: HashSet<&PathBuf> = children.iter().filter(|c| !c.running).map(|c| &c.path).collect();
+        let finished: HashSet<&PathBuf> = children.iter().filter(|(_, running)| !running).map(|(p, _)| p).collect();
         for path in &members {
             if self.settled.contains(path) {
                 continue;
@@ -125,7 +123,7 @@ impl TreeCost {
     fn members(&self, children: &[Child]) -> Vec<PathBuf> {
         let mut ids: HashSet<String> = self.root.iter().map(|r| id_of(r)).collect();
         let mut out: Vec<PathBuf> =
-            children.iter().filter(|c| ids.insert(id_of(&c.path))).map(|c| c.path.clone()).collect();
+            children.iter().filter(|(p, _)| ids.insert(id_of(p))).map(|(p, _)| p.clone()).collect();
         loop {
             let before = out.len();
             for (path, parent) in &self.parents {
@@ -206,7 +204,7 @@ mod tests {
     }
 
     fn child(path: &Path, running: bool) -> Child {
-        Child { path: path.to_path_buf(), running }
+        (path.to_path_buf(), running)
     }
 
     #[test]
