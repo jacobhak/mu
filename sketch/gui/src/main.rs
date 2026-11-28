@@ -47,6 +47,12 @@ fn main() {
         shell::bind_keys(cx);
         menus::set_menus(cx);
         cx.on_action(|_: &menus::UploadFiles, cx| choose_files(cx));
+        views::setup::bind(cx);
+        // The sketch's Settings window alone, when `MU_SKETCH_SETTINGS` names a pane (for screenshots).
+        if views::settings::open_from_env(cx) {
+            cx.activate(true);
+            return;
+        }
         open_window(cx);
         // macOS keeps the app running with no window (the Dock); Linux quits with the last window.
         cx.on_window_closed(|cx, _| {

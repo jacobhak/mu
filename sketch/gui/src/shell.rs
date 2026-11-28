@@ -382,6 +382,7 @@ fn neighbor(rects: &[(usize, R)], from: usize, dir: Dir) -> Option<usize> {
 // ---------------------------------------------------------------- tabs
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[allow(unpredictable_function_pointer_comparisons)]
 pub(crate) enum View {
     Session(SessionId),
     Agents,

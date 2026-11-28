@@ -23,6 +23,8 @@ pub mod reply;
 pub mod request;
 pub mod review;
 pub mod session;
+pub mod settings;
+pub mod setup;
 pub mod transcript;
 
 pub struct ViewCtx<'a> {
@@ -101,6 +103,7 @@ pub fn mono(t: &Theme) -> Div {
 
 /// The Lucide icons bundled in `assets/icons`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // the bundled set, a few not drawn yet
 pub enum Icon {
     Flag,
     Circle,
