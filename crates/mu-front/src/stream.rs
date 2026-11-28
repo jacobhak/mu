@@ -124,7 +124,8 @@ impl Stream {
                 self.thinking_chunk(&text);
             }
         } else {
-            self.out.push(Block::thinking("", Some(start.elapsed().as_secs())));
+            // Hidden: the marker, with the text kept for a block that is expanded later.
+            self.out.push(Block::thinking(text.trim(), Some(start.elapsed().as_secs())));
         }
         self.thinking_shown = false;
     }
@@ -263,10 +264,15 @@ impl Stream {
         self.reveal_chars = 0;
     }
 
-    /// Show or hide thinking. Turning it on commits what is already stable.
-    pub fn toggle_thinking(&mut self) {
-        self.show_thinking = !self.show_thinking;
-        if self.show_thinking {
+    /// Whether thinking is shown as it streams (otherwise it ends as one marker).
+    pub fn show_thinking(&self) -> bool {
+        self.show_thinking
+    }
+
+    /// Show or hide thinking from now on. Showing it commits what is already stable.
+    pub fn set_show_thinking(&mut self, show: bool) {
+        self.show_thinking = show;
+        if show {
             self.commit_stable_thinking();
         }
     }
@@ -352,14 +358,14 @@ mod tests {
         s.queue_reveal(Kind::Thinking, "pondering\n\n".into());
         assert!(s.live_thinking().unwrap().md.is_none());
         s.finish_thinking();
-        assert_eq!(s.take(), [Block::thinking("", Some(0))]);
+        assert_eq!(s.take(), [Block::thinking("pondering", Some(0))], "the marker keeps its text");
     }
 
     #[test]
     fn showing_thinking_commits_what_is_already_stable() {
         let mut s = Stream::new(false, false);
         s.queue_reveal(Kind::Thinking, "a\n\nb\n".into());
-        s.toggle_thinking();
+        s.set_show_thinking(true);
         assert_eq!(s.take(), [Block::thinking("a", None)]);
     }
 }

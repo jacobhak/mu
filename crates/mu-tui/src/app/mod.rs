@@ -544,7 +544,7 @@ impl App {
         vp.extend(self.queue_bar(w));
         vp.extend(self.schedule_bar(w));
         let mut env = status::StatusEnv::new(&self.cwd, self.host.info());
-        env.expanded = self.agent.expanded;
+        env.expanded = self.agent.default_fold.expanded();
         env.turn_elapsed = self.agent.turn_started.map(|t| t.elapsed());
         env.jobs = status::JobCounts::of(&self.agent.jobs);
         env.subagent_cost = self.agent.subagent_cost;

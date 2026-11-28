@@ -101,7 +101,8 @@ impl Agent {
     }
 
     pub(super) fn toggle_thinking(&mut self, w: usize) {
-        self.view.toggle_thinking();
+        let show = !self.view.thinking_default();
+        self.view.set_thinking_default(show);
         self.lay_out(w);
     }
 
@@ -141,8 +142,9 @@ impl Agent {
             let now = SystemTime::now();
             let cost = j.session.as_ref().and_then(|p| v.child_costs.get(p)).copied();
             let focused = (v.job_focus.as_deref() == Some(j.name.as_str())).then_some(km);
-            out.extend(blocks::job_live(j, now, spin, cost, !v.expanded, focused, w));
-            if v.expanded {
+            let expanded = v.default_fold.expanded();
+            out.extend(blocks::job_live(j, now, spin, cost, !expanded, focused, w));
+            if expanded {
                 out.extend(blocks::job_details(j, now, v.job_out.get(&j.name).map(String::as_str), w));
             }
         }
@@ -360,6 +362,7 @@ mod tests {
     use crate::text::line::line_text;
     use mu_base::events::{JobKind, StatusSnapshot};
     use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
+    use mu_front::block::Fold;
     use serde_json::json;
     use std::time::Duration;
     use tokio::sync::oneshot;
@@ -477,7 +480,7 @@ mod tests {
         a.on_event(AgentEvent::JobOutput { id: "b1".into(), tail: "compiling\n".into() }, W);
         let rows = |a: &Agent| a.live_lines(80, ' ', &Keymap::defaults()).0.len();
         let collapsed = rows(&a);
-        a.expanded = true;
+        a.set_default_fold(Fold::Expanded);
         assert!(rows(&a) > collapsed);
         assert!(live(&a).contains("compiling"));
     }

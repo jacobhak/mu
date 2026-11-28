@@ -640,7 +640,8 @@ pub fn thinking_done(secs: u64) -> Line {
 /// Thinking text as muted italic markdown with a one-column gutter, then the marker when `secs` is known.
 pub fn thinking(md: &Markdown, secs: Option<u64>, cx: &LayoutCx) -> Vec<Line> {
     let mut out = Vec::new();
-    if !md.src.trim().is_empty() {
+    // A finished thinking block (it has its time) shows only the marker until it is expanded.
+    if !md.src.trim().is_empty() && (secs.is_none() || cx.expanded) {
         out = md
             .render(&LayoutCx { width: cx.width.saturating_sub(2), ..*cx }, false)
             .into_iter()

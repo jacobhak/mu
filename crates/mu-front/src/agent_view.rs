@@ -168,7 +168,8 @@ pub struct AgentView {
     /// A retry wait long enough to count down in the viewport: its end and the attempt that failed.
     pub retry_wait: Option<(Instant, u32, u32)>,
     pub turn_started: Option<Instant>,
-    pub expanded: bool,
+    /// The fold of blocks opened from now on (Ctrl+O); each block folds on its own after that.
+    pub default_fold: Fold,
     pub queued: QueueState,
     /// The last turn was aborted: input it leaves queued goes back to the composer without a notice.
     pub turn_aborted: bool,
@@ -221,7 +222,7 @@ impl AgentView {
             compacting: false,
             retry_wait: None,
             turn_started: None,
-            expanded: false,
+            default_fold: Fold::Folded,
             queued: QueueState::default(),
             turn_aborted: false,
             bell: WokenBell::default(),
@@ -292,7 +293,7 @@ impl AgentView {
     /// Keeps what a commit holds as a closed entry. Spacing is not an entry.
     fn retain(&mut self, c: &Commit) {
         let (block, fold) = match c {
-            Commit::Block(b) => (b.clone(), Fold::default()),
+            Commit::Block(b) => (b.clone(), Fold::Folded),
             Commit::Tool { blocks, expanded } => (Block::Tools(blocks.clone()), Fold::from(*expanded)),
             Commit::Job { block, expanded } => (Block::Job(block.clone()), Fold::from(*expanded)),
         };
@@ -341,10 +342,48 @@ impl AgentView {
         self.drain();
     }
 
-    /// Ctrl+T: show or hide thinking. Turning it on commits what is already stable.
-    pub fn toggle_thinking(&mut self) {
-        self.stream.toggle_thinking();
+    /// Whether thinking is shown as it streams.
+    pub fn thinking_default(&self) -> bool {
+        self.stream.show_thinking()
+    }
+
+    /// Ctrl+T: show or hide thinking. Showing it commits what is already stable, and every
+    /// finished thinking block follows (expanded when shown, a marker when hidden).
+    pub fn set_thinking_default(&mut self, show: bool) {
+        self.stream.set_show_thinking(show);
         self.drain();
+        let fold = Fold::from(show);
+        for i in 0..self.entries.len() {
+            if matches!(self.entries[i].block, Block::Thinking { secs: Some(_), .. }) {
+                self.refold(i, fold);
+            }
+        }
+    }
+
+    /// Ctrl+O: the default fold and the fold of every block that has one.
+    pub fn set_default_fold(&mut self, f: Fold) {
+        self.default_fold = f;
+        for i in 0..self.entries.len() {
+            if matches!(self.entries[i].block, Block::Tools(_) | Block::Tool(_) | Block::Job(_)) {
+                self.refold(i, f);
+            }
+        }
+    }
+
+    /// Folds or expands one block.
+    pub fn set_fold(&mut self, id: BlockId, f: Fold) {
+        if let Some(i) = self.entries.iter().position(|e| e.id == id) {
+            self.refold(i, f);
+        }
+    }
+
+    fn refold(&mut self, i: usize, f: Fold) {
+        let e = &mut self.entries[i];
+        if e.fold != f {
+            e.fold = f;
+            e.generation += 1;
+            self.changes.push(Change::Changed(e.id));
+        }
     }
 
     /// Applies one agent event.
@@ -511,7 +550,7 @@ impl AgentView {
                                 let out = self.job_out.get(&r.name).map(String::as_str);
                                 Commit::Job {
                                     block: JobBlock::bash_result(r, out, SystemTime::now()),
-                                    expanded: self.expanded,
+                                    expanded: self.default_fold.expanded(),
                                 }
                             }
                             JobKind::Subagent => Commit::Block(Block::Job(JobBlock::row(r, SystemTime::now(), None))),
@@ -628,7 +667,8 @@ impl AgentView {
         if let Some(mu_base::tool::ToolMeta::File(f)) = &output.meta {
             note_recent(&mut self.recent_files, &f.path);
         }
-        self.commit(Commit::Tool { blocks: ToolBlock::result(name, args, output), expanded: self.expanded });
+        let expanded = self.default_fold.expanded();
+        self.commit(Commit::Tool { blocks: ToolBlock::result(name, args, output), expanded });
     }
 }
 
@@ -702,6 +742,47 @@ mod tests {
         assert!(v.entries().is_empty());
         v.on_event(AgentEvent::Notice("again".into()));
         assert_eq!(v.entries()[0].id, BlockId(0));
+    }
+
+    #[test]
+    fn a_block_folds_on_its_own_and_the_default_refolds_every_block() {
+        let mut v = view();
+        v.on_event(AgentEvent::ToolStart { id: "t1".into(), name: "bash".into(), args: json!({"command": "ls"}) });
+        v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: output("ok") });
+        v.on_event(AgentEvent::ToolStart { id: "t2".into(), name: "bash".into(), args: json!({"command": "ls"}) });
+        v.on_event(AgentEvent::ToolEnd { id: "t2".into(), name: "bash".into(), output: output("ok") });
+        v.take_changes();
+        let (a, b) = (v.entries()[0].id, v.entries()[1].id);
+        assert_eq!(v.entries()[a.0 as usize].fold, Fold::Folded);
+        v.set_fold(a, Fold::Expanded);
+        assert_eq!(v.take_changes(), [Change::Changed(a)]);
+        assert_eq!((v.entries()[0].fold, v.entries()[1].fold), (Fold::Expanded, Fold::Folded));
+        assert_eq!(v.entries()[0].generation, 1);
+        v.set_fold(a, Fold::Expanded);
+        assert!(v.take_changes().is_empty(), "no change, no event");
+        v.set_default_fold(Fold::Expanded);
+        assert_eq!(v.take_changes(), [Change::Changed(b)]);
+        v.on_event(AgentEvent::ToolStart { id: "t3".into(), name: "bash".into(), args: json!({"command": "ls"}) });
+        v.on_event(AgentEvent::ToolEnd { id: "t3".into(), name: "bash".into(), output: output("ok") });
+        assert_eq!(v.entries()[2].fold, Fold::Expanded, "a block opened later takes the default");
+    }
+
+    #[test]
+    fn hidden_thinking_is_a_marker_until_it_is_expanded() {
+        let mut v = AgentView::new(false, false);
+        v.on_event(AgentEvent::Thinking("pondering\n".into()));
+        v.on_event(AgentEvent::TurnEnd { aborted: false });
+        let id = v.entries()[0].id;
+        let rows = |v: &AgentView| {
+            static SYNTAX: LazyLock<Syntax> = LazyLock::new(Syntax::new);
+            let e = &v.entries()[0];
+            let cx = LayoutCx::new(80, &SYNTAX).expanded(e.fold.expanded());
+            e.block.layout(&cx).iter().map(|l| line_text(l)).collect::<Vec<_>>().join("\n")
+        };
+        assert!(!rows(&v).contains("pondering") && rows(&v).contains("Thought for"));
+        v.set_thinking_default(true);
+        assert_eq!(v.take_changes().last(), Some(&Change::Changed(id)));
+        assert!(rows(&v).contains("pondering"));
     }
 
     #[test]

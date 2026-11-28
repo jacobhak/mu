@@ -14,6 +14,7 @@ use crate::widgets::overlay::{KeyOption, LoginTarget, McpPick};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use mu_front::block::Fold;
 use mu_front::flow::key as keyflow;
 use mu_provider::auth::chatgpt::PROVIDER_ID;
 
@@ -266,7 +267,10 @@ impl App {
                 let w = self.width();
                 self.agent.toggle_thinking(w);
             }
-            Action::ToggleExpanded => self.agent.expanded = !self.agent.expanded,
+            Action::ToggleExpanded => {
+                let f = Fold::from(!self.agent.default_fold.expanded());
+                self.agent.set_default_fold(f);
+            }
             Action::ModelPicker => self.model_cmd(""),
             Action::EditExternal => self.edit_external(),
             Action::PasteImage => {
