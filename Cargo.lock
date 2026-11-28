@@ -4463,6 +4463,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mu-front"
+version = "0.1.0"
+dependencies = [
+ "mu-base",
+ "mu-common",
+]
+
+[[package]]
 name = "mu-gateway"
 version = "0.1.0"
 dependencies = [

@@ -19,10 +19,11 @@ else
 fi
 # Plain cargo, no wrappers or env overrides: every build here, in CI and in offloaded jobs is the same build,
 # so artifacts made by one are reused by the others. Lint levels live in [workspace.lints] in Cargo.toml.
+scripts/check-front-deps.sh
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 # The terminal UI's tests again with every command and event sent through the wire form (see mu_base::wire).
-MU_WIRE_LOOPBACK=1 cargo test -p mu-tui --lib --locked
+MU_WIRE_LOOPBACK=1 cargo test -p mu-tui -p mu-front --lib --locked
 scripts/build-mcp-http.sh test
 # Skipped with a note when jq is missing; MU_REQUIRE_JQ=1 makes that a failure.
 if command -v jq > /dev/null 2>&1; then
