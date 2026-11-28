@@ -132,7 +132,8 @@ pub fn output_tile(c: &ViewCtx) -> AnyElement {
     .into_any_element()
 }
 
-/// The picture open from a thumbnail: the full image, with its label and size under it.
+/// The picture open from a thumbnail, as Quick Look shows one (the owner's choice): a title bar with the close button
+/// leading and the label and size centred, then the picture edge to edge.
 pub fn picture(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     let pic = c.s().blocks.iter().find_map(|b| match b {
@@ -140,17 +141,38 @@ pub fn picture(c: &ViewCtx) -> AnyElement {
         _ => None,
     });
     let Some(p) = pic else { return div().into_any_element() };
+    let close = div()
+        .absolute()
+        .left(px(metrics::GRID))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(metrics::CONTROL_H))
+        .child(icon(Icon::X, ty::BODY, t.secondary));
+    let title = div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::ROW_H))
+        .child(close)
+        .child(ui(t).font_weight(ty::BODY.emphasized).child(p.label))
+        .child(small(t).child(p.size));
+    // The popover wraps the picture at its own size (capped by the jump panel's), so no empty band frames it.
     popover(t)
-        .w(px(metrics::FLOAT_W))
-        .child(img(p.file).w_full().h(px(metrics::FLOAT_H)).object_fit(ObjectFit::Contain))
+        .p(px(0.))
+        .overflow_hidden()
+        .child(title)
+        .child(separator(t))
+        // The popover's own bottom corners: GPUI clips children to a rectangle, so the picture rounds itself.
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(metrics::GRID))
-                .pt(px(metrics::GRID))
-                .child(ui(t).child(p.label))
-                .child(small(t).child(p.size)),
+            img(p.file)
+                .max_w(px(metrics::FLOAT_W))
+                .max_h(px(metrics::FLOAT_H))
+                .object_fit(ObjectFit::Contain)
+                .rounded_b(px(metrics::concentric(metrics::RADIUS, metrics::GRID))),
         )
         .into_any_element()
 }

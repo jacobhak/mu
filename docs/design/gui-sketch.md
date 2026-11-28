@@ -160,7 +160,6 @@ What the sketch draws past `b3da1ef` where no decision or accepted default fixed
 - **The composer while the terminal takes the keys** stays at full strength; the decision recedes it only for a waiting request.
 - **Tab flags for connection states:** only Busy and Locked count as needing you; reconnecting, exited, detached and take control show no flag.
 - **The observer mark's place** in the header, between the title and the host.
-- **The picture popover** has no title, close control or Esc hint.
 - **A retried turn's error** ("provider: 529") shows in the transcript while the retry runs; the decision keeps a failed turn out of it.
 - **Saving a layout under an existing name:** the picker filters by the typed name; what Enter does on a match is not decided.
 - **Tool facts in the transcript** ("3 matches", "Thought for 14s", subagent counts) stay in tertiary; the owner's decision moved key hints and ages to secondary.

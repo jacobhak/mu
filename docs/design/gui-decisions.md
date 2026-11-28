@@ -120,6 +120,7 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 ### Transcript, cursor and folding
 - **A foldable block shows a leading chevron** in place of its icon while the pointer or the transcript cursor is on it. (S)
 - **Images are thumbnails** with their label and size; clicking opens the full picture. (S)
+- **The open picture looks like Quick Look:** a title bar with the close button and the name and size, then the picture edge to edge, the panel wrapping the picture. (S)
 - **The transcript cursor is drawn like selected text,** with marks in a quieter tint and a thin accent bar in the margin. (S)
 
 ### Controls and panels
