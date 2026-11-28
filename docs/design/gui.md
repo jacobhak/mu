@@ -130,7 +130,7 @@ The steps are in [gui-plan.md](gui-plan.md).
 
 ## Build order
 
-There is no milestone split: v1 is the whole app, built in phases that each ship on their own and pass the checks. The steps are in the implementation plan (the phase titles below); [gui-plan.md](gui-plan.md) and [gui-milestone.md](gui-milestone.md) hold the refactor's history and detail.
+There is no milestone split: v1 is the whole app, built in phases that each ship on their own and pass the checks. The steps are in the [implementation plan](gui-implementation-plan.md) (the phase titles below); [gui-plan.md](gui-plan.md) and [gui-milestone.md](gui-milestone.md) hold the refactor's history and detail.
 
 0. One branch, consistent docs.
 1. The transcript model in mu-front (TUI output unchanged unless marked).

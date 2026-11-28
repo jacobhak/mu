@@ -1,0 +1,429 @@
+# Desktop app v1: implementation plan
+
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: step 1 done (retained entries and the change log; a finished tool call is one `Block::Tools` entry until step 5 types it). Next: Phase 1 step 2.
+
+## Context
+
+The owner asked for an implementation plan for the GUI. They do not want an inconsistent "milestone 1" slice: most of the UI is sketched and the mu-front refactor is built. So this plan covers the whole v1 desktop app (`mu-gui`) as the design docs describe it, in ordered phases. Each phase ships on its own and passes the checks.
+
+Sources, in order of precedence:
+1. `docs/design/gui-decisions.md`, plus the owner decisions recorded under Assumptions.
+2. `gui-blocks.md`, `gui-wireframes.md`, `gui.md`, `gui-sketch.md` (and its "Engineering defaults for the rest").
+3. `gui-plan.md` and `gui-milestone.md` (pushed).
+4. The code.
+
+The look comes from the sketch (`sketch/gui/`), which is kept as the visual reference and is never deleted.
+
+**Branch state at planning time.** `docs/gui-design` has diverged from base `5a42602`:
+- `origin/docs/gui-design` (`3b5fac3`, 56 commits): the mu-front refactor, plus `gui-plan.md` and `gui-milestone.md`.
+- The worktree `/Users/jacobhakansson/code/private/mu-gui-design` (`e30288c`, 36 commits, not pushed): `gui-blocks.md`, `gui-sketch-audit.md`, the owner's decisions, wireframes §7 and the reworked sketch.
+
+All code paths below are at `3b5fac3`. Line numbers are hints only.
+
+## Approach
+
+Rules for every phase:
+- Work in the worktree `/Users/jacobhakansson/code/private/mu-gui-design`.
+- Builds and checks run locally for this plan (the owner's exception to AGENTS.md's offload rule): plain `scripts/ci-checks.sh`, `scripts/gui-checks.sh` and `cargo`.
+- Each step is one commit and passes `scripts/ci-checks.sh`. From Phase 2 on, it also passes `scripts/gui-checks.sh`.
+- The TUI's output must not change, except where a step is marked **[TUI change]**.
+- Every `WireCommand`/`WireEvent`/`AgentEvent` shape change bumps `WIRE` in `crates/mu-base/src/wire.rs`, adds a line to its doc comment, and updates the wire row of `docs/remote-contracts.md`.
+
+### Phase 0: one branch, consistent docs
+
+1. **Merge.** In the worktree: `git fetch origin && git merge origin/docs/gui-design`.
+   - The one textual conflict is `docs/design/gui.md`. Resolve it with the merged text below, then apply step 2.
+   - `git merge-tree --write-tree docs/gui-design origin/docs/gui-design` showed only that file in conflict. If the merge reports more files, keep both sides' content for docs; for code, take the origin side.
+   - Push.
+2. **Fix the design docs so they agree** (docs only, one commit):
+   - **`gui.md`:**
+     - "Process model": no tray. Cmd+Q ends the app and stops the agents it started, with the Cancel / Leave Running / Stop Agents and Quit alert. Closing the last window keeps the app on macOS and quits it on Linux.
+     - "Shared crate": keep origin's mu-base + mu-common dependency text.
+     - "Interactive `bash`":
+       - the terminal is in v1;
+       - one vt100 model in mu-front for both UIs (drop "alacritty_terminal");
+       - setup never shows a terminal;
+       - gateway sign-in runs `omp login` in a hidden pty **on the agent's host** and shows native steps in both UIs;
+       - programs the UI runs follow Phase 4 step 6 (GUI `$VISUAL` launched and awaited, else `$EDITOR` in a terminal tile);
+       - `mu take`/`mu --attach` from the jobs view open a native tile.
+     - Replace "First milestone" and "Order after that" with one line pointing at this plan's phase order, copied into a new section `## Build order` (the phase titles below).
+     - "Open questions": drop the block-set bullet. gui-blocks.md is reconciled in step 3.
+   - **`gui-milestone.md`:**
+     - delete the "Gateway login on the agent's host" terminal-block text and replace it with the native-steps version above;
+     - delete the "Programs in an app terminal tile" item and point to gui.md;
+     - set the status line to "folded into gui.md's build order".
+   - **`gui-blocks.md`:**
+     - Replace §8 "Migration" with a pointer to Phase 1 of this plan's order (copy the step titles).
+     - Replace stale pre-refactor `file:line` references with `path::symbol` at the new homes: `crates/mu-front/src/agent_view.rs`, `stream.rs`, `block/{mod,layout,parts}.rs`, `text/{markdown,doc,diffview,highlight}.rs`, `palette.rs`, `bell.rs`, `recent.rs`, `terminal.rs`.
+     - §1.2 `Pty` notes and §5.4 `Pty`: the screen state is mu-front's `terminal::Terminal` for both UIs.
+     - §1.2 `Todo` notes: the TUI keeps printing the todo card to scrollback and the HUD, as today (`crates/mu-tui/src/chat/blocks.rs:586` on main).
+     - Add the decision "the TUI prints one `image N (mime, size)` line per prompt image".
+   - **`gui-wireframes.md`:**
+     - §7c "Gateway" "Runs" and "Steps": the hidden pty runs on the agent's host and the steps are pushed to the client.
+     - §7d: drop the passphrase bullets. The passphrase has no echo, as §7c says.
+   - **`gui-sketch.md`:** the `gpui-component` line under "Decided" now reads "gpui-component 0.11 on gpui-pre (Phase 2 spike)".
+   - **`gui-decisions.md`:** add only the owner decisions under Assumptions, items 1–4, tagged (S). Nothing else.
+
+### Phase 1: the transcript model in mu-front (TUI output unchanged unless marked)
+
+The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`). The app needs retained, identified, foldable blocks. Each step keeps `take_commits()` for the TUI until step 1.4, and lists the existing tests that must stay green.
+
+1. **Retained entries and ids.** In `crates/mu-front/src/block/mod.rs`, add:
+   - `pub struct BlockId(pub u64)` (serde);
+   - `pub enum Origin { Agent, Client }`;
+   - `pub enum State { Open, Closed }`;
+   - `pub enum Key { Call(String), Job(String), Request(u64) }`;
+   - `pub struct Entry { pub id: BlockId, pub origin: Origin, pub state: State, pub key: Option<Key>, pub fold: Fold, pub block: Block, pub generation: u64 }`.
+
+   In `agent_view.rs`, add:
+   - `entries: Vec<Entry>` (closed entries stay);
+   - `next_id` (reset by `Replay(true)`);
+   - `changes: Vec<Change>` with `pub enum Change { Opened(BlockId), Changed(BlockId), Closed(BlockId), Reset, Requests, Session }`;
+   - `pub fn take_changes(&mut self) -> Vec<Change>`;
+   - `pub fn entries(&self) -> &[Entry]`.
+
+   Every place that pushes a `Commit::Block`/`Tool`/`Job` also records the entry and a `Closed` change.
+
+   New tests: `a_closed_block_is_retained_and_ids_restart_on_replay`, `changes_come_in_commit_order`.
+2. **Spacing leaves the reducer.**
+   - First add a test that pins the `Commit::Blank`/`Gap`/`ThinkingGap` sequence for the golden event script (`crates/mu-front/src/golden.rs`).
+   - Then remove those pushes from the `agent_view.rs` UserPrompt arm and `commit_tool_result`, and from `stream.rs` (`commit_text`, `end_block`, `finish_thinking`).
+   - `crates/mu-tui/src/app/agent.rs::lay_out` inserts the same blank rows by kind.
+   - Guard: `crates/mu-tui/src/app/transcript_golden.rs` unchanged.
+3. **Per-block fold.**
+   - Add `pub enum Fold { Folded, Expanded }` and `AgentView.default_fold: Fold`, replacing `expanded: bool`.
+   - Add `pub fn set_default_fold(&mut self, f: Fold)`: sets the default and refolds every entry. The TUI only re-lays-out entries not yet printed.
+   - Add `pub fn set_fold(&mut self, id: BlockId, f: Fold)`, which emits `Changed`.
+   - `Commit::Tool{expanded}` and `Commit::Job{expanded}` take their fold from the entry. Thinking visibility (`Stream::toggle_thinking`) becomes `set_thinking_default(bool)`, which refolds the `Thinking` entries.
+   - `crates/mu-tui/src/app/keys.rs`: Ctrl+O calls `set_default_fold`, Ctrl+T calls `set_thinking_default`.
+   - Guards: `block/layout.rs::a_bash_card_keeps_the_last_ten_lines_unless_expanded`, `chat/blocks.rs::bash_box_tails_and_footer`.
+4. **Open call blocks with whole live output.**
+   - Replace `AgentView.tools`/`calls` with entries keyed `Key::Call(id)` in state Open. Their block is `Block::Tool(ToolBlock::Streaming|Running|Pty)`.
+   - Live output goes in `LiveOutput { lines: VecDeque<String>, partial: String }`, capped at `LIVE_CAP: usize = 2000` lines in mu-front.
+   - `ToolEnd` replaces the block with the result blocks and closes it.
+   - The TUI's `live_lines` lays out open entries and keeps showing the last `TAIL_MAX` lines. The TUI switches from `take_commits()` to `take_changes()` + `entries()` here, and `take_commits` is deleted.
+   - Guards: `agent_view.rs::a_tool_runs_from_start_through_output_to_end`, `a_streaming_call_is_dropped_when_its_tool_starts`, and the `app/agent.rs` live-line tests.
+5. **Typed tools.**
+   - `crates/mu-base/src/events.rs`: `builtin: bool` (`#[serde(default)]`) on `ToolCallStart` and `ToolStart`. Set it where mu-agent emits them, from mu-tools' built-in table (`grep -rn "ToolCallStart {" crates/mu-agent` finds the sites). WIRE bump.
+   - New `crates/mu-front/src/block/kind.rs`:
+     - `pub enum ToolKind { Read{path, lines, image}, Write{path, plan, lines, diff}, Edit{path, diff, adds, dels}, Bash{command, output, exit, wall, background}, Grep{pattern, n}, Glob{pattern, n}, Todo{phases}, Ask{questions, answers}, Chart(Chart), Review{body, needs_fixes}, Task{text}, Other{name, text, target} }`;
+     - `ToolKind::from_call(name, builtin, &args)` and `from_result(self, &ToolOutput)`.
+     - `ToolBlock::result` becomes a wrapper over it.
+   - Migrate one tool per commit in this order: bash, write+edit, read, grep+glob, todo, ask, chart, review, task, Other.
+   - Guards: `block/mod.rs::what_a_tool_shows_under_its_header`, `an_answered_ask_pairs_each_question_with_its_answer`, `chat/blocks.rs::todo_result_is_a_checklist`, `chart_result_is_a_card_drawn_at_the_width_and_capped`.
+6. **`ToolMeta` facts.**
+   - `crates/mu-base/src/tool.rs::ToolMeta` gains `Read{lines, image: Option<ImageMeta{mime, bytes}>}`, `Search{what, n}`, `Review{needs_fixes}`, `Ask{answers}`. The matching mu-tools tools set them.
+   - `ToolKind::from_result` prefers meta and falls back to today's text parses (`image_of`, `ask_of`, `answer_blocks`) for old sessions.
+   - New test: `an_old_text_only_result_still_classifies`.
+7. **Images end to end.**
+   - **7a:**
+     - `AgentEvent::UserPrompt{text, images: Vec<Image>, command: Option<String>}` (serde defaults).
+     - Remove `#[serde(skip)]` from `ToolOutput.images`.
+     - `wire.rs::event_inputs` inlines images on `UserPrompt` and `ToolEnd`, and `keep()`s them on receipt.
+     - `message.rs::history_events` emits images and `command`; `ToolOutput::from_stored` reads stored images.
+     - Catch-up sends the running turn's images in full and older ones as metadata (`Image` with an empty `data` and `mime` and `bytes` set).
+     - WIRE bump.
+     - Extend `wire.rs::an_image_attached_on_one_side_is_readable_on_the_other`.
+   - **7b:**
+     - `Block::UserPrompt{text, images: Vec<ImageRef>, command}`, with `ImageRef{mime, bytes: u64, data: String}` where `data` is a blob ref or empty.
+     - `ToolBlock::Read` and `Image` carry `images`.
+     - `Effect::ImageBytes{block: BlockId, index: usize}`; the UI answers by calling host call `image_bytes`, added in `crates/mu-front/src/host/` and served by `LocalHost` from `mu_base::image::resolve`. The result comes back through `AgentView::local_image(block, index, data)`.
+     - **[TUI change]:** one `image N (mime, size)` line per prompt image.
+     - New test: `an_image_is_one_line_per_image`.
+8. **Answered.**
+   - `WireEvent::Answered{id: u64, approval: bool, summary: String, host: String, answer: String}` and `AgentEvent::Answered{..}` (the in-process mirror).
+   - Emit it in `src/run/serve.rs::Server::on_line` when a `WireCommand` (Answer, Approval, Decided, WebSetupDone) resolves a parked id. Take `summary` and `approval` from `Catchup::waiting()`, and `host` from the answering connection's hello. Also emit it in-process when the local TUI answers.
+   - `catchup.rs` logs it in the turn log.
+   - Add `Block::Answered`. **[TUI change]:** both UIs print the wireframes-3a line `answered on <host>: <answer>` for every answer.
+   - WIRE bump.
+   - Guards: `wire.rs::each_reply_reaches_the_parked_handle`, `catchup.rs::a_client_that_attaches_mid_turn…` (extended); assert the line in `app/agent.rs::an_approval_opens_and_y_enter_allows_once`.
+9. **Structured notices.**
+   - **9a:**
+     - `AgentEvent::Woken{jobs: bool, notify: bool}` (WIRE bump).
+     - New blocks: `Block::Woken` (empty TUI layout), `Block::Retry{attempt, max, reason, delay, until}`, `Block::Compaction(Running|Done{before, after})`, `Block::ParkedPlan{id, path}`, `Block::Error{text}`.
+     - TUI layouts reproduce today's text.
+     - Guards: `agent_view.rs::errors_and_retries_are_printed`, `compaction_is_reported_and_ends`, `delivered_jobs_are_announced`, `a_woken_turn_does_not_ring_when_it_ends`.
+   - **9b:** `AgentView::local(block)` makes `Origin::Client` entries, and `Replay(true)` drops them. `crates/mu-tui/src/app/mod.rs::notice/error` route through it, with signatures unchanged. Guard: `app/agent.rs::a_replay_start_drops_what_was_committed_before`.
+10. **Jobs.**
+    - `SubagentStatus` gains `call: Option<String>` and `result_line: Option<String>` (WIRE bump).
+    - `JobBlock::Row` gains `key`, `call`, and `cost: CostState` (`Pending | Known(f64) | Unknown`).
+    - The job end time is stored when the finish is seen (agent `ended` or `Instant`), not at `SystemTime::now()` during layout.
+    - The TUI still prints a subagent row once, after its cost.
+    - Guards: `a_finished_subagent_with_a_session_waits_for_its_cost_before_it_is_printed`, `a_finished_bash_job_is_printed_as_its_output_and_run_time`.
+11. **Todo block.** A singleton entry `Block::Todo{phases}`, opened at the first todo call or `Todo` event and updated in place (`Changed`). The TUI keeps its card and HUD unchanged.
+12. **Time-paced reveal.** Add `Stream::tick(now: Instant)` (one step per 33 ms since the last tick) and `AgentView::tick(now)`. The TUI frame loop calls it. Guard: `stream.rs::smooth_reveal_paces_text_and_flush_shows_everything`.
+13. **`[display]` settings.** `crates/mu-base/src/config/mu.rs::MuDisplay` gains:
+    - `smooth_streaming: Option<bool>` (unset follows omp's);
+    - `fold: Option<String>` (`"folded"` | `"expanded"`, default folded);
+    - `bash_tail`, `stream_tail`, `text_cut`, `error_lines`, `job_tail`, `diff_cut`: `Option<usize>`, with defaults equal to today's constants.
+
+    Thread them into `LayoutCx`. Document them in `docs/config.md` `[display]`.
+14. **Roles.**
+    - `style.rs::Role` gains `Command, Code, Link, Heading, Marker, Cost, Added, Removed, AddedSpan, RemovedSpan, Border`.
+    - Map them in `palette.rs::DEFS` to today's colours so the TUI is unchanged: Command→Accent, Code→Strong, Link and Marker→Literal, Heading→Tool, Cost→SynType, Added→Ok, Removed→Err, spans the same, Border→Line.
+    - Switch the uses listed in gui-blocks §6.1.
+    - Guard: `palette.rs::every_bundled_palette_loads_and_resolves_every_role`.
+15. **Prose ingest.** Sanitise once in `Stream::ingest_text` and `Markdown::new`. Keep reference definitions out of `Block::Prose.md.src` by passing `md_refs` to rendering. Guards: `markdown.rs::reference_definitions_survive_commits`, `a_stored_document_lays_out_like_the_source`.
+16. **Stored history** (gui-blocks 5.5). **[TUI change]** on resume.
+    - Injected job messages replay as `JobsDelivered`, and `<mu-notify>` messages as their `Notice`.
+    - A stored thinking block records `secs`.
+    - `tool.rs::STORED_DIFF_MAX` is removed.
+17. **Subagent session view.** **[TUI change]**
+    - `crates/mu-tui/src/panels/session_view.rs` becomes an `AgentView` fed by `history_events` and live `ChildEntry` events (routed by `file`).
+    - Thinking reads `◇ Thought for Ns`.
+
+Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/remote-contracts.md` (the wire row).
+
+### Phase 2: the `mu-gui` crate, toolchain and CI
+
+1. **Spike.** This decides the GPUI source.
+   - Create `crates/mu-gui` (bin `mu-gui`) on `gpui-pre = "=0.3.14"` and `gpui-component = "=0.11.0"`.
+   - Port `sketch/gui/src/theme.rs` and `views/mod.rs` unchanged, apart from renaming the crate import. On macOS, use the platform features the sketch needs (`runtime_shaders`, `font-kit`), using whatever names gpui-pre exposes.
+   - Open one window with a `gpui_component` Textarea, and check by hand on the Mac:
+     - Japanese IME composition;
+     - an Emacs key bound through an action (`ctrl-a`);
+     - Shift+Enter inserts a newline.
+   - **Pass:** keep the stack. **Fail** (the build, IME or the theme port does not work): switch to `gpui-unofficial =1.30.2` and `gpui-platform-gpui-unofficial =1.30.2` (the sketch's pins). The composer is then our own multi-line field, implementing GPUI's `EntityInputHandler` (modelled on GPUI's `examples/input.rs`), in `crates/mu-gui/src/input.rs`.
+   - Either way, record the outcome in `gui-sketch.md` "Decided".
+2. **Workspace and checks.**
+   - Add `"crates/mu-gui"` to `members` in the root `Cargo.toml`.
+   - `scripts/ci-checks.sh`: pass `--exclude mu-gui` to the clippy and test lines. cargo-deny keeps covering the GUI tree. If `cargo deny` fails on a GPUI crate's licence or source, add the licence to `deny.toml` only if it is permissive (MIT/Apache/BSD/ISC/Zlib family); otherwise stop and ask the owner.
+   - New `scripts/gui-checks.sh`: `cargo clippy -p mu-gui --all-targets --locked -- -D warnings` and `cargo test -p mu-gui --locked`.
+   - `.github/workflows/ci.yml`: new jobs `gui-linux` (on `arc-mu`) and `gui-macos` (on `mu-ci`) that run `scripts/gui-checks.sh`. Nothing gates on them.
+   - Linux libraries go in `.github/runner/Dockerfile`: libfontconfig-dev, libwayland-dev, libxkbcommon-dev, libxkbcommon-x11-dev, libvulkan-dev, libx11-xcb-dev, libxcb1-dev, libxcb-xkb-dev (from `sketch/gui/build.sh:10-11`, without libssl/libasound). `unverified — confirm first` that the offload base is built from this Dockerfile (`scripts/publish-offload-base.sh`). If not, add the same packages to the image that script publishes.
+   - `AGENTS.md`: one paragraph on `scripts/gui-checks.sh` and the GUI jobs.
+3. **Key sequences.**
+   - `crates/mu-front/src/keymap/mod.rs::Bind.keys` entries may be sequences (`"ctrl-x o"`). Add `pub struct Seq(Vec<Chord>)` with `parse` and `label`. `Keymap::build` checks sequence/prefix conflicts within a conflict group and warns.
+   - `Keymap::hit` stays single-chord. Add `Keymap::seqs(&Bind) -> Vec<Seq>` for GUIs.
+   - The reply picker's hand-made `g g` (`crates/mu-front/src/keymap/reply.rs`) becomes a sequence bind.
+   - New contexts `window` and `palette` in new files `keymap/window.rs` and `keymap/palette.rs`, with the actions and defaults of wireframes §6b. Linux defaults use Ctrl+Shift. Change "focus up" on Linux from Ctrl+Shift+K to Ctrl+Shift+Up, to remove the collision with the full palette (`sketch/gui/FINDINGS.md:27`).
+   - New `reply` actions: `fold` (`tab`), `copy` (`y`), `copy_block` (`Y`), `open_in_tile` (`o`). Also check them for conflicts.
+   - `docs/keys.md` lists every new bind; its include test enforces this.
+4. **GPUI key bridge** in `crates/mu-gui/src/keys.rs`:
+   - turn GPUI `Keystroke` into mu-front `Key`;
+   - at start-up, turn every `Bind` (with `[keys.<ctx>]` overrides from `Keymap::build(&cfg.keys)`) into `gpui::KeyBinding`s, with the context names `app`, `chat`, `editor`, `jobs`, `reply`, `review`, `select`, `window`, `palette`;
+   - one generated GPUI action per `(ctx, name)`;
+   - show config warnings as an alert at start-up.
+
+### Phase 3: one session, end to end
+
+1. **Bridge** (`crates/mu-gui/src/bridge.rs`). There is no equivalent today: `src/run/attach.rs::run` drives the same pieces on the TUI's thread.
+   - One OS thread per session runs `mu_base::runtime::current_thread_runtime()` with a `tokio::task::LocalSet`. It owns `RemoteHost`, `Wires` and `drive`, as `src/run/attach.rs::run` does.
+   - The app talks to it through `Send` channels:
+     - `SessionIn { Command(Command), HostCall{tag, name, args}, Reply(...) }`;
+     - `SessionOut { Event(AgentEvent), Notice(String), HostReply{tag, result}, Pushed(Pushed), Ended(End) }`.
+   - The GPUI side spawns a foreground task that drains `SessionOut` into the session entity (`cx.spawn`).
+   - `HostProxy` implements a `Send` façade over host calls. Reply handles (`oneshot::Sender`) inside `AgentEvent::Ask/Approve/Review/WebSetup/PtyOpen` are `Send` and cross as they are.
+   - Test it over a loopback agent (`tests/` pattern from `tests/agent.rs`), in `crates/mu-gui/tests/bridge.rs`.
+2. **Busy and unlock in the UI.**
+   - Move the first connect's `Busy` handling into `crates/mu-front/src/attach.rs::drive`: the first connect is the same loop as a reconnect, and `ask_take_over` is asked as an `AgentEvent::Ask`.
+   - Make the first unlock run inside `drive` through a `Terminal` given by the UI. Add `pub struct UiTerminal` in mu-front, backed by channels:
+     - `say` becomes a notice;
+     - `confirm` becomes an Ask;
+     - `secret` becomes `Effect`-style `AskSecret{prompt, reply}`.
+
+     The TUI answers `secret` with its masked composer; the app answers with a passphrase field in the dock (no echo, wireframes §7c).
+   - Delete `src/run/attach.rs::{ask_key, read_key, PlainTerminal}` and their pre-UI calls. **[TUI change]:** the take-over question and passphrase prompt appear inside the TUI.
+   - Update `tests/agent.rs`'s busy-by-hand and unlock tests.
+3. **Starting and choosing a session.**
+   - Without an agent list, the first window opens one session tile running a new agent: `mu agent --detach` in the app's cwd (`$HOME` when launched from the Dock). Use the `mu` binary next to `mu-gui`, or on `PATH`.
+   - Parse `{"id":ID}` and attach through `Link::new(format!("{mu} attach --stdio {ID}"), None)`.
+   - Append the id to `<profile home>/gui/started.json` (`{"ids": [..]}`, written atomically).
+   - The agent palette (Cmd+P / Ctrl+Shift+P / `C-x b`) lists `mu agent list --json` rows and attaches to the chosen one in the focused tile.
+4. **Session tile views.** Port these from the sketch, swapping fake `data.rs` types for mu-front state:
+   - `sketch/gui/src/views/session.rs`, `transcript.rs`, `markdown.rs`, `diff.rs`, `reply.rs`, `request.rs`, `composer.rs`, `pty.rs`.
+
+   They read `AgentView::entries()` and lay out natively (no mu-front span layout):
+   - prose from `Markdown.doc` (`text/doc.rs` events);
+   - diffs from `text/diffview::parse` rows;
+   - highlighting from `text/highlight` (feature `syntax` on);
+   - colours from `palette::load_palette` mapped to `theme.rs` roles, as the sketch does (`sketch/gui/src/theme.rs:294-338`).
+
+   Reflow is free: layout is per frame from width-free blocks. Per-block fold uses `set_fold`, with the leading chevron on hover or cursor. Images are 64-pt thumbnails, and a click opens the Quick-Look-style panel. Older images request `Effect::ImageBytes`.
+5. **Composer.**
+   - Implement `mu_front::composer::state::Field` for the Textarea (or `input.rs`).
+   - Run `Composer::on_key` for every key the `chat`/`editor` contexts bind. `Route` (`composer/route.rs`) decides between prompt, steer, follow-up, `/` and `!`.
+   - The `/` menu is a popover. Ghost text, paste tokens, image attach (Ctrl+V, drop, `/image`), history, the queue rows, Ctrl+G grow, and the session bar with model/thinking/mode pop-up buttons (opening the existing pickers' data, anchored to the chip).
+6. **Dock.**
+   - `mu_front::dialogs::Dialogs<Dock>` with the `Dialog` trait, where `Dock` holds `AskState` (`ask.rs`), `ApproveState` (`approve.rs`), plan review (`review.rs`), and connection states.
+   - Connection states: attaching, catching up, reconnecting, exited, detached, Busy, locked, and the passphrase field.
+   - "1 of N" sits in the top line. Hints come from (action, label) lists resolved through the keymap.
+   - The composer recedes while a request waits.
+7. **Terminal block.** A `pty: true` bash call is the Pty card (A14), drawing `terminal::Terminal::screen()` cells. It takes keys when focused: `Terminal::key`, with paste through `paste`. Its size is set from the card's width (`Terminal::resize`).
+8. **Transcript cursor.**
+   - Reply-picker semantics over all entries: `crates/mu-front/src/keymap/reply.rs` binds, units, `{}`/`[]`, marks, selection, quote to the composer (`Composer::append_quotes`).
+   - Plus the Phase 2 actions `fold`, `copy`, `copy_block` (clipboard through GPUI) and `open_in_tile` (wired in Phase 4).
+   - Ctrl+R enters; Esc or `q` leaves.
+9. **Menus and Quit for the single-session app.**
+   - Port `sketch/gui/src/menus.rs` (`set_menus`). Each item fires its generated action.
+   - Quit: for every attached agent whose id is in `started.json`, stop it with `mu agent stop ID` and remove the id. If any of them is busy (a turn running or a request waiting, from its `AgentView.running` and `dialogs`), show the native alert Cancel / Leave Running / Stop Agents and Quit (GPUI `prompt`).
+   - Closing the last window: macOS keeps the app in the Dock; Linux quits through the same path.
+
+### Phase 4: window shell and the other views
+
+1. **Tiles, tabs, bars, focus.** Port `sketch/gui/src/shell.rs`: `Node` tile tree, `Bar` (stacked/tabbed), tabs, directional focus, dimming of unfocused tiles, no ring on tiles or bars. Drop the scene plumbing (`Scene`, `Data`). Bind the window actions from Phase 2.
+2. **Named layouts.** `<profile home>/gui/layouts.toml` maps a name to a serialised tile tree of view kinds and session ids. Save and switch go through the palette. Saving under an existing name replaces it.
+3. **Palette.** Port `sketch/gui/src/views/palette.rs`:
+   - the agent palette and the full palette (actions with bindings, slash commands of the focused session from `host/completion.rs`, agents, layouts, views);
+   - narrowed pickers for `/resume`, `/plans`, `/rewind`, `/copy`, `/open`.
+4. **Views:**
+   - review (`views/review.rs`, data from the existing review host calls);
+   - plan (current plan document, from `host/plans.rs`);
+   - files (recent list from `AgentView.recent_files`, over a directory outline from `host/files.rs`);
+   - jobs (`views/jobs.rs`, from `AgentView.jobs`, with its keys);
+   - the subagent transcript in a tile (an `AgentView` fed by the Phase 1.17 path);
+   - a tool's full output in a tile;
+   - the memory editor tile (Textarea over the memory host calls, with an action to open externally).
+5. **Floating request panel** for agents not in view (wireframes §3d): `⚑` on tab and tile, `C-x a` jumps to the oldest, `o` puts it in the focused tile.
+6. **Programs the UI runs.** Handle `mu_front::child::RunChild` in `crates/mu-gui/src/child.rs`:
+   - if `$VISUAL` is set, spawn it with the file and wait. The dock shows "Editing in <program>…" with Cancel, which kills it;
+   - else if `$EDITOR` is set, run it in a pty (`mu_base::pty`) shown in a terminal tile drawn with `terminal::Terminal`;
+   - else, on macOS run `open -W -n -t <file>`; on Linux run `xdg-open <file>` and show a dock line "Editing in the default app" with a Done button that completes it.
+
+   On exit, call `child::child_done(then, status)` and apply its effects. `ChildThen::Take`/`Attach` open a native session tile through the bridge instead of a child.
+
+### Phase 5: several connections per agent (agent side and wire, one WIRE bump)
+
+1. **Hello and roles.**
+   - `ClientLine::Hello` gains `role: Role` (`Observe | Control`, default `Control`) and `attend: bool` (default true).
+   - `src/run/serve.rs::Server`:
+     - `client: Option<Client>` becomes `conns: Vec<Conn>`, each with id, who, host, since, role, attend and writer;
+     - `join`: `observe` always joins; `control` gets `Busy` while another controls, unless `take`, which demotes the old controller to observer and sends it `WireEvent::Demoted` (new);
+     - `on_line`: only the controller's `Command`, `Dropped`, `PtySize`, `PtyInput`, `Decided` act. Any connection may answer an `Answer`/`Approval`; the first wins, and the others get `Pending`/`Answered` live.
+   - Host calls are allowed from every connection, with replies routed by connection id (as `replies` already is). `Pushed` goes only to the connection that started the call. `PtyOpen` goes only to the controller, and catch-up does not replay it to observers.
+   - Every connection gets catch-up.
+   - **Client side:**
+     - mu-front `Join` gains `role` and `attend`;
+     - the app joins as `Control` when it starts or takes the agent, otherwise `Observe`;
+     - an observer starting a prompt or steer is asked in the dock, "Take control from <host>?" (Cancel / Take Control). On yes, reconnect with `take`.
+   - **TUI:** joins `Control`, `attend: true`. On `Demoted` it stays attached as an observer, its composer placeholder says another connection controls, and the same take question appears in the TUI. **[TUI change]**
+   - Tests in `tests/agent.rs`: two clients (observe and control), take/demote, first-answer-wins, observer `Dropped` ignored.
+2. **Attending and notify.**
+   - `serve.rs::attend`: `waiting` and `notify_command` run when no connection has `attend: true`.
+   - `catchup.rs`: Review and WebSetup count as waiting, as Approve and Ask do. PtyOpen does not.
+   - `notify_command` fires for the events whose `[notify]` switch is on.
+3. **`[notify]` config.**
+   - `crates/mu-base/src/config/mu.rs`: `MuNotify { request: bool = true, turn_end: bool = true, turn_failed: bool = false, job_done: bool = false, locked: bool = false }`.
+   - `[bell]` maps `attention` to `request` and `turn_end` to `turn_end` when `[notify]` is absent. `[notify]` wins when both are set.
+   - The policy lives in `crates/mu-front/src/bell.rs`. `WokenBell` grows `job_done` and `turn_failed` events: `Effect::Attention` becomes `Effect::Notify(NotifyKind)`, with `NotifyKind { Request, TurnEnd, TurnFailed, JobDone, Locked }`.
+   - The TUI rings for every kind; the app posts OS notifications (Phase 6).
+4. **Owner record.**
+   - `crates/mu-session/src/session/owner.rs`: optional `clients: Vec<ClientInfo>` (keep `client` as the controller), and `running: bool`, set on `TurnStart`/`TurnEnd`.
+   - `mu agent list --json` emits both.
+   - `docs/remote-contracts.md` contract B lists them as optional additions (no contract bump).
+5. **`[agent] idle_stop`.** `MuAgent.idle_stop: Option<String>`, parsed with `mu_base::config::retry::parse_duration`. In `serve.rs::run`'s `select!` deadline (the `next_expiry` pattern), send `Command::Exit` when no turn runs (`Catchup::turn_base().is_none()`), nothing is parked (`Catchup::parked()` is empty) and `conns` is empty for that long.
+6. **TUI-hosted sessions listen.**
+   - Move `serve::socket_path` and `Server::bind` (`src/run/serve.rs:140-177` on main) into `crates/mu-session/src/session/listen.rs`.
+   - The TUI host path (`src/run/mod.rs`, `Armed::Tui`) tees agent events into a serve loop that accepts `observe` connections on `<profile home>/run/<id>.sock` (0600 in a 0700 dir). The owner record kind stays `tui`.
+   - `src/cli/attach.rs` accepts `kind == "tui"` sockets for observers.
+   - A TUI-hosted session refuses `control` with `Busy`, so the TUI stays controller.
+7. **Docs:**
+   - `docs/remote.md`: roles, take, attending, hosted sockets, idle stop.
+   - `docs/remote-contracts.md`: the wire row and contract B fields.
+   - `docs/detached-runs.md`: owner record fields.
+   - `docs/config.md`: `[notify]`, the `[bell]` alias, `[agent] idle_stop`.
+
+### Phase 6: cockpit
+
+1. **Agent list view.** Port `sketch/gui/src/views/agents.rs` (narrow bar and wide tile).
+   - Rows come from:
+     - `mu agent list --json`, polled every 2 s and on focus;
+     - plus remote rows from `[sessions] sources` (contract D). Move `SourceRow`, `Words`, `remote_rows` and `run_action` from `crates/mu-tui/src/host/sessions.rs` to `crates/mu-front/src/host/sessions.rs`, with the TUI re-exporting them.
+   - The app keeps an `observe` connection to every listed local agent, and to remote agents with a tile or an "unseen" mark, so it can show running/needs-you/cost.
+   - Keys per wireframes §5a: Enter opens as observer; `n` opens the field under the row; `s`, `S` (after `y`), `t`; `/` finds.
+   - The first window is the agent list in the left bar plus one new session tile.
+2. **Remote attach.** A row's `attach` argv is quoted with `mu_common::text::sh_quote` into `Link::new(line, row.state_key)`. One bridge thread per watched agent.
+3. **OS notifications.** `crates/mu-gui/src/notify.rs` with `notify-rust` (default `z` feature, Linux D-Bus actions; macOS `mac-notification-sys`).
+   - Post on `Effect::Notify(kind)` when the `[notify]` switch is on, the app is not focused or the session is not visible, and the view is not catching up.
+   - Title: the session title. Subtitle: the host (on Linux, in the body). Body: the sketch's A6 wording.
+   - Clicking focuses the session and opens the waiting dialog.
+   - Badges go on tabs and agent rows.
+4. **Quit stops the app's agents:** Phase 3 step 9 extended to every agent in `started.json`, using `running` and `waiting` from the owner record.
+
+### Phase 7: setup flows and the Settings window
+
+1. **Gateway login on the agent's host.**
+   - Host call `GATEWAY_LOGIN` starts the plugin's login program in a pty on the agent's host (`mu_base::pty`) instead of returning `LoginCommand`.
+   - A recogniser in `crates/mu-front/src/host/gateway_login.rs` (the prompt table of wireframes §7c "Steps") turns its output into `GatewayStep { Url(String), Prompt{label, secret: bool}, Notice(String), Done(Result<(), String>) }`, pushed as `Pushed` to the asking connection. Answers go back as host call `GATEWAY_LOGIN_INPUT { text: Secret }`. Cancel is `GATEWAY_LOGIN_CANCEL`.
+   - Add `FlowSlot::Gateway(gateway::Flow)` in `crates/mu-front/src/flow/gateway.rs`, drawn with the ChatGPT sign-in screen in both UIs.
+   - Delete `LoginCommand`, `ChildThen::GatewayLogin` and `RunChild::gateway_login`. Remove the `is_remote` refusals in `crates/mu-tui/src/app/keys.rs` and `app/gateway_login.rs`. WIRE bump. **[TUI change]**
+2. **Host-minted sign-in ids.** `CHATGPT_START` and `MCP_LOGIN_START` return the id. `FlowSlot::begin_chatgpt`/`begin_mcp_login` take it from the reply. WIRE bump.
+3. **MCP import by index.** `MCP_SERVERS` returns display rows, the host keeps the found entries, and import names a row index. WIRE bump.
+4. **App setup panel.** Port `sketch/gui/src/views/setup/*` into a floating panel that renders `flow::Screen` and the custom panel's `View`. It drives `FlowSlot` and runs its `flow::Effect`s: HostCall through the bridge, `OpenUrl` with the OS opener, and Lock/Mask on the composer. Startup offers show once per app start per host.
+5. **Settings window** (Cmd+, / Ctrl+Shift+,). Port `sketch/gui/src/views/settings/*`: the ten panes of wireframes §7f, the host picker for host-data panes, and the Keys pane (searchable table; recording writes `[keys.<ctx>]`). The Transcript pane edits the Phase 1.13 keys, Notifications edits `[notify]`, and Status levels edits `[status]`.
+6. **Docs:** `docs/providers.md` (gateway login works remotely), `docs/mcp.md` (import), `docs/remote-contracts.md`.
+
+### Phase 8: packaging and user docs
+
+1. `scripts/package-gui.sh`:
+   - macOS: `dist/mu.app` with `Contents/MacOS/{mu-gui,mu}`, an `Info.plist` (bundle id `dev.mu.app`) and an icon, signed with `codesign --force --deep -s -`;
+   - Linux: `dist/mu-gui-linux-x64.tar.gz` with `mu-gui`, `mu` and `mu-gui.desktop`.
+
+   `scripts/install.sh --gui` installs them: `/Applications/mu.app` on macOS, `$MU_HOME/bin` plus `~/.local/share/applications/mu-gui.desktop` on Linux.
+2. New `docs/desktop-app.md` covers:
+   - install;
+   - how the app starts, attaches and quits agents;
+   - windows, tiles and keys (link `docs/keys.md`);
+   - notifications;
+   - settings.
+
+   Link it from `docs/README.md`.
+
+## Critical files & anchors
+
+- `crates/mu-front/src/agent_view.rs`: `AgentView`, `on_event`, `Effect`. Phase 1 turns it into a retained model with `entries()`/`take_changes()`.
+- `crates/mu-front/src/attach.rs`: `connect`, `drive`, `Join`, `ask_take_over`. The app's bridge drives these, and Phase 3.2 and 5.1 change them.
+- `src/run/serve.rs`: `Server`, `join`, `on_line`, `attend`. Phase 5 replaces the single client.
+- `crates/mu-front/src/composer/state.rs`: the `Field` trait and `Composer::on_key`. The app's text widget implements `Field`.
+- `sketch/gui/src/{theme.rs,shell.rs,views/*}` (worktree): the visual source to port. `data.rs`, `scenes/*`, `shots.rs` and `views/notify.rs` are not ported.
+
+## Verification
+
+All commands run from `/Users/jacobhakansson/code/private/mu-gui-design`.
+
+- **Every step:** `scripts/ci-checks.sh`. From Phase 2 on, also `scripts/gui-checks.sh`. Both run locally.
+- **Phase 0:**
+  - `git log --oneline origin/docs/gui-design..HEAD` shows only the merge and the docs commit;
+  - `git status` is clean;
+  - grep `docs/design/gui.md` and confirm "tray" occurs only as "no tray".
+- **Phase 1:** the transcript golden (`crates/mu-tui/src/app/transcript_golden.rs`) is unchanged through steps 1–6 and 9–15. New behaviour checks:
+  - an event script of prompt → bash call → text gives `take_changes()` = `[Opened(0), Closed(0), Opened(1), Changed(1)…, Closed(1), …]`, and the ids restart after `Replay(true)`;
+  - `set_fold(id, Expanded)` on a closed bash entry gives `Changed(id)`;
+  - an approval answered by the client prints `answered on <host>: allow once` in the TUI test;
+  - a prompt with one PNG shows `image 1 (image/png, 1.2 KB)` (format per `crates/mu-front/src/units.rs`).
+- **Phase 2:** the spike's three manual checks on the Mac (IME, `ctrl-a`, Shift+Enter) are recorded in `gui-sketch.md`. `cargo deny` passes inside `ci-checks.sh`.
+- **Phase 3, manual on the Mac** (`cargo run -p mu-gui --release`):
+  1. Launch; a new agent starts and its id is in `~/.mu/gui/started.json` (profile home).
+  2. Send "run `ls` with bash, then ask me a yes/no question". The bash card streams, an approval dock appears, and answering it prints `answered on <host>` in the app.
+  3. `mu --attach` in a terminal shows the same session and the Answered line.
+  4. Resizing the window reflows prose.
+  5. Ctrl+O refolds every card, and Tab on the cursor folds one.
+  6. Ask for `bash` with `pty: true` running `vim`. The terminal card takes keys, and Esc kills it.
+  7. Cmd+Q while a turn runs shows the three-button alert. "Stop Agents and Quit" leaves no `mu agent list` row.
+- **Phase 5** (`tests/agent.rs` new tests): two clients attach, one observing and one controlling. The observer's `Dropped` leaves the request parked. Both see `Answered` after the controller answers. `take` turns the old controller into an observer that is still connected.
+- **Phase 6, manual:**
+  - two agents in the list;
+  - one asks for approval while the app is in the background, and an OS notification with the session title appears;
+  - clicking it focuses the tile with the dock open;
+  - a remote agent from `mu-remote` sources attaches (needs a configured remote: `unverified — confirm first`).
+- **Phase 7:** against a remote agent, `/login` → gateway provider shows native steps (URL, then prompt) in the app and in the TUI. No terminal appears. The provider's models refresh afterwards.
+- **Phase 8:** `scripts/package-gui.sh` on the Mac gives `dist/mu.app`; `codesign -v dist/mu.app` passes and the app launches from Finder.
+
+## Assumptions & contingencies
+
+1. **Owner decisions of 2026-11-28** (go into gui-decisions.md in Phase 0):
+   - gateway sign-in uses native steps, with the hidden pty on the agent's host;
+   - programs the UI runs: a GUI editor when `$VISUAL` is set, otherwise a terminal tile;
+   - the transcript implements gui-blocks.md's model (folding, images, Todo, Answered, grouping);
+   - plan review is included, and attaching uses the palette's agent search;
+   - no milestone split: the whole v1 in phases;
+   - the engineering defaults in Phase 2 and Phase 4.6 and the vt100 terminal.
+2. **No separate visual review gate** (the owner said no). Where gui-sketch.md lists an open visual question, implement what the sketch draws at `e30288c`. Tool facts use secondary text, per the decision on functional small print. UI with no sketch maps onto existing pieces:
+   - the Todo block is the TUI's todo card drawn as a sketch card with rows and Lucide checks;
+   - the Woken block is a notice row "woken by finished jobs" / "woken by mu notify";
+   - the `$EDITOR` terminal tile is the Pty card filling a tile;
+   - scroll-back is GPUI scrolling with the sketched "↓ new output" pill.
+
+   The owner reviews these in the running app; any change they make replaces the drawn value.
+3. If the Phase 2 spike fails on both GPUI stacks (no IME on either), stop and ask the owner. The composer cannot ship without IME.
+4. Linux GUI checks run in the `gui-linux` CI job, because the Mac cannot build the Linux target locally. If that job fails on missing system libraries, fix `.github/runner/Dockerfile` (Phase 2 step 2).
