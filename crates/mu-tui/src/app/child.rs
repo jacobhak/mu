@@ -9,6 +9,7 @@ use crate::term::term;
 
 use crate::host::sessions::AttachTarget;
 use mu_common::text::sh_quote as quote;
+use mu_front::attach::bridge;
 
 /// What to do when a child that owned the terminal exits.
 pub(super) enum ChildThen {
@@ -272,38 +273,6 @@ fn run_attach(exe: &std::path::Path, target: &AttachTarget) -> std::io::Result<s
     // SAFETY: back to the default disposition.
     unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
     status
-}
-
-/// Copies lines between the nested client's connection to `listener` and the tunnel, until either ends.
-async fn bridge(listener: tokio::net::UnixListener, mut tunnel: crate::host::Tunnel, sock: PathBuf) {
-    use crate::host::TunnelIn;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    // Only the nested client this process starts connects: give it a while to.
-    if let Ok(Ok((stream, _))) = tokio::time::timeout(Duration::from_secs(30), listener.accept()).await {
-        let (read, mut write) = stream.into_split();
-        let mut lines = BufReader::new(read).lines();
-        loop {
-            tokio::select! {
-                line = lines.next_line() => match line {
-                    Ok(Some(l)) => tunnel.send(l),
-                    _ => break,
-                },
-                from_agent = tunnel.rx.recv() => match from_agent {
-                    Some(TunnelIn::Line(l)) => {
-                        if write.write_all(l.as_bytes()).await.is_err() || write.write_all(b"\n").await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                },
-            }
-        }
-    }
-    tunnel.close();
-    let _ = std::fs::remove_file(&sock);
-    if let Some(dir) = sock.parent() {
-        let _ = std::fs::remove_dir(dir);
-    }
 }
 
 /// A fresh directory only this user can enter (0700), for the socket of a take-over's nested client.
