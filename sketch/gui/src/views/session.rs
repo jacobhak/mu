@@ -1,10 +1,10 @@
 //! A session tile: header, transcript, the request dock, and the composer (queue, input, session bar).
 //! Owned by the shell; the pieces are the other views' functions.
-use super::{Icon, ViewCtx, dim, icon, separator, text};
+use super::{Icon, MenuItem, ViewCtx, dim, icon, menu, separator, small, text};
 use crate::data::Request;
-use crate::theme::{metrics, ty};
+use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, div, px};
+use gpui::{AnyElement, Div, div, px};
 
 /// The widest a lone session tile grows, as a share of the window's width. Past it the shell centres the tile and
 /// the chrome shows either side; the content inside always fills the tile.
@@ -31,10 +31,11 @@ pub fn view_with(c: &ViewCtx, actions: Option<AnyElement>) -> AnyElement {
         .h(px(metrics::ROW_H))
         .px(px(metrics::PAD))
         .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(s.title))
+        .when_some(s.controlled_by, |d, by| d.child(observer_mark(t, by)))
         .child(div().flex_none().text_color(t.secondary).child(s.host));
     let header = match actions {
         Some(a) => header.child(a),
-        None => header.child(icon(Icon::Ellipsis, ty::BODY, t.tertiary)),
+        None => header.child(ellipsis(t, s.header_menu)),
     };
 
     let mut body =
@@ -54,13 +55,59 @@ pub fn view_with(c: &ViewCtx, actions: Option<AnyElement>) -> AnyElement {
     body = body
         .child(div().flex_none().invisible().child(super::composer::view(c)))
         .child(div().absolute().bottom_0().left_0().right_0().child(dim(c, div().child(super::composer::view(c)))));
-    div()
+    let mut root = div()
+        .relative()
         .flex()
         .flex_col()
         .size_full()
         .min_h_0()
         .child(dim(c, div().flex_none().child(header)))
         .child(separator(t))
-        .child(body)
-        .into_any_element()
+        .child(body);
+    // The `⋯` menu hangs under its control, over the tile, and is not dimmed with it.
+    if s.header_menu {
+        root = root.child(
+            div()
+                .absolute()
+                .top(px(metrics::ROW_H + metrics::GRID))
+                .right(px(metrics::PAD))
+                .child(menu(t, &header_menu())),
+        );
+    }
+    root.into_any_element()
+}
+
+/// The observer mark: an eye and who controls the session (the owner's decision: in the header and in the composer's
+/// placeholder).
+fn observer_mark(t: &Theme, by: &str) -> Div {
+    small(t)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .child(icon(Icon::Eye, ty::SUBHEADLINE, t.secondary))
+        .child(format!("{by} controls"))
+}
+
+/// The `⋯` control: a control-height box that takes `fill` while its menu is open.
+fn ellipsis(t: &Theme, open: bool) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(metrics::CONTROL_H))
+        .rounded(px(metrics::RADIUS))
+        .when(open, |d| d.bg(t.fill))
+        .child(icon(Icon::Ellipsis, ty::BODY, if open { t.label } else { t.tertiary }))
+}
+
+/// The `⋯` menu of a session tile (the owner's decision): Rename…, Fork, Detach and Close Tile, Stop Agent….
+fn header_menu() -> Vec<MenuItem> {
+    vec![
+        MenuItem::new("Rename…", ""),
+        MenuItem::new("Fork", ""),
+        MenuItem { separator: true, ..MenuItem::new("Detach and Close Tile", "") },
+        MenuItem { separator: true, ..MenuItem::new("Stop Agent…", "") },
+    ]
 }

@@ -13,6 +13,7 @@ pub mod composer;
 pub mod diff;
 pub mod jobs;
 pub mod markdown;
+pub mod notify;
 pub mod palette;
 pub mod request;
 pub mod review;

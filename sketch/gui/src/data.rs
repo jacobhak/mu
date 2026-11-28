@@ -1122,6 +1122,20 @@ fn review_data() -> ReviewData {
     }
 }
 
+/// The app with no agents and no sessions: the first window's agent list.
+pub fn empty() -> Data {
+    Data {
+        sessions: vec![],
+        needs_you: vec![],
+        groups: vec![],
+        jobs: vec![],
+        job_selected: 0,
+        review: ReviewData { scope: "", plus: 0, minus: 0, files: vec![] },
+        palette: PaletteData { query: "", entries: vec![], agents: vec![] },
+        status: StatusData { profile: "μ private", running: 0, need_you: 0, today: "$0.00", remotes: vec![] },
+    }
+}
+
 pub fn build() -> Data {
     let mut sessions = vec![
         design_session(),

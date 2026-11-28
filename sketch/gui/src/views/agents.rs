@@ -89,9 +89,11 @@ fn narrow(c: &ViewCtx) -> AnyElement {
             }
         }
     }
+    // An empty list shows nothing, the find field included (the owner's empty-state rule).
+    let empty = c.data.needs_you.is_empty() && c.data.groups.is_empty();
     let root = div_col()
         .size_full()
-        .child(div_col().flex_none().p(px(metrics::PAD)).child(find_field(t)))
+        .when(!empty, |d| d.child(div_col().flex_none().p(px(metrics::PAD)).child(find_field(t))))
         .child(shell_col(c, "agents-scroll").px(px(metrics::PAD)).pb(px(metrics::PAD)).child(body));
     dim(c, root).into_any_element()
 }
