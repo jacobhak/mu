@@ -8,7 +8,7 @@ use crate::chat::blocks;
 use crate::chat::partial_json::Partial;
 use crate::chat::transcript::{Stream, Transcript};
 use crate::host::cwd::{SET_CWD, Switched};
-use crate::host::sessions::{self, Spend, TreeArgs};
+use crate::host::sessions::{self, Spend, SubagentRef, TreeArgs};
 use crate::keymap::Keymap;
 use crate::panels::ptyview::PtyView;
 use crate::term::bell::WokenBell;
@@ -25,7 +25,6 @@ use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::text::truncate_text as trunc;
 use mu_base::tool::ToolOutput;
 use mu_front::block::{Block, NoticeTone};
-use mu_session::session::tree_cost::Child;
 use mu_tools::tools::todo::{Phase, Status};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -64,12 +63,12 @@ pub(super) struct StreamingCall {
 
 /// What the reducer leaves for `App`: the parts that need an overlay, the inbox or the bell.
 pub(super) enum Effect {
-    /// The turn is waiting for the user: ring the terminal, if the setting is on.
-    Ring,
+    /// The turn is waiting for the user.
+    Attention,
     /// The session's working directory changed.
     Cwd(PathBuf),
-    /// The view starts afresh (a client about to replay a conversation): clear the terminal too.
-    ClearScreen,
+    /// The view starts afresh (a client about to replay a conversation).
+    Restarted,
     Ask {
         questions: Vec<AskQuestion>,
         reply: oneshot::Sender<Option<Vec<Answer>>>,
@@ -269,7 +268,7 @@ impl AgentView {
                 let (bell_cfg, (show, smooth)) = (self.bell_cfg, self.fresh);
                 *self = AgentView::new(show, smooth).with_bell(bell_cfg).with_home(self.home.take());
                 self.catching_up = true;
-                fx.push(Effect::ClearScreen);
+                fx.push(Effect::Restarted);
             }
             AgentEvent::Replay(false) => self.catching_up = false,
             AgentEvent::TurnStart => {
@@ -459,7 +458,7 @@ impl AgentView {
                 self.turn_started = None;
                 let jobs_running = self.jobs.iter().any(|j| j.state == SubagentState::Running);
                 if self.bell.on_turn_end(aborted, jobs_running) && self.bell_cfg.turn_end {
-                    fx.push(Effect::Ring);
+                    fx.push(Effect::Attention);
                 }
                 if aborted {
                     self.tr.commit(notice_lines("[aborted]"));
@@ -502,7 +501,7 @@ impl AgentView {
 
     fn ring_if_attention(&mut self, fx: &mut Vec<Effect>) {
         if self.bell.on_attention() && self.bell_cfg.attention {
-            fx.push(Effect::Ring);
+            fx.push(Effect::Attention);
         }
     }
 
@@ -642,12 +641,12 @@ impl App {
             return;
         }
         let root = self.agent.status.session_path.as_deref().map(PathBuf::from);
-        let children: Vec<Child> = self
+        let children: Vec<SubagentRef> = self
             .agent
             .jobs
             .iter()
             .filter(|j| j.kind == JobKind::Subagent)
-            .filter_map(|j| Some(Child { path: j.session.clone()?, running: j.state == SubagentState::Running }))
+            .filter_map(|j| Some(SubagentRef { path: j.session.clone()?, running: j.state == SubagentState::Running }))
             .collect();
         self.agent.spend.asked = true;
         self.agent.spend.last = Some(Instant::now());
@@ -672,12 +671,12 @@ impl App {
 
     fn apply(&mut self, effect: Effect) {
         match effect {
-            Effect::Ring => {
+            Effect::Attention => {
                 if !self.agent.catching_up {
                     self.ring();
                 }
             }
-            Effect::ClearScreen => {
+            Effect::Restarted => {
                 let _ = self.screen.renderer.clear_all();
             }
             Effect::Cwd(p) => self.on_cwd(p),
@@ -945,7 +944,7 @@ mod tests {
         assert!(v.running && v.turn_started.is_some());
         let fx = v.on_event(AgentEvent::TurnEnd { aborted: false }, SIZE);
         assert!(!v.running && v.turn_started.is_none());
-        assert!(matches!(fx.as_slice(), [Effect::Ring, Effect::TurnEnded { aborted: false }]));
+        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::TurnEnded { aborted: false }]));
         assert!(!pending(&v).contains("[aborted]"));
     }
 
@@ -1139,14 +1138,14 @@ mod tests {
         };
         let mut v = view();
         let fx = v.on_event(ask(), SIZE);
-        assert!(matches!(fx.as_slice(), [Effect::Ring, Effect::Ask { .. }]));
+        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::Ask { .. }]));
         let fx = v.on_event(ask(), SIZE);
         assert!(matches!(fx.as_slice(), [Effect::Ask { .. }]), "one ring per turn");
 
         let mut v = view();
         v.on_event(AgentEvent::Woken, SIZE);
         let fx = v.on_event(ask(), SIZE);
-        assert!(matches!(fx.as_slice(), [Effect::Ring, Effect::Ask { .. }]));
+        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::Ask { .. }]));
     }
 
     #[test]
@@ -1154,10 +1153,10 @@ mod tests {
         let (tx, _rx) = oneshot::channel::<Option<Vec<Answer>>>();
         let mut v = view();
         let fx = v.on_event(AgentEvent::Ask { questions: vec![], reply: tx }, SIZE);
-        assert!(matches!(fx.as_slice(), [Effect::Ring, Effect::Ask { .. }]), "a job's question still rings");
+        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::Ask { .. }]), "a job's question still rings");
         v.on_event(AgentEvent::TurnStart, SIZE);
         let fx = v.on_event(AgentEvent::TurnEnd { aborted: false }, SIZE);
-        assert!(matches!(fx.as_slice(), [Effect::Ring, Effect::TurnEnded { aborted: false }]));
+        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::TurnEnded { aborted: false }]));
     }
 
     #[test]
@@ -1175,7 +1174,7 @@ mod tests {
         let (tx, _rx) = oneshot::channel::<bool>();
         let mut v = view();
         let fx = v.on_event(AgentEvent::WebSetup { reply: tx }, SIZE);
-        assert!(matches!(fx.as_slice(), [Effect::Ring, Effect::WebSetup { .. }]));
+        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::WebSetup { .. }]));
     }
 
     #[test]
@@ -1192,7 +1191,7 @@ mod tests {
         let mut v = view();
         v.on_event(AgentEvent::TurnStart, SIZE);
         let fx = v.on_event(AgentEvent::TurnEnd { aborted: false }, SIZE);
-        assert!(matches!(fx.as_slice(), [Effect::Ring, Effect::TurnEnded { aborted: false }]));
+        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::TurnEnded { aborted: false }]));
 
         v.on_event(AgentEvent::Jobs(vec![job("b1", SubagentState::Running, JobKind::Bash)]), SIZE);
         v.on_event(AgentEvent::TurnStart, SIZE);

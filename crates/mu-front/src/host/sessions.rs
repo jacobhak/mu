@@ -135,6 +135,20 @@ pub struct Spend {
     pub costs: Vec<(PathBuf, f64)>,
 }
 
+/// A subagent this session started, as its jobs list knows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRef {
+    pub path: PathBuf,
+    pub running: bool,
+}
+
+/// `tree_cost` arguments: the root session and the subagents it started.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TreeArgs {
+    pub root: Option<PathBuf>,
+    pub children: Vec<SubagentRef>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessageArgs {
     pub session: PathBuf,

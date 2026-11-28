@@ -1300,7 +1300,7 @@ mod mirror_tests {
     use mu_base::process::try_flock;
     use mu_session::session::file::SessionFile;
     use mu_session::session::tail::Tail;
-    use mu_session::session::tree_cost::{Child, TreeCost, session_cost};
+    use mu_session::session::tree_cost::{TreeCost, session_cost};
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use tokio_util::sync::CancellationToken;
@@ -1574,7 +1574,7 @@ mod mirror_tests {
         assert_eq!(*seen.borrow(), [kid_mirror.to_string_lossy()], "only the child's own file is its session");
         assert!(grand_mirror.exists());
         let mut t = TreeCost::default();
-        t.poll(Some(&root), &[Child { path: kid_mirror, running: false }]);
+        t.poll(Some(&root), &[(kid_mirror, false)]);
         assert!((t.total() - 0.375).abs() < 1e-9, "{}", t.total());
     }
 }

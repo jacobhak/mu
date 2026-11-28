@@ -756,7 +756,7 @@ mod tests {
 
     #[test]
     fn two_levels_of_mirroring_reach_the_top_parent_and_the_cost_scan() {
-        use mu_session::session::tree_cost::{Child, TreeCost};
+        use mu_session::session::tree_cost::TreeCost;
         use mu_tools::tools::subagent::{ChildCmd, Mirror, run_child_observed};
         use std::os::unix::fs::PermissionsExt;
         mu_testutil::home();
@@ -811,7 +811,7 @@ mod tests {
         assert_eq!(file_lines(&kid_mirror), file_lines(&kid.path));
         assert_eq!(file_lines(&grand_mirror), file_lines(&grand.path));
         let mut t = TreeCost::default();
-        t.poll(Some(&root.path), &[Child { path: kid_mirror.clone(), running: false }]);
+        t.poll(Some(&root.path), &[(kid_mirror.clone(), false)]);
         assert!(t.costs().contains_key(&grand_mirror) && t.costs().contains_key(&kid_mirror), "{:?}", t.costs());
     }
 

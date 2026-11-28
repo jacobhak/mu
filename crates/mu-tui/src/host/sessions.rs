@@ -10,9 +10,9 @@ use mu_session::session::list;
 use mu_session::session::owner::{self, LiveSession, Owner};
 use mu_session::session::runs::{RunDir, SessionSource};
 use mu_session::session::tail::Tail;
-use mu_session::session::tree_cost::{self, Child, TreeCost};
+use mu_session::session::tree_cost::{self, TreeCost};
 use mu_tools::tools::changes;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,8 @@ use std::time::Duration;
 pub use mu_front::host::sessions::{
     AttachTarget, Exists, LIVE_SESSIONS, Live, LiveArgs, LiveRow, MessageArgs, NEW_AGENT, NewAgentArgs,
     RECENT_SESSIONS, REMOTE_ACTION, RemoteActionArgs, SEND_MESSAGE, SESSION_COST, SESSION_EXISTS, SESSION_OWNER,
-    STOP_SESSION, Spend, StopArgs, TAIL_READ, TERMINATE_SESSION, TREE_COST, TailArgs, TailDelta, TerminateArgs,
+    STOP_SESSION, Spend, StopArgs, SubagentRef, TAIL_READ, TERMINATE_SESSION, TREE_COST, TailArgs, TailDelta,
+    TerminateArgs, TreeArgs,
 };
 
 /// Most sessions the resume picker lists.
@@ -280,12 +281,6 @@ async fn run_action(
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TreeArgs {
-    pub root: Option<PathBuf>,
-    pub children: Vec<Child>,
-}
-
 pub(super) fn register(r: &mut Registry) {
     r.add(RECENT_SESSIONS, recent_sessions);
     r.add(SESSION_OWNER, session_owner);
@@ -423,14 +418,15 @@ fn tree_cost(_: &Rc<Local>, args: serde_json::Value) -> Answer {
     let Some(mut t) = SPEND.with(|s| s.borrow_mut().take()) else {
         return Answer::Ready(Err("the subagent cost reader is busy".into()));
     };
-    if !t.due(a.root.as_deref(), &a.children) {
+    let children: Vec<_> = a.children.into_iter().map(|c| (c.path, c.running)).collect();
+    if !t.due(a.root.as_deref(), &children) {
         let out = spend_of(&t);
         SPEND.with(|s| *s.borrow_mut() = Some(t));
         return Answer::Ready(serde_json::to_value(out).map_err(|e| e.to_string()));
     }
     Answer::Pending(Box::pin(async move {
         let t = tokio::task::spawn_blocking(move || {
-            t.poll(a.root.as_deref(), &a.children);
+            t.poll(a.root.as_deref(), &children);
             t
         })
         .await
@@ -498,6 +494,7 @@ fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Serialize;
     use serde::de::DeserializeOwned;
     use serde_json::json;
     use std::time::SystemTime;
@@ -548,7 +545,7 @@ mod tests {
         });
         round(TailDelta { from: 3, reset: true, messages: vec![], offset: 9, cost: 0.5, tokens: 12, caught_up: true });
         round(Spend { total: 0.75, costs: vec![("/s/k.jsonl".into(), 0.75)] });
-        round(TreeArgs { root: None, children: vec![Child { path: "/s/k.jsonl".into(), running: true }] });
+        round(TreeArgs { root: None, children: vec![SubagentRef { path: "/s/k.jsonl".into(), running: true }] });
         round(Owner::Live { pid: 1, print_run: true, inbox: false, started: "s".into() });
         round(Owner::Unknown);
     }
