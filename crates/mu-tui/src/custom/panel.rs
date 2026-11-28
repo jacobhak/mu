@@ -1675,6 +1675,67 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_keeps_every_model_field_the_panel_does_not_show() {
+        let mut def = existing();
+        let rich = CustomModel {
+            name: Some("Quiet one".into()),
+            images: true,
+            compat: mu_base::models::CompletionsCompat {
+                max_tokens_field: "max_completion_tokens".into(),
+                supports_developer_role: true,
+                ..Default::default()
+            },
+            extra_body: serde_json::Map::from_iter([("top_k".to_string(), serde_json::json!(40))]),
+            ..def.models["org/quiet"].clone()
+        };
+        def.models.insert("org/quiet".into(), rich.clone());
+        def.models.insert("org/other".into(), rich.clone());
+        let dests = Destinations { providers: "/p/providers.toml".into(), auth: "/p/auth.json".into() };
+        let mut p = Panel::edited(dests, &def, Some(Entry::literal("stored-key-0123456789")));
+
+        // One model is edited (its reasoning); the other is left alone.
+        assert!(matches!(pick(&mut p, "Models"), Action::Fetch(_)));
+        p.fetched(Fetch::Failed("unreachable".into()));
+        type_into(&mut p, "Type a model id", "org/quiet");
+        pick(&mut p, "Reasoning");
+        pick(&mut p, "Effort levels");
+        assert_eq!(p.answer(Answer::Back), Action::Pending);
+        let i = row(&p, "Save org/quiet");
+        assert_eq!(p.answer(Answer::Pick(i)), Action::Pending);
+        assert_eq!(p.answer(Answer::Back), Action::Pending);
+
+        let Action::Save(saved) = pick(&mut p, "Save") else { panic!("not saved:\n{}", screen(&p)) };
+        let models = &saved.provider.models;
+        let edited = &models["org/quiet"];
+        assert_eq!(edited.efforts, ["low", "medium", "high"]);
+        assert_eq!(edited.name, rich.name);
+        assert_eq!(edited.images, rich.images);
+        assert_eq!(edited.compat, rich.compat);
+        assert_eq!(edited.extra_body, rich.extra_body);
+        assert_eq!((edited.context_window, edited.max_tokens), (rich.context_window, rich.max_tokens));
+        assert_eq!(
+            serde_json::to_value(&models["org/other"]).unwrap(),
+            serde_json::to_value(&rich).unwrap(),
+            "a model that was not opened is written back as it was"
+        );
+    }
+
+    #[test]
+    fn keeping_a_stored_command_reference_saves_it_untouched_and_shows_the_program_only() {
+        let mut p = edited(Some(Entry::reference("!pass show modal/token --flag arg-123").unwrap()));
+        let text = screen(&p);
+        assert!(text.contains("!pass …"), "{text}");
+        assert!(!text.contains("arg-123"), "{text}");
+        let Action::Save(saved) = pick(&mut p, "Save") else { panic!("not saved:\n{}", screen(&p)) };
+        assert!(saved.editing && !saved.key_changed, "the reference is not written again");
+        assert_eq!(
+            saved.entry.and_then(|e| e.reference).as_deref(),
+            Some("!pass show modal/token --flag arg-123"),
+            "the stored command stays as it was"
+        );
+    }
+
+    #[test]
     fn a_command_is_shown_by_its_program_only() {
         let mut p = ready();
         pick(&mut p, "Key");

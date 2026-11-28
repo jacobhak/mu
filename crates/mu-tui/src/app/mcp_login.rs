@@ -178,3 +178,28 @@ impl App {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::openable;
+
+    #[test]
+    fn only_https_links_without_control_characters_or_whitespace_open() {
+        assert!(openable("https://auth.example/authorize?client_id=x&state=y"));
+        assert!(openable("https://127.0.0.1:8443/a"), "any host: the server's own sign-in page");
+        for bad in [
+            "http://auth.example/a",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://auth.example/a b",
+            "https://auth.example/a\tb",
+            "https://auth.example/a\n--flag",
+            "https://auth.example/a\u{1b}[31m",
+            "-https://auth.example/",
+            " https://auth.example/",
+            "",
+        ] {
+            assert!(!openable(bad), "{bad:?}");
+        }
+    }
+}
