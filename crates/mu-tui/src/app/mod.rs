@@ -35,7 +35,6 @@ mod ui_msgs;
 mod web;
 
 use self::agent::{Agent, error_lines, notice_lines};
-use self::chatgpt::ChatgptFlow;
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
 use self::keys::KeyFlow;
@@ -190,8 +189,6 @@ enum Active {
     /// An API-key flow in progress; while it types, the composer takes its text. A `/web` wizard
     /// that asked for the key waits inside it.
     Key(Box<KeyFlow>),
-    /// A ChatGPT sign-in in progress; while it waits the composer takes the redirect URL.
-    Chatgpt(ChatgptFlow),
     /// An MCP server's OAuth sign-in in progress; while it waits the composer takes the redirect URL.
     McpLogin(McpLoginFlow),
     /// The custom-endpoint wizard in progress.
@@ -259,11 +256,8 @@ impl Flows {
         }
     }
 
-    fn chatgpt(&self) -> Option<&ChatgptFlow> {
-        match self.active.held() {
-            Some(Active::Chatgpt(f)) => Some(f),
-            _ => None,
-        }
+    fn chatgpt(&self) -> Option<&mu_front::flow::chatgpt::Flow> {
+        self.active.chatgpt()
     }
 
     fn mcp_login(&self) -> Option<&McpLoginFlow> {
@@ -308,13 +302,6 @@ impl Flows {
                 }
                 Some(*f)
             }
-            _ => None,
-        }
-    }
-
-    fn end_chatgpt(&mut self) -> Option<ChatgptFlow> {
-        match self.active.take_if(|a| matches!(a, Active::Chatgpt(_))) {
-            Some(Active::Chatgpt(f)) => Some(f),
             _ => None,
         }
     }

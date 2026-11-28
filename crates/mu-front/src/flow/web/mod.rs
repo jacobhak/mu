@@ -5,7 +5,7 @@
 pub mod wizard;
 
 use self::wizard::{Answer, Step, Wizard};
-use super::{Effect, Screen, Tag};
+use super::{Args, Effect, Screen, Tag};
 use crate::host::web::{SET_WEB, WebState};
 use mu_base::web_search::{SearchBackend, WebSearch, label};
 use serde_json::Value;
@@ -52,7 +52,7 @@ impl Flow {
             Step::NeedKey(id) => vec![Effect::AddKey(id.to_string())],
             Step::Done(w) => {
                 self.step += 1;
-                let args = serde_json::to_value(&w).unwrap_or_default();
+                let args = Args::of(&w);
                 self.phase = Phase::Saving(w);
                 vec![Effect::HostCall { tag: Tag { flow: self.id, step: self.step }, name: SET_WEB, args }]
             }

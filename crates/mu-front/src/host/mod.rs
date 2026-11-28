@@ -11,6 +11,7 @@
 //!
 //! Values the host sends unasked arrive as `Pushed`.
 
+pub mod chatgpt;
 pub mod complete;
 pub mod completion;
 pub mod credential;

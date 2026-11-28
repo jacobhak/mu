@@ -5,80 +5,17 @@
 use super::local::{Local, Registry};
 use super::{Answer, Pushed, encode, pending, ready};
 use mu_provider::auth::chatgpt::{Account, oauth, signin};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
-/// Whether an account is saved, and whether it is signed in: `Option<bool>`.
-pub const CHATGPT_STATUS: &str = "chatgpt_status";
-pub const CHATGPT_START: &str = "chatgpt_start";
-pub const CHATGPT_PASTE: &str = "chatgpt_paste";
-pub const CHATGPT_CANCEL: &str = "chatgpt_cancel";
-pub const CHATGPT_SAVE: &str = "chatgpt_save";
-pub const CHATGPT_SIGN_OUT: &str = "chatgpt_sign_out";
-pub const CHATGPT_FORGET: &str = "chatgpt_forget";
-pub const CHATGPT_REVOKE: &str = "chatgpt_revoke";
-
-/// Pushed: the authorization URL of a waiting sign-in (`Url`).
-pub const URL: &str = "chatgpt_url";
-/// Pushed: a line the waiting sign-in reports (`Notice`).
-pub const NOTICE: &str = "chatgpt_notice";
-/// Pushed: the sign-in ended (`Done`).
-pub const DONE: &str = "chatgpt_done";
-
-/// Names one sign-in; the UI picks the id and tells a late result from the current flow's by it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Flow {
-    pub flow: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Url {
-    pub flow: u64,
-    pub url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Notice {
-    pub flow: u64,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Done {
-    pub flow: u64,
-    /// Why the sign-in did not finish; none when it did (and waits for `chatgpt_save`).
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Paste {
-    pub flow: u64,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Saved {
-    pub label: String,
-    pub plan_usage: bool,
-    pub welcome: bool,
-}
-
-/// The account a sign-out or a forget dropped.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Gone {
-    pub label: String,
-    /// Names the tokens the host keeps for `chatgpt_revoke`; none when the account was not signed in.
-    pub revoke: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Revoke {
-    pub revoke: u64,
-}
+pub use mu_front::host::chatgpt::{
+    CHATGPT_CANCEL, CHATGPT_FORGET, CHATGPT_PASTE, CHATGPT_REVOKE, CHATGPT_SAVE, CHATGPT_SIGN_OUT, CHATGPT_START,
+    CHATGPT_STATUS, DONE, Done, Flow, Gone, NOTICE, Notice, Paste, Revoke, Saved, URL, Url,
+};
 
 struct Running {
     cancel: CancellationToken,

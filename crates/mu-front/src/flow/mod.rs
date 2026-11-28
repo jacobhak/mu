@@ -7,9 +7,13 @@
 //! A flow that has not moved into this crate yet sits in the slot as a `Held` variant of the front
 //! end's own type.
 
+pub mod chatgpt;
 pub mod web;
 
 use crate::host::web::WebState;
+use crate::keymap::Keymap;
+use crate::open::OpenUrl;
+use serde::Serialize;
 use serde_json::Value;
 
 /// A host call's owner: the flow that made it, and which of its calls this was.
@@ -19,6 +23,29 @@ pub struct Tag {
     pub step: u32,
 }
 
+impl Tag {
+    /// A call that outlives the flow that made it; its step says what to do with the answer.
+    pub fn unowned(step: u32) -> Self {
+        Self { flow: 0, step }
+    }
+}
+
+/// A call's arguments. They may hold what the user typed, so `Debug` shows none of it.
+#[derive(PartialEq)]
+pub struct Args(pub Value);
+
+impl Args {
+    pub fn of<A: Serialize>(args: &A) -> Self {
+        Self(crate::host::encode(args))
+    }
+}
+
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Args(..)")
+    }
+}
+
 /// Something a flow asks the front end to do.
 #[derive(Debug, PartialEq)]
 pub enum Effect {
@@ -26,11 +53,22 @@ pub enum Effect {
     HostCall {
         tag: Tag,
         name: &'static str,
-        args: Value,
+        args: Args,
     },
     Notice(String),
     Error(String),
     Screen(Screen),
+    /// Lock the composer to the flow's input: nothing typed is kept or sent anywhere else.
+    Lock,
+    /// Open a link in the browser when `url` allows it, and say `refused` when it does not.
+    OpenUrl {
+        url: OpenUrl,
+        refused: String,
+    },
+    /// The agent's model changed under it (a sign-in, a sign-out): it reloads.
+    RefreshModel,
+    /// Start the ChatGPT sign-in.
+    SignIn,
     /// Clear the composer's typed text and masks, and restore what was held back while it was locked.
     Unlock,
     /// Put the text the flow took aside back in front of what the composer holds now.
@@ -63,6 +101,7 @@ pub trait Held {
 pub enum FlowSlot<H> {
     Idle,
     Web(Box<web::Flow>),
+    Chatgpt(chatgpt::Flow),
     Held(H),
 }
 
@@ -87,8 +126,70 @@ impl<H: Held> FlowSlot<H> {
         match std::mem::replace(self, next) {
             FlowSlot::Idle => Vec::new(),
             FlowSlot::Web(w) => w.left(),
+            FlowSlot::Chatgpt(_) => vec![Effect::Unlock],
             FlowSlot::Held(h) => h.displaced(),
         }
+    }
+
+    /// Starts the ChatGPT sign-in: what the displaced flow leaves, then the lock and the start call.
+    pub fn begin_chatgpt(&mut self, id: u64) -> Vec<Effect> {
+        let flow = chatgpt::Flow::new(id);
+        let mut fx = self.put(FlowSlot::Idle);
+        fx.extend(flow.start());
+        *self = FlowSlot::Chatgpt(flow);
+        fx
+    }
+
+    pub fn chatgpt(&self) -> Option<&chatgpt::Flow> {
+        match self {
+            FlowSlot::Chatgpt(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The link a waiting sign-in pushed.
+    pub fn chatgpt_url(&mut self, flow: u64, url: &str, keys: &Keymap) -> Vec<Effect> {
+        self.chatgpt_do(Some(flow), |f| f.url(url, keys))
+    }
+
+    /// A line a waiting sign-in reports.
+    pub fn chatgpt_notice(&mut self, flow: u64, text: &str) -> Vec<Effect> {
+        self.chatgpt_do(Some(flow), |_| vec![Effect::Notice(text.to_string())])
+    }
+
+    /// The sign-in's end, pushed by the host.
+    pub fn chatgpt_done(&mut self, flow: u64, r: Result<(), String>) -> Vec<Effect> {
+        self.chatgpt_do(Some(flow), |f| f.done(r))
+    }
+
+    /// The redirect URL typed into the composer.
+    pub fn chatgpt_paste(&mut self, text: String) -> Vec<Effect> {
+        self.chatgpt_do(None, |f| f.paste(text))
+    }
+
+    /// Esc while a sign-in waits.
+    pub fn chatgpt_cancel(&mut self) -> Vec<Effect> {
+        self.chatgpt_do(None, chatgpt::Flow::cancel)
+    }
+
+    /// "Use a different account": forgets the registration, then signs in; a waiting sign-in is shown again.
+    pub fn chatgpt_forget(&mut self) -> Vec<Effect> {
+        match self {
+            FlowSlot::Chatgpt(_) => vec![Effect::SignIn],
+            _ => chatgpt::forget(),
+        }
+    }
+
+    fn chatgpt_do(&mut self, flow: Option<u64>, f: impl FnOnce(&mut chatgpt::Flow) -> Vec<Effect>) -> Vec<Effect> {
+        let FlowSlot::Chatgpt(c) = self else { return Vec::new() };
+        if flow.is_some_and(|id| id != c.id) {
+            return Vec::new();
+        }
+        let fx = f(c);
+        if c.ended() {
+            *self = FlowSlot::Idle;
+        }
+        fx
     }
 
     /// Ends a flow that holds the screen, before a picker opens over it.
@@ -101,7 +202,17 @@ impl<H: Held> FlowSlot<H> {
 
     /// The host's answer to a call a flow made.
     pub fn reply(&mut self, tag: Tag, r: Result<Value, String>) -> Vec<Effect> {
-        self.web_do(|w| w.reply(tag, r))
+        if tag.flow == 0 {
+            if chatgpt::ACCOUNT_STEPS.contains(&tag.step) {
+                return chatgpt::account_reply(tag.step, r);
+            }
+            return Vec::new();
+        }
+        if matches!(self, FlowSlot::Chatgpt(_)) {
+            self.chatgpt_do(Some(tag.flow), |c| c.reply(tag, r))
+        } else {
+            self.web_do(|w| w.reply(tag, r))
+        }
     }
 
     /// The row chosen on `/web`'s picker, or `None` when it was dismissed.

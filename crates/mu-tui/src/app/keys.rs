@@ -475,9 +475,20 @@ impl App {
                     };
                     self.prompt.composer.set_text(&text);
                 }
+                Effect::Lock => {
+                    self.prompt.composer.set_private(true);
+                    self.prompt.composer.set_closed(true);
+                }
+                Effect::OpenUrl { url, refused } => {
+                    if !self.run_open_url(&url) {
+                        self.notice(&refused);
+                    }
+                }
+                Effect::RefreshModel => self.send(Command::RefreshModel),
+                Effect::SignIn => self.start_chatgpt(),
                 Effect::Notice(text) => self.notice(&text),
                 Effect::Error(text) => self.error(&text),
-                Effect::HostCall { tag, name, args } => self.flow_call(tag, name, args),
+                Effect::HostCall { tag, name, args } => self.flow_call(tag, name, args.0),
                 Effect::Screen(FlowScreen::WebPick { title, context, items }) => {
                     let about = items.iter().map(|i| Some(i.about.clone()).filter(|a| !a.is_empty())).collect();
                     let rows = items.into_iter().map(|i| Item { label: i.label, detail: i.detail }).collect();
@@ -975,7 +986,7 @@ pub(super) mod tests {
     #[test]
     fn a_late_chatgpt_result_is_ignored_and_escape_ends_the_sign_in() {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
-        app.flows.active = FlowSlot::Held(Active::Chatgpt(chatgpt::ChatgptFlow { id: 2 }));
+        app.flows.active = FlowSlot::Chatgpt(mu_front::flow::chatgpt::Flow::new(2));
         app.on_chatgpt_done(1, Err("late".into()));
         assert_eq!(app.flows.chatgpt().map(|f| f.id), Some(2), "the current sign-in survives");
         assert!(app.typing(), "the composer is locked to the redirect URL");
