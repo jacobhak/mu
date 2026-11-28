@@ -11,6 +11,7 @@ use gpui::{AnyElement, Div, Hsla, Svg, div, px, svg};
 pub mod agents;
 pub mod composer;
 pub mod diff;
+pub mod document;
 pub mod jobs;
 pub mod markdown;
 pub mod palette;
