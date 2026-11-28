@@ -5,6 +5,7 @@ use super::*;
 use crate::host::mcp_login::{self as host, Done, Flow, Notice, Paste, Start, Url};
 use crate::keymap::{self, KeymapExt as _};
 use crossterm::event::KeyEvent;
+use mu_front::open::OpenUrl;
 
 /// A sign-in waiting for the browser's callback or for the redirect URL typed into the composer.
 /// The composer is locked to that input until the flow ends.
@@ -12,12 +13,6 @@ pub(super) struct McpLoginFlow {
     /// Tells a late result from the current flow's.
     pub(super) id: u64,
     pub(super) name: String,
-}
-
-/// Whether the client may open `url`: `https`, with nothing in it a shell or terminal could misread.
-/// The URL comes from the host, which may be a remote agent.
-fn openable(url: &str) -> bool {
-    url.starts_with("https://") && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 impl App {
@@ -96,12 +91,8 @@ impl App {
     /// Opens the sign-in link when it is safe to, and shows it with how to finish by hand.
     fn on_mcp_login_url(&mut self, flow: u64, url: &str) {
         let Some(name) = self.flows.mcp_login().filter(|f| f.id == flow).map(|f| f.name.clone()) else { return };
-        if !cfg!(test) {
-            if openable(url) {
-                let _ = mu_provider::auth::chatgpt::browser::open_browser(url);
-            } else {
-                self.notice("the sign-in link is not https, so no browser was opened");
-            }
+        if !self.run_open_url(&OpenUrl::new(url, None)) {
+            self.notice("the sign-in link is not https, so no browser was opened");
         }
         self.notice(&format!(
             "A browser should open to log in to mcp:{name}. If it does not, open this link:\n{url}\n\
@@ -176,30 +167,5 @@ impl App {
                 Err(e) => app.error(&format!("mcp:{name}: logged in, but its tools could not be listed: {e}")),
             },
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::openable;
-
-    #[test]
-    fn only_https_links_without_control_characters_or_whitespace_open() {
-        assert!(openable("https://auth.example/authorize?client_id=x&state=y"));
-        assert!(openable("https://127.0.0.1:8443/a"), "any host: the server's own sign-in page");
-        for bad in [
-            "http://auth.example/a",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "https://auth.example/a b",
-            "https://auth.example/a\tb",
-            "https://auth.example/a\n--flag",
-            "https://auth.example/a\u{1b}[31m",
-            "-https://auth.example/",
-            " https://auth.example/",
-            "",
-        ] {
-            assert!(!openable(bad), "{bad:?}");
-        }
     }
 }

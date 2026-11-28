@@ -4,6 +4,7 @@
 use super::child::{ChildThen, private_dir};
 use super::transfer::{HELPER_MAX, resolve_path, strip_line_suffix};
 use super::*;
+use mu_front::open::OpenUrl;
 use mu_provider::auth::chatgpt::browser::open_browser;
 use std::cell::RefCell;
 use std::path::Path;
@@ -217,6 +218,19 @@ impl App {
             }
             Err(e) => app.error(&e),
         });
+    }
+
+    /// Carries out a sign-in's `OpenUrl`: the browser opens when the link may be opened, and the
+    /// answer says whether it did (always true under test, which opens nothing).
+    pub(super) fn run_open_url(&mut self, e: &OpenUrl) -> bool {
+        if cfg!(test) {
+            return true;
+        }
+        let allowed = e.allowed();
+        if allowed {
+            let _ = open_browser(&e.url);
+        }
+        allowed
     }
 
     fn open_url(&mut self, url: &str) {

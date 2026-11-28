@@ -10,7 +10,8 @@ use crate::widgets::overlay::{KeyOption, LoginTarget};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
 use crossterm::event::KeyEvent;
-use mu_provider::auth::chatgpt::{self, AUTH_BASE, LABEL, PROVIDER_ID, USAGE_URL};
+use mu_front::open::OpenUrl;
+use mu_provider::auth::chatgpt::{AUTH_BASE, LABEL, PROVIDER_ID, USAGE_URL};
 
 /// A sign-in waiting for the browser's callback or for the redirect URL typed into the composer.
 /// The composer is locked to that input until the flow ends. The sign-in itself runs on the host.
@@ -61,17 +62,6 @@ pub(super) fn chatgpt_menu(signed_in: bool) -> Vec<(Item, KeyOption)> {
     rows
 }
 
-/// Whether the client may open `url`: `https` on the sign-in's own host, with no userinfo or port.
-/// The URL comes from the host, which may be a remote agent.
-fn auth_url_openable(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    AUTH_BASE.strip_prefix("https://").is_some_and(|h| h.eq_ignore_ascii_case(authority))
-}
-
 /// The picker's marker for a model that runs natively: the ChatGPT plan, or the API key.
 pub(super) fn native_label(provider: &str) -> &'static str {
     if provider == PROVIDER_ID { LABEL } else { "key" }
@@ -115,10 +105,10 @@ impl App {
         match p.name.as_str() {
             host::URL => {
                 if let Ok(u) = serde_json::from_value::<Url>(p.data) {
-                    if self.flows.chatgpt().is_some_and(|f| f.id == u.flow) && !cfg!(test) {
-                        if auth_url_openable(&u.url) {
-                            let _ = chatgpt::browser::open_browser(&u.url);
-                        } else {
+                    if self.flows.chatgpt().is_some_and(|f| f.id == u.flow) {
+                        // The link must be on the sign-in's own host.
+                        let host = AUTH_BASE.strip_prefix("https://");
+                        if !self.run_open_url(&OpenUrl::new(&u.url, host)) {
                             self.notice(
                                 "the sign-in link is not on the ChatGPT sign-in host, so no browser was opened",
                             );
@@ -483,25 +473,6 @@ mod tests {
             plan_usage: signed_in && plan,
             label: "me@example.com".into(),
             added: "2026-01-01T00:00:00Z".into(),
-        }
-    }
-
-    #[test]
-    fn only_https_urls_on_the_auth_host_open() {
-        assert!(auth_url_openable("https://auth.openai.com/api/accounts/authorize?client_id=x&state=y"));
-        for bad in [
-            "http://auth.openai.com/a",
-            "file:///etc/passwd",
-            "https://auth.openai.com.evil.example/a",
-            "https://auth.openai.com@evil.example/a",
-            "https://evil.example/https://auth.openai.com/",
-            "https://auth.openai.com:8443/a",
-            "https://auth.openai.com/a b",
-            "https://auth.openai.com/a\n--flag",
-            "-https://auth.openai.com/",
-            "",
-        ] {
-            assert!(!auth_url_openable(bad), "{bad}");
         }
     }
 
