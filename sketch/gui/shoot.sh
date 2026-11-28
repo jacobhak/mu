@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # macOS: screenshots of the sketch's scenes. Usage: shoot.sh <out-dir> <scene>[:<tab>] [<palette>...]
 # Opens the release binary on the scene (a name or an index) and tab, in each palette (index; default 0), and
-# captures its window with screencapture -l. Build first: cargo build --release.
+# captures its window with screencapture -l. `settings/<pane>[/<flow scene>]` opens the Settings window alone on a
+# pane (its name or index), with a setup scene's floating panel over it. Build first: cargo build --release.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="$1" spec="$2"
@@ -11,6 +12,15 @@ palettes=("$@")
 scene="${spec%%:*}"
 tab=""
 [ "$spec" = "$scene" ] || tab="${spec#*:}"
+settings_pane="" settings_flow="" label="${scene// /_}${tab:+-$tab}"
+case "$spec" in
+  settings/*)
+    rest="${spec#settings/}"
+    settings_pane="${rest%%/*}"
+    [ "$rest" = "$settings_pane" ] || settings_flow="${rest#*/}"
+    label="settings-${settings_pane}${settings_flow:+-${settings_flow// /_}}"
+    ;;
+esac
 mkdir -p "$out"
 
 window_id() {
@@ -24,7 +34,9 @@ for w in list where (w[kCGWindowOwnerPID as String] as? Int32) == pid && (w[kCGW
 }
 
 for p in "${palettes[@]}"; do
-  MU_SKETCH_SCENE="$scene" MU_SKETCH_TAB="$tab" MU_SKETCH_PALETTE="$p" "$here/target/release/mu-gui-sketch" &
+  MU_SKETCH_SCENE="$scene" MU_SKETCH_TAB="$tab" MU_SKETCH_PALETTE="$p" \
+    MU_SKETCH_SETTINGS="$settings_pane" MU_SKETCH_SETTINGS_FLOW="$settings_flow" \
+    "$here/target/release/mu-gui-sketch" &
   pid=$!
   id=""
   for _ in $(seq 1 40); do
@@ -33,7 +45,7 @@ for p in "${palettes[@]}"; do
     [ -n "$id" ] && break
   done
   sleep 1.5
-  name="${scene// /_}${tab:+-$tab}-p$p.png"
+  name="$label-p$p.png"
   if [ -n "$id" ]; then
     screencapture -x -o -l "$id" "$out/$name"
     echo "$out/$name"

@@ -17,6 +17,8 @@ pub mod palette;
 pub mod request;
 pub mod review;
 pub mod session;
+pub mod settings;
+pub mod setup;
 pub mod transcript;
 
 pub struct ViewCtx<'a> {

@@ -35,6 +35,12 @@ impl AssetSource for Assets {
 fn main() {
     gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
         shell::bind_keys(cx);
+        views::setup::bind(cx);
+        // The sketch's Settings window alone, when `MU_SKETCH_SETTINGS` names a pane (for screenshots).
+        if views::settings::open_from_env(cx) {
+            cx.activate(true);
+            return;
+        }
         let bounds = Bounds::centered(None, size(px(1500.), px(900.)), cx);
         cx.open_window(
             WindowOptions {
