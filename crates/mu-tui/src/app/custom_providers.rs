@@ -13,6 +13,8 @@ use crate::keymap::KeymapExt as _;
 use crate::widgets::overlay::PanelPick;
 use crossterm::event::KeyEvent;
 use mu_common::secret::Secret;
+use mu_front::host::credential::KeyChoice;
+use mu_provider::auth::store::Origin;
 use mu_provider::provider::custom;
 
 /// The panel in progress, and the composer text it displaced (put back when it ends).
@@ -62,7 +64,12 @@ impl App {
             Ok(Edit { def: Some(mut def), entry, dests }) => {
                 // The id is the table's key, not a field, so it does not travel with the definition.
                 def.id = id;
-                app.open_custom_panel(panel::Panel::edited(dests, &def, entry));
+                let key = entry.map(|e| match e.origin() {
+                    Some(Origin::Env(name)) => KeyChoice::Env(name),
+                    Some(Origin::Cmd(cmd)) => KeyChoice::Command(cmd),
+                    _ => KeyChoice::Stored,
+                });
+                app.open_custom_panel(panel::Panel::edited(dests, &def, key));
             }
             Ok(Edit { def: None, dests, .. }) => app.error(&format!(
                 "no custom endpoint `{id}` in {}; `+ Add a custom endpoint…` starts a new one",
@@ -277,8 +284,8 @@ impl App {
         }) else {
             return;
         };
-        if let Some(key) = probe.credential.as_ref().and_then(|e| e.key.as_deref()) {
-            mu_base::secrets::register_stored(&custom::env_hint(&probe.id), key);
+        if let Some(KeyChoice::Literal(key)) = &probe.credential {
+            mu_base::secrets::register_stored(&custom::env_hint(&probe.id), key.expose());
         }
         self.notice(&format!("checking {}/models…", probe.base_url));
         self.host_call(CUSTOM_FETCH, &probe, move |app, r: Result<Fetch, String>| {
@@ -930,7 +937,6 @@ mod tests {
 
     #[test]
     fn the_panel_types_survive_the_wire() {
-        use mu_provider::auth::store::Entry;
         use mu_provider::model::discovery::CustomRow;
         fn round<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(v: T) {
             let back: T = serde_json::from_value(serde_json::to_value(&v).unwrap()).unwrap();
@@ -947,12 +953,12 @@ mod tests {
         round(Probe {
             id: "modal".into(),
             base_url: "http://x".into(),
-            credential: Some(Entry::literal("k-1234567890")),
+            credential: Some(KeyChoice::literal("k-1234567890")),
         });
         round(Saved {
             id: "modal".into(),
             provider,
-            entry: Some(Entry::reference("$MODAL_KEY").unwrap()),
+            entry: Some(KeyChoice::Env("MODAL_KEY".into())),
             editing: true,
             key_changed: false,
             listed: Some(vec![row.clone()]),

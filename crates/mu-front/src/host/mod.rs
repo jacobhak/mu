@@ -13,6 +13,7 @@
 
 pub mod complete;
 pub mod completion;
+pub mod credential;
 pub mod cwd;
 pub mod files;
 pub mod gateway_login;

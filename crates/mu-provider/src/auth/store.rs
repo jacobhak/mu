@@ -114,13 +114,7 @@ impl fmt::Debug for Entry {
     }
 }
 
-pub use mu_base::custom::{check_stored_url as check_base_url, cmd_label};
-
-fn valid_env_name(n: &str) -> bool {
-    !n.is_empty()
-        && !n.starts_with(|c: char| c.is_ascii_digit())
-        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
+pub use mu_base::custom::{check_stored_url as check_base_url, cmd_label, valid_env_name};
 
 pub use mu_common::time::now;
 

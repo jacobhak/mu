@@ -141,6 +141,13 @@ pub struct CustomRow {
     pub max_completion_tokens: Option<u32>,
 }
 
+/// A name `$NAME` may refer to: letters, digits and `_`, not starting with a digit.
+pub fn valid_env_name(n: &str) -> bool {
+    !n.is_empty()
+        && !n.starts_with(|c: char| c.is_ascii_digit())
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// The environment variable a provider's key conventionally comes from; also its redaction label.
 pub fn env_hint(id: &str) -> String {
     format!("{}_API_KEY", id.to_ascii_uppercase().replace('-', "_"))

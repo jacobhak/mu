@@ -16,8 +16,8 @@ use crate::text::line::line_text;
 use crate::widgets::overlay::KeyOption;
 use crate::widgets::select::SelectView;
 use crossterm::event::{KeyCode, KeyModifiers};
+use mu_front::host::credential::KeyChoice;
 use mu_provider::auth::check::Check;
-use mu_provider::auth::store::Entry;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -174,9 +174,9 @@ fn a_typed_key_is_in_the_check_and_save_arguments_and_nowhere_else() {
         assert_eq!(names(&calls).iter().filter(|n| *n == hkeys::CHECK_KEY).count(), 1);
 
         let checked = calls.borrow().iter().find(|(n, _)| n == hkeys::CHECK_KEY).unwrap().1.clone();
-        let (id, entry): (String, Entry) = serde_json::from_value(checked).unwrap();
-        assert_eq!((id.as_str(), entry.key.as_deref()), ("exa", Some(KEY)));
-        assert!(!format!("{entry:?}").contains("PINNED"), "Debug does not show the key");
+        let (id, choice): (String, KeyChoice) = serde_json::from_value(checked).unwrap();
+        assert!(!format!("{choice:?}").contains("PINNED"), "Debug does not show the key");
+        assert_eq!((id.as_str(), choice), ("exa", KeyChoice::literal(KEY)));
 
         let shown = transcript_text(&app);
         assert!(!shown.contains("PINNED"), "{shown}");
@@ -441,8 +441,11 @@ fn the_host_registers_a_checked_key_for_redaction_without_the_client() {
     let (app, _cmds) = test_app_with_commands(history());
     let key = format!("host-redacted-{}", uuid::Uuid::new_v4().simple());
     in_local(async {
-        let probe =
-            Probe { id: "modal".into(), base_url: "http://127.0.0.1:9".into(), credential: Some(Entry::literal(&key)) };
+        let probe = Probe {
+            id: "modal".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            credential: Some(KeyChoice::literal(&key)),
+        };
         assert!(mu_base::secrets::redact_keys(&key).contains(&key), "not registered yet");
         let _: Fetch = crate::host::call(&*app.host, CUSTOM_FETCH, &probe).await.unwrap();
         assert!(!mu_base::secrets::redact_keys(&key).contains(&key), "the host registered it");

@@ -1,9 +1,11 @@
 //! The custom providers panel (table row "Custom providers panel"): the registry and key store it
 //! reads and writes, and the one `/models` check it runs.
 
+use super::keys::entry_of;
 use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
 use crate::custom::panel::{Destinations, Fetch, Probe, Saved};
+use mu_front::host::credential::KeyChoice;
 use mu_provider::auth::store::{Entry, resolve_entry};
 use mu_provider::model::discovery::{DiscoverError, custom_commit, custom_fetch};
 use mu_provider::provider::custom::{self, CustomProvider, KeyEdit, SaveError};
@@ -108,16 +110,18 @@ fn fetch(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     })
 }
 
-/// Swaps the marker for the stored key, and keeps a stored key to its stored `base_url`: the
-/// client's `base_url` counts only for an endpoint that has no stored key.
-pub(super) fn pin_probe(l: &Local, mut probe: Probe) -> Result<Probe, Fetch> {
+/// Keeps a stored key to its stored `base_url`: the client's `base_url` counts only for an
+/// endpoint that has no stored key.
+pub(super) fn pin_probe(l: &Local, probe: Probe) -> Result<Pinned, Fetch> {
     let stored = l.providers.store().get(&probe.id);
-    if probe.credential.as_ref().is_some_and(|e| e.key.as_deref() == Some(KEY_MARKER)) {
-        match &stored {
-            Some(s) => probe.credential = Some(s.clone()),
+    let credential = match probe.credential {
+        Some(KeyChoice::Stored) => match &stored {
+            Some(s) => Some(s.clone()),
             None => return Err(Fetch::Credential(format!("no key is stored for {}", probe.id))),
-        }
-    }
+        },
+        Some(choice) => Some(entry_of(choice).map_err(Fetch::Credential)?),
+        None => None,
+    };
     if stored.is_some() {
         let saved = l.providers.custom_registry().get(&probe.id).ok().flatten();
         let trim = |u: &str| u.trim_end_matches('/').to_string();
@@ -132,10 +136,17 @@ pub(super) fn pin_probe(l: &Local, mut probe: Probe) -> Result<Probe, Fetch> {
             None => return Err(Fetch::Failed(format!("the stored key for {} has no saved endpoint", probe.id))),
         }
     }
-    Ok(probe)
+    Ok(Pinned { id: probe.id, base_url: probe.base_url, credential })
 }
 
-async fn read_listing(probe: &Probe) -> Fetch {
+/// A probe with its credential resolved to what the store holds or the client chose.
+pub(super) struct Pinned {
+    pub id: String,
+    pub base_url: String,
+    pub credential: Option<Entry>,
+}
+
+async fn read_listing(probe: &Pinned) -> Fetch {
     let provider = match CustomProvider::new(&probe.base_url).validated(&probe.id) {
         Ok(p) => p,
         Err(e) => return Fetch::Failed(mu_base::secrets::redact_keys(&format!("{e:#}"))),
@@ -158,19 +169,19 @@ async fn read_listing(probe: &Probe) -> Fetch {
 fn save(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |saved: Saved| {
         let Saved { id, provider, entry, editing, key_changed, listed } = saved;
-        if entry.as_ref().is_some_and(|e| e.key.as_deref() == Some(KEY_MARKER)) && !(editing && !key_changed) {
+        if entry == Some(KeyChoice::Stored) && !(editing && !key_changed) {
             return Err("the key shown as stored was not entered; enter the key again".into());
         }
         let (registry, store) = (l.providers.custom_registry(), l.providers.store());
         let written = if editing {
             // An edit only writes the key it was given; otherwise the stored one stays.
             let key = match (key_changed, entry) {
-                (true, Some(entry)) => KeyEdit::Set(entry),
+                (true, Some(choice)) => KeyEdit::Set(entry_of(choice)?),
                 _ => KeyEdit::Keep,
             };
             custom::update(registry, store, &id, provider, key)
         } else {
-            custom::save(registry, store, &id, provider, entry)
+            custom::save(registry, store, &id, provider, entry.map(entry_of).transpose()?)
         };
         Ok(match written {
             Ok(p) => {

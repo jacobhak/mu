@@ -1,9 +1,23 @@
 //! A typed credential: zeroized when dropped, and never printed by `Debug`.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
-#[derive(Default)]
+/// Serializes as the text it holds, so it belongs in request payloads only.
+#[derive(Clone, Default, PartialEq)]
 pub struct Secret(Zeroizing<String>);
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(Self::new)
+    }
+}
 
 impl Secret {
     pub fn new(text: String) -> Self {

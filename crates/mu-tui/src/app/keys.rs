@@ -1,7 +1,7 @@
 //! Input routing and API keys. A key goes to the open pty, the overlay, the MCP wizard or the
-//! composer (`on_terminal`); `/login` and `/logout` handle API keys. Typed keys never reach the
-//! agent, so they stay out of the transcript, the prompt history, the session file and predict's
-//! corpus.
+//! composer (`on_terminal`); `/login` and `/logout` handle API keys. A typed key travels only in the
+//! arguments of the check and save calls, so it reaches the agent's key store and nothing else: it
+//! stays out of the transcript, the prompt history, the session file and predict's corpus.
 
 use super::*;
 use crate::chat::composer::Action;
@@ -14,11 +14,10 @@ use crate::widgets::overlay::{KeyOption, LoginTarget};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use mu_front::host::credential::KeyChoice;
 use mu_provider::auth::chatgpt::PROVIDER_ID;
 use mu_provider::auth::check::Check;
-use mu_provider::auth::store::Entry;
 use mu_provider::provider::providers::{self, SEARCH_KEYS};
-use zeroize::Zeroize;
 
 /// What the composer holds while a key flow waits for text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,23 +34,6 @@ pub(super) enum KeyThen {
     WebWizard,
 }
 
-/// An entry held between a check and the user's answer; a typed key in it is zeroized when it is dropped.
-pub(super) struct Held(pub(super) Entry);
-
-impl Held {
-    fn into_entry(mut self) -> Entry {
-        std::mem::take(&mut self.0)
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        if let Some(k) = self.0.key.as_mut() {
-            k.zeroize();
-        }
-    }
-}
-
 /// An API-key flow from `/login` to the saved entry.
 pub(super) struct KeyFlow {
     /// Tells a late check result from the current flow's.
@@ -63,8 +45,8 @@ pub(super) struct KeyFlow {
     /// The `/web` wizard that asked for this key; it is active again when the flow ends.
     pub(super) web: Option<Box<WebFlow>>,
     pub(super) typing: Option<Typing>,
-    /// The entry a check could not confirm, waiting for "save anyway".
-    pub(super) pending: Option<Held>,
+    /// The key a check could not confirm, waiting for "save anyway"; a typed key is zeroized when dropped.
+    pub(super) pending: Option<KeyChoice>,
     /// A check is in flight.
     pub(super) checking: bool,
 }
@@ -437,16 +419,16 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let entry = match typing {
-            Some(Typing::Command) => Entry::reference(&if text.starts_with('!') { text } else { format!("!{text}") }),
-            _ => Ok(Entry::literal(&text)),
+        let choice = match typing {
+            Some(Typing::Command) => KeyChoice::command(&text),
+            _ => Ok(KeyChoice::literal(&text)),
         };
-        match entry {
-            Ok(entry) => {
+        match choice {
+            Ok(choice) => {
                 self.end_typing();
-                self.check_key(target, entry);
+                self.check_key(target, choice);
             }
-            Err(e) => self.error(&e.to_string()),
+            Err(e) => self.error(&e),
         }
     }
 
@@ -663,16 +645,16 @@ impl App {
                     self.keys.label(&keymap::WIZARD_CANCEL)
                 ));
             }
-            KeyOption::Env(name) => match Entry::reference(&format!("${name}")) {
-                Ok(entry) => self.check_key(target, entry),
-                Err(e) => self.error(&e.to_string()),
+            KeyOption::Env(name) => match KeyChoice::env(&name) {
+                Ok(choice) => self.check_key(target, choice),
+                Err(e) => self.error(&e),
             },
             KeyOption::SaveAnyway => match self.flows.key_mut().and_then(|f| f.pending.take()) {
-                Some(held) => self.confirm_key(target, held.into_entry()),
+                Some(held) => self.confirm_key(target, held),
                 None => self.cancel_key_flow(),
             },
             KeyOption::Chat(on) => match self.flows.key_mut().and_then(|f| f.pending.take()) {
-                Some(held) => self.save_key(target, Entry { chat: Some(on), ..held.into_entry() }),
+                Some(held) => self.save_key(target, held, Some(on)),
                 None => {
                     let args = (target.id.clone(), on);
                     self.host_call(host::keys::SET_CHAT, &args, move |app, r: Result<bool, String>| match r {
@@ -705,18 +687,19 @@ impl App {
     }
 
     /// Resolves the entry and asks the provider whether it works. Nothing is saved yet.
-    fn check_key(&mut self, target: KeyInfo, entry: Entry) {
+    fn check_key(&mut self, target: KeyInfo, choice: KeyChoice) {
         let Some(f) = self.flows.key_mut() else { return };
         f.checking = true;
         let flow = f.id;
         self.notice(&format!("checking the key with {}…", target.label));
-        let args = (target.id.clone(), entry.clone());
+        let kept = choice.clone();
+        let args = (target.id.clone(), choice);
         self.host_call(host::keys::CHECK_KEY, &args, move |app, r: Result<Check, String>| {
-            app.on_key_checked(flow, target, entry, r)
+            app.on_key_checked(flow, target, kept, r)
         });
     }
 
-    pub(super) fn on_key_checked(&mut self, flow: u64, target: KeyInfo, entry: Entry, r: Result<Check, String>) {
+    pub(super) fn on_key_checked(&mut self, flow: u64, target: KeyInfo, entry: KeyChoice, r: Result<Check, String>) {
         match self.flows.key_mut() {
             Some(f) if f.id == flow => f.checking = false,
             // The flow was cancelled or replaced while the check ran.
@@ -738,7 +721,7 @@ impl App {
             Ok(Check::Unreachable(m)) => {
                 self.notice(&format!("{m}; the key is not confirmed"));
                 if let Some(f) = self.flows.key_mut() {
-                    f.pending = Some(Held(entry));
+                    f.pending = Some(entry);
                 }
                 let rows = vec![
                     (
@@ -764,36 +747,34 @@ impl App {
     }
 
     /// A key that works is saved, after asking whether chat uses it when the user has not said.
-    fn confirm_key(&mut self, target: KeyInfo, entry: Entry) {
+    fn confirm_key(&mut self, target: KeyInfo, entry: KeyChoice) {
         let undecided = self.flows.key().is_some_and(|f| f.chat.is_none());
         if !(target.asks_chat && undecided) {
-            return self.save_key(target, entry);
+            return self.save_key(target, entry, None);
         }
         if let Some(f) = self.flows.key_mut() {
-            f.pending = Some(Held(entry));
+            f.pending = Some(entry);
         }
         let title = format!("Use this {} key for chat models?", target.label);
         let pick = Picker::from_rows(chat_rows(&target, None), |items| Select::new(&title, items));
         self.open_overlay(Overlay::KeyChoice { pick, provider: target.id });
     }
 
-    fn save_key(&mut self, target: KeyInfo, mut entry: Entry) {
+    /// `chat` is what the user just chose, if anything; the flow's earlier choice stands otherwise.
+    fn save_key(&mut self, target: KeyInfo, choice: KeyChoice, chat: Option<bool>) {
         let flow = self.flows.end_key();
         let then = flow.as_ref().and_then(|f| f.then);
-        entry.chat = match target.kind {
+        let routes = match target.kind {
             // A search-only key has no chat flag; Baseten's only use is chat.
             TargetKind::Search => None,
-            // A custom endpoint's key is for chat and nothing else; it never carries a base URL.
+            // A custom endpoint's key is for chat and nothing else.
             TargetKind::Custom => Some(true),
             TargetKind::Provider if !target.asks_chat => Some(true),
             // Never left unset: an unset flag would route chat.
-            TargetKind::Provider => Some(entry.chat.or(flow.and_then(|f| f.chat)).unwrap_or(false)),
+            TargetKind::Provider => Some(chat.or(flow.and_then(|f| f.chat)).unwrap_or(false)),
         };
-        if target.kind == TargetKind::Custom {
-            entry.base_url = None;
-        }
-        let chat = entry.chat.unwrap_or(false);
-        let args = (target.id.clone(), entry);
+        let chat = routes.unwrap_or(false);
+        let args = (target.id.clone(), choice, routes);
         self.host_call(host::keys::SAVE_KEY, &args, move |app, r: Result<(), String>| match r {
             Ok(()) => {
                 match target.kind {
@@ -899,6 +880,7 @@ pub(super) mod tests {
     use crate::text::line::line_text;
     use crate::widgets::overlay::OverlayEvent;
     use mu_front::dialogs::Dialogs;
+    use mu_provider::auth::store::Entry;
     use mu_provider::provider::client::Providers;
     use mu_tools::context::Context;
 
@@ -1350,7 +1332,7 @@ pub(super) mod tests {
         app.start_key_flow(t.clone(), None, None);
         app.flows.end_key();
         app.start_key_flow(t.clone(), None, None);
-        app.on_key_checked(1, t, Entry::literal("sk-x"), Ok(Check::Valid));
+        app.on_key_checked(1, t, KeyChoice::literal("sk-x"), Ok(Check::Valid));
         assert_eq!(app.flows.key().map(|f| f.id), Some(2), "the current flow survives");
     }
 
@@ -1359,7 +1341,7 @@ pub(super) mod tests {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
         let t = KeyInfo::builtin("openai").unwrap();
         app.start_key_flow(t.clone(), None, None);
-        app.on_key_checked(1, t.clone(), Entry::literal("sk-test-0123456789"), Ok(Check::Valid));
+        app.on_key_checked(1, t.clone(), KeyChoice::literal("sk-test-0123456789"), Ok(Check::Valid));
         let Some(Overlay::KeyChoice { pick, .. }) = &app.dialogs.shown else { panic!("no chat question") };
         assert_eq!(pick.values(), &[KeyOption::Chat(true), KeyOption::Chat(false)]);
         assert!(app.services.providers.store().get("openai").is_none(), "nothing is saved before the answer");
@@ -1383,7 +1365,7 @@ pub(super) mod tests {
         let t = KeyInfo::builtin("exa").unwrap();
         app.start_key_flow(t.clone(), None, None);
         app.dialogs.shown = None;
-        app.on_key_checked(1, t, Entry::literal("exa-test-0123456789"), Ok(Check::Unchecked));
+        app.on_key_checked(1, t, KeyChoice::literal("exa-test-0123456789"), Ok(Check::Unchecked));
         assert!(app.dialogs.shown.is_none(), "no chat question for a search key");
         let store = app.services.providers.store().clone();
         assert_eq!(store.get("exa").unwrap().chat, None);
@@ -1515,7 +1497,7 @@ pub(super) mod tests {
             let t = KeyInfo::builtin("exa").unwrap();
             app.start_key_flow(t.clone(), None, None);
             app.dialogs.shown = None;
-            app.check_key(t.clone(), Entry::literal("exa-test-0123456789"));
+            app.check_key(t.clone(), KeyChoice::literal("exa-test-0123456789"));
             assert!(app.flows.key().is_some_and(|f| f.checking), "the check is in flight");
             assert!(store.get("exa").is_none());
             pump(&mut app, &mut rx).await; // the check
@@ -1527,7 +1509,7 @@ pub(super) mod tests {
 
             app.start_key_flow(t.clone(), None, None);
             app.dialogs.shown = None;
-            app.check_key(t, Entry::reference("$MU_NO_SUCH_KEY_VARIABLE").unwrap());
+            app.check_key(t, KeyChoice::Env("MU_NO_SUCH_KEY_VARIABLE".into()));
             pump(&mut app, &mut rx).await;
             assert!(app.flows.key().is_none());
             assert!(transcript_text(&app).contains("MU_NO_SUCH_KEY_VARIABLE"), "{}", transcript_text(&app));

@@ -3,6 +3,7 @@
 
 use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
+use mu_front::host::credential::KeyChoice;
 use mu_provider::auth::chatgpt::{Account, PROVIDER_ID};
 use mu_provider::auth::check;
 use mu_provider::auth::store::{Entry, Store};
@@ -193,20 +194,30 @@ fn key_target(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     })
 }
 
-/// `{id, entry}`: resolves the entry (reads `$NAME` or runs the `!command`) and asks the provider
+/// What a client's `KeyChoice` becomes on the host. `Stored` stands for a key the store already
+/// holds, which only the custom-endpoint calls accept.
+pub(super) fn entry_of(choice: KeyChoice) -> Result<Entry, String> {
+    match choice {
+        KeyChoice::Stored => Err("no key was given".into()),
+        KeyChoice::Literal(key) => Ok(Entry::literal(key.expose())),
+        KeyChoice::Env(name) => Entry::reference(&format!("${name}")).map_err(|e| e.to_string()),
+        KeyChoice::Command(cmd) => Entry::reference(&format!("!{cmd}")).map_err(|e| e.to_string()),
+    }
+}
+
+/// `{id, choice}`: resolves the choice (a typed key, `$NAME` or a `!command`) and asks the provider
 /// whether the key works. Nothing is saved.
 fn check_key(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    pending(args, |(id, entry): (String, Entry)| {
+    pending(args, |(id, choice): (String, KeyChoice)| {
         let target = KeyTarget::find(&id, l.providers.custom_registry())
             .map_err(|e| format!("{e:#}"))
             .and_then(|t| t.ok_or_else(|| format!("no API key support for `{id}`")));
-        let entry = pinned_base_url(l.providers.store(), &id, entry);
-        async move { check::check_target(&target?, &entry).await }
+        let entry = entry_of(choice).map(|e| pinned_base_url(l.providers.store(), &id, e));
+        async move { check::check_target(&target?, &entry?).await }
     })
 }
 
-/// A stored key is sent only to its stored `base_url`: the client's `base_url` counts only for a
-/// provider with no stored key.
+/// A key is checked against the `base_url` the store holds for the provider, if any.
 pub(super) fn pinned_base_url(store: &Store, id: &str, mut entry: Entry) -> Entry {
     if let Some(stored) = store.get(id) {
         entry.base_url = stored.base_url;
@@ -214,8 +225,12 @@ pub(super) fn pinned_base_url(store: &Store, id: &str, mut entry: Entry) -> Entr
     entry
 }
 
+/// `{id, choice, chat}`: stores the key, for chat models or not.
 fn save_key(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |(id, entry): (String, Entry)| l.providers.store().set(&id, entry).map_err(|e| e.to_string()))
+    ready(args, |(id, choice, chat): (String, KeyChoice, Option<bool>)| {
+        let entry = Entry { chat, ..entry_of(choice)? };
+        l.providers.store().set(&id, entry).map_err(|e| e.to_string())
+    })
 }
 
 /// `{id, chat}`: whether the stored key was found.
@@ -258,7 +273,85 @@ fn logout_list(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::custom::panel::{Destinations, Fetch};
+    use crate::host::custom::{Open, Outcome};
     use mu_provider::auth::check::Check;
+    use serde_json::Value;
+
+    /// Names a field or variant that holds a key or a way to read one: a request has them, a reply never.
+    const KEYISH: [&str; 6] = ["key", "literal", "secret", "ref", "reference", "entry"];
+
+    fn keyish(v: &Value, path: &str, found: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    if KEYISH.contains(&k.to_ascii_lowercase().as_str()) {
+                        found.push(format!("{path}.{k}"));
+                    }
+                    keyish(v, &format!("{path}.{k}"), found);
+                }
+            }
+            Value::Array(a) => a.iter().enumerate().for_each(|(i, v)| keyish(v, &format!("{path}[{i}]"), found)),
+            Value::String(s) if KEYISH.contains(&s.to_ascii_lowercase().as_str()) => found.push(format!("{path}={s}")),
+            _ => {}
+        }
+    }
+
+    /// Every type a key-related call answers with, filled in as far as its fields go.
+    #[test]
+    fn no_reply_type_has_a_field_that_can_hold_a_key() {
+        let replies: Vec<(&str, Value)> = vec![
+            ("KeyInfo", serde_json::to_value(KeyInfo::builtin("openai").unwrap()).unwrap()),
+            (
+                "KeyFacts",
+                serde_json::to_value(KeyFacts {
+                    stored: vec![("anthropic".into(), true)],
+                    env_set: vec!["EXA_API_KEY".into()],
+                    chatgpt: Some(ChatgptLabel {
+                        signed_in: true,
+                        plan_usage: true,
+                        label: "me@example.com".into(),
+                        added: "today".into(),
+                    }),
+                    customs: vec![CustomRow {
+                        id: "lab".into(),
+                        label: "Lab".into(),
+                        keyless: false,
+                        state: KeyState::Saved,
+                    }],
+                    error: Some("bad".into()),
+                })
+                .unwrap(),
+            ),
+            (
+                "LogoutList",
+                serde_json::to_value(LogoutList {
+                    rows: vec![LogoutRow { id: "exa".into(), label: "Exa".into() }],
+                    error: None,
+                })
+                .unwrap(),
+            ),
+            ("Check", serde_json::to_value(Check::Unreachable("down".into())).unwrap()),
+            (
+                "Open",
+                serde_json::to_value(Open { names: vec!["a".into()], keys: vec!["b".into()], dests: dests() }).unwrap(),
+            ),
+            ("Outcome", serde_json::to_value(Outcome::Failed { message: "m".into(), written: true }).unwrap()),
+            ("Fetch", serde_json::to_value(Fetch::Credential("not set".into())).unwrap()),
+        ];
+        for (name, v) in replies {
+            let mut found = Vec::new();
+            keyish(&v, name, &mut found);
+            assert!(found.is_empty(), "{name} can hold a key: {found:?}");
+        }
+        let mut found = Vec::new();
+        keyish(&serde_json::to_value(KeyChoice::literal("x")).unwrap(), "KeyChoice", &mut found);
+        assert!(!found.is_empty(), "the walk sees a request's key");
+    }
+
+    fn dests() -> Destinations {
+        Destinations { providers: "/p/providers.toml".into(), auth: "/p/auth.json".into() }
+    }
 
     #[test]
     fn the_replies_survive_the_wire() {
