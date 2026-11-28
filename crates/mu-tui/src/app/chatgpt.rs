@@ -5,7 +5,7 @@
 use super::*;
 use crate::host::chatgpt::{self as host, Done, Flow, Gone, Notice, Paste, Revoke, Saved, Url};
 use crate::host::keys::ChatgptLabel;
-use crate::keymap::{self, BindExt as _};
+use crate::keymap::{self, KeymapExt as _};
 use crate::widgets::overlay::{KeyOption, LoginTarget};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
@@ -89,7 +89,7 @@ impl App {
         if self.chatgpt_typing() {
             return self.notice(&format!(
                 "a ChatGPT sign-in is already waiting: paste its redirect URL, or press {}",
-                keymap::WIZARD_CANCEL.label()
+                self.keys.label(&keymap::WIZARD_CANCEL)
             ));
         }
         self.flows.chatgpt_seq += 1;
@@ -154,19 +154,19 @@ impl App {
             self.notice(&format!(
                 "A browser should open to sign in with ChatGPT. If it does not, open this link:\n{url}\n\
                  If the browser can't reach this machine, paste the final redirect URL here and press {} ({} cancels).",
-                keymap::SUBMIT.label(),
-                keymap::WIZARD_CANCEL.label()
+                self.keys.label(&keymap::SUBMIT),
+                self.keys.label(&keymap::WIZARD_CANCEL)
             ));
         }
     }
 
     /// Keys the redirect-URL input takes before the composer. True when handled.
     pub(super) fn chatgpt_key(&mut self, k: KeyEvent) -> bool {
-        if keymap::WIZARD_CANCEL.hit(&k) {
+        if self.keys.hit_event(&keymap::WIZARD_CANCEL, &k) {
             self.cancel_chatgpt();
             return true;
         }
-        if keymap::SUBMIT.hit(&k) {
+        if self.keys.hit_event(&keymap::SUBMIT, &k) {
             self.send_redirect();
             return true;
         }

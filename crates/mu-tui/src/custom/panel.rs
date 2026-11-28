@@ -1275,7 +1275,13 @@ mod tests {
     /// The screen as drawn, its rows and prompt.
     fn screen(p: &Panel) -> String {
         match p.step() {
-            Step::Pick(sel) => sel.render(100, 40).0.iter().map(line_text).collect::<Vec<_>>().join("\n"),
+            Step::Pick(sel) => sel
+                .render(100, 40, &crate::keymap::Keymap::defaults())
+                .0
+                .iter()
+                .map(line_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
             Step::Key => "<key>".into(),
         }
     }

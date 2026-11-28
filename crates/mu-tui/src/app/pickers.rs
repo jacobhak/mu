@@ -55,7 +55,7 @@ impl App {
             return;
         }
         self.set_aside_approval();
-        self.open_overlay(Overlay::new_ask(qs, reply));
+        self.open_overlay(Overlay::new_ask(qs, reply, &self.keys));
     }
 
     /// Opens `ov`, or queues it behind a pending approval, ask or plan review so the dialog
@@ -98,7 +98,7 @@ impl App {
         if let Some(ov) = self.parked.pop_front() {
             self.overlay = Some(ov);
         } else if let Some((req, reply)) = self.approvals.pop_front() {
-            self.overlay = Some(Overlay::Approve(Box::new(ApproveState::new(req, reply))));
+            self.overlay = Some(Overlay::Approve(Box::new(ApproveState::new(req, reply, &self.keys))));
         }
     }
 
@@ -446,7 +446,7 @@ impl App {
 
     pub(super) fn overlay_key(&mut self, k: KeyEvent) {
         let Some(ov) = self.overlay.take() else { return };
-        let (rest, event) = ov.on_key(k);
+        let (rest, event) = ov.on_key(k, &self.keys);
         self.overlay = rest;
         if let Some(e) = event {
             self.on_overlay_event(e);
@@ -724,9 +724,13 @@ mod session_tests {
 
     fn panel_text(app: &mut App) -> String {
         match &mut app.overlay {
-            Some(Overlay::Jobs { st }) => {
-                st.render(120, 20, std::time::SystemTime::now()).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
-            }
+            Some(Overlay::Jobs { st }) => st
+                .render(120, 20, std::time::SystemTime::now(), &app.keys)
+                .0
+                .iter()
+                .map(line_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
             _ => String::new(),
         }
     }

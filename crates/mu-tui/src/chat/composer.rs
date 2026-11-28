@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
-use crate::keymap::{self, BindExt as _};
+use crate::keymap::{self, Keymap, KeymapExt as _};
 use crate::text::line::{self, Line, plain, span};
 use crate::theme::{self, Role};
 use crate::widgets::complete::{self, Entry};
@@ -325,21 +325,21 @@ impl Composer {
         text
     }
 
-    pub fn on_key(&mut self, key: KeyEvent, running: bool, commands: &[Entry]) -> Action {
+    pub fn on_key(&mut self, key: KeyEvent, running: bool, commands: &[Entry], km: &Keymap) -> Action {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return Action::None;
         }
         let mut ghost = self.ghost.take();
-        if std::mem::take(&mut self.magic_space) && self.takes_magic_space_back(&key) {
-            self.buf.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), true);
+        if std::mem::take(&mut self.magic_space) && self.takes_magic_space_back(&key, km) {
+            self.buf.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), true, km);
             ghost = None;
         }
         let action = 'act: {
             if self.menu.is_some() {
-                if let Some(a) = self.menu_key(&key) {
+                if let Some(a) = self.menu_key(&key, km) {
                     break 'act a;
                 }
-            } else if keymap::COMPLETE.hit(&key) {
+            } else if km.hit_event(&keymap::COMPLETE, &key) {
                 break 'act match ghost {
                     Some(g) => {
                         let a = self.accept_ghost(&g);
@@ -352,12 +352,12 @@ impl Composer {
                     None => Action::None,
                 };
             } else if let Some(g) = ghost.as_deref()
-                && keymap::ACCEPT_GHOST.hit(&key)
+                && km.hit_event(&keymap::ACCEPT_GHOST, &key)
                 && self.at_end()
             {
                 break 'act self.accept_ghost(g);
             }
-            let a = self.on_key_inner(key, running);
+            let a = self.on_key_inner(key, running, km);
             if let (KeyCode::Char(c), Some(g)) = (key.code, ghost.as_deref())
                 && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                 && let Some(rest) = g.strip_prefix(c).filter(|r| !r.is_empty())
@@ -372,13 +372,13 @@ impl Composer {
 
     /// Whether `key` should first remove the space a Tab completion appended: punctuation or a
     /// submit/newline, with the cursor still right after that space.
-    fn takes_magic_space_back(&self, key: &KeyEvent) -> bool {
+    fn takes_magic_space_back(&self, key: &KeyEvent, km: &Keymap) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let takes = match key.code {
             KeyCode::Char(c) if !ctrl && !alt && is_punctuation(c) => true,
-            _ if keymap::QUEUE.hit(key) => true,
-            _ if keymap::SUBMIT.hit(key) => self.menu.is_none(),
+            _ if km.hit_event(&keymap::QUEUE, key) => true,
+            _ if km.hit_event(&keymap::SUBMIT, key) => self.menu.is_none(),
             _ => false,
         };
         takes && self.at_end() && self.buf.lines[self.buf.row].ends_with(' ')
@@ -419,24 +419,24 @@ impl Composer {
     }
 
     /// Menu keys; `None` falls through to normal handling.
-    fn menu_key(&mut self, key: &KeyEvent) -> Option<Action> {
+    fn menu_key(&mut self, key: &KeyEvent, km: &Keymap) -> Option<Action> {
         let m = self.menu.as_mut()?;
         let n = m.items.len();
         match key {
-            k if keymap::MENU_PREV.hit(k) => {
+            k if km.hit_event(&keymap::MENU_PREV, k) => {
                 m.sel = (m.sel + n - 1) % n;
                 m.moved = true;
             }
-            k if keymap::MENU_NEXT.hit(k) => {
+            k if km.hit_event(&keymap::MENU_NEXT, k) => {
                 m.sel = (m.sel + 1) % n;
                 m.moved = true;
             }
-            k if keymap::COMPLETE.hit(k) => {
+            k if km.hit_event(&keymap::COMPLETE, k) => {
                 let text = self.menu_text(true);
                 self.set_text(&text);
                 self.magic_space = text.ends_with(' ');
             }
-            k if keymap::SUBMIT.hit(k) => {
+            k if km.hit_event(&keymap::SUBMIT, k) => {
                 let (exact, arg, needs) = (m.exact && !(m.paths && m.moved), m.arg.is_some(), m.needs_arg[m.sel]);
                 if exact {
                     return None;
@@ -454,7 +454,7 @@ impl Composer {
                 }
                 return Some(self.submit(false));
             }
-            k if keymap::MENU_CLOSE.hit(k) => {
+            k if km.hit_event(&keymap::MENU_CLOSE, k) => {
                 self.menu_closed_for = Some(self.text());
                 self.menu = None;
             }
@@ -553,22 +553,22 @@ impl Composer {
         (!items.is_empty()).then_some(Menu { items, descs, needs_arg, sel: 0, arg, exact, paths, moved: false })
     }
 
-    fn on_key_inner(&mut self, key: KeyEvent, running: bool) -> Action {
+    fn on_key_inner(&mut self, key: KeyEvent, running: bool, km: &Keymap) -> Action {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return Action::None;
         }
         let k = &key;
-        if keymap::DELETE.hit(k) && self.is_empty() {
+        if km.hit_event(&keymap::DELETE, k) && self.is_empty() {
             Action::None
-        } else if keymap::NEWLINE.hit(k) && !self.buf.masked {
+        } else if km.hit_event(&keymap::NEWLINE, k) && !self.buf.masked {
             self.edit(|b| b.newline())
-        } else if keymap::SUBMIT.hit(k) {
+        } else if km.hit_event(&keymap::SUBMIT, k) {
             self.submit(false)
-        } else if keymap::QUEUE.hit(k) {
+        } else if km.hit_event(&keymap::QUEUE, k) {
             self.submit(running)
-        } else if keymap::POP_QUEUE.hit(k) {
+        } else if km.hit_event(&keymap::POP_QUEUE, k) {
             Action::PopQueue
-        } else if keymap::ABORT.hit(k) {
+        } else if km.hit_event(&keymap::ABORT, k) {
             if self.buf.masked {
                 self.clear();
                 Action::Redraw
@@ -577,45 +577,45 @@ impl Composer {
             } else {
                 Action::None
             }
-        } else if keymap::CYCLE_THINKING.hit(k) {
+        } else if km.hit_event(&keymap::CYCLE_THINKING, k) {
             Action::CycleThinking
-        } else if keymap::TOGGLE_THINKING.hit(k) {
+        } else if km.hit_event(&keymap::TOGGLE_THINKING, k) {
             Action::ToggleThinking
-        } else if keymap::TOGGLE_EXPANDED.hit(k) {
+        } else if km.hit_event(&keymap::TOGGLE_EXPANDED, k) {
             Action::ToggleExpanded
-        } else if keymap::MODEL_PICKER.hit(k) {
+        } else if km.hit_event(&keymap::MODEL_PICKER, k) {
             Action::ModelPicker
-        } else if keymap::EDIT_EXTERNAL.hit(k) && !self.locked() {
+        } else if km.hit_event(&keymap::EDIT_EXTERNAL, k) && !self.locked() {
             Action::EditExternal
-        } else if keymap::REPLY.hit(k) && self.menu.is_none() && !self.locked() {
+        } else if km.hit_event(&keymap::REPLY, k) && self.menu.is_none() && !self.locked() {
             Action::Reply
-        } else if keymap::JOBS.hit(k) {
+        } else if km.hit_event(&keymap::JOBS, k) {
             Action::Jobs
-        } else if keymap::JOB_CANCEL.hit(k) {
+        } else if km.hit_event(&keymap::JOB_CANCEL, k) {
             Action::JobCancel
-        } else if keymap::JOB_NEXT.hit(k) {
+        } else if km.hit_event(&keymap::JOB_NEXT, k) {
             Action::JobFocus(1)
-        } else if keymap::JOB_PREV.hit(k) {
+        } else if km.hit_event(&keymap::JOB_PREV, k) {
             Action::JobFocus(-1)
-        } else if keymap::HISTORY_PREV.hit(k) {
+        } else if km.hit_event(&keymap::HISTORY_PREV, k) {
             if self.buf.row == 0 {
                 self.history_prev();
             } else {
-                self.buf.key(key, true);
+                self.buf.key(key, true, km);
             }
             Action::Redraw
-        } else if keymap::HISTORY_NEXT.hit(k) {
+        } else if km.hit_event(&keymap::HISTORY_NEXT, k) {
             if self.buf.row + 1 == self.buf.lines.len() {
                 self.history_next();
             } else {
-                self.buf.key(key, true);
+                self.buf.key(key, true, km);
             }
             Action::Redraw
-        } else if keymap::PASTE_IMAGE.hit(k) && !self.locked() {
+        } else if km.hit_event(&keymap::PASTE_IMAGE, k) && !self.locked() {
             Action::PasteImage
         } else {
             let multiline = !self.buf.masked;
-            match self.buf.key(key, multiline) {
+            match self.buf.key(key, multiline, km) {
                 Edit::Changed => self.edit(|_| {}),
                 Edit::Moved => Action::Redraw,
                 Edit::Unhandled => Action::None,
@@ -959,8 +959,12 @@ mod tests {
     use super::*;
     use mu_testutil::key_mods as key;
 
+    fn km() -> Keymap {
+        Keymap::defaults()
+    }
+
     fn press(c: &mut Composer, code: KeyCode, mods: KeyModifiers) -> Action {
-        c.on_key(key(code, mods), false, &[])
+        c.on_key(key(code, mods), false, &[], &km())
     }
 
     fn ctrl(c: &mut Composer, ch: char) -> Action {
@@ -1032,7 +1036,7 @@ mod tests {
             SubArgs { arg: "new".into(), items: vec!["far".into()], descs: vec![] },
         ];
         let cmds = vec![remote];
-        let press_cmds = |c: &mut Composer, code| c.on_key(key(code, KeyModifiers::NONE), false, &cmds);
+        let press_cmds = |c: &mut Composer, code| c.on_key(key(code, KeyModifiers::NONE), false, &cmds, &km());
         let mut c = Composer::new(None);
         for ch in "/remote stop ab".chars() {
             press_cmds(&mut c, KeyCode::Char(ch));
@@ -1064,11 +1068,11 @@ mod tests {
     }
 
     fn tab(c: &mut Composer) -> Action {
-        c.on_key(key(KeyCode::Tab, KeyModifiers::NONE), false, &cmds())
+        c.on_key(key(KeyCode::Tab, KeyModifiers::NONE), false, &cmds(), &km())
     }
 
     fn pr(c: &mut Composer, code: KeyCode) -> Action {
-        c.on_key(key(code, KeyModifiers::NONE), false, &cmds())
+        c.on_key(key(code, KeyModifiers::NONE), false, &cmds(), &km())
     }
 
     fn typ(c: &mut Composer, s: &str) {
@@ -1082,7 +1086,7 @@ mod tests {
         let mut cd = entry("cd", false, &["a/", "a/b/", "a/c/", "z/"]);
         cd.paths = true;
         let cmds = vec![cd];
-        let press_cmds = |c: &mut Composer, code| c.on_key(key(code, KeyModifiers::NONE), false, &cmds);
+        let press_cmds = |c: &mut Composer, code| c.on_key(key(code, KeyModifiers::NONE), false, &cmds, &km());
         let mut c = Composer::new(None);
         for ch in "/cd z".chars() {
             press_cmds(&mut c, KeyCode::Char(ch));
@@ -1265,9 +1269,9 @@ mod tests {
 
         let mut c = Composer::new(None);
         typ(&mut c, "/mo");
-        assert_eq!(c.on_key(key(KeyCode::Esc, KeyModifiers::NONE), true, &cmds()), Action::Redraw);
+        assert_eq!(c.on_key(key(KeyCode::Esc, KeyModifiers::NONE), true, &cmds(), &km()), Action::Redraw);
         assert!(c.menu.is_none());
-        c.on_key(key(KeyCode::Down, KeyModifiers::NONE), false, &cmds());
+        c.on_key(key(KeyCode::Down, KeyModifiers::NONE), false, &cmds(), &km());
         assert!(c.menu.is_none(), "stays closed until an edit");
         typ(&mut c, "d");
         assert!(c.menu.is_some());
@@ -1428,7 +1432,7 @@ mod tests {
         type_str(&mut c, "x");
         assert_eq!(ctrl(&mut c, 'c'), Action::None);
         assert_eq!(c.text(), "x");
-        assert_eq!(c.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), true, &[]), Action::None);
+        assert_eq!(c.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), true, &[], &km()), Action::None);
         assert_eq!(c.text(), "x");
         let (lines, _) = c.render(40);
         assert!(!lines.iter().any(|l| crate::text::line::line_text(l).contains("Ctrl-C")), "no exit hint here");
@@ -1533,15 +1537,19 @@ mod tests {
         let mut c = Composer::new(None);
         type_str(&mut c, "a");
         assert_eq!(
-            c.on_key(key(KeyCode::Char('q'), KeyModifiers::CONTROL), true, &[]),
+            c.on_key(key(KeyCode::Char('q'), KeyModifiers::CONTROL), true, &[], &km()),
             Action::QueueFollowUp("a".into())
         );
         type_str(&mut c, "b");
-        assert_eq!(c.on_key(key(KeyCode::Char('q'), KeyModifiers::CONTROL), false, &[]), Action::Submit("b".into()));
-        assert_eq!(c.on_key(key(KeyCode::Up, KeyModifiers::SHIFT), true, &[]), Action::PopQueue);
-        assert_eq!(c.on_key(key(KeyCode::Esc, KeyModifiers::NONE), true, &[]), Action::Abort);
-        assert_eq!(c.on_key(key(KeyCode::Esc, KeyModifiers::NONE), false, &[]), Action::None);
-        assert_eq!(c.on_key(key(KeyCode::BackTab, KeyModifiers::SHIFT), false, &[]), Action::CycleThinking);
+        let km = km();
+        assert_eq!(
+            c.on_key(key(KeyCode::Char('q'), KeyModifiers::CONTROL), false, &[], &km),
+            Action::Submit("b".into())
+        );
+        assert_eq!(c.on_key(key(KeyCode::Up, KeyModifiers::SHIFT), true, &[], &km), Action::PopQueue);
+        assert_eq!(c.on_key(key(KeyCode::Esc, KeyModifiers::NONE), true, &[], &km), Action::Abort);
+        assert_eq!(c.on_key(key(KeyCode::Esc, KeyModifiers::NONE), false, &[], &km), Action::None);
+        assert_eq!(c.on_key(key(KeyCode::BackTab, KeyModifiers::SHIFT), false, &[], &km), Action::CycleThinking);
     }
 
     fn png() -> Image {

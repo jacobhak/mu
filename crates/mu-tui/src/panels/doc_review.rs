@@ -1,4 +1,4 @@
-use crate::keymap::{self, BindExt as _};
+use crate::keymap::{self, Keymap, KeymapExt as _};
 use crate::status::format_number;
 use crate::text::accent;
 use crate::text::line::{self, Line, dim, span, styled};
@@ -148,26 +148,26 @@ impl DocReview {
         !self.actions[i].off
     }
 
-    pub fn on_key(&mut self, k: KeyEvent) -> ReviewResult {
+    pub fn on_key(&mut self, k: KeyEvent, km: &Keymap) -> ReviewResult {
         if k.kind == KeyEventKind::Release {
             return ReviewResult::Pending;
         }
         let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         if self.editing {
-            if keymap::REVIEW_FEEDBACK_BACK.hit(&k) {
+            if km.hit_event(&keymap::REVIEW_FEEDBACK_BACK, &k) {
                 self.editing = false;
                 self.text.clear();
-            } else if keymap::SUBMIT.hit(&k) && self.selected_input() == Some(ActionInput::Optional) {
+            } else if km.hit_event(&keymap::SUBMIT, &k) && self.selected_input() == Some(ActionInput::Optional) {
                 let text = self.text.trim();
                 let text = (!text.is_empty()).then(|| self.text.clone());
                 return self.choice(text);
-            } else if keymap::SUBMIT.hit(&k) && !self.text.trim().is_empty() {
+            } else if km.hit_event(&keymap::SUBMIT, &k) && !self.text.trim().is_empty() {
                 return self.choice(Some(self.text.clone()));
-            } else if keymap::BACKSPACE.hit(&k) {
+            } else if km.hit_event(&keymap::BACKSPACE, &k) {
                 self.text.pop();
-            } else if keymap::REVIEW_CANCEL.hit(&k) {
+            } else if km.hit_event(&keymap::REVIEW_CANCEL, &k) {
                 return ReviewResult::Cancelled;
-            } else if keymap::KILL_BOL.hit(&k) {
+            } else if km.hit_event(&keymap::KILL_BOL, &k) {
                 self.text.clear();
             } else if let KeyCode::Char(c) = k.code
                 && plain
@@ -177,59 +177,61 @@ impl DocReview {
             return ReviewResult::Pending;
         }
         let page = self.body_h.saturating_sub(1).max(1) as isize;
-        if keymap::REVIEW_CANCEL.hit(&k) {
+        if km.hit_event(&keymap::REVIEW_CANCEL, &k) {
             return ReviewResult::Cancelled;
-        } else if keymap::REVIEW_EDIT.hit(&k) && self.file.is_some() {
+        } else if km.hit_event(&keymap::REVIEW_EDIT, &k) && self.file.is_some() {
             return ReviewResult::Edit;
-        } else if keymap::REVIEW_COPY.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_COPY, &k) {
             return ReviewResult::Copy;
-        } else if keymap::REVIEW_NOTE.hit(&k)
+        } else if km.hit_event(&keymap::REVIEW_NOTE, &k)
             && self.focus == Focus::Actions
             && self.selected_input() == Some(ActionInput::Optional)
         {
             self.editing = true;
-        } else if keymap::REVIEW_TOGGLE_FOCUS.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_TOGGLE_FOCUS, &k) {
             self.focus = if self.focus == Focus::Body { Focus::Actions } else { Focus::Body };
-        } else if keymap::REVIEW_PAGE_UP.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_PAGE_UP, &k) {
             self.scroll_by(-page);
-        } else if keymap::REVIEW_PAGE_DOWN.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_PAGE_DOWN, &k) {
             self.scroll_by(page);
-        } else if keymap::REVIEW_TOP.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_TOP, &k) {
             self.scroll = 0;
-        } else if keymap::REVIEW_BOTTOM.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_BOTTOM, &k) {
             self.scroll = self.max_scroll();
         } else if self.focus == Focus::Body {
-            if keymap::REVIEW_SCROLL_UP.hit(&k) {
+            if km.hit_event(&keymap::REVIEW_SCROLL_UP, &k) {
                 self.scroll_by(-1);
-            } else if keymap::REVIEW_SCROLL_DOWN.hit(&k) {
+            } else if km.hit_event(&keymap::REVIEW_SCROLL_DOWN, &k) {
                 if self.scroll >= self.max_scroll() {
                     self.focus = Focus::Actions;
                 } else {
                     self.scroll_by(1);
                 }
-            } else if keymap::REVIEW_DOC_TOP.hit(&k) {
+            } else if km.hit_event(&keymap::REVIEW_DOC_TOP, &k) {
                 self.scroll = 0;
-            } else if keymap::REVIEW_DOC_BOTTOM.hit(&k) {
+            } else if km.hit_event(&keymap::REVIEW_DOC_BOTTOM, &k) {
                 self.scroll = self.max_scroll();
-            } else if keymap::REVIEW_TO_ACTIONS.hit(&k) {
+            } else if km.hit_event(&keymap::REVIEW_TO_ACTIONS, &k) {
                 self.focus = Focus::Actions;
             }
-        } else if keymap::REVIEW_SELECT_PREV.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_SELECT_PREV, &k) {
             match (0..self.sel).rev().find(|&i| self.enabled(i)) {
                 Some(i) => self.sel = i,
                 None => self.focus = Focus::Body,
             }
-        } else if keymap::REVIEW_SELECT_NEXT.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_SELECT_NEXT, &k) {
             if let Some(i) = (self.sel + 1..self.actions.len()).find(|&i| self.enabled(i)) {
                 self.sel = i;
             }
-        } else if keymap::REVIEW_TIER_PREV.hit(&k) || (keymap::REVIEW_SLIDER_PREV.hit(&k) && self.slider()) {
+        } else if km.hit_event(&keymap::REVIEW_TIER_PREV, &k)
+            || (km.hit_event(&keymap::REVIEW_SLIDER_PREV, &k) && self.slider())
+        {
             self.tier = self.tier.saturating_sub(1);
-        } else if keymap::REVIEW_TIER_NEXT.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_TIER_NEXT, &k) {
             self.tier = (self.tier + 1).min(self.tiers.len().saturating_sub(1));
-        } else if keymap::REVIEW_SLIDER_NEXT.hit(&k) && self.slider() {
+        } else if km.hit_event(&keymap::REVIEW_SLIDER_NEXT, &k) && self.slider() {
             self.tier = (self.tier + 1).min(self.tiers.len() - 1);
-        } else if keymap::REVIEW_CONFIRM.hit(&k) {
+        } else if km.hit_event(&keymap::REVIEW_CONFIRM, &k) {
             let Some(row) = self.actions.get(self.sel) else { return ReviewResult::Pending };
             if row.off {
                 return ReviewResult::Pending;
@@ -243,13 +245,13 @@ impl DocReview {
         ReviewResult::Pending
     }
 
-    pub fn render(&mut self, width: usize, max_rows: usize) -> (Vec<Line>, (usize, usize)) {
+    pub fn render(&mut self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize)) {
         if self.cache_w != width {
             self.lines = markdown::render(&self.content, width).iter().flat_map(|l| line::wrap(l, width)).collect();
             self.cache_w = width;
         }
         let n = self.lines.len();
-        let (footer, first_action, edit_cursor) = self.footer(width);
+        let (footer, first_action, edit_cursor) = self.footer(width, km);
         let mut frame = Frame { header: vec![Vec::new()], footer };
         if let Some(note) = &self.note {
             frame.header.push(styled(note.clone(), |_| dim()));
@@ -276,7 +278,7 @@ impl DocReview {
     /// The rows under the plan: a rule, the model slider, the actions and the key line. Also the row
     /// of the first action in them and, while feedback is typed, where the text cursor goes
     /// (measured as the row is built, so it cannot drift from what is drawn).
-    fn footer(&self, width: usize) -> (Vec<Line>, usize, Option<(usize, usize)>) {
+    fn footer(&self, width: usize, km: &Keymap) -> (Vec<Line>, usize, Option<(usize, usize)>) {
         let mut out: Vec<Line> = vec![styled("─".repeat(width), |_| dim())];
         if self.slider() {
             let accent = theme::get().fg(Role::Accent);
@@ -325,12 +327,15 @@ impl DocReview {
             }
             out.push(l);
         }
-        let cancel = format!("{} cancel", keymap::REVIEW_CANCEL.label());
-        let copy = format!("{} copy", keymap::REVIEW_COPY.label());
-        let edit = format!("{} edit", keymap::REVIEW_EDIT.label());
-        let toggle = keymap::REVIEW_TOGGLE_FOCUS.label();
+        let cancel = format!("{} cancel", km.label(&keymap::REVIEW_CANCEL));
+        let copy = format!("{} copy", km.label(&keymap::REVIEW_COPY));
+        let edit = format!("{} edit", km.label(&keymap::REVIEW_EDIT));
+        let toggle = km.label(&keymap::REVIEW_TOGGLE_FOCUS);
         let help: Vec<String> = if self.editing {
-            vec![format!("{} send", keymap::SUBMIT.label()), format!("{} back", keymap::REVIEW_FEEDBACK_BACK.label())]
+            vec![
+                format!("{} send", km.label(&keymap::SUBMIT)),
+                format!("{} back", km.label(&keymap::REVIEW_FEEDBACK_BACK)),
+            ]
         } else if self.focus == Focus::Body {
             let mut h = vec!["↑↓ scroll".to_string(), "PgUp/PgDn page".into(), "g/G ends".into(), copy];
             if self.file.is_some() {
@@ -339,7 +344,7 @@ impl DocReview {
             h.extend([format!("{toggle} actions"), cancel]);
             h
         } else {
-            let mut h = vec!["↑↓ select".to_string(), format!("{} confirm", keymap::REVIEW_CONFIRM.label())];
+            let mut h = vec!["↑↓ select".to_string(), format!("{} confirm", km.label(&keymap::REVIEW_CONFIRM))];
             if self.slider() {
                 h.push("←→ model".into());
             }
@@ -349,7 +354,7 @@ impl DocReview {
             }
             h.push(format!("{toggle} document"));
             if self.selected_input() == Some(ActionInput::Optional) {
-                h.push(format!("{} note", keymap::REVIEW_NOTE.label()));
+                h.push(format!("{} note", km.label(&keymap::REVIEW_NOTE)));
             }
             h.push(cancel);
             h
@@ -418,12 +423,13 @@ mod tests {
 
     #[test]
     fn the_review_fits_the_rows_it_was_given() {
+        let km = Keymap::defaults();
         let body = (0..80).map(|i| format!("line {i}\n")).collect::<String>();
         for (tiers, note) in [(vec![], false), (tiers(), false), (tiers(), true)] {
             let mut r = review(&body, None, tiers);
             r.note = note.then(|| "a note".to_string());
             for max in [14, 20, 40] {
-                let (rows, cur) = r.render(60, max);
+                let (rows, cur) = r.render(60, max, &km);
                 assert!(rows.len() <= max, "{} rows in {max}", rows.len());
                 assert!(cur.0 < rows.len());
             }
@@ -432,52 +438,55 @@ mod tests {
 
     #[test]
     fn keep_label_and_disable() {
+        let km = Keymap::defaults();
         let r = review("x", Some((42_000, 200_000)), vec![]);
         assert_eq!(r.actions[2].label, "Approve and keep context (~42K / 200K)");
         assert!(!r.actions[2].off);
         let mut r = review("x", Some((196_000, 200_000)), vec![]);
         assert!(r.actions[2].off);
         r.sel = 1;
-        r.on_key(key(KeyCode::Down));
+        r.on_key(key(KeyCode::Down), &km);
         assert_eq!(r.sel, 3);
     }
 
     #[test]
     fn scroll_and_focus() {
+        let km = Keymap::defaults();
         let body = (0..80).map(|i| format!("line {i}\n")).collect::<String>();
         let mut r = review(&body, None, vec![]);
-        let (l, _) = r.render(60, 20);
+        let (l, _) = r.render(60, 20, &km);
         assert!(l.len() <= 20);
-        r.on_key(key(KeyCode::Tab));
+        r.on_key(key(KeyCode::Tab), &km);
         assert_eq!(r.focus, Focus::Body);
-        r.on_key(key(KeyCode::End));
+        r.on_key(key(KeyCode::End), &km);
         assert_eq!(r.scroll, r.lines.len() - r.body_h);
-        r.on_key(key(KeyCode::Down));
+        r.on_key(key(KeyCode::Down), &km);
         assert_eq!(r.focus, Focus::Actions);
-        r.on_key(key(KeyCode::Up));
+        r.on_key(key(KeyCode::Up), &km);
         assert_eq!(r.focus, Focus::Body);
-        assert!(r.render(60, 20).0.len() <= 20);
+        assert!(r.render(60, 20, &km).0.len() <= 20);
     }
 
     #[test]
     fn refine_flow() {
+        let km = Keymap::defaults();
         let mut r = review("x", None, vec![]);
         for _ in 0..4 {
-            r.on_key(key(KeyCode::Down));
+            r.on_key(key(KeyCode::Down), &km);
         }
-        r.on_key(key(KeyCode::Enter));
+        r.on_key(key(KeyCode::Enter), &km);
         assert!(r.editing);
-        r.on_key(key(KeyCode::Char('a')));
-        r.on_key(key(KeyCode::Char('b')));
-        assert!(matches!(r.on_key(key(KeyCode::Esc)), ReviewResult::Pending));
+        r.on_key(key(KeyCode::Char('a')), &km);
+        r.on_key(key(KeyCode::Char('b')), &km);
+        assert!(matches!(r.on_key(key(KeyCode::Esc), &km), ReviewResult::Pending));
         assert!(!r.editing);
-        r.on_key(key(KeyCode::Enter));
-        r.on_key(key(KeyCode::Char('x')));
-        let (rows, (row, col)) = r.render(60, 30);
+        r.on_key(key(KeyCode::Enter), &km);
+        r.on_key(key(KeyCode::Char('x')), &km);
+        let (rows, (row, col)) = r.render(60, 30, &km);
         let text = line::line_text(&rows[row]);
         assert!(text.starts_with(&format!("❯ {REFINE_LABEL}: x")), "{text:?}");
         assert_eq!(col, line::line_width(&vec![span(format!("❯ {REFINE_LABEL}: x"), ContentStyle::default())]));
-        let c = decided(r.on_key(key(KeyCode::Enter)));
+        let c = decided(r.on_key(key(KeyCode::Enter), &km));
         assert_eq!((c.id.as_str(), c.text.as_deref()), ("refine", Some("x")));
     }
 
@@ -499,85 +508,90 @@ mod tests {
 
     #[test]
     fn enter_on_a_required_row_opens_the_text_line() {
+        let km = Keymap::defaults();
         let mut r = review("x", None, vec![]);
         r.sel = 4;
-        assert!(matches!(r.on_key(key(KeyCode::Enter)), ReviewResult::Pending));
+        assert!(matches!(r.on_key(key(KeyCode::Enter), &km), ReviewResult::Pending));
         assert!(r.editing);
-        assert!(matches!(r.on_key(key(KeyCode::Enter)), ReviewResult::Pending));
+        assert!(matches!(r.on_key(key(KeyCode::Enter), &km), ReviewResult::Pending));
     }
 
     #[test]
     fn n_adds_a_note_on_an_optional_row() {
+        let km = Keymap::defaults();
         let mut req = request("x", false);
         req.actions[0].input = ActionInput::Optional;
         let mut r = DocReview::new(req, None, vec![]);
-        r.on_key(key(KeyCode::Char('n')));
+        r.on_key(key(KeyCode::Char('n')), &km);
         assert!(r.editing);
-        r.on_key(key(KeyCode::Char('h')));
-        r.on_key(key(KeyCode::Char('i')));
-        let c = decided(r.on_key(key(KeyCode::Enter)));
+        r.on_key(key(KeyCode::Char('h')), &km);
+        r.on_key(key(KeyCode::Char('i')), &km);
+        let c = decided(r.on_key(key(KeyCode::Enter), &km));
         assert_eq!((c.id.as_str(), c.text.as_deref()), ("execute", Some("hi")));
         let mut req = request("x", false);
         req.actions[0].input = ActionInput::Optional;
         let mut r = DocReview::new(req, None, vec![]);
-        r.on_key(key(KeyCode::Char('n')));
-        assert_eq!(decided(r.on_key(key(KeyCode::Enter))).text, None);
+        r.on_key(key(KeyCode::Char('n')), &km);
+        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).text, None);
     }
 
     #[test]
     fn tier_model() {
+        let km = Keymap::defaults();
         let mut r = review("x", None, tiers());
-        let c = decided(r.on_key(key(KeyCode::Enter)));
+        let c = decided(r.on_key(key(KeyCode::Enter), &km));
         assert_eq!((c.id.as_str(), c.model.as_deref()), ("execute", Some("@default")));
         let mut r = review("x", None, tiers());
-        r.on_key(key(KeyCode::Left));
-        assert_eq!(decided(r.on_key(key(KeyCode::Enter))).model.as_deref(), Some("@smol"));
+        r.on_key(key(KeyCode::Left), &km);
+        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).model.as_deref(), Some("@smol"));
         let mut r = review("x", None, tiers().into_iter().take(1).collect());
-        assert_eq!(decided(r.on_key(key(KeyCode::Enter))).model, None);
+        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).model, None);
     }
 
     #[test]
     fn park_and_drop_actions() {
+        let km = Keymap::defaults();
         let live = review("x", None, vec![]);
         assert_eq!(live.actions[3].label, "Park plan");
         let mut r = review("x", None, tiers());
         for _ in 0..3 {
-            r.on_key(key(KeyCode::Down));
+            r.on_key(key(KeyCode::Down), &km);
         }
-        let c = decided(r.on_key(key(KeyCode::Enter)));
+        let c = decided(r.on_key(key(KeyCode::Enter), &km));
         assert_eq!((c.id.as_str(), c.model), ("park", None));
         let mut r = DocReview::new(request("x", true), None, vec![]);
         assert_eq!(r.actions[3].label, "Drop plan");
         for _ in 0..3 {
-            r.on_key(key(KeyCode::Down));
+            r.on_key(key(KeyCode::Down), &km);
         }
-        assert_eq!(decided(r.on_key(key(KeyCode::Enter))).id, "drop");
+        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).id, "drop");
     }
 
     #[test]
     fn rebinding_moves_the_keys_and_the_hints() {
         let esc = key(KeyCode::Esc);
         let f5 = key(KeyCode::F(5));
-        assert!(matches!(review("x", None, vec![]).on_key(esc), ReviewResult::Cancelled));
-        crate::keymap::with_keys(&[("review", "cancel", &["f5"]), ("review", "select_next", &["ctrl+n"])], || {
-            let mut r = review("x", None, vec![]);
-            assert!(matches!(r.on_key(esc), ReviewResult::Pending));
-            assert!(matches!(r.on_key(f5), ReviewResult::Cancelled));
-            r.on_key(key(KeyCode::Down));
-            assert_eq!(r.sel, 0);
-            r.on_key(mu_testutil::key_mods(KeyCode::Char('n'), KeyModifiers::CONTROL));
-            assert_eq!(r.sel, 1);
-            let (rows, _) = r.render(80, 30);
-            assert!(line::line_text(rows.last().unwrap()).ends_with("F5 cancel"));
-        });
+        let km = Keymap::defaults();
+        assert!(matches!(review("x", None, vec![]).on_key(esc, &km), ReviewResult::Cancelled));
+        let km = Keymap::with_overrides(&[("review", "cancel", &["f5"]), ("review", "select_next", &["ctrl+n"])]);
+        let mut r = review("x", None, vec![]);
+        assert!(matches!(r.on_key(esc, &km), ReviewResult::Pending));
+        assert!(matches!(r.on_key(f5, &km), ReviewResult::Cancelled));
+        r.on_key(key(KeyCode::Down), &km);
+        assert_eq!(r.sel, 0);
+        r.on_key(mu_testutil::key_mods(KeyCode::Char('n'), KeyModifiers::CONTROL), &km);
+        assert_eq!(r.sel, 1);
+        let (rows, _) = r.render(80, 30, &km);
+        assert!(line::line_text(rows.last().unwrap()).ends_with("F5 cancel"));
     }
 
     #[test]
     fn note_is_the_second_row() {
+        let km = Keymap::defaults();
         let mut req = request("x", true);
         req.note = Some("N".into());
         let mut r = DocReview::new(req, None, vec![]);
-        let (rows, _) = r.render(60, 30);
+        let (rows, _) = r.render(60, 30, &km);
         assert_eq!(line::line_text(&rows[1]), "N");
     }
 }

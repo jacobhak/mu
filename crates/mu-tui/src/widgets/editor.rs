@@ -5,6 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::keymap::Keymap;
 use crate::text::line::{self, Line, plain};
 use mu_base::text::grapheme_width;
 use zeroize::Zeroize;
@@ -341,9 +342,9 @@ impl Editor {
 
     /// Applies an editing key (the `editor` binds). A newline is made only when `multiline`; the
     /// submit key is never handled here, the caller submits on it. A plain character is typed.
-    pub fn key(&mut self, key: KeyEvent, multiline: bool) -> Edit {
-        use crate::keymap::{self as k, BindExt as _};
-        if multiline && k::NEWLINE.hit(&key) {
+    pub fn key(&mut self, key: KeyEvent, multiline: bool, km: &Keymap) -> Edit {
+        use crate::keymap::{self as k, KeymapExt as _};
+        if multiline && km.hit_event(&k::NEWLINE, &key) {
             return self.ed(Self::newline);
         }
         if let KeyCode::Char(c) = key.code
@@ -364,7 +365,7 @@ impl Editor {
             (&k::UP, self.row > 0, Self::up),
             (&k::DOWN, !last, Self::down),
         ];
-        if let Some((_, _, f)) = moves.iter().find(|(b, ok, _)| *ok && b.hit(&key)) {
+        if let Some((_, _, f)) = moves.iter().find(|(b, ok, _)| *ok && km.hit_event(b, &key)) {
             return self.mv(*f);
         }
         let edits: [(&k::Bind, Step); 7] = [
@@ -376,7 +377,7 @@ impl Editor {
             (&k::KILL_BOL, Self::kill_bol),
             (&k::YANK, Self::yank),
         ];
-        match edits.iter().find(|(b, _)| b.hit(&key)) {
+        match edits.iter().find(|(b, _)| km.hit_event(b, &key)) {
             Some((_, f)) => self.ed(*f),
             None => Edit::Unhandled,
         }
@@ -481,8 +482,9 @@ mod tests {
 
     /// Feeds `keys` to `e` as a multi-line field.
     fn press(e: &mut Editor, keys: &[KeyEvent]) {
+        let km = Keymap::defaults();
         for k in keys {
-            e.key(*k, true);
+            e.key(*k, true, &km);
         }
     }
 
@@ -587,19 +589,20 @@ mod tests {
 
     #[test]
     fn newlines_only_where_multi_line() {
+        let km = Keymap::defaults();
         let mut e = at("a");
-        assert_eq!(e.key(alt(KeyCode::Enter), true), Edit::Changed);
-        assert_eq!(e.key(key(KeyCode::Enter, KeyModifiers::SHIFT), true), Edit::Changed);
-        assert_eq!(e.key(key(KeyCode::Enter, KeyModifiers::CONTROL), true), Edit::Changed);
-        assert_eq!(e.key(ctrl('j'), true), Edit::Changed);
+        assert_eq!(e.key(alt(KeyCode::Enter), true, &km), Edit::Changed);
+        assert_eq!(e.key(key(KeyCode::Enter, KeyModifiers::SHIFT), true, &km), Edit::Changed);
+        assert_eq!(e.key(key(KeyCode::Enter, KeyModifiers::CONTROL), true, &km), Edit::Changed);
+        assert_eq!(e.key(ctrl('j'), true, &km), Edit::Changed);
         assert_eq!(e.text(), "a\n\n\n\n");
         assert_eq!(
-            e.key(key(KeyCode::Enter, KeyModifiers::NONE), true),
+            e.key(key(KeyCode::Enter, KeyModifiers::NONE), true, &km),
             Edit::Unhandled,
             "plain Enter is the caller's"
         );
         let mut single = at("a");
-        assert_eq!(single.key(alt(KeyCode::Enter), false), Edit::Unhandled);
+        assert_eq!(single.key(alt(KeyCode::Enter), false, &km), Edit::Unhandled);
         assert_eq!(single.text(), "a");
     }
 
@@ -627,19 +630,20 @@ mod tests {
         let e = at("abcd");
         assert_eq!(e.wrap(4), (vec!["abcd".to_string(), String::new()], (1, 0)));
         let mut e = at("abcd");
-        e.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), true);
+        e.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), true, &Keymap::defaults());
         assert_eq!(e.wrap(4).1, (0, 3));
     }
 
     #[test]
     fn wrap_at_one_and_two_columns_never_loses_the_cursor() {
+        let km = Keymap::defaults();
         for width in [1, 2] {
             for text in ["", "a", "ab", "字", "a字b字", "e\u{301}e\u{301}"] {
                 let mut e = at(text);
                 for _ in 0..=text.chars().count() {
                     let (rows, cur) = e.wrap(width);
                     assert!(cur.0 < rows.len(), "width {width} text {text:?} cursor {cur:?} rows {rows:?}");
-                    e.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), true);
+                    e.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), true, &km);
                 }
             }
         }
@@ -656,7 +660,7 @@ mod tests {
         let t: Vec<String> = lines.iter().map(line::line_text).collect();
         assert_eq!(t, ["  ghijkl", "  mnop"], "the cursor's row stays in the window");
         assert_eq!(cur, (1, 6));
-        e.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), true);
+        e.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), true, &Keymap::defaults());
         let (lines, cur) = e.view("› ", 8, 2);
         assert_eq!(line::line_text(&lines[0]), "› abcdef", "scrolling back up shows the top");
         assert_eq!(cur, (0, 2));
@@ -668,7 +672,7 @@ mod tests {
         let (line, col) = e.view_line("› ", 6);
         assert_eq!(line::line_text(&line), "› 789", "the cursor at the end sits on the last column");
         assert_eq!(col, 5);
-        e.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), true);
+        e.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), true, &Keymap::defaults());
         let (line, col) = e.view_line("› ", 6);
         assert_eq!(line::line_text(&line), "› 0123");
         assert_eq!(col, 2);

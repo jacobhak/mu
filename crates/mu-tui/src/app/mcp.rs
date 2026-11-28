@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::host::mcp::{self as hmcp, Applied, McpServers, Reconnected, ServerRow};
-use crate::keymap::BindExt as _;
+use crate::keymap::KeymapExt as _;
 use crate::mcp::mcp_cmd::{self, Draft, McpCmd};
 use crate::mcp::mcp_wizard::{Answer, Step, Wizard};
 use crate::widgets::overlay::{McpAction, McpPick, McpRow, Overlay};
@@ -309,7 +309,7 @@ impl App {
                 self.open_overlay(Overlay::Mcp { sel: Select::new(&title, items), pick: McpPick::Wizard });
             }
             Step::Text { prompt, .. } => {
-                self.notice(&format!("{prompt}   ({} cancels)", crate::keymap::WIZARD_CANCEL.label()))
+                self.notice(&format!("{prompt}   ({} cancels)", self.keys.label(&crate::keymap::WIZARD_CANCEL)))
             }
             Step::Done(draft) => {
                 self.end_mcp_wizard();
@@ -335,12 +335,12 @@ impl App {
 
     /// Keys the wizard takes before the composer sees them. True when the key was handled.
     pub(super) fn mcp_wizard_key(&mut self, k: KeyEvent) -> bool {
-        if crate::keymap::WIZARD_CANCEL.hit(&k) {
+        if self.keys.hit_event(&crate::keymap::WIZARD_CANCEL, &k) {
             self.mcp_wizard_cancel();
             return true;
         }
         // An empty Enter picks the step's default, which the composer would swallow.
-        if crate::keymap::SUBMIT.hit(&k) && self.prompt.composer.is_empty() {
+        if self.keys.hit_event(&crate::keymap::SUBMIT, &k) && self.prompt.composer.is_empty() {
             self.mcp_wizard_line("");
             return true;
         }
@@ -650,12 +650,11 @@ mod tests {
         in_local(async move {
             let mut r = rig(false, login_calls(ok((0, false))));
             start_login(&mut r).await;
-            crate::keymap::with_keys(&[("wizard", "cancel", &["f5"])], || {
-                r.app.on_terminal(press(KeyCode::Esc, KeyModifiers::NONE));
-                assert!(r.app.flows.mcp_login().is_some(), "the old default no longer cancels");
-                r.app.on_terminal(press(KeyCode::F(5), KeyModifiers::NONE));
-                assert!(r.app.flows.mcp_login().is_none());
-            });
+            r.app.keys = crate::keymap::Keymap::with_overrides(&[("wizard", "cancel", &["f5"])]);
+            r.app.on_terminal(press(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(r.app.flows.mcp_login().is_some(), "the old default no longer cancels");
+            r.app.on_terminal(press(KeyCode::F(5), KeyModifiers::NONE));
+            assert!(r.app.flows.mcp_login().is_none());
         });
     }
 

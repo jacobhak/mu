@@ -9,7 +9,7 @@
 use super::*;
 use crate::custom::panel::{self, Action, Answer, Fetch, Probe, Saved, Step};
 use crate::host::custom::{CUSTOM_ENV, CUSTOM_FETCH, CUSTOM_GET, CUSTOM_OPEN, CUSTOM_SAVE, Edit, Open, Outcome};
-use crate::keymap::BindExt as _;
+use crate::keymap::KeymapExt as _;
 use crate::widgets::overlay::PanelPick;
 use crossterm::event::KeyEvent;
 use mu_common::secret::Secret;
@@ -105,8 +105,8 @@ impl App {
                 self.prompt.composer.set_masked(true);
                 self.notice(&format!(
                     "paste the key and press {} (shown as bullets; {} goes back)",
-                    crate::keymap::SUBMIT.label(),
-                    crate::keymap::WIZARD_CANCEL.label()
+                    self.keys.label(&crate::keymap::SUBMIT),
+                    self.keys.label(&crate::keymap::WIZARD_CANCEL)
                 ));
             }
         }
@@ -142,17 +142,17 @@ impl App {
         let Some(f) = self.flows.custom() else { return false };
         // A check is running: Esc gives up on it, and its late answer is ignored.
         if f.checking {
-            if crate::keymap::WIZARD_CANCEL.hit(&k) {
+            if self.keys.hit_event(&crate::keymap::WIZARD_CANCEL, &k) {
                 self.custom_cancel();
             }
             return true;
         }
         if f.panel.awaits_key() {
-            if crate::keymap::WIZARD_CANCEL.hit(&k) {
+            if self.keys.hit_event(&crate::keymap::WIZARD_CANCEL, &k) {
                 self.custom_key_cancelled();
                 return true;
             }
-            if crate::keymap::SUBMIT.hit(&k) {
+            if self.keys.hit_event(&crate::keymap::SUBMIT, &k) {
                 let key = self.prompt.composer.secret_text();
                 self.custom_key_typed(&key);
                 return true;
@@ -160,7 +160,7 @@ impl App {
             return false;
         }
         // Esc in a field's editor leaves the field, rather than a list of one empty row.
-        if crate::keymap::WIZARD_CANCEL.hit(&k)
+        if self.keys.hit_event(&crate::keymap::WIZARD_CANCEL, &k)
             && let Some(Overlay::Custom { sel }) = &self.overlay
             && sel.is_editing()
         {
@@ -354,7 +354,7 @@ mod tests {
     /// The picker's text as drawn.
     fn screen(app: &App) -> String {
         let Some(sel) = app.overlay.as_ref().and_then(|o| o.select()) else { return String::new() };
-        sel.render(120, 60).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
+        sel.render(120, 60, &app.keys).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
     }
 
     /// The row at `index` of the screen on show, chosen with the arrow keys. A screen may open with

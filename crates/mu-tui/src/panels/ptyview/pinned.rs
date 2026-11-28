@@ -23,7 +23,7 @@ fn sent(rx: &mut UnboundedReceiver<PtyInput>) -> Vec<Vec<u8>> {
 }
 
 fn press(v: &PtyView, code: KeyCode, mods: KeyModifiers, kind: KeyEventKind) {
-    v.key(KeyEvent::new_with_kind(code, mods, kind));
+    v.key(KeyEvent::new_with_kind(code, mods, kind), &Keymap::defaults());
 }
 
 #[test]

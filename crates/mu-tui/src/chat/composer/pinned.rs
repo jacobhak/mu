@@ -21,7 +21,7 @@ fn cmds() -> Vec<Entry> {
 }
 
 fn key(c: &mut Composer, code: KeyCode, mods: KeyModifiers) -> Action {
-    c.on_key(key_mods(code, mods), false, &cmds())
+    c.on_key(key_mods(code, mods), false, &cmds(), &Keymap::defaults())
 }
 
 fn press(c: &mut Composer, code: KeyCode) -> Action {

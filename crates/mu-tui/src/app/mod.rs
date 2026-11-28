@@ -117,6 +117,8 @@ struct App {
     plugins: Rc<PluginHost>,
     ui_tx: UnboundedSender<UiMsg>,
     cwd: PathBuf,
+    /// The bindings every key handler and hint reads.
+    keys: crate::keymap::Keymap,
     screen: Screen,
     prompt: Prompt,
     overlay: Option<Overlay>,
@@ -394,7 +396,8 @@ pub async fn run(init: AppInit) -> i32 {
     } = init;
     crate::text::line::set_hyperlinks(hyperlinks);
     let mut theme_warnings = theme::init(&theme);
-    theme_warnings.extend(crate::keymap::init(&keys));
+    let (keys, key_warnings) = crate::keymap::Keymap::build(&keys);
+    theme_warnings.extend(key_warnings);
     let (ui_tx, mut ui_rx) = unbounded_channel();
     let completions: Completions = crate::host::call(&*host, completion::COMPLETIONS, &()).await.unwrap_or_else(|e| {
         Completions { entries: Vec::new(), error: Some(format!("cannot read the completion list: {e}")) }
@@ -422,6 +425,7 @@ pub async fn run(init: AppInit) -> i32 {
         plugins,
         ui_tx,
         cwd: cwd.clone(),
+        keys,
         screen: Screen {
             renderer: Renderer::new(),
             last_draw: Instant::now() - FRAME,
@@ -684,7 +688,7 @@ impl App {
         let pty_open = self.agent.pty.is_some();
         let (lines, cur) = match &mut self.overlay {
             _ if pty_open => (vec![styled("  keys go to the command · Esc kills it".to_string(), |_| dim())], (0, 0)),
-            Some(ov) => ov.render(w, rows, vp.len() + status_lines.len()),
+            Some(ov) => ov.render(w, rows, vp.len() + status_lines.len(), &self.keys),
             None => self.prompt.composer.render(w),
         };
         let cursor = pty_cursor.filter(|_| pty_open).unwrap_or((vp.len() + cur.0, cur.1));

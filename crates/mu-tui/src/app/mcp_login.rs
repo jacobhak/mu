@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::host::mcp_login::{self as host, Done, Flow, Notice, Paste, Start, Url};
-use crate::keymap::{self, BindExt as _};
+use crate::keymap::{self, KeymapExt as _};
 use crossterm::event::KeyEvent;
 
 /// A sign-in waiting for the browser's callback or for the redirect URL typed into the composer.
@@ -44,7 +44,7 @@ impl App {
             let waiting = f.name.clone();
             return self.notice(&format!(
                 "a sign-in to mcp:{waiting} is already waiting: paste its redirect URL, or press {}",
-                keymap::WIZARD_CANCEL.label()
+                self.keys.label(&keymap::WIZARD_CANCEL)
             ));
         }
         self.flows.mcp_login_seq += 1;
@@ -106,18 +106,18 @@ impl App {
         self.notice(&format!(
             "A browser should open to log in to mcp:{name}. If it does not, open this link:\n{url}\n\
              If the browser can't reach this machine, paste the final redirect URL here and press {} ({} cancels).",
-            keymap::SUBMIT.label(),
-            keymap::WIZARD_CANCEL.label()
+            self.keys.label(&keymap::SUBMIT),
+            self.keys.label(&keymap::WIZARD_CANCEL)
         ));
     }
 
     /// Keys the redirect-URL input takes before the composer. True when handled.
     pub(super) fn mcp_login_key(&mut self, k: KeyEvent) -> bool {
-        if keymap::WIZARD_CANCEL.hit(&k) {
+        if self.keys.hit_event(&keymap::WIZARD_CANCEL, &k) {
             self.cancel_mcp_login();
             return true;
         }
-        if keymap::SUBMIT.hit(&k) {
+        if self.keys.hit_event(&keymap::SUBMIT, &k) {
             self.send_mcp_redirect();
             return true;
         }

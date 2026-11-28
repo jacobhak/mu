@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use tokio::sync::oneshot;
 
 use crate::host::sessions::AttachTarget;
-use crate::keymap::{self, BindExt as _};
+use crate::keymap::{self, Keymap, KeymapExt as _};
 use crate::panels::doc_review::{DocReview, ReviewResult};
 use crate::panels::jobs_panel::{JobsPanel, JobsResult};
 use crate::panels::model_roles::{RoleEditor, RoleEditorAction};
@@ -212,8 +212,9 @@ fn pick_one<T: Clone>(
     k: KeyEvent,
     keep: impl FnOnce(Picker<T>) -> Overlay,
     event: impl FnOnce(T) -> OverlayEvent,
+    km: &Keymap,
 ) -> Outcome {
-    match pick.on_key(k) {
+    match pick.on_key(k, km) {
         Pick::Pending => (Some(keep(pick)), None),
         Pick::Chosen(value) => (None, value.map(event)),
         Pick::Dismissed => (None, None),
@@ -375,13 +376,13 @@ pub enum OverlayEvent {
 /// typed on the highlighted option (Tab, or Right). Options show their
 /// descriptions in place.
 #[cfg(test)]
-pub fn ask_select(q: &AskQuestion) -> Select {
-    ask_at(q, None, None)
+pub fn ask_select(q: &AskQuestion, km: &Keymap) -> Select {
+    ask_at(q, None, None, km)
 }
 
 /// A question's picker: `pos` is its place among the questions (`k` of `n`) for the title, and
 /// `prior` its earlier answer, preselected so a revisit shows it.
-fn ask_at(q: &AskQuestion, pos: Option<(usize, usize)>, prior: Option<&Answer>) -> Select {
+fn ask_at(q: &AskQuestion, pos: Option<(usize, usize)>, prior: Option<&Answer>, km: &Keymap) -> Select {
     let items: Vec<Item> = q
         .options
         .iter()
@@ -408,7 +409,7 @@ fn ask_at(q: &AskQuestion, pos: Option<(usize, usize)>, prior: Option<&Answer>) 
         .unfiltered()
         .described()
         .back_keys(back)
-        .hint(&ask_hint(q, pos));
+        .hint(&ask_hint(q, pos, km));
     if q.skippable {
         s = s.skip_row("Skip");
     }
@@ -444,7 +445,7 @@ fn prefill(s: Select, q: &AskQuestion, prior: &Answer) -> Select {
 }
 
 /// The footer: the keys of the question's kind, then how to go back (or cancel, on the first).
-fn ask_hint(q: &AskQuestion, pos: Option<(usize, usize)>) -> String {
+fn ask_hint(q: &AskQuestion, pos: Option<(usize, usize)>, km: &Keymap) -> String {
     let mut hint = if q.multi {
         "↑↓ move · Space mark · Tab/→ note · Enter submit".to_string()
     } else if q.confirm {
@@ -455,7 +456,7 @@ fn ask_hint(q: &AskQuestion, pos: Option<(usize, usize)>) -> String {
     if pos.is_some_and(|(k, _)| k > 1) {
         hint.push_str(" · ← / ⇧Tab back");
     }
-    hint.push_str(&format!(" · {} cancel", keymap::SELECT_CANCEL.label()));
+    hint.push_str(&format!(" · {} cancel", km.label(&keymap::SELECT_CANCEL)));
     if q.context.as_ref().is_some_and(|c| !c.trim().is_empty()) {
         hint = format!("PgUp/PgDn context · {hint}");
     }
@@ -463,7 +464,7 @@ fn ask_hint(q: &AskQuestion, pos: Option<(usize, usize)>) -> String {
 }
 
 /// The review screen: each question with its answer, then a Submit row, which starts highlighted.
-fn review_select(qs: &[AskQuestion], answers: &[Option<Answer>]) -> Select {
+fn review_select(qs: &[AskQuestion], answers: &[Option<Answer>], km: &Keymap) -> Select {
     let mut items: Vec<Item> = qs
         .iter()
         .zip(answers)
@@ -478,10 +479,10 @@ fn review_select(qs: &[AskQuestion], answers: &[Option<Answer>]) -> Select {
         .collect();
     items.push(Item { label: "Submit answers".into(), detail: String::new() });
     let submit = qs.len();
-    Select::new("Review your answers", items)
-        .preselect(submit)
-        .back_keys(true)
-        .hint(&format!("↑↓ move · Enter reopen or submit · ← / ⇧Tab back · {} cancel", keymap::SELECT_CANCEL.label()))
+    Select::new("Review your answers", items).preselect(submit).back_keys(true).hint(&format!(
+        "↑↓ move · Enter reopen or submit · ← / ⇧Tab back · {} cancel",
+        km.label(&keymap::SELECT_CANCEL)
+    ))
 }
 
 /// An answer on one line, as the review lists it.
@@ -512,24 +513,24 @@ pub struct AskState {
 }
 
 impl AskState {
-    fn new(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>) -> Self {
+    fn new(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>, km: &Keymap) -> Self {
         let answers = vec![None; qs.len()];
-        let sel = picker(&qs, 0, &answers);
+        let sel = picker(&qs, 0, &answers, km);
         AskState { qs, idx: 0, answers, sel, review: false, revisit: false, reply: Some(reply) }
     }
 
     /// Shows question `idx` with its earlier answer.
-    fn goto(&mut self, idx: usize) {
+    fn goto(&mut self, idx: usize, km: &Keymap) {
         self.idx = idx;
         self.review = false;
         self.revisit = false;
-        self.sel = picker(&self.qs, idx, &self.answers);
+        self.sel = picker(&self.qs, idx, &self.answers, km);
     }
 
-    fn show_review(&mut self) {
+    fn show_review(&mut self, km: &Keymap) {
         self.review = true;
         self.revisit = false;
-        self.sel = review_select(&self.qs, &self.answers);
+        self.sel = review_select(&self.qs, &self.answers, km);
     }
 
     fn keep(self) -> (Option<Overlay>, Option<OverlayEvent>) {
@@ -564,9 +565,9 @@ impl AskState {
         (None, None)
     }
 
-    fn key(mut self, k: KeyEvent) -> (Option<Overlay>, Option<OverlayEvent>) {
+    fn key(mut self, k: KeyEvent, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
         let n = self.qs.len();
-        let res = self.sel.on_key(k);
+        let res = self.sel.on_key(k, km);
         if matches!(res, SelectResult::Pending) {
             return self.keep();
         }
@@ -575,11 +576,11 @@ impl AskState {
                 SelectResult::Chosen(i) if i.first() == Some(&n) => return self.done(),
                 SelectResult::Chosen(i) => {
                     if let Some(&j) = i.first() {
-                        self.goto(j);
+                        self.goto(j, km);
                         self.revisit = true;
                     }
                 }
-                SelectResult::Back => self.goto(n - 1),
+                SelectResult::Back => self.goto(n - 1, km),
                 SelectResult::Cancelled => return self.cancel(),
                 _ => {}
             }
@@ -592,7 +593,7 @@ impl AskState {
             SelectResult::Skipped => Answer::Skipped,
             SelectResult::Back => {
                 if self.idx > 0 {
-                    self.goto(self.idx - 1);
+                    self.goto(self.idx - 1, km);
                 }
                 return self.keep();
             }
@@ -604,9 +605,9 @@ impl AskState {
             return self.done();
         }
         if self.revisit || self.idx + 1 == n {
-            self.show_review();
+            self.show_review(km);
         } else {
-            self.goto(self.idx + 1);
+            self.goto(self.idx + 1, km);
         }
         self.keep()
     }
@@ -633,8 +634,8 @@ enum Step {
 }
 
 impl ApproveState {
-    pub fn new(req: ApprovalRequest, reply: oneshot::Sender<ApprovalDecision>) -> Self {
-        let sel = Self::width_picker(&req);
+    pub fn new(req: ApprovalRequest, reply: oneshot::Sender<ApprovalDecision>, km: &Keymap) -> Self {
+        let sel = Self::width_picker(&req, km);
         Self { req, step: Some(Step::Width(sel)), note: None, reply: Some(reply) }
     }
 
@@ -665,7 +666,7 @@ impl ApproveState {
 
     /// First step: how much to allow. The widths are landmarks, not every directory, so the list
     /// stays short however deep the path is.
-    fn width_picker(req: &ApprovalRequest) -> Select {
+    fn width_picker(req: &ApprovalRequest, km: &Keymap) -> Select {
         let widths = Self::widths(req);
         let yes = if req.models.is_empty() { "Yes, just this once" } else { "Yes" };
         let mut items = vec![Item { label: yes.into(), detail: String::new() }];
@@ -674,7 +675,7 @@ impl ApproveState {
             items.push(Item { label: format!("For {label}"), detail: patterns.join(", ") });
         }
         items.push(Item { label: "No".into(), detail: String::new() });
-        let esc = keymap::SELECT_CANCEL.label();
+        let esc = km.label(&keymap::SELECT_CANCEL);
         let hint = if widths.is_empty() && req.models.is_empty() {
             format!("y yes · n no · Enter choose · Tab/→ note · {esc} cancel")
         } else if widths.is_empty() {
@@ -683,33 +684,33 @@ impl ApproveState {
             format!(
                 "y yes · n no · 1–{} pick · {} type a pattern · Enter choose · Tab/→ note · {esc} cancel",
                 items.len(),
-                keymap::OVERLAY_PATTERN.label()
+                km.label(&keymap::OVERLAY_PATTERN)
             )
         };
         Select::new(&req.title, items).context(&Self::context(req)).notes().described().hint(&hint)
     }
 
     /// The typed pattern, prefilled with the directory width so it only has to be trimmed.
-    fn pattern_picker(&self) -> Select {
+    fn pattern_picker(&self, km: &Keymap) -> Select {
         let widths = Self::widths(&self.req);
         let prefill = widths.get(1).or_else(|| widths.first()).map(|(_, p)| p.join(", ")).unwrap_or_default();
         Select::new("Pattern to remember", Vec::new())
             .free_text("pattern")
             .edit_text(&prefill)
-            .hint(&format!("Enter saves what you type · {} goes back", keymap::SELECT_CANCEL.label()))
+            .hint(&format!("Enter saves what you type · {} goes back", km.label(&keymap::SELECT_CANCEL)))
     }
 
     /// Second step: where to remember the patterns.
-    fn scope_picker(&self, patterns: &[String]) -> Select {
+    fn scope_picker(&self, patterns: &[String], km: &Keymap) -> Select {
         let items = ["This session", "In this project", "Everywhere", "No"]
             .into_iter()
             .map(|label| Item { label: label.into(), detail: String::new() })
             .collect();
         Select::new(&format!("Remember {} for", patterns.join(", ")), items)
-            .context(&format!("{} goes back to the widths.", keymap::SELECT_CANCEL.label()))
+            .context(&format!("{} goes back to the widths.", km.label(&keymap::SELECT_CANCEL)))
             .notes()
             .note_text(self.note.as_deref().unwrap_or(""))
-            .hint(&format!("1–3 pick · Enter choose · Tab/→ note · {} back", keymap::SELECT_CANCEL.label()))
+            .hint(&format!("1–3 pick · Enter choose · Tab/→ note · {} back", km.label(&keymap::SELECT_CANCEL)))
     }
 
     fn keep(self) -> (Option<Overlay>, Option<OverlayEvent>) {
@@ -738,20 +739,20 @@ impl ApproveState {
         (None, None)
     }
 
-    fn key(mut self, k: KeyEvent) -> (Option<Overlay>, Option<OverlayEvent>) {
+    fn key(mut self, k: KeyEvent, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
         let step = self.step.take().expect("an approval dialog always has a step");
         match step {
-            Step::Width(sel) => self.width_key(k, sel),
-            Step::Pattern(sel) => self.pattern_key(k, sel),
-            Step::Scope { patterns, sel } => self.scope_key(k, patterns, sel),
+            Step::Width(sel) => self.width_key(k, sel, km),
+            Step::Pattern(sel) => self.pattern_key(k, sel, km),
+            Step::Scope { patterns, sel } => self.scope_key(k, patterns, sel, km),
         }
     }
 
-    fn width_key(mut self, k: KeyEvent, mut sel: Select) -> (Option<Overlay>, Option<OverlayEvent>) {
+    fn width_key(mut self, k: KeyEvent, mut sel: Select, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
         let widths = Self::widths(&self.req);
         // Shortcuts move the highlight rather than answer, so a note can still be typed.
-        if !sel.is_typing() && !widths.is_empty() && keymap::OVERLAY_PATTERN.hit(&k) {
-            let sel = self.pattern_picker();
+        if !sel.is_typing() && !widths.is_empty() && km.hit_event(&keymap::OVERLAY_PATTERN, &k) {
+            let sel = self.pattern_picker(km);
             self.step = Some(Step::Pattern(sel));
             return self.keep();
         }
@@ -772,13 +773,13 @@ impl ApproveState {
                 return self.keep();
             }
         }
-        match sel.on_key(k) {
+        match sel.on_key(k, km) {
             SelectResult::Pending => {
                 self.step = Some(Step::Width(sel));
                 self.keep()
             }
-            SelectResult::Chosen(i) => self.width_chosen(widths, i.first().copied(), None),
-            SelectResult::Noted(i, note) => self.width_chosen(widths, i.first().copied(), Some(note)),
+            SelectResult::Chosen(i) => self.width_chosen(widths, i.first().copied(), None, km),
+            SelectResult::Noted(i, note) => self.width_chosen(widths, i.first().copied(), Some(note), km),
             SelectResult::Cancelled => self.answer(ApprovalDecision::Deny { note: None }),
             _ => {
                 self.step = Some(Step::Width(sel));
@@ -793,6 +794,7 @@ impl ApproveState {
         widths: Vec<(String, Vec<String>)>,
         row: Option<usize>,
         note: Option<String>,
+        km: &Keymap,
     ) -> (Option<Overlay>, Option<OverlayEvent>) {
         let models = self.req.models.len();
         match row {
@@ -807,7 +809,7 @@ impl ApproveState {
             Some(i) => {
                 let patterns = widths[i - 1 - models].1.clone();
                 self.note = note;
-                let sel = self.scope_picker(&patterns);
+                let sel = self.scope_picker(&patterns, km);
                 self.step = Some(Step::Scope { patterns, sel });
                 self.keep()
             }
@@ -815,9 +817,9 @@ impl ApproveState {
         }
     }
 
-    fn pattern_key(mut self, k: KeyEvent, sel: Select) -> (Option<Overlay>, Option<OverlayEvent>) {
+    fn pattern_key(mut self, k: KeyEvent, sel: Select, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
         let mut sel = sel;
-        match sel.on_key(k) {
+        match sel.on_key(k, km) {
             SelectResult::Text(text) => {
                 let patterns: Vec<String> =
                     text.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect();
@@ -825,12 +827,12 @@ impl ApproveState {
                     self.step = Some(Step::Pattern(sel));
                     return self.keep();
                 }
-                let picker = self.scope_picker(&patterns);
+                let picker = self.scope_picker(&patterns, km);
                 self.step = Some(Step::Scope { patterns, sel: picker });
                 self.keep()
             }
             SelectResult::Cancelled => {
-                let sel = Self::width_picker(&self.req);
+                let sel = Self::width_picker(&self.req, km);
                 self.step = Some(Step::Width(sel));
                 self.keep()
             }
@@ -846,6 +848,7 @@ impl ApproveState {
         k: KeyEvent,
         patterns: Vec<String>,
         mut sel: Select,
+        km: &Keymap,
     ) -> (Option<Overlay>, Option<OverlayEvent>) {
         if k.modifiers.is_empty()
             && let KeyCode::Char(c) = k.code
@@ -863,7 +866,7 @@ impl ApproveState {
                 return self.keep();
             }
         }
-        match sel.on_key(k) {
+        match sel.on_key(k, km) {
             SelectResult::Pending => {
                 self.step = Some(Step::Scope { patterns, sel });
                 self.keep()
@@ -871,7 +874,7 @@ impl ApproveState {
             SelectResult::Chosen(i) => self.scope_chosen(patterns, i.first().copied(), None),
             SelectResult::Noted(i, note) => self.scope_chosen(patterns, i.first().copied(), Some(note)),
             SelectResult::Cancelled => {
-                let sel = Self::width_picker(&self.req);
+                let sel = Self::width_picker(&self.req, km);
                 self.step = Some(Step::Width(sel));
                 self.keep()
             }
@@ -920,9 +923,9 @@ fn truncated(body: &str) -> String {
 }
 
 /// The picker on screen for question `idx`.
-fn picker(qs: &[AskQuestion], idx: usize, answers: &[Option<Answer>]) -> Select {
+fn picker(qs: &[AskQuestion], idx: usize, answers: &[Option<Answer>], km: &Keymap) -> Select {
     let pos = (qs.len() > 1).then_some((idx + 1, qs.len()));
-    ask_at(&qs[idx], pos, answers[idx].as_ref())
+    ask_at(&qs[idx], pos, answers[idx].as_ref(), km)
 }
 
 /// The labels of the picked options of an ask question.
@@ -932,8 +935,8 @@ fn picked_labels(q: &AskQuestion, picks: &[usize]) -> Vec<String> {
 
 impl Overlay {
     /// An ask: its questions, answered one by one, then the review (after two or more).
-    pub fn new_ask(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>) -> Overlay {
-        Overlay::Ask(Box::new(AskState::new(qs, reply)))
+    pub fn new_ask(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>, km: &Keymap) -> Overlay {
+        Overlay::Ask(Box::new(AskState::new(qs, reply, km)))
     }
     /// A dialog whose request is gone: the agent answered it elsewhere or no longer has it.
     pub fn request_gone(&self) -> bool {
@@ -966,18 +969,24 @@ impl Overlay {
 
     /// The overlay's lines (a blank row first) and the cursor within them. `used` is how many
     /// rows the transcript and status already take; the plan review fits itself to what is left.
-    pub fn render(&mut self, w: usize, rows: usize, used: usize) -> (Vec<crate::text::line::Line>, (usize, usize)) {
+    pub fn render(
+        &mut self,
+        w: usize,
+        rows: usize,
+        used: usize,
+        km: &Keymap,
+    ) -> (Vec<crate::text::line::Line>, (usize, usize)) {
         let (body, cur) = match self {
-            Overlay::Review { review, .. } => review.render(w, free_rows(rows, used)),
-            Overlay::Reply { st } => st.render(w, free_rows(rows, used)),
-            Overlay::Jobs { st } => st.render(w, free_rows(rows, used), std::time::SystemTime::now()),
+            Overlay::Review { review, .. } => review.render(w, free_rows(rows, used), km),
+            Overlay::Reply { st } => st.render(w, free_rows(rows, used), km),
+            Overlay::Jobs { st } => st.render(w, free_rows(rows, used), std::time::SystemTime::now(), km),
             Overlay::Ask(a) => {
                 let avail = free_rows(rows, used);
                 if w < 4 || avail < 6 || a.review {
-                    a.sel.render(w, avail)
+                    a.sel.render(w, avail, km)
                 } else {
                     use crate::text::line::{dim, span, styled};
-                    let (body, cur, hint) = a.sel.render_with_hint(w - 2, avail - 2);
+                    let (body, cur, hint) = a.sel.render_with_hint(w - 2, avail - 2, km);
                     let legend = if a.qs[a.idx].context.as_ref().is_some_and(|c| !c.trim().is_empty()) && w >= 22 {
                         " PgUp/PgDn context "
                     } else {
@@ -998,7 +1007,7 @@ impl Overlay {
                 }
             }
             other => match other.select() {
-                Some(sel) => sel.render(w, ((rows / 2).max(6).saturating_sub(2)).min(free_rows(rows, used)).max(3)),
+                Some(sel) => sel.render(w, ((rows / 2).max(6).saturating_sub(2)).min(free_rows(rows, used)).max(3), km),
                 None => (Vec::new(), (0, 0)),
             },
         };
@@ -1020,12 +1029,12 @@ impl Overlay {
     }
 
     /// Handles one key. Returns the overlay if it stays open, and what the user chose, if anything.
-    pub fn on_key(self, k: KeyEvent) -> (Option<Overlay>, Option<OverlayEvent>) {
+    pub fn on_key(self, k: KeyEvent, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
         match self {
             Overlay::Model { pick, request } => {
-                pick_one(pick, k, |pick| Overlay::Model { pick, request }, OverlayEvent::SetModel)
+                pick_one(pick, k, |pick| Overlay::Model { pick, request }, OverlayEvent::SetModel, km)
             }
-            Overlay::ModelRoles { mut st } => match st.on_key(k) {
+            Overlay::ModelRoles { mut st } => match st.on_key(k, km) {
                 RoleEditorAction::Pending => (Some(Overlay::ModelRoles { st }), None),
                 RoleEditorAction::Close => (None, None),
                 RoleEditorAction::RequestModels => {
@@ -1038,33 +1047,35 @@ impl Overlay {
                     (Some(Overlay::ModelRoles { st }), Some(OverlayEvent::DeleteRole { set, role }))
                 }
             },
-            Overlay::Login { pick } => pick_one(pick, k, |pick| Overlay::Login { pick }, OverlayEvent::Login),
-            Overlay::KeyChoice { mut pick, provider } => match pick.on_key(k) {
+            Overlay::Login { pick } => pick_one(pick, k, |pick| Overlay::Login { pick }, OverlayEvent::Login, km),
+            Overlay::KeyChoice { mut pick, provider } => match pick.on_key(k, km) {
                 Pick::Pending => (Some(Overlay::KeyChoice { pick, provider }), None),
                 Pick::Chosen(choice) => {
                     (None, Some(OverlayEvent::Key { provider, choice: choice.unwrap_or(KeyOption::Cancel) }))
                 }
                 Pick::Dismissed => (None, Some(OverlayEvent::Key { provider, choice: KeyOption::Cancel })),
             },
-            Overlay::Logout { pick } => pick_one(pick, k, |pick| Overlay::Logout { pick }, OverlayEvent::Logout),
-            Overlay::Mcp { mut sel, pick } => match sel.on_key(k) {
+            Overlay::Logout { pick } => pick_one(pick, k, |pick| Overlay::Logout { pick }, OverlayEvent::Logout, km),
+            Overlay::Mcp { mut sel, pick } => match sel.on_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::Mcp { sel, pick }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::Mcp(pick, i.first().copied()))),
                 _ => (None, Some(OverlayEvent::Mcp(pick, None))),
             },
-            Overlay::Web { mut sel } => match sel.on_key(k) {
+            Overlay::Web { mut sel } => match sel.on_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::Web { sel }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::Web(i.first().copied()))),
                 _ => (None, Some(OverlayEvent::Web(None))),
             },
-            Overlay::Custom { mut sel } => match sel.on_key(k) {
+            Overlay::Custom { mut sel } => match sel.on_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::Custom { sel }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::Custom(PanelPick::Row(i.first().copied())))),
                 SelectResult::Text(t) => (None, Some(OverlayEvent::Custom(PanelPick::Text(t)))),
                 _ => (None, Some(OverlayEvent::Custom(PanelPick::Row(None)))),
             },
-            Overlay::ModelSet { pick } => pick_one(pick, k, |pick| Overlay::ModelSet { pick }, OverlayEvent::ModelSet),
-            Overlay::ModelImport { mut sel, sources } => match sel.on_key(k) {
+            Overlay::ModelSet { pick } => {
+                pick_one(pick, k, |pick| Overlay::ModelSet { pick }, OverlayEvent::ModelSet, km)
+            }
+            Overlay::ModelImport { mut sel, sources } => match sel.on_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::ModelImport { sel, sources }), None),
                 SelectResult::Chosen(i) => {
                     let source = i.first().and_then(|i| sources.get(*i)).cloned();
@@ -1072,23 +1083,23 @@ impl Overlay {
                 }
                 _ => (None, Some(OverlayEvent::ModelImport(None))),
             },
-            Overlay::McpTrust { mut sel, files } => match sel.on_key(k) {
+            Overlay::McpTrust { mut sel, files } => match sel.on_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::McpTrust { sel, files }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::McpTrust(i.first() == Some(&0), files))),
                 _ => (None, Some(OverlayEvent::McpTrust(false, files))),
             },
-            Overlay::Copy { mut pick } => match pick.on_key(k) {
+            Overlay::Copy { mut pick } => match pick.on_key(k, km) {
                 Pick::Pending => (Some(Overlay::Copy { pick }), None),
                 Pick::Chosen(text) => (None, Some(OverlayEvent::Copy(text))),
                 Pick::Dismissed => (None, None),
             },
-            Overlay::Open { pick } => pick_one(pick, k, |pick| Overlay::Open { pick }, OverlayEvent::Open),
-            Overlay::Reply { mut st } => match st.on_key(k) {
+            Overlay::Open { pick } => pick_one(pick, k, |pick| Overlay::Open { pick }, OverlayEvent::Open, km),
+            Overlay::Reply { mut st } => match st.on_key(k, km) {
                 ReplyResult::Pending => (Some(Overlay::Reply { st }), None),
                 ReplyResult::Close => (None, None),
                 ReplyResult::Quote(q) => (None, Some(OverlayEvent::Quote(q))),
             },
-            Overlay::Jobs { mut st } => match st.on_key(k) {
+            Overlay::Jobs { mut st } => match st.on_key(k, km) {
                 JobsResult::Pending => (Some(Overlay::Jobs { st }), None),
                 JobsResult::Close => (None, None),
                 JobsResult::Kill(id) => (Some(Overlay::Jobs { st }), Some(OverlayEvent::KillJobs(id))),
@@ -1116,18 +1127,19 @@ impl Overlay {
                     (Some(Overlay::Jobs { st }), Some(OverlayEvent::OpenPorts { job, ports }))
                 }
             },
-            Overlay::Theme { mut st } => match st.on_key(k) {
+            Overlay::Theme { mut st } => match st.on_key(k, km) {
                 ThemeAction::Pending => (Some(Overlay::Theme { st }), None),
                 ThemeAction::Chosen(source) => (None, Some(OverlayEvent::SetTheme(source))),
                 ThemeAction::Close => (None, None),
             },
-            Overlay::Session { pick } => pick_one(pick, k, |pick| Overlay::Session { pick }, OverlayEvent::Resume),
-            Overlay::Rewind { pick } => pick_one(pick, k, |pick| Overlay::Rewind { pick }, OverlayEvent::Rewind),
+            Overlay::Session { pick } => pick_one(pick, k, |pick| Overlay::Session { pick }, OverlayEvent::Resume, km),
+            Overlay::Rewind { pick } => pick_one(pick, k, |pick| Overlay::Rewind { pick }, OverlayEvent::Rewind, km),
             Overlay::Plans { pick, deliver } => pick_one(
                 pick,
                 k,
                 |pick| Overlay::Plans { pick, deliver },
                 |id| if deliver { OverlayEvent::DeliverPlan(id) } else { OverlayEvent::OpenPlan(id) },
+                km,
             ),
             Overlay::Memory { pick } => pick_one(
                 pick,
@@ -1137,20 +1149,21 @@ impl Overlay {
                     MemoryPick::File(path) => OverlayEvent::MemoryOpen(path),
                     MemoryPick::History => OverlayEvent::MemoryHistory,
                 },
+                km,
             ),
             Overlay::MemoryLog { mut pick } => {
                 // `r` is the revert key unless the filter holds text, which then takes it.
-                if keymap::OVERLAY_REVERT.hit(&k) && !pick.sel.is_filtering() {
+                if km.hit_event(&keymap::OVERLAY_REVERT, &k) && !pick.sel.is_filtering() {
                     let ev = pick.highlighted().cloned().map(OverlayEvent::MemoryRevert);
                     return (Some(Overlay::MemoryLog { pick }), ev);
                 }
-                match pick.on_key(k) {
+                match pick.on_key(k, km) {
                     Pick::Pending => (Some(Overlay::MemoryLog { pick }), None),
                     Pick::Chosen(sha) => (Some(Overlay::MemoryLog { pick }), sha.map(OverlayEvent::MemoryShow)),
                     Pick::Dismissed => (None, None),
                 }
             }
-            Overlay::Review { mut review, mut reply } => match review.on_key(k) {
+            Overlay::Review { mut review, mut reply } => match review.on_key(k, km) {
                 ReviewResult::Pending => (Some(Overlay::Review { review, reply }), None),
                 ReviewResult::Copy => {
                     let text = review.content().to_string();
@@ -1171,8 +1184,8 @@ impl Overlay {
                     (None, None)
                 }
             },
-            Overlay::Ask(a) => a.key(k),
-            Overlay::Approve(a) => a.key(k),
+            Overlay::Ask(a) => a.key(k, km),
+            Overlay::Approve(a) => a.key(k, km),
         }
     }
 }
@@ -1183,6 +1196,10 @@ mod tests {
     use crossterm::event::KeyCode;
     use mu_base::events::AskOption;
     use mu_testutil::key;
+
+    fn km() -> Keymap {
+        Keymap::defaults()
+    }
 
     fn items(labels: &[&str]) -> Vec<Item> {
         labels.iter().map(|l| Item { label: l.to_string(), detail: String::new() }).collect()
@@ -1196,7 +1213,7 @@ mod tests {
     #[test]
     fn model_picker_switches_only_and_model_roles_expose_the_editor_select() {
         let ov = Overlay::Model { pick: rows("m", &[("a/x", "a/x".into()), ("@smol", "@smol".into())]), request: 9 };
-        let (rest, event) = ov.on_key(key(KeyCode::Enter));
+        let (rest, event) = ov.on_key(key(KeyCode::Enter), &km());
         assert!(rest.is_none());
         assert!(matches!(event, Some(OverlayEvent::SetModel(id)) if id == "a/x"));
 
@@ -1219,7 +1236,7 @@ mod tests {
         let mut ov = Overlay::ModelRoles { st: Box::new(st) };
         assert!(ov.select().is_some());
         assert!(ov.select_mut().is_some());
-        assert!(ov.on_key(key(KeyCode::Enter)).1.is_none(), "enter opens edit, not assignment");
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).1.is_none(), "enter opens edit, not assignment");
     }
 
     #[test]
@@ -1248,61 +1265,60 @@ mod tests {
     #[test]
     fn typing_keeps_the_overlay_open_and_select_helpers_find_the_picker() {
         let ov = Overlay::Copy { pick: rows("c", &[("one", "1".to_string())]) };
-        let (rest, ev) = ov.on_key(key(KeyCode::Char('o')));
+        let (rest, ev) = ov.on_key(key(KeyCode::Char('o')), &km());
         assert!(ev.is_none());
         let mut rest = rest.expect("still open");
         assert!(rest.select().is_some() && rest.select_mut().is_some());
         rest.on_paste("ne");
-        assert!(matches!(rest.on_key(key(KeyCode::Esc)), (None, None)));
+        assert!(matches!(rest.on_key(key(KeyCode::Esc), &km()), (None, None)));
     }
 
     #[test]
     fn memory_picker_opens_a_file_or_loads_the_history() {
         let memory = || rows("m", &[("User", MemoryPick::File("/m/user.md".into())), ("History", MemoryPick::History)]);
         let ov = Overlay::Memory { pick: memory() };
-        let (rest, ev) = ov.on_key(key(KeyCode::Enter));
+        let (rest, ev) = ov.on_key(key(KeyCode::Enter), &km());
         assert!(rest.is_none());
         assert!(matches!(ev, Some(OverlayEvent::MemoryOpen(p)) if p.to_str() == Some("/m/user.md")));
         let ov = Overlay::Memory { pick: memory() };
-        let (rest, ev) = ov.on_key(key(KeyCode::Down));
+        let (rest, ev) = ov.on_key(key(KeyCode::Down), &km());
         assert!(ev.is_none());
-        let (rest, ev) = rest.expect("still open").on_key(key(KeyCode::Enter));
+        let (rest, ev) = rest.expect("still open").on_key(key(KeyCode::Enter), &km());
         assert!(rest.is_none() && matches!(ev, Some(OverlayEvent::MemoryHistory)));
     }
 
     #[test]
     fn memory_picker_closes_while_it_loads_on_enter() {
         let ov = Overlay::Memory { pick: Picker::placeholder(items(&["Loading…"]), |items| Select::new("m", items)) };
-        assert!(matches!(ov.on_key(key(KeyCode::Enter)), (None, None)));
+        assert!(matches!(ov.on_key(key(KeyCode::Enter), &km()), (None, None)));
     }
 
     #[test]
     fn memory_history_shows_a_commit_and_reverts_the_highlighted_one_on_r() {
         let ov = Overlay::MemoryLog { pick: rows("h", &[("one", "aaa".to_string()), ("two", "bbb".to_string())]) };
-        let (rest, ev) = ov.on_key(key(KeyCode::Enter));
+        let (rest, ev) = ov.on_key(key(KeyCode::Enter), &km());
         assert!(matches!(ev, Some(OverlayEvent::MemoryShow(s)) if s == "aaa"));
-        let (rest, ev) = rest.expect("the history stays open after a diff").on_key(key(KeyCode::Down));
+        let (rest, ev) = rest.expect("the history stays open after a diff").on_key(key(KeyCode::Down), &km());
         assert!(ev.is_none());
-        let (rest, ev) = rest.expect("still open").on_key(key(KeyCode::Char('r')));
+        let (rest, ev) = rest.expect("still open").on_key(key(KeyCode::Char('r')), &km());
         assert!(matches!(ev, Some(OverlayEvent::MemoryRevert(s)) if s == "bbb"));
-        let (rest, ev) = rest.expect("the history stays open after a revert").on_key(key(KeyCode::Char('o')));
+        let (rest, ev) = rest.expect("the history stays open after a revert").on_key(key(KeyCode::Char('o')), &km());
         assert!(ev.is_none(), "typing filters the list");
-        let (rest, ev) = rest.expect("still open").on_key(key(KeyCode::Char('r')));
+        let (rest, ev) = rest.expect("still open").on_key(key(KeyCode::Char('r')), &km());
         assert!(ev.is_none(), "with the filter holding text, r is typed into it");
-        assert!(matches!(rest.expect("still open").on_key(key(KeyCode::Esc)), (None, None)));
+        assert!(matches!(rest.expect("still open").on_key(key(KeyCode::Esc), &km()), (None, None)));
     }
 
     #[test]
     fn memory_revert_key_can_be_rebound() {
-        crate::keymap::with_keys(&[("overlay", "memory_revert", &["f5"])], || {
-            let ov = Overlay::MemoryLog { pick: rows("h", &[("one", "aaa".to_string())]) };
-            let (rest, ev) = ov.on_key(key(KeyCode::Char('r')));
-            assert!(ev.is_none(), "r is typed into the filter now");
-            let ov = Overlay::MemoryLog { pick: rows("h", &[("one", "aaa".to_string())]) };
-            let _ = rest;
-            let (_, ev) = ov.on_key(key(KeyCode::F(5)));
-            assert!(matches!(ev, Some(OverlayEvent::MemoryRevert(s)) if s == "aaa"));
-        });
+        let km = Keymap::with_overrides(&[("overlay", "memory_revert", &["f5"])]);
+        let ov = Overlay::MemoryLog { pick: rows("h", &[("one", "aaa".to_string())]) };
+        let (rest, ev) = ov.on_key(key(KeyCode::Char('r')), &km);
+        assert!(ev.is_none(), "r is typed into the filter now");
+        let ov = Overlay::MemoryLog { pick: rows("h", &[("one", "aaa".to_string())]) };
+        let _ = rest;
+        let (_, ev) = ov.on_key(key(KeyCode::F(5)), &km);
+        assert!(matches!(ev, Some(OverlayEvent::MemoryRevert(s)) if s == "aaa"));
     }
 
     #[test]
@@ -1319,8 +1335,8 @@ mod tests {
         };
         let (tx, mut rx) = oneshot::channel();
         let qs = vec![q("one"), q("two")];
-        let ov = Overlay::new_ask(qs, tx);
-        let (rest, _) = ov.on_key(key(KeyCode::Esc));
+        let ov = Overlay::new_ask(qs, tx, &km());
+        let (rest, _) = ov.on_key(key(KeyCode::Esc), &km());
         assert!(rest.is_none());
         let all = rx.try_recv().unwrap().unwrap();
         assert_eq!(all.len(), 2, "cancelling answers every question");
@@ -1344,7 +1360,7 @@ mod tests {
             confirm: false,
             skippable: false,
         };
-        let (lines, _) = ask_select(&q).render(40, 20);
+        let (lines, _) = ask_select(&q, &km()).render(40, 20, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert_eq!(t[1].trim_end(), "❯ Yes", "{t:?}");
         assert_eq!(t[2], "    apply the change now and run the", "{t:?}");
@@ -1367,7 +1383,7 @@ mod tests {
             confirm: false,
             skippable: false,
         };
-        let (lines, cur) = ask_select(&q).render(30, 20);
+        let (lines, cur) = ask_select(&q, &km()).render(30, 20, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert_eq!(
             t[..3],
@@ -1394,14 +1410,14 @@ mod tests {
             confirm: false,
             skippable: false,
         };
-        let (lines, cur) = ask_select(&q).render(30, 20);
+        let (lines, cur) = ask_select(&q, &km()).render(30, 20, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert_eq!(t[0], "Three callers in `src/ui`", "{t:?}");
         let q_at = t.iter().position(|l| l == "Keep the old API?").expect("question row");
         assert!(q_at >= 3, "the context comes first: {t:?}");
         assert_eq!(cur.0, q_at + 1, "{t:?}");
         assert!(lines.iter().all(|l| crate::text::line::line_width(l) <= 30), "{t:?}");
-        let (lines, _) = ask_select(&q).render(30, 4);
+        let (lines, _) = ask_select(&q, &km()).render(30, 4, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert!(t.iter().any(|l| l == "Keep the old API?"), "short screens keep the question: {t:?}");
     }
@@ -1415,7 +1431,7 @@ mod tests {
             ..ask_q(&["Yes", "No"], false, false, None)
         };
         let (mut ov, _) = ask_ov(q);
-        let (lines, _) = ov.render(40, 12, 0);
+        let (lines, _) = ov.render(40, 12, 0, &km());
         let text: Vec<_> = lines.iter().map(crate::text::line::line_text).collect();
         assert!(text.iter().any(|l| l.starts_with('╭')), "{text:?}");
         assert!(text.iter().any(|l| l.contains("context 0")), "{text:?}");
@@ -1427,9 +1443,9 @@ mod tests {
         let question = lines.iter().flatten().find(|s| s.text.contains("Q?")).unwrap();
         assert!(question.style.attributes.has(Attribute::Bold));
         for _ in 0..12 {
-            ov = ov.on_key(key(KeyCode::PageDown)).0.expect("still open");
+            ov = ov.on_key(key(KeyCode::PageDown), &km()).0.expect("still open");
         }
-        let (lines, _) = ov.render(40, 12, 0);
+        let (lines, _) = ov.render(40, 12, 0, &km());
         let text: Vec<_> = lines.iter().map(crate::text::line::line_text).collect();
         assert!(text.iter().any(|l| l.contains("context 11")), "{text:?}");
         assert!(text.iter().any(|l| l.contains("Q?")), "{text:?}");
@@ -1438,7 +1454,7 @@ mod tests {
 
     fn ask_ov(q: AskQuestion) -> (Overlay, oneshot::Receiver<Option<Vec<Answer>>>) {
         let (tx, rx) = oneshot::channel();
-        (Overlay::new_ask(vec![q], tx), rx)
+        (Overlay::new_ask(vec![q], tx, &km()), rx)
     }
 
     fn ask_q(labels: &[&str], multi: bool, confirm: bool, recommended: Option<usize>) -> AskQuestion {
@@ -1461,26 +1477,26 @@ mod tests {
         let q = AskQuestion { skippable: true, ..ask_q(&["A", "B"], false, false, None) };
         let (ov, mut rx) = ask_ov(q.clone());
         let ov = press(ov, &[KeyCode::Down, KeyCode::Down, KeyCode::Down]);
-        let (rest, _) = ov.on_key(key(KeyCode::Enter));
+        let (rest, _) = ov.on_key(key(KeyCode::Enter), &km());
         assert!(rest.is_none());
         assert_eq!(answer(&mut rx), "[Skipped]");
 
         let (ov, mut rx) = ask_ov(AskQuestion { multi: true, ..q.clone() });
         let ov = press(ov, &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Down, KeyCode::Down]);
-        let (rest, _) = ov.on_key(key(KeyCode::Enter));
+        let (rest, _) = ov.on_key(key(KeyCode::Enter), &km());
         assert!(rest.is_none());
         assert_eq!(answer(&mut rx), "[Skipped]", "Enter on the skip row wins over checked options");
 
         let (ov, mut rx) = ask_ov(ask_q(&["A", "B"], false, false, None));
         let ov = press(ov, &[KeyCode::Down, KeyCode::Down]);
-        let (rest, _) = ov.on_key(key(KeyCode::Enter));
+        let (rest, _) = ov.on_key(key(KeyCode::Enter), &km());
         assert!(rest.is_some(), "the last row is the free-text one unless the question is skippable");
         assert!(rx.try_recv().is_err());
     }
 
     /// Feeds keys to an open ask, which must stay open.
     fn press(ov: Overlay, keys: &[KeyCode]) -> Overlay {
-        keys.iter().fold(ov, |ov, k| ov.on_key(key(*k)).0.expect("still open"))
+        keys.iter().fold(ov, |ov, k| ov.on_key(key(*k), &km()).0.expect("still open"))
     }
 
     fn typed(s: &str) -> Vec<KeyCode> {
@@ -1497,7 +1513,7 @@ mod tests {
         let (ov, mut rx) = ask_ov(ask_q(&["Skip", "Keep"], false, false, None));
         let ov = press(ov, &[KeyCode::Down, KeyCode::Right]);
         let ov = press(ov, &typed("tests later"));
-        let (rest, ev) = ov.on_key(key(KeyCode::Enter));
+        let (rest, ev) = ov.on_key(key(KeyCode::Enter), &km());
         assert!(rest.is_none() && ev.is_none());
         assert_eq!(answer(&mut rx), r#"[Noted { picks: ["Keep"], note: "tests later" }]"#);
     }
@@ -1506,7 +1522,7 @@ mod tests {
     fn esc_leaves_the_note_open_and_enter_without_text_picks_plainly() {
         let (ov, mut rx) = ask_ov(ask_q(&["Skip", "Keep"], false, false, None));
         let ov = press(ov, &[KeyCode::Right, KeyCode::Char('x'), KeyCode::Esc]);
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["Skip"])]"#);
     }
 
@@ -1515,27 +1531,27 @@ mod tests {
         let (ov, mut rx) = ask_ov(ask_q(&["X", "Y", "Z"], true, false, None));
         let ov = press(ov, &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' '), KeyCode::Tab]);
         let ov = press(ov, &typed("both"));
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Noted { picks: ["X", "Y"], note: "both" }]"#);
     }
 
     #[test]
     fn confirm_answers_on_y_or_n_at_once() {
         let (ov, mut rx) = ask_ov(ask_q(&["Yes", "No"], false, true, None));
-        assert!(ov.on_key(key(KeyCode::Char('n'))).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Char('n')), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["No"])]"#);
         let (ov, mut rx) = ask_ov(ask_q(&["Yes", "No"], false, true, None));
-        assert!(ov.on_key(key(KeyCode::Char('Y'))).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Char('Y')), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["Yes"])]"#);
     }
 
     #[test]
     fn confirm_enter_takes_the_recommended_side_and_defaults_to_yes() {
         let (ov, mut rx) = ask_ov(ask_q(&["Yes", "No"], false, true, None));
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["Yes"])]"#);
         let (ov, mut rx) = ask_ov(ask_q(&["Yes", "No"], false, true, Some(1)));
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["No"])]"#);
     }
 
@@ -1544,21 +1560,21 @@ mod tests {
         let (ov, mut rx) = ask_ov(ask_q(&["Yes", "No"], false, true, None));
         let ov = press(ov, &[KeyCode::Down, KeyCode::Tab]);
         let ov = press(ov, &typed("because"));
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Noted { picks: ["No"], note: "because" }]"#);
     }
 
     #[test]
     fn confirm_esc_cancels_like_any_ask() {
         let (ov, mut rx) = ask_ov(ask_q(&["Yes", "No"], false, true, None));
-        assert!(ov.on_key(key(KeyCode::Esc)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Esc), &km()).0.is_none());
         assert_eq!(answer(&mut rx), "[Cancelled]");
     }
 
     #[test]
     fn digit_keys_pick_an_option_in_single_select() {
         let (ov, mut rx) = ask_ov(ask_q(&["A", "B", "C"], false, false, None));
-        assert!(ov.on_key(key(KeyCode::Char('2'))).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Char('2')), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["B"])]"#);
     }
 
@@ -1566,13 +1582,13 @@ mod tests {
     fn other_still_takes_custom_text() {
         let (ov, mut rx) = ask_ov(ask_q(&["A"], false, false, None));
         let ov = press(ov, &[KeyCode::Down, KeyCode::Enter]);
-        assert!(press(ov, &typed("hi")).on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(press(ov, &typed("hi")).on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Custom("hi")]"#);
     }
 
     #[test]
     fn picker_footer_names_the_keys() {
-        let (lines, _) = ask_select(&ask_q(&["Yes", "No"], false, true, None)).render(60, 20);
+        let (lines, _) = ask_select(&ask_q(&["Yes", "No"], false, true, None), &km()).render(60, 20, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert_eq!(t.last().map(String::as_str), Some("  y yes · n no · Enter choose · Tab/→ note · Esc cancel"));
     }
@@ -1583,7 +1599,7 @@ mod tests {
         q.options[0].preview = Some("fn a() {}".into());
         q.options[1].preview = Some("plain words".into());
         q.options[1].kind = Some(mu_base::events::PreviewKind::Diff);
-        let (lines, _) = ask_select(&q).render(40, 30);
+        let (lines, _) = ask_select(&q, &km()).render(40, 30, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert!(t[2].contains("┌─ code ─") && t[3].contains("fn a() {}"), "{t:?}");
         assert!(t[6].contains("┌─ diff ─") && t[7].contains("plain words"), "{t:?}");
@@ -1596,12 +1612,12 @@ mod tests {
 
     fn open(qs: Vec<AskQuestion>) -> (Overlay, oneshot::Receiver<Option<Vec<Answer>>>) {
         let (tx, rx) = oneshot::channel();
-        (Overlay::new_ask(qs, tx), rx)
+        (Overlay::new_ask(qs, tx, &km()), rx)
     }
 
     /// The overlay's rows as text, trailing spaces dropped.
     fn screen(ov: &mut Overlay) -> Vec<String> {
-        let (lines, _) = ov.render(100, 30, 0);
+        let (lines, _) = ov.render(100, 30, 0, &km());
         lines.iter().map(|l| crate::text::line::line_text(l).trim_end().to_string()).collect()
     }
 
@@ -1621,7 +1637,7 @@ mod tests {
         let mut ov = press(ov, &[KeyCode::BackTab]);
         assert!(screen(&mut ov).iter().any(|l| l.contains("2/2")), "Shift-Tab on the review goes back to question two");
         let ov = press(ov, &[KeyCode::Enter]);
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["B"]), Options(["Y"])]"#);
     }
 
@@ -1658,7 +1674,7 @@ mod tests {
         let ov = press(ov, &[KeyCode::Enter, KeyCode::Enter]);
         let mut ov = press(ov, &[KeyCode::Enter]);
         assert!(screen(&mut ov).iter().any(|l| l.contains("Review your answers")));
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Custom("hi"), Options(["X"])]"#);
     }
 
@@ -1676,7 +1692,7 @@ mod tests {
         assert!(t.iter().any(|l| l == &panel_row("❯ X")), "the earlier answer is preselected: {t:?}");
         let mut ov = press(ov, &[KeyCode::Down, KeyCode::Enter]);
         assert!(screen(&mut ov).iter().any(|l| l.contains("2. Q?") && l.ends_with('Y')));
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["A"]), Options(["Y"])]"#);
     }
 
@@ -1684,11 +1700,11 @@ mod tests {
     fn esc_cancels_the_ask_from_the_review_and_from_any_question() {
         let (ov, mut rx) = open(two_q());
         let ov = press(ov, &[KeyCode::Enter, KeyCode::Enter]);
-        assert!(ov.on_key(key(KeyCode::Esc)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Esc), &km()).0.is_none());
         assert_eq!(answer(&mut rx), "[Cancelled, Cancelled]", "Esc on the review cancels everything");
         let (ov, mut rx) = open(two_q());
         let ov = press(ov, &[KeyCode::Enter]);
-        assert!(ov.on_key(key(KeyCode::Esc)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Esc), &km()).0.is_none());
         assert_eq!(answer(&mut rx), "[Options([\"A\"]), Cancelled]", "Esc on question 2 cancels from there");
     }
 
@@ -1742,7 +1758,7 @@ mod tests {
         let (ov, mut rx) = open(vec![ask_q(&["A", "B"], false, false, None)]);
         let mut ov = ov;
         assert!(!screen(&mut ov).iter().any(|l| l.contains("/1")));
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["A"])]"#);
     }
 
@@ -1757,7 +1773,7 @@ mod tests {
         assert!(t.iter().any(|l| l == &panel_row("  [x] Y")), "{t:?}");
         assert!(t.iter().any(|l| l == &panel_row("  [ ] Z")), "{t:?}");
         let ov = press(ov, &[KeyCode::Enter, KeyCode::Enter]);
-        assert!(ov.on_key(key(KeyCode::Enter)).0.is_none());
+        assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["X", "Y"]), Options(["P"])]"#);
     }
 }

@@ -124,7 +124,7 @@ fn esc(app: &mut App) {
 
 fn screen(app: &App) -> String {
     let Some(sel) = app.overlay.as_ref().and_then(|o| o.select()) else { return String::new() };
-    sel.render(120, 60).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
+    sel.render(120, 60, &app.keys).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
 }
 
 fn exa() -> KeyInfo {

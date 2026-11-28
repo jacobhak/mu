@@ -7,7 +7,7 @@ use super::*;
 use crate::chat::composer::Action;
 use crate::host::gateway_login::LoginRow;
 use crate::host::keys::{KeyFacts, KeyInfo, LogoutList, TargetKind};
-use crate::keymap::{self, BindExt as _};
+use crate::keymap::{self, KeymapExt as _};
 use crate::term::clipboard;
 use crate::widgets::overlay::{KeyOption, LoginTarget};
 use crate::widgets::picker::Picker;
@@ -253,7 +253,7 @@ impl App {
             return;
         }
         if let Some(p) = &self.agent.pty {
-            p.key(k);
+            p.key(k, &self.keys);
             return;
         }
         self.on_key_inner(k);
@@ -271,7 +271,7 @@ impl App {
         if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return false;
         }
-        if !keymap::QUIT.hit(k) {
+        if !self.keys.hit_event(&keymap::QUIT, k) {
             self.ctrl_c_armed = false;
             return false;
         }
@@ -313,7 +313,7 @@ impl App {
         if !typing && self.marked_job_key(&k) {
             return;
         }
-        let action = self.prompt.composer.on_key(k, self.agent.running, &self.prompt.commands);
+        let action = self.prompt.composer.on_key(k, self.agent.running, &self.prompt.commands, &self.keys);
         // Only actions that stay in the composer may run while a key or command is typed.
         if typing && !matches!(action, Action::None | Action::Redraw | Action::Abort | Action::ToggleExpanded) {
             return;
@@ -362,10 +362,10 @@ impl App {
         {
             return false;
         }
-        if keymap::JOB_MARK_CANCEL.hit(k) {
+        if self.keys.hit_event(&keymap::JOB_MARK_CANCEL, k) {
             self.cancel_job();
             true
-        } else if keymap::JOB_UNMARK.hit(k) {
+        } else if self.keys.hit_event(&keymap::JOB_UNMARK, k) {
             self.agent.job_focus = None;
             true
         } else if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
@@ -415,11 +415,11 @@ impl App {
 
     /// Keys the masked or command input takes before the composer. True when the key was handled.
     fn key_flow_key(&mut self, k: KeyEvent) -> bool {
-        if keymap::WIZARD_CANCEL.hit(&k) {
+        if self.keys.hit_event(&keymap::WIZARD_CANCEL, &k) {
             self.cancel_key_flow();
             return true;
         }
-        if keymap::SUBMIT.hit(&k) {
+        if self.keys.hit_event(&keymap::SUBMIT, &k) {
             self.finish_typing();
             return true;
         }
@@ -647,8 +647,8 @@ impl App {
                 self.notice(&format!(
                     "paste the {} key and press {} ({} cancels)",
                     target.label,
-                    keymap::SUBMIT.label(),
-                    keymap::WIZARD_CANCEL.label()
+                    self.keys.label(&keymap::SUBMIT),
+                    self.keys.label(&keymap::WIZARD_CANCEL)
                 ));
             }
             KeyOption::Command => {
@@ -657,8 +657,8 @@ impl App {
                 self.prompt.composer.set_closed(true);
                 self.notice(&format!(
                     "type the command that prints the key and press {} ({} cancels)",
-                    keymap::SUBMIT.label(),
-                    keymap::WIZARD_CANCEL.label()
+                    self.keys.label(&keymap::SUBMIT),
+                    self.keys.label(&keymap::WIZARD_CANCEL)
                 ));
             }
             KeyOption::Env(name) => match Entry::reference(&format!("${name}")) {
@@ -934,7 +934,7 @@ pub(super) mod tests {
             pick: Picker::from_rows(rows, |items| Select::new("t", items)),
             provider: "anthropic".into(),
         };
-        let (rest, ev) = ov.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let (rest, ev) = ov.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &keymap::Keymap::defaults());
         assert!(rest.is_none());
         assert!(matches!(ev, Some(OverlayEvent::Key { choice: KeyOption::Cancel, .. })));
     }
@@ -999,6 +999,7 @@ pub(super) mod tests {
             plugins: plugins.clone(),
             ui_tx,
             cwd: PathBuf::from("/"),
+            keys: keymap::Keymap::defaults(),
             screen: Screen {
                 renderer: Renderer::new(),
                 last_draw: Instant::now(),

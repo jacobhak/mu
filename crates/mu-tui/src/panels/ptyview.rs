@@ -1,5 +1,5 @@
 //! Embedded terminal screen for a bash call running on a pty.
-use crate::keymap::BindExt as _;
+use crate::keymap::{self, Keymap, KeymapExt as _};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mu_base::events::PtyInput;
 use std::num::NonZeroU16;
@@ -59,13 +59,13 @@ impl PtyView {
         (rows, (cr, cc))
     }
 
-    pub fn key(&self, k: KeyEvent) {
+    pub fn key(&self, k: KeyEvent, km: &Keymap) {
         if k.kind == KeyEventKind::Release {
             return;
         }
         // Esc leaves the tool: the command is killed and the view closes when its call ends. Ctrl+C
         // never reaches the command; the app uses it to exit mu.
-        if crate::keymap::TERMINAL_KILL.hit(&k) {
+        if km.hit_event(&keymap::TERMINAL_KILL, &k) {
             let _ = self.input.send(PtyInput::Kill);
             return;
         }
@@ -168,9 +168,10 @@ mod tests {
     fn esc_kills_and_other_keys_go_to_the_child() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let v = PtyView::new("x".into(), tx, (80, 24));
-        v.key(k(KeyCode::Char('a'), KeyModifiers::NONE));
+        let km = Keymap::defaults();
+        v.key(k(KeyCode::Char('a'), KeyModifiers::NONE), &km);
         assert!(matches!(rx.try_recv(), Ok(PtyInput::Bytes(b)) if b == b"a"));
-        v.key(k(KeyCode::Esc, KeyModifiers::NONE));
+        v.key(k(KeyCode::Esc, KeyModifiers::NONE), &km);
         assert!(matches!(rx.try_recv(), Ok(PtyInput::Kill)));
         assert!(encode_key(k(KeyCode::Esc, KeyModifiers::NONE), false).is_none(), "Esc is not a keystroke");
     }
@@ -179,12 +180,11 @@ mod tests {
     fn the_kill_key_can_be_rebound() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let v = PtyView::new("x".into(), tx, (80, 24));
-        crate::keymap::with_keys(&[("terminal", "kill", &["f5"])], || {
-            v.key(k(KeyCode::Esc, KeyModifiers::NONE));
-            assert!(rx.try_recv().is_err(), "Esc no longer kills, and is no keystroke");
-            v.key(k(KeyCode::F(5), KeyModifiers::NONE));
-            assert!(matches!(rx.try_recv(), Ok(PtyInput::Kill)));
-        });
+        let km = Keymap::with_overrides(&[("terminal", "kill", &["f5"])]);
+        v.key(k(KeyCode::Esc, KeyModifiers::NONE), &km);
+        assert!(rx.try_recv().is_err(), "Esc no longer kills, and is no keystroke");
+        v.key(k(KeyCode::F(5), KeyModifiers::NONE), &km);
+        assert!(matches!(rx.try_recv(), Ok(PtyInput::Kill)));
     }
 
     #[test]

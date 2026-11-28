@@ -2,7 +2,7 @@
 
 use super::preview::{INDENT, PREVIEW_MAX_LINES, indented, preview_box};
 use super::{Mode, Row, Select};
-use crate::keymap::BindExt as _;
+use crate::keymap::{self, Keymap};
 use crate::text::accent;
 use crate::text::line::{self, Line, bold, dim, span};
 use crate::text::markdown::{chars_to_line, chs, wrap_chs};
@@ -22,28 +22,33 @@ const CONTEXT_MAX_LINES: usize = 8;
 const DETAIL_MAX_LINES: usize = 6;
 
 /// The newline chords read badly as a list, so that part stays literal.
-fn text_hint() -> String {
+fn text_hint(km: &Keymap) -> String {
     format!(
         "{} submit · Shift/Alt/Ctrl-Enter newline · {} to options",
-        crate::keymap::SUBMIT.label(),
-        crate::keymap::SELECT_CANCEL.label()
+        km.label(&keymap::SUBMIT),
+        km.label(&keymap::SELECT_CANCEL)
     )
 }
 
 impl Select {
     /// Lines (title, input, rows) fitted to `max_rows`, and the cursor (row, col).
-    pub fn render(&self, width: usize, max_rows: usize) -> (Vec<Line>, (usize, usize)) {
-        let (lines, cursor, _) = self.render_inner(width, max_rows);
+    pub fn render(&self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize)) {
+        let (lines, cursor, _) = self.render_inner(width, max_rows, km);
         (lines, cursor)
     }
 
-    pub fn render_with_hint(&self, width: usize, max_rows: usize) -> (Vec<Line>, (usize, usize), Option<Line>) {
-        let (mut lines, cursor, has_hint) = self.render_inner(width, max_rows);
+    pub fn render_with_hint(
+        &self,
+        width: usize,
+        max_rows: usize,
+        km: &Keymap,
+    ) -> (Vec<Line>, (usize, usize), Option<Line>) {
+        let (mut lines, cursor, has_hint) = self.render_inner(width, max_rows, km);
         let hint = if has_hint { lines.pop() } else { None };
         (lines, cursor, hint)
     }
 
-    fn render_inner(&self, width: usize, max_rows: usize) -> (Vec<Line>, (usize, usize), bool) {
+    fn render_inner(&self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize), bool) {
         let width = width.max(1);
         if max_rows == 0 {
             self.context_scroll.set(0);
@@ -64,7 +69,7 @@ impl Select {
                 cursor = (out.len() + cur.0, cur.1);
                 out.extend(lines);
                 if hint {
-                    out.push(line::styled(text_hint(), |_| dim()));
+                    out.push(line::styled(text_hint(km), |_| dim()));
                 }
             }
             Mode::Note => {
@@ -79,7 +84,7 @@ impl Select {
                 cursor = (out.len() + cur.0, cur.1);
                 out.extend(lines);
                 if hint {
-                    out.push(line::styled(text_hint(), |_| dim()));
+                    out.push(line::styled(text_hint(km), |_| dim()));
                 }
             }
             Mode::List => {
