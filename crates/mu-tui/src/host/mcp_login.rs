@@ -20,8 +20,10 @@ struct Running {
     paste: UnboundedSender<String>,
 }
 
-thread_local! {
-    static RUNNING: RefCell<HashMap<u64, Running>> = RefCell::new(HashMap::new());
+/// The logins this host has running, by flow.
+#[derive(Default)]
+pub(super) struct Held {
+    running: RefCell<HashMap<u64, Running>>,
 }
 
 pub(super) fn register(r: &mut Registry) {
@@ -40,8 +42,8 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let cancel = CancellationToken::new();
         let (paste, paste_rx) = unbounded_channel();
         let (events, mut events_rx) = unbounded_channel();
-        RUNNING.with(|r| r.borrow_mut().insert(flow, Running { cancel: cancel.clone(), paste }));
-        let (plugins, tx) = (l.plugins.clone(), l.push.clone());
+        l.mcp_login.running.borrow_mut().insert(flow, Running { cancel: cancel.clone(), paste });
+        let (plugins, tx, l) = (l.plugins.clone(), l.push.clone(), l.clone());
         tokio::task::spawn_local(async move {
             let forward = {
                 let tx = tx.clone();
@@ -57,7 +59,7 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             let r = plugins.mcp_login(&name, events, paste_rx, cancel).await;
             // The events end with the login; deliver them before its result.
             let _ = forward.await;
-            RUNNING.with(|r| r.borrow_mut().remove(&flow));
+            l.mcp_login.running.borrow_mut().remove(&flow);
             push(&tx, DONE, &Done { flow, error: r.err() });
         });
         Ok(())
@@ -65,20 +67,18 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 }
 
 /// The redirect URL typed by the user, for a browser that cannot reach this machine.
-fn paste(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn paste(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: Paste| {
-        RUNNING.with(|r| {
-            if let Some(f) = r.borrow().get(&a.flow) {
-                let _ = f.paste.send(a.text);
-            }
-        });
+        if let Some(f) = l.mcp_login.running.borrow().get(&a.flow) {
+            let _ = f.paste.send(a.text);
+        }
         Ok(())
     })
 }
 
-fn cancel(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn cancel(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: Flow| {
-        if let Some(f) = RUNNING.with(|r| r.borrow_mut().remove(&a.flow)) {
+        if let Some(f) = l.mcp_login.running.borrow_mut().remove(&a.flow) {
             f.cancel.cancel();
         }
         Ok(())

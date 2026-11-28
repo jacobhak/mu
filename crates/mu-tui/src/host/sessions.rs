@@ -17,7 +17,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 pub use mu_front::host::sessions::{
@@ -86,11 +85,29 @@ impl Actions {
     }
 }
 
-/// The commands of the rows of the last refresh, by (host, id).
-static ACTIONS: LazyLock<Mutex<HashMap<(String, String), Actions>>> = LazyLock::new(Mutex::default);
+/// What one host keeps between calls about sessions.
+pub(super) struct Held {
+    /// Commands that list agents on other machines (`[sessions] sources`), listed beside this host's.
+    /// Fixed at construction; they block, so they run off the UI thread.
+    sources: Vec<Vec<String>>,
+    /// The commands of the rows of the last refresh, by (host, id).
+    actions: RefCell<HashMap<(String, String), Actions>>,
+    /// The `new` commands of the last refresh, by the remote's name.
+    targets: RefCell<HashMap<String, Vec<String>>>,
+    /// The reader of the subagents' session files: its state lives on the host between calls.
+    spend: RefCell<Option<TreeCost>>,
+}
 
-/// The `new` commands of the last refresh, by the remote's name.
-static TARGETS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Mutex::default);
+impl Held {
+    pub(super) fn new(sources: Vec<Vec<String>>) -> Self {
+        Self {
+            sources: sources.into_iter().filter(|s| !s.is_empty()).collect(),
+            actions: RefCell::default(),
+            targets: RefCell::default(),
+            spend: RefCell::new(Some(TreeCost::default())),
+        }
+    }
+}
 
 /// An array of strings with a non-blank first word; anything else is no command, and not a bad row.
 fn argv_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
@@ -197,24 +214,12 @@ fn source_targets(out: &str) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// Commands that list agents on other machines (`[sessions] sources`), listed beside this host's.
-/// Set once at start-up; they block, so they run off the UI thread.
-static SOURCES: std::sync::OnceLock<Vec<Vec<String>>> = std::sync::OnceLock::new();
-
-pub fn set_session_sources(sources: Vec<Vec<String>>) {
-    let _ = SOURCES.set(sources.into_iter().filter(|s| !s.is_empty()).collect());
-}
-
-fn has_sources() -> bool {
-    SOURCES.get().is_some_and(|s| !s.is_empty())
-}
-
 /// Runs every source at once and returns what they print as rows and the names of the remotes that can
 /// start an agent, and keeps their commands for `remote_action` and `new_agent`. A source that fails or is
 /// slow adds none.
-async fn remote_rows() -> (Vec<LiveRow>, Vec<String>) {
+async fn remote_rows(l: &Local) -> (Vec<LiveRow>, Vec<String>) {
     let mut runs = tokio::task::JoinSet::new();
-    for argv in SOURCES.get().into_iter().flatten().cloned() {
+    for argv in l.sessions.sources.iter().cloned() {
         runs.spawn(async move {
             let mut cmd = tokio::process::Command::new(&argv[0]);
             cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
@@ -236,10 +241,10 @@ async fn remote_rows() -> (Vec<LiveRow>, Vec<String>) {
         }
         targets.extend(news);
     }
-    *ACTIONS.lock().unwrap_or_else(|e| e.into_inner()) = actions;
+    *l.sessions.actions.borrow_mut() = actions;
     let mut names: Vec<String> = targets.keys().cloned().collect();
     names.sort();
-    *TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = targets;
+    *l.sessions.targets.borrow_mut() = targets;
     (rows, names)
 }
 
@@ -297,8 +302,6 @@ pub(super) fn register(r: &mut Registry) {
 }
 
 thread_local! {
-    /// The reader of the subagents' session files: its state lives on the host between calls.
-    static SPEND: RefCell<Option<TreeCost>> = RefCell::new(Some(TreeCost::default()));
     /// Where the live sessions come from in a test, instead of this profile's run directory.
     #[cfg(test)]
     pub(crate) static TEST_SOURCE: RefCell<Option<Rc<dyn SessionSource>>> = const { RefCell::new(None) };
@@ -366,13 +369,14 @@ fn live_sessions(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         live.notice = changes::unapplied_notice(&l.cwd(), changes::KEPT_AFTER);
         live
     };
-    if !has_sources() {
+    if l.sessions.sources.is_empty() {
         return ready(args, |a: LiveArgs| Ok::<_, String>(local(a)));
     }
+    let l = l.clone();
     pending(args, |a: LiveArgs| {
         let mut live = local(a);
         async move {
-            let (rows, targets) = remote_rows().await;
+            let (rows, targets) = remote_rows(&l).await;
             live.rows.extend(rows);
             live.targets = targets;
             Ok::<_, String>(live)
@@ -410,20 +414,21 @@ fn spend_of(t: &TreeCost) -> Spend {
 }
 
 /// Answers at once when the reader has nothing to do; otherwise reads on a blocking thread.
-fn tree_cost(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn tree_cost(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     let a: TreeArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => return Answer::Ready(Err(format!("bad arguments: {e}"))),
     };
-    let Some(mut t) = SPEND.with(|s| s.borrow_mut().take()) else {
+    let Some(mut t) = l.sessions.spend.borrow_mut().take() else {
         return Answer::Ready(Err("the subagent cost reader is busy".into()));
     };
     let children: Vec<_> = a.children.into_iter().map(|c| (c.path, c.running)).collect();
     if !t.due(a.root.as_deref(), &children) {
         let out = spend_of(&t);
-        SPEND.with(|s| *s.borrow_mut() = Some(t));
+        *l.sessions.spend.borrow_mut() = Some(t);
         return Answer::Ready(serde_json::to_value(out).map_err(|e| e.to_string()));
     }
+    let l = l.clone();
     Answer::Pending(Box::pin(async move {
         let t = tokio::task::spawn_blocking(move || {
             t.poll(a.root.as_deref(), &children);
@@ -432,7 +437,7 @@ fn tree_cost(_: &Rc<Local>, args: serde_json::Value) -> Answer {
         .await
         .unwrap_or_default();
         let out = spend_of(&t);
-        SPEND.with(|s| *s.borrow_mut() = Some(t));
+        *l.sessions.spend.borrow_mut() = Some(t);
         serde_json::to_value(out).map_err(|e| e.to_string())
     }))
 }
@@ -449,13 +454,10 @@ fn terminate_session(_: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: TerminateArgs| control::terminate_session(&a.session, a.pid, &a.started).map_err(|e| e.to_string()))
 }
 
-fn remote_action(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+fn remote_action(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |a: RemoteActionArgs| {
-        let argv = ACTIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(a.host.clone(), a.id.clone()))
-            .and_then(|x| x.argv(&a.action).cloned());
+        let argv =
+            l.sessions.actions.borrow().get(&(a.host.clone(), a.id.clone())).and_then(|x| x.argv(&a.action).cloned());
         async move {
             let Some(argv) = argv else {
                 return Err(format!("this row offers no {}; the list may be out of date", a.action));
@@ -471,8 +473,9 @@ fn remote_action(_: &Rc<Local>, args: serde_json::Value) -> Answer {
 /// so that the caller can attach to it.
 fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |a: NewAgentArgs| {
-        let argv = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get(&a.remote).cloned();
+        let argv = l.sessions.targets.borrow().get(&a.remote).cloned();
         let dir = l.cwd();
+        let l = l.clone();
         async move {
             let Some(mut argv) = argv else {
                 return Err(format!("{} does not offer to start agents; the list may be out of date", a.remote));
@@ -484,7 +487,7 @@ fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             let (row, actions) = row.row(&a.remote);
             if let Some(host) = row.host.clone() {
                 let id = row.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).insert((host, id), actions);
+                l.sessions.actions.borrow_mut().insert((host, id), actions);
             }
             Ok(row)
         }

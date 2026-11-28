@@ -27,6 +27,9 @@ pub struct Local {
     pub push: UnboundedSender<Pushed>,
     /// The files this connection offered the UI for editing.
     pub handed_out: HandedOut,
+    pub(super) sessions: super::sessions::Held,
+    pub(super) chatgpt: super::chatgpt::Held,
+    pub(super) mcp_login: super::mcp_login::Held,
 }
 
 impl Local {
@@ -114,11 +117,26 @@ impl LocalHost {
                 profile_home: info.profile_home.clone(),
                 push,
                 handed_out: HandedOut::default(),
+                sessions: super::sessions::Held::new(Vec::new()),
+                chatgpt: Default::default(),
+                mcp_login: Default::default(),
             }),
             info,
             handlers: registry.0,
             pushed: RefCell::new(Some(pushed)),
         }
+    }
+
+    /// Lists agents on other machines beside this host's (`[sessions] sources`); set before the first call.
+    pub fn with_session_sources(mut self, sources: Vec<Vec<String>>) -> Self {
+        Rc::get_mut(&mut self.local).expect("the host is not shared yet").sessions =
+            super::sessions::Held::new(sources);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local(&self) -> Rc<Local> {
+        self.local.clone()
     }
 }
 
@@ -196,6 +214,9 @@ mod tests {
             profile_home: profile_dir.to_path_buf(),
             push: l.push.clone(),
             handed_out: HandedOut::default(),
+            sessions: crate::host::sessions::Held::new(Vec::new()),
+            chatgpt: Default::default(),
+            mcp_login: Default::default(),
         });
         TestHost { host: h, _dirs: [auth_dir, profile_dir] }
     }

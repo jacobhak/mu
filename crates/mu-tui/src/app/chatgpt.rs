@@ -185,6 +185,7 @@ mod tests {
         ui: UnboundedReceiver<UiMsg>,
         pushed: UnboundedReceiver<Pushed>,
         _cmds: UnboundedReceiver<Command>,
+        local: Rc<crate::host::local::Local>,
     }
 
     /// An app whose host is the local one, or the local one wrapped in `Deferred`.
@@ -192,16 +193,12 @@ mod tests {
         let (mut app, _cmds) = test_app_with_commands(std::env::temp_dir().join("mu-chatgpt-ui-history"));
         let (ui_tx, ui) = tokio::sync::mpsc::unbounded_channel();
         app.ui_tx = ui_tx;
-        if deferred {
-            app.host = Rc::new(Deferred(LocalHost::new(
-                app.services.providers.clone(),
-                app.ctx.clone(),
-                app.plugins.clone(),
-                app.cwd.clone(),
-            )));
-        }
+        let host =
+            LocalHost::new(app.services.providers.clone(), app.ctx.clone(), app.plugins.clone(), app.cwd.clone());
+        let local = host.local();
+        app.host = if deferred { Rc::new(Deferred(host)) } else { Rc::new(host) };
         let pushed = app.host.pushed().unwrap();
-        Rig { app, ui, pushed, _cmds }
+        Rig { app, ui, pushed, _cmds, local }
     }
 
     impl Rig {
@@ -280,7 +277,7 @@ mod tests {
                 t.id_token = "id-test-0123456789".into();
             }
             r.app.flows.active = FlowSlot::Chatgpt(chatgpt::Flow::new(4));
-            crate::host::chatgpt::finish_for_test(4, a);
+            crate::host::chatgpt::finish_for_test(&r.local, 4, a);
             r.app.on_chatgpt_done(4, Ok(()));
             r.pump(|app| transcript_text(app).contains("Manage usage")).await;
             let t = transcript_text(&r.app);
