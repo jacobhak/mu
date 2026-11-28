@@ -34,7 +34,6 @@ impl App {
     }
 
     fn start_mcp_login(&mut self, name: String) {
-        self.leave_custom_wizard();
         if let Some(f) = self.flows.mcp_login() {
             let waiting = f.name.clone();
             return self.notice(&format!(
@@ -45,7 +44,7 @@ impl App {
         self.flows.mcp_login_seq += 1;
         let id = self.flows.mcp_login_seq;
         // The flow is live before the host answers: its URL can arrive ahead of the reply.
-        self.flows.begin(Active::McpLogin(McpLoginFlow { id, name: name.clone() }));
+        self.begin_flow(Active::McpLogin(McpLoginFlow { id, name: name.clone() }));
         self.prompt.composer.set_private(true);
         self.prompt.composer.set_closed(true);
         self.host_call(

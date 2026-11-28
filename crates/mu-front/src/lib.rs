@@ -12,6 +12,7 @@ pub mod commands;
 pub mod composer;
 pub mod dialogs;
 pub mod editor;
+pub mod flow;
 #[cfg(test)]
 mod golden;
 pub mod host;

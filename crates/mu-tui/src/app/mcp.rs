@@ -273,7 +273,6 @@ impl App {
 
     /// `import` starts at the servers other tools have configured.
     fn start_mcp_wizard(&mut self, import: bool) {
-        self.leave_custom_wizard();
         self.host_call(hmcp::MCP_SERVERS, &true, move |app, r: Result<McpServers, String>| {
             let Ok(McpServers { found, .. }) = r.map_err(|e| app.error(&e)) else { return };
             if import && found.is_empty() {
@@ -288,7 +287,7 @@ impl App {
                 let cwd = app.cwd.clone();
                 let wizard =
                     if import { Wizard::import(found, &cwd, env_set) } else { Wizard::new(found, &cwd, env_set) };
-                app.flows.begin(Active::Mcp(Box::new(wizard)));
+                app.begin_flow(Active::Mcp(Box::new(wizard)));
                 app.prompt.composer.set_private(true);
                 app.mcp_wizard_show();
             });

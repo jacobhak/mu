@@ -56,6 +56,7 @@ use crate::term::input::{self, Input};
 use crate::term::term::{self, Term};
 use crate::text::line::{Line, dim, line_text, span, styled};
 use crate::theme::{self, Role};
+use crate::web::wizard::Wizard as WebWizard;
 use crate::widgets::complete::Entry;
 use crate::widgets::overlay::Overlay;
 use crossterm::event::Event;
@@ -65,6 +66,7 @@ use mu_base::text::truncate_text as trunc;
 use mu_common::paths;
 use mu_front::agent_view::AgentView;
 use mu_front::dialogs::Dialogs;
+use mu_front::flow::{Effect, FlowSlot, Held, Screen as FlowScreen};
 #[cfg(test)]
 use mu_tools::context::Context;
 #[cfg(test)]
@@ -181,14 +183,8 @@ struct Prompt {
     held_back: Vec<UserInput>,
 }
 
-/// The `/web` wizard, and who is waiting for it: a `web_search` call that found no backend.
-type WebFlow = (crate::web::wizard::Wizard, Option<tokio::sync::oneshot::Sender<bool>>);
-
-/// The multi-step flow that owns input, if any. Starting one replaces the last.
-#[derive(Default)]
+/// The flows that still hold their state here; starting one replaces the last.
 enum Active {
-    #[default]
-    None,
     /// An `/mcp add` wizard is collecting answers; the composer's lines go to it.
     Mcp(Box<Wizard>),
     /// An API-key flow in progress; while it types, the composer takes its text. A `/web` wizard
@@ -198,16 +194,33 @@ enum Active {
     Chatgpt(ChatgptFlow),
     /// An MCP server's OAuth sign-in in progress; while it waits the composer takes the redirect URL.
     McpLogin(McpLoginFlow),
-    Web(Box<WebFlow>),
+    Web(Box<WebWizard>),
     /// The custom-endpoint wizard in progress.
     Custom(Box<custom_providers::CustomFlow>),
+}
+
+impl Held for Active {
+    fn displaced(self) -> Vec<Effect> {
+        match self {
+            Active::Web(_) => vec![Effect::WebSetupDone(false)],
+            Active::Key(f) if f.web.is_some() => vec![Effect::WebSetupDone(false)],
+            Active::Custom(f) => f.left(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn owns_screen(&self) -> bool {
+        matches!(self, Active::Custom(_))
+    }
 }
 
 /// Multi-step interactions that take over input.
 struct Flows {
     model_request_seq: u64,
     pick_deliver: bool,
-    active: Active,
+    active: FlowSlot<Active>,
+    /// The `web_search` call that waits for a `/web` setup to end.
+    web_waiter: Option<tokio::sync::oneshot::Sender<bool>>,
     key_flow_seq: u64,
     /// Tells a late sign-in result from another's.
     chatgpt_seq: u64,
@@ -219,151 +232,120 @@ struct Flows {
 
 impl Flows {
     fn mcp(&self) -> Option<&Wizard> {
-        match &self.active {
-            Active::Mcp(w) => Some(w),
+        match self.active.held() {
+            Some(Active::Mcp(w)) => Some(w),
             _ => None,
         }
     }
 
     fn mcp_mut(&mut self) -> Option<&mut Wizard> {
-        match &mut self.active {
-            Active::Mcp(w) => Some(w),
+        match self.active.held_mut() {
+            Some(Active::Mcp(w)) => Some(w),
             _ => None,
         }
     }
 
     fn key(&self) -> Option<&KeyFlow> {
-        match &self.active {
-            Active::Key(f) => Some(f),
+        match self.active.held() {
+            Some(Active::Key(f)) => Some(f),
             _ => None,
         }
     }
 
     fn key_mut(&mut self) -> Option<&mut KeyFlow> {
-        match &mut self.active {
-            Active::Key(f) => Some(f),
+        match self.active.held_mut() {
+            Some(Active::Key(f)) => Some(f),
             _ => None,
         }
     }
 
     fn chatgpt(&self) -> Option<&ChatgptFlow> {
-        match &self.active {
-            Active::Chatgpt(f) => Some(f),
+        match self.active.held() {
+            Some(Active::Chatgpt(f)) => Some(f),
             _ => None,
         }
     }
 
     fn mcp_login(&self) -> Option<&McpLoginFlow> {
-        match &self.active {
-            Active::McpLogin(f) => Some(f),
+        match self.active.held() {
+            Some(Active::McpLogin(f)) => Some(f),
             _ => None,
         }
     }
 
-    fn web(&self) -> Option<&WebFlow> {
-        match &self.active {
-            Active::Web(f) => Some(f),
+    fn web(&self) -> Option<&WebWizard> {
+        match self.active.held() {
+            Some(Active::Web(f)) => Some(f),
             _ => None,
         }
     }
 
-    fn web_mut(&mut self) -> Option<&mut WebFlow> {
-        match &mut self.active {
-            Active::Web(f) => Some(f),
+    fn web_mut(&mut self) -> Option<&mut WebWizard> {
+        match self.active.held_mut() {
+            Some(Active::Web(f)) => Some(f),
             _ => None,
         }
     }
 
     fn custom(&self) -> Option<&custom_providers::CustomFlow> {
-        match &self.active {
-            Active::Custom(f) => Some(f),
+        match self.active.held() {
+            Some(Active::Custom(f)) => Some(f),
             _ => None,
         }
     }
 
     fn custom_mut(&mut self) -> Option<&mut custom_providers::CustomFlow> {
-        match &mut self.active {
-            Active::Custom(f) => Some(f),
+        match self.active.held_mut() {
+            Some(Active::Custom(f)) => Some(f),
             _ => None,
-        }
-    }
-
-    /// Makes `next` the active flow. A `/web` wizard it displaces (or that waits inside a key
-    /// flow it displaces) releases its waiting call.
-    fn begin(&mut self, next: Active) {
-        let web = match std::mem::replace(&mut self.active, next) {
-            Active::Web(w) => Some(w),
-            Active::Key(f) => f.web,
-            _ => None,
-        };
-        if let Some(reply) = web.and_then(|w| w.1) {
-            let _ = reply.send(false);
         }
     }
 
     fn end_mcp(&mut self) -> Option<Wizard> {
-        match std::mem::take(&mut self.active) {
-            Active::Mcp(w) => Some(*w),
-            other => {
-                self.active = other;
-                None
-            }
+        match self.active.take_if(|a| matches!(a, Active::Mcp(_))) {
+            Some(Active::Mcp(w)) => Some(*w),
+            _ => None,
         }
     }
 
     /// Ends the key flow; the `/web` wizard that was waiting on it becomes active again.
     fn end_key(&mut self) -> Option<KeyFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::Key(mut f) => {
+        match self.active.take_if(|a| matches!(a, Active::Key(_))) {
+            Some(Active::Key(mut f)) => {
                 if let Some(w) = f.web.take() {
-                    self.active = Active::Web(w);
+                    self.active = FlowSlot::Held(Active::Web(w));
                 }
                 Some(*f)
             }
-            other => {
-                self.active = other;
-                None
-            }
+            _ => None,
         }
     }
 
     fn end_chatgpt(&mut self) -> Option<ChatgptFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::Chatgpt(f) => Some(f),
-            other => {
-                self.active = other;
-                None
-            }
+        match self.active.take_if(|a| matches!(a, Active::Chatgpt(_))) {
+            Some(Active::Chatgpt(f)) => Some(f),
+            _ => None,
         }
     }
 
     fn end_mcp_login(&mut self) -> Option<McpLoginFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::McpLogin(f) => Some(f),
-            other => {
-                self.active = other;
-                None
-            }
+        match self.active.take_if(|a| matches!(a, Active::McpLogin(_))) {
+            Some(Active::McpLogin(f)) => Some(f),
+            _ => None,
         }
     }
 
-    fn end_web(&mut self) -> Option<WebFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::Web(f) => Some(*f),
-            other => {
-                self.active = other;
-                None
-            }
+    fn end_web(&mut self) -> Option<Box<WebWizard>> {
+        match self.active.take_if(|a| matches!(a, Active::Web(_))) {
+            Some(Active::Web(f)) => Some(f),
+            _ => None,
         }
     }
 
     fn end_custom(&mut self) -> Option<custom_providers::CustomFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::Custom(f) => Some(*f),
-            other => {
-                self.active = other;
-                None
-            }
+        match self.active.take_if(|a| matches!(a, Active::Custom(_))) {
+            Some(Active::Custom(f)) => Some(*f),
+            _ => None,
         }
     }
 }
@@ -453,7 +435,8 @@ pub async fn run(init: AppInit) -> i32 {
         flows: Flows {
             model_request_seq: 0,
             pick_deliver: false,
-            active: Active::None,
+            active: FlowSlot::Idle,
+            web_waiter: None,
             key_flow_seq: 0,
             chatgpt_seq: 0,
             mcp_login_seq: 0,

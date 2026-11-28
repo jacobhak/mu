@@ -93,7 +93,8 @@ impl App {
     pub(super) fn request_models(&mut self) {
         self.flows.model_request_seq += 1;
         let request = self.flows.model_request_seq;
-        self.leave_custom_wizard();
+        let fx = self.flows.active.yield_screen();
+        self.run_effects(fx);
         self.open_session_model_picker(request);
         self.fetch_models(request);
     }

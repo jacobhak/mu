@@ -43,7 +43,7 @@ pub(super) struct KeyFlow {
     pub(super) chat: Option<bool>,
     pub(super) then: Option<KeyThen>,
     /// The `/web` wizard that asked for this key; it is active again when the flow ends.
-    pub(super) web: Option<Box<WebFlow>>,
+    pub(super) web: Option<Box<WebWizard>>,
     pub(super) typing: Option<Typing>,
     /// The key a check could not confirm, waiting for "save anyway"; a typed key is zeroized when dropped.
     pub(super) pending: Option<KeyChoice>,
@@ -390,7 +390,8 @@ impl App {
 
     /// The `/login` picker: the sign-in rows.
     fn show_login(&mut self) {
-        self.leave_custom_wizard();
+        let fx = self.flows.active.yield_screen();
+        self.run_effects(fx);
         self.with_api_key_rows(move |app, rows| {
             app.dialogs.shown =
                 Some(Overlay::Login { pick: Picker::from_rows(rows, |items| Select::new("Log in", items)) });
@@ -448,6 +449,39 @@ impl App {
         self.prompt.composer.set_closed(false);
         let held = std::mem::take(&mut self.prompt.held_back);
         self.restore_queued(held);
+    }
+
+    /// Makes `next` the flow that owns input, and carries out what the one it displaced leaves behind.
+    pub(super) fn begin_flow(&mut self, next: Active) {
+        let fx = self.flows.active.begin(next);
+        self.run_effects(fx);
+    }
+
+    pub(super) fn run_effects(&mut self, fx: Vec<Effect>) {
+        for e in fx {
+            match e {
+                Effect::Screen(FlowScreen::Close) => {
+                    if matches!(self.dialogs.shown, Some(Overlay::Custom { .. })) {
+                        self.dialogs.shown = None;
+                    }
+                }
+                Effect::Unlock => self.unlock_composer(),
+                Effect::RestoreDraft(draft) => {
+                    let rest = self.prompt.composer.text();
+                    let text = match (draft.is_empty(), rest.trim().is_empty()) {
+                        (true, _) => rest,
+                        (false, true) => draft,
+                        (false, false) => format!("{draft}\n\n{rest}"),
+                    };
+                    self.prompt.composer.set_text(&text);
+                }
+                Effect::WebSetupDone(ready) => {
+                    if let Some(tx) = self.flows.web_waiter.take() {
+                        let _ = tx.send(ready);
+                    }
+                }
+            }
+        }
     }
 
     /// Puts queued inputs back into the composer, or holds them until the typed text is done.
@@ -581,13 +615,12 @@ impl App {
     /// Says where to get a key, then offers the ways to give one.
     /// `chat` presets the answer to "does chat use this key?", `then` resumes another flow at the end.
     pub(super) fn start_key_flow(&mut self, target: KeyInfo, chat: Option<bool>, then: Option<KeyThen>) {
-        self.leave_custom_wizard();
         self.flows.key_flow_seq += 1;
         let (label, id, hint, url) =
             (target.label.clone(), target.id.clone(), target.env_hint.clone(), target.key_url.clone());
         let env_set = target.env_set;
-        let web = if then == Some(KeyThen::WebWizard) { self.flows.end_web().map(Box::new) } else { None };
-        self.flows.begin(Active::Key(Box::new(KeyFlow {
+        let web = if then == Some(KeyThen::WebWizard) { self.flows.end_web() } else { None };
+        self.begin_flow(Active::Key(Box::new(KeyFlow {
             id: self.flows.key_flow_seq,
             target,
             chat,
@@ -927,7 +960,7 @@ pub(super) mod tests {
     #[test]
     fn a_late_chatgpt_result_is_ignored_and_escape_ends_the_sign_in() {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
-        app.flows.active = Active::Chatgpt(chatgpt::ChatgptFlow { id: 2 });
+        app.flows.active = FlowSlot::Held(Active::Chatgpt(chatgpt::ChatgptFlow { id: 2 }));
         app.on_chatgpt_done(1, Err("late".into()));
         assert_eq!(app.flows.chatgpt().map(|f| f.id), Some(2), "the current sign-in survives");
         assert!(app.typing(), "the composer is locked to the redirect URL");
@@ -1011,7 +1044,8 @@ pub(super) mod tests {
             flows: Flows {
                 model_request_seq: 0,
                 pick_deliver: false,
-                active: Active::None,
+                active: FlowSlot::Idle,
+                web_waiter: None,
                 key_flow_seq: 0,
                 chatgpt_seq: 0,
                 mcp_login_seq: 0,

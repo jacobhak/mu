@@ -75,7 +75,6 @@ impl App {
 
     /// Starts the browser sign-in, as `/login chatgpt` and the `/login` row do.
     pub(super) fn start_chatgpt(&mut self) {
-        self.leave_custom_wizard();
         if self.chatgpt_typing() {
             return self.notice(&format!(
                 "a ChatGPT sign-in is already waiting: paste its redirect URL, or press {}",
@@ -85,7 +84,7 @@ impl App {
         self.flows.chatgpt_seq += 1;
         let id = self.flows.chatgpt_seq;
         // The flow is live before the host answers: its URL can arrive ahead of the reply.
-        self.flows.begin(Active::Chatgpt(ChatgptFlow { id }));
+        self.begin_flow(Active::Chatgpt(ChatgptFlow { id }));
         self.prompt.composer.set_private(true);
         self.prompt.composer.set_closed(true);
         self.host_call(host::CHATGPT_START, &Flow { flow: id }, move |app, r: Result<(), String>| match r {
@@ -412,7 +411,7 @@ mod tests {
                 t.refresh_token = "ref-test-0123456789".into();
                 t.id_token = "id-test-0123456789".into();
             }
-            r.app.flows.active = Active::Chatgpt(ChatgptFlow { id: 4 });
+            r.app.flows.active = FlowSlot::Held(Active::Chatgpt(ChatgptFlow { id: 4 }));
             crate::host::chatgpt::finish_for_test(4, a);
             r.app.on_chatgpt_done(4, Ok(()));
             r.pump(|app| transcript_text(app).contains("Manage usage")).await;
@@ -420,7 +419,7 @@ mod tests {
             assert!(t.contains(&format!("signed in as me@example.com; {PROVIDER_ID}/* models now run")), "{t}");
             assert!(r.app.services.providers.store().chatgpt_account().is_some_and(|a| a.signed_in()));
             // A second save has nothing to save.
-            r.app.flows.active = Active::Chatgpt(ChatgptFlow { id: 4 });
+            r.app.flows.active = FlowSlot::Held(Active::Chatgpt(ChatgptFlow { id: 4 }));
             r.app.on_chatgpt_done(4, Ok(()));
             r.pump(|app| transcript_text(app).contains("no finished ChatGPT sign-in")).await;
         });

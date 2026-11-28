@@ -24,6 +24,13 @@ pub(super) struct CustomFlow {
     checking: bool,
 }
 
+impl CustomFlow {
+    /// What the panel leaves behind when it ends, however it ends.
+    pub(super) fn left(self) -> Vec<Effect> {
+        vec![Effect::Screen(FlowScreen::Close), Effect::Unlock, Effect::RestoreDraft(self.draft)]
+    }
+}
+
 impl App {
     pub(super) fn custom_wizard_active(&self) -> bool {
         self.flows.custom().is_some()
@@ -71,13 +78,16 @@ impl App {
 
     /// Shows `panel` as the flow on screen, taking the composer's draft aside until it ends.
     fn open_custom_panel(&mut self, panel: panel::Panel) {
-        self.leave_custom_wizard();
         self.flows.custom_wizard_seq += 1;
         let id = self.flows.custom_wizard_seq;
+        // The flow it displaces gives its own draft back first; that text is the one set aside.
+        self.begin_flow(Active::Custom(Box::new(CustomFlow { id, panel, draft: String::new(), checking: false })));
         let draft = self.prompt.composer.take_secret().expose().to_owned();
         self.prompt.composer.set_private(true);
         self.prompt.composer.set_closed(true);
-        self.flows.begin(Active::Custom(Box::new(CustomFlow { id, panel, draft, checking: false })));
+        if let Some(f) = self.flows.custom_mut() {
+            f.draft = draft;
+        }
         self.custom_show();
     }
 
@@ -242,26 +252,11 @@ impl App {
         }
     }
 
-    /// Ends the panel without a notice, for a flow that opens over it.
-    pub(super) fn leave_custom_wizard(&mut self) {
-        self.end_custom_wizard();
-    }
-
     /// Ends the panel: its screen goes, and the composer gets its modes and its text back. Writes
     /// nothing. False when no panel was open.
     fn end_custom_wizard(&mut self) -> bool {
         let Some(flow) = self.flows.end_custom() else { return false };
-        if matches!(self.dialogs.shown, Some(Overlay::Custom { .. })) {
-            self.dialogs.shown = None;
-        }
-        self.unlock_composer();
-        let rest = self.prompt.composer.text();
-        let text = match (flow.draft.is_empty(), rest.trim().is_empty()) {
-            (true, _) => rest,
-            (false, true) => flow.draft,
-            (false, false) => format!("{}\n\n{rest}", flow.draft),
-        };
-        self.prompt.composer.set_text(&text);
+        self.run_effects(flow.left());
         true
     }
 

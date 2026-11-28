@@ -13,20 +13,23 @@ use mu_provider::auth::web::{SearchBackend, WebSearch, label};
 impl App {
     /// `reply` is the waiting `web_search` call, told whether web search is now ready.
     pub(super) fn start_web_wizard(&mut self, reply: Option<tokio::sync::oneshot::Sender<bool>>) {
-        self.leave_custom_wizard();
         self.host_call(host::web::WEB_STATE, &(), move |app, r: Result<WebState, String>| {
             let state = r.unwrap_or_else(|e| {
                 app.error(&format!("could not read the web search choice: {e}"));
                 WebState::default()
             });
             let wizard = Wizard::new(state.current, move |id| state.keys.iter().any(|k| k == id));
-            app.flows.begin(Active::Web(Box::new((wizard, reply))));
+            // A wizard it displaces has released its waiting call by now.
+            app.begin_flow(Active::Web(Box::new(wizard)));
+            if reply.is_some() {
+                app.flows.web_waiter = reply;
+            }
             app.web_wizard_show();
         });
     }
 
     fn web_wizard_show(&mut self) {
-        let Some((w, _)) = self.flows.web() else { return };
+        let Some(w) = self.flows.web() else { return };
         match w.step() {
             Step::Pick { title, context, items } => {
                 let about = items.iter().map(|i| Some(i.about.clone()).filter(|a| !a.is_empty())).collect();
@@ -46,7 +49,7 @@ impl App {
     }
 
     fn web_wizard_answer(&mut self, a: Answer) {
-        if let Some((w, _)) = self.flows.web_mut() {
+        if let Some(w) = self.flows.web_mut() {
             w.answer(a);
             self.web_wizard_show();
         }
@@ -62,7 +65,10 @@ impl App {
     }
 
     fn web_wizard_finish(&mut self, chosen: Option<WebSearch>) {
-        let Some((_, reply)) = self.flows.end_web() else { return };
+        if self.flows.end_web().is_none() {
+            return;
+        }
+        let reply = self.flows.web_waiter.take();
         let Some(w) = chosen else {
             self.notice("web search was not set up");
             if let Some(tx) = reply {
