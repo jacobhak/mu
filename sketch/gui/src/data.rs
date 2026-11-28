@@ -104,7 +104,7 @@ fn strike(text: &'static str) -> Span {
     Span { text, style: SpanStyle::Strike }
 }
 
-/// One muted line: icon, verb, target, short facts.
+/// One muted line: icon, verb, target, short facts. A call with a body, an output or an error is foldable (or a card).
 #[derive(Clone, Debug)]
 pub struct Tool {
     pub verb: &'static str,
@@ -114,6 +114,37 @@ pub struct Tool {
     pub streaming: bool,
     /// A failed call's output: the first line in err, the rest muted. Empty when the call succeeded.
     pub error: Vec<&'static str>,
+    pub fold: Fold,
+    /// The output under the call, in full: the transcript cuts it to the TUI's cut. Empty for none.
+    pub output: Vec<&'static str>,
+    /// What the arguments stream into, under the header.
+    pub body: Body,
+    /// Images the tool read, after its row; the Read's path labels each.
+    pub images: Vec<Pic>,
+}
+
+/// Each foldable block folds on its own (gui-decisions, Transcript).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fold {
+    Folded,
+    Expanded,
+}
+
+/// A picture in the transcript: its label, its size as text, and its file under `assets/`.
+#[derive(Clone, Copy, Debug)]
+pub struct Pic {
+    pub label: &'static str,
+    pub size: &'static str,
+    pub file: &'static str,
+}
+
+/// A call's streaming body: a Write's content so far, or an Edit's input lines.
+#[derive(Clone, Debug, Default)]
+pub enum Body {
+    #[default]
+    None,
+    Text(Vec<&'static str>),
+    Lines(Vec<DiffLine>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -140,6 +171,7 @@ pub struct Diff {
     pub lines: Vec<DiffLine>,
     /// "N more lines" past the cut-off; 0 for none.
     pub more: u32,
+    pub fold: Fold,
 }
 
 #[derive(Clone, Debug)]
@@ -153,11 +185,26 @@ pub struct Bash {
     pub tail: Vec<&'static str>,
     /// "(N lines)" not shown.
     pub hidden: u32,
+    pub fold: Fold,
+}
+
+/// A terminal running a command (`bash` with `pty: true`). Finished, it is a `Bash` card with its exit status.
+#[derive(Clone, Debug)]
+pub struct Pty {
+    pub command: &'static str,
+    /// The terminal's rows as the program drew them.
+    pub screen: Vec<&'static str>,
+    /// The card takes the keys: its ring, and the caret on the cursor's row.
+    pub keys: bool,
+    /// The live timer.
+    pub time: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SubState {
     Running,
+    /// Finished; its cost is being read, so the row waits before it is committed.
+    Reading,
     Done,
     Failed,
 }
@@ -170,49 +217,84 @@ pub struct Sub {
     pub time: &'static str,
     /// The spend, `$0.22`; empty when none is shown.
     pub cost: &'static str,
+    /// The first line of the result.
     pub summary: &'static str,
     pub state: SubState,
+}
+
+/// The subagent jobs of one parent call, grouped under its row.
+#[derive(Clone, Debug)]
+pub struct Subagents {
+    pub fold: Fold,
+    pub subs: Vec<Sub>,
 }
 
 #[derive(Clone, Debug)]
 pub struct TodoItem {
     pub text: &'static str,
-    /// 0 pending, 1 in progress, 2 done
+    /// 0 pending, 1 in progress, 2 done, 3 still arriving (the todo call's arguments stream in).
     pub state: u8,
 }
 
 #[derive(Clone, Debug)]
 pub enum Block {
-    /// The user's prompt, with an optional attached image's label.
+    /// The user's prompt, with an optional attached image.
     User {
         text: &'static str,
-        image: Option<&'static str>,
+        image: Option<Pic>,
     },
     /// A turn no prompt started (a finished job or a `mu notify` message).
     Woken {
         text: &'static str,
     },
-    /// `live` holds the streaming tail (dimmed) while it thinks; folded to one line once `live` is `None`.
+    /// `live`: the thinking is still arriving, and its text is the tail shown dimmed. Otherwise `text` is the whole
+    /// thought, shown when expanded.
     Thinking {
         time: &'static str,
-        live: Option<&'static str>,
+        text: &'static str,
+        live: bool,
+        fold: Fold,
     },
     Tool(Tool),
     Prose(Vec<Md>),
     Diff(Diff),
     Bash(Bash),
-    Subagents(Vec<Sub>),
+    /// A background bash job's result, handed back to the model: its bash card, under the job's name.
+    Job {
+        name: &'static str,
+        bash: Bash,
+    },
+    /// A terminal in use; finished, it becomes a `Bash` block.
+    Pty(Pty),
+    Subagents(Subagents),
     Todo(Vec<TodoItem>),
     /// ↻
     Retry(&'static str),
     Notice(&'static str),
     /// A red edge.
     Error(&'static str),
+    /// Context compaction in progress.
+    Compacting,
     Compaction(&'static str),
+    /// The turn was aborted.
+    Aborted,
     /// "Ran once · answered on devbox", after a check icon.
     Answered(&'static str),
     /// A parked plan.
     Plan(&'static str),
+}
+
+/// The transcript's cursor and marks (wireframes 2c), and the block a pointer rests on.
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptState {
+    /// The block a pointer rests on; the sketch sets it as a real pointer would.
+    pub hover: Option<usize>,
+    /// The cursor's unit, counted over the whole transcript. `None` while the transcript has no cursor.
+    pub cursor: Option<usize>,
+    /// The other end of a selection that runs from the cursor's unit.
+    pub anchor: Option<usize>,
+    /// Marked units.
+    pub marks: Vec<usize>,
 }
 
 // ---------------------------------------------------------------- requests
@@ -427,6 +509,8 @@ pub struct Session {
     pub header_menu: bool,
     /// The request on screen is one of several waiting in the session: its place, `1 of 3`.
     pub request_place: Option<(usize, usize)>,
+    /// The transcript's cursor, marks and pointer.
+    pub transcript: TranscriptState,
 }
 
 /// The TUI's git segment: unstaged (`*`), staged (`+`) and untracked (`?`) counts. All zero is a clean branch.
@@ -662,11 +746,22 @@ fn line_hi(no: u32, kind: DiffKind, text: &'static str, changed: (usize, usize))
     DiffLine { no: Some(no), kind, text, changed: Some(changed) }
 }
 
-fn tool(verb: &'static str, target: &'static str, facts: &'static str) -> Block {
-    Block::Tool(Tool { verb, target, facts, streaming: false, error: vec![] })
+/// A finished, folded tool row; scene modules build theirs with it too.
+pub fn tool(verb: &'static str, target: &'static str, facts: &'static str) -> Block {
+    Block::Tool(Tool {
+        verb,
+        target,
+        facts,
+        streaming: false,
+        error: vec![],
+        fold: Fold::Folded,
+        output: vec![],
+        body: Body::None,
+        images: vec![],
+    })
 }
 
-fn serve_diff() -> Diff {
+pub(crate) fn serve_diff() -> Diff {
     use DiffKind::*;
     Diff {
         file: "src/run/serve.rs",
@@ -684,6 +779,7 @@ fn serve_diff() -> Diff {
             line(377, Context, "            return Err(Busy);"),
         ],
         more: 0,
+        fold: Fold::Expanded,
     }
 }
 
@@ -720,6 +816,7 @@ pub fn session(
         controlled_by: None,
         header_menu: false,
         request_place: None,
+        transcript: TranscriptState::default(),
     }
 }
 
@@ -731,9 +828,14 @@ fn rest_blocks() -> Vec<Block> {
     vec![
         Block::User {
             text: "make attach reconnect without asking when the client id is the same, and add a test",
-            image: Some("image 1"),
+            image: Some(Pic { label: "image 1", size: "212 KB", file: "images/screenshot.png" }),
         },
-        Block::Thinking { time: "14s", live: None },
+        Block::Thinking {
+            time: "14s",
+            text: "The reconnect flag is sent but serve.rs never reads it, so the fix belongs in join(). I'll make the same client id take over and test it with two connections.",
+            live: false,
+            fold: Fold::Folded,
+        },
         tool("Read", "src/run/serve.rs", "L340-400"),
         tool("Read", "src/run/attach.rs", "142 lines"),
         tool("Grep", "`reconnect` in src/", "6 matches"),
@@ -764,6 +866,7 @@ fn rest_blocks() -> Vec<Block> {
             time: "41s",
             tail: vec!["running 2 tests", "test result: ok. 2 passed; 0 failed"],
             hidden: 0,
+            fold: Fold::Expanded,
         }),
         Block::Bash(Bash {
             command: "cargo clippy -p mu -- -D warnings",
@@ -778,33 +881,37 @@ fn rest_blocks() -> Vec<Block> {
                 "error: could not compile `mu` (bin \"mu\") due to 1 previous error",
             ],
             hidden: 0,
+            fold: Fold::Expanded,
         }),
-        Block::Subagents(vec![
-            Sub {
-                name: "ReviewDiff",
-                kind: "scout",
-                time: "1m 12s",
-                cost: "$0.22",
-                summary: "No issues; one nit on the error message in take_over()",
-                state: SubState::Done,
-            },
-            Sub {
-                name: "CheckMacOS",
-                kind: "task",
-                time: "3m 40s",
-                cost: "$0.38",
-                summary: "Builds and passes on the Mac; the attach tests took 2m",
-                state: SubState::Done,
-            },
-            Sub {
-                name: "AuditLicenses",
-                kind: "scout",
-                time: "52s",
-                cost: "$0.04",
-                summary: "provider: 529 overloaded_error",
-                state: SubState::Failed,
-            },
-        ]),
+        Block::Subagents(Subagents {
+            fold: Fold::Expanded,
+            subs: vec![
+                Sub {
+                    name: "ReviewDiff",
+                    kind: "scout",
+                    time: "1m 12s",
+                    cost: "$0.22",
+                    summary: "No issues; one nit on the error message in take_over()",
+                    state: SubState::Done,
+                },
+                Sub {
+                    name: "CheckMacOS",
+                    kind: "task",
+                    time: "3m 40s",
+                    cost: "$0.38",
+                    summary: "Builds and passes on the Mac; the attach tests took 2m",
+                    state: SubState::Done,
+                },
+                Sub {
+                    name: "AuditLicenses",
+                    kind: "scout",
+                    time: "52s",
+                    cost: "$0.04",
+                    summary: "provider: 529 overloaded_error",
+                    state: SubState::Failed,
+                },
+            ],
+        }),
         Block::Todo(vec![
             TodoItem { text: "Compare the client id in join()", state: 2 },
             TodoItem { text: "Test with two connections", state: 2 },
@@ -863,9 +970,9 @@ fn stream_blocks() -> Vec<Block> {
         Block::Woken { text: "Background job finished: cargo build -p mu (ok, 1m 02s)" },
         Block::Thinking {
             time: "6s",
-            live: Some(
-                "The reconnect flag is sent but serve.rs never reads it, so the fix belongs in join();\ncheck whether take() also clears the old client's pending requests …",
-            ),
+            text: "The reconnect flag is sent but serve.rs never reads it, so the fix belongs in join();\ncheck whether take() also clears the old client's pending requests …",
+            live: true,
+            fold: Fold::Folded,
         },
         tool("Read", "src/run/serve.rs", "…"),
         Block::Tool(Tool {
@@ -874,6 +981,10 @@ fn stream_blocks() -> Vec<Block> {
             facts: "{\"old\": \"if old.who == hello.client\", \"new\": \"let same = …",
             streaming: true,
             error: vec![],
+            fold: Fold::Folded,
+            output: vec![],
+            body: Body::None,
+            images: vec![],
         }),
         Block::Bash(Bash {
             command: "cargo test -p mu --test agent reconnect",
@@ -881,21 +992,29 @@ fn stream_blocks() -> Vec<Block> {
             time: "12s",
             tail: vec!["   Compiling mu v0.1.0", "   Compiling mu-tui v0.1.0", "   Compiling mu-agent v0.1.0"],
             hidden: 0,
+            fold: Fold::Expanded,
         }),
-        Block::Subagents(vec![Sub {
-            name: "FindCallers",
-            kind: "scout",
-            time: "12s",
-            cost: "$0.03",
-            summary: "Read tests/agent.rs",
-            state: SubState::Running,
-        }]),
+        Block::Subagents(Subagents {
+            fold: Fold::Expanded,
+            subs: vec![Sub {
+                name: "FindCallers",
+                kind: "scout",
+                time: "12s",
+                cost: "$0.03",
+                summary: "Read tests/agent.rs",
+                state: SubState::Running,
+            }],
+        }),
         Block::Tool(Tool {
             verb: "Read",
             target: "src/run/old_attach.rs",
             facts: "",
             streaming: false,
             error: vec!["No such file or directory (os error 2)", "  it moved in the last commit"],
+            fold: Fold::Folded,
+            output: vec![],
+            body: Body::None,
+            images: vec![],
         }),
         Block::Retry("Retrying in 8s (2/5): overloaded"),
         Block::Error("provider: 529 overloaded_error — the request was not accepted"),
@@ -913,6 +1032,7 @@ fn approval_session(step: u8, id: SessionId) -> Session {
             time: "41s",
             tail: vec!["test result: ok. 2 passed; 0 failed"],
             hidden: 0,
+            fold: Fold::Expanded,
         }),
         Block::Prose(vec![Md::Para(vec![p("The tests pass. I'll push the branch so the Mac job can pick it up.")])]),
     ];
@@ -1081,6 +1201,7 @@ fn composer_session() -> Session {
             time: "1m 12s",
             tail: vec!["running 14 tests", "test attach_reconnect ... ok", "test attach_busy ... ok"],
             hidden: 0,
+            fold: Fold::Expanded,
         }),
     ];
     s.turn_timer = Some("1m 12s");
@@ -1131,8 +1252,14 @@ fn design_session() -> Session {
                 line(4, DiffKind::Add, "A native desktop app for mu, with no web engine or runtime."),
             ],
             more: 176,
+            fold: Fold::Expanded,
         }),
-        Block::Thinking { time: "14s", live: Some("Which of the open questions blocks the wire bump?") },
+        Block::Thinking {
+            time: "14s",
+            text: "Which of the open questions blocks the wire bump?",
+            live: true,
+            fold: Fold::Folded,
+        },
     ];
     s.turn_timer = Some("2m 03s");
     s.context.used = 410_000;
@@ -1156,6 +1283,7 @@ fn flaky_session() -> Session {
             time: "9s",
             tail: vec!["thread 'attach_busy' panicked at tests/agent.rs:88:", "expected Busy, got Ok(Hello)"],
             hidden: 0,
+            fold: Fold::Expanded,
         }),
     ];
     s.request = Some(Request::Approval(Approval {
@@ -1190,6 +1318,7 @@ fn deploy_session() -> Session {
             time: "7s",
             tail: vec!["deployment \"mu-adapter\" successfully rolled out"],
             hidden: 0,
+            fold: Fold::Expanded,
         }),
     ];
     s.request = Some(Request::Approval(Approval {
@@ -1529,6 +1658,7 @@ pub fn build() -> Data {
                     line(42, DiffKind::Add, "The chip pickers are sketched in the workspace scenes."),
                 ],
                 more: 0,
+                fold: Fold::Expanded,
             }),
             applied: false,
         },

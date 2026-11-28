@@ -18,6 +18,8 @@ pub mod markdown;
 pub mod notify;
 pub mod palette;
 pub mod plan;
+pub mod pty;
+pub mod reply;
 pub mod request;
 pub mod review;
 pub mod session;

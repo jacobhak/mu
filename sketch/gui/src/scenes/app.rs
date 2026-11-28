@@ -1,7 +1,7 @@
 //! Scenes for this area of docs/design/gui-sketch.md, "Not sketched yet": the first window, the observer mark and the
 //! `⋯` menu of a session tile, the notification banners, the pickers the palette narrows to, and the outputs of
 //! commands. Session ids start at `BASE`.
-use crate::data::{self, AgentState, Block, Composer, Session, SessionId, Tool, sid};
+use crate::data::{self, AgentState, Block, Composer, Session, SessionId, sid};
 use crate::shell::{Focus, Place, Scene, Side, Tab, View};
 use crate::views::notify::{self, Banner};
 use crate::views::palette::{self, PickerRow};
@@ -65,7 +65,10 @@ pub fn sessions() -> Vec<Session> {
         Block::User { text: "the attach test is flaky on CI, find out why", image: None },
         tool("Grep", "`attach_busy` in tests/", "3 matches"),
         Block::Thinking {
-            time: "6s", live: Some("Two connections race on take(); checking the order of the hello …")
+            time: "6s",
+            text: "Two connections race on take(); checking the order of the hello …",
+            live: true,
+            fold: data::Fold::Expanded,
         },
     ];
     observed.controlled_by = Some("laptop");
@@ -98,7 +101,7 @@ pub fn sessions() -> Vec<Session> {
 }
 
 fn tool(verb: &'static str, target: &'static str, facts: &'static str) -> Block {
-    Block::Tool(Tool { verb, target, facts, streaming: false, error: vec![] })
+    data::tool(verb, target, facts)
 }
 
 /// `/session`, `/skills`, `/plugins`, `/schedule list` and `/cd`, each typed and then answered as the TUI prints it.

@@ -2,7 +2,7 @@
 //! take-control states from "App and sessions". Session ids start at `BASE`.
 use crate::data::{
     AgentState, Approval, Attach, AttachState, Block, Choice, Md, QKind, QOption, Question, Request, ReviewAction,
-    Session, SessionId, Span, SpanStyle, Tool, session,
+    Session, SessionId, Span, SpanStyle, session,
 };
 use crate::shell::{Axis, Focus, Node, Scene, Tab, View};
 use crate::views::document;
@@ -174,7 +174,7 @@ fn user(text: &'static str) -> Block {
 }
 
 fn tool(verb: &'static str, target: &'static str, facts: &'static str) -> Block {
-    Block::Tool(Tool { verb, target, facts, streaming: false, error: vec![] })
+    crate::data::tool(verb, target, facts)
 }
 
 /// A session that asks: its composer says the agent waits for the answer, as the other scenes' do.

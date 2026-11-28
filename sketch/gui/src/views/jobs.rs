@@ -259,7 +259,12 @@ fn details(c: &ViewCtx, j: &JobRow, mode: ListMode) -> Div {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .child(diff::card(t, d))
+            .child(diff::block(
+                t,
+                d,
+                div().child(icon(Icon::Pencil, ty::BODY, t.tertiary)),
+                &mut super::reply::Walk::off(),
+            ))
             .into_any_element(),
         _ => {
             let mut lines = mono(t).flex().flex_col();
