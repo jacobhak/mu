@@ -4,7 +4,7 @@
 //! bell) comes back as an `Effect`.
 
 use crate::bell::WokenBell;
-use crate::block::{Block, Commit, JobBlock, NoticeTone, ToolBlock};
+use crate::block::{Block, BlockId, Commit, Entry, Fold, JobBlock, NoticeTone, Origin, State, ToolBlock};
 use crate::partial_json::Partial;
 use crate::recent::{note_mentioned, note_recent};
 use crate::stream::{Kind, Stream};
@@ -99,6 +99,20 @@ pub enum Effect {
     },
 }
 
+/// What happened to the retained entries, in the order it happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Opened(BlockId),
+    Changed(BlockId),
+    Closed(BlockId),
+    /// The view started afresh: every entry is gone.
+    Reset,
+    /// The request queue changed.
+    Requests,
+    /// Session state that is not transcript changed.
+    Session,
+}
+
 /// Where the read of the subagents' costs stands: one is asked for at a time.
 #[derive(Default)]
 pub struct SpendRead {
@@ -120,6 +134,10 @@ pub struct AgentView {
     pub stream: Stream,
     /// Blocks committed since the UI last took them, in order.
     pub commits: Vec<Commit>,
+    /// Every block committed since the view began, closed ones included.
+    entries: Vec<Entry>,
+    next_id: u64,
+    changes: Vec<Change>,
     pub tools: Vec<RunningTool>,
     /// Tool calls whose arguments are still streaming or that are not yet executing.
     pub calls: Vec<StreamingCall>,
@@ -181,6 +199,9 @@ impl AgentView {
         Self {
             stream: Stream::new(show_thinking, smooth),
             commits: Vec::new(),
+            entries: Vec::new(),
+            next_id: 0,
+            changes: Vec::new(),
             tools: Vec::new(),
             calls: Vec::new(),
             jobs: Vec::new(),
@@ -254,7 +275,41 @@ impl AgentView {
     }
 
     pub fn commit(&mut self, c: Commit) {
+        self.retain(&c);
         self.commits.push(c);
+    }
+
+    /// The retained blocks, oldest first.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// What happened to the entries since the last call.
+    pub fn take_changes(&mut self) -> Vec<Change> {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// Keeps what a commit holds as a closed entry. Spacing is not an entry.
+    fn retain(&mut self, c: &Commit) {
+        let (block, fold) = match c {
+            Commit::Blank | Commit::ThinkingGap => return,
+            Commit::Block(b) => (b.clone(), Fold::default()),
+            Commit::Tool { blocks, expanded } => (Block::Tools(blocks.clone()), Fold::from(*expanded)),
+            Commit::Job { block, expanded } => (Block::Job(block.clone()), Fold::from(*expanded)),
+        };
+        let id = BlockId(self.next_id);
+        self.next_id += 1;
+        self.entries.push(Entry {
+            id,
+            origin: Origin::Agent,
+            state: State::Closed,
+            key: None,
+            fold,
+            block,
+            generation: 0,
+        });
+        self.changes.push(Change::Opened(id));
+        self.changes.push(Change::Closed(id));
     }
 
     fn notice(&mut self, text: &str) {
@@ -267,8 +322,9 @@ impl AgentView {
 
     /// Moves what the stream committed into `commits`.
     fn drain(&mut self) {
-        let emitted = self.stream.take();
-        self.commits.extend(emitted.into_iter().map(Commit::from));
+        for e in self.stream.take() {
+            self.commit(Commit::from(e));
+        }
     }
 
     /// Assistant text blocks (newest last, capped), for `/copy`.
@@ -324,6 +380,7 @@ impl AgentView {
                 let size = self.term_size;
                 *self = AgentView::new(show, smooth).with_bell(bell_cfg).with_home(self.home.take());
                 self.term_size = size;
+                self.changes.push(Change::Reset);
                 self.catching_up = true;
                 fx.push(Effect::Restarted);
             }
@@ -634,6 +691,47 @@ mod tests {
 
     fn output(text: &str) -> ToolOutput {
         ToolOutput::ok(text)
+    }
+
+    #[test]
+    fn a_closed_block_is_retained_and_ids_restart_on_replay() {
+        let mut v = view();
+        v.on_event(AgentEvent::Notice("one".into()));
+        v.on_event(AgentEvent::Notice("two".into()));
+        let ids: Vec<u64> = v.entries().iter().map(|e| e.id.0).collect();
+        assert_eq!(ids, [0, 1]);
+        assert!(v.entries().iter().all(|e| e.state == State::Closed && e.origin == Origin::Agent));
+        v.take_commits();
+        assert_eq!(v.entries().len(), 2, "taking the commits does not drop the entries");
+        v.on_event(AgentEvent::Replay(true));
+        assert!(v.entries().is_empty());
+        v.on_event(AgentEvent::Notice("again".into()));
+        assert_eq!(v.entries()[0].id, BlockId(0));
+    }
+
+    #[test]
+    fn changes_come_in_commit_order() {
+        let mut v = view();
+        v.on_event(AgentEvent::UserPrompt("go".into()));
+        v.on_event(AgentEvent::ToolStart { id: "t1".into(), name: "bash".into(), args: json!({"command": "ls"}) });
+        v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: output("ok") });
+        v.on_event(AgentEvent::Text("done".into()));
+        v.on_event(AgentEvent::BlockEnd);
+        let (a, b, c) = (BlockId(0), BlockId(1), BlockId(2));
+        assert_eq!(
+            v.take_changes(),
+            [
+                Change::Opened(a),
+                Change::Closed(a),
+                Change::Opened(b),
+                Change::Closed(b),
+                Change::Opened(c),
+                Change::Closed(c)
+            ]
+        );
+        assert!(matches!(v.entries()[0].block, Block::UserPrompt { .. }));
+        assert!(matches!(v.entries()[1].block, Block::Tools(_)));
+        assert!(matches!(v.entries()[2].block, Block::Prose { .. }));
     }
 
     #[test]

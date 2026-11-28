@@ -33,6 +33,64 @@ pub enum NoticeTone {
     Error,
 }
 
+/// Names a retained entry for as long as its view lives; ids restart when the view does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BlockId(pub u64);
+
+/// Who made an entry: the agent's events, or the client itself (a notice of its own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Origin {
+    Agent,
+    Client,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum State {
+    Open,
+    Closed,
+}
+
+/// Identities later facts find their entry by.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Key {
+    Call(String),
+    Job(String),
+    Request(u64),
+}
+
+/// Whether a block shows all of itself or its short form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fold {
+    #[default]
+    Folded,
+    Expanded,
+}
+
+impl Fold {
+    pub fn expanded(self) -> bool {
+        self == Fold::Expanded
+    }
+}
+
+impl From<bool> for Fold {
+    fn from(expanded: bool) -> Fold {
+        if expanded { Fold::Expanded } else { Fold::Folded }
+    }
+}
+
+/// A block the view keeps: closed ones stay, so a UI can lay them out again at another width.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: BlockId,
+    pub origin: Origin,
+    pub state: State,
+    pub key: Option<Key>,
+    pub fold: Fold,
+    pub block: Block,
+    /// Bumped whenever the block's content or fold changes, so a cache of its layout can tell.
+    pub generation: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Block {
     UserPrompt {
@@ -52,6 +110,8 @@ pub enum Block {
         tone: NoticeTone,
     },
     Tool(ToolBlock),
+    /// A finished tool call: the blocks `ToolBlock::result` gives.
+    Tools(Vec<ToolBlock>),
     Job(JobBlock),
     /// A live pty, drawn from the terminal model.
     Terminal {
