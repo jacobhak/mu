@@ -238,7 +238,7 @@ impl App {
         self.prompt.ghost_asked = q.clone();
         let seq = self.prompt.ghost_seq;
         let assistant: String = {
-            let r = self.agent.tr.replies.last().map(String::as_str).unwrap_or_default();
+            let r = self.agent.tr.replies().last().map(String::as_str).unwrap_or_default();
             let skip = r.chars().count().saturating_sub(4000);
             r.chars().skip(skip).collect()
         };

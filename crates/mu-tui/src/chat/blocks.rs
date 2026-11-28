@@ -134,16 +134,6 @@ pub fn thinking_live(spin: char, secs: u64) -> Line {
     to_lines(&[layout::thinking_live(spin, secs)], theme::get()).remove(0)
 }
 
-/// Thinking text rendered as muted italic markdown, indented.
-pub fn thinking_body(text: &str, width: usize) -> Vec<Line> {
-    block_lines(&Block::thinking(text, None), width)
-}
-
-/// Committed marker after a thinking block.
-pub fn thinking_done(secs: u64) -> Line {
-    block_lines(&Block::thinking("", Some(secs)), 0).remove(0)
-}
-
 /// Gutter-only row joining separately committed thinking chunks.
 pub fn thinking_gap() -> Line {
     to_lines(&[layout::thinking_gap()], theme::get()).remove(0)

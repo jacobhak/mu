@@ -534,7 +534,8 @@ impl App {
         match arg {
             "" => self.open_copy_picker(),
             "code" => {
-                let t = self.agent.tr.replies.iter().rev().find_map(|r| markdown::code_blocks(r).pop().map(|(_, b)| b));
+                let t =
+                    self.agent.tr.replies().iter().rev().find_map(|r| markdown::code_blocks(r).pop().map(|(_, b)| b));
                 self.copy_text(t, "No code block to copy.");
             }
             "cmd" | "command" => {
@@ -542,7 +543,7 @@ impl App {
                 self.copy_text(t, "No command to copy.");
             }
             "link" | "url" => {
-                let t = self.agent.tr.replies.iter().rev().find_map(|r| markdown::links(r).pop());
+                let t = self.agent.tr.replies().iter().rev().find_map(|r| markdown::links(r).pop());
                 self.copy_text(t, "No link to copy.");
             }
             "local" => match self.agent.status.local_dir.clone() {

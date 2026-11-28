@@ -16,6 +16,7 @@ pub mod palette;
 pub mod partial_json;
 pub mod plans;
 pub mod recent;
+pub mod stream;
 pub mod style;
 pub mod text;
 pub mod time;
