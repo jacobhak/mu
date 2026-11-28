@@ -274,9 +274,12 @@ fn thinking(t: &Theme, time: &str, text: &str, live: bool, fold: Fold, here: &He
 fn verb_icon(verb: &str) -> Icon {
     match verb {
         "Read" => Icon::FileText,
+        "Write" => Icon::FilePlus,
+        "Glob" => Icon::File,
         "Grep" => Icon::Search,
         "Edit" => Icon::Pencil,
         "Bash" => Icon::Terminal,
+        "Task" => Icon::Bot,
         _ => Icon::Info,
     }
 }
