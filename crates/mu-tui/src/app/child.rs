@@ -540,7 +540,7 @@ mod take_socket_tests {
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
             let (out, _out_rx) = tokio::sync::mpsc::unbounded_channel();
             let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            let tunnel = crate::host::Tunnel { id: 1, out, rx };
+            let tunnel = crate::host::Tunnel::new(1, out, rx);
             let client = tokio::net::UnixStream::connect(&sock).await.unwrap();
             drop(client);
             bridge(listener, tunnel, sock.clone()).await;

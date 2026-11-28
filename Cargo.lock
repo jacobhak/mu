@@ -4470,6 +4470,7 @@ dependencies = [
  "mu-common",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -98,7 +98,7 @@ impl Host for RemoteHost {
             self.tunnels.borrow_mut().remove(&id);
             return Err(LOST.into());
         }
-        Ok(Tunnel { id, out, rx })
+        Ok(Tunnel::new(id, out, rx))
     }
 
     fn call(&self, name: &str, args: Value) -> Answer {
