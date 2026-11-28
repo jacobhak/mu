@@ -237,7 +237,7 @@ impl App {
         self.prompt.ghost_asked = q.clone();
         let seq = self.prompt.ghost_seq;
         let assistant: String = {
-            let r = self.agent.tr.replies().last().map(String::as_str).unwrap_or_default();
+            let r = self.agent.replies().last().map(String::as_str).unwrap_or_default();
             let skip = r.chars().count().saturating_sub(4000);
             r.chars().skip(skip).collect()
         };
@@ -329,7 +329,7 @@ impl App {
             Action::CycleThinking => self.send(Command::CycleThinking),
             Action::ToggleThinking => {
                 let w = self.width();
-                self.agent.tr.toggle_thinking(w);
+                self.agent.toggle_thinking(w);
             }
             Action::ToggleExpanded => self.agent.expanded = !self.agent.expanded,
             Action::ModelPicker => self.model_cmd(""),
@@ -992,7 +992,7 @@ pub(super) mod tests {
         let host =
             Rc::new(crate::host::local::LocalHost::new(providers.clone(), ctx.clone(), plugins.clone(), "/".into()));
         let app = App {
-            agent: AgentView::new(true, false),
+            agent: Agent::new(AgentView::new(true, false)),
             host,
             services: Services { providers },
             link: Link { cmd_tx },

@@ -1,5 +1,6 @@
 //! The TUI's event loop and the state it runs on. The method groups live in the sibling files:
-//! `agent_view` (the agent-event reducer), `ui_msgs` (results of background work and the tick),
+//! `agent_view` (the agent-event reducer), `agent` (its lines, live rows and effects), `ui_msgs`
+//! (results of background work and the tick),
 //! `slash` (what the composer submits), `commands` (the table of built-in slash commands),
 //! `schedule` (prompts sent at a later time), `pickers` (overlays), `child` (programs that take the
 //! terminal), `keys` (input routing and API keys),
@@ -7,6 +8,7 @@
 //! custom-endpoint panel), and `services` (the writes that leave the screen: config, stored keys,
 //! MCP definitions, session control).
 
+mod agent;
 mod agent_view;
 mod chatgpt;
 mod child;
@@ -33,7 +35,8 @@ mod transfer;
 mod ui_msgs;
 mod web;
 
-use self::agent_view::{AgentView, error_lines, notice_lines};
+use self::agent::{Agent, error_lines, notice_lines};
+use self::agent_view::AgentView;
 use self::chatgpt::ChatgptFlow;
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
@@ -105,7 +108,7 @@ pub struct AppInit {
 }
 
 struct App {
-    agent: AgentView,
+    agent: Agent,
     host: Rc<dyn Host>,
     /// The tests' way to the objects the host answers from, to set them up and to check what was written.
     #[cfg(test)]
@@ -412,9 +415,11 @@ pub async fn run(init: AppInit) -> i32 {
     #[cfg(test)]
     let (services, ctx, plugins) = test_handles();
     let mut app = App {
-        agent: AgentView::new(!hide_thinking, smooth_streaming)
-            .with_bell(bell)
-            .with_home(crate::host::host_home(host.info())),
+        agent: Agent::new(
+            AgentView::new(!hide_thinking, smooth_streaming)
+                .with_bell(bell)
+                .with_home(crate::host::host_home(host.info())),
+        ),
         host,
         #[cfg(test)]
         services,
@@ -671,7 +676,7 @@ impl App {
 
     fn draw(&mut self) -> std::io::Result<()> {
         let w = self.width();
-        self.agent.tr.advance_reveal(w);
+        self.agent.advance_reveal(w);
         self.agent.refresh_call_args();
         let (w, rows) = self.screen.renderer.size();
         let mut vp: Vec<Line> = Vec::new();
@@ -708,7 +713,7 @@ impl App {
             return Err(e);
         }
         self.screen.last_draw = Instant::now();
-        self.screen.dirty = self.agent.tr.revealing();
+        self.screen.dirty = self.agent.revealing();
         Ok(())
     }
 }

@@ -10,7 +10,7 @@ use mu_base::config::Cards;
 use mu_base::events::SubagentStatus;
 use mu_base::tool::ToolOutput;
 use mu_front::block::layout::{self, FOCUSED_JOB_HINTS};
-use mu_front::block::{Block, JobBlock, ToolBlock};
+use mu_front::block::{Block, Commit, JobBlock, ToolBlock};
 use mu_front::layout::LayoutCx;
 use serde_json::Value;
 
@@ -32,6 +32,11 @@ pub fn block_lines(block: &Block, width: usize) -> Vec<Line> {
     styled(&block.layout(&cx(width)))
 }
 
+/// What the reducer committed, laid out at `width` columns; `home` shows a skill's path under `~`.
+pub fn commit_lines(c: &Commit, width: usize, home: Option<&str>) -> Vec<Line> {
+    styled(&c.layout(&cx(width).home(home)))
+}
+
 /// `user` block: see `layout::user_prompt`.
 pub fn user_prompt(text: &str, width: usize, home: Option<&str>) -> Vec<Line> {
     styled(&layout::user_prompt(text, &cx(width).home(home)))
@@ -39,6 +44,7 @@ pub fn user_prompt(text: &str, width: usize, home: Option<&str>) -> Vec<Line> {
 
 /// The result of a finished `bash` job: its command, the newest of its output and a footer with
 /// its run time and how it ended.
+#[cfg(test)]
 pub fn bash_job_result(r: &SubagentStatus, out: Option<&str>, expanded: bool, width: usize) -> Vec<Line> {
     let b = JobBlock::bash_result(r, out, std::time::SystemTime::now());
     styled(&layout::job(&b, &cx(width).expanded(expanded)))
@@ -71,6 +77,7 @@ pub fn pty_live(
 
 /// Subagent rows: state mark, name, tool count, cost and the last activity. `cost` says what a row's
 /// session has spent; none, or nothing yet, leaves the figure out (omp does the same).
+#[cfg(test)]
 pub fn subagent_rows(
     rows: &[SubagentStatus],
     now: std::time::SystemTime,
@@ -81,6 +88,7 @@ pub fn subagent_rows(
 }
 
 /// `subagent_rows`; `with_last: false` leaves the last activity out, for a caller that shows it in full below.
+#[cfg(test)]
 pub fn job_rows(
     rows: &[SubagentStatus],
     now: std::time::SystemTime,

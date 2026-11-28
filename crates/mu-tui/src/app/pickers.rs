@@ -327,7 +327,7 @@ impl App {
 
     /// Opens the reply picker on the newest reply, or says there is none.
     pub(super) fn open_reply(&mut self) {
-        match ReplyPicker::open(self.agent.tr.replies()) {
+        match ReplyPicker::open(self.agent.replies()) {
             Some(st) => self.open_overlay(Overlay::Reply { st: Box::new(st) }),
             None => self.notice("no reply to quote yet"),
         }
@@ -336,7 +336,7 @@ impl App {
     pub(super) fn open_copy_picker(&mut self) {
         let first = |s: &str| s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         let mut rows = Vec::new();
-        for r in self.agent.tr.replies().iter().rev().take(20) {
+        for r in self.agent.replies().iter().rev().take(20) {
             let item = Item {
                 label: format!("Reply: {}", trunc(&first(r), 60)),
                 detail: format!("{} lines", r.lines().count()),

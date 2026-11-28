@@ -2,6 +2,7 @@
 //! (`golden/transcript-<width>.txt`). A change to what the TUI prints for these events must be
 //! deliberate: regenerate with `MU_BLESS=1` and review the diff.
 
+use super::agent::Agent;
 use super::agent_view::AgentView;
 use crate::golden;
 use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
@@ -20,9 +21,9 @@ const PROSE: &[&str] = &[
     "Done reading; now the edit.",
 ];
 
-fn tool(v: &mut AgentView, id: &str, name: &str, args: Value, out: ToolOutput, w: usize) {
-    v.on_event(AgentEvent::ToolStart { id: id.into(), name: name.into(), args }, (w, 24));
-    v.on_event(AgentEvent::ToolEnd { id: id.into(), name: name.into(), output: out }, (w, 24));
+fn tool(v: &mut Agent, id: &str, name: &str, args: Value, out: ToolOutput, w: usize) {
+    v.on_event(AgentEvent::ToolStart { id: id.into(), name: name.into(), args }, w);
+    v.on_event(AgentEvent::ToolEnd { id: id.into(), name: name.into(), output: out }, w);
 }
 
 fn file(path: &str, out: &str) -> ToolOutput {
@@ -67,9 +68,9 @@ fn job(name: &str, kind: JobKind, state: SubagentState, task: &str) -> SubagentS
 }
 
 fn transcript(w: usize) -> String {
-    let mut v = AgentView::new(true, false);
-    let ev = |v: &mut AgentView, e: AgentEvent| {
-        v.on_event(e, (w, 24));
+    let mut v = Agent::new(AgentView::new(true, false));
+    let ev = |v: &mut Agent, e: AgentEvent| {
+        v.on_event(e, w);
     };
     ev(&mut v, AgentEvent::TurnStart);
     ev(

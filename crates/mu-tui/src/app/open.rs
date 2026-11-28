@@ -36,8 +36,6 @@ impl Drop for Opened {
     }
 }
 
-pub(super) use mu_front::recent::{note_mentioned, note_recent};
-
 /// The first 8 KiB has no NUL and is UTF-8, allowing the cut to fall inside a character.
 fn is_text(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(SNIFF)];
