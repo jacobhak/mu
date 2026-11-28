@@ -1,7 +1,8 @@
 //! `--shots <dir>`: renders the scenes headless (GPUI's offscreen Metal renderer: no window on screen, no focus
-//! taken) into a few contact sheets. A scene whose point is a floating panel or a palette is cropped to it, and the
-//! crops are packed together; every other scene is its tabs side by side. Each sheet holds the dark palette above
-//! the light one.
+//! taken) into contact sheets. A scene whose point is a floating panel or a palette is cropped to it, and the crops
+//! are packed together; every other scene is its tabs side by side, with runs of identical rows (the empty top of a
+//! bottom-anchored transcript) cut short. Each sheet holds the dark palette above the light one, and stays under
+//! `MAX_PIXELS`, so an image viewer that scales large images down shows it at full size.
 use crate::data::{self, Data};
 use crate::shell::{self, Place, SceneOverlay, Shell};
 use crate::theme::{Theme, metrics};
@@ -20,8 +21,12 @@ const WIN: (f32, f32) = (1500.0, 900.0);
 const PALETTES: [usize; 2] = [0, 2];
 /// A sheet of packed panels is at most this wide and tall, in pixels.
 const SHEET_W: u32 = 1500;
-const SHEET_H: u32 = 1700;
+const SHEET_H: u32 = 2300;
 const GAP: u32 = 24;
+/// The most pixels a sheet holds.
+const MAX_PIXELS: u64 = 3_500_000;
+/// A run of identical rows longer than this is cut to it.
+const KEEP_ROWS: u32 = 32;
 
 pub fn run(out: &Path) -> Result<()> {
     std::fs::create_dir_all(out)?;
@@ -38,24 +43,29 @@ pub fn run(out: &Path) -> Result<()> {
         let mut per_palette = vec![];
         for p in PALETTES {
             per_palette.push(match panel {
-                Some(o) => crop(render(&mut cx, WIN.0, WIN.1, |_, cx| cx.new(|_| Panel::new(o, p)))?),
+                Some(o) => vec![crop(render(&mut cx, WIN.0, WIN.1, |_, cx| cx.new(|_| Panel::new(o, p)))?)],
                 None => {
                     let mut tiles = vec![];
                     for tab in 0..*tabs {
                         let ix = ix.to_string();
-                        tiles.push(render(&mut cx, WIN.0, WIN.1, |_, cx| {
+                        tiles.push(collapse(&render(&mut cx, WIN.0, WIN.1, |_, cx| {
                             cx.new(|cx| Shell::open(cx, Some(&ix), Some(tab), p))
-                        })?);
+                        })?));
                     }
-                    grid(&tiles, 2)
+                    tiles
                 }
             });
         }
         match panel {
-            Some(_) => panels.push((name.clone(), per_palette)),
+            Some(_) => panels.push((name.clone(), per_palette.into_iter().flatten().collect())),
             None => {
-                sheets += 1;
-                save(&stack(&per_palette), &out.join(format!("{sheets:02}-{}.png", slug(name))))?;
+                let pages = paginate(&per_palette, 2);
+                let many = pages.len() > 1;
+                for (n, page) in pages.into_iter().enumerate() {
+                    sheets += 1;
+                    let part = if many { format!("-{}", n + 1) } else { String::new() };
+                    save(&page, &out.join(format!("{sheets:02}-{}{part}.png", slug(name))))?;
+                }
             }
         }
     }
@@ -68,7 +78,7 @@ pub fn run(out: &Path) -> Result<()> {
         }
         save(&stack(&both), &out.join(format!("{:02}-panels-{first}.png", sheets + i + 1)))?;
     }
-    let mut both = vec![];
+    let mut per_palette = vec![];
     for p in PALETTES {
         let mut panes = vec![];
         for pane in Pane::ALL {
@@ -76,10 +86,50 @@ pub fn run(out: &Path) -> Result<()> {
                 cx.new(|cx| Settings::with_palette(pane, None, p, cx))
             })?);
         }
-        both.push(grid(&panes, 5));
+        per_palette.push(panes);
     }
-    save(&stack(&both), &out.join("99-settings.png"))?;
+    for (n, page) in paginate(&per_palette, 3).into_iter().enumerate() {
+        save(&page, &out.join(format!("99-settings-{}.png", n + 1)))?;
+    }
     Ok(())
+}
+
+/// Sheets of the same few tabs in every palette (palettes stacked, up to `cols` tabs side by side), each under
+/// `MAX_PIXELS`: as many tabs per sheet as fit.
+fn paginate(per_palette: &[Vec<RgbaImage>], cols: usize) -> Vec<RgbaImage> {
+    let n = per_palette.first().map_or(0, Vec::len);
+    let mut out = vec![];
+    let mut at = 0;
+    while at < n {
+        let mut take = cols.min(n - at);
+        loop {
+            let sheet = stack(&per_palette.iter().map(|tabs| grid(&tabs[at..at + take], cols)).collect::<Vec<_>>());
+            if take == 1 || u64::from(sheet.width()) * u64::from(sheet.height()) <= MAX_PIXELS {
+                out.push(sheet);
+                break;
+            }
+            take -= 1;
+        }
+        at += take;
+    }
+    out
+}
+
+/// The image with every run of identical rows cut to `KEEP_ROWS`.
+fn collapse(img: &RgbaImage) -> RgbaImage {
+    let w = img.width() as usize * 4;
+    let raw = img.as_raw();
+    let mut rows: Vec<&[u8]> = vec![];
+    let mut run = 0;
+    for y in 0..img.height() as usize {
+        let row = &raw[y * w..(y + 1) * w];
+        run = if rows.last() == Some(&row) { run + 1 } else { 0 };
+        if run < KEEP_ROWS as usize {
+            rows.push(row);
+        }
+    }
+    let data: Vec<u8> = rows.concat();
+    RgbaImage::from_raw(img.width(), rows.len() as u32, data).expect("whole rows")
 }
 
 /// A scene whose point is one panel or palette over the window: setup flows and pickers.

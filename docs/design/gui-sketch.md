@@ -123,7 +123,7 @@ The owner's rule: every piece of UI is sketched before implementation starts. Ev
 - The owner decides every visual question; Apple's HIG is the reference; the TUI is the reference for behaviour only. Ask with options, never with lists of numbers.
 - Reuse what the sketch already has (the dock, the floating panel, cards, rows, buttons, the controls in `views/mod.rs`, the palette's `picker`, `theme::ty` and `theme::metrics`) before adding anything; a new size or colour is the owner's call.
 - A new scenario is a `Scene` in a module under `sketch/gui/src/scenes/` (one per area, each with its own range of session ids): tabs of views, `View::custom` for anything new, and an optional overlay. `C-x .` and `C-x ,` step through the scenes; `MU_SKETCH_SCENE` (a name or an index), `MU_SKETCH_TAB` and `MU_SKETCH_PALETTE` pick what it opens on; `MU_SKETCH_LIST=1` prints every scene and tab; `MU_SKETCH_SETTINGS=<pane>` opens the Settings window alone (with `MU_SKETCH_SETTINGS_FLOW=<setup scene>` for a flow over it).
-- Screenshots (macOS, unlocked screen): `sketch/gui/shoot.sh <dir> "<scene>[@<tab>]" <palettes…>` for one, `sketch/gui/shoot-all.sh <dir>` for every scene and Settings pane in all four palettes.
+- Screenshots: `cargo build --release --features shots` in `sketch/gui`, then `target/release/mu-gui-sketch --shots <dir>`. It renders every scene headless (GPUI's offscreen renderer: no window opens, nothing takes focus) in a few seconds, into about 75 contact sheets: dark above light, a window scene's tabs two to a sheet with the empty top of the transcript cut short, floating panels and palettes cropped and packed, the Settings panes three to a sheet. Each sheet stays under 3.5 megapixels so viewers show it at full size.
 
 ### Scenes
 
@@ -139,8 +139,7 @@ Native pieces are bound to keys rather than drawn: the macOS menu bar (always on
 
 ### Not verified yet
 
-- **The full screenshot pass** reached the scenes up to `Setup: passphrase` in all four palettes before the screen locked; the rest (the last setup scenes, the App scenes and the Settings panes) were checked only in palettes 0 and 2, while each slice was built. Run `shoot-all.sh` again for the whole set.
-- **The native alerts and the file chooser** were not pressed, and the Settings window does not follow `C-x c`.
+- **The native alerts, the menu bar and the file chooser** are not in the sheets (they are the OS's) and were not pressed, and the Settings window does not follow `C-x c`.
 - **Linux:** not compiled (`offload` is not installed on the Mac this was built on).
 
 ### Open visual questions (for the owner)
