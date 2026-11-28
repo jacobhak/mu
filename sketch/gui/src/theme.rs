@@ -76,6 +76,17 @@ pub mod metrics {
     pub const STATUS_BAR_H: f32 = ROW_H;
     pub const LEFT_BAR_W: f32 = 260.0;
     pub const RIGHT_BAR_W: f32 = 300.0;
+    /// The palette's width, which the setup panel shares (the owner's decision), and the jump panel's size, the
+    /// setup panel's tallest.
+    pub const PALETTE_W: f32 = 640.0;
+    pub const FLOAT_W: f32 = 820.0;
+    pub const FLOAT_H: f32 = 620.0;
+    /// AppKit's regular checkbox and `NSSwitch`, read on macOS 27 (`intrinsicContentSize`).
+    pub const CHECKBOX: f32 = 16.0;
+    pub const SWITCH_W: f32 = 54.0;
+    pub const SWITCH_H: f32 = 24.0;
+    /// An image thumbnail's box in the transcript (the owner's accepted default).
+    pub const THUMB: f32 = 64.0;
 
     /// A container's radius, concentric with the rounded things inside it (HIG toolbars#Best-practices).
     pub const fn concentric(inner: f32, padding: f32) -> f32 {
@@ -239,6 +250,12 @@ pub struct Theme {
     pub selection_unfocused: Hsla,
     /// The focused tile's edge (the owner's `accent_soft`).
     pub focus_ring: Hsla,
+    /// `selectedTextBackgroundColor`: the transcript cursor and a text selection. AppKit draws it in the accent's
+    /// hue at a fixed saturation and lightness per appearance (read on macOS 27: 100 %/85 % light, 38 %/40 % dark).
+    pub text_selection: Hsla,
+    /// `unemphasizedSelectedTextBackgroundColor`: marks, and a selection without focus (the same ink step as
+    /// `selection_unfocused`, read on macOS 27).
+    pub text_selection_unfocused: Hsla,
 
     // Hue carries state and interaction only.
     pub accent: Hsla,
@@ -298,6 +315,11 @@ impl Theme {
             on_selection: h(on_selection),
             selection_unfocused: alpha(ink, s.unemphasized),
             focus_ring: h(over(bg, accent, 0.55)),
+            text_selection: {
+                let hue = hsla(accent).h;
+                if dark { gpui::hsla(hue, 0.38, 0.40, 1.0) } else { gpui::hsla(hue, 1.0, 0.85, 1.0) }
+            },
+            text_selection_unfocused: alpha(ink, s.unemphasized),
             accent: h(accent),
             ok: h(green),
             warn: h(pal.get("yellow")),

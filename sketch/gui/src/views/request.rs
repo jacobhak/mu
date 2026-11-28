@@ -22,18 +22,7 @@ pub fn dock(c: &ViewCtx) -> Option<AnyElement> {
     };
     // A waiting request takes the keys of a focused tile, so the dock carries the focus ring there. The border is
     // always drawn so focus never shifts the layout.
-    Some(
-        card(t)
-            .m(px(metrics::PAD))
-            .p(px(metrics::PAD))
-            .gap(px(metrics::STACK))
-            .min_h_0()
-            .rounded(px(metrics::concentric(metrics::RADIUS, metrics::PAD)))
-            .border_1()
-            .border_color(if c.focused { t.focus_ring } else { gpui::transparent_black() })
-            .child(body)
-            .into_any_element(),
-    )
+    Some(super::dock_frame(t, c.focused).child(body).into_any_element())
 }
 
 /// The dialog's buttons, trailing: the leading ones, Cancel, then the primary for the selected choice. In an

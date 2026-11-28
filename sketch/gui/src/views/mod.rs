@@ -6,7 +6,7 @@
 use crate::data::{AgentState, Data, Session, SessionId};
 use crate::theme::{MONO, SANS, TextStyle, Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{Div, Hsla, Svg, div, px, svg};
+use gpui::{AnyElement, Div, Hsla, Svg, div, px, svg};
 
 pub mod agents;
 pub mod composer;
@@ -128,6 +128,53 @@ pub enum Icon {
     Plus,
     Folder,
     Clock,
+    Eye,
+    Lock,
+    KeyRound,
+    Link,
+    Copy,
+    ExternalLink,
+    WifiOff,
+    RefreshCw,
+    Power,
+    LogOut,
+    LogIn,
+    Trash,
+    Square,
+    SquareCheck,
+    Menu,
+    Settings,
+    Upload,
+    Download,
+    GitFork,
+    History,
+    Undo,
+    File,
+    FilePlus,
+    ChevronUp,
+    Minus,
+    CircleDot,
+    Hourglass,
+    Server,
+    TriangleAlert,
+    ArrowRight,
+    LayoutGrid,
+    PanelLeft,
+    UserRound,
+    Cpu,
+    Globe,
+    Plug,
+    Unplug,
+    NotebookPen,
+    Palette,
+    ScrollText,
+    Bell,
+    Keyboard,
+    Gauge,
+    SquarePen,
+    Play,
+    Save,
+    TextCursor,
 }
 
 impl Icon {
@@ -165,6 +212,53 @@ impl Icon {
             Icon::Plus => "plus",
             Icon::Folder => "folder",
             Icon::Clock => "clock",
+            Icon::Eye => "eye",
+            Icon::Lock => "lock",
+            Icon::KeyRound => "key-round",
+            Icon::Link => "link",
+            Icon::Copy => "copy",
+            Icon::ExternalLink => "external-link",
+            Icon::WifiOff => "wifi-off",
+            Icon::RefreshCw => "refresh-cw",
+            Icon::Power => "power",
+            Icon::LogOut => "log-out",
+            Icon::LogIn => "log-in",
+            Icon::Trash => "trash-2",
+            Icon::Square => "square",
+            Icon::SquareCheck => "square-check",
+            Icon::Menu => "menu",
+            Icon::Settings => "settings",
+            Icon::Upload => "upload",
+            Icon::Download => "download",
+            Icon::GitFork => "git-fork",
+            Icon::History => "history",
+            Icon::Undo => "undo-2",
+            Icon::File => "file",
+            Icon::FilePlus => "file-plus",
+            Icon::ChevronUp => "chevron-up",
+            Icon::Minus => "minus",
+            Icon::CircleDot => "circle-dot",
+            Icon::Hourglass => "hourglass",
+            Icon::Server => "server",
+            Icon::TriangleAlert => "triangle-alert",
+            Icon::ArrowRight => "arrow-right",
+            Icon::LayoutGrid => "layout-grid",
+            Icon::PanelLeft => "panel-left",
+            Icon::UserRound => "user-round",
+            Icon::Cpu => "cpu",
+            Icon::Globe => "globe",
+            Icon::Plug => "plug",
+            Icon::Unplug => "unplug",
+            Icon::NotebookPen => "notebook-pen",
+            Icon::Palette => "palette",
+            Icon::ScrollText => "scroll-text",
+            Icon::Bell => "bell",
+            Icon::Keyboard => "keyboard",
+            Icon::Gauge => "gauge",
+            Icon::SquarePen => "square-pen",
+            Icon::Play => "play",
+            Icon::Save => "save",
+            Icon::TextCursor => "text-cursor-input",
         }
     }
 }
@@ -242,6 +336,190 @@ pub fn button(t: &Theme, label: &'static str, primary: bool) -> Div {
         .when(primary, |d| d.bg(t.selection).text_color(t.on_selection))
         .when(!primary, |d| d.bg(t.fill))
         .child(label)
+}
+
+// ---------------------------------------------------------------- controls
+
+/// The HIG's rounded text field: `fill` at control height with the control radius. While it takes the keys its
+/// border is the focus ring and a caret follows the text; the border is always drawn so focus never moves it. A
+/// masked field shows one bullet per character (only a pasted key is masked: gui-wireframes 7b).
+pub fn text_field(t: &Theme, value: &str, placeholder: &str, focused: bool, masked: bool) -> Div {
+    let shown = if masked { "•".repeat(value.chars().count()) } else { value.to_string() };
+    let caret = || div().flex_none().w(px(metrics::DIVIDER)).h(px(ty::BODY.line)).bg(t.accent);
+    let inner = if shown.is_empty() {
+        div()
+            .flex()
+            .items_center()
+            .children(focused.then(caret))
+            .child(ui(t).text_color(t.tertiary).child(placeholder.to_string()))
+    } else {
+        div().flex().items_center().min_w_0().child(prose(t).truncate().child(shown)).children(focused.then(caret))
+    };
+    div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .h(px(metrics::CONTROL_H))
+        .px(px(metrics::GRID))
+        .rounded(px(metrics::RADIUS))
+        .bg(t.fill)
+        .border_1()
+        .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })
+        .child(inner)
+}
+
+/// A checkbox at AppKit's regular size, drawn with Lucide's square icons; checked takes the accent.
+pub fn checkbox(t: &Theme, checked: bool, on_selection: bool) -> Svg {
+    let (i, c) = if checked { (Icon::SquareCheck, t.accent) } else { (Icon::Square, t.secondary) };
+    let c = if on_selection { t.on_selection } else { c };
+    svg().path(format!("icons/{}.svg", i.file())).flex_none().size(px(metrics::CHECKBOX)).text_color(c)
+}
+
+/// An `NSSwitch` at its regular size: a capsule track (accent when on, `fill` when off) and a round knob.
+pub fn switch(t: &Theme, on: bool) -> Div {
+    let knob = div().flex_none().size(px(metrics::CONTROL_H_SM)).rounded_full().bg(gpui::white()).shadow_sm();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .when(on, |d| d.justify_end())
+        .w(px(metrics::SWITCH_W))
+        .h(px(metrics::SWITCH_H))
+        .px(px((metrics::SWITCH_H - metrics::CONTROL_H_SM) / 2.0))
+        .rounded(px(metrics::capsule(metrics::SWITCH_H)))
+        .bg(if on { t.accent } else { t.fill })
+        .child(knob)
+}
+
+/// A segmented control: a capsule track in `fill`, the selected segment raised on it.
+pub fn segmented(t: &Theme, labels: &[&'static str], selected: usize) -> Div {
+    let inset = (metrics::CONTROL_H - metrics::CONTROL_H_SM) / 2.0;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(metrics::CONTROL_H))
+        .px(px(inset))
+        .rounded(px(metrics::capsule(metrics::CONTROL_H)))
+        .bg(t.fill)
+        .children(labels.iter().enumerate().map(|(i, l)| {
+            small(t)
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .h(px(metrics::CONTROL_H_SM))
+                .px(px(metrics::PAD))
+                .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+                .when(i == selected, |d| d.bg(t.raised).text_color(t.label).shadow_sm())
+                .child(*l)
+        }))
+}
+
+/// A pop-up button (HIG pop-up-buttons): the value and a chevron on `fill`, at control height.
+pub fn popup_button(t: &Theme, value: &str) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::CONTROL_H))
+        .px(px(metrics::STACK))
+        .rounded(px(metrics::RADIUS))
+        .bg(t.fill)
+        .child(ui(t).child(value.to_string()))
+        .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.secondary))
+}
+
+/// One item of a menu. `checked` draws the checkmark column's mark; `separator` draws a hairline above it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuItem {
+    pub label: &'static str,
+    /// Emacs-style keys, drawn as macOS menus draw them; `""` for none.
+    pub key: &'static str,
+    pub checked: bool,
+    pub selected: bool,
+    pub separator: bool,
+    pub disabled: bool,
+}
+
+impl MenuItem {
+    pub const fn new(label: &'static str, key: &'static str) -> Self {
+        Self { label, key, checked: false, selected: false, separator: false, disabled: false }
+    }
+}
+
+/// An overlay box: `raised`, the overlay shadow, a radius concentric with the rows inset by `GRID`.
+pub fn popover(t: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .p(px(metrics::GRID))
+        .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
+        .bg(t.raised)
+        .shadow(t.overlay_shadow())
+}
+
+/// A menu, as the `/` menu's popover: a checkmark column, the label, the shortcut trailing. The caller positions it.
+pub fn menu(t: &Theme, items: &[MenuItem]) -> Div {
+    popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).children(items.iter().flat_map(|m| {
+        let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+        let fg = |c| row_fg(t, m.selected, true, c);
+        let r = row(t, m.selected, true)
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(ty::BODY.line))
+                    .when(m.checked, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
+            )
+            .child(div().flex_1().min_w_0().truncate().when(m.disabled, |d| d.text_color(t.tertiary)).child(m.label))
+            .when(!m.key.is_empty(), |d| d.child(shortcut(t, m.key).text_color(fg(t.secondary))));
+        sep.into_iter().chain(std::iter::once(r.into_any_element()))
+    }))
+}
+
+/// A grouped form's group (macOS System Settings): a `card` whose rows are split by inset hairlines.
+pub fn form_group(t: &Theme, rows: Vec<AnyElement>) -> Div {
+    let n = rows.len();
+    let mut g = card(t);
+    for (i, r) in rows.into_iter().enumerate() {
+        g = g.child(r);
+        if i + 1 < n {
+            g = g.child(div().px(px(metrics::PAD)).child(separator(t)));
+        }
+    }
+    g
+}
+
+/// A form row: the label leading, its control (or value) trailing.
+pub fn form_row(t: &Theme, label: &'static str, control: impl IntoElement) -> Div {
+    ui(t)
+        .flex()
+        .items_center()
+        .gap(px(metrics::STACK))
+        .min_h(px(metrics::CONTROL_H))
+        .px(px(metrics::PAD))
+        .py(px(metrics::GRID))
+        .child(div().flex_1().min_w_0().child(label))
+        .child(div().flex_none().flex().items_center().gap(px(metrics::GRID)).child(control))
+}
+
+/// A form group's title, above the group.
+pub fn form_title(t: &Theme, title: &'static str) -> Div {
+    small(t).font_weight(ty::SUBHEADLINE.emphasized).px(px(metrics::PAD)).pb(px(metrics::GRID)).child(title)
+}
+
+/// The dock: the box a request, a session state or the take-control question sits in, raised above the
+/// composer. Its border is the focus ring while it takes the keys; always drawn so focus never moves it.
+pub fn dock_frame(t: &Theme, focused: bool) -> Div {
+    card(t)
+        .m(px(metrics::PAD))
+        .p(px(metrics::PAD))
+        .gap(px(metrics::STACK))
+        .min_h_0()
+        .rounded(px(metrics::concentric(metrics::RADIUS, metrics::PAD)))
+        .border_1()
+        .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })
 }
 
 /// A key hint as macOS menus draw a shortcut: glyphs in `secondary` (or `color`), no box.

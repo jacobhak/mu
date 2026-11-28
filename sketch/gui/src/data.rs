@@ -351,6 +351,10 @@ pub struct Session {
     pub cost: &'static str,
     /// The turn's spinner and timer; `None` when idle.
     pub turn_timer: Option<&'static str>,
+    /// Another connection controls the session (this one observes): that connection's host.
+    pub controlled_by: Option<&'static str>,
+    /// The header's `⋯` menu is open.
+    pub header_menu: bool,
 }
 
 /// The TUI's git segment: unstaged (`*`), staged (`+`) and untracked (`?`) counts. All zero is a clean branch.
@@ -513,7 +517,7 @@ pub struct Data {
 
 impl Data {
     pub fn session(&self, id: SessionId) -> &Session {
-        &self.sessions[id]
+        self.sessions.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no session {id}"))
     }
 
     /// Sessions with a request waiting, oldest first (the order of `sessions`).
@@ -556,14 +560,20 @@ fn serve_diff() -> Diff {
     }
 }
 
-fn base_composer() -> Composer {
+pub fn base_composer() -> Composer {
     Composer {
         before: "", after: "", ghost: "", placeholder: "Message mu — / for commands", image: None, slash: None
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn session(id: SessionId, title: &'static str, host: &'static str, branch: &'static str, state: AgentState) -> Session {
+/// A session with the defaults every scenario starts from; scene modules build theirs with it too.
+pub fn session(
+    id: SessionId,
+    title: &'static str,
+    host: &'static str,
+    branch: &'static str,
+    state: AgentState,
+) -> Session {
     Session {
         id,
         title,
@@ -582,6 +592,8 @@ fn session(id: SessionId, title: &'static str, host: &'static str, branch: &'sta
         git: Git::default(),
         cost: "$3.10",
         turn_timer: None,
+        controlled_by: None,
+        header_menu: false,
     }
 }
 
@@ -1149,6 +1161,7 @@ pub fn build() -> Data {
     for (n, s) in sessions.iter().enumerate() {
         debug_assert_eq!(n, s.id);
     }
+    sessions.extend(crate::scenes::sessions());
     // A request is answered somewhere else: the dock closes and leaves one line.
     sessions[sid::REST].blocks.push(Block::Answered("Ran once · answered on devbox"));
 

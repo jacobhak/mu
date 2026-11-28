@@ -7,9 +7,7 @@ use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, div, px};
 
-const PALETTE_W: f32 = 640.0;
-const FLOAT_W: f32 = 820.0;
-const FLOAT_H: f32 = 620.0;
+use metrics::{FLOAT_H, FLOAT_W, PALETTE_W};
 
 /// Agents and sessions, most recent first. `selected` indexes `data.palette.agents`.
 pub fn agent(t: &Theme, data: &Data, selected: usize) -> AnyElement {
@@ -36,6 +34,73 @@ pub fn full(t: &Theme, data: &Data, selected: usize) -> AnyElement {
         .child(list(rows))
         .child(separator(t))
         .child(footer(t))
+        .into_any_element()
+}
+
+/// A row of a narrowed palette (`/resume`, `/open`, the view and layout pickers, …).
+#[derive(Clone, Copy, Debug)]
+pub struct PickerRow {
+    /// A section title drawn above this row.
+    pub section: Option<&'static str>,
+    pub icon: Option<Icon>,
+    pub label: &'static str,
+    pub detail: &'static str,
+    /// Emacs-style keys, `""` for none.
+    pub key: &'static str,
+}
+
+impl PickerRow {
+    pub const fn new(icon: Option<Icon>, label: &'static str, detail: &'static str) -> Self {
+        Self { section: None, icon, label, detail, key: "" }
+    }
+}
+
+/// The palette narrowed to one list: the query field (with `placeholder` when empty), the rows, and the footer's
+/// key hints (`("RET", "Open")`, …).
+pub fn picker(
+    t: &Theme,
+    query: &str,
+    placeholder: &'static str,
+    rows: &[PickerRow],
+    selected: usize,
+    hints: &[(&'static str, &'static str)],
+) -> AnyElement {
+    let mut list_rows = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        if let Some(s) = r.section {
+            list_rows.push(
+                small(t)
+                    .flex_none()
+                    .px(px(metrics::GRID))
+                    .pt(px(metrics::STACK))
+                    .pb(px(metrics::GRID))
+                    .child(s)
+                    .into_any_element(),
+            );
+        }
+        let on = i == selected;
+        list_rows.push(
+            row(t, on, true)
+                .when_some(r.icon, |d, i| d.child(icon(i, ty::BODY, row_fg(t, on, true, t.tertiary))))
+                .child(div().flex_none().child(r.label))
+                .child(
+                    meta(t).flex_1().min_w_0().truncate().text_color(row_fg(t, on, true, t.secondary)).child(r.detail),
+                )
+                .when(!r.key.is_empty(), |d| d.child(shortcut(t, r.key).text_color(row_fg(t, on, true, t.secondary))))
+                .into_any_element(),
+        );
+    }
+    let mut foot =
+        div().flex_none().flex().items_center().gap(px(metrics::STACK)).px(px(metrics::PAD)).py(px(metrics::PAD));
+    for (k, w) in hints {
+        foot = foot.child(key_hint(t, k, w));
+    }
+    shell(t)
+        .child(query_row(t, query, placeholder))
+        .child(separator(t))
+        .child(list(list_rows))
+        .child(separator(t))
+        .child(foot)
         .into_any_element()
 }
 

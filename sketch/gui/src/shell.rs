@@ -61,6 +61,8 @@ actions!(
         PaletteDown,
         PaletteRun,
         OpenInTile,
+        NextScene,
+        PrevScene,
     ]
 );
 
@@ -121,8 +123,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x ]", ToggleRightBar, w),
         KeyBinding::new("ctrl-x v", OpenView, w),
         KeyBinding::new("ctrl-x p", Pin, w),
-        // Sketch only: cycle the palette.
+        // Sketch only: cycle the palette, step through the scenes.
         KeyBinding::new("ctrl-x c", CyclePalette, None),
+        KeyBinding::new("ctrl-x .", NextScene, None),
+        KeyBinding::new("ctrl-x ,", PrevScene, None),
         KeyBinding::new("escape", CloseOverlay, Some("palette")),
         KeyBinding::new("up", PaletteUp, Some("palette")),
         KeyBinding::new("down", PaletteDown, Some("palette")),
@@ -205,7 +209,7 @@ fn divider(t: &Theme, axis: Axis) -> gpui::Div {
 // ---------------------------------------------------------------- tiling
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Dir {
+pub(crate) enum Dir {
     Left,
     Right,
     Up,
@@ -213,7 +217,7 @@ enum Dir {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Axis {
+pub(crate) enum Axis {
     /// Side by side.
     Row,
     /// Stacked.
@@ -234,7 +238,7 @@ const HOST_OS: gpui::OperatingSystem =
     if cfg!(target_os = "macos") { gpui::OperatingSystem::Mac } else { gpui::OperatingSystem::Linux };
 
 #[derive(Clone, Debug)]
-enum Node {
+pub(crate) enum Node {
     Leaf(usize),
     Split { axis: Axis, ratio: f32, a: Box<Node>, b: Box<Node> },
 }
@@ -345,7 +349,7 @@ fn neighbor(rects: &[(usize, R)], from: usize, dir: Dir) -> Option<usize> {
 // ---------------------------------------------------------------- tabs
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum View {
+pub(crate) enum View {
     Session(SessionId),
     Agents,
     Jobs,
@@ -354,37 +358,108 @@ enum View {
         follow: SessionId,
         pinned: bool,
     },
+    /// A view a scene module draws: any function of the view context, for `session`.
+    Custom {
+        render: fn(&ViewCtx) -> AnyElement,
+        session: SessionId,
+    },
+}
+
+impl View {
+    pub(crate) fn custom(render: fn(&ViewCtx) -> AnyElement, session: SessionId) -> Self {
+        View::Custom { render, session }
+    }
+}
+
+/// How a bar shows several views (set per bar, the owner's decision).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BarMode {
+    Stacked,
+    Tabbed,
+}
+
+/// What a bar holds: one or more views, stacked or tabbed; `selected` is the tabbed bar's visible view.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Bar {
+    pub views: Vec<View>,
+    pub mode: BarMode,
+    pub selected: usize,
+}
+
+impl Bar {
+    pub(crate) fn one(v: View) -> Self {
+        Self { views: vec![v], mode: BarMode::Stacked, selected: 0 }
+    }
+}
+
+/// A scenario: the tabs it puts in the window, and an overlay drawn over them until Esc.
+pub(crate) struct Scene {
+    pub name: &'static str,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub overlay: Option<SceneOverlay>,
+}
+
+impl Scene {
+    pub(crate) fn new(name: &'static str, tabs: Vec<Tab>) -> Self {
+        Self { name, tabs, active: 0, overlay: None }
+    }
+
+    pub(crate) fn with_overlay(mut self, render: fn(&ViewCtx) -> AnyElement, session: SessionId, place: Place) -> Self {
+        self.overlay = Some(SceneOverlay { render, session, place });
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SceneOverlay {
+    pub render: fn(&ViewCtx) -> AnyElement,
+    pub session: SessionId,
+    pub place: Place,
+}
+
+/// Where an overlay sits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Place {
+    /// Under the title bar, over the scrim: palettes.
+    Top,
+    /// Centred over the scrim: floating panels.
+    Centre,
+    /// Centred, no scrim (the theme picker, so its preview is true).
+    CentreClear,
+    /// The whole window, no scrim: the overlay positions itself (menus, banners, sheets).
+    Free,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Side {
+pub(crate) enum Side {
     Left,
     Right,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Focus {
+pub(crate) enum Focus {
     Tile(usize),
     Bar(Side),
 }
 
-struct Tab {
-    title: &'static str,
+pub(crate) struct Tab {
+    pub title: &'static str,
     /// Views by tile id; a closed tile's entry stays so ids stay stable.
-    tiles: Vec<View>,
-    root: Node,
-    focus: Focus,
-    zoom: Option<usize>,
-    left: Option<View>,
-    right: Option<View>,
-    left_on: bool,
-    right_on: bool,
+    pub tiles: Vec<View>,
+    pub root: Node,
+    pub focus: Focus,
+    pub zoom: Option<usize>,
+    pub left: Option<Bar>,
+    pub right: Option<Bar>,
+    pub left_on: bool,
+    pub right_on: bool,
     /// The session the review view follows: the one most recently focused.
-    last_session: SessionId,
+    pub last_session: SessionId,
 }
 
 impl Tab {
-    fn new(title: &'static str, tiles: Vec<View>, root: Node) -> Self {
+    pub(crate) fn new(title: &'static str, tiles: Vec<View>, root: Node) -> Self {
         let first = root.first_leaf();
         let last_session =
             tiles.iter().find_map(|v| if let View::Session(s) = v { Some(*s) } else { None }).unwrap_or(sid::DESIGN);
@@ -402,13 +477,26 @@ impl Tab {
         }
     }
 
-    fn single(title: &'static str, v: View) -> Self {
+    pub(crate) fn single(title: &'static str, v: View) -> Self {
         Self::new(title, vec![v], Node::Leaf(0))
     }
 
-    fn pair(title: &'static str, a: View, b: View) -> Self {
+    pub(crate) fn pair(title: &'static str, a: View, b: View) -> Self {
         let root = Node::Split { axis: Axis::Row, ratio: 0.5, a: Box::new(Node::Leaf(0)), b: Box::new(Node::Leaf(1)) };
         Self::new(title, vec![a, b], root)
+    }
+
+    /// With `v` in the left bar, shown.
+    pub(crate) fn with_left(mut self, v: View) -> Self {
+        self.left = Some(Bar::one(v));
+        self.left_on = true;
+        self
+    }
+
+    /// With the focus on `f` (a tile id or a bar).
+    pub(crate) fn focused(mut self, f: Focus) -> Self {
+        self.set_focus(f);
+        self
     }
 
     fn rects(&self) -> Vec<(usize, R)> {
@@ -424,7 +512,7 @@ impl Tab {
         if let Focus::Tile(i) = self.focus { Some(i) } else { None }
     }
 
-    fn set_focus(&mut self, f: Focus) {
+    pub(crate) fn set_focus(&mut self, f: Focus) {
         self.focus = f;
         if let Focus::Tile(i) = f
             && let View::Session(s) = self.tiles[i]
@@ -536,7 +624,7 @@ impl Tab {
             View::Session(_) => View::Agents,
             View::Agents => View::Jobs,
             View::Jobs => View::Review { follow, pinned: false },
-            View::Review { .. } => View::Session(follow),
+            View::Review { .. } | View::Custom { .. } => View::Session(follow),
         };
     }
 
@@ -566,7 +654,8 @@ impl Tab {
     }
 }
 
-fn build_tabs() -> Vec<Tab> {
+/// Every scene: the core tabs first, then each scene module's.
+fn build_scenes() -> Vec<Scene> {
     use View::*;
     let cockpit = {
         let root = Node::Split {
@@ -585,11 +674,11 @@ fn build_tabs() -> Vec<Tab> {
             vec![Session(sid::DESIGN), Session(sid::FLAKY), Review { follow: sid::DESIGN, pinned: true }],
             root,
         );
-        t.left = Some(Agents);
+        t.left = Some(Bar::one(Agents));
         t.left_on = true;
         t
     };
-    vec![
+    let core = vec![
         cockpit,
         Tab::pair("Tiles only", Session(sid::DESIGN), Session(sid::DEPLOY)),
         Tab::single("Turn at rest", Session(sid::REST)),
@@ -600,7 +689,10 @@ fn build_tabs() -> Vec<Tab> {
         Tab::single("Composer", Session(sid::COMPOSER)),
         Tab::single("Agents wide", Agents),
         Tab::single("Jobs", Jobs),
-    ]
+    ];
+    let mut scenes = vec![Scene::new("Core", core)];
+    scenes.extend(crate::scenes::scenes());
+    scenes
 }
 
 // ---------------------------------------------------------------- shell
@@ -617,6 +709,11 @@ pub struct Shell {
     data: Data,
     theme: Theme,
     palette_ix: usize,
+    /// The scenes; the current one's tabs are moved out into `tabs` while it shows.
+    scenes: Vec<Scene>,
+    scene: usize,
+    /// The scene's overlay was closed with Esc.
+    scene_overlay_closed: bool,
     tabs: Vec<Tab>,
     active: usize,
     overlay: Overlay,
@@ -635,12 +732,23 @@ impl Shell {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
         let palette_ix = env("MU_SKETCH_PALETTE").unwrap_or(0);
-        let tabs = build_tabs();
-        let active = env("MU_SKETCH_TAB").unwrap_or(0).min(tabs.len() - 1);
+        let mut scenes = build_scenes();
+        let scene = std::env::var("MU_SKETCH_SCENE")
+            .ok()
+            .and_then(|v| {
+                v.parse::<usize>().ok().or_else(|| scenes.iter().position(|s| s.name.eq_ignore_ascii_case(&v)))
+            })
+            .unwrap_or(0)
+            .min(scenes.len() - 1);
+        let tabs = std::mem::take(&mut scenes[scene].tabs);
+        let active = env("MU_SKETCH_TAB").unwrap_or(scenes[scene].active).min(tabs.len() - 1);
         Self {
             data: data::build(),
             theme: Theme::build(palette_ix),
             palette_ix,
+            scenes,
+            scene,
+            scene_overlay_closed: false,
             tabs,
             active,
             overlay: Overlay::None,
@@ -648,6 +756,19 @@ impl Shell {
             note: None,
             jump: 0,
         }
+    }
+
+    fn go_scene(&mut self, forward: bool) {
+        let n = self.scenes.len();
+        let cur = &mut self.scenes[self.scene];
+        cur.tabs = std::mem::take(&mut self.tabs);
+        cur.active = self.active;
+        self.scene = if forward { (self.scene + 1) % n } else { (self.scene + n - 1) % n };
+        self.tabs = std::mem::take(&mut self.scenes[self.scene].tabs);
+        self.active = self.scenes[self.scene].active.min(self.tabs.len().saturating_sub(1));
+        self.scene_overlay_closed = false;
+        self.overlay = Overlay::None;
+        self.note = Some(format!("scene {}: {}", self.scene, self.scenes[self.scene].name));
     }
 
     fn tab(&mut self) -> &mut Tab {
@@ -660,8 +781,17 @@ impl Shell {
         }
     }
 
+    /// The scene's overlay, unless a palette or panel of the shell's own is open or Esc closed it.
+    fn scene_overlay(&self) -> Option<SceneOverlay> {
+        if self.overlay != Overlay::None || self.scene_overlay_closed {
+            return None;
+        }
+        self.scenes[self.scene].overlay
+    }
+
     fn open_palette_ctx(&self) -> &'static str {
         match self.overlay {
+            Overlay::None if self.scene_overlay().is_some() => "window palette",
             Overlay::None => "window",
             Overlay::Agent(_) | Overlay::Full(_) => "palette",
             Overlay::Floating(_) => "palette floating",
@@ -743,6 +873,7 @@ impl Shell {
     fn render_view(&self, v: View, focused: bool, wide: bool, dimmed: bool, last: SessionId) -> AnyElement {
         let mk = |session, pinned| ViewCtx { t: &self.theme, data: &self.data, session, focused, wide, pinned, dimmed };
         match v {
+            View::Custom { render, session } => render(&mk(session, false)),
             View::Session(s) => session::view(&mk(s, false)),
             View::Agents => agents::view(&mk(last, false)),
             View::Jobs => jobs::view(&mk(last, false)),
@@ -795,11 +926,12 @@ impl Shell {
     }
 
     fn render_bar(&self, tab: &Tab, side: Side) -> Option<AnyElement> {
-        let (view, on) = match side {
-            Side::Left => (tab.left, tab.left_on),
-            Side::Right => (tab.right, tab.right_on),
+        let (bar, on) = match side {
+            Side::Left => (tab.left.as_ref(), tab.left_on),
+            Side::Right => (tab.right.as_ref(), tab.right_on),
         };
-        let view = view.filter(|_| on)?;
+        let bar = bar.filter(|_| on)?;
+        let view = *bar.views.get(bar.selected)?;
         let t = &self.theme;
         let focused = tab.focus == Focus::Bar(side);
         let w = match side {
@@ -936,9 +1068,20 @@ impl Render for Shell {
 
         // Palettes open near the top, under the title bar; the floating panel is centred.
         let overlay = match self.overlay {
-            Overlay::None => None,
-            Overlay::Agent(s) => Some((palette::agent(&t, &self.data, s), true)),
-            Overlay::Full(s) => Some((palette::full(&t, &self.data, s), true)),
+            Overlay::None => self.scene_overlay().map(|o| {
+                let c = ViewCtx {
+                    t: &t,
+                    data: &self.data,
+                    session: o.session,
+                    focused: true,
+                    wide: false,
+                    pinned: false,
+                    dimmed: false,
+                };
+                ((o.render)(&c), o.place)
+            }),
+            Overlay::Agent(s) => Some((palette::agent(&t, &self.data, s), Place::Top)),
+            Overlay::Full(s) => Some((palette::full(&t, &self.data, s), Place::Top)),
             Overlay::Floating(id) => {
                 let c = ViewCtx {
                     t: &t,
@@ -949,7 +1092,7 @@ impl Render for Shell {
                     pinned: false,
                     dimmed: false,
                 };
-                Some((palette::floating(&c), false))
+                Some((palette::floating(&c), Place::Centre))
             }
         };
 
@@ -965,14 +1108,15 @@ impl Render for Shell {
             .child(self.render_tab_bar())
             .child(body)
             .child(self.render_status_bar(window))
-            .when_some(overlay, |d, (o, top)| {
-                let scrim = div().absolute().inset_0().bg(t.scrim).flex().justify_center();
-                let scrim = if top {
-                    scrim.items_start().pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
-                } else {
-                    scrim.items_center()
+            .when_some(overlay, |d, (o, place)| {
+                let layer = div().absolute().inset_0().flex().justify_center();
+                let layer = match place {
+                    Place::Top => layer.bg(t.scrim).items_start().pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE)),
+                    Place::Centre => layer.bg(t.scrim).items_center(),
+                    Place::CentreClear => layer.items_center(),
+                    Place::Free => div().absolute().inset_0(),
                 };
-                d.child(scrim.child(o))
+                d.child(layer.child(o))
             });
 
         let root = on!(root, cx, AgentPalette, |this| {
@@ -982,7 +1126,14 @@ impl Render for Shell {
             this.overlay = if matches!(this.overlay, Overlay::Full(_)) { Overlay::None } else { Overlay::Full(0) }
         });
         let root = on!(root, cx, JumpRequest, |this| this.jump_request());
-        let root = on!(root, cx, CloseOverlay, |this| this.overlay = Overlay::None);
+        let root = on!(root, cx, CloseOverlay, |this| {
+            if this.overlay == Overlay::None {
+                this.scene_overlay_closed = true;
+            }
+            this.overlay = Overlay::None
+        });
+        let root = on!(root, cx, NextScene, |this| this.go_scene(true));
+        let root = on!(root, cx, PrevScene, |this| this.go_scene(false));
         let root = on!(root, cx, PaletteUp, |this| this.move_selection(false));
         let root = on!(root, cx, PaletteDown, |this| this.move_selection(true));
         let root = on!(root, cx, PaletteRun, |this| this.run_palette());
@@ -1044,7 +1195,7 @@ impl Render for Shell {
         });
         let root = on!(root, cx, ToggleLeftBar, |this| {
             let tab = this.tab();
-            tab.left.get_or_insert(View::Agents);
+            tab.left.get_or_insert(Bar::one(View::Agents));
             tab.left_on = !tab.left_on;
             if !tab.left_on && tab.focus == Focus::Bar(Side::Left) {
                 tab.focus = Focus::Tile(tab.root.first_leaf());
@@ -1052,7 +1203,7 @@ impl Render for Shell {
         });
         let root = on!(root, cx, ToggleRightBar, |this| {
             let tab = this.tab();
-            tab.right.get_or_insert(View::Jobs);
+            tab.right.get_or_insert(Bar::one(View::Jobs));
             tab.right_on = !tab.right_on;
             if !tab.right_on && tab.focus == Focus::Bar(Side::Right) {
                 tab.focus = Focus::Tile(tab.root.first_leaf());

@@ -2,6 +2,7 @@
 //!
 //! Environment: `MU_SKETCH_TAB` and `MU_SKETCH_PALETTE` (indexes) choose what it opens on.
 mod data;
+mod scenes;
 mod shell;
 mod theme;
 mod views;
