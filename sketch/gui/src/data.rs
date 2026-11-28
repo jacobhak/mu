@@ -232,12 +232,16 @@ pub struct Approval {
     pub title: &'static str,
     pub from: Option<&'static str>,
     pub why: &'static str,
-    /// The command, content or arguments, in a code box.
+    /// The command, content or arguments, in a code box (several lines when it has newlines).
     pub body: &'static str,
     pub choices: Vec<Choice>,
     pub selected: usize,
     /// The second step (where to remember a width), which can go back to the first.
     pub back: bool,
+    /// `e`: the pattern step, with the pattern typed so far in a text field instead of the choices.
+    pub pattern: Option<&'static str>,
+    /// Tab: a note on the highlighted choice, in a text field under the choices (`""` while empty).
+    pub note: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +250,8 @@ pub struct QOption {
     pub desc: &'static str,
     pub recommended: bool,
     pub preview: Option<&'static str>,
+    /// Marked in a multi-select question.
+    pub checked: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +264,14 @@ pub struct Question {
     /// The strongest line.
     pub question: &'static str,
     pub options: Vec<QOption>,
+    pub kind: QKind,
+    /// The "Other (type your own)" row: the text typed in it so far (`""` when none); `None` for no such row.
+    pub free: Option<&'static str>,
+    /// The "Skip" row, after the others.
+    pub skippable: bool,
+    /// Tab: a note on the highlighted option, in a text field under the options (`""` while empty).
+    pub note: Option<&'static str>,
+    /// The highlighted row: the options, then the free row, then Skip.
     pub selected: usize,
 }
 
@@ -278,12 +292,19 @@ pub struct ReviewAction {
 /// A document review: a plan, with the mode's actions and the "continue with" model slider.
 #[derive(Clone, Debug)]
 pub struct DocReview {
+    /// "Plan" or "Review": the document's kind, in its tile's header and the dock's line.
+    pub kind: &'static str,
+    /// The document's subject, after the kind.
     pub title: &'static str,
     pub doc: Vec<Md>,
     pub actions: Vec<ReviewAction>,
     pub selected: usize,
     pub models: Vec<&'static str>,
     pub model: usize,
+    /// The document is open in a tile of its own; the dock keeps the actions.
+    pub in_tile: bool,
+    /// The note on the selected action (`n`), in a text field under the actions (`""` while empty).
+    pub note: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +313,41 @@ pub enum Request {
     Question(Question),
     QuestionsReview(QuestionsReview),
     Review(DocReview),
+    /// The connection to the session's agent, in the dock's place. Not a request from the agent.
+    Attach(Attach),
+    /// Another connection controls the session: asks whether to take control (`controlled_by`).
+    TakeControl,
+}
+
+/// The attach states shown in the dock's place (gui-decisions: waiting and failure states).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AttachState {
+    Attaching,
+    Reconnecting,
+    Exited,
+    Detached,
+    /// Another client has the session: `<host> has this session since <time>`.
+    Busy,
+    /// The agent's state is locked.
+    Locked,
+}
+
+#[derive(Clone, Debug)]
+pub struct Attach {
+    pub state: AttachState,
+    /// The one line the card shows.
+    pub line: &'static str,
+}
+
+/// How a question takes its answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QKind {
+    /// One option, picked by its digit.
+    Single,
+    /// Several options, marked with checkboxes.
+    Multi,
+    /// Yes or no, on `y` and `n`.
+    Confirm,
 }
 
 // ---------------------------------------------------------------- composer
@@ -355,6 +411,8 @@ pub struct Session {
     pub controlled_by: Option<&'static str>,
     /// The header's `⋯` menu is open.
     pub header_menu: bool,
+    /// The request on screen is one of several waiting in the session: its place, `1 of 3`.
+    pub request_place: Option<(usize, usize)>,
 }
 
 /// The TUI's git segment: unstaged (`*`), staged (`+`) and untracked (`?`) counts. All zero is a clean branch.
@@ -594,6 +652,7 @@ pub fn session(
         turn_timer: None,
         controlled_by: None,
         header_menu: false,
+        request_place: None,
     }
 }
 
@@ -818,6 +877,8 @@ fn approval_session(step: u8, id: SessionId) -> Session {
         choices,
         selected: if step == 1 { 0 } else { 1 },
         back: step == 2,
+        pattern: None,
+        note: None,
     }));
     s
 }
@@ -857,15 +918,20 @@ fn question_session(review: bool, id: SessionId) -> Session {
                     preview: Some(
                         "{\"hello\": {\n  \"role\": \"observe\",\n  \"attend\": true,\n  \"client\": \"laptop\"\n}}",
                     ),
+                    checked: false,
                 },
                 QOption {
                     label: "Observer by default",
                     desc: "Busy disappears",
                     recommended: false,
                     preview: Some("{\"hello\": {\n  \"client\": \"laptop\",\n  \"control\": false\n}}"),
+                    checked: false,
                 },
-                QOption { label: "Something else…", desc: "", recommended: false, preview: None },
             ],
+            kind: QKind::Single,
+            free: Some(""),
+            skippable: false,
+            note: None,
             selected: 0,
         })
     });
@@ -882,41 +948,16 @@ fn plan_session() -> Session {
         Block::Plan("Plan parked: Sign in to gateway providers from /login"),
     ];
     s.composer.placeholder = "Message mu — the agent waits for your answer above";
-    s.request = Some(Request::Review(DocReview {
-        title: "Plan · Sign in to gateway providers from /login",
-        doc: vec![
-            Md::Heading(1, "Sign in to gateway providers from /login"),
-            Md::Para(vec![
-                p("The gateway runs the provider's own login. mu shows its "),
-                b("notices"),
-                p(" and the address it asks you to open, then waits for the code."),
-            ]),
-            Md::Heading(2, "Steps"),
-            Md::List {
-                ordered: true,
-                items: vec![
-                    vec![p("Add a "), c("Pushed"), p(" event for sign-in addresses, sent to one connection.")],
-                    vec![
-                        p("Show the address in a dialog with "),
-                        b("o"),
-                        p(" to open it and "),
-                        b("c"),
-                        p(" to copy."),
-                    ],
-                    vec![p("Store the result in "), c("core/secrets"), p(", namespaced per plugin.")],
-                    vec![p("Test the flow against a fake gateway that answers after one poll.")],
-                ],
-            },
-            Md::Code {
-                lang: "rust",
-                lines: vec!["enum Pushed {", "    SignIn { url: String, code: Option<String> },", "}"],
-            },
-            Md::Heading(2, "Risks"),
-            Md::Para(vec![
-                p("A second client must not see the first one's address. "),
-                i("Per-connection delivery covers it."),
-            ]),
-        ],
+    s.request = Some(Request::Review(plan_review(false)));
+    s
+}
+
+/// The gateway sign-in plan as the document review shows it, in the dock or in its own tile.
+pub fn plan_review(in_tile: bool) -> DocReview {
+    DocReview {
+        kind: "Plan",
+        title: "Sign in to gateway providers from /login",
+        doc: plan_doc(),
         actions: vec![
             ReviewAction { key: "1", label: "Execute", detail: "start implementing in this session" },
             ReviewAction { key: "2", label: "Execute with a fresh context", detail: "compact first" },
@@ -927,8 +968,39 @@ fn plan_session() -> Session {
         selected: 0,
         models: vec!["sonnet-5", "opus-5", "opus-5 (max)"],
         model: 1,
-    }));
-    s
+        in_tile,
+        note: None,
+    }
+}
+
+pub fn plan_doc() -> Vec<Md> {
+    vec![
+        Md::Heading(1, "Sign in to gateway providers from /login"),
+        Md::Para(vec![
+            p("The gateway runs the provider's own login. mu shows its "),
+            b("notices"),
+            p(" and the address it asks you to open, then waits for the code."),
+        ]),
+        Md::Heading(2, "Steps"),
+        Md::List {
+            ordered: true,
+            items: vec![
+                vec![p("Add a "), c("Pushed"), p(" event for sign-in addresses, sent to one connection.")],
+                vec![p("Show the address in a dialog with "), b("o"), p(" to open it and "), b("c"), p(" to copy.")],
+                vec![p("Store the result in "), c("core/secrets"), p(", namespaced per plugin.")],
+                vec![p("Test the flow against a fake gateway that answers after one poll.")],
+            ],
+        },
+        Md::Code {
+            lang: "rust",
+            lines: vec!["enum Pushed {", "    SignIn { url: String, code: Option<String> },", "}"],
+        },
+        Md::Heading(2, "Risks"),
+        Md::Para(vec![
+            p("A second client must not see the first one's address. "),
+            i("Per-connection delivery covers it."),
+        ]),
+    ]
 }
 
 fn composer_session() -> Session {
@@ -1030,6 +1102,8 @@ fn flaky_session() -> Session {
         ],
         selected: 0,
         back: false,
+        pattern: None,
+        note: None,
     }));
     s
 }
@@ -1062,6 +1136,8 @@ fn deploy_session() -> Session {
         ],
         selected: 0,
         back: false,
+        pattern: None,
+        note: None,
     }));
     s
 }
