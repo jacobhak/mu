@@ -8,7 +8,11 @@ use crossterm::style::{Attribute, Color, ContentStyle};
 use mu_base::config::Cards;
 use mu_base::events::{JobKind, SubagentState, SubagentStatus};
 use mu_base::text::truncate_text as trunc;
-use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
+use mu_base::tool::{FileMeta, ToolMeta, ToolOutput};
+use mu_front::block::parts::{
+    Fact, answer_blocks, bash_facts, end_quotes, exit_fact, job_secs, run_time, skill_call, summary, tilde,
+    timeout_part, todo_counts, todo_mark, todo_phases,
+};
 use mu_front::style::Attrs;
 use serde_json::Value;
 
@@ -17,7 +21,6 @@ const STREAM_TAIL: usize = 12;
 const CMD_CUT: usize = 12;
 const TEXT_CUT: usize = 10;
 const ERR_LINES: usize = 10;
-const DEFAULT_TIMEOUT_SECS: f64 = 300.0;
 /// Widest a chart card is drawn: a line stretched over a wide terminal reads worse, not better.
 const CHART_WIDTH: usize = 100;
 
@@ -71,29 +74,6 @@ pub fn user_prompt(text: &str, width: usize, home: Option<&str>) -> Vec<Line> {
     out
 }
 
-/// Ends every `>` quote at the first following line without `>`, as chat apps do, instead of
-/// markdown's lazy continuation: a blank line is inserted there. Fenced code is left alone.
-fn end_quotes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    let (mut fence, mut prev_quote) = (false, false);
-    for (i, line) in text.split('\n').enumerate() {
-        let t = line.trim_start();
-        let quote = !fence && t.starts_with('>');
-        if !quote && (t.starts_with("```") || t.starts_with("~~~")) {
-            fence = !fence;
-        }
-        if prev_quote && !quote && !t.is_empty() {
-            out.push('\n');
-        }
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push_str(line);
-        prev_quote = quote;
-    }
-    out
-}
-
 /// The rows of a user prompt's text, before the band is drawn around them.
 fn prompt_rows(text: &str, inner: usize, home: Option<&str>) -> Vec<Line> {
     let Some(call) = skill_call(text) else {
@@ -110,71 +90,8 @@ fn prompt_rows(text: &str, inner: usize, home: Option<&str>) -> Vec<Line> {
     rows
 }
 
-/// A `/skill:` invocation as `Context::skill_prompt` expands it: the envelope, then the user's args.
-#[derive(Debug, PartialEq)]
-pub struct SkillCall<'a> {
-    pub name: &'a str,
-    pub path: &'a str,
-    pub args: &'a str,
-}
-
-/// Parses `<skill name="N" path="P">\n<body>\n</skill>` with optional `\n\n<args>` after it.
-/// The path may contain quotes, since the writer does not escape it. The body ends at the first
-/// `\n</skill>` that is followed by the end of the text or by the blank line before the args.
-/// `None` for any other text, which then shows as it is.
-pub fn skill_call(text: &str) -> Option<SkillCall<'_>> {
-    const CLOSE: &str = "\n</skill>";
-    let rest = text.strip_prefix("<skill name=\"")?;
-    let (name, rest) = rest.split_once("\" path=\"")?;
-    let (path, rest) = rest.split_once("\">\n")?;
-    if name.is_empty() || path.is_empty() {
-        return None;
-    }
-    let mut from = 0;
-    while let Some(i) = rest[from..].find(CLOSE) {
-        let after = &rest[from + i + CLOSE.len()..];
-        if after.is_empty() {
-            return Some(SkillCall { name, path, args: "" });
-        }
-        if let Some(args) = after.strip_prefix("\n\n").map(str::trim).filter(|a| !a.is_empty()) {
-            return Some(SkillCall { name, path, args });
-        }
-        from += i + 1;
-    }
-    None
-}
-
-/// `p` with the home directory written as `~`.
-fn tilde(p: &str, home: Option<&str>) -> String {
-    match home.filter(|h| !h.is_empty()).and_then(|h| p.strip_prefix(h)) {
-        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-        _ => p.to_string(),
-    }
-}
-
 fn name_style() -> ContentStyle {
     bold(tfg(Role::Tool))
-}
-
-/// Header target. A finished call shows the path its tool recorded; a call still running only has
-/// the arguments, where edit's first input line is `[path#tag]` (the model's own text, not output).
-fn summary(name: &str, args: &Value, meta: Option<&ToolMeta>) -> String {
-    if let Some(ToolMeta::File(FileMeta { path, .. })) = meta
-        && !path.is_empty()
-    {
-        return path.clone();
-    }
-    if name == "edit" {
-        let first = args["input"].as_str().and_then(|s| s.lines().next()).unwrap_or("");
-        let path = match first.strip_prefix("*** Edit File:") {
-            Some(p) => p.trim().trim_end_matches(" all").trim_matches('"'),
-            None => first.strip_prefix('[').unwrap_or(first).split(['#', ']']).next().unwrap_or("").trim(),
-        };
-        if !path.is_empty() {
-            return path.to_string();
-        }
-    }
-    mu_tools::tools::summary(name, args)
 }
 
 fn header_line(
@@ -286,45 +203,6 @@ fn frame_at(card: &Card, width: usize) -> (Vec<Line>, Option<usize>) {
     (out, anchor)
 }
 
-/// One footer fact: what it says and how loudly.
-#[derive(Clone, Debug, PartialEq)]
-enum Fact {
-    Wall(f64),
-    Exit(i32),
-    TimedOut,
-    Cancelled,
-    Timeout(String),
-    Artifact(u32),
-    Running(u64),
-    KillHint,
-    Lines(usize),
-    Note(String),
-}
-
-impl Fact {
-    fn label(&self) -> String {
-        match self {
-            Fact::Wall(s) => format!("Wall: {s:.1}s"),
-            Fact::Exit(c) => format!("Exit: {c}"),
-            Fact::TimedOut => "timed out".into(),
-            Fact::Cancelled => "cancelled".into(),
-            Fact::Timeout(t) => t.clone(),
-            Fact::Artifact(n) => format!("artifact://{n}"),
-            Fact::Running(s) => format!("running {s}s"),
-            Fact::KillHint => "Esc kills".into(),
-            Fact::Lines(n) => format!("{n} lines"),
-            Fact::Note(n) => n.clone(),
-        }
-    }
-
-    fn role(&self) -> Role {
-        match self {
-            Fact::Exit(_) | Fact::TimedOut => Role::Err,
-            _ => Role::Faint,
-        }
-    }
-}
-
 /// Footer facts joined by faint dots; failures stand out.
 fn facts(parts: &[Fact]) -> Line {
     let mut out = Line::new();
@@ -335,39 +213,6 @@ fn facts(parts: &[Fact]) -> Line {
         out.push(span(p.label(), tfg(p.role())));
     }
     out
-}
-
-/// Timeout footer part from the call's `timeout` argument (seconds; 0 disables it). `None` when
-/// it is absent or the default.
-fn timeout_part(args: &Value) -> Option<Fact> {
-    let t = args["timeout"].as_f64().filter(|t| *t != DEFAULT_TIMEOUT_SECS)?;
-    Some(Fact::Timeout(match t {
-        0.0 => "Timeout: disabled".into(),
-        t if t.fract() == 0.0 => format!("Timeout: {}s", t as u64),
-        t => format!("Timeout: {t}s"),
-    }))
-}
-
-/// The footer facts of a finished bash call, from what the tool recorded.
-fn bash_facts(m: &BashMeta) -> Vec<Fact> {
-    let mut f = Vec::new();
-    if let Some(n) = m.artifact {
-        f.push(Fact::Artifact(n));
-    }
-    if let Some(n) = &m.spill_note {
-        f.push(Fact::Note(n.clone()));
-    }
-    if let Some(w) = m.wall_secs {
-        f.push(Fact::Wall(w));
-    }
-    if m.cancelled {
-        f.push(Fact::Cancelled);
-    } else if m.timed_out {
-        f.push(Fact::TimedOut);
-    } else if let Some(c) = m.exit_code.filter(|c| *c != 0) {
-        f.push(Fact::Exit(c));
-    }
-    f
 }
 
 /// Bash box: `$ command`, an `Output` section (last `BASH_TAIL` lines unless expanded), and the footer facts.
@@ -409,40 +254,11 @@ fn bash_box_at(
         sections.push(Section { label: Some("Output"), rows });
     }
     let at = footer.iter().position(|f| matches!(f, Fact::Wall(_) | Fact::Running(_))).map_or(0, |i| i + 1);
-    if let Some(t) = timeout_part(args) {
+    if let Some(t) = timeout_part(args["timeout"].as_f64()) {
         footer.insert(at, t);
     }
     let footer = (!footer.is_empty()).then(|| facts(&footer));
     frame_at(&Card { tone, title: None, sections, footer }, width)
-}
-
-/// How long a job has run, or ran, in seconds; a running one has run until `now`.
-fn job_secs(r: &SubagentStatus, now: std::time::SystemTime) -> f64 {
-    let end = r.ended.unwrap_or(now);
-    end.duration_since(r.started).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
-
-/// `3.4s`, or `3m04s` past a minute.
-fn run_time(secs: f64) -> String {
-    if secs >= 60.0 { format!("{}m{:02}s", secs as u64 / 60, secs as u64 % 60) } else { format!("{secs:.1}s") }
-}
-
-/// How a `bash` job ended, as a footer fact. A clean `exit 0` says nothing, as a foreground run's
-/// footer does.
-fn exit_fact(note: Option<&str>) -> Option<Fact> {
-    let note = note?;
-    if let Some(code) = note.strip_prefix("exit ") {
-        return match code.trim().parse::<i32>() {
-            Ok(0) => None,
-            Ok(c) => Some(Fact::Exit(c)),
-            Err(_) => Some(Fact::Note(note.to_string())),
-        };
-    }
-    Some(match note {
-        "timed out" => Fact::TimedOut,
-        "cancelled" => Fact::Cancelled,
-        other => Fact::Note(other.to_string()),
-    })
 }
 
 /// The result of a finished `bash` job: its command, the newest of its output and a footer with
@@ -599,18 +415,9 @@ pub fn tool_result(name: &str, args: &Value, out: &ToolOutput, expanded: bool, w
 /// A todo result as one checklist: a mark per task, phase names only when there are several.
 /// `None` when the result carries no tasks (a cleared list), so the plain text shows instead.
 fn todo_rows(out: &ToolOutput, width: usize) -> Option<(Vec<Line>, String)> {
-    use mu_tools::tools::todo::{Phase, Status};
-    let phases: Vec<Phase> = serde_json::from_value(out.details.as_ref()?["phases"].clone()).ok()?;
-    let phases: Vec<&Phase> = phases.iter().filter(|p| !p.tasks.is_empty()).collect();
-    let total: usize = phases.iter().map(|p| p.tasks.len()).sum();
-    if total == 0 {
-        return None;
-    }
-    let done = phases
-        .iter()
-        .flat_map(|p| &p.tasks)
-        .filter(|t| matches!(t.status, Status::Completed | Status::Abandoned))
-        .count();
+    use mu_base::todo::Status;
+    let phases = todo_phases(out.details.as_ref())?;
+    let (done, total) = todo_counts(&phases);
     let multi = phases.len() > 1;
     let indent = if multi { "    " } else { "  " };
     let mut rows = Vec::new();
@@ -619,13 +426,8 @@ fn todo_rows(out: &ToolOutput, width: usize) -> Option<(Vec<Line>, String)> {
             rows.push(truncate(&vec![span(format!("  {}", p.name), tfg(Role::Muted))], width));
         }
         for t in &p.tasks {
-            let (mark, mark_style, text_style) = match t.status {
-                Status::Completed => ("✓", tfg(Role::Ok), tfg(Role::Faint)),
-                Status::InProgress => ("▸", tfg(Role::Warn), tfg(Role::Warn)),
-                Status::Pending => ("○", tfg(Role::Faint), tfg(Role::Muted)),
-                Status::Abandoned => ("–", tfg(Role::Faint), tfg(Role::Faint)),
-                Status::Blocked => ("!", tfg(Role::Err), tfg(Role::Muted)),
-            };
+            let (mark, mark_role, text_role) = todo_mark(t.status);
+            let (mark_style, text_style) = (tfg(mark_role), tfg(text_role));
             let mut row = vec![span(format!("{indent}{mark} "), mark_style), span(t.content.clone(), text_style)];
             if t.status == Status::Blocked
                 && let Some(b) = &t.blocker
@@ -671,25 +473,6 @@ fn ask_rows(args: &Value, text: &str, width: usize) -> Vec<Line> {
         }
     }
     rows
-}
-
-/// Each question's answer from the tool text, in question order: the `id: ` line and the lines after
-/// it, up to the next question's line. A custom answer or a note can span several lines.
-fn answer_blocks(ids: &[&str], text: &str) -> Vec<Option<String>> {
-    let mut out: Vec<Option<String>> = vec![None; ids.len()];
-    let mut cur: Option<usize> = None;
-    let mut next = 0;
-    for line in text.lines() {
-        if let Some(j) = (next..ids.len()).find(|&j| line.starts_with(&format!("{}: ", ids[j]))) {
-            out[j] = Some(line.to_string());
-            cur = Some(j);
-            next = j + 1;
-        } else if let Some(block) = cur.and_then(|j| out[j].as_mut()) {
-            block.push('\n');
-            block.push_str(line);
-        }
-    }
-    out
 }
 
 /// Viewport rows for a running tool: the bash box with its streaming tail, or a spinner header.
@@ -891,6 +674,7 @@ pub fn tool_streaming(name: &str, args: &Value, spin: char, width: usize) -> Vec
 mod tests {
     use super::*;
     use crate::text::line::line_text as text_of;
+    use mu_base::tool::BashMeta;
     use serde_json::json;
 
     #[test]
@@ -1341,51 +1125,6 @@ mod tests {
         let rows: Vec<String> = user_prompt("> quoted\ncool", 30, None).iter().map(text_of).collect();
         assert!(rows.iter().any(|r| r.contains("▏ quoted")), "{rows:?}");
         assert!(rows.iter().any(|r| r.starts_with("▎cool")), "{rows:?}");
-        assert_eq!(end_quotes("> a\n> b\nc\n\n```\n> x\ny\n```"), "> a\n> b\n\nc\n\n```\n> x\ny\n```");
-    }
-
-    #[test]
-    fn skill_call_parses_envelope() {
-        let text = "<skill name=\"steward\" path=\"/x/SKILL.md\">\n# Body\n\nmore\n</skill>";
-        assert_eq!(skill_call(text), Some(SkillCall { name: "steward", path: "/x/SKILL.md", args: "" }));
-        let with_args = format!("{text}\n\nnext keyboard");
-        assert_eq!(
-            skill_call(&with_args),
-            Some(SkillCall { name: "steward", path: "/x/SKILL.md", args: "next keyboard" })
-        );
-    }
-
-    #[test]
-    fn skill_call_handles_odd_paths_and_bodies() {
-        let quoted = "<skill name=\"a\" path=\"/tmp/my \"odd\" dir/SKILL.md\">\nbody\n</skill>\n\ngo \"now\"";
-        assert_eq!(
-            skill_call(quoted),
-            Some(SkillCall { name: "a", path: "/tmp/my \"odd\" dir/SKILL.md", args: "go \"now\"" })
-        );
-        // A closer inside the body that is not at the end of the text does not end the body.
-        let nested = "<skill name=\"n\" path=\"/p\">\nx\n</skill>\ny\n</skill>\n\nargs";
-        assert_eq!(skill_call(nested), Some(SkillCall { name: "n", path: "/p", args: "args" }));
-    }
-
-    #[test]
-    fn skill_call_rejects_other_text() {
-        for text in [
-            "plain prompt",
-            "<skill name=\"x\">\nbody\n</skill>",
-            "<skill name=\"\" path=\"/p\">\nbody\n</skill>",
-            "<skill name=\"x\" path=\"/p\">\nbody",
-            "<skill name=\"x\" path=\"/p\">\nbody\n</skill>tail",
-            "<skill name=\"x\" path=\"/p\">\nbody\n</skill>\n\n   ",
-        ] {
-            assert_eq!(skill_call(text), None, "{text:?}");
-        }
-    }
-
-    #[test]
-    fn tilde_abbreviates_home_only_at_a_boundary() {
-        assert_eq!(tilde("/home/u/.agents/s", Some("/home/u")), "~/.agents/s");
-        assert_eq!(tilde("/home/user2/s", Some("/home/u")), "/home/user2/s");
-        assert_eq!(tilde("/opt/s", None), "/opt/s");
     }
 
     #[test]

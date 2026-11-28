@@ -4,6 +4,7 @@
 
 pub mod attach;
 pub mod bell;
+pub mod block;
 pub mod commands;
 #[cfg(test)]
 mod golden;
