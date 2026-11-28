@@ -1,26 +1,36 @@
 //! Parsed markdown in the HIG text styles: headings, paragraphs with inline styles, lists, code blocks, quotes,
 //! rules and tables. The request dock's plan review calls `render` too, so nothing here assumes the transcript's
-//! width.
+//! width. `render_with` takes the transcript cursor's units as it draws: sentences of paragraphs and quotes, items,
+//! headings, code lines and table rows (`reply.rs`).
+use super::reply::{self, Walk};
 use super::{card, mono, prose, separator, small, text};
 use crate::data::{Align, Md, Span, SpanStyle, Table};
 use crate::theme::{MONO, SANS, Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Hsla, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, font, px};
+use gpui::{AnyElement, Div, Hsla, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, font, px};
+use std::ops::Range;
 
 /// The width of a list's marker column: three characters of body text, enough for `10.`.
 const MARKER_CH: f32 = 3.0;
 
 pub fn render(t: &Theme, blocks: &[Md]) -> AnyElement {
+    render_with(t, blocks, &mut Walk::off())
+}
+
+pub fn render_with(t: &Theme, blocks: &[Md], w: &mut Walk<'_>) -> AnyElement {
     let mut col = prose(t).flex().flex_col().w_full().min_w_0();
     for (i, b) in blocks.iter().enumerate() {
         let el = match b {
-            Md::Heading(level, s) => heading(t, *level, *s).into_any_element(),
-            Md::Para(spans) => para(t, spans).into_any_element(),
-            Md::List { ordered, items } => list(t, *ordered, items).into_any_element(),
-            Md::Code { lang, lines } => code(t, *lang, lines).into_any_element(),
-            Md::Quote(spans) => quote(t, spans).into_any_element(),
+            Md::Heading(level, s) => {
+                let at = w.take(1);
+                reply::wrap(t, w.mark(at), heading(t, *level, s)).into_any_element()
+            }
+            Md::Para(spans) => para(t, spans, w).into_any_element(),
+            Md::List { ordered, items } => list(t, *ordered, items, w).into_any_element(),
+            Md::Code { lang, lines } => code(t, lang, lines, w).into_any_element(),
+            Md::Quote(spans) => quote(t, spans, w).into_any_element(),
             Md::Rule => separator(t).into_any_element(),
-            Md::Table(table) => table_block(t, table).into_any_element(),
+            Md::Table(table) => table_block(t, table, w).into_any_element(),
         };
         let top = if i == 0 { 0.0 } else { metrics::STACK };
         col = col.child(div().flex_none().mt(px(top)).child(el));
@@ -28,18 +38,36 @@ pub fn render(t: &Theme, blocks: &[Md]) -> AnyElement {
     col.into_any_element()
 }
 
-fn heading(t: &Theme, level: u8, s: &'static str) -> impl IntoElement {
+/// The units a markdown node holds (what `render_with` takes for it).
+pub fn units(md: &Md) -> usize {
+    match md {
+        Md::Heading(..) => 1,
+        Md::Para(spans) | Md::Quote(spans) => reply::sentences(&plain(spans)).len(),
+        Md::List { items, .. } => items.len(),
+        Md::Code { lines, .. } => lines.len(),
+        Md::Rule => 0,
+        Md::Table(t) => t.rows.len(),
+    }
+}
+
+/// The text of some spans, without their styles.
+pub fn plain(spans: &[Span]) -> String {
+    spans.iter().map(|s| s.text).collect()
+}
+
+fn heading(t: &Theme, level: u8, s: &str) -> Div {
     // Level 1 and 2 are emphasized; deeper levels keep the Headline's own bold.
     let (style, weight) = match level {
         1 => (ty::TITLE2, ty::TITLE2.emphasized),
         2 => (ty::TITLE3, ty::TITLE3.emphasized),
         _ => (ty::HEADLINE, ty::HEADLINE.weight),
     };
-    text(t, style).text_color(t.text).font_weight(weight).child(s)
+    text(t, style).text_color(t.text).font_weight(weight).child(s.to_string())
 }
 
-fn para(t: &Theme, spans: &[Span]) -> impl IntoElement {
-    div().child(inline(t, spans, Tone::Body))
+fn para(t: &Theme, spans: &[Span], w: &mut Walk<'_>) -> Div {
+    let (tints, any) = reply::take_sentences(t, w, &reply::sentences(&plain(spans)));
+    reply::barred(t, any, div().child(inline(t, spans, Tone::Body, &tints)))
 }
 
 /// How a run of text sits in its block: a quote's text is secondary, a table header's is emphasized, and the
@@ -51,8 +79,9 @@ enum Tone {
     Head,
 }
 
-/// One wrapping paragraph: the spans are runs of a single `StyledText`.
-fn inline(t: &Theme, spans: &[Span], tone: Tone) -> StyledText {
+/// One wrapping paragraph: the spans are runs of a single `StyledText`. `tints` are byte ranges of `plain` behind
+/// their text (the transcript cursor's sentences).
+fn inline(t: &Theme, spans: &[Span], tone: Tone, tints: &[(Range<usize>, Hsla)]) -> StyledText {
     let mut plain = String::new();
     let mut runs = Vec::new();
     let base = if tone == Tone::Quote { t.secondary } else { t.text };
@@ -86,22 +115,69 @@ fn inline(t: &Theme, spans: &[Span], tone: Tone) -> StyledText {
     if plain.is_empty() {
         return StyledText::new(" ");
     }
-    StyledText::new(plain).with_runs(runs)
+    StyledText::new(plain).with_runs(split_tinted(runs, tints))
+}
+
+/// Plain text in one run, with its tinted ranges behind their text. `italic` sets the run's face.
+pub fn plain_tinted(text: &str, color: Hsla, italic: bool, tints: &[(Range<usize>, Hsla)]) -> StyledText {
+    if text.is_empty() {
+        return StyledText::new(" ");
+    }
+    let mut f = font(SANS);
+    if italic {
+        f = f.italic();
+    }
+    let run = TextRun { len: text.len(), font: f, color, background_color: None, underline: None, strikethrough: None };
+    StyledText::new(text.to_string()).with_runs(split_tinted(vec![run], tints))
+}
+
+/// Cuts each run where a tint starts or ends, and gives the pieces inside a tint its background.
+fn split_tinted(runs: Vec<TextRun>, tints: &[(Range<usize>, Hsla)]) -> Vec<TextRun> {
+    if tints.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for run in runs {
+        let end = pos + run.len;
+        let mut cuts = vec![pos, end];
+        for (r, _) in tints {
+            for b in [r.start, r.end] {
+                if b > pos && b < end {
+                    cuts.push(b);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let bg = tints.iter().find(|(r, _)| r.start <= a && a < r.end).map(|(_, c)| *c);
+            out.push(TextRun { len: b - a, background_color: bg, ..run.clone() });
+        }
+        pos = end;
+    }
+    out
 }
 
 /// A quote: a hairline down its left edge, the text in the secondary tone.
-fn quote(t: &Theme, spans: &[Span]) -> impl IntoElement {
-    div()
-        .flex()
-        .w_full()
-        .min_w_0()
-        .gap(px(metrics::GRID))
-        .child(div().flex_none().w(px(metrics::DIVIDER)).bg(t.separator))
-        .child(div().flex_1().min_w_0().child(inline(t, spans, Tone::Quote)))
+fn quote(t: &Theme, spans: &[Span], w: &mut Walk<'_>) -> Div {
+    let (tints, any) = reply::take_sentences(t, w, &reply::sentences(&plain(spans)));
+    reply::barred(
+        t,
+        any,
+        div()
+            .flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(metrics::GRID))
+            .child(div().flex_none().w(px(metrics::DIVIDER)).bg(t.separator))
+            .child(div().flex_1().min_w_0().child(inline(t, spans, Tone::Quote, &tints))),
+    )
 }
 
 /// A table: a hairline under the header and between rows, each cell aligned as its column says.
-fn table_block(t: &Theme, tb: &Table) -> impl IntoElement {
+fn table_block(t: &Theme, tb: &Table, w: &mut Walk<'_>) -> Div {
     let row = |cells: &[Vec<Span>], tone: Tone| {
         let mut r = div().flex().w_full().min_w_0().gap(px(metrics::COLUMN)).py(px(metrics::GRID));
         for (i, cell) in cells.iter().enumerate() {
@@ -111,50 +187,52 @@ fn table_block(t: &Theme, tb: &Table) -> impl IntoElement {
                 Align::Center => c.text_center(),
                 Align::Right => c.text_right(),
             };
-            r = r.child(c.child(inline(t, cell, tone)));
+            r = r.child(c.child(inline(t, cell, tone, &[])));
         }
         r
     };
     let mut col = prose(t).flex().flex_col().w_full().min_w_0().child(row(tb.head.as_slice(), Tone::Head));
-    for r in &tb.rows {
-        col = col.child(separator(t)).child(row(r.as_slice(), Tone::Body));
+    let at = w.take(tb.rows.len());
+    for (k, r) in tb.rows.iter().enumerate() {
+        col = col.child(separator(t)).child(reply::wrap(t, w.mark(at + k), row(r.as_slice(), Tone::Body)));
     }
     col
 }
 
-fn list(t: &Theme, ordered: bool, items: &[Vec<Span>]) -> impl IntoElement {
+fn list(t: &Theme, ordered: bool, items: &[Vec<Span>], w: &mut Walk<'_>) -> Div {
+    let at = w.take(items.len());
     let mut col = div().flex().flex_col().gap(px(metrics::GRID)).w_full().min_w_0();
     for (i, item) in items.iter().enumerate() {
         let marker = if ordered { format!("{}.", i + 1) } else { "•".to_string() };
-        col = col.child(
-            div()
-                .flex()
-                .items_start()
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .justify_end()
-                        .w(px(ty::BODY.size * MARKER_CH))
-                        .pr(px(metrics::GRID))
-                        .text_color(t.secondary)
-                        .child(marker),
-                )
-                .child(div().flex_1().min_w_0().child(inline(t, item, Tone::Body))),
-        );
+        let row = div()
+            .flex()
+            .items_start()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .w(px(ty::BODY.size * MARKER_CH))
+                    .pr(px(metrics::GRID))
+                    .text_color(t.secondary)
+                    .child(marker),
+            )
+            .child(div().flex_1().min_w_0().child(inline(t, item, Tone::Body, &[])));
+        col = col.child(reply::wrap(t, w.mark(at + i), row));
     }
     col
 }
 
 /// A code block: a card with the language in tertiary small text above the code.
-fn code(t: &Theme, lang: &'static str, lines: &[&'static str]) -> impl IntoElement {
+fn code(t: &Theme, lang: &str, lines: &[&'static str], w: &mut Walk<'_>) -> Div {
+    let at = w.take(lines.len());
     let mut body = mono(t).flex().flex_col();
-    for l in lines {
-        body = body.child(div().flex_none().truncate().child(highlight(t, l)));
+    for (k, l) in lines.iter().enumerate() {
+        body = body.child(reply::wrap(t, w.mark(at + k), div().flex_none().truncate().child(highlight(t, l))));
     }
     let mut out = card(t).w_full().min_w_0().overflow_hidden().gap(px(metrics::GRID)).p(px(metrics::PAD));
     if !lang.is_empty() {
-        out = out.child(small(t).text_color(t.tertiary).child(lang));
+        out = out.child(small(t).text_color(t.tertiary).child(lang.to_string()));
     }
     out.child(body)
 }

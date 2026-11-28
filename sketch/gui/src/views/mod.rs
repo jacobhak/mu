@@ -14,6 +14,8 @@ pub mod diff;
 pub mod jobs;
 pub mod markdown;
 pub mod palette;
+pub mod pty;
+pub mod reply;
 pub mod request;
 pub mod review;
 pub mod session;
