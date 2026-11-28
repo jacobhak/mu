@@ -1,6 +1,8 @@
 # Desktop app: semantic transcript blocks
 
-Status: design only, drafted 2026-11-28. Nothing here is built yet. Read with [gui.md](gui.md) (shared crate, first milestone), [gui-wireframes.md](gui-wireframes.md) section 2 (transcript) and section 3 (requests), and [gui-decisions.md](gui-decisions.md) ("Architecture"), which this doc follows. Code references are `file:line` on this branch; a path is shortened to its file name after its first mention. `mu-front` and `Conversation` are working names.
+Status: design, drafted 2026-11-28; built in Phase 1 of [gui.md's build order](gui.md#build-order). Read with [gui.md](gui.md) (shared crate, build order), [gui-wireframes.md](gui-wireframes.md) section 2 (transcript) and section 3 (requests), and [gui-decisions.md](gui-decisions.md) ("Architecture"), which this doc follows. `mu-front` is built, and the state object is `AgentView` (`crates/mu-front/src/agent_view.rs`); where this text says `Conversation`, read `AgentView`.
+
+Code references below are `file:line` at base `5a42602`, before the mu-front refactor moved the code; read them as history. The code now lives here, and `path::symbol` is the way to find it: the reducer and `Effect` in `crates/mu-front/src/agent_view.rs`; reveal and streaming in `stream.rs`; blocks, layout and parts in `block/{mod,layout,parts}.rs`; markdown, the document events, diffs and highlighting in `text/{markdown,doc,diffview,highlight}.rs`; roles and the palette in `style.rs` and `palette.rs`; the bell policy in `bell.rs`; recent files in `recent.rs`; the terminal model in `terminal.rs`. Decided later: the TUI prints one `image N (mime, size)` line per prompt image.
 
 The transcript model lives in `mu-front`. It is width-free, holds source data rather than text, and changes only through events, requests and local inputs. The TUI and the app each lay blocks out; neither owns transcript state.
 
@@ -38,8 +40,8 @@ Notes per kind:
 - **`User`.** The prompt is markdown with links off (`blocks.rs:99`). The skill envelope is parsed out of the text (`blocks.rs:125-145`) and its body is not shown. Its images are in the block (1.4).
 - **`Woken`.** Its cause is two flags from the wake (`turn.rs:224-229`): `jobs`, finished jobs were handed to the model, and `notify`, a `mu notify` message arrived. Both may be set.
 - **`Call`.** One block per call; parallel calls keep their own blocks. A `bash` call that started a background job has `BashMeta.background` set (`crates/mu-base/src/tool.rs:47-50`). It closes as "started job" (`blocks.rs:488-491`), and its result is a `JobResult` when the job ends (`agent_view.rs:384-397`).
-- **`Pty`.** A streamed `Call` changes kind to `Pty` in place at its `ToolStart`, when its args are whole and show `pty: true`. It has the facts of `Bash` (3.1) and its raw output, which is kept unsanitised (2.2). Each UI keeps its own screen state, parsed from that output: the TUI in `panels/ptyview.rs`, the app in `alacritty_terminal`.
-- **`Todo`.** A todo call makes no `Call` block: it sets the list of the `Todo` block. The block is open for the whole session. After a resume the `Todo` event, which carries the current phases (`events.rs:618-619`), updates it. The TUI shows it in the viewport only, as the todo HUD does today, and prints nothing to scrollback for it.
+- **`Pty`.** A streamed `Call` changes kind to `Pty` in place at its `ToolStart`, when its args are whole and show `pty: true`. It has the facts of `Bash` (3.1) and its raw output, which is kept unsanitised (2.2). The screen state is mu-front's `terminal::Terminal`, parsed from that output, for both UIs.
+- **`Todo`.** A todo call makes no `Call` block: it sets the list of the `Todo` block. The block is open for the whole session. After a resume the `Todo` event, which carries the current phases (`events.rs:618-619`), updates it. The TUI keeps printing the todo card to scrollback and the HUD, as today (`crates/mu-tui/src/chat/blocks.rs`, the todo result); the block is for the app.
 - **`JobResult`.** The TUI commits a finished subagent's row only after its cost has been read (`agent_view.rs:378-383`, `:703-710`). The cost wait is therefore the same in both UIs, as a state of the open block.
 - **`Retry` and `Compaction`.** Their spinner and countdown are drawn in the viewport (`agent_view.rs:553-559`) and are not in scrollback. The block is the record of the event.
 - **Not blocks.** The turn record: `TurnStart`, `TurnMark` (`events.rs:566-569`), `TurnEnd`, `TurnFailed`. A turn's visible outcome is a `Notice` (aborted, `agent_view.rs:457-459`) or an `Error`. `TurnFailed` and `ToolSkipped` make no block, as in the TUI (`agent_view.rs:465-468`, `:467`): wireframes 2a draw a failed end and a skipped call, and the decision keeps both out of the transcript. Session state: `Status`, `ThinkingLevel`, `PermissionMode`, `Cwd`, `Queue`, `QueuePopped`, `QueuedDropped`, `Jobs` (the live job list, `agent_view.rs:372-405`), `PlanList`, `RewindPoints`, `Exit`. `ChildEntry` is not session state: it feeds a subagent's `Conversation` (5.2).
@@ -272,7 +274,7 @@ What the reducer leaves for the UI, and where each thing goes:
 | `JobsChanged`, `JobOutput` | refresh the jobs panel (`agent_view.rs:711-720`) | UI, from the `Session` change |
 | `TurnEnded { aborted }` | delivers prompts scheduled for turn end (`agent_view.rs:727-728`) | UI scheduling |
 | `Restore`, `Popped` | queued input back to the composer (`agent_view.rs:730-736`) | composer actions in the shared crate (gui.md) |
-| `Pty` | input channel and size reply of the `Pty` block's `PtyOpen` (`events.rs:605-611`); the embedded terminal today (`crates/mu-tui/src/panels/ptyview.rs`) | UI: each UI keeps its own screen state, the TUI in `ptyview.rs`, the app in `alacritty_terminal` |
+| `Pty` | input channel and size reply of the `Pty` block's `PtyOpen` (`events.rs:605-611`); the embedded terminal today (`crates/mu-tui/src/panels/ptyview.rs`) | UI: the screen state is mu-front's `terminal::Terminal`, for both UIs |
 
 ### 5.5 Catch-up, Replay and stored history
 
@@ -380,22 +382,27 @@ These are pure over events and move with the reducer. Their caps become constant
 
 ## 8. Migration
 
-Each step leaves the TUI working with its tests passing. Behaviour changes only where this doc says so: the TUI's `Answered` line (step 8, 5.3).
+The mu-front refactor is built. What remains is Phase 1 of [gui.md's build order](gui.md#build-order): the output stream becomes retained, identified, foldable blocks. Each step keeps the TUI's output unchanged unless it is marked **TUI change**.
 
-1. **Pin current output.** Add characterisation tests for `AgentView::on_event` on recorded event sequences. Include the cases the TUI drops today: `ToolSkipped`, `TurnFailed`, `ChildEntry`, and a subagent cost read. The existing tests are `agent_view.rs:759` on, `blocks.rs:893` on, `transcript.rs:298` on and `session_view.rs:46` on.
-2. **Move the `mu_tools` items to `mu-base`** (3.5). Re-export them from `mu_tools` under the old paths, so the callers compile unchanged.
-3. **Create `mu-front`,** depending on `mu-base` only. Move the pure parts: `partial_json.rs`, the markdown parse helpers (2.2, 2.3), the diff parse (3.4) and `Reveal` (section 4). The TUI calls them.
-4. **Tree.** mu-front builds the `Tree`. `text/markdown.rs` becomes the layout of it, with the rendering of 2.4 and the same output.
-5. **Reveal.** `Transcript` calls `Reveal::tick` where `advance_reveal` is called (`app/mod.rs:663`).
-6. **Typed tools.** `ToolKind`, with `from_call` and `from_result`, in mu-front. `tool_result`, `tool_live` and `tool_streaming` match on it. One tool per commit, starting with bash, then write and edit, read, grep and glob, todo, ask, chart, review, task and `Other`.
-7. **Conversation.** `Conversation::apply` with `Change` output. `AgentView::on_event` calls it and lays out `Closed` blocks. Effects stay in the TUI for what is UI-only. This is the cut-over, with no behaviour change.
-8. **Requests and bell.** The dialog queue (`pickers.rs:61-123`, and the approval and ask state) and `WokenBell` move to mu-front. `Effect` shrinks to what is UI-only. The TUI starts printing an `Answered` line for every answer (5.3); this is the only behaviour change in the step.
-9. **Client notices.** `App::notice` and `App::error` become `Conversation::local`. Replay drops them (5.6).
-10. **`session_view`.** A `Conversation` over `history_events`. Its own builder goes. This step makes the view show the live forms of 5.5, and it takes `ChildEntry` live (5.2).
-11. **Roles.** `Style` in the layout; palette in mu-front; `ContentStyle` leaves block code.
-12. **App transcript (milestone 1).** The app lays out the same blocks with GPUI, reflows them, folds them, and gives the cursor of wireframes 2c. It needs steps 3, 7 and 8, and the attach driver move that gui.md lists.
+1. Retained entries and ids.
+2. Spacing leaves the reducer.
+3. Per-block fold.
+4. Open call blocks with whole live output.
+5. Typed tools (`ToolKind`, one tool per commit).
+6. `ToolMeta` facts.
+7. Images end to end (**TUI change**: one `image N (mime, size)` line per prompt image).
+8. Answered (**TUI change**: the `answered on <host>` line).
+9. Structured notices, and client notices through `local`.
+10. Jobs.
+11. Todo block.
+12. Time-paced reveal.
+13. `[display]` settings.
+14. Roles.
+15. Prose ingest.
+16. Stored history (**TUI change** on resume).
+17. Subagent session view (**TUI change**).
 
-The configuration UI is not planned here. The settings the model reads (cut lengths, fold default, `smooth_streaming`, thinking default, bell; 6.3) are config keys that come with the Settings window (gui.md, "Order after that", step 4), not with these steps.
+The settings the model reads (cut lengths, fold default, `smooth_streaming`, thinking default; 6.3) are `[display]` keys added in step 13; the Settings window edits them in Phase 7.
 
 ## 9. Open
 

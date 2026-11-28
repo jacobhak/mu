@@ -16,7 +16,7 @@ Status: built (`sketch/gui/`), and its look is settled as it draws it at `b3da1e
 ## Decided
 
 - **GPUI from `gpui-unofficial`,** pinned exactly (`=1.30.2`, Zed's release of 2026-11-25), together with `gpui-platform-gpui-unofficial` at the same version.
-  - No `gpui-component`: it tracks Zed's git GPUI, not this republish, and the sketch needs no real input.
+  - The app (not the sketch) uses gpui-component 0.11 on gpui-pre (Phase 2 spike); the sketch keeps its pins.
 - **It lives in `sketch/gui/` in this branch, with its own Cargo workspace and lockfile.** mu's `Cargo.lock`, `deny.toml` and `scripts/ci-checks.sh` are untouched, and the root `Cargo.toml` lists `sketch/gui` under `exclude`.
 - **It runs on both platforms:** Linux first, then the Mac.
 

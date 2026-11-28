@@ -140,6 +140,15 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **Esc is named by what it does:** "Close" where nothing would change, "Cancel" where a choice or an edit is dropped, "Back" for a step inside a flow, "Not now" for offers. (S)
 - **Risky rows are preselected as the TUI preselects them** (MCP Remove…, the project servers' Trust). (S)
 
+## Assumptions
+
+Owner decisions of 2026-11-28 for the implementation plan:
+
+- **Gateway sign-in uses native steps,** with the hidden pty on the agent's host. (S)
+- **Programs the UI runs:** a GUI editor when `$VISUAL` is set, otherwise a terminal tile. (S)
+- **The transcript implements gui-blocks.md's model:** folding, images, Todo, Answered, grouping. (S)
+- **Plan review is included,** and attaching uses the palette's agent search. (S)
+
 ## Open
 
 Nothing visual is open.

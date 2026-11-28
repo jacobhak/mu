@@ -613,8 +613,8 @@ Keys are the TUI's: `select` for pickers, `wizards` `cancel` (Esc) and `editor` 
 
 #### Gateway sign-in
 
-- **Opens.** Two `/login` rows, "<provider> (omp)" and "Another provider (omp)", added only when the host is not remote (`app/keys.rs:544-552`, `app/gateway_login.rs:13-20`).
-- **Steps.** The gateway plugin names the program and its environment (`host/gateway_login.rs:49-57`). The TUI runs it on its terminal, with Ctrl-C going to it (`app/gateway_login.rs:66-77`). The app shows no terminal, and gateway sign-in uses the ChatGPT sign-in's screen and steps (the owner's decisions): the provider's name, the sign-in link opened in the browser, a waiting state, the paste field for the code or redirect URL as the fallback, then done or the error. "Another provider" opens a native picker of the gateway's providers. The app learns the steps by running the program in a hidden pty and recognising omp's prompts (the owner's decision), for every provider:
+- **Opens.** Two `/login` rows, "<provider> (omp)" and "Another provider (omp)", added for every host (`app/keys.rs:544-552`, `app/gateway_login.rs:13-20`).
+- **Steps.** The gateway plugin names the program and its environment (`host/gateway_login.rs:49-57`). Neither UI shows a terminal, and gateway sign-in uses the ChatGPT sign-in's screen and steps in both (the owner's decisions): the provider's name, the sign-in link opened in the browser, a waiting state, the paste field for the code or redirect URL as the fallback, then done or the error. "Another provider" opens a native picker of the gateway's providers. The agent's host runs the program in a hidden pty, recognises omp's prompts and pushes the steps to the client that asked (the owner's decision), for every provider:
 
   | omp prints (v19.1.1) | The screen shows |
   |---|---|
@@ -626,11 +626,11 @@ Keys are the TUI's: `select` for pickers, `wizards` `cancel` (Esc) and `editor` 
   | Another prompt ending in `: ` (`oauth-terminal.ts:183-185`), e.g. an API-key provider's key | A text field titled with the prompt, masked: in omp's login such a prompt asks for an API key (`packages/ai/src/registry/engine/api-key.ts:69-98`) |
   | `Logged in to <name>`, `Credentials saved to …`; `No credentials were stored for <name>.`; `Login failed: …` (`packages/coding-agent/src/cli/login-cli.ts:44-58`) | Done, nothing stored, or the error |
 
-  Paths in the table are in omp's source at the pinned tag. omp echoes typed keys on its terminal (`oauth-terminal.ts:183-185`); the app never shows the pty's output, so a typed key appears only as the masked field's bullets. A line the table does not match goes to the status line, so an omp change degrades the screen rather than breaking it; each omp bump checks these strings (the maintenance bot's triage). On exit the host is told, so it seals what the program wrote and drops its model cache (`host/gateway_login.rs:60-69`). The models are read again, and the notice says `/switch` lists them (`app/gateway_login.rs:38-62`). On a remote host the flow is refused with "run it there (`mu-gateway login`)" (`app/gateway_login.rs:25-27`).
-- **Keys.** In the TUI the program owns its keys. In the app, as ChatGPT sign-in: Enter submits a pasted code or URL; Esc cancels.
-- **Secrets.** The program's own; mu sends only its argv and environment. In the app, a pasted code or redirect URL is treated as in ChatGPT sign-in (§7b).
-- **Runs.** The program runs in the client's process: on the TUI's terminal, or in the app's hidden pty. `is_remote()` is true for every attached host today (`host/remote.rs:87-89`). A local agent attached over its socket does not count as remote: `is_remote()` is false for it, so it keeps these rows. Only a remote host gets none.
-- **Moves.** `LoginRow`, `LoginCommand` (`host/gateway_login.rs:13-25`) → mu-base. `run` (`app/gateway_login.rs:66-77`, signal handling) stays in the TUI. The hidden pty and the prompt table are app code; the screen is the ChatGPT one.
+  Paths in the table are in omp's source at the pinned tag. omp echoes typed keys on its terminal (`oauth-terminal.ts:183-185`); nobody sees the pty's output, so a typed key appears only as the masked field's bullets. A line the table does not match goes to the status line, so an omp change degrades the screen rather than breaking it; each omp bump checks these strings (the maintenance bot's triage). On exit the host seals what the program wrote and drops its model cache (`host/gateway_login.rs:60-69`) and pushes the result. The models are read again, and the notice says `/switch` lists them (`app/gateway_login.rs:38-62`). Works against a remote host too.
+- **Keys.** As ChatGPT sign-in, in both UIs: Enter submits a pasted code or URL; Esc cancels.
+- **Secrets.** The program's own; mu sends only its argv and environment. A pasted code or redirect URL is treated as in ChatGPT sign-in (§7b).
+- **Runs.** The program runs in a hidden pty on the agent's host, with the recogniser there; the client gets steps and sends answers and cancel as host calls. The `/login` rows show for every host, remote or not (the `is_remote()` refusals go).
+- **Moves.** `LoginRow` (`host/gateway_login.rs:13-25`) → mu-base. `LoginCommand` goes. The prompt table is in mu-front (`host/gateway_login.rs`); the screen is the ChatGPT one.
 
 #### Web search setup
 
@@ -709,7 +709,7 @@ Keys are the TUI's: `select` for pickers, `wizards` `cancel` (Esc) and `editor` 
   - Not yet set up: show the public key line and ask whether to encrypt the agent's credentials so only that key unlocks them (`src/run/unlock.rs:165-205`).
   - Locked by a key from the agent's own configuration: nothing can be done here (`src/run/unlock.rs:54-60`).
   - With the UI up, the TUI cannot ask: a notice says the state is locked (`src/run/attach.rs:369-388`). The app asks in its own dialog (gui.md, Several connections).
-- **Keys.** The passphrase is typed without echo on the terminal (`src/run/attach.rs:392-426`). The app does the same: no echo, and no masked field, since only a pasted key is masked (7b). Esc leaves the agent locked, as the TUI does when no passphrase is read (`src/run/unlock.rs:125-128`).
+- **Keys.** The passphrase is typed without echo on the terminal (`src/run/attach.rs:392-426`). The app does the same: no echo, and no masked field, since only a pasted key is masked (7b); there is no bullet display either. Esc leaves the agent locked, as the TUI does when no passphrase is read (`src/run/unlock.rs:125-128`).
 - **Secrets.** The passphrase and the key file never leave the client. The data key goes to the agent as base64 (`src/run/unlock.rs:99-162`, `host/state.rs:1-4`).
 - **Runs.** Client: the key file, unwrapping (`mu_common::sealed`), the prompt. Host: `STATE_STATUS`, `STATE_WRAPPED` (only while locked with recipients), `STATE_UNLOCK`, `STATE_INIT` (`host/state.rs:113-181`). The host refuses after five wrong keys in a minute (`host/state.rs:28-30, 128-138`). The client stops after three passphrases (`src/run/unlock.rs:14-15`). `STATE_ADD_RECIPIENT` and `STATE_REMOVE_RECIPIENT` have no TUI flow (`host/state.rs:188-200`).
 - **Moves.** `StateStatus`, `InitArgs`, `UnlockArgs`, `Recipient` and the `STATE_*` names (`host/state.rs:21-74`) → mu-base. `settle`, `unlock`, `init` and the `Calls` trait (`src/run/unlock.rs`) → mu-base, the unlock core; the root crate's import from `mu_tui::host::state` (`src/run/unlock.rs:9`) follows the move. The `Terminal` trait stays with each UI, since the TUI prompts on its terminal and the app in its panel. `mu_common::sealed` is used from mu-base.
@@ -750,12 +750,12 @@ A pasted key, masked. The notices are the TUI's; the field shows bullets only:
 │┃  ••••••••••••••••••••••••••••••▌                                    │
 ```
 
-The passphrase for a locked agent, a screen that exists only before the UI:
+The passphrase for a locked agent, in the dock's place. Nothing is echoed (7c, State key):
 
 ```
 │┃  The agent's state is locked                                        │
 │┃  passphrase for ~/.ssh/id_ed25519:                                  │
-│┃  ••••••••••••▌                                                      │
+│┃  ▌                                                                  │
 │┃  Enter unlock · Esc leaves it locked                                │
 ```
 

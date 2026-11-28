@@ -1,6 +1,6 @@
 # Desktop app: first milestone on top of mu-front
 
-Status: plan only, drafted 2026-11-27. Nothing here is built yet. [gui-plan.md](gui-plan.md) moves the TUI's code into mu-front without changing what the TUI does. This file holds the rest of what the [first milestone](gui.md#first-milestone) needs outside the app's own views: the app's side of the wire, features both UIs gain, and the host-call and behaviour changes decided for the milestone. Step numbers like 2g refer to gui-plan.md.
+Status: folded into [gui.md's build order](gui.md#build-order). Nothing here is built yet. [gui-plan.md](gui-plan.md) moves the TUI's code into mu-front without changing what the TUI does. This file holds the rest of what the [first milestone](gui.md#first-milestone) needs outside the app's own views: the app's side of the wire, features both UIs gain, and the host-call and behaviour changes decided for the milestone. Step numbers like 2g refer to gui-plan.md.
 
 Each item ships on its own. An item that changes a host call, `WireCommand` or `WireEvent` raises `WIRE` (`crates/mu-base/src/wire.rs`) and the wire row of `docs/remote-contracts.md` ("wire bump"). An item that changes what the TUI shows says so.
 
@@ -32,9 +32,9 @@ Each item ships on its own. An item that changes a host call, `WireCommand` or `
 ## The terminal
 
 - **Pty `bash` in the app (M, after 6f and 10a).** The app answers `PtyOpen` as the TUI does and shows the call as `Block::Terminal` in the transcript, drawing 10a's cell grid; the block takes keyboard focus. gui.md's v1 decline goes.
-- **Programs in an app terminal tile (M, after 10b).** The app runs `RunChild` effects (`$EDITOR` on the composer, a plan or a memory file, `/open` copies) in a pty on its own machine (`mu_base::pty`) and shows them in a terminal tile with the same model.
-- **Gateway login on the agent's host (M, wire bump, after 2c and 10a).** `GATEWAY_LOGIN` starts the gateway's login program in a pty on the agent's host instead of returning a command for the client to run. Its output comes to the client as `Pushed` values for the connection that asked, and input, resize and kill go back as host calls carrying `PtyInput`. When it exits, the host seals what it wrote (today's `GATEWAY_LOGIN_DONE`) and pushes the exit status, and the client refreshes the gateway's models. `LoginCommand`, with the environment it carried, no longer crosses the wire. The `/login` list offers the gateway's rows for a remote host too (the `is_remote` checks in `app/keys.rs` and `app/gateway_login.rs` go).
-  - **TUI change:** gateway login runs in a terminal block instead of taking over the whole terminal, and it works against a remote agent, where today it refuses.
+- **Programs the UI runs:** see [gui.md](gui.md#interactive-bash) (a GUI `$VISUAL` is launched and awaited, otherwise `$EDITOR` runs in a terminal tile).
+- **Gateway login on the agent's host (M, wire bump, after 2c and 10a).** `GATEWAY_LOGIN` starts the gateway's login program in a hidden pty on the agent's host instead of returning a command for the client to run. A recogniser turns its output into native steps (the address, a prompt with or without echo, a notice, the result), pushed to the connection that asked; answers and cancel go back as host calls. When it exits, the host seals what it wrote (today's `GATEWAY_LOGIN_DONE`) and pushes the result, and the client refreshes the gateway's models. `LoginCommand`, with the environment it carried, no longer crosses the wire. The `/login` list offers the gateway's rows for a remote host too (the `is_remote` checks in `app/keys.rs` and `app/gateway_login.rs` go).
+  - **TUI change:** gateway login shows native steps instead of taking over the whole terminal, and it works against a remote agent, where today it refuses.
 
 ## Decided
 
@@ -48,4 +48,4 @@ Each item ships on its own. An item that changes a host call, `WireCommand` or `
 - **OAuth against a remote agent:** paste the redirect; no callback forwarding.
 - **Pty `bash`:** accepted by the app, as a transcript block.
 - **Take and attach in the app:** opened natively in a tile.
-- **Gateway login:** runs on the agent's host, so it works remotely, in both UIs.
+- **Gateway login:** runs in a hidden pty on the agent's host and shows native steps, so it works remotely, in both UIs.
