@@ -34,6 +34,12 @@ pub trait Field {
     fn newline(&mut self);
     /// A secret is being typed: the field draws it as bullets.
     fn mask(&mut self, on: bool);
+    /// What the field's yank key inserts, when it keeps a kill buffer; browsing the history carries it
+    /// across.
+    fn kill(&self) -> String {
+        String::new()
+    }
+    fn set_kill(&mut self, _text: &str) {}
     /// An editing key; a field whose widget edits by itself says what it did.
     fn key(&mut self, key: &Key, multiline: bool, km: &Keymap) -> Edit;
 }
@@ -73,6 +79,14 @@ impl Field for Editor {
         self.masked = on;
     }
 
+    fn kill(&self) -> String {
+        Editor::kill(self).to_owned()
+    }
+
+    fn set_kill(&mut self, text: &str) {
+        Editor::set_kill(self, text);
+    }
+
     fn key(&mut self, key: &Key, multiline: bool, km: &Keymap) -> Edit {
         Editor::key(self, key, multiline, km)
     }
@@ -91,6 +105,7 @@ pub struct Draft {
     text: String,
     row: usize,
     col: usize,
+    kill: String,
     pastes: Vec<Paste>,
     images: Vec<(String, Image)>,
 }
@@ -616,6 +631,7 @@ impl Composer {
                     text: f.text(),
                     row: cur.row,
                     col: cur.col,
+                    kill: f.kill(),
                     pastes: std::mem::take(&mut self.pastes),
                     images: std::mem::take(&mut self.images),
                 };
@@ -639,6 +655,7 @@ impl Composer {
         } else {
             f.set(&draft.text);
             f.set_cursor(draft.row, draft.col);
+            f.set_kill(&draft.kill);
             self.pastes = draft.pastes;
             self.images = draft.images;
         }
@@ -676,6 +693,7 @@ fn image_marker_spans(text: &str) -> Vec<std::ops::Range<usize>> {
 mod tests {
     use super::super::history::{HISTORY_COMPACT_AT, count_lines, tail_lines};
     use super::*;
+    use crate::keys::Mods;
 
     fn png() -> Image {
         Image { data: "QUJD".into(), mime_type: "image/png".into() }
@@ -727,6 +745,24 @@ mod tests {
         assert!(c.history.last().unwrap().contains(&format!("{}", HISTORY_COMPACT_AT + 499)));
         assert_eq!(count_lines(&p), HISTORY_MAX, "file rewritten to the tail");
         assert_eq!(tail_lines(&p, 3).len(), 3);
+    }
+
+    #[test]
+    fn yank_after_browsing_history_gives_back_the_kill_from_before() {
+        let km = Keymap::defaults();
+        let (mut c, mut f) = (Composer::new(None), Editor::default());
+        c.push_history("older prompt");
+        c.set_text("keep this", &mut f);
+        f.set_cursor(0, 5);
+        let key = |code, mods| Key::new(code, mods);
+        c.on_key(&key(KeyCode::Char('k'), Mods::CTRL), false, &[], &mut f, &km);
+        assert_eq!(c.text(&f), "keep ");
+        c.on_key(&Key::plain(KeyCode::Up), false, &[], &mut f, &km);
+        assert_eq!(c.text(&f), "older prompt", "the history entry is on show");
+        c.on_key(&Key::plain(KeyCode::Down), false, &[], &mut f, &km);
+        assert_eq!(c.text(&f), "keep ", "the draft is back");
+        c.on_key(&key(KeyCode::Char('y'), Mods::CTRL), false, &[], &mut f, &km);
+        assert_eq!(c.text(&f), "keep this", "Ctrl-Y yanks what was killed before browsing");
     }
 
     #[test]

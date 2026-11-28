@@ -35,6 +35,15 @@ impl Default for Editor {
 }
 
 impl Editor {
+    /// What Ctrl-Y yanks.
+    pub fn kill(&self) -> &str {
+        &self.kill
+    }
+
+    pub fn set_kill(&mut self, text: &str) {
+        self.kill = text.to_owned();
+    }
+
     /// Overwrites the text and the kill buffer with zeros, then empties the editor (a secret was typed).
     pub fn wipe(&mut self) {
         for l in &mut self.lines {
