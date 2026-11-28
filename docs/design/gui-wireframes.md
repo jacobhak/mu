@@ -614,11 +614,23 @@ Keys are the TUI's: `select` for pickers, `wizards` `cancel` (Esc) and `editor` 
 #### Gateway sign-in
 
 - **Opens.** Two `/login` rows, "<provider> (omp)" and "Another provider (omp)", added only when the host is not remote (`app/keys.rs:544-552`, `app/gateway_login.rs:13-20`).
-- **Steps.** The gateway plugin names the program and its environment (`host/gateway_login.rs:49-57`). The TUI runs it on its terminal, with Ctrl-C going to it (`app/gateway_login.rs:66-77`). The app shows no terminal (the owner's decision): it runs the program in a hidden pty and shows its prompts and answers as native steps in the flow's floating panel. The program's output is shown as plain lines; each prompt gets a text field whose line is written to the pty, masked while the program has turned echo off (as a password prompt does); Esc sends Ctrl-C. On exit the host is told, so it seals what the program wrote and drops its model cache (`host/gateway_login.rs:60-69`). The models are read again, and the notice says `/switch` lists them (`app/gateway_login.rs:38-62`). On a remote host the flow is refused with "run it there (`mu-gateway login`)" (`app/gateway_login.rs:25-27`).
-- **Keys.** In the TUI the program owns its keys. In the app, Enter sends the field's line and Esc sends Ctrl-C.
-- **Secrets.** The program's own; mu sends only its argv and environment. In the app, a field typed with echo off is masked and kept out of history.
+- **Steps.** The gateway plugin names the program and its environment (`host/gateway_login.rs:49-57`). The TUI runs it on its terminal, with Ctrl-C going to it (`app/gateway_login.rs:66-77`). The app shows no terminal, and gateway sign-in uses the ChatGPT sign-in's screen and steps (the owner's decisions): the provider's name, the sign-in link opened in the browser, a waiting state, the paste field for the code or redirect URL as the fallback, then done or the error. "Another provider" opens a native picker of the gateway's providers. The app learns the steps by running the program in a hidden pty and recognising omp's prompts (the owner's decision), for every provider:
+
+  | omp prints (v19.1.1) | The screen shows |
+  |---|---|
+  | `Select a provider:`, `  N. <name>` lines, `Enter number (1-N): ` (`packages/coding-agent/src/cli/oauth-terminal.ts:103-135`) | The "Another provider" picker; the chosen row's number is written back |
+  | `Open this URL in your browser:` and the URL, maybe `Local shortcut (this machine only): …` and the provider's instructions (`oauth-terminal.ts:163-179`) | The sign-in link, opened in the browser, with the instructions; then the waiting state |
+  | Any other line, e.g. `Waiting for device authorization...` (`packages/ai/src/registry/engine/device-code.ts:74`) | The waiting state's status line |
+  | `Paste the authorization code (or full redirect URL): ` (`oauth-terminal.ts:189`) | The paste field |
+  | `Type "yes" to accept the risk and continue (yes): ` (`packages/ai/src/auth/oauth.ts:87`) | The warning with Continue and Cancel |
+  | Another prompt ending in `: ` (`oauth-terminal.ts:183-185`), e.g. an API-key provider's key | A text field titled with the prompt, masked: in omp's login such a prompt asks for an API key (`packages/ai/src/registry/engine/api-key.ts:69-98`) |
+  | `Logged in to <name>`, `Credentials saved to …`; `No credentials were stored for <name>.`; `Login failed: …` (`packages/coding-agent/src/cli/login-cli.ts:44-58`) | Done, nothing stored, or the error |
+
+  Paths in the table are in omp's source at the pinned tag. omp echoes typed keys on its terminal (`oauth-terminal.ts:183-185`); the app never shows the pty's output, so a typed key appears only as the masked field's bullets. A line the table does not match goes to the status line, so an omp change degrades the screen rather than breaking it; each omp bump checks these strings (the maintenance bot's triage). On exit the host is told, so it seals what the program wrote and drops its model cache (`host/gateway_login.rs:60-69`). The models are read again, and the notice says `/switch` lists them (`app/gateway_login.rs:38-62`). On a remote host the flow is refused with "run it there (`mu-gateway login`)" (`app/gateway_login.rs:25-27`).
+- **Keys.** In the TUI the program owns its keys. In the app, as ChatGPT sign-in: Enter submits a pasted code or URL; Esc cancels.
+- **Secrets.** The program's own; mu sends only its argv and environment. In the app, a pasted code or redirect URL is treated as in ChatGPT sign-in (§7b).
 - **Runs.** The program runs in the client's process: on the TUI's terminal, or in the app's hidden pty. `is_remote()` is true for every attached host today (`host/remote.rs:87-89`). A local agent attached over its socket does not count as remote: `is_remote()` is false for it, so it keeps these rows. Only a remote host gets none.
-- **Moves.** `LoginRow`, `LoginCommand` (`host/gateway_login.rs:13-25`) → mu-base. `run` (`app/gateway_login.rs:66-77`, signal handling) → mu-front, which needs a way to run a program. The hidden pty and its prompt steps are app code.
+- **Moves.** `LoginRow`, `LoginCommand` (`host/gateway_login.rs:13-25`) → mu-base. `run` (`app/gateway_login.rs:66-77`, signal handling) stays in the TUI. The hidden pty and the prompt table are app code; the screen is the ChatGPT one.
 
 #### Web search setup
 
