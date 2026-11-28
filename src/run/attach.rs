@@ -642,4 +642,418 @@ mod tests {
         let line = to_line(&ClientLine::Detach);
         assert!(matches!(from_line::<ClientLine>(&line), Ok(ClientLine::Detach)));
     }
+
+    use mu_base::wire::WireEvent;
+    use mu_tui::host::Answer as Call;
+    use serde_json::json;
+
+    /// Runs `f` on a current-thread runtime with a `LocalSet`, as `run` does.
+    fn local<F: std::future::Future>(f: F) -> F::Output {
+        let rt = mu_base::runtime::current_thread_runtime().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, f)
+    }
+
+    fn who() -> Who {
+        Who { host: "h".into(), client: "c".into() }
+    }
+
+    fn hello(wire: u32) -> AgentLine {
+        let host = json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"});
+        AgentLine::Hello { wire, version: "x".into(), host }
+    }
+
+    /// A link that reads the client's hello, then prints `answer` (a line of JSON) and `then`.
+    fn link(answer: &AgentLine, then: &str) -> Link {
+        Link::new(format!("read _l; printf '%s\\n' '{}'; {then}", to_line(answer)), None)
+    }
+
+    fn notice_line(text: &str) -> AgentLine {
+        AgentLine::Event(WireEvent::Event(AgentEvent::Notice(text.into())))
+    }
+
+    async fn refused(link: &Link) -> Refused {
+        let (tx, _rx) = unbounded_channel();
+        match connect(link, &tx, &who(), Join { reconnect: false, take: false }).await {
+            Err(r) => r,
+            Ok(_) => panic!("the connection was accepted"),
+        }
+    }
+
+    fn failed(r: Refused) -> String {
+        match r {
+            Refused::Failed(e) => e,
+            Refused::Busy { .. } => panic!("busy, not failed"),
+        }
+    }
+
+    async fn within<T>(f: impl std::future::Future<Output = Option<T>>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), f).await.expect("nothing arrived in time").expect("closed")
+    }
+
+    async fn notice(rx: &mut UnboundedReceiver<AgentEvent>) -> String {
+        match within(rx.recv()).await {
+            AgentEvent::Notice(t) => t,
+            _ => panic!("not a notice"),
+        }
+    }
+
+    fn drain(rx: &mut UnboundedReceiver<AgentEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.push(match e {
+                AgentEvent::Notice(t) => t,
+                AgentEvent::Error(t) => format!("error:{t}"),
+                AgentEvent::Replay(b) => format!("replay:{b}"),
+                AgentEvent::Exit => "exit".into(),
+                _ => "other".into(),
+            });
+        }
+        out
+    }
+
+    struct Rig {
+        lines: UnboundedSender<AgentLine>,
+        sent: UnboundedReceiver<ClientLine>,
+        events: UnboundedReceiver<AgentEvent>,
+        commands: UnboundedSender<Command>,
+        host: Rc<RemoteHost>,
+    }
+
+    /// A connection whose far end is the test, with `script` as the (unused) command.
+    fn rig_with(script: &str) -> (Conn, Wires, Rig) {
+        let child = Link::new(script.into(), None).process().spawn().unwrap();
+        let (lines_tx, lines) = unbounded_channel();
+        let (out, sent) = unbounded_channel();
+        let conn = Conn { child, lines, out, detached: Rc::new(Cell::new(false)), backlog: VecDeque::new() };
+        let host = RemoteHost::new(HostInfo::default());
+        let (replies_tx, replies) = unbounded_channel();
+        let (commands_tx, commands) = unbounded_channel();
+        let (events, events_rx) = unbounded_channel();
+        let wires = Wires { host: host.clone(), adapter: ClientAdapter::new(replies_tx), replies, commands, events };
+        (conn, wires, Rig { lines: lines_tx, sent, events: events_rx, commands: commands_tx, host })
+    }
+
+    fn rig() -> (Conn, Wires, Rig) {
+        rig_with("exec sleep 30")
+    }
+
+    async fn asked(
+        events: &mut UnboundedReceiver<AgentEvent>,
+    ) -> (Vec<AskQuestion>, tokio::sync::oneshot::Sender<Option<Vec<Answer>>>) {
+        loop {
+            if let AgentEvent::Ask { questions, reply } = within(events.recv()).await {
+                return (questions, reply);
+            }
+        }
+    }
+
+    fn question() -> AskQuestion {
+        AskQuestion {
+            question: "q?".into(),
+            context: None,
+            header: None,
+            options: Vec::new(),
+            multi: false,
+            recommended: None,
+            confirm: false,
+            skippable: true,
+        }
+    }
+
+    #[test]
+    fn connect_sends_the_hello_returns_the_hosts_facts_and_shows_stderr_as_notices() {
+        local(async {
+            let dir = mu_testutil::tmp();
+            let file = dir.join("hello");
+            let answer = to_line(&hello(WIRE));
+            let script = format!(
+                "read l; printf '%s' \"$l\" > '{}'; echo early >&2; printf '%s\\n' '{answer}'; echo late >&2; exec sleep 30",
+                file.display()
+            );
+            let (tx, mut notices) = unbounded_channel();
+            let join = Join { reconnect: true, take: true };
+            let Ok((_conn, info)) = connect(&Link::new(script, None), &tx, &who(), join).await else {
+                panic!("refused")
+            };
+            assert_eq!((info.home, info.cwd), (PathBuf::from("/h"), PathBuf::from("/work")));
+            let sent = from_line::<ClientLine>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let ClientLine::Hello { wire, version, reconnect, host, client, take } = sent else {
+                panic!("not a hello")
+            };
+            assert_eq!((wire, version.as_str(), reconnect, take), (WIRE, env!("MU_VERSION"), true, true));
+            assert_eq!((host.as_str(), client.as_str()), ("h", "c"));
+            assert_eq!(within(notices.recv()).await, "early", "kept while the hello was awaited, then shown");
+            assert_eq!(within(notices.recv()).await, "late");
+        });
+    }
+
+    #[test]
+    fn another_clients_session_is_refused_as_busy_with_who_and_since_when() {
+        local(async {
+            let busy = AgentLine::Busy { host: "alpha".into(), since: 42 };
+            match refused(&link(&busy, "true")).await {
+                Refused::Busy { host, since } => assert_eq!((host.as_str(), since), ("alpha", 42)),
+                Refused::Failed(e) => panic!("failed: {e}"),
+            }
+        });
+    }
+
+    #[test]
+    fn an_agents_error_a_wire_mismatch_and_other_streams_are_failures_with_their_reasons() {
+        local(async {
+            let e = failed(refused(&link(&AgentLine::Error("nope".into()), "true")).await);
+            assert_eq!(e, "nope");
+
+            let e = failed(refused(&link(&hello(WIRE + 1), "true")).await);
+            let want =
+                format!("the agent speaks wire {}, this mu wire {WIRE}: use the same mu on both sides", WIRE + 1);
+            assert_eq!(e, want);
+
+            let facts = AgentLine::Hello { wire: WIRE, version: "x".into(), host: json!(5) };
+            let e = failed(refused(&link(&facts, "true")).await);
+            assert!(e.starts_with("the agent's host facts are unreadable"), "{e}");
+
+            let push = AgentLine::Pushed { name: "a".into(), data: json!(1) };
+            let e = failed(refused(&link(&push, "true")).await);
+            assert!(e.ends_with("is not an agent's stream"), "{e}");
+        });
+    }
+
+    #[test]
+    fn a_link_that_ends_without_an_agents_answer_fails_with_its_stderr_or_a_fallback() {
+        local(async {
+            let e = failed(refused(&Link::new("read _l; echo 'no agent here' >&2; exit 3".into(), None)).await);
+            assert_eq!(e, "no agent here");
+
+            let e = failed(refused(&Link::new("read _l; echo one >&2; echo two >&2; exit 3".into(), None)).await);
+            assert_eq!(e, "one\ntwo");
+
+            for script in ["read _l; exit 0", "read _l; echo not-json"] {
+                let e = failed(refused(&Link::new(script.into(), None)).await);
+                assert_eq!(e, format!("`{script}` ended without an answer from an agent"));
+            }
+        });
+    }
+
+    #[test]
+    fn host_calls_before_the_session_match_replies_by_id_and_keep_the_rest_for_it() {
+        local(async {
+            let (mut conn, mut w, mut rig) = rig();
+            let ahead = |id| AgentLine::HostReply { id, result: Ok(json!("not yours")) };
+            rig.lines.send(AgentLine::Pushed { name: "p".into(), data: json!(2) }).unwrap();
+            rig.lines.send(ahead(5)).unwrap();
+            rig.lines.send(AgentLine::HostReply { id: u64::MAX - 1, result: Err("denied".into()) }).unwrap();
+            let mut calls = HostCalls { conn: &mut conn, next: 0 };
+            assert_eq!(calls.call("state_status", json!(null)).await, Err("denied".to_string()));
+            assert!(matches!(
+                rig.sent.recv().await,
+                Some(ClientLine::Host { id, call, .. }) if id == u64::MAX - 1 && call == "state_status"
+            ));
+            rig.lines.send(AgentLine::HostReply { id: u64::MAX - 2, result: Ok(json!("ok")) }).unwrap();
+            assert_eq!(calls.call("again", json!(1)).await, Ok(json!("ok")));
+            assert!(matches!(rig.sent.recv().await, Some(ClientLine::Host { id, .. }) if id == u64::MAX - 2));
+            assert_eq!(conn.backlog.len(), 2, "the push and the stray reply wait for the session");
+
+            let mut pushes = rig.host.pushed().unwrap();
+            rig.lines.send(AgentLine::Event(WireEvent::Detached { reason: "r".into() })).unwrap();
+            assert!(matches!(session(&mut conn, &mut w).await, End::Over));
+            assert_eq!(pushes.try_recv().map(|p| p.name).ok().as_deref(), Some("p"), "the backlog is served first");
+            assert!(conn.backlog.is_empty());
+        });
+    }
+
+    #[test]
+    fn host_calls_fail_when_the_connection_closes_either_way() {
+        local(async {
+            let (mut conn, _w, rig) = rig();
+            drop(rig.lines);
+            let e = HostCalls { conn: &mut conn, next: 0 }.call("x", json!(null)).await.unwrap_err();
+            assert_eq!(e, "the agent closed the connection");
+
+            let (mut conn, _w, rig) = self::rig();
+            drop(rig.sent);
+            let e = HostCalls { conn: &mut conn, next: 0 }.call("x", json!(null)).await.unwrap_err();
+            assert_eq!(e, "the connection to the agent is closed");
+        });
+    }
+
+    #[test]
+    fn a_session_brackets_the_catch_up_routes_the_hosts_lines_and_ends_on_detached() {
+        local(async {
+            let (mut conn, mut w, mut rig) = rig();
+            rig.host.connect(conn.out.clone());
+            let Call::Pending(call) = rig.host.call("skills", json!(1)) else { panic!("not pending") };
+            let Some(ClientLine::Host { id, .. }) = rig.sent.recv().await else { panic!("no host line") };
+            let mut tunnel = rig.host.tunnel("s").unwrap();
+            let Some(ClientLine::TunnelOpen { id: tunnel_id, .. }) = rig.sent.recv().await else { panic!("no open") };
+            let mut pushes = rig.host.pushed().unwrap();
+
+            let send = |l| rig.lines.send(l).unwrap();
+            send(notice_line("a"));
+            send(AgentLine::Event(WireEvent::Pending { ids: vec![] }));
+            send(AgentLine::Event(WireEvent::CaughtUp));
+            send(notice_line("b"));
+            send(AgentLine::HostReply { id, result: Ok(json!("r")) });
+            send(AgentLine::Pushed { name: "p".into(), data: json!(2) });
+            send(AgentLine::TunnelLine { id: tunnel_id, line: "t".into() });
+            send(AgentLine::TunnelClose { id: tunnel_id, error: Some("gone".into()) });
+            send(AgentLine::Error("oops".into()));
+            send(AgentLine::Hello { wire: WIRE, version: "x".into(), host: json!(null) });
+            send(AgentLine::Event(WireEvent::Detached { reason: "taken".into() }));
+            send(notice_line("never"));
+
+            assert!(matches!(session(&mut conn, &mut w).await, End::Over));
+            assert_eq!(
+                drain(&mut rig.events),
+                ["replay:true", "a", "replay:false", "b", "error:oops", "taken", "exit"],
+                "Replay brackets the catch-up; Detached says why, then exits"
+            );
+            assert_eq!(call.await, Ok(json!("r")));
+            assert_eq!(pushes.try_recv().map(|p| p.data).ok(), Some(json!(2)));
+            assert!(matches!(tunnel.rx.recv().await, Some(mu_tui::host::TunnelIn::Line(l)) if l == "t"));
+            assert!(matches!(tunnel.rx.recv().await, Some(mu_tui::host::TunnelIn::Closed(Some(e))) if e == "gone"));
+        });
+    }
+
+    #[test]
+    fn a_session_forwards_commands_and_answers_and_ends_when_the_ui_or_the_link_does() {
+        local(async {
+            let (mut conn, mut w, mut rig) = rig();
+            let (end, ()) = tokio::join!(session(&mut conn, &mut w), async {
+                rig.commands.send(Command::Retry).unwrap();
+                assert!(matches!(
+                    rig.sent.recv().await,
+                    Some(ClientLine::Command(WireCommand::Command(Command::Retry)))
+                ));
+                rig.lines.send(AgentLine::Event(WireEvent::Ask { id: 3, questions: vec![question()] })).unwrap();
+                assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
+                let AgentEvent::Ask { reply, .. } = within(rig.events.recv()).await else { panic!("no ask") };
+                reply.send(Some(vec![Answer::Skipped])).unwrap();
+                let Some(ClientLine::Command(WireCommand::Answer { id, answers })) = rig.sent.recv().await else {
+                    panic!("no answer line")
+                };
+                assert_eq!((id, answers.map(|a| a.len())), (3, Some(1)));
+                rig.lines.send(AgentLine::Event(WireEvent::Event(AgentEvent::Exit))).unwrap();
+            });
+            assert!(matches!(end, End::Over), "the agent's Exit ends it for good");
+            assert_eq!(drain(&mut rig.events), ["exit"]);
+
+            let (mut conn, mut w, rig) = self::rig();
+            drop(rig.commands);
+            assert!(matches!(session(&mut conn, &mut w).await, End::Over), "the UI is gone");
+
+            let (mut conn, mut w, rig) = self::rig();
+            drop(rig.lines);
+            assert!(matches!(session(&mut conn, &mut w).await, End::Lost), "the stream ended");
+
+            let (mut conn, mut w, rig) = self::rig();
+            drop(rig.sent);
+            rig.commands.send(Command::Retry).unwrap();
+            assert!(matches!(session(&mut conn, &mut w).await, End::Lost), "the writer is gone");
+        });
+    }
+
+    #[test]
+    fn what_a_command_wrote_before_it_ended_is_still_delivered_as_the_connection_is_lost() {
+        local(async {
+            let (mut conn, mut w, mut rig) = rig_with("exit 0");
+            rig.lines.send(notice_line("last words")).unwrap();
+            rig.lines.send(AgentLine::Event(WireEvent::CaughtUp)).unwrap();
+            assert!(matches!(session(&mut conn, &mut w).await, End::Lost));
+            let seen = drain(&mut rig.events);
+            assert_eq!(seen.first().map(String::as_str), Some("replay:true"));
+            assert!(seen.iter().any(|s| s == "last words"), "{seen:?}");
+        });
+    }
+
+    #[test]
+    fn drive_ends_for_good_after_a_detach_and_leaves_the_host_unconnected() {
+        local(async {
+            let (conn, w, mut rig) = rig();
+            conn.detached.set(true);
+            drop(rig.lines);
+            let (notices, _kept) = unbounded_channel();
+            let host = rig.host.clone();
+            drive(link(&AgentLine::Error("unused".into()), "true"), who(), conn, w, notices).await;
+            assert_eq!(drain(&mut rig.events), ["replay:true", "exit"]);
+            assert!(matches!(host.call("x", json!(null)), Call::Ready(Err(e)) if e.contains("not connected")));
+        });
+    }
+
+    #[test]
+    fn a_lost_connection_is_said_and_retried_with_a_doubling_pause_and_commands_wait() {
+        local(async {
+            let (conn, w, mut rig) = rig();
+            drop(rig.lines);
+            let (notices, mut kept) = unbounded_channel();
+            let command = "read _l; echo boom >&2; exit 3";
+            let driven = tokio::task::spawn_local(drive(Link::new(command.into(), None), who(), conn, w, notices));
+
+            assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
+            assert_eq!(notice(&mut rig.events).await, "connection lost; reconnecting in 1s (Ctrl-C quits)");
+            rig.commands.send(Command::Retry).unwrap();
+            assert_eq!(notice(&mut rig.events).await, "not connected: waiting to reconnect");
+            assert_eq!(within(kept.recv()).await, "boom", "the failed attempt's reason is a notice");
+            assert_eq!(notice(&mut rig.events).await, "connection lost; reconnecting in 2s (Ctrl-C quits)");
+
+            rig.commands.send(Command::Exit).unwrap();
+            assert!(matches!(within(rig.events.recv()).await, AgentEvent::Exit));
+            driven.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_busy_answer_on_reconnect_asks_and_takes_the_session_only_on_take_it_over() {
+        local(async {
+            let dir = mu_testutil::tmp();
+            let file = dir.join("hellos");
+            let busy = to_line(&AgentLine::Busy { host: "alpha".into(), since: 42 });
+            let script = format!("read l; echo \"$l\" >> '{}'; printf '%s\\n' '{busy}'", file.display());
+            let (conn, w, mut rig) = rig();
+            drop(rig.lines);
+            let (notices, _kept) = unbounded_channel();
+            let driven = tokio::task::spawn_local(drive(Link::new(script, None), who(), conn, w, notices));
+
+            let (questions, reply) = asked(&mut rig.events).await;
+            let q = &questions[0];
+            assert!(q.question.starts_with("alpha has this session since "), "{}", q.question);
+            assert!(q.question.ends_with(": take it over, or quit?"));
+            assert_eq!(q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Take it over", "Quit"]);
+            assert_eq!((q.recommended, q.confirm), (Some(1), true));
+
+            rig.commands.send(Command::Retry).unwrap();
+            assert_eq!(notice(&mut rig.events).await, "answer the question above first");
+            reply.send(Some(vec![Answer::Options(vec!["Take it over".into()])])).unwrap();
+
+            let (_, reply) = asked(&mut rig.events).await;
+            reply.send(Some(vec![Answer::Options(vec!["Quit".into()])])).unwrap();
+            assert!(matches!(within(rig.events.recv()).await, AgentEvent::Exit));
+            driven.await.unwrap();
+
+            let text = std::fs::read_to_string(&file).unwrap();
+            let hellos: Vec<_> = text.lines().map(|l| from_line::<ClientLine>(l).unwrap()).collect();
+            let flags: Vec<_> = hellos
+                .iter()
+                .map(|h| match h {
+                    ClientLine::Hello { reconnect, take, .. } => (*reconnect, *take),
+                    _ => panic!("not a hello"),
+                })
+                .collect();
+            assert_eq!(
+                flags,
+                [(true, false), (true, true)],
+                "the first reconnect leaves the session, the second takes it"
+            );
+        });
+    }
+
+    #[test]
+    fn since_is_a_time_of_day_today_and_a_date_and_time_otherwise() {
+        let now = jiff::Timestamp::now().as_second();
+        let today = since_text(now);
+        assert_eq!((today.len(), today.as_bytes()[2]), (5, b':'), "{today}");
+        let old = since_text(86_400 * 365);
+        assert_eq!((old.len(), old.as_bytes()[4]), (16, b'-'), "{old}");
+        assert_eq!(since_text(i64::MAX), "an unknown time");
+    }
 }

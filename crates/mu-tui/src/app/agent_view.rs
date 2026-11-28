@@ -1359,6 +1359,32 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pending_list_without_the_request_closes_its_dialog_through_the_wire() {
+        use mu_base::wire::{ClientAdapter, Incoming, WireEvent};
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let (out, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let adapter = ClientAdapter::new(out);
+        let feed = |app: &mut App, w: WireEvent| match adapter.incoming(w) {
+            Incoming::Event(e) => app.on_agent(e),
+            Incoming::Skip => {}
+            _ => panic!("not an event"),
+        };
+        feed(&mut app, WireEvent::Approve { id: 7, request: approval("bash", "touch a.txt") });
+        assert!(matches!(app.overlay, Some(Overlay::Approve(_))));
+
+        feed(&mut app, WireEvent::Pending { ids: vec![7] });
+        tokio::task::yield_now().await;
+        feed(&mut app, WireEvent::Event(AgentEvent::Notice("x".into())));
+        assert!(matches!(app.overlay, Some(Overlay::Approve(_))), "a request the agent still waits on stays open");
+
+        feed(&mut app, WireEvent::Pending { ids: vec![] });
+        tokio::task::yield_now().await;
+        feed(&mut app, WireEvent::Event(AgentEvent::Notice("y".into())));
+        assert!(app.overlay.is_none(), "a request the agent forgot closes its dialog");
+        assert!(sent.try_recv().is_err(), "and the agent is not told: it no longer has the request");
+    }
+
     #[test]
     fn n_then_a_note_denies_with_the_reason() {
         let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));

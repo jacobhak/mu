@@ -158,6 +158,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pushes_arrive_in_order_and_the_receiver_is_handed_out_once() {
+        let host = RemoteHost::new(HostInfo::default());
+        host.push("a".into(), json!(1));
+        let mut rx = host.pushed().expect("the first call gets the receiver");
+        assert!(host.pushed().is_none(), "later calls get nothing");
+        host.push("b".into(), json!(2));
+        host.push("c".into(), json!(3));
+        let mut got = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            got.push((p.name, p.data));
+        }
+        assert_eq!(got, [("a".into(), json!(1)), ("b".into(), json!(2)), ("c".into(), json!(3))]);
+    }
+
+    #[tokio::test]
+    async fn a_reply_for_an_unknown_call_is_dropped() {
+        let host = RemoteHost::new(HostInfo::default());
+        let (tx, mut lines) = unbounded_channel();
+        host.connect(tx);
+        let Answer::Pending(fut) = host.call("x", Value::Null) else { panic!("not pending") };
+        let Some(ClientLine::Host { id, .. }) = lines.recv().await else { panic!("no host line") };
+        host.reply(id + 1, Ok(json!("stray")));
+        host.reply(id, Ok(json!("mine")));
+        assert_eq!(fut.await, Ok(json!("mine")));
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_opens_by_a_line_carries_lines_both_ways_and_ends_once_closed() {
+        let host = RemoteHost::new(HostInfo::default());
+        assert!(matches!(host.tunnel("s1"), Err(e) if e.contains("not connected")));
+        let (tx, mut lines) = unbounded_channel();
+        host.connect(tx);
+        let mut tunnel = host.tunnel("s1").unwrap();
+        let Some(ClientLine::TunnelOpen { id, session }) = lines.recv().await else { panic!("no open line") };
+        assert_eq!(session, "s1");
+
+        tunnel.send("out".into());
+        assert!(matches!(lines.recv().await, Some(ClientLine::TunnelLine { id: i, line }) if i == id && line == "out"));
+        host.tunnel_line(id, "in".into());
+        host.tunnel_line(id + 1, "elsewhere".into());
+        assert!(matches!(tunnel.rx.recv().await, Some(TunnelIn::Line(l)) if l == "in"));
+        assert!(tunnel.rx.try_recv().is_err(), "a line for another tunnel is not delivered");
+
+        tunnel.close();
+        assert!(matches!(lines.recv().await, Some(ClientLine::TunnelClose { id: i }) if i == id));
+        host.tunnel_closed(id, None);
+        assert!(matches!(tunnel.rx.recv().await, Some(TunnelIn::Closed(None))));
+        assert!(tunnel.rx.recv().await.is_none(), "the tunnel is forgotten after it closes");
+        host.tunnel_line(id, "late".into());
+    }
+
+    #[tokio::test]
+    async fn tunnel_ids_and_call_ids_do_not_collide() {
+        let host = RemoteHost::new(HostInfo::default());
+        let (tx, mut lines) = unbounded_channel();
+        host.connect(tx);
+        let _tunnel = host.tunnel("s").unwrap();
+        let _call = host.call("x", Value::Null);
+        let Some(ClientLine::TunnelOpen { id: a, .. }) = lines.recv().await else { panic!("no open line") };
+        let Some(ClientLine::Host { id: b, .. }) = lines.recv().await else { panic!("no host line") };
+        assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_closes_its_tunnels_with_the_reason() {
+        let host = RemoteHost::new(HostInfo::default());
+        let (tx, _lines) = unbounded_channel();
+        host.connect(tx);
+        let mut tunnel = host.tunnel("s1").unwrap();
+        host.disconnect();
+        assert!(matches!(tunnel.rx.recv().await, Some(TunnelIn::Closed(Some(e))) if e == LOST));
+        assert!(tunnel.rx.recv().await.is_none());
+        assert!(host.tunnel("s1").is_err(), "no tunnel opens until the next connect");
+    }
+
+    #[tokio::test]
+    async fn a_send_that_fails_leaves_no_call_or_tunnel_behind() {
+        let host = RemoteHost::new(HostInfo::default());
+        let (tx, lines) = unbounded_channel();
+        host.connect(tx);
+        drop(lines);
+        assert!(matches!(host.tunnel("s"), Err(e) if e == LOST));
+        assert!(matches!(host.call("x", Value::Null), Answer::Ready(Err(e)) if e == LOST));
+        assert!(host.tunnels.borrow().is_empty() && host.waiting.borrow().is_empty());
+    }
+
+    #[tokio::test]
     async fn detach_is_a_line_of_its_own() {
         let host = RemoteHost::new(HostInfo::default());
         let (tx, mut lines) = unbounded_channel();
