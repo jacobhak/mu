@@ -2,6 +2,7 @@
 //! reply types (plain serde data). The handlers live with the host that answers.
 
 pub mod complete;
+pub mod completion;
 pub mod cwd;
 pub mod files;
 pub mod gateway_login;
