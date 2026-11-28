@@ -7,25 +7,26 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Div};
 
 const LINK: &str = "https://auth.openai.com/oauth/authorize?client_id=app_mu&state=7Hc2";
+const MCP_LINK: &str = "https://mcp.linear.app/authorize?client_id=mu&state=4Kp9";
 
 /// The link, opened in the browser, with the paste field as the fallback while the sign-in waits.
 pub fn link_step(c: &ViewCtx) -> AnyElement {
-    link_panel(c, "Sign in with ChatGPT", "signing in with ChatGPT…")
+    link_panel(c, "Sign in with ChatGPT", "signing in with ChatGPT…", LINK)
 }
 
 /// MCP OAuth's sign-in: the same screen, for the server the flow is for.
 pub fn mcp_link(c: &ViewCtx) -> AnyElement {
-    link_panel(c, "Log in to mcp:linear", "waiting for the browser to finish signing in…")
+    link_panel(c, "Log in to mcp:linear", "waiting for the browser to finish signing in…", MCP_LINK)
 }
 
-fn link_panel(c: &ViewCtx, title: &'static str, waiting: &'static str) -> AnyElement {
+fn link_panel(c: &ViewCtx, title: &'static str, waiting: &'static str, url: &'static str) -> AnyElement {
     let t = c.t;
     panel(
         c,
         title,
         body()
             .child(note(t, "A browser should open to sign in. If it does not, open this link:"))
-            .child(link(t, LINK))
+            .child(link(t, url))
             .child(status(t, Icon::Loader, t.accent, waiting))
             .child(note(
                 t,
