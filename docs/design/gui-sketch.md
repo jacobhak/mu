@@ -132,7 +132,7 @@ The owner's rule: every piece of UI is sketched before implementation starts. Th
 - **Models:** the roles editor (model, thinking, fallbacks, description, custom roles), model sets, the omp/pi import offer.
 - **Theme** picker with live preview.
 - **MCP:** the server list and a server's actions with the remove confirmation; the add wizard (source, presets, parameters, env, headers, user or project file, name, summary, confirm); import; project trust.
-- **Memory:** the picker, history with a commit's diff and revert, the in-app editor view, and "open in external editor" with its waiting state.
+- **Memory:** the picker, history with a commit's diff and revert, the in-app editor view (in a tile), and "open in external editor" with its waiting state.
 - **State key:** the passphrase panel at attach (tries left, the host's refusal, Esc leaves it locked) and the set-up offer.
 - **Startup offers:** import and trust, once per app start per host.
 - **The Settings window** (7f): the toolbar of panes, the host picker, and each pane: Accounts, Models, Web search, MCP servers, Memory, Appearance, Transcript (cut lengths, fold default, smooth reveal, thinking default), Notifications, Keys (a binding editor, the largest new screen), Status levels.
@@ -156,26 +156,43 @@ The owner's rule: every piece of UI is sketched before implementation starts. Th
 
 ### Shell, views and composer (designed: wireframes 1, 4, 5, 6)
 
-- **The plan and files views** (only session, agent list, jobs and review exist).
-- **A bar holding several views,** stacked or tabbed.
+- **The plan and files views** (only session, agent list, jobs and review exist): the plan view shows the current plan document; the files view, the touched and mentioned files over an outline of the working directory.
+- **A bar holding several views,** stacked or tabbed, set per bar.
 - **Tab rename, saving a layout and switching layouts,** and the "open a view" picker (`C-x v`).
 - **The agent list's actions:** sending a message (`n`), terminate with its confirmation (`S`), take (`t`), and search (`/`).
 - **The jobs view's actions:** cancel and cancel all with confirmation, showing and applying a result, forwarding ports.
 - **The composer:** grown to fill its tile (Ctrl+G), "editing in …" while an external editor has the prompt, a masked field, the reply picker's quote arriving, and a dropped file's path.
 
-### Not designed yet
+### App and sessions (designed: [gui-decisions.md](gui-decisions.md), "App, windows and quitting" and "Sessions")
 
-These need design with the owner before they can be sketched.
+- **The macOS menu bar:** App, File, Edit, View, Session, Window, Help, every action in a menu; on Linux, a menu button in the tab bar with the same menus.
+- **No tray.** Quit (Cmd+Q) ends the app; the quit alert (Cancel, Leave Running, Stop Agents and Quit) when an agent to be stopped is busy; closing the last window keeps the app on macOS and quits on Linux.
+- **OS notifications,** session first: title the session, subtitle the host, body the event.
+- **Taking control,** asked in the dock; the observer mark in the tile header and the composer's placeholder.
+- **The session tile's `⋯` menu:** Rename…, Fork, Detach and Close Tile, Stop Agent….
+- **The first window:** the agent list in the left bar and one new session tile.
+- **Empty states** show nothing; **waiting and failure states** (attaching and catching up, disconnected or reconnecting, exited, detached, `Busy`, locked) sit in the dock's place.
+- **Pickers and outputs:** `/resume`, `/plans`, `/rewind`, `/copy` and `/open` in the palette; `/hotkeys` opens Settings → Keys; bare `/agents` and `/remote` focus the agent list; `/fork` switches the tile to the copy; bare `/upload` opens the file chooser. `/session`, `/skills`, `/plugins`, `/schedule` and `/cd` print notices, as in the TUI.
 
-- **The macOS menu bar** (App, File, Edit, View, Window, Help: which actions go where) and its Linux counterpart.
-- **The tray or menu bar item** and its menu, including Quit, which stops the app's agents (gui.md, Process model).
-- **The quit confirmation** when an agent to be stopped is busy (gui.md, Process model).
-- **OS notifications:** what each `[notify]` event's notification says.
-- **Taking control** of a session another connection controls ("take control from <host>?", gui.md, Several connections).
-- **The session tile's header menu** (`⋯`): what it holds.
-- **What a new window shows the first time** (wireframes 1, Open).
-- **Empty, waiting and failure states:** no agents yet; a new session before its first prompt; attaching and catching up; a remote host disconnected or reconnecting; an agent that exited, detached, or answered `Busy`; a locked agent's notice.
-- **Session pickers and outputs the TUI has that no section covers:** the session picker (`/resume`, `Overlay::Session`), plans (`/plans`, `Overlay::Plans`), rewind (`/rewind`, `Overlay::Rewind`), copy (`/copy`, `Overlay::Copy`), open (`/open`, `Overlay::Open`) (`crates/mu-tui/src/widgets/overlay.rs:156-185`), and what the app shows for `/session`, `/skills`, `/plugins`, `/hotkeys`, `/remote`, `/schedule`, `/agents`, `/upload`, `/fork` and `/cd` (`crates/mu-tui/src/app/commands.rs:156-217`).
+### Engineering defaults for the rest (accepted by the owner)
+
+1. Text fields are the HIG rounded field: `fill`, control height and radius, the focus ring while typing; a masked one shows bullets.
+2. Multi-answer options get checkboxes, and Settings toggles are switches, both at AppKit's regular size read on the Mac (checkbox 16, `NSSwitch` 54 × 24).
+3. The `⋯` menu, the chip pickers and the Linux menu button use the `/` menu's popover, with a checkmark on the current item and shortcuts trailing.
+4. Alerts are GPUI's native prompt (an `NSAlert` on macOS).
+5. The macOS menu bar is real (GPUI's `set_menus`).
+6. Notifications are drawn as mock banners in the sketch, worded "Approve <tool>: <summary>", "Question: …", "Plan ready for review", "Finished in 4m 12s · $0.41", "Failed: <first error line>", "Job <name> finished", "State locked: unlock to continue".
+7. The cursor's tint is AppKit's `selectedTextBackgroundColor` (the accent's hue at AppKit's saturation and lightness: 100 % / 85 % light, 38 % / 40 % dark, read on the Mac), and marks use its unemphasized form (the existing `selection_unfocused` step); the mark bar is the accent at the focus ring's width.
+8. Thumbnails fit a 64-pt box.
+9. Dock-place states and taking control use the dock card: icon, one line, buttons.
+10. A request queue shows "1 of 3" trailing in the dock's top line.
+11. The approval's pattern (`e`), notes (Tab) and free answers are text fields in the dock, in place of or under the rows.
+12. Settings is a real second window (Cmd+,): a HIG toolbar of icon and label panes (Lucide `user-round`, `cpu`, `globe`, `plug`, `notebook-pen`, `palette`, `scroll-text`, `bell`, `keyboard`, `gauge`), and the host picker a pop-up button at the top of the panes that store data on a host.
+13. The Keys pane is a searchable table (Action, Context, Binding); editing a binding records keys, with Reset to Default.
+14. The `Pty` block is the bash card with the terminal's screen as its body, the ring on the card while it has the keys.
+15. The plan view and the memory editor have a header like the review view's; the files view is the recent list (read, edited, mentioned icons) over an outline of the working directory.
+16. Tab rename edits the tab in place; saving a layout, switching layouts and opening a view use the palette.
+17. The grown composer fills its tile; "Editing in TextEdit…" shows with a spinner and Cancel.
 
 ## Open
 

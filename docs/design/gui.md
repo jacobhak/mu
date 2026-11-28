@@ -19,11 +19,11 @@ A native desktop app for mu, with no web engine or runtime. It is a cockpit for 
 
 ## Process model
 
-- **The app stays running.** Cmd+Q and closing the window close the window only; the app stays in the menu bar or tray, sessions continue and notifications still fire.
+- **The app has no tray or menu bar item** (the owner's decision). On macOS, closing the last window leaves the app running in the Dock, so sessions continue and notifications still fire; on Linux, closing the last window quits the app.
 - **Each local session is an ordinary `mu agent`.** The app starts it with `mu agent --detach`, remembers that it started it, and attaches over the wire: the same code path as a remote session.
   - Such an agent is indistinguishable from any other: `mu agent list` shows it, the TUI can attach to it, and `mu agent stop` stops it.
   - A crash in the renderer does not take agents down, and a relaunched app attaches to them again.
-- **The tray menu's Quit** (and logout or an app update) ends the app itself. It stops the agents the app started, except those another UI controls or attends. When an agent it would stop is busy (a turn running, or a request waiting on you), it asks first.
+- **Quit** (Cmd+Q, the App menu, closing the last window on Linux, logout or an app update) ends the app itself. It stops the agents the app started, except those another UI controls or attends. When an agent it would stop is busy (a turn running, or a request waiting on you), an alert asks first: Cancel, Leave Running, or Stop Agents and Quit (the owner's decision).
 - **Idle timeout.** A new agent setting (working name `[agent] idle_stop`, off by default): an agent with no turn running, no pending request and no connection for that long saves and exits. It resumes like any session. This also applies to remote agents.
 - **One app and agent version.** The app and its agents must be the same mu release, as with `mu --attach`.
 
@@ -141,7 +141,7 @@ It has no agent list, observers, remote agents or setup flows yet; keys and mode
 2. The cockpit:
    - the agent list (local records and session sources);
    - badges, notifications and the `[notify]` section;
-   - Quit from the tray stops the app's agents;
+   - Quit stops the app's agents;
    - the idle timeout.
 3. Sidebar/tabs and splits; attaching to remote agents through session sources.
 4. The embedded terminal; setup flows and the Settings window ([wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft)); actionable notifications with a signed bundle; the multiplexing contract.

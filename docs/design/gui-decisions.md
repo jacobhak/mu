@@ -94,6 +94,45 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **Both UIs show the answered line for every answer,** the TUI included. (S)
 - **The TUI keeps the todo list in its HUD only,** as today. (S)
 
+### App, windows and quitting
+- **No tray or menu bar item.** "cut the tray" (S)
+- **Cmd+Q (the App menu's Quit) ends the app,** as the tray's Quit was to: it stops the agents the app started, asking first when one is busy. This replaces gui.md's "Cmd+Q closes the window only". (S)
+- **Closing the last window:** on macOS the app keeps running (Dock); on Linux it quits. (S)
+- **The quit alert offers three buttons:** Cancel, Leave Running (and quit), Stop Agents and Quit. (S)
+- **The macOS menu bar is the HIG set plus a Session menu:** App, File, Edit, View, Session, Window, Help; every action is in a menu. (S)
+- **On Linux, a menu button in the tab bar** opens the same menus. (S)
+- **Notifications lead with the session:** title the session's title, subtitle its host (Linux: in the body), body what happened. (S)
+- **The first window** shows the agent list in the left bar and one new session tile. (S)
+
+### Sessions
+- **Taking control is asked in the dock,** above the composer that holds the typed text, with Cancel and Take Control. (S)
+- **A session another connection controls is marked in both the tile header and the composer's placeholder.** (S)
+- **The session tile's `⋯` menu holds:** Rename…, Fork, Detach and Close Tile, Stop Agent…. (S)
+- **Empty states show nothing:** an empty agent list and a new session's empty transcript have no text or buttons; only the composer's placeholder. (S)
+- **Waiting and failure states sit in the dock's place** (attaching and catching up, disconnected or reconnecting, exited, detached, `Busy`, locked). (S)
+- **`/resume`, `/plans`, `/rewind`, `/copy` and `/open` open in the palette,** narrowed to their list. (S)
+- **`/hotkeys` opens Settings → Keys.** (S)
+- **Bare `/agents` and `/remote` focus the agent list.** (S)
+- **`/fork` switches the tile to the copy,** as the TUI does. (S)
+- **Bare `/upload` opens the OS file chooser.** (S)
+
+### Transcript, cursor and folding
+- **A foldable block shows a leading chevron** in place of its icon while the pointer or the transcript cursor is on it. (S)
+- **Images are thumbnails** with their label and size; clicking opens the full picture. (S)
+- **The transcript cursor is drawn like selected text,** with marks in a quieter tint and a thin accent bar in the margin. (S)
+
+### Controls and panels
+- **Confirmations are HIG alerts.** (S)
+- **Forms are grouped forms** (macOS System Settings style). (S)
+- **The setup panel is as wide as the palette and as tall as its content,** up to the jump panel's height. (S)
+- **The theme picker has no scrim,** so the preview is true. (S)
+- **A bar that holds several views is set per bar to stacked or tabbed.** (S)
+- **The plan view shows the current plan document.** (S)
+- **The files view shows both** the touched and mentioned files and an outline of the working directory. (S)
+- **The memory editor opens in a tile.** (S)
+- **The agent list's `n` opens a text field under the row.** (S)
+- **The engineering defaults for sketching the rest are accepted** as listed in [gui-sketch.md, Not sketched yet](gui-sketch.md#not-sketched-yet). (S)
+
 ## Open
 
 Nothing visual is open.
