@@ -4,7 +4,7 @@
 use super::*;
 use crate::golden;
 
-const ROLES: [(Role, &str); ROLE_COUNT] = [
+const ROLES: [(Role, &str); Role::COUNT] = [
     (Role::Strong, "strong"),
     (Role::Muted, "muted"),
     (Role::Faint, "faint"),

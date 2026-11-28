@@ -1,245 +1,15 @@
 //! Semantic colour roles derived from a palette: the terminal's own (OSC probe) or an omarchy-style `colors.toml`.
-use crate::term::probe::{self, Answers, Rgb};
+use crate::term::probe;
 use crossterm::style::{Attribute, Color, ContentStyle};
 use mu_base::config::{Cards, MuTheme};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use mu_front::palette::{PALETTES, Paint, Paints, Palette, omarchy_file, user_theme};
 use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
-const PALETTES: &[(&str, &str)] = &[
-    ("catppuccin", include_str!("palettes/catppuccin.toml")),
-    ("catppuccin-latte", include_str!("palettes/catppuccin-latte.toml")),
-    ("ethereal", include_str!("palettes/ethereal.toml")),
-    ("everforest", include_str!("palettes/everforest.toml")),
-    ("flexoki-light", include_str!("palettes/flexoki-light.toml")),
-    ("gruvbox", include_str!("palettes/gruvbox.toml")),
-    ("hackerman", include_str!("palettes/hackerman.toml")),
-    ("jade-horse", include_str!("palettes/jade-horse.toml")),
-    ("kanagawa", include_str!("palettes/kanagawa.toml")),
-    ("last-horizon", include_str!("palettes/last-horizon.toml")),
-    ("lumon", include_str!("palettes/lumon.toml")),
-    ("lupine", include_str!("palettes/lupine.toml")),
-    ("matte-black", include_str!("palettes/matte-black.toml")),
-    ("miasma", include_str!("palettes/miasma.toml")),
-    ("nord", include_str!("palettes/nord.toml")),
-    ("retro-82", include_str!("palettes/retro-82.toml")),
-    ("ristretto", include_str!("palettes/ristretto.toml")),
-    ("rose-pine", include_str!("palettes/rose-pine.toml")),
-    ("solitude", include_str!("palettes/solitude.toml")),
-    ("starship", include_str!("palettes/starship.toml")),
-    ("tokyo-night", include_str!("palettes/tokyo-night.toml")),
-    ("vantablack", include_str!("palettes/vantablack.toml")),
-    ("white", include_str!("palettes/white.toml")),
-];
-
 pub use mu_front::style::Role;
 
-const ROLE_COUNT: usize = Role::COUNT;
-
-#[derive(Clone, Copy)]
-enum Fb {
-    Slot(u8),
-    Dim,
-    None,
-}
-
-#[derive(Clone, Copy)]
-enum Def {
-    Key(&'static str, Fb),
-    Mix(&'static str, &'static str, u8, Fb),
-}
-
-use Def::{Key, Mix};
-use Fb::{Dim, None as No, Slot};
-
-/// Indexed by `Role as usize`. `"accent"` is the configured accent, not a palette key.
-const DEFS: [Def; ROLE_COUNT] = [
-    Key("bright_foreground", Slot(15)),
-    Mix("foreground", "background", 35, Dim),
-    Key("dark_foreground", Slot(8)),
-    Key("dark_foreground", Slot(8)),
-    Mix("background", "foreground", 22, Slot(8)),
-    Mix("background", "foreground", 13, Slot(8)),
-    Key("dark_background", No),
-    Key("selection", Slot(8)),
-    Key("accent", Slot(4)),
-    Mix("background", "accent", 55, Slot(4)),
-    Key("green", Slot(2)),
-    Key("yellow", Slot(3)),
-    Key("red", Slot(1)),
-    Mix("background", "red", 55, Slot(1)),
-    Mix("cyan", "bright_foreground", 40, Slot(6)),
-    Key("magenta", Slot(5)),
-    Key("magenta", Slot(5)),
-    Key("blue", Slot(4)),
-    Key("green", Slot(2)),
-    Key("orange", Slot(11)),
-    Key("bright_cyan", Slot(14)),
-    Key("dark_foreground", Slot(8)),
-    Mix("foreground", "background", 20, No),
-];
-
-/// Palette keys the terminal answers by slot. `muted` (slot 8) is read but not emitted by slot:
-/// many terminal themes make it too dark for text, so `dark_foreground` is derived instead.
-const SLOTS: &[(&str, u8)] = &[
-    ("red", 1),
-    ("green", 2),
-    ("yellow", 3),
-    ("blue", 4),
-    ("magenta", 5),
-    ("cyan", 6),
-    ("foreground", 7),
-    ("muted", 8),
-    ("bright_red", 9),
-    ("bright_green", 10),
-    ("bright_yellow", 11),
-    ("bright_blue", 12),
-    ("bright_magenta", 13),
-    ("bright_cyan", 14),
-    ("bright_foreground", 15),
-    ("orange", 11),
-    ("accent", 4),
-];
-
-/// Text below this contrast with the background is hard to read; `dark_foreground` is lifted to it.
-const FAINT_MIN_CONTRAST: f64 = 2.4;
-
-fn slot_of(key: &str) -> Option<u8> {
-    SLOTS.iter().find(|(k, _)| *k == key).map(|(_, n)| *n)
-}
-
-pub struct Palette {
-    rgb: HashMap<String, Rgb>,
-    by_slot: bool,
-}
-
-fn parse_hex(s: &str) -> Option<Rgb> {
-    let h = s.strip_prefix('#')?;
-    if h.len() != 6 || !h.is_ascii() {
-        return None;
-    }
-    let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
-    Some((p(0)?, p(2)?, p(4)?))
-}
-
-impl Palette {
-    pub fn from_toml(text: &str) -> Result<Self, String> {
-        let t: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
-        let mut rgb: HashMap<String, Rgb> = HashMap::new();
-        for (k, v) in &t {
-            if let Some(c) = v.as_str().and_then(parse_hex) {
-                rgb.insert(k.clone(), c);
-            }
-        }
-        for (to, from) in [
-            ("muted", "dark_foreground"),
-            ("dark_foreground", "muted"),
-            ("bright_foreground", "foreground"),
-            ("selection", "selection_background"),
-            ("orange", "yellow"),
-        ] {
-            if !rgb.contains_key(to)
-                && let Some(c) = rgb.get(from).copied()
-            {
-                rgb.insert(to.into(), c);
-            }
-        }
-        for k in ["background", "foreground"] {
-            if !rgb.contains_key(k) {
-                return Err(format!("missing {k}"));
-            }
-        }
-        Ok(Self { rgb, by_slot: false }.completed())
-    }
-
-    pub fn from_answers(a: &Answers) -> Self {
-        let mut rgb = HashMap::new();
-        let mut put = |k: &str, v: Option<Rgb>| {
-            if let Some(c) = v {
-                rgb.insert(k.to_string(), c);
-            }
-        };
-        put("foreground", a.fg);
-        put("background", a.bg);
-        put("selection", a.selection);
-        put("dark_foreground", a.slots[8]);
-        for (k, n) in SLOTS {
-            if *k != "foreground" && *k != "accent" {
-                put(k, a.slots[*n as usize]);
-            }
-        }
-        Self { rgb, by_slot: true }.completed()
-    }
-
-    /// Fills what the theme needs and the source may lack: a recessed `dark_background` (darker on
-    /// dark themes, a step toward the text on light ones) and a `dark_foreground` that is legible.
-    fn completed(mut self) -> Self {
-        let (Some(bg), Some(fg)) = (self.rgb.get("background").copied(), self.rgb.get("foreground").copied()) else {
-            return self;
-        };
-        let dark = luminance(bg) < luminance(fg);
-        self.rgb
-            .entry("dark_background".into())
-            .or_insert_with(|| if dark { mix(bg, (0, 0, 0), 22) } else { mix(bg, fg, 6) });
-        let lifted = mix(fg, bg, 55);
-        let faint = self.rgb.get("dark_foreground").copied();
-        if faint.is_none_or(|c| contrast(c, bg) < FAINT_MIN_CONTRAST && contrast(lifted, bg) > contrast(c, bg)) {
-            self.rgb.insert("dark_foreground".into(), lifted);
-        }
-        self
-    }
-}
-
-/// WCAG relative luminance.
-fn luminance((r, g, b): Rgb) -> f64 {
-    let lin = |c: u8| {
-        let c = c as f64 / 255.0;
-        if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
-}
-
-fn contrast(a: Rgb, b: Rgb) -> f64 {
-    let (x, y) = (luminance(a), luminance(b));
-    (x.max(y) + 0.05) / (x.min(y) + 0.05)
-}
-
-fn omarchy_file() -> PathBuf {
-    mu_common::paths::home().join(".local/state/omarchy/current/theme/colors.toml")
-}
-
-/// The theme file `name` names: the profile's own, else the shared one (which need not exist).
-fn user_theme(name: &str) -> PathBuf {
-    let dirs = mu_common::paths::theme_dirs();
-    let file = |d: &PathBuf| d.join(format!("{name}.toml"));
-    dirs.iter().map(file).find(|p| p.exists()).unwrap_or_else(|| file(&dirs[dirs.len() - 1]))
-}
-
 fn load_palette(source: &str) -> Result<Palette, String> {
-    let err = |e: String| format!("theme: {source}: {e}");
-    let file = |p: &std::path::Path| -> Result<Palette, String> {
-        let text = std::fs::read_to_string(p).map_err(|e| err(format!("{}: {e}", p.display())))?;
-        Palette::from_toml(&text).map_err(err)
-    };
-    if source == "terminal" {
-        return Ok(Palette::from_answers(&probe::query(Duration::from_millis(1000))));
-    }
-    if source == "omarchy" {
-        return file(&omarchy_file());
-    }
-    if source.contains('/') || source.ends_with(".toml") {
-        let p = mu_common::paths::expand_tilde(source, &mu_common::paths::home()).unwrap_or_else(|| source.into());
-        return file(&p);
-    }
-    let user = user_theme(source);
-    if user.exists() {
-        return file(&user);
-    }
-    match PALETTES.iter().find(|(k, _)| *k == source) {
-        Some((_, text)) => Palette::from_toml(text).map_err(err),
-        None => Err(err("unknown palette".into())),
-    }
+    mu_front::palette::load_palette(source, || probe::query(Duration::from_millis(1000)))
 }
 
 /// Where a theme in the picker comes from.
@@ -264,7 +34,7 @@ pub struct Entry {
 }
 
 fn is_dark(p: &Palette) -> Option<bool> {
-    Some(luminance(*p.rgb.get("background")?) < luminance(*p.rgb.get("foreground")?))
+    p.is_dark()
 }
 
 /// The themes a user can pick: bundled and `~/.mu/themes/*.toml` (and the profile's own `themes/`) by name (a
@@ -313,8 +83,7 @@ pub fn truecolor_terminal() -> bool {
 }
 
 pub struct Theme {
-    colors: [Option<Color>; ROLE_COUNT],
-    dim: [bool; ROLE_COUNT],
+    paints: Paints,
     cards: Cards,
 }
 
@@ -346,8 +115,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn bundled_default() -> Palette {
-    Palette::from_toml(PALETTES.iter().find(|(k, _)| *k == "tokyo-night").map_or("", |p| p.1))
-        .unwrap_or(Palette { rgb: HashMap::new(), by_slot: false })
+    Palette::bundled_default()
 }
 
 /// The active theme; bundled tokyo-night, truecolor, outline cards before `init` (tests only).
@@ -436,91 +204,22 @@ pub fn switch(source: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn mix(a: Rgb, b: Rgb, p: u8) -> Rgb {
-    let m = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * p as f64 / 100.0).round().clamp(0.0, 255.0) as u8;
-    (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
-}
-
-struct Accent {
-    key: Option<String>,
-    rgb: Option<Rgb>,
-    slot: u8,
+fn color_of(p: Paint) -> Color {
+    match p {
+        Paint::Rgb(r, g, b) => Color::Rgb { r, g, b },
+        Paint::Ansi(n) => Color::AnsiValue(n),
+    }
 }
 
 impl Theme {
     pub fn build(pal: &Palette, accent: Option<&str>, truecolor: bool, cards: Cards) -> (Self, Vec<String>) {
-        let mut warnings = vec![];
-        let known = |k: &str| pal.rgb.contains_key(k) || slot_of(k).is_some();
-        let default_key = if !pal.by_slot && pal.rgb.contains_key("accent") { "accent" } else { "blue" };
-        let acc = match accent {
-            Some(v) => match parse_hex(v) {
-                Some(c) => Accent { key: None, rgb: Some(c), slot: 4 },
-                None if known(v) => Accent { key: Some(v.into()), rgb: None, slot: slot_of(v).unwrap_or(4) },
-                None => {
-                    warnings.push(format!("theme: accent {v} is not a palette key or #rrggbb"));
-                    Accent { key: Some(default_key.into()), rgb: None, slot: slot_of(default_key).unwrap_or(4) }
-                }
-            },
-            None => Accent { key: Some(default_key.into()), rgb: None, slot: slot_of(default_key).unwrap_or(4) },
-        };
-        let lookup = |k: &str| -> Option<Rgb> {
-            if k == "accent" {
-                return acc.rgb.or_else(|| {
-                    let key = acc.key.as_deref()?;
-                    pal.rgb
-                        .get(key)
-                        .copied()
-                        .or_else(|| if key == "accent" { pal.rgb.get("blue").copied() } else { None })
-                });
-            }
-            pal.rgb.get(k).copied()
-        };
-        let mut colors = [None; ROLE_COUNT];
-        let mut dim = [false; ROLE_COUNT];
-        for (i, def) in DEFS.iter().enumerate() {
-            let fb = |f: Fb, accent_slot: bool| match f {
-                Slot(n) => Some(Color::AnsiValue(if accent_slot { acc.slot } else { n })),
-                _ => None,
-            };
-            let is_accent = matches!(def, Key("accent", _) | Mix(_, "accent", _, _));
-            let (fallback, c) = match *def {
-                Key(k, f) => {
-                    let slot = if k == "accent" { acc.key.as_deref().and_then(slot_of) } else { slot_of(k) };
-                    let c = if !truecolor {
-                        None
-                    } else {
-                        match (pal.by_slot, slot) {
-                            (true, Some(n)) => Some(Color::AnsiValue(n)),
-                            _ => lookup(k).map(|(r, g, b)| Color::Rgb { r, g, b }),
-                        }
-                    };
-                    (f, c)
-                }
-                Mix(a, b, p, f) => {
-                    let c = if !truecolor {
-                        None
-                    } else {
-                        match (lookup(a), lookup(b)) {
-                            (Some(x), Some(y)) => {
-                                let (r, g, b) = mix(x, y, p);
-                                Some(Color::Rgb { r, g, b })
-                            }
-                            _ => None,
-                        }
-                    };
-                    (f, c)
-                }
-            };
-            let used_fallback = c.is_none();
-            colors[i] = c.or_else(|| fb(fallback, is_accent));
-            dim[i] = used_fallback && matches!(fallback, Dim);
-        }
-        (Self { colors, dim, cards }, warnings)
+        let (paints, warnings) = Paints::build(pal, accent, truecolor);
+        (Self { paints, cards }, warnings)
     }
 
     /// `None` means the terminal default.
     pub fn color(&self, r: Role) -> Option<Color> {
-        self.colors[r as usize]
+        self.paints.paint(r).map(color_of)
     }
 
     pub fn fg(&self, r: Role) -> ContentStyle {
@@ -530,7 +229,7 @@ impl Theme {
     /// `s` with its foreground replaced by the role's, and Dim added where the role is SGR-dim.
     pub fn apply(&self, r: Role, mut s: ContentStyle) -> ContentStyle {
         s.foreground_color = self.color(r);
-        if self.dim[r as usize] {
+        if self.paints.dim(r) {
             s.attributes.set(Attribute::Dim);
         }
         s
@@ -547,20 +246,21 @@ mod snapshot;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mu_front::palette::{Answers, parse_hex};
 
     /// The themes pi's `dark`, `light` and `system` import as (`mu_base::pi_import`).
     #[test]
     fn the_themes_a_pi_import_picks_exist() {
         let (dark, light) = (
-            PALETTES.iter().find(|(k, _)| *k == "tokyo-night").map(|(_, t)| Palette::from_toml(t).unwrap()),
-            PALETTES.iter().find(|(k, _)| *k == "catppuccin-latte").map(|(_, t)| Palette::from_toml(t).unwrap()),
+            Palette::bundled("tokyo-night").map(|p| p.unwrap()),
+            Palette::bundled("catppuccin-latte").map(|p| p.unwrap()),
         );
         assert_eq!((dark.as_ref().and_then(is_dark), light.as_ref().and_then(is_dark)), (Some(true), Some(false)));
         assert!(available().iter().any(|e| e.name == "terminal"));
     }
 
     fn tokyo() -> Palette {
-        Palette::from_toml(PALETTES.iter().find(|(k, _)| *k == "tokyo-night").unwrap().1).unwrap()
+        Palette::bundled("tokyo-night").unwrap().unwrap()
     }
     fn rgb(h: &str) -> Option<Color> {
         let (r, g, b) = parse_hex(h).unwrap();
@@ -665,6 +365,6 @@ mod tests {
         let err = load_palette("no-such-palette").err().expect("unknown palette is an error");
         assert!(err.contains("unknown palette"));
         assert!(started.elapsed() < Duration::from_millis(500), "no terminal probe for a name lookup");
-        assert!(bundled_default().rgb.contains_key("background") || !bundled_default().rgb.is_empty());
+        assert!(!bundled_default().is_empty());
     }
 }

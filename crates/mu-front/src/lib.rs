@@ -10,6 +10,7 @@ mod golden;
 pub mod host;
 pub mod keymap;
 pub mod keys;
+pub mod palette;
 pub mod partial_json;
 pub mod plans;
 pub mod recent;
