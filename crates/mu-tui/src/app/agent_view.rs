@@ -24,6 +24,7 @@ use mu_base::message::UserInput;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::text::truncate_text as trunc;
 use mu_base::tool::ToolOutput;
+use mu_front::block::{Block, NoticeTone};
 use mu_session::session::tree_cost::Child;
 use mu_tools::tools::todo::{Phase, Status};
 use serde_json::{Value, json};
@@ -418,7 +419,7 @@ impl AgentView {
                 fx.push(Effect::JobOutput(id));
             }
             AgentEvent::JobsDelivered(ids) => {
-                self.tr.commit(vec![styled(format!("↳ job results delivered: {}", ids.join(", ")), |_| dim())]);
+                self.tr.commit(notice_lines(&format!("↳ job results delivered: {}", ids.join(", "))));
             }
             AgentEvent::Ask { questions, reply } => {
                 self.ring_if_attention(&mut fx);
@@ -747,14 +748,18 @@ fn push_capped<T>(v: &mut Vec<T>, item: T) {
     v.push(item);
 }
 
+fn notice_block(s: &str, tone: NoticeTone) -> Block {
+    Block::Notice { text: s.to_string(), tone }
+}
+
 /// Lines of a notice: dim.
 pub(super) fn notice_lines(s: &str) -> Vec<Line> {
-    s.lines().map(|l| styled(l.to_string(), |_| dim())).collect()
+    blocks::block_lines(&notice_block(s, NoticeTone::Info), 0)
 }
 
 /// Lines of an error: the error colour.
 pub(super) fn error_lines(s: &str) -> Vec<Line> {
-    s.lines().map(|l| styled(l.to_string(), |_| theme::get().fg(Role::Err))).collect()
+    blocks::block_lines(&notice_block(s, NoticeTone::Error), 0)
 }
 
 #[cfg(test)]
