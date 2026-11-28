@@ -20,7 +20,7 @@ pub(super) const PAD: usize = 1;
 /// An empty buffer shows a placeholder.
 pub fn render(c: &Composer, width: usize) -> (Vec<Line>, (usize, usize)) {
     let avail = width.saturating_sub(PAD + PREFIX_W).max(1);
-    let (rows, cursor) = editor::wrap(&c.buf.shown(), avail);
+    let (rows, cursor) = editor::wrap(&c.shown(), avail);
     let pad = " ".repeat(PAD);
     let accent = theme::get().fg(Role::Accent);
     let mut body: Vec<Line> = rows

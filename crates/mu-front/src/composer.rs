@@ -3,6 +3,10 @@
 
 use mu_base::message::UserInput;
 
+pub mod history;
+mod state;
+pub use state::{Composer, Draft, Field};
+
 use crate::editor::Editor;
 use crate::keymap::{self as k, Keymap};
 use crate::keys::{Key, KeyCode, Mods};

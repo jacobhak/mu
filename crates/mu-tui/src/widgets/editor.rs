@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::text::line::{self, Line, plain};
 use mu_base::text::grapheme_width;
-pub use mu_front::editor::{Edit, Editor, normalize_paste};
+pub use mu_front::editor::Editor;
 
 /// The text as drawn: a masked buffer shows one `•` per char, so columns stay char indices.
 fn drawn(e: &Editor) -> Cow<'_, [String]> {
