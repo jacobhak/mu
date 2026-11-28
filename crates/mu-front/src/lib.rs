@@ -18,6 +18,7 @@ pub mod plans;
 pub mod recent;
 pub mod stream;
 pub mod style;
+pub mod terminal;
 pub mod text;
 pub mod time;
 pub mod unlock;

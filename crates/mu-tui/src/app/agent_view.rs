@@ -10,7 +10,6 @@ use crate::chat::transcript::{Stream, Transcript};
 use crate::host::cwd::{SET_CWD, Switched};
 use crate::host::sessions::{self, Spend, SubagentRef, TreeArgs};
 use crate::keymap::Keymap;
-use crate::panels::ptyview::PtyView;
 use crate::term::bell::WokenBell;
 use crate::text::line::{Line, dim, styled};
 use crate::theme::{self, Role};
@@ -25,6 +24,7 @@ use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::text::truncate_text as trunc;
 use mu_base::tool::ToolOutput;
 use mu_front::block::{Block, NoticeTone};
+use mu_front::terminal::Terminal;
 use mu_tools::tools::todo::{Phase, Status};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -150,7 +150,7 @@ pub(super) struct AgentView {
     pub(super) recent_files: std::collections::VecDeque<String>,
     reply_text: String,
     /// Embedded terminal of a running `bash` call with `pty: true`.
-    pub(super) pty: Option<PtyView>,
+    pub(super) pty: Option<Terminal>,
     pub(super) running: bool,
     pub(super) compacting: bool,
     /// A retry wait long enough to count down in the viewport: its end and the attempt that failed.
@@ -323,8 +323,8 @@ impl AgentView {
             AgentEvent::PtyOpen { id, input, reply } => {
                 // A pty is already open: dropping `reply` makes the tool fall back.
                 if self.pty.is_none() {
-                    let cells = PtyView::size_for(size.0, size.1);
-                    self.pty = Some(PtyView::new(id, input, cells));
+                    let cells = Terminal::size_for(size.0, size.1);
+                    self.pty = Some(Terminal::new(id, input, cells));
                     let _ = reply.send(cells);
                 }
             }
@@ -523,8 +523,10 @@ impl AgentView {
         out.extend(self.tr.live_lines(w, spin));
         for t in &self.tools {
             if let Some(p) = self.pty.as_ref().filter(|p| p.id == t.id) {
-                let (rows, cur) = p.screen();
-                let (lines, c) = blocks::pty_live(&t.args, &rows, cur, t.started.elapsed().as_secs(), p.waiting, w);
+                let screen = p.screen();
+                let rows = screen.text_rows();
+                let (lines, c) =
+                    blocks::pty_live(&t.args, &rows, screen.cursor, t.started.elapsed().as_secs(), p.waiting, w);
                 pty_cursor = c.map(|c| (out.len() + c.0, c.1));
                 out.extend(lines);
                 continue;

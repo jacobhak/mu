@@ -9,6 +9,7 @@ use crate::host::gateway_login::LoginRow;
 use crate::host::keys::{KeyFacts, KeyInfo, LogoutList, TargetKind};
 use crate::keymap::{self, KeymapExt as _};
 use crate::term::clipboard;
+use crate::term::input::key_of;
 use crate::widgets::overlay::{KeyOption, LoginTarget};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
@@ -253,7 +254,9 @@ impl App {
             return;
         }
         if let Some(p) = &self.agent.pty {
-            p.key(k, &self.keys);
+            if let Some(key) = key_of(&k) {
+                p.key(key, &self.keys);
+            }
             return;
         }
         self.on_key_inner(k);
@@ -1238,7 +1241,7 @@ pub(super) mod tests {
 
             // A pty tool takes the keys, but not this one: neither press reaches the command.
             let (tx, mut pty_in) = unbounded_channel();
-            app.agent.pty = Some(crate::panels::ptyview::PtyView::new("t".into(), tx, (80, 24)));
+            app.agent.pty = Some(mu_front::terminal::Terminal::new("t".into(), tx, (80, 24)));
             app.on_terminal(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
             assert!(pty_in.try_recv().is_err(), "Ctrl-C is not a keystroke for the command");
             app.on_terminal(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -1256,6 +1259,27 @@ pub(super) mod tests {
             let exited = std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(c, Command::Exit));
             assert!(exited, "the app asked the agent to exit");
         });
+    }
+
+    #[test]
+    fn a_repeat_is_a_keystroke_for_a_pty_a_release_is_nothing_and_a_released_escape_does_not_kill() {
+        use mu_base::events::PtyInput;
+        let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
+        let (tx, mut rx) = unbounded_channel();
+        app.agent.pty = Some(mu_front::terminal::Terminal::new("t".into(), tx, (80, 24)));
+        let send = |app: &mut App, code, kind| {
+            app.on_terminal(Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind)));
+        };
+        send(&mut app, KeyCode::Char('a'), KeyEventKind::Press);
+        send(&mut app, KeyCode::Char('a'), KeyEventKind::Repeat);
+        send(&mut app, KeyCode::Char('a'), KeyEventKind::Release);
+        send(&mut app, KeyCode::Esc, KeyEventKind::Release);
+        for _ in 0..2 {
+            assert!(matches!(rx.try_recv(), Ok(PtyInput::Bytes(b)) if b == b"a"));
+        }
+        assert!(rx.try_recv().is_err(), "a release sends nothing, and a released Esc does not kill");
+        send(&mut app, KeyCode::Esc, KeyEventKind::Repeat);
+        assert!(matches!(rx.try_recv(), Ok(PtyInput::Kill)));
     }
 
     #[test]

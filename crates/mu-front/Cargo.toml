@@ -35,6 +35,7 @@ tree-sitter-java = { workspace = true, optional = true }
 tree-sitter-regex = { workspace = true, optional = true }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+vt100.workspace = true
 zeroize.workspace = true
 
 [features]

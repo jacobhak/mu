@@ -4497,6 +4497,7 @@ dependencies = [
  "tree-sitter-yaml",
  "unicode-segmentation",
  "unicode-width",
+ "vt100",
  "zeroize",
 ]
 
@@ -4687,7 +4688,6 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "uuid",
- "vt100",
  "zeroize",
 ]
 
