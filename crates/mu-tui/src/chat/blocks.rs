@@ -50,13 +50,13 @@ fn styled_text(l: &str, style: ContentStyle) -> Line {
 /// `user` block: a full-width lifted band, an accent bar on every row, the prompt rendered as
 /// markdown, and one padding row above and below. A skill invocation shows as one header row
 /// instead of its expanded body (see `skill_call`).
-pub fn user_prompt(text: &str, width: usize) -> Vec<Line> {
+pub fn user_prompt(text: &str, width: usize, home: Option<&str>) -> Vec<Line> {
     let bg = tbg(Role::Surface);
     let inner = width.saturating_sub(1).max(1);
     let bar = || span("▎", with_bg(tfg(Role::Accent), bg));
     let blank = || fill(&vec![bar()], width, bg);
     let mut out = vec![blank()];
-    for l in prompt_rows(text, inner) {
+    for l in prompt_rows(text, inner, home) {
         let mut row = vec![bar()];
         row.extend(l.into_iter().map(|mut s| {
             if s.style.foreground_color.is_none() {
@@ -94,14 +94,13 @@ fn end_quotes(text: &str) -> String {
 }
 
 /// The rows of a user prompt's text, before the band is drawn around them.
-fn prompt_rows(text: &str, inner: usize) -> Vec<Line> {
+fn prompt_rows(text: &str, inner: usize, home: Option<&str>) -> Vec<Line> {
     let Some(call) = skill_call(text) else {
         return markdown::render(&end_quotes(text), inner);
     };
-    let home = crate::host::host_home();
     let head = vec![
         span(format!("/skill:{}", call.name), name_style()),
-        span(format!(" · {}", tilde(call.path, home.as_deref())), tfg(Role::Faint)),
+        span(format!(" · {}", tilde(call.path, home)), tfg(Role::Faint)),
     ];
     let mut rows = vec![truncate(&head, inner)];
     if !call.args.is_empty() {
@@ -1325,7 +1324,7 @@ mod tests {
 
     #[test]
     fn user_prompt_is_full_width_band() {
-        let l = user_prompt("hi", 12);
+        let l = user_prompt("hi", 12, None);
         assert_eq!(l.len(), 3);
         assert!(l.iter().all(|r| line::line_width(r) == 12));
         assert_eq!(text_of(&l[1]), format!("▎hi{}", " ".repeat(9)));
@@ -1333,7 +1332,7 @@ mod tests {
 
     #[test]
     fn user_prompt_renders_markdown() {
-        let l = user_prompt("use `x` and [l](http://u)", 40);
+        let l = user_prompt("use `x` and [l](http://u)", 40, None);
         let row = text_of(&l[1]);
         assert!(row.starts_with("▎use x and l (http://u)"), "{row}");
         assert!(!row.contains('`'));
@@ -1341,7 +1340,7 @@ mod tests {
 
     #[test]
     fn a_comment_right_under_a_quote_is_not_part_of_it() {
-        let rows: Vec<String> = user_prompt("> quoted\ncool", 30).iter().map(text_of).collect();
+        let rows: Vec<String> = user_prompt("> quoted\ncool", 30, None).iter().map(text_of).collect();
         assert!(rows.iter().any(|r| r.contains("▏ quoted")), "{rows:?}");
         assert!(rows.iter().any(|r| r.starts_with("▎cool")), "{rows:?}");
         assert_eq!(end_quotes("> a\n> b\nc\n\n```\n> x\ny\n```"), "> a\n> b\n\nc\n\n```\n> x\ny\n```");
@@ -1396,7 +1395,7 @@ mod tests {
         let body: String = (0..40).map(|i| format!("step {i}\n")).collect();
         let text =
             format!("<skill name=\"steward\" path=\"/opt/sk/steward/SKILL.md\">\n{body}</skill>\n\nnext keyboard");
-        let l = user_prompt(&text, 60);
+        let l = user_prompt(&text, 60, None);
         let rows: Vec<String> = l.iter().map(text_of).collect();
         assert_eq!(rows.len(), 4, "{rows:?}");
         assert!(rows[1].starts_with("▎/skill:steward · /opt/sk/steward/SKILL.md"), "{rows:?}");
@@ -1408,7 +1407,7 @@ mod tests {
     #[test]
     fn skill_invocation_without_args_is_one_header() {
         let text = "<skill name=\"steward\" path=\"/opt/s/SKILL.md\">\nbody\n</skill>";
-        let rows: Vec<String> = user_prompt(text, 60).iter().map(text_of).collect();
+        let rows: Vec<String> = user_prompt(text, 60, None).iter().map(text_of).collect();
         assert_eq!(rows.len(), 3, "{rows:?}");
         assert!(rows[1].starts_with("▎/skill:steward"));
     }
@@ -1416,7 +1415,7 @@ mod tests {
     #[test]
     fn skill_header_truncates_to_the_band() {
         let text = "<skill name=\"s\" path=\"/opt/a/very/long/path/that/keeps/going/SKILL.md\">\nb\n</skill>";
-        let l = user_prompt(text, 30);
+        let l = user_prompt(text, 30, None);
         assert_eq!(l.len(), 3);
         assert!(l.iter().all(|r| line::line_width(r) == 30));
     }

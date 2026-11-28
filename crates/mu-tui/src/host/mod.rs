@@ -36,36 +36,7 @@ pub mod startup;
 pub mod state;
 pub mod web;
 
-use std::path::PathBuf;
-
 pub use mu_front::host::{
-    Answer, Deferred, Host, HostInfo, Pushed, Reply, Tunnel, TunnelIn, call, decode, encode, pending, ready,
+    Answer, Deferred, Host, HostInfo, Pushed, Reply, Tunnel, TunnelIn, call, decode, encode, host_home, host_profile,
+    host_tmp, pending, ready,
 };
-
-static FACTS: std::sync::OnceLock<HostInfo> = std::sync::OnceLock::new();
-
-/// Records what the host said about itself, for the code that shortens host paths on screen.
-pub(crate) fn set_facts(info: HostInfo) {
-    let _ = FACTS.set(info);
-}
-
-/// The host's home directory, to show a path under it as `~`. Without facts (tests), this process's.
-pub(crate) fn host_home() -> Option<String> {
-    match FACTS.get() {
-        Some(i) => Some(i.home.display().to_string()),
-        None => std::env::var("HOME").ok(),
-    }
-    .filter(|h| !h.is_empty())
-}
-
-pub(crate) fn host_tmp() -> PathBuf {
-    FACTS.get().map_or_else(std::env::temp_dir, |i| i.tmp.clone())
-}
-
-pub(crate) fn host_profile() -> Option<String> {
-    match FACTS.get() {
-        Some(i) => i.profile.clone(),
-        None => mu_common::paths::profile(),
-    }
-    .filter(|p| !p.is_empty())
-}

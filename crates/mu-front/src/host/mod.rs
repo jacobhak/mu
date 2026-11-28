@@ -60,6 +60,19 @@ pub struct HostInfo {
     pub profile: Option<String>,
 }
 
+/// The host's home directory, to show a path under it as `~`.
+pub fn host_home(info: &HostInfo) -> Option<String> {
+    Some(info.home.display().to_string()).filter(|h| !h.is_empty())
+}
+
+pub fn host_tmp(info: &HostInfo) -> PathBuf {
+    info.tmp.clone()
+}
+
+pub fn host_profile(info: &HostInfo) -> Option<String> {
+    info.profile.clone().filter(|p| !p.is_empty())
+}
+
 /// What comes back through a tunnel to another agent on the host.
 pub enum TunnelIn {
     Line(String),

@@ -24,6 +24,8 @@ pub struct StatusEnv<'a> {
     pub cwd: &'a Path,
     /// `$HOME`, used to abbreviate paths.
     pub home: Option<String>,
+    /// The host's temporary directory: a path under it shows relative to it.
+    pub tmp: PathBuf,
     /// Segment ids by side, in order; the built-in layout outside tests.
     pub left: &'a [&'a str],
     pub right: &'a [&'a str],
@@ -61,13 +63,14 @@ impl JobCounts {
 }
 
 impl<'a> StatusEnv<'a> {
-    pub fn new(cwd: &'a Path) -> Self {
+    pub fn new(cwd: &'a Path, info: &crate::host::HostInfo) -> Self {
         Self {
             cwd,
-            home: crate::host::host_home(),
+            home: crate::host::host_home(info),
+            tmp: crate::host::host_tmp(info),
             left: DEFAULT_LEFT,
             right: DEFAULT_RIGHT,
-            profile: crate::host::host_profile(),
+            profile: crate::host::host_profile(info),
             expanded: false,
             turn_elapsed: None,
             jobs: JobCounts::default(),
@@ -563,18 +566,18 @@ fn git_line(g: &GitInfo) -> Option<Line> {
 /// to that root; left-truncated to `max`.
 fn path_line(env: &StatusEnv, max: usize) -> Line {
     let home = env.home.as_deref().map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty());
-    let display = path_display(env.cwd, home, true);
+    let display = path_display(env.cwd, home, &env.tmp, true);
     let text = clamp_left(&abbreviate_home(&display, home), max);
     vec![span(text, theme::get().fg(Role::Literal))]
 }
 
 /// The path relative to its scratch or project root when stripping, else the full path.
-fn path_display(cwd: &Path, home: Option<&str>, strip: bool) -> String {
+fn path_display(cwd: &Path, home: Option<&str>, tmp: &Path, strip: bool) -> String {
     let full = cwd.display().to_string();
     if !strip {
         return full;
     }
-    let mut scratch_roots: Vec<PathBuf> = vec![crate::host::host_tmp(), "/tmp".into(), "/var/tmp".into()];
+    let mut scratch_roots: Vec<PathBuf> = vec![tmp.to_path_buf(), "/tmp".into(), "/var/tmp".into()];
     if let Some(h) = home {
         scratch_roots.push(Path::new(h).join("tmp"));
     }
@@ -681,6 +684,7 @@ mod tests {
         StatusEnv {
             cwd,
             home: Some("/home/u".into()),
+            tmp: "/tmp".into(),
             left,
             right,
             profile: Some("private".into()),
@@ -858,11 +862,12 @@ mod tests {
     #[test]
     fn path_rules() {
         let home = Some("/home/u");
-        assert_eq!(path_display(Path::new("/tmp"), home, true), "/tmp");
-        assert_eq!(path_display(Path::new("/tmp/a/b"), home, true), "a/b");
-        assert_eq!(path_display(Path::new("/home/u/Projects/x"), home, true), "x");
-        assert_eq!(path_display(Path::new("/home/u/src/x"), home, true), "/home/u/src/x");
-        assert_eq!(path_display(Path::new("/home/u/src/x"), home, false), "/home/u/src/x");
+        let tmp = Path::new("/tmp");
+        assert_eq!(path_display(Path::new("/tmp"), home, tmp, true), "/tmp");
+        assert_eq!(path_display(Path::new("/tmp/a/b"), home, tmp, true), "a/b");
+        assert_eq!(path_display(Path::new("/home/u/Projects/x"), home, tmp, true), "x");
+        assert_eq!(path_display(Path::new("/home/u/src/x"), home, tmp, true), "/home/u/src/x");
+        assert_eq!(path_display(Path::new("/home/u/src/x"), home, tmp, false), "/home/u/src/x");
         assert_eq!(abbreviate_home("/home/u/src/x", home), "~/src/x");
         assert_eq!(abbreviate_home("/home/user2/x", home), "/home/user2/x");
         assert_eq!(clamp_left("abcdefghij", 6), "…fghij");

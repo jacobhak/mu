@@ -165,9 +165,16 @@ pub(super) struct AgentView {
     pub(super) catching_up: bool,
     /// `show_thinking` and `smooth`, for a view that starts afresh.
     fresh: (bool, bool),
+    /// The host's home directory, to show a skill's path under it as `~`.
+    home: Option<String>,
 }
 
 impl AgentView {
+    pub(super) fn with_home(mut self, home: Option<String>) -> Self {
+        self.home = home;
+        self
+    }
+
     pub(super) fn with_bell(mut self, cfg: MuBell) -> Self {
         self.bell_cfg = cfg;
         self
@@ -202,6 +209,7 @@ impl AgentView {
             bell_cfg: MuBell::default(),
             catching_up: false,
             fresh: (show_thinking, smooth),
+            home: None,
         }
     }
 
@@ -257,7 +265,7 @@ impl AgentView {
             AgentEvent::TurnMark { .. } => {}
             AgentEvent::Replay(true) => {
                 let (bell_cfg, (show, smooth)) = (self.bell_cfg, self.fresh);
-                *self = AgentView::new(show, smooth).with_bell(bell_cfg);
+                *self = AgentView::new(show, smooth).with_bell(bell_cfg).with_home(self.home.take());
                 self.catching_up = true;
                 fx.push(Effect::ClearScreen);
             }
@@ -270,7 +278,7 @@ impl AgentView {
             AgentEvent::Woken => self.bell.on_woken(),
             AgentEvent::UserPrompt(t) => {
                 let mut l = vec![vec![]];
-                l.extend(blocks::user_prompt(&t, w));
+                l.extend(blocks::user_prompt(&t, w, self.home.as_deref()));
                 l.push(vec![]);
                 self.tr.commit(l);
             }

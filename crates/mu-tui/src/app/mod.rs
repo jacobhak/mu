@@ -393,7 +393,6 @@ pub async fn run(init: AppInit) -> i32 {
         hyperlinks,
     } = init;
     crate::text::line::set_hyperlinks(hyperlinks);
-    crate::host::set_facts(host.info().clone());
     let mut theme_warnings = theme::init(&theme);
     theme_warnings.extend(crate::keymap::init(&keys));
     let (ui_tx, mut ui_rx) = unbounded_channel();
@@ -410,7 +409,9 @@ pub async fn run(init: AppInit) -> i32 {
     #[cfg(test)]
     let (services, ctx, plugins) = test_handles();
     let mut app = App {
-        agent: AgentView::new(!hide_thinking, smooth_streaming).with_bell(bell),
+        agent: AgentView::new(!hide_thinking, smooth_streaming)
+            .with_bell(bell)
+            .with_home(crate::host::host_home(host.info())),
         host,
         #[cfg(test)]
         services,
@@ -673,7 +674,7 @@ impl App {
         vp.extend(self.agent.todo_hud(w));
         vp.extend(self.queue_bar(w));
         vp.extend(self.schedule_bar(w));
-        let mut env = status::StatusEnv::new(&self.cwd);
+        let mut env = status::StatusEnv::new(&self.cwd, self.host.info());
         env.expanded = self.agent.expanded;
         env.turn_elapsed = self.agent.turn_started.map(|t| t.elapsed());
         env.jobs = status::JobCounts::of(&self.agent.jobs);

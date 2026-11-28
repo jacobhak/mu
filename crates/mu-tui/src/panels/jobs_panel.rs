@@ -315,7 +315,7 @@ impl View {
         self.follow = self.top == self.max_top;
     }
 
-    fn build(&mut self, width: usize, output: Option<&str>) {
+    fn build(&mut self, width: usize, output: Option<&str>, home: Option<&str>) {
         let content = match (&self.tail, output) {
             (Some(t), _) => (((t.messages().len() + t.dropped()) as u64) << 1) | u64::from(t.caught_up()),
             (None, o) => {
@@ -335,7 +335,7 @@ impl View {
                 if t.dropped() > 0 {
                     l.push(line::styled(format!("  … {} earlier messages not shown", t.dropped()), |_| dim()));
                 }
-                l.extend(session_view::lines(t.messages(), width));
+                l.extend(session_view::lines(t.messages(), width, home));
             }
             None => l.extend(output_lines(output.unwrap_or(""), width)),
         }
@@ -1021,6 +1021,7 @@ impl JobsPanel {
             .and_then(|v| self.jobs.iter().find(|j| j.name == v.name))
             .cloned();
         let output = self.view.as_ref().and_then(|v| self.outputs.get(&v.name)).map(String::as_str);
+        let home = self.home.as_deref().filter(|h| !h.is_empty());
         let Some(v) = self.view.as_mut() else { return (Vec::new(), (0, 0)) };
         let mut frame = Frame::default();
         if max_rows >= 3 {
@@ -1046,7 +1047,7 @@ impl JobsPanel {
             frame.footer = vec![rule(None, width), line::styled(keys, |_| dim())];
         }
         let h = frame.body_rows(max_rows, 1);
-        v.build(width, output);
+        v.build(width, output, home);
         v.body_h = h;
         v.max_top = v.lines.len().saturating_sub(h);
         let top = if v.follow { v.max_top } else { v.top.min(v.max_top) };
