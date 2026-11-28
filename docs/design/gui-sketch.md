@@ -1,6 +1,6 @@
 # Desktop app: sketch plan
 
-Status: built (`sketch/gui/`), and its look is settled as it draws it at `b3da1ef` ([gui-decisions.md](gui-decisions.md)). It turns the wireframes ([gui-wireframes.md](gui-wireframes.md)) into a GPUI app with fake data, to settle what wireframes cannot: type, density, colour and theme roles, and how the keys feel. Much of the UI is not sketched yet, and all of it is sketched before implementation starts: see [Not sketched yet](#not-sketched-yet).
+Status: built (`sketch/gui/`), and its look is settled as it draws it at `b3da1ef` ([gui-decisions.md](gui-decisions.md)). It turns the wireframes ([gui-wireframes.md](gui-wireframes.md)) into a GPUI app with fake data, to settle what wireframes cannot: type, density, colour and theme roles, and how the keys feel. The UI that was not sketched then is now drawn in scenes that wait for the owner's review: see [Not sketched yet](#not-sketched-yet).
 
 ## Goals and non-goals
 
@@ -33,8 +33,11 @@ Status: built (`sketch/gui/`), and its look is settled as it draws it at `b3da1e
 | `views/composer.rs` | Queue rows, the composer's states, the `/` menu, the session bar |
 | `views/agents.rs` | The agent list, narrow (bar) and wide (tile) |
 | `views/jobs.rs` | The jobs view |
-| `views/palette.rs` | The agent palette and the full palette |
-| `assets/` | Four of mu's palettes |
+| `views/palette.rs` | The agent palette, the full palette, and the palette narrowed to one list (`picker`) |
+| `views/…` | Later views: plan, files, document, pty, reply (the transcript cursor), notify (mock banners), setup and settings |
+| `menus.rs` | The menu bar's contents: the macOS menus and the Linux menu button |
+| `scenes/` | The scenes past the core tabs, one module per area |
+| `assets/` | Four of mu's palettes, the Lucide icons, sample pictures |
 
 - **Views get their data passed in.** Each view is a function from the theme, the data, its session and whether it has focus to an element, so the views can be written independently of the shell and of each other.
 
@@ -114,54 +117,46 @@ These overlays open on top of any tab:
 
 ## Not sketched yet
 
-The owner's rule: every piece of UI is sketched before implementation starts. This list is what the sketch does not show yet, as of `061b535`. A later session picks items from it, sketches them and strikes them here.
+The owner's rule: every piece of UI is sketched before implementation starts. Everything this section listed at `061b535` is now drawn in a scene (below). Its look is not settled: the owner reviews it, and only what the owner says goes into [gui-decisions.md](gui-decisions.md), which wins over every other doc.
 
 **How to work on it.**
-- The owner decides every visual question; Apple's HIG is the reference; the TUI is the reference for behaviour only. Ask with options, never with lists of numbers. Record only what the owner said or chose in [gui-decisions.md](gui-decisions.md), which wins over every other doc.
-- Reuse what the sketch already has (the dock, the floating panel, cards, rows, buttons, chips, the palette, `theme::ty` and `theme::metrics`) before adding anything; a new size or colour is the owner's call.
-- A new screen is a new tab in `build_tabs` (`sketch/gui/src/shell.rs`) with fake data in `data.rs`. `MU_SKETCH_TAB` and `MU_SKETCH_PALETTE` pick the tab and palette at start. On macOS, `cargo build --release` in `sketch/gui`, run `target/release/mu-gui-sketch`, and capture with `screencapture -x`; switch tabs with Cmd+1…9 sent through `osascript` (System Events `keystroke … using command down`).
-- "Designed" below means the behaviour is written down; "not designed" means it needs design with the owner before it can be sketched.
+- The owner decides every visual question; Apple's HIG is the reference; the TUI is the reference for behaviour only. Ask with options, never with lists of numbers.
+- Reuse what the sketch already has (the dock, the floating panel, cards, rows, buttons, the controls in `views/mod.rs`, the palette's `picker`, `theme::ty` and `theme::metrics`) before adding anything; a new size or colour is the owner's call.
+- A new scenario is a `Scene` in a module under `sketch/gui/src/scenes/` (one per area, each with its own range of session ids): tabs of views, `View::custom` for anything new, and an optional overlay. `C-x .` and `C-x ,` step through the scenes; `MU_SKETCH_SCENE` (a name or an index), `MU_SKETCH_TAB` and `MU_SKETCH_PALETTE` pick what it opens on; `MU_SKETCH_LIST=1` prints every scene and tab; `MU_SKETCH_SETTINGS=<pane>` opens the Settings window alone (with `MU_SKETCH_SETTINGS_FLOW=<setup scene>` for a flow over it).
+- Screenshots (macOS, unlocked screen): `sketch/gui/shoot.sh <dir> "<scene>[@<tab>]" <palettes…>` for one, `sketch/gui/shoot-all.sh <dir>` for every scene and Settings pane in all four palettes.
 
-### Setup and settings (designed: [wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft))
+### Scenes
 
-- **The floating setup panel** (7a), with its header naming the host, as the frame for every flow below.
-- **Log in:** the login picker; the API key flow (where to get a key, paste masked, `$VAR`, command; checking; rejected, no answer with "Save anyway"; "Use this key for chat models?"; replace); log out.
-- **The sign-in screen** shared by ChatGPT, MCP OAuth and gateway sign-in: the link and instructions, waiting with a status line, the paste fallback, the risk warning, done, nothing stored, error; the ChatGPT account menu; the "Another provider" picker.
-- **The custom endpoint panel:** the form, the auth choice, models (listing or typed), limits, reasoning, costs, a field's text, save.
-- **Web search setup,** from `/web` and as the agent's request.
-- **Models:** the roles editor (model, thinking, fallbacks, description, custom roles), model sets, the omp/pi import offer.
-- **Theme** picker with live preview.
-- **MCP:** the server list and a server's actions with the remove confirmation; the add wizard (source, presets, parameters, env, headers, user or project file, name, summary, confirm); import; project trust.
-- **Memory:** the picker, history with a commit's diff and revert, the in-app editor view (in a tile), and "open in external editor" with its waiting state.
-- **State key:** the passphrase panel at attach (tries left, the host's refusal, Esc leaves it locked) and the set-up offer.
-- **Startup offers:** import and trust, once per app start per host.
-- **The Settings window** (7f): the toolbar of panes, the host picker, and each pane: Accounts, Models, Web search, MCP servers, Memory, Appearance, Transcript (cut lengths, fold default, smooth reveal, thinking default), Notifications, Keys (a binding editor, the largest new screen), Status levels.
-- **The session bar's chip pickers** for model, thinking and mode, anchored to the chip.
+| Area | Scenes |
+|---|---|
+| Transcript | `Transcript: folded` and `expanded` (every foldable kind; the leading chevron on the hovered row), `streaming arguments` (each typed tool kind), `turn states` (background job start and result, parked plan, aborted turn, compacting, a subagent waiting for its cost), `cursor` (a sentence, a selection, marks), `quote and copy`, `block beside the session` (a subagent's transcript, a tool's full output in a tile), `images`, `picture open`, `terminal` (running, taking keys, finished) |
+| Requests | `Requests: approval` (typed pattern, note, model choices, forwarded from a subagent, a queue of three), `questions` (several answers, yes/no, skip, typed answer, note), `document review` (document in a tile, a `/review` report), `connection` (attaching, reconnecting, exited, detached, `Busy`, locked, take control) |
+| Shell, views, composer | `Plan and files`, `Bars` (stacked, tabbed), `Tab rename`, `View picker`, `Save layout`, `Switch layout`, `Agent list actions` (`n` field, `/` find), `Jobs actions` (a result's diff, ports), `Composer states` (grown, editing in an external editor, masked, a quote, a dropped file), `Model picker`, `Thinking picker`, `Mode picker`, `Menu` and `Menu submenu` (the Linux menu button) |
+| Setup | `Setup: …`, 57 scenes: log in and the API key flow, log out, the sign-in screen and its states, the ChatGPT account menu, another provider, the custom endpoint panel, web search (both doors), model roles and sets, the theme picker, MCP servers, actions and the add wizard, memory (picker, history, diff, editor tile, external editor), the passphrase and state key offer, the startup offers; and the Settings window's ten panes |
+| App and sessions | `App: first window` (with the empty agent list), `observer mark`, `tile menu`, `notification banners` (a mock of the OS's), `resume`, `plans`, `rewind`, `copy` and `open` pickers, `quit while busy`, `agents focuses the agent list`, `fork switches the tile`, `upload chooser`, `command notices` |
 
-### Transcript (designed: [gui-blocks.md](gui-blocks.md), wireframes 2)
+Native pieces are bound to keys rather than drawn: the macOS menu bar (always on), the quit alert (Cmd+Q in `App: quit while busy`), the terminate and cancel-all alerts (`S`, `X`), the MCP remove alert (`C-x m` in its scene), the upload file chooser (`C-x u`), and Settings (Cmd+, or Ctrl+Shift+,).
 
-- **Per-block folding:** what a folded and an unfolded block of each kind looks like, the fold control, and Ctrl+O and Ctrl+T refolding every block.
-- **The transcript cursor** (2c): the cursor, selections, marks, quoting into the composer, copy, and opening the block under the cursor in a tile.
-- **The embedded terminal** as a `Pty` block: running, focused and taking keys, unfocused, finished.
-- **Images:** an image a tool read, after the call's result. Prompt images are sketched as chips. gui-blocks.md 1.4 draws every image as a chip; whether the app shows the picture itself is not decided.
-- **States not in the fake data:** a call's arguments streaming for each typed tool kind (3.1), compaction running, a subagent row waiting for its cost, a background bash job's start and its result, a parked plan, and an aborted turn.
-- **Subagent rows grouped under their parent call** (1.3), with the first line of each result.
+### Not verified yet
 
-### Requests (designed: wireframes 3)
+- **The full screenshot pass:** the screen locked during it, so `shoot-all.sh` has to be run again; each slice was checked by eye in palettes 0 and 2 while it was built.
+- **The native alerts and the file chooser** were not pressed, and the Settings window does not follow `C-x c`.
+- **Linux:** not compiled (`offload` is not installed on the Mac this was built on).
 
-- **Approval:** typing a pattern (`e`), a note (Tab), the model choices, and an approval forwarded from a subagent.
-- **Questions:** several answers, yes/no, skip, a typed free answer, and a note on an answer.
-- **Document review:** "Open in Tile" with the document in a tile, and a `/review` report as the document.
-- **Several queued requests** in one session.
+### Open visual questions (for the owner)
 
-### Shell, views and composer (designed: wireframes 1, 4, 5, 6)
+What the sketch draws past `b3da1ef` where no decision or accepted default fixed the look:
 
-- **The plan and files views** (only session, agent list, jobs and review exist): the plan view shows the current plan document; the files view, the touched and mentioned files over an outline of the working directory.
-- **A bar holding several views,** stacked or tabbed, set per bar.
-- **Tab rename, saving a layout and switching layouts,** and the "open a view" picker (`C-x v`).
-- **The agent list's actions:** sending a message (`n`), terminate with its confirmation (`S`), take (`t`), and search (`/`).
-- **The jobs view's actions:** cancel and cancel all with confirmation, showing and applying a result, forwarding ports.
-- **The composer:** grown to fill its tile (Ctrl+G), "editing in …" while an external editor has the prompt, a masked field, the reply picker's quote arriving, and a dropped file's path.
+- **The session bar's model, thinking and mode segments** are now drawn as pop-up buttons (a `fill` box and a chevron), which changes the settled session bar.
+- **The Settings window's size** reuses the jump panel's (820 × 620), with its panes in a palette-wide column; the selected toolbar pane sits on `fill` with an accent icon.
+- **The setup panel's header:** the flow's title in Headline, the host trailing with a server icon.
+- **Field labels** in small type above each text field in setup flows.
+- **Primary button labels** of the setup dialogs (Continue, Next, Save, Done, Unlock, Encrypt, Add and Connect, Try Again, Revert, Leave Locked, Leave Unencrypted).
+- **The Keys pane's column widths.**
+- **Key hints at the top of the transcript** while its cursor is active.
+- **Links in setup flows** in the accent colour.
+- **The mock notification banners' look** (they stand in for the OS's).
+- **The passphrase field:** wireframes 7c says no echo, 7d draws bullets; the sketch follows 7c.
 
 ### App and sessions (designed: [gui-decisions.md](gui-decisions.md), "App, windows and quitting" and "Sessions")
 
@@ -197,4 +192,4 @@ The owner's rule: every piece of UI is sketched before implementation starts. Th
 ## Open
 
 - **Whether the offload image already carries GPUI's Linux build dependencies.** This is unknown until the first build.
-- **The look of everything in [Not sketched yet](#not-sketched-yet).** What is sketched is settled; anything new is decided by the owner as it is sketched; see [gui-decisions.md](gui-decisions.md).
+- **The look of the scenes in [Not sketched yet](#not-sketched-yet),** and its open visual questions. What `b3da1ef` draws is settled; the rest is decided by the owner on review; see [gui-decisions.md](gui-decisions.md).

@@ -759,6 +759,15 @@ impl Tab {
     }
 }
 
+/// `MU_SKETCH_LIST`: one line per scene and tab, `index<TAB>scene<TAB>tab index<TAB>tab title`, for shoot.sh.
+pub fn print_scenes() {
+    for (i, s) in build_scenes().iter().enumerate() {
+        for (j, t) in s.tabs.iter().enumerate() {
+            println!("{i}\t{}\t{j}\t{}", s.name, t.title);
+        }
+    }
+}
+
 /// Every scene: the core tabs first, then each scene module's.
 fn build_scenes() -> Vec<Scene> {
     use View::*;

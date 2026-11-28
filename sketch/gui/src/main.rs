@@ -34,6 +34,10 @@ impl AssetSource for Assets {
 }
 
 fn main() {
+    if std::env::var_os("MU_SKETCH_LIST").is_some() {
+        shell::print_scenes();
+        return;
+    }
     let app = gpui_platform::application().with_assets(Assets);
     // macOS: a click on the Dock icon with no window open shows one again.
     app.on_reopen(|cx| {

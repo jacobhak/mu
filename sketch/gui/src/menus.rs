@@ -210,7 +210,7 @@ fn action_for(label: &str) -> (Box<dyn Action>, bool) {
         "Rename Tab…" => real(Box::new(RenameTab)),
         "Save Layout…" => real(Box::new(SaveLayout)),
         "Switch Layout…" => real(Box::new(SwitchLayout)),
-        "Settings…" => noop(Box::new(MenuSettings)),
+        "Settings…" => real(Box::new(crate::views::settings::OpenSettings)),
         "Hide mu" => noop(Box::new(MenuHide)),
         "Hide Others" => noop(Box::new(MenuHideOthers)),
         "New Session" => noop(Box::new(MenuNewSession)),
