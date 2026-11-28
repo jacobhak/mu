@@ -1,69 +1,66 @@
-//! The agent list: narrow (in a bar) and wide (as a table in a tile). `c.wide` selects the table form.
-use super::{ViewCtx, ui};
+//! The agent list: narrow (in a bar, like a sidebar) and wide (as a table in a tile). `c.wide` selects the table.
+use super::{Icon, ViewCtx, dim, icon, meta, row, row_fg, row_state_icon, small, ui};
 use crate::data::{AgentRow, AgentState, RecentRow};
-use crate::theme::{Theme, metrics};
+use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, FontWeight, Hsla, div, px};
+use gpui::{AnyElement, Div, div, px};
 
-const ICON_W: f32 = 16.;
-const SUB_INDENT: f32 = 16.;
-const COL_MARK: f32 = 16.;
-const COL_STATE: f32 = 44.;
-const COL_KIND: f32 = 76.;
-const COL_HOST: f32 = 112.;
-const COL_BRANCH: f32 = 112.;
-const COL_ATTACHED: f32 = 80.;
-const COL_RAN: f32 = 48.;
-const COL_COST: f32 = 56.;
+const HEADERS: [&str; 6] = ["Kind", "Host", "Branch", "Attached", "Ran", "Cost"];
 
 pub fn view(c: &ViewCtx) -> AnyElement {
     if c.wide { wide(c) } else { narrow(c) }
 }
 
-/// The TUI's marks: a live session is `●` and a finished job `✓` (both ok), a failed one `✗` (err),
-/// an idle one `○` (faint, as a not-started item). A session waiting for the user keeps the live
-/// mark; the word `waiting` on its kind says so, as the TUI does.
-fn state_mark(t: &Theme, s: AgentState) -> (&'static str, Hsla) {
-    let icon = match s {
-        AgentState::NeedsYou => "●",
-        _ => s.icon(),
-    };
-    let color = match s {
-        AgentState::NeedsYou | AgentState::Running | AgentState::Finished => t.ok,
-        AgentState::Idle => t.faint,
-        AgentState::Failed => t.err,
-    };
-    (icon, color)
-}
-
-fn small(t: &Theme) -> Div {
-    ui(t).text_size(px(t.ty.small))
-}
-
-fn count(rows: &[AgentRow]) -> usize {
-    rows.iter().map(|r| 1 + count(&r.subs)).sum()
-}
-
-fn find_field(t: &Theme) -> Div {
-    ui(t)
-        .flex()
-        .items_center()
-        .min_h(px(metrics::CONTROL_H))
-        .px(px(metrics::PAD_X))
-        .rounded(px(metrics::RADIUS))
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.line_faint)
-        .text_color(t.muted)
-        .child("› Find…")
+fn div_col() -> Div {
+    div().flex().flex_col()
 }
 
 fn shell_col(c: &ViewCtx, id: &'static str) -> gpui::Stateful<Div> {
     div_col().id((id, c.session)).flex_1().min_h_0().overflow_y_scroll()
 }
 
-fn div_col() -> Div {
-    div().flex().flex_col()
+fn count(rows: &[AgentRow]) -> usize {
+    rows.iter().map(|r| 1 + count(&r.subs)).sum()
+}
+
+/// A session waiting for the user says so on its kind, as the TUI does.
+fn kind_label(r: &AgentRow) -> String {
+    if r.state == AgentState::NeedsYou { format!("{} waiting", r.kind) } else { r.kind.to_string() }
+}
+
+fn find_field(t: &Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::CONTROL_H))
+        .px(px(metrics::PAD))
+        .rounded(px(metrics::capsule(metrics::CONTROL_H)))
+        .bg(t.fill)
+        .child(icon(Icon::Search, ty::SUBHEADLINE, t.tertiary))
+        .child(small(t).child("Find"))
+}
+
+fn group_label(t: &Theme, mark: Option<Icon>, text: &'static str) -> Div {
+    small(t)
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .font_weight(ty::SUBHEADLINE.emphasized)
+        .px(px(metrics::GRID))
+        .pt(px(metrics::STACK))
+        .pb(px(metrics::GRID))
+        .when_some(mark, |d, m| d.child(icon(m, ty::SUBHEADLINE, t.secondary)))
+        .child(text)
+}
+
+/// The first table column: the state icon, then the title, which takes the rest of the width.
+fn title_cell(indent: bool) -> Div {
+    div().flex().items_center().gap(px(metrics::GRID)).flex_1().min_w_0().when(indent, |d| d.pl(px(metrics::INDENT)))
+}
+
+fn cell(d: Div, w: f32) -> Div {
+    d.w(px(w)).flex_none().truncate()
 }
 
 // ---------------------------------------------------------------- narrow
@@ -72,271 +69,205 @@ fn narrow(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     let mut body = div_col().flex_none();
     if !c.data.needs_you.is_empty() {
-        body = body.child(group_label(t, "NEEDS YOU", t.muted));
+        body = body.child(group_label(t, None, "Needs You"));
         for r in &c.data.needs_you {
-            body = body.child(narrow_row(t, r, true));
+            body = body.child(narrow_row(c, r, false));
         }
     }
     for g in &c.data.groups {
-        body = body.child(group_label(t, g.name, t.muted));
+        body = body.child(group_label(t, Some(Icon::Folder), g.name));
         for r in &g.rows {
-            body = body.child(narrow_row(t, r, false));
+            body = body.child(narrow_row(c, r, false));
             for s in &r.subs {
-                body = body.child(narrow_sub(t, s));
+                body = body.child(narrow_row(c, s, true));
             }
         }
         if !g.recent.is_empty() {
-            body = body.child(
-                small(t)
-                    .px(px(metrics::ROW_PX))
-                    .pt(px(metrics::GAP_LG))
-                    .pb(px(metrics::GAP_SM))
-                    .text_color(t.faint)
-                    .child("RECENT"),
-            );
+            body = body.child(group_label(t, None, "Recent"));
             for r in &g.recent {
-                body = body.child(narrow_recent(t, r));
+                body = body.child(narrow_recent(c, r));
             }
         }
     }
-    div_col()
+    let root = div_col()
         .size_full()
-        .bg(t.bar)
-        .child(div_col().p(px(metrics::PAD_SM)).child(find_field(t)))
-        .child(shell_col(c, "agents-scroll").px(px(metrics::PAD_SM)).pb(px(metrics::PAD)).child(body))
-        .into_any_element()
+        .child(div_col().flex_none().p(px(metrics::PAD)).child(find_field(t)))
+        .child(shell_col(c, "agents-scroll").px(px(metrics::PAD)).pb(px(metrics::PAD)).child(body));
+    dim(c, root).into_any_element()
 }
 
-fn group_label(t: &Theme, text: &'static str, color: Hsla) -> Div {
-    small(t)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(color)
-        .px(px(metrics::ROW_PX))
-        .mt(px(metrics::GAP_LG))
-        .pb(px(metrics::GAP_SM))
-        .mb(px(metrics::GAP_SM))
-        .border_b_1()
-        .border_color(t.line_faint)
-        .truncate()
-        .child(text)
+/// An agent in the bar: the state icon and title, then a meta line (kind, host, branch, age, cost).
+fn narrow_row(c: &ViewCtx, r: &AgentRow, indent: bool) -> Div {
+    let t = c.t;
+    let (sel, foc) = (r.current, c.focused);
+    let title = ui(t).truncate().text_color(row_fg(t, sel, foc, t.label)).child(r.title);
+    let line = format!("{} · {} · {} · {} · {}", kind_label(r), r.host, r.branch, r.ran, r.cost);
+    let detail = meta(t).truncate().text_color(row_fg(t, sel, foc, t.secondary)).child(line);
+    row(t, sel, foc)
+        .items_start()
+        .py(px(metrics::GRID))
+        .child(row_state_icon(t, r.state, ty::BODY, sel, foc).when(indent, |d| d.ml(px(metrics::INDENT))))
+        .child(div_col().flex_1().min_w_0().child(title).child(detail))
 }
 
-fn narrow_row(t: &Theme, r: &AgentRow, pinned: bool) -> Div {
-    let (icon, color) = state_mark(t, r.state);
-    let meta = if pinned {
-        format!("{} waiting · {} · {}", r.kind, r.host, r.ran)
-    } else {
-        format!("{} · {} · {}", r.kind, r.host, r.branch)
-    };
-    let title = ui(t)
-        .flex_1()
-        .min_w_0()
-        .truncate()
-        .text_color(t.strong)
-        .when(r.current, |d| d.font_weight(FontWeight::BOLD))
-        .child(r.title);
-    let head = ui(t)
-        .flex()
-        .items_center()
-        .child(ui(t).w(px(ICON_W)).flex_none().text_color(color).child(icon))
-        .child(title)
-        .when(r.current, |d| {
-            d.child(ui(t).flex_none().pl(px(metrics::GAP_SM)).text_color(t.accent).child("❯"))
-        });
-    let meta_line = small(t)
-        .flex()
-        .pl(px(ICON_W))
-        .text_color(t.muted)
-        .child(div_col().flex_1().min_w_0().truncate().child(meta));
-    let cost_line = (!pinned).then(|| {
-        small(t)
-            .flex()
-            .justify_between()
-            .pl(px(ICON_W))
-            .text_color(t.muted)
-            .child(r.ran)
-            .child(r.cost)
-    });
-    row_box(t, r.current)
-        .child(head)
-        .child(meta_line)
-        .when(pinned, |d| d.child(small(t).flex().justify_end().pl(px(ICON_W)).text_color(t.muted).child(r.cost)))
-        .children(cost_line)
-}
-
-fn row_box(t: &Theme, current: bool) -> Div {
-    let d = div_col()
-        .px(px(metrics::ROW_PX))
-        .py(px(metrics::ROW_PY))
-        .gap(px(metrics::ROW_GAP))
-        .rounded(px(metrics::RADIUS));
-    if current { d.bg(t.selected) } else { d }
-}
-
-fn narrow_sub(t: &Theme, s: &AgentRow) -> Div {
-    let (icon, color) = state_mark(t, s.state);
-    small(t)
-        .flex()
-        .items_center()
-        .px(px(metrics::ROW_PX))
-        .py(px(metrics::ROW_PY))
-        .text_color(t.muted)
-        .child(small(t).w(px(ICON_W)).flex_none().ml(px(SUB_INDENT)).text_color(color).child(icon))
-        .child(small(t).flex_1().min_w_0().truncate().text_color(t.strong).child(s.title))
-        .child(small(t).flex_none().pl(px(metrics::GAP_SM)).child(s.kind))
-}
-
-fn narrow_recent(t: &Theme, r: &RecentRow) -> Div {
-    small(t)
-        .flex()
-        .px(px(metrics::ROW_PX))
-        .py(px(metrics::ROW_PY))
-        .text_color(t.muted)
-        .child(div_col().flex_1().min_w_0().truncate().pl(px(ICON_W)).child(r.title))
-        .child(small(t).flex_none().pl(px(metrics::GAP_SM)).child(r.age))
-        .child(small(t).flex_none().pl(px(metrics::GAP)).w(px(44.)).text_right().child(r.cost))
+fn narrow_recent(c: &ViewCtx, r: &RecentRow) -> Div {
+    let t = c.t;
+    row(t, false, c.focused)
+        .child(ui(t).flex_1().min_w_0().truncate().text_color(t.secondary).child(r.title))
+        .child(small(t).flex_none().text_color(t.tertiary).child(r.cost))
+        .child(small(t).flex_none().text_color(t.tertiary).child(r.age))
 }
 
 // ---------------------------------------------------------------- wide
 
+/// Each column's width: its widest cell (or header) in characters, at the small style's size.
+#[derive(Clone, Copy)]
+struct Widths {
+    kind: f32,
+    host: f32,
+    branch: f32,
+    attached: f32,
+    ran: f32,
+    cost: f32,
+}
+
+fn measure(n: &mut [usize; 6], r: &AgentRow) {
+    let cells = [
+        kind_label(r).chars().count(),
+        r.host.chars().count(),
+        r.branch.chars().count(),
+        r.attached.chars().count(),
+        r.ran.chars().count(),
+        r.cost.chars().count(),
+    ];
+    for (w, k) in n.iter_mut().zip(cells) {
+        *w = (*w).max(k);
+    }
+    for s in &r.subs {
+        measure(n, s);
+    }
+}
+
+fn widths(c: &ViewCtx) -> Widths {
+    let mut n = [0usize; 6];
+    for (w, h) in n.iter_mut().zip(HEADERS) {
+        *w = h.chars().count();
+    }
+    for r in c.data.needs_you.iter().chain(c.data.groups.iter().flat_map(|g| g.rows.iter())) {
+        measure(&mut n, r);
+    }
+    for g in &c.data.groups {
+        for r in &g.recent {
+            n[5] = n[5].max(r.cost.chars().count());
+        }
+    }
+    let em = |i: usize| n[i] as f32 * ty::SUBHEADLINE.size;
+    Widths { kind: em(0), host: em(1), branch: em(2), attached: em(3), ran: em(4), cost: em(5) }
+}
+
 fn wide(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     let total = count(&c.data.needs_you) + c.data.groups.iter().map(|g| count(&g.rows)).sum::<usize>();
-    let top = ui(t)
+    let w = widths(c);
+    let top = div()
         .flex()
         .items_center()
-        .gap(px(metrics::GAP))
-        .min_h(px(metrics::ROW_H))
-        .px(px(metrics::PAD_X))
-        .border_b_1()
-        .border_color(t.line)
+        .gap(px(metrics::STACK))
+        .p(px(metrics::PAD))
         .child(find_field(t).flex_1().min_w_0())
-        .child(small(t).flex_none().text_color(t.muted).child("group: project ▾"))
-        .child(small(t).flex_none().text_color(t.muted).child(format!("sessions · {total} live")));
+        .child(small(t).flex().items_center().gap(px(metrics::GRID)).flex_none().child("Group: project").child(icon(
+            Icon::ChevronDown,
+            ty::SUBHEADLINE,
+            t.tertiary,
+        )))
+        .child(small(t).flex_none().child(format!("{total} live")));
 
-    let mut body = div_col().flex_none();
-    body = body.child(header_row(t));
+    let mut body = div_col().flex_none().child(header_row(t, w));
+    let mut n = 0usize;
     if !c.data.needs_you.is_empty() {
-        body = body.child(table_label(t, "NEEDS YOU", t.muted));
+        body = body.child(group_label(t, None, "Needs You"));
         for r in &c.data.needs_you {
-            body = body.child(table_row(t, r, false));
+            body = body.child(table_row(c, r, w, false, n % 2 == 1));
+            n += 1;
         }
     }
     for g in &c.data.groups {
-        body = body.child(table_label(t, g.name, t.muted));
+        body = body.child(group_label(t, Some(Icon::Folder), g.name));
         for r in &g.rows {
-            body = body.child(table_row(t, r, false));
+            body = body.child(table_row(c, r, w, false, n % 2 == 1));
+            n += 1;
             for s in &r.subs {
-                body = body.child(table_row(t, s, true));
+                body = body.child(table_row(c, s, w, true, n % 2 == 1));
+                n += 1;
             }
         }
         if !g.recent.is_empty() {
-            body = body.child(table_label(t, "RECENT", t.faint));
+            body = body.child(group_label(t, None, "Recent"));
             for r in &g.recent {
-                body = body.child(recent_row(t, r));
+                body = body.child(table_recent(c, r, w, n % 2 == 1));
+                n += 1;
             }
         }
     }
 
-    let footer = small(t)
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
-        .border_t_1()
-        .border_color(t.line)
-        .text_color(t.muted)
-        .child("Enter peek · n message · s stop · S terminate · t take over · / find");
-
-    let body = shell_col(c, "agents-table-scroll").px(px(metrics::PAD_SM)).pb(px(metrics::PAD_SM)).child(body);
-    div_col().size_full().bg(t.window).child(top).child(body).child(footer).into_any_element()
+    let body = shell_col(c, "agents-table-scroll").px(px(metrics::PAD)).pb(px(metrics::PAD)).child(body);
+    dim(c, div_col().size_full().child(top).child(body)).into_any_element()
 }
 
-fn cell(d: Div, w: Option<f32>) -> Div {
-    match w {
-        Some(w) => d.w(px(w)).flex_none().truncate(),
-        None => d.flex_1().min_w_0().truncate(),
-    }
-}
-
-fn header_row(t: &Theme) -> Div {
-    let h = |text: &'static str, w: Option<f32>, right: bool| {
-        let d = cell(small(t).text_color(t.faint), w);
-        (if right { d.text_right() } else { d }).child(text)
-    };
+fn header_row(t: &Theme, w: Widths) -> Div {
     small(t)
         .flex()
         .items_center()
-        .h(px(metrics::ROW_H))
-        .gap(px(metrics::GAP))
-        .px(px(metrics::ROW_PX))
-        .border_b_1()
-        .border_color(t.line_faint)
-        .child(cell(small(t), Some(COL_MARK)))
-        .child(h("STATE", Some(COL_STATE), false))
-        .child(h("TITLE / FIRST PROMPT", None, false))
-        .child(h("KIND", Some(COL_KIND), false))
-        .child(h("HOST", Some(COL_HOST), false))
-        .child(h("BRANCH", Some(COL_BRANCH), false))
-        .child(h("ATTACHED", Some(COL_ATTACHED), false))
-        .child(h("RAN", Some(COL_RAN), true))
-        .child(h("COST", Some(COL_COST), true))
-}
-
-fn table_label(t: &Theme, text: &'static str, color: Hsla) -> Div {
-    small(t)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(color)
-        .px(px(metrics::ROW_PX))
-        .pt(px(metrics::GAP_LG))
-        .pb(px(metrics::GAP_SM))
-        .truncate()
-        .child(text)
-}
-
-fn table_row(t: &Theme, r: &AgentRow, sub: bool) -> Div {
-    let (icon, color) = state_mark(t, r.state);
-    let selected = r.current;
-    let kind = if r.state == AgentState::NeedsYou { format!("{} waiting", r.kind) } else { r.kind.to_string() };
-    let muted = |d: Div| d.text_color(t.muted);
-    let mut d = ui(t)
-        .flex()
-        .items_center()
-        .gap(px(metrics::GAP))
-        .px(px(metrics::ROW_PX))
-        .py(px(metrics::ROW_PY))
-        .rounded(px(metrics::RADIUS));
-    if selected {
-        d = d.bg(t.selected);
-    }
-    d.child(cell(ui(t).text_color(t.accent), Some(COL_MARK)).child(if selected { "❯" } else { "" }))
-        .child(cell(ui(t).text_color(color), Some(COL_STATE)).pl(px(if sub { SUB_INDENT } else { 0. })).child(icon))
+        .gap(px(metrics::COLUMN))
+        .min_h(px(metrics::ROW_H))
+        .px(px(metrics::GRID))
         .child(
-            cell(ui(t).text_color(t.strong), None)
-                .when(selected, |d| d.font_weight(FontWeight::BOLD))
-                .child(r.title),
+            title_cell(false).child(div().w(px(ty::BODY.line)).flex_none()).child(small(t).truncate().child("Title")),
         )
-        .child(cell(muted(small(t)), Some(COL_KIND)).child(kind))
-        .child(cell(muted(small(t)), Some(COL_HOST)).child(r.host))
-        .child(cell(muted(small(t)), Some(COL_BRANCH)).child(r.branch))
-        .child(cell(muted(small(t)), Some(COL_ATTACHED)).child(r.attached))
-        .child(cell(muted(small(t)), Some(COL_RAN)).text_right().child(r.ran))
-        .child(cell(muted(small(t)), Some(COL_COST)).text_right().child(r.cost))
+        .child(cell(small(t), w.kind).child("Kind"))
+        .child(cell(small(t), w.host).child("Host"))
+        .child(cell(small(t), w.branch).child("Branch"))
+        .child(cell(small(t), w.attached).child("Attached"))
+        .child(cell(small(t), w.ran).text_right().child("Ran"))
+        .child(cell(small(t), w.cost).text_right().child("Cost"))
 }
 
-fn recent_row(t: &Theme, r: &RecentRow) -> Div {
-    let span = COL_KIND + COL_HOST + metrics::GAP;
-    let skip = COL_BRANCH + COL_ATTACHED + metrics::GAP;
-    small(t)
-        .flex()
-        .items_center()
-        .gap(px(metrics::GAP))
-        .px(px(metrics::ROW_PX))
-        .py(px(metrics::ROW_PY))
-        .text_color(t.muted)
-        .child(cell(small(t), Some(COL_MARK)))
-        .child(cell(small(t), Some(COL_STATE)))
-        .child(cell(ui(t).text_color(t.muted), None).child(r.title))
-        .child(cell(small(t).text_color(t.muted), Some(span)).child(format!("ended {} ago", r.age)))
-        .child(cell(small(t), Some(skip)))
-        .child(cell(small(t), Some(COL_RAN)))
-        .child(cell(small(t), Some(COL_COST)).text_right().child(r.cost))
+fn table_row(c: &ViewCtx, r: &AgentRow, w: Widths, indent: bool, odd: bool) -> Div {
+    let t = c.t;
+    let (sel, foc) = (r.current, c.focused);
+    let label = row_fg(t, sel, foc, t.label);
+    let muted = row_fg(t, sel, foc, t.secondary);
+    row(t, sel, foc)
+        .gap(px(metrics::COLUMN))
+        .when(odd && !sel, |d| d.bg(t.fill_faint))
+        .child(
+            title_cell(indent)
+                .child(row_state_icon(t, r.state, ty::BODY, sel, foc))
+                .child(ui(t).min_w_0().truncate().text_color(label).child(r.title)),
+        )
+        .child(cell(small(t).text_color(muted), w.kind).child(kind_label(r)))
+        .child(cell(small(t).text_color(muted), w.host).child(r.host))
+        .child(cell(small(t).text_color(muted), w.branch).child(r.branch))
+        .child(cell(small(t).text_color(muted), w.attached).child(r.attached))
+        .child(cell(small(t).text_color(muted), w.ran).text_right().child(r.ran))
+        .child(cell(small(t).text_color(muted), w.cost).text_right().child(r.cost))
+}
+
+fn table_recent(c: &ViewCtx, r: &RecentRow, w: Widths, odd: bool) -> Div {
+    let t = c.t;
+    row(t, false, c.focused)
+        .gap(px(metrics::COLUMN))
+        .when(odd, |d| d.bg(t.fill_faint))
+        .child(
+            title_cell(false)
+                .child(div().w(px(ty::BODY.line)).flex_none())
+                .child(ui(t).flex_1().min_w_0().truncate().text_color(t.secondary).child(r.title))
+                .child(small(t).flex_none().text_color(t.tertiary).child(format!("ended {} ago", r.age))),
+        )
+        .child(cell(small(t), w.kind))
+        .child(cell(small(t), w.host))
+        .child(cell(small(t), w.branch))
+        .child(cell(small(t), w.attached))
+        .child(cell(small(t), w.ran))
+        .child(cell(small(t).text_color(t.tertiary), w.cost).text_right().child(r.cost))
 }

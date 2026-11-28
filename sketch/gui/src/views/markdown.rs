@@ -1,77 +1,49 @@
-//! Parsed markdown in proportional type: headings, paragraphs with inline styles, lists, code blocks, quotes,
-//! rules and tables, drawn with the TUI's roles. The request dock's plan review calls `render` too, so nothing
-//! here assumes the transcript's width.
-use super::{mono, prose};
+//! Parsed markdown in the HIG text styles: headings, paragraphs with inline styles, lists, code blocks, quotes,
+//! rules and tables. The request dock's plan review calls `render` too, so nothing here assumes the transcript's
+//! width.
+use super::{card, mono, prose, separator, small, text};
 use crate::data::{Align, Md, Span, SpanStyle, Table};
-use crate::theme::{MONO, SANS, Theme, metrics};
+use crate::theme::{MONO, SANS, Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, FontWeight, Hsla, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, font, px, relative,
-};
+use gpui::{AnyElement, Hsla, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, font, px};
 
-/// The width of a list's marker column.
-const MARKER_W: f32 = 24.0;
-/// The `▏` bar of a quote, one per line; the quote clips the ones past its height.
-const QUOTE_BAR_LINES: usize = 40;
-/// The bar's column; the quote's text starts after it.
-const QUOTE_BAR_W: f32 = metrics::PAD_X;
-/// The `─` run of a rule; the block clips it to the width the transcript gives.
-const RULE_GLYPHS: usize = 200;
+/// The width of a list's marker column: three characters of body text, enough for `10.`.
+const MARKER_CH: f32 = 3.0;
 
 pub fn render(t: &Theme, blocks: &[Md]) -> AnyElement {
-    let mut col = prose(t).flex().flex_col().w_full().min_w_0().line_height(relative(t.ty.prose_lh));
+    let mut col = prose(t).flex().flex_col().w_full().min_w_0();
     for (i, b) in blocks.iter().enumerate() {
         let el = match b {
-            Md::Heading(level, s) => heading(t, *level, s).into_any_element(),
+            Md::Heading(level, s) => heading(t, *level, *s).into_any_element(),
             Md::Para(spans) => para(t, spans).into_any_element(),
             Md::List { ordered, items } => list(t, *ordered, items).into_any_element(),
-            Md::Code { lang, lines } => code(t, lang, lines).into_any_element(),
+            Md::Code { lang, lines } => code(t, *lang, lines).into_any_element(),
             Md::Quote(spans) => quote(t, spans).into_any_element(),
-            Md::Rule => rule(t).into_any_element(),
+            Md::Rule => separator(t).into_any_element(),
             Md::Table(table) => table_block(t, table).into_any_element(),
         };
-        // A heading opens a section; other blocks are set off by a GAP.
-        let top = match (i, b) {
-            (0, _) => 0.0,
-            (_, Md::Heading(..)) => metrics::GAP_LG,
-            _ => metrics::GAP,
-        };
+        let top = if i == 0 { 0.0 } else { metrics::STACK };
         col = col.child(div().flex_none().mt(px(top)).child(el));
     }
     col.into_any_element()
 }
 
-fn heading(t: &Theme, level: u8, text: &'static str) -> impl IntoElement {
-    let level = level.clamp(1, 3);
-    // As the TUI: the hashes in faint bold, the title in the tool role, bold.
-    let prefix = format!("{} ", "#".repeat(level as usize));
-    let face = || {
-        let mut f = font(SANS);
-        f.weight = FontWeight::SEMIBOLD;
-        f
+fn heading(t: &Theme, level: u8, s: &'static str) -> impl IntoElement {
+    // Level 1 and 2 are emphasized; deeper levels keep the Headline's own bold.
+    let (style, weight) = match level {
+        1 => (ty::TITLE2, ty::TITLE2.emphasized),
+        2 => (ty::TITLE3, ty::TITLE3.emphasized),
+        _ => (ty::HEADLINE, ty::HEADLINE.weight),
     };
-    let run = |len: usize, color: Hsla| TextRun {
-        len,
-        font: face(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let runs = vec![run(prefix.len(), t.faint), run(text.len(), t.tool)];
-    div()
-        .text_size(px(t.ty.prose))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.tool)
-        .child(StyledText::new(format!("{prefix}{text}")).with_runs(runs))
+    text(t, style).text_color(t.text).font_weight(weight).child(s)
 }
 
 fn para(t: &Theme, spans: &[Span]) -> impl IntoElement {
     div().child(inline(t, spans, Tone::Body))
 }
 
-/// How a run of text sits in its block: a quote's text is muted and italic, a table header's is bold, and
-/// the rest is the body's.
+/// How a run of text sits in its block: a quote's text is secondary, a table header's is emphasized, and the
+/// rest is the body's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Body,
@@ -81,131 +53,77 @@ enum Tone {
 
 /// One wrapping paragraph: the spans are runs of a single `StyledText`.
 fn inline(t: &Theme, spans: &[Span], tone: Tone) -> StyledText {
-    let mut text = String::new();
+    let mut plain = String::new();
     let mut runs = Vec::new();
-    // As the TUI: plain text takes the default foreground; a quote's text takes the muted tone.
-    let base = if tone == Tone::Quote { t.muted } else { t.text };
+    let base = if tone == Tone::Quote { t.secondary } else { t.text };
     for s in spans {
         if s.text.is_empty() {
             continue;
         }
-        text.push_str(s.text);
+        plain.push_str(s.text);
         let mut f = font(SANS);
         let mut color = base;
-        let mut italic = tone == Tone::Quote;
-        let mut bold = tone == Tone::Head;
+        let mut weight = if tone == Tone::Head { ty::BODY.emphasized } else { ty::BODY.weight };
         let mut underline = None;
         let mut strikethrough = None;
         match s.style {
             SpanStyle::Plain => {}
-            SpanStyle::Code => {
-                // The TUI draws inline code in `Strong`, no fill; only the face tells it from prose.
-                f = font(MONO);
-                color = t.strong;
-            }
-            // As the TUI: the bold attribute alone, in the surrounding colour.
-            SpanStyle::Bold => bold = true,
-            SpanStyle::Italic => italic = true,
+            SpanStyle::Code => f = font(MONO),
+            SpanStyle::Bold => weight = ty::BODY.emphasized,
+            SpanStyle::Italic => f = f.italic(),
             SpanStyle::Strike => {
-                strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: Some(color) });
+                strikethrough = Some(StrikethroughStyle { thickness: px(metrics::DIVIDER), color: Some(color) });
             }
             SpanStyle::Link => {
-                // As the TUI: underlined, in the `Literal` role.
-                color = t.literal;
-                underline = Some(UnderlineStyle { thickness: px(1.), color: Some(t.literal), wavy: false });
+                color = t.accent;
+                underline =
+                    Some(UnderlineStyle { thickness: px(metrics::DIVIDER), color: Some(t.accent), wavy: false });
             }
         }
-        if italic {
-            f = f.italic();
-        }
-        if bold {
-            f.weight = FontWeight::SEMIBOLD;
-        }
+        f.weight = weight;
         runs.push(TextRun { len: s.text.len(), font: f, color, background_color: None, underline, strikethrough });
     }
-    if text.is_empty() {
+    if plain.is_empty() {
         return StyledText::new(" ");
     }
-    StyledText::new(text).with_runs(runs)
+    StyledText::new(plain).with_runs(runs)
 }
 
-/// A quote: a `▏` bar down its left edge in the line role, the text muted and italic. As the TUI prefixes
-/// every wrapped line, the bar runs the quote's full height, clipped by the block.
+/// A quote: a hairline down its left edge, the text in the secondary tone.
 fn quote(t: &Theme, spans: &[Span]) -> impl IntoElement {
-    let bars = (0..QUOTE_BAR_LINES).map(|_| div().flex_none().child("▏"));
-    let bar = prose(t)
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left_0()
-        .w(px(QUOTE_BAR_W))
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .line_height(relative(t.ty.prose_lh))
-        .text_color(t.line)
-        .children(bars);
     div()
-        .relative()
+        .flex()
         .w_full()
         .min_w_0()
-        .pl(px(QUOTE_BAR_W))
-        .child(bar)
-        .child(div().min_w_0().child(inline(t, spans, Tone::Quote)))
+        .gap(px(metrics::GRID))
+        .child(div().flex_none().w(px(metrics::DIVIDER)).bg(t.separator))
+        .child(div().flex_1().min_w_0().child(inline(t, spans, Tone::Quote)))
 }
 
-/// A thematic break: a `─` run in the line role.
-fn rule(t: &Theme) -> impl IntoElement {
-    prose(t)
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_color(t.line)
-        .child("─".repeat(RULE_GLYPHS))
-}
-
-/// A table: borders in the line role, the header bold, each cell aligned as its column says.
+/// A table: a hairline under the header and between rows, each cell aligned as its column says.
 fn table_block(t: &Theme, tb: &Table) -> impl IntoElement {
     let row = |cells: &[Vec<Span>], tone: Tone| {
-        let mut r = div().flex().w_full().min_w_0();
+        let mut r = div().flex().w_full().min_w_0().gap(px(metrics::COLUMN)).py(px(metrics::GRID));
         for (i, cell) in cells.iter().enumerate() {
-            let mut c = div()
-                .flex_1()
-                .min_w_0()
-                .px(px(metrics::ROW_PX))
-                .py(px(metrics::ROW_PY))
-                .border_color(t.line);
+            let mut c = div().flex_1().min_w_0();
             c = match tb.aligns.get(i).copied().unwrap_or(Align::Left) {
                 Align::Left => c,
                 Align::Center => c.text_center(),
                 Align::Right => c.text_right(),
             };
-            if i > 0 {
-                c = c.border_l_1();
-            }
             r = r.child(c.child(inline(t, cell, tone)));
         }
         r
     };
-    let mut col = prose(t)
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .rounded(px(metrics::RADIUS))
-        .border_1()
-        .border_color(t.line)
-        .child(row(tb.head.as_slice(), Tone::Head));
+    let mut col = prose(t).flex().flex_col().w_full().min_w_0().child(row(tb.head.as_slice(), Tone::Head));
     for r in &tb.rows {
-        col = col.child(row(r.as_slice(), Tone::Body).border_t_1().border_color(t.line));
+        col = col.child(separator(t)).child(row(r.as_slice(), Tone::Body));
     }
     col
 }
 
 fn list(t: &Theme, ordered: bool, items: &[Vec<Span>]) -> impl IntoElement {
-    let mut col = div().flex().flex_col().gap(px(metrics::GAP_SM)).w_full().min_w_0();
+    let mut col = div().flex().flex_col().gap(px(metrics::GRID)).w_full().min_w_0();
     for (i, item) in items.iter().enumerate() {
         let marker = if ordered { format!("{}.", i + 1) } else { "•".to_string() };
         col = col.child(
@@ -217,9 +135,9 @@ fn list(t: &Theme, ordered: bool, items: &[Vec<Span>]) -> impl IntoElement {
                         .flex()
                         .flex_none()
                         .justify_end()
-                        .w(px(MARKER_W))
-                        .pr(px(metrics::GAP))
-                        .text_color(t.literal)
+                        .w(px(ty::BODY.size * MARKER_CH))
+                        .pr(px(metrics::GRID))
+                        .text_color(t.secondary)
                         .child(marker),
                 )
                 .child(div().flex_1().min_w_0().child(inline(t, item, Tone::Body))),
@@ -228,36 +146,17 @@ fn list(t: &Theme, ordered: bool, items: &[Vec<Span>]) -> impl IntoElement {
     col
 }
 
+/// A code block: a card with the language in tertiary small text above the code.
 fn code(t: &Theme, lang: &'static str, lines: &[&'static str]) -> impl IntoElement {
-    let mut body = mono(t).flex().flex_col().line_height(relative(t.ty.code_lh));
+    let mut body = mono(t).flex().flex_col();
     for l in lines {
         body = body.child(div().flex_none().truncate().child(highlight(t, l)));
     }
-    // A block: a label strip (the language) over the code on the darkest band.
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .border_1()
-        .border_color(t.line)
-        .rounded(px(metrics::RADIUS))
-        .bg(t.surface)
-        .when(!lang.is_empty(), |d| {
-            d.child(
-                div()
-                    .px(px(metrics::PAD_X))
-                    .py(px(metrics::PAD_Y))
-                    .bg(t.window)
-                    .border_b_1()
-                    .border_color(t.line)
-                    .text_size(px(t.ty.small))
-                    .text_color(t.faint)
-                    .child(lang),
-            )
-        })
-        .child(div().px(px(metrics::PAD_X)).py(px(metrics::PAD_Y)).child(body))
+    let mut out = card(t).w_full().min_w_0().overflow_hidden().gap(px(metrics::GRID)).p(px(metrics::PAD));
+    if !lang.is_empty() {
+        out = out.child(small(t).text_color(t.tertiary).child(lang));
+    }
+    out.child(body)
 }
 
 const KEYWORDS: &[&str] = &[
@@ -318,7 +217,7 @@ fn highlight(t: &Theme, line: &str) -> StyledText {
             push(c, i - start);
         } else {
             i += ch.len_utf8();
-            push(if ch.is_whitespace() { t.text } else { t.syn_punct }, i - start);
+            push(t.text, i - start);
         }
     }
     StyledText::new(line.to_string()).with_runs(runs)

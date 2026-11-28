@@ -1,161 +1,143 @@
-//! Every block type, at rest and streaming. The view is top-aligned: anchoring to the live end needs scroll
-//! state the sketch does not keep.
-use super::{ViewCtx, diff, markdown, mono, prose, ui};
-use crate::data::{Bash, Block, Diff, Sub, SubState, TodoItem, Tool};
-use crate::theme::{Theme, metrics};
+//! Every block type, at rest and streaming. The column is anchored to the bottom, so a short transcript sits next
+//! to the composer and a long one shows its live end; the sketch keeps no scroll state to scroll back with.
+use super::{Icon, ViewCtx, card, diff, icon, markdown, meta, mono, prose, separator, small, ui};
+use crate::data::{Bash, Block, Sub, SubState, TodoItem, Tool};
+use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, FontWeight, div, px, relative};
+use gpui::{AnyElement, Div, Hsla, div, px};
 
-/// Column widths of the tool and subagent rows, in ems: the glyph columns in code size, the subagent text
-/// columns in interface size. Each text column is followed by a `GAP` of padding.
-const ICON_W: f32 = 1.7;
-const VERB_EM: f32 = 4.4;
-const SUB_NAME_EM: f32 = 7.2;
-const SUB_KIND_EM: f32 = 3.6;
-const SUB_TIME_EM: f32 = 4.8;
-const SUB_COST_EM: f32 = 4.2;
-const SPINNER: &str = "⠋";
+/// Subagent columns: the width of each text column, as a count of characters in the style that column holds.
+const SUB_NAME_CH: f32 = 10.0;
+const SUB_META_CH: f32 = 6.0;
 
 /// The session's transcript as a scrollable column: blocks in order, "↓ new output" when `new_output`.
 pub fn view(c: &ViewCtx) -> AnyElement {
     let (t, s) = (c.t, c.s());
-    let mut col = ui(t).flex().flex_col().w_full().px(px(metrics::PAD)).py(px(metrics::PAD));
+    let mut col = ui(t).flex().flex_none().flex_col().w_full().px(px(metrics::PAD)).py(px(metrics::PAD));
     let mut prev: Option<&Block> = None;
     for b in &s.blocks {
-        // Tight between one-line rows, open around prose, diffs and groups.
-        let top = prev.map_or(0.0, |p| if row_like(p) && row_like(b) { metrics::GAP_SM } else { metrics::GAP_LG });
+        let top = prev.map_or(0.0, |p| if one_line(p) && one_line(b) { metrics::GRID } else { metrics::STACK });
         col = col.child(div().flex_none().w_full().min_w_0().mt(px(top)).child(block(t, b)));
         prev = Some(b);
     }
     // Room under the last block so the pill never covers it.
-    col = col.child(div().flex_none().h(px(metrics::PAD)).mb(px(metrics::PAD)));
+    if s.new_output {
+        col = col.child(div().flex_none().h(px(metrics::CONTROL_H_SM + metrics::PAD)));
+    }
 
+    // Overflow leaves at the top: justified to the end, a column taller than the tile is cut at its start.
     div()
         .size_full()
         .relative()
-        .child(div().id(("transcript-scroll", c.session)).size_full().overflow_y_scroll().child(col))
+        .child(div().size_full().overflow_hidden().flex().flex_col().justify_end().child(col))
         .when(s.new_output, |d| {
             d.child(
-                div().absolute().bottom(px(metrics::S3)).left_0().right_0().flex().justify_center().child(
+                div().absolute().bottom(px(metrics::PAD)).left_0().right_0().flex().justify_center().child(
                     ui(t)
                         .flex()
                         .items_center()
-                        .min_h(px(metrics::CONTROL_H_SM))
-                        .px(px(metrics::PAD_X))
-                        .rounded(px(999.))
-                        .bg(t.accent)
-                        .text_color(t.window)
-                        .text_size(px(t.ty.small))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("↓ new output"),
+                        .gap(px(metrics::GRID))
+                        .h(px(metrics::CONTROL_H_SM))
+                        .px(px(metrics::PAD))
+                        .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+                        .bg(t.raised)
+                        .shadow(t.overlay_shadow())
+                        .child(icon(Icon::ArrowDown, ty::BODY, t.label))
+                        .child("new output"),
                 ),
             )
         })
         .into_any_element()
 }
 
-fn row_like(b: &Block) -> bool {
+/// A one-line row: its icon and text fit one line, so rows like it sit a GRID apart rather than a STACK.
+fn one_line(b: &Block) -> bool {
     match b {
-        // A failed call is a card under its header, not a row.
         Block::Tool(tool) => tool.error.is_empty(),
-        _ => matches!(
-            b,
-            Block::Thinking { .. } | Block::Retry(_) | Block::Notice(_) | Block::Compaction(_) | Block::Answered(_)
-        ),
+        Block::Thinking { live, .. } => live.is_none(),
+        Block::Retry(_) | Block::Notice(_) | Block::Compaction(_) | Block::Answered(_) => true,
+        _ => false,
     }
 }
 
 fn block(t: &Theme, b: &Block) -> AnyElement {
     match b {
         Block::User { text, image } => user(t, *text, *image).into_any_element(),
-        Block::Woken { text } => line(t, "✦", t.accent, t.muted, *text).italic().into_any_element(),
-        Block::Thinking { time, live } => thinking(t, *time, *live).into_any_element(),
+        Block::Woken { text } => row(t, Icon::Sparkles, t.accent, t.secondary, *text).into_any_element(),
+        Block::Thinking { time, live } => thinking(t, *time, *live),
         Block::Tool(tool) => tool_row(t, tool),
         Block::Prose(md) => div().child(markdown::render(t, md)).into_any_element(),
-        Block::Diff(d) => diff_block(t, d).into_any_element(),
+        Block::Diff(d) => diff::card(t, d).into_any_element(),
         Block::Bash(b) => bash(t, b).into_any_element(),
-        Block::Subagents(subs) => boxed(t).child(subagents(t, subs)).into_any_element(),
-        Block::Todo(items) => boxed(t).child(todo(t, items)).into_any_element(),
-        Block::Retry(s) => note(t, format!("↻ {s}")).into_any_element(),
-        Block::Notice(s) => note(t, *s).into_any_element(),
+        Block::Subagents(subs) => subagents(t, subs).into_any_element(),
+        Block::Todo(items) => todo(t, items).into_any_element(),
+        Block::Retry(s) => row(t, Icon::Retry, t.tertiary, t.secondary, *s).into_any_element(),
+        Block::Notice(s) => row(t, Icon::Info, t.tertiary, t.secondary, *s).into_any_element(),
         Block::Error(s) => error(t, *s).into_any_element(),
-        Block::Compaction(s) => note(t, format!("── {s}")).into_any_element(),
-        Block::Answered(s) => ui(t).text_color(t.muted).truncate().child(*s).into_any_element(),
-        Block::Plan(s) => plan(t, *s).into_any_element(),
+        Block::Compaction(s) => row(t, Icon::Fold, t.tertiary, t.secondary, *s).into_any_element(),
+        Block::Answered(s) => row(t, Icon::Check, t.ok, t.secondary, *s).into_any_element(),
+        Block::Plan(s) => row(t, Icon::Plan, t.tertiary, t.secondary, *s).into_any_element(),
     }
 }
 
-/// A muted one-line row with an icon in its own colour.
-fn line(t: &Theme, icon: &'static str, icon_fg: gpui::Hsla, fg: gpui::Hsla, text: &'static str) -> gpui::Div {
+/// A one-line row: its icon, then its text, both in the row's tone.
+fn row(t: &Theme, i: Icon, icon_fg: Hsla, fg: Hsla, text: impl IntoElement) -> Div {
     ui(t)
         .flex()
         .items_start()
+        .gap(px(metrics::GRID))
         .text_color(fg)
-        .child(div().flex_none().w(px(t.ty.code * ICON_W)).text_color(icon_fg).child(icon))
+        .child(icon(i, ty::BODY, icon_fg))
         .child(div().flex_1().min_w_0().child(text))
 }
 
-/// A dim row, as the TUI's notice lines: the whole line in the muted tone, its glyph included.
-fn note(t: &Theme, text: impl IntoElement) -> gpui::Div {
-    ui(t).text_color(t.muted).child(text)
-}
-
 fn user(t: &Theme, text: &'static str, image: Option<&'static str>) -> impl IntoElement {
-    prose(t)
-        .flex()
-        .items_start()
-        .gap(px(metrics::GAP))
+    card(t)
         .w_full()
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
-        .bg(t.surface)
-        // The TUI's user band has an accent bar down its edge and no outline.
-        .border_l_2()
-        .border_color(t.accent)
-        .rounded(px(metrics::RADIUS))
-        .line_height(relative(t.ty.prose_lh))
-        .child(div().flex_1().min_w_0().text_color(t.strong).child(text))
+        .min_w_0()
+        .gap(px(metrics::STACK))
+        .p(px(metrics::PAD))
+        .child(prose(t).min_w_0().child(text))
         .when_some(image, |d, label| {
             d.child(
                 ui(t)
-                    .flex_none()
                     .flex()
                     .items_center()
-                    .min_h(px(metrics::CONTROL_H_SM))
-                    .px(px(metrics::PAD_X))
-                    .rounded(px(metrics::RADIUS_SM))
-                    .border_1()
-                    .border_color(t.accent_soft)
-                    .text_size(px(t.ty.small))
-                    .text_color(t.accent)
-                    .child(format!("[{label}]")),
+                    .gap(px(metrics::GRID))
+                    .self_start()
+                    .h(px(metrics::CONTROL_H_SM))
+                    .px(px(metrics::GRID))
+                    .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+                    .bg(t.fill)
+                    .child(icon(Icon::Image, ty::SUBHEADLINE, t.secondary))
+                    .child(small(t).whitespace_nowrap().child(label)),
             )
         })
 }
 
-fn thinking(t: &Theme, time: &'static str, live: Option<&'static str>) -> impl IntoElement {
+fn thinking(t: &Theme, time: &'static str, live: Option<&'static str>) -> AnyElement {
     match live {
-        None => ui(t).italic().text_color(t.faint).child(format!("◇ Thought for {time}")).into_any_element(),
+        None => row(t, Icon::Brain, t.tertiary, t.secondary, format!("Thought for {time}"))
+            .child(icon(Icon::ChevronRight, ty::BODY, t.tertiary))
+            .into_any_element(),
         Some(tail) => div()
             .flex()
             .flex_col()
-            .child(
-                ui(t)
-                    .flex()
-                    .text_color(t.accent)
-                    .child(div().flex_none().w(px(t.ty.code * ICON_W)).child(SPINNER))
-                    .child(div().italic().text_color(t.faint).child(format!("Thinking… {time}"))),
-            )
-            .child(
-                ui(t)
-                    .pl(px(t.ty.code * ICON_W))
-                    .pt(px(metrics::GAP_SM))
-                    .italic()
-                    .text_color(t.thinking)
-                    .line_height(relative(t.ty.code_lh))
-                    .child(tail),
-            )
+            .gap(px(metrics::GRID))
+            .child(row(t, Icon::Brain, t.accent, t.secondary, format!("Thinking… {time}")))
+            .child(meta(t).pl(px(ty::BODY.line + metrics::GRID)).child(tail))
             .into_any_element(),
+    }
+}
+
+/// The icon that names a tool's verb.
+fn verb_icon(verb: &str) -> Icon {
+    match verb {
+        "Read" => Icon::FileText,
+        "Grep" => Icon::Search,
+        "Edit" => Icon::Pencil,
+        "Bash" => Icon::Terminal,
+        _ => Icon::Info,
     }
 }
 
@@ -165,108 +147,62 @@ fn tool_row(t: &Theme, tool: &Tool) -> AnyElement {
         (_, true) => format!("{} …", tool.facts),
         _ => tool.facts.to_string(),
     };
-    // As the TUI's tool header: a bullet (a spinner while the arguments stream), the verb in bold, the target
-    // in the tool role, the facts faint. The verb and the facts are interface text; only the target is code.
-    // A failed call's bullet is err, and its output sits under the header in a card on the err_soft edge.
+    // One muted line: the verb's icon, the verb, the target in code, the facts. A failed call swaps the icon
+    // for CircleAlert and lists its output under the row.
     let failed = !tool.error.is_empty();
-    let (icon, icon_fg) = if tool.streaming {
-        (SPINNER, t.accent)
-    } else if failed {
-        ("●", t.err)
-    } else {
-        ("●", t.faint)
-    };
+    let (i, icon_fg) = if failed { (Icon::CircleAlert, t.err) } else { (verb_icon(tool.verb), t.tertiary) };
     let header = ui(t)
         .flex()
         .items_center()
-        .gap(px(metrics::ROW_GAP))
+        .gap(px(metrics::GRID))
         .whitespace_nowrap()
-        .text_color(t.muted)
-        .child(div().flex_none().w(px(t.ty.code * ICON_W)).text_color(icon_fg).child(icon))
-        .child(div().flex_none().w(px(t.ty.code * VERB_EM)).font_weight(FontWeight::BOLD).text_color(t.tool).child(tool.verb))
-        .child(mono(t).min_w_0().truncate().text_color(t.tool).child(tool.target))
-        .when(!facts.is_empty(), |d| d.child(div().flex_none().text_color(t.faint).child(facts)));
+        .text_color(t.secondary)
+        .child(icon(i, ty::BODY, icon_fg))
+        .child(div().flex_none().child(tool.verb))
+        .child(mono(t).min_w_0().truncate().text_color(t.secondary).child(tool.target))
+        .when(!facts.is_empty(), |d| d.child(div().flex_none().text_color(t.tertiary).child(facts)));
     if !failed {
         return header.into_any_element();
     }
-    // As the TUI's error rows: the first line in err, the rest muted.
-    let mut card = ui(t)
-        .w_full()
-        .min_w_0()
-        .mt(px(metrics::GAP_SM))
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
-        .rounded(px(metrics::RADIUS))
-        .border_1()
-        .border_color(t.err_soft)
-        .bg(t.surface);
-    for (i, l) in tool.error.iter().enumerate() {
-        card = card.child(div().min_w_0().text_color(if i == 0 { t.err } else { t.muted }).child(*l));
+    let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID)).child(header);
+    for (n, l) in tool.error.iter().enumerate() {
+        let fg = if n == 0 { t.err } else { t.secondary };
+        col = col.child(meta(t).pl(px(ty::BODY.line + metrics::GRID)).text_color(fg).child(*l));
     }
-    div().flex().flex_col().w_full().child(header).child(card).into_any_element()
-}
-
-fn diff_block(t: &Theme, d: &Diff) -> impl IntoElement {
-    diff::card(t, d)
+    col.into_any_element()
 }
 
 fn bash(t: &Theme, b: &Bash) -> impl IntoElement {
-    // As the TUI's bash card: the command behind a faint `$`, the output muted, the footer facts faint (a failed
-    // exit in err). The edge takes the tone: pending accent_soft, success line, error err_soft.
-    let (edge, status) = match b.exit {
-        None => (t.accent_soft, ui(t).flex_none().text_color(t.faint).child(format!("running {}", b.time))),
-        Some(0) => (t.line, ui(t).flex_none().text_color(t.faint).child(format!("Wall: {}", b.time))),
-        Some(code) => (
-            t.err_soft,
-            ui(t)
-                .flex()
-                .flex_none()
-                .text_color(t.faint)
-                .child(format!("Wall: {}", b.time))
-                .child(div().text_color(t.line).child(" · "))
-                .child(div().text_color(t.err).child(format!("Exit: {code}"))),
-        ),
+    // The command, with its status trailing; the output sits under one hairline.
+    let status = meta(t).flex().flex_none().items_center().gap(px(metrics::GRID));
+    let status = match b.exit {
+        None => status.child(icon(Icon::Loader, ty::CALLOUT, t.accent)).child(b.time),
+        Some(0) => status.child(icon(Icon::CircleCheck, ty::CALLOUT, t.ok)).child(b.time),
+        Some(code) => status
+            .child(icon(Icon::CircleX, ty::CALLOUT, t.err))
+            .child(div().text_color(t.err).child(format!("exit {code}")))
+            .child(b.time),
     };
-    // A block: the command on a header bar, the output under it.
-    let header = ui(t)
+    let header = div()
         .flex()
         .items_center()
-        .gap(px(metrics::GAP))
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
-        .whitespace_nowrap()
-        .bg(t.window)
-        .child(mono(t).flex_none().text_color(t.faint).child("$"))
-        .child(mono(t).flex_1().min_w_0().truncate().text_color(t.accent).child(b.command))
+        .gap(px(metrics::GRID))
+        .px(px(metrics::PAD))
+        .py(px(metrics::PAD))
+        .child(mono(t).flex_1().min_w_0().truncate().child(b.command))
         .child(status);
-    let mut tail = mono(t).flex().flex_col().px(px(metrics::PAD_X)).py(px(metrics::PAD_Y)).text_color(t.muted);
-    if b.hidden > 0 {
-        tail = tail.child(div().flex_none().text_color(t.faint).child(format!("… {} more lines", b.hidden)));
+    let mut out = card(t).w_full().min_w_0().child(header);
+    if !b.tail.is_empty() || b.hidden > 0 {
+        let mut body = mono(t).flex().flex_col().px(px(metrics::PAD)).py(px(metrics::PAD)).text_color(t.secondary);
+        if b.hidden > 0 {
+            body = body.child(small(t).text_color(t.tertiary).child(format!("… {} more lines", b.hidden)));
+        }
+        for l in &b.tail {
+            body = body.child(div().flex_none().truncate().child(if l.is_empty() { " " } else { *l }));
+        }
+        out = out.child(separator(t)).child(body);
     }
-    for l in &b.tail {
-        tail = tail.child(div().flex_none().truncate().child(if l.is_empty() { " " } else { *l }));
-    }
-    div()
-        .w_full()
-        .overflow_hidden()
-        .rounded(px(metrics::RADIUS))
-        .bg(t.surface)
-        .border_1()
-        .border_color(edge)
-        .child(header)
-        .when(!b.tail.is_empty() || b.hidden > 0, |d| d.child(div().border_t_1().border_color(edge).child(tail)))
-}
-
-/// A bordered band for a group of rows (todo, subagents).
-fn boxed(t: &Theme) -> gpui::Div {
-    div()
-        .w_full()
-        .rounded(px(metrics::RADIUS))
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.line)
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
+    out
 }
 
 fn subagents(t: &Theme, subs: &[Sub]) -> impl IntoElement {
@@ -279,90 +215,72 @@ fn subagents(t: &Theme, subs: &[Sub]) -> impl IntoElement {
     if running > 0 {
         parts.push(format!("{running} running"));
     }
-    let head = parts.join(" · ");
-    // As the TUI's job rows: a state mark (the spinner while running, ✓ when done, ✗ when failed), the name in the default text,
-    // the kind and time muted, the spend in syn_type, the last activity muted; the counts in the header are faint,
-    // as the todo's are.
-    let mut col = ui(t).flex().flex_col().gap(px(metrics::GAP_SM)).child(
-        ui(t)
-            .flex()
-            .child(div().flex_none().w(px(t.ty.code * ICON_W)).text_color(t.faint).child("●"))
-            .child(div().font_weight(FontWeight::BOLD).text_color(t.tool).child("Subagents"))
-            .child(div().pl(px(metrics::GAP)).text_color(t.faint).child(head)),
-    );
+    let mut rows = div().flex().flex_col().gap(px(metrics::GRID));
     for s in subs {
-        let (icon, fg) = match s.state {
-            SubState::Running => (SPINNER, t.accent),
-            SubState::Done => ("✓", t.ok),
-            SubState::Failed => ("✗", t.err),
+        let (i, fg) = match s.state {
+            SubState::Running => (Icon::Loader, t.accent),
+            SubState::Done => (Icon::CircleCheck, t.ok),
+            SubState::Failed => (Icon::CircleX, t.err),
         };
-        col = col.child(
+        rows = rows.child(
             ui(t)
                 .flex()
                 .items_center()
+                .gap(px(metrics::COLUMN))
                 .whitespace_nowrap()
-                .pl(px(t.ty.code * ICON_W))
-                .child(div().flex_none().w(px(t.ty.code * ICON_W)).text_color(fg).child(icon))
-                .child(div().flex_none().w(px(t.ty.ui * SUB_NAME_EM)).pr(px(metrics::GAP)).child(s.name))
-                .child(div().flex_none().w(px(t.ty.ui * SUB_KIND_EM)).pr(px(metrics::GAP)).text_color(t.muted).child(s.kind))
-                .child(div().flex_none().w(px(t.ty.ui * SUB_TIME_EM)).pr(px(metrics::GAP)).text_color(t.muted).child(s.time))
-                .child(div().flex_none().w(px(t.ty.ui * SUB_COST_EM)).pr(px(metrics::GAP)).text_color(t.syn_type).child(s.cost))
-                .child(div().flex_1().min_w_0().truncate().text_color(t.muted).child(s.summary)),
+                .child(icon(i, ty::BODY, fg))
+                .child(div().flex_none().w(px(ty::BODY.size * SUB_NAME_CH)).child(s.name))
+                .child(meta(t).flex_none().w(px(ty::CALLOUT.size * SUB_META_CH)).child(s.kind))
+                .child(meta(t).flex_none().w(px(ty::CALLOUT.size * SUB_META_CH)).child(s.time))
+                .child(meta(t).flex_none().w(px(ty::CALLOUT.size * SUB_META_CH)).child(s.cost))
+                .child(meta(t).flex_1().min_w_0().truncate().child(s.summary)),
         );
     }
-    col
+    card(t)
+        .w_full()
+        .min_w_0()
+        .gap(px(metrics::STACK))
+        .p(px(metrics::PAD))
+        .child(
+            ui(t)
+                .flex()
+                .items_center()
+                .gap(px(metrics::GRID))
+                .child(icon(Icon::Bot, ty::BODY, t.secondary))
+                .child(ui(t).font_weight(ty::BODY.emphasized).child("Subagents"))
+                .child(meta(t).child(parts.join(" · "))),
+        )
+        .child(rows)
 }
 
 fn todo(t: &Theme, items: &[TodoItem]) -> impl IntoElement {
     let done = items.iter().filter(|i| i.state == 2).count();
-    // As the TUI's todo result: a bullet header, `Todo · done/total`, then a mark per task.
-    let mut col = ui(t).flex().flex_col().gap(px(metrics::GAP_SM)).child(
-        ui(t)
-            .flex()
-            .child(div().flex_none().w(px(t.ty.code * ICON_W)).text_color(t.faint).child("●"))
-            .child(div().font_weight(FontWeight::BOLD).text_color(t.tool).child("Todo"))
-            .child(div().text_color(t.faint).child(format!(" · {done}/{}", items.len()))),
-    );
+    let mut rows = div().flex().flex_col().gap(px(metrics::GRID));
     for i in items {
-        let (icon, icon_fg, fg) = match i.state {
-            2 => ("✓", t.ok, t.faint),
-            1 => ("▸", t.warn, t.warn),
-            _ => ("○", t.faint, t.muted),
+        let (ic, fg, tone) = match i.state {
+            2 => (Icon::CircleCheck, t.ok, t.secondary),
+            1 => (Icon::Loader, t.accent, t.label),
+            _ => (Icon::CircleDashed, t.tertiary, t.secondary),
         };
-        col = col.child(
+        rows = rows.child(row(t, ic, fg, tone, i.text));
+    }
+    card(t)
+        .w_full()
+        .min_w_0()
+        .gap(px(metrics::STACK))
+        .p(px(metrics::PAD))
+        .child(
             ui(t)
                 .flex()
-                .pl(px(t.ty.code * ICON_W))
-                .text_color(fg)
-                .child(div().flex_none().w(px(t.ty.code * ICON_W)).text_color(icon_fg).child(icon))
-                .child(div().flex_1().min_w_0().child(i.text)),
-        );
-    }
-    col
+                .items_center()
+                .gap(px(metrics::GRID))
+                .child(icon(Icon::ListTodo, ty::BODY, t.secondary))
+                .child(ui(t).font_weight(ty::BODY.emphasized).child("Todo"))
+                .child(meta(t).child(format!("· {done}/{}", items.len()))),
+        )
+        .child(rows)
 }
 
 fn error(t: &Theme, msg: &'static str) -> impl IntoElement {
-    // As the TUI's error lines: the whole text in the err role.
-    ui(t)
-        .border_1()
-        .border_color(t.err_soft)
-        .rounded(px(metrics::RADIUS))
-        .bg(t.surface)
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
-        .text_color(t.err)
-        .child(msg)
-}
-
-fn plan(t: &Theme, msg: &'static str) -> impl IntoElement {
-    // The TUI prints a parked plan as a notice: muted text, no glyph; the outline is the pending tone.
-    prose(t)
-        .text_size(px(t.ty.ui))
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
-        .border_1()
-        .border_color(t.accent_soft)
-        .rounded(px(metrics::RADIUS))
-        .text_color(t.muted)
-        .child(msg)
+    card(t).w_full().min_w_0().p(px(metrics::PAD)).child(row(t, Icon::CircleAlert, t.err, t.err, msg))
 }

@@ -40,8 +40,7 @@ Status: plan only, not built. It turns the agreed wireframes ([gui-wireframes.md
 
 ## Theme
 
-- **The TUI's roles, computed the same way:** the same palette keys and mixes as `crates/mu-tui/src/theme.rs` (`DEFS`). The roles are strong, muted, faint, thinking, line, surface, selected, accent, ok, warn, err, tool and the syntax roles.
-- **Everything beyond the TUI's roles is undecided:** which surfaces, colours, sizes, spacing, radii and type the GUI has beyond the TUI's roles and the owner's decisions is not settled here. See [gui-decisions.md](gui-decisions.md); this file does not set any of it.
+- **The palette gives the hues and backgrounds; Apple's HIG gives the rest.** Text levels, fills, selection, sizes, spacing and radii follow the HIG and AppKit's defaults, as listed in [gui-sketch-audit.md](gui-sketch-audit.md#derived-from-apple). None of it is the owner's decision until [gui-decisions.md](gui-decisions.md) says so.
 - **Fonts:** the system UI font and a system monospace, nothing bundled.
 - **Four palettes,** two dark and two light (catppuccin, tokyo-night, catppuccin-latte, flexoki-light). A key cycles them, to check that every role holds up in each.
 - **Sizes are constants in one place,** so a review can adjust them in a single edit.
@@ -78,7 +77,7 @@ These overlays open on top of any tab:
   - both palettes;
   - the jump to the next request, and Esc to close overlays.
   - Leader sequences use GPUI's multi-keystroke bindings (`ctrl-x h`).
-- **Also bound:** cycling the palette, and toggling between the two type sizes under review.
+- **Also bound:** cycling the palette (`C-x c`).
 - **Not wired up:** the TUI's own contexts (composer, reply picker, dialogs). Their keys appear only as hints in the screens.
 
 ## Building and running

@@ -113,17 +113,65 @@ These break [gui-decisions.md](gui-decisions.md) and are fixed regardless of the
    - Terminal workarounds, which go: brackets; the `$`, `μ ❯` and `##` markers; reverse video; hue for emphasis; unicode icons; inline hint strings.
 
    Then go through every view once against the two lists.
-2. **Cut the boxes.** Inside a surface, separate things with space and at most one hairline. Rows have no fill except hover and selected. Zed's agent panel and its tool-call cards are the nearest real reference.
-3. **Rebuild the layers as one elevation model,** where each level is only lighter or only darker and never alternates. Fix the light palettes' sunk tile.
+2. **Cut the boxes.** Inside a surface, separate things with space and at most one hairline. Rows have no fill except hover and selected.
+3. **Fix the light palettes' sunk tile.** (An earlier version of this item also required layers that never alternate. The owner rejected that: layers may alternate.)
 4. **Restrict hue to state.** Make tool rows muted, and give "needs you" its own glyph everywhere.
 5. **Fix the bugs above,** and anchor the transcript to the bottom so the request screens can be judged at all.
-6. **One icon set** from a real reference, in place of unicode glyphs.
+6. **One icon set** in place of unicode glyphs: Lucide (the owner's choice).
 
-## Open
+The owner's answers to what this audit left open are in [gui-decisions.md](gui-decisions.md): Apple's HIG is the visual reference, Lucide icons, whole-line diff bands plus a stronger changed span, and no dimming on a waiting request.
 
-These are the owner's choices; the rework needs them but this file does not make them.
+## Derived from Apple
 
-- Which palette keys or values make up the elevation levels (item 3).
-- How a diff marks a change: coloured text only (the decision) or whole-line backgrounds (the wireframe).
-- Whether a request waiting in an unfocused tile is exempt from the dimming.
-- Which icon set (item 6).
+The rework takes every value from Apple's Human Interface Guidelines or from what AppKit reports on macOS (read on the owner's Mac, macOS 27, with `NSColor`, `NSFont` and the standard controls). The palettes still give the hues and backgrounds. None of these values is confirmed by the owner yet.
+
+- **Text styles** (HIG typography#macOS-built-in-text-styles), size and line height in points:
+  - Title 2 17/22 for level-1 headings;
+  - Title 3 15/20 for level-2 headings;
+  - Headline 13/16 bold for level-3 headings and a request's question;
+  - Body 13/16 for interface text and prose;
+  - Callout 12/15 for meta lines;
+  - Subheadline 11/14 for hints, column headers and the status bar.
+  - Code uses the user fixed-pitch font (the HIG's "Monospaced document text"), whose default size AppKit reports as 11, on the 11-point line height.
+- **Text colours:** the palette's ink at AppKit's label alphas:
+  - `textColor` 100 % for prose and typed text;
+  - `labelColor` 85 % for interface text;
+  - `secondaryLabelColor` 50 % (light) or 55 % (dark);
+  - `tertiaryLabelColor` 26 % or 25 %;
+  - `quaternaryLabelColor` 10 %;
+  - `separatorColor` 10 % or 12 %.
+- **Boxes:**
+  - a box is `systemFill` (the ink at 9.8 %) laid over whatever it sits on;
+  - hover is `quaternarySystemFill` (2.7 %);
+  - the chrome behind the tiles is `underPageBackgroundColor`'s step off the window (3.5 % ink in light, 4.4 % in dark).
+- **Selection:**
+  - the focused list's selected row is the accent (`selectedContentBackgroundColor`), with white text, or the palette's background where white falls under 4.5:1;
+  - an unfocused list's is `unemphasizedSelectedContentBackgroundColor`'s step (13.7 % or 17.8 % ink).
+- **Diff bands:** the line at `systemFill`'s alpha in green or red, and the changed part at `tertiaryLabelColor`'s.
+- **Scrim:** the HIG's 35 % dark dimming layer (materials#Liquid-Glass).
+- **Spacing and sizes:**
+  - 6 between an icon and its text (`NSGridView` spacing);
+  - 8 between siblings (`NSStackView`);
+  - 17 between table columns (`NSTableView` intercell spacing);
+  - 12 per outline level;
+  - 12 padding around bezelled elements and 24 elsewhere (HIG accessibility#Mobility);
+  - rows 24 (`NSTableView` and source-list row height);
+  - controls 24, 20 and 28 (regular, small and large `NSButton`).
+- **Corners:**
+  - 6 for controls, rows, chips and code boxes (a rounded `NSTextField`, measured);
+  - containers concentric with what they hold (HIG toolbars#Best-practices);
+  - capsules for search fields and pills.
+- **Window:**
+  - the tab bar sits in the 32-point title bar after the window controls (unified title bar; HIG windows#Best-practices);
+  - tiles are panes of a split view, separated by 1-point dividers (HIG split-views#macOS), not cards on a gutter.
+- **Key hints:** drawn as macOS menus draw shortcuts, with the ⌃⌥⇧⌘ glyphs in that order (HIG keyboards), and no key caps.
+- **Dialogs:** a request's choices end in buttons: Cancel leading, one default button trailing (HIG alerts#Buttons).
+- **Icons:** sized to the line height of the text beside them (HIG icons#Best-practices). The HIG points to SF Symbols; Lucide is the owner's choice and also runs on Linux.
+
+The HIG gives no values for these, so the sketch keeps its earlier ones: the overlay shadow, the bar widths, the palette and floating-panel sizes, the unfocused-tile dimming, the lone tile's width share, and the focus ring's 1-point width.
+
+## Not fixed by the rework
+
+- **Inline code renders at the prose size:** GPUI's text runs carry a font but no size. A path in prose can also still break after a `/`.
+- **Markdown task lists still show `☑` and `☐`,** which come from the fake data's rendered markdown rather than from a list item's checked state.
+- **The transcript cannot scroll back:** it is anchored to its live end and cut at the top, because the sketch keeps no scroll state.

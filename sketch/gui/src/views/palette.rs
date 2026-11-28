@@ -1,295 +1,190 @@
 //! The agent palette, the full palette and the floating panel's frame.
 //!
-//! The shell draws the scrim and centres what these return; they size themselves (a palette about 640 px wide).
-use super::ui;
-use crate::data::{Data, EntryKind, PaletteEntry, SessionId};
-use crate::theme::{Lift, Theme, metrics};
+//! The shell draws the scrim and centres what these return; the palettes place themselves near the top of the window.
+use super::{Icon, ViewCtx, button, icon, meta, prose, row, row_fg, row_state_icon, separator, shortcut, small, ui};
+use crate::data::{Data, EntryKind, PaletteEntry};
+use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, FontWeight, Hsla, div, px};
+use gpui::{AnyElement, Div, div, px};
 
 const PALETTE_W: f32 = 640.0;
 const FLOAT_W: f32 = 820.0;
 const FLOAT_H: f32 = 620.0;
-const QUERY_H: f32 = 40.0;
-const MARKER_W: f32 = 16.0;
-const KIND_W: f32 = 72.0;
-const GLYPH_W: f32 = 16.0;
 
 /// Agents and sessions, most recent first. `selected` indexes `data.palette.agents`.
 pub fn agent(t: &Theme, data: &Data, selected: usize) -> AnyElement {
-    let rows = data.palette.agents.iter().enumerate().map(|(i, e)| agent_row(t, e, i == selected));
-    shell(t)
-        .child(query_row(t, ""))
-        .child(rule(t))
-        .child(div().flex().flex_col().py(px(metrics::PAD_Y)).children(rows))
-        .child(rule(t))
-        .child(footer(t))
-        .into_any_element()
+    let rows: Vec<AnyElement> =
+        data.palette.agents.iter().enumerate().map(|(i, e)| agent_row(t, e, i == selected)).collect();
+    shell(t).child(query_row(t, "", "Find agent…")).child(separator(t)).child(list(rows)).into_any_element()
 }
 
 /// Everything: actions with their keys, slash commands, agents, layouts, views. `selected` indexes
-/// `data.palette.entries`.
+/// `full_matches(data)`.
 pub fn full(t: &Theme, data: &Data, selected: usize) -> AnyElement {
-    let q = data.palette.query;
-    let rows = data.palette.entries.iter().enumerate().map(|(i, e)| full_row(t, e, i == selected));
+    let mut rows = Vec::new();
+    let mut last = None;
+    for (i, &e) in full_matches(data).iter().enumerate() {
+        if last != Some(e.kind) {
+            rows.push(section(t, e.kind));
+            last = Some(e.kind);
+        }
+        rows.push(full_row(t, e, i == selected));
+    }
     shell(t)
-        .child(query_row(t, q))
-        .child(rule(t))
-        .child(div().flex().flex_col().py(px(metrics::PAD_Y)).children(rows))
-        .child(rule(t))
+        .child(query_row(t, data.palette.query, ""))
+        .child(separator(t))
+        .child(list(rows))
+        .child(separator(t))
         .child(footer(t))
         .into_any_element()
 }
 
-/// The floating panel for a jump to the next request: a header (title, host, "needs you"), then `body`, the
-/// session's own tile content (transcript with its request docked), which the shell builds.
-pub fn floating(t: &Theme, data: &Data, session: SessionId, body: AnyElement) -> AnyElement {
-    let s = data.session(session);
-    let header = ui(t)
-        .h(px(metrics::ROW_H))
-        .flex_none()
+/// The entries whose label holds the query as a case-insensitive subsequence (spaces ignored), in data order.
+pub fn full_matches(data: &Data) -> Vec<&PaletteEntry> {
+    let q = data.palette.query;
+    data.palette.entries.iter().filter(|e| subsequence(q, e.label)).collect()
+}
+
+/// The floating panel: the session tile with the request's actions in its header.
+pub fn floating(c: &ViewCtx) -> AnyElement {
+    let t = c.t;
+    let actions = div()
         .flex()
         .items_center()
-        .gap(px(metrics::GAP))
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
-        .bg(t.surface)
-        .border_b_1()
-        .border_color(t.line)
-        .child(div().font_weight(FontWeight::BOLD).text_color(t.accent).truncate().child(s.title))
-        .child(div().flex_none().text_color(t.muted).child(s.host))
+        .gap(px(metrics::STACK))
         .child(
             div()
-                .flex_none()
-                .px(px(metrics::GAP))
-                .rounded(px(999.))
-                .border_1()
-                .border_color(t.line)
-                .bg(t.window)
-                .text_size(px(t.ty.small))
-                .text_color(t.warn)
-                .child("⚑ needs you"),
+                .flex()
+                .items_center()
+                .gap(px(metrics::GRID))
+                .child(icon(Icon::Flag, ty::SUBHEADLINE, t.warn))
+                .child(small(t).text_color(t.warn).child("Needs You")),
         )
-        .child(div().flex_1())
-        .child(hint(t, "Esc", "close"))
-        .child(sep(t))
-        .child(hint(t, "o", "open in tile"));
-    ui(t)
+        .child(action(t, "Open in Tile", "o"))
+        .child(action(t, "Close", "Esc"));
+    let body = super::session::view_with(c, Some(actions.into_any_element()));
+    div()
         .w(px(FLOAT_W))
         .h(px(FLOAT_H))
         .bg(t.window)
-        .rounded(px(metrics::RADIUS_LG))
-        .border_1()
-        .border_color(t.focus_ring)
-        .shadow(t.shadow(Lift::Float))
+        .rounded(px(metrics::concentric(metrics::RADIUS, metrics::PAD)))
+        .shadow(t.overlay_shadow())
         .overflow_hidden()
         .flex()
         .flex_col()
-        .child(header)
         .child(div().flex_1().min_h_0().overflow_hidden().child(body))
         .into_any_element()
 }
 
 // ---------------------------------------------------------------- shared
 
-fn shell(t: &Theme) -> gpui::Div {
+fn subsequence(query: &str, hay: &str) -> bool {
+    let mut hay = hay.chars().flat_map(char::to_lowercase);
+    query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).all(|q| hay.any(|h| h == q))
+}
+
+fn shell(t: &Theme) -> Div {
     ui(t)
         .w(px(PALETTE_W))
-        .bg(t.window)
-        .rounded(px(metrics::RADIUS_LG))
-        .border_1()
-        .border_color(t.line)
-        .shadow(t.shadow(Lift::Float))
+        .bg(t.raised)
+        .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
+        .shadow(t.overlay_shadow())
         .overflow_hidden()
         .flex()
         .flex_col()
 }
 
-fn rule(t: &Theme) -> gpui::Div {
-    div().h(px(1.)).w_full().flex_none().bg(t.line)
+/// The list's rows, inset by `GRID` so their radius is concentric with the palette's.
+fn list(rows: Vec<AnyElement>) -> Div {
+    div().flex().flex_col().p(px(metrics::GRID)).children(rows)
 }
 
-fn query_row(t: &Theme, query: &str) -> gpui::Div {
-    let typed = div()
-        .flex()
-        .items_center()
-        .when(query.is_empty(), |d| d.child(cursor(t)).child(div().text_color(t.faint).child("Find agent…")))
-        .when(!query.is_empty(), |d| d.child(div().text_color(t.text).child(query.to_string())).child(cursor(t)));
-    // The input sits on the bar layer, apart from the list.
-    ui(t)
-        .h(px(QUERY_H))
-        .flex_none()
-        .flex()
-        .items_center()
-        .px(px(metrics::PAD_X))
-        .gap(px(metrics::GAP_SM))
-        .bg(t.surface)
-        .child(div().text_color(t.text).child("›"))
-        .child(typed)
-}
-
-fn cursor(t: &Theme) -> gpui::Div {
-    div().w(px(2.)).h(px(t.ty.ui)).bg(t.accent)
-}
-
-fn footer(t: &Theme) -> gpui::Div {
-    ui(t)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_between()
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
-        .bg(t.surface)
-        .text_size(px(t.ty.small))
-        .text_color(t.muted)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(metrics::GAP))
-                .child("actions")
-                .child(sep(t))
-                .child("/commands")
-                .child(sep(t))
-                .child("agents")
-                .child(sep(t))
-                .child("layouts"),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(metrics::GAP))
-                .child(div().flex().items_center().gap(px(metrics::GAP_SM)).child(cap(t, "Enter")).child("run"))
-                .child(sep(t))
-                .child(cap(t, "Esc")),
-        )
-}
-
-/// A key as a small rounded cap.
-fn cap(t: &Theme, key: &str) -> gpui::Div {
-    ui(t)
-        .flex_none()
-        .px(px(metrics::CAP_PX))
-        .py(px(metrics::CAP_PY))
-        .rounded(px(metrics::RADIUS_SM))
-        .border_1()
-        .border_color(t.line)
-        .bg(t.window)
-        .text_size(px(t.ty.small))
-        .text_color(t.text)
-        .child(key.to_string())
-}
-
-/// `cap` followed by its meaning, for the floating header.
-fn hint(t: &Theme, key: &str, what: &str) -> gpui::Div {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(metrics::GAP_SM))
-        .text_size(px(t.ty.small))
-        .text_color(t.muted)
-        .child(cap(t, key))
-        .child(what.to_string())
-}
-
-/// A ` · ` separator: the line role, as the TUI's status line draws its own.
-fn sep(t: &Theme) -> gpui::Div {
-    div().text_size(px(t.ty.small)).text_color(t.line).child("·")
-}
-
-/// The row's frame: the `❯` marker column and the selected background. Its content starts at `PAD_X`, as the
-/// query row's does.
-fn row(t: &Theme, selected: bool) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(metrics::ROW_GAP))
-        .mx(px(metrics::GAP_SM))
-        .px(px(metrics::ROW_PX))
-        .py(px(metrics::ROW_PY))
-        .rounded(px(metrics::RADIUS))
-        .border_1()
-        .border_color(if selected { t.selected } else { gpui::transparent_black() })
-        .when(selected, |d| d.bg(t.selected))
-        .child(
-            div()
-                .w(px(MARKER_W))
-                .flex_none()
-                .text_color(t.accent)
-                .child(if selected { "❯" } else { "" }),
-        )
-}
-
-/// The agent-state glyph and its colour, read from the detail text.
-fn state_glyph(t: &Theme, detail: &str) -> (&'static str, Hsla) {
-    if detail.contains('⚑') {
-        ("⚑", t.warn)
-    } else if detail.contains('✓') {
-        ("✓", t.ok)
-    } else if detail.contains('✗') {
-        ("✗", t.err)
-    } else if detail.contains("running") {
-        ("●", t.ok)
-    } else if detail.contains("idle") {
-        ("○", t.muted)
+fn query_row(t: &Theme, query: &str, placeholder: &'static str) -> Div {
+    let field = if query.is_empty() {
+        div().flex().items_center().child(caret(t)).child(ui(t).text_color(t.secondary).child(placeholder))
     } else {
-        ("·", t.faint)
-    }
+        div().flex().items_center().child(prose(t).child(query.to_string())).child(caret(t))
+    };
+    ui(t)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .px(px(metrics::PAD))
+        .py(px(metrics::PAD))
+        .child(icon(Icon::Search, ty::BODY, t.tertiary))
+        .child(field)
 }
 
-fn agent_row(t: &Theme, e: &PaletteEntry, selected: bool) -> AnyElement {
-    let (glyph, colour) = state_glyph(t, e.detail);
-    row(t, selected)
-        .child(div().w(px(GLYPH_W)).flex_none().text_color(colour).child(glyph))
-        .child(
-            div()
-                .flex_none()
-                .text_color(t.strong)
-                .when(selected, |d| d.font_weight(FontWeight::BOLD))
-                .child(e.label),
-        )
-        .child(div().flex_1().min_w_0().truncate().text_color(t.muted).child(e.detail))
+fn caret(t: &Theme) -> Div {
+    div().flex_none().w(px(1.)).h(px(ty::BODY.line)).bg(t.accent)
+}
+
+fn footer(t: &Theme) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(metrics::STACK))
+        .px(px(metrics::PAD))
+        .py(px(metrics::PAD))
+        .child(key_hint(t, "RET", "Run"))
+        .child(key_hint(t, "Esc", "Close"))
+}
+
+fn key_hint(t: &Theme, keys: &str, what: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .child(shortcut(t, keys).text_color(t.tertiary))
+        .child(small(t).text_color(t.tertiary).child(what))
+}
+
+/// A dialog-style action in the floating header: a button, then its key.
+fn action(t: &Theme, label: &'static str, keys: &str) -> Div {
+    div().flex().items_center().gap(px(metrics::GRID)).child(button(t, label, false)).child(shortcut(t, keys))
+}
+
+fn section(t: &Theme, kind: EntryKind) -> AnyElement {
+    let title = match kind {
+        EntryKind::Action => "Actions",
+        EntryKind::Command => "Commands",
+        EntryKind::Agent => "Agents",
+        EntryKind::Layout => "Layouts",
+        EntryKind::View => "Views",
+    };
+    small(t)
+        .flex_none()
+        .px(px(metrics::GRID))
+        .pt(px(metrics::STACK))
+        .pb(px(metrics::GRID))
+        .child(title)
         .into_any_element()
 }
 
-fn kind_tag(kind: EntryKind) -> &'static str {
-    match kind {
-        EntryKind::Action => "action",
-        EntryKind::Command => "command",
-        EntryKind::Agent => "agent",
-        EntryKind::Layout => "layout",
-        EntryKind::View => "view",
-    }
+/// The row's detail in secondary, which the accent selection takes over.
+fn detail(t: &Theme, e: &PaletteEntry, selected: bool) -> Div {
+    meta(t).flex_1().min_w_0().truncate().text_color(row_fg(t, selected, true, t.secondary)).child(e.detail)
+}
+
+fn agent_row(t: &Theme, e: &PaletteEntry, selected: bool) -> AnyElement {
+    let lead = match e.state {
+        Some(s) => row_state_icon(t, s, ty::BODY, selected, true),
+        None => icon(Icon::Clock, ty::BODY, row_fg(t, selected, true, t.tertiary)),
+    };
+    row(t, selected, true)
+        .child(lead)
+        .child(div().flex_none().child(e.label))
+        .child(detail(t, e, selected))
+        .into_any_element()
 }
 
 fn full_row(t: &Theme, e: &PaletteEntry, selected: bool) -> AnyElement {
-    let keys = e.key.split(' ').filter(|k| !k.is_empty()).map(|k| cap(t, k));
-    row(t, selected)
-        .child(
-            div().w(px(KIND_W)).flex_none().flex().child(
-                div()
-                    .min_h(px(metrics::CONTROL_H_SM))
-                    .flex()
-                    .items_center()
-                    .px(px(metrics::PAD_X))
-                    .rounded(px(metrics::RADIUS_SM))
-                    .bg(t.surface)
-                    .text_size(px(t.ty.small))
-                    .text_color(t.muted)
-                    .child(kind_tag(e.kind)),
-            ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_color(t.text)
-                .when(selected, |d| d.font_weight(FontWeight::BOLD))
-                .child(e.label),
-        )
-        .child(div().flex_1().min_w_0().truncate().text_color(t.muted).child(e.detail))
-        .child(div().flex_none().flex().items_center().gap(px(metrics::GAP_SM)).children(keys))
+    row(t, selected, true)
+        .when_some(e.state, |d, s| d.child(row_state_icon(t, s, ty::BODY, selected, true)))
+        .child(div().flex_none().child(e.label))
+        .child(detail(t, e, selected))
+        .when(!e.key.is_empty(), |d| d.child(shortcut(t, e.key).text_color(row_fg(t, selected, true, t.secondary))))
         .into_any_element()
 }

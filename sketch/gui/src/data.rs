@@ -20,30 +20,15 @@ pub mod sid {
     pub const DEPLOY: SessionId = 10;
 }
 
+/// Drawn by `views::state_icon`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AgentState {
-    /// ⚑
     NeedsYou,
-    /// ●
     Running,
-    /// ○
     Idle,
-    /// ✓ finished and unseen
+    /// Finished and unseen.
     Finished,
-    /// ✗
     Failed,
-}
-
-impl AgentState {
-    pub fn icon(self) -> &'static str {
-        match self {
-            Self::NeedsYou => "⚑",
-            Self::Running => "●",
-            Self::Idle => "○",
-            Self::Finished => "✓",
-            Self::Failed => "✗",
-        }
-    }
 }
 
 // ---------------------------------------------------------------- transcript
@@ -70,8 +55,14 @@ pub struct Span {
 pub enum Md {
     Heading(u8, &'static str),
     Para(Vec<Span>),
-    List { ordered: bool, items: Vec<Vec<Span>> },
-    Code { lang: &'static str, lines: Vec<&'static str> },
+    List {
+        ordered: bool,
+        items: Vec<Vec<Span>>,
+    },
+    Code {
+        lang: &'static str,
+        lines: Vec<&'static str>,
+    },
     /// `▏` down the left in the line role, the text muted and italic.
     Quote(Vec<Span>),
     /// A `─` run in the line role.
@@ -193,11 +184,19 @@ pub struct TodoItem {
 #[derive(Clone, Debug)]
 pub enum Block {
     /// The user's prompt, with an optional attached image's label.
-    User { text: &'static str, image: Option<&'static str> },
+    User {
+        text: &'static str,
+        image: Option<&'static str>,
+    },
     /// A turn no prompt started (a finished job or a `mu notify` message).
-    Woken { text: &'static str },
+    Woken {
+        text: &'static str,
+    },
     /// `live` holds the streaming tail (dimmed) while it thinks; folded to one line once `live` is `None`.
-    Thinking { time: &'static str, live: Option<&'static str> },
+    Thinking {
+        time: &'static str,
+        live: Option<&'static str>,
+    },
     Tool(Tool),
     Prose(Vec<Md>),
     Diff(Diff),
@@ -210,7 +209,7 @@ pub enum Block {
     /// A red edge.
     Error(&'static str),
     Compaction(&'static str),
-    /// "✓ Ran once · answered on devbox"
+    /// "Ran once · answered on devbox", after a check icon.
     Answered(&'static str),
     /// A parked plan.
     Plan(&'static str),
@@ -237,7 +236,8 @@ pub struct Approval {
     pub body: &'static str,
     pub choices: Vec<Choice>,
     pub selected: usize,
-    pub hint: &'static str,
+    /// The second step (where to remember a width), which can go back to the first.
+    pub back: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -259,7 +259,6 @@ pub struct Question {
     pub question: &'static str,
     pub options: Vec<QOption>,
     pub selected: usize,
-    pub hint: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -267,7 +266,6 @@ pub struct QuestionsReview {
     pub header: &'static str,
     /// (question, answer)
     pub answers: Vec<(&'static str, &'static str)>,
-    pub hint: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -286,7 +284,6 @@ pub struct DocReview {
     pub selected: usize,
     pub models: Vec<&'static str>,
     pub model: usize,
-    pub hint: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -362,12 +359,6 @@ pub struct Git {
     pub dirty: u32,
     pub staged: u32,
     pub untracked: u32,
-}
-
-impl Git {
-    pub fn is_clean(self) -> bool {
-        self.dirty + self.staged + self.untracked == 0
-    }
 }
 
 /// The context window: tokens in use, the window's size and its label as shown (`1M`).
@@ -482,8 +473,10 @@ pub struct PaletteEntry {
     pub label: &'static str,
     /// Dimmed text after the label (a description, host and state).
     pub detail: &'static str,
-    /// The current binding for this platform, `""` for none.
+    /// The current binding, Emacs-style (`C-x 3`), `""` for none; views show it with `views::mac_keys`.
     pub key: &'static str,
+    /// An agent row's state, drawn as its icon; the detail then holds no state text.
+    pub state: Option<AgentState>,
 }
 
 #[derive(Clone, Debug)]
@@ -565,12 +558,7 @@ fn serve_diff() -> Diff {
 
 fn base_composer() -> Composer {
     Composer {
-        before: "",
-        after: "",
-        ghost: "",
-        placeholder: "Message mu — / for commands",
-        image: None,
-        slash: None,
+        before: "", after: "", ghost: "", placeholder: "Message mu — / for commands", image: None, slash: None
     }
 }
 
@@ -704,7 +692,13 @@ fn rest_blocks() -> Vec<Block> {
                 c("Busy"),
                 p("."),
             ]),
-            Md::Quote(vec![p("Only the "), b("client id"), p(" decides. The "), c("take"), p(" flag is for a different client.")]),
+            Md::Quote(vec![
+                p("Only the "),
+                b("client id"),
+                p(" decides. The "),
+                c("take"),
+                p(" flag is for a different client."),
+            ]),
             Md::Rule,
             Md::List {
                 ordered: false,
@@ -774,7 +768,7 @@ fn approval_session(step: u8, id: SessionId) -> Session {
     let mut s = session(id, "Attach reconnect", "devbox", "fix/attach-reconnect", AgentState::NeedsYou);
     s.mode = "ask";
     s.blocks = vec![
-        Block::Answered("✓ Ran once · cargo test -p mu --test agent · answered on laptop"),
+        Block::Answered("Ran once · cargo test -p mu --test agent · answered on laptop"),
         Block::Bash(Bash {
             command: "cargo test -p mu --test agent reconnect",
             exit: Some(0),
@@ -785,30 +779,24 @@ fn approval_session(step: u8, id: SessionId) -> Session {
         Block::Prose(vec![Md::Para(vec![p("The tests pass. I'll push the branch so the Mac job can pick it up.")])]),
     ];
     s.composer.placeholder = "Message mu — the agent waits for your answer above";
-    let (choices, hint) = if step == 1 {
-        (
-            vec![
-                Choice { key: "1", label: "Yes, just this once", detail: "" },
-                Choice {
-                    key: "2",
-                    label: "For what it asked for",
-                    detail: "git push origin HEAD:refs/heads/fix/attach-reconnect",
-                },
-                Choice { key: "3", label: "For git push", detail: "git push *" },
-                Choice { key: "4", label: "No", detail: "" },
-            ],
-            "y yes · n no · 1–4 pick · e type a pattern · Enter choose · Tab/→ note · Esc cancel",
-        )
+    let choices = if step == 1 {
+        vec![
+            Choice { key: "1", label: "Yes, just this once", detail: "" },
+            Choice {
+                key: "2",
+                label: "For what it asked for",
+                detail: "git push origin HEAD:refs/heads/fix/attach-reconnect",
+            },
+            Choice { key: "3", label: "For git push", detail: "git push *" },
+            Choice { key: "4", label: "No", detail: "" },
+        ]
     } else {
-        (
-            vec![
-                Choice { key: "1", label: "This session", detail: "until it ends" },
-                Choice { key: "2", label: "This project", detail: "~/code/private/mu" },
-                Choice { key: "3", label: "Everywhere", detail: "all projects" },
-                Choice { key: "4", label: "No", detail: "" },
-            ],
-            "1–4 pick · Enter choose · ← back · Esc cancel",
-        )
+        vec![
+            Choice { key: "1", label: "This session", detail: "until it ends" },
+            Choice { key: "2", label: "This project", detail: "~/code/private/mu" },
+            Choice { key: "3", label: "Everywhere", detail: "all projects" },
+            Choice { key: "4", label: "No", detail: "" },
+        ]
     };
     s.request = Some(Request::Approval(Approval {
         title: "bash: git push origin HEAD:refs/heads/fix/attach-reconnect",
@@ -817,7 +805,7 @@ fn approval_session(step: u8, id: SessionId) -> Session {
         body: "git push origin HEAD:refs/heads/fix/attach-reconnect",
         choices,
         selected: if step == 1 { 0 } else { 1 },
-        hint,
+        back: step == 2,
     }));
     s
 }
@@ -841,7 +829,6 @@ fn question_session(review: bool, id: SessionId) -> Session {
                 ("How does a connection become an observer?", "Role in hello"),
                 ("Who may answer an approval?", "Any connection; the first answer wins"),
             ],
-            hint: "Enter submit · ← back · 1–3 change an answer · Esc cancel",
         })
     } else {
         Request::Question(Question {
@@ -855,7 +842,9 @@ fn question_session(review: bool, id: SessionId) -> Session {
                     label: "Role in hello",
                     desc: "Explicit; old semantics kept",
                     recommended: true,
-                    preview: Some("{\"hello\": {\n  \"role\": \"observe\",\n  \"attend\": true,\n  \"client\": \"laptop\"\n}}"),
+                    preview: Some(
+                        "{\"hello\": {\n  \"role\": \"observe\",\n  \"attend\": true,\n  \"client\": \"laptop\"\n}}",
+                    ),
                 },
                 QOption {
                     label: "Observer by default",
@@ -866,7 +855,6 @@ fn question_session(review: bool, id: SessionId) -> Session {
                 QOption { label: "Something else…", desc: "", recommended: false, preview: None },
             ],
             selected: 0,
-            hint: "1–3 pick · Enter choose · n note · s skip · ← back · Esc cancel",
         })
     });
     s
@@ -896,7 +884,13 @@ fn plan_session() -> Session {
                 ordered: true,
                 items: vec![
                     vec![p("Add a "), c("Pushed"), p(" event for sign-in addresses, sent to one connection.")],
-                    vec![p("Show the address in a dialog with "), b("o"), p(" to open it and "), b("c"), p(" to copy.")],
+                    vec![
+                        p("Show the address in a dialog with "),
+                        b("o"),
+                        p(" to open it and "),
+                        b("c"),
+                        p(" to copy."),
+                    ],
                     vec![p("Store the result in "), c("core/secrets"), p(", namespaced per plugin.")],
                     vec![p("Test the flow against a fake gateway that answers after one poll.")],
                 ],
@@ -906,7 +900,10 @@ fn plan_session() -> Session {
                 lines: vec!["enum Pushed {", "    SignIn { url: String, code: Option<String> },", "}"],
             },
             Md::Heading(2, "Risks"),
-            Md::Para(vec![p("A second client must not see the first one's address. "), i("Per-connection delivery covers it.")]),
+            Md::Para(vec![
+                p("A second client must not see the first one's address. "),
+                i("Per-connection delivery covers it."),
+            ]),
         ],
         actions: vec![
             ReviewAction { key: "1", label: "Execute", detail: "start implementing in this session" },
@@ -918,7 +915,6 @@ fn plan_session() -> Session {
         selected: 0,
         models: vec!["sonnet-5", "opus-5", "opus-5 (max)"],
         model: 1,
-        hint: "Tab document/actions · 1–5 pick · Enter choose · c copy · Ctrl+G edit · n note · o open in a tile · Esc cancel",
     }));
     s
 }
@@ -941,12 +937,13 @@ fn composer_session() -> Session {
         QueueRow { kind: "steer", text: "also check that the macOS job is green", newest: false },
         QueueRow { kind: "after turn", text: "then open a PR", newest: true },
     ];
+    // The `/` menu as it opens for what is typed: `/m` and the commands that start with it.
     s.composer = Composer {
-        before: "run the attach tests again",
+        before: "/m",
         after: "",
-        ghost: " on both platforms and push",
+        ghost: "",
         placeholder: "",
-        image: Some(("screenshot.png", "212 KB")),
+        image: None,
         slash: Some(SlashMenu {
             entries: vec![
                 ("/model", "switch model"),
@@ -971,10 +968,9 @@ fn design_session() -> Session {
             c("docs/design/gui.md"),
             p(", wrapped to the tile's width."),
         ])]),
-        tool("Edit", "docs/design/gui.md", "+180"),
         Block::Diff(Diff {
             file: "docs/design/gui.md",
-            plus: 4,
+            plus: 180,
             minus: 0,
             lines: vec![
                 line(1, DiffKind::Add, "# Desktop app: design"),
@@ -1021,7 +1017,7 @@ fn flaky_session() -> Session {
             Choice { key: "3", label: "No", detail: "" },
         ],
         selected: 0,
-        hint: "y yes · n no · 1–3 pick · e type a pattern · Enter choose · Tab/→ note · Esc cancel",
+        back: false,
     }));
     s
 }
@@ -1053,7 +1049,7 @@ fn deploy_session() -> Session {
             Choice { key: "3", label: "No", detail: "" },
         ],
         selected: 0,
-        hint: "y yes · n no · 1–3 pick · e type a pattern · Enter choose · Tab/→ note · Esc cancel",
+        back: false,
     }));
     s
 }
@@ -1072,7 +1068,11 @@ fn agent(
 }
 
 fn entry(kind: EntryKind, label: &'static str, detail: &'static str, key: &'static str) -> PaletteEntry {
-    PaletteEntry { kind, label, detail, key }
+    PaletteEntry { kind, label, detail, key, state: None }
+}
+
+fn agent_entry(state: AgentState, label: &'static str, detail: &'static str) -> PaletteEntry {
+    PaletteEntry { kind: EntryKind::Agent, label, detail, key: "", state: Some(state) }
 }
 
 fn review_data() -> ReviewData {
@@ -1105,13 +1105,7 @@ fn review_data() -> ReviewData {
                     line(12, Add, "- [Remote execution](remote.md), [Desktop app](design/gui.md)"),
                 ],
             },
-            ReviewFile {
-                path: "docs/design/gui-wireframes.md",
-                plus: 64,
-                minus: 12,
-                expanded: false,
-                lines: vec![],
-            },
+            ReviewFile { path: "docs/design/gui-wireframes.md", plus: 64, minus: 12, expanded: false, lines: vec![] },
         ],
     }
 }
@@ -1124,6 +1118,15 @@ pub fn build() -> Data {
             let mut s = session(sid::REST, "Attach reconnect", "local", "fix/attach-reconnect", AgentState::Idle);
             s.blocks = rest_blocks();
             s.cost = "$0.84";
+            // Typed text with the prediction after it, and an attached image.
+            s.composer = Composer {
+                before: "run the attach tests again",
+                after: "",
+                ghost: " on both platforms and push",
+                placeholder: "",
+                image: Some(("screenshot.png", "212 KB")),
+                slash: None,
+            };
             s
         },
         {
@@ -1147,12 +1150,13 @@ pub fn build() -> Data {
         debug_assert_eq!(n, s.id);
     }
     // A request is answered somewhere else: the dock closes and leaves one line.
-    sessions[sid::REST].blocks.push(Block::Answered("✓ Ran once · answered on devbox"));
+    sessions[sid::REST].blocks.push(Block::Answered("Ran once · answered on devbox"));
 
     let mut design_row =
         agent(AgentState::Running, "Desktop app design", "tui", "here", "gui-design", "—", "2h", "$3.10");
     design_row.current = true;
-    design_row.subs = vec![agent(AgentState::Running, "ReviewDiff", "subagent", "here", "gui-design", "—", "1m", "$0.22")];
+    design_row.subs =
+        vec![agent(AgentState::Running, "ReviewDiff", "subagent", "here", "gui-design", "—", "1m", "$0.22")];
 
     let needs_you = vec![
         agent(AgentState::NeedsYou, "Deploy pod adapter", "agent", "test-cluster", "pod-adapter", "—", "4m", "$0.41"),
@@ -1192,7 +1196,11 @@ pub fn build() -> Data {
             last: "Read src/run/serve.rs",
             task: "Review the diff of the branch against main and report only real problems.",
             ports: vec![],
-            output: vec!["Reading the changed files", "Checking take_over() against the contract", "Looking at the new test"],
+            output: vec![
+                "Reading the changed files",
+                "Checking take_over() against the contract",
+                "Looking at the new test",
+            ],
         },
         JobRow {
             state: JobState::Running,
@@ -1263,18 +1271,18 @@ pub fn build() -> Data {
             entry(EntryKind::Action, "Tile: split down", "", "C-x 2"),
             entry(EntryKind::Action, "Tile: split (spiral)", "", "C-x RET"),
             entry(EntryKind::Command, "/compact", "compact the conversation", ""),
-            entry(EntryKind::Agent, "Agent: Deploy pod adapter", "test-cluster · ⚑ needs you", ""),
+            agent_entry(AgentState::NeedsYou, "Agent: Deploy pod adapter", "test-cluster"),
             entry(EntryKind::Layout, "Layout: review", "3 tiles", ""),
             entry(EntryKind::View, "View: jobs", "open in the focused tile", "C-x v"),
         ],
         agents: vec![
-            entry(EntryKind::Agent, "Desktop app design", "here · running · 2m", ""),
-            entry(EntryKind::Agent, "Deploy pod adapter", "test-cluster · ⚑ needs you", ""),
-            entry(EntryKind::Agent, "Fix flaky attach test", "devbox · ⚑ needs you", ""),
-            entry(EntryKind::Agent, "Bump omp to 0.46", "here · idle · 3h", ""),
-            entry(EntryKind::Agent, "Release notes", "here · ✓ finished · 1d", ""),
-            entry(EntryKind::Agent, "Formula audit", "build-pod-3 · idle · 2d", ""),
-            entry(EntryKind::Agent, "Attach reconnect fix", "recent · ended 2d ago", ""),
+            agent_entry(AgentState::Running, "Desktop app design", "here · 2m"),
+            agent_entry(AgentState::NeedsYou, "Deploy pod adapter", "test-cluster"),
+            agent_entry(AgentState::NeedsYou, "Fix flaky attach test", "devbox"),
+            agent_entry(AgentState::Idle, "Bump omp to 0.46", "here · 3h"),
+            agent_entry(AgentState::Finished, "Release notes", "here · 1d"),
+            agent_entry(AgentState::Idle, "Formula audit", "build-pod-3 · 2d"),
+            entry(EntryKind::Agent, "Attach reconnect fix", "ended 2d ago", ""),
         ],
     };
 

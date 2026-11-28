@@ -1,6 +1,7 @@
-//! A mu palette resolved to the TUI's roles (the same keys and mixes as `crates/mu-tui/src/theme.rs`, `DEFS`),
-//! the GUI-only roles, and the type scale. Every size lives in `SCALES` so a review edits one place.
-use gpui::{BoxShadow, Hsla, Rgba, point, px, rgb};
+//! A mu palette resolved to the roles the views use. The palette gives the hues and the backgrounds; how those are
+//! layered, how text steps down, and every size follow Apple's Human Interface Guidelines and the values AppKit
+//! reports on macOS (see docs/design/gui-sketch-audit.md, "Derived from Apple").
+use gpui::{BoxShadow, FontWeight, Hsla, point, px, rgb};
 use std::collections::HashMap;
 
 pub type Rgb = (u8, u8, u8);
@@ -15,78 +16,75 @@ pub const SANS: &str = "sans-serif";
 #[cfg(not(target_os = "macos"))]
 pub const MONO: &str = "monospace";
 
-/// The two sets of type sizes under review; a key toggles between them.
+/// A text style: size and line height in points, and its weight.
 #[derive(Clone, Copy, Debug)]
-pub struct TypeScale {
-    pub name: &'static str,
-    /// Model prose, Plex Sans.
-    pub prose: f32,
-    /// Interface text (bars, headers, rows, hints), Plex Sans.
-    pub ui: f32,
-    /// Code, tool arguments, diffs, paths, the mono face. The composer is interface type, not this.
-    pub code: f32,
-    /// Small text: meta lines, key hints.
-    pub small: f32,
-    /// Line heights as multiples of the size.
-    pub prose_lh: f32,
-    pub code_lh: f32,
+pub struct TextStyle {
+    pub size: f32,
+    pub line: f32,
+    pub weight: FontWeight,
+    /// The weight the HIG gives the style when emphasized.
+    pub emphasized: FontWeight,
 }
 
-pub const SCALES: [TypeScale; 2] = [
-    TypeScale { name: "16/14", prose: 16.0, ui: 14.0, code: 13.0, small: 12.0, prose_lh: 1.55, code_lh: 1.45 },
-    TypeScale { name: "17/15", prose: 17.0, ui: 15.0, code: 14.0, small: 13.0, prose_lh: 1.55, code_lh: 1.45 },
-];
+const fn style(size: f32, line: f32, weight: FontWeight, emphasized: FontWeight) -> TextStyle {
+    TextStyle { size, line, weight, emphasized }
+}
 
-/// Spacing and shape constants shared by the views.
+/// The HIG's macOS built-in text styles (typography#macOS-built-in-text-styles), the ones this UI uses.
+pub mod ty {
+    use super::{TextStyle, style};
+    use gpui::FontWeight as W;
+    pub const TITLE2: TextStyle = style(17., 22., W::NORMAL, W::BOLD);
+    pub const TITLE3: TextStyle = style(15., 20., W::NORMAL, W::SEMIBOLD);
+    pub const HEADLINE: TextStyle = style(13., 16., W::BOLD, W::BLACK);
+    pub const BODY: TextStyle = style(13., 16., W::NORMAL, W::SEMIBOLD);
+    pub const CALLOUT: TextStyle = style(12., 15., W::NORMAL, W::SEMIBOLD);
+    pub const SUBHEADLINE: TextStyle = style(11., 14., W::NORMAL, W::SEMIBOLD);
+    /// Code: the user fixed-pitch font (the HIG's "Monospaced document text"), whose default size AppKit reports as
+    /// 11; its line height is the 11 pt style's (Subheadline).
+    pub const CODE: TextStyle = style(11., 14., W::NORMAL, W::BOLD);
+}
+
+/// Spacing, heights and radii, each from AppKit's defaults or the HIG. Nothing else is used.
 pub mod metrics {
-    //! Spacing, control heights and text sizes follow Zed's UI crate (crates/ui: spacing.rs, typography.rs,
-    //! ButtonSize, ListItem, ListHeader, Tab): spacing steps 0/1/2/4/6/8/12/16, text 16/14/12, controls 32/28/22,
-    //! list rows 6 across and 4 down with 6 between items, list headers 28, tabs 32, key caps 2 vertical.
-    //! Nothing else is used for padding, gaps, heights or text sizes.
-
-    pub const S0_5: f32 = 2.0;
-    pub const S1: f32 = 4.0;
-    pub const S1_5: f32 = 6.0;
-    pub const S2: f32 = 8.0;
-    pub const S3: f32 = 12.0;
-    pub const S4: f32 = 16.0;
-
-    /// A list row (agents, jobs, palette, slash menu, tab item): 6 across, 4 down, 6 between its items (Zed `ListItem`).
-    pub const ROW_PX: f32 = S1_5;
-    pub const ROW_PY: f32 = S1;
-    pub const ROW_GAP: f32 = S1_5;
-    /// Inside every card, header band, footer band and input: 12 across, 8 down.
-    pub const PAD_X: f32 = S3;
-    pub const PAD_Y: f32 = S2;
-    /// Between items in a row or column; between blocks of a card stack or the transcript.
-    pub const GAP: f32 = S2;
-    pub const GAP_SM: f32 = S1;
-    pub const GAP_LG: f32 = S4;
-    /// A key cap: 4 across, 2 down.
-    pub const CAP_PX: f32 = S1;
-    pub const CAP_PY: f32 = S0_5;
-
-    /// Control heights (Zed `ButtonSize`): option rows, buttons and inputs are `CONTROL_H`; compact controls and chips `CONTROL_H_SM`.
-    pub const CONTROL_H: f32 = 28.0;
-    pub const CONTROL_H_SM: f32 = 22.0;
-
-    /// The chrome showing between tiles, and around them.
-    pub const TILE_GAP: f32 = S1;
-    /// A tile's inner padding.
-    pub const PAD: f32 = S4;
-    pub const PAD_SM: f32 = S2;
-    /// A list header or column header band (Zed `ListHeader`).
-    pub const ROW_H: f32 = 28.0;
-    /// Chips, key caps and options; cards, rows and tiles; overlays and the dock.
-    pub const RADIUS_SM: f32 = 4.0;
-    pub const RADIUS: f32 = 8.0;
-    pub const RADIUS_LG: f32 = 12.0;
-    pub const TILE_RADIUS: f32 = RADIUS_LG;
+    /// `NSGridView` row and column spacing: between an icon and its text, and inside a row.
+    pub const GRID: f32 = 6.0;
+    /// `NSStackView` spacing: between siblings in a row or a column.
+    pub const STACK: f32 = 8.0;
+    /// `NSTableView` intercell spacing: between table columns.
+    pub const COLUMN: f32 = 17.0;
+    /// `NSOutlineView` indentation per level.
+    pub const INDENT: f32 = 12.0;
+    /// Padding around an element with a bezel (HIG accessibility#Mobility): inside cards, the dock, the composer
+    /// and overlays, and the inset of a tile's content.
+    pub const PAD: f32 = 12.0;
+    /// Padding around an element without one (same source).
+    pub const PAD_WIDE: f32 = 24.0;
+    /// `NSTableView` and source-list row height.
+    pub const ROW_H: f32 = 24.0;
+    /// `NSButton` heights for the regular and small control sizes.
+    pub const CONTROL_H: f32 = 24.0;
+    pub const CONTROL_H_SM: f32 = 20.0;
+    /// A rounded `NSTextField`'s corner radius, measured: controls, rows, chips, code boxes.
+    pub const RADIUS: f32 = 6.0;
+    /// The window's title bar height on this macOS, measured; the tab bar sits in it, after the window controls.
+    pub const TITLE_BAR_H: f32 = 32.0;
+    /// Where the window controls end, measured, so the tabs start after them.
+    pub const TRAFFIC_LIGHTS_W: f32 = 76.0;
+    /// The split view's divider (HIG split-views#macOS).
+    pub const DIVIDER: f32 = 1.0;
+    pub const STATUS_BAR_H: f32 = ROW_H;
     pub const LEFT_BAR_W: f32 = 260.0;
     pub const RIGHT_BAR_W: f32 = 300.0;
-    /// The tab bar (Zed `Tab`).
-    pub const TAB_BAR_H: f32 = 32.0;
-    pub const STATUS_BAR_H: f32 = 28.0;
+
+    /// A container's radius, concentric with the rounded things inside it (HIG toolbars#Best-practices).
+    pub const fn concentric(inner: f32, padding: f32) -> f32 {
+        inner + padding
+    }
+    /// A capsule: half the height.
+    pub const fn capsule(height: f32) -> f32 {
+        height / 2.0
+    }
 }
 
 const PALETTES: &[(&str, &str)] = &[
@@ -126,14 +124,20 @@ fn contrast(a: Rgb, b: Rgb) -> f64 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
-/// `a` moved `p` percent of the way to `b`.
-pub fn mix(a: Rgb, b: Rgb, p: u8) -> Rgb {
-    let m = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * p as f64 / 100.0).round().clamp(0.0, 255.0) as u8;
+/// `a` moved `f` (0..1) of the way to `b`: an opaque `b` at alpha `f` over `a`.
+pub fn over(a: Rgb, b: Rgb, f: f32) -> Rgb {
+    let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f).round().clamp(0.0, 255.0) as u8;
     (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 
 fn hsla((r, g, b): Rgb) -> Hsla {
     rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32).into()
+}
+
+fn alpha(c: Rgb, a: f32) -> Hsla {
+    let mut h = hsla(c);
+    h.a = a;
+    h
 }
 
 impl Palette {
@@ -146,27 +150,17 @@ impl Palette {
                 rgb.insert(k.trim().to_string(), c);
             }
         }
-        for (to, from) in [
-            ("muted", "dark_foreground"),
-            ("dark_foreground", "muted"),
-            ("bright_foreground", "foreground"),
-            ("selection", "selection_background"),
-            ("orange", "yellow"),
-        ] {
+        for (to, from) in
+            [("bright_foreground", "foreground"), ("selection", "selection_background"), ("orange", "yellow")]
+        {
             if !rgb.contains_key(to)
                 && let Some(c) = rgb.get(from).copied()
             {
                 rgb.insert(to.into(), c);
             }
         }
-        let (bg, fg) = (*rgb.get("background")?, *rgb.get("foreground")?);
-        let dark = luminance(bg) < luminance(fg);
-        rgb.entry("dark_background".into()).or_insert_with(|| if dark { mix(bg, (0, 0, 0), 22) } else { mix(bg, fg, 6) });
-        let lifted = mix(fg, bg, 55);
-        let faint = rgb.get("dark_foreground").copied();
-        if faint.is_none_or(|c| contrast(c, bg) < 2.4 && contrast(lifted, bg) > contrast(c, bg)) {
-            rgb.insert("dark_foreground".into(), lifted);
-        }
+        rgb.get("background")?;
+        rgb.get("foreground")?;
         Some(Self { rgb })
     }
 
@@ -175,162 +169,164 @@ impl Palette {
     }
 }
 
-/// Every colour a view may use. The first block is the TUI's roles, computed as `DEFS` does.
+/// Alpha steps AppKit uses on macOS, read from `NSColor` in the light and dark appearances.
+struct Steps {
+    label: f32,
+    secondary: f32,
+    tertiary: f32,
+    separator: f32,
+    /// `systemFill`, `quaternarySystemFill`.
+    fill: f32,
+    fill_faint: f32,
+    /// `unemphasizedSelectedContentBackgroundColor` over `windowBackgroundColor`, as an alpha of the ink.
+    unemphasized: f32,
+    /// `underPageBackgroundColor` over `windowBackgroundColor`, as an alpha of the ink.
+    under_page: f32,
+}
+
+const LIGHT: Steps = Steps {
+    label: 0.847,
+    secondary: 0.498,
+    tertiary: 0.259,
+    separator: 0.100,
+    fill: 0.098,
+    fill_faint: 0.027,
+    unemphasized: 0.137,
+    under_page: 0.035,
+};
+
+const DARK: Steps = Steps {
+    label: 0.847,
+    secondary: 0.549,
+    tertiary: 0.247,
+    separator: 0.120,
+    fill: 0.098,
+    fill_faint: 0.027,
+    unemphasized: 0.178,
+    under_page: 0.044,
+};
+
+/// Every colour a view may use.
 #[derive(Clone, Debug)]
 pub struct Theme {
     pub name: &'static str,
     pub dark: bool,
-    pub ty: TypeScale,
 
-    pub strong: Hsla,
-    pub muted: Hsla,
-    pub faint: Hsla,
-    pub thinking: Hsla,
-    pub line: Hsla,
-    pub line_faint: Hsla,
-    /// Recessed panel behind cards and the user prompt.
-    pub surface: Hsla,
-    pub selected: Hsla,
+    // Text: the palette's ink at AppKit's label alphas, so each step holds on any surface.
+    /// `textColor`: prose and typed text.
+    pub text: Hsla,
+    /// `labelColor`: interface text.
+    pub label: Hsla,
+    /// `secondaryLabelColor`: meta lines, subheadings, column headers.
+    pub secondary: Hsla,
+    /// `tertiaryLabelColor`: hints, line numbers, idle states.
+    pub tertiary: Hsla,
+    /// `separatorColor`: hairlines and dividers.
+    pub separator: Hsla,
+
+    // Fills, laid over whatever surface is below.
+    /// `systemFill`: a box on a surface (cards, the dock, the composer, chips, code boxes).
+    pub fill: Hsla,
+    /// `quaternarySystemFill`: hover.
+    pub fill_faint: Hsla,
+
+    // Selection and focus.
+    /// `selectedContentBackgroundColor`: the selected row of the focused list.
+    pub selection: Hsla,
+    /// Text on `selection`.
+    pub on_selection: Hsla,
+    /// `unemphasizedSelectedContentBackgroundColor`: the selected row of a list without focus.
+    pub selection_unfocused: Hsla,
+    /// The focused tile's edge (the owner's `accent_soft`).
+    pub focus_ring: Hsla,
+
+    // Hue carries state and interaction only.
     pub accent: Hsla,
-    pub accent_soft: Hsla,
     pub ok: Hsla,
     pub warn: Hsla,
     pub err: Hsla,
-    pub err_soft: Hsla,
-    pub literal: Hsla,
-    pub tool: Hsla,
+    /// Diff bands: the whole line at `systemFill`'s alpha, the changed part at `tertiaryLabel`'s.
+    pub add_line: Hsla,
+    pub add_span: Hsla,
+    pub del_line: Hsla,
+    pub del_span: Hsla,
+
+    // Code: the palette's syntax hues.
     pub syn_keyword: Hsla,
-    pub syn_function: Hsla,
     pub syn_string: Hsla,
     pub syn_number: Hsla,
-    pub syn_type: Hsla,
     pub syn_comment: Hsla,
-    pub syn_punct: Hsla,
-    /// The palette's plain text and background, for the roles that sit between the above.
-    pub text: Hsla,
 
-    // GUI-only roles, derived when the palette does not set them.
-    /// The outermost layer: the gutter between tiles, behind the tab and status bars.
-    pub chrome: Hsla,
-    /// An unfocused tile's own background, one step off `window` so the boxes in it still stand off it.
-    pub sunk: Hsla,
-    /// A tile's card, and the transcript's background.
+    // Surfaces.
+    /// A tile or a bar: `windowBackgroundColor`, the palette's background.
     pub window: Hsla,
-    /// Side bars: between the chrome and a tile.
-    pub bar: Hsla,
-    /// Menus, palettes, the dock: surfaces that sit above the window.
+    /// Behind the tiles and under the tab and status bars: `underPageBackgroundColor`'s step off the window.
+    pub chrome: Hsla,
+    /// An unfocused tile (the owner's sunk background).
+    pub sunk: Hsla,
+    /// Overlays: palettes, menus, the floating panel.
     pub raised: Hsla,
-    pub hover: Hsla,
-    /// The focused tile's edge.
-    pub focus_ring: Hsla,
-    /// Behind overlays.
+    /// Behind overlays: the HIG's 35% dark dimming layer (materials#Liquid-Glass).
     pub scrim: Hsla,
 }
 
 impl Theme {
-    pub fn build(palette: usize, scale: usize) -> Self {
+    pub fn build(palette: usize) -> Self {
         let (name, text) = PALETTES[palette % PALETTES.len()];
         let pal = Palette::parse(text).expect("bundled palette parses");
-        let ty = SCALES[scale % SCALES.len()];
         let bg = pal.get("background");
-        let fg = pal.get("foreground");
+        let ink = pal.get("bright_foreground");
         let accent = pal.rgb.get("accent").copied().unwrap_or_else(|| pal.get("blue"));
-        let dark = luminance(bg) < luminance(fg);
-        let h = |c: Rgb| hsla(c);
+        let dark = luminance(bg) < luminance(ink);
+        let s = if dark { &DARK } else { &LIGHT };
         let (green, red) = (pal.get("green"), pal.get("red"));
-        // A box never has the same background as what it sits in, and the step between them has to be visible.
-        // Measured in L*, `dark_background` is only 3-4 from `background` in every bundled palette, which reads as
-        // the same colour; `lighter_background` is 6-9 and `darker_background` 6-9 the other way. So: chrome
-        // (gutter, tab and status bars) is `darker_background`; a tile or side bar is `background`; any box, band,
-        // card or chip on a tile is `lighter_background`; things inside the dock, composer or an overlay go back to
-        // `background`; an unfocused tile is sunk (`sunk`) so its boxes still stand off it.
-        let (window, bar, raised, chrome, surface) = (
-            bg,
-            bg,
-            pal.get("lighter_background"),
-            pal.get("darker_background"),
-            pal.get("lighter_background"),
-        );
-        let sunk = if dark { pal.get("dark_background") } else { bg };
-        // Plain text is the palette's `foreground`, which is what the TUI gets from the terminal's default
-        // colour; `bright_foreground` is the TUI's `Strong` (bold, names, inline code), so the two differ.
-        let strong = pal.get("bright_foreground");
-        let (text, muted, faint) = (fg, mix(fg, bg, 35), pal.get("dark_foreground"));
+        // White text on the selection, as AppKit draws it, unless the palette's accent is too light for that; then
+        // the background, whichever reaches the HIG's 4.5:1 first.
+        let on_selection = if contrast(accent, (255, 255, 255)) >= 4.5 { (255, 255, 255) } else { bg };
+        let h = hsla;
         Self {
             name,
             dark,
-            ty,
-            strong: h(strong),
-            muted: h(muted),
-            faint: h(faint),
-            thinking: h(faint),
-            line: h(mix(bg, fg, 22)),
-            line_faint: h(mix(bg, fg, 13)),
-            surface: h(surface),
-            selected: h(pal.get("selection")),
+            text: h(ink),
+            label: alpha(ink, s.label),
+            secondary: alpha(ink, s.secondary),
+            tertiary: alpha(ink, s.tertiary),
+            separator: alpha(ink, s.separator),
+            fill: alpha(ink, s.fill),
+            fill_faint: alpha(ink, s.fill_faint),
+            selection: h(accent),
+            on_selection: h(on_selection),
+            selection_unfocused: alpha(ink, s.unemphasized),
+            focus_ring: h(over(bg, accent, 0.55)),
             accent: h(accent),
-            accent_soft: h(mix(bg, accent, 55)),
             ok: h(green),
             warn: h(pal.get("yellow")),
             err: h(red),
-            err_soft: h(mix(bg, red, 55)),
-            literal: h(mix(pal.get("cyan"), pal.get("bright_foreground"), 40)),
-            tool: h(pal.get("magenta")),
+            add_line: alpha(green, s.fill),
+            add_span: alpha(green, s.tertiary),
+            del_line: alpha(red, s.fill),
+            del_span: alpha(red, s.tertiary),
             syn_keyword: h(pal.get("magenta")),
-            syn_function: h(pal.get("blue")),
             syn_string: h(green),
             syn_number: h(pal.get("orange")),
-            syn_type: h(pal.get("bright_cyan")),
-            syn_comment: h(faint),
-            syn_punct: h(mix(fg, bg, 20)),
-            text: h(text),
-            chrome: h(chrome),
-            sunk: h(sunk),
-            window: h(window),
-            bar: h(bar),
-            raised: h(raised),
-            hover: h(pal.get("selection")),
-            focus_ring: h(accent),
-            scrim: gpui::hsla(0.0, 0.0, 0.0, if dark { 0.55 } else { 0.35 }),
+            syn_comment: alpha(ink, s.secondary),
+            window: h(bg),
+            chrome: h(over(bg, ink, s.under_page)),
+            sunk: h(pal.get("dark_background")),
+            raised: h(if dark { pal.get("lighter_background") } else { bg }),
+            scrim: gpui::hsla(0.0, 0.0, 0.0, 0.35),
         }
     }
-}
 
-impl Theme {
-    /// A shadow for a surface lifted off its background. Dark themes need a heavier one to show at all; light
-    /// themes read as paper, so theirs is soft and wide.
-    pub fn shadow(&self, level: Lift) -> Vec<BoxShadow> {
-        let (alpha, blur, y) = match (self.dark, level) {
-            (true, Lift::Rest) => (0.30, 6.0, 1.0),
-            (true, Lift::Card) => (0.45, 14.0, 4.0),
-            (true, Lift::Float) => (0.60, 36.0, 12.0),
-            (false, Lift::Rest) => (0.07, 4.0, 1.0),
-            (false, Lift::Card) => (0.12, 14.0, 4.0),
-            (false, Lift::Float) => (0.22, 36.0, 12.0),
-        };
+    /// The shadow under an overlay. The HIG gives no values; these are the sketch's and only overlays have one.
+    pub fn overlay_shadow(&self) -> Vec<BoxShadow> {
+        let alpha = if self.dark { 0.60 } else { 0.22 };
         vec![BoxShadow {
             color: gpui::hsla(0.0, 0.0, 0.0, alpha),
-            offset: point(px(0.), px(y)),
-            blur_radius: px(blur),
+            offset: point(px(0.), px(12.)),
+            blur_radius: px(36.),
             spread_radius: px(0.),
             inset: false,
         }]
     }
-}
-
-/// How far a surface sits above what is behind it.
-#[derive(Clone, Copy)]
-pub enum Lift {
-    /// A control or an input.
-    Rest,
-    /// A card: the dock, a focused tile.
-    Card,
-    /// An overlay.
-    Float,
-}
-
-/// `Rgba` is what `gpui::rgb` returns; views that need a one-off colour can use it.
-#[allow(dead_code)]
-pub fn rgba_of(c: Hsla) -> Rgba {
-    c.into()
 }

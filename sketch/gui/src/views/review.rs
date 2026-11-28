@@ -1,53 +1,40 @@
 //! The review view: the branch's diff by file. It follows `c.session`, or is locked to it when `c.pinned`
-//! (the header then names the session, with 📌).
-use super::{ViewCtx, diff, mono, ui};
+//! (the header then names the session and shows a pin).
+use super::{Icon, ViewCtx, diff, dim, icon, meta, mono, row, separator, small, ui};
 use crate::data::ReviewFile;
-use crate::theme::{Theme, metrics};
+use crate::theme::{metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, div, px};
-
-fn small(t: &Theme) -> Div {
-    ui(t).text_size(px(t.ty.small))
-}
-
-/// The TUI's diff counts, as its edit card writes them: `⟦+3/-1⟧`, the brackets and slash faint.
-fn counts(t: &Theme, plus: u32, minus: u32) -> Div {
-    small(t)
-        .flex()
-        .flex_none()
-        .child(div().text_color(t.faint).child("⟦"))
-        .child(div().text_color(t.ok).child(format!("+{plus}")))
-        .child(div().text_color(t.faint).child("/"))
-        .child(div().text_color(t.err).child(format!("-{minus}")))
-        .child(div().text_color(t.faint).child("⟧"))
-}
 
 pub fn view(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     let r = &c.data.review;
 
-    let title = if c.pinned {
-        format!("Review · {}  📌", c.s().title)
-    } else {
-        "Review · following".to_string()
-    };
-    let header = div()
+    let heading = div()
         .flex()
-        .flex_col()
-        .gap(px(metrics::GAP_SM))
-        .px(px(metrics::PAD_X))
-        .py(px(metrics::PAD_Y))
-        .bg(t.surface)
-        .border_b_1()
-        .border_color(t.line)
-        .child(ui(t).text_color(t.accent).truncate().child(title))
-        .child(
-            small(t)
-                .flex()
-                .gap(px(metrics::GAP))
-                .child(div().min_w_0().truncate().text_color(t.muted).child(r.scope))
-                .child(counts(t, r.plus, r.minus)),
-        );
+        .items_center()
+        .gap(px(metrics::GRID))
+        .min_w_0()
+        .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Review"));
+    let heading = if c.pinned {
+        heading.child(ui(t).min_w_0().truncate().child(c.s().title.to_string())).child(icon(
+            Icon::Pin,
+            ty::BODY,
+            t.tertiary,
+        ))
+    } else {
+        heading.child(small(t).child("following"))
+    };
+
+    let scope = meta(t)
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .child(div().min_w_0().truncate().child(r.scope))
+        .child(div().flex_none().text_color(t.ok).child(format!("+{}", r.plus)))
+        .child(div().flex_none().text_color(t.err).child(format!("−{}", r.minus)));
+
+    let header = div().flex().flex_col().gap(px(metrics::GRID)).p(px(metrics::PAD)).child(heading).child(scope);
 
     let mut body = div()
         .id(("review-scroll", c.session))
@@ -55,31 +42,33 @@ pub fn view(c: &ViewCtx) -> AnyElement {
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .px(px(metrics::PAD))
+        .pb(px(metrics::PAD));
     for f in &r.files {
-        body = body.child(file(t, f).flex_none());
+        body = body.child(file(c, f).flex_none());
     }
 
-    div().flex().flex_col().size_full().bg(t.window).child(header).child(body).into_any_element()
+    let root = div().flex().flex_col().size_full().child(header).child(separator(t)).child(body);
+    dim(c, root).into_any_element()
 }
 
-fn file(t: &Theme, f: &ReviewFile) -> Div {
-    let head = mono(t)
-        .flex()
-        .items_center()
-        .gap(px(metrics::GAP))
-        .h(px(metrics::ROW_H))
-        .px(px(metrics::PAD_X))
-        .bg(t.surface)
-        .border_y_1()
-        .border_color(t.line)
-        .child(ui(t).flex_none().text_color(t.muted).child(if f.expanded { "▾" } else { "▸" }))
-        .child(div().flex_1().min_w_0().truncate().text_color(t.tool).child(f.path))
-        .child(counts(t, f.plus, f.minus));
+/// A file row: a disclosure chevron, the path in mono and the counts trailing; its diff below when expanded.
+fn file(c: &ViewCtx, f: &ReviewFile) -> Div {
+    let t = c.t;
+    let chevron = if f.expanded { Icon::ChevronDown } else { Icon::ChevronRight };
+    let head = row(t, false, false)
+        .child(icon(chevron, ty::BODY, t.tertiary))
+        .child(mono(t).flex_1().min_w_0().truncate().child(f.path))
+        .child(
+            small(t)
+                .flex()
+                .items_center()
+                .gap(px(metrics::GRID))
+                .flex_none()
+                .child(div().text_color(t.ok).child(format!("+{}", f.plus)))
+                .child(div().text_color(t.err).child(format!("−{}", f.minus))),
+        );
     let d = div().flex().flex_col().child(head);
-    if f.expanded {
-        d.child(div().min_w_0().overflow_hidden().child(diff::lines(t, &f.lines)))
-    } else {
-        d
-    }
+    if f.expanded { d.child(div().min_w_0().overflow_hidden().child(diff::lines(t, &f.lines))) } else { d }
 }

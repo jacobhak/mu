@@ -7,9 +7,10 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 ## How the work is done
 
 - **Visual design is not the agent's call.** "Please do not use your own judgement for visual design decisions. Use me." (S)
-- **The TUI is the reference.** "When in doubt, the way the tui works is how the gui should work." (S) The GUI uses the TUI's palette keys and roles and does not invent colours, tints or styles the TUI lacks. (E)
+- **Apple's Human Interface Guidelines are the visual reference,** not the TUI or another editor. "inspiration should be taken from apple's design guidelines rather than the tui or some other random editor." (S)
+- **The TUI is the reference for behaviour only.** "The only reason I pointed towards the TUI is because another agent was inventing problems that we're already solved by the tui." (S) Earlier: "When in doubt, the way the tui works is how the gui should work." (S)
 - **Sizes are derived, not voted on.** The question is not how many text sizes there should be but how many the UI needs, and they are not decided "based on nothing". Lists of numbers to pick from are useless. (S)
-- **The audit of the sketch is agreed** ([gui-sketch-audit.md](gui-sketch-audit.md)): its findings and its rework order. The choices it lists as open are still open. (S)
+- **The audit of the sketch is agreed** ([gui-sketch-audit.md](gui-sketch-audit.md)): its findings and its rework order, except that layers may alternate. (S)
 - **Where a reference is needed, find real implementations.** For Catppuccin: "catppuccin looks ridiculously bad in the tui too, so you shouldn't use that as a reference. Find good catpuccin implementation screenshots instead." (S)
 
 ## Decided
@@ -24,13 +25,18 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **Catppuccin Latte is corrected to Catppuccin's own values, in both the sketch's palette and the TUI's palette file:** mauve is used where pink was, and the TUI file is fixed as well. `bright_magenta` is mauve too. (S)
 - **The unfocused-tile treatment keeps both the dimming and the sunk background.** (S)
 - **The focus ring is `accent_soft`.** (S)
+- **A request waiting in an unfocused tile is not dimmed.** (S)
+
+### Icons
+- **Lucide** replaces the unicode glyphs. (S)
 
 ### Surfaces and contrast
+- **Layers may alternate** (a box may be lighter or darker than what it sits in). "I don't agree that they can't be alternating. that is a stupid constraint you made up" (S)
 - **A box never has the same background as the tile it sits in.** Backgrounds, foregrounds and the differentiation between layers have to be clearly distinguishable. This was said several times and was not met when the sketch drew the dock, composer and option rows on the tile's own background. (S)
 - **The GUI differs from the TUI here by construction.** A terminal has one background; the GUI needs layered surfaces. "The backgrounds and foregrounds in the gui is different by construction from the tui." (S)
 
 ### Diffs
-- **Coloured text only**, no line backgrounds. (E, "Coloured text only")
+- **Whole-line added and removed backgrounds, plus a stronger background on the changed part of a line** (as Delta does). (S) This replaces the earlier "coloured text only" (E).
 
 ### Layout and interaction (all E)
 - Emacs-like keys.
@@ -44,6 +50,6 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 
 None of these has a decision; do not treat anything in the code as one.
 
-- **The actual sizes:** text sizes, spacing, control and row heights, corner radii. The owner has said they must be derived from what the UI needs and from a real reference, not from the agent's taste. Which reference, if any, has not been chosen.
+- **The actual sizes:** text sizes, spacing, control and row heights, corner radii. The owner has said they must be derived from what the UI needs and from a real reference, not from the agent's taste. The reference is now Apple's HIG (above); the values taken from it are not yet confirmed.
 - **Which colours the layers are:** that they must be clearly differentiated is decided (above); which palette keys or values make up the layers, and the foreground hierarchy, are not. "I don't know" was the answer when asked.
 - **Primary text colour:** whether plain body text is the palette's `foreground` or `bright_foreground` is not decided. The owner said it was "not even close" and has not said what it should be.

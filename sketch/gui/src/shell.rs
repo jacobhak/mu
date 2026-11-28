@@ -2,11 +2,11 @@
 //! floating panel). Keys are GPUI actions bound in `bind_keys` with the defaults of
 //! `docs/design/gui-wireframes.md` section 6.
 use crate::data::{self, AgentState, Data, SessionId, sid};
-use crate::theme::{Lift, Theme, metrics, palette_names};
-use crate::views::{ViewCtx, agents, jobs, palette, review, session, ui};
+use crate::theme::{Theme, metrics, palette_names, ty};
+use crate::views::{Icon, ViewCtx, agents, icon, jobs, palette, review, session, small, ui};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, KeyBinding, Render, Window, actions, div, px, transparent_black,
+    AnyElement, App, Context, FocusHandle, Focusable, KeyBinding, Render, Window, WindowControlArea, actions, div, px,
 };
 
 actions!(
@@ -55,7 +55,6 @@ actions!(
         SaveLayout,
         SwitchLayout,
         CyclePalette,
-        ToggleScale,
         Quit,
         CloseOverlay,
         PaletteUp,
@@ -122,9 +121,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x ]", ToggleRightBar, w),
         KeyBinding::new("ctrl-x v", OpenView, w),
         KeyBinding::new("ctrl-x p", Pin, w),
-        // Sketch only: cycle the palette, toggle the type size.
+        // Sketch only: cycle the palette.
         KeyBinding::new("ctrl-x c", CyclePalette, None),
-        KeyBinding::new("ctrl-x f", ToggleScale, None),
         KeyBinding::new("escape", CloseOverlay, Some("palette")),
         KeyBinding::new("up", PaletteUp, Some("palette")),
         KeyBinding::new("down", PaletteDown, Some("palette")),
@@ -184,23 +182,24 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(keys);
 }
 
-/// Content of tiles and bars that do not have focus.
-const DIM_OPACITY: f32 = 0.42;
-
-/// A tile or a bar: a rounded card on the chrome, with a hairline and a shadow that grows with focus.
-fn panel(t: &Theme, focused: bool) -> gpui::Div {
-    div()
-        .relative()
-        .overflow_hidden()
-        .rounded(px(metrics::TILE_RADIUS))
-        .border_1()
-        .border_color(t.line_faint)
-        .shadow(t.shadow(if focused { Lift::Card } else { Lift::Rest }))
+/// A tile or a bar: a pane of the split view. Panes meet at 1 pt dividers (HIG split-views#macOS), so they have no
+/// corners, borders or shadows of their own.
+fn panel() -> gpui::Div {
+    div().relative().overflow_hidden()
 }
 
-/// The focus ring: drawn over the card so the layout does not move when focus does.
-fn ring(t: &Theme, radius: f32) -> gpui::Div {
-    div().absolute().inset_0().rounded(px(radius)).border_1().border_color(t.accent_soft)
+/// The focus ring: drawn over the pane so the layout does not move when focus does.
+fn ring(t: &Theme) -> gpui::Div {
+    div().absolute().inset_0().border_1().border_color(t.focus_ring)
+}
+
+/// The divider between panes.
+fn divider(t: &Theme, axis: Axis) -> gpui::Div {
+    let d = div().flex_none().bg(t.separator);
+    match axis {
+        Axis::Row => d.w(px(metrics::DIVIDER)).h_full(),
+        Axis::Col => d.h(px(metrics::DIVIDER)).w_full(),
+    }
 }
 
 // ---------------------------------------------------------------- tiling
@@ -351,7 +350,10 @@ enum View {
     Agents,
     Jobs,
     /// Follows the last focused session, or is pinned to `follow`.
-    Review { follow: SessionId, pinned: bool },
+    Review {
+        follow: SessionId,
+        pinned: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -384,10 +386,8 @@ struct Tab {
 impl Tab {
     fn new(title: &'static str, tiles: Vec<View>, root: Node) -> Self {
         let first = root.first_leaf();
-        let last_session = tiles
-            .iter()
-            .find_map(|v| if let View::Session(s) = v { Some(*s) } else { None })
-            .unwrap_or(sid::DESIGN);
+        let last_session =
+            tiles.iter().find_map(|v| if let View::Session(s) = v { Some(*s) } else { None }).unwrap_or(sid::DESIGN);
         Self {
             title,
             tiles,
@@ -451,7 +451,8 @@ impl Tab {
                 }
             }
             Focus::Bar(Side::Right) if dir == Dir::Left => {
-                let last = rects.iter().max_by(|a, b| (a.1.x + a.1.w, -a.1.y).partial_cmp(&(b.1.x + b.1.w, -b.1.y)).unwrap());
+                let last =
+                    rects.iter().max_by(|a, b| (a.1.x + a.1.w, -a.1.y).partial_cmp(&(b.1.x + b.1.w, -b.1.y)).unwrap());
                 if let Some((i, _)) = last {
                     self.set_focus(Focus::Tile(*i));
                 }
@@ -572,7 +573,12 @@ fn build_tabs() -> Vec<Tab> {
             axis: Axis::Row,
             ratio: 0.5,
             a: Box::new(Node::Leaf(0)),
-            b: Box::new(Node::Split { axis: Axis::Col, ratio: 0.5, a: Box::new(Node::Leaf(1)), b: Box::new(Node::Leaf(2)) }),
+            b: Box::new(Node::Split {
+                axis: Axis::Col,
+                ratio: 0.5,
+                a: Box::new(Node::Leaf(1)),
+                b: Box::new(Node::Leaf(2)),
+            }),
         };
         let mut t = Tab::new(
             "Cockpit",
@@ -611,7 +617,6 @@ pub struct Shell {
     data: Data,
     theme: Theme,
     palette_ix: usize,
-    scale_ix: usize,
     tabs: Vec<Tab>,
     active: usize,
     overlay: Overlay,
@@ -629,14 +634,13 @@ impl Focusable for Shell {
 impl Shell {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
-        let (palette_ix, scale_ix) = (env("MU_SKETCH_PALETTE").unwrap_or(0), env("MU_SKETCH_SCALE").unwrap_or(0));
+        let palette_ix = env("MU_SKETCH_PALETTE").unwrap_or(0);
         let tabs = build_tabs();
         let active = env("MU_SKETCH_TAB").unwrap_or(0).min(tabs.len() - 1);
         Self {
             data: data::build(),
-            theme: Theme::build(palette_ix, scale_ix),
+            theme: Theme::build(palette_ix),
             palette_ix,
-            scale_ix,
             tabs,
             active,
             overlay: Overlay::None,
@@ -667,7 +671,7 @@ impl Shell {
     fn palette_len(&self) -> usize {
         match self.overlay {
             Overlay::Agent(_) => self.data.palette.agents.len(),
-            Overlay::Full(_) => self.data.palette.entries.len(),
+            Overlay::Full(_) => palette::full_matches(&self.data).len(),
             _ => 0,
         }
     }
@@ -685,7 +689,7 @@ impl Shell {
     fn run_palette(&mut self) {
         let (label, is_agent) = match self.overlay {
             Overlay::Agent(s) => (self.data.palette.agents.get(s).map(|e| e.label), true),
-            Overlay::Full(s) => (self.data.palette.entries.get(s).map(|e| e.label), false),
+            Overlay::Full(s) => (palette::full_matches(&self.data).get(s).map(|e| e.label), false),
             _ => return,
         };
         self.overlay = Overlay::None;
@@ -717,28 +721,27 @@ impl Shell {
     }
 
     fn rebuild_theme(&mut self) {
-        self.theme = Theme::build(self.palette_ix, self.scale_ix);
+        self.theme = Theme::build(self.palette_ix);
+        self.note = Some(format!("palette: {}", self.theme.name));
     }
 
-    /// The tab's name; while sessions in it need you, a warn `⚑ n` after it.
+    /// The tab's name; while sessions in it need you, a flag and their count after it.
     fn tab_title(&self, t: &Theme, tab: &Tab) -> gpui::Div {
-        let waiting = tab
-            .sessions()
-            .iter()
-            .filter(|s| self.data.session(**s).state == AgentState::NeedsYou)
-            .count();
-        div()
-            .flex()
-            .items_center()
-            .gap(px(metrics::GAP_SM))
-            .child(tab.title)
-            .when(waiting > 0, |d| {
-                d.child(div().text_size(px(t.ty.small)).text_color(t.warn).child(format!("⚑ {waiting}")))
-            })
+        let waiting = tab.sessions().iter().filter(|s| self.data.session(**s).state == AgentState::NeedsYou).count();
+        div().flex().items_center().gap(px(metrics::GRID)).child(tab.title).when(waiting > 0, |d| {
+            d.child(
+                small(t)
+                    .flex()
+                    .items_center()
+                    .text_color(t.warn)
+                    .child(icon(Icon::Flag, ty::SUBHEADLINE, t.warn))
+                    .child(waiting.to_string()),
+            )
+        })
     }
 
-    fn render_view(&self, v: View, focused: bool, wide: bool, last: SessionId) -> AnyElement {
-        let mk = |session, pinned| ViewCtx { t: &self.theme, data: &self.data, session, focused, wide, pinned };
+    fn render_view(&self, v: View, focused: bool, wide: bool, dimmed: bool, last: SessionId) -> AnyElement {
+        let mk = |session, pinned| ViewCtx { t: &self.theme, data: &self.data, session, focused, wide, pinned, dimmed };
         match v {
             View::Session(s) => session::view(&mk(s, false)),
             View::Agents => agents::view(&mk(last, false)),
@@ -753,30 +756,24 @@ impl Shell {
             Node::Leaf(id) => {
                 let focused = tab.focus == Focus::Tile(*id);
                 let wide = rects.iter().find(|(i, _)| i == id).is_some_and(|(_, r)| r.w * vw > 700.0);
-                // Focus: an accent ring over a lifted card; the other tiles recede.
+                // Focus: a ring on the focused pane; the others recede, dimmed and sunk.
                 let dim = !focused && rects.len() > 1;
-                // The unfocused card also sinks a layer, towards the chrome, so the focused one stands proud.
-                // The cap only applies to a lone tile; tiles that share a row or column fill their slots, or the
-                // leftover space would show as gaps between cards.
+                let lone = rects.len() == 1;
                 let max = match tab.tiles[*id] {
-                    View::Session(_) if rects.len() == 1 => session::max_width(vw),
+                    View::Session(_) if lone => session::max_width(vw),
                     _ => f32::MAX,
                 };
-                let card = panel(t, focused)
+                let pane = panel()
                     .id(("tile", *id))
                     .h_full()
                     .w_full()
                     .max_w(px(max))
                     .bg(if dim { t.sunk } else { t.window })
-                    .child(
-                        div()
-                            .size_full()
-                            .when(dim, |d| d.opacity(DIM_OPACITY))
-                            .child(self.render_view(tab.tiles[*id], focused, wide, tab.last_session)),
-                    )
-                    .when(focused, |d| d.child(ring(t, metrics::TILE_RADIUS)));
-                // A tile with a max width is centred in its slot.
-                div().size_full().flex().justify_center().child(card).into_any_element()
+                    // A lone capped tile stands in the chrome: its sides are dividers too.
+                    .when(lone && max < f32::MAX, |d| d.border_x_1().border_color(t.separator))
+                    .child(self.render_view(tab.tiles[*id], focused, wide, dim, tab.last_session))
+                    .when(focused && !lone, |d| d.child(ring(t)));
+                div().size_full().flex().justify_center().child(pane).into_any_element()
             }
             Node::Split { axis, ratio, a, b } => {
                 let child = |n: &Node, grow: f32| {
@@ -787,12 +784,12 @@ impl Shell {
                     };
                     d.child(self.render_node(n, tab, vw, rects))
                 };
-                let d = div().flex().size_full().gap(px(metrics::TILE_GAP));
+                let d = div().flex().size_full();
                 let d = match axis {
                     Axis::Row => d.flex_row(),
                     Axis::Col => d.flex_col(),
                 };
-                d.child(child(a, *ratio)).child(child(b, 1.0 - *ratio)).into_any_element()
+                d.child(child(a, *ratio)).child(divider(t, *axis)).child(child(b, 1.0 - *ratio)).into_any_element()
             }
         }
     }
@@ -810,70 +807,48 @@ impl Shell {
             Side::Right => metrics::RIGHT_BAR_W,
         };
         Some(
-            panel(t, focused)
+            panel()
                 .w(px(w))
                 .h_full()
                 .flex_none()
-                .bg(t.bar)
-                .child(
-                    div()
-                        .size_full()
-                        .when(!focused, |d| d.opacity(DIM_OPACITY))
-                        .child(self.render_view(view, focused, false, tab.last_session)),
-                )
-                .when(focused, |d| d.child(ring(t, metrics::TILE_RADIUS)))
+                .bg(if focused { t.window } else { t.sunk })
+                .child(self.render_view(view, focused, false, !focused, tab.last_session))
+                .when(focused, |d| d.child(ring(t)))
                 .into_any_element(),
         )
     }
 
+    /// The tab bar, in the title bar after the window controls: it drags the window like a title bar does.
     fn render_tab_bar(&self) -> AnyElement {
         let t = &self.theme;
         let mut bar = ui(t)
             .flex()
             .flex_none()
             .items_center()
-            .h(px(metrics::TAB_BAR_H))
-            .px(px(metrics::PAD_X))
-            .gap(px(metrics::GAP))
-            .text_color(t.muted);
+            .h(px(metrics::TITLE_BAR_H))
+            .pl(px(metrics::TRAFFIC_LIGHTS_W))
+            .pr(px(metrics::PAD))
+            .gap(px(metrics::GRID))
+            .window_control_area(WindowControlArea::Drag)
+            .text_color(t.secondary);
         for (n, tab) in self.tabs.iter().enumerate() {
             let active = n == self.active;
             bar = bar.child(
                 div()
-                    .px(px(metrics::ROW_PX))
-                    .py(px(metrics::ROW_PY))
-                    .gap(px(metrics::ROW_GAP))
+                    .flex()
+                    .items_center()
+                    .h(px(metrics::CONTROL_H))
+                    .px(px(metrics::STACK))
                     .rounded(px(metrics::RADIUS))
-                    .when(active, |d| {
-                        d.bg(t.window).text_color(t.strong).border_1().border_color(t.line_faint).shadow(t.shadow(Lift::Rest))
-                    })
-                    .when(!active, |d| d.border_1().border_color(transparent_black()).text_color(t.muted))
+                    .when(active, |d| d.bg(t.fill).text_color(t.label))
                     .child(self.tab_title(t, tab)),
             );
         }
-        let sep = || div().text_color(t.line).child(" · ");
-        bar.child(
-            div()
-                .min_h(px(metrics::CONTROL_H))
-                .flex()
-                .items_center()
-                .px(px(metrics::PAD_X))
-                .text_color(t.faint)
-                .child("+"),
-        )
-        .child(div().flex_1())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .child(t.name)
-                .child(sep())
-                .child(t.ty.name)
-                .child(sep())
-                .child("C-x b agents")
-                .child(sep())
-                .child("M-x all"),
-        )
+        bar.child(div().flex().items_center().justify_center().size(px(metrics::CONTROL_H)).child(icon(
+            Icon::Plus,
+            ty::BODY,
+            t.tertiary,
+        )))
         .into_any_element()
     }
 
@@ -884,50 +859,40 @@ impl Shell {
             .pending_input_keystrokes()
             .map(|k| k.iter().map(|k| k.unparse(HOST_OS)).collect::<Vec<_>>().join(" "))
             .unwrap_or_default();
-        // Segments are joined by ` · ` in the line role, as the TUI's status line joins its own.
-        let sep = || div().text_color(t.line).child(" · ");
-        let attention = if s.need_you > 0 { t.warn } else { t.muted };
+        let item = || div().flex().items_center().gap(px(metrics::GRID));
         let left = div()
             .flex()
             .items_center()
-            .child(s.profile)
-            .child(sep())
-            .child(div().text_color(t.accent).child(format!("◌ {} running", s.running)))
-            .child(sep())
-            .child(div().text_color(attention).child(format!("⚑ {} need you", s.need_you)))
-            .child(sep())
-            .child(
-                div()
-                    .flex()
-                    .gap(px(metrics::GAP_SM))
-                    .child("today")
-                    .child(div().text_color(t.syn_type).child(s.today)),
-            );
-        let mut remotes = div().flex().items_center();
-        for (i, (name, ok)) in s.remotes.iter().enumerate() {
-            if i > 0 {
-                remotes = remotes.child(sep());
-            }
-            remotes = remotes.child(
-                div()
-                    .flex()
-                    .gap(px(metrics::GAP_SM))
-                    .child(*name)
-                    .child(div().text_color(if *ok { t.ok } else { t.err }).child(if *ok { "✓" } else { "✗" })),
-            );
+            .gap(px(metrics::PAD))
+            .child(item().text_color(t.label).child(s.profile))
+            .child(item().child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent)).child(format!("{} running", s.running)))
+            .when(s.need_you > 0, |d| {
+                d.child(
+                    item()
+                        .text_color(t.warn)
+                        .child(icon(Icon::Flag, ty::SUBHEADLINE, t.warn))
+                        .child(format!("{} need you", s.need_you)),
+                )
+            })
+            .child(item().child(format!("today {}", s.today)));
+        let mut remotes = div().flex().items_center().gap(px(metrics::PAD));
+        for (name, ok) in &s.remotes {
+            remotes = remotes.child(item().child(*name).child(if *ok {
+                icon(Icon::Check, ty::SUBHEADLINE, t.ok)
+            } else {
+                icon(Icon::X, ty::SUBHEADLINE, t.err)
+            }));
         }
-        ui(t)
+        small(t)
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(metrics::GAP))
+            .gap(px(metrics::STACK))
             .h(px(metrics::STATUS_BAR_H))
-            .px(px(metrics::PAD_X))
-            .text_size(px(t.ty.small))
-            .text_color(t.muted)
+            .px(px(metrics::PAD))
             .child(left)
             .when(!pending.is_empty(), |d| d.child(div().text_color(t.accent).child(format!("{pending} …"))))
-            .when_some(self.note.clone(), |d, n| d.child(div().text_color(t.warn).child(n)))
+            .when_some(self.note.clone(), |d, n| d.child(div().child(n)))
             .child(div().flex_1())
             .child(remotes)
             .into_any_element()
@@ -963,20 +928,28 @@ impl Render for Shell {
             .flex_row()
             .flex_1()
             .min_h_0()
-            .gap(px(metrics::TILE_GAP))
-            .px(px(metrics::TILE_GAP))
-            .pb(px(metrics::TILE_GAP))
-            .when_some(self.render_bar(tab, Side::Left), |d, b| d.child(b))
+            .border_y_1()
+            .border_color(t.separator)
+            .when_some(self.render_bar(tab, Side::Left), |d, b| d.child(b).child(divider(&t, Axis::Row)))
             .child(div().flex_1().min_w_0().h_full().child(main))
-            .when_some(self.render_bar(tab, Side::Right), |d, b| d.child(b));
+            .when_some(self.render_bar(tab, Side::Right), |d, b| d.child(divider(&t, Axis::Row)).child(b));
 
+        // Palettes open near the top, under the title bar; the floating panel is centred.
         let overlay = match self.overlay {
             Overlay::None => None,
-            Overlay::Agent(s) => Some(palette::agent(&t, &self.data, s)),
-            Overlay::Full(s) => Some(palette::full(&t, &self.data, s)),
+            Overlay::Agent(s) => Some((palette::agent(&t, &self.data, s), true)),
+            Overlay::Full(s) => Some((palette::full(&t, &self.data, s), true)),
             Overlay::Floating(id) => {
-                let c = ViewCtx { t: &t, data: &self.data, session: id, focused: true, wide: false, pinned: false };
-                Some(palette::floating(&t, &self.data, id, session::view(&c)))
+                let c = ViewCtx {
+                    t: &t,
+                    data: &self.data,
+                    session: id,
+                    focused: true,
+                    wide: false,
+                    pinned: false,
+                    dimmed: false,
+                };
+                Some((palette::floating(&c), false))
             }
         };
 
@@ -992,8 +965,14 @@ impl Render for Shell {
             .child(self.render_tab_bar())
             .child(body)
             .child(self.render_status_bar(window))
-            .when_some(overlay, |d, o| {
-                d.child(div().absolute().inset_0().bg(t.scrim).flex().justify_center().items_center().child(o))
+            .when_some(overlay, |d, (o, top)| {
+                let scrim = div().absolute().inset_0().bg(t.scrim).flex().justify_center();
+                let scrim = if top {
+                    scrim.items_start().pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
+                } else {
+                    scrim.items_center()
+                };
+                d.child(scrim.child(o))
             });
 
         let root = on!(root, cx, AgentPalette, |this| {
@@ -1083,10 +1062,6 @@ impl Render for Shell {
         let root = on!(root, cx, Pin, |this| this.note = this.tab().pin().map(Into::into));
         let root = on!(root, cx, CyclePalette, |this| {
             this.palette_ix = (this.palette_ix + 1) % palette_names().len();
-            this.rebuild_theme();
-        });
-        let root = on!(root, cx, ToggleScale, |this| {
-            this.scale_ix = (this.scale_ix + 1) % crate::theme::SCALES.len();
             this.rebuild_theme();
         });
         root.on_action(|_: &Quit, _, cx| cx.quit())
