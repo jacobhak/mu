@@ -11,6 +11,7 @@ use mu_base::image;
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
 use mu_common::text::sh_quote as quote;
+use mu_front::composer::route::{Delivery, Route, RouteCx, delivery, route};
 use mu_provider::provider::client::Providers;
 use mu_tools::tools::todo::Status;
 
@@ -41,34 +42,29 @@ impl App {
         });
     }
 
-    pub(super) fn submit(&mut self, mut input: UserInput, follow_up: bool) {
-        if self.flows.mcp().is_some() && input.images.is_empty() {
-            let line = input.text.trim().to_string();
-            return self.mcp_wizard_line(&line);
-        }
-        input.text = input.text.trim().to_string();
-        if input.text.is_empty() && input.images.is_empty() {
-            return;
-        }
-        if input.images.is_empty() {
-            let t = input.text.as_str();
-            if !t.starts_with(['/', '!']) && self.agent.status.model_id.is_empty() {
+    pub(super) fn submit(&mut self, input: UserInput, follow_up: bool) {
+        let cx = RouteCx {
+            wizard: self.flows.mcp().is_some(),
+            model_chosen: !self.agent.status.model_id.is_empty(),
+            running: self.agent.running,
+            follow_up,
+        };
+        match route(input, &cx) {
+            Route::Wizard(line) => self.mcp_wizard_line(&line),
+            Route::Nothing => {}
+            Route::NoModel(input) => {
                 self.notice("no model chosen: sign in with /login if you have not, then pick one with /switch");
-                return self.restore_queued(vec![input]);
+                self.restore_queued(vec![input]);
             }
-            if let Some(cmd) = t.strip_prefix("!!") {
-                return self.user_bash(cmd.trim(), false);
+            Route::Bash { cmd, include } => self.user_bash(&cmd, include),
+            Route::Slash(cmd) => self.slash(&cmd),
+            Route::Send { input, delivery, observe } => {
+                if let Some(text) = observe {
+                    self.observe_prompt(&text);
+                }
+                self.deliver(input, delivery);
             }
-            if let Some(cmd) = t.strip_prefix('!') {
-                return self.user_bash(cmd.trim(), true);
-            }
-            if let Some(cmd) = t.strip_prefix('/') {
-                return self.slash(cmd);
-            }
-            let t = t.to_string();
-            self.observe_prompt(&t);
         }
-        self.send_prompt(input, follow_up);
     }
 
     pub(super) fn model_cmd(&mut self, arg: &str) {
@@ -99,12 +95,17 @@ impl App {
     }
 
     pub(super) fn send_prompt(&mut self, input: impl Into<UserInput>, follow_up: bool) {
-        let input = input.into();
-        if self.agent.running {
-            self.send(if follow_up { Command::FollowUp(input) } else { Command::Steer(input) });
-        } else {
-            self.agent.running = true;
-            self.send(Command::Prompt(input));
+        self.deliver(input.into(), delivery(self.agent.running, follow_up));
+    }
+
+    fn deliver(&mut self, input: UserInput, how: Delivery) {
+        match how {
+            Delivery::Prompt => {
+                self.agent.running = true;
+                self.send(Command::Prompt(input));
+            }
+            Delivery::Steer => self.send(Command::Steer(input)),
+            Delivery::FollowUp => self.send(Command::FollowUp(input)),
         }
     }
 

@@ -4,6 +4,7 @@
 use mu_base::message::UserInput;
 
 pub mod history;
+pub mod route;
 mod state;
 pub use state::{Composer, Draft, Field};
 
