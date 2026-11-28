@@ -56,7 +56,7 @@ pub fn done(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     panel(
         c,
-        "Signed in with ChatGPT",
+        "Sign in with ChatGPT",
         body()
             .child(status(t, Icon::CircleCheck, t.ok, "signed in as me@example.com"))
             .child(note(t, "ChatGPT models now run on your ChatGPT plan. Manage usage in your ChatGPT settings."))
@@ -69,7 +69,7 @@ pub fn nothing_stored(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     panel(
         c,
-        "Anthropic (omp)",
+        "Sign in with Anthropic (omp)",
         body()
             .child(status(t, Icon::TriangleAlert, t.warn, "No credentials were stored for Anthropic."))
             .child(note(t, "Nothing was saved on this host."))

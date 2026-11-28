@@ -100,11 +100,11 @@ pub fn picker(
     for (k, w) in hints {
         foot = foot.child(key_hint(t, k, w));
     }
+    let empty = list_rows.is_empty();
     shell(t)
         .child(query_row(t, query, placeholder))
         .child(separator(t))
-        .child(list(list_rows))
-        .child(separator(t))
+        .when(!empty, |d| d.child(list(list_rows)).child(separator(t)))
         .child(foot)
         .into_any_element()
 }
@@ -122,10 +122,16 @@ pub fn views_picker(t: &Theme, selected: usize) -> AnyElement {
     picker(t, "", "Open a view in the tile", &rows, selected, &[("RET", "Open"), ("Esc", "Cancel")])
 }
 
-/// The named layouts, to save over (`save`, with the name typed in `query`) or to switch to.
+/// The named layouts, to save over (`save`, with the name typed in `query`) or to switch to. The typed text filters
+/// the list, so a new name leaves no row selected and Enter saves under it.
 pub fn layouts_picker(t: &Theme, data: &Data, selected: usize, query: &str, save: bool) -> AnyElement {
-    let mut rows: Vec<PickerRow> =
-        data.palette.layouts.iter().map(|(n, d)| PickerRow::new(Some(Icon::LayoutGrid), n, d)).collect();
+    let mut rows: Vec<PickerRow> = data
+        .palette
+        .layouts
+        .iter()
+        .filter(|(n, _)| subsequence(query, n))
+        .map(|(n, d)| PickerRow::new(Some(Icon::LayoutGrid), n, d))
+        .collect();
     if let Some(first) = rows.first_mut() {
         first.section = Some("Layouts");
     }
@@ -133,13 +139,14 @@ pub fn layouts_picker(t: &Theme, data: &Data, selected: usize, query: &str, save
     picker(t, query, placeholder, &rows, selected, &[("RET", ok), ("Esc", "Cancel")])
 }
 
-/// The menu bar's menus as the tab bar's menu button opens them: the titles, with the items of `sub`'s menu (of
-/// `top`) beside them when a submenu is open. Positioned at the window's top right, under the tab bar.
-pub fn menu_popovers(t: &Theme, top: usize, sub: Option<usize>) -> AnyElement {
+/// The menu bar's menus as the tab bar's menu button opens them: the titles, each a submenu, with `top`'s items
+/// beside them when it is open (`sub` highlights one of them). `top` is `None` right after the button opens.
+/// Positioned at the window's top right, under the tab bar.
+pub fn menu_popovers(t: &Theme, top: Option<usize>, sub: Option<usize>) -> AnyElement {
     let titles: Vec<MenuItem> = MENUS
         .iter()
         .enumerate()
-        .map(|(i, m)| MenuItem { label: m.title, selected: i == top, ..MenuItem::default() })
+        .map(|(i, m)| MenuItem { label: m.title, selected: Some(i) == top, submenu: true, ..MenuItem::default() })
         .collect();
     let mut popovers = div()
         .absolute()
@@ -148,7 +155,7 @@ pub fn menu_popovers(t: &Theme, top: usize, sub: Option<usize>) -> AnyElement {
         .flex()
         .items_start()
         .gap(px(metrics::GRID));
-    if let Some(s) = sub {
+    if let Some(top) = top {
         let items: Vec<MenuItem> = MENUS[top]
             .items
             .iter()
@@ -157,7 +164,7 @@ pub fn menu_popovers(t: &Theme, top: usize, sub: Option<usize>) -> AnyElement {
                 label: it.label,
                 key: it.key,
                 separator: it.separator,
-                selected: j == s,
+                selected: Some(j) == sub,
                 ..MenuItem::default()
             })
             .collect();

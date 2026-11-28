@@ -173,8 +173,14 @@ fn narrow_row(c: &ViewCtx, r: &AgentRow, indent: bool) -> Div {
     let t = c.t;
     let (sel, foc) = (r.current, c.focused);
     let title = ui(t).truncate().text_color(row_fg(t, sel, foc, t.label)).child(r.title);
-    let line = format!("{} · {} · {} · {} · {}", kind_label(r), r.host, r.branch, r.ran, r.cost);
-    let detail = meta(t).truncate().text_color(row_fg(t, sel, foc, t.secondary)).child(line);
+    // Age and cost never truncate; the host and branch give way.
+    let where_ = format!("{} · {} · {}", kind_label(r), r.host, r.branch);
+    let detail = meta(t)
+        .flex()
+        .min_w_0()
+        .text_color(row_fg(t, sel, foc, t.secondary))
+        .child(div().min_w_0().truncate().child(where_))
+        .child(div().flex_none().whitespace_nowrap().child(format!(" · {} · {}", r.ran, r.cost)));
     row(t, sel, foc)
         .items_start()
         .py(px(metrics::GRID))

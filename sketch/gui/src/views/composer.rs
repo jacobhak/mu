@@ -39,7 +39,8 @@ pub fn grown(c: &ViewCtx) -> AnyElement {
         .h(px(metrics::ROW_H))
         .px(px(metrics::PAD))
         .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(s.title))
-        .child(div().flex_none().text_color(t.secondary).child(s.host));
+        .child(div().flex_none().text_color(t.secondary).child(s.host))
+        .child(super::session::ellipsis(t, false));
     let mut block = div().flex_1().min_h_0().flex().flex_col().gap(px(metrics::STACK)).p(px(metrics::PAD));
     if !s.queue.is_empty() {
         block = block.child(queue(t, &s.queue));
@@ -134,7 +135,7 @@ fn field(c: &ViewCtx, keys: bool, waiting: bool) -> Div {
     let shown = |x: &str| if cm.masked { "•".repeat(x.chars().count()) } else { x.to_string() };
     let lines: Vec<&str> = cm.before.split('\n').collect();
     let last = lines.last().copied().unwrap_or("");
-    let mut col = prose(t).flex().flex_col().min_w_0();
+    let mut col = prose(t).flex().flex_col().min_w_0().when(waiting, |d| d.text_color(t.tertiary));
     for l in &lines[..lines.len() - 1] {
         col = col.child(line(t, l, shown(l)));
     }
@@ -244,15 +245,16 @@ fn session_bar(c: &ViewCtx) -> Div {
         .gap(px(metrics::STACK))
         .child(left)
         .child(div().flex_1())
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .whitespace_nowrap()
-                .child(div().text_color(ctx_colour(t, &s.context)).child(format!("{:.1}%", s.context.share())))
-                .child(format!(" of {}", s.context.size_label)),
-        )
-        .child(div().flex_none().whitespace_nowrap().child(s.cost));
+        // As the TUI's footer: the window alone before anything is used, and no cost before any is spent.
+        .child(div().flex().flex_none().whitespace_nowrap().map(|d| {
+            if s.context.used == 0 {
+                d.child(s.context.size_label)
+            } else {
+                d.child(div().text_color(ctx_colour(t, &s.context)).child(format!("{:.1}%", s.context.share())))
+                    .child(format!(" of {}", s.context.size_label))
+            }
+        }))
+        .when(!s.cost.is_empty(), |d| d.child(div().flex_none().whitespace_nowrap().child(s.cost)));
     if s.turn_timer.is_some() {
         bar = bar.child(stop_button(t));
     }

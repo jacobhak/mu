@@ -108,7 +108,7 @@ fn wide(c: &ViewCtx, mode: ListMode) -> AnyElement {
     if let Some(j) = d.jobs.get(at) {
         root = root.child(separator(t)).child(details(c, j, mode));
     }
-    root = root.child(separator(t)).child(footer(t));
+    root = root.child(separator(t)).child(footer(t, d.jobs.get(at), running > 0));
     dim(c, root).into_any_element()
 }
 
@@ -137,8 +137,16 @@ fn narrow(c: &ViewCtx, mode: ListMode) -> AnyElement {
                 .child(small(t).truncate().child(format!("{running} running · {finished} finished"))),
         )
         .child(div().id(("jobs-list", c.session)).flex_1().min_h_0().overflow_y_scroll().child(list));
+    // A short bar scrolls the details rather than clipping them.
     if let Some(j) = d.jobs.get(at) {
-        root = root.child(separator(t)).child(details(c, j, mode));
+        root = root.child(separator(t)).child(
+            div()
+                .id(("jobs-details", c.session))
+                .flex_shrink(1.0)
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(details(c, j, mode)),
+        );
     }
     dim(c, root).into_any_element()
 }
@@ -149,8 +157,12 @@ fn narrow_row(c: &ViewCtx, j: &JobRow, selected: bool) -> Div {
     let (i, color) = job_icon(t, j.state);
     let (sel, foc) = (selected, c.focused);
     let title = ui(t).truncate().text_color(row_fg(t, sel, foc, t.label)).child(j.name);
-    let line = format!("{} · {} · {}", j.agent, j.elapsed, j.cost);
-    let detail = meta(t).truncate().text_color(row_fg(t, sel, foc, t.secondary)).child(line);
+    let detail = meta(t)
+        .flex()
+        .min_w_0()
+        .text_color(row_fg(t, sel, foc, t.secondary))
+        .child(div().min_w_0().truncate().child(j.agent))
+        .child(div().flex_none().whitespace_nowrap().child(format!(" · {} · {}", j.elapsed, j.cost)));
     row(t, sel, foc)
         .items_start()
         .py(px(metrics::GRID))
@@ -158,8 +170,10 @@ fn narrow_row(c: &ViewCtx, j: &JobRow, selected: bool) -> Div {
         .child(div().flex_1().min_w_0().child(title).child(detail))
 }
 
-/// The keys the jobs view takes, as their macOS shortcuts.
-fn footer(t: &Theme) -> Div {
+/// The keys that apply to the selected job, as the TUI's jobs panel takes them, in macOS shortcuts.
+fn footer(t: &Theme, j: Option<&JobRow>, any_running: bool) -> Div {
+    let running = j.is_some_and(|j| j.state == JobState::Running);
+    let result = j.is_some_and(|j| j.changes.is_some());
     div()
         .flex_none()
         .flex()
@@ -168,12 +182,12 @@ fn footer(t: &Theme) -> Div {
         .gap(px(metrics::STACK))
         .px(px(metrics::PAD))
         .py(px(metrics::GRID))
-        .child(key_hint(t, "Enter", "Open"))
-        .child(key_hint(t, "x", "Cancel"))
-        .child(key_hint(t, "S-x", "Cancel all"))
-        .child(key_hint(t, "d", "Diff"))
-        .child(key_hint(t, "a", "Apply"))
-        .child(key_hint(t, "o", "Ports"))
+        .children(j.is_some().then(|| key_hint(t, "Enter", "Open")))
+        .children(running.then(|| key_hint(t, "x", "Cancel")))
+        .children(any_running.then(|| key_hint(t, "S-x", "Cancel all")))
+        .children(result.then(|| key_hint(t, "d", "Diff")))
+        .children(j.is_some_and(|j| result && !j.applied).then(|| key_hint(t, "a", "Apply")))
+        .children(j.is_some_and(|j| running && !j.ports.is_empty()).then(|| key_hint(t, "o", "Ports")))
 }
 
 fn head_row(t: &Theme, w: Widths) -> Div {

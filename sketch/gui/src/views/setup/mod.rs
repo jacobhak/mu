@@ -43,6 +43,15 @@ pub fn bind(cx: &mut App) {
 /// The floating setup panel: as wide as the palette, as tall as its content up to the jump panel's height. Its
 /// header names the host the flow acts on (the focused session's, or the local host when none has focus).
 pub fn panel(c: &ViewCtx, title: &'static str, body: Div) -> AnyElement {
+    panel_on(c, title, body, Some(c.s().host))
+}
+
+/// The panel of a flow that stores nothing on a host (the theme): no host in its header.
+pub fn client_panel(c: &ViewCtx, title: &'static str, body: Div) -> AnyElement {
+    panel_on(c, title, body, None)
+}
+
+fn panel_on(c: &ViewCtx, title: &'static str, body: Div, host: Option<&'static str>) -> AnyElement {
     let t = c.t;
     let head = div()
         .flex()
@@ -52,15 +61,15 @@ pub fn panel(c: &ViewCtx, title: &'static str, body: Div) -> AnyElement {
         .px(px(metrics::PAD))
         .py(px(metrics::GRID))
         .child(text(t, ty::HEADLINE).flex_1().min_w_0().truncate().child(title))
-        .child(
+        .children(host.map(|h| {
             small(t)
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(metrics::GRID))
                 .child(icon(Icon::Server, ty::SUBHEADLINE, t.tertiary))
-                .child(c.s().host),
-        );
+                .child(h)
+        }));
     div()
         .w(px(metrics::PALETTE_W))
         .max_h(px(metrics::FLOAT_H))
@@ -205,7 +214,7 @@ pub fn code(t: &Theme, lines: &[&str]) -> Div {
         .children(lines.iter().map(|l| super::mono(t).min_w_0().truncate().child(l.to_string())))
 }
 
-/// The panel's section title (small, emphasized), above a group.
-pub fn section(t: &Theme, title: &'static str) -> Div {
-    super::form_title(t, title)
+/// A group under the panel's section title (small, emphasized).
+pub fn section(t: &Theme, title: &'static str, group: Div) -> Div {
+    super::titled_group(t, title, group)
 }

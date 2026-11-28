@@ -26,7 +26,7 @@ pub fn list_servers(c: &ViewCtx) -> AnyElement {
     )
 }
 
-/// A server's actions. Remove is the highlighted row; `C-x m` shows the removal alert over the panel.
+/// A server's actions. Remove is the highlighted row; `C-x m` (a sketch-only key, not drawn) shows the removal alert.
 pub fn actions(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     panel(
@@ -39,7 +39,7 @@ pub fn actions(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "Disable", "turn it off; keeps the config"),
                 choice(t, true, false, "Remove…", "delete it from the config"),
             ]))
-            .child(hints(t, &[("↩", "Choose"), ("C-x m", "Show the removal prompt"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
     )
 }
 

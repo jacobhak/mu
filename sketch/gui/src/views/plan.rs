@@ -9,7 +9,7 @@ use gpui::{AnyElement, Div, div, px};
 pub fn view(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     let doc = match &c.s().request {
-        Some(Request::Review(d)) if d.title.starts_with("Plan") => Some(d),
+        Some(Request::Review(d)) if d.kind == "Plan" => Some(d),
         _ => None,
     };
     let header = div()

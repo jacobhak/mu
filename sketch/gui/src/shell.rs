@@ -443,11 +443,18 @@ pub(crate) struct Scene {
     pub active: usize,
     pub overlay: Option<SceneOverlay>,
     pub menu_button: bool,
+    /// The status bar of an app with no agents (the first window).
+    pub empty_status: bool,
 }
 
 impl Scene {
     pub(crate) fn new(name: &'static str, tabs: Vec<Tab>) -> Self {
-        Self { name, tabs, active: 0, overlay: None, menu_button: false }
+        Self { name, tabs, active: 0, overlay: None, menu_button: false, empty_status: false }
+    }
+
+    pub(crate) fn with_empty_status(mut self) -> Self {
+        self.empty_status = true;
+        self
     }
 
     /// With the tab bar's menu button, as on Linux (the menus are the platform's on macOS).
@@ -745,13 +752,18 @@ impl Tab {
         }
     }
 
-    /// The sessions the tab shows.
+    /// The sessions the tab shows, a pinned document's session included (its request waits in that tile).
     fn sessions(&self) -> Vec<SessionId> {
         let mut out = vec![];
         let mut seen = vec![];
         self.root.rects(R { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, &mut seen);
         for (i, _) in seen {
-            if let View::Session(s) = self.tiles[i] {
+            let s = match self.tiles[i] {
+                View::Session(s) => s,
+                View::Review { follow, pinned: true } | View::Plan { follow, pinned: true } => follow,
+                _ => continue,
+            };
+            if !out.contains(&s) {
                 out.push(s);
             }
         }
@@ -1318,7 +1330,7 @@ impl Shell {
     fn view_label(&self, v: View) -> &'static str {
         match v {
             View::Session(s) | View::Custom { session: s, .. } => self.data.session(s).title,
-            View::Agents => "Agents",
+            View::Agents => "Agent list",
             View::Jobs => "Jobs",
             View::Review { .. } => "Review",
             View::Plan { .. } => "Plan",
@@ -1401,7 +1413,8 @@ impl Shell {
 
     fn render_status_bar(&self, window: &Window) -> AnyElement {
         let t = &self.theme;
-        let s = &self.data.status;
+        let empty = crate::data::empty().status;
+        let s = if self.scenes[self.scene].empty_status { &empty } else { &self.data.status };
         let pending = window
             .pending_input_keystrokes()
             .map(|k| k.iter().map(|k| k.unparse(HOST_OS)).collect::<Vec<_>>().join(" "))
@@ -1412,7 +1425,12 @@ impl Shell {
             .items_center()
             .gap(px(metrics::PAD))
             .child(item().text_color(t.label).child(s.profile))
-            .child(item().child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent)).child(format!("{} running", s.running)))
+            // Like the TUI's footer, a count or a spend that is zero is left out.
+            .when(s.running > 0, |d| {
+                d.child(
+                    item().child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent)).child(format!("{} running", s.running)),
+                )
+            })
             .when(s.need_you > 0, |d| {
                 d.child(
                     item()
@@ -1421,7 +1439,7 @@ impl Shell {
                         .child(format!("{} need you", s.need_you)),
                 )
             })
-            .child(item().child(format!("today {}", s.today)));
+            .when(!s.today.is_empty(), |d| d.child(item().child(format!("today {}", s.today))));
         let mut remotes = div().flex().items_center().gap(px(metrics::PAD));
         for (name, ok) in &s.remotes {
             remotes = remotes.child(item().child(*name).child(if *ok {
@@ -1505,7 +1523,7 @@ impl Render for Shell {
                 },
                 Place::Top,
             )),
-            Overlay::Menu { top, sub } => Some((palette::menu_popovers(&t, top, sub), Place::Free)),
+            Overlay::Menu { top, sub } => Some((palette::menu_popovers(&t, Some(top), sub), Place::Free)),
             Overlay::Floating(id) => {
                 let c = ViewCtx {
                     t: &t,

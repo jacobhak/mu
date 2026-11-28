@@ -1,6 +1,6 @@
 //! The theme picker (gui-wireframes 7c, "Theme"). It opens with no scrim, so the preview behind it is true: the
 //! highlighted row is applied live to the window behind the panel.
-use super::{body, choice, hints, list, panel};
+use super::{body, choice, client_panel, hints, list};
 use crate::views::ViewCtx;
 use gpui::AnyElement;
 use gpui::prelude::*;
@@ -9,7 +9,7 @@ use gpui::prelude::*;
 /// omarchy's origins are not listed in the app.
 pub fn picker(c: &ViewCtx) -> AnyElement {
     let t = c.t;
-    panel(
+    client_panel(
         c,
         "Theme",
         body()

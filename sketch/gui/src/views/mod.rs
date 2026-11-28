@@ -452,11 +452,13 @@ pub struct MenuItem {
     pub selected: bool,
     pub separator: bool,
     pub disabled: bool,
+    /// Opens a submenu: a trailing chevron in place of a shortcut (HIG menus).
+    pub submenu: bool,
 }
 
 impl MenuItem {
     pub const fn new(label: &'static str, key: &'static str) -> Self {
-        Self { label, key, checked: false, selected: false, separator: false, disabled: false }
+        Self { label, key, checked: false, selected: false, separator: false, disabled: false, submenu: false }
     }
 }
 
@@ -484,7 +486,8 @@ pub fn menu(t: &Theme, items: &[MenuItem]) -> Div {
                     .when(m.checked, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
             )
             .child(div().flex_1().min_w_0().truncate().when(m.disabled, |d| d.text_color(t.tertiary)).child(m.label))
-            .when(!m.key.is_empty(), |d| d.child(shortcut(t, m.key).text_color(fg(t.secondary))));
+            .when(!m.key.is_empty(), |d| d.child(shortcut(t, m.key).text_color(fg(t.secondary))))
+            .when(m.submenu, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, fg(t.secondary))));
         sep.into_iter().chain(std::iter::once(r.into_any_element()))
     }))
 }
@@ -518,6 +521,11 @@ pub fn form_row(t: &Theme, label: &'static str, control: impl IntoElement) -> Di
 /// A form group's title, above the group.
 pub fn form_title(t: &Theme, title: &'static str) -> Div {
     small(t).font_weight(ty::SUBHEADLINE.emphasized).px(px(metrics::PAD)).pb(px(metrics::GRID)).child(title)
+}
+
+/// A group under its title, as one block, so the column's gap falls above the title and not between the two.
+pub fn titled_group(t: &Theme, title: &'static str, group: Div) -> Div {
+    div().flex().flex_col().child(form_title(t, title)).child(group)
 }
 
 /// The dock: the box a request, a session state or the take-control question sits in, raised above the

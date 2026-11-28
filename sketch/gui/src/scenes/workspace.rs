@@ -162,12 +162,12 @@ fn switch_layout(c: &ViewCtx) -> AnyElement {
     palette::layouts_picker(c.t, c.data, 1, "", false)
 }
 
-/// The menu bar with the Session menu open (the fifth menu).
+/// The menu button's menu with the Session submenu open (the fifth menu).
 fn menu_top(c: &ViewCtx) -> AnyElement {
-    palette::menu_popovers(c.t, 4, None)
+    palette::menu_popovers(c.t, Some(4), None)
 }
 
-/// The Session menu's submenu open, on "Thinking Level…".
+/// The Session submenu with "Thinking Level…" highlighted.
 fn menu_sub(c: &ViewCtx) -> AnyElement {
-    palette::menu_popovers(c.t, 4, Some(3))
+    palette::menu_popovers(c.t, Some(4), Some(3))
 }

@@ -234,7 +234,7 @@ fn approval_pattern() -> Session {
 /// The choices that run the call on another model come after "Yes" and before the widths.
 fn approval_models() -> Session {
     let mut s = asking(MODELS, "Bump omp to 0.46", "local", "maint/omp");
-    s.blocks = vec![user("bump serde and check the lockfile"), tool("Grep", "`serde` in Cargo.lock", "3 matches")];
+    s.blocks = vec![user("bump serde and check the lockfile"), tool("Grep", "serde in Cargo.lock", "3 matches")];
     s.request = Some(Request::Approval(approval(
         "bash: cargo update -p serde",
         "cargo update -p serde",
@@ -329,7 +329,7 @@ fn question(header: &'static str, index: u8, total: u8, context: &'static str, t
 
 /// Several answers at once: checkboxes, two of them marked.
 fn questions_several() -> Session {
-    let mut s = asking(SEVERAL, "Desktop app", "local", "gui-design");
+    let mut s = asking(SEVERAL, "Mac CI job", "local", "ci/macos");
     s.mode = "plan";
     s.blocks = vec![user("which checks should the Mac run?"), tool("Read", ".github/workflows/ci.yml", "140 lines")];
     let mut q = question(
@@ -353,7 +353,7 @@ fn questions_several() -> Session {
 
 /// A yes or no question, on `y` and `n`.
 fn questions_confirm() -> Session {
-    let mut s = asking(CONFIRM, "Desktop app", "local", "gui-design");
+    let mut s = asking(CONFIRM, "Wire bump", "local", "gui-design");
     s.mode = "plan";
     s.blocks = vec![user("keep the old hello working?"), prose("The old clients send hello without a role.")];
     let mut q = question(
@@ -374,7 +374,7 @@ fn questions_confirm() -> Session {
 
 /// The free row highlighted: a text field with the answer typed in it, and the Skip row after it.
 fn questions_free() -> Session {
-    let mut s = asking(FREE, "Desktop app", "local", "gui-design");
+    let mut s = asking(FREE, "Approvals", "local", "gui-design");
     s.mode = "plan";
     s.blocks = vec![user("settle who may answer"), prose("Two options and a free answer; I'll wait for yours.")];
     let mut q = question("Approvals", 2, 3, "A cockpit needs more than one client.", "Who may answer an approval?");
@@ -391,7 +391,7 @@ fn questions_free() -> Session {
 
 /// A note on the highlighted option, with the option's preview beside the list.
 fn questions_note() -> Session {
-    let mut s = asking(ANSWER_NOTE, "Desktop app", "local", "gui-design");
+    let mut s = asking(ANSWER_NOTE, "Observer model", "local", "gui-design");
     s.mode = "plan";
     s.blocks = vec![user("settle how observers connect"), prose("I'll ask the connection question first.")];
     let mut q = question(

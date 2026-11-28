@@ -5,8 +5,8 @@ use super::Pane;
 use crate::theme::{Theme, metrics};
 use crate::views::setup::{buttons, group, hints, value};
 use crate::views::{
-    ViewCtx, button, card, form_row, form_title, meta, popup_button, row, row_fg, separator, shortcut, small, switch,
-    text_field, ui,
+    ViewCtx, button, card, form_row, meta, popup_button, row, row_fg, separator, shortcut, small, switch, text_field,
+    titled_group, ui,
 };
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, div, px};
@@ -59,9 +59,9 @@ fn toggle(t: &Theme, label: &'static str, on: bool) -> Div {
     form_row(t, label, switch(t, on))
 }
 
-/// A title above a group.
-fn title(t: &Theme, s: &'static str) -> Div {
-    form_title(t, s)
+/// A group under its title.
+fn titled(t: &Theme, s: &'static str, g: Div) -> Div {
+    titled_group(t, s, g)
 }
 
 fn note(t: &Theme, s: &'static str) -> Div {
@@ -70,7 +70,6 @@ fn note(t: &Theme, s: &'static str) -> Div {
 
 fn accounts(t: &Theme) -> Div {
     column()
-        .child(title(t, "Signed In"))
         .child(group(
             t,
             vec![
@@ -88,26 +87,32 @@ fn accounts(t: &Theme) -> Div {
 
 fn models(t: &Theme) -> Div {
     column()
-        .child(title(t, "Model Roles"))
-        .child(group(
+        .child(titled(
             t,
-            vec![
-                open(t, "@default", "opus-5 · high"),
-                open(t, "@task", "sonnet-5 · medium"),
-                open(t, "@scout", "haiku-5 · off"),
-                open(t, "@review", "opus-5 · high · fallback @default"),
-            ],
+            "Model Roles",
+            group(
+                t,
+                vec![
+                    open(t, "@default", "opus-5 · high"),
+                    open(t, "@task", "sonnet-5 · medium"),
+                    open(t, "@scout", "haiku-5 · off"),
+                    open(t, "@review", "opus-5 · high · fallback @default"),
+                ],
+            ),
         ))
-        .child(title(t, "Model Sets"))
-        .child(group(
+        .child(titled(
             t,
-            vec![open(t, "Sets", "main · active"), form_row(t, "Import from omp", button(t, "Import", false))],
+            "Model Sets",
+            group(
+                t,
+                vec![open(t, "Sets", "main · active"), form_row(t, "Import from omp", button(t, "Import", false))],
+            ),
         ))
 }
 
 fn web_search(t: &Theme) -> Div {
     column()
-        .child(group(t, vec![form_row(t, "Backend", popup_button(t, "Parallel (no key)"))]))
+        .child(group(t, vec![open(t, "Backend", "Parallel (no key)")]))
         .child(note(t, "Nothing is contacted until you choose."))
         .child(group(t, vec![fact(t, "Approved", "2026-11-28")]))
 }
@@ -136,21 +141,28 @@ fn mcp(t: &Theme) -> Div {
 fn memory(t: &Theme) -> Div {
     column()
         .child(group(t, vec![open(t, "User memory", "1204/8000"), open(t, "This repository", "3390/8000")]))
-        .child(title(t, "Notes"))
-        .child(group(t, vec![open(t, "gui-design-decisions", "How to work on the mu desktop app design")]))
+        .child(titled(
+            t,
+            "Notes",
+            group(t, vec![open(t, "gui-design-decisions", "How to work on the mu desktop app design")]),
+        ))
         .child(group(t, vec![open(t, "History", "last 50 commits")]))
 }
 
 fn appearance(t: &Theme) -> Div {
-    column().child(title(t, "Theme")).child(group(
+    column().child(titled(
         t,
-        vec![
-            fact(t, "catppuccin", "dark · current"),
-            fact(t, "tokyo-night", "dark"),
-            fact(t, "catppuccin-latte", "light"),
-            fact(t, "flexoki-light", "light"),
-            fact(t, "solarized-dark", "dark · ~/.mu/themes"),
-        ],
+        "Theme",
+        group(
+            t,
+            vec![
+                fact(t, "catppuccin", "dark · current"),
+                fact(t, "tokyo-night", "dark"),
+                fact(t, "catppuccin-latte", "light"),
+                fact(t, "flexoki-light", "light"),
+                fact(t, "solarized-dark", "dark · ~/.mu/themes"),
+            ],
+        ),
     ))
 }
 
@@ -164,14 +176,17 @@ fn transcript(t: &Theme) -> Div {
                 toggle(t, "Smooth streaming", true),
             ],
         ))
-        .child(title(t, "Cut Lengths"))
-        .child(group(
+        .child(titled(
             t,
-            vec![
-                fact(t, "Bash output", "12 lines"),
-                fact(t, "Diff lines", "40 lines"),
-                fact(t, "Tool output", "8 lines"),
-            ],
+            "Cut Lengths",
+            group(
+                t,
+                vec![
+                    fact(t, "Bash output", "10 lines"),
+                    fact(t, "Diff lines", "40 lines"),
+                    fact(t, "Tool output", "10 lines"),
+                ],
+            ),
         ))
 }
 
@@ -193,7 +208,7 @@ fn notifications(t: &Theme) -> Div {
 /// The keys table: a search field, the columns, the rows. The highlighted row is recording a new binding.
 fn keys(t: &Theme) -> Div {
     const ROWS: [(&str, &str, &str); 14] = [
-        ("Quit", "app", "C-c"),
+        ("Quit", "app", "s-q"),
         ("Queue follow-up", "chat", "C-q"),
         ("Abort turn", "chat", "Esc"),
         ("Cycle thinking", "chat", "S-Tab"),
@@ -244,8 +259,8 @@ fn keys(t: &Theme) -> Div {
 
 fn status(t: &Theme) -> Div {
     column()
-        .child(group(t, vec![fact(t, "Warn at", "50 % of the window"), fact(t, "Warn at tokens", "270,000")]))
-        .child(group(t, vec![fact(t, "Error at", "70 % of the window"), fact(t, "Error at tokens", "500,000")]))
-        .child(group(t, vec![toggle(t, "Wrap the footer", false)]))
+        .child(group(t, vec![fact(t, "Warn at", "50% of the window"), fact(t, "Warn at tokens", "270,000")]))
+        .child(group(t, vec![fact(t, "Error at", "70% of the window"), fact(t, "Error at tokens", "500,000")]))
         .child(note(t, "A level is reached at its percent or its token count, whichever is lower."))
+        .child(group(t, vec![toggle(t, "Wrap the footer", false)]))
 }

@@ -34,11 +34,16 @@ const PTY_RUN: SessionId = BASE + 14;
 const PTY_PEER: SessionId = BASE + 15;
 const PTY_KEYS: SessionId = BASE + 16;
 const PTY_DONE: SessionId = BASE + 17;
+/// The expanded turn's second half: the bottom-anchored transcript shows one half per tab.
+const EXPANDED_END: SessionId = BASE + 18;
 
 pub fn scenes() -> Vec<Scene> {
     vec![
         Scene::new("Transcript: folded", vec![Tab::single("Folded", View::Session(FOLDED))]),
-        Scene::new("Transcript: expanded", vec![Tab::single("Expanded", View::Session(EXPANDED))]),
+        Scene::new(
+            "Transcript: expanded",
+            vec![Tab::single("Reading", View::Session(EXPANDED)), Tab::single("Results", View::Session(EXPANDED_END))],
+        ),
         Scene::new(
             "Transcript: streaming arguments",
             vec![
@@ -98,7 +103,8 @@ pub fn sessions() -> Vec<Session> {
     folded.transcript.hover = Some(2);
     vec![
         folded,
-        turn_session(EXPANDED, Fold::Expanded),
+        expanded_half(EXPANDED, ..6),
+        expanded_half(EXPANDED_END, 6..),
         args_files(),
         args_other(),
         jobs(),
@@ -178,6 +184,12 @@ fn turn_session(id: SessionId, fold: Fold) -> Session {
     s
 }
 
+fn expanded_half(id: SessionId, part: impl std::slice::SliceIndex<[Block], Output = [Block]>) -> Session {
+    let mut s = turn_session(id, Fold::Expanded);
+    s.blocks = s.blocks[part].to_vec();
+    s
+}
+
 /// The turn the folding scenes show. Each block is what the core transcript shows, with its output and its body.
 fn turn(fold: Fold) -> Vec<Block> {
     let mut diff = crate::data::serve_diff();
@@ -190,7 +202,7 @@ fn turn(fold: Fold) -> Vec<Block> {
         "            self.take_over(hello);",
         "        }",
     ];
-    let mut grep = tool("Grep", "`reconnect` in src/", "12 matches");
+    let mut grep = tool("Grep", "reconnect in src/", "12 matches");
     grep.fold = fold;
     grep.output = vec![
         "src/run/serve.rs:370:    if let Some(old) = &self.client {",
@@ -334,7 +346,7 @@ fn args_files() -> Session {
             ..tool("Edit", "src/run/serve.rs", "")
         }),
         Block::Bash(bash("cargo test -p mu --test agent reconnect", None, "0s", vec![], Fold::Folded)),
-        streaming("Grep", "`take_over` in src/"),
+        streaming("Grep", "take_over in src/"),
         streaming("Glob", "**/*.rs"),
     ];
     s
@@ -476,7 +488,7 @@ fn quote() -> Session {
 
 fn parent() -> Session {
     let mut s = session(PARENT, "Attach reconnect", "local", "fix/attach-reconnect", AgentState::Running);
-    let mut grep = tool("Grep", "`reconnect` in src/", "14 matches");
+    let mut grep = tool("Grep", "reconnect in src/", "14 matches");
     grep.fold = Fold::Expanded;
     grep.output = vec![
         "src/run/serve.rs:370:    if let Some(old) = &self.client {",
@@ -529,7 +541,7 @@ fn child() -> Session {
     s.blocks = vec![
         Block::User { text: "Review the diff of the branch against main and report only real problems.", image: None },
         Block::Tool(tool("Read", "src/run/serve.rs", "L370-380")),
-        Block::Tool(tool("Grep", "`take_over` in src/", "3 matches")),
+        Block::Tool(tool("Grep", "take_over in src/", "3 matches")),
         Block::Prose(vec![Md::Para(vec![p(
             "No issues. One nit: the error message in take_over() says Busy, but the client is taking over.",
         )])]),

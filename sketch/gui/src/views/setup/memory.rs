@@ -48,12 +48,17 @@ pub fn commit_diff(c: &ViewCtx) -> AnyElement {
     let lines = [
         DiffLine { no: Some(1), kind: DiffKind::Context, text: "# Setup decisions", changed: None },
         DiffLine { no: Some(2), kind: DiffKind::Context, text: "", changed: None },
-        DiffLine { no: Some(3), kind: DiffKind::Del, text: "Log in: the picker opens a dialog.", changed: None },
+        DiffLine {
+            no: Some(3),
+            kind: DiffKind::Del,
+            text: "Log in: the picker opens a dialog.",
+            changed: Some((27, 33)),
+        },
         DiffLine {
             no: Some(3),
             kind: DiffKind::Add,
             text: "Log in: the picker opens a floating panel over the layout.",
-            changed: Some((0, 50)),
+            changed: Some((27, 57)),
         },
         DiffLine { no: Some(4), kind: DiffKind::Add, text: "Settings: a second window, Cmd+,.", changed: None },
         DiffLine { no: Some(5), kind: DiffKind::Context, text: "Forms are grouped forms.", changed: None },
@@ -81,7 +86,7 @@ pub fn editor(c: &ViewCtx) -> AnyElement {
     let heading = div_row()
         .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Memory"))
         .child(ui(t).min_w_0().truncate().child("gui-design-decisions.md"));
-    let header = div_col().p(px(metrics::PAD)).child(heading).child(meta(t).child("~/.mu/memory · 1204 of 8000 bytes"));
+    let header = div_col().p(px(metrics::PAD)).child(heading).child(meta(t).child("~/.mu/memory · 1204/8000"));
     let page = card(t)
         .id("memory-editor")
         .flex_1()

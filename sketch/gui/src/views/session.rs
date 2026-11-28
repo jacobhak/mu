@@ -90,7 +90,7 @@ fn observer_mark(t: &Theme, by: &str) -> Div {
 }
 
 /// The `⋯` control: a control-height box that takes `fill` while its menu is open.
-fn ellipsis(t: &Theme, open: bool) -> Div {
+pub fn ellipsis(t: &Theme, open: bool) -> Div {
     div()
         .flex_none()
         .flex()

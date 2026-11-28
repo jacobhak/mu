@@ -78,17 +78,19 @@ pub fn limits(c: &ViewCtx) -> AnyElement {
         c,
         "Limits and reasoning",
         body()
-            .child(group(t, vec![kv(t, "Context window", "128000 tokens"), kv(t, "Output limit", "8192 tokens")]))
-            .child(section(t, "Reasoning"))
-            .child(group(t, vec![popup_row(t, "Mode", "Effort levels")]))
-            .child(section(t, "Effort levels"))
-            .child(group(
+            .child(group(t, vec![kv(t, "Context window", "128,000 tokens"), kv(t, "Output limit", "8,192 tokens")]))
+            .child(section(t, "Reasoning", group(t, vec![popup_row(t, "Mode", "Effort levels")])))
+            .child(section(
                 t,
-                vec![
-                    form_row(t, "low", switch(t, false)),
-                    form_row(t, "medium", switch(t, true)),
-                    form_row(t, "high", switch(t, true)),
-                ],
+                "Effort levels",
+                group(
+                    t,
+                    vec![
+                        form_row(t, "low", switch(t, false)),
+                        form_row(t, "medium", switch(t, true)),
+                        form_row(t, "high", switch(t, true)),
+                    ],
+                ),
             ))
             .child(buttons(t, &["Cancel"], Some("Save"))),
     )

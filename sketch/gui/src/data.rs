@@ -838,7 +838,7 @@ fn rest_blocks() -> Vec<Block> {
         },
         tool("Read", "src/run/serve.rs", "L340-400"),
         tool("Read", "src/run/attach.rs", "142 lines"),
-        tool("Grep", "`reconnect` in src/", "6 matches"),
+        tool("Grep", "reconnect in src/", "6 matches"),
         Block::Prose(vec![
             Md::Heading(2, "Where the flag is lost"),
             Md::Para(vec![
@@ -1131,7 +1131,7 @@ fn plan_session() -> Session {
     s.blocks = vec![
         user("plan how /login signs in to a gateway provider"),
         tool("Read", "plugins/gateway/src/main.rs", "310 lines"),
-        tool("Grep", "`Pushed` in crates/", "9 matches"),
+        tool("Grep", "Pushed in crates/", "9 matches"),
         Block::Plan("Plan parked: Sign in to gateway providers from /login"),
     ];
     s.composer.placeholder = "Message mu — the agent waits for your answer above";
@@ -1235,7 +1235,7 @@ fn design_session() -> Session {
     s.blocks = vec![
         user("let's work through the design"),
         tool("Read", "docs/remote-contracts.md", "210 lines"),
-        tool("Grep", "`Busy` in crates/", "4 matches"),
+        tool("Grep", "Busy in crates/", "4 matches"),
         Block::Prose(vec![Md::Para(vec![
             p("The agent serves one client today. I'll write the observer model into "),
             c("docs/design/gui.md"),
@@ -1274,9 +1274,10 @@ fn flaky_session() -> Session {
     s.model = "sonnet-5";
     s.cost = "$1.20";
     s.context.used = 220_000;
+    s.composer.placeholder = "Message mu — the agent waits for your answer above";
     s.blocks = vec![
         user("the attach test is flaky on CI, find out why"),
-        tool("Grep", "`attach_busy` in tests/", "3 matches"),
+        tool("Grep", "attach_busy in tests/", "3 matches"),
         Block::Bash(Bash {
             command: "cargo test -p mu --test agent -- --test-threads=1 attach_busy",
             exit: Some(1),
@@ -1405,7 +1406,7 @@ pub fn empty() -> Data {
         job_selected: 0,
         review: ReviewData { scope: "", plus: 0, minus: 0, files: vec![] },
         palette: PaletteData { query: "", entries: vec![], agents: vec![], layouts: vec![] },
-        status: StatusData { profile: "μ private", running: 0, need_you: 0, today: "$0.00", remotes: vec![] },
+        status: StatusData { profile: "μ private", running: 0, need_you: 0, today: "", remotes: vec![] },
         files: vec![],
         outline: vec![],
         choices: chip_choices(),

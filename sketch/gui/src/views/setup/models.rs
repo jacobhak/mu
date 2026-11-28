@@ -40,14 +40,17 @@ pub fn edit(c: &ViewCtx) -> AnyElement {
         "Edit @review",
         body()
             .child(group(t, vec![popup(t, "Model", "opus-5"), popup(t, "Thinking", "high")]))
-            .child(section(t, "Custom role"))
-            .child(group(
+            .child(section(
                 t,
-                vec![
-                    form_row(t, "Fallbacks", value(t, "@default then @scout", true)),
-                    form_row(t, "Description", value(t, "Reviews a diff before a merge", true)),
-                    form_row(t, "Delegate", switch(t, true)),
-                ],
+                "Custom role",
+                group(
+                    t,
+                    vec![
+                        form_row(t, "Fallbacks", value(t, "@default then @scout", true)),
+                        form_row(t, "Description", value(t, "Reviews a diff before a merge", true)),
+                        form_row(t, "Delegate", switch(t, true)),
+                    ],
+                ),
             ))
             .child(group(
                 t,
@@ -84,11 +87,11 @@ pub fn sets(c: &ViewCtx) -> AnyElement {
         c,
         "Model sets",
         body()
-            .child(note(t, "Usage: new, delete, rename, import [omp or pi]"))
             .child(list(vec![
                 choice(t, true, true, "main", "@default: opus-5 · active"),
                 choice(t, false, false, "review", "@default: sonnet-5"),
                 choice(t, false, false, "cheap", "@default: haiku-5"),
+                row_with_icon(t, "New set…"),
             ]))
             .child(hints(t, &[("↩", "Make active"), ("Esc", "Cancel")])),
     )

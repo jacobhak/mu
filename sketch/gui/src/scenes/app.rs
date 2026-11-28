@@ -23,7 +23,8 @@ pub fn scenes() -> Vec<Scene> {
         Scene::new(
             "App: first window",
             vec![Tab::single("First window", View::Session(FIRST)).with_left(View::custom(empty_agents, FIRST))],
-        ),
+        )
+        .with_empty_status(),
         Scene::new(
             "App: observer mark",
             vec![Tab::pair("Observer", View::Session(OBSERVED), View::Session(sid::DESIGN))],
@@ -46,7 +47,7 @@ pub fn scenes() -> Vec<Scene> {
         Scene::new(
             "App: agents focuses the agent list",
             vec![
-                Tab::single("Attach reconnect", View::Session(sid::REST))
+                Tab::single("Desktop app design", View::Session(sid::DESIGN))
                     .with_left(View::Agents)
                     .focused(Focus::Bar(Side::Left)),
             ],
@@ -58,12 +59,23 @@ pub fn scenes() -> Vec<Scene> {
 }
 
 pub fn sessions() -> Vec<Session> {
-    let first = data::session(FIRST, "New session", "local", "main", AgentState::Idle);
+    let mut first = data::session(FIRST, "New session", "local", "main", AgentState::Idle);
+    first.context.used = 0;
+    first.cost = "";
 
+    // The numbers of the core sessions these stand in for (data.rs), so a session reads the same in every scene.
+    let as_design = |s: &mut Session| {
+        s.context.used = 410_000;
+        s.cost = "$3.10";
+    };
     let mut observed = data::session(OBSERVED, "Fix flaky attach test", "devbox", "fix/attach", AgentState::Running);
+    observed.model = "sonnet-5";
+    observed.mode = "ask";
+    observed.context.used = 220_000;
+    observed.cost = "$1.20";
     observed.blocks = vec![
         Block::User { text: "the attach test is flaky on CI, find out why", image: None },
-        tool("Grep", "`attach_busy` in tests/", "3 matches"),
+        tool("Grep", "attach_busy in tests/", "3 matches"),
         Block::Thinking {
             time: "6s",
             text: "Two connections race on take(); checking the order of the hello …",
@@ -73,7 +85,7 @@ pub fn sessions() -> Vec<Session> {
     ];
     observed.controlled_by = Some("laptop");
     observed.turn_timer = Some("38s");
-    observed.composer.placeholder = "Laptop controls this session — message mu to take control";
+    observed.composer.placeholder = "Message mu — laptop controls this session";
 
     let mut menu = data::session(MENU, "Desktop app design", "local", "gui-design", AgentState::Running);
     menu.blocks = vec![
@@ -82,11 +94,15 @@ pub fn sessions() -> Vec<Session> {
     ];
     menu.turn_timer = Some("2m 03s");
     menu.header_menu = true;
+    as_design(&mut menu);
 
     let mut notices = data::session(NOTICES, "Desktop app design", "local", "gui-design", AgentState::Idle);
     notices.blocks = notice_blocks();
+    as_design(&mut notices);
 
+    // A fork carries the original's transcript, so its context share is the original's.
     let mut fork = data::session(FORK, "Desktop app design", "local", "gui-design", AgentState::Idle);
+    as_design(&mut fork);
     fork.blocks = vec![
         Block::Notice("forked: continuing in ~/.mu/sessions/mu-4f1c2a.jsonl"),
         Block::Notice("the original stays at ~/.mu/sessions/mu-9d2e07.jsonl"),
@@ -95,6 +111,7 @@ pub fn sessions() -> Vec<Session> {
     let sealed = data::session(SEALED, "Formula audit", "build-pod-3", "main", AgentState::Idle);
 
     let mut upload = data::session(UPLOAD, "Attach reconnect", "local", "fix/attach-reconnect", AgentState::Idle);
+    upload.cost = "$0.84";
     upload.composer = Composer { before: "/upload", placeholder: "", ..data::base_composer() };
 
     vec![first, observed, menu, notices, fork, sealed, upload]
@@ -155,26 +172,26 @@ fn banners(c: &ViewCtx) -> AnyElement {
             },
             Banner { session: sid::QUESTIONS, body: "Question: How does a connection become an observer?" },
             Banner { session: sid::PLAN, body: "Plan ready for review" },
-            Banner { session: sid::FLAKY, body: "Finished in 4m 12s · $0.41" },
-            Banner { session: sid::STREAM, body: "Failed: provider: 529 overloaded_error" },
-            Banner { session: sid::DESIGN, body: "Job CheckMacOS finished" },
-            Banner { session: SEALED, body: "State locked: unlock to continue" },
+            Banner { session: sid::REST, body: "Finished in 4m 12s · $0.84" },
         ],
     )
 }
 
-const PICKER_HINTS: &[(&str, &str)] = &[("Up Down", "Move"), ("RET", "Open"), ("Esc", "Close")];
+/// The footer of a picker whose Enter does `verb`.
+fn hints(verb: &'static str) -> [(&'static str, &'static str); 3] {
+    [("Up Down", "Move"), ("RET", verb), ("Esc", "Close")]
+}
 
 /// `/resume`: this directory's sessions, most recent first.
 fn resume(c: &ViewCtx) -> AnyElement {
     let rows = [
         PickerRow::new(None, "Desktop app design", "3m ago"),
-        PickerRow::new(None, "Attach reconnect fix", "2d ago"),
-        PickerRow::new(None, "Pod adapter test", "4d ago"),
         PickerRow::new(None, "Bump omp to 0.46", "3h ago"),
         PickerRow::new(None, "is the release notes job still green", "1d ago"),
+        PickerRow::new(None, "Attach reconnect fix", "2d ago"),
+        PickerRow::new(None, "Pod adapter test", "4d ago"),
     ];
-    palette::picker(c.t, "", "Resume session", &rows, 0, PICKER_HINTS)
+    palette::picker(c.t, "", "Resume session", &rows, 0, &hints("Resume"))
 }
 
 /// `/plans`: the parked plans of this repository.
@@ -183,7 +200,7 @@ fn plans(c: &ViewCtx) -> AnyElement {
         PickerRow::new(None, "Sign in to gateway providers from /login", "7f3a2c · 2026-11-27"),
         PickerRow::new(None, "Persist the observer role", "b04e19 · 2026-11-20 · edits"),
     ];
-    palette::picker(c.t, "", "Parked plans", &rows, 0, PICKER_HINTS)
+    palette::picker(c.t, "", "Parked plans", &rows, 0, &hints("Open"))
 }
 
 /// `/rewind`: the prompts and replies to go back to, the newest first.
@@ -200,7 +217,7 @@ fn rewind(c: &ViewCtx) -> AnyElement {
         "Rewind to before a prompt (you) or after a reply (agent) (4); files stay as they are",
         &rows,
         0,
-        PICKER_HINTS,
+        &hints("Rewind"),
     )
 }
 
@@ -221,7 +238,7 @@ fn copy(c: &ViewCtx) -> AnyElement {
         PickerRow::new(Some(Icon::Terminal), "Command: cargo test -p mu --test agent reconnect", "1 line"),
         PickerRow::new(Some(Icon::Terminal), "Command: cargo clippy -p mu -- -D warnings", "1 line"),
     ];
-    palette::picker(c.t, "", "Copy", &rows, 0, PICKER_HINTS)
+    palette::picker(c.t, "", "Copy", &rows, 0, &hints("Copy"))
 }
 
 /// `/open` with no path: the files the agent touched or mentioned, the newest first.
@@ -232,5 +249,5 @@ fn open(c: &ViewCtx) -> AnyElement {
         PickerRow::new(Some(Icon::File), "tests/agent.rs", ""),
         PickerRow::new(Some(Icon::File), "docs/remote-contracts.md", ""),
     ];
-    palette::picker(c.t, "", "Open a file", &rows, 0, PICKER_HINTS)
+    palette::picker(c.t, "", "Open a file", &rows, 0, &hints("Open"))
 }
