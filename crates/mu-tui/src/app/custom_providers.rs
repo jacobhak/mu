@@ -91,8 +91,8 @@ impl App {
         }
         self.custom_notes();
         // The previous step's screen is replaced or dropped, never left on display.
-        if matches!(self.overlay, Some(Overlay::Custom { .. })) {
-            self.overlay = None;
+        if matches!(self.dialogs.shown, Some(Overlay::Custom { .. })) {
+            self.dialogs.shown = None;
         }
         let Some(f) = self.flows.custom() else { return };
         let step = f.panel.step();
@@ -161,16 +161,16 @@ impl App {
         }
         // Esc in a field's editor leaves the field, rather than a list of one empty row.
         if self.keys.hit_event(&crate::keymap::WIZARD_CANCEL, &k)
-            && let Some(Overlay::Custom { sel }) = &self.overlay
+            && let Some(Overlay::Custom { sel }) = &self.dialogs.shown
             && sel.is_editing()
         {
-            self.overlay = None;
+            self.dialogs.shown = None;
             self.custom_answer(Answer::Back);
             return true;
         }
         // A picker step: its overlay takes the keys. Another flow that replaced it ends this one,
         // so the keys reach that flow and never the composer.
-        if !matches!(self.overlay, Some(Overlay::Custom { .. })) {
+        if !matches!(self.dialogs.shown, Some(Overlay::Custom { .. })) {
             self.custom_cancel();
         }
         false
@@ -254,8 +254,8 @@ impl App {
     /// nothing. False when no panel was open.
     fn end_custom_wizard(&mut self) -> bool {
         let Some(flow) = self.flows.end_custom() else { return false };
-        if matches!(self.overlay, Some(Overlay::Custom { .. })) {
-            self.overlay = None;
+        if matches!(self.dialogs.shown, Some(Overlay::Custom { .. })) {
+            self.dialogs.shown = None;
         }
         self.unlock_composer();
         let rest = self.prompt.composer.text();
@@ -354,7 +354,7 @@ mod tests {
 
     /// The picker's text as drawn.
     fn screen(app: &App) -> String {
-        let Some(sel) = app.overlay.as_ref().and_then(|o| o.select()) else { return String::new() };
+        let Some(sel) = app.dialogs.shown.as_ref().and_then(|o| o.select()) else { return String::new() };
         sel.render(120, 60, &app.keys).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
     }
 
@@ -362,7 +362,7 @@ mod tests {
     /// another row highlighted, so the arrows move until this one is.
     fn choose(app: &mut App, index: usize) {
         for _ in 0..40 {
-            let at = app.overlay.as_ref().and_then(|o| o.select()).and_then(|s| s.highlighted());
+            let at = app.dialogs.shown.as_ref().and_then(|o| o.select()).and_then(|s| s.highlighted());
             if at == Some(index) {
                 break;
             }
@@ -430,7 +430,7 @@ mod tests {
             esc(&mut app); // back to the fields
             choose(&mut app, 5); // Save
             assert!(
-                !app.custom_wizard_active() && app.overlay.is_none(),
+                !app.custom_wizard_active() && app.dialogs.shown.is_none(),
                 "saved, and the panel is done; screen:\n{}\n{}",
                 screen(&app),
                 transcript_text(&app)
@@ -455,7 +455,7 @@ mod tests {
             // The discovered listing is cached, so both pickers show it.
             app.request_models();
             assert!(screen(&app).contains("modal/org/model"), "{}", screen(&app));
-            app.overlay = None;
+            app.dialogs.shown = None;
             app.open_model_roles(Some("default".into()));
             app.on_overlay_event(OverlayEvent::LoadRoleModels);
             assert!(screen(&app).contains("modal/org/model"), "{}", screen(&app));
@@ -471,7 +471,7 @@ mod tests {
 
     /// Nothing was written, and the composer is as it was.
     fn assert_nothing_written(app: &App, draft: &str, name: &str) {
-        assert!(!app.custom_wizard_active() && app.overlay.is_none(), "{name}");
+        assert!(!app.custom_wizard_active() && app.dialogs.shown.is_none(), "{name}");
         assert!(!app.typing(), "{name}: the composer is unlocked");
         assert_eq!(app.prompt.composer.text(), draft, "{name}: the draft is back");
         assert!(!app.services.providers.custom_registry().path().exists(), "{name}: no definition");
@@ -569,7 +569,7 @@ mod tests {
             if let Ok(Some(m)) = tokio::time::timeout(Duration::from_secs(5), ui.recv()).await {
                 app.on_ui(m);
             }
-            assert!(app.overlay.is_none() && !app.custom_wizard_active());
+            assert!(app.dialogs.shown.is_none() && !app.custom_wizard_active());
             assert!(!app.services.providers.custom_registry().path().exists());
         });
     }
@@ -590,7 +590,7 @@ mod tests {
             app.on_custom_fetched(old, Fetch::Listed(vec![]));
             app.on_custom_fetched(old, Fetch::Rejected("late".into()));
             assert_eq!(app.flows.custom().map(|f| f.id), Some(new), "the new panel survives");
-            assert!(app.overlay.is_some() && !app.custom_typing(), "still at its fields");
+            assert!(app.dialogs.shown.is_some() && !app.custom_typing(), "still at its fields");
             assert!(!app.services.providers.custom_registry().path().exists());
             assert!(!transcript_text(&app).contains("late"));
         });
@@ -708,11 +708,11 @@ mod tests {
             app.request_models();
             // Before any network answer: the row is already listed.
             assert!(
-                matches!(&app.overlay, Some(Overlay::Model { pick, .. }) if pick.values().contains(&"modal/x/b".to_string()))
+                matches!(&app.dialogs.shown, Some(Overlay::Model { pick, .. }) if pick.values().contains(&"modal/x/b".to_string()))
             );
             settle(&mut app, &mut ui, |a| transcript_text(a).contains("gateway models unavailable")).await;
             assert!(screen(&app).contains("modal/x/b"), "a failed refresh keeps the rows");
-            assert!(matches!(&app.overlay, Some(Overlay::Model { .. })));
+            assert!(matches!(&app.dialogs.shown, Some(Overlay::Model { .. })));
         });
     }
 
@@ -726,7 +726,7 @@ mod tests {
         let shown = screen(&app);
         assert!(shown.contains("providers.toml"), "{shown}");
         assert!(shown.contains("fix"), "{shown}");
-        assert!(matches!(&app.overlay, Some(Overlay::Model { .. })), "the picker still opens");
+        assert!(matches!(&app.dialogs.shown, Some(Overlay::Model { .. })), "the picker still opens");
         let rows = app.api_key_rows();
         assert!(rows.iter().any(|(_, t)| *t == LoginTarget::CustomProvider(None)), "the add row needs no valid file");
         assert!(rows.len() >= 2);
@@ -750,9 +750,9 @@ mod tests {
         // A keyless endpoint takes no key: its row says so instead of opening a key flow.
         app.login("lab");
         assert!(transcript_text(&app).contains("takes no key"));
-        assert!(app.overlay.is_none());
+        assert!(app.dialogs.shown.is_none());
         app.login("modal");
-        assert!(matches!(&app.overlay, Some(Overlay::KeyChoice { provider, .. }) if provider == "modal"));
+        assert!(matches!(&app.dialogs.shown, Some(Overlay::KeyChoice { provider, .. }) if provider == "modal"));
     }
 
     #[test]
@@ -791,7 +791,7 @@ mod tests {
             esc(&mut app); // models → fields
             choose(&mut app, 4); // Save
 
-            assert!(!app.custom_wizard_active() && app.overlay.is_none(), "{}", transcript_text(&app));
+            assert!(!app.custom_wizard_active() && app.dialogs.shown.is_none(), "{}", transcript_text(&app));
             assert!(transcript_text(&app).contains("Endpoint updated"), "{}", transcript_text(&app));
             let def = registry.get("modal").unwrap().expect("still there");
             assert_eq!(def.base_url, base, "the address is kept");
@@ -908,7 +908,7 @@ mod tests {
 
             app.login("custom nosuch");
             settle(&mut app, &mut ui, |a| transcript_text(a).contains("no custom endpoint `nosuch`")).await;
-            assert!(app.overlay.is_none());
+            assert!(app.dialogs.shown.is_none());
         });
     }
 

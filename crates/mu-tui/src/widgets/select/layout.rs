@@ -1,7 +1,7 @@
 //! How a `Select` draws: title and context, the filtered list, the described layout.
 
 use super::preview::{INDENT, PREVIEW_MAX_LINES, indented, preview_box};
-use super::{Mode, Row, Select, SelectResult, SelectView};
+use super::{Hint, HintKey, Mode, Row, Select, SelectResult, SelectView};
 use crate::keymap::{self, Keymap};
 use crate::term::input::key_of;
 use crate::text::accent;
@@ -24,6 +24,18 @@ const CONTEXT_MAX_LINES: usize = 8;
 
 /// Rows a highlighted item's detail text may take under the list.
 const DETAIL_MAX_LINES: usize = 6;
+
+/// A footer as text: each key as the keymap names it, then what it does.
+fn hint_text(h: &Hint, km: &Keymap) -> String {
+    let parts: Vec<String> =
+        h.0.iter()
+            .map(|(key, label)| match key {
+                HintKey::Text(t) => format!("{t} {label}"),
+                HintKey::Action(b) => format!("{} {label}", km.label(b)),
+            })
+            .collect();
+    parts.join(" · ")
+}
 
 /// The newline chords read badly as a list, so that part stays literal.
 fn text_hint(km: &Keymap) -> String {
@@ -117,7 +129,7 @@ impl Lay for Select {
                 // The list budget is the room after the filter line; the hint takes the last row only
                 // when one list row is left under it.
                 let list_room = room - usize::from(self.filterable);
-                let hint = self.hint.as_ref().filter(|_| list_room >= 2);
+                let hint = self.hint.as_ref().filter(|_| list_room >= 2).map(|h| hint_text(h, km));
                 has_hint = hint.is_some();
                 let avail = list_room - usize::from(hint.is_some());
                 let detail = self.detail_rows(rows.get(sel).copied(), width, avail.saturating_sub(3));

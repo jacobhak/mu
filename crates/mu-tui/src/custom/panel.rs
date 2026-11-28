@@ -6,7 +6,7 @@
 //! composer (`Step::Key`) and runs the one check the panel asks for (`Action::Fetch`). Only
 //! `Action::Save` writes, and the app is what writes it.
 
-use crate::widgets::select::{Item, Select};
+use crate::widgets::select::{Hint, Item, Select};
 use mu_common::secret::Secret;
 use mu_provider::auth::store::{Entry, cmd_label};
 use mu_provider::model::discovery::CustomRow;
@@ -893,9 +893,11 @@ impl Panel {
         };
         let title =
             if self.editing { format!("Edit custom endpoint {}", self.name()) } else { "Add a custom endpoint".into() };
-        Select::new(&title, self.items())
-            .context(&context)
-            .hint("↑↓ move · Enter edit · Esc cancel; nothing is written")
+        Select::new(&title, self.items()).context(&context).hint(Hint::of(&[
+            ("↑↓", "move"),
+            ("Enter", "edit"),
+            ("Esc", "cancel; nothing is written"),
+        ]))
     }
 
     fn auth_screen(&self) -> Select {
@@ -906,14 +908,14 @@ impl Panel {
         Select::new("How does the endpoint take its key?", self.items())
             .context(&context)
             .back_keys(true)
-            .hint("↑↓ move · Enter choose · ← / ⇧Tab / Esc back")
+            .hint(back_hint("choose"))
     }
 
     fn models_screen(&self) -> Select {
         Select::new(&format!("Choose a model for {}", self.name()), self.items())
             .context(&self.listing_text())
             .back_keys(true)
-            .hint("↑↓ move · Enter choose · ← / ⇧Tab / Esc back")
+            .hint(back_hint("choose"))
     }
 
     fn limits_screen(&self) -> Select {
@@ -935,7 +937,7 @@ impl Panel {
             .context(&context)
             .preselect(4)
             .back_keys(true)
-            .hint("↑↓ move · Enter edit, reason or add · ← / ⇧Tab / Esc back")
+            .hint(back_hint("edit, reason or add"))
     }
 
     fn costs_screen(&self) -> Select {
@@ -946,7 +948,7 @@ impl Panel {
                  answer unprices it.",
             )
             .back_keys(true)
-            .hint("↑↓ move · Enter edit · ← / ⇧Tab / Esc back")
+            .hint(back_hint("edit"))
     }
 
     fn reasoning_screen(&self) -> Select {
@@ -967,7 +969,7 @@ impl Panel {
             // The first level or switch, once a mode above it adds rows there.
             .preselect(3)
             .back_keys(true)
-            .hint("↑↓ move · Enter choose or toggle · ← / ⇧Tab / Esc back")
+            .hint(back_hint("choose or toggle"))
     }
 
     fn field_screen(&self, f: Field) -> Select {
@@ -1179,6 +1181,11 @@ impl Field {
             }
         }
     }
+}
+
+/// The footer of a screen that goes back: what Enter does, and the keys that leave.
+fn back_hint(enter: &str) -> Hint {
+    Hint::of(&[("↑↓", "move"), ("Enter", enter), ("← / ⇧Tab / Esc", "back")])
 }
 
 /// The ladder in `efforts`, in ascending order and without names the ladder does not have.

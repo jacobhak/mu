@@ -6,7 +6,7 @@ use super::*;
 use crate::host::memory::{PLUGIN_REQUEST, PluginRequest};
 use crate::widgets::overlay::MemoryPick;
 use crate::widgets::picker::Picker;
-use crate::widgets::select::{Item, Select};
+use crate::widgets::select::{Hint, Item, Select};
 use serde_json::Value;
 
 /// Git and the plugin's writes can take a moment; a request that runs longer is reported.
@@ -14,8 +14,13 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 const LOG_LIMIT: u64 = 50;
 
-const MEMORY_HINT: &str = "↑↓ move · Enter open · Esc close";
-const HISTORY_HINT: &str = "↑↓ move · Enter show diff · r revert · Esc close";
+fn memory_hint() -> Hint {
+    Hint::of(&[("↑↓", "move"), ("Enter", "open"), ("Esc", "close")])
+}
+
+fn history_hint() -> Hint {
+    Hint::of(&[("↑↓", "move"), ("Enter", "show diff"), ("r", "revert"), ("Esc", "close")])
+}
 
 impl App {
     /// `/memory`: opens the picker on a loading row, then fills it with the files and notes.
@@ -29,18 +34,18 @@ impl App {
     /// Fills the picker that `open_memory` opened. A reply that comes after the picker was closed
     /// is dropped, but its failure is still said.
     pub(super) fn show_memory(&mut self, r: Result<Value, String>) {
-        let loading = matches!(&self.overlay, Some(Overlay::Memory { pick }) if pick.is_empty());
+        let loading = matches!(&self.dialogs.shown, Some(Overlay::Memory { pick }) if pick.is_empty());
         match r {
             Ok(v) if loading => {
                 let (rows, context) = memory_rows(&v);
                 let pick =
-                    Picker::from_rows(rows, |items| Select::new("Memory", items).context(&context).hint(MEMORY_HINT));
+                    Picker::from_rows(rows, |items| Select::new("Memory", items).context(&context).hint(memory_hint()));
                 self.open_overlay(Overlay::Memory { pick });
             }
             Ok(_) => {}
             Err(e) => {
                 if loading {
-                    self.overlay = None;
+                    self.dialogs.shown = None;
                 }
                 self.notice(&format!("memory: {e}"));
             }
@@ -61,11 +66,11 @@ impl App {
             return self.notice("no memory history yet");
         }
         // A list only replaces the picker or nothing: another overlay the user opened stays.
-        if !matches!(self.overlay, None | Some(Overlay::Memory { .. }) | Some(Overlay::MemoryLog { .. })) {
+        if !matches!(self.dialogs.shown, None | Some(Overlay::Memory { .. }) | Some(Overlay::MemoryLog { .. })) {
             return;
         }
         let title = format!("Memory history ({} commits)", rows.len());
-        let pick = Picker::from_rows(rows, |items| Select::new(&title, items).hint(HISTORY_HINT));
+        let pick = Picker::from_rows(rows, |items| Select::new(&title, items).hint(history_hint()));
         self.open_overlay(Overlay::MemoryLog { pick });
     }
 

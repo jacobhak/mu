@@ -124,7 +124,7 @@ fn esc(app: &mut App) {
 }
 
 fn screen(app: &App) -> String {
-    let Some(sel) = app.overlay.as_ref().and_then(|o| o.select()) else { return String::new() };
+    let Some(sel) = app.dialogs.shown.as_ref().and_then(|o| o.select()) else { return String::new() };
     sel.render(120, 60, &app.keys).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
 }
 
@@ -156,7 +156,7 @@ fn a_typed_key_is_in_the_check_and_save_arguments_and_nowhere_else() {
         in_local(async {
             app.start_key_flow(exa(), None, None);
             app.on_key_choice("exa", KeyOption::Paste);
-            app.overlay = None;
+            app.dialogs.shown = None;
             type_text(&mut app, KEY);
             enter(&mut app);
             assert!(app.prompt.composer.is_empty() && app.prompt.composer.secret_text().is_empty());
@@ -300,7 +300,7 @@ fn displacing_the_custom_panel_gives_the_composer_back() {
             assert_eq!(app.prompt.composer.text(), "", "{name}: the draft is taken aside");
             start(&mut app);
             assert!(!app.custom_wizard_active(), "{name}");
-            assert!(!matches!(app.overlay, Some(Overlay::Custom { .. })), "{name}: its screen is gone");
+            assert!(!matches!(app.dialogs.shown, Some(Overlay::Custom { .. })), "{name}: its screen is gone");
             assert_eq!(app.prompt.composer.text(), "kept", "{name}: the draft is back");
             app.restore_queued(vec![UserInput::from("queued")]);
             assert!(app.prompt.held_back.is_empty(), "{name}: the composer takes text again");
@@ -382,7 +382,7 @@ fn late_mcp_replies_still_begin_the_wizard_over_a_flow_started_meanwhile() {
         gated.answer(hmcp::MCP_ENV_SET, ok(Vec::<String>::new()));
         pump(&mut app, &mut ui_rx).await;
         assert!(app.flows.mcp().is_some() && app.flows.key().is_none(), "the wizard replaces the newer flow");
-        assert!(matches!(app.overlay, Some(Overlay::Mcp { .. })));
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Mcp { .. })));
     });
 }
 
@@ -393,8 +393,8 @@ fn mcp_replies() -> Vec<(&'static str, Reply)> {
 /// `/mcp add`, past the choice of source to "Custom command (stdio)".
 fn wizard_at_the_command_line(app: &mut App) {
     app.mcp_cmd("add");
-    assert!(matches!(app.overlay, Some(Overlay::Mcp { .. })));
-    app.overlay = None;
+    assert!(matches!(app.dialogs.shown, Some(Overlay::Mcp { .. })));
+    app.dialogs.shown = None;
     app.on_mcp_pick(crate::widgets::overlay::McpPick::Wizard, Some(1));
 }
 

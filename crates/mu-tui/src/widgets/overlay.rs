@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::KeyEvent;
 use tokio::sync::oneshot;
 
 use crate::host::sessions::AttachTarget;
@@ -14,12 +14,16 @@ use crate::panels::jobs_panel::{JobsPanel, JobsResult};
 use crate::panels::model_roles::{RoleEditor, RoleEditorAction};
 use crate::panels::reply::{ReplyPicker, ReplyResult};
 use crate::panels::theme_picker::{ThemeAction, ThemePicker};
+use crate::term::input::key_of;
 use crate::widgets::frame::free_rows;
 use crate::widgets::picker::{HasSelect, Pick, Picker};
-use crate::widgets::select::{Item, Select, SelectResult, SelectView};
+use crate::widgets::select::{Select, SelectResult, SelectView};
 use mu_base::events::{ActionChoice, Answer, AskQuestion};
 use mu_base::model_config::RoleMeta;
-use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
+use mu_front::approve::ApproveState;
+use mu_front::ask::AskState;
+use mu_front::dialogs::{Dialog, Pending};
 
 /// One entry of the `/login` picker.
 #[derive(Clone, Debug, PartialEq)]
@@ -371,578 +375,58 @@ pub enum OverlayEvent {
     SetTheme(String),
 }
 
-/// The question as a picker: its options, a free-text row, multi-select, the recommended choice
-/// preselected. Single-select answers on the digit keys (`y`/`n` for a confirm), and a note can be
-/// typed on the highlighted option (Tab, or Right). Options show their
-/// descriptions in place.
-#[cfg(test)]
-pub fn ask_select(q: &AskQuestion, km: &Keymap) -> Select {
-    ask_at(q, None, None, km)
-}
+impl Dialog for Overlay {
+    fn holds_screen(&self) -> bool {
+        matches!(self, Overlay::Approve(_) | Overlay::Ask(_) | Overlay::Review { .. })
+    }
 
-/// A question's picker: `pos` is its place among the questions (`k` of `n`) for the title, and
-/// `prior` its earlier answer, preselected so a revisit shows it.
-fn ask_at(q: &AskQuestion, pos: Option<(usize, usize)>, prior: Option<&Answer>, km: &Keymap) -> Select {
-    let items: Vec<Item> = q
-        .options
-        .iter()
-        .enumerate()
-        .map(|(i, o)| Item {
-            label: if q.recommended == Some(i) { format!("{} (Recommended)", o.label) } else { o.label.clone() },
-            detail: o.description.clone().unwrap_or_default(),
-        })
-        .collect();
-    let previews = q.options.iter().map(|o| o.preview.clone()).collect();
-    let kinds = q.options.iter().map(|o| o.kind).collect();
-    let title = q.header.as_ref().map_or(q.question.clone(), |h| format!("{h}: {}", q.question));
-    let title = match pos {
-        Some((k, n)) => format!("{k}/{n} · {title}"),
-        None => title,
-    };
-    let back = pos.is_some_and(|(k, _)| k > 1);
-    let mut s = Select::new(&title, items)
-        .context(q.context.as_deref().unwrap_or(""))
-        .free_text("Other (type your own)")
-        .previews(previews)
-        .preview_kinds(kinds)
-        .notes()
-        .unfiltered()
-        .described()
-        .back_keys(back)
-        .hint(&ask_hint(q, pos, km));
-    if q.skippable {
-        s = s.skip_row("Skip");
+    fn holds_reply(&self) -> bool {
+        matches!(self, Overlay::Ask(_) | Overlay::Review { .. })
     }
-    if q.multi {
-        s = s.multi();
-    } else if q.confirm {
-        s = s.quick_keys(vec![('y', 0), ('n', 1)]);
-    } else {
-        let n = q.options.len().min(9);
-        s = s.quick_keys((0..n).map(|i| (char::from(b'1' + i as u8), i)).collect());
+
+    fn same_kind(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
     }
-    match prior {
-        Some(prior) => prefill(s, q, prior),
-        None => match q.recommended {
-            Some(r) => s.preselect(r),
-            None => s,
-        },
+
+    fn request_gone(&self) -> bool {
+        Overlay::request_gone(self)
+    }
+
+    fn approval(request: ApprovalRequest, reply: oneshot::Sender<ApprovalDecision>) -> Self {
+        Overlay::Approve(Box::new(ApproveState::new(request, reply)))
+    }
+
+    fn is_approval(&self) -> bool {
+        matches!(self, Overlay::Approve(_))
+    }
+
+    fn into_pending(self) -> Option<Pending> {
+        match self {
+            Overlay::Approve(a) => a.into_pending(),
+            _ => None,
+        }
     }
 }
 
-/// Preselects an earlier answer: its options, its note, or its free text.
-fn prefill(s: Select, q: &AskQuestion, prior: &Answer) -> Select {
-    let indices = |labels: &[String]| -> Vec<usize> {
-        labels.iter().filter_map(|l| q.options.iter().position(|o| o.label == *l)).collect()
-    };
-    match prior {
-        Answer::Options(labels) => s.preselect_all(&indices(labels)),
-        Answer::Noted { picks, note } => s.preselect_all(&indices(picks)).note_text(note),
-        Answer::Custom(text) => s.prefill_text(text),
-        Answer::Skipped => s.prefill_skip(),
-        Answer::Cancelled => s,
-    }
+fn ask_outcome(a: Option<AskState>) -> Outcome {
+    (a.map(|a| Overlay::Ask(Box::new(a))), None)
 }
 
-/// The footer: the keys of the question's kind, then how to go back (or cancel, on the first).
-fn ask_hint(q: &AskQuestion, pos: Option<(usize, usize)>, km: &Keymap) -> String {
-    let mut hint = if q.multi {
-        "↑↓ move · Space mark · Tab/→ note · Enter submit".to_string()
-    } else if q.confirm {
-        "y yes · n no · Enter choose · Tab/→ note".to_string()
-    } else {
-        format!("↑↓ move · Enter choose · 1–{} pick · Tab/→ note", q.options.len().min(9))
-    };
-    if pos.is_some_and(|(k, _)| k > 1) {
-        hint.push_str(" · ← / ⇧Tab back");
-    }
-    hint.push_str(&format!(" · {} cancel", km.label(&keymap::SELECT_CANCEL)));
-    if q.context.as_ref().is_some_and(|c| !c.trim().is_empty()) {
-        hint = format!("PgUp/PgDn context · {hint}");
-    }
-    hint
-}
-
-/// The review screen: each question with its answer, then a Submit row, which starts highlighted.
-fn review_select(qs: &[AskQuestion], answers: &[Option<Answer>], km: &Keymap) -> Select {
-    let mut items: Vec<Item> = qs
-        .iter()
-        .zip(answers)
-        .enumerate()
-        .map(|(i, (q, a))| {
-            let name = q.header.as_deref().filter(|h| !h.is_empty()).map_or(q.question.as_str(), |h| h);
-            Item {
-                label: format!("{}. {}", i + 1, name.replace('\n', " ")),
-                detail: a.as_ref().map_or(String::new(), answer_text),
-            }
-        })
-        .collect();
-    items.push(Item { label: "Submit answers".into(), detail: String::new() });
-    let submit = qs.len();
-    Select::new("Review your answers", items).preselect(submit).back_keys(true).hint(&format!(
-        "↑↓ move · Enter reopen or submit · ← / ⇧Tab back · {} cancel",
-        km.label(&keymap::SELECT_CANCEL)
-    ))
-}
-
-/// An answer on one line, as the review lists it.
-fn answer_text(a: &Answer) -> String {
-    let text = match a {
-        Answer::Options(picks) => picks.join(", "),
-        Answer::Noted { picks, note } => format!("{} — note: {note}", picks.join(", ")),
-        Answer::Custom(t) => format!("\"{t}\""),
-        Answer::Skipped => "(skipped)".to_string(),
-        Answer::Cancelled => "(cancelled)".to_string(),
-    };
-    text.replace('\n', " ")
-}
-
-/// An ask in progress: its questions, the answer to each so far, and the picker on screen.
-pub struct AskState {
-    qs: Vec<AskQuestion>,
-    /// The question being answered, or reopened from the review.
-    idx: usize,
-    /// Each question's answer. Going back keeps them, so a revised answer replaces the earlier one.
-    answers: Vec<Option<Answer>>,
-    /// The picker for question `idx`, or the review list while `review` is set.
-    sel: Select,
-    review: bool,
-    /// Reopened from the review: answering the question returns to the review.
-    revisit: bool,
-    reply: Option<oneshot::Sender<Option<Vec<Answer>>>>,
-}
-
-impl AskState {
-    fn new(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>, km: &Keymap) -> Self {
-        let answers = vec![None; qs.len()];
-        let sel = picker(&qs, 0, &answers, km);
-        AskState { qs, idx: 0, answers, sel, review: false, revisit: false, reply: Some(reply) }
-    }
-
-    /// Shows question `idx` with its earlier answer.
-    fn goto(&mut self, idx: usize, km: &Keymap) {
-        self.idx = idx;
-        self.review = false;
-        self.revisit = false;
-        self.sel = picker(&self.qs, idx, &self.answers, km);
-    }
-
-    fn show_review(&mut self, km: &Keymap) {
-        self.review = true;
-        self.revisit = false;
-        self.sel = review_select(&self.qs, &self.answers, km);
-    }
-
-    fn keep(self) -> (Option<Overlay>, Option<OverlayEvent>) {
-        (Some(Overlay::Ask(Box::new(self))), None)
-    }
-
-    /// Replies with every answer; a question never answered reads as cancelled.
-    fn done(mut self) -> (Option<Overlay>, Option<OverlayEvent>) {
-        let all: Vec<Answer> = self.answers.drain(..).map(|a| a.unwrap_or(Answer::Cancelled)).collect();
-        self.reply_with(all)
-    }
-
-    /// Cancels from the current question on: the answers before it stand; from the review, all cancel.
-    fn cancel(mut self) -> (Option<Overlay>, Option<OverlayEvent>) {
-        let cut = if self.review { 0 } else { self.idx };
-        let all: Vec<Answer> = self
-            .answers
-            .drain(..)
-            .enumerate()
-            .map(|(i, a)| match a {
-                Some(a) if i < cut => a,
-                _ => Answer::Cancelled,
-            })
-            .collect();
-        self.reply_with(all)
-    }
-
-    fn reply_with(&mut self, all: Vec<Answer>) -> (Option<Overlay>, Option<OverlayEvent>) {
-        if let Some(r) = self.reply.take() {
-            let _ = r.send(Some(all));
-        }
-        (None, None)
-    }
-
-    fn key(mut self, k: KeyEvent, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
-        let n = self.qs.len();
-        let res = self.sel.on_term_key(k, km);
-        if matches!(res, SelectResult::Pending) {
-            return self.keep();
-        }
-        if self.review {
-            match res {
-                SelectResult::Chosen(i) if i.first() == Some(&n) => return self.done(),
-                SelectResult::Chosen(i) => {
-                    if let Some(&j) = i.first() {
-                        self.goto(j, km);
-                        self.revisit = true;
-                    }
-                }
-                SelectResult::Back => self.goto(n - 1, km),
-                SelectResult::Cancelled => return self.cancel(),
-                _ => {}
-            }
-            return self.keep();
-        }
-        let ans = match res {
-            SelectResult::Chosen(i) => Answer::Options(picked_labels(&self.qs[self.idx], &i)),
-            SelectResult::Noted(i, note) => Answer::Noted { picks: picked_labels(&self.qs[self.idx], &i), note },
-            SelectResult::Text(t) => Answer::Custom(t),
-            SelectResult::Skipped => Answer::Skipped,
-            SelectResult::Back => {
-                if self.idx > 0 {
-                    self.goto(self.idx - 1, km);
-                }
-                return self.keep();
-            }
-            SelectResult::Cancelled => return self.cancel(),
-            SelectResult::Pending => return self.keep(),
-        };
-        self.answers[self.idx] = Some(ans);
-        if n == 1 {
-            return self.done();
-        }
-        if self.revisit || self.idx + 1 == n {
-            self.show_review(km);
-        } else {
-            self.goto(self.idx + 1, km);
-        }
-        self.keep()
-    }
-}
-
-/// A tool call waiting for approval: first how much to allow, then where to remember it.
-pub struct ApproveState {
-    req: ApprovalRequest,
-    /// The question on screen; `None` only while it is being answered.
-    step: Option<Step>,
-    /// A note typed at the width step, carried into the scope step.
-    note: Option<String>,
-    reply: Option<oneshot::Sender<ApprovalDecision>>,
-}
-
-/// Which question the dialog is on.
-enum Step {
-    /// How much: this once, one of the grant's widths, or a pattern typed by hand.
-    Width(Select),
-    /// The pattern being typed.
-    Pattern(Select),
-    /// Where to remember the patterns picked above.
-    Scope { patterns: Vec<String>, sel: Select },
-}
-
-impl ApproveState {
-    pub fn new(req: ApprovalRequest, reply: oneshot::Sender<ApprovalDecision>, km: &Keymap) -> Self {
-        let sel = Self::width_picker(&req, km);
-        Self { req, step: Some(Step::Width(sel)), note: None, reply: Some(reply) }
-    }
-
-    /// The widths on offer: the exact grant, then each named one above it.
-    fn widths(req: &ApprovalRequest) -> Vec<(String, Vec<String>)> {
-        let Some(g) = &req.grant else { return Vec::new() };
-        let mut out = Vec::new();
-        if g.patterns == ["*"] {
-            out.push((format!("every call of {}", g.tool), g.patterns.clone()));
-        } else if !g.patterns.is_empty() {
-            out.push(("what it asked for".to_string(), g.patterns.clone()));
-        }
-        out.extend(g.wider.iter().map(|w| (w.label.clone(), w.patterns.clone())));
-        out
-    }
-
-    /// What the request is about: where it came from, why it asks, and what it would do.
-    fn context(req: &ApprovalRequest) -> String {
-        let mut context = String::new();
-        if let Some(from) = &req.from {
-            context.push_str(&format!("from {from}\n"));
-        }
-        context.push_str(&req.reason);
-        context.push_str("\n\n");
-        context.push_str(&truncated(&req.body));
-        context
-    }
-
-    /// First step: how much to allow. The widths are landmarks, not every directory, so the list
-    /// stays short however deep the path is.
-    fn width_picker(req: &ApprovalRequest, km: &Keymap) -> Select {
-        let widths = Self::widths(req);
-        let yes = if req.models.is_empty() { "Yes, just this once" } else { "Yes" };
-        let mut items = vec![Item { label: yes.into(), detail: String::new() }];
-        items.extend(req.models.iter().map(|m| Item { label: m.label.clone(), detail: m.detail.clone() }));
-        for (label, patterns) in &widths {
-            items.push(Item { label: format!("For {label}"), detail: patterns.join(", ") });
-        }
-        items.push(Item { label: "No".into(), detail: String::new() });
-        let esc = km.label(&keymap::SELECT_CANCEL);
-        let hint = if widths.is_empty() && req.models.is_empty() {
-            format!("y yes · n no · Enter choose · Tab/→ note · {esc} cancel")
-        } else if widths.is_empty() {
-            format!("y yes · n no · 1–{} pick · Enter choose · Tab/→ note · {esc} cancel", items.len())
-        } else {
-            format!(
-                "y yes · n no · 1–{} pick · {} type a pattern · Enter choose · Tab/→ note · {esc} cancel",
-                items.len(),
-                km.label(&keymap::OVERLAY_PATTERN)
-            )
-        };
-        Select::new(&req.title, items).context(&Self::context(req)).notes().described().hint(&hint)
-    }
-
-    /// The typed pattern, prefilled with the directory width so it only has to be trimmed.
-    fn pattern_picker(&self, km: &Keymap) -> Select {
-        let widths = Self::widths(&self.req);
-        let prefill = widths.get(1).or_else(|| widths.first()).map(|(_, p)| p.join(", ")).unwrap_or_default();
-        Select::new("Pattern to remember", Vec::new())
-            .free_text("pattern")
-            .edit_text(&prefill)
-            .hint(&format!("Enter saves what you type · {} goes back", km.label(&keymap::SELECT_CANCEL)))
-    }
-
-    /// Second step: where to remember the patterns.
-    fn scope_picker(&self, patterns: &[String], km: &Keymap) -> Select {
-        let items = ["This session", "In this project", "Everywhere", "No"]
-            .into_iter()
-            .map(|label| Item { label: label.into(), detail: String::new() })
-            .collect();
-        Select::new(&format!("Remember {} for", patterns.join(", ")), items)
-            .context(&format!("{} goes back to the widths.", km.label(&keymap::SELECT_CANCEL)))
-            .notes()
-            .note_text(self.note.as_deref().unwrap_or(""))
-            .hint(&format!("1–3 pick · Enter choose · Tab/→ note · {} back", km.label(&keymap::SELECT_CANCEL)))
-    }
-
-    fn keep(self) -> (Option<Overlay>, Option<OverlayEvent>) {
-        (Some(Overlay::Approve(Box::new(self))), None)
-    }
-
-    /// The picker on screen, whichever step it is.
-    fn select(&self) -> &Select {
-        match self.step.as_ref().expect("an approval dialog always has a step") {
-            Step::Width(sel) | Step::Pattern(sel) => sel,
-            Step::Scope { sel, .. } => sel,
-        }
-    }
-
-    fn select_mut(&mut self) -> &mut Select {
-        match self.step.as_mut().expect("an approval dialog always has a step") {
-            Step::Width(sel) | Step::Pattern(sel) => sel,
-            Step::Scope { sel, .. } => sel,
-        }
-    }
-
-    fn answer(mut self, decision: ApprovalDecision) -> (Option<Overlay>, Option<OverlayEvent>) {
-        if let Some(r) = self.reply.take() {
-            let _ = r.send(decision);
-        }
-        (None, None)
-    }
-
-    fn key(mut self, k: KeyEvent, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
-        let step = self.step.take().expect("an approval dialog always has a step");
-        match step {
-            Step::Width(sel) => self.width_key(k, sel, km),
-            Step::Pattern(sel) => self.pattern_key(k, sel, km),
-            Step::Scope { patterns, sel } => self.scope_key(k, patterns, sel, km),
-        }
-    }
-
-    fn width_key(mut self, k: KeyEvent, mut sel: Select, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
-        let widths = Self::widths(&self.req);
-        // Shortcuts move the highlight rather than answer, so a note can still be typed.
-        if !sel.is_typing() && !widths.is_empty() && km.hit_event(&keymap::OVERLAY_PATTERN, &k) {
-            let sel = self.pattern_picker(km);
-            self.step = Some(Step::Pattern(sel));
-            return self.keep();
-        }
-        if k.modifiers.is_empty()
-            && let KeyCode::Char(c) = k.code
-            && !sel.is_typing()
-        {
-            let rows = self.req.models.len() + widths.len() + 2;
-            let row = match c {
-                'y' => Some(0),
-                'n' => Some(rows - 1),
-                '1'..='9' => c.to_digit(10).map(|d| d as usize - 1).filter(|i| *i < rows),
-                _ => None,
-            };
-            if let Some(i) = row {
-                sel.select_row(i);
-                self.step = Some(Step::Width(sel));
-                return self.keep();
-            }
-        }
-        match sel.on_term_key(k, km) {
-            SelectResult::Pending => {
-                self.step = Some(Step::Width(sel));
-                self.keep()
-            }
-            SelectResult::Chosen(i) => self.width_chosen(widths, i.first().copied(), None, km),
-            SelectResult::Noted(i, note) => self.width_chosen(widths, i.first().copied(), Some(note), km),
-            SelectResult::Cancelled => self.answer(ApprovalDecision::Deny { note: None }),
-            _ => {
-                self.step = Some(Step::Width(sel));
-                self.keep()
-            }
-        }
-    }
-
-    /// What the width step answered: once, a width (then ask where), or no.
-    fn width_chosen(
-        mut self,
-        widths: Vec<(String, Vec<String>)>,
-        row: Option<usize>,
-        note: Option<String>,
-        km: &Keymap,
-    ) -> (Option<Overlay>, Option<OverlayEvent>) {
-        let models = self.req.models.len();
-        match row {
-            Some(0) => {
-                self.answer(ApprovalDecision::Allow { scope: ApprovalScope::Once, note, patterns: None, model: None })
-            }
-            Some(i) if i <= models => {
-                let model = Some(self.req.models[i - 1].selector.clone());
-                self.answer(ApprovalDecision::Allow { scope: ApprovalScope::Once, note, patterns: None, model })
-            }
-            Some(i) if i == models + widths.len() + 1 => self.answer(ApprovalDecision::Deny { note }),
-            Some(i) => {
-                let patterns = widths[i - 1 - models].1.clone();
-                self.note = note;
-                let sel = self.scope_picker(&patterns, km);
-                self.step = Some(Step::Scope { patterns, sel });
-                self.keep()
-            }
-            None => self.keep(),
-        }
-    }
-
-    fn pattern_key(mut self, k: KeyEvent, sel: Select, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
-        let mut sel = sel;
-        match sel.on_term_key(k, km) {
-            SelectResult::Text(text) => {
-                let patterns: Vec<String> =
-                    text.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect();
-                if patterns.is_empty() {
-                    self.step = Some(Step::Pattern(sel));
-                    return self.keep();
-                }
-                let picker = self.scope_picker(&patterns, km);
-                self.step = Some(Step::Scope { patterns, sel: picker });
-                self.keep()
-            }
-            SelectResult::Cancelled => {
-                let sel = Self::width_picker(&self.req, km);
-                self.step = Some(Step::Width(sel));
-                self.keep()
-            }
-            _ => {
-                self.step = Some(Step::Pattern(sel));
-                self.keep()
-            }
-        }
-    }
-
-    fn scope_key(
-        mut self,
-        k: KeyEvent,
-        patterns: Vec<String>,
-        mut sel: Select,
-        km: &Keymap,
-    ) -> (Option<Overlay>, Option<OverlayEvent>) {
-        if k.modifiers.is_empty()
-            && let KeyCode::Char(c) = k.code
-            && !sel.is_typing()
-        {
-            let row = match c {
-                'y' => Some(0),
-                'n' => Some(3),
-                '1'..='3' => c.to_digit(10).map(|d| d as usize - 1),
-                _ => None,
-            };
-            if let Some(i) = row {
-                sel.select_row(i);
-                self.step = Some(Step::Scope { patterns, sel });
-                return self.keep();
-            }
-        }
-        match sel.on_term_key(k, km) {
-            SelectResult::Pending => {
-                self.step = Some(Step::Scope { patterns, sel });
-                self.keep()
-            }
-            SelectResult::Chosen(i) => self.scope_chosen(patterns, i.first().copied(), None),
-            SelectResult::Noted(i, note) => self.scope_chosen(patterns, i.first().copied(), Some(note)),
-            SelectResult::Cancelled => {
-                let sel = Self::width_picker(&self.req, km);
-                self.step = Some(Step::Width(sel));
-                self.keep()
-            }
-            _ => {
-                self.step = Some(Step::Scope { patterns, sel });
-                self.keep()
-            }
-        }
-    }
-
-    fn scope_chosen(
-        self,
-        patterns: Vec<String>,
-        row: Option<usize>,
-        note: Option<String>,
-    ) -> (Option<Overlay>, Option<OverlayEvent>) {
-        let scope = match row {
-            Some(0) => ApprovalScope::Session,
-            Some(1) => ApprovalScope::Project,
-            Some(2) => ApprovalScope::Global,
-            _ => return self.answer(ApprovalDecision::Deny { note }),
-        };
-        self.answer(ApprovalDecision::Allow { scope, note, patterns: Some(patterns), model: None })
-    }
-
-    /// The turn it belonged to ended before it was answered.
-    pub fn reply_closed(&self) -> bool {
-        self.reply.as_ref().is_some_and(|r| r.is_closed())
-    }
-
-    /// The request and its unanswered reply, so the dialog can be reopened later.
-    pub fn into_pending(mut self) -> Option<(ApprovalRequest, oneshot::Sender<ApprovalDecision>)> {
-        self.reply.take().map(|r| (self.req, r))
-    }
-}
-
-/// The body as at most 40 lines.
-fn truncated(body: &str) -> String {
-    const MAX: usize = 40;
-    let lines: Vec<&str> = body.lines().collect();
-    if lines.len() <= MAX {
-        body.to_string()
-    } else {
-        format!("{}\n… ({} more lines)", lines[..MAX].join("\n"), lines.len() - MAX)
-    }
-}
-
-/// The picker on screen for question `idx`.
-fn picker(qs: &[AskQuestion], idx: usize, answers: &[Option<Answer>], km: &Keymap) -> Select {
-    let pos = (qs.len() > 1).then_some((idx + 1, qs.len()));
-    ask_at(&qs[idx], pos, answers[idx].as_ref(), km)
-}
-
-/// The labels of the picked options of an ask question.
-fn picked_labels(q: &AskQuestion, picks: &[usize]) -> Vec<String> {
-    picks.iter().filter_map(|i| q.options.get(*i)).map(|o| o.label.clone()).collect()
+fn approve_outcome(a: Option<ApproveState>) -> Outcome {
+    (a.map(|a| Overlay::Approve(Box::new(a))), None)
 }
 
 impl Overlay {
     /// An ask: its questions, answered one by one, then the review (after two or more).
-    pub fn new_ask(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>, km: &Keymap) -> Overlay {
-        Overlay::Ask(Box::new(AskState::new(qs, reply, km)))
+    pub fn new_ask(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>) -> Overlay {
+        Overlay::Ask(Box::new(AskState::new(qs, reply)))
     }
+
     /// A dialog whose request is gone: the agent answered it elsewhere or no longer has it.
     pub fn request_gone(&self) -> bool {
         match self {
             Overlay::Approve(a) => a.reply_closed(),
-            Overlay::Ask(a) => a.reply.as_ref().is_some_and(|r| r.is_closed()),
+            Overlay::Ask(a) => a.reply_closed(),
             Overlay::Review { reply, .. } => reply.as_ref().is_some_and(|r| r.is_closed()),
             _ => false,
         }
@@ -952,7 +436,7 @@ impl Overlay {
     pub fn select(&self) -> Option<&Select> {
         match self {
             Overlay::ModelRoles { st } => Some(st.select()),
-            Overlay::Ask(a) => Some(&a.sel),
+            Overlay::Ask(a) => Some(a.select()),
             Overlay::Approve(a) => Some(a.select()),
             other => picker_select!(other, sel),
         }
@@ -961,7 +445,7 @@ impl Overlay {
     pub fn select_mut(&mut self) -> Option<&mut Select> {
         match self {
             Overlay::ModelRoles { st } => Some(st.select_mut()),
-            Overlay::Ask(a) => Some(&mut a.sel),
+            Overlay::Ask(a) => Some(a.select_mut()),
             Overlay::Approve(a) => Some(a.select_mut()),
             other => picker_select!(other, sel_mut),
         }
@@ -982,12 +466,12 @@ impl Overlay {
             Overlay::Jobs { st } => st.render(w, free_rows(rows, used), std::time::SystemTime::now(), km),
             Overlay::Ask(a) => {
                 let avail = free_rows(rows, used);
-                if w < 4 || avail < 6 || a.review {
-                    a.sel.render(w, avail, km)
+                if w < 4 || avail < 6 || a.on_review() {
+                    a.select().render(w, avail, km)
                 } else {
                     use crate::text::line::{dim, span, styled};
-                    let (body, cur, hint) = a.sel.render_with_hint(w - 2, avail - 2, km);
-                    let legend = if a.qs[a.idx].context.as_ref().is_some_and(|c| !c.trim().is_empty()) && w >= 22 {
+                    let (body, cur, hint) = a.select().render_with_hint(w - 2, avail - 2, km);
+                    let legend = if a.question().context.as_ref().is_some_and(|c| !c.trim().is_empty()) && w >= 22 {
                         " PgUp/PgDn context "
                     } else {
                         ""
@@ -1184,8 +668,14 @@ impl Overlay {
                     (None, None)
                 }
             },
-            Overlay::Ask(a) => a.key(k, km),
-            Overlay::Approve(a) => a.key(k, km),
+            Overlay::Ask(a) => ask_outcome(match key_of(&k) {
+                Some(key) => a.key(key, km),
+                None => Some(*a),
+            }),
+            Overlay::Approve(a) => approve_outcome(match key_of(&k) {
+                Some(key) => a.key(key, km),
+                None => Some(*a),
+            }),
         }
     }
 }
@@ -1193,8 +683,10 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::select::Item;
     use crossterm::event::KeyCode;
     use mu_base::events::AskOption;
+    use mu_front::ask::ask_select;
     use mu_testutil::key;
 
     fn km() -> Keymap {
@@ -1335,7 +827,7 @@ mod tests {
         };
         let (tx, mut rx) = oneshot::channel();
         let qs = vec![q("one"), q("two")];
-        let ov = Overlay::new_ask(qs, tx, &km());
+        let ov = Overlay::new_ask(qs, tx);
         let (rest, _) = ov.on_key(key(KeyCode::Esc), &km());
         assert!(rest.is_none());
         let all = rx.try_recv().unwrap().unwrap();
@@ -1360,7 +852,7 @@ mod tests {
             confirm: false,
             skippable: false,
         };
-        let (lines, _) = ask_select(&q, &km()).render(40, 20, &km());
+        let (lines, _) = ask_select(&q).render(40, 20, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert_eq!(t[1].trim_end(), "❯ Yes", "{t:?}");
         assert_eq!(t[2], "    apply the change now and run the", "{t:?}");
@@ -1383,7 +875,7 @@ mod tests {
             confirm: false,
             skippable: false,
         };
-        let (lines, cur) = ask_select(&q, &km()).render(30, 20, &km());
+        let (lines, cur) = ask_select(&q).render(30, 20, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert_eq!(
             t[..3],
@@ -1410,14 +902,14 @@ mod tests {
             confirm: false,
             skippable: false,
         };
-        let (lines, cur) = ask_select(&q, &km()).render(30, 20, &km());
+        let (lines, cur) = ask_select(&q).render(30, 20, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert_eq!(t[0], "Three callers in `src/ui`", "{t:?}");
         let q_at = t.iter().position(|l| l == "Keep the old API?").expect("question row");
         assert!(q_at >= 3, "the context comes first: {t:?}");
         assert_eq!(cur.0, q_at + 1, "{t:?}");
         assert!(lines.iter().all(|l| crate::text::line::line_width(l) <= 30), "{t:?}");
-        let (lines, _) = ask_select(&q, &km()).render(30, 4, &km());
+        let (lines, _) = ask_select(&q).render(30, 4, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert!(t.iter().any(|l| l == "Keep the old API?"), "short screens keep the question: {t:?}");
     }
@@ -1454,7 +946,7 @@ mod tests {
 
     fn ask_ov(q: AskQuestion) -> (Overlay, oneshot::Receiver<Option<Vec<Answer>>>) {
         let (tx, rx) = oneshot::channel();
-        (Overlay::new_ask(vec![q], tx, &km()), rx)
+        (Overlay::new_ask(vec![q], tx), rx)
     }
 
     fn ask_q(labels: &[&str], multi: bool, confirm: bool, recommended: Option<usize>) -> AskQuestion {
@@ -1588,7 +1080,7 @@ mod tests {
 
     #[test]
     fn picker_footer_names_the_keys() {
-        let (lines, _) = ask_select(&ask_q(&["Yes", "No"], false, true, None), &km()).render(60, 20, &km());
+        let (lines, _) = ask_select(&ask_q(&["Yes", "No"], false, true, None)).render(60, 20, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert_eq!(t.last().map(String::as_str), Some("  y yes · n no · Enter choose · Tab/→ note · Esc cancel"));
     }
@@ -1599,7 +1091,7 @@ mod tests {
         q.options[0].preview = Some("fn a() {}".into());
         q.options[1].preview = Some("plain words".into());
         q.options[1].kind = Some(mu_base::events::PreviewKind::Diff);
-        let (lines, _) = ask_select(&q, &km()).render(40, 30, &km());
+        let (lines, _) = ask_select(&q).render(40, 30, &km());
         let t: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert!(t[2].contains("┌─ code ─") && t[3].contains("fn a() {}"), "{t:?}");
         assert!(t[6].contains("┌─ diff ─") && t[7].contains("plain words"), "{t:?}");
@@ -1612,7 +1104,7 @@ mod tests {
 
     fn open(qs: Vec<AskQuestion>) -> (Overlay, oneshot::Receiver<Option<Vec<Answer>>>) {
         let (tx, rx) = oneshot::channel();
-        (Overlay::new_ask(qs, tx, &km()), rx)
+        (Overlay::new_ask(qs, tx), rx)
     }
 
     /// The overlay's rows as text, trailing spaces dropped.

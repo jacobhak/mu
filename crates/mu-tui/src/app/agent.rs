@@ -278,20 +278,21 @@ impl App {
                 }
             },
             Effect::JobsChanged => {
-                if let Some(Overlay::Jobs { st }) = &mut self.overlay {
+                if let Some(Overlay::Jobs { st }) = &mut self.dialogs.shown {
                     st.set_jobs(self.agent.jobs.clone());
                 }
             }
             Effect::JobOutput(id) => {
-                if let (Some(Overlay::Jobs { st }), Some(tail)) = (&mut self.overlay, self.agent.job_out.get(&id)) {
+                if let (Some(Overlay::Jobs { st }), Some(tail)) = (&mut self.dialogs.shown, self.agent.job_out.get(&id))
+                {
                     st.set_output(&id, tail);
                 }
             }
             Effect::TurnEnded { aborted } => {
                 self.agent.turn_aborted = aborted;
                 // A cancelled turn drops its approval: close a dialog nobody will answer.
-                if matches!(&self.overlay, Some(Overlay::Approve(a)) if a.reply_closed()) {
-                    self.overlay = None;
+                if matches!(&self.dialogs.shown, Some(Overlay::Approve(a)) if a.reply_closed()) {
+                    self.dialogs.shown = None;
                 }
                 // Prompts whose deadline passed during the turn go out now.
                 self.deliver_scheduled();
@@ -496,10 +497,10 @@ mod tests {
     fn an_approval_opens_and_y_enter_allows_once() {
         let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
         let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
-        assert!(matches!(app.overlay, Some(Overlay::Approve(_))));
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))));
         press(&mut app, crossterm::event::KeyCode::Char('y'));
         press(&mut app, crossterm::event::KeyCode::Enter);
-        assert!(app.overlay.is_none());
+        assert!(app.dialogs.shown.is_none());
         assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, .. })));
     }
 
@@ -542,7 +543,7 @@ mod tests {
         let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
         press(&mut app, crossterm::event::KeyCode::Char('3'));
         press(&mut app, crossterm::event::KeyCode::Enter);
-        assert!(matches!(app.overlay, Some(Overlay::Approve(_))), "the scope step comes next");
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))), "the scope step comes next");
         press(&mut app, crossterm::event::KeyCode::Char('1'));
         press(&mut app, crossterm::event::KeyCode::Enter);
         match rx.try_recv() {
@@ -576,7 +577,7 @@ mod tests {
         press(&mut app, crossterm::event::KeyCode::Char('3'));
         press(&mut app, crossterm::event::KeyCode::Enter);
         press(&mut app, crossterm::event::KeyCode::Esc);
-        assert!(matches!(app.overlay, Some(Overlay::Approve(_))), "back on the widths, nothing answered");
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))), "back on the widths, nothing answered");
         assert!(rx.try_recv().is_err());
         press(&mut app, crossterm::event::KeyCode::Esc);
         assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })), "Esc on the widths denies");
@@ -587,7 +588,7 @@ mod tests {
         let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
         let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
         press(&mut app, crossterm::event::KeyCode::Esc);
-        assert!(app.overlay.is_none());
+        assert!(app.dialogs.shown.is_none());
         assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
     }
 
@@ -603,17 +604,20 @@ mod tests {
             _ => panic!("not an event"),
         };
         feed(&mut app, WireEvent::Approve { id: 7, request: approval("bash", "touch a.txt") });
-        assert!(matches!(app.overlay, Some(Overlay::Approve(_))));
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))));
 
         feed(&mut app, WireEvent::Pending { ids: vec![7] });
         tokio::task::yield_now().await;
         feed(&mut app, WireEvent::Event(AgentEvent::Notice("x".into())));
-        assert!(matches!(app.overlay, Some(Overlay::Approve(_))), "a request the agent still waits on stays open");
+        assert!(
+            matches!(app.dialogs.shown, Some(Overlay::Approve(_))),
+            "a request the agent still waits on stays open"
+        );
 
         feed(&mut app, WireEvent::Pending { ids: vec![] });
         tokio::task::yield_now().await;
         feed(&mut app, WireEvent::Event(AgentEvent::Notice("y".into())));
-        assert!(app.overlay.is_none(), "a request the agent forgot closes its dialog");
+        assert!(app.dialogs.shown.is_none(), "a request the agent forgot closes its dialog");
         assert!(sent.try_recv().is_err(), "and the agent is not told: it no longer has the request");
     }
 
@@ -627,7 +631,7 @@ mod tests {
             press(&mut app, crossterm::event::KeyCode::Char(c));
         }
         press(&mut app, crossterm::event::KeyCode::Enter);
-        assert!(app.overlay.is_none());
+        assert!(app.dialogs.shown.is_none());
         match rx.try_recv() {
             Ok(ApprovalDecision::Deny { note: Some(n) }) => assert_eq!(n, "why"),
             other => panic!("expected a deny with a note, got {other:?}"),
@@ -639,12 +643,12 @@ mod tests {
         let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
         let mut first = open_approval(&mut app, approval("bash", "touch a.txt"));
         let mut second = open_approval(&mut app, approval("bash", "touch b.txt"));
-        assert_eq!(app.approvals.len(), 1);
+        assert_eq!(app.dialogs.approvals_len(), 1);
         press(&mut app, crossterm::event::KeyCode::Esc);
-        assert!(matches!(app.overlay, Some(Overlay::Approve(_))), "the queued one takes over");
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))), "the queued one takes over");
         assert!(matches!(first.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
         press(&mut app, crossterm::event::KeyCode::Esc);
-        assert!(app.overlay.is_none() && app.approvals.is_empty());
+        assert!(app.dialogs.shown.is_none() && app.dialogs.approvals_len() == 0);
         assert!(matches!(second.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
     }
 
@@ -657,11 +661,11 @@ mod tests {
         let picker = || Overlay::Logout { pick: Picker::placeholder(vec![], |items| Select::new("t", items)) };
         app.open_overlay(picker());
         app.open_overlay(picker());
-        assert!(matches!(app.overlay, Some(Overlay::Approve(_))), "the approval stays on screen");
-        assert_eq!(app.parked.len(), 1, "one picker per kind is kept");
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))), "the approval stays on screen");
+        assert_eq!(app.dialogs.parked_len(), 1, "one picker per kind is kept");
         assert!(rx.try_recv().is_err(), "the approval is unanswered");
         press(&mut app, crossterm::event::KeyCode::Esc);
-        assert!(matches!(app.overlay, Some(Overlay::Logout { .. })), "the queued picker opens next");
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Logout { .. })), "the queued picker opens next");
         assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
     }
 

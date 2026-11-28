@@ -6,7 +6,7 @@ mod preview;
 use crate::keymap::Keymap;
 use crate::text::line::Line;
 use crossterm::event::KeyEvent;
-pub use mu_front::select::{Item, Mode, Row, Select, SelectResult, clean_paste};
+pub use mu_front::select::{Hint, HintKey, Item, Mode, Row, Select, SelectResult, clean_paste};
 
 pub trait SelectView {
     /// Lines (title, input, rows) fitted to `max_rows`, and the cursor (row, col).
@@ -539,9 +539,9 @@ mod tests {
     #[test]
     fn hint_is_the_last_row() {
         let km = Keymap::defaults();
-        let s = Select::new("t", ask_items()).hint("keys");
+        let s = Select::new("t", ask_items()).hint(Hint::of(&[("k", "keys")]).then("j", "more"));
         let (lines, _) = s.render(40, 10, &km);
-        assert_eq!(texts(&lines).last().map(String::as_str), Some("  keys"));
+        assert_eq!(texts(&lines).last().map(String::as_str), Some("  k keys · j more"));
     }
 
     #[test]

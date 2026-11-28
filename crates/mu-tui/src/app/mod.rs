@@ -61,16 +61,15 @@ use crate::widgets::overlay::Overlay;
 use crossterm::event::Event;
 use mu_base::events::{AgentEvent, Command};
 use mu_base::message::UserInput;
-use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::text::truncate_text as trunc;
 use mu_common::paths;
 use mu_front::agent_view::AgentView;
+use mu_front::dialogs::Dialogs;
 #[cfg(test)]
 use mu_tools::context::Context;
 #[cfg(test)]
 use mu_tools::plugin::host::PluginHost;
 use serde_json::json;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -123,13 +122,11 @@ struct App {
     keys: crate::keymap::Keymap,
     screen: Screen,
     prompt: Prompt,
-    overlay: Option<Overlay>,
-    /// Dialogs opened while an approval, ask or plan review was up; see `open_overlay`.
-    parked: VecDeque<Overlay>,
+    /// The dialog on screen, those queued behind an approval, ask or plan review, and the tool
+    /// calls waiting for approval (one is on screen at a time).
+    dialogs: Dialogs<Overlay>,
     /// Prompts that go out later; see `schedule`.
     schedule: Schedule,
-    /// Tool calls waiting for approval, oldest first; one is on screen at a time.
-    approvals: VecDeque<(ApprovalRequest, tokio::sync::oneshot::Sender<ApprovalDecision>)>,
     flows: Flows,
     quitting: bool,
     /// The first Ctrl-C was pressed: the next one exits, whatever the screen holds.
@@ -451,10 +448,8 @@ pub async fn run(init: AppInit) -> i32 {
             held_back: Vec::new(),
             predict: startup.predict,
         },
-        overlay: None,
-        parked: VecDeque::new(),
+        dialogs: Dialogs::default(),
         schedule: Schedule::default(),
-        approvals: VecDeque::new(),
         flows: Flows {
             model_request_seq: 0,
             pick_deliver: false,
@@ -487,7 +482,7 @@ pub async fn run(init: AppInit) -> i32 {
         }
     }
     if !startup.untrusted_mcp.is_empty() {
-        if app.overlay.is_none() && !pick_session {
+        if app.dialogs.shown.is_none() && !pick_session {
             app.open_mcp_trust(startup.untrusted_mcp);
         } else {
             app.notice("this project's MCP servers are off until you trust them: /mcp trust");
@@ -593,7 +588,7 @@ impl App {
     /// Whether the screen needs redrawing on a timer: something is running, or the jobs panel is open
     /// (it follows sessions and clocks that change without any event).
     fn busy(&self) -> bool {
-        self.agent.busy() || matches!(self.overlay, Some(Overlay::Jobs { .. }))
+        self.agent.busy() || matches!(self.dialogs.shown, Some(Overlay::Jobs { .. }))
     }
 
     fn width(&self) -> usize {
@@ -692,7 +687,7 @@ impl App {
         env.levels = self.screen.status_levels;
         let status_lines = status::render(&self.agent.status, &env, w);
         let pty_open = self.agent.pty.is_some();
-        let (lines, cur) = match &mut self.overlay {
+        let (lines, cur) = match &mut self.dialogs.shown {
             _ if pty_open => (vec![styled("  keys go to the command · Esc kills it".to_string(), |_| dim())], (0, 0)),
             Some(ov) => ov.render(w, rows, vp.len() + status_lines.len(), &self.keys),
             None => self.prompt.composer.render(w),

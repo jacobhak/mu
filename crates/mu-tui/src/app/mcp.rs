@@ -462,8 +462,8 @@ mod tests {
                 assert!(t.contains("mcp:mu-t-list · stdio · project · demo-cmd · (untrusted)"), "{t}");
 
                 r.app.mcp_cmd("");
-                settle(&mut r, |app| app.overlay.is_some()).await;
-                match &r.app.overlay {
+                settle(&mut r, |app| app.dialogs.shown.is_some()).await;
+                match &r.app.dialogs.shown {
                     Some(Overlay::Mcp { pick: McpPick::Servers(rows), .. }) => {
                         assert!(rows.contains(&McpRow::Server("mu-t-list".into())), "{rows:?}");
                     }
@@ -681,8 +681,8 @@ mod tests {
             in_local(async move {
                 let mut r = rig(deferred, vec![(hmcp::MCP_ENV_SET, ok(vec!["GITHUB_TOKEN"]))]);
                 r.app.mcp_cmd("add");
-                settle(&mut r, |app| app.overlay.is_some()).await;
-                assert!(matches!(&r.app.overlay, Some(Overlay::Mcp { pick: McpPick::Wizard, .. })));
+                settle(&mut r, |app| app.dialogs.shown.is_some()).await;
+                assert!(matches!(&r.app.dialogs.shown, Some(Overlay::Mcp { pick: McpPick::Wizard, .. })));
                 assert_eq!(r.seen.borrow()[0].1, json!(crate::mcp::mcp_presets::ENV_NAMES));
 
                 let r = rig(deferred, vec![]);

@@ -379,8 +379,8 @@ mod tests {
         on_both_hosts(|mut r| async move {
             save_account(&r.app, account(false, false));
             r.app.chatgpt_row();
-            r.pump(|app| app.overlay.is_some()).await;
-            assert!(matches!(r.app.overlay, Some(Overlay::KeyChoice { .. })));
+            r.pump(|app| app.dialogs.shown.is_some()).await;
+            assert!(matches!(r.app.dialogs.shown, Some(Overlay::KeyChoice { .. })));
         });
     }
 

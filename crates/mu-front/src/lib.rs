@@ -3,10 +3,13 @@
 //! `scripts/check-front-deps.sh`) and draws nothing.
 
 pub mod agent_view;
+pub mod approve;
+pub mod ask;
 pub mod attach;
 pub mod bell;
 pub mod block;
 pub mod commands;
+pub mod dialogs;
 pub mod editor;
 #[cfg(test)]
 mod golden;

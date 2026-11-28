@@ -144,7 +144,7 @@ impl App {
                 }
                 // A key being typed takes the paste even when an overlay is open.
                 let typing = self.typing();
-                match self.overlay.as_mut() {
+                match self.dialogs.shown.as_mut() {
                     Some(ov) if !typing => ov.on_paste(&s),
                     _ => {
                         if let Err(e) = self.prompt.composer.on_paste(&s, &self.prompt.commands) {
@@ -168,7 +168,7 @@ impl App {
         let text = self.prompt.composer.text();
         let partial = text
             .strip_prefix("/cd ")
-            .filter(|p| !p.contains(char::is_whitespace) && self.overlay.is_none() && !self.typing());
+            .filter(|p| !p.contains(char::is_whitespace) && self.dialogs.shown.is_none() && !self.typing());
         let Some(partial) = partial else {
             if self.prompt.dirs_asked.take().is_some() {
                 self.prompt.dirs_seq += 1;
@@ -194,7 +194,7 @@ impl App {
     pub(super) fn request_agents(&mut self) {
         let text = self.prompt.composer.text();
         let wanted = ["/agents ", "/remote "].iter().any(|p| text.starts_with(p));
-        if !wanted || self.overlay.is_some() || self.typing() || self.prompt.agents_busy {
+        if !wanted || self.dialogs.shown.is_some() || self.typing() || self.prompt.agents_busy {
             return;
         }
         if self.prompt.agents_asked.is_some_and(|t| t.elapsed() < AGENTS_TTL) {
@@ -258,7 +258,7 @@ impl App {
             return;
         }
         self.on_key_inner(k);
-        if self.overlay.is_none() {
+        if self.dialogs.shown.is_none() {
             self.request_ghost();
         }
         self.request_dirs();
@@ -304,7 +304,7 @@ impl App {
                 return;
             }
         } else {
-            if self.overlay.is_some() {
+            if self.dialogs.shown.is_some() {
                 return self.overlay_key(k);
             }
             if self.flows.mcp().is_some() && self.mcp_wizard_key(k) {
@@ -410,7 +410,8 @@ impl App {
     fn show_login(&mut self) {
         self.leave_custom_wizard();
         self.with_api_key_rows(move |app, rows| {
-            app.overlay = Some(Overlay::Login { pick: Picker::from_rows(rows, |items| Select::new("Log in", items)) });
+            app.dialogs.shown =
+                Some(Overlay::Login { pick: Picker::from_rows(rows, |items| Select::new("Log in", items)) });
         });
     }
 
@@ -520,8 +521,8 @@ impl App {
     /// Drops a flow whose overlay was replaced by another one, so it cannot hold the ghost off or
     /// take a late result. A flow that is typing or checking is left alone.
     pub(super) fn sync_key_flow(&mut self) {
-        let owned = matches!(self.overlay, Some(Overlay::KeyChoice { .. }))
-            || self.parked.iter().any(|o| matches!(o, Overlay::KeyChoice { .. }));
+        let owned = matches!(self.dialogs.shown, Some(Overlay::KeyChoice { .. }))
+            || self.dialogs.parked().any(|o| matches!(o, Overlay::KeyChoice { .. }));
         if self.flows.key().is_some_and(|f| f.typing.is_none() && !f.checking) && !owned {
             let then = self.flows.end_key().and_then(|f| f.then);
             self.key_flow_ended(then, false);
@@ -897,6 +898,7 @@ pub(super) mod tests {
     use crate::render::Renderer;
     use crate::text::line::line_text;
     use crate::widgets::overlay::OverlayEvent;
+    use mu_front::dialogs::Dialogs;
     use mu_provider::provider::client::Providers;
     use mu_tools::context::Context;
 
@@ -1022,10 +1024,8 @@ pub(super) mod tests {
                 agents_busy: false,
                 held_back: vec![],
             },
-            overlay: None,
-            parked: VecDeque::new(),
+            dialogs: Dialogs::default(),
             schedule: Schedule::default(),
-            approvals: VecDeque::new(),
             flows: Flows {
                 model_request_seq: 0,
                 pick_deliver: false,
@@ -1098,7 +1098,7 @@ pub(super) mod tests {
         in_local(async {
             app.start_key_flow(KeyInfo::builtin("anthropic").unwrap(), None, None);
             app.on_key_choice("anthropic", KeyOption::Paste);
-            app.overlay = None;
+            app.dialogs.shown = None;
             for c in "sk-ab".chars() {
                 app.on_terminal(press(KeyCode::Char(c), KeyModifiers::NONE));
             }
@@ -1110,14 +1110,15 @@ pub(super) mod tests {
             app.on_terminal(press(KeyCode::Up, KeyModifiers::ALT));
             app.on_terminal(press(KeyCode::Char('q'), KeyModifiers::CONTROL));
             app.on_terminal(press(KeyCode::Enter, KeyModifiers::ALT));
-            assert!(app.overlay.is_none(), "no overlay opens while a key is typed");
+            assert!(app.dialogs.shown.is_none(), "no overlay opens while a key is typed");
             assert_eq!(app.prompt.composer.text(), "sk-ab");
             assert_eq!(app.prompt.ghost_seq, 0, "no prediction is asked for");
 
             // A paste reaches the masked input even with an overlay open.
-            app.overlay = Some(Overlay::Logout { pick: Picker::placeholder(vec![], |items| Select::new("t", items)) });
+            app.dialogs.shown =
+                Some(Overlay::Logout { pick: Picker::placeholder(vec![], |items| Select::new("t", items)) });
             app.on_terminal(Event::Paste("PASTED".into()));
-            assert!(app.overlay.is_some());
+            assert!(app.dialogs.shown.is_some());
             assert_eq!(app.prompt.composer.text(), "sk-abPASTED");
             assert_eq!(app.prompt.ghost_seq, 0);
 
@@ -1249,9 +1250,9 @@ pub(super) mod tests {
             // Nor does an open panel swallow it.
             let (mut app, mut commands) = test_app_with_commands(std::env::temp_dir().join("mu-unused-history.jsonl"));
             app.on_terminal(press(KeyCode::Char('j'), KeyModifiers::ALT));
-            assert!(matches!(app.overlay, Some(Overlay::Jobs { .. })));
+            assert!(matches!(app.dialogs.shown, Some(Overlay::Jobs { .. })));
             app.on_terminal(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
-            assert!(matches!(app.overlay, Some(Overlay::Jobs { .. })) && !app.quitting, "the panel stays");
+            assert!(matches!(app.dialogs.shown, Some(Overlay::Jobs { .. })) && !app.quitting, "the panel stays");
             app.on_terminal(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
             assert!(app.quitting, "the second press exits from inside the panel");
             let exited = std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(c, Command::Exit));
@@ -1359,7 +1360,7 @@ pub(super) mod tests {
         let t = KeyInfo::builtin("openai").unwrap();
         app.start_key_flow(t.clone(), None, None);
         app.on_key_checked(1, t.clone(), Entry::literal("sk-test-0123456789"), Ok(Check::Valid));
-        let Some(Overlay::KeyChoice { pick, .. }) = &app.overlay else { panic!("no chat question") };
+        let Some(Overlay::KeyChoice { pick, .. }) = &app.dialogs.shown else { panic!("no chat question") };
         assert_eq!(pick.values(), &[KeyOption::Chat(true), KeyOption::Chat(false)]);
         assert!(app.services.providers.store().get("openai").is_none(), "nothing is saved before the answer");
         app.on_key_choice("openai", KeyOption::Chat(false));
@@ -1369,7 +1370,7 @@ pub(super) mod tests {
         assert!(!app.services.providers.is_direct("openai"));
         // The existing-key menu changes the answer without a new key.
         app.begin_key(host_target(&app, "openai"));
-        let Some(Overlay::KeyChoice { pick, .. }) = &app.overlay else { panic!("no menu") };
+        let Some(Overlay::KeyChoice { pick, .. }) = &app.dialogs.shown else { panic!("no menu") };
         assert_eq!(pick.values().len(), 4);
         app.on_key_choice("openai", KeyOption::Chat(true));
         assert!(app.services.providers.is_direct("openai"));
@@ -1381,9 +1382,9 @@ pub(super) mod tests {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
         let t = KeyInfo::builtin("exa").unwrap();
         app.start_key_flow(t.clone(), None, None);
-        app.overlay = None;
+        app.dialogs.shown = None;
         app.on_key_checked(1, t, Entry::literal("exa-test-0123456789"), Ok(Check::Unchecked));
-        assert!(app.overlay.is_none(), "no chat question for a search key");
+        assert!(app.dialogs.shown.is_none(), "no chat question for a search key");
         let store = app.services.providers.store().clone();
         assert_eq!(store.get("exa").unwrap().chat, None);
         assert!(!app.services.providers.is_direct("exa"));
@@ -1397,7 +1398,7 @@ pub(super) mod tests {
         // Choosing Off tells the waiting call "no" and stores the choice.
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         app.start_web_wizard(Some(tx));
-        assert!(matches!(app.overlay, Some(Overlay::Web { .. })));
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Web { .. })));
         app.on_web_pick(Some(6));
         assert_eq!(rx.try_recv(), Ok(false));
         assert_eq!(store.web(), Some(mu_provider::auth::web::WebSearch::off()));
@@ -1421,17 +1422,17 @@ pub(super) mod tests {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
         app.start_web_wizard(None);
         app.on_web_pick(Some(2));
-        assert!(matches!(&app.overlay, Some(Overlay::Web { .. })), "keyless Exa asks for approval first");
+        assert!(matches!(&app.dialogs.shown, Some(Overlay::Web { .. })), "keyless Exa asks for approval first");
         app.on_web_pick(Some(1));
         // Exa (API key) has no key in the isolated home: the key flow opens, for search only.
         app.on_web_pick(Some(3));
         let f = app.flows.key().expect("a key flow");
         assert_eq!((f.target.id.as_str(), f.chat, f.then), ("exa", Some(false), Some(KeyThen::WebWizard)));
-        assert!(matches!(&app.overlay, Some(Overlay::KeyChoice { provider, .. }) if provider == "exa"));
+        assert!(matches!(&app.dialogs.shown, Some(Overlay::KeyChoice { provider, .. }) if provider == "exa"));
         // Cancelling the key flow returns to the backend choice.
         app.on_key_choice("exa", KeyOption::Cancel);
         assert!(app.flows.key().is_none());
-        assert!(matches!(&app.overlay, Some(Overlay::Web { .. })));
+        assert!(matches!(&app.dialogs.shown, Some(Overlay::Web { .. })));
     }
 
     #[test]
@@ -1440,7 +1441,8 @@ pub(super) mod tests {
         app.start_key_flow(KeyInfo::builtin("anthropic").unwrap(), None, None);
         app.sync_key_flow();
         assert!(app.flows.key().is_some(), "the key choice is still open");
-        app.overlay = Some(Overlay::Logout { pick: Picker::placeholder(vec![], |items| Select::new("t", items)) });
+        app.dialogs.shown =
+            Some(Overlay::Logout { pick: Picker::placeholder(vec![], |items| Select::new("t", items)) });
         app.sync_key_flow();
         assert!(app.flows.key().is_none());
     }
@@ -1449,7 +1451,7 @@ pub(super) mod tests {
     fn login_with_a_native_provider_opens_its_key_flow() {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
         app.login("anthropic");
-        assert!(matches!(&app.overlay, Some(Overlay::KeyChoice { provider, .. }) if provider == "anthropic"));
+        assert!(matches!(&app.dialogs.shown, Some(Overlay::KeyChoice { provider, .. }) if provider == "anthropic"));
         assert!(app.flows.key().is_some());
     }
 
@@ -1486,9 +1488,9 @@ pub(super) mod tests {
         let (mut app, mut rx) = deferred_app();
         in_local(async {
             app.login("anthropic");
-            assert!(app.overlay.is_none() && app.flows.key().is_none(), "nothing before the answer");
+            assert!(app.dialogs.shown.is_none() && app.flows.key().is_none(), "nothing before the answer");
             pump(&mut app, &mut rx).await;
-            assert!(matches!(&app.overlay, Some(Overlay::KeyChoice { provider, .. }) if provider == "anthropic"));
+            assert!(matches!(&app.dialogs.shown, Some(Overlay::KeyChoice { provider, .. }) if provider == "anthropic"));
             assert!(app.flows.key().is_some());
 
             // Choosing "paste" asks the host for the target again, then locks the composer to the key.
@@ -1512,7 +1514,7 @@ pub(super) mod tests {
             let store = app.services.providers.store().clone();
             let t = KeyInfo::builtin("exa").unwrap();
             app.start_key_flow(t.clone(), None, None);
-            app.overlay = None;
+            app.dialogs.shown = None;
             app.check_key(t.clone(), Entry::literal("exa-test-0123456789"));
             assert!(app.flows.key().is_some_and(|f| f.checking), "the check is in flight");
             assert!(store.get("exa").is_none());
@@ -1524,7 +1526,7 @@ pub(super) mod tests {
             store.remove("exa").unwrap();
 
             app.start_key_flow(t.clone(), None, None);
-            app.overlay = None;
+            app.dialogs.shown = None;
             app.check_key(t, Entry::reference("$MU_NO_SUCH_KEY_VARIABLE").unwrap());
             pump(&mut app, &mut rx).await;
             assert!(app.flows.key().is_none());
@@ -1540,7 +1542,7 @@ pub(super) mod tests {
             store.set("openai", Entry { chat: Some(false), ..Entry::literal("sk-test-0123456789") }).unwrap();
             app.login("openai");
             pump(&mut app, &mut rx).await;
-            let Some(Overlay::KeyChoice { pick, .. }) = &app.overlay else { panic!("no menu") };
+            let Some(Overlay::KeyChoice { pick, .. }) = &app.dialogs.shown else { panic!("no menu") };
             assert_eq!(pick.values().len(), 4, "the existing-key menu");
             app.on_key_choice("openai", KeyOption::Chat(true));
             pump(&mut app, &mut rx).await; // the target
@@ -1550,9 +1552,9 @@ pub(super) mod tests {
 
             app.logout_cmd("");
             pump(&mut app, &mut rx).await;
-            let Some(Overlay::Logout { pick }) = &app.overlay else { panic!("no logout list") };
+            let Some(Overlay::Logout { pick }) = &app.dialogs.shown else { panic!("no logout list") };
             assert_eq!(pick.values(), &["openai"]);
-            app.overlay = None;
+            app.dialogs.shown = None;
 
             app.logout("openai");
             pump(&mut app, &mut rx).await; // the target
@@ -1573,11 +1575,11 @@ pub(super) mod tests {
         let (mut app, mut rx) = deferred_app();
         in_local(async {
             app.show_login();
-            assert!(app.overlay.is_none());
+            assert!(app.dialogs.shown.is_none());
             pump(&mut app, &mut rx).await; // key_rows
-            assert!(app.overlay.is_none(), "the gateway's sign-ins are asked for before the list opens");
+            assert!(app.dialogs.shown.is_none(), "the gateway's sign-ins are asked for before the list opens");
             pump(&mut app, &mut rx).await; // gateway_logins
-            let Some(Overlay::Login { pick }) = &app.overlay else { panic!("no login list") };
+            let Some(Overlay::Login { pick }) = &app.dialogs.shown else { panic!("no login list") };
             let labels: Vec<&LoginTarget> = pick.values().iter().collect();
             assert!(labels.contains(&&LoginTarget::ChatGpt));
             assert!(labels.contains(&&LoginTarget::CustomProvider(None)));
@@ -1592,9 +1594,9 @@ pub(super) mod tests {
             let store = app.services.providers.store().clone();
             let (tx, mut reply) = tokio::sync::oneshot::channel();
             app.start_web_wizard(Some(tx));
-            assert!(app.overlay.is_none() && app.flows.web().is_none());
+            assert!(app.dialogs.shown.is_none() && app.flows.web().is_none());
             pump(&mut app, &mut rx).await;
-            assert!(matches!(app.overlay, Some(Overlay::Web { .. })));
+            assert!(matches!(app.dialogs.shown, Some(Overlay::Web { .. })));
             app.on_web_pick(Some(6)); // Off
             assert_eq!(reply.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
             pump(&mut app, &mut rx).await;
@@ -1618,7 +1620,7 @@ pub(super) mod tests {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
         app.logout_cmd("nope");
         assert!(transcript_text(&app).contains("no API key support for `nope`"));
-        assert!(app.overlay.is_none());
+        assert!(app.dialogs.shown.is_none());
     }
 
     #[test]
@@ -1629,7 +1631,7 @@ pub(super) mod tests {
         if stored.is_empty() {
             assert!(transcript_text(&app).contains("no API keys are stored"));
         } else {
-            assert!(matches!(&app.overlay, Some(Overlay::Logout { pick }) if !pick.is_empty()));
+            assert!(matches!(&app.dialogs.shown, Some(Overlay::Logout { pick }) if !pick.is_empty()));
         }
     }
 
@@ -1671,10 +1673,10 @@ pub(super) mod tests {
         app.use_providers(Rc::new(test_providers(cfg.clone(), gateway)));
 
         app.model_cmd("");
-        assert!(matches!(app.overlay, Some(Overlay::ModelRoles { .. })));
+        assert!(matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. })));
         assert_eq!(app.flows.model_request_seq, 0, "listing roles does not discover models");
         app.model_cmd("@task");
-        assert!(matches!(app.overlay, Some(Overlay::ModelRoles { .. })));
+        assert!(matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. })));
         app.model_cmd("provider/model");
         app.model_cmd("@1bad");
         assert!(transcript_text(&app).contains("role names are a letter"));
@@ -1683,9 +1685,9 @@ pub(super) mod tests {
         assert_eq!(cfg.role("default").as_deref(), Some("a/old:high"));
         assert!(commands.try_recv().is_err());
 
-        app.overlay = None;
+        app.dialogs.shown = None;
         app.on_terminal(press(KeyCode::Char('m'), KeyModifiers::ALT));
-        assert!(matches!(app.overlay, Some(Overlay::ModelRoles { .. })), "Alt+M opens saved roles");
+        assert!(matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. })), "Alt+M opens saved roles");
         app.submit(UserInput::from("/switch @default"), false);
         assert!(matches!(commands.try_recv(), Ok(Command::SetModel(id)) if id == "@default"));
         assert_eq!(cfg.role("default").as_deref(), Some("a/old:high"));
@@ -1705,9 +1707,9 @@ pub(super) mod tests {
         in_local(async {
             app.request_models();
             let a = app.flows.model_request_seq;
-            app.overlay = None;
+            app.dialogs.shown = None;
             app.on_models_refreshed(a, None);
-            assert!(app.overlay.is_none(), "a cancelled picker is not reopened");
+            assert!(app.dialogs.shown.is_none(), "a cancelled picker is not reopened");
 
             app.open_model_roles(Some("default".into()));
             app.overlay_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1716,7 +1718,7 @@ pub(super) mod tests {
             app.on_models_refreshed(a, Some("late".into()));
             assert!(!transcript_text(&app).contains("late"), "a stale report is not shown");
             app.on_models_refreshed(b, None);
-            let Some(Overlay::ModelRoles { st }) = &app.overlay else { panic!("editor gone") };
+            let Some(Overlay::ModelRoles { st }) = &app.dialogs.shown else { panic!("editor gone") };
             assert!(st.select().highlighted().is_some(), "the matching list filled the sub-picker");
         });
     }
@@ -1817,9 +1819,9 @@ pub(super) mod tests {
         assert_eq!(cfg.role("smol"), None);
 
         app.modelset_cmd("");
-        let Some(Overlay::ModelSet { pick }) = &app.overlay else { panic!("no set picker") };
+        let Some(Overlay::ModelSet { pick }) = &app.dialogs.shown else { panic!("no set picker") };
         assert_eq!(pick.values(), &["main", "openai"]);
-        app.overlay = None;
+        app.dialogs.shown = None;
 
         app.modelset_cmd("delete main");
         assert!(transcript_text(&app).contains("`main` is the active model set"), "{}", transcript_text(&app));
@@ -1883,35 +1885,37 @@ pub(super) mod tests {
         let mut ui = deferred(&mut app);
         in_local(async {
             app.request_models();
-            assert!(app.overlay.is_none(), "the rows are not here before the host answers");
+            assert!(app.dialogs.shown.is_none(), "the rows are not here before the host answers");
             settle(&mut app, &mut ui, "model picker and gateway note", |app| {
-                matches!(app.overlay, Some(Overlay::Model { .. }))
+                matches!(app.dialogs.shown, Some(Overlay::Model { .. }))
                     && transcript_text(app).contains("gateway models unavailable")
             })
             .await;
             settle(&mut app, &mut ui, "modal rows", |app| {
-                matches!(&app.overlay, Some(Overlay::Model { pick, .. }) if pick.values().contains(&"modal/x/b".to_string()))
+                matches!(&app.dialogs.shown, Some(Overlay::Model { pick, .. }) if pick.values().contains(&"modal/x/b".to_string()))
             })
             .await;
-            let Some(Overlay::Model { pick, .. }) = &app.overlay else { panic!("no model picker") };
+            let Some(Overlay::Model { pick, .. }) = &app.dialogs.shown else { panic!("no model picker") };
             assert!(pick.values().contains(&"@default".to_string()));
             assert!(pick.values().contains(&"modal/x/b".to_string()));
             assert!(transcript_text(&app).contains("gateway models unavailable"), "{}", transcript_text(&app));
 
-            app.overlay = None;
+            app.dialogs.shown = None;
             app.open_model_roles(Some("default".into()));
-            assert!(app.overlay.is_none());
-            settle(&mut app, &mut ui, "role editor", |app| matches!(app.overlay, Some(Overlay::ModelRoles { .. })))
-                .await;
+            assert!(app.dialogs.shown.is_none());
+            settle(&mut app, &mut ui, "role editor", |app| {
+                matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. }))
+            })
+            .await;
             app.on_overlay_event(OverlayEvent::LoadRoleModels);
             settle(
                 &mut app,
                 &mut ui,
                 "role models",
-                |app| matches!(&app.overlay, Some(Overlay::ModelRoles { st }) if st.select().highlighted().is_some()),
+                |app| matches!(&app.dialogs.shown, Some(Overlay::ModelRoles { st }) if st.select().highlighted().is_some()),
             )
             .await;
-            let Some(Overlay::ModelRoles { st }) = &app.overlay else { panic!("editor gone") };
+            let Some(Overlay::ModelRoles { st }) = &app.dialogs.shown else { panic!("editor gone") };
             assert!(st.select().highlighted().is_some(), "the list filled the sub-picker");
         });
     }
@@ -1942,7 +1946,7 @@ pub(super) mod tests {
             pump_all(&mut app, &mut ui).await;
             assert_eq!(cfg.role("default").as_deref(), Some("a/new:low"));
             assert!(transcript_text(&app).contains("saved @default in set main"));
-            assert!(matches!(app.overlay, Some(Overlay::ModelRoles { .. })));
+            assert!(matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. })));
 
             app.on_overlay_event(OverlayEvent::DeleteRole { set: "main".into(), role: "writer".into() });
             pump_all(&mut app, &mut ui).await;
@@ -1975,9 +1979,9 @@ pub(super) mod tests {
 
             app.modelset_cmd("");
             pump_all(&mut app, &mut ui).await;
-            let Some(Overlay::ModelSet { pick }) = &app.overlay else { panic!("no set picker") };
+            let Some(Overlay::ModelSet { pick }) = &app.dialogs.shown else { panic!("no set picker") };
             assert_eq!(pick.values(), &["main", "openai"]);
-            app.overlay = None;
+            app.dialogs.shown = None;
 
             app.modelset_cmd("main");
             pump_all(&mut app, &mut ui).await;

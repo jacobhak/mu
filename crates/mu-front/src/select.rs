@@ -5,13 +5,42 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::editor::{self, Editor};
-use crate::keymap::{self, Keymap};
+use crate::keymap::{self, Bind, Keymap};
 use crate::keys::{Key, KeyCode, Mods};
 use mu_base::events::PreviewKind;
 
 pub struct Item {
     pub label: String,
     pub detail: String,
+}
+
+/// The key half of a footer entry: literal text, or an action the UI names by its own keymap.
+#[derive(Clone)]
+pub enum HintKey {
+    Text(String),
+    Action(&'static Bind),
+}
+
+/// A footer naming keys: each key with what it does, in order. The UI writes it as
+/// `key label · key label`, resolving actions through its keymap.
+#[derive(Clone, Default)]
+pub struct Hint(pub Vec<(HintKey, String)>);
+
+impl Hint {
+    /// Entries whose keys are literal text.
+    pub fn of(parts: &[(&str, &str)]) -> Self {
+        Hint(parts.iter().map(|(k, l)| (HintKey::Text((*k).into()), (*l).into())).collect())
+    }
+
+    pub fn then(mut self, key: &str, label: &str) -> Self {
+        self.0.push((HintKey::Text(key.into()), label.into()));
+        self
+    }
+
+    pub fn then_action(mut self, bind: &'static Bind, label: &str) -> Self {
+        self.0.push((HintKey::Action(bind), label.into()));
+        self
+    }
 }
 
 pub enum SelectResult {
@@ -81,7 +110,7 @@ pub struct Select {
     /// Keys that pick an item at once while the filter is empty (single-select): `(key, item index)`.
     pub quick: Vec<(char, usize)>,
     /// A dim line at the bottom naming the keys.
-    pub hint: Option<String>,
+    pub hint: Option<Hint>,
     /// One entry per item (by item index): a monospace block shown in a box under the item.
     pub previews: Vec<Option<String>>,
     /// The content kind the model declared for each preview; `None` is guessed from the text.
@@ -232,8 +261,8 @@ impl Select {
         self
     }
 
-    pub fn hint(mut self, text: &str) -> Self {
-        self.hint = Some(text.to_string());
+    pub fn hint(mut self, hint: Hint) -> Self {
+        self.hint = Some(hint);
         self
     }
 

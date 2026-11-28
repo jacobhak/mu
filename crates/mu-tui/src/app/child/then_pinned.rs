@@ -113,7 +113,10 @@ fn take_and_attach_report_how_the_program_ended_and_return_to_the_sessions_tab()
             let (mut app, calls) = fresh();
             done(&mut app, then(), status);
             assert!(transcript_text(&app).contains(want), "{want}: {}", transcript_text(&app));
-            assert!(matches!(app.overlay, Some(Overlay::Jobs { .. })), "the Sessions tab opens whatever happened");
+            assert!(
+                matches!(app.dialogs.shown, Some(Overlay::Jobs { .. })),
+                "the Sessions tab opens whatever happened"
+            );
             assert!(names(&calls).contains(&crate::host::sessions::LIVE_SESSIONS.to_string()));
         }
     }

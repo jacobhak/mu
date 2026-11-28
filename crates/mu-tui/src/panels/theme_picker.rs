@@ -4,7 +4,7 @@
 use crate::keymap::Keymap;
 use crate::theme::{self, Active, Entry, Origin};
 use crate::widgets::picker::{HasSelect, Pick, Picker};
-use crate::widgets::select::{Item, Select};
+use crate::widgets::select::{Hint, Item, Select};
 use crossterm::event::KeyEvent;
 
 pub struct ThemePicker {
@@ -57,7 +57,11 @@ impl ThemePicker {
             })
             .collect();
         let pick = Picker::from_rows(rows, |items| {
-            let s = Select::new("Theme", items).hint("↑↓ preview · Enter apply and save · Esc cancel");
+            let s = Select::new("Theme", items).hint(Hint::of(&[
+                ("↑↓", "preview"),
+                ("Enter", "apply and save"),
+                ("Esc", "cancel"),
+            ]));
             match current {
                 Some(i) => s.preselect(i),
                 None => s,

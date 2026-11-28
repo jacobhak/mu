@@ -105,7 +105,7 @@ impl App {
             }
             ChildThen::MemoryEdit(edit) => self.finish_host_edit(edit, status, "memory file", |_, _| {}),
             ChildThen::DocEdit(edit) => self.finish_host_edit(edit, status, "plan", |app, text| {
-                if let Some(Overlay::Review { review, .. }) = &mut app.overlay {
+                if let Some(Overlay::Review { review, .. }) = &mut app.dialogs.shown {
                     review.set_content(text);
                 }
             }),
