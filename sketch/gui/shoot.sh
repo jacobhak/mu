@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# macOS: screenshots of the sketch's scenes. Usage: shoot.sh <out-dir> <scene>[:<tab>] [<palette>...]
+# macOS: screenshots of the sketch's scenes. Usage: shoot.sh <out-dir> <scene>[@<tab>] [<palette>...]
 # Opens the release binary on the scene (a name or an index) and tab, in each palette (index; default 0), and
 # captures its window with screencapture -l. Build first: cargo build --release.
 set -euo pipefail
@@ -8,9 +8,9 @@ out="$1" spec="$2"
 shift 2
 palettes=("$@")
 [ "${#palettes[@]}" -gt 0 ] || palettes=(0)
-scene="${spec%%:*}"
+scene="${spec%%@*}"
 tab=""
-[ "$spec" = "$scene" ] || tab="${spec#*:}"
+[ "$spec" = "$scene" ] || tab="${spec#*@}"
 mkdir -p "$out"
 
 window_id() {
@@ -33,7 +33,7 @@ for p in "${palettes[@]}"; do
     [ -n "$id" ] && break
   done
   sleep 1.5
-  name="${scene// /_}${tab:+-$tab}-p$p.png"
+  name="$(printf '%s' "$scene" | tr -c 'A-Za-z0-9_-' _)${tab:+-$tab}-p$p.png"
   if [ -n "$id" ]; then
     screencapture -x -o -l "$id" "$out/$name"
     echo "$out/$name"

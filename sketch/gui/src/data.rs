@@ -367,7 +367,7 @@ pub struct SlashMenu {
     pub selected: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Composer {
     /// What is typed before the cursor.
     pub before: &'static str,
@@ -380,6 +380,20 @@ pub struct Composer {
     /// (name, size) of an attached image.
     pub image: Option<(&'static str, &'static str)>,
     pub slash: Option<SlashMenu>,
+    /// A pasted key: drawn as bullets, and nothing typed leaves it (gui-wireframes 7b).
+    pub masked: bool,
+    /// An external editor has the prompt: its app's name, shown as "Editing in <app>…" in place of the field.
+    pub editing: Option<&'static str>,
+    /// The session bar's chip whose picker is open.
+    pub chip: Option<Chip>,
+}
+
+/// The session bar's chips that open a picker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Chip {
+    Model,
+    Thinking,
+    Mode,
 }
 
 // ---------------------------------------------------------------- sessions
@@ -495,6 +509,9 @@ pub struct JobRow {
     /// Details of the selected job: its task, then recent output.
     pub task: &'static str,
     pub output: Vec<&'static str>,
+    /// The result the job left when it changed files; `d` shows the diff, `a` applies it.
+    pub changes: Option<Diff>,
+    pub applied: bool,
 }
 
 // ---------------------------------------------------------------- review
@@ -515,6 +532,50 @@ pub struct ReviewData {
     pub plus: u32,
     pub minus: u32,
     pub files: Vec<ReviewFile>,
+}
+
+// ---------------------------------------------------------------- files
+
+/// How a session touched a file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileState {
+    Read,
+    Edited,
+    /// Named in the conversation, not opened.
+    Mentioned,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileRow {
+    pub path: &'static str,
+    pub state: FileState,
+    /// Age of the last touch (`2m`); empty for a mention.
+    pub age: &'static str,
+}
+
+/// The files one session touched or mentioned, most recent first.
+#[derive(Clone, Debug)]
+pub struct FilesData {
+    pub session: SessionId,
+    pub recent: Vec<FileRow>,
+}
+
+/// One line of the working directory's outline.
+#[derive(Clone, Copy, Debug)]
+pub struct OutlineRow {
+    pub depth: usize,
+    pub name: &'static str,
+    pub dir: bool,
+}
+
+/// What the chip pickers list: `/switch` rows (roles first), `/thinking` levels, `/permissions` modes.
+#[derive(Clone, Debug)]
+pub struct ChipChoices {
+    pub models: Vec<&'static str>,
+    /// How many of `models` are roles (`@smol`).
+    pub roles: usize,
+    pub thinking: Vec<&'static str>,
+    pub modes: Vec<&'static str>,
 }
 
 // ---------------------------------------------------------------- palette
@@ -548,6 +609,8 @@ pub struct PaletteData {
     pub entries: Vec<PaletteEntry>,
     /// The agent palette: agents and sessions, most recent first.
     pub agents: Vec<PaletteEntry>,
+    /// Named layouts: name and what it holds.
+    pub layouts: Vec<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Debug)]
@@ -571,6 +634,12 @@ pub struct Data {
     pub review: ReviewData,
     pub palette: PaletteData,
     pub status: StatusData,
+    /// What each session touched or mentioned, for the files view.
+    pub files: Vec<FilesData>,
+    /// The working directory's outline, for the files view.
+    pub outline: Vec<OutlineRow>,
+    /// What the session bar's chip pickers list.
+    pub choices: ChipChoices,
 }
 
 impl Data {
@@ -619,9 +688,7 @@ fn serve_diff() -> Diff {
 }
 
 pub fn base_composer() -> Composer {
-    Composer {
-        before: "", after: "", ghost: "", placeholder: "Message mu — / for commands", image: None, slash: None
-    }
+    Composer { placeholder: "Message mu — / for commands", ..Default::default() }
 }
 
 /// A session with the defaults every scenario starts from; scene modules build theirs with it too.
@@ -1037,6 +1104,7 @@ fn composer_session() -> Session {
             ],
             selected: 0,
         }),
+        ..Default::default()
     };
     s
 }
@@ -1207,8 +1275,70 @@ pub fn empty() -> Data {
         jobs: vec![],
         job_selected: 0,
         review: ReviewData { scope: "", plus: 0, minus: 0, files: vec![] },
-        palette: PaletteData { query: "", entries: vec![], agents: vec![] },
+        palette: PaletteData { query: "", entries: vec![], agents: vec![], layouts: vec![] },
         status: StatusData { profile: "μ private", running: 0, need_you: 0, today: "$0.00", remotes: vec![] },
+        files: vec![],
+        outline: vec![],
+        choices: chip_choices(),
+    }
+}
+
+fn files_data() -> Vec<FilesData> {
+    use FileState::*;
+    vec![
+        FilesData {
+            session: sid::DESIGN,
+            recent: vec![
+                FileRow { path: "docs/design/gui.md", state: Edited, age: "2m" },
+                FileRow { path: "docs/remote-contracts.md", state: Read, age: "6m" },
+                FileRow { path: "docs/design/gui-wireframes.md", state: Read, age: "9m" },
+                FileRow { path: "crates/mu-tui/src/keymap/jobs.rs", state: Mentioned, age: "" },
+            ],
+        },
+        FilesData {
+            session: sid::REST,
+            recent: vec![
+                FileRow { path: "src/run/serve.rs", state: Edited, age: "14m" },
+                FileRow { path: "src/run/attach.rs", state: Read, age: "15m" },
+                FileRow { path: "tests/agent.rs", state: Edited, age: "16m" },
+            ],
+        },
+        FilesData {
+            session: sid::PLAN,
+            recent: vec![
+                FileRow { path: "plugins/gateway/src/main.rs", state: Read, age: "3m" },
+                FileRow { path: "core/secrets", state: Mentioned, age: "" },
+            ],
+        },
+    ]
+}
+
+fn outline() -> Vec<OutlineRow> {
+    let r = |depth, name, dir| OutlineRow { depth, name, dir };
+    vec![
+        r(0, "crates", true),
+        r(1, "mu-base", true),
+        r(1, "mu-tui", true),
+        r(2, "src", true),
+        r(0, "docs", true),
+        r(1, "design", true),
+        r(2, "gui-decisions.md", false),
+        r(2, "gui-sketch.md", false),
+        r(2, "gui-wireframes.md", false),
+        r(1, "remote-contracts.md", false),
+        r(0, "sketch", true),
+        r(1, "gui", true),
+        r(0, "Cargo.toml", false),
+        r(0, "README.md", false),
+    ]
+}
+
+fn chip_choices() -> ChipChoices {
+    ChipChoices {
+        models: vec!["@smol", "@slow", "sonnet-5", "opus-5", "gpt-5.2", "llama-4"],
+        roles: 2,
+        thinking: vec!["off", "low", "medium", "high", "xhigh", "max"],
+        modes: vec!["ask", "edits", "yolo"],
     }
 }
 
@@ -1228,6 +1358,7 @@ pub fn build() -> Data {
                 placeholder: "",
                 image: Some(("screenshot.png", "212 KB")),
                 slash: None,
+                ..Default::default()
             };
             s
         },
@@ -1304,6 +1435,8 @@ pub fn build() -> Data {
                 "Checking take_over() against the contract",
                 "Looking at the new test",
             ],
+            changes: None,
+            applied: false,
         },
         JobRow {
             state: JobState::Running,
@@ -1316,6 +1449,8 @@ pub fn build() -> Data {
             task: "cargo test --workspace",
             ports: vec![],
             output: vec!["     Running unittests src/lib.rs", "test result: ok. 211 passed; 0 failed"],
+            changes: None,
+            applied: false,
         },
         JobRow {
             state: JobState::Done,
@@ -1328,6 +1463,8 @@ pub fn build() -> Data {
             task: "Build and test the branch on the Mac and report the result.",
             ports: vec![],
             output: vec!["Built mu in 2m 1s", "Attach tests: 14 passed"],
+            changes: None,
+            applied: false,
         },
         JobRow {
             state: JobState::Failed,
@@ -1340,6 +1477,8 @@ pub fn build() -> Data {
             task: "List dependencies whose licence changed since the last release.",
             ports: vec![],
             output: vec!["Reading Cargo.lock", "provider: 529 overloaded_error"],
+            changes: None,
+            applied: false,
         },
         JobRow {
             state: JobState::Cancelled,
@@ -1352,6 +1491,8 @@ pub fn build() -> Data {
             task: "sleep 600",
             output: vec![],
             ports: vec![],
+            changes: None,
+            applied: false,
         },
         JobRow {
             state: JobState::Running,
@@ -1364,11 +1505,38 @@ pub fn build() -> Data {
             task: "npm run dev",
             output: vec!["  VITE v7.0.0  ready in 412 ms", "  ➜  Local:   http://localhost:5173/"],
             ports: vec![3000, 5173],
+            changes: None,
+            applied: false,
+        },
+        JobRow {
+            state: JobState::Done,
+            name: "Tidy gui notes",
+            agent: "task",
+            tools: 9,
+            elapsed: "2m 4s",
+            cost: "$0.19",
+            last: "Edited 1 file",
+            task: "Tighten the wording of the GUI design notes, without changing a decision.",
+            ports: vec![],
+            output: vec!["Read docs/design/gui-decisions.md", "Edited docs/design/gui-sketch.md"],
+            changes: Some(Diff {
+                file: "docs/design/gui-sketch.md",
+                plus: 2,
+                minus: 1,
+                lines: vec![
+                    line(41, DiffKind::Del, "Status: built, and its look is settled as it draws it at `b3da1ef`."),
+                    line(41, DiffKind::Add, "Status: built; its look is settled as drawn at `b3da1ef`."),
+                    line(42, DiffKind::Add, "The chip pickers are sketched in the workspace scenes."),
+                ],
+                more: 0,
+            }),
+            applied: false,
         },
     ];
 
     let palette = PaletteData {
         query: "tile spl",
+        layouts: vec![("review", "3 tiles"), ("cockpit", "agent list and 2 tiles"), ("tiles", "2 tiles, no bars")],
         entries: vec![
             entry(EntryKind::Action, "Tile: split right", "", "C-x 3"),
             entry(EntryKind::Action, "Tile: split down", "", "C-x 2"),
@@ -1397,6 +1565,9 @@ pub fn build() -> Data {
         job_selected: 0,
         review: review_data(),
         palette,
+        files: files_data(),
+        outline: outline(),
+        choices: chip_choices(),
         status: StatusData {
             profile: "μ private",
             running: 3,

@@ -92,7 +92,7 @@ pub fn sessions() -> Vec<Session> {
     let sealed = data::session(SEALED, "Formula audit", "build-pod-3", "main", AgentState::Idle);
 
     let mut upload = data::session(UPLOAD, "Attach reconnect", "local", "fix/attach-reconnect", AgentState::Idle);
-    upload.composer = Composer { before: "/upload", after: "", ghost: "", placeholder: "", image: None, slash: None };
+    upload.composer = Composer { before: "/upload", placeholder: "", ..data::base_composer() };
 
     vec![first, observed, menu, notices, fork, sealed, upload]
 }
@@ -127,15 +127,18 @@ fn notice_blocks() -> Vec<Block> {
 /// The agent list with no agents: the first window's bar. The owner's empty-state rule: it shows nothing.
 fn empty_agents(c: &ViewCtx) -> AnyElement {
     let none = data::empty();
-    agents::view(&ViewCtx {
-        t: c.t,
-        data: &none,
-        session: c.session,
-        focused: c.focused,
-        wide: c.wide,
-        pinned: c.pinned,
-        dimmed: c.dimmed,
-    })
+    agents::view_mode(
+        &ViewCtx {
+            t: c.t,
+            data: &none,
+            session: c.session,
+            focused: c.focused,
+            wide: c.wide,
+            pinned: c.pinned,
+            dimmed: c.dimmed,
+        },
+        agents::ListMode::Plain,
+    )
 }
 
 /// The four mock banners, one per `[notify]` event the owner's defaults turn on, newest first.

@@ -1,12 +1,17 @@
 //! The window: tabs of tiles, the two bars, the status bar, focus, zoom, and the overlays (palettes, the
 //! floating panel). Keys are GPUI actions bound in `bind_keys` with the defaults of
 //! `docs/design/gui-wireframes.md` section 6.
-use crate::data::{self, AgentState, Data, SessionId, sid};
+use crate::data::{self, AgentState, Data, JobState, SessionId, sid};
 use crate::theme::{Theme, metrics, palette_names, ty};
-use crate::views::{Icon, ViewCtx, agents, icon, jobs, palette, review, session, small, ui};
+use crate::views::agents::ListMode;
+use crate::views::composer;
+use crate::views::{
+    Icon, ViewCtx, agents, files, icon, jobs, palette, plan, review, segmented, session, small, text_field, ui,
+};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, KeyBinding, Render, Window, WindowControlArea, actions, div, px,
+    AnyElement, App, Context, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, PromptLevel, Render,
+    Window, WindowControlArea, actions, div, px,
 };
 
 actions!(
@@ -61,6 +66,18 @@ actions!(
         PaletteDown,
         PaletteRun,
         OpenInTile,
+        ListMessage,
+        ListFind,
+        ListTake,
+        ListTerminate,
+        ListCancel,
+        ListCancelAll,
+        ListDiff,
+        ListApply,
+        ListPorts,
+        EndListMode,
+        EndRename,
+        GrowComposer,
         NextScene,
         PrevScene,
     ]
@@ -122,6 +139,22 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x [", ToggleLeftBar, w),
         KeyBinding::new("ctrl-x ]", ToggleRightBar, w),
         KeyBinding::new("ctrl-x v", OpenView, w),
+        // The agent list's and the jobs view's keys, in the contexts `Shell::key_context` adds for what has the keys.
+        KeyBinding::new("n", ListMessage, Some("agents")),
+        KeyBinding::new("/", ListFind, Some("agents")),
+        KeyBinding::new("t", ListTake, Some("agents")),
+        KeyBinding::new("shift-s", ListTerminate, Some("agents")),
+        KeyBinding::new("x", ListCancel, Some("jobs")),
+        KeyBinding::new("shift-x", ListCancelAll, Some("jobs")),
+        KeyBinding::new("d", ListDiff, Some("jobs")),
+        KeyBinding::new("a", ListApply, Some("jobs")),
+        KeyBinding::new("o", ListPorts, Some("jobs")),
+        KeyBinding::new("escape", EndListMode, Some("listmode")),
+        KeyBinding::new("enter", EndListMode, Some("listmode")),
+        KeyBinding::new("escape", EndRename, Some("renaming")),
+        KeyBinding::new("enter", EndRename, Some("renaming")),
+        // Not in a palette, which has Ctrl+G as its cancel.
+        KeyBinding::new("ctrl-g", GrowComposer, Some("window && !palette")),
         KeyBinding::new("ctrl-x p", Pin, w),
         // Sketch only: cycle the palette, step through the scenes.
         KeyBinding::new("ctrl-x c", CyclePalette, None),
@@ -358,6 +391,16 @@ pub(crate) enum View {
         follow: SessionId,
         pinned: bool,
     },
+    /// The plan document of the session it follows, or is pinned to.
+    Plan {
+        follow: SessionId,
+        pinned: bool,
+    },
+    /// The files a session touched or mentioned, and the working directory's outline.
+    Files {
+        follow: SessionId,
+        pinned: bool,
+    },
     /// A view a scene module draws: any function of the view context, for `session`.
     Custom {
         render: fn(&ViewCtx) -> AnyElement,
@@ -398,11 +441,18 @@ pub(crate) struct Scene {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub overlay: Option<SceneOverlay>,
+    pub menu_button: bool,
 }
 
 impl Scene {
     pub(crate) fn new(name: &'static str, tabs: Vec<Tab>) -> Self {
-        Self { name, tabs, active: 0, overlay: None }
+        Self { name, tabs, active: 0, overlay: None, menu_button: false }
+    }
+
+    /// With the tab bar's menu button, as on Linux (the menus are the platform's on macOS).
+    pub(crate) fn with_menu_button(mut self) -> Self {
+        self.menu_button = true;
+        self
     }
 
     pub(crate) fn with_overlay(mut self, render: fn(&ViewCtx) -> AnyElement, session: SessionId, place: Place) -> Self {
@@ -445,6 +495,12 @@ pub(crate) enum Focus {
 
 pub(crate) struct Tab {
     pub title: &'static str,
+    /// The tab's name is being edited in place (`C-x t r`).
+    pub renaming: bool,
+    /// The focused view's list state, set by its keys (the agent list's message field or find, the jobs view's diff).
+    pub list_mode: ListMode,
+    /// The focused session's composer fills its tile (Ctrl+G).
+    pub grown: bool,
     /// Views by tile id; a closed tile's entry stays so ids stay stable.
     pub tiles: Vec<View>,
     pub root: Node,
@@ -474,6 +530,9 @@ impl Tab {
             left_on: false,
             right_on: false,
             last_session,
+            renaming: false,
+            list_mode: ListMode::Plain,
+            grown: false,
         }
     }
 
@@ -499,6 +558,55 @@ impl Tab {
         self
     }
 
+    /// With `bar` on `side`, shown.
+    pub(crate) fn with_bar(mut self, side: Side, bar: Bar) -> Self {
+        match side {
+            Side::Left => {
+                self.left = Some(bar);
+                self.left_on = true;
+            }
+            Side::Right => {
+                self.right = Some(bar);
+                self.right_on = true;
+            }
+        }
+        self
+    }
+
+    /// With the name being edited in place.
+    pub(crate) fn renaming(mut self) -> Self {
+        self.renaming = true;
+        self
+    }
+
+    /// With the focused view in `mode`.
+    pub(crate) fn with_list_mode(mut self, mode: ListMode) -> Self {
+        self.list_mode = mode;
+        self
+    }
+
+    /// The view a tile shows: a focused session with its composer grown shows the grown composer instead.
+    fn shown_view(&self, id: usize, focused: bool) -> View {
+        match self.tiles[id] {
+            View::Session(s) if focused && self.grown => View::custom(composer::grown, s),
+            v => v,
+        }
+    }
+
+    /// The view that takes the keys: the focused tile's, or the focused bar's selected one.
+    pub(crate) fn focused_view(&self) -> Option<View> {
+        match self.focus {
+            Focus::Tile(i) => self.tiles.get(i).copied(),
+            Focus::Bar(side) => {
+                let bar = match side {
+                    Side::Left => self.left.as_ref(),
+                    Side::Right => self.right.as_ref(),
+                }?;
+                bar.views.get(bar.selected).copied()
+            }
+        }
+    }
+
     fn rects(&self) -> Vec<(usize, R)> {
         let mut out = vec![];
         match self.zoom {
@@ -513,6 +621,10 @@ impl Tab {
     }
 
     pub(crate) fn set_focus(&mut self, f: Focus) {
+        if self.focus != f {
+            self.list_mode = ListMode::Plain;
+            self.grown = false;
+        }
         self.focus = f;
         if let Focus::Tile(i) = f
             && let View::Session(s) = self.tiles[i]
@@ -526,9 +638,11 @@ impl Tab {
         match self.focus {
             Focus::Tile(i) => match neighbor(&rects, i, dir) {
                 Some(n) => self.set_focus(Focus::Tile(n)),
-                None if dir == Dir::Left && self.left_on && self.left.is_some() => self.focus = Focus::Bar(Side::Left),
+                None if dir == Dir::Left && self.left_on && self.left.is_some() => {
+                    self.set_focus(Focus::Bar(Side::Left))
+                }
                 None if dir == Dir::Right && self.right_on && self.right.is_some() => {
-                    self.focus = Focus::Bar(Side::Right)
+                    self.set_focus(Focus::Bar(Side::Right))
                 }
                 None => {}
             },
@@ -617,26 +731,16 @@ impl Tab {
         }
     }
 
-    fn open_view(&mut self) {
-        let Some(id) = self.focused_tile() else { return };
-        let follow = self.last_session;
-        self.tiles[id] = match self.tiles[id] {
-            View::Session(_) => View::Agents,
-            View::Agents => View::Jobs,
-            View::Jobs => View::Review { follow, pinned: false },
-            View::Review { .. } | View::Custom { .. } => View::Session(follow),
-        };
-    }
-
     fn pin(&mut self) -> Option<&'static str> {
         let id = self.focused_tile()?;
         let last = self.last_session;
-        if let View::Review { follow, pinned } = &mut self.tiles[id] {
-            *pinned = !*pinned;
-            *follow = last;
-            None
-        } else {
-            Some("only a review, jobs, plan or files view can be pinned")
+        match &mut self.tiles[id] {
+            View::Review { follow, pinned } | View::Plan { follow, pinned } | View::Files { follow, pinned } => {
+                *pinned = !*pinned;
+                *follow = last;
+                None
+            }
+            _ => Some("only a review, plan or files view can be pinned"),
         }
     }
 
@@ -703,6 +807,36 @@ enum Overlay {
     Agent(usize),
     Full(usize),
     Floating(SessionId),
+    /// A palette narrowed to one list, with its highlighted row.
+    Picker {
+        kind: Pick,
+        at: usize,
+    },
+    /// The menu bar's menus from the tab bar's button: the open menu, and the highlighted submenu item once one is open.
+    Menu {
+        top: usize,
+        sub: Option<usize>,
+    },
+}
+
+/// The palettes narrowed to one list (`C-x v`, `C-x r w`, `C-x r j`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pick {
+    Views,
+    SaveLayout,
+    SwitchLayout,
+}
+
+/// The views the view picker offers, in its order, for a tile that follows `last`.
+fn picked_view(i: usize, last: SessionId) -> View {
+    match i {
+        0 => View::Session(last),
+        1 => View::Agents,
+        2 => View::Jobs,
+        3 => View::Review { follow: last, pinned: false },
+        4 => View::Plan { follow: last, pinned: false },
+        _ => View::Files { follow: last, pinned: false },
+    }
 }
 
 pub struct Shell {
@@ -789,19 +923,41 @@ impl Shell {
         self.scenes[self.scene].overlay
     }
 
-    fn open_palette_ctx(&self) -> &'static str {
-        match self.overlay {
+    /// The key contexts the window adds to its root: the palette or floating panel that has the keys, or, with the
+    /// window itself in front, what takes the keys (the agent list, the jobs view, a renaming tab, a list's mode).
+    fn key_context(&self) -> String {
+        let base = match self.overlay {
             Overlay::None if self.scene_overlay().is_some() => "window palette",
             Overlay::None => "window",
-            Overlay::Agent(_) | Overlay::Full(_) => "palette",
+            Overlay::Agent(_) | Overlay::Full(_) | Overlay::Picker { .. } | Overlay::Menu { .. } => "palette",
             Overlay::Floating(_) => "palette floating",
+        };
+        let mut ctx = base.to_string();
+        if base == "window" {
+            let tab = &self.tabs[self.active];
+            match tab.focused_view() {
+                Some(View::Agents) => ctx.push_str(" agents"),
+                Some(View::Jobs) => ctx.push_str(" jobs"),
+                _ => {}
+            }
+            if tab.renaming {
+                ctx.push_str(" renaming");
+            }
+            if tab.list_mode != ListMode::Plain {
+                ctx.push_str(" listmode");
+            }
         }
+        ctx
     }
 
     fn palette_len(&self) -> usize {
         match self.overlay {
             Overlay::Agent(_) => self.data.palette.agents.len(),
             Overlay::Full(_) => palette::full_matches(&self.data).len(),
+            Overlay::Picker { kind: Pick::Views, .. } => 6,
+            Overlay::Picker { .. } => self.data.palette.layouts.len(),
+            Overlay::Menu { sub: None, .. } => crate::menus::MENUS.len(),
+            Overlay::Menu { top, sub: Some(_) } => crate::menus::MENUS[top].items.len(),
             _ => 0,
         }
     }
@@ -812,18 +968,44 @@ impl Shell {
         self.overlay = match self.overlay {
             Overlay::Agent(s) => Overlay::Agent(step(s)),
             Overlay::Full(s) => Overlay::Full(step(s)),
+            Overlay::Picker { kind, at } => Overlay::Picker { kind, at: step(at) },
+            Overlay::Menu { top, sub: None } => Overlay::Menu { top: step(top), sub: None },
+            Overlay::Menu { top, sub: Some(s) } => Overlay::Menu { top, sub: Some(step(s)) },
             o => o,
         };
     }
 
     fn run_palette(&mut self) {
-        let (label, is_agent) = match self.overlay {
-            Overlay::Agent(s) => (self.data.palette.agents.get(s).map(|e| e.label), true),
-            Overlay::Full(s) => (palette::full_matches(&self.data).get(s).map(|e| e.label), false),
-            _ => return,
-        };
-        self.overlay = Overlay::None;
-        let Some(label) = label else { return };
+        match self.overlay {
+            Overlay::Agent(s) => {
+                let label = self.data.palette.agents.get(s).map(|e| e.label);
+                self.overlay = Overlay::None;
+                if let Some(label) = label {
+                    self.run_label(label, true);
+                }
+            }
+            Overlay::Full(s) => {
+                let label = palette::full_matches(&self.data).get(s).map(|e| e.label);
+                self.overlay = Overlay::None;
+                if let Some(label) = label {
+                    self.run_label(label, false);
+                }
+            }
+            Overlay::Picker { kind, at } => {
+                self.overlay = Overlay::None;
+                self.run_picker(kind, at);
+            }
+            Overlay::Menu { top, sub: None } => self.overlay = Overlay::Menu { top, sub: Some(0) },
+            Overlay::Menu { top, sub: Some(s) } => {
+                self.overlay = Overlay::None;
+                let label = crate::menus::MENUS[top].items.get(s).map_or("", |i| i.label);
+                self.note = Some(format!("would run: {label}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn run_label(&mut self, label: &'static str, is_agent: bool) {
         let title = label.strip_prefix("Agent: ").unwrap_or(label);
         let session = self.data.sessions.iter().find(|s| s.title == title).map(|s| s.id);
         match session {
@@ -835,6 +1017,115 @@ impl Shell {
                 }
             }
             _ => self.note = Some(format!("would run: {label}")),
+        }
+    }
+
+    fn run_picker(&mut self, kind: Pick, at: usize) {
+        match kind {
+            Pick::Views => {
+                let v = picked_view(at, self.tab().last_session);
+                let tab = self.tab();
+                if let Some(t) = tab.focused_tile() {
+                    tab.tiles[t] = v;
+                }
+            }
+            Pick::SaveLayout => self.note = Some("would save the layout under the name typed".into()),
+            Pick::SwitchLayout => {
+                let name = self.data.palette.layouts.get(at).map_or("", |l| l.0);
+                self.note = Some(format!("would switch to layout {name}"));
+            }
+        }
+    }
+
+    /// `n` and `/` on the agent list: the focused list takes the mode.
+    fn set_list_mode(&mut self, mode: ListMode) {
+        let tab = self.tab();
+        if matches!(tab.focused_view(), Some(View::Agents)) {
+            tab.list_mode = mode;
+        }
+    }
+
+    /// Ctrl+G: the focused session's composer fills its tile; again returns it to the transcript.
+    fn toggle_grow(&mut self) {
+        if matches!(self.tabs[self.active].focused_view(), Some(View::Session(_))) {
+            let tab = self.tab();
+            tab.grown = !tab.grown;
+        } else {
+            self.note = Some("only a session's composer grows".into());
+        }
+    }
+
+    fn on_jobs(&self) -> bool {
+        matches!(self.tabs[self.active].focused_view(), Some(View::Jobs))
+    }
+
+    /// The first job that `want` picks, by its index.
+    fn job_at(&self, want: impl Fn(&data::JobRow) -> bool) -> Option<usize> {
+        self.data.jobs.iter().position(want)
+    }
+
+    /// `d`: the first finished job's result, in place of its output.
+    fn show_result(&mut self) {
+        match self.job_at(|j| j.changes.is_some() && !j.applied) {
+            Some(i) if self.on_jobs() => self.tab().list_mode = ListMode::Diff(i),
+            _ => self.note = Some("no finished job has a result to show".into()),
+        }
+    }
+
+    /// `o`: the first running job that listens on a port is forwarded.
+    fn forward_ports(&mut self) {
+        match self.job_at(|j| j.state == JobState::Running && !j.ports.is_empty()) {
+            Some(i) if self.on_jobs() => self.tab().list_mode = ListMode::Forwarded(i),
+            _ => self.note = Some("no running job listens on a port".into()),
+        }
+    }
+
+    /// `a`: the first finished job's result is applied with a three-way merge.
+    fn apply_result(&mut self) {
+        match self.job_at(|j| j.changes.is_some() && !j.applied) {
+            Some(i) if self.on_jobs() => {
+                let name = self.data.jobs[i].name;
+                self.note = Some(format!("applying {name}: a three-way merge into the working tree"));
+            }
+            _ => self.note = Some("no finished job has a result to apply".into()),
+        }
+    }
+
+    /// `x`: the first running job is cancelled.
+    fn cancel_job(&mut self) {
+        if let Some(i) = self.job_at(|j| j.state == JobState::Running).filter(|_| self.on_jobs()) {
+            let name = self.data.jobs[i].name;
+            self.note = Some(format!("cancelled {name}"));
+        }
+    }
+
+    /// `X`: the platform's alert asks before every running job is cancelled.
+    fn cancel_all(&mut self, w: &mut Window, cx: &mut App) {
+        let running = self.data.jobs.iter().filter(|j| j.state == JobState::Running).count();
+        if running > 0 && self.on_jobs() {
+            let _ = w.prompt(
+                PromptLevel::Warning,
+                &format!("Cancel all {running} running jobs?"),
+                Some("Their work stops. Finished results are kept."),
+                &["Cancel", "Cancel All"],
+                cx,
+            );
+        }
+    }
+
+    /// `S`: the platform's alert asks before the selected agent is terminated.
+    fn terminate_agent(&mut self, w: &mut Window, cx: &mut App) {
+        let title = self.data.groups.iter().flat_map(|g| g.rows.iter()).find(|r| r.current).map(|r| r.title);
+        if let Some(title) = title
+            && matches!(self.tabs[self.active].focused_view(), Some(View::Agents))
+        {
+            let _ = w.prompt(
+                PromptLevel::Warning,
+                &format!("Terminate \"{title}\"?"),
+                Some("It exits and its unsent input is lost."),
+                &["Cancel", "Terminate"],
+                cx,
+            );
         }
     }
 
@@ -870,14 +1161,24 @@ impl Shell {
         })
     }
 
-    fn render_view(&self, v: View, focused: bool, wide: bool, dimmed: bool, last: SessionId) -> AnyElement {
+    fn render_view(
+        &self,
+        v: View,
+        focused: bool,
+        wide: bool,
+        dimmed: bool,
+        last: SessionId,
+        mode: ListMode,
+    ) -> AnyElement {
         let mk = |session, pinned| ViewCtx { t: &self.theme, data: &self.data, session, focused, wide, pinned, dimmed };
         match v {
             View::Custom { render, session } => render(&mk(session, false)),
             View::Session(s) => session::view(&mk(s, false)),
-            View::Agents => agents::view(&mk(last, false)),
-            View::Jobs => jobs::view(&mk(last, false)),
+            View::Agents => agents::view_mode(&mk(last, false), mode),
+            View::Jobs => jobs::view_mode(&mk(last, false), mode),
             View::Review { follow, pinned } => review::view(&mk(if pinned { follow } else { last }, pinned)),
+            View::Plan { follow, pinned } => plan::view(&mk(if pinned { follow } else { last }, pinned)),
+            View::Files { follow, pinned } => files::view(&mk(if pinned { follow } else { last }, pinned)),
         }
     }
 
@@ -902,7 +1203,14 @@ impl Shell {
                     .bg(if dim { t.sunk } else { t.window })
                     // A lone capped tile stands in the chrome: its sides are dividers too.
                     .when(lone && max < f32::MAX, |d| d.border_x_1().border_color(t.separator))
-                    .child(self.render_view(tab.tiles[*id], focused, wide, dim, tab.last_session))
+                    .child(self.render_view(
+                        tab.shown_view(*id, focused),
+                        focused,
+                        wide,
+                        dim,
+                        tab.last_session,
+                        if focused { tab.list_mode } else { ListMode::Plain },
+                    ))
                     .when(focused && !lone, |d| d.child(ring(t)));
                 div().size_full().flex().justify_center().child(pane).into_any_element()
             }
@@ -925,33 +1233,85 @@ impl Shell {
         }
     }
 
+    /// A bar holds one view, or several stacked or tabbed (set per bar). The view that takes the keys is the bar's
+    /// selected one and carries the ring; the other views in the bar are dimmed.
     fn render_bar(&self, tab: &Tab, side: Side) -> Option<AnyElement> {
         let (bar, on) = match side {
             Side::Left => (tab.left.as_ref(), tab.left_on),
             Side::Right => (tab.right.as_ref(), tab.right_on),
         };
         let bar = bar.filter(|_| on)?;
-        let view = *bar.views.get(bar.selected)?;
+        let sel = bar.selected.min(bar.views.len().checked_sub(1)?);
+        let v = bar.views[sel];
         let t = &self.theme;
-        let focused = tab.focus == Focus::Bar(side);
+        let bar_focused = tab.focus == Focus::Bar(side);
         let w = match side {
             Side::Left => metrics::LEFT_BAR_W,
             Side::Right => metrics::RIGHT_BAR_W,
+        };
+        let section = |i: usize, v: View| {
+            let focused = bar_focused && i == sel;
+            let mode = if focused { tab.list_mode } else { ListMode::Plain };
+            panel()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.render_view(v, focused, false, !focused, tab.last_session, mode))
+                .when(focused, |d| d.child(ring(t)))
+        };
+        let body = match bar.mode {
+            BarMode::Stacked => {
+                let mut col = div().flex().flex_col().size_full().min_h_0();
+                for (i, v) in bar.views.iter().enumerate() {
+                    if i > 0 {
+                        col = col.child(divider(t, Axis::Col));
+                    }
+                    col = col.child(section(i, *v));
+                }
+                col.into_any_element()
+            }
+            BarMode::Tabbed => {
+                let labels: Vec<&'static str> = bar.views.iter().map(|v| self.view_label(*v)).collect();
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .min_h_0()
+                    .child(div().flex_none().p(px(metrics::PAD)).child(segmented(t, &labels, sel).w_full()))
+                    .child(section(sel, v))
+                    .into_any_element()
+            }
         };
         Some(
             panel()
                 .w(px(w))
                 .h_full()
                 .flex_none()
-                .bg(if focused { t.window } else { t.sunk })
-                .child(self.render_view(view, focused, false, !focused, tab.last_session))
-                .when(focused, |d| d.child(ring(t)))
+                .bg(if bar_focused { t.window } else { t.sunk })
+                .child(body)
                 .into_any_element(),
         )
     }
 
+    /// A bar's segmented control names each view: a session by its title.
+    fn view_label(&self, v: View) -> &'static str {
+        match v {
+            View::Session(s) | View::Custom { session: s, .. } => self.data.session(s).title,
+            View::Agents => "Agents",
+            View::Jobs => "Jobs",
+            View::Review { .. } => "Review",
+            View::Plan { .. } => "Plan",
+            View::Files { .. } => "Files",
+        }
+    }
+
+    /// The menu button shows on Linux, and in the scenes that ask for it.
+    fn menu_button(&self) -> bool {
+        cfg!(not(target_os = "macos")) || self.scenes[self.scene].menu_button
+    }
+
     /// The tab bar, in the title bar after the window controls: it drags the window like a title bar does.
-    fn render_tab_bar(&self) -> AnyElement {
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
         let mut bar = ui(t)
             .flex()
@@ -965,6 +1325,13 @@ impl Shell {
             .text_color(t.secondary);
         for (n, tab) in self.tabs.iter().enumerate() {
             let active = n == self.active;
+            // A tab being renamed holds its field in place of its title. The field has its own fill, so the tab
+            // drops its own.
+            let label = if active && tab.renaming {
+                text_field(t, tab.title, "", true, false).into_any_element()
+            } else {
+                self.tab_title(t, tab).into_any_element()
+            };
             bar = bar.child(
                 div()
                     .flex()
@@ -972,16 +1339,43 @@ impl Shell {
                     .h(px(metrics::CONTROL_H))
                     .px(px(metrics::STACK))
                     .rounded(px(metrics::RADIUS))
-                    .when(active, |d| d.bg(t.fill).text_color(t.label))
-                    .child(self.tab_title(t, tab)),
+                    .when(active && !tab.renaming, |d| d.bg(t.fill).text_color(t.label))
+                    .child(label),
             );
         }
-        bar.child(div().flex().items_center().justify_center().size(px(metrics::CONTROL_H)).child(icon(
+        bar = bar.child(div().flex().items_center().justify_center().size(px(metrics::CONTROL_H)).child(icon(
             Icon::Plus,
             ty::BODY,
             t.tertiary,
-        )))
-        .into_any_element()
+        )));
+        if self.menu_button() {
+            let open = matches!(self.overlay, Overlay::Menu { .. });
+            let button = div()
+                .id("menu-button")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(metrics::CONTROL_H))
+                .rounded(px(metrics::RADIUS))
+                .when(open, |d| d.bg(t.fill))
+                .hover(|d| d.bg(t.fill_faint))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.note = None;
+                        this.overlay = if matches!(this.overlay, Overlay::Menu { .. }) {
+                            Overlay::None
+                        } else {
+                            Overlay::Menu { top: 0, sub: None }
+                        };
+                        cx.notify();
+                    }),
+                )
+                .child(icon(Icon::Menu, ty::BODY, t.secondary));
+            bar = bar.child(div().flex_1()).child(button);
+        }
+        bar.into_any_element()
     }
 
     fn render_status_bar(&self, window: &Window) -> AnyElement {
@@ -1082,6 +1476,15 @@ impl Render for Shell {
             }),
             Overlay::Agent(s) => Some((palette::agent(&t, &self.data, s), Place::Top)),
             Overlay::Full(s) => Some((palette::full(&t, &self.data, s), Place::Top)),
+            Overlay::Picker { kind, at } => Some((
+                match kind {
+                    Pick::Views => palette::views_picker(&t, at),
+                    Pick::SaveLayout => palette::layouts_picker(&t, &self.data, at, "", true),
+                    Pick::SwitchLayout => palette::layouts_picker(&t, &self.data, at, "", false),
+                },
+                Place::Top,
+            )),
+            Overlay::Menu { top, sub } => Some((palette::menu_popovers(&t, top, sub), Place::Free)),
             Overlay::Floating(id) => {
                 let c = ViewCtx {
                     t: &t,
@@ -1096,8 +1499,9 @@ impl Render for Shell {
             }
         };
 
+        let ctx = self.key_context();
         let root = div()
-            .key_context(self.open_palette_ctx())
+            .key_context(ctx.as_str())
             .track_focus(&self.focus)
             .size_full()
             .relative()
@@ -1105,7 +1509,7 @@ impl Render for Shell {
             .flex_col()
             .bg(t.chrome)
             .text_color(t.text)
-            .child(self.render_tab_bar())
+            .child(self.render_tab_bar(cx))
             .child(body)
             .child(self.render_status_bar(window))
             .when_some(overlay, |d, (o, place)| {
@@ -1168,9 +1572,31 @@ impl Render for Shell {
         let root = on!(root, cx, GoTab7, |this| this.go_tab(6));
         let root = on!(root, cx, GoTab8, |this| this.go_tab(7));
         let root = on!(root, cx, GoTab9, |this| this.go_tab(8));
-        let root = on!(root, cx, RenameTab, |this| this.note = Some("rename: not in the sketch".into()));
-        let root = on!(root, cx, SaveLayout, |this| this.note = Some("layouts: not in the sketch".into()));
-        let root = on!(root, cx, SwitchLayout, |this| this.note = Some("layouts: not in the sketch".into()));
+        let root = on!(root, cx, RenameTab, |this| this.tab().renaming = true);
+        let root = on!(root, cx, EndRename, |this| this.tab().renaming = false);
+        let root = on!(root, cx, GrowComposer, |this| this.toggle_grow());
+        let root = on!(root, cx, SaveLayout, |this| this.overlay = Overlay::Picker { kind: Pick::SaveLayout, at: 0 });
+        let root =
+            on!(root, cx, SwitchLayout, |this| this.overlay = Overlay::Picker { kind: Pick::SwitchLayout, at: 0 });
+        let root = on!(root, cx, ListMessage, |this| this.set_list_mode(ListMode::Message));
+        let root = on!(root, cx, ListFind, |this| this.set_list_mode(ListMode::Find("")));
+        let root = on!(root, cx, ListTake, |this| this.note =
+            Some("take over: the run hands its session to this tile".into()));
+        let root = on!(root, cx, ListCancel, |this| this.cancel_job());
+        let root = on!(root, cx, ListDiff, |this| this.show_result());
+        let root = on!(root, cx, ListApply, |this| this.apply_result());
+        let root = on!(root, cx, ListPorts, |this| this.forward_ports());
+        let root = on!(root, cx, EndListMode, |this| this.tab().list_mode = ListMode::Plain);
+        let root = root.on_action(cx.listener(|this, _: &ListTerminate, w, cx| {
+            this.note = None;
+            this.terminate_agent(w, cx);
+            cx.notify();
+        }));
+        let root = root.on_action(cx.listener(|this, _: &ListCancelAll, w, cx| {
+            this.note = None;
+            this.cancel_all(w, cx);
+            cx.notify();
+        }));
         let root = on!(root, cx, Split, |this| this.note = this.tab().split(None).map(Into::into));
         let root = on!(root, cx, SplitRight, |this| this.note = this.tab().split(Some(Axis::Row)).map(Into::into));
         let root = on!(root, cx, SplitDown, |this| this.note = this.tab().split(Some(Axis::Col)).map(Into::into));
@@ -1209,7 +1635,7 @@ impl Render for Shell {
                 tab.focus = Focus::Tile(tab.root.first_leaf());
             }
         });
-        let root = on!(root, cx, OpenView, |this| this.tab().open_view());
+        let root = on!(root, cx, OpenView, |this| this.overlay = Overlay::Picker { kind: Pick::Views, at: 0 });
         let root = on!(root, cx, Pin, |this| this.note = this.tab().pin().map(Into::into));
         let root = on!(root, cx, CyclePalette, |this| {
             this.palette_ix = (this.palette_ix + 1) % palette_names().len();
