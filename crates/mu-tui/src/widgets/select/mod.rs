@@ -6,7 +6,19 @@ mod preview;
 use crate::keymap::Keymap;
 use crate::text::line::Line;
 use crossterm::event::KeyEvent;
-pub use mu_front::select::{Hint, HintKey, Item, Mode, Row, Select, SelectResult, clean_paste};
+pub use mu_front::select::{Hint, HintKey, Item, Mode, Row, Select, SelectResult};
+
+/// A footer as text: each key as the keymap names it, then what it does.
+pub fn hint_text(h: &Hint, km: &Keymap) -> String {
+    let parts: Vec<String> =
+        h.0.iter()
+            .map(|(key, label)| match key {
+                HintKey::Text(t) => format!("{t} {label}"),
+                HintKey::Action(b) => format!("{} {label}", km.label(b)),
+            })
+            .collect();
+    parts.join(" · ")
+}
 
 pub trait SelectView {
     /// Lines (title, input, rows) fitted to `max_rows`, and the cursor (row, col).
