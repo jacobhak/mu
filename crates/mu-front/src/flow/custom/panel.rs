@@ -6,55 +6,16 @@
 //! composer (`Want::Key`) and runs the one check the panel asks for (`Action::Fetch`). Only
 //! `Action::Save` writes, and the app is what writes it.
 
+pub use crate::host::custom::{Destinations, Fetch, Probe, Saved};
+
+use crate::host::credential::KeyChoice;
+use crate::host::endpoint::{EndpointDef, KeyStatus, ModelDef};
+use crate::select::{Hint, Item};
+use mu_base::custom::{
+    self, CustomRow, DEFAULT_CONTEXT, DEFAULT_OUTPUT, EFFORT_LADDER, Rates as Cost, Reasoning, cmd_label,
+};
 use mu_common::secret::Secret;
-use mu_front::host::credential::KeyChoice;
-use mu_front::host::endpoint::{EndpointDef, KeyStatus, ModelDef};
-use mu_front::select::{Hint, Item};
-use mu_provider::auth::store::cmd_label;
-use mu_provider::model::discovery::CustomRow;
-use mu_provider::provider::custom::{self, Cost, DEFAULT_CONTEXT, DEFAULT_OUTPUT, EFFORT_LADDER, Reasoning};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-/// The files a save writes, named on the first screen.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Destinations {
-    pub providers: String,
-    pub auth: String,
-}
-
-/// What the endpoint's `/models` check reads: the endpoint, and its credential (`None` when it
-/// takes none).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Probe {
-    pub id: String,
-    pub base_url: String,
-    pub credential: Option<KeyChoice>,
-}
-
-/// What Save writes. `listed` is the listing that was read; it is cached once the definition is saved.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Saved {
-    pub id: String,
-    pub provider: EndpointDef,
-    pub entry: Option<KeyChoice>,
-    /// An existing definition is replaced rather than added.
-    pub editing: bool,
-    /// Whether the user chose how the key is taken; false leaves a stored key as it is.
-    pub key_changed: bool,
-    pub listed: Option<Vec<CustomRow>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum Fetch {
-    Listed(Vec<CustomRow>),
-    /// The credential could not be resolved: a variable is not set, a command failed.
-    Credential(String),
-    /// The endpoint refused the credential (401 or 403).
-    Rejected(String),
-    /// Anything else: unreachable, another status, or a listing mu cannot read.
-    Failed(String),
-}
 
 /// One answer to the screen on show.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +43,7 @@ pub enum Action {
 }
 
 /// What a screen asks of the user.
+#[derive(Debug, PartialEq)]
 pub enum Want {
     /// A row of `rows`: answer with `Answer::Pick`.
     Pick,
@@ -92,6 +54,7 @@ pub enum Want {
 }
 
 /// The screen on show, described for any front end to draw.
+#[derive(Debug, PartialEq)]
 pub struct View {
     pub title: String,
     pub context: String,
@@ -245,7 +208,7 @@ enum Auth {
 
 pub struct Panel {
     dests: Destinations,
-    taken: Box<dyn Fn(&str) -> bool>,
+    taken: Vec<String>,
     screen: Screen,
     id: String,
     label: String,
@@ -272,12 +235,11 @@ pub struct Panel {
 }
 
 impl Panel {
-    /// Starts on the endpoint's fields. `taken` says whether an id is in use (a definition or a
-    /// stored key).
-    pub fn new(dests: Destinations, taken: impl Fn(&str) -> bool + 'static) -> Self {
+    /// Starts on the endpoint's fields. `taken` lists the ids in use (a definition or a stored key).
+    pub fn new(dests: Destinations, taken: Vec<String>) -> Self {
         Self {
             dests,
-            taken: Box::new(taken),
+            taken,
             screen: Screen::Form,
             id: String::new(),
             label: String::new(),
@@ -300,7 +262,7 @@ impl Panel {
     /// Starts on an existing definition: the same fields, with the id fixed, the models loaded and
     /// the key the store holds (`key`) shown as it is taken. Save replaces the definition there.
     pub fn edited(dests: Destinations, id: &str, def: &EndpointDef, key: KeyStatus) -> Self {
-        let mut p = Self::new(dests, |_| false);
+        let mut p = Self::new(dests, Vec::new());
         p.editing = true;
         p.id = id.to_string();
         p.label = def.label.clone();
@@ -576,7 +538,7 @@ impl Panel {
         match field {
             Field::Id => {
                 custom::check_id(v).map_err(|e| format!("{e:#}"))?;
-                if (self.taken)(v) {
+                if self.taken.iter().any(|t| t == v) {
                     return Err(format!(
                         "`{v}` is already in use by a custom endpoint or a stored key; pick another id"
                     ));
@@ -886,8 +848,7 @@ impl Panel {
             ),
             Row::Costs => (
                 "Costs".to_string(),
-                self.cost()
-                    .map_or_else(|| "not set; the model is unpriced".to_string(), |c| crate::labels::cost_summary(&c)),
+                self.cost().map_or_else(|| "not set; the model is unpriced".to_string(), |c| custom::cost_summary(&c)),
             ),
             Row::CostInput => ("Input".to_string(), self.cost_rate_text(Field::CostInput)),
             Row::CostOutput => ("Output".to_string(), self.cost_rate_text(Field::CostOutput)),
@@ -1108,7 +1069,7 @@ impl Panel {
     fn listed_detail(&self, row: &CustomRow) -> String {
         let limits = limits_of(row);
         let Some(m) = self.models.get(&row.id) else { return limits };
-        let cost = m.cost.map(|c| format!(" · {}", crate::labels::cost_summary(&c))).unwrap_or_default();
+        let cost = m.cost.map(|c| format!(" · {}", custom::cost_summary(&c))).unwrap_or_default();
         let added = format!(
             "added: {} ctx · {} out · {}{cost}",
             m.context_window.unwrap_or(DEFAULT_CONTEXT),
@@ -1284,9 +1245,10 @@ mod tests {
     use super::*;
 
     fn panel() -> Panel {
-        Panel::new(Destinations { providers: "/p/providers.toml".into(), auth: "/p/auth.json".into() }, |id| {
-            id == "taken"
-        })
+        Panel::new(
+            Destinations { providers: "/p/providers.toml".into(), auth: "/p/auth.json".into() },
+            vec!["taken".into()],
+        )
     }
 
     /// The screen's description as text: title, context, then each row as `label  detail`.

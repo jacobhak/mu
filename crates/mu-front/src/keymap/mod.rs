@@ -14,6 +14,7 @@ use mu_base::config::MuKeys;
 use crate::keys::Key;
 
 /// One bindable action. Declared with [`binds!`], never built by hand.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Bind {
     pub ctx: &'static str,
     pub name: &'static str,

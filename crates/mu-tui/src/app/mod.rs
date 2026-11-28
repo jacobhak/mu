@@ -63,7 +63,7 @@ use mu_front::agent_view::AgentView;
 use mu_front::dialogs::Dialogs;
 #[cfg(test)]
 use mu_front::flow::web::Flow as WebFlow;
-use mu_front::flow::{Effect, FlowSlot, Held, Screen as FlowScreen, Tag as FlowTag};
+use mu_front::flow::{Effect, FlowSlot, Screen as FlowScreen, Tag as FlowTag};
 use mu_front::mcp::wizard::Wizard;
 #[cfg(test)]
 use mu_tools::context::Context;
@@ -181,29 +181,11 @@ struct Prompt {
     held_back: Vec<UserInput>,
 }
 
-/// The flows that still hold their state here; starting one replaces the last.
-enum Active {
-    /// The custom-endpoint wizard in progress.
-    Custom(Box<custom_providers::CustomFlow>),
-}
-
-impl Held for Active {
-    fn displaced(self) -> Vec<Effect> {
-        match self {
-            Active::Custom(f) => f.left(),
-        }
-    }
-
-    fn owns_screen(&self) -> bool {
-        matches!(self, Active::Custom(_))
-    }
-}
-
 /// Multi-step interactions that take over input.
 struct Flows {
     model_request_seq: u64,
     pick_deliver: bool,
-    active: FlowSlot<Active>,
+    active: FlowSlot,
     /// The `web_search` call that waits for a `/web` setup to end.
     web_waiter: Option<tokio::sync::oneshot::Sender<bool>>,
     /// Tells a late `/web` answer from another setup's.
@@ -242,25 +224,8 @@ impl Flows {
         self.active.web()
     }
 
-    fn custom(&self) -> Option<&custom_providers::CustomFlow> {
-        match self.active.held() {
-            Some(Active::Custom(f)) => Some(f),
-            _ => None,
-        }
-    }
-
-    fn custom_mut(&mut self) -> Option<&mut custom_providers::CustomFlow> {
-        match self.active.held_mut() {
-            Some(Active::Custom(f)) => Some(f),
-            _ => None,
-        }
-    }
-
-    fn end_custom(&mut self) -> Option<custom_providers::CustomFlow> {
-        match self.active.take_if(|a| matches!(a, Active::Custom(_))) {
-            Some(Active::Custom(f)) => Some(*f),
-            _ => None,
-        }
+    fn custom(&self) -> Option<&mu_front::flow::custom::Flow> {
+        self.active.custom()
     }
 }
 

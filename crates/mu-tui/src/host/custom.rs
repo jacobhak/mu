@@ -4,50 +4,15 @@
 use super::keys::entry_of;
 use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
-use crate::custom::panel::{Destinations, Fetch, Probe, Saved};
 use mu_front::host::credential::KeyChoice;
+pub use mu_front::host::custom::*;
 use mu_front::host::endpoint::{EndpointDef, KeyStatus, ModelDef, OPAQUE_FIELDS};
 use mu_provider::auth::store::{Entry, Origin, cmd_label, resolve_entry};
 use mu_provider::model::discovery::{DiscoverError, custom_commit, custom_fetch};
 use mu_provider::provider::custom::{self, AuthMode, CustomModel, CustomProvider, KeyEdit, SaveError};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::rc::Rc;
-
-pub const CUSTOM_OPEN: &str = "custom_open";
-pub const CUSTOM_GET: &str = "custom_get";
-pub const CUSTOM_ENV: &str = "custom_env";
-pub const CUSTOM_FETCH: &str = "custom_fetch";
-pub const CUSTOM_SAVE: &str = "custom_save";
-
-/// What a new endpoint's panel needs: which ids are taken, and the files a save writes.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Open {
-    /// Ids of the custom definitions.
-    pub names: Vec<String>,
-    /// Ids that hold a stored credential.
-    pub keys: Vec<String>,
-    pub dests: Destinations,
-}
-
-/// An existing endpoint, as its panel starts: `def` is `None` when there is none by that id.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Edit {
-    pub def: Option<EndpointDef>,
-    pub status: KeyStatus,
-    pub dests: Destinations,
-}
-
-/// What a Save left behind.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Outcome {
-    Saved,
-    Failed {
-        message: String,
-        /// The definition is saved though the credential is not.
-        written: bool,
-    },
-}
 
 pub(super) fn register(r: &mut Registry) {
     r.add(CUSTOM_OPEN, open);

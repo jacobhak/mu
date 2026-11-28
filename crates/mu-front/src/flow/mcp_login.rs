@@ -138,20 +138,8 @@ pub(super) fn account_reply(step: u32, name: &str, r: Result<Value, String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::{FlowSlot, Held};
+    use crate::flow::FlowSlot;
     use serde_json::json;
-
-    struct Nothing;
-
-    impl Held for Nothing {
-        fn displaced(self) -> Vec<Effect> {
-            Vec::new()
-        }
-
-        fn owns_screen(&self) -> bool {
-            false
-        }
-    }
 
     fn call(fx: &[Effect], name: &str) -> (Tag, Value) {
         fx.iter()
@@ -162,7 +150,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name} call in {fx:?}"))
     }
 
-    fn started(id: u64) -> (FlowSlot<Nothing>, Tag) {
+    fn started(id: u64) -> (FlowSlot, Tag) {
         let mut slot = FlowSlot::Idle;
         let fx = slot.begin_mcp_login(id, "srv".into());
         assert_eq!(fx[0], Effect::Lock);
@@ -249,6 +237,6 @@ mod tests {
     #[test]
     fn displacing_a_waiting_sign_in_gives_the_composer_back() {
         let (mut slot, _) = started(1);
-        assert_eq!(slot.begin(Nothing), [Effect::Unlock]);
+        assert_eq!(slot.put(FlowSlot::Idle), [Effect::Unlock]);
     }
 }

@@ -3,11 +3,8 @@
 //! slot tagged with the flow's id and step, so a reply for a flow that is gone is dropped. Starting a
 //! flow displaces the last, and the slot hands back the effects that undo what the displaced one had
 //! set up, so no caller cleans up after it.
-//!
-//! A flow that has not moved into this crate yet sits in the slot as a `Held` variant of the front
-//! end's own type.
-
 pub mod chatgpt;
+pub mod custom;
 pub mod key;
 pub mod mcp;
 pub mod mcp_login;
@@ -17,6 +14,7 @@ use crate::host::keys::KeyInfo;
 use crate::host::web::WebState;
 use crate::keymap::Keymap;
 use crate::open::OpenUrl;
+use mu_common::secret::Secret;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -94,6 +92,14 @@ pub enum Effect {
     SignIn,
     /// Clear the composer's typed text and masks, and restore what was held back while it was locked.
     Unlock,
+    /// Clear the composer's typed text and the bullets, keeping the lock.
+    Unmask,
+    /// Take the composer's text aside for the custom panel (`FlowSlot::custom_draft`).
+    TakeDraft,
+    /// Ask for the key in the masked composer; the front end says how to send it and how to go back.
+    AskKey,
+    /// The commands the host offers changed: list them again.
+    RefreshCommands,
     /// Put the text the flow took aside back in front of what the composer holds now.
     RestoreDraft(String),
     /// Start the API-key flow for this key-store id, for web search only; its end is reported with
@@ -115,33 +121,22 @@ pub enum Screen {
     /// A choice among the ways to give or keep an API key, for the provider `provider`; the answer
     /// goes to `FlowSlot::key_choice`. A dismissed picker is `KeyOption::Cancel`.
     KeyChoice { title: String, provider: String, rows: Vec<key::Row> },
+    /// A screen of the custom endpoints panel; its answers go to `FlowSlot::custom_answer`, and the key it
+    /// asks for to `custom_key`.
+    Custom(Box<custom::panel::View>),
 }
 
-/// A flow the front end still holds in its own type.
-pub trait Held {
-    /// The effects of the flow leaving, whether it was displaced or ended without a result.
-    fn displaced(self) -> Vec<Effect>;
-
-    /// Whether the flow's screen takes the place of the next picker, so opening one ends it.
-    fn owns_screen(&self) -> bool;
-}
-
-pub enum FlowSlot<H> {
+pub enum FlowSlot {
     Idle,
     Web(Box<web::Flow>),
     Chatgpt(chatgpt::Flow),
     McpLogin(mcp_login::Flow),
     Mcp(Box<mcp::Flow>),
     Key(Box<key::Flow>),
-    Held(H),
+    Custom(Box<custom::Flow>),
 }
 
-impl<H: Held> FlowSlot<H> {
-    /// Makes `next` the flow, and returns the effects of the one it displaced.
-    pub fn begin(&mut self, next: H) -> Vec<Effect> {
-        self.put(FlowSlot::Held(next))
-    }
-
+impl FlowSlot {
     /// Starts `/web` setup from the state the host read, and returns the effects of the flow it
     /// displaced. The setup shows nothing until `web_show`.
     pub fn begin_web(&mut self, id: u64, state: WebState) -> Vec<Effect> {
@@ -153,14 +148,79 @@ impl<H: Held> FlowSlot<H> {
         self.web_do(web::Flow::show)
     }
 
-    fn put(&mut self, next: FlowSlot<H>) -> Vec<Effect> {
+    fn put(&mut self, next: FlowSlot) -> Vec<Effect> {
         match std::mem::replace(self, next) {
             FlowSlot::Idle => Vec::new(),
             FlowSlot::Web(w) => w.left(),
             FlowSlot::Chatgpt(_) | FlowSlot::McpLogin(_) => vec![Effect::Unlock],
             FlowSlot::Mcp(f) => f.left(),
             FlowSlot::Key(f) => (*f).left(),
-            FlowSlot::Held(h) => h.displaced(),
+            FlowSlot::Custom(f) => (*f).left(),
+        }
+    }
+
+    /// Asks the host what a new custom endpoint's panel starts from; `id` tells its answers from another
+    /// panel's. The panel begins when the host answers, displacing the flow then.
+    pub fn start_custom(&self, id: u64) -> Vec<Effect> {
+        custom::open(id)
+    }
+
+    /// Asks the host for the endpoint `endpoint`, to edit in the panel.
+    pub fn start_custom_edit(&self, id: u64, endpoint: &str) -> Vec<Effect> {
+        custom::edit(id, endpoint)
+    }
+
+    /// The custom endpoints panel, while it runs.
+    pub fn custom(&self) -> Option<&custom::Flow> {
+        match self {
+            FlowSlot::Custom(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The composer's text, taken aside when the panel began (`Effect::TakeDraft`).
+    pub fn custom_draft(&mut self, text: String) -> Vec<Effect> {
+        self.custom_do(|f| f.draft(text))
+    }
+
+    /// The row chosen, the text typed or the back step of the panel's screen.
+    pub fn custom_answer(&mut self, a: custom::panel::Answer) -> Vec<Effect> {
+        self.custom_do(|f| f.answer(a))
+    }
+
+    /// Enter in the masked composer the panel asked for.
+    pub fn custom_key(&mut self, key: &Secret) -> Vec<Effect> {
+        self.custom_do(|f| f.key_typed(key))
+    }
+
+    /// Esc while the key is typed.
+    pub fn custom_key_cancelled(&mut self) -> Vec<Effect> {
+        self.custom_do(custom::Flow::key_cancelled)
+    }
+
+    /// Esc: the panel ends and nothing is written.
+    pub fn custom_cancel(&mut self) -> Vec<Effect> {
+        self.custom_do(custom::Flow::cancel)
+    }
+
+    fn custom_do(&mut self, f: impl FnOnce(&mut custom::Flow) -> Vec<Effect>) -> Vec<Effect> {
+        let FlowSlot::Custom(c) = self else { return Vec::new() };
+        let fx = f(c);
+        if c.ended() {
+            *self = FlowSlot::Idle;
+        }
+        fx
+    }
+
+    /// The host answered what starts the panel: it begins, and asks for the composer's text.
+    fn custom_opened(&mut self, step: u32, note: &str, r: Result<Value, String>) -> Vec<Effect> {
+        match custom::opened(step, note, r) {
+            Ok(flow) => {
+                let mut fx = self.put(FlowSlot::Custom(Box::new(flow)));
+                fx.push(Effect::TakeDraft);
+                fx
+            }
+            Err(fx) => fx,
         }
     }
 
@@ -401,11 +461,11 @@ impl<H: Held> FlowSlot<H> {
         fx
     }
 
-    /// Ends a flow that holds the screen, before a picker opens over it.
+    /// Ends the custom panel, which holds the screen, before a picker opens over it.
     pub fn yield_screen(&mut self) -> Vec<Effect> {
-        match self.take_if(H::owns_screen) {
-            Some(old) => old.displaced(),
-            None => Vec::new(),
+        match self {
+            FlowSlot::Custom(_) => self.put(FlowSlot::Idle),
+            _ => Vec::new(),
         }
     }
 
@@ -428,6 +488,13 @@ impl<H: Held> FlowSlot<H> {
                 }
                 return fx;
             }
+            if custom::ACCOUNT_STEPS.contains(&tag.step) {
+                return if custom::starts(tag.step) {
+                    self.custom_opened(tag.step, &tag.note, r)
+                } else {
+                    custom::account_reply(tag.step, &tag.note, r)
+                };
+            }
             return Vec::new();
         }
         match &*self {
@@ -436,6 +503,7 @@ impl<H: Held> FlowSlot<H> {
             FlowSlot::Mcp(_) => self.mcp_do(Some(tag.flow), |c| c.reply(tag, r)),
             FlowSlot::Key(c) if c.id == tag.flow => self.key_do(|c| c.reply(tag, r)),
             FlowSlot::Key(_) => Vec::new(),
+            FlowSlot::Custom(_) => self.custom_do(|c| c.reply(tag, r)),
             _ => self.web_do(|w| w.reply(tag, r)),
         }
     }
@@ -477,31 +545,6 @@ impl<H: Held> FlowSlot<H> {
         }
     }
 
-    pub fn held(&self) -> Option<&H> {
-        match self {
-            FlowSlot::Held(h) => Some(h),
-            _ => None,
-        }
-    }
-
-    pub fn held_mut(&mut self) -> Option<&mut H> {
-        match self {
-            FlowSlot::Held(h) => Some(h),
-            _ => None,
-        }
-    }
-
-    /// Takes the flow out when `pick` says it is the one wanted; the slot is idle after.
-    pub fn take_if(&mut self, pick: impl FnOnce(&H) -> bool) -> Option<H> {
-        match self {
-            FlowSlot::Held(h) if pick(h) => match std::mem::replace(self, FlowSlot::Idle) {
-                FlowSlot::Held(h) => Some(h),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// Puts a flow taken out back, without displacing anything.
     pub fn restore_web(&mut self, w: web::Flow) {
         *self = FlowSlot::Web(Box::new(w));
@@ -511,62 +554,61 @@ impl<H: Held> FlowSlot<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::custom::{Destinations, Open};
 
-    #[derive(Debug, PartialEq)]
-    enum Toy {
-        Plain,
-        Panel(String),
-        Waiting,
+    fn dests() -> Destinations {
+        Destinations { providers: "/p/providers.toml".into(), auth: "/p/auth.json".into() }
     }
 
-    impl Held for Toy {
-        fn displaced(self) -> Vec<Effect> {
-            match self {
-                Toy::Plain => Vec::new(),
-                Toy::Panel(draft) => vec![Effect::Screen(Screen::Close), Effect::Unlock, Effect::RestoreDraft(draft)],
-                Toy::Waiting => vec![Effect::WebSetupDone(false)],
-            }
-        }
-
-        fn owns_screen(&self) -> bool {
-            matches!(self, Toy::Panel(_))
-        }
+    /// Opens the custom panel as the host's answer would, and returns what that asks of the front end.
+    fn open_custom(slot: &mut FlowSlot, flow: u64) -> Vec<Effect> {
+        let fx = slot.start_custom(flow);
+        let [Effect::HostCall { tag, name, .. }] = fx.as_slice() else { panic!("no open call: {fx:?}") };
+        assert_eq!(*name, crate::host::custom::CUSTOM_OPEN);
+        let open = Open { names: vec!["taken".into()], keys: Vec::new(), dests: dests() };
+        slot.reply(tag.clone(), Ok(crate::host::encode(&open)))
     }
 
     #[test]
     fn beginning_a_flow_returns_what_the_displaced_one_leaves_behind() {
         let mut slot = FlowSlot::Idle;
-        assert!(slot.begin(Toy::Panel("draft".into())).is_empty(), "nothing was displaced");
-        let fx = slot.begin(Toy::Waiting);
-        assert_eq!(fx, [Effect::Screen(Screen::Close), Effect::Unlock, Effect::RestoreDraft("draft".into())]);
-        assert_eq!(slot.begin(Toy::Plain), [Effect::WebSetupDone(false)]);
-        assert!(slot.begin(Toy::Plain).is_empty());
-        assert_eq!(slot.held(), Some(&Toy::Plain));
+        assert_eq!(open_custom(&mut slot, 1), [Effect::TakeDraft], "nothing was displaced");
+        let fx = slot.custom_draft("draft".into());
+        assert_eq!(fx[0], Effect::Lock);
+        assert!(matches!(fx.last(), Some(Effect::Screen(Screen::Custom(_)))), "{fx:?}");
+        assert!(slot.begin_web(2, WebState::default()).starts_with(&[
+            Effect::Screen(Screen::Close),
+            Effect::Unlock,
+            Effect::RestoreDraft("draft".into()),
+        ]));
+        assert_eq!(slot.put(FlowSlot::Idle), [Effect::WebSetupDone(false)]);
+        assert!(slot.put(FlowSlot::Idle).is_empty());
     }
 
     #[test]
     fn a_picker_ends_only_a_flow_that_holds_the_screen() {
         let mut slot = FlowSlot::Idle;
-        slot.begin(Toy::Waiting);
+        slot.begin_web(1, WebState::default());
         assert!(slot.yield_screen().is_empty());
-        assert_eq!(slot.held(), Some(&Toy::Waiting), "a flow without a screen stays");
-        slot.begin(Toy::Panel(String::new()));
+        assert!(slot.web().is_some(), "a flow without a screen stays");
+        open_custom(&mut slot, 2);
         assert_eq!(slot.yield_screen().len(), 3);
-        assert!(slot.held().is_none());
+        assert!(matches!(slot, FlowSlot::Idle));
     }
 
     #[test]
-    fn take_if_leaves_another_flow_alone() {
+    fn a_late_reply_for_another_panel_is_dropped() {
         let mut slot = FlowSlot::Idle;
-        slot.begin(Toy::Waiting);
-        assert_eq!(slot.take_if(|t| *t == Toy::Plain), None);
-        assert_eq!(slot.take_if(|t| *t == Toy::Waiting), Some(Toy::Waiting));
-        assert!(slot.held().is_none());
+        open_custom(&mut slot, 4);
+        slot.custom_draft(String::new());
+        let late = Tag::owned(3, custom::FETCH);
+        assert!(slot.reply(late, Ok(crate::host::encode(&custom::panel::Fetch::Failed("late".into())))).is_empty());
+        assert!(slot.custom().is_some_and(|f| f.id == 4));
     }
 
     #[test]
     fn a_web_setup_is_released_with_no_when_another_flow_starts_and_its_late_reply_is_dropped() {
-        let mut slot: FlowSlot<Toy> = FlowSlot::Idle;
+        let mut slot = FlowSlot::Idle;
         assert!(slot.begin_web(3, WebState::default()).is_empty());
         let fx = slot.web_show();
         assert!(matches!(fx.as_slice(), [Effect::Screen(Screen::WebPick { .. })]));
@@ -574,14 +616,14 @@ mod tests {
         let [Effect::HostCall { tag, .. }] = fx.as_slice() else { panic!("no save") };
         let tag = tag.clone();
         assert!(slot.web().is_some(), "the flow waits for the host");
-        assert_eq!(slot.begin(Toy::Plain), [Effect::WebSetupDone(false)]);
+        assert_eq!(slot.put(FlowSlot::Idle), [Effect::WebSetupDone(false)]);
         assert!(slot.reply(tag, Ok(Value::Null)).is_empty(), "the flow is gone");
-        assert_eq!(slot.held(), Some(&Toy::Plain));
+        assert!(matches!(slot, FlowSlot::Idle));
     }
 
     #[test]
     fn the_web_flow_ends_with_its_reply_and_can_wait_inside_another() {
-        let mut slot: FlowSlot<Toy> = FlowSlot::Idle;
+        let mut slot = FlowSlot::Idle;
         slot.begin_web(1, WebState::default());
         slot.web_show();
         let w = slot.take_web().expect("the web flow");

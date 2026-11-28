@@ -187,20 +187,8 @@ pub(super) fn account_reply(step: u32, name: &str, r: Result<Value, String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::{FlowSlot, Held};
+    use crate::flow::FlowSlot;
     use serde_json::json;
-
-    struct Nothing;
-
-    impl Held for Nothing {
-        fn displaced(self) -> Vec<Effect> {
-            Vec::new()
-        }
-
-        fn owns_screen(&self) -> bool {
-            false
-        }
-    }
 
     fn call(fx: &[Effect], name: &str) -> (Tag, Value) {
         fx.iter()
@@ -211,7 +199,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name} call in {fx:?}"))
     }
 
-    fn started(id: u64, import: bool) -> (FlowSlot<Nothing>, Tag) {
+    fn started(id: u64, import: bool) -> (FlowSlot, Tag) {
         let mut slot = FlowSlot::Idle;
         let fx = slot.begin_mcp(id, import, Path::new("/proj"));
         let (tag, args) = call(&fx, MCP_SERVERS);
@@ -236,7 +224,7 @@ mod tests {
     }
 
     /// Both questions answered: the wizard runs and shows its first step.
-    fn running(slot: &mut FlowSlot<Nothing>, tag: Tag, found: Vec<Found>) -> Vec<Effect> {
+    fn running(slot: &mut FlowSlot, tag: Tag, found: Vec<Found>) -> Vec<Effect> {
         let fx = slot.reply(tag, servers(found));
         let (tag, args) = call(&fx, MCP_ENV_SET);
         assert_eq!(args, json!(ENV_NAMES));
@@ -281,14 +269,14 @@ mod tests {
     #[test]
     fn late_replies_of_a_displaced_flow_are_dropped() {
         let (mut slot, tag) = started(1, false);
-        assert!(slot.begin(Nothing).is_empty(), "a flow that has not started leaves nothing to undo");
+        assert!(slot.put(FlowSlot::Idle).is_empty(), "a flow that has not started leaves nothing to undo");
         assert!(slot.reply(tag, servers(vec![])).is_empty());
         assert!(slot.mcp().is_none());
 
         let (mut slot, tag) = started(2, false);
         let fx = slot.reply(tag.clone(), servers(vec![]));
         let (env, _) = call(&fx, MCP_ENV_SET);
-        slot.begin(Nothing);
+        slot.put(FlowSlot::Idle);
         assert!(slot.reply(env, Ok(json!([]))).is_empty());
         assert!(slot.mcp_wizard().is_none());
 
@@ -302,7 +290,7 @@ mod tests {
     fn displacing_a_running_wizard_gives_the_composer_back() {
         let (mut slot, tag) = started(1, false);
         running(&mut slot, tag, vec![]);
-        assert_eq!(slot.begin(Nothing), [Effect::Unlock]);
+        assert_eq!(slot.put(FlowSlot::Idle), [Effect::Unlock]);
     }
 
     #[test]
@@ -369,7 +357,7 @@ mod tests {
     fn a_failed_write_or_apply_is_an_error() {
         let fx = add(Draft { level: mu_base::mcp::Level::User, name: "s".into(), entry: json!({}) });
         let (tag, _) = call(&fx, MCP_ADD);
-        let mut slot: FlowSlot<Nothing> = FlowSlot::Idle;
+        let mut slot = FlowSlot::Idle;
         assert_eq!(slot.reply(tag, Err("read-only".into())), [Effect::Error("read-only".into())]);
         let fx = apply("x".into(), true);
         let (tag, _) = call(&fx, MCP_APPLY);

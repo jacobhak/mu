@@ -447,21 +447,9 @@ pub(super) fn account_reply(step: u32, note: &str, r: Result<Value, String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::{FlowSlot, Held};
+    use crate::flow::FlowSlot;
     use crate::host::keys::SavedNotice;
     use serde_json::json;
-
-    struct Nothing;
-
-    impl Held for Nothing {
-        fn displaced(self) -> Vec<Effect> {
-            Vec::new()
-        }
-
-        fn owns_screen(&self) -> bool {
-            false
-        }
-    }
 
     fn info(id: &str, kind: TargetKind) -> KeyInfo {
         KeyInfo {
@@ -498,14 +486,14 @@ mod tests {
             .unwrap_or_else(|| panic!("no picker in {fx:?}"))
     }
 
-    fn started(t: KeyInfo) -> (FlowSlot<Nothing>, Vec<Effect>) {
+    fn started(t: KeyInfo) -> (FlowSlot, Vec<Effect>) {
         let mut slot = FlowSlot::Idle;
         let fx = slot.begin_key(1, t, None, false);
         (slot, fx)
     }
 
     /// Pastes `key` and answers the check with `check`.
-    fn typed(slot: &mut FlowSlot<Nothing>, key: &str, check: Check) -> Vec<Effect> {
+    fn typed(slot: &mut FlowSlot, key: &str, check: Check) -> Vec<Effect> {
         slot.key_choice(info("x", TargetKind::Search), KeyOption::Paste, &Keymap::defaults());
         let fx = slot.key_text(key);
         let (tag, args) = call(&fx, CHECK_KEY);
@@ -637,7 +625,7 @@ mod tests {
         slot.key_choice(info("exa", TargetKind::Search), KeyOption::Paste, &Keymap::defaults());
         let fx = slot.key_text("k");
         let (tag, _) = call(&fx, CHECK_KEY);
-        slot.begin(Nothing);
+        slot.put(FlowSlot::Idle);
         assert!(slot.reply(tag, Ok(json!("Valid"))).is_empty());
         assert!(slot.key().is_none());
     }
@@ -671,7 +659,7 @@ mod tests {
     fn a_web_setup_waits_inside_and_resumes_with_how_the_key_went() {
         use crate::host::web::WebState;
         let begin = || {
-            let mut slot: FlowSlot<Nothing> = FlowSlot::Idle;
+            let mut slot = FlowSlot::Idle;
             slot.begin_web(5, WebState::default());
             slot.web_show();
             let fx = slot.begin_key(1, info("exa", TargetKind::Search), Some(false), true);
@@ -693,7 +681,11 @@ mod tests {
         assert!(fx.len() > 1, "the setup moves on: {fx:?}");
 
         let mut slot = begin();
-        assert_eq!(slot.begin(Nothing), [Effect::WebSetupDone(false)], "displacing the key flow releases the setup");
+        assert_eq!(
+            slot.put(FlowSlot::Idle),
+            [Effect::WebSetupDone(false)],
+            "displacing the key flow releases the setup"
+        );
     }
 
     #[test]
@@ -715,7 +707,7 @@ mod tests {
 
     #[test]
     fn choosing_chat_use_with_no_key_pending_updates_the_stored_one() {
-        let mut slot: FlowSlot<Nothing> = FlowSlot::Idle;
+        let mut slot = FlowSlot::Idle;
         let mut t = info("openai", TargetKind::Provider);
         t.asks_chat = true;
         let fx = slot.key_choice(t, KeyOption::Chat(true), &Keymap::defaults());

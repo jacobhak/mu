@@ -9,13 +9,14 @@ use crate::keymap::{self, Bind, Keymap};
 use crate::keys::{Key, KeyCode, Mods};
 use mu_base::events::PreviewKind;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub label: String,
     pub detail: String,
 }
 
 /// The key half of a footer entry: literal text, or an action the UI names by its own keymap.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HintKey {
     Text(String),
     Action(&'static Bind),
@@ -23,7 +24,7 @@ pub enum HintKey {
 
 /// A footer naming keys: each key with what it does, in order. The UI writes it as
 /// `key label · key label`, resolving actions through its keymap.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hint(pub Vec<(HintKey, String)>);
 
 impl Hint {

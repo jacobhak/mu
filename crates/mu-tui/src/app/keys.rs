@@ -382,12 +382,6 @@ impl App {
         self.restore_queued(held);
     }
 
-    /// Makes `next` the flow that owns input, and carries out what the one it displaced leaves behind.
-    pub(super) fn begin_flow(&mut self, next: Active) {
-        let fx = self.flows.active.begin(next);
-        self.run_effects(fx);
-    }
-
     pub(super) fn run_effects(&mut self, fx: Vec<Effect>) {
         for e in fx {
             match e {
@@ -397,6 +391,17 @@ impl App {
                     }
                 }
                 Effect::Unlock => self.unlock_composer(),
+                Effect::Unmask => {
+                    self.prompt.composer.take_secret();
+                    self.prompt.composer.set_masked(false);
+                }
+                Effect::TakeDraft => self.custom_take_draft(),
+                Effect::AskKey => self.custom_ask_key(),
+                Effect::RefreshCommands => self.refresh_commands(),
+                Effect::Screen(FlowScreen::Custom(view)) => {
+                    self.prompt.composer.set_masked(false);
+                    self.open_overlay(Overlay::Custom { sel: super::custom_providers::select_of(*view) });
+                }
                 Effect::Mask => self.prompt.composer.set_masked(true),
                 Effect::Screen(FlowScreen::KeyChoice { title, provider, rows }) => {
                     let rows =
