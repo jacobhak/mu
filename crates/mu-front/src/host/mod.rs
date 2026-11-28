@@ -19,6 +19,7 @@ pub mod cwd;
 pub mod endpoint;
 pub mod files;
 pub mod gateway_login;
+pub mod keys;
 pub mod mcp;
 pub mod mcp_login;
 pub mod memory;

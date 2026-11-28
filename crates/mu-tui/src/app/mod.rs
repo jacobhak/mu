@@ -37,7 +37,6 @@ mod web;
 use self::agent::{Agent, error_lines, notice_lines};
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
-use self::keys::KeyFlow;
 use self::schedule::Schedule;
 #[cfg(test)]
 use self::services::Services;
@@ -62,6 +61,7 @@ use mu_base::text::truncate_text as trunc;
 use mu_common::paths;
 use mu_front::agent_view::AgentView;
 use mu_front::dialogs::Dialogs;
+#[cfg(test)]
 use mu_front::flow::web::Flow as WebFlow;
 use mu_front::flow::{Effect, FlowSlot, Held, Screen as FlowScreen, Tag as FlowTag};
 use mu_front::mcp::wizard::Wizard;
@@ -183,9 +183,6 @@ struct Prompt {
 
 /// The flows that still hold their state here; starting one replaces the last.
 enum Active {
-    /// An API-key flow in progress; while it types, the composer takes its text. A `/web` wizard
-    /// that asked for the key waits inside it.
-    Key(Box<KeyFlow>),
     /// The custom-endpoint wizard in progress.
     Custom(Box<custom_providers::CustomFlow>),
 }
@@ -193,7 +190,6 @@ enum Active {
 impl Held for Active {
     fn displaced(self) -> Vec<Effect> {
         match self {
-            Active::Key(f) => f.web.map_or_else(Vec::new, WebFlow::left),
             Active::Custom(f) => f.left(),
         }
     }
@@ -229,18 +225,8 @@ impl Flows {
         self.active.mcp_wizard()
     }
 
-    fn key(&self) -> Option<&KeyFlow> {
-        match self.active.held() {
-            Some(Active::Key(f)) => Some(f),
-            _ => None,
-        }
-    }
-
-    fn key_mut(&mut self) -> Option<&mut KeyFlow> {
-        match self.active.held_mut() {
-            Some(Active::Key(f)) => Some(f),
-            _ => None,
-        }
+    fn key(&self) -> Option<&mu_front::flow::key::Flow> {
+        self.active.key()
     }
 
     fn chatgpt(&self) -> Option<&mu_front::flow::chatgpt::Flow> {
@@ -266,19 +252,6 @@ impl Flows {
     fn custom_mut(&mut self) -> Option<&mut custom_providers::CustomFlow> {
         match self.active.held_mut() {
             Some(Active::Custom(f)) => Some(f),
-            _ => None,
-        }
-    }
-
-    /// Ends the key flow; the `/web` wizard that was waiting on it becomes active again.
-    fn end_key(&mut self) -> Option<KeyFlow> {
-        match self.active.take_if(|a| matches!(a, Active::Key(_))) {
-            Some(Active::Key(mut f)) => {
-                if let Some(w) = f.web.take() {
-                    self.active.restore_web(w);
-                }
-                Some(*f)
-            }
             _ => None,
         }
     }

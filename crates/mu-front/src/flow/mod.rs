@@ -8,10 +8,12 @@
 //! end's own type.
 
 pub mod chatgpt;
+pub mod key;
 pub mod mcp;
 pub mod mcp_login;
 pub mod web;
 
+use crate::host::keys::KeyInfo;
 use crate::host::web::WebState;
 use crate::keymap::Keymap;
 use crate::open::OpenUrl;
@@ -75,6 +77,8 @@ pub enum Effect {
     Lock,
     /// Keep what is typed out of the history and the prediction; the lines still go to the flow.
     Private,
+    /// Draw the composer's text as bullets; the lines still go to the flow.
+    Mask,
     /// Ask for a line of text; the front end says how to cancel.
     Prompt(String),
     /// Open a link in the browser when `url` allows it, and say `refused` when it does not.
@@ -108,6 +112,9 @@ pub enum Screen {
     WebPick { title: String, context: String, items: Vec<web::wizard::PickItem> },
     /// A choice among rows; the answer goes to `FlowSlot::mcp_pick`.
     McpPick { title: String, items: Vec<crate::mcp::wizard::PickItem> },
+    /// A choice among the ways to give or keep an API key, for the provider `provider`; the answer
+    /// goes to `FlowSlot::key_choice`. A dismissed picker is `KeyOption::Cancel`.
+    KeyChoice { title: String, provider: String, rows: Vec<key::Row> },
 }
 
 /// A flow the front end still holds in its own type.
@@ -125,6 +132,7 @@ pub enum FlowSlot<H> {
     Chatgpt(chatgpt::Flow),
     McpLogin(mcp_login::Flow),
     Mcp(Box<mcp::Flow>),
+    Key(Box<key::Flow>),
     Held(H),
 }
 
@@ -151,7 +159,82 @@ impl<H: Held> FlowSlot<H> {
             FlowSlot::Web(w) => w.left(),
             FlowSlot::Chatgpt(_) | FlowSlot::McpLogin(_) => vec![Effect::Unlock],
             FlowSlot::Mcp(f) => f.left(),
+            FlowSlot::Key(f) => (*f).left(),
             FlowSlot::Held(h) => h.displaced(),
+        }
+    }
+
+    /// Starts the API-key flow for `target`: what the displaced flow leaves, then where to get a key and
+    /// the ways to give one. `web` takes the waiting `/web` setup into the flow, to resume when it ends.
+    pub fn begin_key(&mut self, id: u64, target: KeyInfo, chat: Option<bool>, web: bool) -> Vec<Effect> {
+        let web = if web { self.take_web() } else { None };
+        let flow = key::Flow::new(id, target, chat, web);
+        let mut fx = self.put(FlowSlot::Idle);
+        fx.extend(flow.start());
+        *self = FlowSlot::Key(Box::new(flow));
+        fx
+    }
+
+    pub fn key(&self) -> Option<&key::Flow> {
+        match self {
+            FlowSlot::Key(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// What the picker chose. `target` is what the host says the picker was for; the flow's own is used
+    /// while it runs.
+    pub fn key_choice(&mut self, target: KeyInfo, choice: key::KeyOption, keys: &Keymap) -> Vec<Effect> {
+        if self.key().is_some() {
+            return self.key_do(|f| f.choice(choice, keys));
+        }
+        match choice {
+            key::KeyOption::Chat(on) => key::set_chat(&target, on),
+            key::KeyOption::Cancel | key::KeyOption::SaveAnyway => vec![Effect::Notice("cancelled".into())],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Enter in the masked or command input.
+    pub fn key_text(&mut self, text: &str) -> Vec<Effect> {
+        self.key_do(|f| f.text(text))
+    }
+
+    /// Esc while the key is typed, or a picker's Cancel.
+    pub fn key_cancel(&mut self) -> Vec<Effect> {
+        if self.key().is_none() {
+            return vec![Effect::Notice("cancelled".into())];
+        }
+        self.key_do(key::Flow::cancel)
+    }
+
+    /// Ends the flow when its picker is gone: `picker_open` is whether a picker it showed is still shown
+    /// or waits in the queue. A flow that is typing or checking stays.
+    pub fn key_sync(&mut self, picker_open: bool) -> Vec<Effect> {
+        self.key_do(|f| {
+            f.sync(picker_open);
+            Vec::new()
+        })
+    }
+
+    fn key_do(&mut self, f: impl FnOnce(&mut key::Flow) -> Vec<Effect>) -> Vec<Effect> {
+        let FlowSlot::Key(c) = self else { return Vec::new() };
+        let mut fx = f(c);
+        if c.ended() {
+            fx.extend(self.end_key());
+        }
+        fx
+    }
+
+    /// The key flow ended: the setup that waited in it is the flow again, and hears how it went unless a
+    /// save is still out.
+    fn end_key(&mut self) -> Vec<Effect> {
+        let FlowSlot::Key(mut c) = std::mem::replace(self, FlowSlot::Idle) else { return Vec::new() };
+        let Some(w) = c.web.take() else { return Vec::new() };
+        self.restore_web(w);
+        match c.resume {
+            Some(saved) => self.web_key_done(saved),
+            None => Vec::new(),
         }
     }
 
@@ -338,12 +421,21 @@ impl<H: Held> FlowSlot<H> {
             if mcp::ACCOUNT_STEPS.contains(&tag.step) {
                 return mcp::account_reply(tag.step, &tag.note, r);
             }
+            if key::ACCOUNT_STEPS.contains(&tag.step) {
+                let (mut fx, resume) = key::account_reply(tag.step, &tag.note, r);
+                if let Some(saved) = resume {
+                    fx.extend(self.web_key_done(saved));
+                }
+                return fx;
+            }
             return Vec::new();
         }
         match &*self {
             FlowSlot::Chatgpt(_) => self.chatgpt_do(Some(tag.flow), |c| c.reply(tag, r)),
             FlowSlot::McpLogin(_) => self.mcp_login_do(Some(tag.flow), |c| c.reply(tag, r)),
             FlowSlot::Mcp(_) => self.mcp_do(Some(tag.flow), |c| c.reply(tag, r)),
+            FlowSlot::Key(c) if c.id == tag.flow => self.key_do(|c| c.reply(tag, r)),
+            FlowSlot::Key(_) => Vec::new(),
             _ => self.web_do(|w| w.reply(tag, r)),
         }
     }

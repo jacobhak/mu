@@ -38,29 +38,7 @@ pub enum LoginTarget {
     Gateway(Option<String>),
 }
 
-/// What the user does next in the API-key picker.
-#[derive(Clone, Debug, PartialEq)]
-pub enum KeyOption {
-    /// Type or paste the key (masked).
-    Paste,
-    /// Use `$NAME`, the variable the user already has set.
-    Env(String),
-    /// Type a `!command` that prints the key.
-    Command,
-    /// Validation could not reach the provider: keep the key anyway.
-    SaveAnyway,
-    /// Whether the provider's chat models use this key.
-    Chat(bool),
-    /// Start the key flow over for a provider that already has a key.
-    Replace,
-    /// Sign in with ChatGPT again (the ChatGPT menu).
-    SignIn,
-    /// Sign out of ChatGPT and revoke the sign-in (the ChatGPT menu).
-    SignOut,
-    /// Forget the ChatGPT registration and sign in again, possibly as another account (the ChatGPT menu).
-    Forget,
-    Cancel,
-}
+pub use mu_front::flow::key::KeyOption;
 
 /// A row of the `/mcp` server list.
 #[derive(Clone, Debug, PartialEq)]

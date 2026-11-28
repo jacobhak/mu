@@ -98,6 +98,11 @@ impl<T: Dialog> Dialogs<T> {
         self.parked.iter()
     }
 
+    /// Whether a dialog `is` the one on screen or waits in the queue.
+    pub fn holds(&self, is: impl Fn(&T) -> bool) -> bool {
+        self.shown.as_ref().is_some_and(&is) || self.parked.iter().any(is)
+    }
+
     pub fn parked_len(&self) -> usize {
         self.parked.len()
     }
@@ -184,6 +189,20 @@ mod tests {
         d.shown = None;
         d.open_next();
         assert_eq!(pick(&d.shown), Some(4));
+    }
+
+    #[test]
+    fn holds_finds_a_dialog_on_screen_or_queued() {
+        let mut d = Dialogs::default();
+        let is_pick = |o: &D| matches!(o, D::Pick(_));
+        assert!(!d.holds(is_pick));
+        d.open(D::Pick(1));
+        assert!(d.holds(is_pick));
+        let (tx, _rx) = oneshot::channel();
+        d.shown = Some(D::Ask(tx));
+        assert!(!d.holds(is_pick));
+        d.open(D::Pick(2));
+        assert!(d.holds(is_pick), "queued behind the ask");
     }
 
     #[test]

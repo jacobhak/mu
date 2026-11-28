@@ -129,7 +129,7 @@ fn screen(app: &App) -> String {
 }
 
 fn exa() -> KeyInfo {
-    KeyInfo::builtin("exa").unwrap()
+    crate::host::keys::builtin_info("exa").unwrap()
 }
 
 async fn pump(app: &mut App, ui: &mut UnboundedReceiver<UiMsg>) {
@@ -181,7 +181,7 @@ fn a_typed_key_is_in_the_check_and_save_arguments_and_nowhere_else() {
         let shown = transcript_text(&app);
         assert!(!shown.contains("PINNED"), "{shown}");
         assert!(!screen(&app).contains("PINNED"));
-        assert!(app.flows.key().is_none_or(|f| f.pending.is_none()), "no copy is held once the flow is done");
+        assert!(app.flows.key().is_none_or(|f| !f.has_pending()), "no copy is held once the flow is done");
         assert!(!hist.exists(), "nothing typed is written to history");
     }
 }
@@ -277,7 +277,7 @@ fn starting_a_flow_releases_a_waiting_web_setup_with_false() {
     app.on_web_pick(Some(2));
     app.on_web_pick(Some(1));
     app.on_web_pick(Some(3));
-    assert!(app.flows.key().is_some_and(|f| f.web.is_some()), "the setup waits inside the key flow");
+    assert!(app.flows.key().is_some_and(|f| f.holds_web()), "the setup waits inside the key flow");
     assert!(waiting.try_recv().is_err());
     in_local(async { app.start_chatgpt() });
     assert_eq!(waiting.try_recv(), Ok(false), "a flow that displaces the key flow releases it too");

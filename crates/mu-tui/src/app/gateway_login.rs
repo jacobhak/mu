@@ -107,7 +107,13 @@ mod tests {
         fn call(&self, name: &str, args: Value) -> Answer {
             self.calls.borrow_mut().push((name.to_string(), args));
             Answer::Ready(match name {
-                "key_rows" => Ok(json!({"stored": [], "env_set": [], "chatgpt": null, "customs": [], "error": null})),
+                "key_rows" => Ok(json!({
+                    "rows": [{
+                        "id": "anthropic", "label": "Anthropic", "kind": "Provider", "env_hint": "ANTHROPIC_API_KEY",
+                        "stored": false, "env_set": false, "routes_chat": false
+                    }],
+                    "chatgpt": null, "customs": [], "error": null
+                })),
                 host::GATEWAY_LOGINS => Ok(json!([
                     {"id": "anthropic", "label": "Claude Pro/Max (omp)"},
                     {"id": null, "label": "Another provider (omp)"}

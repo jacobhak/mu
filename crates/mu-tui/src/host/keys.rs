@@ -4,136 +4,55 @@
 use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
 use mu_front::host::credential::KeyChoice;
+pub use mu_front::host::keys::{
+    CHECK_KEY, ChatgptLabel, CustomRow, KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo, KeyRow, LOGOUT_LIST, LogoutList,
+    LogoutRow, REMOVE_KEY, SAVE_KEY, SET_CHAT, SavedNotice, TargetKind,
+};
 use mu_provider::auth::chatgpt::{Account, PROVIDER_ID};
 use mu_provider::auth::check;
 use mu_provider::auth::store::{Entry, Store};
-use mu_provider::provider::custom::{AuthMode, KeyState};
+use mu_provider::provider::custom::AuthMode;
 use mu_provider::provider::providers::{self, KeyTarget, SEARCH_KEYS};
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-pub const KEY_ROWS: &str = "key_rows";
-pub const KEY_TARGET: &str = "key_target";
-pub const CHECK_KEY: &str = "check_key";
-pub const SAVE_KEY: &str = "save_key";
-pub const SET_CHAT: &str = "set_chat";
-pub const REMOVE_KEY: &str = "remove_key";
-pub const LOGOUT_LIST: &str = "logout_list";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TargetKind {
-    /// A chat provider.
-    Provider,
-    /// A search-only service.
-    Search,
-    /// A custom endpoint.
-    Custom,
-}
-
 /// What the UI needs of a `KeyTarget`: the target itself holds `'static` definitions and cannot
 /// cross the wire, so the host resolves it by id and sends this.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct KeyInfo {
-    pub id: String,
-    pub label: String,
-    pub env_hint: String,
-    /// Empty for a custom endpoint.
-    pub key_url: String,
-    pub kind: TargetKind,
-    /// A custom endpoint that takes no key at all.
-    pub keyless: bool,
-    /// anthropic and openai: the key can serve chat or only web search, so the user must say which.
-    pub asks_chat: bool,
-    /// `env_hint` is set to a value other than blanks on the host.
-    pub env_set: bool,
-    /// Whether the stored key's chat models use it; `None` when no key is stored.
-    pub stored_chat: Option<bool>,
-    /// The custom-endpoint file on the host, named when a keyless endpoint is asked for a key.
-    pub providers_path: PathBuf,
-}
-
-impl KeyInfo {
-    fn of(t: &KeyTarget, env_set: bool, stored_chat: Option<bool>, providers_path: PathBuf) -> Self {
-        Self {
-            id: t.id().into(),
-            label: t.label().into(),
-            env_hint: t.env_hint().into(),
-            key_url: t.key_url().into(),
-            kind: match t {
-                KeyTarget::Provider(_) => TargetKind::Provider,
-                KeyTarget::Search(_) => TargetKind::Search,
-                KeyTarget::Custom(_) => TargetKind::Custom,
-            },
-            keyless: t.is_keyless(),
-            asks_chat: t.asks_chat(),
-            env_set,
-            stored_chat,
-            providers_path,
-        }
-    }
-
-    /// A built-in target as a fixture: nothing stored, the environment as it is.
-    #[cfg(test)]
-    pub(crate) fn builtin(id: &str) -> Option<Self> {
-        let t = KeyTarget::builtin(id)?;
-        let set = env_is_set(t.env_hint());
-        Some(Self::of(&t, set, None, PathBuf::new()))
+fn key_info(t: &KeyTarget, env_set: bool, stored_chat: Option<bool>, providers_path: PathBuf) -> KeyInfo {
+    KeyInfo {
+        id: t.id().into(),
+        label: t.label().into(),
+        env_hint: t.env_hint().into(),
+        key_url: t.key_url().into(),
+        kind: match t {
+            KeyTarget::Provider(_) => TargetKind::Provider,
+            KeyTarget::Search(_) => TargetKind::Search,
+            KeyTarget::Custom(_) => TargetKind::Custom,
+        },
+        keyless: t.is_keyless(),
+        asks_chat: t.asks_chat(),
+        env_set,
+        stored_chat,
+        providers_path,
+        saved: match t {
+            KeyTarget::Provider(d) => {
+                Some(SavedNotice { chat: providers::saved_notice(d, true), gateway: providers::saved_notice(d, false) })
+            }
+            _ => None,
+        },
     }
 }
 
-/// A custom endpoint's row of the key list.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CustomRow {
-    pub id: String,
-    pub label: String,
-    /// Takes no key (`auth = "none"`).
-    pub keyless: bool,
-    pub state: KeyState,
+/// A built-in target as a fixture: nothing stored, the environment as it is.
+#[cfg(test)]
+pub(crate) fn builtin_info(id: &str) -> Option<KeyInfo> {
+    let t = KeyTarget::builtin(id)?;
+    let set = env_is_set(t.env_hint());
+    Some(key_info(&t, set, None, PathBuf::new()))
 }
 
-/// The ChatGPT sign-in as a row shows it. The account's tokens never leave the host.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ChatgptLabel {
-    pub signed_in: bool,
-    /// The grant includes plan usage.
-    pub plan_usage: bool,
-    /// The email, or the account's subject when there is none.
-    pub label: String,
-    pub added: String,
-}
-
-impl ChatgptLabel {
-    fn of(a: &Account) -> Self {
-        Self { signed_in: a.signed_in(), plan_usage: a.plan_usage(), label: a.label(), added: a.added.clone() }
-    }
-}
-
-/// What the `/login` key rows show.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct KeyFacts {
-    /// The stored keys: provider id and whether its chat models use it.
-    pub stored: Vec<(String, bool)>,
-    /// The key variables (`ANTHROPIC_API_KEY`, …) that are set on the host.
-    pub env_set: Vec<String>,
-    pub chatgpt: Option<ChatgptLabel>,
-    pub customs: Vec<CustomRow>,
-    /// `providers.toml` did not read: the custom endpoints are missing from the list.
-    pub error: Option<String>,
-}
-
-/// A stored key `/logout` can remove.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LogoutRow {
-    /// The provider id; the ChatGPT sign-in is `openai-chatgpt`.
-    pub id: String,
-    pub label: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct LogoutList {
-    pub rows: Vec<LogoutRow>,
-    pub error: Option<String>,
+fn chatgpt_label(a: &Account) -> ChatgptLabel {
+    ChatgptLabel { signed_in: a.signed_in(), plan_usage: a.plan_usage(), label: a.label(), added: a.added.clone() }
 }
 
 pub(super) fn register(r: &mut Registry) {
@@ -158,16 +77,23 @@ fn key_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             Err(e) => (Default::default(), Some(format!("{e:#}"))),
         };
         let store = l.providers.store();
-        let env_set = providers::api_key_defs()
-            .map(|d| d.env_hint)
-            .chain(SEARCH_KEYS.iter().map(|d| d.env_hint))
-            .filter(|n| env_is_set(n))
-            .map(String::from)
+        let stored = store.list();
+        let row = |id: &str, label: &str, kind: TargetKind, env_hint: &str| KeyRow {
+            id: id.into(),
+            label: label.into(),
+            kind,
+            env_hint: env_hint.into(),
+            stored: stored.iter().any(|(p, _)| p == id),
+            env_set: env_is_set(env_hint),
+            routes_chat: stored.iter().any(|(p, e)| p == id && e.routes_chat()),
+        };
+        let rows = providers::api_key_defs()
+            .map(|d| row(d.id, d.label, TargetKind::Provider, d.env_hint))
+            .chain(SEARCH_KEYS.iter().map(|d| row(d.id, d.label, TargetKind::Search, d.env_hint)))
             .collect();
         Ok(KeyFacts {
-            stored: store.list().into_iter().map(|(p, e)| (p, e.routes_chat())).collect(),
-            env_set,
-            chatgpt: store.chatgpt_account().as_ref().map(ChatgptLabel::of),
+            rows,
+            chatgpt: store.chatgpt_account().as_ref().map(chatgpt_label),
             customs: customs
                 .values()
                 .map(|c| CustomRow {
@@ -189,7 +115,7 @@ fn key_target(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         Ok(found.map(|t| {
             let stored_chat = l.providers.store().get(t.id()).map(|e| e.routes_chat());
             let path = l.providers.custom_registry().path().to_path_buf();
-            KeyInfo::of(&t, env_is_set(t.env_hint()), stored_chat, path)
+            key_info(&t, env_is_set(t.env_hint()), stored_chat, path)
         }))
     })
 }
@@ -275,6 +201,7 @@ mod tests {
     use super::*;
     use crate::custom::panel::{Destinations, Fetch};
     use crate::host::custom::{Edit, Open, Outcome};
+    use mu_base::custom::KeyState;
     use mu_front::host::endpoint::{EndpointDef, KeyStatus, ModelDef};
     use mu_provider::auth::check::Check;
     use serde_json::Value;
@@ -302,12 +229,19 @@ mod tests {
     #[test]
     fn no_reply_type_has_a_field_that_can_hold_a_key() {
         let replies: Vec<(&str, Value)> = vec![
-            ("KeyInfo", serde_json::to_value(KeyInfo::builtin("openai").unwrap()).unwrap()),
+            ("KeyInfo", serde_json::to_value(builtin_info("openai").unwrap()).unwrap()),
             (
                 "KeyFacts",
                 serde_json::to_value(KeyFacts {
-                    stored: vec![("anthropic".into(), true)],
-                    env_set: vec!["EXA_API_KEY".into()],
+                    rows: vec![KeyRow {
+                        id: "anthropic".into(),
+                        label: "Anthropic".into(),
+                        kind: TargetKind::Provider,
+                        env_hint: "ANTHROPIC_API_KEY".into(),
+                        stored: true,
+                        env_set: true,
+                        routes_chat: true,
+                    }],
                     chatgpt: Some(ChatgptLabel {
                         signed_in: true,
                         plan_usage: true,
@@ -371,14 +305,21 @@ mod tests {
 
     #[test]
     fn the_replies_survive_the_wire() {
-        let info = KeyInfo::builtin("openai").unwrap();
+        let info = builtin_info("openai").unwrap();
         let back: KeyInfo = serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
         assert_eq!(back, info);
         assert_eq!((back.kind, back.asks_chat, back.keyless), (TargetKind::Provider, true, false));
 
         let facts = KeyFacts {
-            stored: vec![("anthropic".into(), false)],
-            env_set: vec!["EXA_API_KEY".into()],
+            rows: vec![KeyRow {
+                id: "exa".into(),
+                label: "Exa".into(),
+                kind: TargetKind::Search,
+                env_hint: "EXA_API_KEY".into(),
+                stored: false,
+                env_set: true,
+                routes_chat: false,
+            }],
             chatgpt: None,
             customs: vec![CustomRow {
                 id: "lab".into(),

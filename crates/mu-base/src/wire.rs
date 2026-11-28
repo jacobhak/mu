@@ -23,8 +23,9 @@ use tokio::sync::{mpsc, oneshot};
 /// the `remote_action` host call; 8: the `new_agent` host call, and `targets` in the live sessions;
 /// 9: a key travels as a write-only `KeyChoice` in the arguments of `check_key`, `save_key` and the
 /// custom-endpoint probe and save; 10: `custom_get` answers an `EndpointDef` and a `KeyStatus`, and
-/// `custom_save` takes an `EndpointDef`).
-pub const WIRE: u32 = 10;
+/// `custom_save` takes an `EndpointDef`; 11: `key_rows` answers the rows of the key list, and a
+/// `key_target` carries the notices shown after a key is saved).
+pub const WIRE: u32 = 11;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]

@@ -45,7 +45,7 @@ impl App {
         }
     }
 
-    fn on_flow_reply(&mut self, tag: FlowTag, r: Result<serde_json::Value, String>) {
+    pub(super) fn on_flow_reply(&mut self, tag: FlowTag, r: Result<serde_json::Value, String>) {
         let fx = self.flows.active.reply(tag, r);
         self.run_effects(fx);
     }

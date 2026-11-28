@@ -6,7 +6,7 @@
 use super::*;
 use crate::chat::composer::Action;
 use crate::host::gateway_login::LoginRow;
-use crate::host::keys::{KeyFacts, KeyInfo, LogoutList, TargetKind};
+use crate::host::keys::{KeyFacts, KeyInfo, KeyRow, LogoutList, TargetKind};
 use crate::keymap::{self, KeymapExt as _};
 use crate::term::clipboard;
 use crate::term::input::key_of;
@@ -14,41 +14,13 @@ use crate::widgets::overlay::{KeyOption, LoginTarget, McpPick};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use mu_front::host::credential::KeyChoice;
+use mu_front::flow::key as keyflow;
 use mu_provider::auth::chatgpt::PROVIDER_ID;
-use mu_provider::auth::check::Check;
-use mu_provider::provider::providers::{self, SEARCH_KEYS};
-
-/// What the composer holds while a key flow waits for text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Typing {
-    /// A key, drawn as bullets.
-    Key,
-    /// A `!command` that prints the key, drawn as typed (no history, no prediction).
-    Command,
-}
 
 /// What a key flow resumes when it ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KeyThen {
     WebWizard,
-}
-
-/// An API-key flow from `/login` to the saved entry.
-pub(super) struct KeyFlow {
-    /// Tells a late check result from the current flow's.
-    pub(super) id: u64,
-    pub(super) target: KeyInfo,
-    /// Whether the provider's chat models use the key, when already decided (anthropic and openai ask).
-    pub(super) chat: Option<bool>,
-    pub(super) then: Option<KeyThen>,
-    /// The `/web` wizard that asked for this key; it is active again when the flow ends.
-    pub(super) web: Option<WebFlow>,
-    pub(super) typing: Option<Typing>,
-    /// The key a check could not confirm, waiting for "save anyway"; a typed key is zeroized when dropped.
-    pub(super) pending: Option<KeyChoice>,
-    /// A check is in flight.
-    pub(super) checking: bool,
 }
 
 /// The status of a provider's key in `/login`.
@@ -62,41 +34,22 @@ fn key_status(stored: bool, env_set: bool, env_name: &str) -> String {
     }
 }
 
-/// The API-key rows of `/login`: the chat providers, then the search services, with the target each opens.
-fn api_key_items(
-    stored: impl Fn(&str) -> bool,
-    env_set: impl Fn(&str) -> bool,
-    routes_chat: impl Fn(&str) -> bool,
-) -> Vec<(Item, LoginTarget)> {
-    let providers = providers::api_key_defs().map(|d| {
-        let mut detail = key_status(stored(d.id), env_set(d.env_hint), d.env_hint);
-        if stored(d.id) {
-            detail.push_str(if routes_chat(d.id) { " · chat" } else { " · not for chat" });
-        }
-        (Item { label: format!("API key: {}", d.label), detail }, LoginTarget::ApiKey(d.id.into()))
-    });
-    let search = SEARCH_KEYS.iter().map(|d| {
-        let detail = key_status(stored(d.id), env_set(d.env_hint), d.env_hint);
-        (Item { label: format!("API key: {} (web search)", d.label), detail }, LoginTarget::ApiKey(d.id.into()))
-    });
-    providers.chain(search).collect()
-}
-
-/// The two answers to "does chat use this key?"; `current` marks the stored choice.
-fn chat_rows(target: &KeyInfo, current: Option<bool>) -> Vec<(Item, KeyOption)> {
-    let id = &target.id;
-    let row = |label: String, detail: &str, on: bool| {
-        let item = Item { label, detail: if current == Some(on) { "current".into() } else { detail.into() } };
-        (item, KeyOption::Chat(on))
-    };
-    vec![
-        row(format!("Yes: {id}/* chat models use this key"), "billed per token instead of your gateway login", true),
-        row(
-            "No: web search and other chosen uses only".into(),
-            &format!("{id}/* chat keeps going through the gateway"),
-            false,
-        ),
-    ]
+/// The API-key rows of `/login` as the host listed them (the chat providers, then the search services),
+/// with the target each opens.
+fn api_key_items(rows: &[KeyRow]) -> Vec<(Item, LoginTarget)> {
+    rows.iter()
+        .map(|r| {
+            let mut detail = key_status(r.stored, r.env_set, &r.env_hint);
+            let label = match r.kind {
+                TargetKind::Search => format!("API key: {} (web search)", r.label),
+                _ => format!("API key: {}", r.label),
+            };
+            if r.kind == TargetKind::Provider && r.stored {
+                detail.push_str(if r.routes_chat { " · chat" } else { " · not for chat" });
+            }
+            (Item { label, detail }, LoginTarget::ApiKey(r.id.clone()))
+        })
+        .collect()
 }
 
 /// How long a listing of agents offered for completion is reused before the next `/agents ` or `/remote ` asks again.
@@ -413,31 +366,9 @@ impl App {
 
     /// Enter in the masked or command input: the text becomes an entry and is checked.
     fn finish_typing(&mut self) {
-        let Some(f) = self.flows.key() else { return };
-        let (target, typing) = (f.target.clone(), f.typing);
         let typed = self.prompt.composer.secret_text();
-        let text = typed.expose().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        let choice = match typing {
-            Some(Typing::Command) => KeyChoice::command(&text),
-            _ => Ok(KeyChoice::literal(&text)),
-        };
-        match choice {
-            Ok(choice) => {
-                self.end_typing();
-                self.check_key(target, choice);
-            }
-            Err(e) => self.error(&e),
-        }
-    }
-
-    /// Clears the typed text, gives the composer its normal behaviour back, and restores what was
-    /// held back while the text was typed.
-    fn end_typing(&mut self) {
-        self.set_typing(None);
-        self.unlock_composer();
+        let fx = self.flows.active.key_text(typed.expose());
+        self.run_effects(fx);
     }
 
     /// Clears the typed text, gives the composer its normal behaviour back, and restores what was
@@ -466,6 +397,13 @@ impl App {
                     }
                 }
                 Effect::Unlock => self.unlock_composer(),
+                Effect::Mask => self.prompt.composer.set_masked(true),
+                Effect::Screen(FlowScreen::KeyChoice { title, provider, rows }) => {
+                    let rows =
+                        rows.into_iter().map(|r| (Item { label: r.label, detail: r.detail }, r.option)).collect();
+                    let pick = Picker::from_rows(rows, |items| Select::new(&title, items));
+                    self.open_overlay(Overlay::KeyChoice { pick, provider });
+                }
                 Effect::RestoreDraft(draft) => {
                     let rest = self.prompt.composer.text();
                     let text = match (draft.is_empty(), rest.trim().is_empty()) {
@@ -529,16 +467,10 @@ impl App {
         }
     }
 
-    fn set_typing(&mut self, t: Option<Typing>) {
-        if let Some(f) = self.flows.key_mut() {
-            f.typing = t;
-        }
-    }
-
     /// Whether a key or command is being typed (or a custom endpoint's text or check is waiting):
     /// the composer is locked to it.
     pub(super) fn typing(&self) -> bool {
-        self.flows.key().is_some_and(|f| f.typing.is_some())
+        self.flows.key().is_some_and(|f| f.typing().is_some())
             || self.chatgpt_typing()
             || self.mcp_login_typing()
             || self.custom_typing()
@@ -546,7 +478,7 @@ impl App {
 
     /// A key is being typed or a choice waits for the user: no prediction is asked for.
     pub(super) fn key_flow_pending(&self) -> bool {
-        self.flows.key().is_some_and(|f| f.typing.is_some() || f.pending.is_some())
+        self.flows.key().is_some_and(|f| f.typing().is_some() || f.has_pending())
             || self.chatgpt_typing()
             || self.mcp_login_typing()
             || self.custom_typing()
@@ -554,30 +486,16 @@ impl App {
 
     /// Ends the key flow without saving. A flow that began elsewhere (the wizard) resumes there.
     fn cancel_key_flow(&mut self) {
-        let flow = self.flows.end_key();
-        if flow.as_ref().is_some_and(|f| f.typing.is_some()) {
-            self.end_typing();
-        }
-        self.notice(if flow.is_some() { "cancelled; no key was saved" } else { "cancelled" });
-        self.key_flow_ended(flow.and_then(|f| f.then), false);
-    }
-
-    fn key_flow_ended(&mut self, then: Option<KeyThen>, saved: bool) {
-        match then {
-            Some(KeyThen::WebWizard) => self.web_key_done(saved),
-            None => {}
-        }
+        let fx = self.flows.active.key_cancel();
+        self.run_effects(fx);
     }
 
     /// Drops a flow whose overlay was replaced by another one, so it cannot hold the ghost off or
     /// take a late result. A flow that is typing or checking is left alone.
     pub(super) fn sync_key_flow(&mut self) {
-        let owned = matches!(self.dialogs.shown, Some(Overlay::KeyChoice { .. }))
-            || self.dialogs.parked().any(|o| matches!(o, Overlay::KeyChoice { .. }));
-        if self.flows.key().is_some_and(|f| f.typing.is_none() && !f.checking) && !owned {
-            let then = self.flows.end_key().and_then(|f| f.then);
-            self.key_flow_ended(then, false);
-        }
+        let open = self.dialogs.holds(|o| matches!(o, Overlay::KeyChoice { .. }));
+        let fx = self.flows.active.key_sync(open);
+        self.run_effects(fx);
     }
 
     /// The API-key rows that open `/login`: the chat providers, ChatGPT and the search services, then
@@ -589,10 +507,7 @@ impl App {
             if let Some(e) = &facts.error {
                 app.error(e);
             }
-            let stored = |p: &str| facts.stored.iter().any(|(id, _)| id == p);
-            let routes_chat = |p: &str| facts.stored.iter().any(|(id, chat)| id == p && *chat);
-            let env_set = |n: &str| facts.env_set.iter().any(|e| e == n);
-            let mut rows = api_key_items(stored, env_set, routes_chat);
+            let mut rows = api_key_items(&facts.rows);
             rows.insert(0, chatgpt::login_item(facts.chatgpt.as_ref()));
             for c in &facts.customs {
                 let label = if c.keyless {
@@ -628,55 +543,18 @@ impl App {
     /// `/login <id>` or a `/login` row: a key already stored for anthropic or openai opens a menu
     /// (chat use, replace); anything else starts the key flow.
     pub(super) fn begin_key(&mut self, target: KeyInfo) {
-        if target.keyless {
-            return self.notice(&format!(
-                "{} takes no key (auth = \"none\" in {}); `Edit custom endpoint: {}` changes that",
-                target.label,
-                target.providers_path.display(),
-                target.label
-            ));
+        match keyflow::offer(&target) {
+            keyflow::Offer::Show(fx) => self.run_effects(fx),
+            keyflow::Offer::Start => self.start_key_flow(target, None, None),
         }
-        let Some(chat) = target.stored_chat.filter(|_| target.asks_chat) else {
-            return self.start_key_flow(target, None, None);
-        };
-        let mut rows = chat_rows(&target, Some(chat));
-        let replace = Item { label: "Replace the key".into(), detail: "paste, use a variable or a command".into() };
-        rows.push((replace, KeyOption::Replace));
-        rows.push((Item { label: "Cancel".into(), detail: "nothing changes".into() }, KeyOption::Cancel));
-        let pick = Picker::from_rows(rows, |items| Select::new(&format!("{} API key", target.label), items));
-        self.open_overlay(Overlay::KeyChoice { pick, provider: target.id });
     }
 
     /// Says where to get a key, then offers the ways to give one.
     /// `chat` presets the answer to "does chat use this key?", `then` resumes another flow at the end.
     pub(super) fn start_key_flow(&mut self, target: KeyInfo, chat: Option<bool>, then: Option<KeyThen>) {
         self.flows.key_flow_seq += 1;
-        let (label, id, hint, url) =
-            (target.label.clone(), target.id.clone(), target.env_hint.clone(), target.key_url.clone());
-        let env_set = target.env_set;
-        let web = if then == Some(KeyThen::WebWizard) { self.flows.active.take_web() } else { None };
-        self.begin_flow(Active::Key(Box::new(KeyFlow {
-            id: self.flows.key_flow_seq,
-            target,
-            chat,
-            then,
-            web,
-            typing: None,
-            pending: None,
-            checking: false,
-        })));
-        if !url.is_empty() {
-            self.notice(&format!("{label} API keys: create one at {url}"));
-        }
-        let mut rows =
-            vec![(Item { label: "Paste a key".into(), detail: "shown as bullets".into() }, KeyOption::Paste)];
-        if env_set {
-            rows.push((Item { label: format!("Use ${hint}"), detail: "already set".into() }, KeyOption::Env(hint)));
-        }
-        let command = Item { label: "Use a command".into(), detail: "a command that prints the key".into() };
-        rows.push((command, KeyOption::Command));
-        let pick = Picker::from_rows(rows, |items| Select::new(&format!("{label} API key"), items));
-        self.open_overlay(Overlay::KeyChoice { pick, provider: id });
+        let fx = self.flows.active.begin_key(self.flows.key_flow_seq, target, chat, then == Some(KeyThen::WebWizard));
+        self.run_effects(fx);
     }
 
     /// What the picker chose for `provider`, or `Cancel` when it was dismissed.
@@ -693,178 +571,15 @@ impl App {
 
     fn key_chosen(&mut self, target: KeyInfo, choice: KeyOption) {
         match choice {
-            KeyOption::Paste => {
-                self.set_typing(Some(Typing::Key));
-                self.prompt.composer.set_masked(true);
-                self.notice(&format!(
-                    "paste the {} key and press {} ({} cancels)",
-                    target.label,
-                    self.keys.label(&keymap::SUBMIT),
-                    self.keys.label(&keymap::WIZARD_CANCEL)
-                ));
-            }
-            KeyOption::Command => {
-                self.set_typing(Some(Typing::Command));
-                self.prompt.composer.set_private(true);
-                self.prompt.composer.set_closed(true);
-                self.notice(&format!(
-                    "type the command that prints the key and press {} ({} cancels)",
-                    self.keys.label(&keymap::SUBMIT),
-                    self.keys.label(&keymap::WIZARD_CANCEL)
-                ));
-            }
-            KeyOption::Env(name) => match KeyChoice::env(&name) {
-                Ok(choice) => self.check_key(target, choice),
-                Err(e) => self.error(&e),
-            },
-            KeyOption::SaveAnyway => match self.flows.key_mut().and_then(|f| f.pending.take()) {
-                Some(held) => self.confirm_key(target, held),
-                None => self.cancel_key_flow(),
-            },
-            KeyOption::Chat(on) => match self.flows.key_mut().and_then(|f| f.pending.take()) {
-                Some(held) => self.save_key(target, held, Some(on)),
-                None => {
-                    let args = (target.id.clone(), on);
-                    self.host_call(host::keys::SET_CHAT, &args, move |app, r: Result<bool, String>| match r {
-                        Ok(true) => {
-                            let msg = if on {
-                                format!(
-                                    "{id}/* models now use your API key (billed per token) instead of the gateway.",
-                                    id = target.id
-                                )
-                            } else {
-                                format!(
-                                    "{id}/* chat models go through the gateway again; the key stays for web search",
-                                    id = target.id
-                                )
-                            };
-                            app.notice(&msg);
-                            app.send(Command::RefreshModel);
-                        }
-                        Ok(false) => app.notice(&format!("no {} key is stored", target.label)),
-                        Err(e) => app.error(&format!("could not update the {} key: {e}", target.label)),
-                    });
-                }
-            },
             KeyOption::Replace => self.start_key_flow(target, None, None),
             KeyOption::SignIn => self.start_chatgpt(),
             KeyOption::SignOut => self.chatgpt_sign_out(),
             KeyOption::Forget => self.chatgpt_forget(),
-            KeyOption::Cancel => self.cancel_key_flow(),
-        }
-    }
-
-    /// Resolves the entry and asks the provider whether it works. Nothing is saved yet.
-    fn check_key(&mut self, target: KeyInfo, choice: KeyChoice) {
-        let Some(f) = self.flows.key_mut() else { return };
-        f.checking = true;
-        let flow = f.id;
-        self.notice(&format!("checking the key with {}…", target.label));
-        let kept = choice.clone();
-        let args = (target.id.clone(), choice);
-        self.host_call(host::keys::CHECK_KEY, &args, move |app, r: Result<Check, String>| {
-            app.on_key_checked(flow, target, kept, r)
-        });
-    }
-
-    pub(super) fn on_key_checked(&mut self, flow: u64, target: KeyInfo, entry: KeyChoice, r: Result<Check, String>) {
-        match self.flows.key_mut() {
-            Some(f) if f.id == flow => f.checking = false,
-            // The flow was cancelled or replaced while the check ran.
-            _ => return,
-        }
-        match r {
-            Ok(Check::Valid) => self.confirm_key(target, entry),
-            Ok(Check::Unchecked) => {
-                self.notice(&format!(
-                    "saved without checking: {} has no free way to test a key; a bad key shows on the first search",
-                    target.label
-                ));
-                self.confirm_key(target, entry);
-            }
-            Ok(Check::Rejected(m)) => {
-                self.end_key_flow(false);
-                self.error(&format!("{m}. Nothing was saved; /login to try another key"));
-            }
-            Ok(Check::Unreachable(m)) => {
-                self.notice(&format!("{m}; the key is not confirmed"));
-                if let Some(f) = self.flows.key_mut() {
-                    f.pending = Some(entry);
-                }
-                let rows = vec![
-                    (
-                        Item { label: "Save anyway".into(), detail: "use the key without checking it".into() },
-                        KeyOption::SaveAnyway,
-                    ),
-                    (Item { label: "Cancel".into(), detail: "nothing is saved".into() }, KeyOption::Cancel),
-                ];
-                let pick =
-                    Picker::from_rows(rows, |items| Select::new(&format!("{} did not answer", target.label), items));
-                self.open_overlay(Overlay::KeyChoice { pick, provider: target.id });
-            }
-            Err(e) => {
-                self.end_key_flow(false);
-                self.error(&e);
+            choice => {
+                let fx = self.flows.active.key_choice(target, choice, &self.keys);
+                self.run_effects(fx);
             }
         }
-    }
-
-    fn end_key_flow(&mut self, saved: bool) {
-        let then = self.flows.end_key().and_then(|f| f.then);
-        self.key_flow_ended(then, saved);
-    }
-
-    /// A key that works is saved, after asking whether chat uses it when the user has not said.
-    fn confirm_key(&mut self, target: KeyInfo, entry: KeyChoice) {
-        let undecided = self.flows.key().is_some_and(|f| f.chat.is_none());
-        if !(target.asks_chat && undecided) {
-            return self.save_key(target, entry, None);
-        }
-        if let Some(f) = self.flows.key_mut() {
-            f.pending = Some(entry);
-        }
-        let title = format!("Use this {} key for chat models?", target.label);
-        let pick = Picker::from_rows(chat_rows(&target, None), |items| Select::new(&title, items));
-        self.open_overlay(Overlay::KeyChoice { pick, provider: target.id });
-    }
-
-    /// `chat` is what the user just chose, if anything; the flow's earlier choice stands otherwise.
-    fn save_key(&mut self, target: KeyInfo, choice: KeyChoice, chat: Option<bool>) {
-        let flow = self.flows.end_key();
-        let then = flow.as_ref().and_then(|f| f.then);
-        let routes = match target.kind {
-            // A search-only key has no chat flag; Baseten's only use is chat.
-            TargetKind::Search => None,
-            // A custom endpoint's key is for chat and nothing else.
-            TargetKind::Custom => Some(true),
-            TargetKind::Provider if !target.asks_chat => Some(true),
-            // Never left unset: an unset flag would route chat.
-            TargetKind::Provider => Some(chat.or(flow.and_then(|f| f.chat)).unwrap_or(false)),
-        };
-        let chat = routes.unwrap_or(false);
-        let args = (target.id.clone(), choice, routes);
-        self.host_call(host::keys::SAVE_KEY, &args, move |app, r: Result<(), String>| match r {
-            Ok(()) => {
-                match target.kind {
-                    TargetKind::Provider => {
-                        if let Some(def) = providers::native_def(&target.id) {
-                            app.notice(&providers::saved_notice(def, chat));
-                        }
-                        app.send(Command::RefreshModel);
-                    }
-                    TargetKind::Search => app.notice(&format!("saved the {} key", target.label)),
-                    TargetKind::Custom => {
-                        app.notice(&format!("saved the {} key; {}/* models use it.", target.label, target.id));
-                        app.send(Command::RefreshModel);
-                    }
-                }
-                app.key_flow_ended(then, true);
-            }
-            Err(e) => {
-                app.error(&format!("could not save the {} key: {e}", target.label));
-                app.key_flow_ended(then, false);
-            }
-        });
     }
 
     /// `/logout [provider]`: removes the given key, or picks one of the stored keys.
@@ -944,9 +659,11 @@ impl App {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::host::keys::builtin_info;
     use crate::render::Renderer;
     use crate::text::line::line_text;
     use crate::widgets::overlay::OverlayEvent;
+    use mu_base::auth::Check;
     use mu_front::dialogs::Dialogs;
     use mu_provider::auth::store::Entry;
     use mu_provider::provider::client::Providers;
@@ -969,14 +686,32 @@ pub(super) mod tests {
 
     #[test]
     fn login_rows_show_each_status() {
+        let rows = |stored: &[&str], env_set: &[&str], routes_chat: bool| {
+            let row = |id: &str, label: &str, kind, env_hint: &str| KeyRow {
+                id: id.into(),
+                label: label.into(),
+                kind,
+                env_hint: env_hint.into(),
+                stored: stored.contains(&id),
+                env_set: env_set.contains(&env_hint),
+                routes_chat: routes_chat && stored.contains(&id),
+            };
+            vec![
+                row("anthropic", "Anthropic", TargetKind::Provider, "ANTHROPIC_API_KEY"),
+                row("openai", "OpenAI", TargetKind::Provider, "OPENAI_API_KEY"),
+                row("baseten", "Baseten", TargetKind::Provider, "BASETEN_API_KEY"),
+                row("parallel", "Parallel", TargetKind::Search, "PARALLEL_API_KEY"),
+                row("exa", "Exa", TargetKind::Search, "EXA_API_KEY"),
+            ]
+        };
         let (items, targets): (Vec<_>, Vec<_>) =
-            api_key_items(|p| p == "anthropic" || p == "exa", |n| n == "OPENAI_API_KEY", |_| false).into_iter().unzip();
+            api_key_items(&rows(&["anthropic", "exa"], &["OPENAI_API_KEY"], false)).into_iter().unzip();
         let details: Vec<&str> = items.iter().map(|i| i.detail.as_str()).collect();
         assert_eq!(details, ["key saved · not for chat", "$OPENAI_API_KEY is set", "not set", "not set", "key saved"]);
         assert_eq!(targets[2], LoginTarget::ApiKey("baseten".into()));
         assert_eq!(targets[4], LoginTarget::ApiKey("exa".into()));
         assert_eq!(items[3].label, "API key: Parallel (web search)");
-        let rows = api_key_items(|p| p == "openai", |_| false, |_| true);
+        let rows = api_key_items(&rows(&["openai"], &[], true));
         assert_eq!(rows[1].0.detail, "key saved · chat");
     }
 
@@ -1149,7 +884,7 @@ pub(super) mod tests {
         let hist = std::env::temp_dir().join(format!("mu-keyflow-{}", uuid::Uuid::new_v4())).join("history.jsonl");
         let mut app = test_app(hist.clone());
         in_local(async {
-            app.start_key_flow(KeyInfo::builtin("anthropic").unwrap(), None, None);
+            app.start_key_flow(builtin_info("anthropic").unwrap(), None, None);
             app.on_key_choice("anthropic", KeyOption::Paste);
             app.dialogs.shown = None;
             for c in "sk-ab".chars() {
@@ -1399,20 +1134,48 @@ pub(super) mod tests {
     #[test]
     fn a_late_check_result_of_an_old_flow_is_ignored() {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
-        let t = KeyInfo::builtin("anthropic").unwrap();
+        let t = builtin_info("anthropic").unwrap();
         app.start_key_flow(t.clone(), None, None);
-        app.flows.end_key();
-        app.start_key_flow(t.clone(), None, None);
-        app.on_key_checked(1, t, KeyChoice::literal("sk-x"), Ok(Check::Valid));
+        let tag = check_tag(&mut app);
+        app.flows.active.key_cancel();
+        app.start_key_flow(t, None, None);
+        app.on_flow_reply(tag, Ok(serde_json::to_value(Check::Valid).unwrap()));
         assert_eq!(app.flows.key().map(|f| f.id), Some(2), "the current flow survives");
+    }
+
+    /// Types a key into the running flow, and returns the tag of the check it asks for without making the
+    /// call: the test answers it.
+    fn check_tag(app: &mut App) -> FlowTag {
+        let fx = app.flows.active.key_choice(builtin_info("anthropic").unwrap(), KeyOption::Paste, &app.keys);
+        app.run_effects(fx);
+        let fx = app.flows.active.key_text("sk-test-0123456789");
+        let tag = fx.iter().find_map(|e| match e {
+            Effect::HostCall { tag, name, .. } if *name == host::keys::CHECK_KEY => Some(tag.clone()),
+            _ => None,
+        });
+        app.unlock_composer();
+        tag.expect("a check was asked for")
+    }
+
+    /// Pastes `text` as the key of the running flow and asks for its check.
+    fn type_key(app: &mut App, text: &str) {
+        let fx = app.flows.active.key_choice(builtin_info("exa").unwrap(), KeyOption::Paste, &app.keys);
+        app.run_effects(fx);
+        let fx = app.flows.active.key_text(text);
+        app.run_effects(fx);
+    }
+
+    fn check_answered(app: &mut App, check: Check) {
+        let tag = check_tag(app);
+        app.on_flow_reply(tag, Ok(serde_json::to_value(check).unwrap()));
     }
 
     #[test]
     fn a_valid_openai_key_asks_about_chat_and_saves_the_answer() {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
-        let t = KeyInfo::builtin("openai").unwrap();
+        let t = builtin_info("openai").unwrap();
         app.start_key_flow(t.clone(), None, None);
-        app.on_key_checked(1, t.clone(), KeyChoice::literal("sk-test-0123456789"), Ok(Check::Valid));
+        check_answered(&mut app, Check::Valid);
         let Some(Overlay::KeyChoice { pick, .. }) = &app.dialogs.shown else { panic!("no chat question") };
         assert_eq!(pick.values(), &[KeyOption::Chat(true), KeyOption::Chat(false)]);
         assert!(app.services.providers.store().get("openai").is_none(), "nothing is saved before the answer");
@@ -1433,10 +1196,10 @@ pub(super) mod tests {
     #[test]
     fn a_search_key_is_saved_without_a_chat_question() {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
-        let t = KeyInfo::builtin("exa").unwrap();
-        app.start_key_flow(t.clone(), None, None);
+        let t = builtin_info("exa").unwrap();
+        app.start_key_flow(t, None, None);
         app.dialogs.shown = None;
-        app.on_key_checked(1, t, KeyChoice::literal("exa-test-0123456789"), Ok(Check::Unchecked));
+        check_answered(&mut app, Check::Unchecked);
         assert!(app.dialogs.shown.is_none(), "no chat question for a search key");
         let store = app.services.providers.store().clone();
         assert_eq!(store.get("exa").unwrap().chat, None);
@@ -1480,7 +1243,7 @@ pub(super) mod tests {
         // Exa (API key) has no key in the isolated home: the key flow opens, for search only.
         app.on_web_pick(Some(3));
         let f = app.flows.key().expect("a key flow");
-        assert_eq!((f.target.id.as_str(), f.chat, f.then), ("exa", Some(false), Some(KeyThen::WebWizard)));
+        assert_eq!((f.target().id.as_str(), f.chat(), f.holds_web()), ("exa", Some(false), true));
         assert!(matches!(&app.dialogs.shown, Some(Overlay::KeyChoice { provider, .. }) if provider == "exa"));
         // Cancelling the key flow returns to the backend choice.
         app.on_key_choice("exa", KeyOption::Cancel);
@@ -1491,7 +1254,7 @@ pub(super) mod tests {
     #[test]
     fn a_flow_whose_overlay_was_replaced_is_dropped() {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
-        app.start_key_flow(KeyInfo::builtin("anthropic").unwrap(), None, None);
+        app.start_key_flow(builtin_info("anthropic").unwrap(), None, None);
         app.sync_key_flow();
         assert!(app.flows.key().is_some(), "the key choice is still open");
         app.dialogs.shown =
@@ -1565,11 +1328,11 @@ pub(super) mod tests {
         let (mut app, mut rx) = deferred_app();
         in_local(async {
             let store = app.services.providers.store().clone();
-            let t = KeyInfo::builtin("exa").unwrap();
+            let t = builtin_info("exa").unwrap();
             app.start_key_flow(t.clone(), None, None);
             app.dialogs.shown = None;
-            app.check_key(t.clone(), KeyChoice::literal("exa-test-0123456789"));
-            assert!(app.flows.key().is_some_and(|f| f.checking), "the check is in flight");
+            type_key(&mut app, "exa-test-0123456789");
+            assert!(app.flows.key().is_some_and(|f| f.checking()), "the check is in flight");
             assert!(store.get("exa").is_none());
             pump(&mut app, &mut rx).await; // the check
             assert!(app.flows.key().is_none(), "the flow ends when the save is asked for");
@@ -1580,7 +1343,8 @@ pub(super) mod tests {
 
             app.start_key_flow(t.clone(), None, None);
             app.dialogs.shown = None;
-            app.check_key(t, KeyChoice::Env("MU_NO_SUCH_KEY_VARIABLE".into()));
+            let fx = app.flows.active.key_choice(t, KeyOption::Env("MU_NO_SUCH_KEY_VARIABLE".into()), &app.keys);
+            app.run_effects(fx);
             pump(&mut app, &mut rx).await;
             assert!(app.flows.key().is_none());
             assert!(transcript_text(&app).contains("MU_NO_SUCH_KEY_VARIABLE"), "{}", transcript_text(&app));
@@ -1664,7 +1428,7 @@ pub(super) mod tests {
             assert!(app.flows.key().is_none());
             pump(&mut app, &mut rx).await;
             let f = app.flows.key().expect("a key flow");
-            assert_eq!((f.target.id.as_str(), f.then), ("exa", Some(KeyThen::WebWizard)));
+            assert_eq!((f.target().id.as_str(), f.holds_web()), ("exa", true));
         });
     }
 
