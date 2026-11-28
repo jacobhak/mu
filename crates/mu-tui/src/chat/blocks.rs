@@ -1,492 +1,58 @@
-//! Transcript blocks: user prompts, tool headers and framed tool cards, thinking markers, subagent rows.
+//! Transcript blocks as the terminal draws them: mu-front lays a block out as neutral lines, and
+//! this adapter gives it the TUI's width, syntax cache, charts and theme, and returns styled lines.
+use crate::keymap::Keymap;
 use crate::text::chart;
-use crate::text::diffview;
-use crate::text::line::{self, Line, fill, span, truncate, wrap};
-use crate::text::markdown;
-use crate::theme::{self, Role};
-use crossterm::style::{Attribute, Color, ContentStyle};
+use crate::text::highlight::syntax;
+use crate::text::line::{Line, to_lines};
+use crate::theme;
+use mu_base::chart::Chart;
 use mu_base::config::Cards;
-use mu_base::events::{JobKind, SubagentState, SubagentStatus};
-use mu_base::text::truncate_text as trunc;
-use mu_base::todo::{Phase, Status};
-use mu_base::tool::{ToolMeta, ToolOutput};
-use mu_front::block::parts::{
-    Fact, end_quotes, run_time, skill_call, summary, tilde, timeout_part, todo_counts, todo_mark,
-};
-use mu_front::block::{AskQ, DiffKind, JobBlock, Tone, ToolBlock};
-use mu_front::style::Attrs;
+use mu_base::events::SubagentStatus;
+use mu_base::tool::ToolOutput;
+use mu_front::block::layout::{self, FOCUSED_JOB_HINTS};
+use mu_front::block::{Block, JobBlock, ToolBlock};
+use mu_front::layout::LayoutCx;
 use serde_json::Value;
 
-const BASH_TAIL: usize = 10;
-const STREAM_TAIL: usize = 12;
-const CMD_CUT: usize = 12;
-const TEXT_CUT: usize = 10;
-const ERR_LINES: usize = 10;
-/// Widest a chart card is drawn: a line stretched over a wide terminal reads worse, not better.
-const CHART_WIDTH: usize = 100;
-
-fn tfg(role: Role) -> ContentStyle {
-    theme::get().fg(role)
+fn draw_chart(c: &Chart, width: usize) -> Vec<mu_front::style::Line> {
+    chart::render(c, width)
 }
 
-fn tbg(role: Role) -> Option<Color> {
-    theme::get().color(role)
+/// The layout context of the TUI: its syntax cache, whether cards are filled, and charts.
+fn cx<'a>(width: usize) -> LayoutCx<'a> {
+    LayoutCx::new(width, syntax()).filled_cards(theme::get().cards() == Cards::Filled).chart(&draw_chart)
 }
 
-fn with_bg(mut s: ContentStyle, bg: Option<Color>) -> ContentStyle {
-    s.background_color = bg;
-    s
+fn styled(lines: &[mu_front::style::Line]) -> Vec<Line> {
+    to_lines(lines, theme::get())
 }
 
-fn bold(mut s: ContentStyle) -> ContentStyle {
-    s.attributes.set(Attribute::Bold);
-    s
+/// `block` laid out at `width` columns.
+pub fn block_lines(block: &Block, width: usize) -> Vec<Line> {
+    styled(&block.layout(&cx(width)))
 }
 
-fn more(n: usize) -> Line {
-    vec![span(format!("… {n} more lines"), tfg(Role::Faint))]
-}
-
-/// Whole-line text in one style; tabs expanded so cell widths stay predictable.
-fn styled_text(l: &str, style: ContentStyle) -> Line {
-    vec![span(l, style)]
-}
-
-/// `user` block: a full-width lifted band, an accent bar on every row, the prompt rendered as
-/// markdown, and one padding row above and below. A skill invocation shows as one header row
-/// instead of its expanded body (see `skill_call`).
+/// `user` block: see `layout::user_prompt`.
 pub fn user_prompt(text: &str, width: usize, home: Option<&str>) -> Vec<Line> {
-    let bg = tbg(Role::Surface);
-    let inner = width.saturating_sub(1).max(1);
-    let bar = || span("▎", with_bg(tfg(Role::Accent), bg));
-    let blank = || fill(&vec![bar()], width, bg);
-    let mut out = vec![blank()];
-    for l in prompt_rows(text, inner, home) {
-        let mut row = vec![bar()];
-        row.extend(l.into_iter().map(|mut s| {
-            if s.style.foreground_color.is_none() {
-                s.style = theme::get().apply(Role::Strong, s.style);
-            }
-            s
-        }));
-        out.push(fill(&row, width, bg));
-    }
-    out.push(blank());
-    out
-}
-
-/// The rows of a user prompt's text, before the band is drawn around them.
-fn prompt_rows(text: &str, inner: usize, home: Option<&str>) -> Vec<Line> {
-    let Some(call) = skill_call(text) else {
-        return markdown::render(&end_quotes(text), inner);
-    };
-    let head = vec![
-        span(format!("/skill:{}", call.name), name_style()),
-        span(format!(" · {}", tilde(call.path, home)), tfg(Role::Faint)),
-    ];
-    let mut rows = vec![truncate(&head, inner)];
-    if !call.args.is_empty() {
-        rows.extend(markdown::render(call.args, inner));
-    }
-    rows
-}
-
-fn name_style() -> ContentStyle {
-    bold(tfg(Role::Tool))
-}
-
-fn header_line(
-    icon: &str,
-    icon_style: ContentStyle,
-    name: &str,
-    args: &Value,
-    meta: Option<&ToolMeta>,
-    width: usize,
-) -> Line {
-    let summary = summary(name, args, meta);
-    let mut chars = name.chars();
-    let title: String = chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect();
-    let mut l = vec![span(format!("{icon} "), icon_style), span(title, name_style())];
-    if !summary.is_empty() {
-        l.push(span(format!(" {summary}"), tfg(Role::Tool)));
-    }
-    truncate(&l, width)
-}
-
-fn border(tone: Tone) -> ContentStyle {
-    tfg(match tone {
-        Tone::Pending => Role::AccentSoft,
-        Tone::Success => Role::Line,
-        Tone::Error => Role::ErrSoft,
-    })
-}
-
-/// Card background: the recessed surface when cards are filled, else the terminal's.
-fn card_bg() -> Option<Color> {
-    (theme::get().cards() == Cards::Filled).then(|| tbg(Role::Surface)).flatten()
-}
-
-/// One body section of a card. A labelled section draws a titled separator above it.
-struct Section {
-    label: Option<&'static str>,
-    rows: Vec<Line>,
-}
-
-struct Card {
-    tone: Tone,
-    /// Label on the top rule.
-    title: Option<Line>,
-    sections: Vec<Section>,
-    footer: Option<Line>,
-}
-
-/// Rounded frame with `│` sides, an optional card fill, and footer facts on the bottom rule.
-fn frame(card: &Card, width: usize) -> Vec<Line> {
-    frame_at(card, width).0
-}
-
-/// `frame`, plus the index of the first row of the `output` section (`None` if there is none).
-fn frame_at(card: &Card, width: usize) -> (Vec<Line>, Option<usize>) {
-    let w = width.max(6);
-    let cw = w - 4;
-    let bg = card_bg();
-    let bd = with_bg(border(card.tone), bg);
-    let rule = |l: char, r: char, label: Option<Line>| -> Line {
-        let mut out = vec![span(format!("{l}─"), bd)];
-        let mut used = 3;
-        if let Some(label) = label {
-            let t = truncate(&label, w.saturating_sub(used + 2));
-            used += line::line_width(&t) + 2;
-            out.push(span(" ", with_bg(ContentStyle::default(), bg)));
-            out.extend(t);
-            out.push(span(" ", with_bg(ContentStyle::default(), bg)));
-        }
-        out.push(span("─".repeat(w.saturating_sub(used)), bd));
-        out.push(span(r, bd));
-        fill(&out, w, bg)
-    };
-    let mut out = vec![rule('╭', '╮', card.title.clone())];
-    let mut anchor = None;
-    let mut first = true;
-    for s in &card.sections {
-        if s.rows.is_empty() && s.label.is_none() {
-            continue;
-        }
-        if let Some(label) = s.label {
-            out.push(rule('├', '┤', Some(vec![span(label, tfg(Role::Tool))])));
-        } else if !first {
-            out.push(rule('├', '┤', None));
-        }
-        first = false;
-        if s.label == Some("Output") {
-            anchor = Some(out.len());
-        }
-        for row in &s.rows {
-            for w_line in wrap(row, cw) {
-                let row_bg = w_line.first().and_then(|s| s.style.background_color).or(bg);
-                let mut l = vec![span("│ ", bd)];
-                l.extend(fill(&w_line, cw, row_bg));
-                l.push(span(" │", bd));
-                out.push(l);
-            }
-        }
-    }
-    out.push(rule('╰', '╯', card.footer.clone()));
-    (out, anchor)
-}
-
-/// Footer facts joined by faint dots; failures stand out.
-fn facts(parts: &[Fact]) -> Line {
-    let mut out = Line::new();
-    for (i, p) in parts.iter().enumerate() {
-        if i > 0 {
-            out.push(span(" · ", tfg(Role::Line)));
-        }
-        out.push(span(p.label(), tfg(p.role())));
-    }
-    out
-}
-
-/// Bash box: `$ command`, an `Output` section (last `BASH_TAIL` lines unless expanded), and the footer facts.
-fn bash_box(
-    command: &str,
-    timeout: Option<f64>,
-    output: &[&str],
-    expanded: bool,
-    tone: Tone,
-    footer: Vec<Fact>,
-    width: usize,
-) -> Vec<Line> {
-    bash_box_at(command, timeout, output, expanded, tone, footer, width).0
-}
-
-/// `bash_box`, plus the index of the first output row among the lines (`None` when there is no output).
-fn bash_box_at(
-    command: &str,
-    timeout: Option<f64>,
-    output: &[&str],
-    expanded: bool,
-    tone: Tone,
-    mut footer: Vec<Fact>,
-    width: usize,
-) -> (Vec<Line>, Option<usize>) {
-    let cmd_lines: Vec<&str> = command.lines().collect();
-    let faint = tfg(Role::Faint);
-    let mut cmd_rows: Vec<Line> = cmd_lines
-        .iter()
-        .take(CMD_CUT)
-        .enumerate()
-        .map(|(i, l)| vec![span(if i == 0 { "$ " } else { "  " }, faint), span(*l, tfg(Role::Accent))])
-        .collect();
-    if cmd_lines.len() > CMD_CUT {
-        cmd_rows.push(more(cmd_lines.len() - CMD_CUT));
-    }
-    if cmd_rows.is_empty() {
-        cmd_rows.push(vec![span("$ ", faint)]);
-    }
-    let mut sections = vec![Section { label: None, rows: cmd_rows }];
-    if !output.is_empty() {
-        let skip = if expanded { 0 } else { output.len().saturating_sub(BASH_TAIL) };
-        let mut rows = Vec::new();
-        if skip > 0 {
-            rows.push(more(skip));
-        }
-        rows.extend(output[skip..].iter().map(|l| styled_text(l, tfg(Role::Muted))));
-        sections.push(Section { label: Some("Output"), rows });
-    }
-    let at = footer.iter().position(|f| matches!(f, Fact::Wall(_) | Fact::Running(_))).map_or(0, |i| i + 1);
-    if let Some(t) = timeout_part(timeout) {
-        footer.insert(at, t);
-    }
-    let footer = (!footer.is_empty()).then(|| facts(&footer));
-    frame_at(&Card { tone, title: None, sections, footer }, width)
+    styled(&layout::user_prompt(text, &cx(width).home(home)))
 }
 
 /// The result of a finished `bash` job: its command, the newest of its output and a footer with
 /// its run time and how it ended.
 pub fn bash_job_result(r: &SubagentStatus, out: Option<&str>, expanded: bool, width: usize) -> Vec<Line> {
-    job_lines(&JobBlock::bash_result(r, out, std::time::SystemTime::now()), expanded, width)
-}
-
-/// Lines of a job block that is not a row: a finished bash job's card, or the rows under an expanded job.
-fn job_lines(b: &JobBlock, expanded: bool, width: usize) -> Vec<Line> {
-    match b {
-        JobBlock::BashResult { command, output, tone, facts } => {
-            let output: Vec<&str> = output.iter().map(String::as_str).collect();
-            bash_box(command, None, &output, expanded, *tone, facts.clone(), width)
-        }
-        JobBlock::Details { task, agent, secs, cwd, last, output_tail } => {
-            let inner = width.saturating_sub(6);
-            let mut rows = Vec::new();
-            let mut row = |text: &str| {
-                let body = vec![span(text.replace('\t', "    "), tfg(Role::Muted))];
-                rows.extend(wrap(&body, inner).into_iter().map(|mut l| {
-                    l.insert(0, span("    │ ".to_string(), tfg(Role::Faint)));
-                    l
-                }));
-            };
-            task.iter().for_each(|t| row(t));
-            row(&format!("{agent} · {} · {cwd}", run_time(*secs)));
-            if let Some(last) = last {
-                row(&format!("last: {last}"));
-            }
-            output_tail.iter().flatten().for_each(|l| row(l));
-            rows
-        }
-        JobBlock::Row { .. } => Vec::new(),
-    }
-}
-
-/// Plain indented result rows, cut at `TEXT_CUT` unless expanded.
-fn text_rows(text: &str, expanded: bool, style: impl Fn(&str) -> ContentStyle) -> Vec<Line> {
-    let lines: Vec<&str> = text.lines().collect();
-    let shown = if expanded { lines.len() } else { lines.len().min(TEXT_CUT) };
-    let mut rows: Vec<Line> = lines[..shown].iter().map(|l| styled_text(&format!("  {l}"), style(l))).collect();
-    if shown < lines.len() {
-        rows.push(vec![span(format!("  … {} more lines", lines.len() - shown), tfg(Role::Faint))]);
-    }
-    rows
-}
-
-fn error_rows(text: &str) -> Vec<Line> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut rows: Vec<Line> = lines[..lines.len().min(ERR_LINES)]
-        .iter()
-        .enumerate()
-        .map(|(i, l)| styled_text(l, tfg(if i == 0 { Role::Err } else { Role::Muted })))
-        .collect();
-    if lines.len() > ERR_LINES {
-        rows.push(more(lines.len() - ERR_LINES));
-    }
-    rows
+    let b = JobBlock::bash_result(r, out, std::time::SystemTime::now());
+    styled(&layout::job(&b, &cx(width).expanded(expanded)))
 }
 
 /// Committed result of one tool call: header plus whatever box or summary the tool uses.
 pub fn tool_result(name: &str, args: &Value, out: &ToolOutput, expanded: bool, width: usize) -> Vec<Line> {
-    tool_lines(&ToolBlock::result(name, args, out), expanded, width)
-}
-
-fn tool_lines(blocks: &[ToolBlock], expanded: bool, width: usize) -> Vec<Line> {
-    let mut lines: Vec<Line> = Vec::new();
-    let muted = |text: String| vec![span(text, tfg(Role::Muted))];
-    for b in blocks {
-        match b {
-            ToolBlock::Header { name, args, meta, failed } => {
-                let icon_style = if *failed { tfg(Role::Err) } else { tfg(Role::Faint) };
-                lines.push(header_line("●", icon_style, name, args, meta.as_ref(), width));
-            }
-            ToolBlock::Bash { command, output, tone, facts, timeout } => {
-                let output: Vec<&str> = output.iter().map(String::as_str).collect();
-                lines.extend(bash_box(command, *timeout, &output, expanded, *tone, facts.clone(), width));
-            }
-            // The call only started a job: its result comes as a card of its own when the job
-            // finishes, and the header marks the call.
-            ToolBlock::BashBackground { .. } => {}
-            ToolBlock::Error { text } => {
-                let card = Card {
-                    tone: Tone::Error,
-                    title: None,
-                    sections: vec![Section { label: None, rows: error_rows(text) }],
-                    footer: None,
-                };
-                lines.extend(frame(&card, width));
-            }
-            ToolBlock::Plan { lines: n } => {
-                if let Some(h) = lines.last_mut() {
-                    h.push(span(format!(" · {n} lines"), tfg(Role::Faint)));
-                    *h = truncate(h, width);
-                }
-            }
-            ToolBlock::Diff { path, lang, diff, kind } => {
-                let edit = *kind == DiffKind::Edit;
-                let (rows, adds, dels) = diffview::rows(diff, lang, expanded);
-                let tool = tfg(Role::Tool);
-                let faint = tfg(Role::Faint);
-                let mut title = vec![
-                    span(if edit { "✎ Edit" } else { "✎ Write" }, tool),
-                    span(": ", faint),
-                    span(path.clone(), tool),
-                    span(" ", faint),
-                ];
-                if edit {
-                    title.extend([
-                        span("⟦", faint),
-                        span(format!("+{adds}"), tfg(Role::Ok)),
-                        span("/", faint),
-                        span(format!("-{dels}"), tfg(Role::Err)),
-                        span("⟧", faint),
-                    ]);
-                } else {
-                    title.push(span(format!("· {adds} lines"), faint));
-                }
-                let card = Card {
-                    tone: Tone::Success,
-                    title: Some(title),
-                    sections: vec![Section { label: None, rows }],
-                    footer: None,
-                };
-                lines.extend(frame(&card, width));
-            }
-            ToolBlock::Read { lines: n } => lines.push(muted(format!("  {n} lines"))),
-            ToolBlock::Image { mime, bytes } => lines.push(muted(format!("  image ({mime}, {bytes} bytes)"))),
-            ToolBlock::Count { what, n } => lines.push(muted(format!("  {n} {}", what.label()))),
-            ToolBlock::Review { md, needs_fixes } => {
-                let tone = if *needs_fixes { Tone::Error } else { Tone::Success };
-                let rows = markdown::render(md, width.saturating_sub(4));
-                let card = Card { tone, title: None, sections: vec![Section { label: None, rows }], footer: None };
-                lines.extend(frame(&card, width));
-            }
-            ToolBlock::Ask { questions, answers } => lines.extend(ask_rows(questions, answers, width)),
-            ToolBlock::Chart(c) => {
-                let w = width.min(CHART_WIDTH);
-                let rows = chart::render(c, w.saturating_sub(4).max(2));
-                let card = Card {
-                    tone: Tone::Success,
-                    title: None,
-                    sections: vec![Section { label: None, rows }],
-                    footer: None,
-                };
-                lines.extend(frame(&card, w));
-            }
-            ToolBlock::Todo { phases } => {
-                let (rows, count) = todo_rows(phases, width);
-                if let Some(h) = lines.last_mut() {
-                    h.push(span(count, tfg(Role::Faint)));
-                    *h = truncate(h, width);
-                }
-                lines.extend(rows);
-            }
-            ToolBlock::Text { text, heading } => lines.extend(text_rows(text, expanded, |l| {
-                if *heading && l.starts_with("## ") { name_style() } else { tfg(Role::Muted) }
-            })),
-            // Viewport rows, drawn by `tool_streaming`, `tool_live` and `pty_live`.
-            ToolBlock::Streaming { .. } | ToolBlock::Running { .. } | ToolBlock::Pty { .. } => {}
-        }
-    }
-    lines
-}
-
-/// A todo result as one checklist: a mark per task, phase names only when there are several. The
-/// string is the count for the header's row.
-fn todo_rows(phases: &[Phase], width: usize) -> (Vec<Line>, String) {
-    let (done, total) = todo_counts(phases);
-    let multi = phases.len() > 1;
-    let indent = if multi { "    " } else { "  " };
-    let mut rows = Vec::new();
-    for p in phases {
-        if multi {
-            rows.push(truncate(&vec![span(format!("  {}", p.name), tfg(Role::Muted))], width));
-        }
-        for t in &p.tasks {
-            let (mark, mark_role, text_role) = todo_mark(t.status);
-            let (mark_style, text_style) = (tfg(mark_role), tfg(text_role));
-            let mut row = vec![span(format!("{indent}{mark} "), mark_style), span(t.content.clone(), text_style)];
-            if t.status == Status::Blocked
-                && let Some(b) = &t.blocker
-            {
-                row.push(span(format!(" ({b})"), tfg(Role::Faint)));
-            }
-            rows.push(truncate(&row, width));
-        }
-    }
-    (rows, format!(" · {done}/{total}"))
-}
-
-/// An answered `ask`: context and the emphasized question above the answer the tool returned for
-/// it (`id: answer` lines after the `User answers:` header). The model still gets only the tool text.
-fn ask_rows(questions: &[AskQ], answers: &[Option<String>], width: usize) -> Vec<Line> {
-    let inner = width.saturating_sub(2).max(1);
-    let mut rows = Vec::new();
-    for (q, answer) in questions.iter().zip(answers) {
-        if let Some(c) = &q.context {
-            for mut row in markdown::words(c, None, Attrs::default(), inner) {
-                row.insert(0, span("  ", line::dim()));
-                rows.push(row);
-            }
-        }
-        for mut row in markdown::words(&q.title(), None, Attrs::BOLD, inner) {
-            row.insert(0, span("  ", line::dim()));
-            rows.push(row);
-        }
-        if let Some(a) = answer {
-            // Wrapped, not cut: a note after the choice, and every line of a multi-line answer, is part of it.
-            for mut row in markdown::words(a, Some(Role::Muted), Attrs::default(), inner) {
-                row.insert(0, span("  ", line::dim()));
-                rows.push(row);
-            }
-        }
-    }
-    rows
+    styled(&layout::tool(&ToolBlock::result(name, args, out), &cx(width).expanded(expanded)))
 }
 
 /// Viewport rows for a running tool: the bash box with its streaming tail, or a spinner header.
 pub fn tool_live(name: &str, args: &Value, tail: &[String], spin: char, elapsed: u64, width: usize) -> Vec<Line> {
-    if name == "bash" {
-        let body: Vec<&str> = tail.iter().map(String::as_str).collect();
-        let footer = vec![Fact::Running(elapsed)];
-        return bash_box(command_of(args), args["timeout"].as_f64(), &body, false, Tone::Pending, footer, width);
-    }
-    vec![header_line(&spin.to_string(), tfg(Role::Accent), name, args, None, width)]
+    let b = ToolBlock::Running { name: name.to_string(), args: args.clone(), tail: tail.to_vec(), elapsed };
+    styled(&layout::tool(&[b], &cx(width).spin(spin)))
 }
 
 /// Live bash card around an embedded terminal screen. Returns the lines and the cursor `(row, col)` within them.
@@ -498,18 +64,9 @@ pub fn pty_live(
     waiting: bool,
     width: usize,
 ) -> (Vec<Line>, Option<(usize, usize)>) {
-    let body: Vec<&str> = rows.iter().map(String::as_str).collect();
-    let mut footer = vec![Fact::Running(elapsed)];
-    if waiting {
-        footer.push(Fact::Note("waiting for input".into()));
-    }
-    footer.push(Fact::KillHint);
-    let (lines, first) =
-        bash_box_at(command_of(args), args["timeout"].as_f64(), &body, true, Tone::Pending, footer, width);
-    // Terminal rows never wrap (they are at most the inner width), so the screen row `r` is
-    // `first + r`. With no output rows there is nowhere to put the cursor.
-    let cur = first.map(|first| (first + cursor.0, 2 + cursor.1));
-    (lines, cur)
+    let b = ToolBlock::Pty { args: args.clone(), rows: rows.to_vec(), cursor, elapsed, waiting };
+    let (lines, cur) = layout::pty(&b, &cx(width));
+    (styled(&lines), cur)
 }
 
 /// Subagent rows: state mark, name, tool count, cost and the last activity. `cost` says what a row's
@@ -531,141 +88,97 @@ pub fn job_rows(
     cost: impl Fn(&SubagentStatus) -> Option<f64>,
     with_last: bool,
 ) -> Vec<Line> {
-    rows.iter().map(|r| job_row(&JobBlock::row(r, now, cost(r)), spin, with_last)).collect()
+    let cx = cx(0).spin(spin);
+    let rows: Vec<_> = rows.iter().map(|r| layout::job_row(&JobBlock::row(r, now, cost(r)), &cx, with_last)).collect();
+    styled(&rows)
 }
 
-fn job_row(b: &JobBlock, spin: char, with_last: bool) -> Line {
-    let JobBlock::Row { name, state, kind, secs, model, tools, cost, last } = b else { return Line::new() };
-    let (mark, style) = match state {
-        SubagentState::Running => (spin, tfg(Role::Accent)),
-        SubagentState::Done => ('✓', tfg(Role::Ok)),
-        SubagentState::Failed => ('✗', tfg(Role::Err)),
+/// A running job's row, with the inline marker and the keys that act on it in a row of its own when
+/// `focused` (the keys as `km` binds them).
+pub fn job_live(
+    r: &SubagentStatus,
+    now: std::time::SystemTime,
+    spin: char,
+    cost: Option<f64>,
+    with_last: bool,
+    focused: Option<&Keymap>,
+    width: usize,
+) -> Vec<Line> {
+    let row = layout::job_row(&JobBlock::row(r, now, cost), &cx(width).spin(spin), with_last);
+    match focused {
+        Some(km) => styled(&layout::focused_job(row, &job_hints(km), width)),
+        None => styled(&[row]),
+    }
+}
+
+/// The marked job's key hints, resolved through `km`: arrows read as glyphs.
+fn job_hints(km: &Keymap) -> Vec<(String, &'static str)> {
+    let glyph = |l: String| match l.rsplit_once('+') {
+        Some((mods, "Up")) => format!("{mods}+↑"),
+        Some((mods, "Down")) => format!("{mods}+↓"),
+        _ if l == "Up" => "↑".to_string(),
+        _ if l == "Down" => "↓".to_string(),
+        _ => l,
     };
-    let mut row = vec![span(format!("  {mark} "), style), span(name.clone(), ContentStyle::default())];
-    match kind {
-        // A bash job runs one command: its row says how long it has run, not what it called.
-        JobKind::Bash => row.push(span(format!(" · {}", run_time(*secs)), tfg(Role::Muted))),
-        JobKind::Subagent => {
-            if let Some(m) = model {
-                row.push(span(format!(" · {m}"), tfg(Role::Muted)));
-            }
-            row.push(span(format!(" · {tools} tools"), tfg(Role::Muted)));
-        }
-    }
-    if let Some(c) = cost {
-        row.push(span(" · ", tfg(Role::Muted)));
-        row.push(span(format!("${c:.2}"), tfg(Role::SynType)));
-    }
-    if with_last {
-        row.push(span(format!(" · {}", trunc(last, 80)), tfg(Role::Muted)));
-    }
-    row
-}
-
-fn command_of(args: &Value) -> &str {
-    args["command"].as_str().unwrap_or("")
-}
-
-/// A running job's row with the inline marker (`▸`, row highlighted), and the keys that act on it
-/// in a row of its own.
-pub fn focused_job(mut row: Line, width: usize) -> Vec<Line> {
-    if let Some(first) = row.first_mut() {
-        first.text = first.text.replacen("  ", "▸ ", 1);
-    }
-    let row = fill(&truncate(&row, width), width, theme::get().color(Role::Selected));
-    let hint = "    k cancel · Esc unmark · Alt+↓ next · Alt+↑ previous";
-    vec![row, vec![span(trunc(hint, width), tfg(Role::Faint))]]
+    FOCUSED_JOB_HINTS.iter().map(|(b, label)| (glyph(km.label(b)), *label)).collect()
 }
 
 /// Rows under a job's row when expanded: its whole task, agent, run time and directory, the full
 /// last activity and, for a bash job, the tail of its output. Long lines wrap, none is cut.
 pub fn job_details(r: &SubagentStatus, now: std::time::SystemTime, out: Option<&str>, width: usize) -> Vec<Line> {
-    job_lines(&JobBlock::details(r, now, out), false, width)
-}
-
-fn italic(mut s: ContentStyle) -> ContentStyle {
-    s.attributes.set(Attribute::Italic);
-    s
+    styled(&layout::job(&JobBlock::details(r, now, out), &cx(width)))
 }
 
 /// Live thinking marker in the viewport.
 pub fn thinking_live(spin: char, secs: u64) -> Line {
-    vec![span(format!("{spin} "), tfg(Role::Accent)), span(format!("Thinking… {secs}s"), italic(tfg(Role::Faint)))]
-}
-
-/// Committed marker after a thinking block.
-pub fn thinking_done(secs: u64) -> Line {
-    vec![span(format!("◇ Thought for {secs}s"), italic(tfg(Role::Faint)))]
+    to_lines(&[layout::thinking_live(spin, secs)], theme::get()).remove(0)
 }
 
 /// Thinking text rendered as muted italic markdown, indented.
 pub fn thinking_body(text: &str, width: usize) -> Vec<Line> {
-    let t = theme::get();
-    markdown::render(text, width.saturating_sub(2))
-        .into_iter()
-        .map(|l| {
-            let mut out = vec![span(" ", ContentStyle::default())];
-            out.extend(l.into_iter().map(|mut s| {
-                s.style = italic(t.apply(Role::Thinking, s.style));
-                s
-            }));
-            out
-        })
-        .collect()
+    block_lines(&Block::thinking(text, None), width)
+}
+
+/// Committed marker after a thinking block.
+pub fn thinking_done(secs: u64) -> Line {
+    block_lines(&Block::thinking("", Some(secs)), 0).remove(0)
 }
 
 /// Gutter-only row joining separately committed thinking chunks.
 pub fn thinking_gap() -> Line {
-    vec![span(" ", ContentStyle::default())]
+    to_lines(&[layout::thinking_gap()], theme::get()).remove(0)
 }
 
 /// Viewport rows for a tool call whose arguments are still streaming.
 pub fn tool_streaming(name: &str, args: &Value, spin: char, width: usize) -> Vec<Line> {
-    if name == "bash" {
-        return bash_box(command_of(args), args["timeout"].as_f64(), &[], false, Tone::Pending, vec![], width);
-    }
-    let mut out = vec![header_line(&spin.to_string(), tfg(Role::Accent), name, args, None, width)];
-    let (body, footer) = match name {
-        "write" => (args["content"].as_str(), true),
-        "edit" => (args["input"].as_str(), false),
-        _ => (None, false),
-    };
-    let Some(body) = body.filter(|b| !b.is_empty()) else { return out };
-    let lines: Vec<&str> = body.lines().collect();
-    let skip = lines.len().saturating_sub(STREAM_TAIL);
-    let mut rows = Vec::new();
-    if skip > 0 {
-        rows.push(more(skip));
-    }
-    rows.extend(lines[skip..].iter().map(|l| {
-        let style = if name == "edit" {
-            if l.starts_with('+') {
-                tfg(Role::Ok)
-            } else if l.starts_with("PUT") || l.starts_with("CUT") || l.starts_with('[') || l.starts_with("***") {
-                tfg(Role::Strong)
-            } else {
-                tfg(Role::Muted)
-            }
-        } else {
-            tfg(Role::Muted)
-        };
-        styled_text(l, style)
-    }));
-    let footer = footer.then(|| facts(&[Fact::Lines(lines.len())]));
-    out.extend(frame(
-        &Card { tone: Tone::Pending, title: None, sections: vec![Section { label: None, rows }], footer },
-        width,
-    ));
-    out
+    let b = ToolBlock::Streaming { name: name.to_string(), args: args.clone() };
+    styled(&layout::tool(&[b], &cx(width).spin(spin)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::line::line_text as text_of;
-    use mu_base::tool::{BashMeta, FileMeta};
+    use crate::text::line::{self, line_text as text_of};
+    use crate::theme::Role;
+    use crossterm::style::{Attribute, Color, ContentStyle};
+    use mu_base::events::{JobKind, SubagentState};
+    use mu_base::tool::{BashMeta, FileMeta, ToolMeta};
     use mu_front::block::JOB_TAIL;
+    use mu_front::block::layout::CHART_WIDTH;
     use serde_json::json;
+
+    fn tfg(role: Role) -> ContentStyle {
+        theme::get().fg(role)
+    }
+
+    fn bold(mut s: ContentStyle) -> ContentStyle {
+        s.attributes.set(Attribute::Bold);
+        s
+    }
+
+    fn card_bg() -> Option<Color> {
+        (theme::get().cards() == Cards::Filled).then(|| theme::get().color(Role::Surface)).flatten()
+    }
 
     #[test]
     fn job_details_show_task_and_the_output_tail() {
@@ -717,9 +230,12 @@ mod tests {
 
     #[test]
     fn a_focused_job_row_is_marked_and_followed_by_the_keys() {
-        let row = vec![span("  ⠋ ", tfg(Role::Accent)), span("b1", ContentStyle::default())];
-        let t = texts(&focused_job(row, 80));
-        assert_eq!(t[0].trim_end(), "▸ ⠋ b1");
+        let mut r = bash_job(SubagentState::Running, 0.0);
+        r.name = "b1".into();
+        let km = Keymap::defaults();
+        let t = texts(&job_live(&r, fixed_now(), '⠋', None, false, Some(&km), 80));
+        assert_eq!(t[1].trim_end(), "    k cancel · Esc unmark · Alt+↓ next · Alt+↑ previous");
+        assert!(t[0].starts_with("▸ ⠋ b1"), "{t:?}");
         assert!(t[1].contains("k cancel") && t[1].contains("Esc unmark"), "{t:?}");
         assert!(t.iter().all(|l| l.chars().count() <= 80));
     }
@@ -1155,7 +671,7 @@ mod tests {
     #[test]
     fn thinking_body_has_gutter() {
         let t = theme::get();
-        let ls = thinking_body("a\n\nb", 20);
+        let ls = block_lines(&Block::thinking("a\n\nb", None), 20);
         let txt: Vec<String> = ls.iter().map(text_of).collect();
         assert_eq!(txt, [" a", " ", " b"]);
         assert_eq!(ls[0][0].style.foreground_color, None);

@@ -9,6 +9,7 @@ use crate::chat::partial_json::Partial;
 use crate::chat::transcript::{Stream, Transcript};
 use crate::host::cwd::{SET_CWD, Switched};
 use crate::host::sessions::{self, Spend, TreeArgs};
+use crate::keymap::Keymap;
 use crate::panels::ptyview::PtyView;
 use crate::term::bell::WokenBell;
 use crate::text::line::{Line, dim, styled};
@@ -516,7 +517,7 @@ impl AgentView {
 
     /// The rows of what is happening now: open text, running tools, streaming calls and running
     /// jobs. Also returns where the pty's cursor is, when a pty is open.
-    pub(super) fn live_lines(&self, w: usize, spin: char) -> (Vec<Line>, Option<(usize, usize)>) {
+    pub(super) fn live_lines(&self, w: usize, spin: char, km: &Keymap) -> (Vec<Line>, Option<(usize, usize)>) {
         let mut pty_cursor = None;
         let mut out: Vec<Line> = Vec::new();
         out.extend(self.tr.live_lines(w, spin));
@@ -540,17 +541,9 @@ impl AgentView {
         }
         for j in self.jobs.iter().filter(|j| j.state == SubagentState::Running) {
             let now = std::time::SystemTime::now();
-            let mut rows = blocks::job_rows(
-                std::slice::from_ref(j),
-                now,
-                spin,
-                |j| j.session.as_ref().and_then(|p| self.child_costs.get(p)).copied(),
-                !self.expanded,
-            );
-            if self.job_focus.as_deref() == Some(j.name.as_str()) {
-                rows = rows.into_iter().flat_map(|r| blocks::focused_job(r, w)).collect();
-            }
-            out.extend(rows);
+            let cost = j.session.as_ref().and_then(|p| self.child_costs.get(p)).copied();
+            let focused = (self.job_focus.as_deref() == Some(j.name.as_str())).then_some(km);
+            out.extend(blocks::job_live(j, now, spin, cost, !self.expanded, focused, w));
             if self.expanded {
                 out.extend(blocks::job_details(j, now, self.job_out.get(&j.name).map(String::as_str), w));
             }
@@ -991,7 +984,9 @@ mod tests {
         };
         v.on_event(retry(1, 3600), SIZE);
         assert!(pending(&v).contains("retrying in 1h"));
-        let rows = |v: &AgentView| v.live_lines(80, '*').0.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        let rows = |v: &AgentView| {
+            v.live_lines(80, '*', &Keymap::defaults()).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
+        };
         assert!(rows(&v).contains("Retrying in 59m") && rows(&v).contains("(attempt 1/3)"), "{}", rows(&v));
         assert!(rows(&v).contains("Esc cancels"), "{}", rows(&v));
         v.on_event(AgentEvent::TurnEnd { aborted: true }, SIZE);
@@ -1059,7 +1054,7 @@ mod tests {
         v.on_event(AgentEvent::Jobs(vec![job("j2", SubagentState::Running, JobKind::Subagent)]), SIZE);
         assert!(v.tr.pending.is_empty());
         assert!(v.busy(), "a running job keeps the screen busy");
-        assert!(v.live_lines(80, ' ').0.iter().any(|l| line_text(l).contains("j2")));
+        assert!(v.live_lines(80, ' ', &Keymap::defaults()).0.iter().any(|l| line_text(l).contains("j2")));
     }
 
     #[test]
@@ -1067,11 +1062,11 @@ mod tests {
         let mut v = view();
         v.on_event(AgentEvent::Jobs(vec![job("b1", SubagentState::Running, JobKind::Bash)]), SIZE);
         v.on_event(AgentEvent::JobOutput { id: "b1".into(), tail: "compiling\n".into() }, SIZE);
-        let rows = |v: &AgentView| v.live_lines(80, ' ').0.len();
+        let rows = |v: &AgentView| v.live_lines(80, ' ', &Keymap::defaults()).0.len();
         let collapsed = rows(&v);
         v.expanded = true;
         assert!(rows(&v) > collapsed);
-        assert!(v.live_lines(80, ' ').0.iter().any(|l| line_text(l).contains("compiling")));
+        assert!(v.live_lines(80, ' ', &Keymap::defaults()).0.iter().any(|l| line_text(l).contains("compiling")));
     }
 
     #[test]
@@ -1102,7 +1097,7 @@ mod tests {
         assert_eq!(v.job_focus, None, "past the last job it is off");
         v.focus_job(-1);
         assert_eq!(v.job_focus.as_deref(), Some("b"), "up from off lands on the last job");
-        let rows = v.live_lines(80, ' ').0.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        let rows = v.live_lines(80, ' ', &Keymap::defaults()).0.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(rows.contains("▸") && rows.contains("k cancel"), "{rows}");
         v.on_event(AgentEvent::Jobs(vec![job("a", SubagentState::Running, JobKind::Bash)]), SIZE);
         assert_eq!(v.job_focus, None, "a job that ended loses the marker");

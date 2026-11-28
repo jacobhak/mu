@@ -673,7 +673,7 @@ impl App {
         self.agent.refresh_call_args();
         let (w, rows) = self.screen.renderer.size();
         let mut vp: Vec<Line> = Vec::new();
-        let (live, pty_cursor) = self.agent.live_lines(w, self.spin());
+        let (live, pty_cursor) = self.agent.live_lines(w, self.spin(), &self.keys);
         vp.extend(live);
         vp.extend(self.agent.todo_hud(w));
         vp.extend(self.queue_bar(w));

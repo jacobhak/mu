@@ -5,6 +5,7 @@
 //! A tool result is a short list of `ToolBlock`s: usually a `Header`, then what the tool shows
 //! under it. `Plan` and `Todo` add to the header's row; `Diff` and a foreground `Bash` stand in
 //! for the header and draw their own card.
+pub mod layout;
 pub mod parts;
 
 use mu_base::chart::Chart;

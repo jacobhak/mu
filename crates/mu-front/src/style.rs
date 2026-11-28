@@ -142,6 +142,17 @@ pub fn plain(text: impl Into<String>) -> Line {
     vec![Span::new(text)]
 }
 
+/// Pads `l` with spaces to `width` columns and gives every span without its own background `bg`.
+/// Call after wrapping: a line wider than `width` is returned unpadded.
+pub fn fill(l: &[Span], width: usize, bg: Option<Role>) -> Line {
+    let mut out: Line = l.iter().map(|s| Span { bg: s.bg.or(bg), ..s.clone() }).collect();
+    let pad = width.saturating_sub(line_width(l));
+    if pad > 0 {
+        out.push(Span { text: " ".repeat(pad), bg, ..Span::default() });
+    }
+    out
+}
+
 pub fn line_width<P: Piece>(l: &[P]) -> usize {
     l.iter().map(|s| s.text().graphemes(true).map(grapheme_width).sum::<usize>()).sum()
 }
