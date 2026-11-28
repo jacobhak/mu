@@ -1,5 +1,5 @@
 //! The TUI's event loop and the state it runs on. The method groups live in the sibling files:
-//! `agent_view` (the agent-event reducer), `agent` (its lines, live rows and effects), `ui_msgs`
+//! `agent` (mu-front's agent-event reducer: its lines, live rows and effects), `ui_msgs`
 //! (results of background work and the tick),
 //! `slash` (what the composer submits), `commands` (the table of built-in slash commands),
 //! `schedule` (prompts sent at a later time), `pickers` (overlays), `child` (programs that take the
@@ -9,7 +9,6 @@
 //! MCP definitions, session control).
 
 mod agent;
-mod agent_view;
 mod chatgpt;
 mod child;
 mod commands;
@@ -36,7 +35,6 @@ mod ui_msgs;
 mod web;
 
 use self::agent::{Agent, error_lines, notice_lines};
-use self::agent_view::AgentView;
 use self::chatgpt::ChatgptFlow;
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
@@ -66,6 +64,7 @@ use mu_base::message::UserInput;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::text::truncate_text as trunc;
 use mu_common::paths;
+use mu_front::agent_view::AgentView;
 #[cfg(test)]
 use mu_tools::context::Context;
 #[cfg(test)]

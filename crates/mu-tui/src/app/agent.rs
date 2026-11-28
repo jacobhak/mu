@@ -3,7 +3,6 @@
 //! draws the live rows and the todo HUD, and carries out the effects the reducer leaves for `App`.
 
 use super::App;
-use super::agent_view::{AgentView, Effect, TAIL_MAX};
 use super::ui_msgs::UiMsg;
 use crate::chat::blocks;
 use crate::chat::transcript::Transcript;
@@ -16,6 +15,7 @@ use crate::widgets::overlay::Overlay;
 use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
 use mu_base::text::truncate_text as trunc;
 use mu_base::todo::{Status, Task};
+use mu_front::agent_view::{AgentView, Effect, TAIL_MAX};
 use mu_front::block::{Block, Commit, JobBlock, NoticeTone};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;

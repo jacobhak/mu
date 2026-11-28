@@ -3,6 +3,12 @@
 //! into it without an `App` and without a width; what it cannot do alone (overlays, the inbox, the
 //! bell) comes back as an `Effect`.
 
+use crate::bell::WokenBell;
+use crate::block::{Block, Commit, JobBlock, NoticeTone, ToolBlock};
+use crate::partial_json::Partial;
+use crate::recent::{note_mentioned, note_recent};
+use crate::stream::{Kind, Stream};
+use crate::terminal::Terminal;
 use mu_base::config::MuBell;
 use mu_base::events::{
     ActionChoice, AgentEvent, Answer, AskQuestion, PlanMeta, QueueState, ReviewRequest, RewindPoint, StatusSnapshot,
@@ -12,12 +18,6 @@ use mu_base::message::UserInput;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::todo::Phase;
 use mu_base::tool::ToolOutput;
-use mu_front::bell::WokenBell;
-use mu_front::block::{Block, Commit, JobBlock, NoticeTone, ToolBlock};
-use mu_front::partial_json::Partial;
-use mu_front::recent::{note_mentioned, note_recent};
-use mu_front::stream::{Kind, Stream};
-use mu_front::terminal::Terminal;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -591,11 +591,11 @@ fn push_capped<T>(v: &mut Vec<T>, item: T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::LayoutCx;
+    use crate::style::line_text;
+    use crate::text::highlight::Syntax;
     use mu_base::events::{JobKind, StatusSnapshot};
     use mu_base::tool::ToolMeta;
-    use mu_front::layout::LayoutCx;
-    use mu_front::style::line_text;
-    use mu_front::text::highlight::Syntax;
     use std::sync::LazyLock;
     use std::time::{Duration, SystemTime};
 

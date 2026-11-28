@@ -3,10 +3,10 @@
 //! deliberate: regenerate with `MU_BLESS=1` and review the diff.
 
 use super::agent::Agent;
-use super::agent_view::AgentView;
 use crate::golden;
 use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
 use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
+use mu_front::agent_view::AgentView;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
