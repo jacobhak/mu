@@ -11,6 +11,7 @@ use crate::custom::panel::{self, Action, Answer, Fetch, Probe, Saved, Step};
 use crate::host::custom::{CUSTOM_ENV, CUSTOM_FETCH, CUSTOM_GET, CUSTOM_OPEN, CUSTOM_SAVE, Edit, Open, Outcome};
 use crate::widgets::overlay::PanelPick;
 use crossterm::event::KeyEvent;
+use mu_common::secret::Secret;
 use mu_provider::provider::custom;
 
 /// The panel in progress, and the composer text it displaced (put back when it ends).
@@ -75,7 +76,7 @@ impl App {
         self.leave_custom_wizard();
         self.flows.custom_wizard_seq += 1;
         let id = self.flows.custom_wizard_seq;
-        let draft = self.prompt.composer.take_secret();
+        let draft = self.prompt.composer.take_secret().expose().to_owned();
         self.prompt.composer.set_private(true);
         self.prompt.composer.set_closed(true);
         self.flows.begin(Active::Custom(Box::new(CustomFlow { id, panel, draft, checking: false })));
@@ -151,8 +152,8 @@ impl App {
                 return true;
             }
             if crate::keymap::SUBMIT.hit(&k) {
-                let text = self.prompt.composer.secret_text();
-                self.custom_key_typed(&text);
+                let key = self.prompt.composer.secret_text();
+                self.custom_key_typed(&key);
                 return true;
             }
             return false;
@@ -175,9 +176,9 @@ impl App {
     }
 
     /// The key or command the panel asked for: Enter in the masked composer.
-    fn custom_key_typed(&mut self, text: &str) {
+    fn custom_key_typed(&mut self, key: &Secret) {
         let Some(f) = self.flows.custom_mut() else { return };
-        match f.panel.key_typed(text) {
+        match f.panel.key_typed(key) {
             Ok(()) => {
                 self.prompt.composer.take_secret();
                 self.prompt.composer.set_masked(false);

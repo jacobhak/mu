@@ -16,6 +16,7 @@ use crate::widgets::editor::{Edit, Editor, normalize_paste};
 use crossterm::style::ContentStyle;
 use mu_base::image;
 use mu_base::message::{Image, UserInput};
+use mu_common::secret::Secret;
 
 const HISTORY_MAX: usize = 1000;
 /// The history file is rewritten down to `HISTORY_MAX` lines once it passes this many.
@@ -313,12 +314,12 @@ impl Composer {
     }
 
     /// The typed text with paste markers expanded (a secret is never a marker; a command may be).
-    pub fn secret_text(&self) -> String {
-        self.buf.expanded_text()
+    pub fn secret_text(&self) -> Secret {
+        Secret::new(self.buf.expanded_text())
     }
 
     /// The typed text, cleared from the buffer without going to the history.
-    pub fn take_secret(&mut self) -> String {
+    pub fn take_secret(&mut self) -> Secret {
         let text = self.secret_text();
         self.clear();
         text
@@ -749,6 +750,9 @@ impl Composer {
         let pastes = std::mem::take(&mut self.buf.pastes);
         let images = std::mem::take(&mut self.buf.images);
         let masked = self.buf.masked;
+        if masked {
+            self.buf.ed.wipe();
+        }
         let s = pastes.iter().fold(s.to_owned(), |s, p| s.replace(&p.marker, &p.token.to_string()));
         self.buf = Buf::from_text(&s);
         self.buf.masked = masked;
@@ -839,6 +843,9 @@ impl Composer {
         self.ghost = None;
         self.magic_space = false;
         let masked = self.buf.masked;
+        if masked {
+            self.buf.ed.wipe();
+        }
         self.buf = Buf::default();
         self.buf.masked = masked;
         self.browse = None;
@@ -1395,7 +1402,7 @@ mod tests {
         assert_eq!(press(&mut c, KeyCode::Esc, KeyModifiers::NONE), Action::Redraw);
         assert!(c.is_empty(), "Esc clears the secret");
         type_str(&mut c, "k2");
-        assert_eq!(c.take_secret(), "k2");
+        assert_eq!(c.take_secret().expose(), "k2");
         assert!(c.is_empty());
     }
 
@@ -1603,7 +1610,7 @@ mod tests {
         assert_eq!(c.predict_query(), None);
         assert!(c.on_paste("/no/such/file.png", &[]).is_ok());
         assert_eq!(c.text(), "!op read/no/such/file.png", "pasted paths stay text");
-        assert_eq!(c.take_secret(), "!op read/no/such/file.png");
+        assert_eq!(c.take_secret().expose(), "!op read/no/such/file.png");
         assert!(c.is_empty());
     }
 

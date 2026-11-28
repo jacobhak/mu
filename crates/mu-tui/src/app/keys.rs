@@ -17,6 +17,7 @@ use mu_provider::auth::chatgpt::PROVIDER_ID;
 use mu_provider::auth::check::Check;
 use mu_provider::auth::store::Entry;
 use mu_provider::provider::providers::{self, SEARCH_KEYS};
+use zeroize::Zeroize;
 
 /// What the composer holds while a key flow waits for text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,23 @@ pub(super) enum KeyThen {
     WebWizard,
 }
 
+/// An entry held between a check and the user's answer; a typed key in it is zeroized when it is dropped.
+pub(super) struct Held(pub(super) Entry);
+
+impl Held {
+    fn into_entry(mut self) -> Entry {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(k) = self.0.key.as_mut() {
+            k.zeroize();
+        }
+    }
+}
+
 /// An API-key flow from `/login` to the saved entry.
 pub(super) struct KeyFlow {
     /// Tells a late check result from the current flow's.
@@ -45,7 +63,7 @@ pub(super) struct KeyFlow {
     pub(super) web: Option<Box<WebFlow>>,
     pub(super) typing: Option<Typing>,
     /// The entry a check could not confirm, waiting for "save anyway".
-    pub(super) pending: Option<Entry>,
+    pub(super) pending: Option<Held>,
     /// A check is in flight.
     pub(super) checking: bool,
 }
@@ -412,7 +430,8 @@ impl App {
     fn finish_typing(&mut self) {
         let Some(f) = self.flows.key() else { return };
         let (target, typing) = (f.target.clone(), f.typing);
-        let text = self.prompt.composer.secret_text().trim().to_string();
+        let typed = self.prompt.composer.secret_text();
+        let text = typed.expose().trim().to_string();
         if text.is_empty() {
             return;
         }
@@ -647,11 +666,11 @@ impl App {
                 Err(e) => self.error(&e.to_string()),
             },
             KeyOption::SaveAnyway => match self.flows.key_mut().and_then(|f| f.pending.take()) {
-                Some(entry) => self.confirm_key(target, entry),
+                Some(held) => self.confirm_key(target, held.into_entry()),
                 None => self.cancel_key_flow(),
             },
             KeyOption::Chat(on) => match self.flows.key_mut().and_then(|f| f.pending.take()) {
-                Some(entry) => self.save_key(target, Entry { chat: Some(on), ..entry }),
+                Some(held) => self.save_key(target, Entry { chat: Some(on), ..held.into_entry() }),
                 None => {
                     let args = (target.id.clone(), on);
                     self.host_call(host::keys::SET_CHAT, &args, move |app, r: Result<bool, String>| match r {
@@ -717,7 +736,7 @@ impl App {
             Ok(Check::Unreachable(m)) => {
                 self.notice(&format!("{m}; the key is not confirmed"));
                 if let Some(f) = self.flows.key_mut() {
-                    f.pending = Some(entry);
+                    f.pending = Some(Held(entry));
                 }
                 let rows = vec![
                     (
@@ -749,7 +768,7 @@ impl App {
             return self.save_key(target, entry);
         }
         if let Some(f) = self.flows.key_mut() {
-            f.pending = Some(entry);
+            f.pending = Some(Held(entry));
         }
         let title = format!("Use this {} key for chat models?", target.label);
         let pick = Picker::from_rows(chat_rows(&target, None), |items| Select::new(&title, items));

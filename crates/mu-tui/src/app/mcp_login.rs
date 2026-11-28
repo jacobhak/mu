@@ -127,7 +127,7 @@ impl App {
     /// Enter in the redirect-URL input: the bridge takes the text. The composer is cleared and stays
     /// locked until the sign-in ends.
     fn send_mcp_redirect(&mut self) {
-        let text = self.prompt.composer.secret_text().trim().to_string();
+        let text = self.prompt.composer.secret_text().expose().trim().to_string();
         if text.is_empty() {
             return;
         }

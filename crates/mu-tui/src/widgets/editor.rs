@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::text::line::{self, Line, plain};
 use mu_base::text::grapheme_width;
+use zeroize::Zeroize;
 
 /// What a key did to the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +33,19 @@ pub struct Editor {
 impl Default for Editor {
     fn default() -> Self {
         Editor { lines: vec![String::new()], row: 0, col: 0, kill: String::new(), masked: false }
+    }
+}
+
+impl Editor {
+    /// Overwrites the text and the kill buffer with zeros, then empties the editor (a secret was typed).
+    pub fn wipe(&mut self) {
+        for l in &mut self.lines {
+            l.zeroize();
+        }
+        self.kill.zeroize();
+        self.lines = vec![String::new()];
+        self.row = 0;
+        self.col = 0;
     }
 }
 

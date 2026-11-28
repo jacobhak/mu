@@ -7,6 +7,7 @@
 //! `Action::Save` writes, and the app is what writes it.
 
 use crate::widgets::select::{Item, Select};
+use mu_common::secret::Secret;
 use mu_provider::auth::store::{Entry, cmd_label};
 use mu_provider::model::discovery::CustomRow;
 use mu_provider::provider::custom::{
@@ -14,6 +15,7 @@ use mu_provider::provider::custom::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use zeroize::Zeroize;
 
 /// The files a save writes, named on the first screen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -198,6 +200,16 @@ enum Auth {
     Keyless,
 }
 
+impl Drop for Auth {
+    fn drop(&mut self) {
+        if let Self::Bearer { entry, .. } = self
+            && let Some(k) = entry.key.as_mut()
+        {
+            k.zeroize();
+        }
+    }
+}
+
 pub struct Panel {
     dests: Destinations,
     taken: Box<dyn Fn(&str) -> bool>,
@@ -317,11 +329,11 @@ impl Panel {
     }
 
     /// The masked composer's text for the key.
-    pub fn key_typed(&mut self, text: &str) -> Result<(), String> {
+    pub fn key_typed(&mut self, key: &Secret) -> Result<(), String> {
         if !self.pending {
             return Ok(());
         }
-        let text = text.trim();
+        let text = key.expose().trim();
         if text.is_empty() {
             return Err("the key is empty; paste it, or Esc goes back".into());
         }
@@ -1361,9 +1373,10 @@ mod tests {
         pick(&mut p, "Key");
         pick(&mut p, "Paste a key");
         assert!(matches!(p.step(), Step::Key), "the composer takes the key");
-        assert_eq!(p.key_typed("  "), Err("the key is empty; paste it, or Esc goes back".into()));
-        assert_eq!(p.key_typed("line\nbreak"), Err("a key is one line".into()));
-        p.key_typed("live-0123456789").unwrap();
+        let typed = |s: &str| Secret::new(s.into());
+        assert_eq!(p.key_typed(&typed("  ")), Err("the key is empty; paste it, or Esc goes back".into()));
+        assert_eq!(p.key_typed(&typed("line\nbreak")), Err("a key is one line".into()));
+        p.key_typed(&typed("live-0123456789")).unwrap();
         let text = screen(&p);
         assert!(text.contains("pasted key (not shown)"), "{text}");
         assert!(!text.contains("live-0123456789"), "{text}");
@@ -1470,7 +1483,7 @@ mod tests {
         let mut p = ready();
         pick(&mut p, "Key");
         pick(&mut p, "Paste a key");
-        p.key_typed("0123456789").unwrap();
+        p.key_typed(&Secret::new("0123456789".into())).unwrap();
         pick(&mut p, "Models");
         let action = p.fetched(Fetch::Rejected("modal rejected the credential (HTTP 401)".into()));
         assert_eq!(action, Action::Pending);
