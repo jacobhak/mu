@@ -100,7 +100,7 @@ These overlays open on top of any tab:
    - key changes, in the wireframes, section 6;
    - anything that changes a wireframe.
 
-   Then delete `sketch/`.
+   `sketch/` stays as a reference for the implementation (the owner's decision).
 
 ## How the work splits
 

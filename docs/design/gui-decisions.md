@@ -55,11 +55,16 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - Larger and softer type; depth tuned per theme.
 - A lone session tile has a maximum width proportional to the window width, and its content fills the tile.
 
+### The sketch as the visual reference
+- **What was still open is settled as the sketch at `b3da1ef` draws it.** Asked to go through the unconfirmed values before planning implementation, the owner chose not to: "We can consider the rest settled". This covers the sizes, spacing, control and row heights and radii taken from the HIG ([gui-sketch-audit.md](gui-sketch-audit.md), "Derived from Apple"), the values the HIG does not give, which palette steps make up the layers and the text hierarchy, the composer's layer in light palettes, and the primary text colour. (S)
+- **The sketch is kept as a reference for the implementation,** not deleted. "don't delete the sketch. It's a useful reference for implementation" (S)
+
+### Architecture
+- **The configuration UI is designed before implementation is planned:** every TUI setup flow, and how its state moves into the shared crate. (S)
+- **Prose blocks hold a shared parsed tree:** the shared crate parses markdown once into a width-free tree, and each UI only lays it out. (S)
+- **Tool calls are typed per tool in the shared crate,** so both UIs render the same facts; what the TUI takes from `mu_tools` for this moves to `mu-base`. (S)
+- **The smooth reveal is shared:** the shared crate paces streaming text, and both UIs draw what it has revealed. (S)
+
 ## Open
 
-None of these has a decision; do not treat anything in the code as one.
-
-- **The actual sizes:** text sizes, spacing, control and row heights, corner radii. The owner has said they must be derived from what the UI needs and from a real reference, not from the agent's taste. The reference is now Apple's HIG (above); the values taken from it are not yet confirmed.
-- **Which colours the layers are:** that they must be clearly differentiated is decided (above); which palette keys or values make up the layers, and the foreground hierarchy, are not. "I don't know" was the answer when asked.
-- **The composer's layer in light palettes:** in a light palette, a floating surface is the same colour as a focused tile. Which colour the composer takes there is not decided.
-- **Primary text colour:** whether plain body text is the palette's `foreground` or `bright_foreground` is not decided. The owner said it was "not even close" and has not said what it should be.
+Nothing visual is open.

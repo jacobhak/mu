@@ -1,6 +1,6 @@
 # Findings from the sketch
 
-Running notes, written into `docs/design/gui*.md` at the end of the review; then `sketch/` is deleted.
+Running notes, written into `docs/design/gui*.md` at the end of the review. `sketch/` stays as a reference for the implementation.
 
 ## Build
 
