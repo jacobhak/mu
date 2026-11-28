@@ -1,7 +1,7 @@
 use crate::theme::Theme;
 use crossterm::style::{Attribute, Color, ContentStyle, StyledContent};
+pub use mu_front::style::link_ok;
 use mu_front::style::{Attrs, Piece};
-pub use mu_front::style::{link, link_ok};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,9 +31,7 @@ impl Piece for Span {
 }
 
 /// The one place a role becomes a crossterm colour: the role's foreground (and Dim where the
-/// palette fell back to SGR dim), its background, and the attributes. Nothing builds neutral
-/// spans in the TUI yet.
-#[allow(dead_code)]
+/// palette fell back to SGR dim), its background, and the attributes.
 pub fn to_content(s: &mu_front::style::Span, theme: &Theme) -> Span {
     let mut style = ContentStyle::default();
     for (a, attr) in [
@@ -53,6 +51,10 @@ pub fn to_content(s: &mu_front::style::Span, theme: &Theme) -> Span {
     }
     style.background_color = s.bg.and_then(|r| theme.color(r));
     Span { link: s.link.clone(), ..span(s.text.clone(), style) }
+}
+
+pub fn to_lines(lines: &[mu_front::style::Line], theme: &Theme) -> Vec<Line> {
+    lines.iter().map(|l| l.iter().map(|s| to_content(s, theme)).collect()).collect()
 }
 
 static HYPERLINKS: AtomicBool = AtomicBool::new(true);
@@ -169,7 +171,7 @@ pub fn to_ansi_with(l: &Line, hyperlinks: bool) -> String {
 mod tests {
     use super::*;
     use mu_base::text::sanitize;
-    use mu_front::style::{LINK_MAX, Role};
+    use mu_front::style::{LINK_MAX, Role, link};
 
     #[test]
     fn a_neutral_span_becomes_a_styled_one() {

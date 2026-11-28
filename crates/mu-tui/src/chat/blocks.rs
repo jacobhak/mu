@@ -9,6 +9,7 @@ use mu_base::config::Cards;
 use mu_base::events::{JobKind, SubagentState, SubagentStatus};
 use mu_base::text::truncate_text as trunc;
 use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
+use mu_front::style::Attrs;
 use serde_json::Value;
 
 const BASH_TAIL: usize = 10;
@@ -652,22 +653,19 @@ fn ask_rows(args: &Value, text: &str, width: usize) -> Vec<Line> {
             None => question.to_string(),
         };
         if let Some(c) = q["context"].as_str().map(str::trim).filter(|c| !c.is_empty()) {
-            for r in markdown::wrap_chs(&markdown::chs(c, ContentStyle::default()), inner) {
-                let mut row = vec![span("  ", line::dim())];
-                row.extend(markdown::chars_to_line(&r));
+            for mut row in markdown::words(c, None, Attrs::default(), inner) {
+                row.insert(0, span("  ", line::dim()));
                 rows.push(row);
             }
         }
-        for r in markdown::wrap_chs(&markdown::chs(&question, bold(ContentStyle::default())), inner) {
-            let mut row = vec![span("  ", line::dim())];
-            row.extend(markdown::chars_to_line(&r));
+        for mut row in markdown::words(&question, None, Attrs::BOLD, inner) {
+            row.insert(0, span("  ", line::dim()));
             rows.push(row);
         }
         if let Some(a) = answer {
             // Wrapped, not cut: a note after the choice, and every line of a multi-line answer, is part of it.
-            for r in markdown::wrap_chs(&markdown::chs(&a, tfg(Role::Muted)), inner) {
-                let mut row = vec![span("  ", line::dim())];
-                row.extend(markdown::chars_to_line(&r));
+            for mut row in markdown::words(&a, Some(Role::Muted), Attrs::default(), inner) {
+                row.insert(0, span("  ", line::dim()));
                 rows.push(row);
             }
         }

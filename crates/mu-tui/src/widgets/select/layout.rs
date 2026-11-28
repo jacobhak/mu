@@ -5,9 +5,10 @@ use super::{Mode, Row, Select};
 use crate::keymap::{self, Keymap};
 use crate::text::accent;
 use crate::text::line::{self, Line, bold, dim, span};
-use crate::text::markdown::{chars_to_line, chs, wrap_chs};
+use crate::text::markdown::words;
 use crate::theme::{self, Role};
 use crossterm::style::ContentStyle;
+use mu_front::style::Attrs;
 
 /// Rows the title may take; a longer one ends in `…`.
 pub(super) const TITLE_MAX_LINES: usize = 6;
@@ -144,8 +145,7 @@ impl Select {
         if cap == 0 {
             return Vec::new();
         }
-        let mut rows: Vec<Line> =
-            wrap_chs(&chs(text, dim()), width.saturating_sub(2)).iter().map(|r| chars_to_line(r)).collect();
+        let mut rows = words(text, None, Attrs::DIM, width.saturating_sub(2));
         if rows.len() > cap {
             rows.truncate(cap);
             if let Some(last) = rows.last_mut() {
@@ -170,9 +170,9 @@ impl Select {
             self.context_scroll_max.set(0);
             return Vec::new();
         }
-        let title_style = if self.described { bold() } else { accent() };
-        let mut rows: Vec<Line> =
-            wrap_chs(&chs(&self.title, title_style), width).iter().map(|r| chars_to_line(r)).collect();
+        let (title_fg, title_attrs) =
+            if self.described { (None, Attrs::BOLD) } else { (Some(Role::Accent), Attrs::BOLD) };
+        let mut rows = words(&self.title, title_fg, title_attrs, width);
         if rows.is_empty() {
             rows.push(Vec::new());
         }
@@ -197,10 +197,7 @@ impl Select {
             }
             return rows;
         }
-        let ctx: Vec<Line> = wrap_chs(&chs(&self.context, ContentStyle::default()), width.saturating_sub(2).max(1))
-            .iter()
-            .map(|r| chars_to_line(r))
-            .collect();
+        let ctx = words(&self.context, None, Attrs::default(), width.saturating_sub(2).max(1));
         let max_scroll = ctx.len().saturating_sub(ctx_cap);
         self.context_scroll_max.set(max_scroll);
         let start = self.context_scroll.get().min(max_scroll);
@@ -392,8 +389,7 @@ fn desc_rows(detail: &str, width: usize, max: usize) -> Vec<Line> {
         return Vec::new();
     }
     let tw = width.saturating_sub(INDENT).max(1);
-    let rows = wrap_chs(&chs(detail, dim()), tw);
-    let mut out: Vec<Line> = rows.iter().map(|r| chars_to_line(r)).collect();
+    let mut out = words(detail, None, Attrs::DIM, tw);
     if out.len() > max {
         out.truncate(max);
         if let Some(last) = out.last_mut() {
