@@ -22,8 +22,9 @@ use tokio::sync::{mpsc, oneshot};
 /// calls, and listening `ports` on a job; 7: session rows carry `helper`, `state_key` and `actions`;
 /// the `remote_action` host call; 8: the `new_agent` host call, and `targets` in the live sessions;
 /// 9: a key travels as a write-only `KeyChoice` in the arguments of `check_key`, `save_key` and the
-/// custom-endpoint probe and save).
-pub const WIRE: u32 = 9;
+/// custom-endpoint probe and save; 10: `custom_get` answers an `EndpointDef` and a `KeyStatus`, and
+/// `custom_save` takes an `EndpointDef`).
+pub const WIRE: u32 = 10;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]

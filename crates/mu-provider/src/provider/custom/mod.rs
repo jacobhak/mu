@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 
 pub use mu_base::custom::{
     AuthMode, DEFAULT_CONTEXT, DEFAULT_OUTPUT, EFFORT_LADDER, KeyState, RESERVED_BODY_KEYS, Reasoning, check_base_url,
-    check_extra, check_id, default_efforts, env_hint, parse_switches, set_switch, switches_text,
+    check_efforts, check_extra, check_id, default_efforts, env_hint, parse_switches, set_switch, switches_text,
 };
 
 /// The `compat` keys a definition may set (`CompletionsCompat`'s camelCase names, less the
@@ -188,22 +188,6 @@ fn compat_is_default(c: &CompletionsCompat) -> bool {
 
 fn ser_compat<S: Serializer>(c: &CompletionsCompat, s: S) -> Result<S::Ok, S::Error> {
     compat_diff(c).serialize(s)
-}
-
-/// `reasoning_effort`-style names for the model's ladder, lowest first.
-fn check_efforts(efforts: &[String]) -> Result<()> {
-    let mut last = None;
-    for e in efforts {
-        let rank = EFFORT_LADDER
-            .iter()
-            .position(|n| n == e)
-            .ok_or_else(|| anyhow!("unknown effort `{e}` (one of {})", EFFORT_LADDER.join(", ")))?;
-        if last.is_some_and(|l| rank <= l) {
-            bail!("efforts must be unique and ascending ({})", EFFORT_LADDER.join(", "));
-        }
-        last = Some(rank);
-    }
-    Ok(())
 }
 
 impl CustomModel {

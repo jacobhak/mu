@@ -41,6 +41,22 @@ pub fn default_efforts() -> Vec<String> {
     ["low", "medium", "high"].map(String::from).to_vec()
 }
 
+/// `reasoning_effort`-style names for a model's ladder: known, unique and lowest first.
+pub fn check_efforts(efforts: &[String]) -> Result<()> {
+    let mut last = None;
+    for e in efforts {
+        let rank = EFFORT_LADDER
+            .iter()
+            .position(|n| n == e)
+            .ok_or_else(|| anyhow!("unknown effort `{e}` (one of {})", EFFORT_LADDER.join(", ")))?;
+        if last.is_some_and(|l| rank <= l) {
+            bail!("efforts must be unique and ascending ({})", EFFORT_LADDER.join(", "));
+        }
+        last = Some(rank);
+    }
+    Ok(())
+}
+
 /// The state of a custom endpoint's credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyState {

@@ -15,6 +15,7 @@ pub mod complete;
 pub mod completion;
 pub mod credential;
 pub mod cwd;
+pub mod endpoint;
 pub mod files;
 pub mod gateway_login;
 pub mod memory;

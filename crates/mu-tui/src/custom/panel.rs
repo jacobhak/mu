@@ -9,11 +9,10 @@
 use crate::widgets::select::{Hint, Item, Select};
 use mu_common::secret::Secret;
 use mu_front::host::credential::KeyChoice;
+use mu_front::host::endpoint::{EndpointDef, KeyStatus, ModelDef};
 use mu_provider::auth::store::cmd_label;
 use mu_provider::model::discovery::CustomRow;
-use mu_provider::provider::custom::{
-    self, AuthMode, Cost, CustomModel, CustomProvider, DEFAULT_CONTEXT, DEFAULT_OUTPUT, EFFORT_LADDER, Reasoning,
-};
+use mu_provider::provider::custom::{self, Cost, DEFAULT_CONTEXT, DEFAULT_OUTPUT, EFFORT_LADDER, Reasoning};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -37,7 +36,7 @@ pub struct Probe {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     pub id: String,
-    pub provider: CustomProvider,
+    pub provider: EndpointDef,
     pub entry: Option<KeyChoice>,
     /// An existing definition is replaced rather than added.
     pub editing: bool,
@@ -177,7 +176,7 @@ enum Listing {
 #[derive(Clone, Debug, PartialEq)]
 struct Limits {
     id: String,
-    model: CustomModel,
+    model: ModelDef,
 }
 
 impl Limits {
@@ -192,9 +191,11 @@ impl Limits {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Auth {
-    /// Where the key comes from, and how the screen names it (never the key itself).
+    /// Where the key comes from (`Stored` keeps what the host holds), the auth row that chose it, and
+    /// how the screen names it (never the key itself).
     Bearer {
         choice: KeyChoice,
+        via: Row,
         source: String,
     },
     Keyless,
@@ -216,7 +217,7 @@ pub struct Panel {
     /// An existing definition is edited: its id is fixed and its key stays unless replaced.
     editing: bool,
     listing: Listing,
-    models: BTreeMap<String, CustomModel>,
+    models: BTreeMap<String, ModelDef>,
     limits: Option<Limits>,
     /// What a field started from, so a refused answer can be corrected.
     entry: String,
@@ -256,18 +257,22 @@ impl Panel {
 
     /// Starts on an existing definition: the same fields, with the id fixed, the models loaded and
     /// the key the store holds (`key`) shown as it is taken. Save replaces the definition there.
-    pub fn edited(dests: Destinations, def: &CustomProvider, key: Option<KeyChoice>) -> Self {
+    pub fn edited(dests: Destinations, id: &str, def: &EndpointDef, key: KeyStatus) -> Self {
         let mut p = Self::new(dests, |_| false);
         p.editing = true;
-        p.id = def.id.clone();
-        p.label = def.label.clone().unwrap_or_default();
+        p.id = id.to_string();
+        p.label = def.label.clone();
         p.base_url = def.base_url.clone();
         p.discover = def.discover;
         p.models = def.models.clone();
-        p.auth = match (def.auth, key) {
-            (AuthMode::None, _) => Some(Auth::Keyless),
-            (AuthMode::Bearer, Some(choice)) => Some(Auth::Bearer { source: choice_source(&choice), choice }),
-            (AuthMode::Bearer, None) => None,
+        // Whatever is kept is never sent again: Save leaves the stored key untouched.
+        let kept = |via, source| Some(Auth::Bearer { choice: KeyChoice::Stored, via, source });
+        p.auth = match (def.keyless, key) {
+            (true, _) => Some(Auth::Keyless),
+            (false, KeyStatus::None) => None,
+            (false, KeyStatus::Stored) => kept(Row::Paste, "the stored key (not shown)".into()),
+            (false, KeyStatus::Env(name)) => kept(Row::Env, format!("${name}")),
+            (false, KeyStatus::Command { label }) => kept(Row::Command, label),
         };
         p
     }
@@ -332,7 +337,7 @@ impl Panel {
         }
         self.pending = false;
         let choice = KeyChoice::literal(text);
-        self.set_auth(Auth::Bearer { choice, source: "pasted key (not shown)".into() });
+        self.set_auth(Auth::Bearer { choice, via: Row::Paste, source: "pasted key (not shown)".into() });
         self.screen = Screen::Form;
         Ok(())
     }
@@ -552,7 +557,7 @@ impl Panel {
                 let choice = KeyChoice::env(name).map_err(|_| {
                     "name the variable that holds the key, e.g. MODAL_API_KEY (letters, digits and `_`)".to_string()
                 })?;
-                self.set_auth(Auth::Bearer { choice, source: format!("${name}") });
+                self.set_auth(Auth::Bearer { choice, via: Row::Env, source: format!("${name}") });
                 self.screen = Screen::Form;
             }
             Field::Command => {
@@ -561,7 +566,7 @@ impl Panel {
                 }
                 let choice = KeyChoice::command(v)?;
                 let source = cmd_label(v.trim_start_matches('!'));
-                self.set_auth(Auth::Bearer { choice, source });
+                self.set_auth(Auth::Bearer { choice, via: Row::Command, source });
                 self.screen = Screen::Form;
             }
             Field::ModelId => {
@@ -661,7 +666,7 @@ impl Panel {
             .or(listed.and_then(|r| r.max_completion_tokens))
             .unwrap_or(DEFAULT_OUTPUT.min(ctx))
             .min(ctx);
-        let mut model = configured.unwrap_or_else(CustomModel::with_effort_defaults);
+        let mut model = configured.unwrap_or_else(ModelDef::with_effort_defaults);
         model.context_window = Some(ctx);
         model.max_tokens = Some(out);
         self.limits = Some(Limits { id: id.to_string(), model });
@@ -687,7 +692,7 @@ impl Panel {
             _ => {}
         }
         if let Err(e) = m.validate() {
-            return Action::Refused(format!("{e:#}"));
+            return Action::Refused(e);
         }
         self.models.insert(l.id, l.model);
         self.screen = Screen::Models;
@@ -722,11 +727,13 @@ impl Panel {
     }
 
     fn saved(&self) -> Saved {
-        let mut provider = CustomProvider::new(&self.base_url);
-        provider.label = Some(self.label.trim().to_string()).filter(|l| !l.is_empty());
-        provider.auth = if matches!(self.auth, Some(Auth::Keyless)) { AuthMode::None } else { AuthMode::Bearer };
-        provider.discover = self.discover;
-        provider.models = self.models.clone();
+        let provider = EndpointDef {
+            label: self.label.trim().to_string(),
+            base_url: self.base_url.clone(),
+            keyless: matches!(self.auth, Some(Auth::Keyless)),
+            discover: self.discover,
+            models: self.models.clone(),
+        };
         let entry = match &self.auth {
             Some(Auth::Bearer { choice, .. }) => Some(choice.clone()),
             _ => None,
@@ -1000,11 +1007,7 @@ impl Panel {
     fn auth_kind(&self) -> Option<Row> {
         match &self.auth {
             Some(Auth::Keyless) => Some(Row::NoKey),
-            Some(Auth::Bearer { choice, .. }) => Some(match choice {
-                KeyChoice::Command(_) => Row::Command,
-                KeyChoice::Env(_) => Row::Env,
-                KeyChoice::Stored | KeyChoice::Literal(_) => Row::Paste,
-            }),
+            Some(Auth::Bearer { via, .. }) => Some(*via),
             None => None,
         }
     }
@@ -1220,15 +1223,6 @@ fn cost_title(name: &str, p: &Panel, field: Field) -> String {
             format!("{name} cost [{shown}]")
         }
         None => format!("{name} cost"),
-    }
-}
-
-/// How the auth screen names a stored credential, never showing a literal key.
-fn choice_source(choice: &KeyChoice) -> String {
-    match choice {
-        KeyChoice::Command(cmd) => cmd_label(cmd),
-        KeyChoice::Env(name) => format!("${name}"),
-        KeyChoice::Stored | KeyChoice::Literal(_) => "the stored key (not shown)".into(),
     }
 }
 
@@ -1512,7 +1506,7 @@ mod tests {
         let Action::Save(saved) = pick(&mut p, "Save") else { panic!("not saved") };
         assert_eq!(saved.id, "modal");
         assert_eq!(saved.provider.base_url, "https://modal.example/v1");
-        assert_eq!(saved.provider.auth, AuthMode::None);
+        assert!(saved.provider.keyless);
         assert!(saved.entry.is_none(), "a keyless endpoint stores no credential");
         assert!(saved.listed.is_none(), "nothing was read, so nothing is cached");
     }
@@ -1613,29 +1607,27 @@ mod tests {
     }
 
     /// An endpoint that is already in the profile, with one model and no discovery.
-    fn existing() -> CustomProvider {
-        CustomProvider {
-            id: "modal".into(),
-            env_hint: custom::env_hint("modal"),
-            label: Some("Modal".into()),
+    fn existing() -> EndpointDef {
+        EndpointDef {
+            label: "Modal".into(),
             base_url: "https://modal.example/v1".into(),
-            auth: AuthMode::Bearer,
+            keyless: false,
             discover: false,
             models: BTreeMap::from([(
                 "org/quiet".to_string(),
-                CustomModel { context_window: Some(8192), max_tokens: Some(1024), ..Default::default() },
+                ModelDef { context_window: Some(8192), max_tokens: Some(1024), ..Default::default() },
             )]),
         }
     }
 
-    fn edited(entry: Option<KeyChoice>) -> Panel {
+    fn edited(key: KeyStatus) -> Panel {
         let dests = Destinations { providers: "/p/providers.toml".into(), auth: "/p/auth.json".into() };
-        Panel::edited(dests, &existing(), entry)
+        Panel::edited(dests, "modal", &existing(), key)
     }
 
     #[test]
     fn an_edit_opens_on_the_definition_with_its_key_and_keeps_what_it_is_not_shown_here() {
-        let mut p = edited(Some(KeyChoice::Stored));
+        let mut p = edited(KeyStatus::Stored);
         let text = screen(&p);
         assert!(text.contains("Edit custom endpoint Modal"), "{text}");
         assert!(text.contains("/p/providers.toml"), "{text}");
@@ -1659,7 +1651,7 @@ mod tests {
 
         let Action::Save(saved) = pick(&mut p, "Save") else { panic!("not saved:\n{}", screen(&p)) };
         assert!(saved.editing && !saved.key_changed, "an untouched key is not written again");
-        assert_eq!((saved.id.as_str(), saved.provider.label()), ("modal", "Modal"));
+        assert_eq!((saved.id.as_str(), saved.provider.label.as_str()), ("modal", "Modal"));
         assert!(!saved.provider.discover, "the definition keeps its own discovery setting");
         assert_eq!(saved.provider.models["org/quiet"].efforts, ["low", "medium", "high"]);
         assert_eq!(saved.entry, Some(KeyChoice::Stored));
@@ -1667,7 +1659,7 @@ mod tests {
 
     #[test]
     fn an_edited_endpoint_names_its_reference_and_writes_the_key_only_when_it_is_chosen_again() {
-        let mut p = edited(Some(KeyChoice::Env("MODAL_API_KEY".into())));
+        let mut p = edited(KeyStatus::Env("MODAL_API_KEY".into()));
         assert!(screen(&p).contains("$MODAL_API_KEY"), "{}", screen(&p));
         pick(&mut p, "Key");
         assert!(screen(&p).contains("(current)"), "{}", screen(&p));
@@ -1680,34 +1672,35 @@ mod tests {
         assert_eq!(saved.entry, Some(KeyChoice::Command("pass show modal/token".into())));
 
         // A bearer endpoint with no stored key has to be given one before it can be saved.
-        let mut p = edited(None);
+        let mut p = edited(KeyStatus::None);
         assert!(screen(&p).contains("not chosen"), "{}", screen(&p));
         assert!(matches!(pick(&mut p, "Save"), Action::Refused(m) if m.contains("key")));
         pick(&mut p, "Key");
         pick(&mut p, "No authentication");
         assert!(screen(&p).contains("Save  the definition"), "{}", screen(&p));
         let Action::Save(saved) = pick(&mut p, "Save") else { panic!("not saved") };
-        assert!(!saved.key_changed && saved.provider.auth == AuthMode::None);
+        assert!(!saved.key_changed && saved.provider.keyless);
     }
 
     #[test]
     fn an_edit_keeps_every_model_field_the_panel_does_not_show() {
         let mut def = existing();
-        let rich = CustomModel {
-            name: Some("Quiet one".into()),
-            images: true,
-            compat: mu_base::models::CompletionsCompat {
-                max_tokens_field: "max_completion_tokens".into(),
-                supports_developer_role: true,
-                ..Default::default()
-            },
-            extra_body: serde_json::Map::from_iter([("top_k".to_string(), serde_json::json!(40))]),
+        let rich = ModelDef {
+            opaque: serde_json::Map::from_iter([
+                ("name".to_string(), serde_json::json!("Quiet one")),
+                ("images".to_string(), serde_json::json!(true)),
+                (
+                    "compat".to_string(),
+                    serde_json::json!({"maxTokensField": "max_completion_tokens", "supportsDeveloperRole": true}),
+                ),
+                ("extra_body".to_string(), serde_json::json!({"top_k": 40})),
+            ]),
             ..def.models["org/quiet"].clone()
         };
         def.models.insert("org/quiet".into(), rich.clone());
         def.models.insert("org/other".into(), rich.clone());
         let dests = Destinations { providers: "/p/providers.toml".into(), auth: "/p/auth.json".into() };
-        let mut p = Panel::edited(dests, &def, Some(KeyChoice::Stored));
+        let mut p = Panel::edited(dests, "modal", &def, KeyStatus::Stored);
 
         // One model is edited (its reasoning); the other is left alone.
         assert!(matches!(pick(&mut p, "Models"), Action::Fetch(_)));
@@ -1724,31 +1717,20 @@ mod tests {
         let models = &saved.provider.models;
         let edited = &models["org/quiet"];
         assert_eq!(edited.efforts, ["low", "medium", "high"]);
-        assert_eq!(edited.name, rich.name);
-        assert_eq!(edited.images, rich.images);
-        assert_eq!(edited.compat, rich.compat);
-        assert_eq!(edited.extra_body, rich.extra_body);
+        assert_eq!(edited.opaque, rich.opaque, "what the panel does not show comes back as it was");
         assert_eq!((edited.context_window, edited.max_tokens), (rich.context_window, rich.max_tokens));
-        assert_eq!(
-            serde_json::to_value(&models["org/other"]).unwrap(),
-            serde_json::to_value(&rich).unwrap(),
-            "a model that was not opened is written back as it was"
-        );
+        assert_eq!(models["org/other"], rich, "a model that was not opened is written back as it was");
     }
 
     #[test]
     fn keeping_a_stored_command_reference_saves_it_untouched_and_shows_the_program_only() {
-        let mut p = edited(Some(KeyChoice::Command("pass show modal/token --flag arg-123".into())));
+        let mut p = edited(KeyStatus::Command { label: "!pass …".into() });
         let text = screen(&p);
         assert!(text.contains("!pass …"), "{text}");
         assert!(!text.contains("arg-123"), "{text}");
         let Action::Save(saved) = pick(&mut p, "Save") else { panic!("not saved:\n{}", screen(&p)) };
         assert!(saved.editing && !saved.key_changed, "the reference is not written again");
-        assert_eq!(
-            saved.entry,
-            Some(KeyChoice::Command("pass show modal/token --flag arg-123".into())),
-            "the stored command stays as it was"
-        );
+        assert_eq!(saved.entry, Some(KeyChoice::Stored), "the stored command stays as it was");
     }
 
     #[test]

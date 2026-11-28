@@ -6,10 +6,12 @@ use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
 use crate::custom::panel::{Destinations, Fetch, Probe, Saved};
 use mu_front::host::credential::KeyChoice;
-use mu_provider::auth::store::{Entry, resolve_entry};
+use mu_front::host::endpoint::{EndpointDef, KeyStatus, ModelDef, OPAQUE_FIELDS};
+use mu_provider::auth::store::{Entry, Origin, cmd_label, resolve_entry};
 use mu_provider::model::discovery::{DiscoverError, custom_commit, custom_fetch};
-use mu_provider::provider::custom::{self, CustomProvider, KeyEdit, SaveError};
+use mu_provider::provider::custom::{self, AuthMode, CustomModel, CustomProvider, KeyEdit, SaveError};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::rc::Rc;
 
 pub const CUSTOM_OPEN: &str = "custom_open";
@@ -17,10 +19,6 @@ pub const CUSTOM_GET: &str = "custom_get";
 pub const CUSTOM_ENV: &str = "custom_env";
 pub const CUSTOM_FETCH: &str = "custom_fetch";
 pub const CUSTOM_SAVE: &str = "custom_save";
-
-/// Stands in for a stored literal key in `custom_get`'s reply: the key never leaves the host. A
-/// probe carrying it is checked with the stored key, and a save carrying it keeps the stored key.
-pub const KEY_MARKER: &str = "mu:stored-key";
 
 /// What a new endpoint's panel needs: which ids are taken, and the files a save writes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,8 +33,8 @@ pub struct Open {
 /// An existing endpoint, as its panel starts: `def` is `None` when there is none by that id.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Edit {
-    pub def: Option<CustomProvider>,
-    pub entry: Option<Entry>,
+    pub def: Option<EndpointDef>,
+    pub status: KeyStatus,
     pub dests: Destinations,
 }
 
@@ -74,18 +72,85 @@ fn open(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     })
 }
 
-/// `id`: the definition and the credential the store holds for it.
+/// `id`: the definition and how the store's credential for it reads (never the key itself).
 fn get(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |id: String| {
         let def = l.providers.custom_registry().get(&id).map_err(|e| format!("{e:#}"))?;
-        let entry = def.as_ref().and_then(|_| l.providers.store().get(&id)).map(|mut e| {
-            if e.key.is_some() {
-                e.key = Some(KEY_MARKER.into());
-            }
-            e
-        });
-        Ok(Edit { entry, def, dests: dests(l) })
+        let status =
+            def.as_ref().and_then(|_| l.providers.store().get(&id)).map_or(KeyStatus::None, |e| match e.origin() {
+                Some(Origin::Env(name)) => KeyStatus::Env(name),
+                Some(Origin::Cmd(cmd)) => KeyStatus::Command { label: cmd_label(&cmd) },
+                Some(Origin::Stored) | None => KeyStatus::Stored,
+            });
+        Ok(Edit { status, def: def.as_ref().map(endpoint_def), dests: dests(l) })
     })
+}
+
+/// A model as the panel edits it; what it does not edit rides along in `opaque`.
+pub(crate) fn model_def(m: &CustomModel) -> ModelDef {
+    let mut all = match serde_json::to_value(m) {
+        Ok(Value::Object(o)) => o,
+        _ => Map::new(),
+    };
+    let opaque = OPAQUE_FIELDS.iter().filter_map(|k| all.remove(*k).map(|v| ((*k).to_string(), v))).collect();
+    ModelDef {
+        context_window: m.context_window,
+        max_tokens: m.max_tokens,
+        reasoning: m.reasoning,
+        efforts: m.efforts.clone(),
+        cost: m.cost,
+        extra_body_on: m.extra_body_on.clone(),
+        extra_body_off: m.extra_body_off.clone(),
+        opaque,
+    }
+}
+
+fn custom_model(d: &ModelDef) -> Result<CustomModel, String> {
+    let mut o = d.opaque.clone();
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            o.insert(k.into(), v);
+        }
+    };
+    put("context_window", d.context_window.map(Value::from));
+    put("max_tokens", d.max_tokens.map(Value::from));
+    put("reasoning", json(&d.reasoning));
+    if !d.efforts.is_empty() {
+        put("efforts", json(&d.efforts));
+    }
+    put("cost", d.cost.as_ref().and_then(json));
+    if !d.extra_body_on.is_empty() {
+        put("extra_body_on", json(&d.extra_body_on));
+    }
+    if !d.extra_body_off.is_empty() {
+        put("extra_body_off", json(&d.extra_body_off));
+    }
+    serde_json::from_value(Value::Object(o)).map_err(|e| e.to_string())
+}
+
+fn json<T: Serialize>(v: &T) -> Option<Value> {
+    serde_json::to_value(v).ok()
+}
+
+pub(crate) fn endpoint_def(p: &CustomProvider) -> EndpointDef {
+    EndpointDef {
+        label: p.label.clone().unwrap_or_default(),
+        base_url: p.base_url.clone(),
+        keyless: p.auth == AuthMode::None,
+        discover: p.discover,
+        models: p.models.iter().map(|(id, m)| (id.clone(), model_def(m))).collect(),
+    }
+}
+
+pub(crate) fn custom_provider(d: EndpointDef) -> Result<CustomProvider, String> {
+    let mut p = CustomProvider::new(&d.base_url);
+    p.label = Some(d.label).filter(|l| !l.is_empty());
+    p.auth = if d.keyless { AuthMode::None } else { AuthMode::Bearer };
+    p.discover = d.discover;
+    for (id, m) in &d.models {
+        p.models.insert(id.clone(), custom_model(m).map_err(|e| format!("models.\"{id}\": {e}"))?);
+    }
+    Ok(p)
 }
 
 /// `name`: whether the environment variable is set to something other than blanks.
@@ -169,6 +234,7 @@ async fn read_listing(probe: &Pinned) -> Fetch {
 fn save(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |saved: Saved| {
         let Saved { id, provider, entry, editing, key_changed, listed } = saved;
+        let provider = custom_provider(provider)?;
         if entry == Some(KeyChoice::Stored) && !(editing && !key_changed) {
             return Err("the key shown as stored was not entered; enter the key again".into());
         }

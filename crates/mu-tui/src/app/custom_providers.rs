@@ -3,8 +3,8 @@
 //! `custom::panel`, takes the key in the masked composer, runs the one `/models` check it asks for
 //! and carries out its Save. Only Save writes (the definition, the key, then the listing); every
 //! other way out writes nothing and gives the composer back its text. A typed key stays in the
-//! composer's masked input and in the panel's draft, and is registered for redaction as soon as
-//! it is checked.
+//! composer's masked input and in the panel's draft; the host registers it for redaction when it
+//! checks it.
 
 use super::*;
 use crate::custom::panel::{self, Action, Answer, Fetch, Probe, Saved, Step};
@@ -13,9 +13,6 @@ use crate::keymap::KeymapExt as _;
 use crate::widgets::overlay::PanelPick;
 use crossterm::event::KeyEvent;
 use mu_common::secret::Secret;
-use mu_front::host::credential::KeyChoice;
-use mu_provider::auth::store::Origin;
-use mu_provider::provider::custom;
 
 /// The panel in progress, and the composer text it displaced (put back when it ends).
 pub(super) struct CustomFlow {
@@ -61,15 +58,8 @@ impl App {
     pub(super) fn start_custom_edit(&mut self, id: &str) {
         let id = id.to_string();
         self.host_call(CUSTOM_GET, &id.clone(), move |app, r: Result<Edit, String>| match r {
-            Ok(Edit { def: Some(mut def), entry, dests }) => {
-                // The id is the table's key, not a field, so it does not travel with the definition.
-                def.id = id;
-                let key = entry.map(|e| match e.origin() {
-                    Some(Origin::Env(name)) => KeyChoice::Env(name),
-                    Some(Origin::Cmd(cmd)) => KeyChoice::Command(cmd),
-                    _ => KeyChoice::Stored,
-                });
-                app.open_custom_panel(panel::Panel::edited(dests, &def, key));
+            Ok(Edit { def: Some(def), status, dests }) => {
+                app.open_custom_panel(panel::Panel::edited(dests, &id, &def, status));
             }
             Ok(Edit { def: None, dests, .. }) => app.error(&format!(
                 "no custom endpoint `{id}` in {}; `+ Add a custom endpoint…` starts a new one",
@@ -275,8 +265,8 @@ impl App {
         true
     }
 
-    /// Starts the check: the draft key is registered for redaction, then the endpoint's `/models`
-    /// is read in the background. The answer comes back as `UiMsg::CustomFetched`.
+    /// Starts the check: the endpoint's `/models` is read in the background with the draft's
+    /// credential. The answer comes back as `UiMsg::CustomFetched`.
     fn custom_check(&mut self, probe: Probe) {
         let Some(flow) = self.flows.custom_mut().map(|f| {
             f.checking = true;
@@ -284,9 +274,6 @@ impl App {
         }) else {
             return;
         };
-        if let Some(KeyChoice::Literal(key)) = &probe.credential {
-            mu_base::secrets::register_stored(&custom::env_hint(&probe.id), key.expose());
-        }
         self.notice(&format!("checking {}/models…", probe.base_url));
         self.host_call(CUSTOM_FETCH, &probe, move |app, r: Result<Fetch, String>| {
             app.on_custom_fetched(flow, r.unwrap_or_else(Fetch::Failed));
@@ -327,13 +314,16 @@ impl App {
 mod tests {
     use super::super::keys::tests::{in_local, press, test_providers, transcript_text};
     use super::*;
+    use crate::host::custom::{custom_provider, model_def};
     use crate::text::line::line_text;
     use crate::widgets::overlay::{LoginTarget, OverlayEvent};
     use crate::widgets::select::SelectView;
     use crossterm::event::{KeyCode, KeyModifiers};
     use mu_base::config::Configs;
     use mu_base::events::Command;
-    use mu_provider::provider::custom::{AuthMode, CustomModel, CustomProvider};
+    use mu_front::host::credential::KeyChoice;
+    use mu_front::host::endpoint::EndpointDef;
+    use mu_provider::provider::custom::{AuthMode, CustomModel, CustomProvider, Reasoning};
     use mu_provider::provider::endpoint::{GatewaySource, start_fn};
     use mu_testutil::Reply;
     use std::collections::BTreeMap;
@@ -943,13 +933,31 @@ mod tests {
             assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&v).unwrap());
         }
         let row = CustomRow { id: "m".into(), context_length: Some(8), max_completion_tokens: None };
-        let mut provider = CustomProvider::new("http://127.0.0.1:9");
-        let mut model = CustomModel { context_window: Some(8192), ..Default::default() };
+        let mut model = CustomModel {
+            name: Some("M".into()),
+            images: true,
+            context_window: Some(8192),
+            reasoning: Reasoning::Template,
+            ..Default::default()
+        };
+        model.compat.max_tokens_field = "max_completion_tokens".into();
         model.extra_body = serde_json::from_value(serde_json::json!({"a": {"b": true, "n": 3, "x": 1.5}})).unwrap();
-        provider.models.insert("org/m".into(), model.clone());
-        let provider = provider.validated("modal").unwrap();
-        let wire: CustomProvider = serde_json::from_value(serde_json::to_value(&provider).unwrap()).unwrap();
-        assert_eq!(wire.models["org/m"], model, "a definition's nested switches survive JSON");
+        model.extra_body_on = serde_json::from_value(serde_json::json!({"t": {"think": true}})).unwrap();
+        model.extra_body_off = serde_json::from_value(serde_json::json!({"t": {"think": false}})).unwrap();
+        let provider = EndpointDef {
+            label: "Modal".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            keyless: false,
+            discover: true,
+            models: BTreeMap::from([("org/m".to_string(), model_def(&model))]),
+        };
+        let wire: EndpointDef = serde_json::from_value(serde_json::to_value(&provider).unwrap()).unwrap();
+        assert_eq!(wire, provider);
+        assert_eq!(
+            custom_provider(wire).unwrap().models["org/m"],
+            model,
+            "what the panel does not edit, and nested switches, survive JSON and the opaque map"
+        );
         round(Probe {
             id: "modal".into(),
             base_url: "http://x".into(),

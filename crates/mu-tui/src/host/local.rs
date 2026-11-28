@@ -149,9 +149,9 @@ mod tests {
     use crate::custom::panel::Saved;
     use crate::host::keys::KeyFacts;
     use mu_front::host::credential::KeyChoice;
+    use mu_front::host::endpoint::{EndpointDef, KeyStatus};
     use mu_provider::auth::chatgpt::{Account, DIRECT_SCOPE, Tokens};
     use mu_provider::auth::store::Entry;
-    use mu_provider::provider::custom::CustomProvider;
     use serde_json::json;
 
     const ANTHROPIC_KEY: &str = "sk-test-anthropic-0123456789abcdef";
@@ -247,7 +247,13 @@ mod tests {
         ready(h, "save_key", json!(["anthropic", KeyChoice::literal(ANTHROPIC_KEY), null])).unwrap();
         let saved = Saved {
             id: "lab".into(),
-            provider: CustomProvider::new("https://lab.example/v1"),
+            provider: EndpointDef {
+                label: String::new(),
+                base_url: "https://lab.example/v1".into(),
+                keyless: false,
+                discover: true,
+                models: Default::default(),
+            },
             entry: Some(KeyChoice::literal(CUSTOM_KEY)),
             editing: false,
             key_changed: true,
@@ -434,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn the_key_rows_and_the_custom_entry_carry_labels_and_a_marker_only() {
+    fn the_key_rows_and_the_custom_endpoint_carry_labels_and_a_status_only() {
         let h = host();
         seed(&h);
         let facts: KeyFacts = serde_json::from_value(ready(&h, "key_rows", Value::Null).unwrap()).unwrap();
@@ -443,15 +449,16 @@ mod tests {
         assert_eq!(chatgpt.label, "me@example.com");
 
         let edit = ready(&h, "custom_get", json!("lab")).unwrap();
-        assert_eq!(edit["entry"]["key"], json!(crate::host::custom::KEY_MARKER));
+        assert_eq!(edit["status"], json!("Stored"));
+        assert!(!edit.to_string().contains(CUSTOM_KEY), "the key is not in the reply: {edit}");
     }
 
     #[test]
-    fn saving_an_entry_with_the_marker_keeps_the_stored_key() {
+    fn saving_with_the_stored_choice_keeps_the_stored_key() {
         let h = host();
         seed(&h);
         let edit = ready(&h, "custom_get", json!("lab")).unwrap();
-        let def: CustomProvider = serde_json::from_value(edit["def"].clone()).unwrap();
+        let def: EndpointDef = serde_json::from_value(edit["def"].clone()).unwrap();
         let saved = |entry: KeyChoice, key_changed| Saved {
             id: "lab".into(),
             provider: def.clone(),
@@ -465,9 +472,34 @@ mod tests {
         let store = h.local.providers.store();
         assert_eq!(store.get("lab").and_then(|e| e.key).as_deref(), Some(CUSTOM_KEY));
 
-        // The marker is never written as a key.
+        // `Stored` is never written as a key.
         assert!(ready(&h, "custom_save", json!(saved(KeyChoice::Stored, true))).is_err());
         assert_eq!(store.get("lab").and_then(|e| e.key).as_deref(), Some(CUSTOM_KEY));
+    }
+
+    #[test]
+    fn a_stored_command_crosses_as_its_program_and_keeping_it_leaves_the_reference_untouched() {
+        let h = host();
+        seed(&h);
+        let store = h.local.providers.store();
+        let command = "!pass show lab --flag arg-123";
+        store.set("lab", Entry::reference(command).unwrap()).unwrap();
+        let edit = ready(&h, "custom_get", json!("lab")).unwrap();
+        assert!(!edit.to_string().contains("arg-123"), "{edit}");
+        let status: KeyStatus = serde_json::from_value(edit["status"].clone()).unwrap();
+        assert_eq!(status, KeyStatus::Command { label: "!pass …".into() });
+
+        let def: EndpointDef = serde_json::from_value(edit["def"].clone()).unwrap();
+        let saved = Saved {
+            id: "lab".into(),
+            provider: def,
+            entry: Some(KeyChoice::Stored),
+            editing: true,
+            key_changed: false,
+            listed: None,
+        };
+        assert_eq!(ready(&h, "custom_save", json!(saved)).unwrap(), json!("Saved"));
+        assert_eq!(store.get("lab").and_then(|e| e.reference).as_deref(), Some(command));
     }
 
     fn probe(url: &str, key: Option<KeyChoice>) -> crate::custom::panel::Probe {

@@ -274,7 +274,8 @@ fn logout_list(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 mod tests {
     use super::*;
     use crate::custom::panel::{Destinations, Fetch};
-    use crate::host::custom::{Open, Outcome};
+    use crate::host::custom::{Edit, Open, Outcome};
+    use mu_front::host::endpoint::{EndpointDef, KeyStatus, ModelDef};
     use mu_provider::auth::check::Check;
     use serde_json::Value;
 
@@ -335,6 +336,21 @@ mod tests {
             (
                 "Open",
                 serde_json::to_value(Open { names: vec!["a".into()], keys: vec!["b".into()], dests: dests() }).unwrap(),
+            ),
+            (
+                "Edit",
+                serde_json::to_value(Edit {
+                    def: Some(EndpointDef {
+                        label: "Lab".into(),
+                        base_url: "https://lab.example/v1".into(),
+                        keyless: false,
+                        discover: true,
+                        models: [("org/m".to_string(), ModelDef::with_effort_defaults())].into(),
+                    }),
+                    status: KeyStatus::Command { label: "!pass …".into() },
+                    dests: dests(),
+                })
+                .unwrap(),
             ),
             ("Outcome", serde_json::to_value(Outcome::Failed { message: "m".into(), written: true }).unwrap()),
             ("Fetch", serde_json::to_value(Fetch::Credential("not set".into())).unwrap()),
