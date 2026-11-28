@@ -12,7 +12,7 @@ pub enum Status {
     Blocked,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 pub struct Task {
     pub content: String,
     pub status: Status,
@@ -20,7 +20,7 @@ pub struct Task {
     pub blocker: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 pub struct Phase {
     pub name: String,
     pub tasks: Vec<Task>,

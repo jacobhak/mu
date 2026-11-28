@@ -8,8 +8,10 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::layout::LayoutCx;
 use crate::style::{self, Attrs, Line, Role, Span, line_text, wrap};
+use crate::text::doc::{Doc, Ev};
 use crate::text::highlight::Syntax;
 use mu_base::text::sanitize;
+use serde::{Deserialize, Serialize};
 
 /// A character's style: a foreground role and attributes.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -60,10 +62,33 @@ pub fn render_linked(md: &str, cx: &LayoutCx) -> Vec<Line> {
     render_with(md, cx, true)
 }
 
+/// Markdown source and its parsed document. Laying it out again never parses, and `stable_prefix`
+/// and `reference_defs` keep the source to work on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Markdown {
+    pub src: String,
+    pub doc: Doc,
+}
+
+impl Markdown {
+    pub fn new(src: impl Into<String>) -> Markdown {
+        let src = src.into();
+        let doc = Doc::parse(&src, OPTS);
+        Markdown { src, doc }
+    }
+
+    /// Wrapped to the context's width; links and bare URLs carry hyperlinks when `linked`.
+    pub fn render(&self, cx: &LayoutCx, linked: bool) -> Vec<Line> {
+        layout(&self.src, &self.doc, cx, linked)
+    }
+}
+
 fn render_with(md: &str, cx: &LayoutCx, linked: bool) -> Vec<Line> {
-    let opts = OPTS;
-    let ev: Vec<(Event, Range<usize>)> = Parser::new_ext(md, opts).into_offset_iter().collect();
-    let mut r = R { ev, pos: 0, src: md, linked, links: Vec::new(), syntax: cx.syntax };
+    layout(md, &Doc::parse(md, OPTS), cx, linked)
+}
+
+fn layout(md: &str, doc: &Doc, cx: &LayoutCx, linked: bool) -> Vec<Line> {
+    let mut r = R { ev: &doc.0, pos: 0, src: md, linked, links: Vec::new(), syntax: cx.syntax };
     let w = cx.width.max(1);
     let mut out: Vec<Vec<Ch>> = Vec::new();
     while r.pos < r.ev.len() {
@@ -205,7 +230,7 @@ fn is_inline(tag: &Tag) -> bool {
 }
 
 struct R<'a> {
-    ev: Vec<(Event<'a>, Range<usize>)>,
+    ev: &'a [(Ev, Range<usize>)],
     pos: usize,
     src: &'a str,
     /// Whether links and bare URLs are collected (`render_linked`).
@@ -240,12 +265,12 @@ impl<'a> R<'a> {
     }
 
     fn cur(&self) -> Option<Event<'a>> {
-        self.ev.get(self.pos).map(|(e, _)| e.clone())
+        self.ev.get(self.pos).map(|(e, _)| e.event())
     }
 
     /// Consumes the End event closing the current container, if present.
     fn close(&mut self) {
-        if matches!(self.ev.get(self.pos), Some((Event::End(_), _))) {
+        if matches!(self.ev.get(self.pos), Some((Ev::End(_), _))) {
             self.pos += 1;
         }
     }
@@ -974,6 +999,20 @@ mod tests {
         let later = render(&format!("{refs}\nuse [docs] again"), 80);
         let text: String = later.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(text.contains("https://example.com/d"), "{text}");
+    }
+
+    #[test]
+    fn a_stored_document_lays_out_like_the_source() {
+        let md = "## T\n\n- a\n- [x](http://u) and https://b.test/x\n  - n\n\n| a | b |\n|:-:|--:|\n| 1 | 2 |\n\n\
+            > q\n\n```rust\nfn f() {}\n```\n\n1. x\n\n---\n\n- [x] done\n\nsoft\nbreak  \nhard `c` <b>h</b>";
+        let m = Markdown::new(md);
+        let back: Markdown = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+        for w in [8, 20, 40] {
+            let cx = LayoutCx::new(w, &SYNTAX);
+            assert_eq!(back.render(&cx, false), render(md, w));
+            assert_eq!(back.render(&cx, true), render_linked(md, w));
+        }
     }
 
     #[test]

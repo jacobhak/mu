@@ -2,7 +2,7 @@
 //! Drawing needs the terminal's width, so it happens where the result is shown, from the same
 //! arguments (`parse`).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MAX_SERIES: usize = 12;
@@ -13,7 +13,7 @@ pub const MIN_HEIGHT: usize = 4;
 pub const MAX_HEIGHT: usize = 40;
 const DEFAULT_HEIGHT: usize = 12;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Line,
@@ -68,14 +68,14 @@ pub struct Args {
 }
 
 /// One series, with x resolved to a number (unix seconds for a time chart).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Series {
     pub name: String,
     pub points: Vec<(f64, f64)>,
 }
 
 /// A validated chart.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Chart {
     pub kind: Kind,
     pub title: Option<String>,
