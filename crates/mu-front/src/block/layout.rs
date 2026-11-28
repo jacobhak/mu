@@ -65,8 +65,6 @@ impl Block {
 impl Commit {
     pub fn layout(&self, cx: &LayoutCx) -> Vec<Line> {
         match self {
-            Commit::Blank => vec![Line::new()],
-            Commit::ThinkingGap => vec![thinking_gap()],
             Commit::Block(b) => b.layout(cx),
             Commit::Tool { blocks, expanded } => tool(blocks, &(*cx).expanded(*expanded)),
             Commit::Job { block, expanded } => job(block, &(*cx).expanded(*expanded)),

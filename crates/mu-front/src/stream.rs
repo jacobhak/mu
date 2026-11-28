@@ -20,17 +20,6 @@ pub enum Kind {
     Thinking,
 }
 
-/// What the stream commits, in order.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Emit {
-    /// `Prose`, or `Thinking` (a chunk of thinking, or with `secs` the marker of thinking that is hidden).
-    Block(Block),
-    /// Space between blocks: a blank row in a terminal.
-    Gap,
-    /// Joins a thinking chunk to the one committed before it.
-    ThinkingGap,
-}
-
 /// The open thinking, as the viewport shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveThinking {
@@ -46,9 +35,9 @@ fn reveal_step(backlog: usize) -> usize {
 }
 
 pub struct Stream {
-    out: Vec<Emit>,
+    /// `Prose`, or `Thinking` (a chunk of thinking, or with `secs` the marker of thinking that is hidden).
+    out: Vec<Block>,
     live_text: String,
-    committed_in_block: bool,
     /// Uncommitted thinking text (stable chunks are committed while thinking is shown).
     thinking: Option<(Instant, String)>,
     /// A chunk of the current thinking block is committed: later chunks start with a gutter row, and
@@ -75,7 +64,6 @@ impl Stream {
         Self {
             out: Vec::new(),
             live_text: String::new(),
-            committed_in_block: false,
             thinking: None,
             thinking_shown: false,
             block_text: String::new(),
@@ -90,7 +78,7 @@ impl Stream {
     }
 
     /// What was committed since the last call.
-    pub fn take(&mut self) -> Vec<Emit> {
+    pub fn take(&mut self) -> Vec<Block> {
         std::mem::take(&mut self.out)
     }
 
@@ -124,38 +112,27 @@ impl Stream {
         Some(LiveThinking { continued: self.thinking_shown, md, secs: start.elapsed().as_secs() })
     }
 
-    /// The rows of one thinking chunk: the gutter row after earlier chunks of the block, then the body.
+    /// One thinking chunk; later chunks of the same thinking follow it as blocks of their own.
     fn thinking_chunk(&mut self, text: &str) {
-        if self.thinking_shown {
-            self.out.push(Emit::ThinkingGap);
-        }
-        self.out.push(Emit::Block(Block::thinking(text.trim(), None)));
+        self.out.push(Block::thinking(text.trim(), None));
     }
 
     pub fn finish_thinking(&mut self) {
         let Some((start, text)) = self.thinking.take() else { return };
         if self.show_thinking {
-            let blank = text.trim().is_empty();
-            if !blank {
+            if !text.trim().is_empty() {
                 self.thinking_chunk(&text);
             }
-            if self.thinking_shown || !blank {
-                self.out.push(Emit::Gap);
-            }
         } else {
-            self.out.push(Emit::Block(Block::thinking("", Some(start.elapsed().as_secs()))));
+            self.out.push(Block::thinking("", Some(start.elapsed().as_secs())));
         }
         self.thinking_shown = false;
     }
 
-    fn commit_text(&mut self, text: &str, blank_after: bool) {
-        self.out.push(Emit::Block(Block::prose(format!("{}{text}", self.md_refs), true)));
+    fn commit_text(&mut self, text: &str) {
+        self.out.push(Block::prose(format!("{}{text}", self.md_refs), true));
         self.md_refs.push_str(&markdown::reference_defs(text));
         self.live_gen += 1;
-        if blank_after {
-            self.out.push(Emit::Gap);
-        }
-        self.committed_in_block = true;
     }
 
     fn ingest_text(&mut self, s: &str) {
@@ -170,7 +147,7 @@ impl Stream {
         let n = markdown::stable_prefix(&self.live_text);
         if n > 0 {
             let chunk: String = self.live_text.drain(..n).collect();
-            self.commit_text(chunk.trim_end(), true);
+            self.commit_text(chunk.trim_end());
         }
     }
 
@@ -249,7 +226,7 @@ impl Stream {
         self.finish_thinking();
         if !self.live_text.trim().is_empty() {
             let t = std::mem::take(&mut self.live_text);
-            self.commit_text(t.trim_end(), false);
+            self.commit_text(t.trim_end());
         }
         self.live_text.clear();
         self.md_refs.clear();
@@ -261,10 +238,6 @@ impl Stream {
             }
             self.replies.push(block);
         }
-        if self.committed_in_block {
-            self.out.push(Emit::Gap);
-        }
-        self.committed_in_block = false;
     }
 
     /// A turn ended: finish thinking and commit any text still open.
@@ -272,7 +245,7 @@ impl Stream {
         self.finish_thinking();
         if !self.live_text.trim().is_empty() {
             let t = std::mem::take(&mut self.live_text);
-            self.commit_text(t.trim_end(), false);
+            self.commit_text(t.trim_end());
         }
         self.live_text.clear();
         self.live_gen += 1;
@@ -303,9 +276,9 @@ impl Stream {
 mod tests {
     use super::*;
 
-    fn prose(e: &Emit) -> Option<&str> {
+    fn prose(e: &Block) -> Option<&str> {
         match e {
-            Emit::Block(Block::Prose { md, linked: true }) => Some(&md.src),
+            Block::Prose { md, linked: true } => Some(&md.src),
             _ => None,
         }
     }
@@ -324,12 +297,10 @@ mod tests {
         s.queue_reveal(Kind::Text, "first\n\nsecond".into());
         let out = s.take();
         assert_eq!(out.iter().filter_map(prose).collect::<Vec<_>>(), ["first"]);
-        assert_eq!(out.last(), Some(&Emit::Gap), "a committed chunk is followed by a gap");
         assert_eq!(s.live_prose(), Some(Block::prose("second", true)));
         s.end_block();
         let out = s.take();
         assert_eq!(out.iter().filter_map(prose).collect::<Vec<_>>(), ["second"]);
-        assert_eq!(out.last(), Some(&Emit::Gap), "the block ends with a gap");
         assert_eq!(s.replies, ["first\n\nsecond"]);
         assert_eq!(s.live_prose(), None);
     }
@@ -367,11 +338,11 @@ mod tests {
         s.queue_reveal(Kind::Thinking, "second".into());
         assert!(s.take().is_empty(), "a delta without a line end is not parsed");
         s.queue_reveal(Kind::Thinking, "\n".into());
-        assert_eq!(s.take(), [Emit::Block(Block::thinking("first", None))]);
+        assert_eq!(s.take(), [Block::thinking("first", None)]);
         let live = s.live_thinking().unwrap();
         assert!(live.continued && live.md == Some(Markdown::new("second")));
         s.finish_thinking();
-        assert_eq!(s.take(), [Emit::ThinkingGap, Emit::Block(Block::thinking("second", None)), Emit::Gap]);
+        assert_eq!(s.take(), [Block::thinking("second", None)]);
         assert!(!s.thinking_active());
     }
 
@@ -381,7 +352,7 @@ mod tests {
         s.queue_reveal(Kind::Thinking, "pondering\n\n".into());
         assert!(s.live_thinking().unwrap().md.is_none());
         s.finish_thinking();
-        assert_eq!(s.take(), [Emit::Block(Block::thinking("", Some(0)))]);
+        assert_eq!(s.take(), [Block::thinking("", Some(0))]);
     }
 
     #[test]
@@ -389,6 +360,6 @@ mod tests {
         let mut s = Stream::new(false, false);
         s.queue_reveal(Kind::Thinking, "a\n\nb\n".into());
         s.toggle_thinking();
-        assert_eq!(s.take(), [Emit::Block(Block::thinking("a", None))]);
+        assert_eq!(s.take(), [Block::thinking("a", None)]);
     }
 }

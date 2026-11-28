@@ -25,6 +25,8 @@ use std::time::{Instant, SystemTime};
 pub(super) struct Agent {
     view: AgentView,
     pub(super) tr: Transcript,
+    /// A thinking chunk was printed and its block may go on: the blank row after it waits for what follows.
+    thinking_open: bool,
 }
 
 impl Deref for Agent {
@@ -43,7 +45,7 @@ impl DerefMut for Agent {
 
 impl Agent {
     pub(super) fn new(view: AgentView) -> Self {
-        Self { view, tr: Transcript::default() }
+        Self { view, tr: Transcript::default(), thinking_open: false }
     }
 
     /// Applies one agent event; what it commits is laid out at `w` columns.
@@ -52,6 +54,7 @@ impl Agent {
         let fx = self.view.on_event(e);
         if restarts {
             self.tr = Transcript::default();
+            self.thinking_open = false;
         }
         self.lay_out(w);
         fx
@@ -60,7 +63,35 @@ impl Agent {
     fn lay_out(&mut self, w: usize) {
         let home = self.view.home().map(str::to_string);
         for c in self.view.take_commits() {
+            let shown_thinking = matches!(&c, Commit::Block(Block::Thinking { secs: None, .. }));
+            let kind_gaps = match &c {
+                Commit::Block(Block::UserPrompt { .. }) => (true, true),
+                Commit::Block(Block::Prose { .. }) | Commit::Tool { .. } => (false, true),
+                _ => (false, false),
+            };
+            if self.thinking_open {
+                self.thinking_open = false;
+                // Chunks of one thinking are joined by a gutter row; anything else follows a blank row.
+                if shown_thinking {
+                    self.tr.commit(vec![blocks::thinking_gap()]);
+                    self.thinking_open = true;
+                } else {
+                    self.tr.commit(vec![Line::new()]);
+                }
+            }
+            if kind_gaps.0 {
+                self.tr.commit(vec![Line::new()]);
+            }
             self.tr.commit(blocks::commit_lines(&c, w, home.as_deref()));
+            if kind_gaps.1 {
+                self.tr.commit(vec![Line::new()]);
+            }
+            self.thinking_open |= shown_thinking;
+        }
+        // The thinking is over: its block ends with a blank row.
+        if self.thinking_open && !self.view.stream.thinking_active() {
+            self.thinking_open = false;
+            self.tr.commit(vec![Line::new()]);
         }
     }
 

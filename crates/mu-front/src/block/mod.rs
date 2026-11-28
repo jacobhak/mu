@@ -277,10 +277,6 @@ pub const JOB_TAIL: usize = 8;
 /// it, and never lays a committed one out again. `expanded` is the view's setting at the commit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Commit {
-    /// One empty row.
-    Blank,
-    /// The gutter-only row joining separately committed thinking chunks.
-    ThinkingGap,
     Block(Block),
     /// A finished tool call, as `ToolBlock::result` gives it.
     Tool {
@@ -292,16 +288,6 @@ pub enum Commit {
         block: JobBlock,
         expanded: bool,
     },
-}
-
-impl From<crate::stream::Emit> for Commit {
-    fn from(e: crate::stream::Emit) -> Commit {
-        match e {
-            crate::stream::Emit::Block(b) => Commit::Block(b),
-            crate::stream::Emit::Gap => Commit::Blank,
-            crate::stream::Emit::ThinkingGap => Commit::ThinkingGap,
-        }
-    }
 }
 
 fn lines_of(text: &str) -> Vec<String> {

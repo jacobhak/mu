@@ -292,7 +292,6 @@ impl AgentView {
     /// Keeps what a commit holds as a closed entry. Spacing is not an entry.
     fn retain(&mut self, c: &Commit) {
         let (block, fold) = match c {
-            Commit::Blank | Commit::ThinkingGap => return,
             Commit::Block(b) => (b.clone(), Fold::default()),
             Commit::Tool { blocks, expanded } => (Block::Tools(blocks.clone()), Fold::from(*expanded)),
             Commit::Job { block, expanded } => (Block::Job(block.clone()), Fold::from(*expanded)),
@@ -322,8 +321,8 @@ impl AgentView {
 
     /// Moves what the stream committed into `commits`.
     fn drain(&mut self) {
-        for e in self.stream.take() {
-            self.commit(Commit::from(e));
+        for b in self.stream.take() {
+            self.commit(Commit::Block(b));
         }
     }
 
@@ -392,9 +391,7 @@ impl AgentView {
             }
             AgentEvent::Woken => self.bell.on_woken(),
             AgentEvent::UserPrompt(text) => {
-                self.commit(Commit::Blank);
                 self.commit(Commit::Block(Block::UserPrompt { text }));
-                self.commit(Commit::Blank);
             }
             AgentEvent::Text(s) => {
                 self.reply_text.push_str(&s);
@@ -632,8 +629,6 @@ impl AgentView {
             note_recent(&mut self.recent_files, &f.path);
         }
         self.commit(Commit::Tool { blocks: ToolBlock::result(name, args, output), expanded: self.expanded });
-        // Breathing room: a blank row after every tool block, as text blocks have.
-        self.commit(Commit::Blank);
     }
 }
 
