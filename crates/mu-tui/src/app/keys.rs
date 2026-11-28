@@ -131,11 +131,9 @@ impl App {
                     p.paste(&s);
                 }
             }
-            Event::Resize(..) if self.agent.pty.is_some() => {
+            Event::Resize(..) => {
                 let (w, h) = self.screen.renderer.size();
-                if let Some(p) = self.agent.pty.as_mut() {
-                    p.resize(w, h);
-                }
+                self.agent.set_size(w, h);
             }
             Event::Key(k) => self.on_key(k),
             Event::Paste(s) => {

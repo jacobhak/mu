@@ -168,6 +168,8 @@ pub(super) struct AgentView {
     fresh: (bool, bool),
     /// The host's home directory, to show a skill's path under it as `~`.
     home: Option<String>,
+    /// The UI's screen (columns, rows), set on resize: a pty is opened to fit it.
+    term_size: (usize, usize),
 }
 
 impl AgentView {
@@ -211,6 +213,15 @@ impl AgentView {
             catching_up: false,
             fresh: (show_thinking, smooth),
             home: None,
+            term_size: (80, 24),
+        }
+    }
+
+    /// The UI's screen size changed; an open terminal follows it.
+    pub(super) fn set_size(&mut self, width: usize, height: usize) {
+        self.term_size = (width, height);
+        if let Some(p) = self.pty.as_mut() {
+            p.resize(width, height);
         }
     }
 
@@ -237,7 +248,7 @@ impl AgentView {
         }
     }
 
-    /// Applies one agent event. `size` is the screen's (columns, rows).
+    /// Applies one agent event. `size` is the screen's (columns, rows), for layout only.
     pub(super) fn on_event(&mut self, e: AgentEvent, size: (usize, usize)) -> Vec<Effect> {
         #[cfg(test)]
         let e = if mu_base::wire::loopback_on() { mu_base::wire::roundtrip_event(e) } else { e };
@@ -266,7 +277,9 @@ impl AgentView {
             AgentEvent::TurnMark { .. } => {}
             AgentEvent::Replay(true) => {
                 let (bell_cfg, (show, smooth)) = (self.bell_cfg, self.fresh);
+                let size = self.term_size;
                 *self = AgentView::new(show, smooth).with_bell(bell_cfg).with_home(self.home.take());
+                self.term_size = size;
                 self.catching_up = true;
                 fx.push(Effect::Restarted);
             }
@@ -323,7 +336,7 @@ impl AgentView {
             AgentEvent::PtyOpen { id, input, reply } => {
                 // A pty is already open: dropping `reply` makes the tool fall back.
                 if self.pty.is_none() {
-                    let cells = Terminal::size_for(size.0, size.1);
+                    let cells = Terminal::size_for(self.term_size.0, self.term_size.1);
                     self.pty = Some(Terminal::new(id, input, cells));
                     let _ = reply.send(cells);
                 }
@@ -821,6 +834,18 @@ mod tests {
         v.on_event(AgentEvent::Text("Again: src/main.rs:12".into()), SIZE);
         v.on_event(AgentEvent::TurnEnd { aborted: false }, SIZE);
         assert_eq!(v.recent_files.front().unwrap(), "src/main.rs");
+    }
+
+    #[test]
+    fn a_pty_opens_at_the_size_the_ui_set_not_the_one_of_the_event() {
+        let mut v = view();
+        v.set_size(100, 40);
+        let (reply, mut got) = oneshot::channel();
+        let (input, _rx) = tokio::sync::mpsc::unbounded_channel();
+        v.on_event(AgentEvent::PtyOpen { id: "p".into(), input, reply }, SIZE);
+        assert_eq!(got.try_recv().unwrap(), Terminal::size_for(100, 40));
+        assert_ne!(Terminal::size_for(100, 40), Terminal::size_for(SIZE.0, SIZE.1));
+        assert!(v.pty.is_some());
     }
 
     #[test]

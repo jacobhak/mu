@@ -465,6 +465,8 @@ pub async fn run(init: AppInit) -> i32 {
         opened: Default::default(),
         forwards: Default::default(),
     };
+    let (cols, rows) = app.screen.renderer.size();
+    app.agent.set_size(cols, rows);
     for w in theme_warnings.iter().chain(startup.warnings.iter()) {
         app.agent.tr.pending.push(styled(w.clone(), |_| theme::get().fg(Role::Warn)));
     }
