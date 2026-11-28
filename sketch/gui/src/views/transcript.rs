@@ -503,9 +503,10 @@ fn error(t: &Theme, msg: &str, w: &mut Walk<'_>) -> Div {
 /// A picture as a thumbnail (a fitted box of `THUMB`), with its label and size beside it. `indent` lines it up under
 /// the row it belongs to.
 fn thumb_row(t: &Theme, p: Pic, indent: f32) -> Div {
+    // Centred on the thumbnail's box: a fitted picture is letterboxed inside it, so its bottom edge is not the box's.
     div()
         .flex()
-        .items_end()
+        .items_center()
         .gap(px(metrics::GRID))
         .pl(px(indent))
         .child(
