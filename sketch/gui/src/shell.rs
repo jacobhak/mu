@@ -10,9 +10,15 @@ use crate::views::{
 };
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, PromptLevel, Render,
-    Window, WindowControlArea, actions, div, px,
+    AnyElement, App, Bounds, Context, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, Pixels,
+    PromptLevel, Render, Window, WindowControlArea, actions, canvas, div, px,
 };
+use std::cell::Cell;
+
+thread_local! {
+    /// Where a lone tile was last drawn, for the headless shots to crop to.
+    pub static LONE_TILE: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+}
 
 actions!(
     sketch,
@@ -436,7 +442,6 @@ pub(crate) struct Scene {
     pub name: &'static str,
     pub tabs: Vec<Tab>,
     pub active: usize,
-    pub overlay: Option<SceneOverlay>,
     pub menu_button: bool,
     /// The status bar of an app with no agents (the first window).
     pub empty_status: bool,
@@ -444,7 +449,7 @@ pub(crate) struct Scene {
 
 impl Scene {
     pub(crate) fn new(name: &'static str, tabs: Vec<Tab>) -> Self {
-        Self { name, tabs, active: 0, overlay: None, menu_button: false, empty_status: false }
+        Self { name, tabs, active: 0, menu_button: false, empty_status: false }
     }
 
     pub(crate) fn with_empty_status(mut self) -> Self {
@@ -457,13 +462,9 @@ impl Scene {
         self.menu_button = true;
         self
     }
-
-    pub(crate) fn with_overlay(mut self, render: fn(&ViewCtx) -> AnyElement, session: SessionId, place: Place) -> Self {
-        self.overlay = Some(SceneOverlay { render, session, place });
-        self
-    }
 }
 
+/// A tab's overlay: what draws over the window, for which session, and where.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SceneOverlay {
     pub render: fn(&ViewCtx) -> AnyElement,
@@ -515,6 +516,8 @@ pub(crate) struct Tab {
     pub right_on: bool,
     /// The session the review view follows: the one most recently focused.
     pub last_session: SessionId,
+    /// What draws over this tab until Esc: a flow's step, a picker, a menu (a flow's steps are a scene's tabs).
+    pub overlay: Option<SceneOverlay>,
 }
 
 impl Tab {
@@ -536,7 +539,19 @@ impl Tab {
             renaming: false,
             list_mode: ListMode::Plain,
             grown: false,
+            overlay: None,
         }
+    }
+
+    pub(crate) fn with_overlay(mut self, render: fn(&ViewCtx) -> AnyElement, session: SessionId, place: Place) -> Self {
+        self.overlay = Some(SceneOverlay { render, session, place });
+        self
+    }
+
+    /// One tile and no bar: the headless shots crop it to that tile.
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    pub(crate) fn lone(&self) -> bool {
+        matches!(self.root, Node::Leaf(_)) && !(self.left_on || self.right_on || self.renaming)
     }
 
     pub(crate) fn single(title: &'static str, v: View) -> Self {
@@ -775,10 +790,24 @@ pub fn print_scenes() {
     }
 }
 
-/// Every scene's name, its number of tabs and its overlay, in scene order (for the headless shots).
+/// A tab as the headless shots see it.
 #[cfg_attr(not(feature = "shots"), allow(dead_code))]
-pub fn scene_specs() -> Vec<(String, usize, Option<SceneOverlay>)> {
-    build_scenes().into_iter().map(|s| (s.name.to_string(), s.tabs.len(), s.overlay)).collect()
+pub struct TabSpec {
+    pub title: &'static str,
+    pub overlay: Option<SceneOverlay>,
+    pub lone: bool,
+}
+
+/// Every scene's name and tabs, in scene order (for the headless shots).
+#[cfg_attr(not(feature = "shots"), allow(dead_code))]
+pub fn scene_specs() -> Vec<(String, Vec<TabSpec>)> {
+    build_scenes()
+        .into_iter()
+        .map(|s| {
+            let tabs = s.tabs.iter().map(|t| TabSpec { title: t.title, overlay: t.overlay, lone: t.lone() }).collect();
+            (s.name.to_string(), tabs)
+        })
+        .collect()
 }
 
 /// Every scene: the core tabs first, then each scene module's.
@@ -940,15 +969,16 @@ impl Shell {
     fn go_tab(&mut self, n: usize) {
         if n < self.tabs.len() {
             self.active = n;
+            self.scene_overlay_closed = false;
         }
     }
 
-    /// The scene's overlay, unless a palette or panel of the shell's own is open or Esc closed it.
+    /// The tab's overlay, unless a palette or panel of the shell's own is open or Esc closed it.
     fn scene_overlay(&self) -> Option<SceneOverlay> {
         if self.overlay != Overlay::None || self.scene_overlay_closed {
             return None;
         }
-        self.scenes[self.scene].overlay
+        self.tabs.get(self.active).and_then(|t| t.overlay)
     }
 
     /// The key contexts the window adds to its root: the palette or floating panel that has the keys, or, with the
@@ -1238,7 +1268,16 @@ impl Shell {
                         dim,
                         tab.last_session,
                         if focused { tab.list_mode } else { ListMode::Plain },
-                    ));
+                    ))
+                    .when(lone, |d| {
+                        d.child(
+                            canvas(|b, _, _| LONE_TILE.with(|c| c.set(Some(b))), |_, _, _, _| {})
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                        )
+                    });
                 div().size_full().flex().justify_center().child(pane).into_any_element()
             }
             Node::Split { axis, ratio, a, b } => {
@@ -1596,8 +1635,8 @@ impl Render for Shell {
                 this.active = this.active.min(this.tabs.len() - 1);
             }
         });
-        let root = on!(root, cx, NextTab, |this| this.active = (this.active + 1) % this.tabs.len());
-        let root = on!(root, cx, PrevTab, |this| this.active = (this.active + this.tabs.len() - 1) % this.tabs.len());
+        let root = on!(root, cx, NextTab, |this| this.go_tab((this.active + 1) % this.tabs.len()));
+        let root = on!(root, cx, PrevTab, |this| this.go_tab((this.active + this.tabs.len() - 1) % this.tabs.len()));
         let root = on!(root, cx, GoTab1, |this| this.go_tab(0));
         let root = on!(root, cx, GoTab2, |this| this.go_tab(1));
         let root = on!(root, cx, GoTab3, |this| this.go_tab(2));

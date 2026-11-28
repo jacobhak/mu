@@ -225,8 +225,15 @@ pub fn open(cx: &mut App, pane: Pane, flow: Option<SceneOverlay>) {
 pub fn open_from_env(cx: &mut App) -> bool {
     let Some(name) = std::env::var("MU_SKETCH_SETTINGS").ok().filter(|v| !v.is_empty()) else { return false };
     let pane = Pane::parse(&name).unwrap_or(Pane::Accounts);
+    // A setup step by its tab's title ("API key paste"); a scene's name gives its first step.
     let flow = std::env::var("MU_SKETCH_SETTINGS_FLOW").ok().filter(|f| !f.is_empty()).and_then(|f| {
-        crate::scenes::scenes().into_iter().find(|s| s.name.eq_ignore_ascii_case(&f)).and_then(|s| s.overlay)
+        let scenes = crate::scenes::scenes();
+        let by_tab =
+            scenes.iter().flat_map(|s| &s.tabs).find(|t| t.title.eq_ignore_ascii_case(&f)).and_then(|t| t.overlay);
+        by_tab.or_else(|| {
+            let s = scenes.iter().find(|s| s.name.eq_ignore_ascii_case(&f))?;
+            s.tabs.first().and_then(|t| t.overlay)
+        })
     });
     open(cx, pane, flow);
     true

@@ -39,21 +39,19 @@ const EXPANDED_END: SessionId = BASE + 18;
 
 pub fn scenes() -> Vec<Scene> {
     vec![
-        Scene::new("Transcript: folded", vec![Tab::single("Folded", View::Session(FOLDED))]),
         Scene::new(
-            "Transcript: expanded",
-            vec![Tab::single("Reading", View::Session(EXPANDED)), Tab::single("Results", View::Session(EXPANDED_END))],
-        ),
-        Scene::new(
-            "Transcript: streaming arguments",
+            "Transcript: folding",
             vec![
-                Tab::single("Files and shell", View::Session(ARGS_FILES)),
-                Tab::single("Other tools", View::Session(ARGS_OTHER)),
+                Tab::single("Folded", View::Session(FOLDED)),
+                Tab::single("Expanded, reading", View::Session(EXPANDED)),
+                Tab::single("Expanded, results", View::Session(EXPANDED_END)),
             ],
         ),
         Scene::new(
             "Transcript: turn states",
             vec![
+                Tab::single("Arguments: files and shell", View::Session(ARGS_FILES)),
+                Tab::single("Arguments: other tools", View::Session(ARGS_OTHER)),
                 Tab::single("Jobs, plan and abort", View::Session(JOBS)),
                 Tab::single("Compacting", View::Session(COMPACT)),
             ],
@@ -64,11 +62,9 @@ pub fn scenes() -> Vec<Scene> {
                 Tab::single("Sentence", View::custom(reply::tile, CURSOR)),
                 Tab::single("Selection", View::custom(reply::tile, SELECT)),
                 Tab::single("Marks", View::custom(reply::tile, MARKS)),
+                Tab::single("Quote", View::Session(QUOTE)),
+                Tab::single("Copied", View::custom(reply::tile, COPIED)),
             ],
-        ),
-        Scene::new(
-            "Transcript: quote and copy",
-            vec![Tab::single("Quote", View::Session(QUOTE)), Tab::single("Copied", View::custom(reply::tile, COPIED))],
         ),
         Scene::new(
             "Transcript: block beside the session",
@@ -79,11 +75,12 @@ pub fn scenes() -> Vec<Scene> {
                     .focused(Focus::Tile(1)),
             ],
         ),
-        Scene::new("Transcript: images", vec![Tab::single("Thumbnails", View::Session(PICS))]),
-        Scene::new("Transcript: picture open", vec![Tab::single("Picture", View::Session(PICS))]).with_overlay(
-            transcript::picture,
-            PICS,
-            Place::Centre,
+        Scene::new(
+            "Transcript: images",
+            vec![
+                Tab::single("Thumbnails", View::Session(PICS)),
+                Tab::single("Picture", View::Session(PICS)).with_overlay(transcript::picture, PICS, Place::Centre),
+            ],
         ),
         Scene::new(
             "Transcript: terminal",

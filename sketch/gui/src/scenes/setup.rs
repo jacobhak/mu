@@ -13,93 +13,124 @@ const LOCAL: SessionId = BASE;
 /// A session on the devbox, the remote host the MCP, state and offer flows act on.
 const DEVBOX: SessionId = BASE + 1;
 
-/// A flow in the floating panel over one session tile. The tab is the scene's name without its "Setup: " prefix.
-fn over(name: &'static str, render: fn(&ViewCtx) -> AnyElement, s: SessionId) -> Scene {
-    Scene::new(name, vec![Tab::single(&name[7..], View::Session(s))]).with_overlay(render, s, Place::Centre)
+/// One step of a flow: a tab whose overlay is the floating panel over one session tile.
+fn step(title: &'static str, render: fn(&ViewCtx) -> AnyElement, s: SessionId) -> Tab {
+    Tab::single(title, View::Session(s)).with_overlay(render, s, Place::Centre)
 }
 
+/// A flow, its steps as tabs (Cmd+Shift+] steps through them).
 pub fn scenes() -> Vec<Scene> {
     vec![
-        // 7d: the login picker and the key flow.
-        over("Setup: log in", login::picker, LOCAL),
-        over("Setup: log in rejected", login::rejected, LOCAL),
-        over("Setup: API key menu", login::menu, LOCAL),
-        over("Setup: API key choose", login::choose, LOCAL),
-        over("Setup: API key paste", login::paste, LOCAL),
-        over("Setup: API key command", login::command, LOCAL),
-        over("Setup: API key checking", login::checking, LOCAL),
-        over("Setup: API key no answer", login::no_answer, LOCAL),
-        over("Setup: API key chat use", login::chat_use, LOCAL),
-        over("Setup: log out", login::logout, DEVBOX),
+        // 7d: the login picker, the key flow, and logging out.
+        Scene::new(
+            "Setup: log in",
+            vec![
+                step("Log in", login::picker, LOCAL),
+                step("Log in rejected", login::rejected, LOCAL),
+                step("API key menu", login::menu, LOCAL),
+                step("API key choose", login::choose, LOCAL),
+                step("API key paste", login::paste, LOCAL),
+                step("API key command", login::command, LOCAL),
+                step("API key checking", login::checking, LOCAL),
+                step("API key no answer", login::no_answer, LOCAL),
+                step("API key chat use", login::chat_use, LOCAL),
+                step("Log out", login::logout, DEVBOX),
+            ],
+        ),
         // The sign-in screen: ChatGPT, MCP OAuth, gateway sign-in.
-        over("Setup: sign-in link", signin::link_step, LOCAL),
-        over("Setup: MCP login", signin::mcp_link, DEVBOX),
-        over("Setup: sign-in risk", signin::risk, LOCAL),
-        over("Setup: sign-in done", signin::done, LOCAL),
-        over("Setup: sign-in nothing stored", signin::nothing_stored, LOCAL),
-        over("Setup: sign-in error", signin::error, LOCAL),
-        over("Setup: ChatGPT account", signin::account, LOCAL),
-        over("Setup: another provider", signin::another_provider, LOCAL),
-        // The custom endpoint panel.
-        over("Setup: custom endpoint", custom::form, LOCAL),
-        over("Setup: custom auth", custom::auth, LOCAL),
-        over("Setup: custom models", custom::models, LOCAL),
-        over("Setup: custom models failed", custom::listing_failed, LOCAL),
-        over("Setup: custom limits", custom::limits, LOCAL),
-        over("Setup: custom costs", custom::costs, LOCAL),
-        over("Setup: custom field", custom::field_text, LOCAL),
+        Scene::new(
+            "Setup: sign-in",
+            vec![
+                step("Sign-in link", signin::link_step, LOCAL),
+                step("MCP login", signin::mcp_link, DEVBOX),
+                step("Sign-in risk", signin::risk, LOCAL),
+                step("Sign-in done", signin::done, LOCAL),
+                step("Nothing stored", signin::nothing_stored, LOCAL),
+                step("Sign-in error", signin::error, LOCAL),
+                step("ChatGPT account", signin::account, LOCAL),
+                step("Another provider", signin::another_provider, LOCAL),
+            ],
+        ),
+        Scene::new(
+            "Setup: custom endpoint",
+            vec![
+                step("Endpoint", custom::form, LOCAL),
+                step("Auth", custom::auth, LOCAL),
+                step("Models", custom::models, LOCAL),
+                step("Models failed", custom::listing_failed, LOCAL),
+                step("Limits", custom::limits, LOCAL),
+                step("Costs", custom::costs, LOCAL),
+                step("Field", custom::field_text, LOCAL),
+            ],
+        ),
         // Web search, from /web and from the agent.
-        over("Setup: web search", web::picker, LOCAL),
-        over("Setup: web search for agent", web::agent_request, LOCAL),
-        over("Setup: web approve", web::approve, LOCAL),
-        over("Setup: web done", web::done, LOCAL),
-        over("Setup: web search key", login::paste, LOCAL),
-        // Models.
-        over("Setup: model roles", models::roles, LOCAL),
-        over("Setup: model role", models::edit, LOCAL),
-        over("Setup: role model", models::model, LOCAL),
-        over("Setup: model sets", models::sets, LOCAL),
-        // The theme picker: no scrim, so the preview is true.
-        Scene::new("Setup: theme", vec![Tab::single("Theme", View::Session(LOCAL))]).with_overlay(
-            themes::picker,
-            LOCAL,
-            Place::CentreClear,
+        Scene::new(
+            "Setup: web search",
+            vec![
+                step("Web search", web::picker, LOCAL),
+                step("For the agent", web::agent_request, LOCAL),
+                step("Approve", web::approve, LOCAL),
+                step("Done", web::done, LOCAL),
+                step("Key", login::paste, LOCAL),
+            ],
+        ),
+        // Models, and the theme picker (no scrim, so the preview is true).
+        Scene::new(
+            "Setup: models and theme",
+            vec![
+                step("Model roles", models::roles, LOCAL),
+                step("Model role", models::edit, LOCAL),
+                step("Role model", models::model, LOCAL),
+                step("Model sets", models::sets, LOCAL),
+                Tab::single("Theme", View::Session(LOCAL)).with_overlay(themes::picker, LOCAL, Place::CentreClear),
+            ],
         ),
         // MCP servers, on the devbox.
-        over("Setup: MCP servers", mcp::list_servers, DEVBOX),
-        over("Setup: MCP server actions", mcp::actions, DEVBOX),
-        over("Setup: MCP source", mcp::source, DEVBOX),
-        over("Setup: MCP presets", mcp::presets, DEVBOX),
-        over("Setup: MCP parameter", mcp::parameter, DEVBOX),
-        over("Setup: MCP command line", mcp::command_line, DEVBOX),
-        over("Setup: MCP url", mcp::url, DEVBOX),
-        over("Setup: MCP headers", mcp::headers, DEVBOX),
-        over("Setup: MCP environment", mcp::environment, DEVBOX),
-        over("Setup: MCP save to", mcp::save_to, DEVBOX),
-        over("Setup: MCP name", mcp::name, DEVBOX),
-        over("Setup: MCP summary", mcp::summary, DEVBOX),
-        over("Setup: MCP import", mcp::import, DEVBOX),
-        // Memory: the picker, history, a diff, the editor in a tile, and the external editor's wait.
-        over("Setup: memory", memory::picker, LOCAL),
-        over("Setup: memory history", memory::history, LOCAL),
-        over("Setup: memory diff", memory::commit_diff, LOCAL),
         Scene::new(
-            "Setup: memory editor",
-            vec![Tab::pair("Memory", View::custom(memory::editor, LOCAL), View::Session(LOCAL))],
+            "Setup: MCP servers",
+            vec![
+                step("MCP servers", mcp::list_servers, DEVBOX),
+                step("Server actions", mcp::actions, DEVBOX),
+                step("Source", mcp::source, DEVBOX),
+                step("Presets", mcp::presets, DEVBOX),
+                step("Parameter", mcp::parameter, DEVBOX),
+                step("Command line", mcp::command_line, DEVBOX),
+                step("URL", mcp::url, DEVBOX),
+                step("Headers", mcp::headers, DEVBOX),
+                step("Environment", mcp::environment, DEVBOX),
+                step("Save to", mcp::save_to, DEVBOX),
+                step("Name", mcp::name, DEVBOX),
+                step("Summary", mcp::summary, DEVBOX),
+                step("Import", mcp::import, DEVBOX),
+            ],
         ),
+        // Memory: the picker, history, a diff, the editor in a tile, and the external editor's wait.
         Scene::new(
-            "Setup: memory external",
-            vec![Tab::pair("Memory", View::custom(memory::editor, LOCAL), View::Session(LOCAL))],
-        )
-        .with_overlay(memory::external, LOCAL, Place::Centre),
-        // The state key at attach, and the set-up offer.
-        over("Setup: passphrase", state::passphrase, DEVBOX),
-        over("Setup: passphrase retry", state::retry, DEVBOX),
-        over("Setup: passphrase refused", state::refused, DEVBOX),
-        over("Setup: state key offer", state::offer, DEVBOX),
-        // Startup offers, once per app start per host.
-        over("Setup: import offer", offers::import, LOCAL),
-        over("Setup: trust offer", offers::trust, DEVBOX),
+            "Setup: memory",
+            vec![
+                step("Memory", memory::picker, LOCAL),
+                step("History", memory::history, LOCAL),
+                step("Diff", memory::commit_diff, LOCAL),
+                Tab::pair("Editor", View::custom(memory::editor, LOCAL), View::Session(LOCAL)),
+                Tab::pair("External editor", View::custom(memory::editor, LOCAL), View::Session(LOCAL)).with_overlay(
+                    memory::external,
+                    LOCAL,
+                    Place::Centre,
+                ),
+            ],
+        ),
+        // The state key at attach and its set-up offer; the startup offers, once per app start per host.
+        Scene::new(
+            "Setup: state key and offers",
+            vec![
+                step("Passphrase", state::passphrase, DEVBOX),
+                step("Passphrase retry", state::retry, DEVBOX),
+                step("Passphrase refused", state::refused, DEVBOX),
+                step("State key offer", state::offer, DEVBOX),
+                step("Import offer", offers::import, LOCAL),
+                step("Trust offer", offers::trust, DEVBOX),
+            ],
+        ),
     ]
 }
 

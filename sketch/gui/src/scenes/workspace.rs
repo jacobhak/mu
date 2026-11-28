@@ -64,35 +64,33 @@ pub fn scenes() -> Vec<Scene> {
         Tab::single("Masked", View::Session(MASKED)),
         Tab::single("Quote", View::Session(QUOTE)),
         Tab::single("Dropped file", View::Session(DROPPED)),
+        Tab::single("Model", View::Session(MODEL)),
+        Tab::single("Thinking", View::Session(THINKING)),
+        Tab::single("Mode", View::Session(MODE)),
     ];
-    let menu_tab = || vec![Tab::single("Menu", View::Session(sid::DESIGN))];
+    let over = |title: &'static str, render: fn(&ViewCtx) -> AnyElement, place| {
+        Tab::single(title, View::Session(sid::DESIGN)).with_overlay(render, sid::DESIGN, place)
+    };
+    let picker = |title, render| over(title, render, Place::Top);
+    let menu = |title, render| over(title, render, Place::Free);
+    let mut lists = agent_actions;
+    lists.extend(jobs_actions);
+    let mut bars_and_tabs = bars;
+    bars_and_tabs.extend(rename);
     vec![
         Scene::new("Plan and files", plan_and_files),
-        Scene::new("Bars", bars),
-        Scene::new("Tab rename", rename),
-        Scene::new("View picker", vec![Tab::single("View", View::Session(sid::DESIGN))]).with_overlay(
-            view_picker,
-            sid::DESIGN,
-            Place::Top,
+        Scene::new("Bars and tabs", bars_and_tabs),
+        Scene::new(
+            "Layout pickers",
+            vec![
+                picker("View", view_picker),
+                picker("Save layout", save_layout),
+                picker("Switch layout", switch_layout),
+            ],
         ),
-        Scene::new("Save layout", vec![Tab::single("Layout", View::Session(sid::DESIGN))]).with_overlay(
-            save_layout,
-            sid::DESIGN,
-            Place::Top,
-        ),
-        Scene::new("Switch layout", vec![Tab::single("Layout", View::Session(sid::DESIGN))]).with_overlay(
-            switch_layout,
-            sid::DESIGN,
-            Place::Top,
-        ),
-        Scene::new("Agent list actions", agent_actions),
-        Scene::new("Jobs actions", jobs_actions),
-        Scene::new("Composer states", composer_states),
-        Scene::new("Model picker", vec![Tab::single("Model", View::Session(MODEL))]),
-        Scene::new("Thinking picker", vec![Tab::single("Thinking", View::Session(THINKING))]),
-        Scene::new("Mode picker", vec![Tab::single("Mode", View::Session(MODE))]),
-        Scene::new("Menu", menu_tab()).with_menu_button().with_overlay(menu_top, sid::DESIGN, Place::Free),
-        Scene::new("Menu submenu", menu_tab()).with_menu_button().with_overlay(menu_sub, sid::DESIGN, Place::Free),
+        Scene::new("Agent list and jobs actions", lists),
+        Scene::new("Composer", composer_states),
+        Scene::new("Menu", vec![menu("Session menu", menu_top), menu("Item highlighted", menu_sub)]).with_menu_button(),
     ]
 }
 

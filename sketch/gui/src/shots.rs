@@ -1,32 +1,32 @@
 //! `--shots <dir>`: renders the scenes headless (GPUI's offscreen Metal renderer: no window on screen, no focus
-//! taken) into contact sheets. A scene whose point is a floating panel or a palette is cropped to it, and the crops
-//! are packed together; every other scene is its tabs side by side, with runs of identical rows (the empty top of a
-//! bottom-anchored transcript) cut short. Each sheet holds the dark palette above the light one, and stays under
-//! `MAX_PIXELS`, so an image viewer that scales large images down shows it at full size.
+//! taken) into one set of contact sheets per area (transcript, requests, workspace, setup, app, settings). Each tab
+//! is cropped to what it is about: a floating panel or palette to the panel, a tab of one tile to that tile, and
+//! anything else (splits, bars, menus, banners) is the whole window. Every item is labelled and shows the dark
+//! palette beside the light one (a whole window: above it); runs of identical rows (the empty top of a
+//! bottom-anchored transcript) are cut short.
 use crate::data::{self, Data};
-use crate::shell::{self, Place, SceneOverlay, Shell};
-use crate::theme::{Theme, metrics};
+use crate::shell::{self, LONE_TILE, Place, SceneOverlay, Shell};
+use crate::theme::{Theme, metrics, ty};
 use crate::views::ViewCtx;
 use crate::views::settings::{self, Pane, Settings};
 use anyhow::{Context as _, Result};
 use gpui::prelude::*;
-use gpui::{AnyWindowHandle, App, Entity, HeadlessAppContext, Window, div, px, size};
+use gpui::{AnyWindowHandle, App, Entity, HeadlessAppContext, SharedString, Window, div, px, size};
 use image::{GenericImage as _, Rgba, RgbaImage, imageops};
 use std::path::Path;
 use std::sync::Arc;
 
-/// The window size of the interactive sketch.
-const WIN: (f32, f32) = (1500.0, 900.0);
+/// The window the scenes render in: a laptop-sized window, so a lone tile and its pair fit one sheet's width.
+const WIN: (f32, f32) = (1200.0, 800.0);
 /// Dark, then light (catppuccin, catppuccin-latte).
 const PALETTES: [usize; 2] = [0, 2];
-/// A sheet of packed panels is at most this wide and tall, in pixels.
-const SHEET_W: u32 = 1500;
-const SHEET_H: u32 = 2300;
+/// A sheet wraps its items at this width and holds at most `MAX_PIXELS`.
+const SHEET_W: u32 = 1600;
+const MAX_PIXELS: u64 = 6_000_000;
 const GAP: u32 = 24;
-/// The most pixels a sheet holds.
-const MAX_PIXELS: u64 = 3_500_000;
 /// A run of identical rows longer than this is cut to it.
 const KEEP_ROWS: u32 = 32;
+const SHEET_BG: Rgba<u8> = Rgba([128, 128, 128, 255]);
 
 pub fn run(out: &Path) -> Result<()> {
     std::fs::create_dir_all(out)?;
@@ -35,106 +35,75 @@ pub fn run(out: &Path) -> Result<()> {
         HeadlessAppContext::with_platform(text, Arc::new(crate::Assets), gpui_platform::current_headless_renderer);
     cx.allow_parking();
 
-    let scenes = shell::scene_specs();
-    let mut panels: Vec<(String, Vec<RgbaImage>)> = vec![];
-    let mut sheets = 0;
-    for (ix, (name, tabs, overlay)) in scenes.iter().enumerate().skip(1) {
-        let panel = overlay.filter(|o| is_panel(name, o));
-        let mut per_palette = vec![];
-        for p in PALETTES {
-            per_palette.push(match panel {
-                Some(o) => vec![crop(render(&mut cx, WIN.0, WIN.1, |_, cx| cx.new(|_| Panel::new(o, p)))?)],
-                None => {
-                    let mut tiles = vec![];
-                    for tab in 0..*tabs {
-                        let ix = ix.to_string();
-                        tiles.push(collapse(&render(&mut cx, WIN.0, WIN.1, |_, cx| {
-                            cx.new(|cx| Shell::open(cx, Some(&ix), Some(tab), p))
-                        })?));
+    let mut areas: Vec<(String, Vec<RgbaImage>)> = vec![];
+    for (ix, (name, tabs)) in shell::scene_specs().iter().enumerate().skip(1) {
+        let area = name.split_once(':').map_or("Workspace", |(a, _)| a).to_string();
+        let mut items = vec![];
+        for (tab, spec) in tabs.iter().enumerate() {
+            let panel =
+                spec.overlay.filter(|o| matches!(o.place, Place::Centre | Place::Top) && spec.title != "Picture");
+            let mut shots = vec![];
+            for p in PALETTES {
+                let ix = ix.to_string();
+                let shell = |_: &mut Window, cx: &mut App| cx.new(|cx| Shell::open(cx, Some(&ix), Some(tab), p));
+                shots.push(match panel {
+                    Some(o) => crop(render(&mut cx, WIN.0, WIN.1, |_, cx| cx.new(|_| Panel::new(o, p)))?),
+                    None if spec.lone && spec.overlay.is_none() => {
+                        LONE_TILE.with(|c| c.set(None));
+                        let img = render(&mut cx, WIN.0, WIN.1, shell)?;
+                        let b = LONE_TILE.with(|c| c.get());
+                        if std::env::var_os("MU_SHOTS_DEBUG").is_some() {
+                            eprintln!("{name} / {}: {b:?}", spec.title);
+                        }
+                        match b {
+                            Some(b) => collapse(
+                                &imageops::crop_imm(
+                                    &img,
+                                    f32::from(b.origin.x) as u32,
+                                    f32::from(b.origin.y) as u32,
+                                    f32::from(b.size.width) as u32,
+                                    f32::from(b.size.height) as u32,
+                                )
+                                .to_image(),
+                            ),
+                            None => collapse(&img),
+                        }
                     }
-                    tiles
-                }
-            });
-        }
-        match panel {
-            Some(_) => panels.push((name.clone(), per_palette.into_iter().flatten().collect())),
-            None => {
-                let pages = paginate(&per_palette, 2);
-                let many = pages.len() > 1;
-                for (n, page) in pages.into_iter().enumerate() {
-                    sheets += 1;
-                    let part = if many { format!("-{}", n + 1) } else { String::new() };
-                    save(&page, &out.join(format!("{sheets:02}-{}{part}.png", slug(name))))?;
-                }
+                    None => collapse(&render(&mut cx, WIN.0, WIN.1, shell)?),
+                });
             }
+            let whole = panel.is_none() && !(spec.lone && spec.overlay.is_none());
+            let label = label(&mut cx, &format!("{name} · {}", spec.title))?;
+            items.push(stack(&[label, if whole { stack(&shots) } else { row(&shots) }]));
+        }
+        match areas.last_mut() {
+            Some((a, list)) if *a == area => list.extend(items),
+            _ => areas.push((area, items)),
         }
     }
-    for (i, group) in pack(&panels).into_iter().enumerate() {
-        let first = slug(&panels[group[0]].0);
-        let mut both = vec![];
-        for p in 0..PALETTES.len() {
-            let imgs: Vec<&RgbaImage> = group.iter().map(|g| &panels[*g].1[p]).collect();
-            both.push(flow(&imgs));
-        }
-        save(&stack(&both), &out.join(format!("{:02}-panels-{first}.png", sheets + i + 1)))?;
-    }
-    let mut per_palette = vec![];
-    for p in PALETTES {
-        let mut panes = vec![];
-        for pane in Pane::ALL {
-            panes.push(render(&mut cx, settings::WIDTH, settings::HEIGHT, |_, cx| {
+
+    let mut settings_items = vec![];
+    for pane in Pane::ALL {
+        let mut shots = vec![];
+        for p in PALETTES {
+            shots.push(collapse(&render(&mut cx, settings::WIDTH, settings::HEIGHT, |_, cx| {
                 cx.new(|cx| Settings::with_palette(pane, None, p, cx))
-            })?);
+            })?));
         }
-        per_palette.push(panes);
+        settings_items.push(stack(&[label(&mut cx, &format!("Settings · {}", pane.title()))?, row(&shots)]));
     }
-    for (n, page) in paginate(&per_palette, 3).into_iter().enumerate() {
-        save(&page, &out.join(format!("99-settings-{}.png", n + 1)))?;
+    areas.push(("Settings".into(), settings_items));
+
+    let mut n = 0;
+    for (area, items) in &areas {
+        let sheets = pack(items);
+        for (k, sheet) in sheets.iter().enumerate() {
+            n += 1;
+            let part = if sheets.len() > 1 { format!("-{}", k + 1) } else { String::new() };
+            save(sheet, &out.join(format!("{n:02}-{}{part}.png", area.to_lowercase())))?;
+        }
     }
     Ok(())
-}
-
-/// Sheets of the same few tabs in every palette (palettes stacked, up to `cols` tabs side by side), each under
-/// `MAX_PIXELS`: as many tabs per sheet as fit.
-fn paginate(per_palette: &[Vec<RgbaImage>], cols: usize) -> Vec<RgbaImage> {
-    let n = per_palette.first().map_or(0, Vec::len);
-    let mut out = vec![];
-    let mut at = 0;
-    while at < n {
-        let mut take = cols.min(n - at);
-        loop {
-            let sheet = stack(&per_palette.iter().map(|tabs| grid(&tabs[at..at + take], cols)).collect::<Vec<_>>());
-            if take == 1 || u64::from(sheet.width()) * u64::from(sheet.height()) <= MAX_PIXELS {
-                out.push(sheet);
-                break;
-            }
-            take -= 1;
-        }
-        at += take;
-    }
-    out
-}
-
-/// The image with every run of identical rows cut to `KEEP_ROWS`.
-fn collapse(img: &RgbaImage) -> RgbaImage {
-    let w = img.width() as usize * 4;
-    let raw = img.as_raw();
-    let mut rows: Vec<&[u8]> = vec![];
-    let mut run = 0;
-    for y in 0..img.height() as usize {
-        let row = &raw[y * w..(y + 1) * w];
-        run = if rows.last() == Some(&row) { run + 1 } else { 0 };
-        if run < KEEP_ROWS as usize {
-            rows.push(row);
-        }
-    }
-    let data: Vec<u8> = rows.concat();
-    RgbaImage::from_raw(img.width(), rows.len() as u32, data).expect("whole rows")
-}
-
-/// A scene whose point is one panel or palette over the window: setup flows and pickers.
-fn is_panel(name: &str, o: &SceneOverlay) -> bool {
-    matches!(o.place, Place::Centre | Place::Top) && !name.contains("picture")
 }
 
 fn render<V: Render + 'static>(
@@ -154,6 +123,29 @@ fn render<V: Render + 'static>(
     cx.update_window(win, |_, window, _| window.remove_window())?;
     cx.run_until_parked();
     Ok(img)
+}
+
+/// An item's caption: the scene and the tab, in the sheet's grey.
+fn label(cx: &mut HeadlessAppContext, text: &str) -> Result<RgbaImage> {
+    let text: SharedString = text.to_string().into();
+    let img = render(cx, SHEET_W as f32, ty::HEADLINE.line + 2.0 * metrics::GRID, |_, cx| cx.new(|_| Label(text)))?;
+    Ok(crop(img))
+}
+
+struct Label(SharedString);
+
+impl Render for Label {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        let [r, g, b, _] = SHEET_BG.0;
+        div()
+            .size_full()
+            .px(px(metrics::GRID))
+            .bg(gpui::rgb(u32::from_be_bytes([0, r, g, b])))
+            .text_color(gpui::white())
+            .text_size(px(ty::HEADLINE.size))
+            .font_weight(ty::HEADLINE.emphasized)
+            .child(self.0.clone())
+    }
 }
 
 /// A scene's overlay alone, on the chrome, for cropping.
@@ -193,10 +185,28 @@ impl Render for Panel {
     }
 }
 
-/// The image cut to what differs from its top-left pixel, plus a margin for the shadow.
+/// The image with every run of identical rows cut to `KEEP_ROWS`.
+fn collapse(img: &RgbaImage) -> RgbaImage {
+    let w = img.width() as usize * 4;
+    let raw = img.as_raw();
+    let mut rows: Vec<&[u8]> = vec![];
+    let mut run = 0;
+    for y in 0..img.height() as usize {
+        let row = &raw[y * w..(y + 1) * w];
+        run = if rows.last() == Some(&row) { run + 1 } else { 0 };
+        if run < KEEP_ROWS as usize {
+            rows.push(row);
+        }
+    }
+    let data: Vec<u8> = rows.concat();
+    RgbaImage::from_raw(img.width(), rows.len() as u32, data).expect("whole rows")
+}
+
+/// The image cut to what differs from its top-left pixel, plus a margin. The threshold leaves out the far, faint
+/// part of an overlay's shadow, which otherwise frames the panel in a wide band of chrome.
 fn crop(img: RgbaImage) -> RgbaImage {
     let bg = *img.get_pixel(0, 0);
-    let differs = |p: &Rgba<u8>| p.0.iter().zip(bg.0).any(|(a, b)| a.abs_diff(b) > 6);
+    let differs = |p: &Rgba<u8>| p.0.iter().zip(bg.0).any(|(a, b)| a.abs_diff(b) > 24);
     let (mut x0, mut y0, mut x1, mut y1) = (img.width(), img.height(), 0, 0);
     for (x, y, p) in img.enumerate_pixels() {
         if differs(p) {
@@ -215,14 +225,13 @@ fn crop(img: RgbaImage) -> RgbaImage {
     imageops::crop_imm(&img, x0, y0, x1 - x0 + 1, y1 - y0 + 1).to_image()
 }
 
-/// Images in rows of `cols`, separated by a gap.
-fn grid(imgs: &[RgbaImage], cols: usize) -> RgbaImage {
-    let refs: Vec<&RgbaImage> = imgs.iter().collect();
-    let rows: Vec<&[&RgbaImage]> = refs.chunks(cols).collect();
+/// Images in rows of `cols`, separated by a gap, left-aligned.
+fn grid(imgs: &[&RgbaImage], cols: usize) -> RgbaImage {
+    let rows: Vec<&[&RgbaImage]> = imgs.chunks(cols).collect();
     let w = rows.iter().map(|r| r.iter().map(|i| i.width()).sum::<u32>() + GAP * (r.len() as u32 - 1)).max();
     let h: u32 = rows.iter().map(|r| r.iter().map(|i| i.height()).max().unwrap_or(0)).sum::<u32>()
         + GAP * (rows.len() as u32).saturating_sub(1);
-    let mut out = RgbaImage::from_pixel(w.unwrap_or(1), h.max(1), Rgba([128, 128, 128, 255]));
+    let mut out = RgbaImage::from_pixel(w.unwrap_or(1), h.max(1), SHEET_BG);
     let mut y = 0;
     for r in rows {
         let mut x = 0;
@@ -235,9 +244,17 @@ fn grid(imgs: &[RgbaImage], cols: usize) -> RgbaImage {
     out
 }
 
-/// Images left to right, wrapping at `SHEET_W`.
+fn row(imgs: &[RgbaImage]) -> RgbaImage {
+    grid(&imgs.iter().collect::<Vec<_>>(), imgs.len())
+}
+
+fn stack(imgs: &[RgbaImage]) -> RgbaImage {
+    grid(&imgs.iter().collect::<Vec<_>>(), 1)
+}
+
+/// Items left to right, wrapping at `SHEET_W`, top to bottom.
 fn flow(imgs: &[&RgbaImage]) -> RgbaImage {
-    let mut rows: Vec<Vec<RgbaImage>> = vec![vec![]];
+    let mut rows: Vec<Vec<&RgbaImage>> = vec![vec![]];
     let mut x = 0;
     for i in imgs {
         if x > 0 && x + i.width() > SHEET_W {
@@ -245,45 +262,30 @@ fn flow(imgs: &[&RgbaImage]) -> RgbaImage {
             x = 0;
         }
         x += i.width() + GAP;
-        rows.last_mut().expect("a row").push((*i).clone());
+        rows.last_mut().expect("a row").push(*i);
     }
     let rows: Vec<RgbaImage> = rows.iter().map(|r| grid(r, r.len())).collect();
     stack(&rows)
 }
 
-/// Images top to bottom.
-fn stack(imgs: &[RgbaImage]) -> RgbaImage {
-    grid(imgs, 1)
-}
-
-/// Groups of panels whose flowed sheet (both palettes) stays within `SHEET_H`.
-fn pack(panels: &[(String, Vec<RgbaImage>)]) -> Vec<Vec<usize>> {
-    let mut groups: Vec<Vec<usize>> = vec![];
-    let mut cur: Vec<usize> = vec![];
-    for i in 0..panels.len() {
+/// An area's items flowed into as few sheets as stay under `MAX_PIXELS`, in order.
+fn pack(items: &[RgbaImage]) -> Vec<RgbaImage> {
+    let mut sheets = vec![];
+    let mut cur: Vec<&RgbaImage> = vec![];
+    let mut last: Option<RgbaImage> = None;
+    for i in items {
         cur.push(i);
-        let height: u32 =
-            (0..PALETTES.len()).map(|p| flow(&cur.iter().map(|g| &panels[*g].1[p]).collect::<Vec<_>>()).height()).sum();
-        if height > SHEET_H && cur.len() > 1 {
-            cur.pop();
-            groups.push(std::mem::take(&mut cur));
-            cur.push(i);
+        let sheet = flow(&cur);
+        if cur.len() > 1 && u64::from(sheet.width()) * u64::from(sheet.height()) > MAX_PIXELS {
+            sheets.push(last.take().expect("the sheet before this item"));
+            cur = vec![i];
+            last = Some(flow(&cur));
+        } else {
+            last = Some(sheet);
         }
     }
-    if !cur.is_empty() {
-        groups.push(cur);
-    }
-    groups
-}
-
-fn slug(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
+    sheets.extend(last);
+    sheets
 }
 
 fn save(img: &RgbaImage, path: &Path) -> Result<()> {

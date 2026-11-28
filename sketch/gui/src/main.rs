@@ -48,6 +48,12 @@ fn main() {
         }
         return;
     }
+    // Without the feature, `--shots` must not fall through to opening the interactive window.
+    #[cfg(not(feature = "shots"))]
+    if std::env::args().any(|a| a == "--shots") {
+        eprintln!("shots: build with `--features shots`");
+        std::process::exit(2);
+    }
     let app = gpui_platform::application().with_assets(Assets);
     // macOS: a click on the Dock icon with no window open shows one again.
     app.on_reopen(|cx| {

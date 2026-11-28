@@ -18,7 +18,9 @@ const SEALED: SessionId = BASE + 5;
 const UPLOAD: SessionId = BASE + 6;
 
 pub fn scenes() -> Vec<Scene> {
-    let rest = || Tab::single("Attach reconnect", View::Session(sid::REST));
+    let picker = |title: &'static str, render: fn(&ViewCtx) -> AnyElement| {
+        Tab::single(title, View::Session(sid::REST)).with_overlay(render, sid::REST, Place::Top)
+    };
     vec![
         Scene::new(
             "App: first window",
@@ -26,35 +28,41 @@ pub fn scenes() -> Vec<Scene> {
         )
         .with_empty_status(),
         Scene::new(
-            "App: observer mark",
-            vec![Tab::pair("Observer", View::Session(OBSERVED), View::Session(sid::DESIGN))],
-        ),
-        Scene::new("App: tile menu", vec![Tab::pair("Tile menu", View::Session(MENU), View::Session(sid::REST))]),
-        Scene::new(
-            "App: notification banners as mock OS banners",
-            vec![Tab::pair("Notifications", View::Session(sid::DESIGN), View::Session(sid::DEPLOY))],
-        )
-        .with_overlay(banners, sid::DESIGN, Place::Free),
-        Scene::new("App: resume picker", vec![rest()]).with_overlay(resume, sid::REST, Place::Top),
-        Scene::new("App: plans picker", vec![rest()]).with_overlay(plans, sid::REST, Place::Top),
-        Scene::new("App: rewind picker", vec![rest()]).with_overlay(rewind, sid::REST, Place::Top),
-        Scene::new("App: copy picker", vec![rest()]).with_overlay(copy, sid::REST, Place::Top),
-        Scene::new("App: open picker", vec![rest()]).with_overlay(open, sid::REST, Place::Top),
-        Scene::new(
-            "App: quit while busy",
-            vec![Tab::pair("Busy", View::Session(sid::DESIGN), View::Session(sid::STREAM))],
-        ),
-        Scene::new(
-            "App: agents focuses the agent list",
+            "App: sessions",
             vec![
-                Tab::single("Desktop app design", View::Session(sid::DESIGN))
-                    .with_left(View::Agents)
-                    .focused(Focus::Bar(Side::Left)),
+                Tab::pair("Observer mark", View::Session(OBSERVED), View::Session(sid::DESIGN)),
+                Tab::pair("Tile menu", View::Session(MENU), View::Session(sid::REST)),
+                // The banners stand in for the OS's notifications.
+                Tab::pair("Notifications", View::Session(sid::DESIGN), View::Session(sid::DEPLOY)).with_overlay(
+                    banners,
+                    sid::DESIGN,
+                    Place::Free,
+                ),
+                // Cmd+Q here asks the native quit alert: an agent is busy.
+                Tab::pair("Quit while busy", View::Session(sid::DESIGN), View::Session(sid::STREAM)),
             ],
         ),
-        Scene::new("App: fork switches the tile", vec![Tab::single("Desktop app design", View::Session(FORK))]),
-        Scene::new("App: upload chooser", vec![Tab::single("Attach reconnect", View::Session(UPLOAD))]),
-        Scene::new("App: command notices", vec![Tab::single("Desktop app design", View::Session(NOTICES))]),
+        Scene::new(
+            "App: pickers",
+            vec![
+                picker("Resume", resume),
+                picker("Plans", plans),
+                picker("Rewind", rewind),
+                picker("Copy", copy),
+                picker("Open", open),
+            ],
+        ),
+        Scene::new(
+            "App: commands",
+            vec![
+                Tab::single("/agents", View::Session(sid::DESIGN))
+                    .with_left(View::Agents)
+                    .focused(Focus::Bar(Side::Left)),
+                Tab::single("/fork", View::Session(FORK)),
+                Tab::single("/upload", View::Session(UPLOAD)),
+                Tab::single("Notices", View::Session(NOTICES)),
+            ],
+        ),
     ]
 }
 
