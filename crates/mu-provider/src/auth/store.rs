@@ -114,22 +114,7 @@ impl fmt::Debug for Entry {
     }
 }
 
-/// A `!command` as shown to a user: its program name only, since the arguments can hold a key.
-pub fn cmd_label(cmd: &str) -> String {
-    let prog = cmd.split_whitespace().next().unwrap_or_default();
-    mu_base::secrets::redact_keys(&format!("!{prog} …"))
-}
-
-/// A base URL a stored entry or `--base-url` may use: `net::validate_url`, and no credentials
-/// (a password in the URL would sit in the file and show in `mu auth list`).
-pub fn check_base_url(url: &str) -> Result<String> {
-    let url = url.trim();
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    if rest.split(['/', '?', '#']).next().unwrap_or_default().contains('@') {
-        bail!("a base URL must not contain a user name or password");
-    }
-    crate::net::validate_url(url)
-}
+pub use mu_base::custom::{check_stored_url as check_base_url, cmd_label};
 
 fn valid_env_name(n: &str) -> bool {
     !n.is_empty()
@@ -137,9 +122,7 @@ fn valid_env_name(n: &str) -> bool {
         && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-pub fn now() -> String {
-    jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
-}
+pub use mu_common::time::now;
 
 /// `Store::set_if_absent` found a credential already stored for the provider and left it alone.
 #[derive(Debug)]

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// Field names a reasoning delta may arrive under, in the order they are tried.
-pub(crate) const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
+pub(crate) use mu_base::custom::REASONING_FIELDS;
 
 pub struct Completions;
 

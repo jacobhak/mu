@@ -26,8 +26,7 @@ mod workflow;
 pub use registry::Registry;
 pub use workflow::{KeyEdit, SaveError, save, update};
 
-use crate::auth::store::{self, Store};
-use crate::provider::providers::{PROVIDERS, SEARCH_KEYS};
+use crate::auth::store::Store;
 use crate::provider::wire::openai_completions::REASONING_FIELDS;
 use anyhow::{Context, Result, anyhow, bail};
 use mu_base::models::{Api, CompletionsCompat, ModelSpec, ThinkingMode, ThinkingSpec};
@@ -36,33 +35,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-/// Defaults of a custom model whose limits nobody configured or discovered.
-pub const DEFAULT_CONTEXT: u32 = 32_768;
-pub const DEFAULT_OUTPUT: u32 = 4_096;
-
-/// Request fields mu owns; an extra-body map may not replace them at its root.
-pub const RESERVED_BODY_KEYS: [&str; 11] = [
-    "model",
-    "messages",
-    "tools",
-    "tool_choice",
-    "functions",
-    "function_call",
-    "stream",
-    "stream_options",
-    "max_tokens",
-    "max_completion_tokens",
-    "reasoning_effort",
-];
-
-/// The effort names a model's ladder may use, lowest first.
-pub const EFFORT_LADDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
-
-/// The ladder a model gets when nobody chose one: the levels an effort-capable server is
-/// expected to take.
-pub fn default_efforts() -> Vec<String> {
-    ["low", "medium", "high"].map(String::from).to_vec()
-}
+pub use mu_base::custom::{
+    AuthMode, DEFAULT_CONTEXT, DEFAULT_OUTPUT, EFFORT_LADDER, KeyState, RESERVED_BODY_KEYS, Reasoning, check_base_url,
+    check_extra, check_id, default_efforts, env_hint, parse_switches, set_switch, switches_text,
+};
 
 /// The `compat` keys a definition may set (`CompletionsCompat`'s camelCase names, less the
 /// request-extra maps, which are the model's own `extra_body*` tables).
@@ -79,48 +55,6 @@ const COMPAT_KEYS: [&str; 10] = [
     "supportsDeveloperRole",
 ];
 const COMPAT_KEYS_MORE: [&str; 3] = ["supportsMultipleSystemMessages", "supportsUsageInStreaming", "stripImageInput"];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AuthMode {
-    /// A key from the auth store, sent as `Authorization: Bearer`.
-    #[default]
-    Bearer,
-    /// No credential; no auth header is sent.
-    None,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Reasoning {
-    #[default]
-    None,
-    /// `reasoning_effort` from the model's `efforts` ladder.
-    Effort,
-    /// Request-parameter switches (`extra_body_on` / `extra_body_off`).
-    Template,
-}
-
-impl Reasoning {
-    pub const NAMES: [&'static str; 3] = ["none", "effort", "template"];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Effort => "effort",
-            Self::Template => "template",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s.trim() {
-            "none" => Self::None,
-            "effort" => Self::Effort,
-            "template" => Self::Template,
-            _ => return None,
-        })
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,40 +81,7 @@ fn yes() -> bool {
     true
 }
 
-/// What a model's tokens cost: dollars per million tokens, as the catalog and the providers' own
-/// listings give them. Every field is 0 unless configured.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Cost {
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub input: f64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub output: f64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cache_read: f64,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub cache_write: f64,
-}
-
-fn is_zero(n: &f64) -> bool {
-    *n == 0.0
-}
-
-impl Cost {
-    fn validate(&self) -> Result<()> {
-        for (name, rate) in [
-            ("input", self.input),
-            ("output", self.output),
-            ("cache_read", self.cache_read),
-            ("cache_write", self.cache_write),
-        ] {
-            if !rate.is_finite() || rate < 0.0 {
-                bail!("cost.{name} must be a dollar rate per million tokens, zero or more");
-            }
-        }
-        Ok(())
-    }
-}
+pub use mu_base::custom::Rates as Cost;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -289,34 +190,6 @@ fn ser_compat<S: Serializer>(c: &CompletionsCompat, s: S) -> Result<S::Ok, S::Er
     compat_diff(c).serialize(s)
 }
 
-/// An id for `[providers.<id>]` and for selectors: `[a-z][a-z0-9_-]*`, and not one mu already uses.
-pub fn check_id(id: &str) -> Result<()> {
-    let mut chars = id.chars();
-    let ok = chars.next().is_some_and(|c| c.is_ascii_lowercase())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-    if !ok {
-        bail!("provider id `{id}` must start with a lowercase letter and use only a-z, 0-9, `-` and `_`");
-    }
-    if PROVIDERS.iter().any(|d| d.id == id)
-        || SEARCH_KEYS.iter().any(|d| d.id == id)
-        || id == "chatgpt"
-        || id == "custom"
-    {
-        bail!("`{id}` is a name mu already uses; pick another provider id");
-    }
-    Ok(())
-}
-
-/// The base URL of an endpoint: https (or http to loopback), no credentials, query or fragment,
-/// no trailing slash. `/v1` is never guessed or appended.
-pub fn check_base_url(url: &str) -> Result<String> {
-    let url = store::check_base_url(url)?;
-    if url.contains(['?', '#']) {
-        bail!("the base URL must not carry a query string or fragment");
-    }
-    Ok(url)
-}
-
 /// `reasoning_effort`-style names for the model's ladder, lowest first.
 fn check_efforts(efforts: &[String]) -> Result<()> {
     let mut last = None;
@@ -331,112 +204,6 @@ fn check_efforts(efforts: &[String]) -> Result<()> {
         last = Some(rank);
     }
     Ok(())
-}
-
-/// A request-extra map: the root may not replace anything mu owns.
-pub fn check_extra(name: &str, map: &Map<String, Value>) -> Result<()> {
-    if let Some(k) = map.keys().find(|k| RESERVED_BODY_KEYS.contains(&k.as_str())) {
-        bail!("{name}.{k} would replace a field mu sets itself; use the typed settings instead");
-    }
-    Ok(())
-}
-
-/// One request switch (`extra_body_on` / `extra_body_off`) as text: a dotted path and a JSON
-/// value, e.g. `chat_template_kwargs.enable_thinking = true`. A value that is not JSON is a string.
-pub fn set_switch(map: &mut Map<String, Value>, entry: &str) -> Result<(), String> {
-    let (path, raw) = entry.split_once('=').ok_or_else(|| {
-        format!(
-            "`{}` is not a switch; write `path = value`, e.g. chat_template_kwargs.enable_thinking = true",
-            entry.trim()
-        )
-    })?;
-    let (path, raw) = (path.trim(), raw.trim());
-    if path.is_empty() || raw.is_empty() {
-        return Err("a switch is `path = value`, with both sides filled in".into());
-    }
-    let value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()));
-    let segs: Vec<&str> = path.split('.').map(str::trim).collect();
-    if segs.iter().any(|s| s.is_empty()) {
-        return Err(format!("`{path}` has an empty key"));
-    }
-    insert_switch(map, &segs, path, value)
-}
-
-fn insert_switch(map: &mut Map<String, Value>, segs: &[&str], path: &str, value: Value) -> Result<(), String> {
-    let Some((head, rest)) = segs.split_first() else { return Ok(()) };
-    if rest.is_empty() {
-        if map.get(*head).is_some_and(Value::is_object) {
-            return Err(format!("`{path}` collides with another switch that is a table"));
-        }
-        map.insert((*head).to_string(), value);
-        return Ok(());
-    }
-    let slot = map.entry((*head).to_string()).or_insert_with(|| Value::Object(Map::new()));
-    match slot.as_object_mut() {
-        Some(t) => insert_switch(t, rest, path, value),
-        None => Err(format!("`{path}` needs `{head}` to be a table")),
-    }
-}
-
-/// The switches in `text` (comma- or newline-separated), as the nested maps a request takes.
-pub fn parse_switches(text: &str) -> Result<Map<String, Value>, String> {
-    let mut map = Map::new();
-    for entry in split_switches(text) {
-        set_switch(&mut map, &entry)?;
-    }
-    Ok(map)
-}
-
-/// The nested maps back as `path = value` switches, one line for a whole map.
-pub fn switches_text(map: &Map<String, Value>) -> String {
-    fn flatten(map: &Map<String, Value>, prefix: &str, out: &mut Vec<String>) {
-        for (k, v) in map {
-            let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-            match v {
-                Value::Object(m) if !m.is_empty() => flatten(m, &path, out),
-                other => out.push(format!("{path} = {other}")),
-            }
-        }
-    }
-    let mut out = Vec::new();
-    flatten(map, "", &mut out);
-    out.join(", ")
-}
-
-/// Splits at commas and newlines that are outside a JSON string or bracket.
-fn split_switches(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let (mut quote, mut depth, mut escaped) = (false, 0i32, false);
-    for c in text.chars() {
-        if escaped {
-            escaped = false;
-            cur.push(c);
-            continue;
-        }
-        match c {
-            '\\' if quote => {
-                escaped = true;
-                cur.push(c);
-            }
-            '"' => {
-                quote = !quote;
-                cur.push(c);
-            }
-            '[' | '{' if !quote => {
-                depth += 1;
-                cur.push(c);
-            }
-            ']' | '}' if !quote => {
-                depth -= 1;
-                cur.push(c);
-            }
-            ',' | '\n' if !quote && depth <= 0 => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
-        }
-    }
-    out.push(cur);
-    out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
 impl CustomModel {
@@ -641,17 +408,11 @@ impl CustomProvider {
     }
 }
 
-pub use mu_base::custom::KeyState;
-
-/// The environment variable a provider's key conventionally comes from; also its redaction label.
-pub fn env_hint(id: &str) -> String {
-    format!("{}_API_KEY", id.to_ascii_uppercase().replace('-', "_"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::store::Entry;
+    use crate::provider::providers::{PROVIDERS, SEARCH_KEYS};
     use std::path::PathBuf;
 
     fn dir(tag: &str) -> PathBuf {
@@ -911,31 +672,13 @@ enable_thinking = false
     }
 
     #[test]
-    fn request_switches_round_trip_as_text() {
-        let text = "chat_template_kwargs.enable_thinking = true, \
-                    chat_template_kwargs.thinking_budget = 512, note = \"a, b = c\"";
-        let m = parse_switches(text).unwrap();
-        assert_eq!(m["chat_template_kwargs"]["enable_thinking"], true);
-        assert_eq!(m["chat_template_kwargs"]["thinking_budget"], 512);
-        assert_eq!(m["note"], "a, b = c", "quoted text is one value, commas and all");
-        assert_eq!(
-            switches_text(&m),
-            "chat_template_kwargs.enable_thinking = true, \
-             chat_template_kwargs.thinking_budget = 512, note = \"a, b = c\""
-        );
-        // A bare word is a string; JSON values keep their type.
-        assert_eq!(parse_switches("a = on").unwrap()["a"], "on");
-        assert!(parse_switches("a = {b: 1}").unwrap()["a"].is_string(), "not JSON, so a string");
-        assert!(parse_switches("").unwrap().is_empty());
-        // Entries say what they should look like.
-        assert!(parse_switches("a").unwrap_err().contains("path = value"));
-        assert!(parse_switches("a = ").unwrap_err().contains("both sides"));
-        assert!(parse_switches("a..b = 1").unwrap_err().contains("empty key"));
-        assert!(parse_switches("a.b = 1, a = 2").unwrap_err().contains("table"));
-        assert!(parse_switches("a = 2, a.b = 1").unwrap_err().contains("table"));
-        let mut m = Map::new();
-        set_switch(&mut m, "nested.on = false").unwrap();
-        assert_eq!(switches_text(&m), "nested.on = false");
+    fn the_builtin_id_list_is_every_name_mu_uses() {
+        let mut ids: Vec<&str> = PROVIDERS.iter().map(|d| d.id).chain(SEARCH_KEYS.iter().map(|d| d.id)).collect();
+        ids.extend(["chatgpt", "custom"]);
+        ids.sort_unstable();
+        let mut listed = mu_base::custom::BUILTIN_IDS.to_vec();
+        listed.sort_unstable();
+        assert_eq!(listed, ids);
     }
 
     #[test]

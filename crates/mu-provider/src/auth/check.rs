@@ -5,20 +5,8 @@ use crate::net;
 use crate::provider::custom::{self, AuthMode, CustomProvider};
 use crate::provider::providers::{Credential, KeyTarget, ProviderDef};
 use crate::provider::types::Auth;
-use serde::{Deserialize, Serialize};
+pub use mu_base::auth::Check;
 use std::time::Duration;
-
-/// The outcome of asking a provider whether a key works.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub enum Check {
-    Valid,
-    /// 401/403: the provider refused the key.
-    Rejected(String),
-    /// Anything else (no network, a 5xx): the key is neither confirmed nor refuted.
-    Unreachable(String),
-    /// The service has no free way to validate a key; the entry resolved and nothing was sent.
-    Unchecked,
-}
 
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
 

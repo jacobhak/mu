@@ -8,29 +8,12 @@ use super::{JsonError, read_json};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Level {
-    /// `<agentDir>/mcp.json`
-    User,
-    /// `<cwd>/.omp/mcp.json`
-    Project,
-}
+pub use mu_base::mcp::{Level, check_name};
 
 pub fn file_for(level: Level, cwd: &Path, agent: &Path) -> PathBuf {
     match level {
         Level::User => agent.join("mcp.json"),
         Level::Project => cwd.join(".omp/mcp.json"),
-    }
-}
-
-/// Names become part of tool names (`mcp__<server>_<tool>`), so keep them plain.
-pub fn check_name(name: &str) -> Result<(), String> {
-    let ok =
-        !name.is_empty() && name.len() <= 48 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("`{name}` is not a valid server name (letters, digits, `_` and `-`, up to 48)"))
     }
 }
 
