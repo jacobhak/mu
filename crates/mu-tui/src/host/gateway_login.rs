@@ -3,26 +3,9 @@
 
 use super::local::{Local, Registry};
 use super::{pending, ready};
-use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 
-pub const GATEWAY_LOGINS: &str = "gateway_logins";
-pub const GATEWAY_LOGIN: &str = "gateway_login";
-pub const GATEWAY_LOGIN_DONE: &str = "gateway_login_done";
-
-/// A provider the gateway plugin signs in to; without an `id`, the plugin's tool asks which.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LoginRow {
-    pub id: Option<String>,
-    pub label: String,
-}
-
-/// The program to run on the terminal, and the environment it needs besides its own.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LoginCommand {
-    pub argv: Vec<String>,
-    pub env: Vec<(String, String)>,
-}
+pub use mu_front::host::gateway_login::{GATEWAY_LOGIN, GATEWAY_LOGIN_DONE, GATEWAY_LOGINS, LoginCommand, LoginRow};
 
 pub(super) fn register(r: &mut Registry) {
     r.add(GATEWAY_LOGINS, logins);
@@ -66,19 +49,4 @@ fn login_done(l: &Rc<Local>, args: serde_json::Value) -> super::Answer {
             sealed
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn replies_survive_a_round_trip() {
-        let c = LoginCommand { argv: vec!["omp".into(), "login".into()], env: vec![("K".into(), "v".into())] };
-        let back: LoginCommand = serde_json::from_value(super::super::encode(&c)).unwrap();
-        assert_eq!(back, c);
-        let r = LoginRow { id: None, label: "Other".into() };
-        let back: LoginRow = serde_json::from_value(super::super::encode(&r)).unwrap();
-        assert_eq!(back, r);
-    }
 }

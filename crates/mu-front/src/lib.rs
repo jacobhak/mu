@@ -3,6 +3,7 @@
 //! `scripts/check-front-deps.sh`) and draws nothing.
 
 pub mod bell;
+pub mod host;
 pub mod partial_json;
 pub mod plans;
 pub mod recent;

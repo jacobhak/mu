@@ -3,23 +3,14 @@
 
 use super::local::{Local, Registry};
 use super::{Answer, pending};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const PLUGIN_REQUEST: &str = "plugin_request";
+pub use mu_front::host::memory::{PLUGIN_REQUEST, PluginRequest};
 
 /// The only plugin the UI may ask by name.
 const PLUGIN: &str = "memory";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PluginRequest {
-    pub plugin: String,
-    pub method: String,
-    pub params: Value,
-    pub timeout_secs: u64,
-}
 
 pub(super) fn register(r: &mut Registry) {
     r.add(PLUGIN_REQUEST, plugin_request);

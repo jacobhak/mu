@@ -1,6 +1,12 @@
 //! What a live mu process announces about its open session (the owner record's data).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Session id from a file named `<timestamp>_<id>.jsonl`.
+pub fn id_of(path: &Path) -> String {
+    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    name.rsplit_once('_').map_or(name.clone(), |(_, id)| id.to_string())
+}
 
 /// The client an agent serves: its host name and when it attached (unix seconds).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

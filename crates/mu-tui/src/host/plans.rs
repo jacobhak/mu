@@ -5,26 +5,9 @@
 
 use super::local::{Local, Registry};
 use super::{Answer, ready};
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::rc::Rc;
 
-pub const READ_FILE: &str = "read_file";
-pub const WRITE_FILE: &str = "write_file";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ReadFile {
-    pub path: PathBuf,
-    /// A file that does not exist yet reads as empty (a memory file nothing was written to).
-    #[serde(default)]
-    pub missing_ok: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WriteFile {
-    pub path: PathBuf,
-    pub text: String,
-}
+pub use mu_front::host::plans::{READ_FILE, ReadFile, WRITE_FILE, WriteFile};
 
 pub(super) fn register(r: &mut Registry) {
     r.add(READ_FILE, read_file);

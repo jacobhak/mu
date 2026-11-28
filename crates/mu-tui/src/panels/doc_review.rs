@@ -11,12 +11,7 @@ use crossterm::style::ContentStyle;
 use mu_base::events::{ActionChoice, ActionInput, ReviewRequest};
 use std::path::PathBuf;
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct Tier {
-    pub role: String,
-    pub detail: String,
-    pub model: Option<String>,
-}
+pub use mu_front::host::models::Tier;
 
 pub enum ReviewResult {
     Pending,
