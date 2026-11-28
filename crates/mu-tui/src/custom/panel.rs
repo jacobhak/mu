@@ -2,14 +2,14 @@
 //! fields that reads like the `providers.toml` table it writes. Enter edits the highlighted field,
 //! `←` / `⇧Tab` go back, and Esc goes back too, until the first screen, where it writes nothing.
 //!
-//! Pure: the app draws each `Step`, feeds back an `Answer` per input, takes the key in the masked
-//! composer (`Step::Key`) and runs the one check the panel asks for (`Action::Fetch`). Only
+//! Pure: the app draws each `View`, feeds back an `Answer` per input, takes the key in the masked
+//! composer (`Want::Key`) and runs the one check the panel asks for (`Action::Fetch`). Only
 //! `Action::Save` writes, and the app is what writes it.
 
-use crate::widgets::select::{Hint, Item, Select};
 use mu_common::secret::Secret;
 use mu_front::host::credential::KeyChoice;
 use mu_front::host::endpoint::{EndpointDef, KeyStatus, ModelDef};
+use mu_front::select::{Hint, Item};
 use mu_provider::auth::store::cmd_label;
 use mu_provider::model::discovery::CustomRow;
 use mu_provider::provider::custom::{self, Cost, DEFAULT_CONTEXT, DEFAULT_OUTPUT, EFFORT_LADDER, Reasoning};
@@ -81,11 +81,53 @@ pub enum Action {
     Save(Box<Saved>),
 }
 
-pub enum Step {
-    /// The screen's list, ready to draw.
-    Pick(Box<Select>),
-    /// The masked composer takes the key.
+/// What a screen asks of the user.
+pub enum Want {
+    /// A row of `rows`: answer with `Answer::Pick`.
+    Pick,
+    /// A line of text, opened on `text`: answer with `Answer::Text`.
+    Text { label: String, text: String },
+    /// The key, in the masked composer: `key_typed`.
     Key,
+}
+
+/// The screen on show, described for any front end to draw.
+pub struct View {
+    pub title: String,
+    pub context: String,
+    pub hint: Option<Hint>,
+    pub rows: Vec<Item>,
+    pub want: Want,
+    /// Left and Shift-Tab answer `Answer::Back`.
+    pub back: bool,
+    /// The row to start on, when it is not the first.
+    pub preselect: Option<usize>,
+}
+
+impl View {
+    fn list(title: &str, rows: Vec<Item>, context: &str) -> Self {
+        Self {
+            title: title.into(),
+            context: context.into(),
+            hint: None,
+            rows,
+            want: Want::Pick,
+            back: false,
+            preselect: None,
+        }
+    }
+
+    /// A screen that goes back: its footer names what Enter does and the keys that leave.
+    fn back(mut self, enter: &str) -> Self {
+        self.back = true;
+        self.hint = Some(back_hint(enter));
+        self
+    }
+
+    fn preselect(mut self, row: usize) -> Self {
+        self.preselect = Some(row);
+        self
+    }
 }
 
 /// Which field of the panel is open for typing.
@@ -293,16 +335,16 @@ impl Panel {
     }
 
     /// What to draw now.
-    pub fn step(&self) -> Step {
+    pub fn view(&self) -> View {
         match self.screen {
-            Screen::Form => Step::Pick(Box::new(self.form())),
-            Screen::Auth if self.pending => Step::Key,
-            Screen::Auth => Step::Pick(Box::new(self.auth_screen())),
-            Screen::Models => Step::Pick(Box::new(self.models_screen())),
-            Screen::Limits => Step::Pick(Box::new(self.limits_screen())),
-            Screen::Reasoning => Step::Pick(Box::new(self.reasoning_screen())),
-            Screen::Costs => Step::Pick(Box::new(self.costs_screen())),
-            Screen::Field(f) => Step::Pick(Box::new(self.field_screen(f))),
+            Screen::Form => self.form(),
+            Screen::Auth if self.pending => View { want: Want::Key, ..View::list("", Vec::new(), "") },
+            Screen::Auth => self.auth_screen(),
+            Screen::Models => self.models_screen(),
+            Screen::Limits => self.limits_screen(),
+            Screen::Reasoning => self.reasoning_screen(),
+            Screen::Costs => self.costs_screen(),
+            Screen::Field(f) => self.field_screen(f),
         }
     }
 
@@ -876,7 +918,7 @@ impl Panel {
         Item { label, detail }
     }
 
-    fn form(&self) -> Select {
+    fn form(&self) -> View {
         let context = if self.editing {
             format!(
                 "Editing `{}` in {}; its id stays and its entry is replaced. {} is written only for a key chosen here.",
@@ -890,32 +932,24 @@ impl Panel {
         };
         let title =
             if self.editing { format!("Edit custom endpoint {}", self.name()) } else { "Add a custom endpoint".into() };
-        Select::new(&title, self.items()).context(&context).hint(Hint::of(&[
-            ("↑↓", "move"),
-            ("Enter", "edit"),
-            ("Esc", "cancel; nothing is written"),
-        ]))
+        let mut view = View::list(&title, self.items(), &context);
+        view.hint = Some(Hint::of(&[("↑↓", "move"), ("Enter", "edit"), ("Esc", "cancel; nothing is written")]));
+        view
     }
 
-    fn auth_screen(&self) -> Select {
+    fn auth_screen(&self) -> View {
         let mut context = format!("Stored in {} under this id, never in {}.", self.dests.auth, self.dests.providers);
         if !self.problem.is_empty() {
             context.push_str(&format!("\n{}", self.problem));
         }
-        Select::new("How does the endpoint take its key?", self.items())
-            .context(&context)
-            .back_keys(true)
-            .hint(back_hint("choose"))
+        View::list("How does the endpoint take its key?", self.items(), &context).back("choose")
     }
 
-    fn models_screen(&self) -> Select {
-        Select::new(&format!("Choose a model for {}", self.name()), self.items())
-            .context(&self.listing_text())
-            .back_keys(true)
-            .hint(back_hint("choose"))
+    fn models_screen(&self) -> View {
+        View::list(&format!("Choose a model for {}", self.name()), self.items(), &self.listing_text()).back("choose")
     }
 
-    fn limits_screen(&self) -> Select {
+    fn limits_screen(&self) -> View {
         let (id, known) = match &self.limits {
             Some(l) => (l.id.clone(), self.models.contains_key(&l.id)),
             None => (String::new(), false),
@@ -930,25 +964,21 @@ impl Panel {
                 "The listing gives no limits, so the defaults are here:\n  {DEFAULT_CONTEXT} context · {DEFAULT_OUTPUT} output"
             ),
         };
-        Select::new(&format!("Limits of {id}"), self.items())
-            .context(&context)
-            .preselect(4)
-            .back_keys(true)
-            .hint(back_hint("edit, reason or add"))
+        View::list(&format!("Limits of {id}"), self.items(), &context).preselect(4).back("edit, reason or add")
     }
 
-    fn costs_screen(&self) -> Select {
+    fn costs_screen(&self) -> View {
         let id = self.limits.as_ref().map(|l| l.id.clone()).unwrap_or_default();
-        Select::new(&format!("Costs of {id}"), self.items())
-            .context(
-                "Dollars per million tokens. A rate typed here prices the model, the others at 0; an empty \
-                 answer unprices it.",
-            )
-            .back_keys(true)
-            .hint(back_hint("edit"))
+        View::list(
+            &format!("Costs of {id}"),
+            self.items(),
+            "Dollars per million tokens. A rate typed here prices the model, the others at 0; an empty \
+             answer unprices it.",
+        )
+        .back("edit")
     }
 
-    fn reasoning_screen(&self) -> Select {
+    fn reasoning_screen(&self) -> View {
         let id = self.limits.as_ref().map(|l| l.id.clone()).unwrap_or_default();
         let context = match self.limits.as_ref().map(|l| l.model.reasoning) {
             Some(Reasoning::Effort) => {
@@ -961,17 +991,14 @@ impl Panel {
             }
             _ => "No thinking parameters at all: `/thinking` will have nothing to send.".to_string(),
         };
-        Select::new(&format!("How does {id} reason?"), self.items())
-            .context(&context)
-            // The first level or switch, once a mode above it adds rows there.
-            .preselect(3)
-            .back_keys(true)
-            .hint(back_hint("choose or toggle"))
+        // The first level or switch, once a mode above it adds rows there.
+        View::list(&format!("How does {id} reason?"), self.items(), &context).preselect(3).back("choose or toggle")
     }
 
-    fn field_screen(&self, f: Field) -> Select {
+    fn field_screen(&self, f: Field) -> View {
         let title = f.title(self);
-        Select::new(&title, Vec::new()).context(&f.help(self)).free_text(&title).edit_text(&self.entry)
+        let want = Want::Text { label: title.clone(), text: self.entry.clone() };
+        View { want, ..View::list(&title, Vec::new(), &f.help(self)) }
     }
 
     fn name(&self) -> String {
@@ -1255,8 +1282,6 @@ fn limits_of(row: &CustomRow) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::line::line_text;
-    use crate::widgets::select::SelectView;
 
     fn panel() -> Panel {
         Panel::new(Destinations { providers: "/p/providers.toml".into(), auth: "/p/auth.json".into() }, |id| {
@@ -1264,33 +1289,26 @@ mod tests {
         })
     }
 
-    /// The screen as drawn, its rows and prompt.
+    /// The screen's description as text: title, context, then each row as `label  detail`.
     fn screen(p: &Panel) -> String {
-        match p.step() {
-            Step::Pick(sel) => sel
-                .render(100, 40, &crate::keymap::Keymap::defaults())
-                .0
-                .iter()
-                .map(line_text)
-                .collect::<Vec<_>>()
-                .join("\n"),
-            Step::Key => "<key>".into(),
+        let v = p.view();
+        let mut lines = vec![v.title, v.context];
+        match v.want {
+            Want::Key => lines.push("<key>".into()),
+            Want::Text { label, text } => lines.push(format!("{label}: {text}")),
+            Want::Pick => {}
         }
+        lines.extend(v.rows.iter().map(|r| format!("{}  {}", r.label, r.detail)));
+        lines.join("\n")
     }
 
     /// The row whose label starts with `label` on the screen on show.
     fn row(p: &Panel, label: &str) -> usize {
-        let text = screen(p);
-        let lines: Vec<&str> = text.lines().collect();
-        // The list starts right under the filter line; the title and its context are above it,
-        // and the dim footer below it.
-        let first = lines.iter().position(|l| l.starts_with("› ")).unwrap_or_else(|| panic!("no list:\n{text}"));
-        // A row's line: the marker, then the label, with the detail dimmed after it.
-        let plain = |l: &str| l.trim_start().trim_start_matches('❯').trim_start().to_string();
-        lines[first + 1..]
+        let v = p.view();
+        v.rows
             .iter()
-            .position(|l| plain(l).starts_with(label))
-            .unwrap_or_else(|| panic!("no `{label}` row in:\n{text}"))
+            .position(|r| r.label.starts_with(label))
+            .unwrap_or_else(|| panic!("no `{label}` row in:\n{}", screen(p)))
     }
 
     fn pick(p: &mut Panel, label: &str) -> Action {
@@ -1310,10 +1328,7 @@ mod tests {
 
     /// Whether the screen on show is a field being typed into.
     fn typing(p: &Panel) -> bool {
-        match p.step() {
-            Step::Pick(sel) => sel.is_editing(),
-            Step::Key => false,
-        }
+        matches!(p.view().want, Want::Text { .. })
     }
 
     /// An endpoint with an id, a base URL and no key.
@@ -1370,7 +1385,7 @@ mod tests {
         let mut p = ready();
         pick(&mut p, "Key");
         pick(&mut p, "Paste a key");
-        assert!(matches!(p.step(), Step::Key), "the composer takes the key");
+        assert!(matches!(p.view().want, Want::Key), "the composer takes the key");
         let typed = |s: &str| Secret::new(s.into());
         assert_eq!(p.key_typed(&typed("  ")), Err("the key is empty; paste it, or Esc goes back".into()));
         assert_eq!(p.key_typed(&typed("line\nbreak")), Err("a key is one line".into()));
@@ -1406,7 +1421,7 @@ mod tests {
         let Action::Fetch(probe) = pick(&mut p, "Models") else { panic!("no check") };
         assert_eq!(probe.base_url, "https://modal.example/v1");
         assert!(probe.credential.is_none(), "a keyless endpoint checks as itself");
-        assert!(matches!(p.step(), Step::Pick(_)), "the list stays on screen while it reads");
+        assert!(matches!(p.view().want, Want::Pick), "the list stays on screen while it reads");
         assert!(screen(&p).contains("reading https://modal.example/v1/models"), "{}", screen(&p));
 
         let action =

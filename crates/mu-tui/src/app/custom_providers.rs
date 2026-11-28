@@ -7,12 +7,29 @@
 //! checks it.
 
 use super::*;
-use crate::custom::panel::{self, Action, Answer, Fetch, Probe, Saved, Step};
+use crate::custom::panel::{self, Action, Answer, Fetch, Probe, Saved, View, Want};
 use crate::host::custom::{CUSTOM_ENV, CUSTOM_FETCH, CUSTOM_GET, CUSTOM_OPEN, CUSTOM_SAVE, Edit, Open, Outcome};
 use crate::keymap::KeymapExt as _;
 use crate::widgets::overlay::PanelPick;
+use crate::widgets::select::Select;
 use crossterm::event::KeyEvent;
 use mu_common::secret::Secret;
+
+/// The panel's screen as the picker draws it.
+fn select_of(view: View) -> Select {
+    let View { title, context, hint, rows, want, back, preselect } = view;
+    let mut sel = Select::new(&title, rows).context(&context).back_keys(back);
+    if let Some(row) = preselect {
+        sel = sel.preselect(row);
+    }
+    if let Some(hint) = hint {
+        sel = sel.hint(hint);
+    }
+    match want {
+        Want::Text { label, text } => sel.free_text(&label).edit_text(&text),
+        Want::Pick | Want::Key => sel,
+    }
+}
 
 /// The panel in progress, and the composer text it displaced (put back when it ends).
 pub(super) struct CustomFlow {
@@ -102,13 +119,13 @@ impl App {
             self.dialogs.shown = None;
         }
         let Some(f) = self.flows.custom() else { return };
-        let step = f.panel.step();
-        match step {
-            Step::Pick(sel) => {
+        let view = f.panel.view();
+        match &view.want {
+            Want::Pick | Want::Text { .. } => {
                 self.prompt.composer.set_masked(false);
-                self.open_overlay(Overlay::Custom { sel: *sel });
+                self.open_overlay(Overlay::Custom { sel: select_of(view) });
             }
-            Step::Key => {
+            Want::Key => {
                 self.prompt.composer.set_masked(true);
                 self.notice(&format!(
                     "paste the key and press {} (shown as bullets; {} goes back)",
