@@ -54,7 +54,7 @@ impl Flow {
                 self.step += 1;
                 let args = Args::of(&w);
                 self.phase = Phase::Saving(w);
-                vec![Effect::HostCall { tag: Tag { flow: self.id, step: self.step }, name: SET_WEB, args }]
+                vec![Effect::HostCall { tag: Tag::owned(self.id, self.step), name: SET_WEB, args }]
             }
             Step::Cancelled => {
                 self.phase = Phase::Ended;
@@ -83,7 +83,7 @@ impl Flow {
 
     /// The host's answer to the save. Another step's or flow's reply is dropped.
     pub fn reply(&mut self, tag: Tag, r: Result<Value, String>) -> Vec<Effect> {
-        if tag != (Tag { flow: self.id, step: self.step }) {
+        if tag != Tag::owned(self.id, self.step) {
             return Vec::new();
         }
         let Phase::Saving(w) = std::mem::replace(&mut self.phase, Phase::Ended) else {
@@ -116,7 +116,7 @@ mod tests {
 
     fn saving(fx: &[Effect]) -> Tag {
         match fx {
-            [Effect::HostCall { tag, name, .. }] if *name == SET_WEB => *tag,
+            [Effect::HostCall { tag, name, .. }] if *name == SET_WEB => tag.clone(),
             other => panic!("no save: {other:?}"),
         }
     }
@@ -166,8 +166,8 @@ mod tests {
         let mut f = flow();
         f.show();
         let tag = saving(&f.pick(Some(6)));
-        assert!(f.reply(Tag { flow: 8, ..tag }, Ok(json!(null))).is_empty());
-        assert!(f.reply(Tag { step: tag.step + 1, ..tag }, Ok(json!(null))).is_empty());
+        assert!(f.reply(Tag::owned(8, tag.step), Ok(json!(null))).is_empty());
+        assert!(f.reply(Tag::owned(tag.flow, tag.step + 1), Ok(json!(null))).is_empty());
         assert!(!f.ended());
         assert!(f.pick(Some(0)).is_empty(), "answers wait while the save runs");
         assert!(!f.reply(tag, Ok(json!(null))).is_empty());

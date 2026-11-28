@@ -25,8 +25,7 @@ pub const MCP_RECONNECT: &str = "mcp_reconnect";
 /// `files`, or `None` for every file waiting for trust -> how many were trusted.
 pub const MCP_TRUST: &str = "mcp_trust";
 pub const MCP_UNTRUST: &str = "mcp_untrust";
-/// `name` -> tool count and whether the tool set changed (pending).
-pub const MCP_AFTER_LOGIN: &str = "mcp_after_login";
+pub use mu_front::host::mcp_login::MCP_AFTER_LOGIN;
 /// The names of the loaded servers.
 pub const MCP_NAMES: &str = "mcp_names";
 /// Names of environment variables -> those that are set and non-empty.

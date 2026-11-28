@@ -38,7 +38,6 @@ use self::agent::{Agent, error_lines, notice_lines};
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
 use self::keys::KeyFlow;
-use self::mcp_login::McpLoginFlow;
 use self::schedule::Schedule;
 #[cfg(test)]
 use self::services::Services;
@@ -189,8 +188,6 @@ enum Active {
     /// An API-key flow in progress; while it types, the composer takes its text. A `/web` wizard
     /// that asked for the key waits inside it.
     Key(Box<KeyFlow>),
-    /// An MCP server's OAuth sign-in in progress; while it waits the composer takes the redirect URL.
-    McpLogin(McpLoginFlow),
     /// The custom-endpoint wizard in progress.
     Custom(Box<custom_providers::CustomFlow>),
 }
@@ -260,11 +257,8 @@ impl Flows {
         self.active.chatgpt()
     }
 
-    fn mcp_login(&self) -> Option<&McpLoginFlow> {
-        match self.active.held() {
-            Some(Active::McpLogin(f)) => Some(f),
-            _ => None,
-        }
+    fn mcp_login(&self) -> Option<&mu_front::flow::mcp_login::Flow> {
+        self.active.mcp_login()
     }
 
     #[cfg(test)]
@@ -302,13 +296,6 @@ impl Flows {
                 }
                 Some(*f)
             }
-            _ => None,
-        }
-    }
-
-    fn end_mcp_login(&mut self) -> Option<McpLoginFlow> {
-        match self.active.take_if(|a| matches!(a, Active::McpLogin(_))) {
-            Some(Active::McpLogin(f)) => Some(f),
             _ => None,
         }
     }

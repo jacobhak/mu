@@ -48,7 +48,7 @@ impl Flow {
     /// host answers: its URL can arrive ahead of the reply.
     pub(super) fn start(&self) -> Vec<Effect> {
         let args = Args::of(&FlowId { flow: self.id });
-        vec![Effect::Lock, Effect::HostCall { tag: Tag { flow: self.id, step: START }, name: CHATGPT_START, args }]
+        vec![Effect::Lock, Effect::HostCall { tag: Tag::owned(self.id, START), name: CHATGPT_START, args }]
     }
 
     pub(super) fn reply(&mut self, tag: Tag, r: Result<Value, String>) -> Vec<Effect> {
@@ -88,7 +88,7 @@ impl Flow {
     pub(super) fn paste(&self, text: String) -> Vec<Effect> {
         let args = Args::of(&Paste { flow: self.id, text });
         vec![
-            Effect::HostCall { tag: Tag { flow: self.id, step: PASTE }, name: CHATGPT_PASTE, args },
+            Effect::HostCall { tag: Tag::owned(self.id, PASTE), name: CHATGPT_PASTE, args },
             Effect::Notice("checking the redirect URL…".into()),
         ]
     }
@@ -238,7 +238,7 @@ mod tests {
     fn call(fx: &[Effect], name: &str) -> (Tag, serde_json::Value) {
         fx.iter()
             .find_map(|e| match e {
-                Effect::HostCall { tag, name: n, args } if *n == name => Some((*tag, args.0.clone())),
+                Effect::HostCall { tag, name: n, args } if *n == name => Some((tag.clone(), args.0.clone())),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no {name} call in {fx:?}"))

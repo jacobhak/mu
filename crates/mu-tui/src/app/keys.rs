@@ -485,6 +485,7 @@ impl App {
                     }
                 }
                 Effect::RefreshModel => self.send(Command::RefreshModel),
+                Effect::RefreshTools => self.send(Command::RefreshTools),
                 Effect::SignIn => self.start_chatgpt(),
                 Effect::Notice(text) => self.notice(&text),
                 Effect::Error(text) => self.error(&text),

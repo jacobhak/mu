@@ -8,6 +8,7 @@
 //! end's own type.
 
 pub mod chatgpt;
+pub mod mcp_login;
 pub mod web;
 
 use crate::host::web::WebState;
@@ -17,16 +18,27 @@ use serde::Serialize;
 use serde_json::Value;
 
 /// A host call's owner: the flow that made it, and which of its calls this was.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
     pub flow: u64,
     pub step: u32,
+    /// What an unowned call's answer needs to say that the answer itself does not.
+    pub note: String,
 }
 
 impl Tag {
+    pub fn owned(flow: u64, step: u32) -> Self {
+        Self { flow, step, note: String::new() }
+    }
+
     /// A call that outlives the flow that made it; its step says what to do with the answer.
     pub fn unowned(step: u32) -> Self {
-        Self { flow: 0, step }
+        Self::owned(0, step)
+    }
+
+    pub fn noted(mut self, note: &str) -> Self {
+        self.note = note.to_string();
+        self
     }
 }
 
@@ -67,6 +79,8 @@ pub enum Effect {
     },
     /// The agent's model changed under it (a sign-in, a sign-out): it reloads.
     RefreshModel,
+    /// An MCP server's tools changed: the agent lists them again.
+    RefreshTools,
     /// Start the ChatGPT sign-in.
     SignIn,
     /// Clear the composer's typed text and masks, and restore what was held back while it was locked.
@@ -102,6 +116,7 @@ pub enum FlowSlot<H> {
     Idle,
     Web(Box<web::Flow>),
     Chatgpt(chatgpt::Flow),
+    McpLogin(mcp_login::Flow),
     Held(H),
 }
 
@@ -126,7 +141,7 @@ impl<H: Held> FlowSlot<H> {
         match std::mem::replace(self, next) {
             FlowSlot::Idle => Vec::new(),
             FlowSlot::Web(w) => w.left(),
-            FlowSlot::Chatgpt(_) => vec![Effect::Unlock],
+            FlowSlot::Chatgpt(_) | FlowSlot::McpLogin(_) => vec![Effect::Unlock],
             FlowSlot::Held(h) => h.displaced(),
         }
     }
@@ -180,6 +195,59 @@ impl<H: Held> FlowSlot<H> {
         }
     }
 
+    /// Starts an MCP server's sign-in: what the displaced flow leaves, then the lock and the start call.
+    pub fn begin_mcp_login(&mut self, id: u64, name: String) -> Vec<Effect> {
+        let flow = mcp_login::Flow::new(id, name);
+        let mut fx = self.put(FlowSlot::Idle);
+        fx.extend(flow.start());
+        *self = FlowSlot::McpLogin(flow);
+        fx
+    }
+
+    pub fn mcp_login(&self) -> Option<&mcp_login::Flow> {
+        match self {
+            FlowSlot::McpLogin(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The link a waiting login pushed.
+    pub fn mcp_login_url(&mut self, flow: u64, url: &str, keys: &Keymap) -> Vec<Effect> {
+        self.mcp_login_do(Some(flow), |f| f.url(url, keys))
+    }
+
+    /// A line a waiting login reports.
+    pub fn mcp_login_notice(&mut self, flow: u64, text: &str) -> Vec<Effect> {
+        self.mcp_login_do(Some(flow), |_| vec![Effect::Notice(text.to_string())])
+    }
+
+    /// The login's end, pushed by the host.
+    pub fn mcp_login_done(&mut self, flow: u64, r: Result<(), String>) -> Vec<Effect> {
+        self.mcp_login_do(Some(flow), |f| f.done(r))
+    }
+
+    /// The redirect URL typed into the composer.
+    pub fn mcp_login_paste(&mut self, text: String) -> Vec<Effect> {
+        self.mcp_login_do(None, |f| f.paste(text))
+    }
+
+    /// Esc while a login waits.
+    pub fn mcp_login_cancel(&mut self) -> Vec<Effect> {
+        self.mcp_login_do(None, mcp_login::Flow::cancel)
+    }
+
+    fn mcp_login_do(&mut self, flow: Option<u64>, f: impl FnOnce(&mut mcp_login::Flow) -> Vec<Effect>) -> Vec<Effect> {
+        let FlowSlot::McpLogin(c) = self else { return Vec::new() };
+        if flow.is_some_and(|id| id != c.id) {
+            return Vec::new();
+        }
+        let fx = f(c);
+        if c.ended() {
+            *self = FlowSlot::Idle;
+        }
+        fx
+    }
+
     fn chatgpt_do(&mut self, flow: Option<u64>, f: impl FnOnce(&mut chatgpt::Flow) -> Vec<Effect>) -> Vec<Effect> {
         let FlowSlot::Chatgpt(c) = self else { return Vec::new() };
         if flow.is_some_and(|id| id != c.id) {
@@ -206,12 +274,15 @@ impl<H: Held> FlowSlot<H> {
             if chatgpt::ACCOUNT_STEPS.contains(&tag.step) {
                 return chatgpt::account_reply(tag.step, r);
             }
+            if mcp_login::ACCOUNT_STEPS.contains(&tag.step) {
+                return mcp_login::account_reply(tag.step, &tag.note, r);
+            }
             return Vec::new();
         }
-        if matches!(self, FlowSlot::Chatgpt(_)) {
-            self.chatgpt_do(Some(tag.flow), |c| c.reply(tag, r))
-        } else {
-            self.web_do(|w| w.reply(tag, r))
+        match &*self {
+            FlowSlot::Chatgpt(_) => self.chatgpt_do(Some(tag.flow), |c| c.reply(tag, r)),
+            FlowSlot::McpLogin(_) => self.mcp_login_do(Some(tag.flow), |c| c.reply(tag, r)),
+            _ => self.web_do(|w| w.reply(tag, r)),
         }
     }
 
@@ -347,7 +418,7 @@ mod tests {
         assert!(matches!(fx.as_slice(), [Effect::Screen(Screen::WebPick { .. })]));
         let fx = slot.web_pick(Some(6));
         let [Effect::HostCall { tag, .. }] = fx.as_slice() else { panic!("no save") };
-        let tag = *tag;
+        let tag = tag.clone();
         assert!(slot.web().is_some(), "the flow waits for the host");
         assert_eq!(slot.begin(Toy::Plain), [Effect::WebSetupDone(false)]);
         assert!(slot.reply(tag, Ok(Value::Null)).is_empty(), "the flow is gone");
@@ -364,7 +435,7 @@ mod tests {
         slot.restore_web(w);
         let fx = slot.web_pick(Some(6));
         let [Effect::HostCall { tag, .. }] = fx.as_slice() else { panic!("no save") };
-        let tag = *tag;
+        let tag = tag.clone();
         let fx = slot.reply(tag, Ok(Value::Null));
         assert_eq!(fx.last(), Some(&Effect::WebSetupDone(false)));
         assert!(slot.web().is_none(), "the slot is idle again");
