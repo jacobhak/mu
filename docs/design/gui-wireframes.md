@@ -335,7 +335,7 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
 - **An attached image shows as a chip** with its name and size.
 - **The `/` menu opens above the composer,** with the TUI's entries and keys.
 - **The session bar under the composer** shows the TUI status line's segments: model, thinking level, permission mode, branch, context share, cost, and the turn's spinner and timer.
-  - No segment opens a picker in the TUI: the model is changed with `/switch`, thinking is cycled with Shift+Tab, and the permission mode is set with `/permissions <mode>` (`crates/mu-tui/src/chat/composer.rs:579-580`, `crates/mu-tui/src/app/slash.rs:160-176`). In the app, the model, thinking and mode chips open pickers (section 7a). The TUI does not get them: this is only a different way to show the text-based choices it already has, `/switch`, `/thinking` and `/permissions`. Where a chip's picker opens is open (section 7, question 4).
+  - No segment opens a picker in the TUI: the model is changed with `/switch`, thinking is cycled with Shift+Tab, and the permission mode is set with `/permissions <mode>` (`crates/mu-tui/src/chat/composer.rs:579-580`, `crates/mu-tui/src/app/slash.rs:160-176`). In the app, the model, thinking and mode chips open pickers (section 7a). The TUI does not get them: this is only a different way to show the text-based choices it already has, `/switch`, `/thinking` and `/permissions`. A chip's picker is anchored to the chip, as a macOS pop-up button (the owner's decision).
   - ■ stops the turn (Esc).
 
 ### What being a GUI changes
@@ -344,7 +344,7 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
 - **Images come from the native clipboard,** and can also be dropped onto the composer. There is no `wl-paste`/`xclip`, and no OSC 5522.
 - **The text field is `gpui-component`'s Input** (decided in gui.md), so IME and selection are native. The editor keys are bound around it.
 
-- **Ctrl+G grows the composer to fill its tile,** for a long prompt, and pressing it again shrinks it back. A second action, unbound by default, edits the prompt in `$VISUAL` (or a configured command) in the embedded terminal (where it shows: section 7, question 2), and waits for it to exit, as git does. Meanwhile the composer says "editing in …".
+- **Ctrl+G grows the composer to fill its tile,** for a long prompt, and pressing it again shrinks it back. A second action, unbound by default, edits the prompt in an external GUI editor (the OS default app or a GUI `$VISUAL`, or a configured command) and waits for it to exit, as git does; the app shows no terminal for it (the owner's decision). Meanwhile the composer says "editing in …".
 - **The session bar draws the TUI's default segments as chips.** The TUI's segment list is fixed in code (`crates/mu-tui/src/status.rs:13-14, 264-276`); its only settings are the `[status]` levels `warn_percent`, `err_percent`, `warn_tokens`, `err_tokens` and `wrap` (`crates/mu-base/src/config/mu.rs:146-163`).
 - **A dropped file that is not an image inserts its path,** quoted where needed, as pasting a path does in the TUI.
 
@@ -550,7 +550,7 @@ Every setup flow the TUI has, and where its state goes in the app. Each flow kee
 | Startup offers | none: at start | `Overlay::ModelImport`, `Overlay::McpTrust` |
 
 - **Busy rule.** `/login`, `/logout`, `/model`, `/switch`, `/modelset`, `/web`, `/mcp` and `/memory` refuse while a turn runs ("busy — Esc to abort first", `app/slash.rs:74-77, 119-127`). `/thinking`, `/permissions` and `/theme` stay available (`app/commands.rs:163-179`). The app keeps the rule.
-- **Which host.** A flow acts on the focused session's host; with no session focused, on the local host. The stored things it reads and writes (keys, models, MCP servers, memory, providers) live on that host, not on the client. Theme is the exception (7c, Theme). The panel's header names that host. The Settings window's host is open (section 7, question 3).
+- **Which host.** A flow acts on the focused session's host; with no session focused, on the local host. The stored things it reads and writes (keys, models, MCP servers, memory, providers) live on that host, not on the client. Theme is the exception (7c, Theme). The panel's header names that host. The Settings window picks its host itself (7f).
 
 ### 7b. Secrets
 
@@ -559,7 +559,7 @@ Every setup flow the TUI has, and where its state goes in the app. Each flow kee
 - **Never echoed.** A typed key is registered for redaction once a check runs (`app/custom_providers.rs:278-279`). The MCP summary shows env and header values as `•••`, except `${VAR}` references (`mcp/mcp_wizard.rs:378-405`). A `!command` is shown by its program name only (`mu-provider` `auth/store.rs:117-121`, `cmd_label`).
 - **Stays on the host.** ChatGPT tokens (`host/chatgpt.rs:1-3`), MCP OAuth tokens (`host/mcp_login.rs:1-2`) and a stored key: `custom_get` puts `KEY_MARKER` in its place (`host/custom.rs:19-21, 76-87`). `$VAR` and `!command` references are read on the host (`host/keys.rs:198-206`, `host/custom.rs:143-146`). The client only checks their syntax (`app/keys.rs:645`, `custom/panel.rs:550-561`).
 - **Crosses the wire.** A typed literal key, inside `(id, Entry)` for `CHECK_KEY` and `SAVE_KEY` (`app/keys.rs:692-693`, `host/keys.rs:198-199`), and in the custom panel's `Probe` and `Saved` (`custom/panel.rs:28-45`). A pasted redirect URL (`host/chatgpt.rs:57-61`). The state unlock sends the data key as base64 (`host/state.rs:1-4`). The passphrase never leaves the client (`src/run/unlock.rs:99-148`).
-- **Discovered MCP servers cross with their literal values.** `Found.entry` keeps env and header values as read from other tools (`crates/mu-tools/src/mcp/discover.rs:25-26`), and the wizard says so when one is copied (`mcp/mcp_wizard.rs:243-249`). Open question 1.
+- **Discovered MCP servers cross with their literal values.** `Found.entry` keeps env and header values as read from other tools (`crates/mu-tools/src/mcp/discover.rs:25-26`), and the wizard says so when one is copied (`mcp/mcp_wizard.rs:243-249`). The app keeps this, as the TUI does when attached.
 
 ### 7c. Flows
 
@@ -614,11 +614,11 @@ Keys are the TUI's: `select` for pickers, `wizards` `cancel` (Esc) and `editor` 
 #### Gateway sign-in
 
 - **Opens.** Two `/login` rows, "<provider> (omp)" and "Another provider (omp)", added only when the host is not remote (`app/keys.rs:544-552`, `app/gateway_login.rs:13-20`).
-- **Steps.** The gateway plugin names the program and its environment (`host/gateway_login.rs:49-57`). The client runs it on its terminal, and in the app in the embedded terminal (gui.md, Interactive `bash`), with Ctrl-C going to it (`app/gateway_login.rs:66-77`). On exit the host is told, so it seals what the program wrote and drops its model cache (`host/gateway_login.rs:60-69`). The models are read again, and the notice says `/switch` lists them (`app/gateway_login.rs:38-62`). On a remote host the flow is refused with "run it there (`mu-gateway login`)" (`app/gateway_login.rs:25-27`).
-- **Keys.** The program owns its keys.
-- **Secrets.** The program's own; mu sends only its argv and environment.
-- **Runs.** The program runs in the client's process, on a terminal: the TUI's, or the app's embedded terminal, whose placement is open (section 7, question 2). `is_remote()` is true for every attached host today (`host/remote.rs:87-89`). A local agent attached over its socket does not count as remote: `is_remote()` is false for it, so it keeps these rows. Only a remote host gets none.
-- **Moves.** `LoginRow`, `LoginCommand` (`host/gateway_login.rs:13-25`) → mu-base. `run` (`app/gateway_login.rs:66-77`, signal handling) → mu-front, which needs a way to run a program; the terminal view it runs in is app code (gui.md, Interactive `bash`).
+- **Steps.** The gateway plugin names the program and its environment (`host/gateway_login.rs:49-57`). The TUI runs it on its terminal, with Ctrl-C going to it (`app/gateway_login.rs:66-77`). The app shows no terminal (the owner's decision): it runs the program in a hidden pty and shows its prompts and answers as native steps in the flow's floating panel. The program's output is shown as plain lines; each prompt gets a text field whose line is written to the pty, masked while the program has turned echo off (as a password prompt does); Esc sends Ctrl-C. On exit the host is told, so it seals what the program wrote and drops its model cache (`host/gateway_login.rs:60-69`). The models are read again, and the notice says `/switch` lists them (`app/gateway_login.rs:38-62`). On a remote host the flow is refused with "run it there (`mu-gateway login`)" (`app/gateway_login.rs:25-27`).
+- **Keys.** In the TUI the program owns its keys. In the app, Enter sends the field's line and Esc sends Ctrl-C.
+- **Secrets.** The program's own; mu sends only its argv and environment. In the app, a field typed with echo off is masked and kept out of history.
+- **Runs.** The program runs in the client's process: on the TUI's terminal, or in the app's hidden pty. `is_remote()` is true for every attached host today (`host/remote.rs:87-89`). A local agent attached over its socket does not count as remote: `is_remote()` is false for it, so it keeps these rows. Only a remote host gets none.
+- **Moves.** `LoginRow`, `LoginCommand` (`host/gateway_login.rs:13-25`) → mu-base. `run` (`app/gateway_login.rs:66-77`, signal handling) → mu-front, which needs a way to run a program. The hidden pty and its prompt steps are app code.
 
 #### Web search setup
 
@@ -683,11 +683,11 @@ Keys are the TUI's: `select` for pickers, `wizards` `cancel` (Esc) and `editor` 
 #### Memory
 
 - **Opens.** `/memory` (`app/commands.rs:217`).
-- **Steps.** A picker lists the entry files (user and this repository), the notes, and History, with the review state and queue count as context (`app/memory.rs:31-48, 131-152`). A file opens in `$VISUAL` or `$EDITOR` in the terminal (embedded in the app; where it shows is open, section 7, question 2). Without either, the path is said (`app/memory.rs:73-79`). History lists the last 50 commits. Enter shows a commit's diff as a notice. `r` reverts it, and the list is read again (`app/memory.rs:17-18, 51-111`).
+- **Steps.** A picker lists the entry files (user and this repository), the notes, and History, with the review state and queue count as context (`app/memory.rs:31-48, 131-152`). A file opens in `$VISUAL` or `$EDITOR` in the TUI. The app shows no terminal (the owner's decision): a file opens in an editor view in the app, and an action opens it in the OS default app or a GUI `$VISUAL` instead, then reads it back when the program exits. Without either, the TUI says the path (`app/memory.rs:73-79`). History lists the last 50 commits. Enter shows a commit's diff as a notice. `r` reverts it, and the list is read again (`app/memory.rs:17-18, 51-111`).
 - **Keys.** `select`; the hints are in `app/memory.rs:17-18`.
 - **Secrets.** None.
-- **Runs.** Host: every request is a call to the `memory` plugin, and no other (`host/memory.rs:11-46`). File reads and writes go through `READ_FILE` and `WRITE_FILE` on the host (`app/child.rs:116-138, 140-167`). The editor runs in the client's terminal (`app/child.rs:170-176`); in the app, the embedded one.
-- **Moves.** `MemoryPick` (`widgets/overlay.rs:99-105`), `memory_rows` and `memory_commits` (`app/memory.rs:133-172`) → mu-front. `PluginRequest`, `PLUGIN_REQUEST` (`host/memory.rs:11-22`) → mu-base. `edit_host_file` and `finish_host_edit` (`app/child.rs:116-167`) → mu-front; the editor step runs in the embedded terminal (section 7, question 2).
+- **Runs.** Host: every request is a call to the `memory` plugin, and no other (`host/memory.rs:11-46`). File reads and writes go through `READ_FILE` and `WRITE_FILE` on the host (`app/child.rs:116-138, 140-167`). The editor runs in the client's terminal (`app/child.rs:170-176`); the app's editor view and the external editor run on the client and write back through `WRITE_FILE`.
+- **Moves.** `MemoryPick` (`widgets/overlay.rs:99-105`), `memory_rows` and `memory_commits` (`app/memory.rs:133-172`) → mu-front. `PluginRequest`, `PLUGIN_REQUEST` (`host/memory.rs:11-22`) → mu-base. `edit_host_file` and `finish_host_edit` (`app/child.rs:116-167`) → mu-front; the editing step itself is each UI's (the TUI's terminal editor, the app's editor view or external editor).
 
 #### State key: unlock and setup
 
@@ -762,7 +762,8 @@ The passphrase for a locked agent, a screen that exists only before the UI:
 
 The HIG's settings window ([Settings, macOS](https://developer.apple.com/design/human-interface-guidelines/settings#macOS)), for settings that belong to no session (the owner's decision). It holds no flow of its own: every row opens a 7c flow, in a floating panel over the window (7a).
 
-- **Opens** from the Settings item in the App menu, with Cmd+, (HIG: "Include a settings item in the App menu"), and from the palette.
+- **Opens** from the Settings item in the App menu, with Cmd+, (HIG: "Include a settings item in the App menu"), and from the palette. On Linux, with Ctrl+Shift+, (the owner's decision).
+- **A host picker.** Each pane that stores its data on a host (Accounts, Models, Web search, MCP servers, Memory) shows which host it edits and lets you switch, starting on the local host (the owner's decision). The flows a row opens act on that host.
 - **A noncustomizable toolbar of panes** that always shows the active one; the window's title is the pane's name; the window reopens on the last pane; minimize and maximize are dimmed (all HIG, Settings, macOS).
 - **Panes:**
 
@@ -775,15 +776,13 @@ The HIG's settings window ([Settings, macOS](https://developer.apple.com/design/
 | Memory | The entry files, the notes, History | Memory |
 | Appearance | The themes (without the `terminal` and omarchy origins) | Theme |
 | Transcript | The cut lengths, the fold default, the smooth reveal and the thinking default (owner: settings; keys in [gui-blocks.md](gui-blocks.md), section 6.3) | Edited in place |
+| Notifications | The `[notify]` switches, one per event (gui.md, Notifications) | Edited in place |
+| Keys | The actions per context with their bindings and the user's `[keys]` overrides (`docs/keys.md`) | A binding editor |
+| Status levels | The `[status]` warn and error levels for the context share | Edited in place |
 
 - **The session model, thinking and mode are not here.** They belong to a session, so they stay on the session bar's chips (section 4) and their commands (HIG: task-specific options stay "in the screens they affect").
 - **The busy rule applies** as for the commands (7a): a flow that refuses during a turn refuses here too, for the turn of the host it acts on.
 
 ### Open in this section
 
-1. **Discovered MCP servers.** Their literal env and header values cross the wire to the client (`mcp/mcp_wizard.rs:243-249`, `host/mcp.rs:146-157`). The TUI does the same when attached. Keep it, or have the host keep the literals and send only `${VAR}` references?
-2. **Where the embedded terminal shows for a setup flow.** A `pty: true` bash call shows its terminal as a transcript block (gui.md, Interactive `bash`). Gateway sign-in, the memory editor and the composer's `$VISUAL` edit also run in the embedded terminal; where it shows for them (in the floating panel, a tile, or the session's transcript) is not decided, nor for a flow opened from the Settings window, which has no session.
-3. **The Settings window's host.** The window belongs to no session. Which host do its panes act on (the local host, the focused session's host, or a host picker in the window), and does it list the host?
-4. **Where a chip's picker opens.** The model, thinking and mode chips open pickers in the app (section 4). In the floating panel like the setup flows, or as a popover anchored to the chip?
-5. **Platforms.** Cmd+, and the App menu are macOS's. Which key and menu open the Settings window on Linux?
-6. **Panes beyond the flows.** The panes in 7f hold the setup flows and the transcript settings. Do config-only sections with user-facing choices (`[notify]`, `[keys]`, `[status]`) get panes, or stay in the config file? The HIG asks to "minimize the number of settings".
+Nothing is open.

@@ -64,16 +64,23 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **Prose blocks hold a shared parsed tree:** the shared crate parses markdown once into a width-free tree, and each UI only lays it out. (S)
 - **Tool calls are typed per tool in the shared crate,** so both UIs render the same facts; what the TUI takes from `mu_tools` for this moves to `mu-base`. (S)
 - **The smooth reveal is shared:** the shared crate paces streaming text, and both UIs draw what it has revealed. (S)
-- **The engineering defaults proposed for the block model and the setup flows are accepted** (recorded as decided in [gui-blocks.md](gui-blocks.md) and section 7 of the wireframes). (S)
+- **The engineering defaults proposed for the block model and the setup flows are accepted, in two rounds** (recorded as decided in [gui-blocks.md](gui-blocks.md) and section 7 of the wireframes). (S)
 
 ### Setup and settings
 - **Setup pickers and wizards open in a floating panel** over the layout, as in section 3d of the wireframes. (S)
 - **Settings that belong to no session live in a Settings window** (the HIG's, Cmd+,). (S)
-- **The embedded terminal is in v1.** "embedded terminal is in scope for v1", given as the answer to how flows that need a terminal program (gateway sign-in, `$VISUAL`/`$EDITOR`) run in the app. (S)
+- **The embedded terminal is in v1.** "embedded terminal is in scope for v1" (S)
+- **Setup never shows a terminal.** "The terminal is only need for implementation details for setup, not GUI" (S)
+  - **Gateway sign-in runs its program in a hidden pty,** and the app shows its prompts and answers as native steps in the flow's panel. (S)
+  - **Files are edited in the app and, by an action, in an external editor:** memory files open in an editor view in the app, with an action that opens them in the OS default app or a GUI `$VISUAL`; the composer grows in place (Ctrl+G), with an action that edits the prompt in the external editor. (S)
 - **Masking keeps the TUI's rule:** only a pasted key is masked. (S)
 - **The import and trust offers show once per app start, per host.** (S)
 - **The session bar's model, thinking and mode chips open pickers in the app.** "the tui doesn't need it though. This is simply a different way to visualise the text-based pickers the tui already has" (S)
 - **No setup flow is in the first milestone.** (S)
+- **The Settings window has a host picker:** each pane that stores data on a host shows which host it edits and lets you switch. (S)
+- **A chip's picker is anchored to the chip,** as a macOS pop-up button. (S)
+- **On Linux, Ctrl+Shift+, opens Settings.** (S)
+- **Settings panes also cover Notifications (`[notify]`), Keys (`[keys]`) and Status levels (`[status]`).** (S)
 
 ### Transcript
 - **A failed turn and a skipped tool call stay out of the transcript,** as in the TUI. (S)
@@ -81,6 +88,9 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **The todo list is a block of its own,** updated by the latest todo call. (S)
 - **Images appear in the transcript in v1:** pasted prompt images and images a tool read. (S)
 - **Cut lengths are settings,** with the fold default, `smooth` and the thinking default. (S)
+- **In the TUI, a subagent row prints as its job finishes,** as today; the app groups the rows under their parent call. (S)
+- **Both UIs show the answered line for every answer,** the TUI included. (S)
+- **The TUI keeps the todo list in its HUD only,** as today. (S)
 
 ## Open
 

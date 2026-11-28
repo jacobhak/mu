@@ -94,7 +94,7 @@ Process-wide globals (the theme, the keymap, host facts) are passed in explicitl
 ## Interactive `bash`
 
 - **An embedded terminal is in v1** (the owner's decision): alacritty_terminal in GPUI, as in Zed. A `bash` call with `pty: true` asks the client for a terminal (`WireEvent::PtyOpen`), and the app shows it as a block in the transcript that can take keyboard focus.
-- **Setup flows run their terminal programs in it:** gateway sign-in, and `$VISUAL`/`$EDITOR` for `/memory` and the composer's Ctrl+G ([wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft)).
+- **Setup never shows a terminal** (the owner's decision). Gateway sign-in runs its program in a hidden pty and shows its prompts as native steps; files are edited in the app or, by an action, in an external GUI editor ([wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft)).
 
 ## Notifications
 
