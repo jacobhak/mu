@@ -690,7 +690,7 @@ impl App {
         let (lines, cur) = match &mut self.dialogs.shown {
             _ if pty_open => (vec![styled("  keys go to the command · Esc kills it".to_string(), |_| dim())], (0, 0)),
             Some(ov) => ov.render(w, rows, vp.len() + status_lines.len(), &self.keys),
-            None => self.prompt.composer.render(w),
+            None => crate::chat::composer::render(&self.prompt.composer, w),
         };
         let cursor = pty_cursor.filter(|_| pty_open).unwrap_or((vp.len() + cur.0, cur.1));
         vp.extend(lines);

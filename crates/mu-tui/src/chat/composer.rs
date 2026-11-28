@@ -1,19 +1,17 @@
 //! Multi-line prompt buffer: editing keys, input history, paste markers.
 
+mod draw;
+pub use draw::render;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use unicode_width::UnicodeWidthChar;
-
 use crate::keymap::{self, Keymap, KeymapExt as _};
-use crate::text::line::{self, Line, plain, span};
-use crate::theme::{self, Role};
 use crate::widgets::complete::{self, Entry};
-use crate::widgets::editor::{self, Edit, Editor, edit_key, normalize_paste};
-use crossterm::style::ContentStyle;
+use crate::widgets::editor::{Edit, Editor, edit_key, normalize_paste};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mu_base::image;
 use mu_base::message::{Image, UserInput};
 use mu_common::secret::Secret;
@@ -102,13 +100,6 @@ fn is_punctuation(c: char) -> bool {
 
 const PASTE_MAX_LINES: usize = 10;
 const PASTE_MAX_CHARS: usize = 1000;
-const PROMPT: &str = "μ ❯ ";
-const INDENT: &str = "    ";
-/// Display width of `PROMPT` and `INDENT`.
-const PREFIX_W: usize = 4;
-const MENU_ROWS: usize = 8;
-/// Blank cells left of the prompt.
-const PAD: usize = 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -668,75 +659,6 @@ impl Composer {
         Ok(())
     }
 
-    /// The `mu` composer: a blank line, then the soft-wrapped input behind a `μ ❯` prompt; cursor `(row, col)` inside it.
-    /// An empty buffer shows a placeholder.
-    pub fn render(&self, width: usize) -> (Vec<Line>, (usize, usize)) {
-        let avail = width.saturating_sub(PAD + PREFIX_W).max(1);
-        let (rows, cursor) = editor::wrap(&self.buf.shown(), avail);
-        let pad = " ".repeat(PAD);
-        let accent = theme::get().fg(Role::Accent);
-        let mut body: Vec<Line> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                if i == 0 {
-                    vec![
-                        span(format!("{pad}{}", PROMPT.trim_end()), accent),
-                        span(format!(" {t}"), ContentStyle::default()),
-                    ]
-                } else {
-                    plain(format!("{pad}{INDENT}{t}"))
-                }
-            })
-            .collect();
-        let faint = theme::get().fg(Role::Faint);
-        if let Some(g) = self.ghost.as_deref().filter(|_| !self.is_empty()) {
-            let mut left = avail.saturating_sub(cursor.1);
-            let mut shown = String::new();
-            for ch in g.chars() {
-                let w = ch.width().unwrap_or(0);
-                if w > left {
-                    break;
-                }
-                left -= w;
-                shown.push(ch);
-            }
-            if let Some(row) = body.get_mut(cursor.0).filter(|_| !shown.is_empty()) {
-                row.push(span(shown, faint));
-            }
-        }
-        if self.is_empty() {
-            body[0] = vec![
-                span(format!("{pad}{}", PROMPT.trim_end()), accent),
-                span(" ", ContentStyle::default()),
-                span("type here…", theme::get().fg(Role::Faint)),
-            ];
-        }
-        if let Some(m) = &self.menu {
-            let n = m.items.len();
-            let start = m.sel.saturating_sub(MENU_ROWS - 1).min(n.saturating_sub(MENU_ROWS));
-            for i in start..n.min(start + MENU_ROWS) {
-                let (head, desc) = match &m.arg {
-                    Some(_) => (format!("{pad}  {}", m.items[i]), &m.descs[i]),
-                    None => (format!("{pad}  /{}", m.items[i]), &m.descs[i]),
-                };
-                let mut row: Line = vec![span(head, ContentStyle::default())];
-                if !desc.is_empty() {
-                    row.push(span(format!("  {desc}"), theme::get().fg(Role::Faint)));
-                }
-                row = line::truncate(&row, width);
-                if i == m.sel {
-                    row = line::fill(&row, width, theme::get().color(Role::Selected));
-                }
-                body.push(row);
-            }
-        }
-        let mut out = Vec::with_capacity(body.len() + 1);
-        out.push(vec![span("─".repeat(width), theme::get().fg(Role::LineFaint))]);
-        out.extend(body);
-        (out, (cursor.0 + 1, cursor.1 + PAD + PREFIX_W))
-    }
-
     /// Raw buffer text; paste markers are unexpanded.
     pub fn text(&self) -> String {
         self.buf.marked_text()
@@ -958,6 +880,7 @@ mod pinned;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::line::{self, plain};
     use mu_testutil::key_mods as key;
 
     fn km() -> Keymap {
@@ -1237,7 +1160,7 @@ mod tests {
         let mut c = Composer::new(None);
         typ(&mut c, "/mo");
         assert_eq!(c.menu.as_ref().unwrap().items[0], "model");
-        let (lines, _) = c.render(40);
+        let (lines, _) = render(&c, 40);
         assert!(crate::text::line::line_text(&lines[lines.len() - 1]).contains("/model  model desc"));
         pr(&mut c, KeyCode::Down);
         assert_eq!(c.text(), "/mo");
@@ -1314,7 +1237,7 @@ mod tests {
 
         c.set_text("a b");
         c.set_ghost("a b", " c d".into());
-        let (lines, _) = c.render(40);
+        let (lines, _) = render(&c, 40);
         assert!(crate::text::line::line_text(&lines[1]).ends_with("a b c d"));
         tab(&mut c);
         assert_eq!(c.text(), "a b c d ");
@@ -1392,7 +1315,7 @@ mod tests {
         let mut c = Composer::new(None);
         c.set_masked(true);
         type_str(&mut c, "sk-secret");
-        let (lines, _) = c.render(60);
+        let (lines, _) = render(&c, 60);
         let drawn: String = lines.iter().map(crate::text::line::line_text).collect();
         assert!(drawn.contains(&"•".repeat(9)), "{drawn}");
         assert!(!drawn.contains("secret"), "{drawn}");
@@ -1435,7 +1358,7 @@ mod tests {
         assert_eq!(c.text(), "x");
         assert_eq!(c.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), true, &[], &km()), Action::None);
         assert_eq!(c.text(), "x");
-        let (lines, _) = c.render(40);
+        let (lines, _) = render(&c, 40);
         assert!(!lines.iter().any(|l| crate::text::line::line_text(l).contains("Ctrl-C")), "no exit hint here");
     }
 
@@ -1497,8 +1420,8 @@ mod tests {
         // The cursor is drawn after the marker's displayed text; an edited-outside marker still expands.
         let mut c = Composer::new(None);
         c.on_paste(&"z".repeat(1500), &[]).unwrap();
-        let (_, cur) = c.render(60);
-        assert_eq!(cur.1, PAD + PREFIX_W + "[Paste #1, 1500 chars]".len());
+        let (_, cur) = render(&c, 60);
+        assert_eq!(cur.1, draw::PAD + draw::PREFIX_W + "[Paste #1, 1500 chars]".len());
         c.set_text("see [Paste #1, 1500 chars]");
         assert_eq!(c.take_for_submit().text, format!("see {}", "z".repeat(1500)));
     }
@@ -1508,23 +1431,23 @@ mod tests {
         let mut c = Composer::new(None);
         type_str(&mut c, "日本語日本");
         // width 11 => 6 cells of text per row after the 1-cell pad and 4-cell prompt.
-        let (lines, cur) = c.render(11);
+        let (lines, cur) = render(&c, 11);
         let texts: Vec<String> = lines.iter().map(crate::text::line::line_text).collect();
         assert_eq!(texts, ["─".repeat(11), " μ ❯ 日本語".into(), "     日本".into()]);
         assert_eq!(cur, (2, 9));
 
         press(&mut c, KeyCode::Left, KeyModifiers::NONE);
         press(&mut c, KeyCode::Left, KeyModifiers::NONE);
-        assert_eq!(c.render(11).1, (2, 5), "before 日 at char index 3");
+        assert_eq!(render(&c, 11).1, (2, 5), "before 日 at char index 3");
 
         press(&mut c, KeyCode::Right, KeyModifiers::NONE);
-        assert_eq!(c.render(11).1, (2, 7), "after 日");
+        assert_eq!(render(&c, 11).1, (2, 7), "after 日");
     }
 
     #[test]
     fn render_empty_and_enter_guard() {
         let mut c = Composer::new(None);
-        let (lines, cur) = c.render(20);
+        let (lines, cur) = render(&c, 20);
         assert_eq!(lines.len(), 2, "rule, one input row");
         assert_eq!(line::line_text(&lines[0]), "─".repeat(20));
         assert_eq!(cur, (1, 5));
@@ -1644,7 +1567,7 @@ mod tests {
     fn wide_and_combining_text_wraps_by_width() {
         let mut c = Composer::new(None);
         c.set_text("日本語日本語日本語");
-        let (rows, cur) = c.render(14);
+        let (rows, cur) = render(&c, 14);
         assert!(rows.len() > 2);
         assert!(cur.1 <= 14);
         let lay = line::layout(&plain("e\u{301}e\u{301}e\u{301}"), 2);
