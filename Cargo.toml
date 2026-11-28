@@ -98,6 +98,7 @@ mu-base.workspace = true
 mu-provider.workspace = true
 mu-session.workspace = true
 mu-tools.workspace = true
+mu-front.workspace = true
 mu-tui.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "time", "sync", "process", "io-util", "io-std", "fs", "net"] }
 tokio-util.workspace = true

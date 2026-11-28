@@ -10,6 +10,7 @@ mod serve;
 pub mod setup;
 mod signals;
 mod state;
+#[cfg(test)]
 mod unlock;
 
 use crate::cli::Cli;

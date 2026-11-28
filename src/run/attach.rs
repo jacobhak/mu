@@ -10,12 +10,12 @@
 //! another client answers `Busy`: a reconnect then stops retrying and asks whether to take the session
 //! over.
 
-use super::unlock::{self, Calls, Terminal};
 use anyhow::{Result, bail};
 use mu_base::config::Configs;
 use mu_base::events::{AgentEvent, Answer, AskQuestion, Command};
 use mu_base::wire::{AgentLine, ClientAdapter, ClientLine, Incoming, WIRE, WireCommand, to_line};
 use mu_common::rpc::{Framed, Line};
+use mu_front::unlock::{self, Calls, Terminal};
 use mu_tui::host::remote::RemoteHost;
 use mu_tui::host::{Host, HostInfo};
 use std::cell::{Cell, RefCell};
@@ -355,12 +355,12 @@ impl Terminal for PlainTerminal {
         eprintln!("mu: {text}");
     }
 
-    fn confirm(&mut self, question: &str) -> bool {
+    async fn confirm(&mut self, question: &str) -> bool {
         eprint!("{question}");
         read_line(true).is_some_and(|a| matches!(a.trim(), "y" | "Y" | "yes"))
     }
 
-    fn secret(&mut self, prompt: &str) -> Option<zeroize::Zeroizing<String>> {
+    async fn secret(&mut self, prompt: &str) -> Option<zeroize::Zeroizing<String>> {
         eprint!("{prompt}");
         read_line(false)
     }
@@ -378,11 +378,11 @@ impl Terminal for NoticeTerminal {
         let _ = self.0.send(text.to_string());
     }
 
-    fn confirm(&mut self, _: &str) -> bool {
+    async fn confirm(&mut self, _: &str) -> bool {
         false
     }
 
-    fn secret(&mut self, _: &str) -> Option<zeroize::Zeroizing<String>> {
+    async fn secret(&mut self, _: &str) -> Option<zeroize::Zeroizing<String>> {
         None
     }
 }

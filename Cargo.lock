@@ -4370,6 +4370,7 @@ dependencies = [
  "mu-agent",
  "mu-base",
  "mu-common",
+ "mu-front",
  "mu-provider",
  "mu-session",
  "mu-testutil",
@@ -4466,11 +4467,13 @@ dependencies = [
 name = "mu-front"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "mu-base",
  "mu-common",
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
