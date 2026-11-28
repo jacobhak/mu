@@ -41,12 +41,7 @@ pub fn set_abort_signal() {
     ABORT.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The client an agent serves: its host name and when it attached (unix seconds).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ClientInfo {
-    pub host: String,
-    pub since: i64,
-}
+pub use mu_base::live::{ClientInfo, LiveSession};
 
 /// What an agent adds to every owner record this process holds: a request waits for the user, and
 /// who is attached.
@@ -244,31 +239,6 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
 pub(super) fn live_record(session: &Path) -> Option<LiveRecord> {
     let r = read_record(&record_path(session)?)?;
     same_file(&r.session, session).then_some(r)
-}
-
-/// A live mu process with a session open, from its owner record.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LiveSession {
-    pub path: PathBuf,
-    pub pid: u32,
-    pub print_run: bool,
-    pub inbox: bool,
-    pub started: String,
-    /// `tui`, `print`, `subagent` or `acp`; a record from an older mu is guessed from its flags.
-    pub kind: Option<String>,
-    pub agent: Option<String>,
-    pub cwd: Option<PathBuf>,
-    /// The session that spawned this one.
-    pub parent: Option<PathBuf>,
-    /// SIGUSR1 cancels the current turn (an interactive mu that said so).
-    pub abort: bool,
-    /// An agent has a question or approval that waits for a client.
-    pub waiting: bool,
-    /// The agent's state encryption is on and still locked.
-    #[serde(default)]
-    pub locked: bool,
-    /// The client an agent serves, when one is attached.
-    pub client: Option<ClientInfo>,
 }
 
 /// Every live owner record of this profile (`<profile home>/run`). A record whose writer is gone (its

@@ -641,15 +641,7 @@ impl CustomProvider {
     }
 }
 
-/// The state of a custom endpoint's credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum KeyState {
-    NotNeeded,
-    Saved,
-    /// Stored but not enabled for chat.
-    Disabled,
-    Missing,
-}
+pub use mu_base::custom::KeyState;
 
 /// The environment variable a provider's key conventionally comes from; also its redaction label.
 pub fn env_hint(id: &str) -> String {
