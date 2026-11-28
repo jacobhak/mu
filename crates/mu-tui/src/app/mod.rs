@@ -47,7 +47,6 @@ use crate::chat::composer::Composer;
 use crate::host::completion::{self, Completions, Expanded, PluginRow, SkillRow};
 use crate::host::startup::{self, ImportOffer, Startup, UntrustedFile};
 use crate::host::{self, Host};
-use crate::mcp::mcp_wizard::Wizard;
 use crate::render::Renderer;
 use crate::status;
 use crate::term::input::{self, Input};
@@ -65,6 +64,7 @@ use mu_front::agent_view::AgentView;
 use mu_front::dialogs::Dialogs;
 use mu_front::flow::web::Flow as WebFlow;
 use mu_front::flow::{Effect, FlowSlot, Held, Screen as FlowScreen, Tag as FlowTag};
+use mu_front::mcp::wizard::Wizard;
 #[cfg(test)]
 use mu_tools::context::Context;
 #[cfg(test)]
@@ -183,8 +183,6 @@ struct Prompt {
 
 /// The flows that still hold their state here; starting one replaces the last.
 enum Active {
-    /// An `/mcp add` wizard is collecting answers; the composer's lines go to it.
-    Mcp(Box<Wizard>),
     /// An API-key flow in progress; while it types, the composer takes its text. A `/web` wizard
     /// that asked for the key waits inside it.
     Key(Box<KeyFlow>),
@@ -197,7 +195,6 @@ impl Held for Active {
         match self {
             Active::Key(f) => f.web.map_or_else(Vec::new, WebFlow::left),
             Active::Custom(f) => f.left(),
-            _ => Vec::new(),
         }
     }
 
@@ -220,23 +217,16 @@ struct Flows {
     chatgpt_seq: u64,
     /// Tells a late MCP sign-in result from another's.
     mcp_login_seq: u64,
+    /// Tells a late `/mcp add` answer from another's.
+    mcp_seq: u64,
     /// Tells a late custom-endpoint answer from another's.
     custom_wizard_seq: u64,
 }
 
 impl Flows {
+    /// The `/mcp add` wizard while it runs; the composer's lines are its answers.
     fn mcp(&self) -> Option<&Wizard> {
-        match self.active.held() {
-            Some(Active::Mcp(w)) => Some(w),
-            _ => None,
-        }
-    }
-
-    fn mcp_mut(&mut self) -> Option<&mut Wizard> {
-        match self.active.held_mut() {
-            Some(Active::Mcp(w)) => Some(w),
-            _ => None,
-        }
+        self.active.mcp_wizard()
     }
 
     fn key(&self) -> Option<&KeyFlow> {
@@ -276,13 +266,6 @@ impl Flows {
     fn custom_mut(&mut self) -> Option<&mut custom_providers::CustomFlow> {
         match self.active.held_mut() {
             Some(Active::Custom(f)) => Some(f),
-            _ => None,
-        }
-    }
-
-    fn end_mcp(&mut self) -> Option<Wizard> {
-        match self.active.take_if(|a| matches!(a, Active::Mcp(_))) {
-            Some(Active::Mcp(w)) => Some(*w),
             _ => None,
         }
     }
@@ -399,6 +382,7 @@ pub async fn run(init: AppInit) -> i32 {
             key_flow_seq: 0,
             chatgpt_seq: 0,
             mcp_login_seq: 0,
+            mcp_seq: 0,
             custom_wizard_seq: 0,
         },
         quitting: false,

@@ -1,6 +1,6 @@
 //! Popular MCP servers the `/mcp add` wizard offers, each with the few values it needs asked.
 
-use crate::mcp::mcp_cmd::{http_entry, stdio_entry};
+use crate::mcp::cmd::{http_entry, stdio_entry};
 use serde_json::{Map, Value};
 use std::path::Path;
 
@@ -140,7 +140,7 @@ pub fn presets(cwd: &Path, env_set: impl Fn(&str) -> bool) -> Vec<Preset> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mu_tools::mcp::store::check_name;
+    use mu_base::mcp::check_name;
     use serde_json::json;
 
     fn none_set(_: &str) -> bool {

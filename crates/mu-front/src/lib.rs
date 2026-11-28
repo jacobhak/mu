@@ -19,6 +19,7 @@ pub mod host;
 pub mod keymap;
 pub mod keys;
 pub mod layout;
+pub mod mcp;
 pub mod open;
 pub mod palette;
 pub mod partial_json;

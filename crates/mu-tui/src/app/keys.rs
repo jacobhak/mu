@@ -10,7 +10,7 @@ use crate::host::keys::{KeyFacts, KeyInfo, LogoutList, TargetKind};
 use crate::keymap::{self, KeymapExt as _};
 use crate::term::clipboard;
 use crate::term::input::key_of;
-use crate::widgets::overlay::{KeyOption, LoginTarget};
+use crate::widgets::overlay::{KeyOption, LoginTarget, McpPick};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -479,6 +479,10 @@ impl App {
                     self.prompt.composer.set_private(true);
                     self.prompt.composer.set_closed(true);
                 }
+                Effect::Private => self.prompt.composer.set_private(true),
+                Effect::Prompt(prompt) => {
+                    self.notice(&format!("{prompt}   ({} cancels)", self.keys.label(&keymap::WIZARD_CANCEL)))
+                }
                 Effect::OpenUrl { url, refused } => {
                     if !self.run_open_url(&url) {
                         self.notice(&refused);
@@ -490,6 +494,10 @@ impl App {
                 Effect::Notice(text) => self.notice(&text),
                 Effect::Error(text) => self.error(&text),
                 Effect::HostCall { tag, name, args } => self.flow_call(tag, name, args.0),
+                Effect::Screen(FlowScreen::McpPick { title, items }) => {
+                    let items = items.into_iter().map(|i| Item { label: i.label, detail: i.detail }).collect();
+                    self.open_overlay(Overlay::Mcp { sel: Select::new(&title, items), pick: McpPick::Wizard });
+                }
                 Effect::Screen(FlowScreen::WebPick { title, context, items }) => {
                     let about = items.iter().map(|i| Some(i.about.clone()).filter(|a| !a.is_empty())).collect();
                     let rows = items.into_iter().map(|i| Item { label: i.label, detail: i.detail }).collect();
@@ -1077,6 +1085,7 @@ pub(super) mod tests {
                 key_flow_seq: 0,
                 chatgpt_seq: 0,
                 mcp_login_seq: 0,
+                mcp_seq: 0,
                 custom_wizard_seq: 0,
             },
             quitting: false,

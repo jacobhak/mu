@@ -359,10 +359,10 @@ fn a_late_result_of_an_old_sign_in_is_dropped_whatever_it_carries() {
     });
 }
 
-/// Today the replies of `/mcp add` are not tied to the flow that asked: they go on and begin the wizard
-/// over whatever started meanwhile.
+/// The replies of `/mcp add` belong to the flow that asked: once another flow has started they are
+/// dropped, and the wizard does not begin over it. (Until 9j they went on and replaced the newer flow.)
 #[test]
-fn late_mcp_replies_still_begin_the_wizard_over_a_flow_started_meanwhile() {
+fn late_mcp_replies_are_dropped_once_another_flow_started() {
     let calls = Calls::default();
     let gated = Rc::new(Gated { info: HostInfo::default(), calls: calls.clone(), waiting: RefCell::default() });
     let (mut app, _cmds) = test_app_with_commands(history());
@@ -373,16 +373,23 @@ fn late_mcp_replies_still_begin_the_wizard_over_a_flow_started_meanwhile() {
         app.mcp_cmd("add");
         assert!(app.flows.mcp().is_none(), "the wizard waits for the host");
         app.start_key_flow(exa(), None, None);
+        app.dialogs.shown = None;
 
         gated.answer(hmcp::MCP_SERVERS, ok(no_servers()));
         pump(&mut app, &mut ui_rx).await;
-        assert_eq!(names(&calls), [hmcp::MCP_SERVERS, hmcp::MCP_ENV_SET], "the next question goes out all the same");
+        assert_eq!(names(&calls), [hmcp::MCP_SERVERS], "no next question goes out");
         assert!(app.flows.key().is_some() && app.flows.mcp().is_none());
 
+        app.mcp_cmd("add");
+        gated.answer(hmcp::MCP_SERVERS, ok(no_servers()));
+        pump(&mut app, &mut ui_rx).await;
+        assert_eq!(names(&calls), [hmcp::MCP_SERVERS, hmcp::MCP_SERVERS, hmcp::MCP_ENV_SET]);
+        app.start_key_flow(exa(), None, None);
+        app.dialogs.shown = None;
         gated.answer(hmcp::MCP_ENV_SET, ok(Vec::<String>::new()));
         pump(&mut app, &mut ui_rx).await;
-        assert!(app.flows.mcp().is_some() && app.flows.key().is_none(), "the wizard replaces the newer flow");
-        assert!(matches!(app.dialogs.shown, Some(Overlay::Mcp { .. })));
+        assert!(app.flows.key().is_some() && app.flows.mcp().is_none(), "the newer flow stays");
+        assert!(app.dialogs.shown.is_none(), "no picker opened");
     });
 }
 
@@ -417,7 +424,7 @@ fn escape_in_the_mcp_wizard_clears_the_composer_and_says_nothing_was_added() {
 
 #[test]
 fn an_empty_enter_in_the_mcp_wizard_takes_the_steps_default_and_the_composer_stays_private() {
-    use crate::mcp::mcp_wizard::Step;
+    use mu_front::mcp::wizard::Step;
     let (mut app, _calls, hist) = app_with(mcp_replies());
     in_local(async {
         wizard_at_the_command_line(&mut app);

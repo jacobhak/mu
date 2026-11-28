@@ -3,14 +3,14 @@
 //! the host (`host::mcp`).
 
 use super::*;
-use crate::host::mcp::{self as hmcp, Applied, McpServers, Reconnected, ServerRow};
+use crate::host::mcp::{self as hmcp, McpServers, Reconnected, ServerRow};
 use crate::keymap::KeymapExt as _;
-use crate::mcp::mcp_cmd::{self, Draft, McpCmd};
-use crate::mcp::mcp_wizard::{Answer, Step, Wizard};
 use crate::widgets::overlay::{McpAction, McpPick, McpRow, Overlay};
 use crate::widgets::select::{Item, Select};
 use crossterm::event::KeyEvent;
 use mu_base::events::Command;
+use mu_front::flow::mcp as flow;
+use mu_front::mcp::cmd::{self as mcp_cmd, Draft, McpCmd};
 
 impl App {
     pub(super) fn mcp_cmd(&mut self, arg: &str) {
@@ -152,10 +152,10 @@ impl App {
 
     pub(super) fn on_mcp_pick(&mut self, pick: McpPick, row: Option<usize>) {
         match pick {
-            McpPick::Wizard => match row {
-                Some(i) => self.mcp_wizard_answer(Answer::Pick(i)),
-                None => self.mcp_wizard_cancel(),
-            },
+            McpPick::Wizard => {
+                let fx = self.flows.active.mcp_pick(row);
+                self.run_effects(fx);
+            }
             McpPick::Servers(rows) => match row.and_then(|i| rows.into_iter().nth(i)) {
                 Some(McpRow::Server(name)) => self.open_mcp_actions(name),
                 Some(McpRow::Add) => self.start_mcp_wizard(false),
@@ -180,11 +180,7 @@ impl App {
     }
 
     fn mcp_add(&mut self, d: Draft) {
-        let name = d.name.clone();
-        self.host_call(hmcp::MCP_ADD, &(d.level, d.name, d.entry), move |app, r: Result<PathBuf, String>| match r {
-            Ok(path) => app.mcp_apply(format!("added mcp:{name} to {}", path.display()), false),
-            Err(e) => app.error(&e),
-        });
+        self.run_effects(flow::add(d));
     }
 
     fn mcp_remove(&mut self, name: &str) {
@@ -211,16 +207,7 @@ impl App {
     /// Re-reads the config and brings the running servers in line with it. New and changed servers
     /// are connected so their tools are known right away.
     fn mcp_apply(&mut self, headline: String, show_warnings: bool) {
-        self.notice(&headline);
-        self.host_call(hmcp::MCP_APPLY, &show_warnings, |app, r: Result<Applied, String>| match r {
-            Ok(Applied { lines, refresh }) => {
-                app.notice(&lines.join("\n"));
-                if refresh {
-                    app.send(Command::RefreshTools);
-                }
-            }
-            Err(e) => app.error(&e),
-        });
+        self.run_effects(flow::apply(headline, show_warnings));
     }
 
     /// Trusts each file's server set as the offer showed it, then starts the servers.
@@ -273,63 +260,14 @@ impl App {
 
     /// `import` starts at the servers other tools have configured.
     fn start_mcp_wizard(&mut self, import: bool) {
-        self.host_call(hmcp::MCP_SERVERS, &true, move |app, r: Result<McpServers, String>| {
-            let Ok(McpServers { found, .. }) = r.map_err(|e| app.error(&e)) else { return };
-            if import && found.is_empty() {
-                return app.notice(
-                    "no servers to import: nothing new found in omp, pi, Claude, Codex, Gemini CLI or OpenCode",
-                );
-            }
-            let names: Vec<&str> = crate::mcp::mcp_presets::ENV_NAMES.to_vec();
-            app.host_call(hmcp::MCP_ENV_SET, &names, move |app, set: Result<Vec<String>, String>| {
-                let set = set.unwrap_or_default();
-                let env_set = |n: &str| set.iter().any(|s| s == n);
-                let cwd = app.cwd.clone();
-                let wizard =
-                    if import { Wizard::import(found, &cwd, env_set) } else { Wizard::new(found, &cwd, env_set) };
-                app.begin_flow(Active::Mcp(Box::new(wizard)));
-                app.prompt.composer.set_private(true);
-                app.mcp_wizard_show();
-            });
-        });
-    }
-
-    /// Prints what the wizard has to say, then shows its current step.
-    fn mcp_wizard_show(&mut self) {
-        let Some(w) = self.flows.mcp_mut() else { return };
-        let notes = w.take_notes();
-        let step = w.step();
-        if !notes.is_empty() {
-            self.notice(&notes.join("\n"));
-        }
-        match step {
-            Step::Pick { title, items } => {
-                let items = items.into_iter().map(|i| Item { label: i.label, detail: i.detail }).collect();
-                self.open_overlay(Overlay::Mcp { sel: Select::new(&title, items), pick: McpPick::Wizard });
-            }
-            Step::Text { prompt, .. } => {
-                self.notice(&format!("{prompt}   ({} cancels)", self.keys.label(&crate::keymap::WIZARD_CANCEL)))
-            }
-            Step::Done(draft) => {
-                self.end_mcp_wizard();
-                self.mcp_add(draft);
-            }
-            Step::Cancelled => self.mcp_wizard_cancel(),
-        }
-    }
-
-    fn mcp_wizard_answer(&mut self, a: Answer) {
-        let Some(w) = self.flows.mcp_mut() else { return };
-        if let Err(e) = w.answer(a) {
-            self.error(&e);
-        }
-        self.mcp_wizard_show();
+        self.flows.mcp_seq += 1;
+        let fx = self.flows.active.begin_mcp(self.flows.mcp_seq, import, &self.cwd);
+        self.run_effects(fx);
     }
 
     fn mcp_wizard_cancel(&mut self) {
-        self.end_mcp_wizard();
-        self.prompt.composer.set_text("");
-        self.notice("cancelled; nothing was added");
+        let fx = self.flows.active.mcp_cancel();
+        self.run_effects(fx);
     }
 
     /// Keys the wizard takes before the composer sees them. True when the key was handled.
@@ -347,13 +285,8 @@ impl App {
     }
 
     pub(super) fn mcp_wizard_line(&mut self, line: &str) {
-        self.mcp_wizard_answer(Answer::Text(line.to_string()));
-    }
-
-    /// Answers may be tokens: the composer keeps them out of the history while a wizard runs.
-    fn end_mcp_wizard(&mut self) {
-        self.flows.end_mcp();
-        self.prompt.composer.set_private(false);
+        let fx = self.flows.active.mcp_line(line);
+        self.run_effects(fx);
     }
 }
 
@@ -363,6 +296,7 @@ mod tests {
     use super::*;
     use crate::app::ui_msgs::UiMsg;
     use crate::host::local::LocalHost;
+    use crate::host::mcp::Applied;
     use crate::host::mcp_login as hlogin;
     use crate::host::{Answer as HostAnswer, Deferred, HostInfo, Pushed, encode};
     use crossterm::event::{KeyCode, KeyModifiers};
@@ -682,7 +616,7 @@ mod tests {
                 r.app.mcp_cmd("add");
                 settle(&mut r, |app| app.dialogs.shown.is_some()).await;
                 assert!(matches!(&r.app.dialogs.shown, Some(Overlay::Mcp { pick: McpPick::Wizard, .. })));
-                assert_eq!(r.seen.borrow()[0].1, json!(crate::mcp::mcp_presets::ENV_NAMES));
+                assert_eq!(r.seen.borrow()[0].1, json!(mu_front::mcp::presets::ENV_NAMES));
 
                 let r = rig(deferred, vec![]);
                 let set: Vec<String> =

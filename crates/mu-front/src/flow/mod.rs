@@ -8,6 +8,7 @@
 //! end's own type.
 
 pub mod chatgpt;
+pub mod mcp;
 pub mod mcp_login;
 pub mod web;
 
@@ -72,6 +73,10 @@ pub enum Effect {
     Screen(Screen),
     /// Lock the composer to the flow's input: nothing typed is kept or sent anywhere else.
     Lock,
+    /// Keep what is typed out of the history and the prediction; the lines still go to the flow.
+    Private,
+    /// Ask for a line of text; the front end says how to cancel.
+    Prompt(String),
     /// Open a link in the browser when `url` allows it, and say `refused` when it does not.
     OpenUrl {
         url: OpenUrl,
@@ -101,6 +106,8 @@ pub enum Screen {
     Close,
     /// A choice among rows; the answer goes to `FlowSlot::web_pick`.
     WebPick { title: String, context: String, items: Vec<web::wizard::PickItem> },
+    /// A choice among rows; the answer goes to `FlowSlot::mcp_pick`.
+    McpPick { title: String, items: Vec<crate::mcp::wizard::PickItem> },
 }
 
 /// A flow the front end still holds in its own type.
@@ -117,6 +124,7 @@ pub enum FlowSlot<H> {
     Web(Box<web::Flow>),
     Chatgpt(chatgpt::Flow),
     McpLogin(mcp_login::Flow),
+    Mcp(Box<mcp::Flow>),
     Held(H),
 }
 
@@ -142,8 +150,58 @@ impl<H: Held> FlowSlot<H> {
             FlowSlot::Idle => Vec::new(),
             FlowSlot::Web(w) => w.left(),
             FlowSlot::Chatgpt(_) | FlowSlot::McpLogin(_) => vec![Effect::Unlock],
+            FlowSlot::Mcp(f) => f.left(),
             FlowSlot::Held(h) => h.displaced(),
         }
+    }
+
+    /// Starts `/mcp add` (or `/mcp import`): what the displaced flow leaves, then the question to the host.
+    pub fn begin_mcp(&mut self, id: u64, import: bool, cwd: &std::path::Path) -> Vec<Effect> {
+        let flow = mcp::Flow::new(id, import, cwd);
+        let mut fx = self.put(FlowSlot::Idle);
+        fx.extend(flow.start());
+        *self = FlowSlot::Mcp(Box::new(flow));
+        fx
+    }
+
+    /// The `/mcp add` flow, including while it waits for the host.
+    pub fn mcp(&self) -> Option<&mcp::Flow> {
+        match self {
+            FlowSlot::Mcp(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The wizard, once it runs: the composer's lines are its answers.
+    pub fn mcp_wizard(&self) -> Option<&crate::mcp::wizard::Wizard> {
+        self.mcp().and_then(mcp::Flow::wizard)
+    }
+
+    /// The row chosen on the wizard's picker, or `None` when it was dismissed.
+    pub fn mcp_pick(&mut self, row: Option<usize>) -> Vec<Effect> {
+        self.mcp_do(None, |f| f.pick(row))
+    }
+
+    /// A line typed for the wizard.
+    pub fn mcp_line(&mut self, text: &str) -> Vec<Effect> {
+        self.mcp_do(None, |f| f.line(text))
+    }
+
+    /// Esc in the wizard.
+    pub fn mcp_cancel(&mut self) -> Vec<Effect> {
+        self.mcp_do(None, mcp::Flow::cancel)
+    }
+
+    fn mcp_do(&mut self, flow: Option<u64>, f: impl FnOnce(&mut mcp::Flow) -> Vec<Effect>) -> Vec<Effect> {
+        let FlowSlot::Mcp(c) = self else { return Vec::new() };
+        if flow.is_some_and(|id| id != c.id) || (flow.is_none() && c.wizard().is_none()) {
+            return Vec::new();
+        }
+        let fx = f(c);
+        if c.ended() {
+            *self = FlowSlot::Idle;
+        }
+        fx
     }
 
     /// Starts the ChatGPT sign-in: what the displaced flow leaves, then the lock and the start call.
@@ -277,11 +335,15 @@ impl<H: Held> FlowSlot<H> {
             if mcp_login::ACCOUNT_STEPS.contains(&tag.step) {
                 return mcp_login::account_reply(tag.step, &tag.note, r);
             }
+            if mcp::ACCOUNT_STEPS.contains(&tag.step) {
+                return mcp::account_reply(tag.step, &tag.note, r);
+            }
             return Vec::new();
         }
         match &*self {
             FlowSlot::Chatgpt(_) => self.chatgpt_do(Some(tag.flow), |c| c.reply(tag, r)),
             FlowSlot::McpLogin(_) => self.mcp_login_do(Some(tag.flow), |c| c.reply(tag, r)),
+            FlowSlot::Mcp(_) => self.mcp_do(Some(tag.flow), |c| c.reply(tag, r)),
             _ => self.web_do(|w| w.reply(tag, r)),
         }
     }
