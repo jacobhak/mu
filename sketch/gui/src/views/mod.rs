@@ -14,6 +14,7 @@ pub mod diff;
 pub mod document;
 pub mod jobs;
 pub mod markdown;
+pub mod notify;
 pub mod palette;
 pub mod request;
 pub mod review;

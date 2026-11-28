@@ -1215,6 +1215,6 @@ impl Render for Shell {
             this.palette_ix = (this.palette_ix + 1) % palette_names().len();
             this.rebuild_theme();
         });
-        root.on_action(|_: &Quit, _, cx| cx.quit())
+        root.on_action(|_: &Quit, window, cx| crate::quit(window, cx))
     }
 }
