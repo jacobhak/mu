@@ -14,7 +14,8 @@ use mu_base::todo::Phase;
 use mu_base::tool::{ToolMeta, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::SystemTime;
+use std::collections::VecDeque;
+use std::time::{Instant, SystemTime};
 
 use crate::text::markdown::Markdown;
 use parts::{Fact, answer_blocks, bash_facts, exit_fact, job_secs, summary, todo_phases};
@@ -78,6 +79,81 @@ impl From<bool> for Fold {
     }
 }
 
+/// Most lines of a running tool's output shown under its header.
+pub const TAIL_MAX: usize = 10;
+
+/// Most lines of a running call's output the view keeps; past it the oldest go.
+pub const LIVE_CAP: usize = 2000;
+
+/// A running call's output so far: whole lines, and the text after the last newline.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveOutput {
+    pub lines: VecDeque<String>,
+    pub partial: String,
+}
+
+impl LiveOutput {
+    pub fn push(&mut self, chunk: &str) {
+        self.partial.push_str(chunk);
+        while let Some(i) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=i).collect();
+            self.lines.push_back(line.trim_end_matches(['\n', '\r']).to_string());
+            if self.lines.len() > LIVE_CAP {
+                self.lines.pop_front();
+            }
+        }
+    }
+
+    /// The newest `n` rows, the unfinished line last.
+    pub fn tail(&self, n: usize) -> Vec<String> {
+        let all = self.lines.len() + usize::from(!self.partial.is_empty());
+        let skip = all.saturating_sub(n);
+        self.lines
+            .iter()
+            .map(String::as_str)
+            .chain((!self.partial.is_empty()).then_some(self.partial.as_str()))
+            .skip(skip)
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallState {
+    /// The arguments are still arriving, or the call is not executing yet.
+    Streaming,
+    Running,
+}
+
+/// A tool call that has not ended: its arguments so far and its output so far. `ToolEnd` replaces
+/// it with the call's result blocks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+    pub state: CallState,
+    /// When the call began executing, for its elapsed time.
+    #[serde(skip, default = "Instant::now")]
+    pub started: Instant,
+    pub live: LiveOutput,
+}
+
+impl Call {
+    /// The block a layout draws for the call as it stands.
+    pub fn live_block(&self) -> ToolBlock {
+        match self.state {
+            CallState::Streaming => ToolBlock::Streaming { name: self.name.clone(), args: self.args.clone() },
+            CallState::Running => ToolBlock::Running {
+                name: self.name.clone(),
+                args: self.args.clone(),
+                tail: self.live.tail(TAIL_MAX),
+                elapsed: self.started.elapsed().as_secs(),
+            },
+        }
+    }
+}
+
 /// A block the view keeps: closed ones stay, so a UI can lay them out again at another width.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -110,6 +186,8 @@ pub enum Block {
         tone: NoticeTone,
     },
     Tool(ToolBlock),
+    /// A tool call in progress.
+    Call(Call),
     /// A finished tool call: the blocks `ToolBlock::result` gives.
     Tools(Vec<ToolBlock>),
     Job(JobBlock),
@@ -272,23 +350,6 @@ pub enum JobBlock {
 
 /// Most lines of a bash job's newest output kept under its row.
 pub const JOB_TAIL: usize = 8;
-
-/// What the reducer commits to the transcript, with no width: a UI lays each one out when it takes
-/// it, and never lays a committed one out again. `expanded` is the view's setting at the commit.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Commit {
-    Block(Block),
-    /// A finished tool call, as `ToolBlock::result` gives it.
-    Tool {
-        blocks: Vec<ToolBlock>,
-        expanded: bool,
-    },
-    /// A job block that is not a row: a finished bash job's card.
-    Job {
-        block: JobBlock,
-        expanded: bool,
-    },
-}
 
 fn lines_of(text: &str) -> Vec<String> {
     text.lines().map(str::to_string).collect()

@@ -15,8 +15,8 @@ use crate::widgets::overlay::Overlay;
 use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
 use mu_base::text::truncate_text as trunc;
 use mu_base::todo::{Status, Task};
-use mu_front::agent_view::{AgentView, Effect, TAIL_MAX};
-use mu_front::block::{Block, Commit, JobBlock, NoticeTone};
+use mu_front::agent_view::{AgentView, Change, Effect, TAIL_MAX};
+use mu_front::block::{Block, CallState, JobBlock, NoticeTone};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
@@ -62,11 +62,18 @@ impl Agent {
 
     fn lay_out(&mut self, w: usize) {
         let home = self.view.home().map(str::to_string);
-        for c in self.view.take_commits() {
-            let shown_thinking = matches!(&c, Commit::Block(Block::Thinking { secs: None, .. }));
-            let kind_gaps = match &c {
-                Commit::Block(Block::UserPrompt { .. }) => (true, true),
-                Commit::Block(Block::Prose { .. }) | Commit::Tool { .. } => (false, true),
+        for change in self.view.take_changes() {
+            if change == Change::Reset {
+                self.tr = Transcript::default();
+                self.thinking_open = false;
+            }
+            // The terminal prints a block once, when it closes.
+            let Change::Closed(id) = change else { continue };
+            let Some(e) = self.view.entry(id) else { continue };
+            let shown_thinking = matches!(&e.block, Block::Thinking { secs: None, .. });
+            let kind_gaps = match &e.block {
+                Block::UserPrompt { .. } => (true, true),
+                Block::Prose { .. } | Block::Tools(_) => (false, true),
                 _ => (false, false),
             };
             if self.thinking_open {
@@ -82,7 +89,7 @@ impl Agent {
             if kind_gaps.0 {
                 self.tr.commit(vec![Line::new()]);
             }
-            self.tr.commit(blocks::commit_lines(&c, w, home.as_deref()));
+            self.tr.commit(blocks::entry_lines(e, w, home.as_deref()));
             if kind_gaps.1 {
                 self.tr.commit(vec![Line::new()]);
             }
@@ -106,8 +113,9 @@ impl Agent {
         self.lay_out(w);
     }
 
-    pub(super) fn commit(&mut self, c: Commit, w: usize) {
-        self.view.commit(c);
+    /// Adds a block that is final at once.
+    pub(super) fn push_block(&mut self, b: Block, w: usize) {
+        self.view.push_block(b);
         self.lay_out(w);
     }
 
@@ -118,7 +126,8 @@ impl Agent {
         let mut pty_cursor = None;
         let mut out: Vec<Line> = Vec::new();
         out.extend(self.tr.live_lines(&v.stream, w, spin));
-        for t in &v.tools {
+        let calls = v.open_calls();
+        for (_, t) in calls.iter().filter(|(_, c)| c.state == CallState::Running) {
             if let Some(p) = v.pty.as_ref().filter(|p| p.id == t.id) {
                 let screen = p.screen();
                 let rows = screen.text_rows();
@@ -128,14 +137,10 @@ impl Agent {
                 out.extend(lines);
                 continue;
             }
-            let mut tail: Vec<String> = t.tail.iter().cloned().collect();
-            if !t.partial.is_empty() {
-                tail.push(t.partial.clone());
-            }
-            let tail = &tail[tail.len().saturating_sub(TAIL_MAX)..];
-            out.extend(blocks::tool_live(&t.name, &t.args, tail, spin, t.started.elapsed().as_secs(), w));
+            let tail = t.live.tail(TAIL_MAX);
+            out.extend(blocks::tool_live(&t.name, &t.args, &tail, spin, t.started.elapsed().as_secs(), w));
         }
-        for c in &v.calls {
+        for (_, c) in calls.iter().filter(|(_, c)| c.state == CallState::Streaming) {
             out.extend(blocks::tool_streaming(&c.name, &c.args, spin, w));
         }
         for j in v.jobs.iter().filter(|j| j.state == SubagentState::Running) {
@@ -267,7 +272,7 @@ impl App {
     /// Shows a finished subagent's row with what its session cost (`None` when that is unknown).
     fn commit_subagent(&mut self, row: SubagentStatus, cost: Option<f64>) {
         let w = self.width();
-        self.agent.commit(Commit::Block(Block::Job(JobBlock::row(&row, SystemTime::now(), cost))), w);
+        self.agent.push_block(Block::Job(JobBlock::row(&row, SystemTime::now(), cost)), w);
     }
 
     fn apply(&mut self, effect: Effect) {

@@ -1,7 +1,7 @@
 //! Laying blocks out as rows of neutral spans at a width: user prompts, tool headers and framed
 //! tool cards, thinking, job rows. The cut-offs (`… n more lines`) and summaries live here.
 use super::parts::{Fact, end_quotes, run_time, skill_call, summary, tilde, timeout_part, todo_counts, todo_mark};
-use super::{AskQ, Block, Commit, DiffKind, JobBlock, NoticeTone, Tone, ToolBlock};
+use super::{AskQ, Block, DiffKind, Entry, JobBlock, NoticeTone, Tone, ToolBlock};
 use crate::layout::LayoutCx;
 use crate::style::{Attrs, Line, Role, Span, fill, line_width, truncate, wrap};
 use crate::text::diffview;
@@ -56,19 +56,17 @@ impl Block {
             Block::Notice { text, tone } => notice(text, *tone),
             Block::Tool(t) => tool(std::slice::from_ref(t), cx),
             Block::Tools(t) => tool(t, cx),
+            Block::Call(c) => tool(&[c.live_block()], cx),
             Block::Job(j) => job(j, cx),
             Block::Terminal { .. } => Vec::new(),
         }
     }
 }
 
-impl Commit {
+impl Entry {
+    /// The rows of the entry, folded or expanded as it is.
     pub fn layout(&self, cx: &LayoutCx) -> Vec<Line> {
-        match self {
-            Commit::Block(b) => b.layout(cx),
-            Commit::Tool { blocks, expanded } => tool(blocks, &(*cx).expanded(*expanded)),
-            Commit::Job { block, expanded } => job(block, &(*cx).expanded(*expanded)),
-        }
+        self.block.layout(&(*cx).expanded(self.fold.expanded()))
     }
 }
 

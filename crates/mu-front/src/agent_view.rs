@@ -4,7 +4,10 @@
 //! bell) comes back as an `Effect`.
 
 use crate::bell::WokenBell;
-use crate::block::{Block, BlockId, Commit, Entry, Fold, JobBlock, NoticeTone, Origin, State, ToolBlock};
+pub use crate::block::TAIL_MAX;
+use crate::block::{
+    Block, BlockId, Call, CallState, Entry, Fold, JobBlock, Key, LiveOutput, NoticeTone, Origin, State, ToolBlock,
+};
 use crate::partial_json::Partial;
 use crate::recent::{note_mentioned, note_recent};
 use crate::stream::{Kind, Stream};
@@ -24,33 +27,17 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 use tokio::sync::oneshot;
 
-/// Most lines of a running tool's output shown under its header.
-pub const TAIL_MAX: usize = 10;
-
 /// Bash commands kept for `/copy`.
 const BASH_CMDS_MAX: usize = 50;
 
 /// A retry wait at least this long counts down in the viewport; a shorter one only gets the notice.
 const RETRY_COUNTDOWN_FROM: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub struct RunningTool {
-    pub id: String,
-    pub name: String,
-    pub args: Value,
-    pub started: Instant,
-    /// The last complete lines of output.
-    pub tail: VecDeque<String>,
-    /// Output after the last newline.
-    pub partial: String,
-}
-
-pub struct StreamingCall {
-    pub id: String,
-    pub name: String,
-    pub json: Partial,
-    pub args: Value,
-    /// New bytes arrived since `args` was last computed.
-    pub stale: bool,
+/// The arguments of a streaming call as they arrive.
+struct StreamingArgs {
+    json: Partial,
+    /// New bytes arrived since the entry's `args` were last computed.
+    stale: bool,
 }
 
 /// What the reducer leaves for the UI: the parts that need an overlay, the inbox or the bell.
@@ -105,6 +92,8 @@ pub enum Change {
     Opened(BlockId),
     Changed(BlockId),
     Closed(BlockId),
+    /// An open entry went without closing (a call the turn left behind, or a retried attempt's).
+    Removed(BlockId),
     /// The view started afresh: every entry is gone.
     Reset,
     /// The request queue changed.
@@ -132,15 +121,13 @@ impl SpendRead {
 pub struct AgentView {
     /// The streamed conversation's open text and thinking, and the smooth reveal.
     pub stream: Stream,
-    /// Blocks committed since the UI last took them, in order.
-    pub commits: Vec<Commit>,
-    /// Every block committed since the view began, closed ones included.
+    /// Every block since the view began, closed ones included, oldest first (ids rise).
     entries: Vec<Entry>,
     next_id: u64,
     changes: Vec<Change>,
-    pub tools: Vec<RunningTool>,
-    /// Tool calls whose arguments are still streaming or that are not yet executing.
-    pub calls: Vec<StreamingCall>,
+    /// The open call entry of each call id, and the arguments of those still streaming.
+    open_calls: HashMap<String, BlockId>,
+    streaming: HashMap<String, StreamingArgs>,
     /// Latest background-job snapshot, and finished jobs already printed to the transcript.
     pub jobs: Vec<SubagentStatus>,
     /// The host's read of the subagents' session files for the status line's cost.
@@ -199,12 +186,11 @@ impl AgentView {
     pub fn new(show_thinking: bool, smooth: bool) -> Self {
         Self {
             stream: Stream::new(show_thinking, smooth),
-            commits: Vec::new(),
             entries: Vec::new(),
             next_id: 0,
             changes: Vec::new(),
-            tools: Vec::new(),
-            calls: Vec::new(),
+            open_calls: HashMap::new(),
+            streaming: HashMap::new(),
             jobs: Vec::new(),
             spend: SpendRead::default(),
             subagent_cost: 0.0,
@@ -252,32 +238,103 @@ impl AgentView {
         self.running
             || self.compacting
             || self.stream.thinking_active()
-            || !self.tools.is_empty()
-            || !self.calls.is_empty()
+            || !self.open_calls.is_empty()
             || self.jobs.iter().any(|j| j.state == SubagentState::Running)
     }
 
     /// Recomputes the arguments of streaming calls that got new bytes; at most once per frame,
     /// since deltas arrive far more often than frames are drawn.
     pub fn refresh_call_args(&mut self) {
-        for c in &mut self.calls {
-            if c.stale {
-                if let Some(v) = c.json.value() {
+        let stale: Vec<String> = self.streaming.iter().filter(|(_, s)| s.stale).map(|(id, _)| id.clone()).collect();
+        for id in stale {
+            let Some(s) = self.streaming.get_mut(&id) else { continue };
+            s.stale = false;
+            let value = s.json.value();
+            if let (Some(v), Some(i)) = (value, self.open_call(&id)) {
+                if let Block::Call(c) = &mut self.entries[i].block {
                     c.args = v;
                 }
-                c.stale = false;
+                self.touch(i);
             }
         }
     }
 
-    /// The blocks committed since the last call.
-    pub fn take_commits(&mut self) -> Vec<Commit> {
-        std::mem::take(&mut self.commits)
+    /// The open call entries, oldest first.
+    pub fn open_calls(&self) -> Vec<(&Entry, &Call)> {
+        let mut ids: Vec<BlockId> = self.open_calls.values().copied().collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|id| self.entry(id))
+            .filter_map(|e| match &e.block {
+                Block::Call(c) => Some((e, c)),
+                _ => None,
+            })
+            .collect()
     }
 
-    pub fn commit(&mut self, c: Commit) {
-        self.retain(&c);
-        self.commits.push(c);
+    fn index_of(&self, id: BlockId) -> Option<usize> {
+        self.entries.binary_search_by_key(&id, |e| e.id).ok()
+    }
+
+    /// The entry of an open call.
+    fn open_call(&self, call: &str) -> Option<usize> {
+        self.index_of(*self.open_calls.get(call)?)
+    }
+
+    /// The entry with this id.
+    pub fn entry(&self, id: BlockId) -> Option<&Entry> {
+        self.index_of(id).map(|i| &self.entries[i])
+    }
+
+    /// The content of an entry changed.
+    fn touch(&mut self, i: usize) {
+        let e = &mut self.entries[i];
+        e.generation += 1;
+        let c = Change::Changed(e.id);
+        if self.changes.last() != Some(&c) {
+            self.changes.push(c);
+        }
+    }
+
+    fn next_entry(&mut self, key: Option<Key>, state: State, fold: Fold, block: Block) -> BlockId {
+        let id = BlockId(self.next_id);
+        self.next_id += 1;
+        self.entries.push(Entry { id, origin: Origin::Agent, state, key, fold, block, generation: 0 });
+        self.changes.push(Change::Opened(id));
+        id
+    }
+
+    /// Adds a block that is final at once.
+    pub fn push_block(&mut self, block: Block) -> BlockId {
+        self.push_folded(block, Fold::Folded)
+    }
+
+    fn push_folded(&mut self, block: Block, fold: Fold) -> BlockId {
+        let id = self.next_entry(None, State::Closed, fold, block);
+        self.changes.push(Change::Closed(id));
+        id
+    }
+
+    fn remove_open_call(&mut self, call: &str) {
+        self.streaming.remove(call);
+        if let Some(id) = self.open_calls.remove(call)
+            && let Some(i) = self.index_of(id)
+        {
+            self.entries.remove(i);
+            self.changes.push(Change::Removed(id));
+        }
+    }
+
+    fn remove_open_calls(&mut self, only_streaming: bool) {
+        let ids: Vec<String> = self
+            .open_calls()
+            .into_iter()
+            .filter(|(_, c)| !only_streaming || c.state == CallState::Streaming)
+            .map(|(_, c)| c.id.clone())
+            .collect();
+        for id in ids {
+            self.remove_open_call(&id);
+        }
     }
 
     /// The retained blocks, oldest first.
@@ -290,40 +347,18 @@ impl AgentView {
         std::mem::take(&mut self.changes)
     }
 
-    /// Keeps what a commit holds as a closed entry. Spacing is not an entry.
-    fn retain(&mut self, c: &Commit) {
-        let (block, fold) = match c {
-            Commit::Block(b) => (b.clone(), Fold::Folded),
-            Commit::Tool { blocks, expanded } => (Block::Tools(blocks.clone()), Fold::from(*expanded)),
-            Commit::Job { block, expanded } => (Block::Job(block.clone()), Fold::from(*expanded)),
-        };
-        let id = BlockId(self.next_id);
-        self.next_id += 1;
-        self.entries.push(Entry {
-            id,
-            origin: Origin::Agent,
-            state: State::Closed,
-            key: None,
-            fold,
-            block,
-            generation: 0,
-        });
-        self.changes.push(Change::Opened(id));
-        self.changes.push(Change::Closed(id));
-    }
-
     fn notice(&mut self, text: &str) {
-        self.commit(Commit::Block(Block::Notice { text: text.to_string(), tone: NoticeTone::Info }));
+        self.push_block(Block::Notice { text: text.to_string(), tone: NoticeTone::Info });
     }
 
     fn error(&mut self, text: &str) {
-        self.commit(Commit::Block(Block::Notice { text: text.to_string(), tone: NoticeTone::Error }));
+        self.push_block(Block::Notice { text: text.to_string(), tone: NoticeTone::Error });
     }
 
     /// Moves what the stream committed into `commits`.
     fn drain(&mut self) {
         for b in self.stream.take() {
-            self.commit(Commit::Block(b));
+            self.push_block(b);
         }
     }
 
@@ -430,7 +465,7 @@ impl AgentView {
             }
             AgentEvent::Woken => self.bell.on_woken(),
             AgentEvent::UserPrompt(text) => {
-                self.commit(Commit::Block(Block::UserPrompt { text }));
+                self.push_block(Block::UserPrompt { text });
             }
             AgentEvent::Text(s) => {
                 self.reply_text.push_str(&s);
@@ -443,12 +478,13 @@ impl AgentView {
             }
             AgentEvent::ToolCallStart { id, name } => {
                 self.finish_thinking();
-                self.calls.push(StreamingCall { id, name, json: Default::default(), args: json!({}), stale: false });
+                self.open_call_entry(id.clone(), name, json!({}), CallState::Streaming);
+                self.streaming.insert(id, StreamingArgs { json: Default::default(), stale: false });
             }
             AgentEvent::ToolCallDelta { id, json } => {
-                if let Some(c) = self.calls.iter_mut().find(|c| c.id == id) {
-                    c.json.push(&json);
-                    c.stale = true;
+                if let Some(s) = self.streaming.get_mut(&id) {
+                    s.json.push(&json);
+                    s.stale = true;
                 }
             }
             AgentEvent::BlockEnd => {
@@ -458,21 +494,28 @@ impl AgentView {
                 self.drain();
             }
             AgentEvent::ToolStart { id, name, args } => {
-                self.calls.retain(|c| c.id != id);
+                self.streaming.remove(&id);
                 self.finish_thinking();
                 if name == "bash"
                     && let Some(c) = args["command"].as_str()
                 {
                     push_capped(&mut self.bash_cmds, c.to_string());
                 }
-                self.tools.push(RunningTool {
-                    id,
-                    name,
-                    args,
-                    started: Instant::now(),
-                    tail: VecDeque::new(),
-                    partial: String::new(),
-                });
+                match self.open_call(&id) {
+                    // The streamed call starts executing in place.
+                    Some(i) => {
+                        if let Block::Call(c) = &mut self.entries[i].block {
+                            c.name = name;
+                            c.args = args;
+                            c.state = CallState::Running;
+                            c.started = Instant::now();
+                        }
+                        self.touch(i);
+                    }
+                    None => {
+                        self.open_call_entry(id, name, args, CallState::Running);
+                    }
+                }
             }
             AgentEvent::PtyOpen { id, input, reply } => {
                 // A pty is already open: dropping `reply` makes the tool fall back.
@@ -493,33 +536,29 @@ impl AgentView {
             AgentEvent::ToolOutput { id, chunk } => {
                 if let Some(p) = self.pty.as_mut().filter(|p| p.id == id) {
                     p.feed(&chunk);
-                } else if let Some(t) = self.tools.iter_mut().find(|t| t.id == id) {
-                    t.partial.push_str(&chunk);
-                    while let Some(i) = t.partial.find('\n') {
-                        let line: String = t.partial.drain(..=i).collect();
-                        t.tail.push_back(line.trim_end_matches(['\n', '\r']).to_string());
-                        if t.tail.len() > TAIL_MAX {
-                            t.tail.pop_front();
-                        }
+                } else if let Some(i) = self.open_call(&id) {
+                    if let Block::Call(c) = &mut self.entries[i].block {
+                        c.live.push(&chunk);
                     }
+                    self.touch(i);
                 }
             }
             AgentEvent::ToolEnd { id, name, output } => {
                 if self.pty.as_ref().is_some_and(|p| p.id == id) {
                     self.pty = None;
                 }
-                let args = self
-                    .tools
-                    .iter()
-                    .position(|t| t.id == id)
-                    .map(|i| self.tools.remove(i).args)
-                    .unwrap_or(Value::Null);
-                self.commit_tool_result(&name, &args, &output);
+                self.streaming.remove(&id);
+                let open = self.open_calls.remove(&id).and_then(|b| self.index_of(b));
+                let args = match open.map(|i| &self.entries[i].block) {
+                    Some(Block::Call(c)) => c.args.clone(),
+                    _ => Value::Null,
+                };
+                self.finish_tool_result(open, &name, &args, &output);
             }
             AgentEvent::Retry { attempt, max_attempts, delay, reason } => {
                 self.reply_text.clear();
                 self.stream.reset_stream();
-                self.calls.clear();
+                self.remove_open_calls(true);
                 let msg = format!("↻ {}", mu_base::events::retry_notice(attempt, max_attempts, delay, &reason));
                 self.notice(&msg);
                 self.retry_wait =
@@ -544,18 +583,17 @@ impl AgentView {
                             fx.push(Effect::SubagentCost(r.clone()));
                             continue;
                         }
-                        let commit = match r.kind {
+                        match r.kind {
                             // A bash job's result is its output, run time and end, like a foreground run's.
                             JobKind::Bash => {
                                 let out = self.job_out.get(&r.name).map(String::as_str);
-                                Commit::Job {
-                                    block: JobBlock::bash_result(r, out, SystemTime::now()),
-                                    expanded: self.default_fold.expanded(),
-                                }
+                                let block = Block::Job(JobBlock::bash_result(r, out, SystemTime::now()));
+                                self.push_folded(block, self.default_fold);
                             }
-                            JobKind::Subagent => Commit::Block(Block::Job(JobBlock::row(r, SystemTime::now(), None))),
-                        };
-                        self.commit(commit);
+                            JobKind::Subagent => {
+                                self.push_block(Block::Job(JobBlock::row(r, SystemTime::now(), None)));
+                            }
+                        }
                     }
                 }
                 self.job_out.retain(|id, _| v.iter().any(|j| &j.name == id));
@@ -601,10 +639,9 @@ impl AgentView {
                 note_mentioned(&mut self.recent_files, &self.reply_text);
                 self.reply_text.clear();
                 self.pty = None;
-                self.calls.clear();
                 self.stream.end_turn();
                 self.drain();
-                self.tools.clear();
+                self.remove_open_calls(false);
                 self.compacting = false;
                 self.retry_wait = None;
                 self.running = false;
@@ -663,12 +700,32 @@ impl AgentView {
         }
     }
 
-    fn commit_tool_result(&mut self, name: &str, args: &Value, output: &ToolOutput) {
+    fn open_call_entry(&mut self, id: String, name: String, args: Value, state: CallState) {
+        let call = Call { id: id.clone(), name, args, state, started: Instant::now(), live: LiveOutput::default() };
+        let block_id = self.next_entry(Some(Key::Call(id.clone())), State::Open, Fold::Folded, Block::Call(call));
+        self.open_calls.insert(id, block_id);
+    }
+
+    /// The call ended: its entry (or a new one) becomes the result and closes.
+    fn finish_tool_result(&mut self, open: Option<usize>, name: &str, args: &Value, output: &ToolOutput) {
         if let Some(mu_base::tool::ToolMeta::File(f)) = &output.meta {
             note_recent(&mut self.recent_files, &f.path);
         }
-        let expanded = self.default_fold.expanded();
-        self.commit(Commit::Tool { blocks: ToolBlock::result(name, args, output), expanded });
+        let block = Block::Tools(ToolBlock::result(name, args, output));
+        let fold = self.default_fold;
+        match open {
+            Some(i) => {
+                let e = &mut self.entries[i];
+                e.block = block;
+                e.state = State::Closed;
+                e.fold = fold;
+                e.generation += 1;
+                self.changes.push(Change::Closed(e.id));
+            }
+            None => {
+                self.push_folded(block, fold);
+            }
+        }
     }
 }
 
@@ -695,11 +752,17 @@ mod tests {
         AgentView::new(true, false)
     }
 
-    /// What is committed so far, laid out at 80 columns.
+    /// What is closed so far, laid out at 80 columns.
     fn pending(v: &AgentView) -> String {
         static SYNTAX: LazyLock<Syntax> = LazyLock::new(Syntax::new);
         let cx = LayoutCx::new(80, &SYNTAX);
-        v.commits.iter().flat_map(|c| c.layout(&cx)).map(|l| line_text(&l)).collect::<Vec<_>>().join("\n")
+        let closed = v.entries().iter().filter(|e| e.state == State::Closed);
+        closed.flat_map(|e| e.layout(&cx)).map(|l| line_text(&l)).collect::<Vec<_>>().join("\n")
+    }
+
+    /// How many entries are closed.
+    fn closed(v: &AgentView) -> usize {
+        v.entries().iter().filter(|e| e.state == State::Closed).count()
     }
 
     fn job(name: &str, state: SubagentState, kind: JobKind) -> SubagentStatus {
@@ -736,8 +799,8 @@ mod tests {
         let ids: Vec<u64> = v.entries().iter().map(|e| e.id.0).collect();
         assert_eq!(ids, [0, 1]);
         assert!(v.entries().iter().all(|e| e.state == State::Closed && e.origin == Origin::Agent));
-        v.take_commits();
-        assert_eq!(v.entries().len(), 2, "taking the commits does not drop the entries");
+        v.take_changes();
+        assert_eq!(v.entries().len(), 2, "taking the changes does not drop the entries");
         v.on_event(AgentEvent::Replay(true));
         assert!(v.entries().is_empty());
         v.on_event(AgentEvent::Notice("again".into()));
@@ -754,10 +817,11 @@ mod tests {
         v.take_changes();
         let (a, b) = (v.entries()[0].id, v.entries()[1].id);
         assert_eq!(v.entries()[a.0 as usize].fold, Fold::Folded);
+        let before = v.entries()[0].generation;
         v.set_fold(a, Fold::Expanded);
         assert_eq!(v.take_changes(), [Change::Changed(a)]);
         assert_eq!((v.entries()[0].fold, v.entries()[1].fold), (Fold::Expanded, Fold::Folded));
-        assert_eq!(v.entries()[0].generation, 1);
+        assert_eq!(v.entries()[0].generation, before + 1);
         v.set_fold(a, Fold::Expanded);
         assert!(v.take_changes().is_empty(), "no change, no event");
         v.set_default_fold(Fold::Expanded);
@@ -859,7 +923,7 @@ mod tests {
     fn text_commits_at_complete_blocks_and_ends_cleanly() {
         let mut v = view();
         v.on_event(AgentEvent::Text("first\n\nsecond".into()));
-        assert!(!v.commits.is_empty(), "the first paragraph is complete and committed");
+        assert!(closed(&v) > 0, "the first paragraph is complete and committed");
         assert!(v.stream.live_open(), "the open one is live");
         v.on_event(AgentEvent::BlockEnd);
         assert_eq!(v.replies(), ["first\n\nsecond"]);
@@ -900,11 +964,11 @@ mod tests {
     fn thinking_commits_only_at_line_ends() {
         let mut v = view();
         v.on_event(AgentEvent::Thinking("first\n\n".into()));
-        assert!(v.commits.is_empty(), "one paragraph is not yet stable");
+        assert_eq!(closed(&v), 0, "one paragraph is not yet stable");
         v.on_event(AgentEvent::Thinking("second".into()));
-        assert!(v.commits.is_empty(), "a delta without a line end is not parsed");
+        assert_eq!(closed(&v), 0, "a delta without a line end is not parsed");
         v.on_event(AgentEvent::Thinking("\n".into()));
-        assert!(!v.commits.is_empty(), "the line end makes the first paragraph stable");
+        assert!(closed(&v) > 0, "the line end makes the first paragraph stable");
         v.on_event(AgentEvent::TurnEnd { aborted: false });
         assert!(!v.stream.thinking_active());
     }
@@ -914,14 +978,28 @@ mod tests {
         let mut v = view();
         v.on_event(AgentEvent::ToolStart { id: "t1".into(), name: "bash".into(), args: json!({"command": "ls -l"}) });
         assert_eq!(v.bash_cmds, ["ls -l"]);
-        assert_eq!(v.tools.len(), 1);
+        assert_eq!(v.open_calls().len(), 1);
         v.on_event(AgentEvent::ToolOutput { id: "t1".into(), chunk: "one\ntwo\npart".into() });
-        let t = &v.tools[0];
-        assert_eq!(t.tail.iter().map(String::as_str).collect::<Vec<_>>(), ["one", "two"]);
-        assert_eq!(t.partial, "part");
+        let (_, t) = v.open_calls()[0];
+        assert_eq!(t.live.lines.iter().map(String::as_str).collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(t.live.partial, "part");
+        assert_eq!(t.live.tail(2), ["two", "part"]);
         v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: output("ok") });
-        assert!(v.tools.is_empty());
+        assert!(v.open_calls().is_empty());
         assert!(!pending(&v).is_empty());
+        assert_eq!(v.entries().len(), 1, "the call's entry became its result");
+        assert_eq!(v.entries()[0].state, State::Closed);
+    }
+
+    #[test]
+    fn live_output_is_kept_whole_up_to_the_cap() {
+        let mut v = view();
+        v.on_event(AgentEvent::ToolStart { id: "t1".into(), name: "bash".into(), args: json!({"command": "yes"}) });
+        let chunk: String = (0..crate::block::LIVE_CAP + 50).map(|i| format!("l{i}\n")).collect();
+        v.on_event(AgentEvent::ToolOutput { id: "t1".into(), chunk });
+        let (_, t) = v.open_calls()[0];
+        assert_eq!(t.live.lines.len(), crate::block::LIVE_CAP);
+        assert_eq!(t.live.lines.front().map(String::as_str), Some("l50"), "the oldest lines went");
     }
 
     #[test]
@@ -936,7 +1014,7 @@ mod tests {
         let mut out = output("own output");
         out.meta = Some(ToolMeta::Bash(BashMeta { output_end: "own output".len(), ..Default::default() }));
         v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: out });
-        assert!(v.tools.is_empty());
+        assert!(v.open_calls().is_empty());
         assert!(pending(&v).contains("own output"), "a foreground result is never left to a job card");
     }
 
@@ -979,9 +1057,31 @@ mod tests {
         let mut v = view();
         v.on_event(AgentEvent::ToolCallStart { id: "c1".into(), name: "write".into() });
         v.on_event(AgentEvent::ToolCallDelta { id: "c1".into(), json: "{\"path\"".into() });
-        assert!(v.calls[0].stale);
+        v.refresh_call_args();
+        let (_, c) = v.open_calls()[0];
+        assert_eq!((c.state, c.args["path"].is_null()), (CallState::Streaming, true));
         v.on_event(AgentEvent::ToolStart { id: "c1".into(), name: "write".into(), args: json!({}) });
-        assert!(v.calls.is_empty());
+        let calls = v.open_calls();
+        assert_eq!(calls.len(), 1, "one entry for the call, not a second one");
+        assert_eq!(calls[0].1.state, CallState::Running);
+    }
+
+    #[test]
+    fn a_retry_drops_the_calls_still_streaming() {
+        let mut v = view();
+        v.on_event(AgentEvent::ToolCallStart { id: "c1".into(), name: "write".into() });
+        v.take_changes();
+        v.on_event(AgentEvent::Retry {
+            attempt: 1,
+            max_attempts: 3,
+            delay: Duration::from_secs(1),
+            reason: "x".into(),
+        });
+        assert!(v.open_calls().is_empty());
+        assert!(v.take_changes().contains(&Change::Removed(BlockId(0))));
+        v.on_event(AgentEvent::ToolStart { id: "c2".into(), name: "bash".into(), args: json!({}) });
+        v.on_event(AgentEvent::TurnEnd { aborted: true });
+        assert!(v.open_calls().is_empty(), "a call the turn left behind goes with it");
     }
 
     #[test]
@@ -1022,13 +1122,7 @@ mod tests {
     #[test]
     fn errors_and_retries_are_printed() {
         let mut v = view();
-        v.calls.push(StreamingCall {
-            id: "c".into(),
-            name: "x".into(),
-            json: Default::default(),
-            args: json!({}),
-            stale: false,
-        });
+        v.on_event(AgentEvent::ToolCallStart { id: "c".into(), name: "x".into() });
         v.on_event(AgentEvent::Error("boom".into()));
         assert!(pending(&v).contains("boom"));
         v.on_event(AgentEvent::Retry {
@@ -1038,7 +1132,7 @@ mod tests {
             reason: "timeout".into(),
         });
         assert!(pending(&v).contains("retrying in 4s (timeout) [attempt 2/7]"));
-        assert!(v.calls.is_empty());
+        assert!(v.open_calls().is_empty());
     }
 
     #[test]
@@ -1077,7 +1171,7 @@ mod tests {
         done.session = Some(PathBuf::from("/x/s.jsonl"));
         let fx = v.on_event(AgentEvent::Jobs(vec![done]));
         assert!(matches!(fx.as_slice(), [Effect::SubagentCost(r), Effect::JobsChanged] if r.name == "j1"));
-        assert!(v.commits.is_empty(), "no file is read here; the app commits the row with the cost");
+        assert!(v.entries().is_empty(), "no file is read here; the app commits the row with the cost");
     }
 
     #[test]
@@ -1086,13 +1180,13 @@ mod tests {
         let done = vec![job("j1", SubagentState::Done, JobKind::Subagent)];
         let fx = v.on_event(AgentEvent::Jobs(done.clone()));
         assert!(matches!(fx.as_slice(), [Effect::JobsChanged]));
-        let once = v.commits.len();
+        let once = v.entries().len();
         assert!(once > 0);
         v.on_event(AgentEvent::Jobs(done.clone()));
-        assert_eq!(v.commits.len(), once, "the same finished job is not printed again");
+        assert_eq!(v.entries().len(), once, "the same finished job is not printed again");
         v.on_event(AgentEvent::Jobs(vec![]));
         v.on_event(AgentEvent::Jobs(done));
-        assert_eq!(v.commits.len(), 2 * once, "after an empty snapshot it is printed again");
+        assert_eq!(v.entries().len(), 2 * once, "after an empty snapshot it is printed again");
     }
 
     #[test]
@@ -1104,7 +1198,7 @@ mod tests {
         done.note = Some("exit 0".into());
         v.on_event(AgentEvent::Jobs(vec![job("bg_1", SubagentState::Running, JobKind::Bash)]));
         v.on_event(AgentEvent::JobOutput { id: "bg_1".into(), tail: "Compiling mu\n".into() });
-        assert!(v.commits.is_empty(), "a running job only gets a live row");
+        assert!(v.entries().is_empty(), "a running job only gets a live row");
         v.on_event(AgentEvent::Jobs(vec![done]));
         let printed = pending(&v);
         assert!(printed.contains("$ cargo build"), "{printed}");
@@ -1116,7 +1210,7 @@ mod tests {
     fn a_running_job_is_listed_not_printed() {
         let mut v = view();
         v.on_event(AgentEvent::Jobs(vec![job("j2", SubagentState::Running, JobKind::Subagent)]));
-        assert!(v.commits.is_empty());
+        assert!(v.entries().is_empty());
         assert!(v.busy(), "a running job keeps the screen busy");
     }
 

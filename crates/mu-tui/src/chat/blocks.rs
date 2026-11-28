@@ -10,7 +10,7 @@ use mu_base::config::Cards;
 use mu_base::events::SubagentStatus;
 use mu_base::tool::ToolOutput;
 use mu_front::block::layout::{self, FOCUSED_JOB_HINTS};
-use mu_front::block::{Block, Commit, JobBlock, ToolBlock};
+use mu_front::block::{Block, Entry, JobBlock, ToolBlock};
 use mu_front::layout::LayoutCx;
 use serde_json::Value;
 
@@ -33,8 +33,8 @@ pub fn block_lines(block: &Block, width: usize) -> Vec<Line> {
 }
 
 /// What the reducer committed, laid out at `width` columns; `home` shows a skill's path under `~`.
-pub fn commit_lines(c: &Commit, width: usize, home: Option<&str>) -> Vec<Line> {
-    styled(&c.layout(&cx(width).home(home)))
+pub fn entry_lines(e: &Entry, width: usize, home: Option<&str>) -> Vec<Line> {
+    styled(&e.layout(&cx(width).home(home)))
 }
 
 /// `user` block: see `layout::user_prompt`.
