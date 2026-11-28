@@ -1,49 +1,24 @@
-//! Programs that take the terminal while they run: `$EDITOR`, `mu take` and `mu --attach`. The
-//! terminal is handed over, and the screen is redrawn when the program exits.
+//! Programs that take the terminal while they run: `$EDITOR`, `mu take`, `mu --attach` and a gateway
+//! sign-in. The terminal is handed over, and the screen is redrawn when the program exits; what each
+//! exit means is `mu_front::child`.
 
 use super::ui_msgs::UiMsg;
 use super::*;
-use crate::host::plans::{READ_FILE, ReadFile, WRITE_FILE, WriteFile};
+use crate::host::plans::{READ_FILE, ReadFile};
 use crate::render::Renderer;
 use crate::term::term;
 
 use crate::host::sessions::AttachTarget;
 use mu_common::text::sh_quote as quote;
 use mu_front::attach::bridge;
+use mu_front::child::{Effect as ChildEffect, child_done, reply as child_reply};
 
-/// What to do when a child that owned the terminal exits.
-pub(super) enum ChildThen {
-    /// The external editor was run on the composer text kept in this file.
-    ComposerEdit(PathBuf),
-    /// The editor was run on a private copy of the plan file shown in the review overlay.
-    DocEdit(HostEdit),
-    /// The editor was run on a private copy of a memory file from `/memory`.
-    MemoryEdit(HostEdit),
-    /// `mu take` ran on the terminal for a session picked in the jobs panel.
-    Take,
-    /// `mu --attach` ran on the terminal for a session another host listed.
-    Attach,
-    /// The editor was run on a copy of a host file made by `/open`, in this directory, which goes now.
-    OpenCopy(PathBuf),
-    /// The gateway plugin's sign-in program ran on the terminal, from `/login`.
-    GatewayLogin,
-}
-
-/// A host file being edited on this machine: the copy the editor works on, and the text it had.
-pub(super) struct HostEdit {
-    host: PathBuf,
-    tmp: PathBuf,
-    before: String,
-}
+pub(super) use mu_front::child::{ChildThen, HostEdit, RunChild};
 
 impl App {
     /// Hands the terminal to a child that runs on a blocking thread, so the agent, plugins and
     /// timers keep running. Input reading and drawing pause until `ChildDone` arrives.
-    pub(super) fn start_child(
-        &mut self,
-        then: ChildThen,
-        job: impl FnOnce() -> std::io::Result<std::process::ExitStatus> + Send + 'static,
-    ) {
+    pub(super) fn start_child(&mut self, run: RunChild) {
         if self.screen.child_busy {
             return self.notice("another program already has the terminal");
         }
@@ -53,6 +28,7 @@ impl App {
         let _ = term::suspend();
         self.screen.child_busy = true;
         let tx = self.ui_tx.clone();
+        let (job, then) = run_job(run);
         tokio::task::spawn_local(async move {
             let status = match tokio::task::spawn_blocking(job).await {
                 Ok(r) => r.map_err(|e| e.to_string()),
@@ -67,48 +43,27 @@ impl App {
         self.screen.renderer = Renderer::new();
         self.screen.child_busy = false;
         self.screen.dirty = true;
-        match then {
-            ChildThen::ComposerEdit(path) => {
-                match status {
-                    Ok(s) if s.success() => {
-                        if let Ok(t) = std::fs::read_to_string(&path) {
-                            self.prompt.composer.set_text(t.trim_end_matches('\n'));
-                        }
+        self.run_child_effects(child_done(then, status));
+    }
+
+    fn run_child_effects(&mut self, fx: Vec<ChildEffect>) {
+        for e in fx {
+            match e {
+                ChildEffect::Notice(t) => self.notice(&t),
+                ChildEffect::Error(t) => self.error(&t),
+                ChildEffect::SetComposer(t) => self.prompt.composer.set_text(&t),
+                ChildEffect::OpenSessions => self.open_sessions(),
+                ChildEffect::SetReview(text) => {
+                    if let Some(Overlay::Review { review, .. }) = &mut self.dialogs.shown {
+                        review.set_content(text);
                     }
-                    Ok(_) => {}
-                    Err(e) => self.error(&format!("editor failed: {e}")),
                 }
-                let _ = std::fs::remove_file(&path);
+                ChildEffect::HostCall { name, args, next } => {
+                    self.host_call(name, &args, move |app, r: Result<serde_json::Value, String>| {
+                        app.run_child_effects(child_reply(next, r));
+                    });
+                }
             }
-            ChildThen::Take => {
-                match status {
-                    Ok(s) if s.success() => self.notice("back from mu take"),
-                    Ok(s) => self.error(&format!("mu take exited with {s}")),
-                    Err(e) => self.error(&format!("cannot run mu take: {e}")),
-                }
-                self.open_sessions();
-            }
-            ChildThen::Attach => {
-                match status {
-                    Ok(s) if s.success() => self.notice("back from the attached session"),
-                    Ok(s) => self.error(&format!("mu --attach exited with {s}")),
-                    Err(e) => self.error(&format!("cannot run mu --attach: {e}")),
-                }
-                self.open_sessions();
-            }
-            ChildThen::GatewayLogin => self.finish_gateway_login(status),
-            ChildThen::OpenCopy(dir) => {
-                if let Err(e) = status {
-                    self.error(&format!("editor failed: {e}"));
-                }
-                let _ = std::fs::remove_dir_all(dir);
-            }
-            ChildThen::MemoryEdit(edit) => self.finish_host_edit(edit, status, "memory file", |_, _| {}),
-            ChildThen::DocEdit(edit) => self.finish_host_edit(edit, status, "plan", |app, text| {
-                if let Some(Overlay::Review { review, .. }) = &mut app.dialogs.shown {
-                    review.set_content(text);
-                }
-            }),
         }
     }
 
@@ -138,42 +93,10 @@ impl App {
         });
     }
 
-    fn finish_host_edit(
-        &mut self,
-        edit: HostEdit,
-        status: Result<std::process::ExitStatus, String>,
-        what: &'static str,
-        done: fn(&mut App, String),
-    ) {
-        let HostEdit { host, tmp, before } = edit;
-        let text = std::fs::read_to_string(&tmp);
-        let _ = std::fs::remove_file(&tmp);
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(_) => return,
-            Err(e) => return self.error(&format!("editor failed: {e}")),
-        }
-        let text = match text {
-            Ok(t) => t,
-            Err(e) => return self.error(&format!("cannot read {what}: {e}")),
-        };
-        if text == before {
-            return;
-        }
-        let args = WriteFile { path: host, text: text.clone() };
-        self.host_call(WRITE_FILE, &args, move |app, r: Result<(), String>| match r {
-            Ok(()) => done(app, text),
-            Err(e) => app.error(&format!("cannot write {what}: {e}")),
-        });
-    }
-
     /// Runs `$VISUAL`/`$EDITOR` on `path` with the terminal handed over.
     pub(super) fn run_editor(&mut self, path: &std::path::Path, then: ChildThen) {
         let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
-        let path = path.to_path_buf();
-        self.start_child(then, move || {
-            std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path).status()
-        });
+        self.start_child(RunChild::editor(&editor, path, then));
     }
 
     pub(super) fn edit_external(&mut self) {
@@ -193,16 +116,7 @@ impl App {
         if self.host.is_remote() {
             return self.take_remote(path, exe);
         }
-        self.start_child(ChildThen::Take, move || {
-            extern "C" fn noop(_: libc::c_int) {}
-            // Ctrl-C reaches `mu take`, not this mu.
-            // SAFETY: installs a no-op handler; restored to the default below.
-            unsafe { libc::signal(libc::SIGINT, noop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
-            let status = std::process::Command::new(exe).arg("take").arg(&path).status();
-            // SAFETY: back to the default disposition.
-            unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
-            status
-        });
+        self.start_child(RunChild::take(&exe, &path));
     }
 
     /// Hands the terminal to `mu --attach COMMAND`, then comes back to the Sessions tab.
@@ -211,7 +125,7 @@ impl App {
             Ok(e) => e,
             Err(e) => return self.error(&format!("cannot locate mu: {e}")),
         };
-        self.start_child(ChildThen::Attach, move || run_attach(&exe, &target));
+        self.start_child(RunChild::attach(&exe, &target, ChildThen::Attach));
     }
 
     /// Takes over a `-p` run beside a remote host. The agent stops the run and starts an agent on its session;
@@ -249,29 +163,45 @@ impl App {
                 let command =
                     format!("{} attach --socket {}", quote(&exe.to_string_lossy()), quote(&sock.to_string_lossy()));
                 let target = AttachTarget { command, helper: None, state_key: None };
-                app.start_child(ChildThen::Take, move || run_attach(&exe, &target));
+                app.start_child(RunChild::attach(&exe, &target, ChildThen::Take));
             },
         );
     }
 }
 
-/// `mu --attach COMMAND` on the terminal, with Ctrl-C going to it and not to this mu. The target's helper
-/// becomes `MU_ATTACH_HELPER` and its state key `--state-key`.
-fn run_attach(exe: &std::path::Path, target: &AttachTarget) -> std::io::Result<std::process::ExitStatus> {
+type Job = Box<dyn FnOnce() -> std::io::Result<std::process::ExitStatus> + Send>;
+
+/// The blocking job that runs the program, and what is left of `run` for when it exits.
+pub(super) fn run_job(run: RunChild) -> (Job, ChildThen) {
+    let RunChild { argv, env, cwd, then } = run;
+    let ctrl_c = then.ctrl_c_to_child();
+    let no_program = then.no_program();
+    let job = move || {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(std::io::Error::other(no_program));
+        };
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).envs(env.iter().cloned());
+        if let Some(cwd) = &cwd {
+            cmd.current_dir(cwd);
+        }
+        run_program(cmd, ctrl_c)
+    };
+    (Box::new(job), then)
+}
+
+/// Runs `cmd` on the terminal; with `ctrl_c_to_child`, Ctrl-C reaches it and not this mu.
+fn run_program(mut cmd: std::process::Command, ctrl_c_to_child: bool) -> std::io::Result<std::process::ExitStatus> {
     extern "C" fn noop(_: libc::c_int) {}
-    // SAFETY: installs a no-op handler; restored to the default below.
-    unsafe { libc::signal(libc::SIGINT, noop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--attach").arg(&target.command);
-    if let Some(key) = &target.state_key {
-        cmd.arg("--state-key").arg(key);
-    }
-    if let Some(helper) = &target.helper {
-        cmd.env("MU_ATTACH_HELPER", helper);
+    if ctrl_c_to_child {
+        // SAFETY: installs a no-op handler; restored to the default below.
+        unsafe { libc::signal(libc::SIGINT, noop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
     }
     let status = cmd.status();
-    // SAFETY: back to the default disposition.
-    unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+    if ctrl_c_to_child {
+        // SAFETY: back to the default disposition.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+    }
     status
 }
 
@@ -359,6 +289,7 @@ mod remote_program_tests {
 mod host_edit_tests {
     use super::*;
     use crate::app::keys::tests::{in_local, test_app_with_commands, transcript_text};
+    use crate::host::plans::{WRITE_FILE, WriteFile};
     use crate::host::{Deferred, local::LocalHost};
     use std::os::unix::process::ExitStatusExt;
     use std::time::Duration;
@@ -454,8 +385,8 @@ mod host_edit_tests {
     #[test]
     fn a_successful_edit_is_written_back_and_other_outcomes_are_not() {
         let (dir, file) = scratch("before");
-        let run = |code: i32, text: &'static str, wait_for: &'static str| {
-            let file = file.clone();
+        let run = |code: i32, text: &'static str, written: &'static str| {
+            let (file, watched) = (file.clone(), file.clone());
             both_hosts(
                 move |app| {
                     app.host.hand_out(&file);
@@ -463,20 +394,20 @@ mod host_edit_tests {
                     let tmp = private_temp_file(text).unwrap();
                     let status = std::process::ExitStatus::from_raw(code << 8);
                     let edit = HostEdit { host: file.clone(), tmp: tmp.clone(), before: "before".into() };
-                    app.finish_host_edit(edit, Ok(status), "plan", |app, t| app.notice(&format!("saved {t}")));
+                    app.on_child_done(ChildThen::MemoryEdit(edit), Ok(status));
                     assert!(!tmp.exists(), "the temp copy is removed");
                 },
-                move |app| transcript_text(app).contains(wait_for),
+                move |_| std::fs::read_to_string(&watched).unwrap() == written,
             )
         };
-        let (now, later) = run(0, "after", "saved after");
+        let (now, later) = run(0, "after", "after");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
         assert_eq!(now, later);
-        let (now, later) = run(1, "failed", "");
+        let (now, later) = run(1, "failed", "before");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "before", "a failed editor writes nothing");
-        assert!(!now.contains("saved") && now == later);
-        let (now, _) = run(0, "before", "");
-        assert!(!now.contains("saved"), "an unchanged text is not written back");
+        assert_eq!(now, later);
+        run(0, "before", "before");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before", "an unchanged text is not written back");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

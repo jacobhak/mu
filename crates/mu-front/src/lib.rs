@@ -8,6 +8,7 @@ pub mod ask;
 pub mod attach;
 pub mod bell;
 pub mod block;
+pub mod child;
 pub mod commands;
 pub mod composer;
 pub mod dialogs;
