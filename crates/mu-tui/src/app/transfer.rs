@@ -132,16 +132,7 @@ pub(super) async fn run_helper(
     }
 }
 
-/// `path:12` and `path:12-30` name a line range; the file is what comes before.
-pub(super) fn strip_line_suffix(arg: &str) -> &str {
-    let Some((file, tail)) = arg.rsplit_once(':') else { return arg };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let range = match tail.split_once('-') {
-        Some((a, b)) => digits(a) && digits(b),
-        None => digits(tail),
-    };
-    if range && !file.is_empty() { file } else { arg }
-}
+pub(super) use mu_front::recent::strip_line_suffix;
 
 /// A path the user typed: `~` is `home`, `local://x` is under the session's local directory, and a
 /// relative path is under `cwd`.
@@ -479,15 +470,6 @@ mod tests {
         assert_eq!(r("/etc/hosts").unwrap(), Path::new("/etc/hosts"));
         assert_eq!(r("local://uploads/a").unwrap(), Path::new("/s/local/uploads/a"));
         assert!(resolve_path("local://a", home, cwd, None).is_err());
-    }
-
-    #[test]
-    fn a_line_suffix_is_not_part_of_the_path() {
-        assert_eq!(strip_line_suffix("src/main.rs:12"), "src/main.rs");
-        assert_eq!(strip_line_suffix("src/main.rs:12-30"), "src/main.rs");
-        assert_eq!(strip_line_suffix("src/main.rs"), "src/main.rs");
-        assert_eq!(strip_line_suffix("a:b"), "a:b");
-        assert_eq!(strip_line_suffix(":12"), ":12");
     }
 
     #[test]

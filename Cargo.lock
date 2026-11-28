@@ -4468,6 +4468,7 @@ version = "0.1.0"
 dependencies = [
  "mu-base",
  "mu-common",
+ "serde_json",
 ]
 
 [[package]]
@@ -4635,6 +4636,7 @@ dependencies = [
  "libc",
  "mu-base",
  "mu-common",
+ "mu-front",
  "mu-provider",
  "mu-session",
  "mu-testutil",

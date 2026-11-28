@@ -1,4 +1,4 @@
-pub(crate) mod bell;
+pub(crate) use mu_front::bell;
 pub(crate) mod clipboard;
 pub(crate) mod input;
 pub(crate) mod probe;

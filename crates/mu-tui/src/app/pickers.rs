@@ -22,16 +22,7 @@ use mu_session::session::list::SessionInfo;
 use mu_session::session::owner::Owner;
 use tokio::sync::oneshot;
 
-/// How long ago `t` was, in words for the session picker.
-pub(super) fn ago(t: std::time::SystemTime) -> String {
-    let s = t.elapsed().map_or(0, |d| d.as_secs());
-    match s {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", s / 60),
-        3600..=86399 => format!("{}h ago", s / 3600),
-        _ => format!("{}d ago", s / 86400),
-    }
-}
+pub(super) use mu_front::time::ago;
 
 /// The picker's rows for the host's model list: the label and what is said beside it, and the ids.
 fn model_items(rows: Vec<ModelRow>) -> (Vec<Item>, Vec<String>) {
