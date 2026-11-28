@@ -9,6 +9,7 @@
 use super::*;
 use crate::custom::panel::{self, Action, Answer, Fetch, Probe, Saved, Step};
 use crate::host::custom::{CUSTOM_ENV, CUSTOM_FETCH, CUSTOM_GET, CUSTOM_OPEN, CUSTOM_SAVE, Edit, Open, Outcome};
+use crate::keymap::BindExt as _;
 use crate::widgets::overlay::PanelPick;
 use crossterm::event::KeyEvent;
 use mu_common::secret::Secret;

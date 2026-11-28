@@ -342,7 +342,7 @@ impl Editor {
     /// Applies an editing key (the `editor` binds). A newline is made only when `multiline`; the
     /// submit key is never handled here, the caller submits on it. A plain character is typed.
     pub fn key(&mut self, key: KeyEvent, multiline: bool) -> Edit {
-        use crate::keymap as k;
+        use crate::keymap::{self as k, BindExt as _};
         if multiline && k::NEWLINE.hit(&key) {
             return self.ed(Self::newline);
         }

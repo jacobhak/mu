@@ -5,7 +5,7 @@
 use super::*;
 use crate::host::chatgpt::{self as host, Done, Flow, Gone, Notice, Paste, Revoke, Saved, Url};
 use crate::host::keys::ChatgptLabel;
-use crate::keymap;
+use crate::keymap::{self, BindExt as _};
 use crate::widgets::overlay::{KeyOption, LoginTarget};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};

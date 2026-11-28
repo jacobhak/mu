@@ -1,4 +1,4 @@
-use crate::keymap;
+use crate::keymap::{self, BindExt as _};
 use crate::status::format_number;
 use crate::text::accent;
 use crate::text::line::{self, Line, dim, span, styled};

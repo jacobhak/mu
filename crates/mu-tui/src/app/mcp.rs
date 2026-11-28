@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::host::mcp::{self as hmcp, Applied, McpServers, Reconnected, ServerRow};
+use crate::keymap::BindExt as _;
 use crate::mcp::mcp_cmd::{self, Draft, McpCmd};
 use crate::mcp::mcp_wizard::{Answer, Step, Wizard};
 use crate::widgets::overlay::{McpAction, McpPick, McpRow, Overlay};

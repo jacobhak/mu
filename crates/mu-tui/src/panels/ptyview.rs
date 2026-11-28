@@ -1,4 +1,5 @@
 //! Embedded terminal screen for a bash call running on a pty.
+use crate::keymap::BindExt as _;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mu_base::events::PtyInput;
 use std::num::NonZeroU16;

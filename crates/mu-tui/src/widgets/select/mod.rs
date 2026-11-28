@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use crate::keymap;
+use crate::keymap::{self, BindExt as _};
 use crate::widgets::editor::{self, Editor};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mu_base::events::PreviewKind;

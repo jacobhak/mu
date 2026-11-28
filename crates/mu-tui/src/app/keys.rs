@@ -7,7 +7,7 @@ use super::*;
 use crate::chat::composer::Action;
 use crate::host::gateway_login::LoginRow;
 use crate::host::keys::{KeyFacts, KeyInfo, LogoutList, TargetKind};
-use crate::keymap;
+use crate::keymap::{self, BindExt as _};
 use crate::term::clipboard;
 use crate::widgets::overlay::{KeyOption, LoginTarget};
 use crate::widgets::picker::Picker;

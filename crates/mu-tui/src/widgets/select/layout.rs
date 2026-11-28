@@ -2,6 +2,7 @@
 
 use super::preview::{INDENT, PREVIEW_MAX_LINES, indented, preview_box};
 use super::{Mode, Row, Select};
+use crate::keymap::BindExt as _;
 use crate::text::accent;
 use crate::text::line::{self, Line, bold, dim, span};
 use crate::text::markdown::{chars_to_line, chs, wrap_chs};

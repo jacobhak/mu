@@ -1,6 +1,6 @@
 //! Customizable key bindings. Every key the UI reacts to is a [`Bind`]: a context, an action name
 //! and default chords. `[keys.<context>]` in config.toml replaces an action's chords (see
-//! docs/keys.md). Code asks `BIND.hit(&key)`; it never matches a `KeyCode` for a bound action.
+//! docs/keys.md). Code asks `keymap.hit(&BIND, &key)`; it never matches a `KeyCode` for a bound action.
 //!
 //! A context is a screen or widget (`chat`, `editor`, `jobs`, ...); each lives in its own file
 //! and declares its binds with [`binds!`]. Binds in different contexts may share a chord, since
@@ -8,10 +8,10 @@
 //! so a rebinding that makes two of them collide is warned about.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, OnceLock};
 
-use crossterm::event::{KeyEvent, KeyModifiers};
 use mu_base::config::MuKeys;
+
+use crate::keys::Key;
 
 /// One bindable action. Declared with [`binds!`], never built by hand.
 pub struct Bind {
@@ -51,81 +51,67 @@ pub use reply::*;
 pub use review::*;
 pub use select::*;
 
-fn all() -> impl Iterator<Item = &'static Bind> {
+/// Every declared bind, in declaration order.
+pub fn all() -> impl Iterator<Item = &'static Bind> {
     [app::ALL, chat::ALL, editor::ALL, jobs::ALL, misc::ALL, reply::ALL, review::ALL, select::ALL]
         .into_iter()
         .flat_map(|l| l.iter().copied())
 }
 
-impl Bind {
-    /// Whether `k` is one of this action's chords. The caller has already dropped key releases.
-    pub fn hit(&self, k: &KeyEvent) -> bool {
-        current().hit(self, k)
-    }
-
-    /// The chords now bound, for hints.
-    pub fn chords(&self) -> Vec<Chord> {
-        current().chords_of(self)
-    }
-
-    /// The first chord as shown to the user (`Ctrl+T`), or `unbound`.
-    pub fn label(&self) -> String {
-        self.chords().first().map_or_else(|| "unbound".to_string(), Chord::label)
-    }
-}
-
 /// Resolved chords per (context, action).
+#[derive(Clone)]
 pub struct Keymap {
     map: HashMap<(&'static str, &'static str), Vec<Chord>>,
 }
 
 impl Keymap {
-    fn defaults() -> Self {
+    pub fn defaults() -> Self {
         Self { map: all().map(|b| ((b.ctx, b.name), default_chords(b))).collect() }
     }
 
-    fn chords_of(&self, b: &Bind) -> Vec<Chord> {
+    /// The configured bindings, and warnings (an unknown action, a chord that does not parse, two
+    /// actions on one chord). A bad entry is skipped and keeps its default.
+    pub fn build(cfg: &MuKeys) -> (Self, Vec<String>) {
+        build(cfg)
+    }
+
+    /// The chords now bound, for hints.
+    pub fn chords(&self, b: &Bind) -> Vec<Chord> {
         self.map.get(&(b.ctx, b.name)).cloned().unwrap_or_else(|| default_chords(b))
     }
 
-    fn hit(&self, b: &Bind, k: &KeyEvent) -> bool {
-        let c = Chord::of_event(k);
+    /// The first chord as shown to the user (`Ctrl+T`), or `unbound`.
+    pub fn label(&self, b: &Bind) -> String {
+        self.chords(b).first().map_or_else(|| "unbound".to_string(), Chord::label)
+    }
+
+    /// Whether `k` is one of the action's chords.
+    pub fn hit(&self, b: &Bind, k: &Key) -> bool {
+        let c = Chord::of_key(k);
         match self.map.get(&(b.ctx, b.name)) {
             Some(v) => v.contains(&c),
             None => default_chords(b).contains(&c),
         }
     }
+
+    /// The defaults with these replaced; each entry is `(context, action, chords)`. For tests: it
+    /// panics on a warning.
+    pub fn with_overrides(entries: &[(&str, &str, &[&str])]) -> Self {
+        let mut cfg = MuKeys::default();
+        for (ctx, name, chords) in entries {
+            cfg.0.entry((*ctx).to_string()).or_default().insert(
+                (*name).to_string(),
+                mu_base::config::KeySpec::Many(chords.iter().map(|s| (*s).to_string()).collect()),
+            );
+        }
+        let (km, warnings) = build(&cfg);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        km
+    }
 }
 
 fn default_chords(b: &Bind) -> Vec<Chord> {
     b.keys.iter().filter_map(|s| Chord::parse(s).ok()).collect()
-}
-
-static MAP: OnceLock<Arc<Keymap>> = OnceLock::new();
-
-#[cfg(test)]
-thread_local! {
-    static TEST_MAP: std::cell::RefCell<Option<Arc<Keymap>>> = const { std::cell::RefCell::new(None) };
-}
-
-fn current() -> Arc<Keymap> {
-    #[cfg(test)]
-    if let Some(m) = TEST_MAP.with(|t| t.borrow().clone()) {
-        return m;
-    }
-    MAP.get_or_init(|| Arc::new(Keymap::defaults())).clone()
-}
-
-/// Installs the configured bindings; returns warnings (an unknown action, a chord that does not
-/// parse, two actions on one chord). A bad entry is skipped and keeps its default.
-pub fn init(cfg: &MuKeys) -> Vec<String> {
-    let (km, warnings) = build(cfg);
-    if MAP.set(Arc::new(km)).is_err() {
-        let mut w = warnings;
-        w.push("keys: they were read before they were configured, so the configured keys are ignored".into());
-        return w;
-    }
-    warnings
 }
 
 fn build(cfg: &MuKeys) -> (Keymap, Vec<String>) {
@@ -174,7 +160,7 @@ fn group(ctx: &str) -> &str {
 fn conflicts(km: &Keymap, overridden: &[&'static Bind]) -> Vec<String> {
     let mut by_chord: BTreeMap<(String, String), Vec<&'static Bind>> = BTreeMap::new();
     for b in all() {
-        for c in km.chords_of(b) {
+        for c in km.chords(b) {
             by_chord.entry((group(b.ctx).to_string(), c.label())).or_default().push(b);
         }
     }
@@ -188,49 +174,17 @@ fn conflicts(km: &Keymap, overridden: &[&'static Bind]) -> Vec<String> {
     out
 }
 
-/// Runs `f` with these bindings in place on this thread (tests only). Each entry is
-/// `(context, action, chords)`.
-#[cfg(test)]
-pub fn with_keys<R>(entries: &[(&str, &str, &[&str])], f: impl FnOnce() -> R) -> R {
-    let mut cfg = MuKeys::default();
-    for (ctx, name, chords) in entries {
-        cfg.0.entry((*ctx).to_string()).or_default().insert(
-            (*name).to_string(),
-            mu_base::config::KeySpec::Many(chords.iter().map(|s| (*s).to_string()).collect()),
-        );
-    }
-    let (km, warnings) = build(&cfg);
-    assert!(warnings.is_empty(), "{warnings:?}");
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_MAP.with(|t| *t.borrow_mut() = None);
-        }
-    }
-    TEST_MAP.with(|t| *t.borrow_mut() = Some(Arc::new(km)));
-    let _reset = Reset;
-    f()
-}
-
-/// Every bind (`context.action`) with a default chord that `k` matches.
-#[cfg(test)]
-pub(crate) fn default_hits(k: &KeyEvent) -> Vec<String> {
-    let km = Keymap::defaults();
-    all().filter(|b| km.hit(b, k)).map(|b| format!("{}.{}", b.ctx, b.name)).collect()
-}
-
-/// `KeyModifiers` that matter to a chord.
-const CHORD_MODS: KeyModifiers =
-    KeyModifiers::CONTROL.union(KeyModifiers::ALT).union(KeyModifiers::SHIFT).union(KeyModifiers::SUPER);
-
 #[cfg(test)]
 mod pinned;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyCode;
-    use mu_testutil::key_mods;
+    use crate::keys::{KeyCode, Mods};
+
+    fn ctrl(c: char) -> Key {
+        Key::new(KeyCode::Char(c), Mods::CTRL)
+    }
 
     #[test]
     fn every_default_parses_and_every_bind_is_unique() {
@@ -253,18 +207,13 @@ mod tests {
 
     #[test]
     fn a_rebinding_replaces_the_defaults() {
-        let ctrl_t = key_mods(KeyCode::Char('t'), KeyModifiers::CONTROL);
-        let f5 = key_mods(KeyCode::F(5), KeyModifiers::NONE);
-        assert!(toggle_thinking_hit(&ctrl_t));
-        with_keys(&[("chat", "toggle_thinking", &["f5"])], || {
-            assert!(!toggle_thinking_hit(&ctrl_t));
-            assert!(toggle_thinking_hit(&f5));
-        });
-        assert!(toggle_thinking_hit(&ctrl_t), "the override ends with the closure");
-    }
-
-    fn toggle_thinking_hit(k: &KeyEvent) -> bool {
-        TOGGLE_THINKING.hit(k)
+        let f5 = Key::plain(KeyCode::F(5));
+        let defaults = Keymap::defaults();
+        assert!(defaults.hit(&TOGGLE_THINKING, &ctrl('t')));
+        let km = Keymap::with_overrides(&[("chat", "toggle_thinking", &["f5"])]);
+        assert!(!km.hit(&TOGGLE_THINKING, &ctrl('t')));
+        assert!(km.hit(&TOGGLE_THINKING, &f5));
+        assert!(defaults.hit(&TOGGLE_THINKING, &ctrl('t')), "the override is another value");
     }
 
     #[test]
@@ -278,13 +227,12 @@ mod tests {
         assert!(w.iter().any(|w| w.contains("no such action")), "{w:?}");
         assert!(w.iter().any(|w| w.contains("ctrl+bogus") || w.contains("bogus")), "{w:?}");
         assert!(w.iter().any(|w| w.contains("Ctrl+A")), "ctrl+a is the editor's home: {w:?}");
-        let ctrl_r = key_mods(KeyCode::Char('r'), KeyModifiers::CONTROL);
-        assert!(km.hit(&REPLY, &ctrl_r), "a bad chord keeps the default");
+        assert!(km.hit(&REPLY, &ctrl('r')), "a bad chord keeps the default");
     }
 
     #[test]
     fn none_unbinds() {
-        let ctrl_o = key_mods(KeyCode::Char('o'), KeyModifiers::CONTROL);
-        with_keys(&[("chat", "toggle_expanded", &[])], || assert!(!TOGGLE_EXPANDED.hit(&ctrl_o)));
+        let km = Keymap::with_overrides(&[("chat", "toggle_expanded", &[])]);
+        assert!(!km.hit(&TOGGLE_EXPANDED, &ctrl('o')));
     }
 }

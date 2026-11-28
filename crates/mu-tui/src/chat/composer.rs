@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
-use crate::keymap;
+use crate::keymap::{self, BindExt as _};
 use crate::text::line::{self, Line, plain, span};
 use crate::theme::{self, Role};
 use crate::widgets::complete::{self, Entry};

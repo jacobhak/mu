@@ -7,7 +7,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use crossterm::event::Event;
+use crossterm::event::{Event, KeyEvent};
+use mu_front::keys::{Key, KeyCode, Mods};
 use tokio::io::unix::AsyncFd;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -28,6 +29,42 @@ pub enum Input {
     PasteText(String),
     PasteImage(Image),
     Status(String),
+}
+
+/// The neutral key for a terminal key event; the one place that conversion happens. A repeat is a
+/// press and a release is no key. Keys no binding can name (bare modifiers, media keys) are `None`.
+pub fn key_of(e: &KeyEvent) -> Option<Key> {
+    use crossterm::event::{KeyCode as C, KeyEventKind, KeyModifiers as M};
+    if e.kind == KeyEventKind::Release {
+        return None;
+    }
+    let code = match e.code {
+        C::Char(c) => KeyCode::Char(c),
+        C::Enter => KeyCode::Enter,
+        C::Esc => KeyCode::Esc,
+        C::Tab => KeyCode::Tab,
+        C::BackTab => KeyCode::BackTab,
+        C::Backspace => KeyCode::Backspace,
+        C::Delete => KeyCode::Delete,
+        C::Insert => KeyCode::Insert,
+        C::Home => KeyCode::Home,
+        C::End => KeyCode::End,
+        C::PageUp => KeyCode::PageUp,
+        C::PageDown => KeyCode::PageDown,
+        C::Up => KeyCode::Up,
+        C::Down => KeyCode::Down,
+        C::Left => KeyCode::Left,
+        C::Right => KeyCode::Right,
+        C::F(n @ 1..=24) => KeyCode::F(n),
+        _ => return None,
+    };
+    let mut mods = Mods::NONE;
+    for (m, n) in [(M::CONTROL, Mods::CTRL), (M::ALT, Mods::ALT), (M::SHIFT, Mods::SHIFT), (M::SUPER, Mods::SUPER)] {
+        if e.modifiers.contains(m) {
+            mods |= n;
+        }
+    }
+    Some(Key::new(code, mods))
 }
 
 pub struct Reader {
@@ -540,7 +577,25 @@ mod keys_pinned;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+
+    #[test]
+    fn key_of_keeps_presses_and_repeats_and_drops_releases_and_unnamable_keys() {
+        let ctrl_a = |kind| KeyEvent::new_with_kind(KeyCode::Char('a'), KeyModifiers::CONTROL, kind);
+        let want = Some(Key::new(super::KeyCode::Char('a'), Mods::CTRL));
+        assert_eq!(key_of(&ctrl_a(KeyEventKind::Press)), want);
+        assert_eq!(key_of(&ctrl_a(KeyEventKind::Repeat)), want);
+        assert_eq!(key_of(&ctrl_a(KeyEventKind::Release)), None);
+        let meta = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL | KeyModifiers::META);
+        assert_eq!(
+            key_of(&meta),
+            Some(Key::new(super::KeyCode::Char('t'), Mods::CTRL)),
+            "meta is not a chord modifier"
+        );
+        for code in [KeyCode::Null, KeyCode::F(25), KeyCode::CapsLock] {
+            assert_eq!(key_of(&KeyEvent::new(code, KeyModifiers::NONE)), None, "{code:?}");
+        }
+    }
 
     /// A non-blocking pipe: (read end, write end).
     fn pipe_pair() -> (OwnedFd, OwnedFd) {

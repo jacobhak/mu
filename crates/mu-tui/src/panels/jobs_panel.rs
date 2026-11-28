@@ -11,7 +11,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::host::results::ResultArgs;
 use crate::host::sessions::{AttachTarget, Live, LiveArgs, TailArgs, TailDelta};
-use crate::keymap;
+use crate::keymap::{self, BindExt as _};
 use crate::panels::reply::rule;
 use crate::panels::session_view;
 use crate::panels::sessions_tab::{self, Row};

@@ -4,35 +4,33 @@
 //! Canonical form: a shifted character is the character itself (`Shift+k` is `K`, SHIFT dropped);
 //! Shift+Tab is `BackTab`, SHIFT dropped. Every other key keeps SHIFT.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-use super::CHORD_MODS;
+use crate::keys::{Key, KeyCode, Mods};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Chord {
     code: KeyCode,
-    mods: KeyModifiers,
+    mods: Mods,
 }
 
 impl Chord {
-    fn canonical(code: KeyCode, mods: KeyModifiers) -> Self {
-        let mut mods = mods & CHORD_MODS;
+    fn canonical(code: KeyCode, mods: Mods) -> Self {
+        let mut mods = mods;
         let code = match code {
             KeyCode::Char(c) => {
-                let shifted = mods.contains(KeyModifiers::SHIFT);
-                mods.remove(KeyModifiers::SHIFT);
+                let shifted = mods.contains(Mods::SHIFT);
+                mods.remove(Mods::SHIFT);
                 let mut up = c.to_uppercase();
                 match (shifted, up.next(), up.next()) {
                     (true, Some(u), None) => KeyCode::Char(u),
                     _ => KeyCode::Char(c),
                 }
             }
-            KeyCode::Tab if mods.contains(KeyModifiers::SHIFT) => {
-                mods.remove(KeyModifiers::SHIFT);
+            KeyCode::Tab if mods.contains(Mods::SHIFT) => {
+                mods.remove(Mods::SHIFT);
                 KeyCode::BackTab
             }
             KeyCode::BackTab => {
-                mods.remove(KeyModifiers::SHIFT);
+                mods.remove(Mods::SHIFT);
                 KeyCode::BackTab
             }
             c => c,
@@ -40,13 +38,12 @@ impl Chord {
         Self { code, mods }
     }
 
-    pub fn of_event(k: &KeyEvent) -> Self {
-        Self::canonical(k.code, k.modifiers)
+    pub fn of_key(k: &Key) -> Self {
+        Self::canonical(k.code, k.mods)
     }
 
-    #[cfg(test)]
-    pub(super) fn event(&self) -> KeyEvent {
-        KeyEvent::new(self.code, self.mods)
+    pub fn key(&self) -> Key {
+        Key::new(self.code, self.mods)
     }
 
     /// `ctrl+shift+a`, `alt+enter`, `f5`, `?`: modifiers joined by `+` (case-insensitive), then one
@@ -67,14 +64,14 @@ impl Chord {
         if key.is_empty() {
             return Err(format!("`{s}` names no key"));
         }
-        let mut mods = KeyModifiers::NONE;
+        let mut mods = Mods::NONE;
         if !mods_part.is_empty() {
             for m in mods_part.split('+') {
                 mods |= match m.trim().to_ascii_lowercase().as_str() {
-                    "ctrl" | "control" => KeyModifiers::CONTROL,
-                    "alt" | "opt" | "option" | "meta" => KeyModifiers::ALT,
-                    "shift" => KeyModifiers::SHIFT,
-                    "super" | "cmd" | "win" => KeyModifiers::SUPER,
+                    "ctrl" | "control" => Mods::CTRL,
+                    "alt" | "opt" | "option" | "meta" => Mods::ALT,
+                    "shift" => Mods::SHIFT,
+                    "super" | "cmd" | "win" => Mods::SUPER,
                     other => return Err(format!("`{other}` in `{s}` is not a modifier (ctrl, alt, shift, super)")),
                 };
             }
@@ -107,12 +104,12 @@ impl Chord {
                 let mut cs = key.chars();
                 match (cs.next(), cs.next()) {
                     (Some(c), None) => {
-                        if mods.contains(KeyModifiers::SHIFT) && !c.is_alphabetic() {
+                        if mods.contains(Mods::SHIFT) && !c.is_alphabetic() {
                             return Err(format!("`{s}`: write the shifted character itself, not shift+{c}"));
                         }
                         // `ctrl+T` names the key T, not a shifted one; only a bare `K` is shifted.
-                        let held = mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-                        let unshifted = !mods.contains(KeyModifiers::SHIFT);
+                        let held = mods.intersects(Mods::CTRL | Mods::ALT);
+                        let unshifted = !mods.contains(Mods::SHIFT);
                         KeyCode::Char(if held && unshifted { c.to_lowercase().next().unwrap_or(c) } else { c })
                     }
                     _ => return Err(format!("`{key}` in `{s}` is not a key name or a single character")),
@@ -127,14 +124,9 @@ impl Chord {
         let mut out = String::new();
         let mut mods = self.mods;
         if self.code == KeyCode::BackTab {
-            mods |= KeyModifiers::SHIFT;
+            mods |= Mods::SHIFT;
         }
-        for (m, n) in [
-            (KeyModifiers::CONTROL, "Ctrl"),
-            (KeyModifiers::ALT, "Alt"),
-            (KeyModifiers::SHIFT, "Shift"),
-            (KeyModifiers::SUPER, "Super"),
-        ] {
+        for (m, n) in [(Mods::CTRL, "Ctrl"), (Mods::ALT, "Alt"), (Mods::SHIFT, "Shift"), (Mods::SUPER, "Super")] {
             if mods.contains(m) {
                 out.push_str(n);
                 out.push('+');
@@ -142,7 +134,7 @@ impl Chord {
         }
         let key = match self.code {
             KeyCode::Char(' ') => "Space".to_string(),
-            KeyCode::Char(c) if self.mods.contains(KeyModifiers::CONTROL) => c.to_uppercase().collect(),
+            KeyCode::Char(c) if self.mods.contains(Mods::CTRL) => c.to_uppercase().collect(),
             KeyCode::Char(c) => c.to_string(),
             KeyCode::Enter => "Enter".into(),
             KeyCode::Esc => "Esc".into(),
@@ -159,7 +151,6 @@ impl Chord {
             KeyCode::Left => "Left".into(),
             KeyCode::Right => "Right".into(),
             KeyCode::F(n) => format!("F{n}"),
-            other => format!("{other:?}"),
         };
         out.push_str(&key);
         out
@@ -170,31 +161,31 @@ impl Chord {
 mod tests {
     use super::*;
 
-    fn ev(code: KeyCode, mods: KeyModifiers) -> Chord {
-        Chord::of_event(&KeyEvent::new(code, mods))
+    fn ev(code: KeyCode, mods: Mods) -> Chord {
+        Chord::of_key(&Key::new(code, mods))
     }
 
     #[test]
     fn parses_modifiers_names_and_characters() {
-        assert_eq!(Chord::parse("ctrl+t").unwrap(), ev(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(Chord::parse("ctrl+t").unwrap(), ev(KeyCode::Char('t'), Mods::CTRL));
         assert_eq!(Chord::parse("Ctrl+T").unwrap(), Chord::parse("ctrl+t").unwrap());
-        assert_eq!(Chord::parse("alt+enter").unwrap(), ev(KeyCode::Enter, KeyModifiers::ALT));
-        assert_eq!(Chord::parse("shift+tab").unwrap(), ev(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(Chord::parse("shift+tab").unwrap(), ev(KeyCode::BackTab, KeyModifiers::NONE));
-        assert_eq!(Chord::parse("ctrl+alt+up").unwrap(), ev(KeyCode::Up, KeyModifiers::CONTROL | KeyModifiers::ALT));
-        assert_eq!(Chord::parse("f5").unwrap(), ev(KeyCode::F(5), KeyModifiers::NONE));
-        assert_eq!(Chord::parse("space").unwrap(), ev(KeyCode::Char(' '), KeyModifiers::NONE));
-        assert_eq!(Chord::parse("?").unwrap(), ev(KeyCode::Char('?'), KeyModifiers::NONE));
-        assert_eq!(Chord::parse("+").unwrap(), ev(KeyCode::Char('+'), KeyModifiers::NONE));
-        assert_eq!(Chord::parse("ctrl++").unwrap(), ev(KeyCode::Char('+'), KeyModifiers::CONTROL));
-        assert_eq!(Chord::parse("ctrl+plus").unwrap(), ev(KeyCode::Char('+'), KeyModifiers::CONTROL));
+        assert_eq!(Chord::parse("alt+enter").unwrap(), ev(KeyCode::Enter, Mods::ALT));
+        assert_eq!(Chord::parse("shift+tab").unwrap(), ev(KeyCode::BackTab, Mods::SHIFT));
+        assert_eq!(Chord::parse("shift+tab").unwrap(), ev(KeyCode::BackTab, Mods::NONE));
+        assert_eq!(Chord::parse("ctrl+alt+up").unwrap(), ev(KeyCode::Up, Mods::CTRL | Mods::ALT));
+        assert_eq!(Chord::parse("f5").unwrap(), ev(KeyCode::F(5), Mods::NONE));
+        assert_eq!(Chord::parse("space").unwrap(), ev(KeyCode::Char(' '), Mods::NONE));
+        assert_eq!(Chord::parse("?").unwrap(), ev(KeyCode::Char('?'), Mods::NONE));
+        assert_eq!(Chord::parse("+").unwrap(), ev(KeyCode::Char('+'), Mods::NONE));
+        assert_eq!(Chord::parse("ctrl++").unwrap(), ev(KeyCode::Char('+'), Mods::CTRL));
+        assert_eq!(Chord::parse("ctrl+plus").unwrap(), ev(KeyCode::Char('+'), Mods::CTRL));
     }
 
     #[test]
     fn a_shifted_character_is_the_character() {
         assert_eq!(Chord::parse("shift+k").unwrap(), Chord::parse("K").unwrap());
-        assert_eq!(Chord::parse("K").unwrap(), ev(KeyCode::Char('k'), KeyModifiers::SHIFT));
-        assert_eq!(Chord::parse("K").unwrap(), ev(KeyCode::Char('K'), KeyModifiers::NONE));
+        assert_eq!(Chord::parse("K").unwrap(), ev(KeyCode::Char('k'), Mods::SHIFT));
+        assert_eq!(Chord::parse("K").unwrap(), ev(KeyCode::Char('K'), Mods::NONE));
         assert!(Chord::parse("shift+1").is_err());
     }
 

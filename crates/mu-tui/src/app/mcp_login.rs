@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::host::mcp_login::{self as host, Done, Flow, Notice, Paste, Start, Url};
-use crate::keymap;
+use crate::keymap::{self, BindExt as _};
 use crossterm::event::KeyEvent;
 
 /// A sign-in waiting for the browser's callback or for the redirect URL typed into the composer.

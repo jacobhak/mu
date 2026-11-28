@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use tokio::sync::oneshot;
 
 use crate::host::sessions::AttachTarget;
-use crate::keymap;
+use crate::keymap::{self, BindExt as _};
 use crate::panels::doc_review::{DocReview, ReviewResult};
 use crate::panels::jobs_panel::{JobsPanel, JobsResult};
 use crate::panels::model_roles::{RoleEditor, RoleEditorAction};

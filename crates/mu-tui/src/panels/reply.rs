@@ -10,7 +10,7 @@ use crossterm::style::{Attribute, ContentStyle};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::keymap;
+use crate::keymap::{self, BindExt as _};
 use crate::text::accent;
 use crate::text::line::{self, Line, dim, span};
 use crate::theme::{self, Role};

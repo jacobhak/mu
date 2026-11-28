@@ -5,7 +5,11 @@
 pub mod attach;
 pub mod bell;
 pub mod commands;
+#[cfg(test)]
+mod golden;
 pub mod host;
+pub mod keymap;
+pub mod keys;
 pub mod partial_json;
 pub mod plans;
 pub mod recent;
