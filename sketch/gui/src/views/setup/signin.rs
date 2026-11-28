@@ -10,14 +10,23 @@ const LINK: &str = "https://auth.openai.com/oauth/authorize?client_id=app_mu&sta
 
 /// The link, opened in the browser, with the paste field as the fallback while the sign-in waits.
 pub fn link_step(c: &ViewCtx) -> AnyElement {
+    link_panel(c, "Sign in with ChatGPT", "signing in with ChatGPT…")
+}
+
+/// MCP OAuth's sign-in: the same screen, for the server the flow is for.
+pub fn mcp_link(c: &ViewCtx) -> AnyElement {
+    link_panel(c, "Log in to mcp:linear", "waiting for the browser to finish signing in…")
+}
+
+fn link_panel(c: &ViewCtx, title: &'static str, waiting: &'static str) -> AnyElement {
     let t = c.t;
     panel(
         c,
-        "Sign in with ChatGPT",
+        title,
         body()
-            .child(note(t, "A browser should open to sign in with ChatGPT. If it does not, open this link:"))
+            .child(note(t, "A browser should open to sign in. If it does not, open this link:"))
             .child(link(t, LINK))
-            .child(status(t, Icon::Loader, t.accent, "signing in with ChatGPT…"))
+            .child(status(t, Icon::Loader, t.accent, waiting))
             .child(note(
                 t,
                 "If the browser can't reach this machine, paste the final redirect URL here and press Enter (Esc cancels).",

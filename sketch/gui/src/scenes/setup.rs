@@ -33,6 +33,7 @@ pub fn scenes() -> Vec<Scene> {
         over("Setup: log out", login::logout, DEVBOX),
         // The sign-in screen: ChatGPT, MCP OAuth, gateway sign-in.
         over("Setup: sign-in link", signin::link_step, LOCAL),
+        over("Setup: MCP login", signin::mcp_link, DEVBOX),
         over("Setup: sign-in risk", signin::risk, LOCAL),
         over("Setup: sign-in done", signin::done, LOCAL),
         over("Setup: sign-in nothing stored", signin::nothing_stored, LOCAL),
