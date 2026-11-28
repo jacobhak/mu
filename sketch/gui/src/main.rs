@@ -5,6 +5,8 @@ mod data;
 mod menus;
 mod scenes;
 mod shell;
+#[cfg(feature = "shots")]
+mod shots;
 mod theme;
 mod views;
 
@@ -17,7 +19,7 @@ use shell::Shell;
 use std::borrow::Cow;
 
 /// `assets/` on disk: the Lucide icons.
-struct Assets;
+pub(crate) struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
@@ -36,6 +38,14 @@ impl AssetSource for Assets {
 fn main() {
     if std::env::var_os("MU_SKETCH_LIST").is_some() {
         shell::print_scenes();
+        return;
+    }
+    #[cfg(feature = "shots")]
+    if let Some(dir) = std::env::args().skip_while(|a| a != "--shots").nth(1) {
+        if let Err(e) = shots::run(std::path::Path::new(&dir)) {
+            eprintln!("shots: {e:#}");
+            std::process::exit(1);
+        }
         return;
     }
     let app = gpui_platform::application().with_assets(Assets);

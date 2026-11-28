@@ -768,6 +768,12 @@ pub fn print_scenes() {
     }
 }
 
+/// Every scene's name, its number of tabs and its overlay, in scene order (for the headless shots).
+#[cfg_attr(not(feature = "shots"), allow(dead_code))]
+pub fn scene_specs() -> Vec<(String, usize, Option<SceneOverlay>)> {
+    build_scenes().into_iter().map(|s| (s.name.to_string(), s.tabs.len(), s.overlay)).collect()
+}
+
 /// Every scene: the core tabs first, then each scene module's.
 fn build_scenes() -> Vec<Scene> {
     use View::*;
@@ -873,19 +879,24 @@ impl Focusable for Shell {
 }
 
 impl Shell {
+    /// Opens on the scene, tab and palette that `MU_SKETCH_SCENE`, `MU_SKETCH_TAB` and `MU_SKETCH_PALETTE` name.
     pub fn new(cx: &mut Context<Self>) -> Self {
         let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
-        let palette_ix = env("MU_SKETCH_PALETTE").unwrap_or(0);
+        let scene = std::env::var("MU_SKETCH_SCENE").ok();
+        Self::open(cx, scene.as_deref(), env("MU_SKETCH_TAB"), env("MU_SKETCH_PALETTE").unwrap_or(0))
+    }
+
+    /// Opens on `scene` (a name or an index; the first when `None`), its `tab` (its own when `None`) and `palette_ix`.
+    pub fn open(cx: &mut Context<Self>, scene: Option<&str>, tab: Option<usize>, palette_ix: usize) -> Self {
         let mut scenes = build_scenes();
-        let scene = std::env::var("MU_SKETCH_SCENE")
-            .ok()
+        let scene = scene
             .and_then(|v| {
-                v.parse::<usize>().ok().or_else(|| scenes.iter().position(|s| s.name.eq_ignore_ascii_case(&v)))
+                v.parse::<usize>().ok().or_else(|| scenes.iter().position(|s| s.name.eq_ignore_ascii_case(v)))
             })
             .unwrap_or(0)
             .min(scenes.len() - 1);
         let tabs = std::mem::take(&mut scenes[scene].tabs);
-        let active = env("MU_SKETCH_TAB").unwrap_or(scenes[scene].active).min(tabs.len() - 1);
+        let active = tab.unwrap_or(scenes[scene].active).min(tabs.len() - 1);
         Self {
             data: data::build(),
             theme: Theme::build(palette_ix),

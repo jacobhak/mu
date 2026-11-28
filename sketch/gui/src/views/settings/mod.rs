@@ -96,8 +96,8 @@ impl Pane {
 }
 
 /// The window's size: the floating panel's size, the largest surface the sketch has.
-const WIDTH: f32 = metrics::FLOAT_W;
-const HEIGHT: f32 = metrics::FLOAT_H;
+pub const WIDTH: f32 = metrics::FLOAT_W;
+pub const HEIGHT: f32 = metrics::FLOAT_H;
 
 pub struct Settings {
     data: Data,
@@ -117,6 +117,10 @@ impl Focusable for Settings {
 impl Settings {
     fn new(pane: Pane, flow: Option<SceneOverlay>, cx: &mut Context<Self>) -> Self {
         let palette = std::env::var("MU_SKETCH_PALETTE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        Self::with_palette(pane, flow, palette, cx)
+    }
+
+    pub fn with_palette(pane: Pane, flow: Option<SceneOverlay>, palette: usize, cx: &mut Context<Self>) -> Self {
         Self {
             data: data::build(),
             theme: Theme::build(palette),
