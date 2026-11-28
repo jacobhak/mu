@@ -80,7 +80,7 @@ pub fn limits(c: &ViewCtx) -> AnyElement {
         body()
             .child(group(t, vec![kv(t, "Context window", "128000 tokens"), kv(t, "Output limit", "8192 tokens")]))
             .child(section(t, "Reasoning"))
-            .child(group(t, vec![popup_row(t, "Reasoning", "Effort levels")]))
+            .child(group(t, vec![popup_row(t, "Mode", "Effort levels")]))
             .child(section(t, "Effort levels"))
             .child(group(
                 t,
@@ -124,7 +124,7 @@ pub fn field_text(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     panel(
         c,
-        "Base URL",
+        "Edit custom endpoint: Lab",
         body()
             .child(field(t, "Base URL", "https://lab.example.com/v1", "https://host/v1", true, false))
             .child(note(t, "Nothing is written until Save."))

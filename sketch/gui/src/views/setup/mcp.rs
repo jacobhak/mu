@@ -77,6 +77,25 @@ pub fn presets(c: &ViewCtx) -> AnyElement {
     )
 }
 
+/// A custom command server: its command line, then the environment.
+pub fn command_line(c: &ViewCtx) -> AnyElement {
+    let t = c.t;
+    panel(
+        c,
+        "Add an MCP server",
+        body()
+            .child(field(
+                t,
+                "Command line",
+                "npx -y @modelcontextprotocol/server-filesystem .",
+                "npx -y …",
+                true,
+                false,
+            ))
+            .child(buttons(t, &["Cancel"], Some("Next"))),
+    )
+}
+
 /// A custom URL server: its address.
 pub fn url(c: &ViewCtx) -> AnyElement {
     let t = c.t;

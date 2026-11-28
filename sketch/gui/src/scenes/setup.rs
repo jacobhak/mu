@@ -70,6 +70,7 @@ pub fn scenes() -> Vec<Scene> {
         over("Setup: MCP source", mcp::source, DEVBOX),
         over("Setup: MCP presets", mcp::presets, DEVBOX),
         over("Setup: MCP parameter", mcp::parameter, DEVBOX),
+        over("Setup: MCP command line", mcp::command_line, DEVBOX),
         over("Setup: MCP url", mcp::url, DEVBOX),
         over("Setup: MCP headers", mcp::headers, DEVBOX),
         over("Setup: MCP environment", mcp::environment, DEVBOX),

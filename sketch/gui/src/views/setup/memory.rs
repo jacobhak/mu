@@ -62,7 +62,7 @@ pub fn commit_diff(c: &ViewCtx) -> AnyElement {
         c,
         "a3f9c1e Record the setup decisions",
         body()
-            .child(note(t, "2 files changed, 3 insertions, 1 deletion"))
+            .child(note(t, "1 file changed, 2 insertions, 1 deletion"))
             .child(
                 card(t)
                     .id("memory-diff")

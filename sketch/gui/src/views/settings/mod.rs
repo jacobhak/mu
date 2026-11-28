@@ -85,13 +85,13 @@ impl Pane {
         matches!(self, Pane::Accounts | Pane::Models | Pane::WebSearch | Pane::Mcp | Pane::Memory)
     }
 
-    /// A pane by its title (any case, spaces dropped) or its toolbar index.
+    /// A pane by the start of its title (any case, spaces dropped), or its toolbar index.
     pub fn parse(s: &str) -> Option<Pane> {
         if let Ok(i) = s.parse::<usize>() {
             return Pane::ALL.get(i).copied();
         }
         let want: String = s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
-        Pane::ALL.into_iter().find(|p| p.title().replace(' ', "").to_lowercase() == want)
+        Pane::ALL.into_iter().find(|p| p.title().replace(' ', "").to_lowercase().starts_with(&want))
     }
 }
 
