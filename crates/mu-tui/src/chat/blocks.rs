@@ -39,7 +39,7 @@ pub fn entry_lines(e: &Entry, width: usize, home: Option<&str>) -> Vec<Line> {
 
 /// `user` block: see `layout::user_prompt`.
 pub fn user_prompt(text: &str, width: usize, home: Option<&str>) -> Vec<Line> {
-    styled(&layout::user_prompt(text, &cx(width).home(home)))
+    styled(&layout::user_prompt(text, &[], &cx(width).home(home)))
 }
 
 /// The result of a finished `bash` job: its command, the newest of its output and a footer with
@@ -569,12 +569,12 @@ mod tests {
         out.meta = Some(ToolMeta::Bash(BashMeta { output_end: 2, exit_code: Some(1), ..Default::default() }));
         let stored = out.stored_details();
         assert_eq!(stored.as_ref().unwrap()["planDecision"], "keep");
-        let back = ToolOutput::from_stored("hi".into(), false, stored);
+        let back = ToolOutput::from_stored("hi".into(), false, stored, vec![]);
         assert_eq!(back.meta, out.meta);
-        assert_eq!(ToolOutput::from_stored("x".into(), false, None).meta, None);
+        assert_eq!(ToolOutput::from_stored("x".into(), false, None, vec![]).meta, None);
         let mut out = ToolOutput::ok("ok");
         out.display = Some("-1|a\n+1|b".into());
-        let back = ToolOutput::from_stored("ok".into(), false, out.stored_details());
+        let back = ToolOutput::from_stored("ok".into(), false, out.stored_details(), vec![]);
         assert_eq!(back.display.as_deref(), Some("-1|a\n+1|b"), "a resumed edit still shows its diff");
     }
 

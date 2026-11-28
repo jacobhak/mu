@@ -530,10 +530,10 @@ mod tests {
                 use mu_base::image::externalize;
                 // "abc" and "abd" as base64.
                 let b64 = if bytes == b"abc" { "YWJj" } else { "YWJk" };
-                externalize(Image { data: b64.into(), mime_type: "image/png".into() }).data
+                externalize(Image { data: b64.into(), mime_type: "image/png".into(), ..Default::default() }).data
             };
             Message::User {
-                content: vec![Block::Image(Image { data, mime_type: "image/png".into() })],
+                content: vec![Block::Image(Image { data, mime_type: "image/png".into(), ..Default::default() })],
                 timestamp: 0,
                 synthetic: false,
                 command: None,

@@ -285,6 +285,8 @@ impl App {
             Effect::Restarted => {
                 let _ = self.screen.renderer.clear_all();
             }
+            // The terminal draws no pictures, so it never asks for the bytes of one.
+            Effect::ImageBytes { .. } => {}
             Effect::Cwd(p) => self.on_cwd(p),
             Effect::Ask { questions, reply } => self.start_ask(questions, reply),
             Effect::Approve { request, reply } => self.start_approve(request, reply),

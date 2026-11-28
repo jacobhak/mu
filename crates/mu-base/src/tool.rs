@@ -131,8 +131,9 @@ pub struct ToolOutput {
     pub display: Option<String>,
     pub details: Option<Value>,
     pub meta: Option<ToolMeta>,
-    /// Images the model sees after the text (e.g. `read` of a png). Not shown in the transcript.
-    #[serde(skip)]
+    /// Images the model sees after the text (e.g. `read` of a png). They cross the wire with the
+    /// result, so a UI can show them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::message::Image>,
     /// Files the call wrote (`write`, `edit`).
     pub changes: Vec<FileChange>,
@@ -209,11 +210,17 @@ impl ToolOutput {
         details?.get(BUILTIN_KEY)?.as_bool()
     }
 
-    /// The reverse of `stored_details`: a result rebuilt from a stored message.
-    pub fn from_stored(text: String, is_error: bool, details: Option<Value>) -> Self {
+    /// The reverse of `stored_details`: a result rebuilt from a stored message. `images` are the
+    /// image blocks of the stored content.
+    pub fn from_stored(
+        text: String,
+        is_error: bool,
+        details: Option<Value>,
+        images: Vec<crate::message::Image>,
+    ) -> Self {
         let meta = details.as_ref().and_then(|d| d.get(META_KEY)).and_then(|m| serde_json::from_value(m.clone()).ok());
         let display = details.as_ref().and_then(|d| d.get("diff")).and_then(Value::as_str).map(str::to_string);
-        Self { text, is_error, display, details, meta, images: Vec::new(), changes: Vec::new() }
+        Self { text, is_error, display, details, meta, images, changes: Vec::new() }
     }
 }
 

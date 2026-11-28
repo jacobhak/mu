@@ -705,7 +705,7 @@ mod tests {
     }
 
     fn png() -> Image {
-        Image { data: "QUJD".into(), mime_type: "image/png".into() }
+        Image { data: "QUJD".into(), mime_type: "image/png".into(), ..Default::default() }
     }
 
     #[test]

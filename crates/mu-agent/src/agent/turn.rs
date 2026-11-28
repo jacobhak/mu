@@ -185,7 +185,7 @@ impl Agent {
         let extra = match &step {
             Step::Prompt { input, synthetic } => {
                 if !*synthetic {
-                    self.emit(AgentEvent::UserPrompt(input.text.clone()));
+                    self.emit(AgentEvent::prompt_of(input));
                 }
                 self.user_turn += 1;
                 self.compaction.failed_at = None;

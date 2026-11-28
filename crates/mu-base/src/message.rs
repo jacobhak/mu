@@ -128,11 +128,23 @@ pub fn now_ms() -> i64 {
 }
 
 /// Base64 image data with its MIME type; serializes like omp's `ImageContent`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Image {
     pub data: String,
     pub mime_type: String,
+    /// The size in bytes, set only on an image sent without its data (`image::metadata`): the
+    /// receiver knows what it is and how big, and asks for the bytes if it shows it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes: u64,
+    /// With no `data`: the hash of the blob that holds the bytes on the sender's host, which a
+    /// client asks that host for (`image_bytes`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// A user prompt: text plus attached images.
@@ -172,6 +184,11 @@ pub fn text_of(blocks: &[Block]) -> String {
         .filter_map(|b| if let Block::Text { text } = b { Some(text.as_str()) } else { None })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The image blocks of `blocks`.
+pub fn images_of(blocks: &[Block]) -> Vec<Image> {
+    blocks.iter().filter_map(|b| if let Block::Image(i) = b { Some(i.clone()) } else { None }).collect()
 }
 
 /// Bytes `v` takes as JSON, counted without building the string.
@@ -381,7 +398,11 @@ pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
         match m {
             Message::User { synthetic: true, .. } => out.push(AgentEvent::Notice("▸ Plan approved".into())),
             Message::User { content, .. } if ask_nudge::is_reminder(&text_of(content)) => {}
-            Message::User { content, .. } => out.push(AgentEvent::UserPrompt(text_of(content))),
+            Message::User { content, command, .. } => out.push(AgentEvent::UserPrompt {
+                text: text_of(content),
+                images: images_of(content),
+                command: command.clone(),
+            }),
             Message::Assistant { .. } if reminded && is_dismissal(m) => {}
             Message::Assistant { content, .. } => {
                 for b in content {
@@ -406,7 +427,7 @@ pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
                 }
             }
             Message::ToolResult { tool_call_id, tool_name, content, is_error, details, .. } => {
-                let output = ToolOutput::from_stored(text_of(content), *is_error, details.clone());
+                let output = ToolOutput::from_stored(text_of(content), *is_error, details.clone(), images_of(content));
                 out.push(AgentEvent::ToolEnd { id: tool_call_id.clone(), name: tool_name.clone(), output });
             }
         }
@@ -593,7 +614,11 @@ mod estimate_tests {
         let with_image = Message::User {
             content: vec![
                 Block::text("hi"),
-                Block::Image(Image { data: "A".repeat(1_000_000), mime_type: "image/png".into() }),
+                Block::Image(Image {
+                    data: "A".repeat(1_000_000),
+                    mime_type: "image/png".into(),
+                    ..Default::default()
+                }),
             ],
             timestamp: 0,
             synthetic: false,
@@ -663,7 +688,11 @@ mod estimate_tests {
     #[test]
     fn an_assistant_image_costs_nothing() {
         let image = assistant(
-            vec![Block::Image(Image { data: "A".repeat(1_000_000), mime_type: "image/png".into() })],
+            vec![Block::Image(Image {
+                data: "A".repeat(1_000_000),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            })],
             "anthropic-messages",
             "anthropic",
             "anthropic/x",

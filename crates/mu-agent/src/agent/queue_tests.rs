@@ -412,7 +412,7 @@ fn a_follow_up_that_starts_running_leaves_the_published_queue() {
         a.turn(Some("go".to_string().into())).await;
         let evs = drain(&mut rx);
         let published = evs.iter().position(|e| matches!(e, AgentEvent::Queue(q) if q.follow_up.is_empty()));
-        let prompt = evs.iter().position(|e| matches!(e, AgentEvent::UserPrompt(t) if t == "later"));
+        let prompt = evs.iter().position(|e| matches!(e, AgentEvent::UserPrompt { text, .. } if text == "later"));
         assert!(published.is_some() && published < prompt, "the queue bar drops the follow-up before it runs");
     });
 }

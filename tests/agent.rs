@@ -274,7 +274,7 @@ fn a_detached_client_leaves_the_agent_running_and_the_next_one_sees_the_conversa
     let lines = again.until(caught_up);
     let prompts: Vec<&Value> = lines.iter().filter(|v| v["event"]["Event"].get("UserPrompt").is_some()).collect();
     assert_eq!(prompts.len(), 1, "history is replayed: {lines:?}");
-    assert_eq!(prompts[0]["event"]["Event"]["UserPrompt"], "remember me");
+    assert_eq!(prompts[0]["event"]["Event"]["UserPrompt"]["text"], "remember me");
     assert!(lines.iter().any(|v| v["event"]["Event"].get("Text").is_some()), "the reply too");
 }
 
@@ -516,7 +516,7 @@ fn a_session_is_taken_over_through_the_agent_and_reached_by_a_tunnel() {
     };
     assert!(tunnelled[0].get("hello").is_some(), "the second agent answers the nested hello: {tunnelled:?}");
     assert!(
-        tunnelled.iter().any(|v| v["event"]["Event"]["UserPrompt"] == "an earlier question"),
+        tunnelled.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "an earlier question"),
         "and replays the conversation taken over: {tunnelled:?}"
     );
 
@@ -600,7 +600,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":13,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":14,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 

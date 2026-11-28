@@ -173,10 +173,50 @@ pub struct Entry {
     pub generation: u64,
 }
 
+/// An image a block shows: what it is and how big, and where its bytes are.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImageRef {
+    pub mime: String,
+    pub bytes: u64,
+    /// A blob reference in this machine's store, or empty while the bytes are not held.
+    pub data: String,
+    /// The hash of the blob on the agent's host, to ask it for the bytes (`image_bytes`).
+    pub blob: String,
+}
+
+impl ImageRef {
+    /// The reference an image on the wire makes. Its size is read from the store when the image
+    /// does not say.
+    pub fn of(img: &mu_base::message::Image) -> ImageRef {
+        let meta = mu_base::image::metadata(img);
+        ImageRef {
+            mime: img.mime_type.clone(),
+            bytes: if img.bytes > 0 { img.bytes } else { meta.bytes },
+            data: img.data.clone(),
+            blob: if img.blob.is_empty() { meta.blob } else { img.blob.clone() },
+        }
+    }
+
+    /// Whether the bytes are held here.
+    pub fn held(&self) -> bool {
+        !self.data.is_empty()
+    }
+
+    /// `image/png, 1.2 KB`.
+    pub fn label(&self) -> String {
+        format!("{}, {}", self.mime, crate::units::format_bytes(self.bytes))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Block {
     UserPrompt {
         text: String,
+        /// The slash command `text` was expanded from, as typed.
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default)]
+        images: Vec<ImageRef>,
     },
     /// `linked`: markdown links and bare URLs carry hyperlinks.
     Prose {
@@ -198,6 +238,9 @@ pub enum Block {
     Result {
         kind: ToolKind,
         blocks: Vec<ToolBlock>,
+        /// Images the tool returned (a `read` of a picture).
+        #[serde(default)]
+        images: Vec<ImageRef>,
     },
     Job(JobBlock),
     /// A live pty, drawn from the terminal model.
@@ -569,7 +612,11 @@ mod tests {
         assert!(matches!(&b, Block::Prose { md, linked: true } if md.src == "a **b**\n\n- c" && !md.doc.0.is_empty()));
         roundtrip(&b);
         roundtrip(&Block::thinking("hm", Some(3)));
-        roundtrip(&Block::UserPrompt { text: "hi".into() });
+        roundtrip(&Block::UserPrompt {
+            text: "hi".into(),
+            command: Some("/hi".into()),
+            images: vec![ImageRef { mime: "image/png".into(), bytes: 9, ..Default::default() }],
+        });
         roundtrip(&Block::Notice { text: "n".into(), tone: NoticeTone::Error });
         roundtrip(&Block::Terminal { id: "t1".into() });
         roundtrip(&Block::Tool(ToolBlock::Pty {

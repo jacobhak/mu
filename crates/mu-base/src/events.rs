@@ -570,8 +570,16 @@ pub enum AgentEvent {
     /// Sent right after `TurnStart` when the turn began without user input (a background job
     /// finished or a `mu notify` message arrived).
     Woken,
-    /// A user message entered the conversation (initial, steer or follow-up).
-    UserPrompt(String),
+    /// A user message entered the conversation (initial, steer or follow-up). The images are the
+    /// ones attached; an older prompt's come as metadata only (`image::metadata`).
+    UserPrompt {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<crate::message::Image>,
+        /// The slash command `text` was expanded from, as typed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+    },
     Text(String),
     Thinking(String),
     /// Desired thinking level changed while a turn is running.
@@ -707,6 +715,22 @@ pub enum AgentEvent {
     /// Queued input a finished turn did not take. Sent after its `TurnEnd`; the front end restores it.
     QueuedDropped(Vec<UserInput>),
     Exit,
+}
+
+impl AgentEvent {
+    /// A user prompt with no images and no command.
+    pub fn user_prompt(text: impl Into<String>) -> Self {
+        AgentEvent::UserPrompt { text: text.into(), images: Vec::new(), command: None }
+    }
+
+    /// The prompt an input makes: its text, images and command.
+    pub fn prompt_of(input: &UserInput) -> Self {
+        AgentEvent::UserPrompt {
+            text: input.text.clone(),
+            images: input.images.clone(),
+            command: input.command.clone(),
+        }
+    }
 }
 
 pub type EventTx = mpsc::UnboundedSender<AgentEvent>;

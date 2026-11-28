@@ -696,7 +696,7 @@ mod tests {
     use crate::keys::Mods;
 
     fn png() -> Image {
-        Image { data: "QUJD".into(), mime_type: "image/png".into() }
+        Image { data: "QUJD".into(), mime_type: "image/png".into(), ..Default::default() }
     }
 
     fn temp_dir(name: &str) -> PathBuf {

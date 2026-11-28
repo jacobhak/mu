@@ -73,10 +73,7 @@ fn transcript(w: usize) -> String {
         v.on_event(e, w);
     };
     ev(&mut v, AgentEvent::TurnStart);
-    ev(
-        &mut v,
-        AgentEvent::UserPrompt("Make the parser incremental, then run the tests.\n\nKeep the public API.".into()),
-    );
+    ev(&mut v, AgentEvent::user_prompt("Make the parser incremental, then run the tests.\n\nKeep the public API."));
     ev(&mut v, AgentEvent::Thinking("Let me look at the parser first.\n\n".into()));
     ev(&mut v, AgentEvent::Thinking("Then I will plan the change.\n".into()));
     for chunk in PROSE {

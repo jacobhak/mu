@@ -6,7 +6,8 @@
 use crate::bell::WokenBell;
 pub use crate::block::TAIL_MAX;
 use crate::block::{
-    Block, BlockId, Call, CallState, Entry, Fold, JobBlock, Key, LiveOutput, NoticeTone, Origin, State, ToolKind,
+    Block, BlockId, Call, CallState, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput, NoticeTone, Origin, State,
+    ToolKind,
 };
 use crate::partial_json::Partial;
 use crate::recent::{note_mentioned, note_recent};
@@ -44,6 +45,13 @@ struct StreamingArgs {
 pub enum Effect {
     /// The turn is waiting for the user.
     Attention,
+    /// An image the view holds only the metadata of is to be shown: ask the host that stored it
+    /// for `blob` (`host::images::IMAGE_BYTES`), and give the answer to `AgentView::local_image`.
+    ImageBytes {
+        block: BlockId,
+        index: usize,
+        blob: String,
+    },
     /// The session's working directory changed.
     Cwd(PathBuf),
     /// The view starts afresh (a client about to replay a conversation).
@@ -96,6 +104,8 @@ pub enum Change {
     Removed(BlockId),
     /// The view started afresh: every entry is gone.
     Reset,
+    /// An image's bytes came (`AgentView::local_image`).
+    Image(BlockId),
     /// The request queue changed.
     Requests,
     /// Session state that is not transcript changed.
@@ -128,6 +138,8 @@ pub struct AgentView {
     /// The open call entry of each call id, and the arguments of those still streaming.
     open_calls: HashMap<String, BlockId>,
     streaming: HashMap<String, StreamingArgs>,
+    /// Images already asked for.
+    images_asked: HashSet<(BlockId, usize)>,
     /// Latest background-job snapshot, and finished jobs already printed to the transcript.
     pub jobs: Vec<SubagentStatus>,
     /// The host's read of the subagents' session files for the status line's cost.
@@ -191,6 +203,7 @@ impl AgentView {
             changes: Vec::new(),
             open_calls: HashMap::new(),
             streaming: HashMap::new(),
+            images_asked: HashSet::new(),
             jobs: Vec::new(),
             spend: SpendRead::default(),
             subagent_cost: 0.0,
@@ -406,6 +419,36 @@ impl AgentView {
         }
     }
 
+    fn images_mut(&mut self, id: BlockId) -> Option<(usize, &mut Vec<ImageRef>)> {
+        let i = self.index_of(id)?;
+        match &mut self.entries[i].block {
+            Block::UserPrompt { images, .. } | Block::Result { images, .. } => Some((i, images)),
+            _ => None,
+        }
+    }
+
+    /// A UI is about to show the image `index` of a block: the effect that fetches its bytes when
+    /// the view holds only its metadata (and has not asked yet).
+    pub fn want_image(&mut self, id: BlockId, index: usize) -> Option<Effect> {
+        let (_, images) = self.images_mut(id)?;
+        let img = images.get(index).filter(|i| !i.held() && !i.blob.is_empty())?;
+        let blob = img.blob.clone();
+        self.images_asked.insert((id, index)).then_some(Effect::ImageBytes { block: id, index, blob })
+    }
+
+    /// The bytes of an image the view asked for have come; a failure is `None` and the image stays
+    /// as it was.
+    pub fn local_image(&mut self, id: BlockId, index: usize, image: Option<mu_base::message::Image>) {
+        let Some(image) = image else { return };
+        let image = mu_base::image::externalize(image);
+        let Some((i, images)) = self.images_mut(id) else { return };
+        if let Some(slot) = images.get_mut(index) {
+            slot.data = image.data;
+            self.entries[i].generation += 1;
+            self.changes.push(Change::Image(id));
+        }
+    }
+
     /// Folds or expands one block.
     pub fn set_fold(&mut self, id: BlockId, f: Fold) {
         if let Some(i) = self.entries.iter().position(|e| e.id == id) {
@@ -465,8 +508,9 @@ impl AgentView {
                 self.bell.on_turn_start();
             }
             AgentEvent::Woken => self.bell.on_woken(),
-            AgentEvent::UserPrompt(text) => {
-                self.push_block(Block::UserPrompt { text });
+            AgentEvent::UserPrompt { text, images, command } => {
+                let images = images.iter().map(ImageRef::of).collect();
+                self.push_block(Block::UserPrompt { text, command, images });
             }
             AgentEvent::Text(s) => {
                 self.reply_text.push_str(&s);
@@ -729,7 +773,8 @@ impl AgentView {
             note_recent(&mut self.recent_files, &f.path);
         }
         let kind = ToolKind::from_call(name, builtin, args).from_result(args, output);
-        let block = Block::Result { blocks: kind.blocks(name, args, output), kind };
+        let images = output.images.iter().map(ImageRef::of).collect();
+        let block = Block::Result { blocks: kind.blocks(name, args, output), kind, images };
         let fold = self.default_fold;
         match open {
             Some(i) => {
@@ -878,7 +923,7 @@ mod tests {
     #[test]
     fn changes_come_in_commit_order() {
         let mut v = view();
-        v.on_event(AgentEvent::UserPrompt("go".into()));
+        v.on_event(AgentEvent::user_prompt("go"));
         v.on_event(start("t1", "bash", json!({"command": "ls"})));
         v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: output("ok") });
         v.on_event(AgentEvent::Text("done".into()));
@@ -926,6 +971,46 @@ mod tests {
         });
         let (_, c) = v.open_calls()[0];
         assert!(matches!(&c.kind, ToolKind::Other { name, .. } if name == "read"));
+    }
+
+    #[test]
+    fn an_image_is_one_line_per_image() {
+        let png = |bytes| mu_base::message::Image {
+            mime_type: "image/png".into(),
+            bytes,
+            blob: "ab".repeat(32),
+            ..Default::default()
+        };
+        let mut v = view();
+        v.on_event(AgentEvent::UserPrompt { text: "look".into(), images: vec![png(1_234), png(16)], command: None });
+        let shown = pending(&v);
+        assert!(shown.contains("image 1 (image/png, 1.2 KB)"), "{shown}");
+        assert!(shown.contains("image 2 (image/png, 16 B)"), "{shown}");
+        assert_eq!(shown.matches("image ").count(), 2, "{shown}");
+    }
+
+    #[test]
+    fn the_bytes_of_an_older_image_are_asked_for_once_and_filled_in_when_they_come() {
+        mu_testutil::home();
+        let real = mu_base::image::from_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec()).unwrap();
+        let thin = mu_base::image::metadata(&real);
+        assert!(thin.data.is_empty() && !thin.blob.is_empty());
+        let mut v = view();
+        v.on_event(AgentEvent::UserPrompt { text: "old".into(), images: vec![thin], command: None });
+        let id = v.entries()[0].id;
+        let Some(Effect::ImageBytes { block, index, blob }) = v.want_image(id, 0) else { panic!("asks") };
+        assert_eq!((block, index), (id, 0));
+        assert!(v.want_image(id, 0).is_none(), "once");
+        assert!(v.want_image(id, 1).is_none(), "no such image");
+        v.take_changes();
+        let b64 = mu_base::image::blob_bytes(&blob).unwrap();
+        let mime = "image/png".to_string();
+        v.local_image(id, 0, Some(mu_base::message::Image { data: b64, mime_type: mime, ..Default::default() }));
+        assert_eq!(v.take_changes(), [Change::Image(id)]);
+        let Block::UserPrompt { images, .. } = &v.entries()[0].block else { panic!() };
+        assert!(images[0].held(), "{images:?}");
+        // A held image is not asked for again, and one with nothing to ask for is not either.
+        assert!(v.want_image(id, 0).is_none());
     }
 
     #[test]
@@ -1124,7 +1209,7 @@ mod tests {
             ..Default::default()
         }));
         let stored = out.stored_details();
-        let back = ToolOutput::from_stored(out.text.clone(), out.is_error, stored.clone());
+        let back = ToolOutput::from_stored(out.text.clone(), out.is_error, stored.clone(), vec![]);
         assert_eq!(back.meta, out.meta, "the metadata survives storage");
 
         let call = Message::deserialize(json!({"role":"assistant","content":[{"type":"toolCall",

@@ -540,7 +540,7 @@ mod tests {
             let dropped = ev.iter().position(|e| matches!(e, AgentEvent::QueuedDropped(d) if d[0].text == "typed"));
             let fix_start = ev.iter().rposition(|e| matches!(e, AgentEvent::TurnStart)).unwrap();
             assert!(dropped.is_some_and(|d| first_end < d && d < fix_start), "returned between the two turns");
-            assert!(!ev.iter().any(|e| matches!(e, AgentEvent::UserPrompt(t) if t == "typed")));
+            assert!(!ev.iter().any(|e| matches!(e, AgentEvent::UserPrompt { text, .. } if text == "typed")));
         });
     }
 
@@ -578,7 +578,7 @@ mod tests {
             };
             tokio::join!(review_cmd(&mut a), answer);
             let fix = ev.iter().find_map(|e| match e {
-                AgentEvent::UserPrompt(t) => Some(t.clone()),
+                AgentEvent::UserPrompt { text, .. } => Some(text.clone()),
                 _ => None,
             });
             let fix = fix.expect("a fix message is sent");

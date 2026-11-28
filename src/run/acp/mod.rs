@@ -995,6 +995,7 @@ fn user_input(blocks: &Value) -> UserInput {
             Some("image") => images.push(mu_base::image::externalize(Image {
                 data: b["data"].as_str().unwrap_or("").into(),
                 mime_type: b["mimeType"].as_str().unwrap_or("").into(),
+                ..Default::default()
             })),
             Some("resource") => {
                 let r = &b["resource"];

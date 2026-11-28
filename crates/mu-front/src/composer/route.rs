@@ -125,7 +125,11 @@ mod tests {
         assert_eq!(go("", wiz), Route::Wizard(String::new()));
         let img = UserInput {
             text: "[Image #1]".into(),
-            images: vec![mu_base::message::Image { data: "QUJD".into(), mime_type: "image/png".into() }],
+            images: vec![mu_base::message::Image {
+                data: "QUJD".into(),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            }],
             command: None,
         };
         let Route::Send { observe, .. } = route(img, &wiz) else { panic!() };

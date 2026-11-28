@@ -100,7 +100,7 @@ pub(super) fn translate(cwd: &Path, e: AgentEvent, live: bool) -> Vec<Value> {
 pub(super) fn translate_with(cwd: &Path, e: AgentEvent, live: bool, mode_tools: &[String]) -> Vec<Value> {
     let text = |kind: &str, t: String| json!({"sessionUpdate": kind, "content": {"type": "text", "text": t}});
     match e {
-        AgentEvent::UserPrompt(t) if !live => vec![text("user_message_chunk", t)],
+        AgentEvent::UserPrompt { text: t, .. } if !live => vec![text("user_message_chunk", t)],
         AgentEvent::Text(t) => vec![text("agent_message_chunk", t)],
         AgentEvent::Thinking(t) => vec![text("agent_thought_chunk", t)],
         AgentEvent::ToolStart { id, name, args, .. } => {
@@ -376,8 +376,8 @@ mod tests {
     #[test]
     fn history_replays_user_text_but_live_prompts_are_not_echoed() {
         let cwd = Path::new("/w");
-        assert_eq!(kinds(&translate(cwd, AgentEvent::UserPrompt("hi".into()), false)), ["user_message_chunk"]);
-        assert!(translate(cwd, AgentEvent::UserPrompt("hi".into()), true).is_empty());
+        assert_eq!(kinds(&translate(cwd, AgentEvent::user_prompt("hi"), false)), ["user_message_chunk"]);
+        assert!(translate(cwd, AgentEvent::user_prompt("hi"), true).is_empty());
     }
 
     #[test]

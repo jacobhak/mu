@@ -4471,6 +4471,7 @@ dependencies = [
  "jiff",
  "mu-base",
  "mu-common",
+ "mu-testutil",
  "pulldown-cmark",
  "serde",
  "serde_json",

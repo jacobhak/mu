@@ -24,9 +24,31 @@ pub fn format_number(n: u64) -> String {
     }
 }
 
+/// A byte count as a person reads it: `16 B`, `1.2 KB`, `3.4 MB`.
+pub fn format_bytes(n: u64) -> String {
+    let trim1 = |v: f64, unit: &str| {
+        let s = format!("{v:.1}");
+        format!("{} {unit}", s.strip_suffix(".0").unwrap_or(&s))
+    };
+    match n {
+        0..1_000 => format!("{n} B"),
+        1_000..1_000_000 => trim1(n as f64 / 1e3, "KB"),
+        1_000_000..1_000_000_000 => trim1(n as f64 / 1e6, "MB"),
+        _ => trim1(n as f64 / 1e9, "GB"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_read_in_the_largest_unit() {
+        assert_eq!(format_bytes(16), "16 B");
+        assert_eq!(format_bytes(1_234), "1.2 KB");
+        assert_eq!(format_bytes(2_000), "2 KB");
+        assert_eq!(format_bytes(3_400_000), "3.4 MB");
+    }
 
     #[test]
     fn units_are_chosen_after_rounding() {

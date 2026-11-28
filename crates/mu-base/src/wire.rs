@@ -9,6 +9,7 @@
 
 use crate::events::{ActionChoice, AgentEvent, Answer, AskQuestion, Command, PtyInput, QueueState, ReviewRequest};
 use crate::image;
+use crate::message::Image;
 use crate::message::UserInput;
 use crate::permissions::{ApprovalDecision, ApprovalRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -26,8 +27,10 @@ use tokio::sync::{mpsc, oneshot};
 /// `custom_save` takes an `EndpointDef`; 11: `key_rows` answers the rows of the key list, and a
 /// `key_target` carries the notices shown after a key is saved; 12: `ToolCallStart` and `ToolStart`
 /// say whether the agent runs a built-in tool of that name; 13: `ToolMeta` records a read's lines and
-/// image, a search's count, a review's verdict and an ask's answers).
-pub const WIRE: u32 = 13;
+/// image, a search's count, a review's verdict and an ask's answers; 14: `UserPrompt` carries its
+/// images and command, `ToolEnd` its images, an older image comes as metadata only, and the
+/// `image_bytes` host call).
+pub const WIRE: u32 = 14;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -204,39 +207,68 @@ pub fn from_line<T: DeserializeOwned>(line: &str) -> Result<T, serde_json::Error
     serde_json::from_str(line)
 }
 
-/// A prompt crossing the wire carries its images inline: a blob reference names a file on the machine
-/// that attached it.
-fn inline(input: &mut UserInput) {
-    for img in &mut input.images {
-        if let Some(data) = image::resolve(&img.data) {
-            img.data = data;
-        }
+/// What happens to the images a prompt, a queued input or a tool result carries as they cross the wire.
+struct Carry {
+    input: fn(&mut UserInput),
+    image: fn(&mut Image),
+}
+
+/// Sending: an image crosses with its bytes inline, since a blob reference names a file on the
+/// machine that attached it.
+const INLINE: Carry = Carry { input: inline, image: inline_image };
+
+/// Receiving: inline images go into the receiver's own blob store.
+const KEEP: Carry = Carry { input: keep, image: keep_image };
+
+fn inline_image(img: &mut Image) {
+    if let Some(data) = image::resolve(&img.data) {
+        img.data = data;
     }
 }
 
-/// The receiving side puts inline images into its own blob store.
+fn keep_image(img: &mut Image) {
+    *img = image::externalize(std::mem::take(img));
+}
+
+fn inline(input: &mut UserInput) {
+    input.images.iter_mut().for_each(inline_image);
+}
+
 fn keep(input: &mut UserInput) {
-    input.images = std::mem::take(&mut input.images).into_iter().map(image::externalize).collect();
+    input.images.iter_mut().for_each(keep_image);
 }
 
 fn map_inputs(inputs: &mut [UserInput], f: fn(&mut UserInput)) {
     inputs.iter_mut().for_each(f);
 }
 
-fn command_inputs(c: &mut Command, f: fn(&mut UserInput)) {
+fn command_inputs(c: &mut Command, carry: &Carry) {
     if let Command::Prompt(i) | Command::Steer(i) | Command::FollowUp(i) = c {
-        f(i);
+        (carry.input)(i);
     }
 }
 
-fn event_inputs(e: &mut AgentEvent, f: fn(&mut UserInput)) {
+fn event_inputs(e: &mut AgentEvent, carry: &Carry) {
     match e {
         AgentEvent::Queue(QueueState { steer, follow_up }) => {
-            map_inputs(steer, f);
-            map_inputs(follow_up, f);
+            map_inputs(steer, carry.input);
+            map_inputs(follow_up, carry.input);
         }
-        AgentEvent::QueuePopped(i) => f(i),
-        AgentEvent::QueuedDropped(v) => map_inputs(v, f),
+        AgentEvent::QueuePopped(i) => (carry.input)(i),
+        AgentEvent::QueuedDropped(v) => map_inputs(v, carry.input),
+        AgentEvent::UserPrompt { images, .. } => images.iter_mut().for_each(carry.image),
+        AgentEvent::ToolEnd { output, .. } => output.images.iter_mut().for_each(carry.image),
+        _ => {}
+    }
+}
+
+/// Catch-up history: an older prompt's and result's images go as metadata only (their type and
+/// size). A client that shows one asks for its bytes.
+pub fn without_image_data(e: &mut AgentEvent) {
+    let thin = |images: &mut Vec<Image>| *images = images.iter().map(image::metadata).collect();
+    match e {
+        AgentEvent::UserPrompt { images, .. } => thin(images),
+        AgentEvent::ToolEnd { output, .. } => thin(&mut output.images),
         _ => {}
     }
 }
@@ -295,7 +327,7 @@ impl AgentAdapter {
                 if let AgentEvent::ToolEnd { id, .. } = &ev {
                     self.parked.retain(|_, p| !matches!(p, Parked::Pty { tool, .. } if tool == id));
                 }
-                event_inputs(&mut ev, inline);
+                event_inputs(&mut ev, &INLINE);
                 WireEvent::Event(ev)
             }
         }
@@ -305,7 +337,7 @@ impl AgentAdapter {
     pub fn command(&mut self, c: WireCommand) -> Option<Command> {
         match c {
             WireCommand::Command(mut c) => {
-                command_inputs(&mut c, keep);
+                command_inputs(&mut c, &KEEP);
                 return Some(c);
             }
             WireCommand::Answer { id, answers } => {
@@ -382,7 +414,7 @@ impl ClientAdapter {
     }
 
     pub fn command(&self, mut c: Command) -> WireCommand {
-        command_inputs(&mut c, inline);
+        command_inputs(&mut c, &INLINE);
         WireCommand::Command(c)
     }
 
@@ -453,7 +485,7 @@ impl ClientAdapter {
                 AgentEvent::Notice(String::new())
             }
             WireEvent::Event(mut ev) => {
-                event_inputs(&mut ev, keep);
+                event_inputs(&mut ev, &KEEP);
                 ev
             }
             WireEvent::Ask { id, questions } => {
@@ -526,7 +558,7 @@ pub fn roundtrip_event(e: AgentEvent) -> AgentEvent {
     let line = to_line(&AgentAdapter::new().event(e));
     match from_line::<WireEvent>(&line) {
         Ok(WireEvent::Event(mut ev)) => {
-            event_inputs(&mut ev, keep);
+            event_inputs(&mut ev, &KEEP);
             ev
         }
         _ => unreachable!("an event line decodes to an event"),
@@ -720,7 +752,7 @@ mod tests {
         let events = vec![
             AgentEvent::TurnStart,
             AgentEvent::Woken,
-            AgentEvent::UserPrompt("u".into()),
+            AgentEvent::user_prompt("u"),
             AgentEvent::Text("t".into()),
             AgentEvent::Thinking("t".into()),
             AgentEvent::ThinkingLevel(crate::models::Thinking::Low),
@@ -933,7 +965,7 @@ mod tests {
             while let Some(c) = cmd_rx.recv().await {
                 match c {
                     Command::Prompt(p) => {
-                        let _ = ev_tx.send(AgentEvent::UserPrompt(p.text));
+                        let _ = ev_tx.send(AgentEvent::user_prompt(p.text));
                         let (reply, rx) = oneshot::channel();
                         let _ = ev_tx.send(AgentEvent::Approve { request: request(), reply });
                         approved = Some(rx.await);
@@ -950,7 +982,7 @@ mod tests {
         });
 
         ui_cmd.send(Command::Prompt("hello".into())).unwrap();
-        assert!(matches!(ui_ev.recv().await, Some(AgentEvent::UserPrompt(t)) if t == "hello"));
+        assert!(matches!(ui_ev.recv().await, Some(AgentEvent::UserPrompt { text, .. }) if text == "hello"));
         let Some(AgentEvent::Approve { request, reply }) = ui_ev.recv().await else { panic!("no approval") };
         assert_eq!(request.tool, "bash");
         reply
@@ -1048,6 +1080,47 @@ mod tests {
         assert_eq!(got.images[0], client_img, "same content, same reference");
         let Image { data, .. } = &got.images[0];
         assert_eq!(image::resolve(data).unwrap(), base64_of(&png));
+    }
+
+    #[test]
+    fn the_images_of_a_prompt_and_a_result_cross_and_old_ones_cross_as_metadata() {
+        mu_testutil::home();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        let img = image::from_bytes(png.clone()).unwrap();
+        let prompt =
+            || AgentEvent::UserPrompt { text: "see".into(), images: vec![img.clone()], command: Some("/see".into()) };
+        let end = || {
+            let mut result = ToolOutput::ok("Image: x.png (image/png, 16 bytes)");
+            result.images = vec![img.clone()];
+            AgentEvent::ToolEnd { id: "t".into(), name: "read".into(), output: result }
+        };
+
+        let mut agent = AgentAdapter::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = ClientAdapter::new(tx);
+        for e in [prompt(), end()] {
+            let line = to_line(&agent.event(e));
+            assert!(!line.contains("blob:sha256:"), "the line carries the bytes, not the reference");
+            match client.event(from_line(&line).unwrap()) {
+                AgentEvent::UserPrompt { images, command, .. } => {
+                    assert_eq!((images, command.as_deref()), (vec![img.clone()], Some("/see")));
+                }
+                AgentEvent::ToolEnd { output, .. } => assert_eq!(output.images, std::slice::from_ref(&img)),
+                _ => panic!("an event of another kind"),
+            }
+        }
+
+        let mut old = prompt();
+        without_image_data(&mut old);
+        let line = to_line(&agent.event(old));
+        let AgentEvent::UserPrompt { images, .. } = client.event(from_line(&line).unwrap()) else { panic!() };
+        let blob = image::blob_hash(&img.data).unwrap().to_string();
+        assert_eq!(
+            images,
+            [Image { data: String::new(), mime_type: "image/png".into(), bytes: png.len() as u64, blob }]
+        );
+        assert_eq!(image::blob_bytes(&images[0].blob).as_deref(), Some(base64_of(&png).as_str()));
+        assert_eq!(image::blob_bytes("not-a-hash"), None);
     }
 
     fn base64_of(b: &[u8]) -> String {

@@ -361,7 +361,11 @@ impl Server {
         };
         mu_base::message::history_events(&loaded.messages[..upto])
             .into_iter()
-            .map(|e| event_line(WireEvent::Event(e)))
+            .map(|mut e| {
+                // Older images go as metadata: the turn in progress carries its own in full.
+                mu_base::wire::without_image_data(&mut e);
+                event_line(WireEvent::Event(e))
+            })
             .collect()
     }
 

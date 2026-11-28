@@ -489,7 +489,11 @@ mod tests {
         use mu_base::message::UserInput;
         let input = UserInput {
             text: "look".into(),
-            images: vec![mu_base::message::Image { data: "QUJD".into(), mime_type: "image/png".into() }],
+            images: vec![mu_base::message::Image {
+                data: "QUJD".into(),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            }],
             command: None,
         };
         let w = to_wire(&[Message::user_input(&input)], &gw());
@@ -501,7 +505,7 @@ mod tests {
 
     #[test]
     fn tool_result_carries_its_images() {
-        let img = mu_base::message::Image { data: "QUJD".into(), mime_type: "image/png".into() };
+        let img = mu_base::message::Image { data: "QUJD".into(), mime_type: "image/png".into(), ..Default::default() };
         let msgs = vec![
             asst(vec![Block::ToolCall { id: "a".into(), name: "read".into(), arguments: json!({}) }]),
             Message::ToolResult {
@@ -633,7 +637,11 @@ mod redacted_tests {
         assert_eq!(w[1]["content"][0], json!({"type":"redacted_thinking","data":"abc"}));
         let img = mu_base::message::UserInput {
             text: String::new(),
-            images: vec![mu_base::message::Image { data: "x".into(), mime_type: "image/png".into() }],
+            images: vec![mu_base::message::Image {
+                data: "x".into(),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            }],
             command: None,
         };
         let w = to_wire(&[Message::user_input(&img)], &model);

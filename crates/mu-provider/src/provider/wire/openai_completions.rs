@@ -764,7 +764,7 @@ mod tests {
         let msgs = [Message::User {
             content: vec![
                 Block::text("look"),
-                Block::Image(Image { data: "QUJD".into(), mime_type: "image/png".into() }),
+                Block::Image(Image { data: "QUJD".into(), mime_type: "image/png".into(), ..Default::default() }),
             ],
             timestamp: 0,
             synthetic: false,
@@ -796,7 +796,11 @@ mod tests {
             Message::ToolResult {
                 tool_call_id: "c1".into(),
                 tool_name: "read".into(),
-                content: vec![Block::Image(Image { data: "QUJD".into(), mime_type: "image/png".into() })],
+                content: vec![Block::Image(Image {
+                    data: "QUJD".into(),
+                    mime_type: "image/png".into(),
+                    ..Default::default()
+                })],
                 is_error: false,
                 details: None,
                 timestamp: 0,

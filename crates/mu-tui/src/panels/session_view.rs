@@ -17,7 +17,7 @@ pub fn lines(messages: &[Message], width: usize, home: Option<&str>) -> Vec<Line
     let mut open: Vec<(String, String, Value)> = Vec::new();
     for e in history_events(messages) {
         match e {
-            AgentEvent::UserPrompt(t) => {
+            AgentEvent::UserPrompt { text: t, .. } => {
                 out.push(Vec::new());
                 out.extend(blocks::user_prompt(&t, width, home));
                 out.push(Vec::new());

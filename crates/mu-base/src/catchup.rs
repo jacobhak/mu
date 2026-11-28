@@ -260,7 +260,7 @@ mod tests {
         });
         c.event(text("two"));
 
-        let lines = c.catch_up(vec![event_line(WireEvent::Event(AgentEvent::UserPrompt("hist".into())))]);
+        let lines = c.catch_up(vec![event_line(WireEvent::Event(AgentEvent::user_prompt("hist")))]);
         let got = shown(&lines);
         assert_eq!(got[0], "event:UserPrompt");
         let rest: Vec<&str> = got[1..].iter().map(String::as_str).collect();

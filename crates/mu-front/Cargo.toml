@@ -63,6 +63,7 @@ syntax = [
 ]
 
 [dev-dependencies]
+mu-testutil.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "process", "io-util", "time", "net", "macros"] }
 
 [lints]

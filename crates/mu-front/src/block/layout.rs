@@ -1,7 +1,7 @@
 //! Laying blocks out as rows of neutral spans at a width: user prompts, tool headers and framed
 //! tool cards, thinking, job rows. The cut-offs (`… n more lines`) and summaries live here.
 use super::parts::{Fact, end_quotes, run_time, skill_call, summary, tilde, timeout_part, todo_counts, todo_mark};
-use super::{AskQ, Block, DiffKind, Entry, JobBlock, NoticeTone, Tone, ToolBlock};
+use super::{AskQ, Block, DiffKind, Entry, ImageRef, JobBlock, NoticeTone, Tone, ToolBlock};
 use crate::layout::LayoutCx;
 use crate::style::{Attrs, Line, Role, Span, fill, line_width, truncate, wrap};
 use crate::text::diffview;
@@ -50,12 +50,19 @@ impl Block {
     /// header's row, need `tool` over the whole result.
     pub fn layout(&self, cx: &LayoutCx) -> Vec<Line> {
         match self {
-            Block::UserPrompt { text } => user_prompt(text, cx),
+            Block::UserPrompt { text, images, .. } => user_prompt(text, images, cx),
             Block::Prose { md, linked } => md.render(cx, *linked),
             Block::Thinking { md, secs } => thinking(md, *secs, cx),
             Block::Notice { text, tone } => notice(text, *tone),
             Block::Tool(t) => tool(std::slice::from_ref(t), cx),
-            Block::Result { blocks, .. } => tool(blocks, cx),
+            Block::Result { blocks, images, .. } => {
+                let mut rows = tool(blocks, cx);
+                // A read of a picture says what it is in its own line already.
+                if !matches!(blocks.last(), Some(ToolBlock::Image { .. })) {
+                    rows.extend(image_rows(images, cx.width));
+                }
+                rows
+            }
             Block::Call(c) => tool(&[c.live_block()], cx),
             Block::Job(j) => job(j, cx),
             Block::Terminal { .. } => Vec::new(),
@@ -85,14 +92,16 @@ pub fn notice(text: &str, tone: NoticeTone) -> Vec<Line> {
 /// `user` block: a full-width lifted band, an accent bar on every row, the prompt rendered as
 /// markdown, and one padding row above and below. A skill invocation shows as one header row
 /// instead of its expanded body (see `skill_call`).
-pub fn user_prompt(text: &str, cx: &LayoutCx) -> Vec<Line> {
+pub fn user_prompt(text: &str, images: &[ImageRef], cx: &LayoutCx) -> Vec<Line> {
     let width = cx.width;
     let bg = Some(Role::Surface);
     let inner = width.saturating_sub(1).max(1);
     let bar = || fg("▎", Role::Accent).bg(Role::Surface);
     let blank = || fill(&[bar()], width, bg);
     let mut out = vec![blank()];
-    for l in prompt_rows(text, &LayoutCx { width: inner, ..*cx }) {
+    let mut rows = prompt_rows(text, &LayoutCx { width: inner, ..*cx });
+    rows.extend(image_rows(images, inner));
+    for l in rows {
         let mut row = vec![bar()];
         row.extend(l.into_iter().map(|mut s| {
             if s.fg.is_none() {
@@ -104,6 +113,15 @@ pub fn user_prompt(text: &str, cx: &LayoutCx) -> Vec<Line> {
     }
     out.push(blank());
     out
+}
+
+/// One line per image: `image 1 (image/png, 1.2 KB)`, numbered within the block.
+fn image_rows(images: &[ImageRef], width: usize) -> Vec<Line> {
+    images
+        .iter()
+        .enumerate()
+        .map(|(i, img)| truncate(&[fg(format!("image {} ({})", i + 1, img.label()), Role::Faint)], width))
+        .collect()
 }
 
 /// The rows of a user prompt's text, before the band is drawn around them.
@@ -740,11 +758,11 @@ mod tests {
     fn a_user_prompt_is_strong_unless_markdown_says_otherwise() {
         let syntax = Syntax::new();
         let cx = LayoutCx::new(12, &syntax);
-        let rows = user_prompt("hi", &cx);
+        let rows = user_prompt("hi", &[], &cx);
         assert_eq!(rows.len(), 3);
         assert!(rows[1].iter().all(|s| s.bg == Some(Role::Surface)));
         assert_eq!(rows[1][1].fg, Some(Role::Strong));
-        assert!(user_prompt("# hi", &cx)[1].iter().any(|s| s.fg == Some(Role::Tool)));
+        assert!(user_prompt("# hi", &[], &cx)[1].iter().any(|s| s.fg == Some(Role::Tool)));
     }
 
     #[test]
