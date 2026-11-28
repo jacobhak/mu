@@ -64,6 +64,23 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **Prose blocks hold a shared parsed tree:** the shared crate parses markdown once into a width-free tree, and each UI only lays it out. (S)
 - **Tool calls are typed per tool in the shared crate,** so both UIs render the same facts; what the TUI takes from `mu_tools` for this moves to `mu-base`. (S)
 - **The smooth reveal is shared:** the shared crate paces streaming text, and both UIs draw what it has revealed. (S)
+- **The engineering defaults proposed for the block model and the setup flows are accepted** (recorded as decided in [gui-blocks.md](gui-blocks.md) and section 7 of the wireframes). (S)
+
+### Setup and settings
+- **Setup pickers and wizards open in a floating panel** over the layout, as in section 3d of the wireframes. (S)
+- **Settings that belong to no session live in a Settings window** (the HIG's, Cmd+,). (S)
+- **The embedded terminal is in v1.** "embedded terminal is in scope for v1", given as the answer to how flows that need a terminal program (gateway sign-in, `$VISUAL`/`$EDITOR`) run in the app. (S)
+- **Masking keeps the TUI's rule:** only a pasted key is masked. (S)
+- **The import and trust offers show once per app start, per host.** (S)
+- **The session bar's model, thinking and mode chips open pickers in the app.** "the tui doesn't need it though. This is simply a different way to visualise the text-based pickers the tui already has" (S)
+- **No setup flow is in the first milestone.** (S)
+
+### Transcript
+- **A failed turn and a skipped tool call stay out of the transcript,** as in the TUI. (S)
+- **Folding is per block, plus the global keys:** each block folds on its own, and Ctrl+O and Ctrl+T set the default and refold every block. (S)
+- **The todo list is a block of its own,** updated by the latest todo call. (S)
+- **Images appear in the transcript in v1:** pasted prompt images and images a tool read. (S)
+- **Cut lengths are settings,** with the fold default, `smooth` and the thinking default. (S)
 
 ## Open
 

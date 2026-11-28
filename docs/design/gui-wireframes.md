@@ -100,14 +100,14 @@ What a turn contains, from the agent's events (`crates/mu-base/src/events.rs`, `
 - a "woken" mark for a turn that no prompt started (a finished job or a `mu notify` message);
 - prose;
 - thinking;
-- tool calls: the arguments stream in, the call runs with its output streaming, the call ends, or it is skipped;
+- tool calls: the arguments stream in, the call runs with its output streaming, and the call ends (a skipped call is not shown, as in the TUI: the owner's decision);
 - the todo list as it changes;
 - retries and notices;
 - errors;
 - compaction;
 - results of background jobs handed back to the model;
 - a parked plan;
-- the end of the turn: normal, aborted or failed.
+- the end of the turn: normal or aborted (a failed turn is not shown, as in the TUI: the owner's decision).
 
 ### 2a. One turn, at rest
 
@@ -214,7 +214,7 @@ What the agent can ask for:
 - **A document review** (`ReviewRequest`): a plan or another mode's document, or a `/review` report.
   - The document is markdown, with the actions the mode defines (execute, keep, compact, refine with text, park, …).
   - Some actions continue with a chosen model.
-- **Web search setup,** and an interactive `bash` (declined in v1).
+- **Web search setup** (its wizard opens in a floating panel, section 7a), and an interactive `bash`, which the app runs in its embedded terminal (gui.md, Interactive `bash`).
 
 ### 3a. Where a request sits
 
@@ -303,7 +303,7 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
   - the editor keys are emacs-style.
 - **Attaching an image:** Ctrl+V pastes one from the clipboard, a pasted image path attaches it, and `/image <path>` does the same.
 - **Other keys:**
-  - Shift+Tab cycles the thinking level and Alt+M opens the model picker;
+  - Shift+Tab cycles the thinking level, and Alt+M opens the model roles editor (`/model`), not the session model picker, which is `/switch` (`crates/mu-tui/src/app/keys.rs:316`, `crates/mu-tui/src/app/slash.rs:74-88`);
   - Ctrl+T shows or hides thinking, and Ctrl+O expands tool output;
   - Ctrl+R opens the reply picker, and Alt+J the jobs panel.
 
@@ -335,7 +335,7 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
 - **An attached image shows as a chip** with its name and size.
 - **The `/` menu opens above the composer,** with the TUI's entries and keys.
 - **The session bar under the composer** shows the TUI status line's segments: model, thinking level, permission mode, branch, context share, cost, and the turn's spinner and timer.
-  - Each segment that has a picker in the TUI (model, thinking, mode) opens it on its key.
+  - No segment opens a picker in the TUI: the model is changed with `/switch`, thinking is cycled with Shift+Tab, and the permission mode is set with `/permissions <mode>` (`crates/mu-tui/src/chat/composer.rs:579-580`, `crates/mu-tui/src/app/slash.rs:160-176`). In the app, the model, thinking and mode chips open pickers (section 7a). The TUI does not get them: this is only a different way to show the text-based choices it already has, `/switch`, `/thinking` and `/permissions`. Where a chip's picker opens is open (section 7, question 4).
   - ■ stops the turn (Esc).
 
 ### What being a GUI changes
@@ -344,8 +344,8 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
 - **Images come from the native clipboard,** and can also be dropped onto the composer. There is no `wl-paste`/`xclip`, and no OSC 5522.
 - **The text field is `gpui-component`'s Input** (decided in gui.md), so IME and selection are native. The editor keys are bound around it.
 
-- **Ctrl+G grows the composer to fill its tile,** for a long prompt, and pressing it again shrinks it back. A second action, unbound by default, edits the prompt in `$VISUAL` (or a configured command) and waits for it to exit, as git does. Meanwhile the composer says "editing in …".
-- **The session bar uses the TUI's status-line configuration** (the same segment ids and config keys), drawn as chips, each with its picker.
+- **Ctrl+G grows the composer to fill its tile,** for a long prompt, and pressing it again shrinks it back. A second action, unbound by default, edits the prompt in `$VISUAL` (or a configured command) in the embedded terminal (where it shows: section 7, question 2), and waits for it to exit, as git does. Meanwhile the composer says "editing in …".
+- **The session bar draws the TUI's default segments as chips.** The TUI's segment list is fixed in code (`crates/mu-tui/src/status.rs:13-14, 264-276`); its only settings are the `[status]` levels `warn_percent`, `err_percent`, `warn_tokens`, `err_tokens` and `wrap` (`crates/mu-base/src/config/mu.rs:146-163`).
 - **A dropped file that is not an image inserts its path,** quoted where needed, as pasting a path does in the TUI.
 
 ## 5. Agent list and jobs (agreed)
@@ -523,3 +523,267 @@ The leader sequences follow Emacs where Emacs has the action, so `C-x` finger me
 - **`M-x` opens the full palette** and `C-g` cancels any palette, as in Emacs. Cmd+K and Cmd+P stay on the platform tier.
 
 - **The defaults are a starting point.** The GPUI sketch app is where they get tried.
+
+## 7. Configuration and setup (draft)
+
+Every setup flow the TUI has, and where its state goes in the app. Each flow keeps the TUI's steps, keys and results (section 3). Short paths such as `app/keys.rs` are under `crates/mu-tui/src/`; other paths are written in full.
+
+### 7a. Where the flows open
+
+- **Same doors as the TUI.** Each flow is a slash command (`app/commands.rs:156-217`), reached from the `/` menu and from the palette, which lists slash commands for the focused session (section 6). The app adds two routes: the Settings window (7f), which holds the same flows, and the session bar's chips (section 4), which open the model, thinking and mode pickers.
+- **Where the app draws them.** The TUI shows each picker as an overlay (`app/pickers.rs:73`). The app opens every setup picker and wizard in a floating panel over the layout, as in section 3d, and the panel's header names the host the flow acts on. Flows opened from the Settings window open in the same kind of panel, over that window.
+- **First milestone.** No setup flow is in the first milestone (gui.md, First milestone). Until they arrive, keys and models are set up with the TUI or the CLI.
+
+| Flow | Commands | Opens in the TUI |
+|---|---|---|
+| Log in | `/login`, `/login <id>`, `/login chatgpt`, `/login custom [<id>]` | picker `Overlay::Login`, then a key flow, ChatGPT or the panel |
+| Log out | `/logout [<id>]` | picker `Overlay::Logout` |
+| Web search | `/web`; a `web_search` call with no backend (the agent asks) | wizard `Overlay::Web`, or a request answered by the client |
+| Model roles | `/model`, `/model @role`, Alt+M | roles editor `Overlay::ModelRoles` |
+| Session model | `/switch [model or @role]` | picker `Overlay::Model` |
+| Model sets | `/modelset [name \| new \| delete \| rename \| import]` | picker `Overlay::ModelSet` |
+| Theme | `/theme [name]` | picker `Overlay::Theme`, previewed live |
+| Thinking, permissions | `/thinking <level>`, `/permissions <mode>`, Shift+Tab | none: arguments and the key only |
+| MCP servers | `/mcp [list \| add \| import \| remove \| enable \| disable \| reload \| reconnect \| test \| login \| trust \| untrust]` | picker `Overlay::Mcp` and the add wizard |
+| Memory | `/memory` | picker `Overlay::Memory`, then `Overlay::MemoryLog` |
+| State key | none: at attach, before the UI | a terminal prompt (`src/run/unlock.rs`) |
+| Startup offers | none: at start | `Overlay::ModelImport`, `Overlay::McpTrust` |
+
+- **Busy rule.** `/login`, `/logout`, `/model`, `/switch`, `/modelset`, `/web`, `/mcp` and `/memory` refuse while a turn runs ("busy — Esc to abort first", `app/slash.rs:74-77, 119-127`). `/thinking`, `/permissions` and `/theme` stay available (`app/commands.rs:163-179`). The app keeps the rule.
+- **Which host.** A flow acts on the focused session's host; with no session focused, on the local host. The stored things it reads and writes (keys, models, MCP servers, memory, providers) live on that host, not on the client. Theme is the exception (7c, Theme). The panel's header names that host. The Settings window's host is open (section 7, question 3).
+
+### 7b. Secrets
+
+- **Masked: a pasted key, and nothing else.** The API key paste and the custom endpoint's key paste are masked, in the TUI and in the app. A masked composer is drawn as bullets, and nothing typed leaves it: no history, prediction, completion, external editor, clipboard or image paste (`chat/composer.rs:306-307`, `app/keys.rs:625-627`, `app/custom_providers.rs:103`).
+- **Not masked: `!command` keys, redirect URLs, MCP env, header and token answers, and the custom panel's fields.** They are shown as typed. They stay out of history and prediction only: the composer is `private`, and `closed` for commands, which also turns off the editor and clipboard keys (`app/keys.rs:636-638`, `app/chatgpt.rs:99-100`, `app/mcp_login.rs:54-55`, `app/mcp.rs:291`, `app/custom_providers.rs:79-80`, `chat/composer.rs:287-304`).
+- **Never echoed.** A typed key is registered for redaction once a check runs (`app/custom_providers.rs:278-279`). The MCP summary shows env and header values as `•••`, except `${VAR}` references (`mcp/mcp_wizard.rs:378-405`). A `!command` is shown by its program name only (`mu-provider` `auth/store.rs:117-121`, `cmd_label`).
+- **Stays on the host.** ChatGPT tokens (`host/chatgpt.rs:1-3`), MCP OAuth tokens (`host/mcp_login.rs:1-2`) and a stored key: `custom_get` puts `KEY_MARKER` in its place (`host/custom.rs:19-21, 76-87`). `$VAR` and `!command` references are read on the host (`host/keys.rs:198-206`, `host/custom.rs:143-146`). The client only checks their syntax (`app/keys.rs:645`, `custom/panel.rs:550-561`).
+- **Crosses the wire.** A typed literal key, inside `(id, Entry)` for `CHECK_KEY` and `SAVE_KEY` (`app/keys.rs:692-693`, `host/keys.rs:198-199`), and in the custom panel's `Probe` and `Saved` (`custom/panel.rs:28-45`). A pasted redirect URL (`host/chatgpt.rs:57-61`). The state unlock sends the data key as base64 (`host/state.rs:1-4`). The passphrase never leaves the client (`src/run/unlock.rs:99-148`).
+- **Discovered MCP servers cross with their literal values.** `Found.entry` keeps env and header values as read from other tools (`crates/mu-tools/src/mcp/discover.rs:25-26`), and the wizard says so when one is copied (`mcp/mcp_wizard.rs:243-249`). Open question 1.
+
+### 7c. Flows
+
+Keys are the TUI's: `select` for pickers, `wizards` `cancel` (Esc) and `editor` `submit` (Enter) for typed steps (`docs/keys.md`).
+
+#### Log in: API keys
+
+- **Opens.** `/login` lists ChatGPT first, then the gateway's sign-ins (7c, Gateway), one row per API key and search service, one edit row per custom endpoint, and "+ Add a custom endpoint…" (`app/keys.rs:514-554`, `api_key_items` 65-82). `/login <id>` starts that key's flow (`app/keys.rs:558-576`). `/login chatgpt` starts the ChatGPT sign-in at once (`app/keys.rs:363-366`).
+- **Steps.**
+  1. A stored key for anthropic or openai opens a menu: chat use (Yes or No, the stored one marked), Replace the key, Cancel (`app/keys.rs:558-576`, `chat_rows` 85-99).
+  2. Otherwise the flow says where to get a key (`key_url`) and offers Paste a key, Use `$VAR` (only when the variable is set on the host), and Use a command (`app/keys.rs:580-609`).
+  3. Paste: masked composer, Enter submits (`app/keys.rs:625-634`, `finish_typing` 412-430). Command: `private` and `closed`, and the text is taken as `!command` (`app/keys.rs:635-644`, 419-421).
+  4. Check (`check_key`, `app/keys.rs:687-696`): valid, then step 5. No free check: saved with a notice. Rejected: nothing saved, an error, back to `/login`. No answer: "Save anyway" or Cancel (`app/keys.rs:698-738`).
+  5. For anthropic and openai with no answer yet: "Use this key for chat models?" (`app/keys.rs:746-757`). Search-only keys do not ask (`app/keys.rs:764`).
+  6. Save: a notice, then `RefreshModel` (`app/keys.rs:759-798`).
+- **Keys.** Enter submits; Esc cancels with "cancelled; no key was saved" (`app/keys.rs:484-491`).
+- **Secrets.** §7b. The typed key never reaches history (`app/keys.rs:1-4`).
+- **Runs.** Client: the picker, the composer and the chat question. Host: `KEY_ROWS` (the store, and which variables are set on the host: `host/keys.rs:149-182`), `KEY_TARGET` (185-194), `CHECK_KEY` (198-206), `SAVE_KEY` (217-219), `SET_CHAT` (222-224). The key store and `providers.toml` are on the host.
+- **Moves.** `KeyFlow`, `Typing`, `KeyThen` (`app/keys.rs:22-51`), `LoginTarget`, `KeyOption` and `Overlay::Login` and `KeyChoice` (`widgets/overlay.rs:24-59, 107-124`) → mu-front. `Check` (`mu-provider` `auth/check.rs:11-21`) and `Entry` with `literal`, `reference` and `now` (`auth/store.rs:37-76, 140`) → mu-base, as pure data and parsing; `check_target` stays host. `KeyInfo`, `KeyFacts`, `CustomRow`, `TargetKind` (`host/keys.rs:23-136`) → mu-base wire types, with `KeyState` and `AuthMode` (`mu-provider` `provider/custom/mod.rs:85, 646`) → mu-base. The static key table (`api_key_defs`, `SEARCH_KEYS`, `native_def`, `saved_notice`, `mu-provider` `provider/providers.rs:95, 212`) → mu-base, as data.
+
+#### Log out
+
+- **Opens.** `/logout` lists the stored keys and the ChatGPT sign-in ("sign out and revoke"). `/logout <id>` removes that key (`app/keys.rs:801-829`).
+- **Steps.** A picked row runs the same removal as `/logout <id>` (`app/pickers.rs:550`, `app/keys.rs:831-841`). The key is removed at once, with no confirmation step, and a notice says so; chat keys and custom endpoints also refresh the models (`app/keys.rs:843-871`). The ChatGPT row signs out (7c, ChatGPT sign-in).
+- **Runs.** Host: `LOGOUT_LIST` (`host/keys.rs:231-256`), `REMOVE_KEY` (227-229). A keyless endpoint is told to use `mu providers rm` (`app/keys.rs:845-848`).
+- **Moves.** `LogoutRow`, `LogoutList` (`host/keys.rs:124-136`) → mu-base. `Overlay::Logout` → mu-front.
+
+#### ChatGPT sign-in
+
+- **Opens.** The `/login` row "Continue with ChatGPT", whose detail shows the account (`app/chatgpt.rs:28-35`), or `/login chatgpt`. A saved account opens its menu: Sign in (Sign in again when signed in), Sign out (signed in only), Use a different ChatGPT account, Cancel (`app/chatgpt.rs:39-62`, `chatgpt_row` 238-247).
+- **Steps.**
+  1. Start: the host binds the callback on `127.0.0.1:1455` and pushes the authorization link (`host/chatgpt.rs:114-144`, `mu-provider` `auth/chatgpt/oauth.rs:60, 86`, `oauth/callback.rs:42-50`). The flow is live before the host answers, so the link may arrive first (`app/chatgpt.rs:97-98`).
+  2. The client shows the link, with how to finish by hand, and opens it when it is on `auth.openai.com` (`app/chatgpt.rs:114-161`, `auth_url_openable` 66-73).
+  3. Finish: the callback reaches the host. If the browser cannot reach it, paste the final redirect URL in the composer and press Enter (`app/chatgpt.rs:164-192`, `host/chatgpt.rs:147-156`).
+  4. Done: the host saves by the rules of `mu auth login`. Without plan usage it is an error (`app/chatgpt.rs:202-235`, `host/chatgpt.rs:169-177`).
+  5. Esc cancels, and a late result is ignored (`app/chatgpt.rs:195-200`).
+  - Sign out drops the tokens and revokes them in the background (`app/chatgpt.rs:260-282`). Forget drops the registration, so the next sign-in may use another account (`app/chatgpt.rs:286-300`).
+- **Keys.** Enter submits the redirect URL; Esc cancels.
+- **Secrets.** The redirect URL is shown as typed (§7b). Tokens never leave the host (`host/chatgpt.rs:1-3`).
+- **Runs.** The browser opens on the client (`mu-provider` `auth/chatgpt/browser.rs:7-20`, called at `app/chatgpt.rs:120`). The listener, token exchange and store are on the host. For a remote agent the browser is on the client but the listener is on the agent's `127.0.0.1`, so the redirect reaches the host only when the client can reach that port; otherwise the paste is the route. This is read from the bind address, not tested.
+- **Moves.** `ChatgptFlow`, `chatgpt_menu`, `login_item`, `auth_url_openable` (`app/chatgpt.rs:17-73`) → mu-front. `PROVIDER_ID`, `LABEL`, `AUTH_BASE`, `USAGE_URL` (`mu-provider` `auth/chatgpt/mod.rs:17-26`) and `open_browser` (std only, `browser.rs`) → mu-base. The wire types `Flow`, `Url`, `Notice`, `Done`, `Paste`, `Saved`, `Gone`, `Revoke` (`host/chatgpt.rs:33-81`) and `ChatgptLabel` (`host/keys.rs:94-109`) → mu-base. `Account` and the tokens stay host.
+
+#### Custom endpoint panel
+
+- **Opens.** `/login custom`, or the "+ Add a custom endpoint…" row (`app/keys.rs:541-543`, `app/custom_providers.rs:42-53`). `/login custom <id>`, or an "Edit custom endpoint" row, opens the endpoint as saved, with its models and reasoning (`app/custom_providers.rs:57-71`).
+- **Steps.** One panel of fields that reads like `providers.toml` (`custom/panel.rs:1-7`). Its screens (`custom/panel.rs:152-162`) are the form (id, label, base URL, how the key is taken, models, Save, Cancel), the auth choice, the models (the `/models` listing or a typed id), limits, reasoning, costs, and a field's text. Esc goes back one screen, and from the first it writes nothing. Save writes the definition, then the key, then caches the listing (`host/custom.rs:158-185`). The panel knows the taken ids (`app/custom_providers.rs:46-49`).
+- **Keys.** The screens are `select` with the panel's hints (`custom/panel.rs:886-898`). Left, Shift+Tab or Esc goes back (`docs/keys.md`, wizards).
+- **Secrets.** The key step is masked (`app/custom_providers.rs:103`); the fields are shown as typed (§7b). A draft key is registered for redaction when a check runs (`app/custom_providers.rs:278-279`).
+- **Runs.** Client: the panel state, the composer, the notes. Host: `CUSTOM_OPEN` (the taken ids and the two file paths), `CUSTOM_GET` (`KEY_MARKER`), `CUSTOM_ENV` (whether a variable is set on the host), `CUSTOM_FETCH` (the `/models` read, `host/custom.rs:95-155`), `CUSTOM_SAVE` (writes `providers.toml` and the key store, `host/custom.rs:158-185`). A stored key is sent only to its saved base URL (`host/custom.rs:113-136`).
+- **Moves.** `Panel` and its types (`custom/panel.rs`, pure) → mu-front. Its imports change: `Entry` and `cmd_label` (`auth/store.rs`) → mu-base; `CustomRow` (`mu-provider` `model/discovery.rs`) → mu-base; `AuthMode`, `Cost`, `CustomModel`, `CustomProvider`, `Reasoning`, `EFFORT_LADDER`, `DEFAULT_CONTEXT`, `DEFAULT_OUTPUT` (`provider/custom/mod.rs`) → mu-base as data and constants, while `save`, `update` and `validated` stay in `mu-provider`. `CustomFlow` (`app/custom_providers.rs:17-24`) and `Overlay::Custom` (`widgets/overlay.rs:138-141`) → mu-front. `Open`, `Edit`, `Outcome` (`host/custom.rs:23-50`) → mu-base.
+
+#### Gateway sign-in
+
+- **Opens.** Two `/login` rows, "<provider> (omp)" and "Another provider (omp)", added only when the host is not remote (`app/keys.rs:544-552`, `app/gateway_login.rs:13-20`).
+- **Steps.** The gateway plugin names the program and its environment (`host/gateway_login.rs:49-57`). The client runs it on its terminal, and in the app in the embedded terminal (gui.md, Interactive `bash`), with Ctrl-C going to it (`app/gateway_login.rs:66-77`). On exit the host is told, so it seals what the program wrote and drops its model cache (`host/gateway_login.rs:60-69`). The models are read again, and the notice says `/switch` lists them (`app/gateway_login.rs:38-62`). On a remote host the flow is refused with "run it there (`mu-gateway login`)" (`app/gateway_login.rs:25-27`).
+- **Keys.** The program owns its keys.
+- **Secrets.** The program's own; mu sends only its argv and environment.
+- **Runs.** The program runs in the client's process, on a terminal: the TUI's, or the app's embedded terminal, whose placement is open (section 7, question 2). `is_remote()` is true for every attached host today (`host/remote.rs:87-89`). A local agent attached over its socket does not count as remote: `is_remote()` is false for it, so it keeps these rows. Only a remote host gets none.
+- **Moves.** `LoginRow`, `LoginCommand` (`host/gateway_login.rs:13-25`) → mu-base. `run` (`app/gateway_login.rs:66-77`, signal handling) → mu-front, which needs a way to run a program; the terminal view it runs in is app code (gui.md, Interactive `bash`).
+
+#### Web search setup
+
+- **Opens.** `/web` (`app/commands.rs:162`, `app/web.rs:15-26`). The agent can also ask: a `web_search` call with no backend sends `AgentEvent::WebSetup` (`mu-tools` `tools/web_gate.rs:28`), which the client takes as a request and answers with `WebSetupDone` (`mu-base` `wire.rs:76, 241, 315-316`). The call waits for the answer (`app/agent_view.rs:422-424, 687`). In the app the wizard opens in a floating panel (7a), whether `/web` or the agent asked.
+- **Steps.** A picker of seven rows, in fixed order, with the note "Nothing is contacted until you choose" and no recommendation (`web/wizard.rs:37-48, 92-111`). Parallel or Exa without a key: Approve, Back or Cancel (`web/wizard.rs:78-86, 131-133`). A keyed backend with a stored key: done. Without one: the key flow of Log in, with chat set to No, then done (`web/wizard.rs:121-130`, `app/web.rs:36-42`, `app/keys.rs:580`). Off: done. Done writes the choice on the host (`app/web.rs:64-92`). Esc cancels, and the waiting call is told the search is not set up (`app/web.rs:64-72`).
+- **Keys.** `select`; Esc cancels.
+- **Secrets.** A key is entered as in Log in.
+- **Runs.** Client: the wizard, and the approval time, which is the client's clock (`web/wizard.rs:131`). Host: `WEB_STATE` and `SET_WEB` (`host/web.rs:25-34`).
+- **Moves.** `WebSearch`, `SearchBackend`, `label`, `about`, `key_id` (`mu-provider` `auth/web.rs`) and `now` (`auth/store.rs:140`) → mu-base. `Wizard`, `Step`, `Answer`, `PickItem` (`web/wizard.rs`) → mu-front. `WebState` (`host/web.rs:12-18`) → mu-base.
+
+#### Model roles, session model and model sets
+
+- **Opens.** `/model` and `/model @role` open the roles editor, and Alt+M opens the same editor (`app/slash.rs:74-88`, `app/keys.rs:316`). `/switch` opens the session picker: `@role` rows first, then the models, under "Session-only model switch" (`app/pickers.rs:202-245`). `/modelset` opens the set picker (`app/model_sets.rs:13-45`).
+- **Steps.**
+  - Roles editor: pick a role of the active set and edit its model (chosen from the listing, read on request), thinking, fallbacks and description. A custom role has its own settings. Save, Delete, Clear or Cancel (`panels/model_roles.rs:10-52`, `widgets/overlay.rs:1028-1038`).
+  - Session picker: Enter sets this session's model with `Command::SetModel` (`app/slash.rs:152-158`).
+  - Model sets: Enter makes the set active and moves the session to its model, or to `@default` (`app/model_sets.rs:90-107`). The usage line lists `new`, `delete`, `rename` and `import [omp|pi]` (`app/model_sets.rs:10-45`).
+- **Keys.** `select` for all three (`docs/keys.md`; the roles editor reads through `select`).
+- **Secrets.** None typed here.
+- **Runs.** Host, for everything stored: `ROLE_TABLE`, `MODEL_ROWS`, `EDIT_ROLE`, `EDIT_CUSTOM_ROLE`, `SET_TABLE`, `SWITCH_SET`, `NEW_SET`, `DELETE_SET`, `RENAME_SET`, `IMPORT_MODELS`, `IMPORT_OFFERS` (`host/models.rs:24-31, 125-140`). The session's model changes through the agent.
+- **Moves.** `RoleEditor` and `RoleEditorAction` (`panels/model_roles.rs:10-64`) → mu-front, with their `KeyEvent` input (`panels/model_roles.rs:3`) moved to the neutral key type. `ModelRows`, `ModelRow`, `ModelKind`, `RoleTable`, `SetTable`, `SetRow`, `Switched`, `Imported`, `Rename` (`host/models.rs:33-118`) → mu-base. `ModelKind` carries `KeyState` (`host/models.rs:37`). `RoleView`, `RoleMeta`, `valid_set_name` and `Thinking` are already in mu-base (`panels/model_roles.rs:4-6`). `Overlay::Model`, `ModelRoles`, `ModelSet`, `ModelImport` (`widgets/overlay.rs:107-150`) → mu-front.
+
+#### Thinking and permissions
+
+- **Opens.** Shift+Tab cycles the thinking level (`chat/composer.rs:579-580`, `app/keys.rs:310`). `/thinking <level>` and `/permissions <mode>` take arguments only (`app/slash.rs:160-176`). There is no picker in the TUI; in the app, the thinking and mode chips open one (section 4). `/permissions` with no argument shows the current mode.
+- **Steps.** Cycle, or set. A bad value prints the usage line.
+- **Keys.** Shift+Tab, in the composer.
+- **Runs.** Agent: `Command::CycleThinking`, `SetThinking`, `SetPermissionMode` (`app/keys.rs:310`, `app/slash.rs:160-176`). The status comes back in the agent's snapshot.
+- **Moves.** `Thinking` and `PermissionMode` are already in mu-base (`app/slash.rs:11-12`). Nothing moves.
+
+#### Theme
+
+- **Opens.** `/theme` opens the picker, and `/theme <name>` applies one (`app/slash.rs:178-186`). It stays available during a turn (`app/commands.rs:177-178`). In the app, the Settings window's Appearance pane lists the same choice (7f).
+- **Steps.** Each row shows its origin (bundled, `~/.mu/themes`, the terminal's colours, omarchy) and tone, with the current one marked (`panels/theme_picker.rs:23-66`). In the app the `terminal` and omarchy origins are not listed, and `/theme` does not take them. Moving the highlight previews the theme. Enter applies and saves it. Esc puts the old theme back (`panels/theme_picker.rs:68-103`). `/theme terminal` takes effect at the next start in the TUI (`app/slash.rs:188-204`).
+- **Keys.** `select`. The picker's own hint is "↑↓ preview · Enter apply and save · Esc cancel" (`panels/theme_picker.rs:59`).
+- **Secrets.** None.
+- **Runs.** Client only. The palettes and `theme::switch` (`crates/mu-tui/src/theme.rs:449`) run in the client, and the choice is written to the client's `config.toml` by `save_theme_source` (`app/slash.rs:196`, `crates/mu-base/src/config/mod.rs:234`). The agent never sees it.
+- **Moves.** `theme.rs` and `crates/mu-tui/src/palettes/` → mu-front, as the shared theme (gui.md, Theme). `ThemePicker` (`panels/theme_picker.rs`) → mu-front. `save_theme_source` is already in mu-base. The `terminal` and omarchy origins stay in mu-tui, since the app does not show them.
+
+#### MCP servers
+
+- **Opens.** `/mcp` lists the servers, then "+ Add a server…" and, when something is found, "↓ Import from other tools…" (`app/mcp.rs:15-40, 61-90`). `/mcp <subcommand>` runs one action directly. A server row opens its actions (`app/mcp.rs:92-121`).
+- **Steps.**
+  - Server actions: Enable, when the server is off. When it is on: Log in (OAuth, see MCP login, when it needs one), Test (reconnect and list tools), Reconnect, Disable. Remove… always, with a Remove or Keep confirmation (`app/mcp.rs:102-150`).
+  - Add wizard (`mcp/mcp_wizard.rs:18-28, 106-166`): the source (discovered, a popular preset, a custom command, a custom url); a preset's parameters in order; for a command, its line and then `K=V` environment; for a url, the url and then headers as quoted words; save to the user or the project file; the name, defaulting from the preset or the host; then "Add and connect" or Cancel. Then `MCP_ADD` and `MCP_APPLY` (`app/mcp.rs:181-187, 212-223`).
+  - Import: the same wizard, starting at the discovered servers. With none, it says so (`app/mcp.rs:274-282`).
+  - Trust: `/mcp trust` trusts the project's current servers and `/mcp untrust` turns them off (`app/mcp.rs:235-249`). The startup offer is in its own section below.
+- **Keys.** `select` for pickers. Text steps: Enter submits, and an empty Enter takes the default (`app/mcp.rs:341-345`); Esc cancels (`app/mcp.rs:336-339`).
+- **Secrets.** Env, header and token answers go into a private composer, not a masked one (`app/mcp.rs:291`). The summary masks them (`mcp/mcp_wizard.rs:378-405`). A secret parameter warns that the token is written to the file as typed (`mcp/mcp_wizard.rs:293-298`).
+- **Runs.** Client: the wizard's state and its text. Host: discovery (`discover::scan`, `host/mcp.rs:146-157`), environment presence (`MCP_ENV_SET`, `app/mcp.rs:283-284`), the config files (`MCP_ADD`, `MCP_REMOVE`, `MCP_SET_ENABLED`, `MCP_TRUST`) and reconnects (`MCP_RECONNECT`, `host/mcp.rs:19-39`). Found servers carry their literal values to the client (§7b).
+- **Moves.** `Found` (`mu-tools` `mcp/discover.rs:19-31`), `Level` and `check_name` (`mu-tools` `mcp/store.rs:12, 27`) → mu-base, as plain data and validation. `Draft`, the parsers and entry builders in `mcp/mcp_cmd.rs` (`parse`, `parse_env`, `parse_header`, `split_words`, `check_url`, `stdio_entry`, `http_entry`), `mcp/mcp_presets.rs` and `mcp/mcp_wizard.rs` → mu-front. `mcp_cmd.rs:3` imports `Level` and `check_name` from `mu_tools`; those become the mu-base ones. `McpServers`, `ServerRow`, `Applied`, `Reconnected` (`host/mcp.rs:41-78`) → mu-base. `Overlay::Mcp`, `McpPick`, `McpRow`, `McpAction` (`widgets/overlay.rs:61-97, 130-133`) → mu-front. `config::Entry`, `Kind`, `discover::scan` and `trust` stay host.
+
+#### MCP login (OAuth)
+
+- **Opens.** `/mcp login <name>`, or the "Log in" action on a server row (`app/mcp.rs:111-112, 169`).
+- **Steps.** The server must be loaded (`MCP_NAMES`, `app/mcp_login.rs:29-39`). The bridge starts and pushes the link; the client shows it with the paste fallback, and opens it when it is https (`app/mcp_login.rs:41-112`). Enter sends a pasted redirect URL; Esc cancels (`app/mcp_login.rs:114-151`). On success the server restarts on the new credential and lists its tools (`MCP_AFTER_LOGIN`, `app/mcp_login.rs:164-179`).
+- **Keys.** As MCP servers.
+- **Secrets.** Tokens stay on the host (`host/mcp_login.rs:1-2`). The redirect URL is shown as typed (§7b).
+- **Runs.** Host: the `mu-mcp-http` bridge and its tokens (`host/mcp_login.rs:81-130`, `mu-tools` `plugin::McpLoginEvent`). Client: the browser and the composer.
+- **Moves.** `Start`, `Flow`, `Url`, `Notice`, `Done`, `Paste` (`host/mcp_login.rs:26-60`) → mu-base. `McpLoginFlow` (`app/mcp_login.rs:11-15`) → mu-front. `openable` (`app/mcp_login.rs:19-21`) → mu-front, with its rule unchanged: MCP OAuth and ChatGPT keep their two link checks.
+
+#### Memory
+
+- **Opens.** `/memory` (`app/commands.rs:217`).
+- **Steps.** A picker lists the entry files (user and this repository), the notes, and History, with the review state and queue count as context (`app/memory.rs:31-48, 131-152`). A file opens in `$VISUAL` or `$EDITOR` in the terminal (embedded in the app; where it shows is open, section 7, question 2). Without either, the path is said (`app/memory.rs:73-79`). History lists the last 50 commits. Enter shows a commit's diff as a notice. `r` reverts it, and the list is read again (`app/memory.rs:17-18, 51-111`).
+- **Keys.** `select`; the hints are in `app/memory.rs:17-18`.
+- **Secrets.** None.
+- **Runs.** Host: every request is a call to the `memory` plugin, and no other (`host/memory.rs:11-46`). File reads and writes go through `READ_FILE` and `WRITE_FILE` on the host (`app/child.rs:116-138, 140-167`). The editor runs in the client's terminal (`app/child.rs:170-176`); in the app, the embedded one.
+- **Moves.** `MemoryPick` (`widgets/overlay.rs:99-105`), `memory_rows` and `memory_commits` (`app/memory.rs:133-172`) → mu-front. `PluginRequest`, `PLUGIN_REQUEST` (`host/memory.rs:11-22`) → mu-base. `edit_host_file` and `finish_host_edit` (`app/child.rs:116-167`) → mu-front; the editor step runs in the embedded terminal (section 7, question 2).
+
+#### State key: unlock and setup
+
+- **Opens.** Before the UI, when the client attaches to an agent whose state is locked or has no key yet (`src/run/attach.rs:430-432`, `src/run/unlock.rs:47-68`). It is not a command and not in the composer. In the app it opens in a floating panel at attach (7a, 7d).
+- **Steps.**
+  - Locked with an SSH key from `--state-key`: read the key file, unwrap the data key locally, ask for the passphrase when the key is encrypted, three tries (`src/run/unlock.rs:70-148`, `TRIES` at 14-15), then send the data key (`STATE_UNLOCK`, 149-162).
+  - Not yet set up: show the public key line and ask whether to encrypt the agent's credentials so only that key unlocks them (`src/run/unlock.rs:165-205`).
+  - Locked by a key from the agent's own configuration: nothing can be done here (`src/run/unlock.rs:54-60`).
+  - With the UI up, the TUI cannot ask: a notice says the state is locked (`src/run/attach.rs:369-388`). The app asks in its own dialog (gui.md, Several connections).
+- **Keys.** The passphrase is typed without echo on the terminal (`src/run/attach.rs:392-426`). The app does the same: no echo, and no masked field, since only a pasted key is masked (7b). Esc leaves the agent locked, as the TUI does when no passphrase is read (`src/run/unlock.rs:125-128`).
+- **Secrets.** The passphrase and the key file never leave the client. The data key goes to the agent as base64 (`src/run/unlock.rs:99-162`, `host/state.rs:1-4`).
+- **Runs.** Client: the key file, unwrapping (`mu_common::sealed`), the prompt. Host: `STATE_STATUS`, `STATE_WRAPPED` (only while locked with recipients), `STATE_UNLOCK`, `STATE_INIT` (`host/state.rs:113-181`). The host refuses after five wrong keys in a minute (`host/state.rs:28-30, 128-138`). The client stops after three passphrases (`src/run/unlock.rs:14-15`). `STATE_ADD_RECIPIENT` and `STATE_REMOVE_RECIPIENT` have no TUI flow (`host/state.rs:188-200`).
+- **Moves.** `StateStatus`, `InitArgs`, `UnlockArgs`, `Recipient` and the `STATE_*` names (`host/state.rs:21-74`) → mu-base. `settle`, `unlock`, `init` and the `Calls` trait (`src/run/unlock.rs`) → mu-base, the unlock core; the root crate's import from `mu_tui::host::state` (`src/run/unlock.rs:9`) follows the move. The `Terminal` trait stays with each UI, since the TUI prompts on its terminal and the app in its panel. `mu_common::sealed` is used from mu-base.
+
+#### Startup offers
+
+- **Opens.** At start, when the host reports them (`host/startup.rs:73-115`). The TUI opens them as overlays (`app/mod.rs:465-480`), and if a session picker opens first, they become notices instead. The app shows each offer once per app start, for each host that reports it, in a floating panel (7a).
+- **Steps.** Import: "Import from omp" and "Import from pi" copy the setup into `models.toml`, or "Not now" (asked again at the next start, `app/model_sets.rs:142-174`). Trust: "Trust" starts the project's MCP servers, and "Not now" leaves them off until `/mcp trust`. A changed file is asked again (`app/mcp.rs:125-141, 226-232`).
+- **Keys.** `select`.
+- **Secrets.** None typed.
+- **Runs.** Host: reads omp's and pi's setup and the project's MCP file (`host/startup.rs:79-106`). Writes happen on request (`IMPORT_MODELS`, `MCP_TRUST`).
+- **Moves.** `Startup`, `ImportOffer`, `UntrustedFile`, `UntrustedServer` (`host/startup.rs:25-54`) → mu-base. `ModelImport` and `McpTrust` → mu-front. `pi_import::resolve` stays host.
+
+### 7d. Screens that are new to the app
+
+The TUI draws these as overlays; the app draws them in floating panels (7a). The screens below show structure only.
+
+The login picker, in the dock's place:
+
+```
+│┃━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━│
+│┃  Log in                                                             │
+│┃ ▸ Continue with ChatGPT          not signed in                      │
+│┃   API key: Anthropic             key saved · chat                   │
+│┃   API key: OpenAI                $OPENAI_API_KEY is set             │
+│┃   API key: Exa (web search)      not set                            │
+│┃   Edit custom endpoint: Lab      address, key, models, reasoning    │
+│┃   + Add a custom endpoint…       guided: address, key, models       │
+│┃  Enter choose · Esc cancel                                          │
+│┃━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━│
+```
+
+A pasted key, masked. The notices are the TUI's; the field shows bullets only:
+
+```
+│┃  Anthropic API keys: create one at <key_url>                        │
+│┃  paste the Anthropic key and press Enter (Esc cancels)              │
+│┃  ••••••••••••••••••••••••••••••▌                                    │
+```
+
+The passphrase for a locked agent, a screen that exists only before the UI:
+
+```
+│┃  The agent's state is locked                                        │
+│┃  passphrase for ~/.ssh/id_ed25519:                                  │
+│┃  ••••••••••••▌                                                      │
+│┃  Enter unlock · Esc leaves it locked                                │
+```
+
+- **The custom endpoint's key step** is the panel's auth screen: a list of the ways the key is taken, with the note "Stored in <auth file> under this id, never in <providers file>" (`custom/panel.rs:889-898`). It has no screen of its own beyond that list.
+- **The MCP add wizard** is a sequence of pickers and text lines, one step at a time, with the summary before the confirmation (`mcp/mcp_wizard.rs:359-385`). It needs no wireframe beyond the floating panel in 7a.
+
+### 7e. Shared pieces the flows need
+
+- **The composer's secret modes.** `masked`, `private` and `closed` (`chat/composer.rs:287-325`) decide what a typed value may do. They belong to the shared composer model, which gui.md lists only as submit, history, steer and completion.
+- **Rows and pickers.** `Picker<T>` (`widgets/picker.rs`) and `Select` (`widgets/select/mod.rs`) take `crossterm::event::KeyEvent`, so their key handling moves to the neutral key type. Layout stays in the TUI (`widgets/select/layout.rs`, `preview.rs`).
+- **Overlay data.** `widgets/overlay.rs` holds both the data of each dialog and its key handling and drawing. The data and key handling go to mu-front; drawing stays.
+- **Host modules.** `mu agent` serves the `host/` modules of mu-tui (`src/run/serve.rs:22`, `src/run/mod.rs:488-491`), so the implementations stay where they are. Only their wire types move to mu-base; mu-front holds the client side and depends on mu-base alone.
+- **Pure logic.** Provider and MCP parsing and validation move as pure functions. Anything that reads a file, a key store, a provider or a process stays a host call.
+
+### 7f. Settings window
+
+The HIG's settings window ([Settings, macOS](https://developer.apple.com/design/human-interface-guidelines/settings#macOS)), for settings that belong to no session (the owner's decision). It holds no flow of its own: every row opens a 7c flow, in a floating panel over the window (7a).
+
+- **Opens** from the Settings item in the App menu, with Cmd+, (HIG: "Include a settings item in the App menu"), and from the palette.
+- **A noncustomizable toolbar of panes** that always shows the active one; the window's title is the pane's name; the window reopens on the last pane; minimize and maximize are dimmed (all HIG, Settings, macOS).
+- **Panes:**
+
+| Pane | Lists | A row opens |
+|---|---|---|
+| Accounts | ChatGPT, one row per API key and search service, custom endpoints, the gateway's sign-ins, "+ Add a custom endpoint…" (the `/login` rows) | Log in, ChatGPT sign-in, Custom endpoint panel, Gateway sign-in, Log out |
+| Models | The active set's roles, the model sets, "Import from omp/pi" when offered | Roles editor, Model sets |
+| Web search | The backend in use | Web search setup |
+| MCP servers | The servers with their state, "+ Add a server…", "↓ Import from other tools…", the project's trust | MCP servers, MCP login, Trust |
+| Memory | The entry files, the notes, History | Memory |
+| Appearance | The themes (without the `terminal` and omarchy origins) | Theme |
+| Transcript | The cut lengths, the fold default, the smooth reveal and the thinking default (owner: settings; keys in [gui-blocks.md](gui-blocks.md), section 6.3) | Edited in place |
+
+- **The session model, thinking and mode are not here.** They belong to a session, so they stay on the session bar's chips (section 4) and their commands (HIG: task-specific options stay "in the screens they affect").
+- **The busy rule applies** as for the commands (7a): a flow that refuses during a turn refuses here too, for the turn of the host it acts on.
+
+### Open in this section
+
+1. **Discovered MCP servers.** Their literal env and header values cross the wire to the client (`mcp/mcp_wizard.rs:243-249`, `host/mcp.rs:146-157`). The TUI does the same when attached. Keep it, or have the host keep the literals and send only `${VAR}` references?
+2. **Where the embedded terminal shows for a setup flow.** A `pty: true` bash call shows its terminal as a transcript block (gui.md, Interactive `bash`). Gateway sign-in, the memory editor and the composer's `$VISUAL` edit also run in the embedded terminal; where it shows for them (in the floating panel, a tile, or the session's transcript) is not decided, nor for a flow opened from the Settings window, which has no session.
+3. **The Settings window's host.** The window belongs to no session. Which host do its panes act on (the local host, the focused session's host, or a host picker in the window), and does it list the host?
+4. **Where a chip's picker opens.** The model, thinking and mode chips open pickers in the app (section 4). In the floating panel like the setup flows, or as a popover anchored to the chip?
+5. **Platforms.** Cmd+, and the App menu are macOS's. Which key and menu open the Settings window on Linux?
+6. **Panes beyond the flows.** The panes in 7f hold the setup flows and the transcript settings. Do config-only sections with user-facing choices (`[notify]`, `[keys]`, `[status]`) get panes, or stay in the config file? The HIG asks to "minimize the number of settings".

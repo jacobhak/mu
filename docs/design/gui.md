@@ -89,11 +89,12 @@ Process-wide globals (the theme, the keymap, host facts) are passed in explicitl
 - **Proportional prose.** Model prose uses a proportional font, with real headings and lists. Code, tool output, diffs and paths use a monospace font. Fonts and sizes are configurable; the default is the system UI font and the system monospace, with nothing bundled.
 - **Theme.** The app uses the TUI's palette files (`crates/mu-tui/src/palettes/`), extended with roles only a GUI needs (surfaces, borders, focus ring, selection). Each new role gets a default derived from the palette when a palette does not set it, so one theme choice covers both UIs.
 - **Composer.** Text editing and IME use `gpui-component`'s Input. mu's actions are bound around it through the shared action list.
+- **Settings window.** Settings that belong to no session (theme, accounts, models, web search, MCP servers, memory) are in the HIG's Settings window (Cmd+,), which runs the same setup flows as the commands ([wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft)).
 
 ## Interactive `bash`
 
-- **v1 declines it.** A `bash` call with `pty: true` asks the client for a terminal (`WireEvent::PtyOpen`). The first version answers `WireCommand::Dropped`, and the tool falls back to running non-interactively.
-- **Later: an embedded terminal** (alacritty_terminal in GPUI, as in Zed), shown as a block in the transcript that can take keyboard focus.
+- **An embedded terminal is in v1** (the owner's decision): alacritty_terminal in GPUI, as in Zed. A `bash` call with `pty: true` asks the client for a terminal (`WireEvent::PtyOpen`), and the app shows it as a block in the transcript that can take keyboard focus.
+- **Setup flows run their terminal programs in it:** gateway sign-in, and `$VISUAL`/`$EDITOR` for `/memory` and the composer's Ctrl+G ([wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft)).
 
 ## Notifications
 
@@ -132,7 +133,7 @@ What it needs first:
 - semantic blocks and style roles in the TUI;
 - the neutral key type.
 
-It has no agent list, observers or remote agents yet.
+It has no agent list, observers, remote agents or setup flows yet; keys and models are set up with the TUI or the CLI, which act on the same agent.
 
 ## Order after that (sketch)
 
@@ -143,11 +144,11 @@ It has no agent list, observers or remote agents yet.
    - Quit from the tray stops the app's agents;
    - the idle timeout.
 3. Sidebar/tabs and splits; attaching to remote agents through session sources.
-4. Embedded terminal; actionable notifications with a signed bundle; the multiplexing contract.
+4. The embedded terminal; setup flows and the Settings window ([wireframes, section 7](gui-wireframes.md#7-configuration-and-setup-draft)); actionable notifications with a signed bundle; the multiplexing contract.
 
 ## Open questions
 
 - The exact hello fields for role and attending, and how `Busy`/`take` read in them.
 - How the TUI's take-over question changes once a connection can stay as an observer.
-- The semantic block set, and how the TUI keeps its streaming reveal (`chat/transcript.rs`) on top of it.
+- The semantic block set: drafted in [gui-blocks.md](gui-blocks.md), with its own open questions.
 - Accessibility: GPUI's screen-reader support (AccessKit) needs deliberate work.
