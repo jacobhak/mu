@@ -37,14 +37,8 @@ pub fn view_with(c: &ViewCtx, actions: Option<AnyElement>) -> AnyElement {
         None => header.child(icon(Icon::Ellipsis, ty::BODY, t.tertiary)),
     };
 
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .min_h_0()
-        .child(dim(c, div().flex_none().child(header)))
-        .child(separator(t))
-        .child(dim(
+    let mut body =
+        div().relative().flex().flex_col().flex_1().min_h_0().child(dim(
             c,
             div().flex_1().min_h_0().when(doc_review, |d| d.min_h(px(metrics::ROW_H * 3.0))).child(
                 div().id(("transcript", c.session)).size_full().overflow_hidden().child(super::transcript::view(c)),
@@ -53,7 +47,20 @@ pub fn view_with(c: &ViewCtx, actions: Option<AnyElement>) -> AnyElement {
     // A waiting request keeps full strength in an unfocused tile. It never shrinks below its controls; a document
     // review's document scrolls inside it instead.
     if let Some(dock) = super::request::dock(c) {
-        col = col.child(div().flex().flex_col().flex_shrink(1.0).child(dock));
+        body = body.child(div().flex().flex_col().flex_shrink(1.0).child(dock));
     }
-    col.child(dim(c, div().flex_none().child(super::composer::view(c)))).into_any_element()
+    // The composer floats over the bottom of the transcript. An invisible copy holds its height, which is the room
+    // the transcript's end and the dock keep clear of it.
+    body = body
+        .child(div().flex_none().invisible().child(super::composer::view(c)))
+        .child(div().absolute().bottom_0().left_0().right_0().child(dim(c, div().child(super::composer::view(c)))));
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .min_h_0()
+        .child(dim(c, div().flex_none().child(header)))
+        .child(separator(t))
+        .child(body)
+        .into_any_element()
 }

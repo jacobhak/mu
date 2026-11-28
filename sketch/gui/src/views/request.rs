@@ -20,6 +20,8 @@ pub fn dock(c: &ViewCtx) -> Option<AnyElement> {
         Request::QuestionsReview(r) => questions_review(c, r),
         Request::Review(r) => review(c, r),
     };
+    // A waiting request takes the keys of a focused tile, so the dock carries the focus ring there. The border is
+    // always drawn so focus never shifts the layout.
     Some(
         card(t)
             .m(px(metrics::PAD))
@@ -27,13 +29,17 @@ pub fn dock(c: &ViewCtx) -> Option<AnyElement> {
             .gap(px(metrics::STACK))
             .min_h_0()
             .rounded(px(metrics::concentric(metrics::RADIUS, metrics::PAD)))
+            .border_1()
+            .border_color(if c.focused { t.focus_ring } else { gpui::transparent_black() })
             .child(body)
             .into_any_element(),
     )
 }
 
-/// The dialog's buttons, trailing: the leading ones, Cancel, then the primary for the selected choice.
-fn footer(t: &Theme, leading: &[&'static str], primary: Option<&'static str>) -> Div {
+/// The dialog's buttons, trailing: the leading ones, Cancel, then the primary for the selected choice. In an
+/// unfocused tile the primary is drawn as a plain button, as macOS draws the default button of an inactive window.
+fn footer(c: &ViewCtx, leading: &[&'static str], primary: Option<&'static str>) -> Div {
+    let t = c.t;
     div()
         .flex()
         .flex_none()
@@ -41,7 +47,7 @@ fn footer(t: &Theme, leading: &[&'static str], primary: Option<&'static str>) ->
         .gap(px(metrics::STACK))
         .children(leading.iter().map(|l| button(t, *l, false)))
         .child(button(t, "Cancel", false))
-        .children(primary.map(|p| button(t, p, true)))
+        .children(primary.map(|p| button(t, p, c.focused)))
 }
 
 /// A pattern or a path reads as code (`git push *`, `~/code/mu`); prose ("until it ends") does not.
@@ -86,7 +92,7 @@ fn approval(c: &ViewCtx, a: &Approval) -> Div {
         .child(head)
         .child(command)
         .child(choices)
-        .child(footer(t, leading, primary))
+        .child(footer(c, leading, primary))
 }
 
 fn option_row(c: &ViewCtx, i: usize, selected: bool, o: &QOption) -> Div {
@@ -164,7 +170,7 @@ fn question(c: &ViewCtx, q: &Question) -> Div {
     // The highlighted option's preview sits beside the list (wireframe 3b).
     let preview = q.options.get(q.selected).and_then(|o| o.preview).map(|p| preview_card(c, p).flex_1().min_w_0());
     let body = div().flex().items_start().gap(px(metrics::STACK)).child(options).children(preview);
-    div().flex().flex_col().gap(px(metrics::STACK)).child(head).child(body).child(footer(t, &["Back"], Some("Next")))
+    div().flex().flex_col().gap(px(metrics::STACK)).child(head).child(body).child(footer(c, &["Back"], Some("Next")))
 }
 
 fn questions_review(c: &ViewCtx, r: &QuestionsReview) -> Div {
@@ -184,7 +190,7 @@ fn questions_review(c: &ViewCtx, r: &QuestionsReview) -> Div {
         .gap(px(metrics::STACK))
         .child(text(t, ty::HEADLINE).child(r.header))
         .child(list)
-        .child(footer(t, &["Back"], Some("Submit")))
+        .child(footer(c, &["Back"], Some("Submit")))
 }
 
 /// The model as a pop-up button: a fill control at control height with the name and a chevron.
@@ -228,5 +234,5 @@ fn review(c: &ViewCtx, r: &DocReview) -> Div {
         .child(doc)
         .child(actions)
         .children((r.models.len() > 1).then(|| model_control(t, r)))
-        .child(footer(t, &["Open in Tile"], primary))
+        .child(footer(c, &["Open in Tile"], primary))
 }

@@ -35,6 +35,15 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **A box never has the same background as the tile it sits in.** Backgrounds, foregrounds and the differentiation between layers have to be clearly distinguishable. This was said several times and was not met when the sketch drew the dock, composer and option rows on the tile's own background. (S)
 - **The GUI differs from the TUI here by construction.** A terminal has one background; the GUI needs layered surfaces. "The backgrounds and foregrounds in the gui is different by construction from the tui." (S)
 
+### Composer
+- **The composer is set apart from every other box by both a border and its own layer.** "it should appear as floating above the content" (S)
+- **It floats over the transcript,** which scrolls underneath it. (S)
+
+### Keyboard focus
+- **The element that takes the keys gets a focus ring (the dock or the composer), and the tile keeps its own ring as well.** (S)
+- **The composer recedes while a request waits:** it looks inactive, with no caret and no ring, so only one input on screen looks live. (S)
+- **Chosen with it:** an unfocused tile's request shows its selected row in grey and its default button without accent, as macOS draws controls in an inactive window. (S)
+
 ### Diffs
 - **Whole-line added and removed backgrounds, plus a stronger background on the changed part of a line** (as Delta does). (S) This replaces the earlier "coloured text only" (E).
 
@@ -52,4 +61,5 @@ None of these has a decision; do not treat anything in the code as one.
 
 - **The actual sizes:** text sizes, spacing, control and row heights, corner radii. The owner has said they must be derived from what the UI needs and from a real reference, not from the agent's taste. The reference is now Apple's HIG (above); the values taken from it are not yet confirmed.
 - **Which colours the layers are:** that they must be clearly differentiated is decided (above); which palette keys or values make up the layers, and the foreground hierarchy, are not. "I don't know" was the answer when asked.
+- **The composer's layer in light palettes:** in a light palette, a floating surface is the same colour as a focused tile. Which colour the composer takes there is not decided.
 - **Primary text colour:** whether plain body text is the palette's `foreground` or `bright_foreground` is not decided. The owner said it was "not even close" and has not said what it should be.

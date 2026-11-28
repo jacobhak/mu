@@ -47,6 +47,11 @@ impl ViewCtx<'_> {
     pub fn s(&self) -> &Session {
         self.data.session(self.session)
     }
+
+    /// The composer takes the keys: its tile has focus and no request waits, since a waiting request takes them.
+    pub fn composer_has_keys(&self) -> bool {
+        self.focused && self.s().request.is_none()
+    }
 }
 
 // ---------------------------------------------------------------- type

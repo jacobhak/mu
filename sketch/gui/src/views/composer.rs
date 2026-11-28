@@ -1,8 +1,9 @@
 //! The composer: queue rows above one card that holds the typed text, the image chip and the session bar. The `/`
 //! menu opens above the whole block, so it covers the transcript and never the queue.
-use super::{Icon, ViewCtx, card, icon, prose, row, row_fg, shortcut, small, ui};
+use super::{Icon, ViewCtx, icon, prose, row, row_fg, shortcut, small, ui};
 use crate::data::{ContextWindow, QueueRow, Session, SlashMenu};
 use crate::theme::{Theme, metrics, ty};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Div, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _, Styled as _, div, px,
 };
@@ -50,24 +51,38 @@ fn capitalised(s: &str) -> String {
     it.next().map(|f| f.to_uppercase().chain(it).collect()).unwrap_or_default()
 }
 
-/// The input card: the typed text, the image chip and the session bar.
+/// The input card: the typed text, the image chip and the session bar. It floats over the transcript (the owner's
+/// decision): its own layer, a border, the overlay shadow. The border is the focus ring while it has the keys; while
+/// a request waits it recedes, with its text in `tertiary`.
 fn input(c: &ViewCtx) -> Div {
     let (t, s) = (c.t, c.s());
     let cm = &s.composer;
+    let keys = c.composer_has_keys();
+    let waiting = s.request.is_some();
     let empty = cm.before.is_empty() && cm.after.is_empty();
-    // The caret shows only in a focused tile.
     let caret = || div().flex_none().w(px(metrics::DIVIDER)).h(px(ty::BODY.line)).bg(t.accent);
-    let field = prose(t).flex().flex_wrap().items_center();
+    let field = prose(t).flex().flex_wrap().items_center().when(waiting, |d| d.text_color(t.tertiary));
     let field = if empty && cm.ghost.is_empty() {
-        field.children(c.focused.then(caret)).child(div().text_color(t.secondary).child(cm.placeholder))
+        let hint = if waiting { t.tertiary } else { t.secondary };
+        field.children(keys.then(caret)).child(div().text_color(hint).child(cm.placeholder))
     } else {
         field
             .child(div().child(cm.before))
-            .children(c.focused.then(caret))
+            .children(keys.then(caret))
             .child(div().child(cm.after))
             .child(div().text_color(t.tertiary).child(cm.ghost))
     };
-    let mut body = card(t).p(px(metrics::PAD)).gap(px(metrics::STACK)).child(field);
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .rounded(px(metrics::RADIUS))
+        .bg(t.raised)
+        .border_1()
+        .border_color(if keys { t.focus_ring } else { t.separator })
+        .shadow(t.overlay_shadow())
+        .p(px(metrics::PAD))
+        .gap(px(metrics::STACK))
+        .child(field);
     if let Some((name, size)) = cm.image {
         body = body.child(image_chip(t, name, size));
     }
