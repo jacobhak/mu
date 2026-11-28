@@ -41,7 +41,8 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **It floats over the transcript,** which scrolls underneath it. (S)
 
 ### Keyboard focus
-- **The element that takes the keys gets a focus ring (the dock or the composer), and the tile keeps its own ring as well.** (S)
+- **The element that takes the keys gets a focus ring (the dock or the composer).** (S)
+- **Tiles and bars have no focus ring;** the unfocused ones are dimmed. "I think we can remove the ring from tiles and tabs" (tabs meaning the bars). This replaces "the tile keeps its own ring as well". (S)
 - **The composer recedes while a request waits:** it looks inactive, with no caret and no ring, so only one input on screen looks live. (S)
 - **Chosen with it:** an unfocused tile's request shows its selected row in grey and its default button without accent, as macOS draws controls in an inactive window. (S)
 
@@ -51,7 +52,7 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 ### Layout and interaction (all E)
 - Emacs-like keys.
 - Panels separated by hairlines.
-- Focus shown by a ring, with the other tiles dimmed.
+- Focus shown by dimming the other tiles (the tile ring was removed later; see Keyboard focus).
 - The request dock raised; the composer a card.
 - Larger and softer type; depth tuned per theme.
 - A lone session tile has a maximum width proportional to the window width, and its content fills the tile.
@@ -132,6 +133,11 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **The memory editor opens in a tile.** (S)
 - **The agent list's `n` opens a text field under the row.** (S)
 - **The engineering defaults for sketching the rest are accepted** as listed in [gui-sketch.md, Not sketched yet](gui-sketch.md#not-sketched-yet). (S)
+- **Table rows have no stripes;** the wide agent list and jobs tables keep the audit's rule (no fill except hover and selected). (S)
+- **A footer with a third button puts Cancel first:** Cancel · Back · Next, Cancel · Open in Tile · Execute. (S)
+- **Key hints, ages and other functional small print use the secondary text level;** tertiary is for placeholders and disabled items. (S)
+- **Esc is named by what it does:** "Close" where nothing would change, "Cancel" where a choice or an edit is dropped, "Back" for a step inside a flow, "Not now" for offers. (S)
+- **Risky rows are preselected as the TUI preselects them** (MCP Remove…, the project servers' Trust). (S)
 
 ## Open
 

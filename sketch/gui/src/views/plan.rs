@@ -44,7 +44,7 @@ pub fn heading(c: &ViewCtx, name: &'static str) -> Div {
         .min_w_0()
         .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child(name));
     if c.pinned {
-        heading.child(ui(t).min_w_0().truncate().child(c.s().title)).child(icon(Icon::Pin, ty::BODY, t.tertiary))
+        heading.child(ui(t).min_w_0().truncate().child(c.s().title)).child(icon(Icon::Pin, ty::BODY, t.secondary))
     } else {
         heading.child(small(t).child("following"))
     }

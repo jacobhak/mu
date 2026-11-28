@@ -18,7 +18,7 @@ pub fn view(c: &ViewCtx) -> AnyElement {
         .min_w_0()
         .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child(r.kind))
         .child(ui(t).min_w_0().truncate().child(c.s().title))
-        .child(icon(Icon::Pin, ty::BODY, t.tertiary));
+        .child(icon(Icon::Pin, ty::BODY, t.secondary));
     let header =
         div().flex().flex_col().gap(px(metrics::GRID)).p(px(metrics::PAD)).child(heading).child(meta(t).child(r.title));
     let body = div()

@@ -119,7 +119,7 @@ pub fn views_picker(t: &Theme, selected: usize) -> AnyElement {
         PickerRow::new(Some(Icon::Plan), "Plan", "the plan document"),
         PickerRow::new(Some(Icon::Folder), "Files", "touched and mentioned files, and the outline"),
     ];
-    picker(t, "", "Open a view in the tile", &rows, selected, &[("RET", "Open"), ("Esc", "Cancel")])
+    picker(t, "", "Open a view in the tile", &rows, selected, &[("RET", "Open"), ("Esc", "Close")])
 }
 
 /// The named layouts, to save over (`save`, with the name typed in `query`) or to switch to. The typed text filters
@@ -135,8 +135,10 @@ pub fn layouts_picker(t: &Theme, data: &Data, selected: usize, query: &str, save
     if let Some(first) = rows.first_mut() {
         first.section = Some("Layouts");
     }
-    let (placeholder, ok) = if save { ("Name the layout", "Save") } else { ("Switch to a layout", "Switch") };
-    picker(t, query, placeholder, &rows, selected, &[("RET", ok), ("Esc", "Cancel")])
+    // Esc drops a typed name (Cancel) or only leaves the list (Close): the owner's rule for naming Esc.
+    let (placeholder, ok, esc) =
+        if save { ("Name the layout", "Save", "Cancel") } else { ("Switch to a layout", "Switch", "Close") };
+    picker(t, query, placeholder, &rows, selected, &[("RET", ok), ("Esc", esc)])
 }
 
 /// The menu bar's menus as the tab bar's menu button opens them: the titles, each a submenu, with `top`'s items
@@ -272,8 +274,8 @@ pub fn key_hint(t: &Theme, keys: &str, what: &'static str) -> Div {
         .flex()
         .items_center()
         .gap(px(metrics::GRID))
-        .child(shortcut(t, keys).text_color(t.tertiary))
-        .child(small(t).text_color(t.tertiary).child(what))
+        .child(shortcut(t, keys).text_color(t.secondary))
+        .child(small(t).text_color(t.secondary).child(what))
 }
 
 /// A dialog-style action in the floating header: a button, then its key.

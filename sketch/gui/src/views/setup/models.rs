@@ -93,6 +93,6 @@ pub fn sets(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "cheap", "@default: haiku-5"),
                 row_with_icon(t, "New set…"),
             ]))
-            .child(hints(t, &[("↩", "Make active"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Make active"), ("Esc", "Close")])),
     )
 }

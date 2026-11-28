@@ -53,13 +53,13 @@ fn recent_row(c: &ViewCtx, r: &FileRow) -> Div {
     row(t, false, false)
         .child(icon(i, ty::BODY, t.secondary))
         .child(mono(t).flex_1().min_w_0().truncate().child(r.path))
-        .child(small(t).flex_none().text_color(t.tertiary).child(r.age))
+        .child(small(t).flex_none().text_color(t.secondary).child(r.age))
 }
 
 /// One outline line: a folder or a file, indented by its depth.
 fn outline_row(c: &ViewCtx, o: &OutlineRow) -> Div {
     let t = c.t;
-    let (i, color) = if o.dir { (Icon::Folder, t.secondary) } else { (Icon::File, t.tertiary) };
+    let (i, color) = if o.dir { (Icon::Folder, t.secondary) } else { (Icon::File, t.secondary) };
     row(t, false, false)
         .pl(px(metrics::GRID + metrics::INDENT * o.depth as f32))
         .child(icon(i, ty::BODY, color))

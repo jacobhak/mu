@@ -224,8 +224,8 @@ fn hints(t: &Theme) -> Div {
         .gap(px(metrics::STACK))
         .h(px(metrics::ROW_H))
         .px(px(metrics::PAD))
-        .child(hint("Space", "mark"))
-        .child(hint("RET", "quote"))
-        .child(hint("s-c", "copy"))
-        .child(hint("Esc", "close"))
+        .child(hint("Space", "Mark"))
+        .child(hint("RET", "Quote"))
+        .child(hint("s-c", "Copy"))
+        .child(hint("Esc", "Close"))
 }

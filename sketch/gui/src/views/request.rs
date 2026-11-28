@@ -66,11 +66,13 @@ fn buttons(c: &ViewCtx, leading: &[&'static str], primary: Option<&'static str>)
         .children(primary.map(|p| button(t, p, c.focused)))
 }
 
-/// A dialog's buttons: the leading ones, then Cancel, then the primary.
+/// A dialog's buttons: Cancel, then the primary. With a third button (Back, Open in Tile), Cancel moves to the
+/// leading edge and the third sits beside the primary (the owner's decision).
 fn footer(c: &ViewCtx, leading: &[&'static str], primary: Option<&'static str>) -> Div {
-    let mut all = leading.to_vec();
-    all.push("Cancel");
-    buttons(c, &all, primary)
+    if leading.is_empty() {
+        return buttons(c, &["Cancel"], primary);
+    }
+    div().flex().flex_none().justify_between().child(button(c.t, "Cancel", false)).child(buttons(c, leading, primary))
 }
 
 /// A pattern or a path reads as code (`git push *`, `~/code/mu`); prose ("until it ends") does not.

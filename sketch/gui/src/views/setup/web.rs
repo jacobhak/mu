@@ -33,7 +33,8 @@ fn backends(c: &ViewCtx, lead: Option<&'static str>) -> AnyElement {
             .child(note(t, CONTEXT))
             .child(backend_rows(t))
             .child(note(t, "Parallel's free endpoint: queries go to it without a key, after you approve it."))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            // Esc answers the agent's request (Cancel) or only leaves the list (Close).
+            .child(hints(t, &[("↩", "Choose"), ("Esc", if lead.is_some() { "Cancel" } else { "Close" })])),
     )
 }
 

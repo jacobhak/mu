@@ -101,7 +101,7 @@ fn wide(c: &ViewCtx, mode: ListMode) -> AnyElement {
     let w = widths(&d.jobs);
     let mut table = div().flex().flex_col().flex_none().px(px(metrics::PAD)).pb(px(metrics::PAD)).child(head_row(t, w));
     for (i, j) in d.jobs.iter().enumerate() {
-        table = table.child(job_row(c, j, w, i == at, i % 2 == 1));
+        table = table.child(job_row(c, j, w, i == at));
     }
 
     let mut root = div().flex().flex_col().size_full().child(header).child(table);
@@ -206,14 +206,13 @@ fn head_row(t: &Theme, w: Widths) -> Div {
         .child(cell(small(t), w.last).child("Last activity"))
 }
 
-fn job_row(c: &ViewCtx, j: &JobRow, w: Widths, selected: bool, odd: bool) -> Div {
+fn job_row(c: &ViewCtx, j: &JobRow, w: Widths, selected: bool) -> Div {
     let t = c.t;
     let (i, color) = job_icon(t, j.state);
     let label = row_fg(t, selected, c.focused, t.label);
     let muted = row_fg(t, selected, c.focused, t.secondary);
     row(t, selected, c.focused)
         .gap(px(metrics::COLUMN))
-        .when(odd && !selected, |d| d.bg(t.fill_faint))
         .child(
             name_cell()
                 .child(icon(i, ty::BODY, row_fg(t, selected, c.focused, color)))

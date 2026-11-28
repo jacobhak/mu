@@ -25,7 +25,7 @@ fn login_rows(t: &Theme, selected: usize) -> Div {
 /// `/login`: the rows of every key, ChatGPT first.
 pub fn picker(c: &ViewCtx) -> AnyElement {
     let t = c.t;
-    panel(c, "Log in", body().child(login_rows(t, 0)).child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])))
+    panel(c, "Log in", body().child(login_rows(t, 0)).child(hints(t, &[("↩", "Choose"), ("Esc", "Close")])))
 }
 
 /// The same picker after a key was rejected: nothing saved, the error says so above the rows.
@@ -37,7 +37,7 @@ pub fn rejected(c: &ViewCtx) -> AnyElement {
         body()
             .child(status(t, Icon::CircleX, t.err, "401 Unauthorized. Nothing was saved. Try another key."))
             .child(login_rows(t, 3))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Close")])),
     )
 }
 
@@ -60,7 +60,7 @@ pub fn menu(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "Replace the key", "paste, use a variable or a command"),
                 choice(t, false, false, "Cancel", "nothing changes"),
             ]))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Back")])),
     )
 }
 
@@ -78,7 +78,7 @@ pub fn choose(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "Use $ANTHROPIC_API_KEY", "already set"),
                 choice(t, false, false, "Use a command", "a command that prints the key"),
             ]))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Back")])),
     )
 }
 
@@ -177,6 +177,6 @@ pub fn logout(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "Anthropic", "remove this key"),
                 choice(t, false, false, "Exa (web search)", "remove this key"),
             ]))
-            .child(hints(t, &[("↩", "Remove"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Remove"), ("Esc", "Close")])),
     )
 }

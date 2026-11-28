@@ -105,7 +105,7 @@ pub fn account(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "Use a different ChatGPT account", "forget this registration, then sign in"),
                 choice(t, false, false, "Cancel", "nothing changes"),
             ]))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Back")])),
     )
 }
 
@@ -123,6 +123,6 @@ pub fn another_provider(c: &ViewCtx) -> AnyElement {
         body()
             .child(note(t, "Choose a provider. Its sign-in opens next, as for ChatGPT."))
             .child(rows)
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Back")])),
     )
 }

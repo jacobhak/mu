@@ -22,7 +22,7 @@ pub fn list_servers(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "Add a server…", "guided: discovered, popular or custom"),
                 choice(t, false, false, "Import from other tools…", "2 found: Claude Code, Cursor"),
             ]))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Close")])),
     )
 }
 
@@ -39,7 +39,7 @@ pub fn actions(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "Disable", "turn it off; keeps the config"),
                 choice(t, true, false, "Remove…", "delete it from the config"),
             ]))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Back")])),
     )
 }
 
@@ -56,7 +56,7 @@ pub fn source(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "Custom command", "a command line and its environment"),
                 choice(t, false, false, "Custom URL", "a url and its headers"),
             ]))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Back")])),
     )
 }
 
@@ -73,7 +73,7 @@ pub fn presets(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "fetch", "pages from the web"),
                 choice(t, false, false, "postgres", "read-only queries"),
             ]))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Back")])),
     )
 }
 
@@ -172,7 +172,7 @@ pub fn save_to(c: &ViewCtx) -> AnyElement {
                 choice(t, true, false, "User", "all your projects"),
                 choice(t, false, false, "Project", "this directory only (.omp/mcp.json)"),
             ]))
-            .child(hints(t, &[("↩", "Choose"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Choose"), ("Esc", "Back")])),
     )
 }
 
@@ -220,7 +220,7 @@ pub fn import(c: &ViewCtx) -> AnyElement {
                 choice(t, false, false, "filesystem", "Cursor · project"),
                 choice(t, false, false, "postgres", "VS Code · user"),
             ]))
-            .child(hints(t, &[("↩", "Import"), ("Esc", "Cancel")])),
+            .child(hints(t, &[("↩", "Import"), ("Esc", "Back")])),
     )
 }
 

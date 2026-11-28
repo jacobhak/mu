@@ -225,11 +225,6 @@ fn panel() -> gpui::Div {
     div().relative().overflow_hidden()
 }
 
-/// The focus ring: drawn over the pane so the layout does not move when focus does.
-fn ring(t: &Theme) -> gpui::Div {
-    div().absolute().inset_0().border_1().border_color(t.focus_ring)
-}
-
 /// The divider between panes.
 fn divider(t: &Theme, axis: Axis) -> gpui::Div {
     let d = div().flex_none().bg(t.separator);
@@ -1221,8 +1216,8 @@ impl Shell {
             Node::Leaf(id) => {
                 let focused = tab.focus == Focus::Tile(*id);
                 let wide = rects.iter().find(|(i, _)| i == id).is_some_and(|(_, r)| r.w * vw > 700.0);
-                // Focus: a ring on the focused pane; the others recede, dimmed and sunk.
-                let dim = !focused && rects.len() > 1;
+                // Focus: no ring on a pane (the owner's decision); the others recede, dimmed and sunk.
+                let dim = !focused;
                 let lone = rects.len() == 1;
                 let max = match tab.tiles[*id] {
                     View::Session(_) if lone => session::max_width(vw),
@@ -1243,8 +1238,7 @@ impl Shell {
                         dim,
                         tab.last_session,
                         if focused { tab.list_mode } else { ListMode::Plain },
-                    ))
-                    .when(focused && !lone, |d| d.child(ring(t)));
+                    ));
                 div().size_full().flex().justify_center().child(pane).into_any_element()
             }
             Node::Split { axis, ratio, a, b } => {
@@ -1267,7 +1261,7 @@ impl Shell {
     }
 
     /// A bar holds one view, or several stacked or tabbed (set per bar). The view that takes the keys is the bar's
-    /// selected one and carries the ring; the other views in the bar are dimmed.
+    /// selected one; the other views in the bar are dimmed.
     fn render_bar(&self, tab: &Tab, side: Side) -> Option<AnyElement> {
         let (bar, on) = match side {
             Side::Left => (tab.left.as_ref(), tab.left_on),
@@ -1285,12 +1279,14 @@ impl Shell {
         let section = |i: usize, v: View| {
             let focused = bar_focused && i == sel;
             let mode = if focused { tab.list_mode } else { ListMode::Plain };
-            panel()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.render_view(v, focused, false, !focused, tab.last_session, mode))
-                .when(focused, |d| d.child(ring(t)))
+            panel().flex_1().min_h_0().w_full().child(self.render_view(
+                v,
+                focused,
+                false,
+                !focused,
+                tab.last_session,
+                mode,
+            ))
         };
         let body = match bar.mode {
             BarMode::Stacked => {

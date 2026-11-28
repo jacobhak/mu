@@ -192,8 +192,8 @@ fn narrow_recent(c: &ViewCtx, r: &RecentRow) -> Div {
     let t = c.t;
     row(t, false, c.focused)
         .child(ui(t).flex_1().min_w_0().truncate().text_color(t.secondary).child(r.title))
-        .child(small(t).flex_none().text_color(t.tertiary).child(r.cost))
-        .child(small(t).flex_none().text_color(t.tertiary).child(r.age))
+        .child(small(t).flex_none().text_color(t.secondary).child(r.cost))
+        .child(small(t).flex_none().text_color(t.secondary).child(r.age))
 }
 
 // ---------------------------------------------------------------- wide
@@ -262,13 +262,11 @@ fn wide(c: &ViewCtx, mode: ListMode) -> AnyElement {
         .child(small(t).flex_none().child(format!("{total} live")));
 
     let mut body = div_col().flex_none().child(header_row(t, w));
-    let mut n = 0usize;
     let needs: Vec<&AgentRow> = c.data.needs_you.iter().filter(|r| shows(r, q)).collect();
     if !needs.is_empty() {
         body = body.child(group_label(t, None, "Needs You"));
         for r in needs {
-            body = body.child(table_row(c, r, w, false, n % 2 == 1));
-            n += 1;
+            body = body.child(table_row(c, r, w, false));
             body = body.children(message_below(c, r, mode));
         }
     }
@@ -280,19 +278,16 @@ fn wide(c: &ViewCtx, mode: ListMode) -> AnyElement {
         }
         body = body.child(group_label(t, Some(Icon::Folder), g.name));
         for r in rows {
-            body = body.child(table_row(c, r, w, false, n % 2 == 1));
-            n += 1;
+            body = body.child(table_row(c, r, w, false));
             body = body.children(message_below(c, r, mode));
             for s in r.subs.iter().filter(|s| hit(s.title, q)) {
-                body = body.child(table_row(c, s, w, true, n % 2 == 1));
-                n += 1;
+                body = body.child(table_row(c, s, w, true));
             }
         }
         if !recent.is_empty() {
             body = body.child(group_label(t, None, "Recent"));
             for r in recent {
-                body = body.child(table_recent(c, r, w, n % 2 == 1));
-                n += 1;
+                body = body.child(table_recent(c, r, w));
             }
         }
     }
@@ -332,14 +327,13 @@ fn header_row(t: &Theme, w: Widths) -> Div {
         .child(cell(small(t), w.cost).text_right().child("Cost"))
 }
 
-fn table_row(c: &ViewCtx, r: &AgentRow, w: Widths, indent: bool, odd: bool) -> Div {
+fn table_row(c: &ViewCtx, r: &AgentRow, w: Widths, indent: bool) -> Div {
     let t = c.t;
     let (sel, foc) = (r.current, c.focused);
     let label = row_fg(t, sel, foc, t.label);
     let muted = row_fg(t, sel, foc, t.secondary);
     row(t, sel, foc)
         .gap(px(metrics::COLUMN))
-        .when(odd && !sel, |d| d.bg(t.fill_faint))
         .child(
             title_cell(indent)
                 .child(row_state_icon(t, r.state, ty::BODY, sel, foc))
@@ -353,21 +347,20 @@ fn table_row(c: &ViewCtx, r: &AgentRow, w: Widths, indent: bool, odd: bool) -> D
         .child(cell(small(t).text_color(muted), w.cost).text_right().child(r.cost))
 }
 
-fn table_recent(c: &ViewCtx, r: &RecentRow, w: Widths, odd: bool) -> Div {
+fn table_recent(c: &ViewCtx, r: &RecentRow, w: Widths) -> Div {
     let t = c.t;
     row(t, false, c.focused)
         .gap(px(metrics::COLUMN))
-        .when(odd, |d| d.bg(t.fill_faint))
         .child(
             title_cell(false)
                 .child(div().w(px(ty::BODY.line)).flex_none())
                 .child(ui(t).flex_1().min_w_0().truncate().text_color(t.secondary).child(r.title))
-                .child(small(t).flex_none().text_color(t.tertiary).child(format!("ended {} ago", r.age))),
+                .child(small(t).flex_none().text_color(t.secondary).child(format!("ended {} ago", r.age))),
         )
         .child(cell(small(t), w.kind))
         .child(cell(small(t), w.host))
         .child(cell(small(t), w.branch))
         .child(cell(small(t), w.attached))
         .child(cell(small(t), w.ran))
-        .child(cell(small(t).text_color(t.tertiary), w.cost).text_right().child(r.cost))
+        .child(cell(small(t).text_color(t.secondary), w.cost).text_right().child(r.cost))
 }

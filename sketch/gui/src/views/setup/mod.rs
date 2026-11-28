@@ -110,8 +110,8 @@ pub fn hints(t: &Theme, keys: &[(&'static str, &'static str)]) -> Div {
             .flex()
             .items_center()
             .gap(px(metrics::GRID))
-            .child(shortcut(t, k).text_color(t.tertiary))
-            .child(small(t).text_color(t.tertiary).child(*what))
+            .child(shortcut(t, k).text_color(t.secondary))
+            .child(small(t).text_color(t.secondary).child(*what))
     }))
 }
 
