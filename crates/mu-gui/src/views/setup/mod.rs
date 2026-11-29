@@ -348,6 +348,14 @@ fn form_line(t: &Theme, r: &FormRow, selected: bool) -> Div {
             .child(ui(t).text_color(fg(t.secondary)).child(text.clone()))
             .when(*chevron, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, fg(t.tertiary))))
             .into_any_element(),
+        // The pop-up's pill would sit on the highlight: the highlighted row shows its value and arrow as the others do.
+        Control::Popup(v) if selected => div()
+            .flex()
+            .items_center()
+            .gap(px(metrics::GRID))
+            .child(ui(t).child(v.clone()))
+            .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, fg(t.secondary)))
+            .into_any_element(),
         Control::Popup(v) => popup_button(t, v).into_any_element(),
         Control::Switch(on) => super::switch(t, *on).into_any_element(),
     };
