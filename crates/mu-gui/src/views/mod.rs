@@ -10,9 +10,11 @@ use gpui::{AnyElement, Div, Hsla, Svg, div, px, svg};
 
 pub mod composer;
 pub mod diff;
+pub mod dock;
 pub mod markdown;
 pub mod pty;
 pub mod request;
+pub mod roles;
 pub mod session;
 pub mod transcript;
 

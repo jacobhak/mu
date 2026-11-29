@@ -7,6 +7,8 @@ mod assets;
 mod bridge;
 mod keys;
 mod launch;
+mod menus;
+mod quit;
 #[cfg(feature = "shots")]
 mod scenes;
 #[cfg(feature = "shots")]

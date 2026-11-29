@@ -1,13 +1,205 @@
-//! A diff card: rows with a line-number gutter, add and delete bands with the changed span marked, syntax hues.
-//! Reads `mu_front::text::diffview` rows' source (`parse`), not its terminal layout.
-use crate::theme::Theme;
+//! A diff card: rows with a line-number gutter, whole-line add and delete bands and a stronger band on the changed
+//! part of a line. The rows come from `mu_front::text::diffview`, so the counts and the cut-off are the terminal's.
+use super::{card, mono, small, ui};
+use super::{markdown, roles};
+use crate::theme::{MONO, Theme, metrics};
 use gpui::prelude::*;
-use gpui::{AnyElement, div};
+use gpui::{AnyElement, Hsla, StyledText, TextRun, div, font, px};
+use mu_front::layout::LayoutCx;
+use mu_front::style::{Attrs, Role, Span};
+use mu_front::text::diffview;
 
-/// STUB (replaced by the markdown slice; the signature stays). `expanded`: every row, else the folded head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Context,
+    Add,
+    Del,
+}
+
+/// A row as the card draws it: a code row with its gutter, or a note (a file header, a hunk gap, the cut-off).
+#[derive(Debug, PartialEq)]
+enum Row {
+    Code { kind: Kind, gutter: String, code: Vec<Piece> },
+    Note(String),
+}
+
+/// A run of a code row: its syntax role, if any, and whether it is the changed part of its line.
+#[derive(Debug, PartialEq)]
+struct Piece {
+    text: String,
+    role: Option<Role>,
+    changed: bool,
+}
+
+/// The lines of an edit's diff. `expanded`: every row, else the head the terminal shows, then "N more lines".
 pub fn view(t: &Theme, path: &str, lang: &str, diff: &str, expanded: bool) -> AnyElement {
-    div()
-        .text_color(t.text)
-        .child(format!("{path} ({lang}): {} bytes of diff, expanded {expanded}", diff.len()))
-        .into_any_element()
+    let (rows, adds, dels) = parse_rows(diff, lang, expanded);
+    let mut body = mono(t).flex().flex_col().w_full().min_w_0();
+    for r in &rows {
+        body = body.child(row_el(t, r));
+    }
+    let header = ui(t)
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .px(px(metrics::PAD))
+        .pt(px(metrics::PAD))
+        .when(rows.is_empty(), |h| h.pb(px(metrics::PAD)))
+        .child(mono(t).flex_1().min_w_0().truncate().child(path.to_string()))
+        .child(ui(t).flex_none().text_color(t.ok).child(format!("+{adds}")))
+        .child(ui(t).flex_none().text_color(t.err).child(format!("−{dels}")));
+    let mut out = card(t).w_full().min_w_0().overflow_hidden().child(header);
+    if !rows.is_empty() {
+        out = out.child(div().py(px(metrics::PAD)).child(body));
+    }
+    out.into_any_element()
+}
+
+/// The rows of `diff` as the terminal lays them out (cut to its head unless `expanded`), and the added and removed
+/// counts of the whole diff.
+fn parse_rows(diff: &str, lang: &str, expanded: bool) -> (Vec<Row>, usize, usize) {
+    // Rows do not wrap, so the width is not read.
+    let cx = LayoutCx::new(0, markdown::syntax()).expanded(expanded);
+    let (lines, adds, dels) = diffview::rows(diff, lang, &cx);
+    // The card's header names the file, so the file headers are left out.
+    let rows: Vec<Row> =
+        lines.iter().map(|l| row(l)).filter(|r| !matches!(r, Row::Note(s) if is_file_header(s))).collect();
+    (rows, adds, dels)
+}
+
+/// A row from the spans diffview lays out: `[gutter, "│", code…]` for a numbered row, `[number, code…]` for a
+/// listing (a new file: numbers, no signs), and one faint span for a note.
+fn row(spans: &[Span]) -> Row {
+    match spans {
+        [note] if note.fg == Some(Role::Faint) => Row::Note(note.text.clone()),
+        [gutter, bar, code @ ..] if bar.fg == Some(Role::Line) && bar.text == "│" => {
+            let kind = match gutter.fg {
+                Some(Role::Added) => Kind::Add,
+                Some(Role::Removed) => Kind::Del,
+                _ => Kind::Context,
+            };
+            // The sign is one byte; the number is what follows it, padded as diffview pads it.
+            let sign = match kind {
+                Kind::Add => '+',
+                Kind::Del => '−',
+                Kind::Context => ' ',
+            };
+            let number = gutter.text.get(1..).unwrap_or_default();
+            Row::Code { kind, gutter: format!("{sign}{number}"), code: pieces(code) }
+        }
+        [gutter, code @ ..] if is_number(&gutter.text) => {
+            Row::Code { kind: Kind::Add, gutter: gutter.text.clone(), code: pieces(code) }
+        }
+        _ => Row::Code { kind: Kind::Add, gutter: String::new(), code: pieces(spans) },
+    }
+}
+
+fn is_file_header(s: &str) -> bool {
+    s.starts_with("--- ") || s.starts_with("+++ ")
+}
+
+fn pieces(spans: &[Span]) -> Vec<Piece> {
+    spans.iter().map(|s| Piece { text: s.text.clone(), role: s.fg, changed: s.attrs.has(Attrs::REVERSE) }).collect()
+}
+
+fn is_number(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn row_el(t: &Theme, r: &Row) -> AnyElement {
+    match r {
+        Row::Note(s) if s.starts_with('…') => {
+            small(t).text_color(t.tertiary).px(px(metrics::PAD)).child(s.clone()).into_any_element()
+        }
+        Row::Note(s) => {
+            mono(t).flex_none().w_full().whitespace_nowrap().text_color(t.tertiary).child(s.clone()).into_any_element()
+        }
+        Row::Code { kind, gutter, code } => {
+            let band = match kind {
+                Kind::Add => Some(t.add_line),
+                Kind::Del => Some(t.del_line),
+                Kind::Context => None,
+            };
+            let span = if *kind == Kind::Del { t.del_span } else { t.add_span };
+            mono(t)
+                .flex()
+                .flex_none()
+                .w_full()
+                .whitespace_nowrap()
+                .when_some(band, |d, c| d.bg(c))
+                .child(div().flex_none().px(px(metrics::GRID)).text_color(t.tertiary).child(gutter.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(code_text(t, code, span)))
+                .into_any_element()
+        }
+    }
+}
+
+/// A code row's text: each piece in its syntax colour, the changed pieces on the stronger band.
+fn code_text(t: &Theme, code: &[Piece], span: Hsla) -> StyledText {
+    let s: String = code.iter().map(|p| p.text.as_str()).collect();
+    if s.is_empty() {
+        return StyledText::new(" ");
+    }
+    let runs = code
+        .iter()
+        .filter(|p| !p.text.is_empty())
+        .map(|p| TextRun {
+            len: p.text.len(),
+            font: font(MONO),
+            color: hue(t, p.role),
+            background_color: p.changed.then_some(span),
+            underline: None,
+            strikethrough: None,
+        })
+        .collect();
+    StyledText::new(s).with_runs(runs)
+}
+
+/// A piece's colour: its syntax hue; the diff's own colour is its band, so the rest is the text colour.
+fn hue(t: &Theme, role: Option<Role>) -> Hsla {
+    match role {
+        None
+        | Some(
+            Role::Added | Role::Removed | Role::AddedSpan | Role::RemovedSpan | Role::Faint | Role::Muted | Role::Line,
+        ) => t.text,
+        Some(r) => roles::color(t, r),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folded_diff_keeps_the_head_and_counts_every_row() {
+        let mut diff = String::from("@@ -1,50 +1,60 @@\n");
+        for i in 0..60 {
+            diff.push_str(&format!("+line {i}\n"));
+        }
+        let (folded, adds, _) = parse_rows(&diff, "", false);
+        assert_eq!(adds, 60);
+        assert_eq!(folded.len(), 41);
+        assert_eq!(folded.last(), Some(&Row::Note("… 20 more lines".into())));
+        let (all, _, _) = parse_rows(&diff, "", true);
+        assert_eq!(all.len(), 60);
+    }
+
+    #[test]
+    fn a_new_file_reads_as_a_listing_without_signs() {
+        let (rows, adds, dels) = parse_rows("@@ -0,0 +1,2 @@\n+fn a() {}\n+fn b() {}\n", "", true);
+        assert_eq!((adds, dels), (2, 0));
+        assert!(matches!(&rows[0], Row::Code { kind: Kind::Add, gutter, .. } if gutter == "1 "), "{rows:?}");
+    }
+
+    #[test]
+    fn an_edit_has_signed_gutters_and_a_changed_part() {
+        let diff = "@@ -371,1 +371,1 @@\n-        if old.who == hello.client && !hello.client.is_empty() {\n+        if old.who == hello.client || hello.take {\n";
+        let (rows, adds, dels) = parse_rows(diff, "rust", true);
+        assert_eq!((adds, dels), (1, 1));
+        assert!(matches!(&rows[0], Row::Code { kind: Kind::Del, gutter, .. } if gutter.starts_with('−')), "{rows:?}");
+        assert!(matches!(&rows[1], Row::Code { kind: Kind::Add, gutter, .. } if gutter.starts_with('+')), "{rows:?}");
+        let changed = |r: &Row| matches!(r, Row::Code { code, .. } if code.iter().any(|p| p.changed));
+        assert!(rows.iter().all(changed), "{rows:?}");
+    }
 }

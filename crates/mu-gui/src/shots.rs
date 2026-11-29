@@ -22,9 +22,32 @@ const GAP: u32 = 24;
 const KEEP_ROWS: u32 = 32;
 const SHEET_BG: Rgba<u8> = Rgba([128, 128, 128, 255]);
 
+/// The scene being drawn, for the watchdog's message.
+static CURRENT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// A scene that never settles (a blink or animation timer that keeps `run_until_parked` going) would spin a core
+/// for ever: each scene gets `MU_SHOTS_TIMEOUT` seconds (default 60), then the process says which one and exits.
+fn watchdog() {
+    let limit = std::env::var("MU_SHOTS_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
+    std::thread::spawn(move || {
+        let mut last = (String::new(), std::time::Instant::now());
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let now = CURRENT.lock().map(|c| c.clone()).unwrap_or_default();
+            if now != last.0 {
+                last = (now, std::time::Instant::now());
+            } else if last.1.elapsed().as_secs() >= limit && !last.0.is_empty() {
+                eprintln!("shots: `{}` did not finish in {limit}s (it never settles); exiting", last.0);
+                std::process::exit(3);
+            }
+        }
+    });
+}
+
 /// Renders the scenes whose `area` or `name` contains `only` (all of them when it is empty).
 pub fn run(out: &Path, only: &str) -> Result<()> {
     std::fs::create_dir_all(out)?;
+    watchdog();
     let text = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(
         text,
@@ -39,6 +62,9 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
             areas.push(Area { name: scene.area.to_string(), dark: vec![], light: vec![] });
         }
         let caption = format!("{} · {}", scene.area, scene.name);
+        if let Ok(mut c) = CURRENT.lock() {
+            c.clone_from(&caption);
+        }
         let area = areas.last_mut().expect("an area");
         area.dark.push(stack(&[label(&mut cx, &caption)?, shot(&mut cx, scene, DARK)?]));
         if scene.light {
