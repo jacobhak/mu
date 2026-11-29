@@ -1,7 +1,9 @@
 //! The driver over a fake host: the shell's part is played by the test, which answers each call the acts made.
 use super::*;
 use mu_front::host::chatgpt::{CHATGPT_PASTE, CHATGPT_START, Url};
+use mu_front::host::gateway_login::{GATEWAY_LOGIN, GATEWAY_LOGIN_CANCEL, GATEWAY_LOGIN_INPUT};
 use mu_front::host::keys::{CHECK_KEY, KEY_TARGET as TARGET, KeyFacts, KeyRow, TargetKind};
+use mu_front::host::models::REFRESH_SOURCE;
 use mu_front::host::web::{SET_WEB, WEB_STATE as WEB_STATE_NAME, WebState};
 use serde_json::json;
 use std::path::Path;
@@ -87,7 +89,77 @@ fn open_login(s: &mut Setup) {
     let acts = s.start(Start::Login, Some("laptop".into()), Path::new("/w"));
     let reply = serde_json::to_value(facts()).unwrap();
     let acts = answer(s, &acts, reply);
+    assert_eq!(only_call(&acts).1, GATEWAY_LOGINS, "the gateway's sign-ins are read before the picker shows");
+    let acts = answer(s, &acts, json!([]));
     assert!(acts.is_empty());
+}
+
+fn open_login_with_gateway(s: &mut Setup) {
+    let acts = s.start(Start::Login, Some("laptop".into()), Path::new("/w"));
+    let acts = answer(s, &acts, serde_json::to_value(facts()).unwrap());
+    let rows =
+        json!([{"id": "anthropic", "label": "Claude Pro/Max (omp)"}, {"id": null, "label": "Another provider (omp)"}]);
+    assert!(answer(s, &acts, rows).is_empty());
+}
+
+fn gateway_start(s: &mut Setup, row: usize) -> Vec<Act> {
+    open_login_with_gateway(s);
+    for _ in 0..row {
+        s.step(1);
+    }
+    let acts = s.choose(None);
+    let (tag, name, _) = only_call(&acts);
+    assert_eq!(name, GATEWAY_LOGIN);
+    assert!(s.panel().is_some(), "the panel waits for the program");
+    s.reply(tag, Ok(Value::Null))
+}
+
+fn step(s: &mut Setup, v: Value) -> Vec<Act> {
+    s.pushed(Pushed { name: GATEWAY_STEP.into(), data: v })
+}
+
+#[test]
+fn the_gateways_sign_ins_are_rows_after_chatgpt() {
+    let mut s = driver();
+    open_login_with_gateway(&mut s);
+    let rows = picker_rows(&s);
+    assert_eq!(&rows[..3], ["Continue with ChatGPT", "Claude Pro/Max (omp)", "Another provider (omp)"]);
+}
+
+#[test]
+fn a_gateway_sign_in_opens_its_link_asks_its_prompts_masked_and_ends_released() {
+    let mut s = driver();
+    let acts = gateway_start(&mut s, 1);
+    assert!(acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains("signing in"))));
+    let acts = step(&mut s, json!({"Url": "https://auth.example/a"}));
+    assert!(acts.iter().any(|a| matches!(a, Act::Open { .. })), "{acts:?}");
+    let acts = step(&mut s, json!({"Prompt": {"label": "API key:", "secret": true}}));
+    assert!(acts.iter().any(|a| matches!(a, Act::Mask(true))), "{acts:?}");
+    for c in ["s", "k"] {
+        s.type_text(Some(c));
+    }
+    let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
+    assert!(f.masked && f.label == "API key:" && f.common.notes[0].contains("https://auth.example/a"));
+    let acts = s.choose(None);
+    let (tag, name, args) = only_call(&acts);
+    assert_eq!(name, GATEWAY_LOGIN_INPUT);
+    assert_eq!(args, json!({"text": "sk"}));
+    assert!(!format!("{acts:?}").contains("sk"), "the answer stays out of Debug");
+    assert!(s.reply(tag, Ok(Value::Null)).is_empty());
+    let acts = step(&mut s, json!({"Done": {"Ok": null}}));
+    assert_eq!(calls(&acts).last().map(|c| c.1), Some(REFRESH_SOURCE));
+    assert!(acts.iter().any(|a| matches!(a, Act::Mask(false))));
+    assert!(!s.open(), "{:?}", s.panel());
+}
+
+#[test]
+fn esc_stops_a_gateway_sign_in_and_a_late_end_is_ignored() {
+    let mut s = driver();
+    gateway_start(&mut s, 2);
+    let acts = s.cancel();
+    assert_eq!(calls(&acts)[0].1, GATEWAY_LOGIN_CANCEL);
+    assert!(!s.open());
+    assert!(step(&mut s, json!({"Done": {"Err": "late"}})).is_empty());
 }
 
 #[test]

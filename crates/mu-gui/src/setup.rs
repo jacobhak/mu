@@ -11,6 +11,7 @@ use mu_front::flow::custom::panel::{Answer as CustomAnswer, Want};
 use mu_front::flow::key::{KeyOption, Offer as KeyOfferStep};
 use mu_front::flow::{Effect, FlowSlot, Screen, Tag, chatgpt, key};
 use mu_front::host::chatgpt as chatgpt_host;
+use mu_front::host::gateway_login::{GATEWAY_LOGINS, GATEWAY_STEP, GatewayStep, LoginRow};
 use mu_front::host::keys::{KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo};
 use mu_front::host::mcp::MCP_TRUST;
 use mu_front::host::models::{IMPORT_MODELS, Imported};
@@ -27,6 +28,8 @@ use zeroize::Zeroizing;
 /// The step of the driver's own calls (`Tag::unowned(OWN)`), told apart from the flows' by their `note`, which holds
 /// the sequence number the call was made under.
 const OWN: u32 = 900;
+
+type Rows = Vec<(Row, Target)>;
 
 /// What a command starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +139,8 @@ struct Typed {
 enum Pending {
     /// The login picker's rows.
     Login,
+    /// The gateway's sign-ins, which the picker's rows wait for (the key facts' rows are in `held`).
+    Gateways,
     /// An import of `source`'s setup.
     Import(String),
     /// Trusting the offered project files.
@@ -174,6 +179,10 @@ pub struct Setup {
     /// The line the last notice or error said, under the panel's title.
     status: Option<Status>,
     chatgpt_signed_in: bool,
+    /// The login picker's rows and the facts' error, while the gateway's sign-ins are read.
+    held: Option<(Rows, Option<String>)>,
+    /// The sign-in's prompt hides what is typed.
+    masked: bool,
 }
 
 impl Setup {
@@ -190,6 +199,8 @@ impl Setup {
             link: None,
             status: None,
             chatgpt_signed_in: false,
+            held: None,
+            masked: false,
         }
     }
 
@@ -246,6 +257,10 @@ impl Setup {
                 Ok(d) => self.slot.chatgpt_done(d.flow, d.error.map_or(Ok(()), Err)),
                 Err(_) => return Vec::new(),
             },
+            GATEWAY_STEP => match serde_json::from_value::<GatewayStep>(p.data) {
+                Ok(step) => self.slot.gateway_step(step, &self.keys),
+                Err(_) => return Vec::new(),
+            },
             _ => return Vec::new(),
         };
         self.apply(fx)
@@ -255,6 +270,9 @@ impl Setup {
     pub fn choose(&mut self, row: Option<usize>) -> Vec<Act> {
         if self.typed.is_some() || self.slot.chatgpt().is_some() {
             return self.submit();
+        }
+        if self.slot.gateway().is_some() {
+            return Vec::new();
         }
         let Some(Panel::List(l)) = &self.screen else { return Vec::new() };
         let i = row.unwrap_or(l.selected);
@@ -271,6 +289,7 @@ impl Setup {
                     Vec::new()
                 }
                 Some(Target::ChatGpt) => self.begin_chatgpt(),
+                Some(Target::Gateway(provider)) => self.begin_gateway(provider),
                 Some(Target::ApiKey(id)) => self.target_call(id, Then::Open),
                 Some(Target::EditCustom(id)) => {
                     let seq = self.next();
@@ -332,6 +351,11 @@ impl Setup {
 
     /// Esc: the typed line is given up, the picker closes, or the wait is cancelled, as the flow says.
     pub fn cancel(&mut self) -> Vec<Act> {
+        if self.slot.gateway().is_some() {
+            self.typed = None;
+            let fx = self.slot.gateway_cancel();
+            return self.apply(fx);
+        }
         if self.slot.chatgpt().is_some() {
             self.typed = None;
             let fx = self.slot.chatgpt_cancel();
@@ -419,6 +443,9 @@ impl Setup {
             let p = signin::link(&title, &url, &paste, None);
             return Some(self.decorate(p));
         }
+        if self.slot.gateway().is_some() {
+            return Some(self.decorate(self.gateway_panel()));
+        }
         if let Some(t) = &self.typed {
             return Some(self.decorate(self.typed_panel(t)));
         }
@@ -500,6 +527,7 @@ impl Setup {
                 }
                 Effect::Private | Effect::RestoreDraft(_) => {}
                 Effect::Mask => {
+                    self.masked = true;
                     self.typed = Some(Typed {
                         input: Input::Key,
                         label: "Key".into(),
@@ -529,9 +557,11 @@ impl Setup {
                 }
                 Effect::Unlock => {
                     self.typed = None;
+                    self.masked = false;
                     acts.push(Act::Mask(false));
                 }
                 Effect::Unmask => {
+                    self.masked = false;
                     if let Some(t) = self.typed.as_mut() {
                         t.value = Zeroizing::new(String::new());
                     }
@@ -577,14 +607,22 @@ impl Setup {
             Pending::Login => match decode::<KeyFacts>(r) {
                 Ok(facts) => {
                     self.chatgpt_signed_in = facts.chatgpt.as_ref().is_some_and(|c| c.signed_in);
-                    let rows = login::rows(&facts);
-                    let targets = rows.iter().map(|(_, t)| t.clone()).collect();
-                    let p = login::picker(rows, 0, facts.error.as_deref(), self.host.clone());
-                    self.show(p, Pick::Login(targets));
-                    Vec::new()
+                    self.held = Some((login::rows(&facts), facts.error));
+                    let seq = self.next();
+                    self.pending = Some((seq, Pending::Gateways));
+                    vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), GATEWAY_LOGINS, Value::Null)]
                 }
                 Err(e) => self.fail(format!("could not read the keys: {e}")),
             },
+            Pending::Gateways => {
+                let Some((rows, error)) = self.held.take() else { return Vec::new() };
+                let gateway = decode::<Vec<LoginRow>>(r).unwrap_or_default();
+                let rows = login::with_gateway(rows, gateway);
+                let targets = rows.iter().map(|(_, t)| t.clone()).collect();
+                let p = login::picker(rows, 0, error.as_deref(), self.host.clone());
+                self.show(p, Pick::Login(targets));
+                Vec::new()
+            }
             Pending::Import(source) => match decode::<Imported>(r) {
                 Ok(done) => {
                     let mut acts = vec![
@@ -738,6 +776,11 @@ impl Setup {
 
     /// Enter in the field on show, or the sign-in's paste field: the text goes to the flow, and the field is emptied.
     fn submit(&mut self) -> Vec<Act> {
+        if self.slot.gateway().is_some() {
+            let Some(t) = self.typed.take() else { return Vec::new() };
+            let fx = self.slot.gateway_text(t.value.trim());
+            return self.apply(fx);
+        }
         if self.slot.chatgpt().is_some() {
             let text = self.typed.take().map(|t| t.value).unwrap_or_else(|| Zeroizing::new(String::new()));
             let text = text.trim().to_string();
@@ -788,6 +831,32 @@ impl Setup {
         self.apply(fx)
     }
 
+    /// A gateway plugin's sign-in for `provider` (`None`: its program asks which), unless one is waiting already.
+    fn begin_gateway(&mut self, provider: Option<String>) -> Vec<Act> {
+        if self.slot.gateway().is_some() {
+            return vec![Act::Say("a sign-in is already waiting: answer it, or press Esc".into())];
+        }
+        let id = self.next();
+        self.link = None;
+        let fx = self.slot.begin_gateway(id, provider);
+        self.apply(fx)
+    }
+
+    /// The gateway sign-in's screen: its link while it waits, its prompt as a field (masked for a secret).
+    fn gateway_panel(&self) -> Panel {
+        let title = self.flow_title();
+        let notes: Vec<String> = self.link.iter().map(|u| format!("If no browser opened, open: {u}")).collect();
+        let Some(t) = &self.typed else {
+            return Panel::Loading(Common { title, notes, ..Common::default() });
+        };
+        let mut p = custom::text(&title, &t.label, &t.value, self.masked, None);
+        if let Panel::Field(f) = &mut p {
+            f.common.notes = notes;
+            f.buttons.primary = Some("Continue");
+        }
+        p
+    }
+
     /// Asks the host for the key `provider`, and then `then` runs with it.
     fn target_call(&mut self, provider: String, then: Then) -> Vec<Act> {
         let seq = self.next();
@@ -811,6 +880,9 @@ impl Setup {
         }
         if self.slot.chatgpt().is_some() {
             return "Sign in with ChatGPT".into();
+        }
+        if self.slot.gateway().is_some() {
+            return "Sign in through the gateway".into();
         }
         if self.slot.mcp().is_some() {
             return "Add an MCP server".into();

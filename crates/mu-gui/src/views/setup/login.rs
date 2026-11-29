@@ -4,6 +4,7 @@
 //! screens here.
 use super::{Buttons, Common, Field, List, Panel, Row, Status, Tone};
 use mu_base::custom::KeyState;
+use mu_front::host::gateway_login::LoginRow;
 use mu_front::host::keys::{KeyFacts, KeyInfo, KeyRow, TargetKind};
 
 /// A row of the login picker, and what choosing it opens.
@@ -17,6 +18,18 @@ pub enum Target {
     EditCustom(String),
     /// "+ Add a custom endpoint…".
     NewCustom,
+    /// A gateway plugin's sign-in (`None`: its program asks which provider).
+    Gateway(Option<String>),
+}
+
+/// The gateway's sign-in rows, which go after the ChatGPT row as in the TUI's `/login`.
+pub fn with_gateway(mut rows: Vec<(Row, Target)>, gateway: Vec<LoginRow>) -> Vec<(Row, Target)> {
+    let at = rows.len().min(1);
+    let extra = gateway
+        .into_iter()
+        .map(|g| (row(&g.label, "signs in here, through the gateway", false), Target::Gateway(g.id)));
+    rows.splice(at..at, extra);
+    rows
 }
 
 /// The login picker's rows, ChatGPT first, as `api_key_items` and `chatgpt::login_item` build them in the TUI.
