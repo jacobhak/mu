@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 
 mod logout_theme;
 mod mcp_panel;
+mod memory_panel;
 mod models_panel;
 
 /// The step of the driver's own calls (`Tag::unowned(OWN)`), told apart from the flows' by their `note`, which holds
@@ -44,6 +45,8 @@ pub enum Start {
     ChatGpt,
     /// `/web`.
     Web,
+    /// `/memory`: the memory files, notes and history.
+    Memory,
     /// `/model`: the roles of the active model set.
     Models,
     /// `/modelset`: the model sets.
@@ -86,6 +89,8 @@ pub enum Act {
     RefreshCommands,
     /// The platform's alert asks `title`; the answer comes back through `Setup::confirmed`.
     Confirm { title: String, detail: String, ok: &'static str },
+    /// Open this memory file in the editor beside the session.
+    OpenMemory(PathBuf),
     /// The agent's model is set (`/modelset`): a selector.
     SetModel(String),
     /// The window shows this theme (a preview, or the theme kept, or the one Esc restores).
@@ -114,6 +119,7 @@ impl std::fmt::Debug for Act {
             Act::RefreshTools => f.write_str("RefreshTools"),
             Act::RefreshCommands => f.write_str("RefreshCommands"),
             Act::Confirm { title, .. } => write!(f, "Confirm({title:?})"),
+            Act::OpenMemory(p) => write!(f, "OpenMemory({})", p.display()),
             Act::SetModel(m) => write!(f, "SetModel({m})"),
             Act::Theme(name) => write!(f, "Theme({name})"),
             Act::SaveTheme(name) => write!(f, "SaveTheme({name})"),
@@ -134,6 +140,8 @@ enum Pick {
     },
     Web,
     Mcp,
+    /// The memory panel's screen on show.
+    Memory(memory_panel::Screen),
     /// The models panel's screen on show.
     Models(models_panel::Screen),
     /// The keys and the sign-in `/logout` lists, by id.
@@ -210,6 +218,8 @@ enum Pending {
     Web,
     /// A call of the `/mcp` panel.
     Mcp(mcp_panel::Call),
+    /// A call of the memory plugin.
+    Memory(memory_panel::Call),
     /// A call of the models panel.
     Models(models_panel::Call),
     /// The keys `/logout` lists.
@@ -304,6 +314,7 @@ impl Setup {
         self.cwd = cwd.to_path_buf();
         match start {
             Start::Mcp => self.mcp_servers(),
+            Start::Memory => self.memory_start(),
             Start::Models => self.models_start(),
             Start::ModelSets => self.sets_start(),
             Start::Logout => self.logout_list(),
@@ -377,6 +388,8 @@ impl Setup {
         let selected = match &self.screen {
             Some(Panel::List(l)) => l.selected,
             Some(Panel::Form(f)) => f.selected,
+            // A diff's Done is its only choice.
+            Some(Panel::Diff(_)) => 0,
             _ => return Vec::new(),
         };
         let i = row.unwrap_or(selected);
@@ -384,6 +397,7 @@ impl Setup {
         let shown = self.screen.take();
         self.status = None;
         match pick {
+            Pick::Memory(screen) => self.memory_choose(screen, i),
             Pick::Models(screen) => self.models_choose(screen, i, shown),
             Pick::Logout(ids) => match ids.get(i).cloned() {
                 Some(id) => self.logout_pick(id),
@@ -531,6 +545,7 @@ impl Setup {
             };
         }
         match self.pick.take() {
+            Some(Pick::Memory(screen)) => self.memory_back(screen),
             Some(Pick::Models(screen)) => self.models_back(screen),
             Some(Pick::Themes { original, .. }) => {
                 self.screen = None;
@@ -587,15 +602,18 @@ impl Setup {
         self.theme_preview()
     }
 
-    /// A typed character, or a Backspace (`None`), in the field on show.
-    pub fn type_text(&mut self, text: Option<&str>) {
-        let Some(t) = self.typed.as_mut() else { return };
+    /// A typed character, or a Backspace (`None`), in the field on show; with no field, the memory history's keys.
+    pub fn type_text(&mut self, text: Option<&str>) -> Vec<Act> {
+        let Some(t) = self.typed.as_mut() else {
+            return text.map_or_else(Vec::new, |c| self.memory_key(c));
+        };
         match text {
             Some(s) => t.value.push_str(s),
             None => {
                 t.value.pop();
             }
         }
+        Vec::new()
     }
 
     /// What the panel shows now, or nothing when it is closed.
@@ -852,6 +870,7 @@ impl Setup {
                 Err(e) => self.fail(e),
             },
             Pending::Mcp(call) => self.mcp_reply(call, r),
+            Pending::Memory(call) => self.memory_reply(call, r),
             Pending::Models(call) => self.models_reply(call, r),
             Pending::Logout => self.logout_listed(r),
             Pending::RemoveKey(k) => self.key_removed(k, r),
@@ -1178,6 +1197,8 @@ pub fn open_link(url: &OpenUrl) -> bool {
 mod tests;
 #[cfg(test)]
 mod tests_mcp;
+#[cfg(test)]
+mod tests_memory;
 #[cfg(test)]
 mod tests_models;
 #[cfg(test)]

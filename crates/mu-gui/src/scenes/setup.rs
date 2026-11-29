@@ -102,7 +102,7 @@ pub fn scenes() -> Vec<Scene> {
         // Memory: the picker, history, a diff, the editor in a tile, and the external editor's wait.
         s("setup: memory", false, |t, _, _| panel(t, memory_picker())),
         s("setup: memory history", false, |t, _, _| panel(t, memory_history())),
-        s("setup: memory diff", false, |t, _, cx| memory_diff(t, cx)),
+        s("setup: memory diff", false, |t, _, _| panel(t, memory_diff())),
         s("setup: memory editor", false, |t, _, cx| memory_editor(t, cx)),
         s("setup: memory external editor", false, |t, _, cx| memory_external(t, cx)),
         // The state key at attach and its set-up offer; the startup offers, once per app start per host.
@@ -421,6 +421,7 @@ fn memory_picker() -> Panel {
             row("gui-design-decisions", "How to work on the mu desktop app design", false),
             row("History", "last 50 commits", false),
         ],
+        "review on · 2 queued",
         None,
     )
 }
@@ -436,10 +437,27 @@ fn memory_history() -> Panel {
     )
 }
 
-fn memory_diff(t: &Theme, cx: &mut App) -> AnyElement {
-    let _ = cx;
-    let c = ViewCtx { t, focused: true, dimmed: false };
-    div().size_full().relative().bg(t.chrome).child(floating::layer(t, memory::commit_diff(&c))).into_any_element()
+/// The commit the sample diff shows: the decisions file, one line changed and one added.
+const DIFF: &str = concat!(
+    "--- a/gui-design-decisions.md\n",
+    "+++ b/gui-design-decisions.md\n",
+    "@@ -1,4 +1,5 @@\n",
+    " # Setup decisions\n",
+    " \n",
+    "-Log in: the picker opens a dialog.\n",
+    "+Log in: the picker opens a floating panel over the layout.\n",
+    "+Settings: a second window, Cmd+,.\n",
+    " Forms are grouped forms.\n",
+);
+
+fn memory_diff() -> Panel {
+    memory::commit(
+        "a3f9c1e Record the setup decisions",
+        "1 file changed, 2 insertions, 1 deletion",
+        "gui-design-decisions.md",
+        DIFF,
+        None,
+    )
 }
 
 fn memory_editor(t: &Theme, cx: &mut App) -> AnyElement {

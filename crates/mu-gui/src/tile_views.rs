@@ -206,7 +206,8 @@ impl TileView {
         self.tasks.push(task);
     }
 
-    /// The memory editor opens the first memory file the plugin lists, once the host is there.
+    /// The memory editor opens the file it was asked for, or the first memory file the plugin lists, once the host
+    /// is there.
     fn sync_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.memory_started {
             return;
@@ -214,9 +215,13 @@ impl TileView {
         let (Some(session), Some(host)) = (self.session.clone(), self.host(cx)) else { return };
         self.memory_started = true;
         let cwd = session.read(cx).cwd().to_path_buf();
+        let asked = match &self.kind {
+            ViewKind::Memory { file, .. } => file.clone(),
+            _ => None,
+        };
         let task = cx.spawn_in(window, async move |this, cx| {
             let files: Vec<MemoryFile> = memory::files(&host, &cwd).await.unwrap_or_default();
-            let Some(path) = files.first().map(|f| f.path.clone()) else { return };
+            let Some(path) = asked.or_else(|| files.first().map(|f| f.path.clone())) else { return };
             let body = memory::load(&host, &path).await.unwrap_or_default();
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut input = Input::new(window, cx);

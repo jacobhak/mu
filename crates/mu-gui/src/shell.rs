@@ -65,8 +65,8 @@ pub enum ViewKind {
     SubagentTranscript { session: SessionKey, job: String },
     /// A tool call's full output.
     ToolOutput { session: SessionKey, block: BlockId },
-    /// The memory editor.
-    Memory { session: SessionKey },
+    /// The memory editor, on `file` (the first memory file the plugin lists when none is named).
+    Memory { session: SessionKey, file: Option<PathBuf> },
 }
 
 impl ViewKind {
@@ -81,7 +81,7 @@ impl ViewKind {
             | ViewKind::Files { session, .. }
             | ViewKind::SubagentTranscript { session, .. }
             | ViewKind::ToolOutput { session, .. }
-            | ViewKind::Memory { session } => Some(*session),
+            | ViewKind::Memory { session, .. } => Some(*session),
         }
     }
 
@@ -713,6 +713,14 @@ impl Shell {
                         v.update(cx, |s, cx| s.refresh_commands(window, cx));
                     }
                 }
+                Act::OpenMemory(path) => {
+                    let Some(session) = self.setup_key else { continue };
+                    // The editor opens beside the session, in a tile of its own.
+                    let kind = ViewKind::Memory { session, file: Some(path) };
+                    if self.tab_mut().split(None, kind).is_none() {
+                        self.note = Some("no tile is focused to open the memory file beside".into());
+                    }
+                }
                 Act::SetModel(model) => {
                     if let Some(v) = view {
                         v.update(cx, |s, _| {
@@ -852,16 +860,17 @@ impl Shell {
     }
 
     /// Typed text and Backspace go to the panel's field; the panel keeps the keys while it is open.
-    fn setup_typed(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn setup_typed(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        if ks.key == "backspace" {
-            self.setup.type_text(None);
+        let acts = if ks.key == "backspace" {
+            self.setup.type_text(None)
         } else if let Some(text) = typed(ks) {
-            self.setup.type_text(Some(text));
+            self.setup.type_text(Some(text))
         } else {
             return;
-        }
+        };
         cx.stop_propagation();
+        self.run_setup(acts, window, cx);
         cx.notify();
     }
 
@@ -2021,7 +2030,7 @@ impl Shell {
                 .absolute()
                 .inset_0()
                 .on_action(cx.listener(|this, run: &Run, window, cx| this.setup_action(run, window, cx)))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.setup_typed(ev, cx)))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.setup_typed(ev, window, cx)))
                 .child(if self.setup.scrim() {
                     floating::layer(&self.theme, view)
                 } else {

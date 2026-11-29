@@ -87,7 +87,7 @@ fn leaf(kind: &ViewKind, agent_of: &dyn Fn(SessionKey) -> Option<String>) -> Opt
         ViewKind::Files { session, pinned } => {
             LayoutNode::Files { pinned: *pinned, agent: pinned_agent(*session, *pinned, agent_of)? }
         }
-        ViewKind::Memory { session } => LayoutNode::Memory { agent: agent_of(*session)? },
+        ViewKind::Memory { session, .. } => LayoutNode::Memory { agent: agent_of(*session)? },
         ViewKind::SubagentTranscript { session, job } => {
             LayoutNode::SubagentTranscript { agent: agent_of(*session)?, job: job.clone() }
         }
@@ -163,7 +163,7 @@ impl Builder<'_> {
                 let session = self.follow_or(*pinned, agent.as_deref())?;
                 ViewKind::Files { session, pinned: *pinned }
             }
-            LayoutNode::Memory { agent } => ViewKind::Memory { session: (self.attach)(agent) },
+            LayoutNode::Memory { agent } => ViewKind::Memory { session: (self.attach)(agent), file: None },
             LayoutNode::SubagentTranscript { agent, job } => {
                 ViewKind::SubagentTranscript { session: (self.attach)(agent), job: job.clone() }
             }

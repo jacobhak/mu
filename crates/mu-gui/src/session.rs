@@ -788,6 +788,7 @@ impl SessionView {
             ("login", false) if arg == "chatgpt" => cx.emit(SessionEvent::Setup(setup::Start::ChatGpt)),
             ("web", true) => cx.emit(SessionEvent::Setup(setup::Start::Web)),
             ("logout", true) => cx.emit(SessionEvent::Setup(setup::Start::Logout)),
+            ("memory", true) => cx.emit(SessionEvent::Setup(setup::Start::Memory)),
             ("model", true) => cx.emit(SessionEvent::Setup(setup::Start::Models)),
             ("modelset", true) => cx.emit(SessionEvent::Setup(setup::Start::ModelSets)),
             ("theme", true) => cx.emit(SessionEvent::Setup(setup::Start::Theme)),

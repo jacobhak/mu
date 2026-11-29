@@ -1,17 +1,18 @@
 //! Memory (gui-wireframes 7c, "Memory"): the picker of entry files, notes and History; a commit's diff with revert;
 //! the editor view that opens in a tile beside a session (header like the review view's); and the waiting state of
-//! an external editor. The picker and History are lists; the diff and the editor are drawn here. Not driven yet: the
-//! memory host calls are a plugin's, and the editor and external editor need the program runner (Phase 4 step 6).
-use super::{Common, List, Panel, Row, body, buttons, note, panel, status};
+//! an external editor. The picker, History and the commit's diff are panels (the driver builds them); the editor is
+//! the tile's content (`views/memory.rs`, with the same drawing for the scene), and the external editor's wait is
+//! the program runner's (the dock).
+use super::{Buttons, Common, Diff, List, Panel, Row, body, buttons, panel, status};
 use crate::theme::{Theme, metrics, ty};
-use crate::views::{Icon, ViewCtx, card, diff, meta, prose, separator, ui};
+use crate::views::{Icon, ViewCtx, card, meta, prose, separator, ui};
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, px};
 
 /// `/memory`: the entry files, the notes, and History, with the review state as the line above.
-pub fn picker(rows: Vec<Row>, host: Option<String>) -> Panel {
+pub fn picker(rows: Vec<Row>, review: &str, host: Option<String>) -> Panel {
     Panel::List(List {
-        common: Common { title: "Memory".into(), host, status: None, notes: vec!["review on · 2 queued".into()] },
+        common: Common { title: "Memory".into(), host, status: None, notes: vec![review.into()] },
         rows,
         selected: 0,
         blocks: Vec::new(),
@@ -22,7 +23,12 @@ pub fn picker(rows: Vec<Row>, host: Option<String>) -> Panel {
 /// History: the last commits, newest first.
 pub fn history(rows: Vec<Row>, host: Option<String>) -> Panel {
     Panel::List(List {
-        common: Common { title: "Memory history (7 commits)".into(), host, status: None, notes: Vec::new() },
+        common: Common {
+            title: format!("Memory history ({} commits)", rows.len()),
+            host,
+            status: None,
+            notes: Vec::new(),
+        },
         rows,
         selected: 0,
         blocks: Vec::new(),
@@ -30,37 +36,15 @@ pub fn history(rows: Vec<Row>, host: Option<String>) -> Panel {
     })
 }
 
-/// The commit the sample diff shows: the decisions file, one line changed and one added.
-const DIFF: &str = concat!(
-    "--- a/gui-design-decisions.md\n",
-    "+++ b/gui-design-decisions.md\n",
-    "@@ -1,4 +1,5 @@\n",
-    " # Setup decisions\n",
-    " \n",
-    "-Log in: the picker opens a dialog.\n",
-    "+Log in: the picker opens a floating panel over the layout.\n",
-    "+Settings: a second window, Cmd+,.\n",
-    " Forms are grouped forms.\n",
-);
-
 /// A commit's diff, its stat above, and the revert and done buttons.
-pub fn commit_diff(c: &ViewCtx) -> AnyElement {
-    let t = c.t;
-    panel(
-        c,
-        &Common { title: "a3f9c1e Record the setup decisions".into(), host: None, status: None, notes: Vec::new() },
-        body()
-            .child(note(t, "1 file changed, 2 insertions, 1 deletion"))
-            .child(
-                card(t)
-                    .id("memory-diff")
-                    .max_h(px(metrics::ROW_H * 10.0))
-                    .overflow_y_scroll()
-                    .py(px(metrics::PAD))
-                    .child(diff::view(t, "gui-design-decisions.md", "md", DIFF, true)),
-            )
-            .child(buttons(t, &["Revert"], Some("Done"))),
-    )
+pub fn commit(title: &str, stat: &str, name: &str, diff: &str, host: Option<String>) -> Panel {
+    Panel::Diff(Diff {
+        common: Common { title: title.into(), host, status: None, notes: Vec::new() },
+        stat: stat.into(),
+        name: name.into(),
+        diff: diff.into(),
+        buttons: Buttons { leading: vec!["Revert"], primary: Some("Done") },
+    })
 }
 
 /// The memory file open in the app. It takes the keys in its tile, so the ring is the tile's.
