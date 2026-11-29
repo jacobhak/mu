@@ -7,7 +7,7 @@ use super::markdown::{self, Style};
 use super::{Icon, ViewCtx, card, diff, icon, meta, mono, pty, roles, separator, small, ui};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Hsla, Svg, Window, div, px};
+use gpui::{AnyElement, App, Bounds, Div, Hsla, Pixels, Svg, Window, div, px};
 use mu_base::chart::Chart;
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
@@ -21,6 +21,7 @@ use mu_front::layout::Limits;
 use mu_front::stream::LiveThinking;
 use mu_front::text::markdown::Markdown;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
@@ -44,6 +45,8 @@ pub struct TranscriptState {
     pub new_output: bool,
     /// Where long blocks are cut off (`[display]`).
     pub limits: Limits,
+    /// Where each unit was laid out last frame, in window coordinates (the scroll reveal reads it).
+    pub bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
 }
 
 /// Folds or expands the block `id`. A subagent row folds with its call's rows, so they stay in one state.
@@ -64,11 +67,32 @@ pub fn toggle(v: &mut AgentView, id: BlockId) {
     }
 }
 
-/// The session's transcript: the view's blocks in order, then the jobs running and the text streaming now.
+/// The session's transcript in a box of its own size: the blocks bottom-anchored, cut at the top when taller, with
+/// the "new output" pill over the bottom.
 pub fn view(c: &ViewCtx, v: &AgentView, st: &TranscriptState, toggle: &Toggle) -> AnyElement {
+    let cut = div().size_full().overflow_hidden().flex().flex_col().justify_end().child(content(c, v, st, toggle));
+    div().size_full().relative().child(cut).when(st.new_output, |d| d.child(pill(c.t))).into_any_element()
+}
+
+/// Which unit of the column holds the block `id`, as the column lays them out.
+pub fn unit_index(v: &AgentView, id: BlockId) -> Option<usize> {
+    units(v).iter().position(|u| u.ids().contains(&id))
+}
+
+/// The units as one column, for a scroll view to hold: each unit's bounds are recorded in `st.bounds` as it is laid
+/// out.
+pub fn content(c: &ViewCtx, v: &AgentView, st: &TranscriptState, toggle: &Toggle) -> Div {
     let t = c.t;
     let cx = Cx { t, focused: c.focused, v, st, toggle };
-    let mut col = ui(t).flex().flex_none().flex_col().w_full().px(px(metrics::PAD)).py(px(metrics::PAD));
+    let bounds = st.bounds.clone();
+    let mut col = ui(t)
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .px(px(metrics::PAD))
+        .py(px(metrics::PAD))
+        .on_children_prepainted(move |b, _, _| *bounds.borrow_mut() = b);
     let mut prev: Option<bool> = None;
     for (i, u) in units(v).iter().enumerate() {
         let one = u.one_line();
@@ -90,13 +114,7 @@ pub fn view(c: &ViewCtx, v: &AgentView, st: &TranscriptState, toggle: &Toggle) -
     if st.new_output {
         col = col.child(div().flex_none().h(px(metrics::CONTROL_H_SM + metrics::PAD)));
     }
-    // Overflow leaves at the top: justified to the end, a column taller than the tile is cut at its start.
-    div()
-        .size_full()
-        .relative()
-        .child(div().size_full().overflow_hidden().flex().flex_col().justify_end().child(col))
-        .when(st.new_output, |d| d.child(pill(t)))
-        .into_any_element()
+    col
 }
 
 /// The units the column draws, in order.
@@ -492,7 +510,7 @@ fn thumb_row(t: &Theme, img: &ImageRef, n: usize, indent: f32) -> Div {
 }
 
 /// The "new output" pill, centred under the transcript.
-fn pill(t: &Theme) -> Div {
+pub fn pill(t: &Theme) -> Div {
     div().absolute().bottom(px(metrics::PAD)).left_0().right_0().flex().justify_center().child(
         ui(t)
             .flex()

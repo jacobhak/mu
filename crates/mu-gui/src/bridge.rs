@@ -72,7 +72,7 @@ const GONE: &str = "the session has ended";
 /// connection, and the agent keeps running unless it was told to exit.
 pub struct Session {
     input: UnboundedSender<SessionIn>,
-    pub output: UnboundedReceiver<SessionOut>,
+    output: UnboundedReceiver<SessionOut>,
 }
 
 impl Session {
@@ -90,6 +90,11 @@ impl Session {
 
     pub fn host(&self) -> HostProxy {
         HostProxy(self.input.clone())
+    }
+
+    /// The session's output, once: the caller drains it (a GPUI task does). Later calls get a closed receiver.
+    pub fn take_output(&mut self) -> UnboundedReceiver<SessionOut> {
+        std::mem::replace(&mut self.output, unbounded_channel().1)
     }
 }
 

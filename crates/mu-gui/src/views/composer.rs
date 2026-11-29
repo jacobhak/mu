@@ -57,9 +57,12 @@ pub struct Choices {
 pub enum ComposerEvent {
     /// Text was submitted (Enter, or Ctrl+Q for a follow-up): a prompt, a `/` command or a `!` line.
     Submitted(Route),
-    /// A key the session sends as it is (Esc aborts, Shift+Tab cycles the thinking level, Shift+Up takes back a
-    /// queued message).
-    Send(Command),
+    /// Esc aborts the turn.
+    Abort,
+    /// Shift+Tab cycles the thinking level.
+    CycleThinking,
+    /// Shift+Up takes back the last queued message.
+    PopQueue,
     /// A key the app handles itself (toggle thinking or tool output, the reply picker, jobs, paste an image...).
     Key(Action),
     /// A paste could not be read (an image path that does not load).
@@ -182,6 +185,16 @@ impl ComposerView {
             self.input.set_placeholder(&text, window, cx);
             self.placeholder = text;
         }
+    }
+
+    /// The field has the keyboard. The session moves the focus off it while a request, the transcript cursor or a
+    /// terminal has the keys: the field then takes none.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.input.focus(window, cx);
+    }
+
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.input.focused(window, cx)
     }
 
     pub fn grown(&self) -> bool {
@@ -348,9 +361,9 @@ impl ComposerView {
             Action::None | Action::Redraw => {}
             Action::Submit(input) => self.submit(input, false, cx),
             Action::QueueFollowUp(input) => self.submit(input, true, cx),
-            Action::Abort => cx.emit(ComposerEvent::Send(Command::Cancel)),
-            Action::CycleThinking => cx.emit(ComposerEvent::Send(Command::CycleThinking)),
-            Action::PopQueue => cx.emit(ComposerEvent::Send(Command::PopQueue)),
+            Action::Abort => cx.emit(ComposerEvent::Abort),
+            Action::CycleThinking => cx.emit(ComposerEvent::CycleThinking),
+            Action::PopQueue => cx.emit(ComposerEvent::PopQueue),
             other => cx.emit(ComposerEvent::Key(other)),
         }
     }

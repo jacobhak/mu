@@ -200,6 +200,11 @@ impl AgentView {
         self
     }
 
+    /// The home directory once the host has said it (a view is shown before its host answers).
+    pub fn set_home(&mut self, home: Option<String>) {
+        self.home = home;
+    }
+
     pub fn with_bell(mut self, cfg: MuBell) -> Self {
         self.bell_cfg = cfg;
         self
