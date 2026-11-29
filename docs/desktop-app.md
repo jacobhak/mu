@@ -109,7 +109,7 @@ The app reaches a remote agent as any attach client does: through a row from a `
 
 - Release downloads of the app; a signed or notarised bundle; an icon.
 - Slash commands without an app implementation say "not in the app yet": the model picker, `/switch`, the jobs panel from the composer, opening a block in a tile, pasting an image, ghost text, the web search setup when an agent asks for it mid-turn, Ctrl+V and `/image`.
-- Settings rows that open a flow (ChatGPT, API keys, Log out, roles editor, MCP add and import, the memory editor, Import from omp, project trust) draw a chevron and do nothing; use the slash commands. Gateway sign-ins are not listed there.
+- Settings rows that open a flow (ChatGPT, API keys, Log out, roles, sets, web backend, MCP, memory) start that flow's first screen on a session of the selected host, not on the row's own item; with no idle session on that host the window says so. Import from omp and project trust do nothing yet. Gateway sign-ins are not listed there.
 - Menu items without a key (About, Upload Files, Find, Compact, Fork, Rewind, Rename, Stop Agent and others) are drawn and do nothing.
 - Review's branch diff and the files view's outline have no data source and show their empty states. The plan view shows only the last parked plan.
 - Agent list: no Recent group, no subagent rows, no branch column, no finished state.
