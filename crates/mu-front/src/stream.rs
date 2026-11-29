@@ -109,7 +109,7 @@ impl Stream {
 
     /// The open (uncommitted) text, with the references of the text before it, as a block.
     pub fn live_prose(&self) -> Option<Block> {
-        self.live_open().then(|| Block::prose(format!("{}{}", self.md_refs, self.live_text), true))
+        self.live_open().then(|| Block::prose_after(self.live_text.as_str(), &self.md_refs, true))
     }
 
     pub fn live_thinking(&self) -> Option<LiveThinking> {
@@ -137,16 +137,18 @@ impl Stream {
     }
 
     fn commit_text(&mut self, text: &str) {
-        self.out.push(Block::prose(format!("{}{text}", self.md_refs), true));
+        self.out.push(Block::prose_after(text, &self.md_refs, true));
         self.md_refs.push_str(&markdown::reference_defs(text));
         self.live_gen += 1;
     }
 
-    fn ingest_text(&mut self, s: &str) {
+    fn ingest_text(&mut self, raw: &str) {
+        // What is shown is made harmless here, once; `/copy` keeps what the model wrote.
+        let s = &*mu_base::text::sanitize(raw);
         self.finish_thinking();
         self.live_text.push_str(s);
         self.live_gen += 1;
-        self.block_text.push_str(s);
+        self.block_text.push_str(raw);
         // A block can only become complete at a line end; skip the parse for mid-line deltas.
         if !s.contains('\n') {
             return;
@@ -351,6 +353,33 @@ mod tests {
         assert_eq!(s.live_prose(), Some(Block::prose("retry now", true)));
         s.end_block();
         assert_eq!(s.replies, ["retry now"]);
+    }
+
+    #[test]
+    fn a_later_chunk_resolves_earlier_references_without_carrying_them_in_its_source() {
+        let mut s = Stream::new(true, false);
+        for delta in ["see [d]\n\n", "[d]: http://x/\n\n", "then [d] again\n\n", "last"] {
+            s.queue_reveal(Kind::Text, delta.into());
+        }
+        s.end_block();
+        let blocks = s.take();
+        assert!(blocks.len() >= 2, "{blocks:?}");
+        let Some(Block::Prose { md, .. }) = blocks.last() else { panic!("{blocks:?}") };
+        assert!(md.src.contains("last") && !md.src.contains("]:"), "{}", md.src);
+        assert!(md.refs.contains("[d]: http://x/"), "the definitions are carried beside the source");
+        let text = md.render(&crate::layout::LayoutCx::new(40, &crate::text::highlight::Syntax::new()), true);
+        assert!(!text.is_empty());
+    }
+
+    #[test]
+    fn control_characters_are_made_harmless_as_text_arrives_and_copy_keeps_the_original() {
+        let mut s = Stream::new(true, false);
+        s.queue_reveal(Kind::Text, "a\u{1b}[2Jb\n\n".into());
+        s.end_block();
+        let blocks = s.take();
+        let Some(Block::Prose { md, .. }) = blocks.first() else { panic!("{blocks:?}") };
+        assert!(!md.src.contains('\u{1b}') && md.src.contains('\u{241b}'));
+        assert!(s.replies[0].contains('\u{1b}'), "/copy gets what the model wrote");
     }
 
     #[test]

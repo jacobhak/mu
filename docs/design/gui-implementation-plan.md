@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–14 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 15.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–15 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 16.
 
 ## Context
 
@@ -193,6 +193,7 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
       - Switched: bash command, card border (success), diff rows, cost, inline code, links, headings, list markers.
       - `AddedSpan` and `RemovedSpan` are defined and mapped but unused: the terminal reverses the changed span instead.
 15. **Prose ingest.** Sanitise once in `Stream::ingest_text` and `Markdown::new`. Keep reference definitions out of `Block::Prose.md.src` by passing `md_refs` to rendering. Guards: `markdown.rs::reference_definitions_survive_commits`, `a_stored_document_lays_out_like_the_source`.
+    - **As built:** `Markdown` gains `refs` (not serialised when empty) beside `src`; `Markdown::with_refs` and `Block::prose_after` take it. Layout still sanitises, for the callers that lay out a plain string. `/copy` keeps the model's unsanitised text.
 16. **Stored history** (gui-blocks 5.5). **[TUI change]** on resume.
     - Injected job messages replay as `JobsDelivered`, and `<mu-notify>` messages as their `Notice`.
     - A stored thinking block records `secs`.

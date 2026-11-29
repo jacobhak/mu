@@ -66,20 +66,38 @@ pub fn render_linked(md: &str, cx: &LayoutCx) -> Vec<Line> {
 /// and `reference_defs` keep the source to work on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Markdown {
+    /// What was written, with control characters made harmless.
     pub src: String,
+    /// Reference definitions (`[x]: url`) of the text before this chunk, which its links resolve
+    /// against. They are not part of what was written.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refs: String,
+    /// Parsed from `refs` followed by `src`.
     pub doc: Doc,
 }
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        let src = src.into();
-        let doc = Doc::parse(&src, OPTS);
-        Markdown { src, doc }
+        Self::with_refs(src, "")
+    }
+
+    /// `src` as a later chunk of a text whose earlier chunks defined `refs`.
+    pub fn with_refs(src: impl Into<String>, refs: &str) -> Markdown {
+        let src: String = src.into();
+        let src = match sanitize(&src) {
+            std::borrow::Cow::Borrowed(_) => src,
+            std::borrow::Cow::Owned(clean) => clean,
+        };
+        let doc = Doc::parse(&format!("{refs}{src}"), OPTS);
+        Markdown { src, refs: refs.to_string(), doc }
     }
 
     /// Wrapped to the context's width; links and bare URLs carry hyperlinks when `linked`.
     pub fn render(&self, cx: &LayoutCx, linked: bool) -> Vec<Line> {
-        layout(&self.src, &self.doc, cx, linked)
+        if self.refs.is_empty() {
+            return layout(&self.src, &self.doc, cx, linked);
+        }
+        layout(&format!("{}{}", self.refs, self.src), &self.doc, cx, linked)
     }
 }
 
@@ -999,6 +1017,20 @@ mod tests {
         let later = render(&format!("{refs}\nuse [docs] again"), 80);
         let text: String = later.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(text.contains("https://example.com/d"), "{text}");
+        // As a chunk of its own, the definitions stay out of what was written but still resolve.
+        let md = Markdown::with_refs("use [docs] again", &refs);
+        assert_eq!(md.src, "use [docs] again");
+        let text: String =
+            md.render(&LayoutCx::new(80, &SYNTAX), true).iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("https://example.com/d"), "{text}");
+        let back: Markdown = serde_json::from_str(&serde_json::to_string(&md).unwrap()).unwrap();
+        assert_eq!(back, md);
+    }
+
+    #[test]
+    fn written_text_is_made_harmless_once_when_it_is_taken() {
+        let md = Markdown::new("a\u{1b}[31mb\tc");
+        assert_eq!(md.src, "a\u{241b}[31mb c", "the escape is a glyph and the tab reaches the next stop");
     }
 
     #[test]

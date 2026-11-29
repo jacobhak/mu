@@ -466,6 +466,11 @@ impl Block {
         Block::Prose { md: Markdown::new(src), linked }
     }
 
+    /// A chunk of assistant text that follows chunks which defined `refs` (`Markdown::with_refs`).
+    pub fn prose_after(src: impl Into<String>, refs: &str, linked: bool) -> Block {
+        Block::Prose { md: Markdown::with_refs(src, refs), linked }
+    }
+
     pub fn thinking(src: impl Into<String>, secs: Option<u64>) -> Block {
         Block::Thinking { md: Markdown::new(src), secs }
     }
