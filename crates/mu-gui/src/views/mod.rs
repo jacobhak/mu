@@ -503,7 +503,7 @@ pub fn form_group(t: &Theme, rows: Vec<AnyElement>) -> Div {
 }
 
 /// A form row: the label leading, its control (or value) trailing.
-pub fn form_row(t: &Theme, label: &'static str, control: impl IntoElement) -> Div {
+pub fn form_row(t: &Theme, label: impl IntoElement, control: impl IntoElement) -> Div {
     ui(t)
         .flex()
         .items_center()

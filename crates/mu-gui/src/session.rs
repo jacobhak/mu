@@ -770,6 +770,12 @@ impl SessionView {
         let arg = words.next().unwrap_or("").trim();
         match (name, arg.is_empty()) {
             ("login" | "web" | "mcp", _) if self.agent.running => self.notice("busy — Esc to abort first"),
+            // A subcommand that needs a server, typed without one, picks it from the list.
+            ("mcp", _)
+                if matches!(arg, "" | "remove" | "rm" | "enable" | "disable" | "reconnect" | "test" | "login") =>
+            {
+                cx.emit(SessionEvent::Setup(setup::Start::Mcp))
+            }
             ("login", true) => cx.emit(SessionEvent::Setup(setup::Start::Login)),
             ("login", false) if arg == "chatgpt" => cx.emit(SessionEvent::Setup(setup::Start::ChatGpt)),
             ("web", true) => cx.emit(SessionEvent::Setup(setup::Start::Web)),

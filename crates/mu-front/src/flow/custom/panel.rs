@@ -65,6 +65,9 @@ pub struct View {
     pub back: bool,
     /// The row to start on, when it is not the first.
     pub preselect: Option<usize>,
+    /// The endpoint's fields screen: its rows are the fields, then Save and Cancel (a front end may draw it as a
+    /// form).
+    pub form: bool,
 }
 
 impl View {
@@ -77,6 +80,7 @@ impl View {
             want: Want::Pick,
             back: false,
             preselect: None,
+            form: false,
         }
     }
 
@@ -895,6 +899,7 @@ impl Panel {
             if self.editing { format!("Edit custom endpoint {}", self.name()) } else { "Add a custom endpoint".into() };
         let mut view = View::list(&title, self.items(), &context);
         view.hint = Some(Hint::of(&[("↑↓", "move"), ("Enter", "edit"), ("Esc", "cancel; nothing is written")]));
+        view.form = true;
         view
     }
 

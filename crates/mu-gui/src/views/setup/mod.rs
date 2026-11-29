@@ -33,6 +33,10 @@ pub enum Panel {
     Link(Link),
     /// Facts in a grouped form, then buttons.
     Facts(Facts),
+    /// A grouped form whose rows are edited, then buttons.
+    Form(Form),
+    /// A commit's diff of the memory files, with its stat, then buttons.
+    Diff(Diff),
 }
 
 /// What every screen shows: the title, the host the flow acts on (none for a client-only flow), a status line and
@@ -112,6 +116,64 @@ pub struct Facts {
     pub blocks: Vec<Vec<String>>,
     /// The label of each row is one of a fixed set (the summary's Name, Command, ...).
     pub rows: Vec<(&'static str, String)>,
+    pub buttons: Buttons,
+}
+
+/// A grouped form (the sketch's custom endpoint and role editors). The highlight runs over the rows, then the buttons
+/// (leading first, then the primary one).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Form {
+    pub common: Common,
+    pub groups: Vec<Group>,
+    pub selected: usize,
+    pub buttons: Buttons,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Group {
+    /// The small title above the group (a section of the form).
+    pub title: Option<&'static str>,
+    pub rows: Vec<FormRow>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormRow {
+    pub label: String,
+    pub control: Control,
+}
+
+/// What trails a form row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Control {
+    /// Text in secondary, with the chevron of a row that opens something.
+    Value {
+        text: String,
+        chevron: bool,
+    },
+    Popup(String),
+    Switch(bool),
+}
+
+impl Form {
+    /// How many things the highlight visits.
+    pub fn stops(&self) -> usize {
+        self.groups.iter().map(|g| g.rows.len()).sum::<usize>()
+            + self.buttons.leading.len()
+            + self.buttons.primary.iter().count()
+    }
+
+    pub fn rows(&self) -> usize {
+        self.groups.iter().map(|g| g.rows.len()).sum()
+    }
+}
+
+/// A commit of the memory files: its stat, the diff and the buttons.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Diff {
+    pub common: Common,
+    pub stat: String,
+    pub name: String,
+    pub diff: String,
     pub buttons: Buttons,
 }
 
@@ -210,6 +272,38 @@ pub fn view(c: &ViewCtx, p: &Panel) -> AnyElement {
             ));
             panel(c, &f.common, b)
         }
+        Panel::Form(f) => {
+            let mut at = 0;
+            let mut b = head_of(t, &f.common);
+            for g in &f.groups {
+                let rows = g
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        at += 1;
+                        form_line(t, r, at - 1 == f.selected)
+                    })
+                    .collect();
+                let grouped = group(t, rows);
+                b = b.child(match g.title {
+                    Some(title) => section(t, title, grouped),
+                    None => grouped,
+                });
+            }
+            let focus = f.selected.checked_sub(at);
+            panel(c, &f.common, b.child(focused_buttons(t, &f.buttons, focus)))
+        }
+        Panel::Diff(d) => {
+            let b = head_of(t, &d.common).child(note(t, &d.stat)).child(
+                super::card(t)
+                    .id("memory-diff")
+                    .max_h(px(metrics::ROW_H * 10.0))
+                    .overflow_y_scroll()
+                    .py(px(metrics::PAD))
+                    .child(super::diff::view(t, &d.name, "md", &d.diff, true)),
+            );
+            panel(c, &d.common, b.child(buttons(t, &d.buttons.leading, d.buttons.primary)))
+        }
     }
 }
 
@@ -241,6 +335,39 @@ pub fn buttons(t: &Theme, leading: &[&'static str], primary: Option<&'static str
         .gap(px(metrics::STACK))
         .children(leading.iter().map(|l| button(t, l, false)))
         .children(primary.map(|p| button(t, p, true)))
+}
+
+/// A form row, with the list rows' highlight when it is the one the keys are on.
+fn form_line(t: &Theme, r: &FormRow, selected: bool) -> Div {
+    let fg = |c: Hsla| crate::views::row_fg(t, selected, true, c);
+    let control = match &r.control {
+        Control::Value { text, chevron } => div()
+            .flex()
+            .items_center()
+            .gap(px(metrics::GRID))
+            .child(ui(t).text_color(fg(t.secondary)).child(text.clone()))
+            .when(*chevron, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, fg(t.tertiary))))
+            .into_any_element(),
+        Control::Popup(v) => popup_button(t, v).into_any_element(),
+        Control::Switch(on) => super::switch(t, *on).into_any_element(),
+    };
+    form_row(t, r.label.clone(), control)
+        .when(selected, |d| d.bg(t.selection).text_color(t.on_selection).rounded(px(metrics::RADIUS)))
+}
+
+/// The form's buttons, the one the keys are on (a stop past the rows) drawn as the primary one is.
+fn focused_buttons(t: &Theme, b: &Buttons, focus: Option<usize>) -> Div {
+    let lit = |d: Div| d.bg(t.selection).text_color(t.on_selection);
+    div()
+        .flex()
+        .flex_none()
+        .justify_end()
+        .gap(px(metrics::STACK))
+        .children(b.leading.iter().enumerate().map(|(i, l)| {
+            let on = focus == Some(i);
+            button(t, l, false).when(on, lit)
+        }))
+        .children(b.primary.map(|p| button(t, p, focus.is_none_or(|f| f == b.leading.len()))))
 }
 
 /// Key hints under a list, as the palette's footer draws them: a key glyph, then what it does.

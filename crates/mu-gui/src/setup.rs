@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use zeroize::Zeroizing;
 
+mod mcp_panel;
+
 /// The step of the driver's own calls (`Tag::unowned(OWN)`), told apart from the flows' by their `note`, which holds
 /// the sequence number the call was made under.
 const OWN: u32 = 900;
@@ -40,6 +42,8 @@ pub enum Start {
     ChatGpt,
     /// `/web`.
     Web,
+    /// `/mcp`: the servers and their actions.
+    Mcp,
     /// `/mcp add`.
     McpAdd,
     /// `/mcp import`.
@@ -70,6 +74,14 @@ pub enum Act {
     RefreshTools,
     /// The `/` menu's entries are read again.
     RefreshCommands,
+    /// The platform's alert asks `title`; the answer comes back through `Setup::confirmed`.
+    Confirm { title: String, detail: String, ok: &'static str },
+}
+
+/// What an alert the driver asked is about.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    RemoveServer(String),
 }
 
 // Arguments can hold a typed key, so `Debug` names the call and shows none of them.
@@ -84,6 +96,7 @@ impl std::fmt::Debug for Act {
             Act::RefreshModel => f.write_str("RefreshModel"),
             Act::RefreshTools => f.write_str("RefreshTools"),
             Act::RefreshCommands => f.write_str("RefreshCommands"),
+            Act::Confirm { title, .. } => write!(f, "Confirm({title:?})"),
         }
     }
 }
@@ -101,6 +114,13 @@ enum Pick {
     },
     Web,
     Mcp,
+    /// The configured MCP servers, then Add and Import.
+    McpServers(Vec<mcp_panel::Row>),
+    /// One server's actions.
+    McpActions {
+        name: String,
+        acts: Vec<mcp_panel::Action>,
+    },
     /// The sources an import offer lists (`omp`, `pi`), then Not now.
     Import(Vec<String>),
     /// The files a trust offer lists, with their digests, then Not now.
@@ -108,6 +128,10 @@ enum Pick {
     /// A custom endpoint's list; Esc is `Back` when the screen has one.
     Custom {
         back: bool,
+    },
+    /// The endpoint's form: `fields` rows, then Cancel and Save (the flow's rows run fields, Save, Cancel).
+    CustomForm {
+        fields: usize,
     },
 }
 
@@ -149,6 +173,8 @@ enum Pending {
     Target(Then),
     /// The `/web` setup's state.
     Web,
+    /// A call of the `/mcp` panel.
+    Mcp(mcp_panel::Call),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,6 +209,10 @@ pub struct Setup {
     held: Option<(Rows, Option<String>)>,
     /// The sign-in's prompt hides what is typed.
     masked: bool,
+    /// The directory the session works in (the wizard reads its project files from it).
+    cwd: PathBuf,
+    /// The alert on show, whose answer `confirmed` takes.
+    asking: Option<Ask>,
 }
 
 impl Setup {
@@ -201,19 +231,27 @@ impl Setup {
             chatgpt_signed_in: false,
             held: None,
             masked: false,
+            cwd: PathBuf::new(),
+            asking: None,
         }
     }
 
     /// Whether the panel has anything to show: a picker, a field, a wait, or a flow that is running.
     pub fn open(&self) -> bool {
-        self.screen.is_some() || self.typed.is_some() || self.pending.is_some() || !matches!(self.slot, FlowSlot::Idle)
+        self.screen.is_some()
+            || self.typed.is_some()
+            || self.pending.is_some()
+            || self.asking.is_some()
+            || !matches!(self.slot, FlowSlot::Idle)
     }
 
     /// Starts a command's flow on `host`, in `cwd` (what `/mcp add` reads its directory from).
     pub fn start(&mut self, start: Start, host: Option<String>, cwd: &Path) -> Vec<Act> {
         self.host = host;
         self.status = None;
+        self.cwd = cwd.to_path_buf();
         match start {
+            Start::Mcp => self.mcp_servers(),
             Start::Login => {
                 let seq = self.next();
                 self.pending = Some((seq, Pending::Login));
@@ -244,6 +282,9 @@ impl Setup {
 
     /// A value the host pushed: a sign-in's link, a line it reports, or its end.
     pub fn pushed(&mut self, p: Pushed) -> Vec<Act> {
+        if p.name.starts_with("mcp_login_") {
+            return self.mcp_pushed(p).unwrap_or_default();
+        }
         let fx = match p.name.as_str() {
             chatgpt_host::URL => match serde_json::from_value::<chatgpt_host::Url>(p.data) {
                 Ok(u) => self.slot.chatgpt_url(u.flow, &u.url, &self.keys),
@@ -268,18 +309,39 @@ impl Setup {
 
     /// Enter: the typed line goes to the flow that wants it, or the row on show is chosen.
     pub fn choose(&mut self, row: Option<usize>) -> Vec<Act> {
-        if self.typed.is_some() || self.slot.chatgpt().is_some() {
+        if self.asking.is_some() {
+            return Vec::new();
+        }
+        if self.typed.is_some() || self.slot.chatgpt().is_some() || self.slot.mcp_login().is_some() {
             return self.submit();
         }
         if self.slot.gateway().is_some() {
             return Vec::new();
         }
-        let Some(Panel::List(l)) = &self.screen else { return Vec::new() };
-        let i = row.unwrap_or(l.selected);
+        let selected = match &self.screen {
+            Some(Panel::List(l)) => l.selected,
+            Some(Panel::Form(f)) => f.selected,
+            _ => return Vec::new(),
+        };
+        let i = row.unwrap_or(selected);
         let Some(pick) = self.pick.clone() else { return Vec::new() };
-        self.screen = None;
+        let shown = self.screen.take();
         self.status = None;
         match pick {
+            Pick::McpServers(rows) => match rows.get(i).cloned() {
+                Some(row) => self.mcp_choose(row),
+                None => Vec::new(),
+            },
+            Pick::McpActions { name, acts } => match acts.get(i).copied() {
+                Some(action) => {
+                    // The alert shows over the actions, which stay if it is dismissed.
+                    if action == mcp_panel::Action::Remove {
+                        self.screen = shown;
+                    }
+                    self.mcp_act(name, action)
+                }
+                None => Vec::new(),
+            },
             Pick::Login(targets) => match targets.get(i).cloned() {
                 Some(Target::ChatGpt) if self.chatgpt_signed_in => {
                     let rows = signin::account_rows(true);
@@ -346,11 +408,29 @@ impl Setup {
                 let fx = self.slot.custom_answer(CustomAnswer::Pick(i));
                 self.apply(fx)
             }
+            Pick::CustomForm { fields } => {
+                // The form's stops are the fields, Cancel, Save; the flow's rows are the fields, Save, Cancel.
+                let flow_row = match i.checked_sub(fields) {
+                    None => i,
+                    Some(0) => fields + 1,
+                    Some(_) => fields,
+                };
+                let fx = self.slot.custom_answer(CustomAnswer::Pick(flow_row));
+                self.apply(fx)
+            }
         }
     }
 
     /// Esc: the typed line is given up, the picker closes, or the wait is cancelled, as the flow says.
     pub fn cancel(&mut self) -> Vec<Act> {
+        if self.asking.is_some() {
+            return Vec::new();
+        }
+        if self.slot.mcp_login().is_some() {
+            self.typed = None;
+            let fx = self.slot.mcp_login_cancel();
+            return self.apply(fx);
+        }
         if self.slot.gateway().is_some() {
             self.typed = None;
             let fx = self.slot.gateway_cancel();
@@ -382,6 +462,16 @@ impl Setup {
             };
         }
         match self.pick.take() {
+            // Back from a server's actions is the list again.
+            Some(Pick::McpActions { .. }) => {
+                self.screen = None;
+                self.mcp_servers()
+            }
+            Some(Pick::CustomForm { .. }) => {
+                let fx = self.slot.custom_answer(CustomAnswer::Back);
+                self.screen = None;
+                self.apply(fx)
+            }
             Some(Pick::Web) => {
                 let fx = self.slot.web_pick(None);
                 self.screen = None;
@@ -411,13 +501,16 @@ impl Setup {
     }
 
     /// Moves the highlight of the picker on show (wrapping), or does nothing when no picker shows.
-    pub fn step(&mut self, delta: isize) {
-        if let Some(Panel::List(l)) = &mut self.screen {
-            let n = l.rows.len();
-            if n > 0 {
-                l.selected = (l.selected as isize + delta).rem_euclid(n as isize) as usize;
-            }
+    pub fn step(&mut self, delta: isize) -> Vec<Act> {
+        let (n, selected) = match &mut self.screen {
+            Some(Panel::List(l)) => (l.rows.len(), &mut l.selected),
+            Some(Panel::Form(f)) => (f.stops(), &mut f.selected),
+            _ => return Vec::new(),
+        };
+        if n > 0 {
+            *selected = (*selected as isize + delta).rem_euclid(n as isize) as usize;
         }
+        Vec::new()
     }
 
     /// A typed character, or a Backspace (`None`), in the field on show.
@@ -445,6 +538,11 @@ impl Setup {
         }
         if self.slot.gateway().is_some() {
             return Some(self.decorate(self.gateway_panel()));
+        }
+        if let Some(f) = self.slot.mcp_login() {
+            let url = self.link.clone().unwrap_or_default();
+            let paste = self.typed.as_ref().map_or_else(String::new, |t| t.value.to_string());
+            return Some(self.decorate(mcp::login(&f.name, &url, &paste, None)));
         }
         if let Some(t) = &self.typed {
             return Some(self.decorate(self.typed_panel(t)));
@@ -494,6 +592,18 @@ impl Setup {
                 Effect::Screen(Screen::Custom(view)) => {
                     let rows: Vec<Row> = view.rows.iter().map(|i| login::row(&i.label, &i.detail, false)).collect();
                     match view.want {
+                        Want::Pick if view.form => {
+                            let fields = view.rows.len().saturating_sub(2);
+                            let shown = view.rows[..fields].iter().map(|i| (i.label.clone(), i.detail.clone()));
+                            let p = custom::form(
+                                &view.title,
+                                &view.context,
+                                shown.collect(),
+                                view.preselect.unwrap_or(0),
+                                None,
+                            );
+                            self.show(p, Pick::CustomForm { fields });
+                        }
                         Want::Pick => {
                             let p = custom::list(&view.title, &view.context, rows, 0, view.back, None);
                             self.show(p, Pick::Custom { back: view.back });
@@ -662,6 +772,7 @@ impl Setup {
                 Ok(None) => Vec::new(),
                 Err(e) => self.fail(e),
             },
+            Pending::Mcp(call) => self.mcp_reply(call, r),
             Pending::Web => match decode::<WebState>(r) {
                 Ok(state) => {
                     let id = self.next();
@@ -781,6 +892,22 @@ impl Setup {
             let fx = self.slot.gateway_text(t.value.trim());
             return self.apply(fx);
         }
+        if self.slot.mcp_login().is_some() {
+            let text = self.typed.take().map(|t| t.value).unwrap_or_else(|| Zeroizing::new(String::new()));
+            // The sign-in keeps the panel: the field is ready for another paste until it ends.
+            self.typed = Some(Typed {
+                input: Input::Text,
+                label: String::new(),
+                value: Zeroizing::new(String::new()),
+                note: None,
+            });
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let fx = self.slot.mcp_login_paste(text);
+            return self.apply(fx);
+        }
         if self.slot.chatgpt().is_some() {
             let text = self.typed.take().map(|t| t.value).unwrap_or_else(|| Zeroizing::new(String::new()));
             let text = text.trim().to_string();
@@ -868,6 +995,26 @@ impl Setup {
         Act::Call { tag, name, args }
     }
 
+    /// A call of the driver's own whose answer `own_reply` hands to `pending`.
+    fn ask(&mut self, pending: Pending, name: &'static str, args: Value) -> Vec<Act> {
+        let seq = self.next();
+        self.pending = Some((seq, pending));
+        vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), name, args)]
+    }
+
+    /// The platform alert's answer. A dismissed alert leaves the panel where it was.
+    pub fn confirmed(&mut self, yes: bool) -> Vec<Act> {
+        let Some(ask) = self.asking.take() else { return Vec::new() };
+        match (ask, yes) {
+            (Ask::RemoveServer(name), true) => {
+                self.screen = None;
+                self.pick = None;
+                self.mcp_remove(name)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn next(&mut self) -> u64 {
         self.seq += 1;
         self.seq
@@ -886,6 +1033,9 @@ impl Setup {
         }
         if self.slot.mcp().is_some() {
             return "Add an MCP server".into();
+        }
+        if let Some(f) = self.slot.mcp_login() {
+            return format!("Log in to mcp:{}", f.name);
         }
         if self.slot.web().is_some() {
             return "Web search".into();
@@ -917,6 +1067,8 @@ impl Setup {
             Panel::Field(f) => (&mut f.common, self.host.clone()),
             Panel::Link(l) => (&mut l.common, self.host.clone()),
             Panel::Facts(f) => (&mut f.common, self.host.clone()),
+            Panel::Form(f) => (&mut f.common, self.host.clone()),
+            Panel::Diff(f) => (&mut f.common, self.host.clone()),
         };
         if common.host.is_none() {
             common.host = host;
@@ -939,3 +1091,5 @@ pub fn open_link(url: &OpenUrl) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_mcp;

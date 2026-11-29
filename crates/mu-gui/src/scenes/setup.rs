@@ -155,18 +155,18 @@ fn list(title: &str, rows: Vec<Row>, selected: usize, hints: Vec<(&'static str, 
 }
 
 fn custom_form() -> Panel {
-    custom::list(
+    let field = |label: &str, value: &str| (label.to_string(), value.to_string());
+    custom::form(
         "Add a custom endpoint",
-        "Chat Completions, at <base URL>/chat/completions; never through omp. Writes ~/.mu/providers.toml, and ~/.mu/auth.json for a key chosen here.",
+        "Chat Completions, at <base URL>/chat/completions; never through omp.\nWrites ~/.mu/providers.toml, and ~/.mu/auth.json for a key chosen here.",
         vec![
-            row("Provider id", "lab", false),
-            row("Label", "Lab", false),
-            row("Base URL", "https://lab.example.com/v1", false),
-            row("Key", "Paste a key", false),
-            row("Models", "2 models", false),
+            field("Provider id", "lab"),
+            field("Label", "Lab"),
+            field("Base URL", "https://lab.example.com/v1"),
+            field("Key", "Paste a key"),
+            field("Models", "2 models"),
         ],
         0,
-        false,
         None,
     )
 }

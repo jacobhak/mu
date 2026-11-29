@@ -8,11 +8,11 @@ use mu_front::host::web::{SET_WEB, WEB_STATE as WEB_STATE_NAME, WebState};
 use serde_json::json;
 use std::path::Path;
 
-fn driver() -> Setup {
+pub(super) fn driver() -> Setup {
     Setup::new(Rc::new(Keymap::defaults()))
 }
 
-fn calls(acts: &[Act]) -> Vec<(Tag, &'static str, Value)> {
+pub(super) fn calls(acts: &[Act]) -> Vec<(Tag, &'static str, Value)> {
     acts.iter()
         .filter_map(|a| match a {
             Act::Call { tag, name, args } => Some((tag.clone(), *name, args.clone())),
@@ -22,13 +22,13 @@ fn calls(acts: &[Act]) -> Vec<(Tag, &'static str, Value)> {
 }
 
 /// The one call the acts made, which the test answers as the host would.
-fn only_call(acts: &[Act]) -> (Tag, &'static str, Value) {
+pub(super) fn only_call(acts: &[Act]) -> (Tag, &'static str, Value) {
     let c = calls(acts);
     assert_eq!(c.len(), 1, "one call: {acts:?}");
     c.into_iter().next().unwrap()
 }
 
-fn answer(s: &mut Setup, acts: &[Act], reply: Value) -> Vec<Act> {
+pub(super) fn answer(s: &mut Setup, acts: &[Act], reply: Value) -> Vec<Act> {
     let (tag, _, _) = only_call(acts);
     s.reply(tag, Ok(reply))
 }

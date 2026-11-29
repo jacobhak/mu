@@ -20,8 +20,8 @@ use crate::views::{Icon, ViewCtx, dim, icon, segmented, separator, small, text_f
 use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Render,
-    Subscription, WeakEntity, Window, WindowControlArea, div, px,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    PromptButton, PromptLevel, Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
 use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::Command;
@@ -692,6 +692,18 @@ impl Shell {
                         v.update(cx, |s, cx| s.refresh_commands(window, cx));
                     }
                 }
+                Act::Confirm { title, detail, ok } => {
+                    let buttons = [PromptButton::ok(ok), PromptButton::cancel("Cancel")];
+                    let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &buttons, cx);
+                    cx.spawn_in(window, async move |this, cx| {
+                        let yes = matches!(answer.await, Ok(0));
+                        let _ = this.update_in(cx, |s, window, cx| {
+                            let acts = s.setup.confirmed(yes);
+                            s.run_setup(acts, window, cx);
+                        });
+                    })
+                    .detach();
+                }
             }
         }
         if !self.setup.open() {
@@ -790,14 +802,8 @@ impl Shell {
         let acts = match run.name {
             "cancel" => self.setup.cancel(),
             "choose" | "submit" => self.setup.choose(None),
-            "move_up" | "prev" => {
-                self.setup.step(-1);
-                Vec::new()
-            }
-            "move_down" | "next" => {
-                self.setup.step(1);
-                Vec::new()
-            }
+            "move_up" | "prev" => self.setup.step(-1),
+            "move_down" | "next" => self.setup.step(1),
             _ => {
                 cx.propagate();
                 return;

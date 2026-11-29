@@ -1,7 +1,21 @@
 //! The custom endpoint panel (gui-wireframes 7c, "Custom endpoint panel"): the panel's screens are a list (the form's
 //! rows, the auth choice, the listing, limits, costs) or one field's text, which the flow's `View` says. The key step
 //! is masked. Forms are grouped in the sketch; the flow sends rows, so they draw as list rows here.
-use super::{Buttons, Common, Field, List, Panel, Row, Status, Tone};
+use super::{Buttons, Common, Control, Field, Form, FormRow, Group, List, Panel, Row, Status, Tone};
+
+/// The endpoint's fields as the sketch's grouped form: a row each (label, value, chevron), then Cancel and Save.
+pub fn form(title: &str, context: &str, fields: Vec<(String, String)>, selected: usize, host: Option<String>) -> Panel {
+    let rows = fields
+        .into_iter()
+        .map(|(label, text)| FormRow { label, control: Control::Value { text, chevron: true } })
+        .collect();
+    Panel::Form(Form {
+        common: Common { title: title.into(), host, status: None, notes: context.lines().map(String::from).collect() },
+        groups: vec![Group { title: None, rows }],
+        selected,
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Save") },
+    })
+}
 
 /// One screen of the panel as a list: its rows, and whether Esc goes back a screen (its hint names the keys).
 pub fn list(title: &str, context: &str, rows: Vec<Row>, selected: usize, back: bool, host: Option<String>) -> Panel {
