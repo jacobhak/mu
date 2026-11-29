@@ -19,6 +19,11 @@ pub(super) const PAD: usize = 1;
 /// The `mu` composer: a blank line, then the soft-wrapped input behind a `μ ❯` prompt; cursor `(row, col)` inside it.
 /// An empty buffer shows a placeholder.
 pub fn render(c: &Composer, width: usize) -> (Vec<Line>, (usize, usize)) {
+    render_hinted(c, width, "type here…")
+}
+
+/// `render` with the placeholder an empty buffer shows.
+pub fn render_hinted(c: &Composer, width: usize, hint: &str) -> (Vec<Line>, (usize, usize)) {
     let avail = width.saturating_sub(PAD + PREFIX_W).max(1);
     let (rows, cursor) = editor::wrap(&c.shown(), avail);
     let pad = " ".repeat(PAD);
@@ -57,7 +62,7 @@ pub fn render(c: &Composer, width: usize) -> (Vec<Line>, (usize, usize)) {
         body[0] = vec![
             span(format!("{pad}{}", PROMPT.trim_end()), accent),
             span(" ", ContentStyle::default()),
-            span("type here…", theme::get().fg(Role::Faint)),
+            span(hint, theme::get().fg(Role::Faint)),
         ];
     }
     if let Some(m) = &c.menu {

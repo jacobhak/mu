@@ -283,11 +283,7 @@ impl App {
 
     fn apply(&mut self, effect: Effect) {
         match effect {
-            Effect::Attention => {
-                if !self.agent.catching_up {
-                    self.ring();
-                }
-            }
+            Effect::Notify(_) => self.ring(),
             Effect::Restarted => {
                 let _ = self.screen.renderer.clear_all();
             }
@@ -415,6 +411,37 @@ mod tests {
 
     fn live(a: &Agent) -> String {
         a.live_lines(W, '*', &Keymap::defaults()).0.iter().map(line_text).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The notices a turn that ends (failing or not) hands the terminal, under `switches`.
+    fn turn_notices(switches: mu_base::config::MuNotify, fail: bool) -> Vec<mu_base::config::NotifyKind> {
+        let mut a = Agent::new(AgentView::new(true, false).with_notify(switches));
+        a.on_event(AgentEvent::TurnStart, W);
+        if fail {
+            a.on_event(AgentEvent::TurnFailed, W);
+        }
+        a.on_event(AgentEvent::TurnEnd { aborted: false }, W)
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Notify(k) => Some(*k),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_notify_switches_decide_what_the_terminal_rings_for() {
+        use mu_base::config::{MuNotify, NotifyKind};
+        assert_eq!(turn_notices(MuNotify::default(), false), [NotifyKind::TurnEnd]);
+        assert_eq!(turn_notices(MuNotify::default(), true), [NotifyKind::TurnEnd], "a failure rings as a turn end");
+        let failed = MuNotify { turn_failed: true, ..MuNotify::default() };
+        assert_eq!(turn_notices(failed, true), [NotifyKind::TurnFailed]);
+        assert!(turn_notices(MuNotify { turn_end: false, ..MuNotify::default() }, false).is_empty());
+
+        let switches = MuNotify { job_done: true, ..MuNotify::default() };
+        let mut a = Agent::new(AgentView::new(true, false).with_notify(switches));
+        let fx = a.on_event(AgentEvent::Jobs(vec![job("bg_1", SubagentState::Done, JobKind::Bash)]), W);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notify(NotifyKind::JobDone))));
     }
 
     #[test]

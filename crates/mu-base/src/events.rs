@@ -718,6 +718,12 @@ pub enum AgentEvent {
         /// One line: what was answered.
         answer: String,
     },
+    /// This connection's role changed: `control` when it acts on the session, else it only watches the
+    /// connection `controller` (the client that has the session). Sent when it joins and when it is demoted.
+    Role {
+        control: bool,
+        controller: Option<crate::live::ClientInfo>,
+    },
     /// A plan was saved to the store without being approved.
     PlanParked {
         id: String,

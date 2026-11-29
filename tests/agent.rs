@@ -1,7 +1,7 @@
 //! `mu agent` and `mu attach`: the real binary, a private `MU_HOME` and cwd, a fake Anthropic API, and a
 //! scripted client speaking the wire lines over the agent's Unix socket.
 use mu_base::events::Command as AgentCommand;
-use mu_base::wire::{ClientLine, WIRE, WireCommand, to_line};
+use mu_base::wire::{ClientLine, Role, WIRE, WireCommand, to_line};
 use mu_testutil::{Reply, block_on, fake_server};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -192,6 +192,11 @@ impl Client {
 }
 
 fn hello_line(wire: u32, host: &str, take: bool) -> ClientLine {
+    hello_as(wire, host, take, Role::Control, true)
+}
+
+/// A hello for `role`, attending or not.
+fn hello_as(wire: u32, host: &str, take: bool, role: Role, attend: bool) -> ClientLine {
     ClientLine::Hello {
         wire,
         version: "test".into(),
@@ -199,6 +204,8 @@ fn hello_line(wire: u32, host: &str, take: bool) -> ClientLine {
         host: host.into(),
         client: format!("client-of-{host}"),
         take,
+        role,
+        attend,
     }
 }
 
@@ -279,20 +286,25 @@ fn a_detached_client_leaves_the_agent_running_and_the_next_one_sees_the_conversa
 }
 
 #[test]
-fn a_second_client_takes_the_session_and_the_first_is_told() {
+fn a_second_client_takes_the_session_and_the_first_watches_on_as_an_observer() {
     let (home, cwd) = fixture();
     let agent = Agent::start(&home, &cwd, &[]);
     let mut first = Client::connect(&agent.socket);
-    first.hello();
+    first.send(&hello_line(WIRE, "first", false));
+    first.next().unwrap();
     first.until(caught_up);
     let mut second = Client::connect(&agent.socket);
-    second.hello();
+    second.send(&hello_line(WIRE, "second", true));
+    second.next().unwrap();
     second.until(caught_up);
-    let told = first.until(|v| v["event"].get("Detached").is_some());
-    assert!(told.last().unwrap()["event"]["Detached"]["reason"].is_string());
-    assert!(first.next().is_none(), "and its connection closes");
+    let told = first.until(|v| v["event"].get("Demoted").is_some());
+    assert_eq!(told.last().unwrap()["event"]["Demoted"]["host"], "second", "{told:?}");
+    // The demoted connection stays: it sees the new controller's turn, and its own prompt does nothing.
+    first.command(AgentCommand::Prompt("from the demoted".into()));
     second.command(AgentCommand::Prompt("still here".into()));
-    second.until(|v| event_is(v, "TurnEnd"));
+    let seen = first.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "still here"), "{seen:?}");
+    assert!(!seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from the demoted"), "{seen:?}");
 }
 
 #[test]
@@ -600,7 +612,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":18,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":19,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -740,14 +752,14 @@ fn a_second_client_is_told_who_has_the_session_and_takes_it_only_when_it_says_so
     again.send(&hello_line(WIRE, "alpha", false));
     assert!(again.next().unwrap().get("hello").is_some());
     again.until(caught_up);
-    alpha.until(|v| v["event"].get("Detached").is_some());
+    alpha.until(|v| v["event"].get("Demoted").is_some());
 
     // The explicit take-over.
     let mut beta = Client::connect(&agent.socket);
     beta.send(&hello_line(WIRE, "beta", true));
     assert!(beta.next().unwrap().get("hello").is_some());
     beta.until(caught_up);
-    again.until(|v| v["event"].get("Detached").is_some());
+    again.until(|v| v["event"].get("Demoted").is_some());
     wait_until("beta in the listing", || agent_list(&home, &cwd)[0]["client"]["host"] == "beta");
 }
 
@@ -1074,7 +1086,7 @@ fn attaching_by_hand_to_a_busy_agent_asks_and_takes_over_only_on_t() {
     takes.wait_for("[t]ake it over");
     takes.send("t");
     wait_until("the take-over", || far.client_host().is_some_and(|h| h != "alpha"));
-    alpha.until(|v| v["event"].get("Detached").is_some());
+    alpha.until(|v| v["event"].get("Demoted").is_some());
 }
 
 /// An SSH ed25519 identity on disk the way `ssh-keygen` leaves it: the private key and `<private>.pub`.
@@ -1108,8 +1120,11 @@ fn set_client_key(far: &Far, key: &Path) {
 fn ssh_far(key: &Identity) -> Far {
     let far = Far::new();
     set_client_key(&far, &key.private);
-    let config =
-        format!("[agent]\nstate_key = 'ssh'\nnotify_command = 'echo \"$2\" >> {}/notified'\n", far.dir.display());
+    // `[notify] locked` is off by default: the tests that expect the locked notice switch it on.
+    let config = format!(
+        "[agent]\nstate_key = 'ssh'\nnotify_command = 'echo \"$2\" >> {}/notified'\n[notify]\nlocked = true\n",
+        far.dir.display()
+    );
     std::fs::write(far.remote.join("config.toml"), config).unwrap();
     far
 }
@@ -1338,4 +1353,169 @@ fn a_session_source_lists_rows_that_open_by_their_attach_command_or_show_their_h
     term.wait_for("back from the attached session");
     wait_until("the nested client to leave", || far.client_host().is_none());
     term.send("q");
+}
+
+#[test]
+fn an_observer_sees_what_the_controller_sees_and_its_commands_do_nothing() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut control = Client::connect(&agent.socket);
+    control.send(&hello_line(WIRE, "driver", false));
+    control.next().unwrap();
+    let own = control.until(caught_up);
+    assert!(own.iter().any(|v| v["event"]["Event"]["Role"]["control"] == true), "{own:?}");
+
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    let lines = watch.until(caught_up);
+    let said = lines.iter().find(|v| v["event"]["Event"].get("Role").is_some()).expect("its role is said");
+    assert_eq!(said["event"]["Event"]["Role"]["control"], false);
+    assert_eq!(said["event"]["Event"]["Role"]["controller"]["host"], "driver", "{said}");
+
+    // The observer's prompt does nothing; the controller's turn is seen by both.
+    watch.command(AgentCommand::Prompt("from the observer".into()));
+    control.command(AgentCommand::Prompt("from the driver".into()));
+    let seen = watch.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from the driver"), "{seen:?}");
+    assert!(!seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from the observer"), "{seen:?}");
+    control.until(|v| event_is(v, "TurnEnd"));
+}
+
+#[test]
+fn the_first_answer_wins_and_an_observers_dropped_dialog_does_not_deny() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut control = Client::connect(&agent.socket);
+    control.hello();
+    control.until(caught_up);
+    control.command(AgentCommand::Prompt("go".into()));
+    control.until(|v| v["event"].get("Approve").is_some());
+
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    watch.until(caught_up);
+    // Closing its dialog is not an answer; the approval still waits for one.
+    watch.send(&ClientLine::Command(WireCommand::Dropped { id: 1 }));
+    watch.send(&ClientLine::Command(allow()));
+    let answered = watch.until(|v| v["event"].get("Answered").is_some());
+    assert_eq!(answered.last().unwrap()["event"]["Answered"]["host"], "watcher", "{answered:?}");
+    // The controller's late answer finds nothing waiting: the first one stands.
+    control.send(&ClientLine::Command(WireCommand::Approval {
+        id: 1,
+        decision: mu_base::permissions::ApprovalDecision::Deny { note: None },
+    }));
+    let seen = control.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"].get("Answered").is_some()), "{seen:?}");
+    assert!(cwd.join("made-by-the-test").exists(), "the observer's allow ran the call");
+}
+
+#[test]
+fn a_terminal_request_is_not_replayed_to_an_observer() {
+    let home = home_with_key(&pty_model());
+    let cwd = mu_testutil::tmp();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut control = Client::connect(&agent.socket);
+    control.hello();
+    control.until(caught_up);
+    control.command(AgentCommand::Prompt("run it".into()));
+    let open = control.until(|v| v["event"].get("PtyOpen").is_some()).pop().unwrap();
+    let id = open["event"]["PtyOpen"]["id"].as_u64().unwrap();
+
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    let lines = watch.until(caught_up);
+    assert!(lines.iter().all(|v| v["event"].get("PtyOpen").is_none()), "a terminal is the controller's: {lines:?}");
+    assert!(lines.iter().any(|v| v["event"].get("Pending").is_some_and(|p| p["ids"] == json!([]))));
+    // The controller still feeds its terminal, and the turn ends.
+    control.send(&ClientLine::Command(WireCommand::PtySize { id, cols: 80, rows: 24 }));
+    control.until(|v| event_is(v, "TurnEnd"));
+}
+
+#[test]
+fn a_request_nobody_attends_is_flagged_until_an_attending_connection_joins() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut quiet = Client::connect(&agent.socket);
+    quiet.send(&hello_as(WIRE, "quiet", false, Role::Control, false));
+    quiet.next().unwrap();
+    quiet.until(caught_up);
+    quiet.command(AgentCommand::Prompt("go".into()));
+    quiet.until(|v| v["event"].get("Approve").is_some());
+    quiet.send(&ClientLine::Detach);
+    wait_until("the waiting flag", || waiting_flag(&home, &agent.session));
+
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    watch.until(caught_up);
+    wait_until("the flag to clear for an attending observer", || !waiting_flag(&home, &agent.session));
+    watch.send(&ClientLine::Command(allow()));
+    watch.until(|v| event_is(v, "TurnEnd"));
+}
+
+#[test]
+fn an_agent_nobody_uses_stops_after_idle_stop_but_not_while_a_client_is_attached() {
+    let (home, cwd) = fixture();
+    std::fs::write(home.join("config.toml"), "[agent]\nidle_stop = \"2s\"\n").unwrap();
+    let mut agent = Agent::start(&home, &cwd, &[]);
+    let mut c = Client::connect(&agent.socket);
+    c.hello();
+    c.until(caught_up);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(agent.child.try_wait().unwrap().is_none(), "a connected client keeps it running");
+    c.send(&ClientLine::Detach);
+    assert!(agent.wait_exit().success(), "the idle agent ends");
+    assert!(!agent.socket.exists());
+}
+
+/// The id of the session a terminal hosts in `home`: the owner record of kind `tui`.
+fn tui_hosted_id(home: &Path) -> Option<String> {
+    std::fs::read_dir(home.join("run")).ok()?.flatten().find_map(|e| {
+        let path = e.path();
+        if path.extension()? != "json" {
+            return None;
+        }
+        let rec: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        (rec["kind"] == "tui").then(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))?
+    })
+}
+
+#[test]
+fn a_session_a_terminal_hosts_is_observed_and_its_control_is_refused() {
+    let home = home_with_key(&serve(vec![sse(ANSWER), sse(ANSWER), sse(ANSWER), sse(ANSWER)]));
+    std::fs::set_permissions(home.join("auth.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cwd = mu_testutil::tmp();
+    let mut command = mu(&home, &cwd);
+    command.args(["--model", MODEL, "--permissions", "yolo"]);
+    let mut term = Term::spawn(command);
+    term.command("a question");
+    term.wait_for("hello from the fake");
+
+    let mut id = None;
+    wait_until("the terminal's session to listen", || {
+        id = tui_hosted_id(&home).filter(|i| home.join("run").join(format!("{i}.sock")).exists());
+        id.is_some()
+    });
+    let socket = home.join("run").join(format!("{}.sock", id.unwrap()));
+    let mut watch = Client::connect(&socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    let lines = watch.until(caught_up);
+    assert!(lines.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "a question"), "{lines:?}");
+    assert!(lines.iter().any(|v| v["event"]["Event"]["Role"]["control"] == false), "{lines:?}");
+
+    let mut driver = Client::connect(&socket);
+    driver.send(&hello_line(WIRE, "driver", true));
+    let busy = driver.next().unwrap();
+    assert!(busy.get("busy").is_some(), "the terminal keeps control: {busy}");
+    assert!(driver.next().is_none(), "and the connection closes");
+
+    term.command("again");
+    let seen = watch.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "again"), "{seen:?}");
 }

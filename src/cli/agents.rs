@@ -21,6 +21,8 @@ fn agents() -> Vec<Value> {
                 "started": started,
                 "title": title,
                 "client": s.client,
+                "clients": s.clients,
+                "running": s.running,
                 "waiting": s.waiting,
                 "locked": s.locked,
             });

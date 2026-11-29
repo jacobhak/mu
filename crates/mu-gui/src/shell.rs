@@ -20,6 +20,7 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Render,
     Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
+use mu_base::wire::Role;
 use mu_common::paths;
 use mu_front::agent_view::AgentView;
 use mu_front::attach::Link;
@@ -325,19 +326,21 @@ impl Shell {
             return self.failed(key, why, window, cx);
         }
         let link = launch::link_to(mu, &id);
-        self.attach_link(key, Some(id), link, window, cx);
+        let role = if started { Role::Control } else { Role::Observe };
+        self.attach_link(key, Some(id), link, role, window, cx);
     }
 
-    /// Starts the session's thread on `link`. `id` is the agent's id, when the link names one.
+    /// Starts the session's thread on `link`, in `role`. `id` is the agent's id, when the link names one.
     fn attach_link(
         &mut self,
         key: SessionKey,
         id: Option<String>,
         link: Link,
+        role: Role,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match Session::start(link) {
+        match Session::start_as(link, role) {
             Ok(session) => {
                 if let Some(view) = self.sessions.get(&key).cloned() {
                     view.update(cx, |v, cx| {
@@ -529,7 +532,7 @@ impl Shell {
     /// `mu --attach COMMAND` as a session tile in the focused tile: the link is the command itself.
     fn attach_command(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.new_session(window, cx);
-        self.attach_link(key, None, Link::new(command, None), window, cx);
+        self.attach_link(key, None, Link::new(command, None), Role::Observe, window, cx);
         self.put_focused(ViewKind::Session(key));
         self.after_change(window, cx);
     }

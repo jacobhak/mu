@@ -310,12 +310,16 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
             Armed::Tui { pick_session } => {
                 signals::cancel_turn_on_sigusr1(handle.cmd.clone());
                 let ui = Ui { cfgs: cfgs_ui, providers: providers_ui, ctx: ctx_ui, cwd: cwd_ui, pick_session };
+                // The session is listened to as well: observers see a copy of what the terminal sees.
+                let (ui_tx, ui_ev) = tokio::sync::mpsc::unbounded_channel();
+                let (observers_tx, observers_ev) = tokio::sync::mpsc::unbounded_channel();
+                tokio::task::spawn_local(serve::tee(handle.ev, ui_tx, observers_tx));
                 let (cmd, ev) = if mu_base::wire::loopback_on() {
-                    mu_base::wire::loopback(handle.cmd, handle.ev)
+                    mu_base::wire::loopback(handle.cmd.clone(), ui_ev)
                 } else {
-                    (handle.cmd, handle.ev)
+                    (handle.cmd.clone(), ui_ev)
                 };
-                (tui(&host, ui, cmd, ev, notice_rx).await, None)
+                (tui(&host, ui, cmd, ev, notice_rx, (handle.cmd, observers_ev)).await, None)
             }
             Armed::Agent { resumed } => {
                 signals::cancel_turn_on_sigusr1(handle.cmd.clone());
@@ -328,6 +332,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
                     notices: notice_rx,
                     resumed,
                     config: cfgs_ui.mu.agent.clone(),
+                    notify: cfgs_ui.mu.notify,
                     deferred_model,
                 };
                 (serve::run(init).await, None)
@@ -471,13 +476,15 @@ struct Ui {
     pick_session: bool,
 }
 
-/// The interactive TUI until the user quits.
+/// The interactive TUI until the user quits. `observers`: the session's command channel and the copy of its
+/// events that the observers' socket is fed from (`serve::observe`).
 async fn tui(
     host: &Rc<plugin::host::PluginHost>,
     ui: Ui,
     cmd_tx: UnboundedSender<events::Command>,
     ev_rx: UnboundedReceiver<events::AgentEvent>,
     notice_rx: UnboundedReceiver<String>,
+    observers: (UnboundedSender<events::Command>, UnboundedReceiver<events::AgentEvent>),
 ) -> i32 {
     host.set_interactive();
     let local = mu_tui::host::local::LocalHost::new(ui.providers.clone(), ui.ctx.clone(), host.clone(), ui.cwd.clone())
@@ -485,6 +492,11 @@ async fn tui(
     // Loopback: every host call answers later, as a remote host's do.
     let host_for_ui: Rc<dyn mu_tui::host::Host> =
         if mu_base::wire::loopback_on() { Rc::new(mu_tui::host::Deferred(local)) } else { Rc::new(local) };
+    tokio::task::spawn_local(serve::observe(serve::Hosted {
+        host: host_for_ui.clone(),
+        cmd: observers.0,
+        events: observers.1,
+    }));
     mu_tui::app::run(mu_tui::app::AppInit {
         host: host_for_ui,
         cmd_tx,
@@ -495,7 +507,7 @@ async fn tui(
         theme: ui.cfgs.mu.theme.clone(),
         keys: ui.cfgs.mu.keys.clone(),
         notify: ui.cfgs.omp.completion.notify,
-        bell: ui.cfgs.mu.bell,
+        switches: ui.cfgs.mu.notify,
         hide_thinking: ui.cfgs.hide_thinking_block(),
         smooth_streaming: ui.cfgs.smooth_streaming(),
         display: ui.cfgs.mu.display,

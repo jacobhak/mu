@@ -31,8 +31,10 @@ use tokio::sync::{mpsc, oneshot};
 /// images and command, `ToolEnd` its images, an older image comes as metadata only, and the
 /// `image_bytes` host call; 15: `Answered`, the agent's word that request `id` was answered, and by
 /// whom; 16: `Woken` says what woke the turn; 17: a job's status carries the `call` that started it
-/// and a subagent's `result_line`; 18: `Thought` says how long replayed thinking took).
-pub const WIRE: u32 = 18;
+/// and a subagent's `result_line`; 18: `Thought` says how long replayed thinking took; 19: a hello says
+/// its `role` (`Control` or `Observe`) and whether it `attend`s, `Demoted` says a connection lost
+/// control to another, and `Role` tells a connection which it is).
+pub const WIRE: u32 = 19;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -118,6 +120,26 @@ pub enum WireEvent {
     Detached {
         reason: String,
     },
+    /// Another connection took control (on `host`, since `since`): this connection only watches now.
+    Demoted {
+        host: String,
+        since: i64,
+    },
+}
+
+/// What a connection does with the session. One connection controls it; any number may observe. Answers to
+/// requests come from every connection (the first wins), and the rest of the commands from the controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Observe,
+    #[default]
+    Control,
+}
+
+/// A hello that says nothing about attending attends (what a client did before the field existed).
+fn attends() -> bool {
+    true
 }
 
 /// The lines a client sends, over the one stream that also carries the host requests.
@@ -139,6 +161,12 @@ pub enum ClientLine {
         /// Take the session from the client that has it, instead of being answered `Busy`.
         #[serde(default)]
         take: bool,
+        /// `Control` acts on the session (and may take it); `Observe` watches, and answers requests.
+        #[serde(default)]
+        role: Role,
+        /// Whether this connection notifies its user itself: while one attends, the agent does not.
+        #[serde(default = "attends")]
+        attend: bool,
     },
     Command(WireCommand),
     /// A request for host state; answered by an `AgentLine::HostReply` with the same id.
@@ -405,6 +433,8 @@ pub enum Incoming {
     Event(AgentEvent),
     CaughtUp,
     Detached(String),
+    /// This connection lost control to the client on the host named (since its time).
+    Demoted(crate::live::ClientInfo),
     /// Nothing to show: a request the client already shows, or the list of pending ones.
     Skip,
 }
@@ -480,6 +510,9 @@ impl ClientAdapter {
         match w {
             WireEvent::CaughtUp => Incoming::CaughtUp,
             WireEvent::Detached { reason } => Incoming::Detached(reason),
+            WireEvent::Demoted { host, since } => {
+                Incoming::Demoted(crate::live::ClientInfo { host, since, observer: false })
+            }
             WireEvent::Pending { ids } => {
                 self.settle(&ids);
                 Incoming::Skip
@@ -501,9 +534,10 @@ impl ClientAdapter {
     /// they come out as an empty notice.
     pub fn event(&self, w: WireEvent) -> AgentEvent {
         match w {
-            WireEvent::CaughtUp | WireEvent::Detached { .. } | WireEvent::Pending { .. } => {
-                AgentEvent::Notice(String::new())
-            }
+            WireEvent::CaughtUp
+            | WireEvent::Detached { .. }
+            | WireEvent::Pending { .. }
+            | WireEvent::Demoted { .. } => AgentEvent::Notice(String::new()),
             WireEvent::Answered { id, approval, summary, host, answer } => {
                 self.forget(id);
                 AgentEvent::Answered { approval, summary, host, answer }
@@ -778,6 +812,10 @@ mod tests {
         let events = vec![
             AgentEvent::TurnStart,
             AgentEvent::Woken { jobs: true, notify: false },
+            AgentEvent::Role {
+                control: false,
+                controller: Some(crate::live::ClientInfo { host: "h".into(), since: 5, observer: false }),
+            },
             AgentEvent::Thought { secs: 7 },
             AgentEvent::user_prompt("u"),
             AgentEvent::Text("t".into()),

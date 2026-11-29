@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 use mu_base::config::Configs;
-use mu_base::wire::ClientAdapter;
+use mu_base::wire::{ClientAdapter, Role};
 pub use mu_front::attach::Link;
 use mu_front::attach::{Join, Refused, Who, Wires, connect, drive, settle_state, since_text};
 use mu_front::unlock::Terminal;
@@ -126,7 +126,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
     };
     local.block_on(&rt, async move {
         let (notice_tx, notice_rx) = unbounded_channel::<String>();
-        let mut join = Join { reconnect: false, take: false };
+        let mut join = Join { reconnect: false, take: false, role: Role::Control, attend: true };
         let (first, info): (_, HostInfo) = loop {
             match connect(&link, &notice_tx, &who, join).await {
                 Ok(c) => break c,
@@ -167,7 +167,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
             theme: cfgs.mu.theme.clone(),
             keys: cfgs.mu.keys.clone(),
             notify: cfgs.omp.completion.notify,
-            bell: cfgs.mu.bell,
+            switches: cfgs.mu.notify,
             hide_thinking: cfgs.hide_thinking_block(),
             smooth_streaming: cfgs.smooth_streaming(),
             display: cfgs.mu.display,

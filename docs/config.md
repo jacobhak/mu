@@ -47,9 +47,16 @@ readonly_bash = true   # the built-in read-only command set counts as reading; f
 # bash = { "cargo test *" = "allow", "git push *" = "deny" }
 # "mcp__github_*" = "allow"
 
-[bell]                # what rings the terminal (BEL, plus a toast in some terminals; see detached-runs.md); omp's `completion: {notify: off}` silences both
+[bell]                # the alias of [notify] below, for existing settings: `attention` is `request` and `turn_end` is `turn_end`. Ignored when [notify] is set. What rings the terminal (BEL, plus a toast in some terminals; see detached-runs.md); omp's `completion: {notify: off}` silences both
 turn_end = true       # a turn you typed ends with no background command or subagent running
 attention = true      # a running turn asks you something or needs an approval or plan review, or a pty command waits for keyboard input, whoever started it
+
+# [notify]              # one switch per event that notifies: the TUI rings the terminal, the app posts an OS notification. Without this table [bell] sets request and turn_end; with it, [bell] is ignored (a warning says so). omp's `completion: {notify: off}` silences all of them
+# request = true        # a running turn needs you: a question, an approval, a plan review or web setup
+# turn_end = true       # a turn you typed ends with no background command or subagent running
+# turn_failed = false   # a turn ends on a fatal error (while this is off, a failed turn rings as a turn end)
+# job_done = false      # a background job or subagent finishes
+# locked = false        # an agent's state is sealed and needs unlocking (no UI sends this notice yet)
 
 # [display]
 # hide_thinking_block = false  # hide the model's thinking blocks; unset follows omp's `hideThinkingBlock`. `mu models import --from pi` sets it from pi's setting

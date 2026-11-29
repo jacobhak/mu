@@ -3,7 +3,7 @@
 //! into it without an `App` and without a width; what it cannot do alone (overlays, the inbox, the
 //! bell) comes back as an `Effect`.
 
-use crate::bell::WokenBell;
+use crate::bell::{self, WokenBell};
 use crate::block::{
     Block, BlockId, Call, CallState, Compaction, CostState, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput,
     NoticeTone, Origin, State, ToolKind,
@@ -12,7 +12,7 @@ use crate::partial_json::Partial;
 use crate::recent::{note_mentioned, note_recent};
 use crate::stream::{Kind, Stream};
 use crate::terminal::Terminal;
-use mu_base::config::MuBell;
+use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::{
     ActionChoice, AgentEvent, Answer, AskQuestion, PlanMeta, QueueState, ReviewRequest, RewindPoint, StatusSnapshot,
 };
@@ -45,8 +45,8 @@ struct StreamingArgs {
 
 /// What the reducer leaves for the UI: the parts that need an overlay, the inbox or the bell.
 pub enum Effect {
-    /// The turn is waiting for the user.
-    Attention,
+    /// A notice for the user, of a kind whose `[notify]` switch is on (`bell::gate`).
+    Notify(NotifyKind),
     /// An image the view holds only the metadata of is to be shown: ask the host that stored it
     /// for `blob` (`host::images::IMAGE_BYTES`), and give the answer to `AgentView::local_image`.
     ImageBytes {
@@ -165,6 +165,8 @@ pub struct AgentView {
     /// Embedded terminal of a running `bash` call with `pty: true`.
     pub pty: Option<Terminal>,
     pub running: bool,
+    /// This connection only watches the session: another connection controls it.
+    pub observing: bool,
     pub compacting: bool,
     /// The open entry of the compaction in progress.
     compaction: Option<BlockId>,
@@ -183,7 +185,7 @@ pub struct AgentView {
     /// The last turn was aborted: input it leaves queued goes back to the composer without a notice.
     pub turn_aborted: bool,
     bell: WokenBell,
-    bell_cfg: MuBell,
+    notify_cfg: MuNotify,
     /// A client is being shown what it missed: nothing rings.
     pub catching_up: bool,
     /// `show_thinking` and `smooth`, for a view that starts afresh.
@@ -205,8 +207,8 @@ impl AgentView {
         self.home = home;
     }
 
-    pub fn with_bell(mut self, cfg: MuBell) -> Self {
-        self.bell_cfg = cfg;
+    pub fn with_notify(mut self, cfg: MuNotify) -> Self {
+        self.notify_cfg = cfg;
         self
     }
 
@@ -240,6 +242,7 @@ impl AgentView {
             reply_text: String::new(),
             pty: None,
             running: false,
+            observing: false,
             compacting: false,
             compaction: None,
             todo_entry: None,
@@ -251,7 +254,7 @@ impl AgentView {
             queued: QueueState::default(),
             turn_aborted: false,
             bell: WokenBell::default(),
-            bell_cfg: MuBell::default(),
+            notify_cfg: MuNotify::default(),
             catching_up: false,
             fresh: (show_thinking, smooth),
             home: None,
@@ -581,9 +584,10 @@ impl AgentView {
             AgentEvent::Cwd(p) => fx.push(Effect::Cwd(p)),
             AgentEvent::TurnMark { .. } => {}
             AgentEvent::Replay(true) => {
-                let (bell_cfg, (show, smooth)) = (self.bell_cfg, self.fresh);
+                let (notify_cfg, (show, smooth)) = (self.notify_cfg, self.fresh);
                 let (size, fold) = (self.term_size, self.start_fold);
-                *self = AgentView::new(show, smooth).with_bell(bell_cfg).with_fold(fold).with_home(self.home.take());
+                *self =
+                    AgentView::new(show, smooth).with_notify(notify_cfg).with_fold(fold).with_home(self.home.take());
                 self.term_size = size;
                 self.changes.push(Change::Reset);
                 self.catching_up = true;
@@ -706,6 +710,7 @@ impl AgentView {
             AgentEvent::Answered { approval, summary, host, answer } => {
                 self.push_block(Block::Answered { approval, summary, host, answer });
             }
+            AgentEvent::Role { control, .. } => self.observing = !control,
             AgentEvent::Error(text) => {
                 self.push_block(Block::Error { text });
             }
@@ -738,6 +743,7 @@ impl AgentView {
                 }
                 for r in v.iter().filter(|r| r.state != SubagentState::Running) {
                     if self.jobs_committed.insert(r.name.clone()) {
+                        self.notify(&mut fx, NotifyKind::JobDone);
                         // Its file is final now, and the periodic read may not have seen the end of it:
                         // the app reads it on a blocking thread and commits the row when it has the cost.
                         let key = Some(Key::Job(r.name.clone()));
@@ -815,8 +821,8 @@ impl AgentView {
                 self.running = false;
                 self.turn_started = None;
                 let jobs_running = self.jobs.iter().any(|j| j.state == SubagentState::Running);
-                if self.bell.on_turn_end(aborted, jobs_running) && self.bell_cfg.turn_end {
-                    fx.push(Effect::Attention);
+                if let Some(kind) = self.bell.on_turn_end(aborted, jobs_running) {
+                    self.notify(&mut fx, bell::finished_as(kind, &self.notify_cfg));
                 }
                 if aborted {
                     self.notice("[aborted]");
@@ -826,7 +832,8 @@ impl AgentView {
             AgentEvent::Queue(q) => self.queued = q,
             AgentEvent::QueuedDropped(queued) => fx.push(Effect::Restore { queued }),
             AgentEvent::QueuePopped(p) => fx.push(Effect::Popped(p)),
-            AgentEvent::Exit | AgentEvent::TurnFailed | AgentEvent::ToolSkipped { .. } => {}
+            AgentEvent::TurnFailed => self.bell.on_turn_failed(),
+            AgentEvent::Exit | AgentEvent::ToolSkipped { .. } => {}
             AgentEvent::ChildEntry { file, line } => {
                 let lines = self.child_files.entry(file).or_default();
                 if lines.len() == CHILD_LINES_MAX {
@@ -867,8 +874,14 @@ impl AgentView {
     }
 
     fn ring_if_attention(&mut self, fx: &mut Vec<Effect>) {
-        if self.bell.on_attention() && self.bell_cfg.attention {
-            fx.push(Effect::Attention);
+        if self.bell.on_attention() {
+            self.notify(fx, NotifyKind::Request);
+        }
+    }
+
+    fn notify(&self, fx: &mut Vec<Effect>, kind: NotifyKind) {
+        if let Some(kind) = bell::gate(kind, &self.notify_cfg, self.catching_up) {
+            fx.push(Effect::Notify(kind));
         }
     }
 
@@ -1437,7 +1450,7 @@ mod tests {
         assert!(v.running && v.turn_started.is_some());
         let fx = v.on_event(AgentEvent::TurnEnd { aborted: false });
         assert!(!v.running && v.turn_started.is_none());
-        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::TurnEnded { aborted: false }]));
+        assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::TurnEnd), Effect::TurnEnded { aborted: false }]));
         assert!(!pending(&v).contains("[aborted]"));
     }
 
@@ -1724,14 +1737,14 @@ mod tests {
         };
         let mut v = view();
         let fx = v.on_event(ask());
-        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::Ask { .. }]));
+        assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::Request), Effect::Ask { .. }]));
         let fx = v.on_event(ask());
         assert!(matches!(fx.as_slice(), [Effect::Ask { .. }]), "one ring per turn");
 
         let mut v = view();
         v.on_event(AgentEvent::Woken { jobs: true, notify: false });
         let fx = v.on_event(ask());
-        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::Ask { .. }]));
+        assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::Request), Effect::Ask { .. }]));
     }
 
     #[test]
@@ -1739,10 +1752,13 @@ mod tests {
         let (tx, _rx) = oneshot::channel::<Option<Vec<Answer>>>();
         let mut v = view();
         let fx = v.on_event(AgentEvent::Ask { questions: vec![], reply: tx });
-        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::Ask { .. }]), "a job's question still rings");
+        assert!(
+            matches!(fx.as_slice(), [Effect::Notify(NotifyKind::Request), Effect::Ask { .. }]),
+            "a job's question still rings"
+        );
         v.on_event(AgentEvent::TurnStart);
         let fx = v.on_event(AgentEvent::TurnEnd { aborted: false });
-        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::TurnEnded { aborted: false }]));
+        assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::TurnEnd), Effect::TurnEnded { aborted: false }]));
     }
 
     #[test]
@@ -1760,7 +1776,7 @@ mod tests {
         let (tx, _rx) = oneshot::channel::<bool>();
         let mut v = view();
         let fx = v.on_event(AgentEvent::WebSetup { reply: tx });
-        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::WebSetup { .. }]));
+        assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::Request), Effect::WebSetup { .. }]));
     }
 
     #[test]
@@ -1779,12 +1795,57 @@ mod tests {
         let mut v = view();
         v.on_event(AgentEvent::TurnStart);
         let fx = v.on_event(AgentEvent::TurnEnd { aborted: false });
-        assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::TurnEnded { aborted: false }]));
+        assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::TurnEnd), Effect::TurnEnded { aborted: false }]));
 
         v.on_event(AgentEvent::Jobs(vec![job("b1", SubagentState::Running, JobKind::Bash)]));
         v.on_event(AgentEvent::TurnStart);
         let fx = v.on_event(AgentEvent::TurnEnd { aborted: false });
         assert!(matches!(fx.as_slice(), [Effect::TurnEnded { aborted: false }]));
+    }
+
+    #[test]
+    fn a_failed_turn_rings_as_turn_failed_only_when_its_switch_is_on() {
+        let mut v = view();
+        v.on_event(AgentEvent::TurnStart);
+        v.on_event(AgentEvent::TurnFailed);
+        let fx = v.on_event(AgentEvent::TurnEnd { aborted: false });
+        assert!(
+            matches!(fx.as_slice(), [Effect::Notify(NotifyKind::TurnEnd), Effect::TurnEnded { aborted: false }]),
+            "with turn_failed off the failure rings as the turn end it always did"
+        );
+
+        let mut v = view().with_notify(MuNotify { turn_failed: true, ..MuNotify::default() });
+        v.on_event(AgentEvent::TurnStart);
+        v.on_event(AgentEvent::TurnFailed);
+        let fx = v.on_event(AgentEvent::TurnEnd { aborted: false });
+        assert!(
+            matches!(fx.as_slice(), [Effect::Notify(NotifyKind::TurnFailed), Effect::TurnEnded { aborted: false }]),
+            "one ring for the failure"
+        );
+    }
+
+    #[test]
+    fn a_turn_end_is_quiet_when_its_switch_is_off() {
+        let mut v = view().with_notify(MuNotify { turn_end: false, ..MuNotify::default() });
+        v.on_event(AgentEvent::TurnStart);
+        let fx = v.on_event(AgentEvent::TurnEnd { aborted: false });
+        assert!(matches!(fx.as_slice(), [Effect::TurnEnded { aborted: false }]));
+    }
+
+    #[test]
+    fn a_finished_job_notifies_once_when_its_switch_is_on_and_never_while_catching_up() {
+        let done = || vec![job("bg_1", SubagentState::Done, JobKind::Bash)];
+        let notified = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::Notify(_)));
+        assert!(!notified(&view().on_event(AgentEvent::Jobs(done()))), "off by default");
+
+        let mut v = view().with_notify(MuNotify { job_done: true, ..MuNotify::default() });
+        let fx = v.on_event(AgentEvent::Jobs(done()));
+        assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::JobDone), Effect::JobsChanged]));
+        assert!(!notified(&v.on_event(AgentEvent::Jobs(done()))), "a job is announced once");
+
+        let mut v = view().with_notify(MuNotify { job_done: true, ..MuNotify::default() });
+        v.on_event(AgentEvent::Replay(true));
+        assert!(!notified(&v.on_event(AgentEvent::Jobs(done()))), "a job the client is shown is not news");
     }
 
     #[test]

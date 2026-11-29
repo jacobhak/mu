@@ -1789,6 +1789,8 @@ mod tests {
             abort: false,
             waiting: false,
             locked: false,
+            clients: Vec::new(),
+            running: false,
             client: None,
         }
     }

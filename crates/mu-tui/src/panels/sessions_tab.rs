@@ -305,6 +305,8 @@ mod tests {
             abort: false,
             waiting: false,
             locked: false,
+            clients: Vec::new(),
+            running: false,
             client: None,
         }
     }
@@ -336,7 +338,7 @@ mod tests {
         let mut l = live("/remote/far/abc.jsonl", "agent", "2026-01-01T00:00:00Z");
         l.waiting = true;
         l.abort = true;
-        l.client = Some(mu_session::session::owner::ClientInfo { host: "laptop".into(), since: 5 });
+        l.client = Some(mu_session::session::owner::ClientInfo { host: "laptop".into(), since: 5, observer: false });
         let mut lives = rows_of(vec![l]);
         lives[0].host = Some("far".into());
         let rows = build(lives, &HashMap::new(), &[], None, &HashMap::new());

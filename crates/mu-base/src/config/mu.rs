@@ -27,6 +27,9 @@ pub struct MuConfig {
     #[serde(skip)]
     pub permissions: MuPermissions,
     pub bell: MuBell,
+    /// The switches that ring: `[notify]`, or `[bell]` when there is no `[notify]`. `load_mu` sets it.
+    #[serde(skip)]
+    pub notify: MuNotify,
 }
 
 /// `[cwd]`: `restore = false` keeps the working directory where `/cd` or the model's `set_cwd` left it
@@ -143,6 +146,58 @@ impl Default for MuBell {
     }
 }
 
+/// `[notify]`: one switch per event that rings the terminal (the TUI) or posts a notice (the app).
+/// Without this table `[bell]` sets `request` and `turn_end` (`MuNotify::from_bell`); with it, `[bell]`
+/// is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MuNotify {
+    /// A running turn needs you: a question, an approval, a plan review or web setup.
+    pub request: bool,
+    /// A turn you typed ends with no background command or subagent running.
+    pub turn_end: bool,
+    /// A turn ends on a fatal error.
+    pub turn_failed: bool,
+    /// A background job or subagent finishes.
+    pub job_done: bool,
+    /// An agent's state is sealed and needs unlocking.
+    pub locked: bool,
+}
+
+impl Default for MuNotify {
+    fn default() -> Self {
+        Self { request: true, turn_end: true, turn_failed: false, job_done: false, locked: false }
+    }
+}
+
+/// What a notice is for: one per `[notify]` switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyKind {
+    Request,
+    TurnEnd,
+    TurnFailed,
+    JobDone,
+    Locked,
+}
+
+impl MuNotify {
+    /// The switches `[bell]` implies when there is no `[notify]`: `attention` is `request`, `turn_end` is `turn_end`.
+    pub fn from_bell(bell: MuBell) -> Self {
+        Self { request: bell.attention, turn_end: bell.turn_end, ..Self::default() }
+    }
+
+    /// Whether a notice of `kind` is switched on.
+    pub fn wants(&self, kind: NotifyKind) -> bool {
+        match kind {
+            NotifyKind::Request => self.request,
+            NotifyKind::TurnEnd => self.turn_end,
+            NotifyKind::TurnFailed => self.turn_failed,
+            NotifyKind::JobDone => self.job_done,
+            NotifyKind::Locked => self.locked,
+        }
+    }
+}
+
 /// `[status]`: when the footer's context share turns warning or error colour. A level is reached at
 /// its percent of the window or its token count, whichever is lower. `wrap = true` flows a footer
 /// that does not fit onto further lines instead of dropping segments.
@@ -225,14 +280,17 @@ impl Default for MuTask {
 /// `[agent]`: what `mu agent` does when a question or approval waits and no client is attached.
 /// `notify_command` is run (under `sh -c`) with the session id and a one-line summary as `$1` and
 /// `$2`; `approval_timeout` is the seconds after which a waiting approval is answered `Unavailable`
-/// (a waiting question is cancelled); 0 (the default) waits for ever. `state_key = "ssh"` encrypts the
-/// agent's credentials at rest under a key a client unlocks with its SSH key; `state_key_file` and
-/// `state_key_command` give an unattended 32-byte key instead (the file wins), and imply encryption.
+/// (a waiting question is cancelled); 0 (the default) waits for ever. `idle_stop` (a duration, as
+/// `retry`'s) ends the agent once no turn runs, nothing waits and no connection is open for that long; the
+/// session resumes like any other. `state_key = "ssh"` encrypts the agent's credentials at rest under a key a
+/// client unlocks with its SSH key; `state_key_file` and `state_key_command` give an unattended 32-byte key
+/// instead (the file wins), and imply encryption.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct MuAgent {
     pub notify_command: Option<String>,
     pub approval_timeout: u64,
+    pub idle_stop: Option<String>,
     pub state_key: StateKey,
     pub state_key_file: Option<String>,
     pub state_key_command: Option<String>,

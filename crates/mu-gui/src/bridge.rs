@@ -9,7 +9,7 @@
 //! session's thread waits for each and sends the answer on.
 
 use mu_base::events::{AgentEvent, Command};
-use mu_base::wire::ClientAdapter;
+use mu_base::wire::{ClientAdapter, Role};
 use mu_front::attach::{Link, Opened, SecretAsk, Who, Wires, drive, open};
 use mu_front::host::remote::RemoteHost;
 use mu_front::host::{Answer, Host, HostInfo, Pushed, Reply};
@@ -76,11 +76,17 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts the thread, which connects to the agent behind `link` at once.
+    /// Starts the thread, which connects to the agent behind `link` at once, as its controller.
     pub fn start(link: Link) -> std::io::Result<Self> {
+        Self::start_as(link, Role::Control)
+    }
+
+    /// `start` with the role the connection asks for: an agent the app started or took is controlled, one it
+    /// only looks at is observed (a command then asks to take control first).
+    pub fn start_as(link: Link, role: Role) -> std::io::Result<Self> {
         let (input, in_rx) = unbounded_channel();
         let (out, output) = unbounded_channel();
-        std::thread::Builder::new().name("mu-session".into()).spawn(move || run(link, in_rx, out))?;
+        std::thread::Builder::new().name("mu-session".into()).spawn(move || run(link, role, in_rx, out))?;
         Ok(Self { input, output })
     }
 
@@ -98,15 +104,20 @@ impl Session {
     }
 }
 
-fn run(link: Link, mut input: UnboundedReceiver<SessionIn>, out: UnboundedSender<SessionOut>) {
+fn run(link: Link, role: Role, mut input: UnboundedReceiver<SessionIn>, out: UnboundedSender<SessionOut>) {
     let ended = match mu_base::runtime::current_thread_runtime() {
-        Ok(rt) => tokio::task::LocalSet::new().block_on(&rt, serve(link, &mut input, &out)),
+        Ok(rt) => tokio::task::LocalSet::new().block_on(&rt, serve(link, role, &mut input, &out)),
         Err(e) => Ended::Failed(format!("cannot start the session's runtime: {e}")),
     };
     let _ = out.send(SessionOut::Ended(ended));
 }
 
-async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &UnboundedSender<SessionOut>) -> Ended {
+async fn serve(
+    link: Link,
+    role: Role,
+    input: &mut UnboundedReceiver<SessionIn>,
+    out: &UnboundedSender<SessionOut>,
+) -> Ended {
     let who = Who {
         host: mu_common::host::name(),
         client: uuid::Uuid::new_v4().to_string(),
@@ -120,7 +131,7 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
     // The first connection may ask (take the session over? a passphrase?), so the app hears events and
     // answers them while it is made.
     let (first, info) = {
-        let opening = open(&link, &who, &notice_tx, &events, &secrets, &mut commands);
+        let opening = open(&link, &who, &notice_tx, &events, &secrets, &mut commands, role);
         tokio::pin!(opening);
         loop {
             tokio::select! {

@@ -7,7 +7,10 @@ use std::cell::RefCell;
 mod mu;
 mod retry;
 
-pub use mu::{Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuPermissions, MuStatus, MuTheme};
+pub use mu::{
+    Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
+    NotifyKind,
+};
 pub use mu::{MuAgent, StateKey};
 use mu::{MuPredict, check_predict, check_status, load_permissions};
 use retry::check_retry;
@@ -269,6 +272,19 @@ fn set_config_value(path: &std::path::Path, table: &str, key: &str, v: toml_edit
     mu_common::fs::write_atomic(path, doc.to_string().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The switches that ring: `[notify]` when the table is set (`[bell]` is then ignored, with a warning),
+/// else what `[bell]` implies.
+fn notify_switches(table: &toml::Table, bell: MuBell, warn: &mut Vec<String>) -> MuNotify {
+    let Some(v) = table.get("notify") else { return MuNotify::from_bell(bell) };
+    if table.contains_key("bell") {
+        warn.push("config.toml: [bell] is ignored because [notify] is set".to_string());
+    }
+    v.clone().try_into().unwrap_or_else(|e| {
+        warn.push(format!("config.toml: ignoring [notify]: {e}"));
+        MuNotify::default()
+    })
+}
+
 fn load_mu(warn: &mut Vec<String>) -> MuConfig {
     let (table, problems) = paths::load_config();
     warn.extend(problems);
@@ -296,6 +312,8 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
     if table.contains_key("experimental") {
         warn.push("config.toml: [experimental] is no longer read; `interruptible_wait` is now always on".to_string());
     }
+    let bell: MuBell = parse(section("bell"), "bell", warn);
+    let notify = notify_switches(&table, bell, warn);
     let predict: MuPredict = parse(section("predict"), "predict", warn);
     check_predict(&predict, warn);
     let retry: MuRetry = parse(section("retry"), "retry", warn);
@@ -317,7 +335,8 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
         task: parse(section("task"), "task", warn),
         agent: parse(section("agent"), "agent", warn),
         permissions: load_permissions(&section("permissions"), warn),
-        bell: parse(section("bell"), "bell", warn),
+        bell,
+        notify,
         sessions: parse(section("sessions"), "sessions", warn),
         keys: parse(section("keys"), "keys", warn),
         cwd: parse(section("cwd"), "cwd", warn),
@@ -819,6 +838,43 @@ mod tests {
         assert_eq!(toml::from_str::<MuConfig>("").unwrap().bell, MuBell::default());
         let b = toml::from_str::<MuConfig>("[bell]\nturn_end = false").unwrap().bell;
         assert_eq!(b, MuBell { turn_end: false, attention: true });
+    }
+
+    #[test]
+    fn notify_is_what_bell_implies_until_a_notify_table_is_set() {
+        let table = |text: &str| text.parse::<toml::Table>().unwrap();
+        let bell = MuBell { turn_end: false, attention: false };
+        let mut w = Vec::new();
+        let n = notify_switches(&table(""), bell, &mut w);
+        assert_eq!(n, MuNotify { request: false, turn_end: false, ..MuNotify::default() });
+        assert!(w.is_empty());
+        assert_eq!(notify_switches(&table(""), MuBell::default(), &mut w), MuNotify::default());
+        assert_eq!(MuConfig::default().notify, MuNotify::default());
+    }
+
+    #[test]
+    fn a_notify_table_wins_over_bell_and_a_bad_one_reads_as_defaults() {
+        let mut w = Vec::new();
+        let text = "[notify]\nrequest = true\njob_done = true\n[bell]\nturn_end = false\nattention = false\n";
+        let n = notify_switches(&text.parse().unwrap(), MuBell { turn_end: false, attention: false }, &mut w);
+        assert_eq!(n, MuNotify { request: true, turn_end: true, turn_failed: false, job_done: true, locked: false });
+        assert_eq!(w.len(), 1, "[bell] is named as ignored: {w:?}");
+        assert!(w[0].contains("[bell] is ignored"));
+
+        let mut w = Vec::new();
+        let n = notify_switches(&"notify = 3".parse().unwrap(), MuBell::default(), &mut w);
+        assert_eq!(n, MuNotify::default());
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn notify_switches_parse_and_each_kind_follows_its_own() {
+        let n = toml::from_str::<MuNotify>("turn_failed = true\nlocked = true").unwrap();
+        assert_eq!(n, MuNotify { turn_failed: true, locked: true, ..MuNotify::default() });
+        let kinds =
+            [NotifyKind::Request, NotifyKind::TurnEnd, NotifyKind::TurnFailed, NotifyKind::JobDone, NotifyKind::Locked];
+        assert_eq!(kinds.map(|k| MuNotify::default().wants(k)), [true, true, false, false, false]);
+        assert_eq!(kinds.map(|k| n.wants(k)), [true, true, true, false, true]);
     }
 
     #[test]

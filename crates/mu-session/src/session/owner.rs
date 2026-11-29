@@ -48,13 +48,23 @@ pub use mu_base::live::{ClientInfo, LiveSession};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attention {
     pub waiting: bool,
+    /// The connection that controls the session.
     pub client: Option<ClientInfo>,
+    /// Every connection the session serves, the controller included.
+    pub clients: Vec<ClientInfo>,
+    /// A turn runs.
+    pub running: bool,
     /// State encryption is on and nothing has unlocked it yet.
     pub locked: bool,
 }
 
-static ATTENTION: std::sync::Mutex<Attention> =
-    std::sync::Mutex::new(Attention { waiting: false, client: None, locked: false });
+static ATTENTION: std::sync::Mutex<Attention> = std::sync::Mutex::new(Attention {
+    waiting: false,
+    client: None,
+    clients: Vec::new(),
+    running: false,
+    locked: false,
+});
 
 /// The owner records this process holds, by path.
 static CLAIMED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -121,6 +131,22 @@ fn set_attention_fields(rec: &mut Value, a: &Attention) {
         None => {
             if let Some(o) = rec.as_object_mut() {
                 o.remove("client");
+            }
+        }
+    }
+    match a.clients.is_empty() {
+        false => rec["clients"] = json!(a.clients),
+        true => {
+            if let Some(o) = rec.as_object_mut() {
+                o.remove("clients");
+            }
+        }
+    }
+    match a.running {
+        true => rec["running"] = json!(true),
+        false => {
+            if let Some(o) = rec.as_object_mut() {
+                o.remove("running");
             }
         }
     }
@@ -193,6 +219,8 @@ pub(super) struct LiveRecord {
     waiting: bool,
     locked: bool,
     client: Option<ClientInfo>,
+    clients: Vec<ClientInfo>,
+    running: bool,
 }
 
 fn record_path(session: &Path) -> Option<PathBuf> {
@@ -232,6 +260,8 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
         waiting: v["waiting"].as_bool().unwrap_or(false),
         locked: v["locked"].as_bool().unwrap_or(false),
         client: serde_json::from_value(v["client"].clone()).ok(),
+        clients: serde_json::from_value(v["clients"].clone()).unwrap_or_default(),
+        running: v["running"].as_bool().unwrap_or(false),
     })
 }
 
@@ -278,6 +308,8 @@ pub fn live_sessions_in(run_dir: &Path) -> Vec<LiveSession> {
                 waiting: r.waiting,
                 locked: r.locked,
                 client: r.client,
+                clients: r.clients,
+                running: r.running,
             }
         })
         .collect()
@@ -602,11 +634,18 @@ mod tests {
         set_attention(|a| {
             a.waiting = true;
             a.locked = true;
-            a.client = Some(ClientInfo { host: "laptop".into(), since: 100 });
+            a.client = Some(ClientInfo { host: "laptop".into(), since: 100, observer: false });
+            a.clients = vec![
+                ClientInfo { host: "laptop".into(), since: 100, observer: false },
+                ClientInfo { host: "tab".into(), since: 101, observer: true },
+            ];
+            a.running = true;
         });
         let l = listed(&s.path).unwrap();
-        assert!(l.waiting && l.locked);
-        assert_eq!(l.client, Some(ClientInfo { host: "laptop".into(), since: 100 }));
+        assert!(l.waiting && l.locked && l.running);
+        assert_eq!(l.client, Some(ClientInfo { host: "laptop".into(), since: 100, observer: false }));
+        assert_eq!(l.clients.len(), 2, "every connection is listed");
+        assert!(l.clients[1].observer);
         // A record claimed later starts with what is set now.
         let late = SessionFile::create(Path::new("/opt/attention-late"), None).unwrap();
         assert!(listed(&late.path).unwrap().waiting);

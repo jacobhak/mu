@@ -2,7 +2,7 @@
 //! menu, ghost text, pastes and images, the locks) beside it.
 
 mod draw;
-pub use draw::render;
+pub use draw::{render, render_hinted};
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};

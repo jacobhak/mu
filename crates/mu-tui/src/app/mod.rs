@@ -81,6 +81,8 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 const FRAME: Duration = Duration::from_millis(33);
 /// Shown under whatever the screen holds while the first Ctrl-C waits for the second.
 const CTRL_C_HINT: &str = "  (press Ctrl-C again to exit)";
+/// The composer's placeholder while another connection controls the session.
+const OBSERVING_HINT: &str = "another connection controls this session · typing takes control";
 
 pub struct AppInit {
     /// Where the host's state is: this process (`host::local::LocalHost`) or a remote one.
@@ -96,8 +98,8 @@ pub struct AppInit {
     /// running turn needs you: a question, an approval or a plan review, whoever started it (omp's
     /// `completion.notify`).
     pub notify: bool,
-    /// Which events ring (`[bell]` in config.toml); `notify` off silences all of them.
-    pub bell: mu_base::config::MuBell,
+    /// Which events ring (`[notify]`, or `[bell]` without one); `notify` off silences all of them.
+    pub switches: mu_base::config::MuNotify,
     /// `hide_thinking_block`, `smooth_streaming` and the `[status]` levels: they describe this
     /// terminal, so they come from the client's own config, not from the host.
     pub hide_thinking: bool,
@@ -252,7 +254,7 @@ pub async fn run(init: AppInit) -> i32 {
         theme,
         keys,
         notify,
-        bell,
+        switches,
         hide_thinking,
         smooth_streaming,
         display,
@@ -284,7 +286,7 @@ pub async fn run(init: AppInit) -> i32 {
                     Some(mu_base::config::DisplayFold::Expanded) => mu_front::block::Fold::Expanded,
                     _ => mu_front::block::Fold::Folded,
                 })
-                .with_bell(bell)
+                .with_notify(switches)
                 .with_home(crate::host::host_home(host.info())),
         ),
         host,
@@ -570,6 +572,9 @@ impl App {
         let (lines, cur) = match &mut self.dialogs.shown {
             _ if pty_open => (vec![styled("  keys go to the command · Esc kills it".to_string(), |_| dim())], (0, 0)),
             Some(ov) => ov.render(w, rows, vp.len() + status_lines.len(), &self.keys),
+            None if self.agent.observing => {
+                crate::chat::composer::render_hinted(&self.prompt.composer, w, OBSERVING_HINT)
+            }
             None => crate::chat::composer::render(&self.prompt.composer, w),
         };
         let cursor = pty_cursor.filter(|_| pty_open).unwrap_or((vp.len() + cur.0, cur.1));

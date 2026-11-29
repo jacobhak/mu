@@ -8,11 +8,14 @@ pub fn id_of(path: &Path) -> String {
     name.rsplit_once('_').map_or(name.clone(), |(_, id)| id.to_string())
 }
 
-/// The client an agent serves: its host name and when it attached (unix seconds).
+/// A connection an agent serves: its host name and when it attached (unix seconds). `observer` marks a
+/// connection that only watches; the owner record's `clients` lists every connection.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClientInfo {
     pub host: String,
     pub since: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observer: bool,
 }
 
 /// A live mu process with a session open, from its owner record.
@@ -36,6 +39,12 @@ pub struct LiveSession {
     /// The agent's state encryption is on and still locked.
     #[serde(default)]
     pub locked: bool,
-    /// The client an agent serves, when one is attached.
+    /// The connection that controls an agent, when one is attached.
     pub client: Option<ClientInfo>,
+    /// Every connection an agent serves, the controller included.
+    #[serde(default)]
+    pub clients: Vec<ClientInfo>,
+    /// A turn runs in the agent.
+    #[serde(default)]
+    pub running: bool,
 }

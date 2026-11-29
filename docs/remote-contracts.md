@@ -23,16 +23,18 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 18 | - |
+| - | wire | 19 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":18,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":19,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
 **The wire** is the protocol between an attached UI and its agent (`WireCommand`, `WireEvent`, the host calls). It is internal to mu and changes with every release that touches it, so both ends of an attach must be the same mu release. A transport carries it opaquely, line by line, and must not parse or buffer it. Only the first line of each side is stable:
 
-- client to agent: `{"hello":{"wire":N,"version":"…", …}}` (more fields may follow);
-- agent to client: `{"hello":{"wire":N,"version":"…", …}}`, or, when the numbers differ, `{"error":"this agent speaks wire 18, the client wire 17"}` and the agent closes the connection.
+- client to agent: `{"hello":{"wire":N,"version":"…", …}}` (more fields may follow; wire 19 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`));
+- agent to client: `{"hello":{"wire":N,"version":"…", …}}`, or, when the numbers differ, `{"error":"this agent speaks wire 19, the client wire 18"}` and the agent closes the connection.
+
+Wire history: 19 adds the hello's `role` and `attend`, the `demoted` event (a connection lost control to another) and the `role` event (`control`, and the `controller` it watches). Several connections may attach to one agent; see docs/remote.md.
 
 ## A. Launcher (contract 2)
 
@@ -85,7 +87,7 @@ A line mu cannot read is dropped (and quoted as the error text when no result co
 ## B. Agents (contract 1)
 
 - `mu agent [--detach] [--resume ID | -c] [--model M] [--thinking T]` runs a session with no terminal. It prints `{"session":ID,"socket":PATH}` once it listens, or, with `--detach` (which leaves the terminal and logs to `<profile home>/logs/agent-<id>.log`), `{"id":ID}`. `--detached` (what `--detach` starts) is for mu's own use, and so is `mu --headless`, the local child that a launcher stands in for.
-- `mu agent list --json` prints one JSON line per live agent here, oldest first: `id` (string), `kind` (`"agent"`), `cwd` (string), `started` (unix seconds), `title` (string or null), `client` (`{"host":…,"since":…}` or null: who is attached), `waiting` (bool: a request waits for a client), `locked` (bool: sealed state not yet unlocked).
+- `mu agent list --json` prints one JSON line per live agent here, oldest first: `id` (string), `kind` (`"agent"`), `cwd` (string), `started` (unix seconds), `title` (string or null), `client` (`{"host":…,"since":…}` or null: who is attached), `waiting` (bool: a request waits for a client), `locked` (bool: sealed state not yet unlocked). Optional additions, which keep contract 1: `clients` (every connection, `{"host":…,"since":…,"observer":true}` for one that only watches; `client` stays the controller), and `running` (bool: a turn runs). A program ignores what it does not know.
 - `mu agent stop ID` ends a running agent here with SIGTERM, waits up to 15 s for it to go and exits 1 if it still runs. `mu agent cancel ID` cancels its current turn. `mu notify ID TEXT|-` leaves it a message (`-` reads the text from stdin). ID is a session id or a prefix of one.
 - `mu attach --stdio [ID] [--socket PATH]` is a raw pipe between its stdin and stdout and the agent's Unix socket. With no ID it finds the one agent running in the current directory; `--socket` names a socket instead. The socket is private (mode 0600 in a 0700 directory): whoever can run this can already read the agent's memory and `auth.json`.
 

@@ -178,6 +178,8 @@ impl SourceRow {
                 waiting: self.waiting,
                 locked: self.locked,
                 client: self.client,
+                clients: Vec::new(),
+                running: false,
             },
             parent: None,
             modified: None,
@@ -523,6 +525,8 @@ mod tests {
             waiting: false,
             locked: false,
             client: None,
+            clients: Vec::new(),
+            running: false,
         }
     }
 

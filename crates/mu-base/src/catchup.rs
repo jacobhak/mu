@@ -45,12 +45,39 @@ fn is_boundary(e: &AgentEvent) -> bool {
     matches!(e, AgentEvent::BlockEnd | AgentEvent::ToolEnd { .. })
 }
 
-/// A question or an approval that waits for an answer, as a one-line summary.
+/// What a request waits for. A pseudo-terminal is not one: it waits for a client's size, not a decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    Question,
+    Approval,
+    Review,
+    WebSetup,
+}
+
+impl Wait {
+    /// The word a notice uses for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Approval => "approval",
+            Self::Review => "review",
+            Self::WebSetup => "web setup",
+        }
+    }
+}
+
+/// A request that waits for an answer, as a one-line summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
     pub id: u64,
-    pub approval: bool,
+    pub kind: Wait,
     pub summary: String,
+}
+
+/// A request as the lines a client that attaches now is sent, and whether it is a terminal.
+struct Request {
+    line: String,
+    pty: bool,
 }
 
 #[derive(Default)]
@@ -63,8 +90,8 @@ pub struct Catchup {
     /// `Some(leaf)` while a turn runs: the session entry it began after.
     base: Option<Option<String>>,
     last: BTreeMap<State, String>,
-    /// Requests waiting for an answer, by id, as the lines to send again.
-    requests: BTreeMap<u64, String>,
+    /// Requests waiting for an answer, by id.
+    requests: BTreeMap<u64, Request>,
     waiting: BTreeMap<u64, Waiting>,
 }
 
@@ -80,10 +107,12 @@ impl Catchup {
         let mark = if let AgentEvent::TurnMark { leaf } = &ev { Some(leaf.clone()) } else { None };
         let ends = matches!(ev, AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed);
         let waits = match &ev {
-            AgentEvent::Approve { request, .. } => Some((true, request.title.clone())),
+            AgentEvent::Approve { request, .. } => Some((Wait::Approval, request.title.clone())),
             AgentEvent::Ask { questions, .. } => {
-                Some((false, questions.first().map(|q| q.question.clone()).unwrap_or_default()))
+                Some((Wait::Question, questions.first().map(|q| q.question.clone()).unwrap_or_default()))
             }
+            AgentEvent::Review { request, .. } => Some((Wait::Review, request.title.clone())),
+            AgentEvent::WebSetup { .. } => Some((Wait::WebSetup, String::new())),
             _ => None,
         };
         let wire = self.adapter.event(ev);
@@ -92,15 +121,15 @@ impl Catchup {
             | WireEvent::Approve { id, .. }
             | WireEvent::WebSetup { id }
             | WireEvent::Review { id, .. }
-            | WireEvent::PtyOpen { id, .. } => Some(*id),
+            | WireEvent::PtyOpen { id, .. } => Some((*id, matches!(wire, WireEvent::PtyOpen { .. }))),
             _ => None,
         };
         let line = event_line(wire);
         match request {
-            Some(id) => {
-                self.requests.insert(id, line.clone());
-                if let Some((approval, summary)) = waits {
-                    self.waiting.insert(id, Waiting { id, approval, summary });
+            Some((id, pty)) => {
+                self.requests.insert(id, Request { line: line.clone(), pty });
+                if let Some((kind, summary)) = waits {
+                    self.waiting.insert(id, Waiting { id, kind, summary });
                 }
             }
             None => {
@@ -144,14 +173,18 @@ impl Catchup {
         self.command_from(c, "").0
     }
 
-    /// `command` for a command sent by the client on `host`. When it answers a question or an approval
-    /// that was waiting, the second value is the line that tells every client (and goes in the turn log,
-    /// so a client that attaches later sees it too).
+    /// `command` for a command sent by the client on `host`. When it answers a request that was waiting, the
+    /// second value is the line that tells every client (and goes in the turn log, so a client that attaches
+    /// later sees it too).
     pub fn command_from(&mut self, c: WireCommand, host: &str) -> (Option<Command>, Option<String>) {
         let said = match &c {
             WireCommand::Answer { id, answers } => self.waiting.get(id).map(|w| (w.clone(), answers_line(answers))),
             WireCommand::Approval { id, decision } => {
                 self.waiting.get(id).map(|w| (w.clone(), decision_line(decision)))
+            }
+            WireCommand::Decided { id, choice } => self.waiting.get(id).map(|w| (w.clone(), choice.id.clone())),
+            WireCommand::WebSetupDone { id, ready } => {
+                self.waiting.get(id).map(|w| (w.clone(), if *ready { "ready" } else { "not ready" }.to_string()))
             }
             _ => None,
         };
@@ -160,7 +193,7 @@ impl Catchup {
         let line = said.filter(|(w, _)| !self.adapter.is_parked(w.id)).map(|(w, answer)| {
             let line = event_line(WireEvent::Answered {
                 id: w.id,
-                approval: w.approval,
+                approval: w.kind == Wait::Approval,
                 summary: w.summary,
                 host: host.to_string(),
                 answer,
@@ -179,7 +212,7 @@ impl Catchup {
         self.waiting.retain(|id, _| adapter.is_parked(*id));
     }
 
-    /// The questions and approvals that wait for an answer, oldest first.
+    /// The questions, approvals, reviews and web setups that wait for an answer, oldest first.
     pub fn waiting(&self) -> Vec<Waiting> {
         self.waiting.values().cloned().collect()
     }
@@ -193,14 +226,21 @@ impl Catchup {
     /// The lines that bring a newly attached client level, after `history` (the stored conversation up to
     /// `turn_base`, as lines).
     pub fn catch_up(&self, history: Vec<String>) -> Vec<String> {
+        self.catch_up_as(history, false)
+    }
+
+    /// `catch_up` for a client that `observer`s (it only watches): a terminal waits for the controller, so it
+    /// is not sent to one.
+    pub fn catch_up_as(&self, history: Vec<String>, observer: bool) -> Vec<String> {
         let mut out = history;
         if self.cut {
             out.push(event_line(WireEvent::Event(AgentEvent::Notice(TRUNCATED.into()))));
         }
         out.extend(self.turn.iter().map(|(_, l)| l.clone()));
         out.extend(self.last.values().cloned());
-        out.push(event_line(WireEvent::Pending { ids: self.requests.keys().copied().collect() }));
-        out.extend(self.requests.values().cloned());
+        let shown: Vec<(&u64, &Request)> = self.requests.iter().filter(|(_, r)| !(observer && r.pty)).collect();
+        out.push(event_line(WireEvent::Pending { ids: shown.iter().map(|(id, _)| **id).collect() }));
+        out.extend(shown.iter().map(|(_, r)| r.line.clone()));
         out.push(event_line(WireEvent::CaughtUp));
         out
     }
@@ -222,6 +262,39 @@ mod tests {
 
     fn text(t: &str) -> AgentEvent {
         AgentEvent::Text(t.into())
+    }
+
+    #[test]
+    fn a_review_and_a_web_setup_wait_like_a_question_but_a_terminal_does_not() {
+        let mut c = Catchup::new();
+        let (reply, _rx) = oneshot::channel();
+        c.event(AgentEvent::WebSetup { reply });
+        let (reply, _rx) = oneshot::channel();
+        let request = crate::events::ReviewRequest {
+            header: "Plan review".into(),
+            title: "The plan".into(),
+            uri: None,
+            file: None,
+            content: String::new(),
+            note: None,
+            actions: vec![],
+            default: 0,
+            models: false,
+            cancel_turn: false,
+            cancel_notice: String::new(),
+        };
+        c.event(AgentEvent::Review { request, reply });
+        let (input, _keys) = tokio::sync::mpsc::unbounded_channel();
+        let (reply, _rx) = oneshot::channel();
+        c.event(AgentEvent::PtyOpen { id: "call".into(), input, reply });
+        let kinds: Vec<Wait> = c.waiting().into_iter().map(|w| w.kind).collect();
+        assert_eq!(kinds, [Wait::WebSetup, Wait::Review]);
+        assert_eq!(c.waiting()[1].summary, "The plan");
+        assert_eq!(
+            c.catch_up_as(Vec::new(), true).len(),
+            c.catch_up(Vec::new()).len() - 1,
+            "a terminal is not sent to an observer"
+        );
     }
 
     fn start(c: &mut Catchup, leaf: &str) {
@@ -254,6 +327,7 @@ mod tests {
                     Incoming::CaughtUp => "caught-up".into(),
                     Incoming::Skip => "skip".into(),
                     Incoming::Detached(r) => format!("detached:{r}"),
+                    Incoming::Demoted(by) => format!("demoted:{}", by.host),
                 }
             })
             .filter(|l| l != "skip")

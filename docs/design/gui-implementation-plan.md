@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: steps 1 (the bridge) and 2 (busy and unlock, for the app; the TUI part is deferred, see the note under step 2) done. Phase 3 steps 1–9 are done for the single-session app: built, and checked headless (`scripts/gui-checks.sh`, the scenes, the tests). The manual checks on the Mac (Phase 3 "manual" list) are not run yet, and nothing has been seen on a screen. Phase 4 steps 1–6 are built and wired into the shell (headless checks only; see the notes at the end of Phase 4 for the gaps). Next: Phase 5 (agent side and wire), then Phase 6 onward.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: steps 1 (the bridge) and 2 (busy and unlock, for the app; the TUI part is deferred, see the note under step 2) done. Phase 3 steps 1–9 are done for the single-session app: built, and checked headless (`scripts/gui-checks.sh`, the scenes, the tests). The manual checks on the Mac (Phase 3 "manual" list) are not run yet, and nothing has been seen on a screen. Phase 4 steps 1–6 are built and wired into the shell (headless checks only; see the notes at the end of Phase 4 for the gaps). Phase 5 step 3 (`[notify]`) is done (see its note). Phase 5 steps 1, 2 and 4–6 (roles, attending, the owner record, `idle_stop`, hosted sessions; WIRE 19) are built and checked headless (`scripts/ci-checks.sh`, `scripts/gui-checks.sh`); step 7's `docs/config.md` part is not written yet. Then Phase 6 onward.
 
 ## Context
 
@@ -374,25 +374,41 @@ Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/re
      - an observer starting a prompt or steer is asked in the dock, "Take control from <host>?" (Cancel / Take Control). On yes, reconnect with `take`.
    - **TUI:** joins `Control`, `attend: true`. On `Demoted` it stays attached as an observer, its composer placeholder says another connection controls, and the same take question appears in the TUI. **[TUI change]**
    - Tests in `tests/agent.rs`: two clients (observe and control), take/demote, first-answer-wins, observer `Dropped` ignored.
+   - **As built** (wire 19):
+     - `Conn` per connection in `serve.rs`. `join` demotes the controller on `take` (and on a same-client reconnect) with `WireEvent::Demoted{host, since}`; an observer is never refused. The agent sends `AgentEvent::Role{control, controller}` after the greeting, and mu-front's `session()` keeps the connection's role and the controller's host.
+     - An observer's prompt, steer or follow-up asks `Take control from <host>?` (Cancel, Take Control) through the UI's `Ask` (`attach::ask_pick`); on yes `session()` returns `End::Take`, and `drive` reconnects as controller with `take` (no question when nobody controls) and sends that command. Other commands from an observer get a notice.
+     - Deviations: `Decided` (a plan review) acts from the controller only, as the plan lists it; `WebSetupDone` is an answer, so any connection may send it. Pushed values go to the connections with a host call in flight, else to the controller. Tunnels are the controller's. A `PtyOpen` is not sent to an observer, and a catch-up lists no pending terminal for one.
+     - The TUI's composer shows `another connection controls this session` while `AgentView.observing` is set.
+     - The app joins as Control when it starts or takes an agent (`Session::start_as`), else Observe. Its take question is a request dialog, not the dock tile: the dock placement is not built.
 2. **Attending and notify.**
    - `serve.rs::attend`: `waiting` and `notify_command` run when no connection has `attend: true`.
    - `catchup.rs`: Review and WebSetup count as waiting, as Approve and Ask do. PtyOpen does not.
    - `notify_command` fires for the events whose `[notify]` switch is on.
+   - **As built:** `Catchup`'s `Waiting` carries a `Wait {Question, Approval, Review, WebSetup}` (it replaces `approval: bool`). Only questions and approvals time out (`approval_timeout`); a review or a web setup waits as long as it takes. `notify_command` runs only while no connection attends, for `request` (waiting), `turn_end`, `turn_failed`, `job_done` (`Woken{jobs}`) and `locked`.
+     - Deviation: `[notify] locked` defaults to off (step 3), so an agent locked on start no longer runs `notify_command` unless `locked = true`. The SSH-unlock tests in `tests/agent.rs` and `plugins/remote/tests/attach.rs` now set it. The owner should say whether the default is right.
 3. **`[notify]` config.**
    - `crates/mu-base/src/config/mu.rs`: `MuNotify { request: bool = true, turn_end: bool = true, turn_failed: bool = false, job_done: bool = false, locked: bool = false }`.
    - `[bell]` maps `attention` to `request` and `turn_end` to `turn_end` when `[notify]` is absent. `[notify]` wins when both are set.
    - The policy lives in `crates/mu-front/src/bell.rs`. `WokenBell` grows `job_done` and `turn_failed` events: `Effect::Attention` becomes `Effect::Notify(NotifyKind)`, with `NotifyKind { Request, TurnEnd, TurnFailed, JobDone, Locked }`.
    - The TUI rings for every kind; the app posts OS notifications (Phase 6).
+   - **As built:**
+     - `NotifyKind` and `MuNotify` live in mu-base (`config/mu.rs`), so `MuNotify::wants` can serve the server too. `MuConfig.notify` is resolved by `load_mu` (`notify_switches`): `[notify]` when it is set (then `[bell]` is ignored, with a warning), else `MuNotify::from_bell`.
+     - A failed turn is `TurnFailed` only when its switch is on; otherwise it rings as a turn end, so the defaults are unchanged. A failure counts as a turn end for the woken rule: a turn mu started itself does not notify when it ends, failed or not (an assumption; the owner may want failures from woken turns).
+     - `job_done` fires when a finished job is first seen (`AgentView` `Jobs`), once per job, and never while catching up. `locked` has a policy (`bell::gate`) and no producer: no event says an agent is locked, so its trigger is wired in Phase 6.
+     - `bell::gate` is the one switch check: the reducer emits `Effect::Notify(kind)` only for a kind whose switch is on and not while catching up. The TUI rings for every `Notify`, and mu-gui ignores it until Phase 6.
 4. **Owner record.**
    - `crates/mu-session/src/session/owner.rs`: optional `clients: Vec<ClientInfo>` (keep `client` as the controller), and `running: bool`, set on `TurnStart`/`TurnEnd`.
    - `mu agent list --json` emits both.
    - `docs/remote-contracts.md` contract B lists them as optional additions (no contract bump).
+   - **As built:** `Attention` and `LiveSession` carry `clients` and `running` (serde defaults); `ClientInfo` gains `observer` (omitted when false). `mu agent list --json` rows gain `clients` and `running`.
 5. **`[agent] idle_stop`.** `MuAgent.idle_stop: Option<String>`, parsed with `mu_base::config::retry::parse_duration`. In `serve.rs::run`'s `select!` deadline (the `next_expiry` pattern), send `Command::Exit` when no turn runs (`Catchup::turn_base().is_none()`), nothing is parked (`Catchup::parked()` is empty) and `conns` is empty for that long.
+   - **As built:** `MuAgent.idle_stop` (one field in `config/mu.rs`), read in `Server::new`; an unparseable value is warned about on stderr and the agent does not stop. `Server::idle` keeps the clock after each loop turn, and the select arm sends `Command::Exit`. A TUI-hosted session never idle-stops.
 6. **TUI-hosted sessions listen.**
    - Move `serve::socket_path` and `Server::bind` (`src/run/serve.rs:140-177` on main) into `crates/mu-session/src/session/listen.rs`.
    - The TUI host path (`src/run/mod.rs`, `Armed::Tui`) tees agent events into a serve loop that accepts `observe` connections on `<profile home>/run/<id>.sock` (0600 in a 0700 dir). The owner record kind stays `tui`.
    - `src/cli/attach.rs` accepts `kind == "tui"` sockets for observers.
    - A TUI-hosted session refuses `control` with `Busy`, so the TUI stays controller.
+   - **As built:** `listen.rs` holds `socket_path` and `bind` (the caller removes the socket it replaces). `serve::observe` is the hosted loop, fed by `serve::tee`, which gives the TUI each event and a copy of the non-request ones (`serve::copy`, a JSON round trip). Observers see the transcript and the answers, not the dialogs (those stay with the terminal). `cli/attach.rs` finds a `tui` session by directory too. The socket goes when the event stream ends; a TUI that is killed leaves a stale socket until the next bind of that id.
 7. **Docs:**
    - `docs/remote.md`: roles, take, attending, hosted sockets, idle stop.
    - `docs/remote-contracts.md`: the wire row and contract B fields.

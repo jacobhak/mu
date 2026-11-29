@@ -323,7 +323,8 @@ impl SessionView {
     /// What the reducer left for the window: the requests, the images, the working directory.
     fn apply(&mut self, effect: Effect, window: &mut Window, cx: &mut Context<Self>) {
         match effect {
-            Effect::Attention | Effect::JobsChanged | Effect::JobOutput(_) => {}
+            // OS notifications are Phase 6: a notice's kind is not shown yet.
+            Effect::Notify(_) | Effect::JobsChanged | Effect::JobOutput(_) => {}
             Effect::Restarted => self.cursor = None,
             Effect::ImageBytes { block, index, blob } => {
                 let Some(host) = self.host.clone() else { return };
