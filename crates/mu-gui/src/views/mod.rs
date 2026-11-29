@@ -11,11 +11,21 @@ use gpui::{AnyElement, Div, Hsla, Svg, div, px, svg};
 pub mod composer;
 pub mod diff;
 pub mod dock;
+pub mod document;
+pub mod files;
+pub mod floating;
+pub mod jobs;
 pub mod markdown;
+pub mod memory;
+pub mod output;
+pub mod palette;
+pub mod plan;
 pub mod pty;
 pub mod request;
+pub mod review;
 pub mod roles;
 pub mod session;
+pub mod subagent;
 pub mod transcript;
 
 /// What every view is given besides its own state.

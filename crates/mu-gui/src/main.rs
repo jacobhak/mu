@@ -5,14 +5,18 @@
 mod app;
 mod assets;
 mod bridge;
+mod child;
 mod cursor;
 mod keys;
 mod launch;
+mod layouts;
 mod menus;
+mod palette;
 mod quit;
 #[cfg(feature = "shots")]
 mod scenes;
 mod session;
+mod shell;
 #[cfg(feature = "shots")]
 mod shots;
 mod theme;

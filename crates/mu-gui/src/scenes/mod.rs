@@ -8,9 +8,13 @@
 pub mod composer;
 pub mod dock;
 pub mod fixtures;
+pub mod floating;
 pub mod markdown;
+pub mod palette;
 pub mod session;
+pub mod shell;
 pub mod transcript;
+pub mod views;
 
 use crate::theme::Theme;
 use gpui::{AnyElement, App, Window};
@@ -36,5 +40,9 @@ pub fn all() -> Vec<Scene> {
     all.extend(dock::scenes());
     all.extend(composer::scenes());
     all.extend(session::scenes());
+    all.extend(shell::scenes());
+    all.extend(palette::scenes());
+    all.extend(views::scenes());
+    all.extend(floating::scenes());
     all
 }
