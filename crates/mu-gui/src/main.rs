@@ -3,6 +3,7 @@
 //! Japanese IME composition, `ctrl-a` bound through an action, Shift+Enter inserting a newline.
 #![allow(dead_code)]
 
+mod keys;
 mod theme;
 
 use gpui::prelude::*;
@@ -34,6 +35,8 @@ impl Render for Spike {
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
         gpui_component::init(cx);
+        // Start-up shows these warnings as an alert (Phase 3); the spike has no UI for them.
+        let _warnings = keys::install(cx, &mu_base::config::MuKeys::default());
         let bounds = Bounds::centered(None, size(px(640.), px(360.)), cx);
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
         let _ = cx.open_window(options, |window, cx| {

@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui-component = "=0.11.0"
+mu-base.workspace = true
+mu-front.workspace = true
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 
 # macOS needs both features (the sketch's finding, still true for gpui-pre):

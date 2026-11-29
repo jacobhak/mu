@@ -6498,6 +6498,8 @@ dependencies = [
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
+ "mu-base",
+ "mu-front",
 ]
 
 [[package]]

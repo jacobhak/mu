@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: step 3 done, steps 1 and 2 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Next: Phase 2 step 4.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Next: Phase 3 step 1 (the bridge).
 
 ## Context
 
@@ -249,6 +249,10 @@ Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/re
    - at start-up, turn every `Bind` (with `[keys.<ctx>]` overrides from `Keymap::build(&cfg.keys)`) into `gpui::KeyBinding`s, with the context names `app`, `chat`, `editor`, `jobs`, `reply`, `review`, `select`, `window`, `palette`;
    - one generated GPUI action per `(ctx, name)`;
    - show config warnings as an alert at start-up.
+   - **As built:** `keys::install` binds everything and returns the warnings; showing them as an alert waits for the window (Phase 3).
+     - One action type, `keys::Run { ctx, name }`, serves every bind (a data-carrying GPUI action with `no_json`), so a `[keys]` rebinding needs no new type.
+     - `keys::plan` is the pure part: each sequence of each bind in the app's nine contexts, in GPUI's syntax (a capital is `shift-` plus the letter; `cmd+alt+up` is `alt-cmd-up`). Tests pin that every default round-trips through GPUI's own parser back to the same chords.
+     - `key_of` reads the typed character for Shift with a symbol and nothing else held, so Shift+/ is `?`.
 
 ### Phase 3: one session, end to end
 
