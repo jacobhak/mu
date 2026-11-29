@@ -13,7 +13,7 @@
 use crate::host::remote::RemoteHost;
 use crate::host::{HostInfo, Tunnel, TunnelIn};
 use crate::unlock::{self, Calls, Terminal};
-use mu_base::events::{AgentEvent, Answer, AskQuestion, Command};
+use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, Command};
 use mu_base::wire::{AgentLine, ClientAdapter, ClientLine, Incoming, WIRE, WireCommand, to_line};
 use mu_common::rpc::{Framed, Line};
 use std::cell::{Cell, RefCell};
@@ -230,6 +230,9 @@ pub enum End {
 }
 
 pub struct Wires {
+    /// Where a reconnect's unlock asks for a passphrase: a UI that can ask (`UiTerminal`). `None` for one
+    /// that cannot, which is then only told.
+    pub secrets: Option<UnboundedSender<SecretAsk>>,
     pub host: Rc<RemoteHost>,
     pub adapter: ClientAdapter,
     pub replies: UnboundedReceiver<WireCommand>,
@@ -353,6 +356,108 @@ impl Terminal for NoticeTerminal {
     }
 }
 
+/// A passphrase the UI is asked for, as the unlock flow asks it: the answer goes back on `reply`, `None`
+/// for none. The UI shows the field without echo.
+pub struct SecretAsk {
+    pub prompt: String,
+    pub reply: tokio::sync::oneshot::Sender<Option<Zeroizing<String>>>,
+}
+
+/// A terminal that is the UI: what is said is a notice, a yes/no question an `AgentEvent::Ask` (the UI
+/// shows it as any request) and a passphrase a `SecretAsk`. When the UI is gone every question is declined.
+pub struct UiTerminal {
+    pub notices: UnboundedSender<String>,
+    pub events: UnboundedSender<AgentEvent>,
+    pub secrets: UnboundedSender<SecretAsk>,
+}
+
+impl Terminal for UiTerminal {
+    fn interactive(&self) -> bool {
+        true
+    }
+
+    fn say(&mut self, text: &str) {
+        let _ = self.notices.send(text.to_string());
+    }
+
+    async fn confirm(&mut self, question: &str) -> bool {
+        // The unlock flow's text ends in the terminal's `[y/N]`: the dialog has Yes and No.
+        let question = question.trim_end().trim_end_matches("[y/N]").trim_end();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let option = |label: &str| AskOption { label: label.into(), description: None, preview: None, kind: None };
+        let question = AskQuestion {
+            question: question.into(),
+            context: None,
+            header: None,
+            options: vec![option("Yes"), option("No")],
+            multi: false,
+            recommended: Some(1),
+            confirm: true,
+            skippable: false,
+        };
+        if self.events.send(AgentEvent::Ask { questions: vec![question], reply }).is_err() {
+            return false;
+        }
+        picked(answer.await, "Yes")
+    }
+
+    async fn secret(&mut self, prompt: &str) -> Option<Zeroizing<String>> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.secrets.send(SecretAsk { prompt: prompt.into(), reply }).ok()?;
+        answer.await.ok().flatten()
+    }
+}
+
+/// Whether the answer to a one-question `Ask` picked `label`.
+fn picked(answer: Result<Option<Vec<Answer>>, tokio::sync::oneshot::error::RecvError>, label: &str) -> bool {
+    matches!(
+        answer,
+        Ok(Some(answers)) if matches!(
+            answers.first(),
+            Some(Answer::Options(p) | Answer::Noted { picks: p, .. }) if p.first().is_some_and(|l| l == label)
+        )
+    )
+}
+
+/// What `open` made of the first connection.
+pub enum Opened {
+    Ready(Box<Conn>, HostInfo),
+    /// The user chose to leave rather than take the session over.
+    Declined,
+    Failed(String),
+}
+
+/// The first connection, as a UI that is up already makes it: a `Busy` agent is asked about in the
+/// take-over dialog (an `AgentEvent::Ask` on `events`), as a reconnect's is, and a locked or unset state
+/// is settled through `UiTerminal`. `commands` is read while the take-over question waits.
+pub async fn open(
+    link: &Link,
+    who: &Who,
+    notices: &UnboundedSender<String>,
+    events: &UnboundedSender<AgentEvent>,
+    secrets: &UnboundedSender<SecretAsk>,
+    commands: &mut UnboundedReceiver<Command>,
+) -> Opened {
+    let mut join = Join { reconnect: false, take: false };
+    loop {
+        match connect(link, notices, who, join).await {
+            Ok((mut conn, info)) => {
+                let mut term =
+                    UiTerminal { notices: notices.clone(), events: events.clone(), secrets: secrets.clone() };
+                settle_state(&mut conn, link, &mut term).await;
+                return Opened::Ready(Box::new(conn), info);
+            }
+            Err(Refused::Failed(e)) => return Opened::Failed(e),
+            Err(Refused::Busy { host, since }) => {
+                if !ask_take_over(events, commands, &host, since).await {
+                    return Opened::Declined;
+                }
+                join.take = true;
+            }
+        }
+    }
+}
+
 /// Unlocks the agent's state, or sets it up, as far as `term` can ask. The agent stays as it is when that
 /// cannot be done: the user was told why, and a turn that needs a credential then fails as locked.
 pub async fn settle_state(conn: &mut Conn, link: &Link, term: &mut impl Terminal) {
@@ -363,10 +468,14 @@ const TAKE_IT: &str = "Take it over";
 
 /// Asks in the UI whether to take the session from the client that has it. `false` when the user
 /// quits, or the UI is gone.
-pub async fn ask_take_over(w: &mut Wires, host: &str, since: i64) -> bool {
+pub async fn ask_take_over(
+    events: &UnboundedSender<AgentEvent>,
+    commands: &mut UnboundedReceiver<Command>,
+    host: &str,
+    since: i64,
+) -> bool {
     let (reply, mut answer) = tokio::sync::oneshot::channel();
-    let option =
-        |label: &str| mu_base::events::AskOption { label: label.into(), description: None, preview: None, kind: None };
+    let option = |label: &str| AskOption { label: label.into(), description: None, preview: None, kind: None };
     let question = AskQuestion {
         question: format!("{host} has this session since {}: take it over, or quit?", since_text(since)),
         context: None,
@@ -377,24 +486,16 @@ pub async fn ask_take_over(w: &mut Wires, host: &str, since: i64) -> bool {
         confirm: true,
         skippable: false,
     };
-    if w.events.send(AgentEvent::Ask { questions: vec![question], reply }).is_err() {
+    if events.send(AgentEvent::Ask { questions: vec![question], reply }).is_err() {
         return false;
     }
     loop {
         tokio::select! {
-            a = &mut answer => {
-                return match a {
-                    Ok(Some(answers)) => matches!(
-                        answers.first(),
-                        Some(Answer::Options(p) | Answer::Noted { picks: p, .. }) if p.first().is_some_and(|l| l == TAKE_IT)
-                    ),
-                    _ => false,
-                };
-            }
-            c = w.commands.recv() => match c {
+            a = &mut answer => return picked(a, TAKE_IT),
+            c = commands.recv() => match c {
                 None | Some(Command::Exit) => return false,
                 Some(_) => {
-                    let _ = w.events.send(AgentEvent::Notice("answer the question above first".into()));
+                    let _ = events.send(AgentEvent::Notice("answer the question above first".into()));
                 }
             },
         }
@@ -435,13 +536,23 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                 }
                 match connect(&link, &notices, &who, Join { reconnect: true, take }).await {
                     Ok((mut c, _)) => {
-                        settle_state(&mut c, &link, &mut NoticeTerminal(notices.clone())).await;
+                        match &w.secrets {
+                            Some(secrets) => {
+                                let mut term = UiTerminal {
+                                    notices: notices.clone(),
+                                    events: w.events.clone(),
+                                    secrets: secrets.clone(),
+                                };
+                                settle_state(&mut c, &link, &mut term).await;
+                            }
+                            None => settle_state(&mut c, &link, &mut NoticeTerminal(notices.clone())).await,
+                        }
                         pause = FIRST_PAUSE;
                         take = false;
                         break c;
                     }
                     Err(Refused::Busy { host, since }) => {
-                        if !ask_take_over(&mut w, &host, since).await {
+                        if !ask_take_over(&w.events, &mut w.commands, &host, since).await {
                             let _ = w.events.send(AgentEvent::Exit);
                             return;
                         }
@@ -610,7 +721,14 @@ mod tests {
         let (replies_tx, replies) = unbounded_channel();
         let (commands_tx, commands) = unbounded_channel();
         let (events, events_rx) = unbounded_channel();
-        let wires = Wires { host: host.clone(), adapter: ClientAdapter::new(replies_tx), replies, commands, events };
+        let wires = Wires {
+            secrets: None,
+            host: host.clone(),
+            adapter: ClientAdapter::new(replies_tx),
+            replies,
+            commands,
+            events,
+        };
         (conn, wires, Rig { lines: lines_tx, sent, events: events_rx, commands: commands_tx, host })
     }
 
@@ -929,6 +1047,46 @@ mod tests {
                 [(true, false), (true, true)],
                 "the first reconnect leaves the session, the second takes it"
             );
+        });
+    }
+
+    #[test]
+    fn the_ui_terminal_says_by_notice_asks_by_event_and_wants_secrets_by_request() {
+        local(async {
+            let (notices, mut said) = unbounded_channel();
+            let (events, mut ev) = unbounded_channel();
+            let (secrets, mut wanted) = unbounded_channel();
+            let mut term = UiTerminal { notices, events, secrets };
+            assert!(term.interactive());
+            term.say("hello");
+            assert_eq!(said.recv().await.as_deref(), Some("hello"));
+
+            let asked = tokio::task::spawn_local(async move {
+                let yes = term.confirm("Encrypt it? [y/N] ").await;
+                (yes, term.secret("passphrase: ").await)
+            });
+            let Some(AgentEvent::Ask { questions, reply }) = ev.recv().await else { panic!("no question") };
+            assert_eq!((questions[0].question.as_str(), questions[0].confirm), ("Encrypt it?", true));
+            reply.send(Some(vec![Answer::Options(vec!["Yes".into()])])).unwrap();
+            let want = wanted.recv().await.unwrap();
+            assert_eq!(want.prompt, "passphrase: ");
+            want.reply.send(Some(Zeroizing::new("hunter2".into()))).unwrap();
+            let (yes, secret) = asked.await.unwrap();
+            assert!(yes);
+            assert_eq!(secret.as_deref().map(String::as_str), Some("hunter2"));
+        });
+    }
+
+    #[test]
+    fn a_question_nobody_answers_is_declined() {
+        local(async {
+            let (notices, _said) = unbounded_channel();
+            let (events, ev) = unbounded_channel();
+            let (secrets, wanted) = unbounded_channel();
+            let mut term = UiTerminal { notices, events, secrets };
+            drop((ev, wanted));
+            assert!(!term.confirm("Go on?").await);
+            assert!(term.secret("passphrase: ").await.is_none());
         });
     }
 

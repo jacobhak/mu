@@ -147,7 +147,14 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
         let (cmd_tx, commands) = unbounded_channel();
         let (events, ev_rx) = unbounded_channel();
         let (replies_tx, replies) = unbounded_channel();
-        let wires = Wires { host: host.clone(), adapter: ClientAdapter::new(replies_tx), replies, commands, events };
+        let wires = Wires {
+            secrets: None,
+            host: host.clone(),
+            adapter: ClientAdapter::new(replies_tx),
+            replies,
+            commands,
+            events,
+        };
         tokio::task::spawn_local(drive(link, who, first, wires, notice_tx));
         let host: Rc<dyn Host> = host;
         Ok(mu_tui::app::run(mu_tui::app::AppInit {

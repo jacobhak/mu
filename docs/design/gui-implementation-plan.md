@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: step 1 (the bridge) done. Next: Phase 3 step 2 (busy and unlock in the UI).
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: steps 1 (the bridge) and 2 (busy and unlock, for the app; the TUI part is deferred, see the note under step 2) done. Next: Phase 3 step 3.
 
 ## Context
 
@@ -280,6 +280,12 @@ Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/re
      The TUI answers `secret` with its masked composer; the app answers with a passphrase field in the dock (no echo, wireframes §7c).
    - Delete `src/run/attach.rs::{ask_key, read_key, PlainTerminal}` and their pre-UI calls. **[TUI change]:** the take-over question and passphrase prompt appear inside the TUI.
    - Update `tests/agent.rs`'s busy-by-hand and unlock tests.
+   - **As built** (for the app; the TUI is unchanged):
+     - `mu_front::attach::open(link, who, notices, events, secrets, commands)` is the first connect for a UI that is up already: a `Busy` agent is asked about by the same `ask_take_over` a reconnect uses (now taking the event sender and command receiver instead of `Wires`), then `settle_state` runs through `UiTerminal`. It returns `Opened::{Ready(conn, info), Declined, Failed}`. The bridge runs it before it builds `RemoteHost`, forwarding events, secrets and notices to the app meanwhile; `Ended::Busy` is gone.
+     - `UiTerminal { notices, events, secrets }` (mu-front): `say` is a notice, `confirm` an `AgentEvent::Ask` with Yes/No (the terminal's `[y/N]` is cut off the text), `secret` a `SecretAsk { prompt, reply }`, which the bridge hands out as `SessionOut::Secret`. It is a separate channel, not a new `AgentEvent`, so the wire enum and its adapters are untouched. A question nobody answers is declined.
+     - `Wires.secrets: Option<UnboundedSender<SecretAsk>>`: `drive` settles a reconnect through `UiTerminal` when it is `Some` (the bridge), and through `NoticeTerminal` when `None` (the TUI).
+     - **Deferred, the TUI part:** `src/run/attach.rs::{ask_key, read_key, PlainTerminal}` stay, and so do `tests/agent.rs`'s busy-by-hand and unlock tests. Moving the TUI's first connect into `drive` means the TUI must start before it is connected, and `App` reads `host.info()` (home, cwd, profile) while it is built and asks the host for start-up facts at once. That start-up reordering is its own change with its own risk to the TUI; it is not needed for the app. Do it when the owner wants the TUI to ask in-UI.
+     - The bridge's push channel is drained before `Ended`, so a value pushed just before an exit is not lost.
 3. **Starting and choosing a session.**
    - Without an agent list, the first window opens one session tile running a new agent: `mu agent --detach` in the app's cwd (`$HOME` when launched from the Dock). Use the `mu` binary next to `mu-gui`, or on `PATH`.
    - Parse `{"id":ID}` and attach through `Link::new(format!("{mu} attach --stdio {ID}"), None)`.

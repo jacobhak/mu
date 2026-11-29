@@ -41,9 +41,29 @@ fn write(dir: &Path, name: &str, text: String) {
 /// A link to a script: it answers the hello, settles the state (an agent without the call), then runs
 /// `rest` with the files of `dir` at hand.
 fn script(dir: &Path, rest: &str) -> Link {
+    let settle = reply(SETTLE_ID, Err("no such call".into()));
+    script_settling(dir, settle, None, rest)
+}
+
+/// `script`, with the reply to the state status call and the client's state key.
+fn script_settling(dir: &Path, settle: AgentLine, key: Option<&Path>, rest: &str) -> Link {
+    write(dir, "hello", line(&hello()));
+    write(dir, "settle", line(&settle));
+    let body = format!("cd '{}'; read _h; cat hello; read _s; cat settle; {rest}", dir.display());
+    Link::new(body, key.map(Path::to_path_buf))
+}
+
+/// A link whose first run is answered `Busy` (and the hello it got kept in `first`), and whose later runs
+/// are `script`s (the hello of the second kept in `second`).
+fn busy_first(dir: &Path, rest: &str) -> Link {
+    write(dir, "busy", line(&AgentLine::Busy { host: "laptop".into(), since: 7 }));
     write(dir, "hello", line(&hello()));
     write(dir, "settle", line(&reply(SETTLE_ID, Err("no such call".into()))));
-    let body = format!("cd '{}'; read _h; cat hello; read _s; cat settle; {rest}", dir.display());
+    let body = format!(
+        "cd '{}'; read h; if [ -e taken ]; then echo \"$h\" > second; cat hello; read _s; cat settle; {rest}; \
+         else echo \"$h\" > first; touch taken; cat busy; fi",
+        dir.display()
+    );
     Link::new(body, None)
 }
 
@@ -74,16 +94,80 @@ fn exited(m: SessionOut) -> Option<()> {
 }
 
 #[test]
-fn a_busy_agent_ends_the_session_with_who_has_it() {
+fn a_busy_agent_is_asked_about_and_taken_over_when_the_user_says_so() {
     block(async {
         let dir = mu_testutil::tmp();
-        write(dir.path(), "busy", line(&AgentLine::Busy { host: "laptop".into(), since: 7 }));
-        let mut session =
-            Session::start(Link::new(format!("read _h; cat '{}/busy'", dir.path().display()), None)).unwrap();
-        assert!(
-            matches!(next(&mut session).await, SessionOut::Ended(Ended::Busy { host, since: 7 }) if host == "laptop")
-        );
+        let d = dir.path();
+        let mut session = Session::start(busy_first(d, "cat /dev/null")).unwrap();
+        let reply = until(&mut session, |m| match m {
+            SessionOut::Event(AgentEvent::Ask { questions, reply }) => {
+                assert!(
+                    questions[0].question.starts_with("laptop has this session since"),
+                    "{}",
+                    questions[0].question
+                );
+                Some(reply)
+            }
+            _ => None,
+        })
+        .await;
+        reply.send(Some(vec![Answer::Options(vec!["Take it over".into()])])).unwrap();
+        until(&mut session, connected).await;
+        let (first, second) = (read(d, "first"), read(d, "second"));
+        assert!(first.contains("\"take\":false"), "{first}");
+        assert!(second.contains("\"take\":true"), "{second}");
     });
+}
+
+#[test]
+fn a_busy_agent_is_left_alone_when_the_user_quits() {
+    block(async {
+        let dir = mu_testutil::tmp();
+        let mut session = Session::start(busy_first(dir.path(), "cat /dev/null")).unwrap();
+        let reply = until(&mut session, |m| match m {
+            SessionOut::Event(AgentEvent::Ask { reply, .. }) => Some(reply),
+            _ => None,
+        })
+        .await;
+        reply.send(Some(vec![Answer::Options(vec!["Quit".into()])])).unwrap();
+        assert!(matches!(next(&mut session).await, SessionOut::Ended(Ended::Over)));
+        assert!(!dir.path().join("second").exists(), "no second connection was made");
+    });
+}
+
+#[test]
+fn an_agent_without_a_state_key_asks_in_the_dialog_before_setting_one_up() {
+    block(async {
+        let dir = mu_testutil::tmp();
+        let d = dir.path();
+        std::fs::write(d.join("id"), "private").unwrap();
+        std::fs::write(d.join("id.pub"), "ssh-ed25519 AAAA test@laptop\n").unwrap();
+        let status = json!({"enabled": true, "initialised": false, "locked": false, "kind": null});
+        let settle = reply(SETTLE_ID, Ok(status));
+        // The agent would read a `state_init` call after a yes; after a no nothing more is sent.
+        let link = script_settling(d, settle, Some(&d.join("id")), "cat /dev/null");
+        let mut session = Session::start(link).unwrap();
+        let reply = until(&mut session, |m| match m {
+            SessionOut::Event(AgentEvent::Ask { questions, reply }) => {
+                assert!(
+                    questions[0].question.starts_with("Encrypt the agent's credentials"),
+                    "{}",
+                    questions[0].question
+                );
+                assert!(!questions[0].question.contains("[y/N]"));
+                assert!(questions[0].confirm);
+                Some(reply)
+            }
+            _ => None,
+        })
+        .await;
+        reply.send(Some(vec![Answer::Options(vec!["No".into()])])).unwrap();
+        until(&mut session, connected).await;
+    });
+}
+
+fn read(dir: &Path, name: &str) -> String {
+    std::fs::read_to_string(dir.join(name)).unwrap()
 }
 
 #[test]
@@ -130,23 +214,28 @@ fn events_pushes_host_calls_and_answers_cross_the_bridge_and_an_exit_ends_it() {
         let sent = std::fs::read_to_string(d.join("call")).unwrap();
         assert!(sent.contains("\"ping\"") && sent.contains("\"n\":1"), "{sent}");
 
-        until(&mut session, |m| matches!(m, SessionOut::Event(AgentEvent::Notice(t)) if t == "hello").then_some(()))
-            .await;
-        let pushed = until(&mut session, |m| if let SessionOut::Pushed(p) = m { Some(p) } else { None }).await;
-        assert_eq!((pushed.name.as_str(), pushed.data), ("tail", json!([1])));
-
-        let reply = until(&mut session, |m| match m {
-            SessionOut::Event(AgentEvent::Ask { questions, reply }) => {
-                assert_eq!(questions[0].question, "Go on?");
-                Some(reply)
+        // Events and pushes travel on different channels, so only each one's own order is fixed.
+        let (mut noticed, mut pushed, mut asked, mut exited) = (false, None, false, false);
+        loop {
+            match next(&mut session).await {
+                SessionOut::Event(AgentEvent::Notice(t)) => noticed = t == "hello",
+                SessionOut::Pushed(p) => pushed = Some((p.name, p.data)),
+                SessionOut::Event(AgentEvent::Ask { questions, reply }) => {
+                    assert_eq!(questions[0].question, "Go on?");
+                    assert!(noticed, "the notice came first");
+                    asked = true;
+                    reply.send(Some(vec![Answer::Options(vec!["Yes".into()])])).unwrap();
+                }
+                SessionOut::Event(AgentEvent::Exit) => exited = true,
+                SessionOut::Ended(e) => {
+                    assert!(matches!(e, Ended::Over));
+                    break;
+                }
+                _ => {}
             }
-            _ => None,
-        })
-        .await;
-        reply.send(Some(vec![Answer::Options(vec!["Yes".into()])])).unwrap();
-
-        until(&mut session, exited).await;
-        assert!(matches!(next(&mut session).await, SessionOut::Ended(Ended::Over)));
+        }
+        assert!(asked && exited);
+        assert_eq!(pushed, Some(("tail".to_string(), json!([1]))), "a push is not lost to the end");
         let got = std::fs::read_to_string(d.join("answer")).unwrap();
         assert!(got.contains("Answer") && got.contains("\"id\":7") && got.contains("Yes"), "{got}");
     });

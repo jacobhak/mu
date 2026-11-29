@@ -10,7 +10,7 @@
 
 use mu_base::events::{AgentEvent, Command};
 use mu_base::wire::ClientAdapter;
-use mu_front::attach::{Join, Link, NoticeTerminal, Refused, Who, Wires, connect, drive, settle_state};
+use mu_front::attach::{Link, Opened, SecretAsk, Who, Wires, drive, open};
 use mu_front::host::remote::RemoteHost;
 use mu_front::host::{Answer, Host, HostInfo, Pushed, Reply};
 use serde_json::Value;
@@ -34,6 +34,8 @@ pub enum SessionOut {
     /// The first connection is made: what the host told, which start-up calls may now ask about.
     Connected(HostInfo),
     Event(AgentEvent),
+    /// A passphrase the unlock flow wants; the app asks without echo and answers on `reply`.
+    Secret(SecretAsk),
     Notice(String),
     /// A value the host pushed (a tail update, a sign-in URL).
     Pushed(Pushed),
@@ -42,10 +44,9 @@ pub enum SessionOut {
 }
 
 pub enum Ended {
-    /// The agent exited, the client detached, or the app closed the session.
+    /// The agent exited, the client detached, the app closed the session, or the user declined to take
+    /// over a session another client has.
     Over,
-    /// Another client has the session. (Asking whether to take it over is Phase 3 step 2.)
-    Busy { host: String, since: i64 },
     /// No connection was made, and why.
     Failed(String),
 }
@@ -107,22 +108,57 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
         version: env!("CARGO_PKG_VERSION").into(),
     };
     let (notice_tx, mut notices) = unbounded_channel::<String>();
-    let (mut first, info) = match connect(&link, &notice_tx, &who, Join { reconnect: false, take: false }).await {
-        Ok(c) => c,
-        Err(Refused::Busy { host, since }) => return Ended::Busy { host, since },
-        Err(Refused::Failed(e)) => return Ended::Failed(e),
+    let (cmd_tx, mut commands) = unbounded_channel();
+    let (events, mut ev_rx) = unbounded_channel();
+    let (secrets, mut secrets_rx) = unbounded_channel::<SecretAsk>();
+
+    // The first connection may ask (take the session over? a passphrase?), so the app hears events and
+    // answers them while it is made.
+    let (first, info) = {
+        let opening = open(&link, &who, &notice_tx, &events, &secrets, &mut commands);
+        tokio::pin!(opening);
+        loop {
+            tokio::select! {
+                opened = &mut opening => match opened {
+                    Opened::Ready(conn, info) => break (conn, info),
+                    Opened::Declined => return Ended::Over,
+                    Opened::Failed(why) => return Ended::Failed(why),
+                },
+                message = input.recv() => match message {
+                    None => return Ended::Over,
+                    Some(SessionIn::Command(c)) => {
+                        let _ = cmd_tx.send(c);
+                    }
+                    Some(SessionIn::HostCall { reply, .. }) => {
+                        let _ = reply.send(Err("not connected to the agent yet".into()));
+                    }
+                },
+                Some(e) = ev_rx.recv() => {
+                    let _ = out.send(SessionOut::Event(e));
+                }
+                Some(s) = secrets_rx.recv() => {
+                    let _ = out.send(SessionOut::Secret(s));
+                }
+                Some(n) = notices.recv() => {
+                    let _ = out.send(SessionOut::Notice(n));
+                }
+            }
+        }
     };
-    // Nothing can be asked yet: a locked state is reported as a notice (Phase 3 step 2 asks in the UI).
-    settle_state(&mut first, &link, &mut NoticeTerminal(notice_tx.clone())).await;
     let host = RemoteHost::new(info.clone());
     // The UI asks the host for start-up facts at once; the driver would connect it too late.
     host.connect(first.out.clone());
     let mut pushed = host.pushed();
-    let (cmd_tx, commands) = unbounded_channel();
-    let (events, mut ev_rx) = unbounded_channel();
     let (replies_tx, replies) = unbounded_channel();
-    let wires = Wires { host: host.clone(), adapter: ClientAdapter::new(replies_tx), replies, commands, events };
-    let driver = tokio::task::spawn_local(drive(link, who, first, wires, notice_tx));
+    let wires = Wires {
+        secrets: Some(secrets),
+        host: host.clone(),
+        adapter: ClientAdapter::new(replies_tx),
+        replies,
+        commands,
+        events,
+    };
+    let driver = tokio::task::spawn_local(drive(link, who, *first, wires, notice_tx));
     let _ = out.send(SessionOut::Connected(info));
 
     loop {
@@ -149,6 +185,9 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
                 }
                 None => break,
             },
+            Some(s) = secrets_rx.recv() => {
+                let _ = out.send(SessionOut::Secret(s));
+            }
             Some(p) = recv(&mut pushed) => {
                 let _ = out.send(SessionOut::Pushed(p));
             }
@@ -162,6 +201,12 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
     let _ = driver.await;
     while let Ok(e) = ev_rx.try_recv() {
         let _ = out.send(SessionOut::Event(e));
+    }
+    while let Some(p) = pushed.as_mut().and_then(|rx| rx.try_recv().ok()) {
+        let _ = out.send(SessionOut::Pushed(p));
+    }
+    while let Ok(s) = secrets_rx.try_recv() {
+        let _ = out.send(SessionOut::Secret(s));
     }
     while let Ok(n) = notices.try_recv() {
         let _ = out.send(SessionOut::Notice(n));
