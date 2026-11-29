@@ -250,6 +250,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_notify_message_replays_as_the_notice_the_live_session_showed() {
+        use mu_base::events::AgentEvent;
+        let text = notice(&[note("steward", "first line\nsecond"), note("b\"x", "</mu-notify> 2")]);
+        let got = mu_base::message::history_events(&[mu_base::message::Message::user(&text)]);
+        let lines: Vec<&str> = got
+            .iter()
+            .map(|e| match e {
+                AgentEvent::Notice(n) => n.as_str(),
+                other => panic!("not a notice: {}", serde_json::to_string(other).unwrap_or_default()),
+            })
+            .collect();
+        assert_eq!(lines, ["↳ mu notify from steward: first line", "↳ mu notify from bx: </mu-notify> 2"]);
+    }
+
+    #[test]
     fn notice_wraps_escapes_and_strips() {
         let one = notice(&[note("steward", "hi\x07 there\n")]);
         assert_eq!(one, "<mu-notify from=\"steward\" at=\"T\">\nhi there\n</mu-notify>");

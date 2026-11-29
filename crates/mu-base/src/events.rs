@@ -659,6 +659,11 @@ pub enum AgentEvent {
         reason: String,
     },
     Notice(String),
+    /// The thinking just sent took this many seconds: a replayed history says so, where a live one
+    /// is timed by the view.
+    Thought {
+        secs: u64,
+    },
     /// A line of a nested child's session file, passing through a mirrored worker to its parent.
     ChildEntry {
         file: String,

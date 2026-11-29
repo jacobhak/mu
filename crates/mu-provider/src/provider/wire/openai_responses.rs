@@ -423,7 +423,7 @@ fn reasoning_block(streamed: String, item: &Value) -> Block {
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or(streamed);
-    Block::Thinking { thinking, thinking_signature: (!item.is_null()).then(|| item.to_string()) }
+    Block::Thinking { thinking, thinking_signature: (!item.is_null()).then(|| item.to_string()), secs: None }
 }
 
 fn text_block(streamed: String, item: &Value) -> Option<Block> {
@@ -707,6 +707,7 @@ mod tests {
                     Block::Thinking {
                         thinking: "Need to read the file.".into(),
                         thinking_signature: Some(REASONING.into()),
+                        secs: None,
                     },
                     Block::ToolCall {
                         id: "call_Xy12|fc_0a1b2c".into(),
@@ -741,8 +742,12 @@ mod tests {
         let msgs = vec![
             assistant(
                 vec![
-                    Block::Thinking { thinking: "x".into(), thinking_signature: Some("EqQBCkYIARgCIiQ=".into()) },
-                    Block::Thinking { thinking: "y".into(), thinking_signature: Some(REASONING.into()) },
+                    Block::Thinking {
+                        thinking: "x".into(),
+                        thinking_signature: Some("EqQBCkYIARgCIiQ=".into()),
+                        secs: None,
+                    },
+                    Block::Thinking { thinking: "y".into(), thinking_signature: Some(REASONING.into()), secs: None },
                     Block::text("answer"),
                     Block::ToolCall { id: "toolu_01A".into(), name: "read".into(), arguments: json!({}) },
                 ],
@@ -753,7 +758,7 @@ mod tests {
             // Same provider, other wire: its reasoning JSON is not an item for this API either.
             assistant(
                 vec![
-                    Block::Thinking { thinking: "y".into(), thinking_signature: Some(REASONING.into()) },
+                    Block::Thinking { thinking: "y".into(), thinking_signature: Some(REASONING.into()), secs: None },
                     Block::ToolCall { id: "call_1|fc_1".into(), name: "read".into(), arguments: json!({}) },
                 ],
                 "openai-completions",
@@ -762,7 +767,7 @@ mod tests {
             tool_result("call_1|fc_1", vec![Block::text("ok")]),
             // A reasoning item with no output after it in its turn is dropped.
             assistant(
-                vec![Block::Thinking { thinking: "z".into(), thinking_signature: Some(REASONING.into()) }],
+                vec![Block::Thinking { thinking: "z".into(), thinking_signature: Some(REASONING.into()), secs: None }],
                 "openai-responses",
                 "openai",
             ),
@@ -894,7 +899,7 @@ mod tests {
             ]
         );
         let Message::Assistant { content, .. } = &m else { panic!() };
-        let Block::Thinking { thinking, thinking_signature } = &content[0] else { panic!("reasoning first") };
+        let Block::Thinking { thinking, thinking_signature, .. } = &content[0] else { panic!("reasoning first") };
         assert_eq!(thinking, "Need to read the file.");
         assert_eq!(
             serde_json::from_str::<Value>(thinking_signature.as_deref().unwrap()).unwrap(),
@@ -961,7 +966,7 @@ mod tests {
         let (_, res) = run(bytes.as_bytes(), bytes.len());
         let m = res.unwrap();
         let Message::Assistant { content, .. } = &m else { panic!() };
-        let Block::Thinking { thinking, thinking_signature } = &content[0] else { panic!() };
+        let Block::Thinking { thinking, thinking_signature, .. } = &content[0] else { panic!() };
         assert!(thinking.is_empty());
         assert!(thinking_signature.as_deref().unwrap().contains("enc"));
     }
@@ -1086,7 +1091,7 @@ mod tests {
         let m = model(true);
         let turn = |model_id: &str, stop: StopReason| Message::Assistant {
             content: vec![
-                Block::Thinking { thinking: "t".into(), thinking_signature: Some(REASONING.into()) },
+                Block::Thinking { thinking: "t".into(), thinking_signature: Some(REASONING.into()), secs: None },
                 Block::ToolCall { id: "call_z|fc_z".into(), name: "read".into(), arguments: json!({}) },
             ],
             api: "openai-responses".into(),

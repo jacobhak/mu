@@ -123,6 +123,16 @@ impl Stream {
         self.out.push(Block::thinking(text.trim(), None));
     }
 
+    /// The thinking being read took `secs`, not the time since its text began to arrive: a history
+    /// replayed all at once says how long the model really thought.
+    pub fn thought_for(&mut self, secs: u64) {
+        if let Some((start, _)) = self.thinking.as_mut()
+            && let Some(began) = Instant::now().checked_sub(std::time::Duration::from_secs(secs))
+        {
+            *start = began;
+        }
+    }
+
     pub fn finish_thinking(&mut self) {
         let Some((start, text)) = self.thinking.take() else { return };
         if self.show_thinking {

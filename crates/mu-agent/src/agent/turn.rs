@@ -375,6 +375,8 @@ impl Agent {
         self.memo.sent_prefix = Some(self.prefix_key(&defs));
         let mut held = Vec::new();
         let mut failed = Vec::new();
+        // How long each stretch of thinking took, for the reply's thinking blocks.
+        let mut thinking = (None::<std::time::Instant>, Vec::<u64>::new());
         let reply = {
             let req = Request {
                 model: &self.model.model,
@@ -388,6 +390,15 @@ impl Agent {
             let tx = self.ports.events.clone();
             let tools = &self.tools;
             let mut ev = |e: StreamEvent| {
+                match (&e, thinking.0) {
+                    (StreamEvent::Thinking(_), None) => thinking.0 = Some(std::time::Instant::now()),
+                    (StreamEvent::Thinking(_), Some(_)) => {}
+                    (_, Some(began)) => {
+                        thinking.1.push(began.elapsed().as_secs());
+                        thinking.0 = None;
+                    }
+                    (_, None) => {}
+                }
                 let e = match e {
                     StreamEvent::Text(t) => AgentEvent::Text(t.into()),
                     StreamEvent::Thinking(t) => AgentEvent::Thinking(t.into()),
@@ -416,6 +427,13 @@ impl Agent {
             };
             self.ports.providers.stream(&req, cancel, &mut ev).await
         };
+        if let Some(began) = thinking.0 {
+            thinking.1.push(began.elapsed().as_secs());
+        }
+        let reply = reply.map(|mut m| {
+            mu_base::message::stamp_thinking(&mut m, &thinking.1);
+            m
+        });
         if !failed.is_empty() {
             for mut u in failed {
                 self.costs.cost.record(&self.model.model.provider, &self.model.model.id, &mut u);

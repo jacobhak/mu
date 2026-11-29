@@ -312,7 +312,7 @@ mod tests {
             Message::user("hi"),
             Message::Assistant {
                 content: vec![
-                    Block::Thinking { thinking: "hm".into(), thinking_signature: Some("sig".into()) },
+                    Block::Thinking { thinking: "hm".into(), thinking_signature: Some("sig".into()), secs: None },
                     Block::text("answer"),
                     Block::ToolCall { id: "c1".into(), name: "t".into(), arguments: json!({}) },
                 ],

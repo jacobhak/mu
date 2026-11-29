@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–15 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 16.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–16 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 17.
 
 ## Context
 
@@ -198,6 +198,10 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
     - Injected job messages replay as `JobsDelivered`, and `<mu-notify>` messages as their `Notice`.
     - A stored thinking block records `secs`.
     - `tool.rs::STORED_DIFF_MAX` is removed.
+    - **As built:** wire 18.
+      - Job and notify messages: `message.rs::injected_events` reads the ids, match lines and notify envelopes back. Cross-crate tests in `mu-tools/src/jobs.rs` and `mu-session/src/session/inbox.rs` pin that the real notice formats replay as what the live session showed.
+      - Thinking time: `Block::Thinking` (the stored message block) gains `secs`, written by `stream_reply` from the time the stream spent thinking, and `AgentEvent::Thought{secs}` carries it to a replaying view. A reply whose thinking timings do not line up with its thinking blocks stays untimed.
+      - Session files now hold `secs` on thinking blocks, and diffs of any size. omp opens the same files, so check that it ignores an unknown key on a thinking block.
 17. **Subagent session view.** **[TUI change]**
     - `crates/mu-tui/src/panels/session_view.rs` becomes an `AgentView` fed by `history_events` and live `ChildEntry` events (routed by `file`).
     - Thinking reads `◇ Thought for Ns`.

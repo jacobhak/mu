@@ -583,6 +583,7 @@ impl AgentView {
                 self.stream.queue_reveal(Kind::Text, s);
                 self.drain();
             }
+            AgentEvent::Thought { secs } => self.stream.thought_for(secs),
             AgentEvent::Thinking(s) => {
                 self.stream.queue_reveal(Kind::Thinking, s);
                 self.drain();
@@ -1467,6 +1468,22 @@ mod tests {
         assert!(pending(&v).contains("compacted 100→40 tokens"));
         assert_eq!(v.entries().len(), 1, "the running entry became the result");
         assert_eq!(v.entries()[0].block, Block::Compaction(Compaction::Done { before: 100, after: 40 }));
+    }
+
+    #[test]
+    fn replayed_thinking_says_how_long_the_model_thought() {
+        let mut v = AgentView::new(false, true);
+        v.on_event(AgentEvent::Thinking("a plan".into()));
+        v.on_event(AgentEvent::Thought { secs: 7 });
+        v.on_event(AgentEvent::Text("done".into()));
+        v.on_event(AgentEvent::BlockEnd);
+        assert!(pending(&v).contains("Thought for 7s"), "{}", pending(&v));
+        // A blank thinking that was timed leaves the marker alone.
+        let mut v = AgentView::new(false, false);
+        v.on_event(AgentEvent::Thinking(String::new()));
+        v.on_event(AgentEvent::Thought { secs: 2 });
+        v.on_event(AgentEvent::BlockEnd);
+        assert!(pending(&v).contains("Thought for 2s"), "{}", pending(&v));
     }
 
     #[test]

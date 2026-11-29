@@ -31,8 +31,8 @@ use tokio::sync::{mpsc, oneshot};
 /// images and command, `ToolEnd` its images, an older image comes as metadata only, and the
 /// `image_bytes` host call; 15: `Answered`, the agent's word that request `id` was answered, and by
 /// whom; 16: `Woken` says what woke the turn; 17: a job's status carries the `call` that started it
-/// and a subagent's `result_line`).
-pub const WIRE: u32 = 17;
+/// and a subagent's `result_line`; 18: `Thought` says how long replayed thinking took).
+pub const WIRE: u32 = 18;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -778,6 +778,7 @@ mod tests {
         let events = vec![
             AgentEvent::TurnStart,
             AgentEvent::Woken { jobs: true, notify: false },
+            AgentEvent::Thought { secs: 7 },
             AgentEvent::user_prompt("u"),
             AgentEvent::Text("t".into()),
             AgentEvent::Thinking("t".into()),

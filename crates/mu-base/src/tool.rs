@@ -143,8 +143,6 @@ pub struct ToolOutput {
 pub(crate) const META_KEY: &str = "muMeta";
 /// Key under which a persisted tool result says its call ran a built-in tool.
 const BUILTIN_KEY: &str = "muBuiltin";
-/// Larger display diffs are not persisted; a resumed session shows the result text instead.
-const STORED_DIFF_MAX: usize = 64 * 1024;
 
 impl ToolOutput {
     pub fn ok(text: impl Into<String>) -> Self {
@@ -185,7 +183,6 @@ impl ToolOutput {
             d[META_KEY] = serde_json::to_value(meta).unwrap_or(Value::Null);
         }
         if let Some(diff) = &self.display
-            && diff.len() <= STORED_DIFF_MAX
             && d.get("diff").is_none()
         {
             d["diff"] = Value::String(diff.clone());

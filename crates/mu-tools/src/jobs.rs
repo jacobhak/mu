@@ -1590,6 +1590,42 @@ pub(crate) mod tests {
         assert_eq!(result_text(&d), "## bg_1 (bash: make test) — failed, exit 2\nout");
     }
 
+    /// What a stored job message replays as: the live session's own events for it.
+    fn replayed(text: &str) -> Vec<AgentEvent> {
+        mu_base::message::history_events(&[mu_base::message::Message::user(text)])
+    }
+
+    #[test]
+    fn a_stored_job_notice_replays_as_the_delivery_the_live_session_announced() {
+        let done = |id: &str, agent: &str| Done {
+            id: id.into(),
+            agent: agent.into(),
+            ok: true,
+            text: "found it".into(),
+            command: None,
+            note: None,
+            meta: None,
+        };
+        let one = replayed(&notice(&[done("scout-1", "scout")]));
+        assert!(matches!(one.as_slice(), [AgentEvent::JobsDelivered(ids)] if ids == &["scout-1"]));
+        let two = replayed(&notice(&[done("a", "scout"), done("bg_2", "bash")]));
+        assert!(matches!(two.as_slice(), [AgentEvent::JobsDelivered(ids)] if ids == &["a", "bg_2"]));
+    }
+
+    #[test]
+    fn a_stored_matches_notice_replays_as_a_line_per_job() {
+        let m = |id: &str, line: &str| Matched { id: id.into(), pattern: "ready".into(), lines: vec![line.into()] };
+        let got = replayed(&matches_notice(&[m("bg_1", "server ready on 8080"), m("bg_2", "ready")]));
+        let lines: Vec<&str> = got
+            .iter()
+            .map(|e| match e {
+                AgentEvent::Notice(n) => n.as_str(),
+                _ => panic!("a notice was expected"),
+            })
+            .collect();
+        assert_eq!(lines, ["↳ bg_1 output matched: server ready on 8080", "↳ bg_2 output matched: ready"]);
+    }
+
     #[test]
     fn unique_id_suffixes() {
         let h = handle();
