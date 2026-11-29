@@ -1,0 +1,30 @@
+//! The scenes `mu-gui --shots` renders: one view (or a few side by side) in a fixed state, for review. A scene is a
+//! function from the theme to an element, so it exercises the real view code over a state a fixture built from
+//! `AgentEvent`s, the way the agent would send them.
+//!
+//! One file per area (`transcript.rs`, ...); each exports `scenes()` and `all` lists them. A new state of a view is
+//! a new `Scene` in its area's file, not a new area.
+
+pub mod fixtures;
+
+use crate::theme::Theme;
+use gpui::{AnyElement, App, Window};
+
+pub type Build = fn(&Theme, &mut Window, &mut App) -> AnyElement;
+
+pub struct Scene {
+    /// The sheet the scene goes on: scenes of one area are packed together.
+    pub area: &'static str,
+    pub name: &'static str,
+    pub width: f32,
+    pub height: f32,
+    /// Also drawn in a light palette, on the area's `-light` sheet.
+    pub light: bool,
+    pub build: Build,
+}
+
+pub fn all() -> Vec<Scene> {
+    let mut all = Vec::new();
+    all.extend(fixtures::scenes());
+    all
+}

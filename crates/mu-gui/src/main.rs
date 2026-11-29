@@ -3,10 +3,16 @@
 //! Japanese IME composition, `ctrl-a` bound through an action, Shift+Enter inserting a newline.
 #![allow(dead_code)]
 
+mod assets;
 mod bridge;
 mod keys;
 mod launch;
+#[cfg(feature = "shots")]
+mod scenes;
+#[cfg(feature = "shots")]
+mod shots;
 mod theme;
+mod views;
 
 use gpui::prelude::*;
 use gpui::{
@@ -35,7 +41,27 @@ impl Render for Spike {
 }
 
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
+    // `--shots <dir> [filter]`: the scenes rendered headless. Without the feature it must not fall through to
+    // opening a window.
+    #[cfg(feature = "shots")]
+    if let Some(i) = std::env::args().position(|a| a == "--shots") {
+        let args: Vec<String> = std::env::args().skip(i + 1).collect();
+        let Some(dir) = args.first() else {
+            eprintln!("shots: --shots <dir> [filter]");
+            std::process::exit(2);
+        };
+        if let Err(e) = shots::run(std::path::Path::new(dir), args.get(1).map_or("", String::as_str)) {
+            eprintln!("shots: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(not(feature = "shots"))]
+    if std::env::args().any(|a| a == "--shots") {
+        eprintln!("shots: build with `--features shots`");
+        std::process::exit(2);
+    }
+    gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
         // Start-up shows these warnings as an alert (Phase 3); the spike has no UI for them.
         let _warnings = keys::install(cx, &mu_base::config::MuKeys::default());
