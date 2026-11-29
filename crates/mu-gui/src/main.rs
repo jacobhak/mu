@@ -1,6 +1,6 @@
 //! mu's desktop app: one window, and the tiles in it (docs/design/gui.md). The views draw mu-front's state; the
 //! session tile (`session.rs`) is the one the first window opens, attached to an agent the app starts.
-#![allow(dead_code)] // the shell's pieces the later phases draw (tabs, layouts, the palettes) are not built yet
+#![allow(dead_code)] // the helpers of Phase 4 and later (palettes, tiles, settings, the floating panel) are not drawn yet
 
 mod app;
 mod assets;
