@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: steps 1 (the bridge) and 2 (busy and unlock, for the app; the TUI part is deferred, see the note under step 2) done. Phase 3 step 3: the launch logic is done (`launch.rs`); opening the first window's tile with it and the agent palette wait for the views (steps 4 and 6 of this phase, Phase 4 step 3). Next: Phase 3 step 4.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: steps 1 (the bridge) and 2 (busy and unlock, for the app; the TUI part is deferred, see the note under step 2) done. Phase 3 steps 1–9 are done for the single-session app: built, and checked headless (`scripts/gui-checks.sh`, the scenes, the tests). The manual checks on the Mac (Phase 3 "manual" list) are not run yet, and nothing has been seen on a screen. The agent palette waits for Phase 4 step 3. Next: Phase 4.
 
 ## Context
 
@@ -291,7 +291,7 @@ Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/re
    - Parse `{"id":ID}` and attach through `Link::new(format!("{mu} attach --stdio {ID}"), None)`.
    - Append the id to `<profile home>/gui/started.json` (`{"ids": [..]}`, written atomically).
    - The agent palette (Cmd+P / Ctrl+Shift+P / `C-x b`) lists `mu agent list --json` rows and attaches to the chosen one in the focused tile.
-   - **As built** (`crates/mu-gui/src/launch.rs`, blocking calls to run off the UI thread): `mu_binary`, `start_dir` (the cwd, or `$HOME` when it is `/`), `start_agent(mu, cwd) -> id`, `list_agents(mu) -> Vec<AgentRow>`, `stop_agent`, `link_to(mu, id)` (quotes the binary's path) and `Started` (`started.json`: `add` and `remove` re-read the file first and write atomically). Tested against a fake `mu` shell script. Not wired into a window yet: there is none to show a tile in until step 4.
+   - **As built** (`crates/mu-gui/src/launch.rs`, blocking calls to run off the UI thread): `mu_binary`, `start_dir` (the cwd, or `$HOME` when it is `/`), `start_agent(mu, cwd) -> id`, `list_agents(mu) -> Vec<AgentRow>`, `stop_agent`, `link_to(mu, id)` (quotes the binary's path) and `Started` (`started.json`: `add` and `remove` re-read the file first and write atomically). Tested against a fake `mu` shell script. Wired into the first window by `app.rs` (step 9). The agent palette (choosing among listed agents) is Phase 4 step 3.
 4. **Session tile views.** Port these from the sketch, swapping fake `data.rs` types for mu-front state:
    - `sketch/gui/src/views/session.rs`, `transcript.rs`, `markdown.rs`, `diff.rs`, `reply.rs`, `request.rs`, `composer.rs`, `pty.rs`.
 
@@ -302,24 +302,31 @@ Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/re
    - colours from `palette::load_palette` mapped to `theme.rs` roles, as the sketch does (`sketch/gui/src/theme.rs:294-338`).
 
    Reflow is free: layout is per frame from width-free blocks. Per-block fold uses `set_fold`, with the leading chevron on hover or cursor. Images are 64-pt thumbnails, and a click opens the Quick-Look-style panel. Older images request `Effect::ImageBytes`.
+   - **As built:** `session.rs` is the tile's entity (state, the bridge's output drained by a GPUI task, the keys, the frame); `views/session.rs` draws the header (the `⋯` control closed). The transcript (`views/transcript.rs::content`) sits in a scroll view that bottom-anchors, with the "new output" pill and each unit's bounds recorded for the cursor's reveal.
+   - Not yet: images draw as the placeholder (their bytes are fetched and stored, `ImageBytes` to `local_image`, but no picture is drawn); the `⋯` menu; the Quick-Look panel.
 5. **Composer.**
    - Implement `mu_front::composer::state::Field` for the Textarea (or `input.rs`).
    - Run `Composer::on_key` for every key the `chat`/`editor` contexts bind. `Route` (`composer/route.rs`) decides between prompt, steer, follow-up, `/` and `!`.
    - The `/` menu is a popover. Ghost text, paste tokens, image attach (Ctrl+V, drop, `/image`), history, the queue rows, Ctrl+G grow, and the session bar with model/thinking/mode pop-up buttons (opening the existing pickers' data, anchored to the chip).
+   - **As built:** `ComposerView` is used as it is: its key intercept takes the keys while its field has the focus, and emits `ComposerEvent::{Submitted, Abort, CycleThinking, PopQueue, Key}`. Enter sends (steer or follow-up while a turn runs). The `/` menu's entries come from the `completions` host call on connect and on a directory change. Not yet: the chips open nothing (`ModelPicker` says "not in the app yet"); no ghost text (the host's `ghost` is not asked for); Ctrl+V, the external editor and `/image` say "not in the app yet"; slash commands say so when run (their handlers are Phase 4).
 6. **Dock.**
    - `mu_front::dialogs::Dialogs<Dock>` with the `Dialog` trait, where `Dock` holds `AskState` (`ask.rs`), `ApproveState` (`approve.rs`), plan review (`review.rs`), and connection states.
    - Connection states: attaching, catching up, reconnecting, exited, detached, Busy, locked, and the passphrase field.
    - "1 of N" sits in the top line. Hints come from (action, label) lists resolved through the keymap.
    - The composer recedes while a request waits.
+   - **As built:** the request keys answer through mu-front's states, and the answer line is the agent's own `Answered` echo (the host is remote), so the app adds none. The connection states come from the events: attaching (and catching up), reconnecting (from the `connection lost; reconnecting in Ns` notice), exited and detached. Not yet: the connection dock's buttons (Cancel, Close Tile, Reconnect Now, Resume, Attach, Take Control, Unlock) draw but do nothing (Phases 4, 5 and 7); the review's model slider (no tiers are fetched); "wrong passphrase" (the dock always says first); the plan review's Edit (says so).
 7. **Terminal block.** A `pty: true` bash call is the Pty card (A14), drawing `terminal::Terminal::screen()` cells. It takes keys when focused: `Terminal::key`, with paste through `paste`. Its size is set from the card's width (`Terminal::resize`).
+   - **As built:** `AgentView` opens the pty as the TUI does, sized from the window (the tile gives `set_size` in cells, from the code font's approximate metrics). While it is open the tile sends the keys to it, and Esc goes to the program. The card is drawn by the existing transcript code and is not yet seen on a screen.
 8. **Transcript cursor.**
    - Reply-picker semantics over all entries: `crates/mu-front/src/keymap/reply.rs` binds, units, `{}`/`[]`, marks, selection, quote to the composer (`Composer::append_quotes`).
    - Plus the Phase 2 actions `fold`, `copy`, `copy_block` (clipboard through GPUI) and `open_in_tile` (wired in Phase 4).
+   - **As built:** the keys are `cursor.rs` (pure, tested): count, `j`/`k`, `{`/`}` (blocks), `[`/`]` (replies), `g g`, `G`, PgUp/PgDn, `space` mark, `c` clear, `enter` quote, `y`/`Y` copy, `z` fold, `o` (not yet), `esc` (clears the marks, then leaves) and `q`. The units are whole blocks: `units.rs` is number formatting, not a unit model. Not yet: `shift` selection, word units inside a block, and a drawn mark.
    - Ctrl+R enters; Esc or `q` leaves.
 9. **Menus and Quit for the single-session app.**
    - Port `sketch/gui/src/menus.rs` (`set_menus`). Each item fires its generated action.
    - Quit: for every attached agent whose id is in `started.json`, stop it with `mu agent stop ID` and remove the id. If any of them is busy (a turn running or a request waiting, from its `AgentView.running` and `dialogs`), show the native alert Cancel / Leave Running / Stop Agents and Quit (GPUI `prompt`).
    - Closing the last window: macOS keeps the app in the Dock; Linux quits through the same path.
+   - **As built:** `app.rs` opens the window (the sketch's title bar), starts the agent on the background executor, records its id in `started.json` before attaching, and shows the start-up warnings (`keys::install` and the config) as one alert. `request_quit` reads each window's tile for its agent and busy state, runs `quit::plan`, asks with `quit::ask` when one is busy, and stops the app's agents on the background executor before `cx.quit()`. Linux's last-window close defers the same quit. Not run on a screen: the alert, the close and the quit path are checked only by their logic.
 
 ### Phase 4: window shell and the other views
 
