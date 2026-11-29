@@ -541,7 +541,7 @@ impl App {
 
     fn draw(&mut self) -> std::io::Result<()> {
         let w = self.width();
-        self.agent.advance_reveal(w);
+        self.agent.tick(Instant::now(), w);
         self.agent.refresh_call_args();
         let (w, rows) = self.screen.renderer.size();
         let mut vp: Vec<Line> = Vec::new();

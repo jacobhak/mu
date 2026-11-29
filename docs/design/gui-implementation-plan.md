@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–11 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 12.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–12 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 13.
 
 ## Context
 
@@ -167,6 +167,7 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
 11. **Todo block.** A singleton entry `Block::Todo{phases}`, opened at the first todo call or `Todo` event and updated in place (`Changed`). The TUI keeps its card and HUD unchanged.
     - **As built:** the entry opens on the first non-empty `Todo` event (not at the todo call, which has no list yet), has `Key::Todo`, and stays open: the TUI never prints it. An empty list updates it in place; an unchanged list makes no change.
 12. **Time-paced reveal.** Add `Stream::tick(now: Instant)` (one step per 33 ms since the last tick) and `AgentView::tick(now)`. The TUI frame loop calls it. Guard: `stream.rs::smooth_reveal_paces_text_and_flush_shows_everything`.
+    - **As built:** `tick` replaces `advance_reveal`. A backlog starts with a step at once, then one step is due per 33 ms, and a late frame makes up at most 8 steps.
 13. **`[display]` settings.** `crates/mu-base/src/config/mu.rs::MuDisplay` gains:
     - `smooth_streaming: Option<bool>` (unset follows omp's);
     - `fold: Option<String>` (`"folded"` | `"expanded"`, default folded);

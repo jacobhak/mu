@@ -102,8 +102,8 @@ impl Agent {
         }
     }
 
-    pub(super) fn advance_reveal(&mut self, w: usize) {
-        self.view.advance_reveal();
+    pub(super) fn tick(&mut self, now: Instant, w: usize) {
+        self.view.tick(now);
         self.lay_out(w);
     }
 

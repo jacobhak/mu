@@ -439,8 +439,9 @@ impl AgentView {
         self.stream.revealing()
     }
 
-    pub fn advance_reveal(&mut self) {
-        self.stream.advance_reveal();
+    /// Reveals the smooth-streamed text that `now` is due (`Stream::tick`).
+    pub fn tick(&mut self, now: Instant) {
+        self.stream.tick(now);
         self.drain();
     }
 
@@ -1219,7 +1220,7 @@ mod tests {
         let mut v = AgentView::new(true, true);
         v.on_event(AgentEvent::Text("x".repeat(40)));
         assert!(v.revealing());
-        v.advance_reveal();
+        v.tick(Instant::now());
         assert!(v.revealing(), "a step shows only part of the backlog");
         v.on_event(AgentEvent::BlockEnd);
         assert!(!v.revealing());

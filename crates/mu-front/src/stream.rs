@@ -9,6 +9,9 @@ use std::time::Instant;
 use crate::block::Block;
 use crate::text::markdown::{self, Markdown};
 
+/// How often a reveal step is due, and most steps one tick makes up for.
+const REVEAL_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
+const REVEAL_MAX_STEPS: usize = 8;
 const REVEAL_MIN_STEP: usize = 3;
 const REVEAL_CATCHUP_FRAMES: usize = 8;
 /// Assistant text blocks kept for `/copy`.
@@ -57,6 +60,8 @@ pub struct Stream {
     reveal: VecDeque<(Kind, String)>,
     /// Total `char` count of `reveal`.
     reveal_chars: usize,
+    /// When the last step was due, while a backlog is being revealed.
+    last_tick: Option<Instant>,
 }
 
 impl Stream {
@@ -74,6 +79,7 @@ impl Stream {
             smooth,
             reveal: VecDeque::new(),
             reveal_chars: 0,
+            last_tick: None,
         }
     }
 
@@ -202,7 +208,30 @@ impl Stream {
         self.reveal_chars = 0;
     }
 
-    pub fn advance_reveal(&mut self) {
+    /// Shows what `now` is due: one step per `REVEAL_EVERY` since the last tick, whatever the frame
+    /// rate, and a step at once when a backlog starts.
+    pub fn tick(&mut self, now: Instant) {
+        if self.reveal_chars == 0 {
+            self.last_tick = None;
+            return;
+        }
+        let steps = match self.last_tick {
+            None => 1,
+            Some(t) => (now.saturating_duration_since(t).as_millis() / REVEAL_EVERY.as_millis()) as usize,
+        };
+        if steps == 0 {
+            return;
+        }
+        for _ in 0..steps.min(REVEAL_MAX_STEPS) {
+            self.step_reveal();
+        }
+        self.last_tick = Some(match self.last_tick {
+            Some(t) if steps <= REVEAL_MAX_STEPS => t + REVEAL_EVERY * steps as u32,
+            _ => now,
+        });
+    }
+
+    fn step_reveal(&mut self) {
         if self.reveal_chars == 0 {
             return;
         }
@@ -329,8 +358,19 @@ mod tests {
         let mut s = Stream::new(true, true);
         s.queue_reveal(Kind::Text, "x".repeat(40));
         assert!(s.revealing());
-        s.advance_reveal();
+        let t0 = Instant::now();
+        s.tick(t0);
         assert!(s.revealing(), "a step shows only part of the backlog");
+        let shown = |s: &Stream| s.live_text.chars().count();
+        let first = shown(&s);
+        assert!(first > 0, "a backlog starts with a step at once");
+        s.tick(t0 + std::time::Duration::from_millis(10));
+        assert_eq!(shown(&s), first, "no step is due yet");
+        s.tick(t0 + std::time::Duration::from_millis(34));
+        let second = shown(&s);
+        assert!(second > first, "one step is due after 33 ms");
+        s.tick(t0 + std::time::Duration::from_millis(34 + 99));
+        assert!(shown(&s) > second + 3, "a late frame makes up the steps it missed");
         s.flush_reveal();
         assert!(!s.revealing());
         assert_eq!(s.live_prose(), Some(Block::prose("x".repeat(40), true)));
