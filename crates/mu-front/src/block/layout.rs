@@ -1,7 +1,7 @@
 //! Laying blocks out as rows of neutral spans at a width: user prompts, tool headers and framed
 //! tool cards, thinking, job rows. The cut-offs (`… n more lines`) and summaries live here.
 use super::parts::{Fact, end_quotes, run_time, skill_call, summary, tilde, timeout_part, todo_counts, todo_mark};
-use super::{AskQ, Block, Compaction, DiffKind, Entry, ImageRef, JobBlock, NoticeTone, Tone, ToolBlock};
+use super::{AskQ, Block, Compaction, CostState, DiffKind, Entry, ImageRef, JobBlock, NoticeTone, Tone, ToolBlock};
 use crate::layout::LayoutCx;
 use crate::style::{Attrs, Line, Role, Span, fill, line_width, truncate, wrap};
 use crate::text::diffview;
@@ -339,7 +339,7 @@ pub fn job(b: &JobBlock, cx: &LayoutCx) -> Vec<Line> {
 /// A job's row: state mark (the spinner while running), name, and by kind its run time or its
 /// model and tool count, the cost and the last activity (`with_last`).
 pub fn job_row(b: &JobBlock, cx: &LayoutCx, with_last: bool) -> Line {
-    let JobBlock::Row { name, state, kind, secs, model, tools, cost, last } = b else { return Line::new() };
+    let JobBlock::Row { name, state, kind, secs, model, tools, cost, last, .. } = b else { return Line::new() };
     let (mark, role) = match state {
         SubagentState::Running => (cx.spin, Role::Accent),
         SubagentState::Done => ('✓', Role::Ok),
@@ -356,7 +356,7 @@ pub fn job_row(b: &JobBlock, cx: &LayoutCx, with_last: bool) -> Line {
             row.push(fg(format!(" · {tools} tools"), Role::Muted));
         }
     }
-    if let Some(c) = cost {
+    if let CostState::Known(c) = cost {
         row.push(fg(" · ", Role::Muted));
         row.push(fg(format!("${c:.2}"), Role::SynType));
     }

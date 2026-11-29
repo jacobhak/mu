@@ -6,8 +6,8 @@
 use crate::bell::WokenBell;
 pub use crate::block::TAIL_MAX;
 use crate::block::{
-    Block, BlockId, Call, CallState, Compaction, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput, NoticeTone, Origin,
-    State, ToolKind,
+    Block, BlockId, Call, CallState, Compaction, CostState, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput,
+    NoticeTone, Origin, State, ToolKind,
 };
 use crate::partial_json::Partial;
 use crate::recent::{note_mentioned, note_recent};
@@ -324,6 +324,21 @@ impl AgentView {
     /// Adds a block that is final at once.
     pub fn push_block(&mut self, block: Block) -> BlockId {
         self.push_folded(block, Fold::Folded)
+    }
+
+    /// What a finished subagent's session cost (`None` when that is unknown): its row closes with it.
+    /// A row that is not waiting for it (the view started afresh meanwhile) is left alone.
+    pub fn subagent_cost(&mut self, name: &str, cost: Option<f64>) {
+        let key = Key::Job(name.to_string());
+        let Some(i) = self.entries.iter().position(|e| e.state == State::Open && e.key.as_ref() == Some(&key)) else {
+            return;
+        };
+        let e = &mut self.entries[i];
+        let Block::Job(JobBlock::Row { cost: state @ CostState::Pending, .. }) = &mut e.block else { return };
+        *state = cost.filter(|c| *c > 0.0).map_or(CostState::Unknown, CostState::Known);
+        e.state = State::Closed;
+        e.generation += 1;
+        self.changes.push(Change::Closed(e.id));
     }
 
     /// Adds a block the client made itself (its own notice or error). It is not part of the
@@ -670,21 +685,24 @@ impl AgentView {
                     if self.jobs_committed.insert(r.name.clone()) {
                         // Its file is final now, and the periodic read may not have seen the end of it:
                         // the app reads it on a blocking thread and commits the row when it has the cost.
+                        let key = Some(Key::Job(r.name.clone()));
                         if r.kind == JobKind::Subagent && r.session.is_some() {
+                            // The row opens now, with the run time as of this finish, and closes with its cost.
+                            let block = Block::Job(JobBlock::pending_row(r, SystemTime::now()));
+                            self.next_entry(key, State::Open, Fold::Folded, block);
                             fx.push(Effect::SubagentCost(r.clone()));
                             continue;
                         }
-                        match r.kind {
+                        let (block, fold) = match r.kind {
                             // A bash job's result is its output, run time and end, like a foreground run's.
                             JobKind::Bash => {
                                 let out = self.job_out.get(&r.name).map(String::as_str);
-                                let block = Block::Job(JobBlock::bash_result(r, out, SystemTime::now()));
-                                self.push_folded(block, self.default_fold);
+                                (Block::Job(JobBlock::bash_result(r, out, SystemTime::now())), self.default_fold)
                             }
-                            JobKind::Subagent => {
-                                self.push_block(Block::Job(JobBlock::row(r, SystemTime::now(), None)));
-                            }
-                        }
+                            JobKind::Subagent => (Block::Job(JobBlock::row(r, SystemTime::now(), None)), Fold::Folded),
+                        };
+                        let id = self.next_entry(key, State::Closed, fold, block);
+                        self.changes.push(Change::Closed(id));
                     }
                 }
                 self.job_out.retain(|id, _| v.iter().any(|j| &j.name == id));
@@ -900,6 +918,8 @@ mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         }
     }
 
@@ -1427,7 +1447,42 @@ mod tests {
         done.session = Some(PathBuf::from("/x/s.jsonl"));
         let fx = v.on_event(AgentEvent::Jobs(vec![done]));
         assert!(matches!(fx.as_slice(), [Effect::SubagentCost(r), Effect::JobsChanged] if r.name == "j1"));
-        assert!(v.entries().is_empty(), "no file is read here; the app commits the row with the cost");
+        assert_eq!(closed(&v), 0, "no file is read here; the row closes when the app has the cost");
+        let e = &v.entries()[0];
+        assert_eq!((e.state, e.key.clone()), (State::Open, Some(Key::Job("j1".into()))));
+        assert!(matches!(&e.block, Block::Job(JobBlock::Row { cost: CostState::Pending, .. })));
+
+        v.subagent_cost("j1", Some(0.25));
+        assert_eq!(closed(&v), 1);
+        assert!(pending(&v).contains("$0.25"), "{}", pending(&v));
+        assert_eq!(v.take_changes().last(), Some(&Change::Closed(BlockId(0))));
+        // A cost nobody waits for is left alone.
+        v.subagent_cost("j1", Some(9.0));
+        v.subagent_cost("nobody", Some(9.0));
+        assert!(!pending(&v).contains("9.00"));
+    }
+
+    #[test]
+    fn an_unknown_cost_closes_the_row_without_one_and_a_replay_forgets_the_wait() {
+        let mut v = view();
+        let mut done = job("j1", SubagentState::Done, JobKind::Subagent);
+        done.session = Some(PathBuf::from("/x/s.jsonl"));
+        done.call = Some("c9".into());
+        done.result_line = Some("found it".into());
+        v.on_event(AgentEvent::Jobs(vec![done.clone()]));
+        v.subagent_cost("j1", None);
+        assert!(!pending(&v).contains('$'));
+        let Block::Job(JobBlock::Row { cost, call, result_line, .. }) = &v.entries()[0].block else { panic!() };
+        assert_eq!(
+            (*cost, call.as_deref(), result_line.as_deref()),
+            (CostState::Unknown, Some("c9"), Some("found it"))
+        );
+
+        let mut v = view();
+        v.on_event(AgentEvent::Jobs(vec![done]));
+        v.on_event(AgentEvent::Replay(true));
+        v.subagent_cost("j1", Some(1.0));
+        assert!(v.entries().is_empty(), "the late answer does not bring the row back");
     }
 
     #[test]

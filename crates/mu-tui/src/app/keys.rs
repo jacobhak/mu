@@ -1000,6 +1000,8 @@ pub(super) mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         };
         let (ui_tx, mut ui_rx) = unbounded_channel();
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
@@ -1099,6 +1101,8 @@ pub(super) mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         };
         let (mut app, mut commands) = test_app_with_commands(std::env::temp_dir().join("mu-unused-history.jsonl"));
         in_local(async {

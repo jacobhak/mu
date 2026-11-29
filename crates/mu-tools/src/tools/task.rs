@@ -269,6 +269,7 @@ impl Tools {
                     self.artifact_dir(),
                     mirror_of(agent),
                     relay.clone(),
+                    Some(ctx.call_id.clone()),
                 );
                 started.push(format!("{id} ({agent})"));
             }
@@ -344,6 +345,8 @@ async fn run_foreground(
                 changes: None,
                 progress: None,
                 ports: Vec::new(),
+                call: None,
+                result_line: None,
             })
             .collect::<Vec<_>>(),
     );

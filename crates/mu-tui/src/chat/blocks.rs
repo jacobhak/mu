@@ -198,6 +198,8 @@ mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         };
         let out: String = (0..20).map(|i| format!("l{i}\n")).collect();
         let text: Vec<String> =
@@ -258,6 +260,8 @@ mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         };
         let text = |cost: Option<f64>, state| text_of(&subagent_rows(&[row(state)], fixed_now(), '⠋', |_| cost)[0]);
         assert_eq!(
@@ -303,6 +307,8 @@ mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         }
     }
 

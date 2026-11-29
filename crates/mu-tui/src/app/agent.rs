@@ -16,7 +16,7 @@ use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
 use mu_base::text::truncate_text as trunc;
 use mu_base::todo::{Status, Task};
 use mu_front::agent_view::{AgentView, Change, Effect, TAIL_MAX};
-use mu_front::block::{Block, CallState, JobBlock};
+use mu_front::block::{Block, CallState};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
@@ -113,9 +113,9 @@ impl Agent {
         self.lay_out(w);
     }
 
-    /// Adds a block that is final at once.
-    pub(super) fn push_block(&mut self, b: Block, w: usize) {
-        self.view.push_block(b);
+    /// A finished subagent's row closes with what its session cost.
+    pub(super) fn subagent_cost(&mut self, name: &str, cost: Option<f64>, w: usize) {
+        self.view.subagent_cost(name, cost);
         self.lay_out(w);
     }
 
@@ -278,7 +278,7 @@ impl App {
     /// Shows a finished subagent's row with what its session cost (`None` when that is unknown).
     fn commit_subagent(&mut self, row: SubagentStatus, cost: Option<f64>) {
         let w = self.width();
-        self.agent.push_block(Block::Job(JobBlock::row(&row, SystemTime::now(), cost)), w);
+        self.agent.subagent_cost(&row.name, cost, w);
     }
 
     fn apply(&mut self, effect: Effect) {
@@ -395,6 +395,8 @@ mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         }
     }
 
@@ -821,7 +823,8 @@ mod tests {
                 ..job("scout", SubagentState::Done, JobKind::Subagent)
             };
             super::super::keys::tests::in_local(async {
-                app.apply(Effect::SubagentCost(row));
+                // The finish is seen first: its row opens, and the read of its session closes it.
+                app.on_agent(AgentEvent::Jobs(vec![row]));
                 while !pending(&app.agent).contains("0.25") {
                     let m = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
                     app.on_ui(m);

@@ -538,6 +538,12 @@ pub struct SubagentStatus {
     /// The ports a running bash job's processes listen on, sorted.
     #[serde(default)]
     pub ports: Vec<u16>,
+    /// The tool call that started the job (`task`, or `bash` in the background), when there is one.
+    #[serde(default)]
+    pub call: Option<String>,
+    /// A subagent's result, first non-empty line, set when the job ends.
+    #[serde(default)]
+    pub result_line: Option<String>,
 }
 
 /// Input from the TUI to a command running on a pseudo-terminal.

@@ -860,6 +860,8 @@ mod session_tests {
                 changes: None,
                 progress: None,
                 ports: Vec::new(),
+                call: None,
+                result_line: None,
             };
             let (mut app, mut rx, _cmds) = app_with(deferred, dir);
             app.agent.jobs = vec![job];

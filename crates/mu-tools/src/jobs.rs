@@ -222,6 +222,8 @@ struct Spec {
     cwd: PathBuf,
     /// The task prompt (truncated) or the command (whole up to `COMMAND_KEEP`); kept for the jobs panel.
     task: String,
+    /// The tool call that started it.
+    call: Option<String>,
 }
 
 /// What differs between the kinds of job.
@@ -288,6 +290,8 @@ struct Job {
     listed: bool,
     /// The ports its processes listen on, as the last scan found them.
     ports: Vec<u16>,
+    /// A subagent's result, first non-empty line, once it ended.
+    result_line: Option<String>,
     cancel: CancellationToken,
 }
 
@@ -554,6 +558,8 @@ impl JobsHandle {
                     changes,
                     progress,
                     ports: j.ports.clone(),
+                    call: j.spec.call.clone(),
+                    result_line: j.result_line.clone(),
                 }
             })
             .collect()
@@ -636,6 +642,7 @@ impl JobsHandle {
             ended: None,
             delivered: false,
             ports: Vec::new(),
+            result_line: None,
             notice_owned,
             listed,
             cancel,
@@ -669,6 +676,9 @@ impl JobsHandle {
         if let Some(mut j) = self.job_mut(seq) {
             j.state = if done.ok { SubagentState::Done } else { SubagentState::Failed };
             j.ended = Some(SystemTime::now());
+            if matches!(j.work, Work::Subagent { .. }) {
+                j.result_line = done.text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| one_line(l, 200));
+            }
             if handed_back {
                 j.delivered = true;
             }
@@ -724,11 +734,13 @@ impl JobsHandle {
         artifacts: PathBuf,
         mirror: Mirror,
         relay: Option<RelayServer>,
+        call: Option<String>,
     ) {
         let cancel = CancellationToken::new();
         let child_cancel = cancel.clone();
         let label = format!("{id} ({agent})");
-        let spec = Spec { id, agent, cwd: cwd.clone(), task: command_line(payload["task"].as_str().unwrap_or("")) };
+        let task = command_line(payload["task"].as_str().unwrap_or(""));
+        let spec = Spec { id, agent, cwd: cwd.clone(), task, call };
         let me = self.clone();
         self.spawn_job(spec, Work::subagent(), String::new(), cancel, true, move |seq| async move {
             let mut child = child;
@@ -794,6 +806,7 @@ impl JobsHandle {
             agent: agent.into(),
             cwd: cwd.to_path_buf(),
             task: command_line(payload["task"].as_str().unwrap_or("")),
+            call: None,
         };
         let seq = self.start(spec, Work::subagent(), String::new(), own.clone(), false, true);
         let out = self
@@ -879,7 +892,7 @@ impl JobsHandle {
     where
         F: Future<Output = BackgroundResult> + 'static,
     {
-        self.spawn_bash_job(command, cwd, None, None, run)
+        self.spawn_bash_job(command, cwd, None, None, None, run)
     }
 
     /// `spawn_bash`, with output lines that match `notify` reported to the model as the job runs.
@@ -888,12 +901,13 @@ impl JobsHandle {
         command: String,
         cwd: PathBuf,
         notify: Option<regex::Regex>,
+        call: String,
         run: impl FnOnce(CancellationToken, OutputSink) -> F,
     ) -> (String, OutputSink)
     where
         F: Future<Output = BackgroundResult> + 'static,
     {
-        self.spawn_bash_job(command, cwd, None, notify, run)
+        self.spawn_bash_job(command, cwd, None, Some(call), notify, run)
     }
 
     /// Starts a foreground call's command: a job so an interrupted call leaves it running, but not
@@ -909,7 +923,7 @@ impl JobsHandle {
     where
         F: Future<Output = BackgroundResult> + 'static,
     {
-        self.spawn_bash_job(command, cwd, Some(call), None, run)
+        self.spawn_bash_job(command, cwd, Some(call.clone()), Some(call), None, run)
     }
 
     fn spawn_bash_job<F>(
@@ -917,6 +931,7 @@ impl JobsHandle {
         command: String,
         cwd: PathBuf,
         call: Option<String>,
+        origin: Option<String>,
         notify: Option<regex::Regex>,
         run: impl FnOnce(CancellationToken, OutputSink) -> F,
     ) -> (String, OutputSink)
@@ -931,7 +946,8 @@ impl JobsHandle {
         if let Some(re) = notify {
             sink.watch(re, Rc::downgrade(self));
         }
-        let spec = Spec { id: id.clone(), agent: "bash".into(), cwd, task: one_line(&command, COMMAND_KEEP) };
+        let spec =
+            Spec { id: id.clone(), agent: "bash".into(), cwd, task: one_line(&command, COMMAND_KEEP), call: origin };
         let run_cancel = cancel.clone();
         let kept = sink.clone();
         self.spawn_job(spec, Work::bash(command, sink.pgid()), line, cancel, listed, move |_| {
@@ -1081,7 +1097,7 @@ impl JobsHandle {
         self.next_seq.set(seq + 1);
         self.inner.borrow_mut().push(Job {
             seq,
-            spec: Spec { id: id.into(), agent: "scout".into(), cwd: PathBuf::new(), task: String::new() },
+            spec: Spec { id: id.into(), agent: "scout".into(), cwd: PathBuf::new(), task: String::new(), call: None },
             work: Work::subagent(),
             last: String::new(),
             state: SubagentState::Running,
@@ -1090,6 +1106,7 @@ impl JobsHandle {
             ended: None,
             delivered: false,
             ports: Vec::new(),
+            result_line: None,
             notice_owned: true,
             listed: true,
             cancel: CancellationToken::new(),
@@ -1266,7 +1283,13 @@ pub(crate) mod tests {
         let h = handle();
         h.inner.borrow_mut().push(Job {
             seq: 0,
-            spec: Spec { id: "A".into(), agent: "scout".into(), cwd: PathBuf::from("/w"), task: "echo".into() },
+            spec: Spec {
+                id: "A".into(),
+                agent: "scout".into(),
+                cwd: PathBuf::from("/w"),
+                task: "echo".into(),
+                call: None,
+            },
             work: Work::Bash {
                 command: Some("echo".into()),
                 meta: None,
@@ -1280,6 +1303,7 @@ pub(crate) mod tests {
             ended: Some(SystemTime::now()),
             delivered: false,
             ports: Vec::new(),
+            result_line: None,
             notice_owned: true,
             listed: true,
             cancel: CancellationToken::new(),
@@ -1339,6 +1363,7 @@ pub(crate) mod tests {
                     base.join("artifacts"),
                     Mirror::Off,
                     None,
+                    Some("call-1".into()),
                 );
                 assert_eq!(h.finished().await.len(), 1);
             })
@@ -1346,6 +1371,8 @@ pub(crate) mod tests {
         let snap = h.snapshot();
         assert_eq!(snap[0].session.as_deref(), Some(std::path::Path::new("/s/child.jsonl")));
         assert_eq!(snap[0].task, "find x now", "the task is one line");
+        assert_eq!(snap[0].call.as_deref(), Some("call-1"), "the job knows the call that started it");
+        assert_eq!(snap[0].result_line.as_deref(), Some("ok"), "the first line of the result");
         assert_eq!((snap[0].cwd.as_path(), snap[0].state.clone()), (base.as_path(), SubagentState::Done));
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -420,6 +420,8 @@ mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         };
         let rows = build(
             rows_of(vec![mine, sub, other]),

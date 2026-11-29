@@ -64,6 +64,8 @@ fn job(name: &str, kind: JobKind, state: SubagentState, task: &str) -> SubagentS
         changes: None,
         progress: None,
         ports: Vec::new(),
+        call: None,
+        result_line: None,
     }
 }
 

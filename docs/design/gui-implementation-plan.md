@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–9 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 10.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–10 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 11.
 
 ## Context
 
@@ -159,6 +159,11 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
     - The job end time is stored when the finish is seen (agent `ended` or `Instant`), not at `SystemTime::now()` during layout.
     - The TUI still prints a subagent row once, after its cost.
     - Guards: `a_finished_subagent_with_a_session_waits_for_its_cost_before_it_is_printed`, `a_finished_bash_job_is_printed_as_its_output_and_run_time`.
+    - **As built:** wire 17.
+      - `call` is set where the job starts: `task` (background) and `bash` (background, and the foreground call whose command ran on). Jobs the agent runs for itself (review) have none.
+      - `result_line` is the first non-empty line of a subagent's result.
+      - A job's entry carries `Key::Job(name)`, so `JobBlock::Row` has no `key` of its own.
+      - A finished subagent with a session opens a `Pending` row at the finish (run time fixed then) and `AgentView::subagent_cost` closes it as `Known` or `Unknown`; a cost that arrives after a replay is ignored.
 11. **Todo block.** A singleton entry `Block::Todo{phases}`, opened at the first todo call or `Todo` event and updated in place (`Changed`). The TUI keeps its card and HUD unchanged.
 12. **Time-paced reveal.** Add `Stream::tick(now: Instant)` (one step per 33 ms since the last tick) and `AgentView::tick(now)`. The TUI frame loop calls it. Guard: `stream.rs::smooth_reveal_paces_text_and_flush_shows_everything`.
 13. **`[display]` settings.** `crates/mu-base/src/config/mu.rs::MuDisplay` gains:

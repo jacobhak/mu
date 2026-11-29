@@ -413,6 +413,14 @@ pub enum ToolBlock {
     },
 }
 
+/// What a finished subagent's session cost, once it has been read.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CostState {
+    Pending,
+    Known(f64),
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum JobBlock {
     /// A finished bash job: its command, its output and a footer with its run time and how it ended.
@@ -425,9 +433,13 @@ pub enum JobBlock {
         secs: f64,
         model: Option<String>,
         tools: u32,
-        /// What the job's session has spent, when that is known and not nothing.
-        cost: Option<f64>,
+        /// What the job's session has spent.
+        cost: CostState,
         last: String,
+        /// The tool call that started the job.
+        call: Option<String>,
+        /// A subagent's result, first line.
+        result_line: Option<String>,
     },
     /// The rows under an expanded job: its task lines, agent, run time, directory, the full last
     /// activity (a subagent's) and the newest output (a bash job's).
@@ -479,8 +491,18 @@ impl JobBlock {
         }
     }
 
-    /// A job's row; `cost` says what its session has spent.
+    /// A job's row; `cost` says what its session has spent. Nothing spent reads as unknown.
     pub fn row(r: &SubagentStatus, now: SystemTime, cost: Option<f64>) -> JobBlock {
+        let cost = cost.filter(|c| *c > 0.0).map_or(CostState::Unknown, CostState::Known);
+        Self::with_cost(r, now, cost)
+    }
+
+    /// A finished subagent's row while its session's cost is being read.
+    pub fn pending_row(r: &SubagentStatus, now: SystemTime) -> JobBlock {
+        Self::with_cost(r, now, CostState::Pending)
+    }
+
+    fn with_cost(r: &SubagentStatus, now: SystemTime, cost: CostState) -> JobBlock {
         JobBlock::Row {
             name: r.name.clone(),
             state: r.state.clone(),
@@ -488,8 +510,10 @@ impl JobBlock {
             secs: job_secs(r, now),
             model: r.model.clone(),
             tools: r.tools,
-            cost: cost.filter(|c| *c > 0.0),
+            cost,
             last: r.last.clone(),
+            call: r.call.clone(),
+            result_line: r.result_line.clone(),
         }
     }
 
@@ -689,6 +713,8 @@ mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         }
     }
 
@@ -708,9 +734,11 @@ mod tests {
         );
         roundtrip(&res);
         let JobBlock::Row { secs, cost, .. } = JobBlock::row(&r, now, Some(0.0)) else { unreachable!() };
-        assert_eq!((secs, cost), (95.0, None));
+        assert_eq!((secs, cost), (95.0, CostState::Unknown));
         let row = JobBlock::row(&job(JobKind::Subagent, SubagentState::Done), now, Some(1.5));
+        assert!(matches!(&row, JobBlock::Row { cost: CostState::Known(c), .. } if *c == 1.5));
         roundtrip(&row);
+        roundtrip(&JobBlock::pending_row(&job(JobKind::Subagent, SubagentState::Done), now));
         let out: String = (0..20).map(|i| format!("l{i}\n")).collect();
         let JobBlock::Details { task, last, output_tail, cwd, .. } = JobBlock::details(&r, now, Some(&out)) else {
             unreachable!()

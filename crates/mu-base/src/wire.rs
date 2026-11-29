@@ -30,8 +30,9 @@ use tokio::sync::{mpsc, oneshot};
 /// image, a search's count, a review's verdict and an ask's answers; 14: `UserPrompt` carries its
 /// images and command, `ToolEnd` its images, an older image comes as metadata only, and the
 /// `image_bytes` host call; 15: `Answered`, the agent's word that request `id` was answered, and by
-/// whom; 16: `Woken` says what woke the turn).
-pub const WIRE: u32 = 16;
+/// whom; 16: `Woken` says what woke the turn; 17: a job's status carries the `call` that started it
+/// and a subagent's `result_line`).
+pub const WIRE: u32 = 17;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -767,6 +768,8 @@ mod tests {
             }),
             progress: None,
             ports: vec![3000, 8080],
+            call: Some("c1".into()),
+            result_line: Some("done".into()),
         }
     }
 
