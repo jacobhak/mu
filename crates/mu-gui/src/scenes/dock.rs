@@ -49,7 +49,6 @@ pub fn scenes() -> Vec<Scene> {
         s("plan review, document in the dock", 560.0, false, plan_in_dock),
         s("plan review, document in its tile", 300.0, false, plan_in_tile),
         s("review report", 560.0, false, report),
-        s("connection, attaching", 120.0, false, attaching),
         s("connection, reconnecting", 120.0, false, reconnecting),
         s("connection, exited", 120.0, false, exited),
         s("connection, detached", 120.0, false, detached),
@@ -470,10 +469,6 @@ fn report(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 
 fn connection(t: &Theme, state: ConnState) -> AnyElement {
     frame(t, &shown(Dock::Connection(state)), true, false)
-}
-
-fn attaching(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    connection(t, ConnState::Attaching { host: "devbox".into(), messages: Some(214) })
 }
 
 fn reconnecting(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {

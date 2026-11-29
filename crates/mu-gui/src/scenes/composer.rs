@@ -25,6 +25,7 @@ struct Spec {
     image: bool,
     receded: bool,
     observed_by: Option<&'static str>,
+    attaching: Option<&'static str>,
     masked: bool,
     editing: Option<&'static str>,
     grown: bool,
@@ -59,6 +60,7 @@ pub fn scenes() -> Vec<Scene> {
         },
         Scene { area: "Composer", name: "receded", width: 480.0, height: 120.0, light: false, build: receded },
         Scene { area: "Composer", name: "observer", width: 480.0, height: 120.0, light: false, build: observer },
+        Scene { area: "Composer", name: "attaching", width: 480.0, height: 120.0, light: false, build: attaching },
         Scene { area: "Composer", name: "masked", width: 480.0, height: 120.0, light: false, build: masked },
         Scene { area: "Composer", name: "editing", width: 480.0, height: 120.0, light: false, build: editing },
         Scene {
@@ -107,6 +109,10 @@ fn receded(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
     show(t, w, cx, Spec { text: "after the answer, run the tests", receded: true, ..Spec::default() })
 }
 
+fn attaching(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { attaching: Some("Mac.home"), ..Spec::default() })
+}
+
 fn observer(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
     show(t, w, cx, Spec { observed_by: Some("laptop"), ..Spec::default() })
 }
@@ -134,7 +140,7 @@ fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement 
     view.update(cx, |v, cx| {
         v.set_choices(choices());
         v.set_commands(commands(&spec), window, cx);
-        v.sync(&agent, spec.receded, spec.observed_by, window, cx);
+        v.sync(&agent, spec.receded, spec.observed_by, spec.attaching, window, cx);
         if let Some(app) = spec.editing {
             v.set_editing(Some(app), cx);
         }

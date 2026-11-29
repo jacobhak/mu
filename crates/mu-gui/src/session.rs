@@ -49,6 +49,8 @@ use zeroize::Zeroizing;
 
 /// How often the view redraws while something moves: a streamed reveal, a running turn, a retry's countdown.
 const FRAME: Duration = Duration::from_millis(33);
+/// The most messages from the bridge taken before the window gets a turn.
+const BATCH: usize = 256;
 
 /// What a session asks of the window: a list for the palette, or a native attach.
 pub enum SessionEvent {
@@ -209,9 +211,28 @@ impl SessionView {
         self.host = Some(session.host());
         self.session = Some(session);
         cx.spawn_in(window, async move |this, cx| {
-            while let Some(out) = output.recv().await {
-                if this.update_in(cx, |this, window, cx| this.on_out(out, window, cx)).is_err() {
+            while let Some(first) = output.recv().await {
+                // What has already arrived is taken together (a history replay is thousands of messages) and
+                // the window gets a turn between batches, so it never waits on a long replay.
+                let mut batch = vec![first];
+                while batch.len() < BATCH {
+                    match output.try_recv() {
+                        Ok(more) => batch.push(more),
+                        Err(_) => break,
+                    }
+                }
+                let full = batch.len() == BATCH;
+                let alive = this.update_in(cx, |this, window, cx| {
+                    for out in batch {
+                        this.take_out(out, window, cx);
+                    }
+                    this.settle(window, cx);
+                });
+                if alive.is_err() {
                     break;
+                }
+                if full {
+                    cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
                 }
             }
         })
@@ -235,6 +256,13 @@ impl SessionView {
     // ------------------------------------------------------------------ what the agent and the bridge send
 
     pub fn on_out(&mut self, out: SessionOut, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_out(out, window, cx);
+        self.settle(window, cx);
+    }
+
+    /// One message from the bridge, without the settling that follows a change: a replay's messages come in
+    /// batches and settle once.
+    fn take_out(&mut self, out: SessionOut, window: &mut Window, cx: &mut Context<Self>) {
         match out {
             SessionOut::Connected(info) => self.connected(info, window, cx),
             SessionOut::Event(e) => self.on_event(e, window, cx),
@@ -246,7 +274,6 @@ impl SessionView {
             SessionOut::Pushed(p) => cx.emit(SessionEvent::Pushed(p)),
             SessionOut::Ended(end) => self.ended_by(end),
         }
-        self.settle(window, cx);
     }
 
     fn connected(&mut self, info: HostInfo, window: &mut Window, cx: &mut Context<Self>) {
@@ -322,8 +349,11 @@ impl SessionView {
         for f in fx {
             self.apply(f, window, cx);
         }
-        for f in self.wanted_images() {
-            self.apply(f, window, cx);
+        // A replay is read once it ends: scanning every entry for each of its messages is quadratic.
+        if !self.agent.catching_up {
+            for f in self.wanted_images() {
+                self.apply(f, window, cx);
+            }
         }
         if streams && !self.follow {
             self.transcript.new_output = true;
@@ -1015,6 +1045,15 @@ impl SessionView {
         matches!(&self.dialogs.shown, Some(Dock::Ask(a)) if a.select().is_typing())
     }
 
+    /// The host the session is attaching to, until its history is read. The tile shows no dock for it: the
+    /// composer says so in its placeholder, and the transcript appears once it is read.
+    fn attaching_host(&self) -> Option<String> {
+        match &self.conn {
+            Some(ConnState::Attaching { host, .. }) => Some(host.clone()),
+            _ => None,
+        }
+    }
+
     /// A request is docked above the composer (not a connection's state).
     fn request_docked(&self) -> bool {
         matches!(&self.dialogs.shown, Some(d) if !matches!(d, Dock::Connection(_)))
@@ -1034,7 +1073,8 @@ impl SessionView {
         }
         self.dialogs.open_next();
         if self.dialogs.shown.is_none() {
-            self.dialogs.shown = self.conn.clone().map(Dock::Connection);
+            self.dialogs.shown =
+                self.conn.clone().filter(|c| !matches!(c, ConnState::Attaching { .. })).map(Dock::Connection);
         }
     }
 
@@ -1061,7 +1101,8 @@ impl SessionView {
     fn sync_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receded = self.request_docked();
         let agent = &self.agent;
-        self.composer.update(cx, |c, cx| c.sync(agent, receded, None, window, cx));
+        let attaching = self.attaching_host();
+        self.composer.update(cx, |c, cx| c.sync(agent, receded, None, attaching.as_deref(), window, cx));
         if !self.held_back.is_empty() && !self.composer.read(cx).has_focus(window, cx) {
             let items = std::mem::take(&mut self.held_back);
             self.restore(items, window, cx);
@@ -1202,7 +1243,12 @@ impl Render for SessionView {
         let c = ViewCtx { t: &self.t, focused, dimmed: self.dimmed };
 
         let header = dim(&c, tile::header(&c, &title, &self.host_name));
-        let units = transcript::content(&c, &self.agent, &self.transcript, &toggle);
+        // The history is drawn once it is all read, not as each message arrives.
+        let units = if self.agent.catching_up {
+            div().into_any_element()
+        } else {
+            transcript::content(&c, &self.agent, &self.transcript, &toggle).into_any_element()
+        };
         // Flex all the way down: a percentage height under a flex item resolves to nothing. The column fills the
         // scroll view and grows past it when the transcript is taller, bottom-anchored when shorter.
         let scroll = div()

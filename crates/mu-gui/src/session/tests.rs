@@ -88,6 +88,29 @@ fn question(q: &str, options: &[&str]) -> AskQuestion {
 }
 
 #[gpui::test]
+fn attaching_shows_no_dock_the_composer_says_so_and_the_replay_is_drawn_once_read(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    feed(vcx, &view, SessionOut::Connected(connected_info()));
+    view.read_with(vcx, |v, _| {
+        assert!(v.attaching_host().is_some(), "still attaching");
+        assert!(v.dialogs.shown.is_none(), "no dock for it");
+    });
+    event(vcx, &view, AgentEvent::Replay(true));
+    for i in 0..300 {
+        event(vcx, &view, AgentEvent::Notice(format!("old {i}")));
+    }
+    view.read_with(vcx, |v, _| {
+        assert!(v.agent.catching_up && v.attaching_host().is_some() && v.dialogs.shown.is_none());
+    });
+    event(vcx, &view, AgentEvent::Replay(false));
+    event(vcx, &view, AgentEvent::Notice("live".into()));
+    view.read_with(vcx, |v, _| {
+        assert!(!v.agent.catching_up && v.attaching_host().is_none(), "caught up");
+        assert_eq!(notices(v).len(), 301);
+    });
+}
+
+#[gpui::test]
 fn events_become_transcript_entries(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     event(vcx, &view, AgentEvent::Notice("hello".into()));
@@ -308,6 +331,8 @@ fn a_program_the_window_runs_shows_its_line_and_its_exit_returns_the_text(cx: &m
     let program = dir.path().join("visual.sh");
     std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let (view, vcx) = setup(cx);
+    // The program's own thread wakes the window's task: the scheduler must not call that a nondeterministic test.
+    vcx.executor().allow_parking();
     view.update(vcx, |v, _| v.editors = Editors { visual: Some(program.display().to_string()), editor: None });
     view.update_in(vcx, |v, window, cx| v.edit_composer(window, cx));
     view.read_with(vcx, |v, _| {

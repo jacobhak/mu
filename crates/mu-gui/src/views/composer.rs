@@ -94,6 +94,8 @@ pub struct ComposerView {
     /// Paste tokens are in the engine as labelled inline tokens (see `settle`).
     tokens_on: bool,
     placeholder: String,
+    /// The host the session is attaching to: the placeholder says so.
+    attaching: Option<String>,
     grown: bool,
     receded: bool,
     running: bool,
@@ -130,7 +132,7 @@ impl ComposerView {
                 cx.stop_propagation();
             }
         });
-        let placeholder = placeholder(None, false, false);
+        let placeholder = placeholder(None, None, false, false);
         input.set_placeholder(&placeholder, window, cx);
         Self {
             composer: Composer::new(history),
@@ -142,6 +144,7 @@ impl ComposerView {
             last_text: String::new(),
             tokens_on: false,
             placeholder,
+            attaching: None,
             grown: false,
             receded: false,
             running: false,
@@ -174,13 +177,15 @@ impl ComposerView {
         agent: &AgentView,
         receded: bool,
         observed_by: Option<&str>,
+        attaching: Option<&str>,
         window: &mut Window,
         cx: &mut App,
     ) {
         self.running = agent.running;
         self.model_chosen = !agent.status.model_id.is_empty();
         self.receded = receded;
-        let text = placeholder(observed_by, receded, self.composer.masked());
+        self.attaching = attaching.map(str::to_string);
+        let text = placeholder(observed_by, attaching, receded, self.composer.masked());
         if text != self.placeholder {
             self.input.set_placeholder(&text, window, cx);
             self.placeholder = text;
@@ -251,7 +256,7 @@ impl ComposerView {
     /// A secret is typed: the field shows bullets and nothing typed leaves the composer.
     pub fn set_masked(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.edit(window, cx, |c, _, f| c.set_masked(on, f));
-        let text = placeholder(None, self.receded, on);
+        let text = placeholder(None, self.attaching.as_deref(), self.receded, on);
         self.input.set_placeholder(&text, window, cx);
         self.placeholder = text;
     }
@@ -391,11 +396,13 @@ fn typed_char(old: &str, new: &str) -> Option<char> {
 }
 
 /// The field's placeholder: what the composer is for right now.
-pub fn placeholder(observed_by: Option<&str>, waiting: bool, masked: bool) -> String {
+pub fn placeholder(observed_by: Option<&str>, attaching: Option<&str>, waiting: bool, masked: bool) -> String {
     if masked {
         "Paste the API key".into()
     } else if let Some(host) = observed_by {
         format!("Message mu — {host} controls this session")
+    } else if let Some(host) = attaching {
+        format!("Message mu — attaching to {host}…")
     } else if waiting {
         "Message mu — the agent waits for your answer above".into()
     } else {
@@ -804,10 +811,11 @@ mod tests {
 
     #[test]
     fn the_placeholder_says_what_the_composer_waits_for() {
-        assert_eq!(placeholder(None, false, false), "Message mu — / for commands");
-        assert_eq!(placeholder(None, true, false), "Message mu — the agent waits for your answer above");
-        assert_eq!(placeholder(Some("laptop"), false, false), "Message mu — laptop controls this session");
-        assert_eq!(placeholder(None, false, true), "Paste the API key");
+        assert_eq!(placeholder(None, None, false, false), "Message mu — / for commands");
+        assert_eq!(placeholder(None, None, true, false), "Message mu — the agent waits for your answer above");
+        assert_eq!(placeholder(Some("laptop"), None, false, false), "Message mu — laptop controls this session");
+        assert_eq!(placeholder(None, Some("devbox"), false, false), "Message mu — attaching to devbox…");
+        assert_eq!(placeholder(None, None, false, true), "Paste the API key");
     }
 
     #[test]
@@ -948,7 +956,7 @@ mod headless {
             })
         });
         cx.update(|window, cx| {
-            host.update(cx, |h, cx| h.view.update(cx, |v, cx| v.sync(&h.agent, false, None, window, cx)));
+            host.update(cx, |h, cx| h.view.update(cx, |v, cx| v.sync(&h.agent, false, None, None, window, cx)));
             let input = view.read(cx).input.state().clone();
             input.update(cx, |s, cx| s.focus(window, cx));
         });

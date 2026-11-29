@@ -57,14 +57,8 @@ fn quit(vcx: &mut VisualTestContext, dir: &Path, rows: &str, started: &[&str], a
     } else {
         assert!(!vcx.has_pending_prompt(), "no alert when nothing is busy");
     }
-    // The stops run on the background executor: wait for them.
-    for _ in 0..200 {
-        vcx.run_until_parked();
-        if ended.get() > 0 || answer == Some("Cancel") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    // The stops run as processes on the background executor: parking is allowed, so this waits for them.
+    vcx.run_until_parked();
     ended.get()
 }
 

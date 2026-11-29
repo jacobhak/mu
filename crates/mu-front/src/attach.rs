@@ -344,12 +344,34 @@ pub async fn session(conn: &mut Conn, w: &mut Wires) -> End {
                 }
             }
             _ = conn.child.wait() => {
-                // What the command wrote before it ended is still queued: let it be read first.
+                // What the command wrote before it ended is still queued: read it first, as the loop would. An
+                // agent that said it exited (or let go) ended for good, whichever of the two this loop saw first.
                 while let Ok(line) = conn.lines.try_recv() {
-                    if let AgentLine::Event(wire) = line
-                        && let Incoming::Event(e) = w.adapter.incoming(wire)
-                    {
-                        let _ = w.events.send(e);
+                    match line {
+                        AgentLine::Event(wire) => match w.adapter.incoming(wire) {
+                            Incoming::Event(e) => {
+                                let exit = matches!(e, AgentEvent::Exit);
+                                let _ = w.events.send(e);
+                                if exit {
+                                    return End::Over;
+                                }
+                            }
+                            Incoming::CaughtUp => {
+                                let _ = w.events.send(AgentEvent::Replay(false));
+                            }
+                            Incoming::Detached(reason) => {
+                                let _ = w.events.send(AgentEvent::Notice(reason));
+                                let _ = w.events.send(AgentEvent::Exit);
+                                return End::Over;
+                            }
+                            Incoming::Demoted(_) | Incoming::Skip => {}
+                        },
+                        AgentLine::HostReply { id, result } => w.host.reply(id, result),
+                        AgentLine::Pushed { name, data } => w.host.push(name, data),
+                        AgentLine::Error(e) => {
+                            let _ = w.events.send(AgentEvent::Error(e));
+                        }
+                        _ => {}
                     }
                 }
                 return End::Lost;
@@ -1055,6 +1077,30 @@ mod tests {
             assert_eq!(pushes.try_recv().map(|p| p.data).ok(), Some(json!(2)));
             assert!(matches!(tunnel.rx.recv().await, Some(TunnelIn::Line(l)) if l == "t"));
             assert!(matches!(tunnel.rx.recv().await, Some(TunnelIn::Closed(Some(e))) if e == "gone"));
+        });
+    }
+
+    /// The command's exit and its last lines are both ready when the loop looks: whichever it sees first, an
+    /// agent that said `Exit` (or `Detached`) ended for good, with the same events, instead of being reconnected to.
+    #[test]
+    fn an_exit_the_agent_wrote_before_its_command_ended_ends_the_session_either_way() {
+        local(async {
+            // The command has ended before the loop starts (waiting twice for a child is allowed: it answers from
+            // what it has), so its exit and the lines are both ready, and the loop picks between them at random.
+            for _ in 0..64 {
+                let (mut conn, mut w, mut rig) = rig_with("exit 0");
+                rig.lines.send(notice_line("last words")).unwrap();
+                rig.lines.send(AgentLine::Event(WireEvent::Event(AgentEvent::Exit))).unwrap();
+                conn.child.wait().await.unwrap();
+                assert!(matches!(session(&mut conn, &mut w).await, End::Over), "Exit ends it for good");
+                assert_eq!(drain(&mut rig.events), ["replay:true", "last words", "exit"]);
+
+                let (mut conn, mut w, mut rig) = rig_with("exit 0");
+                rig.lines.send(AgentLine::Event(WireEvent::Detached { reason: "taken".into() })).unwrap();
+                conn.child.wait().await.unwrap();
+                assert!(matches!(session(&mut conn, &mut w).await, End::Over), "Detached ends it for good");
+                assert_eq!(drain(&mut rig.events), ["replay:true", "taken", "exit"]);
+            }
         });
     }
 
