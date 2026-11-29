@@ -94,6 +94,18 @@ pub fn stop_agent(mu: &Path, id: &str) -> Result<(), String> {
     run(mu, &["agent", "stop", id], None).map(drop)
 }
 
+/// Starts `mu agent stop` for the agent `id` and does not wait for it: the command signals the agent at once, then
+/// waits up to 15 s for it to go, which the app quitting has no use for. It runs on after the app is gone.
+pub fn stop_agent_detached(mu: &Path, id: &str) -> Result<(), String> {
+    Command::new(mu)
+        .args(["agent", "stop", id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("cannot run {}: {e}", mu.display()))
+}
+
 /// Cancels the turn the agent `id` runs (`mu agent cancel`); the agent stays.
 pub fn cancel_agent(mu: &Path, id: &str) -> Result<(), String> {
     run(mu, &["agent", "cancel", id], None).map(drop)

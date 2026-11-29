@@ -52,12 +52,13 @@ pub fn ask(window: &mut Window, cx: &mut App, busy: usize) -> gpui::Task<Choice>
     })
 }
 
-/// Stops each agent and forgets it. A failure to stop one is returned, and the rest are still tried: the app is
-/// quitting and has nowhere to show it, so the caller prints them.
+/// Starts the stop of each agent and forgets it; the quit does not wait for the agents to go (`mu agent stop` waits
+/// up to 15 s for one that will not, and reports it on its own stderr). A failure to start one is returned, and the
+/// rest are still tried: the app is quitting and has nowhere to show it, so the caller prints them.
 pub fn stop_all(mu: &Path, started: &Path, ids: &[String]) -> Vec<String> {
     let mut failed = Vec::new();
     for id in ids {
-        match launch::stop_agent(mu, id) {
+        match launch::stop_agent_detached(mu, id) {
             Ok(()) => {
                 if let Err(e) = Started::remove(started, id) {
                     failed.push(format!("{id}: cannot update {}: {e}", started.display()));
@@ -111,19 +112,41 @@ mod tests {
     }
 
     #[test]
-    fn stopping_forgets_the_agents_that_stopped_and_reports_the_rest() {
+    fn an_agent_whose_stop_cannot_be_started_is_reported_and_kept() {
+        let dir = mu_testutil::tmp();
+        let file = dir.path().join("started.json");
+        Started::add(&file, "a").unwrap();
+        let failed = stop_all(&dir.path().join("no-such-mu"), &file, &["a".into()]);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].starts_with("a: cannot run "), "{failed:?}");
+        assert!(Started::load(&file).contains("a"), "still listed, so the next quit tries again");
+    }
+
+    /// `mu agent stop` waits up to 15 s for an agent that will not go: the quit starts each stop and goes on. The
+    /// fake `mu` reports on a pipe of its own id and then holds on another, so each is known to run while `stop_all`
+    /// is already back, and no clock is involved.
+    #[test]
+    fn the_stops_are_started_and_not_waited_for() {
         use std::os::unix::fs::PermissionsExt;
         let dir = mu_testutil::tmp();
-        let mu = dir.path().join("mu");
-        std::fs::write(&mu, "#!/bin/sh\n[ \"$3\" = bad ] && { echo 'no such agent' >&2; exit 1; }\nexit 0\n").unwrap();
+        let (mu, d) = (dir.path().join("mu"), dir.path().display());
+        let script = format!("#!/bin/sh\necho up > '{d}/up-'\"$3\"\nread _ < '{d}/held-'\"$3\"\nexit 0\n");
+        std::fs::write(&mu, script).unwrap();
         std::fs::set_permissions(&mu, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for pipe in ["up-a", "up-b", "held-a", "held-b"] {
+            assert!(std::process::Command::new("mkfifo").arg(dir.path().join(pipe)).status().unwrap().success());
+        }
         let file = dir.path().join("started.json");
-        for id in ["good", "bad"] {
+        for id in ["a", "b"] {
             Started::add(&file, id).unwrap();
         }
-        let failed = stop_all(&mu, &file, &["good".into(), "bad".into()]);
-        assert_eq!(failed, ["bad: no such agent".to_string()]);
-        let left = Started::load(&file);
-        assert!(!left.contains("good") && left.contains("bad"));
+        let failed = stop_all(&mu, &file, &["a".into(), "b".into()]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(Started::load(&file).ids().is_empty(), "both forgotten");
+        // Each stop is running, held on its `held` pipe: reading its `up` returns once it has said so.
+        for id in ["a", "b"] {
+            assert_eq!(std::fs::read_to_string(dir.path().join(format!("up-{id}"))).unwrap(), "up\n");
+            std::fs::write(dir.path().join(format!("held-{id}")), "go\n").unwrap();
+        }
     }
 }

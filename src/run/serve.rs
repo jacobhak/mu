@@ -942,5 +942,8 @@ fn stop(asked: &mut bool, cmd: &UnboundedSender<Command>, code: i32) {
         std::process::exit(code);
     }
     *asked = true;
+    // Not only an exit: one waits for the turn in flight, which may wait on a question nobody answers. Cancelling
+    // first ends the turn; when idle it does nothing.
+    let _ = cmd.send(Command::Cancel);
     let _ = cmd.send(Command::Exit);
 }

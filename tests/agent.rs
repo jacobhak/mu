@@ -777,6 +777,23 @@ fn allow() -> WireCommand {
 }
 
 #[test]
+fn an_agent_waiting_on_an_approval_stops_when_asked_to() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut c = Client::connect(&agent.socket);
+    c.hello();
+    c.until(caught_up);
+    c.command(AgentCommand::Prompt("go".into()));
+    c.until(|v| v["event"].get("Approve").is_some());
+    // The turn waits for an answer nobody gives: `mu agent stop` still ends the agent, and the call never runs.
+    let o = mu(&home, &cwd).args(["agent", "stop", &agent.session[..8]]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("stopped agent"));
+    assert!(!cwd.join("made-by-the-test").exists());
+}
+
+#[test]
 fn an_approval_nobody_attends_is_flagged_announced_and_given_up_after_the_timeout() {
     let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
     let cwd = mu_testutil::tmp();

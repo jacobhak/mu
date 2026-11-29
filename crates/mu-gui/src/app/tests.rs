@@ -15,16 +15,23 @@ impl Render for Blank {
     }
 }
 
-/// A `mu` that lists `rows` (one JSON object a line) and records the id of each agent it is told to stop.
+/// A `mu` that lists `rows` (one JSON object a line) and says the id of each agent it is told to stop on the pipe
+/// `up`: the quit does not wait for a stop, so a test reads `up` (blocking until the stop runs) to know it was asked.
 fn fake_mu(dir: &Path, rows: &str) -> PathBuf {
     let mu = dir.join("mu");
     let script = format!(
-        "#!/bin/sh\ncase \"$2\" in\n  list) cat <<'ROWS'\n{rows}\nROWS\n  ;;\n  stop) echo \"$3\" >> \"{}/stopped\" ;;\nesac\n",
+        "#!/bin/sh\ncase \"$2\" in\n  list) cat <<'ROWS'\n{rows}\nROWS\n  ;;\n  stop) echo \"$3\" > \"{}/up\" ;;\nesac\n",
         dir.display()
     );
     std::fs::write(&mu, script).unwrap();
     std::fs::set_permissions(&mu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(dir.join("up")).status().unwrap().success());
     mu
+}
+
+/// The id the next stop of the fake `mu` says. Blocks until one runs.
+fn stop_asked(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("up")).unwrap().trim().to_string()
 }
 
 fn row(id: &str, running: bool) -> String {
@@ -57,7 +64,6 @@ fn quit(vcx: &mut VisualTestContext, dir: &Path, rows: &str, started: &[&str], a
     } else {
         assert!(!vcx.has_pending_prompt(), "no alert when nothing is busy");
     }
-    // The stops run as processes on the background executor: parking is allowed, so this waits for them.
     vcx.run_until_parked();
     ended.get()
 }
@@ -75,7 +81,7 @@ fn an_idle_agent_the_app_started_is_stopped_and_forgotten_then_the_app_ends(cx: 
     let dir = mu_testutil::tmp();
     let rows = format!("{}\n{}", row("mine", false), row("theirs", false));
     assert_eq!(quit(vcx, dir.path(), &rows, &["mine"], None), 1);
-    assert_eq!(std::fs::read_to_string(dir.path().join("stopped")).unwrap().trim(), "mine", "only its own");
+    assert_eq!(stop_asked(dir.path()), "mine", "only its own");
     assert!(!Started::load(&dir.path().join("started.json")).contains("mine"));
 }
 
@@ -84,7 +90,7 @@ fn a_busy_agent_asks_and_stop_agents_and_quit_stops_it_then_ends(cx: &mut TestAp
     let vcx = window(cx);
     let dir = mu_testutil::tmp();
     assert_eq!(quit(vcx, dir.path(), &row("mine", true), &["mine"], Some("Stop Agents and Quit")), 1);
-    assert_eq!(std::fs::read_to_string(dir.path().join("stopped")).unwrap().trim(), "mine");
+    assert_eq!(stop_asked(dir.path()), "mine");
 }
 
 #[gpui::test]
@@ -92,7 +98,7 @@ fn a_busy_agent_asks_and_leave_running_ends_without_stopping(cx: &mut TestAppCon
     let vcx = window(cx);
     let dir = mu_testutil::tmp();
     assert_eq!(quit(vcx, dir.path(), &row("mine", true), &["mine"], Some("Leave Running")), 1);
-    assert!(!dir.path().join("stopped").exists());
+    assert!(Started::load(&dir.path().join("started.json")).contains("mine"), "not stopped, so still listed");
 }
 
 #[gpui::test]
@@ -100,4 +106,5 @@ fn cancel_keeps_the_app_open(cx: &mut TestAppContext) {
     let vcx = window(cx);
     let dir = mu_testutil::tmp();
     assert_eq!(quit(vcx, dir.path(), &row("mine", true), &["mine"], Some("Cancel")), 0);
+    assert!(Started::load(&dir.path().join("started.json")).contains("mine"));
 }
