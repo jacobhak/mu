@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 
 mod logout_theme;
 mod mcp_panel;
+mod models_panel;
 
 /// The step of the driver's own calls (`Tag::unowned(OWN)`), told apart from the flows' by their `note`, which holds
 /// the sequence number the call was made under.
@@ -43,6 +44,10 @@ pub enum Start {
     ChatGpt,
     /// `/web`.
     Web,
+    /// `/model`: the roles of the active model set.
+    Models,
+    /// `/modelset`: the model sets.
+    ModelSets,
     /// `/logout`: a key or the sign-in to remove.
     Logout,
     /// `/theme`: the themes, previewed as the highlight moves.
@@ -81,6 +86,8 @@ pub enum Act {
     RefreshCommands,
     /// The platform's alert asks `title`; the answer comes back through `Setup::confirmed`.
     Confirm { title: String, detail: String, ok: &'static str },
+    /// The agent's model is set (`/modelset`): a selector.
+    SetModel(String),
     /// The window shows this theme (a preview, or the theme kept, or the one Esc restores).
     Theme(&'static str),
     /// The theme is kept: written to `[theme] source`.
@@ -91,6 +98,7 @@ pub enum Act {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
     RemoveServer(String),
+    DeleteRole(String),
 }
 
 // Arguments can hold a typed key, so `Debug` names the call and shows none of them.
@@ -106,6 +114,7 @@ impl std::fmt::Debug for Act {
             Act::RefreshTools => f.write_str("RefreshTools"),
             Act::RefreshCommands => f.write_str("RefreshCommands"),
             Act::Confirm { title, .. } => write!(f, "Confirm({title:?})"),
+            Act::SetModel(m) => write!(f, "SetModel({m})"),
             Act::Theme(name) => write!(f, "Theme({name})"),
             Act::SaveTheme(name) => write!(f, "SaveTheme({name})"),
         }
@@ -125,6 +134,8 @@ enum Pick {
     },
     Web,
     Mcp,
+    /// The models panel's screen on show.
+    Models(models_panel::Screen),
     /// The keys and the sign-in `/logout` lists, by id.
     Logout(Vec<String>),
     /// The themes; Esc puts `original` back.
@@ -166,6 +177,12 @@ enum Input {
     CustomText,
     /// A custom endpoint's key, masked.
     CustomKey,
+    /// A new role's name.
+    RoleName,
+    /// A custom role's description.
+    RoleDescription,
+    /// A new model set's name.
+    SetName,
 }
 
 /// The field on show: what the composer is locked to, and its label.
@@ -193,6 +210,8 @@ enum Pending {
     Web,
     /// A call of the `/mcp` panel.
     Mcp(mcp_panel::Call),
+    /// A call of the models panel.
+    Models(models_panel::Call),
     /// The keys `/logout` lists.
     Logout,
     /// The removal of a key.
@@ -237,6 +256,10 @@ pub struct Setup {
     cwd: PathBuf,
     /// The window's theme, which `/theme` marks and restores.
     theme_now: &'static str,
+    /// The roles of the active model set, while `/model` is open.
+    roles: Option<models_panel::Roles>,
+    /// The session's mode, which a model set switch is made for.
+    mode: Option<String>,
     /// The alert on show, whose answer `confirmed` takes.
     asking: Option<Ask>,
 }
@@ -259,6 +282,8 @@ impl Setup {
             masked: false,
             cwd: PathBuf::new(),
             theme_now: "",
+            roles: None,
+            mode: None,
             asking: None,
         }
     }
@@ -279,6 +304,8 @@ impl Setup {
         self.cwd = cwd.to_path_buf();
         match start {
             Start::Mcp => self.mcp_servers(),
+            Start::Models => self.models_start(),
+            Start::ModelSets => self.sets_start(),
             Start::Logout => self.logout_list(),
             Start::Theme => self.start_theme(),
             Start::Login => {
@@ -357,6 +384,7 @@ impl Setup {
         let shown = self.screen.take();
         self.status = None;
         match pick {
+            Pick::Models(screen) => self.models_choose(screen, i, shown),
             Pick::Logout(ids) => match ids.get(i).cloned() {
                 Some(id) => self.logout_pick(id),
                 None => Vec::new(),
@@ -499,9 +527,11 @@ impl Setup {
                     let fx = self.slot.custom_key_cancelled();
                     self.apply(fx)
                 }
+                input @ (Input::RoleName | Input::RoleDescription | Input::SetName) => self.models_text_cancel(input),
             };
         }
         match self.pick.take() {
+            Some(Pick::Models(screen)) => self.models_back(screen),
             Some(Pick::Themes { original, .. }) => {
                 self.screen = None;
                 vec![Act::Theme(original)]
@@ -822,6 +852,7 @@ impl Setup {
                 Err(e) => self.fail(e),
             },
             Pending::Mcp(call) => self.mcp_reply(call, r),
+            Pending::Models(call) => self.models_reply(call, r),
             Pending::Logout => self.logout_listed(r),
             Pending::RemoveKey(k) => self.key_removed(k, r),
             Pending::Web => match decode::<WebState>(r) {
@@ -996,6 +1027,7 @@ impl Setup {
                 let fx = self.slot.custom_key(&key);
                 self.apply(fx)
             }
+            Input::RoleName | Input::RoleDescription | Input::SetName => self.models_text(t.input, &t.value),
         }
     }
 
@@ -1062,6 +1094,7 @@ impl Setup {
                 self.pick = None;
                 self.mcp_remove(name)
             }
+            (Ask::DeleteRole(name), true) => self.role_delete(name),
             _ => Vec::new(),
         }
     }
@@ -1107,6 +1140,7 @@ impl Setup {
             Input::Text => mcp::text("Add an MCP server", &t.label, &value, "", None),
             Input::CustomText => custom::text(&title, &t.label, &value, false, None),
             Input::CustomKey => custom::text(&title, &t.label, &value, true, None),
+            Input::RoleName | Input::RoleDescription | Input::SetName => self.models_field(t.input, &t.label, &value),
         }
     }
 
@@ -1144,5 +1178,7 @@ pub fn open_link(url: &OpenUrl) -> bool {
 mod tests;
 #[cfg(test)]
 mod tests_mcp;
+#[cfg(test)]
+mod tests_models;
 #[cfg(test)]
 mod tests_pickers;

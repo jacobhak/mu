@@ -1,0 +1,633 @@
+//! `/model` (the roles editor) and `/modelset`, as the TUI does them: its host calls, its drafts and its lines. A role is
+//! edited as a draft (its model, thinking level and, for a custom role, fallbacks, description and delegation) that is
+//! written only by Save.
+use super::{Act, Ask, Input, Pending, Pick, Setup, Typed, login, mcp};
+use crate::views::setup::{Control, FormRow, Group, Panel, Status, Tone, models};
+use mu_base::chatgpt::{LABEL, PROVIDER_ID};
+use mu_base::model_config::{RoleMeta, valid_set_name};
+use mu_base::models::{Thinking, split_level};
+use mu_base::roles::{self, RoleView};
+use mu_front::host::decode;
+use mu_front::host::models::{
+    EDIT_CUSTOM_ROLE, EDIT_ROLE, EditCustomRole, EditRole, MODEL_ROWS, ModelKind, ModelRows, NEW_SET, ROLE_TABLE,
+    RoleTable, SET_TABLE, SWITCH_SET, SetTable, Switched,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use zeroize::Zeroizing;
+
+/// The roles of the active set, and the role being edited.
+pub(super) struct Roles {
+    set: String,
+    path: PathBuf,
+    roles: Vec<RoleView>,
+    edit: Option<Edit>,
+}
+
+/// A role's draft: what it was, and what Save would write.
+struct Edit {
+    at: usize,
+    /// The role is new and unsaved: it disappears when the edit is left without saving.
+    added: bool,
+    original: Option<String>,
+    draft: Option<String>,
+    /// A custom role's `[roles.<name>]` settings.
+    meta: Option<RoleMeta>,
+    meta_original: Option<RoleMeta>,
+}
+
+/// The screen on show, and what its rows mean.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Screen {
+    Roles,
+    /// The role's form: what each stop does.
+    Form(Vec<Stop>),
+    /// The models the providers list, by id.
+    Models(Vec<String>),
+    Thinking,
+    /// The roles the edited one may fall back to.
+    Fallbacks(Vec<String>),
+    /// The sets by name, then New set.
+    Sets(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stop {
+    Model,
+    Thinking,
+    Fallbacks,
+    Description,
+    Delegate,
+    Clear,
+    Delete,
+    Cancel,
+    Save,
+}
+
+/// What a call of the models panel is for.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Call {
+    /// The roles table.
+    Table,
+    Rows,
+    Saved {
+        role: String,
+        set: String,
+        cleared: bool,
+    },
+    Deleted {
+        role: String,
+        set: String,
+    },
+    /// The table after a write: shown with `notice`.
+    Reload(String),
+    Sets,
+    Switch(String),
+    NewSet(String),
+}
+
+fn row(label: &str, detail: &str, check: bool) -> crate::views::setup::Row {
+    login::row(label, detail, check)
+}
+
+impl Setup {
+    /// The session's mode, which a set switch is made for.
+    pub fn mode_is(&mut self, mode: Option<String>) {
+        self.mode = mode;
+    }
+
+    /// `/model`: the roles of the active set.
+    pub(super) fn models_start(&mut self) -> Vec<Act> {
+        self.roles = None;
+        self.ask(Pending::Models(Call::Table), ROLE_TABLE, Value::Null)
+    }
+
+    /// `/modelset`: the sets.
+    pub(super) fn sets_start(&mut self) -> Vec<Act> {
+        self.ask(Pending::Models(Call::Sets), SET_TABLE, Value::Null)
+    }
+
+    pub(super) fn models_reply(&mut self, call: Call, r: Result<Value, String>) -> Vec<Act> {
+        match call {
+            Call::Table => match decode::<RoleTable>(r) {
+                Ok(t) => {
+                    self.roles = Some(Roles { set: t.set, path: t.path, roles: t.roles, edit: None });
+                    self.show_roles(None);
+                    Vec::new()
+                }
+                Err(e) => self.fail(format!("cannot read the model roles: {e}")),
+            },
+            Call::Reload(notice) => match decode::<RoleTable>(r) {
+                Ok(t) => {
+                    self.roles = Some(Roles { set: t.set, path: t.path, roles: t.roles, edit: None });
+                    self.show_roles(None);
+                    vec![Act::Say(notice), Act::RefreshCommands]
+                }
+                Err(e) => self.fail(format!("cannot read the model roles: {e}")),
+            },
+            Call::Rows => match decode::<ModelRows>(r) {
+                Ok(rows) => self.show_models(rows),
+                Err(e) => self.fail(format!("cannot list models: {e}")),
+            },
+            Call::Saved { role, set, cleared } => match decode::<()>(r) {
+                Ok(()) => {
+                    let notice = if cleared {
+                        format!("cleared @{role} in set {set}")
+                    } else {
+                        format!("saved @{role} in set {set}")
+                    };
+                    self.ask(Pending::Models(Call::Reload(notice)), ROLE_TABLE, Value::Null)
+                }
+                Err(e) => self.fail(format!("could not save @{role}: {e}")),
+            },
+            Call::Deleted { role, set } => match decode::<()>(r) {
+                Ok(()) => {
+                    let notice = format!("deleted @{role} from set {set}");
+                    self.ask(Pending::Models(Call::Reload(notice)), ROLE_TABLE, Value::Null)
+                }
+                Err(e) => self.fail(format!("could not delete @{role}: {e}")),
+            },
+            Call::Sets => match decode::<SetTable>(r) {
+                Ok(t) => {
+                    self.show_sets(t);
+                    Vec::new()
+                }
+                Err(e) => self.fail(format!("cannot read the model sets: {e}")),
+            },
+            Call::Switch(name) => match decode::<Switched>(r) {
+                Ok(Switched { mode_model: Some(m), .. }) => vec![Act::SetModel(m)],
+                Ok(Switched { default: Some(v), .. }) => {
+                    vec![Act::SetModel("@default".into()), Act::Say(format!("model set {name}: @default = {v}"))]
+                }
+                Ok(_) => vec![Act::Say(format!("model set {name} has no @default; this session keeps its model"))],
+                Err(e) => self.fail(e),
+            },
+            Call::NewSet(name) => match decode::<Option<String>>(r) {
+                Ok(from) => vec![
+                    Act::Say(format!(
+                        "model set {name} created from {} and active; /model edits its roles",
+                        from.as_deref().unwrap_or("nothing")
+                    )),
+                    Act::RefreshCommands,
+                ],
+                Err(e) => self.fail(e),
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------- the roles
+
+    fn show_roles(&mut self, error: Option<String>) {
+        let Some(r) = &self.roles else { return };
+        let mut rows: Vec<_> = r.roles.iter().map(|v| row(&format!("@{}", v.name), &v.row(), false)).collect();
+        rows.push(row("New role…", "", false));
+        let panel = models::roles(&r.set, &r.path.display().to_string(), rows, None);
+        self.show(panel, Pick::Models(Screen::Roles));
+        self.status = error.map(|line| Status { tone: Tone::Err, line });
+    }
+
+    /// Opens the role at `at` for editing (a new one when `added`).
+    fn open_edit(&mut self, at: usize, added: bool) {
+        let Some(r) = &mut self.roles else { return };
+        let role = &r.roles[at];
+        let meta = role.custom.then(|| role.meta());
+        let value = role.value.clone();
+        r.edit = Some(Edit { at, added, original: value.clone(), draft: value, meta_original: meta.clone(), meta });
+        self.show_edit(0, None);
+    }
+
+    /// Leaves the edit without saving; a role begun and never saved disappears.
+    fn cancel_edit(&mut self) {
+        if let Some(r) = &mut self.roles
+            && r.edit.take().is_some_and(|e| e.added)
+        {
+            r.roles.pop();
+        }
+        self.show_roles(None);
+    }
+
+    /// The role this one runs on when it has no model of its own: the first set role in its chain.
+    fn effective_fallback(r: &Roles, role: &RoleView, meta: Option<&RoleMeta>) -> Option<(String, String)> {
+        let Some(meta) = meta else { return role.fallback.clone() };
+        let set = |name: &str| r.roles.iter().find(|v| v.name == name).and_then(|v| v.value.clone());
+        roles::first_set(&roles::custom_chain(&role.name, &meta.fallback), set)
+    }
+
+    /// The role's form, with the highlight on `selected`.
+    fn show_edit(&mut self, selected: usize, message: Option<&str>) {
+        let Some(r) = &self.roles else { return };
+        let Some(e) = &r.edit else { return };
+        let role = &r.roles[e.at];
+        let (model, level) = e.draft.as_deref().map(split_level).unwrap_or_default();
+        let thinking = level.map_or_else(
+            || "No override".to_string(),
+            |t| {
+                if t == Thinking::Low && e.draft.as_deref().is_some_and(|v| v.ends_with(":minimal")) {
+                    "low".into()
+                } else {
+                    t.as_str().into()
+                }
+            },
+        );
+        let effective = Self::effective_fallback(r, role, e.meta.as_ref());
+        let fallback = effective.as_ref().map_or_else(|| role.unset.clone(), |(r, v)| format!("@{r} ({v})"));
+        let model_detail = if !model.is_empty() {
+            model
+        } else if effective.is_some() {
+            format!("Not assigned · fallback {fallback}")
+        } else {
+            format!("Not assigned · {}", role.unset)
+        };
+        let popup = |label: &str, text: String| FormRow { label: label.into(), control: Control::Popup(text) };
+        let value = |label: &str, text: String, chevron| FormRow {
+            label: label.into(),
+            control: Control::Value { text, chevron },
+        };
+        let mut stops = vec![Stop::Model, Stop::Thinking];
+        let mut groups =
+            vec![Group { title: None, rows: vec![popup("Model", model_detail), popup("Thinking", thinking)] }];
+        if let Some(meta) = &e.meta {
+            let chain = if meta.fallback.is_empty() {
+                "None · nothing is tried before @task's chain".to_string()
+            } else {
+                meta.fallback.iter().map(|f| format!("@{f}")).collect::<Vec<_>>().join(" then ")
+            };
+            let description = meta.description.as_deref().and_then(|d| d.lines().next()).unwrap_or("None");
+            groups.push(Group {
+                title: Some("Custom role"),
+                rows: vec![
+                    value("Fallbacks", chain, true),
+                    value("Description", description.into(), true),
+                    FormRow { label: "Delegate".into(), control: Control::Switch(meta.delegate) },
+                ],
+            });
+            stops.extend([Stop::Fallbacks, Stop::Description, Stop::Delegate]);
+        }
+        let mut last = Vec::new();
+        if e.draft.is_some() || e.original.is_some() {
+            last.push(value("Clear assignment", format!("Save restores {fallback}"), false));
+            stops.push(Stop::Clear);
+        }
+        if role.custom {
+            last.push(value("Delete role…", format!("from set {}", r.set), false));
+            stops.push(Stop::Delete);
+        }
+        if !last.is_empty() {
+            groups.push(Group { title: None, rows: last });
+        }
+        stops.extend([Stop::Cancel, Stop::Save]);
+        let status = message.map(|m| Status { tone: Tone::Warn, line: m.into() });
+        let panel = models::edit(&format!("@{}", role.name), groups, selected, status, None);
+        self.show(panel, Pick::Models(Screen::Form(stops)));
+    }
+
+    fn show_thinking(&mut self) {
+        let Some((r, e)) = self.roles.as_ref().and_then(|r| r.edit.as_ref().map(|e| (r, e))) else { return };
+        let level = e.draft.as_deref().and_then(|v| split_level(v).1);
+        let mut rows = vec![row("No override", "Do not force a thinking level", false)];
+        rows.extend(Thinking::NAMES.iter().map(|n| row(n, "", false)));
+        let at = level.and_then(|t| Thinking::NAMES.iter().position(|s| *s == t.as_str())).map_or(0, |i| i + 1);
+        let name = format!("@{}", r.roles[e.at].name);
+        self.show(models::thinking(&name, rows, at, None), Pick::Models(Screen::Thinking));
+    }
+
+    /// Every role the edited one may fall back to, with its place in the chain; `keep` stays highlighted.
+    fn show_fallbacks(&mut self, keep: Option<&str>) {
+        let Some((r, e)) = self.roles.as_ref().and_then(|r| r.edit.as_ref().map(|e| (r, e))) else { return };
+        let name = r.roles[e.at].name.clone();
+        let list = e.meta.as_ref().map(|m| m.fallback.clone()).unwrap_or_default();
+        let choices: Vec<String> = r.roles.iter().map(|v| v.name.clone()).filter(|v| *v != name).collect();
+        let mut rows: Vec<_> = choices
+            .iter()
+            .map(|c| {
+                let detail = match list.iter().position(|f| f == c) {
+                    Some(i) => format!("Fallback {} · Enter removes it", i + 1),
+                    None => "Enter adds it at the end".into(),
+                };
+                row(&format!("@{c}"), &detail, false)
+            })
+            .collect();
+        rows.push(row("Done", "Back to the role", false));
+        let chain = if list.is_empty() {
+            "No fallbacks of its own".to_string()
+        } else {
+            format!("Tried in order: {}", list.iter().map(|f| format!("@{f}")).collect::<Vec<_>>().join(" then "))
+        };
+        let note = format!("{chain}. Then @task's chain: agents naming @{name} use it when nothing here is set.");
+        let at = keep
+            .and_then(|k| choices.iter().position(|c| c == k))
+            .or_else(|| list.first().and_then(|f| choices.iter().position(|c| c == f)))
+            .unwrap_or(0);
+        self.show(
+            models::fallbacks(&format!("@{name}"), &note, rows, at, None),
+            Pick::Models(Screen::Fallbacks(choices)),
+        );
+    }
+
+    fn show_models(&mut self, rows: ModelRows) -> Vec<Act> {
+        let Some((r, e)) = self.roles.as_ref().and_then(|r| r.edit.as_ref().map(|e| (r, e))) else { return Vec::new() };
+        let current = e.draft.as_deref().map(|v| split_level(v).0).filter(|m| !m.is_empty());
+        let (mut ids, mut shown) = (Vec::new(), Vec::new());
+        for m in rows.rows {
+            let detail = match &m.kind {
+                ModelKind::Direct { provider, key } => {
+                    key.map_or_else(|| native_label(provider).to_string(), |k| login::state_word(k).to_string())
+                }
+                ModelKind::Gateway { native: Some(p), .. } => native_label(p).to_string(),
+                ModelKind::Gateway { native: None, context_length } => {
+                    context_length.map_or(String::new(), |c| format!("{}k ctx", c / 1000))
+                }
+                ModelKind::Listed => "models.toml".into(),
+            };
+            shown.push(row(&m.id, &detail, current.as_deref() == Some(m.id.as_str())));
+            ids.push(m.id);
+        }
+        if let Some(c) = current.as_ref().filter(|c| !ids.contains(c)) {
+            shown.push(row(c, "Current configured model", true));
+            ids.push(c.clone());
+        }
+        let at = current.and_then(|c| ids.iter().position(|m| *m == c)).unwrap_or(0);
+        let note = rows.error.unwrap_or_else(|| {
+            if ids.is_empty() {
+                "No models available; use /login to configure a provider".into()
+            } else {
+                "Listed by the providers you have keys for.".into()
+            }
+        });
+        let name = format!("@{}", r.roles[e.at].name);
+        self.show(models::model(&name, shown, at, &note, None), Pick::Models(Screen::Models(ids)));
+        Vec::new()
+    }
+
+    /// A row of the screen on show chosen. `shown` is the panel it was chosen on, which stays under an alert.
+    pub(super) fn models_choose(&mut self, screen: Screen, i: usize, shown: Option<Panel>) -> Vec<Act> {
+        match screen {
+            Screen::Roles => {
+                let n = self.roles.as_ref().map_or(0, |r| r.roles.len());
+                if i < n {
+                    self.open_edit(i, false);
+                } else {
+                    self.typed = Some(Typed {
+                        input: Input::RoleName,
+                        label: "Role name".into(),
+                        value: Zeroizing::new(String::new()),
+                        note: None,
+                    });
+                }
+                Vec::new()
+            }
+            Screen::Form(stops) => self.form_stop(stops.get(i).copied(), i, shown),
+            Screen::Models(ids) => {
+                if let (Some(id), Some(e)) = (ids.get(i), self.roles.as_mut().and_then(|r| r.edit.as_mut())) {
+                    let suffix =
+                        e.draft.as_deref().map(|v| v[split_level(v).0.len()..].to_string()).unwrap_or_default();
+                    e.draft = Some(format!("{id}{suffix}"));
+                }
+                self.show_edit(0, None);
+                Vec::new()
+            }
+            Screen::Thinking => {
+                if let Some(e) = self.roles.as_mut().and_then(|r| r.edit.as_mut())
+                    && let Some(value) = &e.draft
+                {
+                    let (model, _) = split_level(value);
+                    e.draft = Some(match i.checked_sub(1) {
+                        None => model,
+                        Some(n) => format!("{model}:{}", Thinking::NAMES.get(n).copied().unwrap_or("off")),
+                    });
+                }
+                self.show_edit(1, None);
+                Vec::new()
+            }
+            Screen::Fallbacks(choices) => {
+                let Some(choice) = choices.get(i).cloned() else {
+                    self.show_edit(2, None);
+                    return Vec::new();
+                };
+                if let Some(meta) = self.roles.as_mut().and_then(|r| r.edit.as_mut()).and_then(|e| e.meta.as_mut()) {
+                    match meta.fallback.iter().position(|f| *f == choice) {
+                        Some(at) => {
+                            meta.fallback.remove(at);
+                        }
+                        None => meta.fallback.push(choice.clone()),
+                    }
+                }
+                self.show_fallbacks(Some(&choice));
+                Vec::new()
+            }
+            Screen::Sets(names) => match names.get(i).cloned() {
+                Some(name) => {
+                    let args = json!((&name, &self.mode));
+                    self.ask(Pending::Models(Call::Switch(name)), SWITCH_SET, args)
+                }
+                None => {
+                    self.typed = Some(Typed {
+                        input: Input::SetName,
+                        label: "Set name".into(),
+                        value: Zeroizing::new(String::new()),
+                        note: None,
+                    });
+                    Vec::new()
+                }
+            },
+        }
+    }
+
+    fn form_stop(&mut self, stop: Option<Stop>, at: usize, shown: Option<Panel>) -> Vec<Act> {
+        let Some(stop) = stop else { return Vec::new() };
+        match stop {
+            Stop::Model => self.ask(Pending::Models(Call::Rows), MODEL_ROWS, Value::Null),
+            Stop::Thinking => {
+                if self.roles.as_ref().and_then(|r| r.edit.as_ref()).is_some_and(|e| e.draft.is_some()) {
+                    self.show_thinking();
+                } else {
+                    self.show_edit(at, Some("Choose a model first"));
+                }
+                Vec::new()
+            }
+            Stop::Fallbacks => {
+                self.show_fallbacks(None);
+                Vec::new()
+            }
+            Stop::Description => {
+                let current = self
+                    .roles
+                    .as_ref()
+                    .and_then(|r| r.edit.as_ref())
+                    .and_then(|e| e.meta.as_ref())
+                    .and_then(|m| m.description.clone())
+                    .unwrap_or_default();
+                self.typed = Some(Typed {
+                    input: Input::RoleDescription,
+                    label: "Description".into(),
+                    value: Zeroizing::new(current),
+                    note: None,
+                });
+                Vec::new()
+            }
+            Stop::Delegate => {
+                if let Some(meta) = self.roles.as_mut().and_then(|r| r.edit.as_mut()).and_then(|e| e.meta.as_mut()) {
+                    meta.delegate = !meta.delegate;
+                }
+                self.show_edit(at, None);
+                Vec::new()
+            }
+            Stop::Clear => {
+                if let Some(e) = self.roles.as_mut().and_then(|r| r.edit.as_mut()) {
+                    e.draft = None;
+                }
+                self.show_edit(at, None);
+                Vec::new()
+            }
+            Stop::Delete => {
+                let Some(r) = &self.roles else { return Vec::new() };
+                let Some(e) = &r.edit else { return Vec::new() };
+                let role = &r.roles[e.at];
+                let mut detail = format!("Removes it from set {} and its [roles.{}] settings.", r.set, role.name);
+                if !role.other_sets.is_empty() {
+                    detail.push_str(&format!(" It stays set in {}.", role.other_sets.join(", ")));
+                }
+                if !role.agents.is_empty() {
+                    detail.push_str(&format!(" Agents naming it: {}.", role.agents.join(", ")));
+                }
+                detail.push_str(" This cannot be undone: models.toml is written at once.");
+                let title = format!("Delete @{}?", role.name);
+                self.asking = Some(Ask::DeleteRole(role.name.clone()));
+                self.screen = shown;
+                vec![Act::Confirm { title, detail, ok: "Delete" }]
+            }
+            Stop::Cancel => {
+                self.cancel_edit();
+                Vec::new()
+            }
+            Stop::Save => self.save_edit(),
+        }
+    }
+
+    fn save_edit(&mut self) -> Vec<Act> {
+        let Some(r) = &self.roles else { return Vec::new() };
+        let Some(e) = &r.edit else { return Vec::new() };
+        if e.draft == e.original && e.meta == e.meta_original {
+            self.cancel_edit();
+            return Vec::new();
+        }
+        let (set, role) = (r.set.clone(), r.roles[e.at].name.clone());
+        let (model, cleared) = (e.draft.clone(), e.draft.is_none());
+        let call = Pending::Models(Call::Saved { role: role.clone(), set: set.clone(), cleared });
+        match e.meta.clone() {
+            Some(meta) => {
+                let args = serde_json::to_value(EditCustomRole { set, role, model, meta }).unwrap_or(Value::Null);
+                self.ask(call, EDIT_CUSTOM_ROLE, args)
+            }
+            None => {
+                let args = serde_json::to_value(EditRole { set, role, model }).unwrap_or(Value::Null);
+                self.ask(call, EDIT_ROLE, args)
+            }
+        }
+    }
+
+    /// The alert's answer for a role's deletion.
+    pub(super) fn role_delete(&mut self, name: String) -> Vec<Act> {
+        let Some(r) = &self.roles else { return Vec::new() };
+        let set = r.set.clone();
+        let args = EditCustomRole { set: set.clone(), role: name.clone(), model: None, meta: RoleMeta::default() };
+        let args = serde_json::to_value(args).unwrap_or(Value::Null);
+        self.screen = None;
+        self.ask(Pending::Models(Call::Deleted { role: name, set }), EDIT_CUSTOM_ROLE, args)
+    }
+
+    /// Esc on the screen on show: one step back.
+    pub(super) fn models_back(&mut self, screen: Screen) -> Vec<Act> {
+        match screen {
+            Screen::Roles | Screen::Sets(_) => {
+                self.roles = None;
+                self.screen = None;
+            }
+            Screen::Form(_) => self.cancel_edit(),
+            Screen::Models(_) | Screen::Thinking | Screen::Fallbacks(_) => self.show_edit(0, None),
+        }
+        Vec::new()
+    }
+
+    /// Enter in a field of the models panel: a new role's name, a description, a new set's name.
+    pub(super) fn models_text(&mut self, input: Input, text: &str) -> Vec<Act> {
+        match input {
+            Input::RoleName => {
+                let name = text.trim().trim_start_matches('@').to_string();
+                if !valid_set_name(&name) {
+                    self.show_roles(Some("role names are a letter, then letters, digits, - or _".into()));
+                    return Vec::new();
+                }
+                let Some(r) = &mut self.roles else { return Vec::new() };
+                match r.roles.iter().position(|v| v.name == name) {
+                    Some(at) => self.open_edit(at, false),
+                    None => {
+                        r.roles.push(roles::unsaved(&name));
+                        let at = r.roles.len() - 1;
+                        self.open_edit(at, true);
+                    }
+                }
+                Vec::new()
+            }
+            Input::RoleDescription => {
+                if let Some(meta) = self.roles.as_mut().and_then(|r| r.edit.as_mut()).and_then(|e| e.meta.as_mut()) {
+                    let text = text.trim().to_string();
+                    meta.description = (!text.is_empty()).then_some(text);
+                }
+                self.show_edit(3, None);
+                Vec::new()
+            }
+            Input::SetName => {
+                let name = text.trim().to_string();
+                self.ask(Pending::Models(Call::NewSet(name.clone())), NEW_SET, json!(name))
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Esc in one of those fields: back to the screen it was opened from.
+    pub(super) fn models_text_cancel(&mut self, input: Input) -> Vec<Act> {
+        match input {
+            Input::RoleName => self.show_roles(None),
+            Input::RoleDescription => self.show_edit(3, None),
+            _ => return self.sets_start(),
+        }
+        Vec::new()
+    }
+
+    fn show_sets(&mut self, t: SetTable) {
+        let mut rows: Vec<_> = t
+            .sets
+            .iter()
+            .map(|s| {
+                let mut detail = format!("@default: {}", s.default.as_deref().unwrap_or("(none)"));
+                if s.active {
+                    detail.push_str(" · active");
+                }
+                row(&s.name, &detail, s.active)
+            })
+            .collect();
+        rows.push(row("New set…", "", false));
+        let names = t.sets.into_iter().map(|s| s.name).collect();
+        self.show(models::sets(rows, None), Pick::Models(Screen::Sets(names)));
+    }
+
+    /// The field a models input shows.
+    pub(super) fn models_field(&self, input: Input, label: &str, value: &str) -> Panel {
+        let title = match input {
+            Input::RoleName => "New role".to_string(),
+            Input::RoleDescription => self
+                .roles
+                .as_ref()
+                .and_then(|r| r.edit.as_ref().map(|e| format!("Describe @{}", r.roles[e.at].name)))
+                .unwrap_or_default(),
+            _ => "New model set".to_string(),
+        };
+        mcp::text(&title, label, value, "", None)
+    }
+}
+
+/// The picker's marker for a model that runs natively: the ChatGPT plan, or the API key.
+fn native_label(provider: &str) -> &'static str {
+    if provider == PROVIDER_ID { LABEL } else { "key" }
+}

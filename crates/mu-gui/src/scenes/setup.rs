@@ -6,7 +6,9 @@ use crate::theme::Theme;
 use crate::views::ViewCtx;
 use crate::views::floating;
 use crate::views::setup::login;
-use crate::views::setup::{Common, List, Panel, Row, custom, mcp, memory, models, offers, signin, state, themes, web};
+use crate::views::setup::{
+    Common, Control, FormRow, Group, List, Panel, Row, custom, mcp, memory, models, offers, signin, state, themes, web,
+};
 use gpui::prelude::*;
 use gpui::{AnyElement, App, div};
 
@@ -54,7 +56,7 @@ pub fn scenes() -> Vec<Scene> {
         s("setup: web search key", false, |t, _, _| panel(t, login::sample::paste_panel())),
         // Models, and the theme picker (no scrim, so the preview is true).
         s("setup: model roles", false, |t, _, _| panel(t, models_roles())),
-        s("setup: model role", false, |t, _, cx| models_edit(t, cx)),
+        s("setup: model role", false, |t, _, _| panel(t, models_edit())),
         s("setup: role model", false, |t, _, _| panel(t, models_model())),
         s("setup: model sets", false, |t, _, _| panel(t, models_sets())),
         s("setup: theme", true, |t, _, _| unscrimmed(t, themes::picker(themes_rows(), 0))),
@@ -254,6 +256,8 @@ fn custom_field() -> Panel {
 
 fn models_roles() -> Panel {
     models::roles(
+        "main",
+        "~/.mu/models.toml",
         vec![
             row("@default", "opus-5 · high", false),
             row("@task", "sonnet-5 · medium", false),
@@ -273,6 +277,8 @@ fn models_model() -> Panel {
             row("opus-5", "1M context · reasoning", false),
             row("haiku-5", "200k context", false),
         ],
+        0,
+        "Listed by the providers you have keys for.",
         None,
     )
 }
@@ -289,10 +295,36 @@ fn models_sets() -> Panel {
     )
 }
 
-fn models_edit(t: &Theme, cx: &mut App) -> AnyElement {
-    let _ = cx;
-    let c = ViewCtx { t, focused: true, dimmed: false };
-    div().size_full().relative().bg(t.chrome).child(floating::layer(t, models::edit(&c))).into_any_element()
+fn models_edit() -> Panel {
+    let value = |label: &str, text: &str, chevron: bool| FormRow {
+        label: label.into(),
+        control: Control::Value { text: text.into(), chevron },
+    };
+    let popup = |label: &str, text: &str| FormRow { label: label.into(), control: Control::Popup(text.into()) };
+    models::edit(
+        "@review",
+        vec![
+            Group { title: None, rows: vec![popup("Model", "opus-5"), popup("Thinking", "high")] },
+            Group {
+                title: Some("Custom role"),
+                rows: vec![
+                    value("Fallbacks", "@default then @scout", true),
+                    value("Description", "Reviews a diff before a merge", true),
+                    FormRow { label: "Delegate".into(), control: Control::Switch(true) },
+                ],
+            },
+            Group {
+                title: None,
+                rows: vec![
+                    value("Clear assignment", "Save restores @default", false),
+                    value("Delete role…", "from set main", false),
+                ],
+            },
+        ],
+        0,
+        None,
+        None,
+    )
 }
 
 fn themes_rows() -> Vec<Row> {

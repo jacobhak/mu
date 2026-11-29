@@ -633,14 +633,15 @@ impl Shell {
     /// `/login`, `/web` or `/mcp add` typed or picked in a session: its flow opens in the floating panel, and the
     /// session's host is the one it calls.
     fn start_setup(&mut self, key: SessionKey, start: setup::Start, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((host, cwd)) = self.sessions.get(&key).map(|v| {
+        let Some((host, cwd, mode)) = self.sessions.get(&key).map(|v| {
             let v = v.read(cx);
-            (v.host_name().to_string(), v.cwd().to_path_buf())
+            (v.host_name().to_string(), v.cwd().to_path_buf(), v.agent().status.mode.clone())
         }) else {
             return;
         };
         self.setup_key = Some(key);
         self.setup.theme_is(self.theme.name);
+        self.setup.mode_is(mode);
         let acts = self.setup.start(start, Some(host), &cwd);
         self.run_setup(acts, window, cx);
     }
@@ -710,6 +711,13 @@ impl Shell {
                 Act::RefreshCommands => {
                     if let Some(v) = view {
                         v.update(cx, |s, cx| s.refresh_commands(window, cx));
+                    }
+                }
+                Act::SetModel(model) => {
+                    if let Some(v) = view {
+                        v.update(cx, |s, _| {
+                            s.command(Command::SetModel(model));
+                        });
                     }
                 }
                 Act::Theme(name) => self.apply_theme(name, window, cx),
