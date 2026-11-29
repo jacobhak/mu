@@ -6,4 +6,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo clippy -p mu-gui --all-targets --locked -- -D warnings
+# The scenes of `mu-gui --shots` (headless review renders) are only built with this feature.
+cargo clippy -p mu-gui --all-targets --features shots --locked -- -D warnings
 cargo test -p mu-gui --locked

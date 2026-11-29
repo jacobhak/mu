@@ -5,7 +5,11 @@
 //! One file per area (`transcript.rs`, ...); each exports `scenes()` and `all` lists them. A new state of a view is
 //! a new `Scene` in its area's file, not a new area.
 
+pub mod composer;
+pub mod dock;
 pub mod fixtures;
+pub mod markdown;
+pub mod transcript;
 
 use crate::theme::Theme;
 use gpui::{AnyElement, App, Window};
@@ -26,5 +30,9 @@ pub struct Scene {
 pub fn all() -> Vec<Scene> {
     let mut all = Vec::new();
     all.extend(fixtures::scenes());
+    all.extend(markdown::scenes());
+    all.extend(transcript::scenes());
+    all.extend(dock::scenes());
+    all.extend(composer::scenes());
     all
 }
