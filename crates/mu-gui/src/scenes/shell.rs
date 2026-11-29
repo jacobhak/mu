@@ -67,6 +67,7 @@ impl<'a> Sessions<'a> {
         let (km, t) = (Rc::new(Keymap::defaults()), self.t.clone());
         let map = self.map;
         let shell = cx.new(|cx| Shell::scene(km, t, map, tabs, window, cx));
+        shell.update(cx, |s, cx| s.scene_rows(super::agents::listing(), cx));
         div().size_full().child(shell).into_any_element()
     }
 }
@@ -98,6 +99,7 @@ fn with_bar(mut tab: Tab, side: Side, bar: Bar, focus: Option<Focus>) -> Tab {
 
 fn turn(reply: &str) -> Vec<AgentEvent> {
     vec![
+        AgentEvent::Status(super::session::status()),
         AgentEvent::UserPrompt {
             text: "make attach reconnect without asking when the client id is the same, and add a test".into(),
             images: Vec::new(),

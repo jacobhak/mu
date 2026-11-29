@@ -49,7 +49,7 @@ fn row(key: &str, title: &str, host: &str, attached: &str, ran: &str, cost: &str
 
 /// The rows of the sketch's list: two waiting (one of another machine), a running, an idle and a finished agent
 /// under this project, and one idle agent under another.
-fn listing() -> Listing {
+pub(super) fn listing() -> Listing {
     let waited = |secs: u64| Instant::now().checked_sub(Duration::from_secs(secs));
     let mut deploy = row("pod", "Deploy pod adapter", "test-cluster", "—", "4m", "", AgentState::NeedsYou);
     deploy.project = "~/code/private/pod-adapter".into();

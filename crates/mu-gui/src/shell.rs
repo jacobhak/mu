@@ -208,6 +208,8 @@ pub struct Shell {
     unread: BTreeSet<SessionKey>,
     /// The agent list: the last poll's rows, and the observers of the listed agents no tile shows.
     roster: Roster,
+    /// Rows a scene shows in place of the roster's.
+    fixed_rows: Option<Listing>,
     watch: Entity<Watch>,
     _watch: Subscription,
     /// The sessions the list opened, by the row they were opened on (a remote row has no agent id here).
@@ -263,6 +265,7 @@ impl Shell {
             clicks: Some(clicks),
             unread: BTreeSet::new(),
             roster: Roster::default(),
+            fixed_rows: None,
             watch,
             _watch,
             opened: BTreeMap::new(),
@@ -314,6 +317,7 @@ impl Shell {
             clicks: None,
             unread: BTreeSet::new(),
             roster: Roster::default(),
+            fixed_rows: None,
             watch,
             _watch,
             opened: BTreeMap::new(),
@@ -1049,6 +1053,9 @@ impl Shell {
 
     /// The rows the list shows now: the last poll's, with what each tile (else each observer) says of its agent.
     fn listing(&self, cx: &App) -> Listing {
+        if let Some(rows) = &self.fixed_rows {
+            return rows.clone();
+        }
         let mut shown = HashMap::new();
         for (key, view) in &self.sessions {
             let s = view.read(cx);
@@ -1067,6 +1074,13 @@ impl Shell {
         let home = paths::home().display().to_string();
         let facts = |id: &str| observers.facts(id).unwrap_or_default();
         Listing::of(watch::rows(&self.roster, facts, &shown, &home, now))
+    }
+
+    /// The agent list shows `rows`, whatever the roster says (the scenes).
+    #[cfg(feature = "shots")]
+    pub(crate) fn scene_rows(&mut self, rows: Listing, cx: &mut Context<Self>) {
+        self.fixed_rows = Some(rows);
+        self.push_listing(cx);
     }
 
     /// Gives the agent list views the rows as they are now.

@@ -29,7 +29,7 @@ pub fn scenes() -> Vec<Scene> {
 }
 
 /// The status line's facts: a model, the git counts, some context used, a cost.
-fn status() -> StatusSnapshot {
+pub(super) fn status() -> StatusSnapshot {
     StatusSnapshot {
         model_id: "anthropic/haiku-5.5".into(),
         model_name: "Haiku 5.5".into(),

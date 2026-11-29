@@ -34,7 +34,7 @@ pub fn scenes() -> Vec<Scene> {
     vec![
         s("approval, bash with a grant", 300.0, true, approval_push),
         s("approval, typed pattern", 300.0, false, approval_pattern),
-        s("approval, note on a choice", 300.0, false, approval_note),
+        s("approval, note on a choice", 340.0, false, approval_note),
         s("approval, from a subagent", 340.0, false, approval_subagent),
         s("approval, model choice", 320.0, false, approval_models),
         s("approval, where to remember", 300.0, false, approval_scope),

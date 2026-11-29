@@ -353,7 +353,7 @@ fn form_line(t: &Theme, r: &FormRow, selected: bool) -> Div {
             .flex()
             .items_center()
             .gap(px(metrics::GRID))
-            .child(ui(t).child(v.clone()))
+            .child(ui(t).text_color(fg(t.secondary)).child(v.clone()))
             .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, fg(t.secondary)))
             .into_any_element(),
         Control::Popup(v) => popup_button(t, v).into_any_element(),
