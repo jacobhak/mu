@@ -30,6 +30,9 @@ use tokio::sync::oneshot;
 /// Bash commands kept for `/copy`.
 const BASH_CMDS_MAX: usize = 50;
 
+/// Lines kept of each nested session file; past it the oldest go.
+const CHILD_LINES_MAX: usize = 5000;
+
 /// A retry wait at least this long counts down in the viewport; a shorter one only gets the notice.
 const RETRY_COUNTDOWN_FROM: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -167,6 +170,8 @@ pub struct AgentView {
     compaction: Option<BlockId>,
     /// The todo list's entry.
     todo_entry: Option<BlockId>,
+    /// Lines of nested session files that passed through, by file.
+    child_files: HashMap<String, Vec<String>>,
     /// A retry wait long enough to count down in the viewport: its end and the attempt that failed.
     pub retry_wait: Option<(Instant, u32, u32)>,
     pub turn_started: Option<Instant>,
@@ -233,6 +238,7 @@ impl AgentView {
             compacting: false,
             compaction: None,
             todo_entry: None,
+            child_files: HashMap::new(),
             retry_wait: None,
             turn_started: None,
             default_fold: Fold::Folded,
@@ -415,6 +421,20 @@ impl AgentView {
         for id in ids {
             self.remove_open_call(&id);
         }
+    }
+
+    /// The conversation of a nested session file that passed through (a mirrored worker's), as its
+    /// stored messages: feed them to `history_events` for a view of that subagent. Lines that are not
+    /// messages are skipped.
+    pub fn child_messages(&self, file: &str) -> Vec<mu_base::message::Message> {
+        use serde::Deserialize;
+        let Some(lines) = self.child_files.get(file) else { return Vec::new() };
+        lines
+            .iter()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["type"] == "message")
+            .filter_map(|v| mu_base::message::Message::deserialize(&v["message"]).ok())
+            .collect()
     }
 
     /// The retained blocks, oldest first.
@@ -801,10 +821,14 @@ impl AgentView {
             AgentEvent::Queue(q) => self.queued = q,
             AgentEvent::QueuedDropped(queued) => fx.push(Effect::Restore { queued }),
             AgentEvent::QueuePopped(p) => fx.push(Effect::Popped(p)),
-            AgentEvent::Exit
-            | AgentEvent::TurnFailed
-            | AgentEvent::ToolSkipped { .. }
-            | AgentEvent::ChildEntry { .. } => {}
+            AgentEvent::Exit | AgentEvent::TurnFailed | AgentEvent::ToolSkipped { .. } => {}
+            AgentEvent::ChildEntry { file, line } => {
+                let lines = self.child_files.entry(file).or_default();
+                if lines.len() == CHILD_LINES_MAX {
+                    lines.remove(0);
+                }
+                lines.push(line);
+            }
         }
         fx
     }
@@ -1468,6 +1492,29 @@ mod tests {
         assert!(pending(&v).contains("compacted 100→40 tokens"));
         assert_eq!(v.entries().len(), 1, "the running entry became the result");
         assert_eq!(v.entries()[0].block, Block::Compaction(Compaction::Done { before: 100, after: 40 }));
+    }
+
+    #[test]
+    fn nested_session_lines_are_kept_by_file_and_read_back_as_messages() {
+        let mut v = view();
+        let entry = |text: &str| {
+            json!({"type":"message","id":"e","parentId":null,"message":
+                {"role":"user","content":text,"timestamp":1}})
+            .to_string()
+        };
+        let file = |name: &str, line: String| AgentEvent::ChildEntry { file: name.into(), line };
+        v.on_event(file("a.jsonl", entry("one")));
+        v.on_event(file("b.jsonl", entry("other")));
+        v.on_event(file("a.jsonl", "{\"type\":\"session\"}".into()));
+        v.on_event(file("a.jsonl", entry("two")));
+        let a = v.child_messages("a.jsonl");
+        assert_eq!(a.len(), 2, "the header line is not a message");
+        assert_eq!(v.child_messages("b.jsonl").len(), 1);
+        assert!(v.child_messages("none.jsonl").is_empty());
+        assert!(v.entries().is_empty(), "a nested session's lines are not this transcript");
+        // They read as a view of that subagent.
+        let events = mu_base::message::history_events(&a);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::UserPrompt { text, .. } if text == "two")));
     }
 
     #[test]

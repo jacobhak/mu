@@ -35,6 +35,7 @@ mod ui_msgs;
 mod web;
 
 use self::agent::Agent;
+pub(crate) use self::agent::history_lines;
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
 use self::schedule::Schedule;

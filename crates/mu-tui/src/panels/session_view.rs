@@ -1,46 +1,13 @@
 //! A stored conversation as transcript lines, for the jobs panel's view of a subagent's session. It
-//! reuses the live transcript's blocks (prompt band, markdown, tool results), so a subagent reads
-//! like the main session.
+//! is the live transcript fed the stored history, so a subagent reads like the main session.
 
-use serde_json::Value;
-
-use crate::chat::blocks;
-use crate::text::line::{Line, dim, styled};
-use crate::text::markdown;
-use mu_base::events::AgentEvent;
-use mu_base::message::{Message, history_events};
+use crate::text::line::Line;
+use mu_base::message::Message;
 
 /// `messages` drawn at `width` columns. A tool call without a result yet (the subagent is still
 /// running it) shows as a call in progress.
 pub fn lines(messages: &[Message], width: usize, home: Option<&str>) -> Vec<Line> {
-    let mut out: Vec<Line> = Vec::new();
-    let mut open: Vec<(String, String, Value)> = Vec::new();
-    for e in history_events(messages) {
-        match e {
-            AgentEvent::UserPrompt { text: t, .. } => {
-                out.push(Vec::new());
-                out.extend(blocks::user_prompt(&t, width, home));
-                out.push(Vec::new());
-            }
-            AgentEvent::Text(t) => out.extend(markdown::render(&t, width)),
-            AgentEvent::BlockEnd => out.push(Vec::new()),
-            AgentEvent::Thinking(_) => out.push(styled("◇ thinking", |_| dim())),
-            AgentEvent::Notice(s) => out.push(styled(s, |_| dim())),
-            AgentEvent::ToolStart { id, name, args, .. } => open.push((id, name, args)),
-            AgentEvent::ToolEnd { id, name, output } => {
-                let args = match open.iter().position(|(i, ..)| *i == id) {
-                    Some(at) => open.remove(at).2,
-                    None => Value::Null,
-                };
-                out.extend(blocks::tool_result(&name, &args, &output, false, width));
-            }
-            _ => {}
-        }
-    }
-    for (_, name, args) in open {
-        out.extend(blocks::tool_streaming(&name, &args, '◌', width));
-    }
-    out
+    crate::app::history_lines(messages, width, home)
 }
 
 #[cfg(test)]
@@ -48,7 +15,7 @@ mod tests {
     use super::*;
     use crate::text::line::{line_text, line_width};
     use serde::Deserialize;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn msg(v: Value) -> Message {
         Message::deserialize(v).unwrap()
@@ -125,10 +92,27 @@ mod tests {
     }
 
     #[test]
-    fn thinking_is_a_marker_not_the_text() {
-        let ms = vec![assistant(json!([{"type":"thinking","thinking":"secret plans"},{"type":"text","text":"ok"}]))];
+    fn thinking_is_a_marker_with_its_time_not_the_text() {
+        let ms = vec![assistant(json!([
+            {"type":"thinking","thinking":"secret plans","secs":5},
+            {"type":"text","text":"ok"}
+        ]))];
         let t = text(&lines(&ms, 80, None));
-        assert!(t.contains("◇ thinking") && !t.contains("secret plans"), "{t}");
+        assert!(t.contains("◇ Thought for 5s") && !t.contains("secret plans"), "{t}");
+    }
+
+    #[test]
+    fn what_a_live_session_announced_reads_the_same_here() {
+        let ms = vec![
+            user(
+                "<system-notice>\nBackground job scout-1 has completed. Resume your work using the result below.\n## r\n</system-notice>",
+            ),
+            user("<mu-notify from=\"steward\" at=\"T\">\nhi there\n</mu-notify>"),
+        ];
+        let t = text(&lines(&ms, 80, None));
+        assert!(t.contains("job results delivered: scout-1"), "{t}");
+        assert!(t.contains("mu notify from steward: hi there"), "{t}");
+        assert!(!t.contains("system-notice"), "{t}");
     }
 
     #[test]

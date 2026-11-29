@@ -354,6 +354,19 @@ impl App {
     }
 }
 
+/// A stored conversation as the live transcript would have drawn it, at `width` columns: a view fed
+/// the stored history, its closed blocks, then what would still be running (a tool call that has no
+/// result yet). Thinking shows as `◇ Thought for Ns`.
+pub(crate) fn history_lines(messages: &[mu_base::message::Message], width: usize, home: Option<&str>) -> Vec<Line> {
+    let mut agent = Agent::new(AgentView::new(false, false).with_home(home.map(str::to_string)));
+    for e in mu_base::message::history_events(messages) {
+        let _ = agent.on_event(e, width);
+    }
+    let mut out = std::mem::take(&mut agent.tr.pending);
+    out.extend(agent.live_lines(width, '◌', &Keymap::defaults()).0);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::keys::tests::test_app;

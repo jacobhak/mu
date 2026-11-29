@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–16 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 17.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Next: Phase 2 step 1 (the GPUI spike).
 
 ## Context
 
@@ -205,6 +205,10 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
 17. **Subagent session view.** **[TUI change]**
     - `crates/mu-tui/src/panels/session_view.rs` becomes an `AgentView` fed by `history_events` and live `ChildEntry` events (routed by `file`).
     - Thinking reads `◇ Thought for Ns`.
+    - **As built:**
+      - `session_view::lines` calls `app::history_lines`: a throwaway `Agent` fed `history_events`, its closed blocks, then `live_lines` for a call with no result yet.
+      - `AgentView` keeps the lines of `ChildEntry` events by file (5000 per file) and reads them back with `child_messages(file)`.
+      - The jobs panel still tails the session file for its messages. Phase 4 step 4 (the subagent transcript in a tile) is what reads `child_messages` for a worker whose file is not here.
 
 Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/remote-contracts.md` (the wire row).
 

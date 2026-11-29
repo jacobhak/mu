@@ -8,6 +8,7 @@ use crate::theme;
 use mu_base::chart::Chart;
 use mu_base::config::Cards;
 use mu_base::events::SubagentStatus;
+#[cfg(test)]
 use mu_base::tool::ToolOutput;
 use mu_front::block::layout::{self, FOCUSED_JOB_HINTS};
 use mu_front::block::{Block, Entry, JobBlock, ToolBlock};
@@ -53,6 +54,7 @@ pub fn entry_lines(e: &Entry, width: usize, home: Option<&str>) -> Vec<Line> {
 }
 
 /// `user` block: see `layout::user_prompt`.
+#[cfg(test)]
 pub fn user_prompt(text: &str, width: usize, home: Option<&str>) -> Vec<Line> {
     styled(&layout::user_prompt(text, &[], &cx(width).home(home)))
 }
@@ -66,6 +68,7 @@ pub fn bash_job_result(r: &SubagentStatus, out: Option<&str>, expanded: bool, wi
 }
 
 /// Committed result of one tool call: header plus whatever box or summary the tool uses.
+#[cfg(test)]
 pub fn tool_result(name: &str, args: &Value, out: &ToolOutput, expanded: bool, width: usize) -> Vec<Line> {
     styled(&layout::tool(&ToolBlock::result(name, args, out), &cx(width).expanded(expanded)))
 }
