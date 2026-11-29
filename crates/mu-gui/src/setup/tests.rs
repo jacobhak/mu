@@ -1,0 +1,283 @@
+//! The driver over a fake host: the shell's part is played by the test, which answers each call the acts made.
+use super::*;
+use mu_front::host::chatgpt::{CHATGPT_PASTE, CHATGPT_START, Url};
+use mu_front::host::keys::{CHECK_KEY, KEY_TARGET as TARGET, KeyFacts, KeyRow, TargetKind};
+use mu_front::host::web::{SET_WEB, WEB_STATE as WEB_STATE_NAME, WebState};
+use serde_json::json;
+use std::path::Path;
+
+fn driver() -> Setup {
+    Setup::new(Rc::new(Keymap::defaults()))
+}
+
+fn calls(acts: &[Act]) -> Vec<(Tag, &'static str, Value)> {
+    acts.iter()
+        .filter_map(|a| match a {
+            Act::Call { tag, name, args } => Some((tag.clone(), *name, args.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The one call the acts made, which the test answers as the host would.
+fn only_call(acts: &[Act]) -> (Tag, &'static str, Value) {
+    let c = calls(acts);
+    assert_eq!(c.len(), 1, "one call: {acts:?}");
+    c.into_iter().next().unwrap()
+}
+
+fn answer(s: &mut Setup, acts: &[Act], reply: Value) -> Vec<Act> {
+    let (tag, _, _) = only_call(acts);
+    s.reply(tag, Ok(reply))
+}
+
+fn facts() -> KeyFacts {
+    KeyFacts {
+        rows: vec![
+            KeyRow {
+                id: "anthropic".into(),
+                label: "Anthropic".into(),
+                kind: TargetKind::Provider,
+                env_hint: "ANTHROPIC_API_KEY".into(),
+                stored: true,
+                env_set: false,
+                routes_chat: true,
+            },
+            KeyRow {
+                id: "openai".into(),
+                label: "OpenAI".into(),
+                kind: TargetKind::Provider,
+                env_hint: "OPENAI_API_KEY".into(),
+                stored: false,
+                env_set: false,
+                routes_chat: false,
+            },
+        ],
+        chatgpt: None,
+        customs: Vec::new(),
+        error: None,
+    }
+}
+
+fn openai() -> Value {
+    json!({
+        "id": "openai",
+        "label": "OpenAI",
+        "env_hint": "OPENAI_API_KEY",
+        "key_url": "https://platform.openai.com/api-keys",
+        "kind": "Provider",
+        "keyless": false,
+        "asks_chat": true,
+        "env_set": false,
+        "stored_chat": null,
+        "providers_path": "/home/u/.mu/providers.toml",
+        "saved": null,
+    })
+}
+
+/// The login picker's rows, and the `Panel::List` of them.
+fn picker_rows(s: &Setup) -> Vec<String> {
+    match s.panel() {
+        Some(Panel::List(l)) => l.rows.iter().map(|r| r.label.clone()).collect(),
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
+fn open_login(s: &mut Setup) {
+    let acts = s.start(Start::Login, Some("laptop".into()), Path::new("/w"));
+    let reply = serde_json::to_value(facts()).unwrap();
+    let acts = answer(s, &acts, reply);
+    assert!(acts.is_empty());
+}
+
+#[test]
+fn login_lists_the_keys_with_chatgpt_first_and_the_host_named() {
+    let mut s = driver();
+    open_login(&mut s);
+    let rows = picker_rows(&s);
+    assert_eq!(rows[0], "Continue with ChatGPT");
+    assert!(rows.contains(&"API key: Anthropic".to_string()), "{rows:?}");
+    assert_eq!(
+        s.panel().map(|p| match p {
+            Panel::List(l) => l.common.host,
+            _ => None,
+        }),
+        Some(Some("laptop".to_string()))
+    );
+}
+
+#[test]
+fn a_key_row_asks_the_host_for_its_target_and_shows_the_way_to_give_one() {
+    let mut s = driver();
+    open_login(&mut s);
+    let row = picker_rows(&s).iter().position(|r| r == "API key: OpenAI").unwrap();
+    let acts = s.choose(Some(row));
+    let (tag, name, args) = only_call(&acts);
+    assert_eq!((name, args), (TARGET, json!("openai")));
+    let acts = s.reply(tag, Ok(openai()));
+    assert!(calls(&acts).is_empty(), "the key flow shows its choice and asks nothing more: {acts:?}");
+    let Some(Panel::List(l)) = s.panel() else { panic!("the choice is a list") };
+    assert_eq!(l.common.title, "OpenAI API key");
+    assert!(l.rows.iter().any(|r| r.label == "Paste a key"), "{:?}", l.rows);
+}
+
+#[test]
+fn a_pasted_key_is_masked_and_leaves_only_in_its_check() {
+    let mut s = driver();
+    open_login(&mut s);
+    let row = picker_rows(&s).iter().position(|r| r == "API key: OpenAI").unwrap();
+    let (tag, _, _) = only_call(&s.choose(Some(row)));
+    s.reply(tag, Ok(openai()));
+
+    let acts = s.choose(Some(0));
+    assert!(acts.iter().any(|a| matches!(a, Act::Mask(true))), "{acts:?}");
+    let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
+    assert!(f.masked && f.value.is_empty());
+
+    for c in "sk-test-123".chars() {
+        s.type_text(Some(&c.to_string()));
+    }
+    s.type_text(None);
+    let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
+    assert_eq!(f.value, "sk-test-12", "backspace removes the last character");
+
+    let acts = s.choose(None);
+    let (_, name, args) = only_call(&acts);
+    assert_eq!(name, CHECK_KEY);
+    assert!(args.to_string().contains("sk-test-12"), "the key is in the check");
+    assert!(!format!("{acts:?}").contains("sk-test"), "Debug shows no key");
+    assert!(acts.iter().any(|a| matches!(a, Act::Mask(false))), "the masks are released: {acts:?}");
+    let Some(Panel::Loading(c)) = s.panel() else { panic!("checking") };
+    assert_eq!(c.title, "OpenAI API key");
+    assert!(s.typed.is_none(), "nothing typed is kept after the send");
+}
+
+#[test]
+fn esc_in_the_paste_field_writes_nothing_and_closes() {
+    let mut s = driver();
+    open_login(&mut s);
+    let row = picker_rows(&s).iter().position(|r| r == "API key: OpenAI").unwrap();
+    let (tag, _, _) = only_call(&s.choose(Some(row)));
+    s.reply(tag, Ok(openai()));
+    s.choose(Some(0));
+    s.type_text(Some("sk-half"));
+
+    let acts = s.cancel();
+    assert!(calls(&acts).is_empty(), "no call: nothing is saved: {acts:?}");
+    assert!(acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains("no key was saved"))));
+    assert!(s.panel().is_none(), "the panel closes");
+}
+
+#[test]
+fn a_late_reply_to_a_cancelled_login_is_ignored() {
+    let mut s = driver();
+    let acts = s.start(Start::Login, Some("laptop".into()), Path::new("/w"));
+    let (tag, _, _) = only_call(&acts);
+    assert!(s.cancel().is_empty());
+    assert!(s.reply(tag, Ok(serde_json::to_value(facts()).unwrap())).is_empty());
+    assert!(s.panel().is_none(), "a reply that comes late opens nothing");
+}
+
+#[test]
+fn a_chatgpt_sign_in_shows_the_link_and_sends_the_paste_under_its_flow() {
+    let mut s = driver();
+    let acts = s.start(Start::ChatGpt, Some("laptop".into()), Path::new("/w"));
+    let (tag, name, args) = only_call(&acts);
+    assert_eq!(name, CHATGPT_START);
+    assert!(args.is_null(), "the host mints the sign-in's id, so the start names none");
+    let flow = 42;
+    let acts = s.reply(tag, Ok(json!({ "flow": flow })));
+    assert!(acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains("signing in"))), "{acts:?}");
+
+    let url = "https://auth.openai.com/oauth/authorize?client_id=app_mu&state=7Hc2";
+    let pushed = Pushed {
+        name: mu_front::host::chatgpt::URL.into(),
+        data: serde_json::to_value(Url { flow, url: url.into() }).unwrap(),
+    };
+    let acts = s.pushed(pushed);
+    assert!(acts.iter().any(|a| matches!(a, Act::Open { .. })), "the link opens: {acts:?}");
+    let Some(Panel::Link(l)) = s.panel() else { panic!("the link screen") };
+    assert_eq!(l.url, url);
+
+    for c in "http://localhost/cb?code=c".chars() {
+        s.type_text(Some(&c.to_string()));
+    }
+    let acts = s.choose(None);
+    let (_, name, args) = only_call(&acts);
+    assert_eq!(name, CHATGPT_PASTE);
+    assert_eq!(args["flow"], json!(flow));
+    assert!(!format!("{acts:?}").contains("code=c"), "the redirect is not in Debug");
+}
+
+#[test]
+fn a_late_sign_in_push_of_another_flow_is_dropped() {
+    let mut s = driver();
+    let acts = s.start(Start::ChatGpt, Some("laptop".into()), Path::new("/w"));
+    let (tag, _, _) = only_call(&acts);
+    s.reply(tag, Ok(json!({ "flow": 42 })));
+    let pushed = Pushed {
+        name: mu_front::host::chatgpt::URL.into(),
+        data: serde_json::to_value(Url { flow: 99, url: "https://auth.openai.com/old".into() }).unwrap(),
+    };
+    let acts = s.pushed(pushed);
+    assert!(!acts.iter().any(|a| matches!(a, Act::Open { .. })), "another sign-in's link opens nothing: {acts:?}");
+    assert!(!matches!(s.panel(), Some(Panel::Link(l)) if l.url.contains("old")));
+}
+
+#[test]
+fn web_search_lists_its_backends_and_saves_the_one_chosen() {
+    let mut s = driver();
+    let acts = s.start(Start::Web, Some("laptop".into()), Path::new("/w"));
+    let (tag, name, _) = only_call(&acts);
+    assert_eq!(name, WEB_STATE_NAME);
+    let acts = s.reply(tag, Ok(serde_json::to_value(WebState::default()).unwrap()));
+    assert!(acts.is_empty(), "{acts:?}");
+    let Some(Panel::List(l)) = s.panel() else { panic!("the backends") };
+    assert_eq!(l.rows.len(), 7, "the seven backends in fixed order");
+    assert_eq!(l.rows.last().unwrap().label, "Off");
+    let acts = s.choose(Some(6));
+    let (_, name, _) = only_call(&acts);
+    assert_eq!(name, SET_WEB);
+}
+
+#[test]
+fn a_late_web_pick_is_refused_once_the_flow_is_gone() {
+    let mut s = driver();
+    let acts = s.start(Start::Web, Some("laptop".into()), Path::new("/w"));
+    let (tag, _, _) = only_call(&acts);
+    s.reply(tag, Ok(serde_json::to_value(WebState::default()).unwrap()));
+    s.cancel();
+    assert!(s.panel().is_none());
+    assert!(s.choose(Some(0)).is_empty(), "no picker, nothing chosen");
+}
+
+#[test]
+fn mcp_add_reads_the_servers_then_the_wizard_asks_its_lines() {
+    let mut s = driver();
+    let acts = s.start(Start::McpAdd, Some("laptop".into()), Path::new("/w"));
+    let (tag, name, _) = only_call(&acts);
+    assert_eq!(name, mu_front::host::mcp::MCP_SERVERS);
+    let acts = s.reply(tag, Ok(json!({ "servers": [], "warnings": [], "found": [] })));
+    let (tag, name, _) = only_call(&acts);
+    assert_eq!(name, mu_front::host::mcp::MCP_ENV_SET);
+    s.reply(tag, Ok(json!([])));
+    let Some(Panel::List(l)) = s.panel() else { panic!("the wizard's source") };
+    assert_eq!(l.common.title, "Add an MCP server");
+    let custom = l.rows.iter().position(|r| r.label.starts_with("Custom command")).unwrap();
+    assert!(s.choose(Some(custom)).is_empty(), "a wizard's pick asks the host nothing");
+    let Some(Panel::Field(f)) = s.panel() else { panic!("the command line is a text step") };
+    assert!(!f.masked, "wizard lines are shown as typed");
+    assert_eq!(f.buttons.primary, Some("Next"));
+}
+
+#[test]
+fn a_panel_with_no_flow_is_closed_and_steps_wrap() {
+    let mut s = driver();
+    assert!(!s.open() && s.panel().is_none());
+    s.step(1);
+    open_login(&mut s);
+    let n = picker_rows(&s).len();
+    s.step(-1);
+    let Some(Panel::List(l)) = s.panel() else { panic!("list") };
+    assert_eq!(l.selected, n - 1, "up from the first row wraps to the last");
+}

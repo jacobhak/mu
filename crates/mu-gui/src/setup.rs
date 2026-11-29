@@ -1,0 +1,869 @@
+//! The setup flows in the app (gui-wireframes 7a-7c): one driver over mu-front's `FlowSlot`, the panel's screens and
+//! the keys the panel takes. The driver calls no host and draws nothing. It returns `Act`s, which the shell carries
+//! out (a call on the session's bridge, a line in its transcript, the browser, the composer's bullets); host replies
+//! and pushed values come back through `reply` and `pushed`. Typed text is kept here, zeroized, and leaves only in
+//! the argument of the call that sends it.
+use crate::views::setup::login::{self, Target};
+use crate::views::setup::{Common, Panel, Row, Status, Tone, custom, mcp, offers, signin, web};
+use mu_base::chatgpt::PROVIDER_ID;
+use mu_common::secret::Secret;
+use mu_front::flow::custom::panel::{Answer as CustomAnswer, Want};
+use mu_front::flow::key::{KeyOption, Offer as KeyOfferStep};
+use mu_front::flow::{Effect, FlowSlot, Screen, Tag, chatgpt, key};
+use mu_front::host::chatgpt as chatgpt_host;
+use mu_front::host::keys::{KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo};
+use mu_front::host::mcp::MCP_TRUST;
+use mu_front::host::models::{IMPORT_MODELS, Imported};
+use mu_front::host::startup::{ImportOffer, UntrustedFile};
+use mu_front::host::web::{WEB_STATE, WebState};
+use mu_front::host::{Pushed, decode};
+use mu_front::keymap::Keymap;
+use mu_front::open::OpenUrl;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use zeroize::Zeroizing;
+
+/// The step of the driver's own calls (`Tag::unowned(OWN)`), told apart from the flows' by their `note`, which holds
+/// the sequence number the call was made under.
+const OWN: u32 = 900;
+
+/// What a command starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// `/login`: the picker of every sign-in and key.
+    Login,
+    /// `/login chatgpt`: the sign-in at once.
+    ChatGpt,
+    /// `/web`.
+    Web,
+    /// `/mcp add`.
+    McpAdd,
+    /// `/mcp import`.
+    McpImport,
+}
+
+/// A startup offer: what another tool has to copy, or the project's MCP servers that wait for trust.
+pub enum Offer {
+    Import(Vec<ImportOffer>),
+    Trust(Vec<UntrustedFile>),
+}
+
+/// What the shell carries out for the driver.
+pub enum Act {
+    /// A host call on the session's bridge. Its answer comes back through `Setup::reply` with the same tag.
+    Call { tag: Tag, name: &'static str, args: Value },
+    /// A line for the session's transcript.
+    Say(String),
+    /// An error line for the session's transcript.
+    Fail(String),
+    /// Open the link when the window may (`refused` says why it did not).
+    Open { url: OpenUrl, refused: String },
+    /// The composer shows bullets (`true`) or what it holds (`false`).
+    Mask(bool),
+    /// The agent's model reloads.
+    RefreshModel,
+    /// The agent's tools are listed again.
+    RefreshTools,
+    /// The `/` menu's entries are read again.
+    RefreshCommands,
+}
+
+// Arguments can hold a typed key, so `Debug` names the call and shows none of them.
+impl std::fmt::Debug for Act {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Act::Call { name, .. } => write!(f, "Call({name})"),
+            Act::Say(t) => write!(f, "Say({t:?})"),
+            Act::Fail(t) => write!(f, "Fail({t:?})"),
+            Act::Open { .. } => f.write_str("Open"),
+            Act::Mask(on) => write!(f, "Mask({on})"),
+            Act::RefreshModel => f.write_str("RefreshModel"),
+            Act::RefreshTools => f.write_str("RefreshTools"),
+            Act::RefreshCommands => f.write_str("RefreshCommands"),
+        }
+    }
+}
+
+/// The rows of a picker on show, and what choosing one does.
+#[derive(Clone, Debug, PartialEq)]
+enum Pick {
+    Login(Vec<Target>),
+    /// The ChatGPT account's menu, one option per row.
+    ChatGpt(Vec<KeyOption>),
+    /// A key's menu or question, for the provider `provider`.
+    Choice {
+        provider: String,
+        options: Vec<KeyOption>,
+    },
+    Web,
+    Mcp,
+    /// The sources an import offer lists (`omp`, `pi`), then Not now.
+    Import(Vec<String>),
+    /// The files a trust offer lists, with their digests, then Not now.
+    Trust(Vec<(PathBuf, String)>),
+    /// A custom endpoint's list; Esc is `Back` when the screen has one.
+    Custom {
+        back: bool,
+    },
+}
+
+/// What a typed line is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Input {
+    /// A pasted key, masked.
+    Key,
+    /// A `!command` that prints the key, shown as typed.
+    Command,
+    /// A line of a wizard.
+    Text,
+    /// A custom endpoint's text field.
+    CustomText,
+    /// A custom endpoint's key, masked.
+    CustomKey,
+}
+
+/// The field on show: what the composer is locked to, and its label.
+struct Typed {
+    input: Input,
+    label: String,
+    value: Zeroizing<String>,
+    note: Option<String>,
+}
+
+/// What a call the driver made is for, when the flows did not make it.
+#[derive(Clone, Debug, PartialEq)]
+enum Pending {
+    /// The login picker's rows.
+    Login,
+    /// An import of `source`'s setup.
+    Import(String),
+    /// Trusting the offered project files.
+    Trust,
+    /// A key's target, for the picker's row, a menu's choice or the `/web` setup.
+    Target(Then),
+    /// The `/web` setup's state.
+    Web,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Then {
+    /// Open the key's flow (or its menu).
+    Open,
+    /// The choice of a key's menu.
+    Choice(KeyOption),
+    /// Add the key for web search.
+    Web,
+}
+
+pub struct Setup {
+    keys: Rc<Keymap>,
+    slot: FlowSlot,
+    /// The host's name, which the panel's header shows; none for a flow that stores nothing on a host.
+    host: Option<String>,
+    /// Tells one flow's ids from another's; a driver call is answered only under the number it was made with.
+    seq: u64,
+    pending: Option<(u64, Pending)>,
+    /// The picker on show, and what its choice does.
+    screen: Option<Panel>,
+    pick: Option<Pick>,
+    /// The field on show, when a typed line is wanted.
+    typed: Option<Typed>,
+    /// The sign-in link the host pushed, shown while the ChatGPT sign-in waits.
+    link: Option<String>,
+    /// The line the last notice or error said, under the panel's title.
+    status: Option<Status>,
+    chatgpt_signed_in: bool,
+}
+
+impl Setup {
+    pub fn new(keys: Rc<Keymap>) -> Self {
+        Self {
+            keys,
+            slot: FlowSlot::Idle,
+            host: None,
+            seq: 0,
+            pending: None,
+            screen: None,
+            pick: None,
+            typed: None,
+            link: None,
+            status: None,
+            chatgpt_signed_in: false,
+        }
+    }
+
+    /// Whether the panel has anything to show: a picker, a field, a wait, or a flow that is running.
+    pub fn open(&self) -> bool {
+        self.screen.is_some() || self.typed.is_some() || self.pending.is_some() || !matches!(self.slot, FlowSlot::Idle)
+    }
+
+    /// Starts a command's flow on `host`, in `cwd` (what `/mcp add` reads its directory from).
+    pub fn start(&mut self, start: Start, host: Option<String>, cwd: &Path) -> Vec<Act> {
+        self.host = host;
+        self.status = None;
+        match start {
+            Start::Login => {
+                let seq = self.next();
+                self.pending = Some((seq, Pending::Login));
+                vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), KEY_ROWS, Value::Null)]
+            }
+            Start::ChatGpt => self.begin_chatgpt(),
+            Start::Web => {
+                let seq = self.next();
+                self.pending = Some((seq, Pending::Web));
+                vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), WEB_STATE, Value::Null)]
+            }
+            Start::McpAdd | Start::McpImport => {
+                let id = self.next();
+                let fx = self.slot.begin_mcp(id, start == Start::McpImport, cwd);
+                self.apply(fx)
+            }
+        }
+    }
+
+    /// The host's answer to a call of the driver's or of a flow.
+    pub fn reply(&mut self, tag: Tag, r: Result<Value, String>) -> Vec<Act> {
+        if tag.flow == 0 && tag.step == OWN {
+            return self.own_reply(&tag.note, r);
+        }
+        let fx = self.slot.reply(tag, r);
+        self.apply(fx)
+    }
+
+    /// A value the host pushed: a sign-in's link, a line it reports, or its end.
+    pub fn pushed(&mut self, p: Pushed) -> Vec<Act> {
+        let fx = match p.name.as_str() {
+            chatgpt_host::URL => match serde_json::from_value::<chatgpt_host::Url>(p.data) {
+                Ok(u) => self.slot.chatgpt_url(u.flow, &u.url, &self.keys),
+                Err(_) => return Vec::new(),
+            },
+            chatgpt_host::NOTICE => match serde_json::from_value::<chatgpt_host::Notice>(p.data) {
+                Ok(n) => self.slot.chatgpt_notice(n.flow, &n.text),
+                Err(_) => return Vec::new(),
+            },
+            chatgpt_host::DONE => match serde_json::from_value::<chatgpt_host::Done>(p.data) {
+                Ok(d) => self.slot.chatgpt_done(d.flow, d.error.map_or(Ok(()), Err)),
+                Err(_) => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        self.apply(fx)
+    }
+
+    /// Enter: the typed line goes to the flow that wants it, or the row on show is chosen.
+    pub fn choose(&mut self, row: Option<usize>) -> Vec<Act> {
+        if self.typed.is_some() || self.slot.chatgpt().is_some() {
+            return self.submit();
+        }
+        let Some(Panel::List(l)) = &self.screen else { return Vec::new() };
+        let i = row.unwrap_or(l.selected);
+        let Some(pick) = self.pick.clone() else { return Vec::new() };
+        self.screen = None;
+        self.status = None;
+        match pick {
+            Pick::Login(targets) => match targets.get(i).cloned() {
+                Some(Target::ChatGpt) if self.chatgpt_signed_in => {
+                    let rows = signin::account_rows(true);
+                    let (menu, options): (Vec<Row>, Vec<KeyOption>) = rows.into_iter().unzip();
+                    self.pick = Some(Pick::ChatGpt(options));
+                    self.screen = Some(login::menu("ChatGPT sign-in", menu, self.host.clone()));
+                    Vec::new()
+                }
+                Some(Target::ChatGpt) => self.begin_chatgpt(),
+                Some(Target::ApiKey(id)) => self.target_call(id, Then::Open),
+                Some(Target::EditCustom(id)) => {
+                    let seq = self.next();
+                    let fx = self.slot.start_custom_edit(seq, &id);
+                    self.apply(fx)
+                }
+                Some(Target::NewCustom) => {
+                    let seq = self.next();
+                    let fx = self.slot.start_custom(seq);
+                    self.apply(fx)
+                }
+                None => Vec::new(),
+            },
+            Pick::ChatGpt(options) => match options.get(i).cloned() {
+                Some(KeyOption::SignIn) => self.begin_chatgpt(),
+                Some(KeyOption::SignOut) => self.apply(chatgpt::sign_out()),
+                Some(KeyOption::Forget) => {
+                    let fx = self.slot.chatgpt_forget();
+                    self.apply(fx)
+                }
+                _ => Vec::new(),
+            },
+            Pick::Choice { provider, options } => {
+                let Some(option) = options.get(i).cloned() else { return Vec::new() };
+                self.choice(&provider, option)
+            }
+            Pick::Web => {
+                let fx = self.slot.web_pick(Some(i));
+                self.apply(fx)
+            }
+            Pick::Import(sources) => match sources.get(i).cloned() {
+                Some(source) => {
+                    let seq = self.next();
+                    self.pending = Some((seq, Pending::Import(source.clone())));
+                    vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), IMPORT_MODELS, Value::String(source))]
+                }
+                None => Vec::new(),
+            },
+            Pick::Trust(files) => match i {
+                0 => {
+                    let seq = self.next();
+                    self.pending = Some((seq, Pending::Trust));
+                    let files: Vec<(PathBuf, String)> = files;
+                    let args = serde_json::to_value(Some(files)).unwrap_or(Value::Null);
+                    vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), MCP_TRUST, args)]
+                }
+                _ => Vec::new(),
+            },
+            Pick::Mcp => {
+                let fx = self.slot.mcp_pick(Some(i));
+                self.apply(fx)
+            }
+            Pick::Custom { .. } => {
+                let fx = self.slot.custom_answer(CustomAnswer::Pick(i));
+                self.apply(fx)
+            }
+        }
+    }
+
+    /// Esc: the typed line is given up, the picker closes, or the wait is cancelled, as the flow says.
+    pub fn cancel(&mut self) -> Vec<Act> {
+        if self.slot.chatgpt().is_some() {
+            self.typed = None;
+            let fx = self.slot.chatgpt_cancel();
+            return self.apply(fx);
+        }
+        if let Some(t) = self.typed.take() {
+            return match t.input {
+                Input::Key | Input::Command => {
+                    let fx = self.slot.key_cancel();
+                    self.apply(fx)
+                }
+                Input::Text => {
+                    let fx = self.slot.mcp_cancel();
+                    self.apply(fx)
+                }
+                Input::CustomText => {
+                    let fx = self.slot.custom_answer(CustomAnswer::Back);
+                    self.apply(fx)
+                }
+                Input::CustomKey => {
+                    let fx = self.slot.custom_key_cancelled();
+                    self.apply(fx)
+                }
+            };
+        }
+        match self.pick.take() {
+            Some(Pick::Web) => {
+                let fx = self.slot.web_pick(None);
+                self.screen = None;
+                self.apply(fx)
+            }
+            Some(Pick::Mcp) => {
+                let fx = self.slot.mcp_pick(None);
+                self.screen = None;
+                self.apply(fx)
+            }
+            Some(Pick::Custom { .. }) => {
+                let fx = self.slot.custom_answer(CustomAnswer::Back);
+                self.screen = None;
+                self.apply(fx)
+            }
+            Some(Pick::Choice { .. }) => {
+                self.screen = None;
+                let fx = self.slot.key_cancel();
+                self.apply(fx)
+            }
+            _ => {
+                self.screen = None;
+                self.pending = None;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Moves the highlight of the picker on show (wrapping), or does nothing when no picker shows.
+    pub fn step(&mut self, delta: isize) {
+        if let Some(Panel::List(l)) = &mut self.screen {
+            let n = l.rows.len();
+            if n > 0 {
+                l.selected = (l.selected as isize + delta).rem_euclid(n as isize) as usize;
+            }
+        }
+    }
+
+    /// A typed character, or a Backspace (`None`), in the field on show.
+    pub fn type_text(&mut self, text: Option<&str>) {
+        let Some(t) = self.typed.as_mut() else { return };
+        match text {
+            Some(s) => t.value.push_str(s),
+            None => {
+                t.value.pop();
+            }
+        }
+    }
+
+    /// What the panel shows now, or nothing when it is closed.
+    pub fn panel(&self) -> Option<Panel> {
+        if let Some(p) = &self.screen {
+            return Some(self.decorate(p.clone()));
+        }
+        if self.slot.chatgpt().is_some() {
+            let title = self.flow_title();
+            let url = self.link.clone().unwrap_or_default();
+            let paste = self.typed.as_ref().map_or_else(String::new, |t| t.value.to_string());
+            let p = signin::link(&title, &url, &paste, None);
+            return Some(self.decorate(p));
+        }
+        if let Some(t) = &self.typed {
+            return Some(self.decorate(self.typed_panel(t)));
+        }
+        self.open().then(|| self.decorate(Panel::Loading(Common { title: self.flow_title(), ..Common::default() })))
+    }
+
+    // ------------------------------------------------------------------------------------------ what the flows say
+
+    /// Carries out what a flow asked: its calls and screens, its notices, the browser, the composer's bullets.
+    fn apply(&mut self, fx: Vec<Effect>) -> Vec<Act> {
+        let mut acts = Vec::new();
+        for e in fx {
+            match e {
+                Effect::HostCall { tag, name, args } => acts.push(Act::Call { tag, name, args: args.0 }),
+                Effect::Notice(text) => {
+                    self.status = Some(Status { tone: Tone::Info, line: text.clone() });
+                    acts.push(Act::Say(text));
+                }
+                Effect::Error(text) => {
+                    self.status = Some(Status { tone: Tone::Err, line: text.clone() });
+                    acts.push(Act::Fail(text));
+                }
+                Effect::Screen(Screen::Close) => {
+                    self.screen = None;
+                    self.pick = None;
+                }
+                Effect::Screen(Screen::WebPick { title, context, items }) => {
+                    let rows = items.iter().map(|i| login::row(&i.label, &i.detail, false)).collect();
+                    let mut p = web::picker(rows, 0, None, None);
+                    if let Panel::List(l) = &mut p {
+                        l.common.title = title;
+                        l.common.notes = vec![context];
+                    }
+                    self.show(p, Pick::Web);
+                }
+                Effect::Screen(Screen::McpPick { title, items }) => {
+                    let rows = items.iter().map(|i| login::row(&i.label, &i.detail, false)).collect();
+                    self.show(mcp::pick(&title, rows, None), Pick::Mcp);
+                }
+                Effect::Screen(Screen::KeyChoice { title, provider, rows }) => {
+                    let (menu, options): (Vec<Row>, Vec<KeyOption>) =
+                        rows.into_iter().map(|r| (login::row(&r.label, &r.detail, false), r.option)).unzip();
+                    let pick = Pick::Choice { provider, options };
+                    self.show(login::menu(&title, menu, None), pick);
+                }
+                Effect::Screen(Screen::Custom(view)) => {
+                    let rows: Vec<Row> = view.rows.iter().map(|i| login::row(&i.label, &i.detail, false)).collect();
+                    match view.want {
+                        Want::Pick => {
+                            let p = custom::list(&view.title, &view.context, rows, 0, view.back, None);
+                            self.show(p, Pick::Custom { back: view.back });
+                        }
+                        Want::Text { label, text } => {
+                            self.typed = Some(Typed {
+                                input: Input::CustomText,
+                                label,
+                                value: Zeroizing::new(text),
+                                note: Some(view.title),
+                            });
+                        }
+                        Want::Key => {
+                            self.typed = Some(Typed {
+                                input: Input::CustomKey,
+                                label: "Key".into(),
+                                value: Zeroizing::new(String::new()),
+                                note: Some(view.title),
+                            });
+                        }
+                    }
+                }
+                // The composer is locked to the typed line; the panel's own field takes the text.
+                Effect::Lock => {
+                    self.typed.get_or_insert_with(|| Typed {
+                        input: Input::Command,
+                        label: "Command".into(),
+                        value: Zeroizing::new(String::new()),
+                        note: None,
+                    });
+                }
+                Effect::Private | Effect::RestoreDraft(_) => {}
+                Effect::Mask => {
+                    self.typed = Some(Typed {
+                        input: Input::Key,
+                        label: "Key".into(),
+                        value: Zeroizing::new(String::new()),
+                        note: None,
+                    });
+                    acts.push(Act::Mask(true));
+                }
+                Effect::Prompt(prompt) => {
+                    self.typed = Some(Typed {
+                        input: Input::Text,
+                        label: prompt,
+                        value: Zeroizing::new(String::new()),
+                        note: None,
+                    });
+                }
+                Effect::OpenUrl { url, refused } => {
+                    self.link = Some(url.url.clone());
+                    acts.push(Act::Open { url, refused });
+                }
+                Effect::RefreshModel => acts.push(Act::RefreshModel),
+                Effect::RefreshTools => acts.push(Act::RefreshTools),
+                Effect::RefreshCommands => acts.push(Act::RefreshCommands),
+                Effect::SignIn => {
+                    let fx = self.begin_chatgpt();
+                    acts.extend(fx);
+                }
+                Effect::Unlock => {
+                    self.typed = None;
+                    acts.push(Act::Mask(false));
+                }
+                Effect::Unmask => {
+                    if let Some(t) = self.typed.as_mut() {
+                        t.value = Zeroizing::new(String::new());
+                    }
+                    acts.push(Act::Mask(false));
+                }
+                Effect::TakeDraft => {
+                    let fx = self.slot.custom_draft(String::new());
+                    acts.extend(self.apply(fx));
+                }
+                Effect::AskKey => {
+                    self.typed = Some(Typed {
+                        input: Input::CustomKey,
+                        label: "Key".into(),
+                        value: Zeroizing::new(String::new()),
+                        note: None,
+                    });
+                }
+                Effect::AddKey(id) => acts.extend(self.target_call(id, Then::Web)),
+                Effect::WebSetupDone(_) => {}
+            }
+        }
+        if !self.open() {
+            self.pick = None;
+        }
+        acts
+    }
+
+    /// Shows a picker, replacing the typed line and the wait: the screen a flow asked for is the one on show.
+    fn show(&mut self, panel: Panel, pick: Pick) {
+        self.typed = None;
+        self.screen = Some(panel);
+        self.pick = Some(pick);
+    }
+
+    /// The driver's own calls' answers.
+    fn own_reply(&mut self, note: &str, r: Result<Value, String>) -> Vec<Act> {
+        let Some((seq, pending)) = self.pending.take() else { return Vec::new() };
+        if note != seq.to_string() {
+            self.pending = Some((seq, pending));
+            return Vec::new();
+        }
+        match pending {
+            Pending::Login => match decode::<KeyFacts>(r) {
+                Ok(facts) => {
+                    self.chatgpt_signed_in = facts.chatgpt.as_ref().is_some_and(|c| c.signed_in);
+                    let rows = login::rows(&facts);
+                    let targets = rows.iter().map(|(_, t)| t.clone()).collect();
+                    let p = login::picker(rows, 0, facts.error.as_deref(), self.host.clone());
+                    self.show(p, Pick::Login(targets));
+                    Vec::new()
+                }
+                Err(e) => self.fail(format!("could not read the keys: {e}")),
+            },
+            Pending::Import(source) => match decode::<Imported>(r) {
+                Ok(done) => {
+                    let mut acts = vec![
+                        Act::Say(format!(
+                            "imported {source}'s setup ({}):\n{}",
+                            done.path.display(),
+                            done.lines.join("\n")
+                        )),
+                        Act::RefreshCommands,
+                    ];
+                    if !done.failed.is_empty() {
+                        acts.push(Act::Fail(format!("not written: {}", done.failed.join("; "))));
+                    }
+                    acts
+                }
+                Err(e) => self.fail(e),
+            },
+            Pending::Trust => match decode::<usize>(r) {
+                Ok(0) => vec![Act::Say("no project MCP servers are waiting for trust".into())],
+                Ok(_) => vec![Act::Say("trusted the project's MCP servers".into()), Act::RefreshTools],
+                Err(e) => self.fail(e),
+            },
+            Pending::Target(then) => match decode::<Option<KeyInfo>>(r) {
+                Ok(Some(target)) => match then {
+                    Then::Open => self.open_key(target),
+                    Then::Choice(option) => self.key_chosen(target, option),
+                    Then::Web => {
+                        let id = self.next();
+                        let fx = self.slot.begin_key(id, target, Some(false), true);
+                        self.apply(fx)
+                    }
+                },
+                Ok(None) if then == Then::Web => {
+                    let fx = self.slot.web_key_done(false);
+                    self.apply(fx)
+                }
+                Ok(None) => Vec::new(),
+                Err(e) => self.fail(e),
+            },
+            Pending::Web => match decode::<WebState>(r) {
+                Ok(state) => {
+                    let id = self.next();
+                    let mut fx = self.slot.begin_web(id, state);
+                    fx.extend(self.slot.web_show());
+                    self.apply(fx)
+                }
+                Err(e) => self.fail(format!("could not read the web search choice: {e}")),
+            },
+        }
+    }
+
+    fn fail(&mut self, text: String) -> Vec<Act> {
+        self.status = Some(Status { tone: Tone::Err, line: text.clone() });
+        vec![Act::Fail(text)]
+    }
+
+    /// Shows a startup offer on `host`, when no panel is open. Its choices act on the session the shell made current.
+    pub fn show_offer(&mut self, host: String, offer: Offer) {
+        self.host = Some(host);
+        self.status = None;
+        match offer {
+            Offer::Import(list) => {
+                let blocks = list
+                    .iter()
+                    .map(|o| {
+                        let mut b = vec![format!("Found in {}:", o.source)];
+                        b.extend(o.lines.iter().cloned());
+                        b
+                    })
+                    .collect();
+                let mut rows: Vec<Row> = list
+                    .iter()
+                    .map(|o| login::row(&format!("Import from {}", o.source), "copy it into models.toml", false))
+                    .collect();
+                rows.push(login::row("Not now", "ask again next start; /modelset import copies it later", false));
+                let sources = list.iter().map(|o| o.source.clone()).collect();
+                let panel = offers::import(blocks, rows, self.host.clone());
+                self.show(panel, Pick::Import(sources));
+            }
+            Offer::Trust(files) => {
+                let blocks = files
+                    .iter()
+                    .map(|f| {
+                        let mut b = vec![f.file.display().to_string()];
+                        b.extend(f.servers.iter().map(|s| format!("  {}: {}", s.name, s.written)));
+                        b
+                    })
+                    .collect();
+                let rows = vec![
+                    login::row("Trust", "start them; asked again if the file's servers change", false),
+                    login::row("Not now", "they stay off; /mcp trust starts them later", false),
+                ];
+                let pick = Pick::Trust(files.iter().map(|f| (f.file.clone(), f.digest.clone())).collect());
+                let panel = offers::trust(blocks, rows, self.host.clone());
+                self.show(panel, pick);
+            }
+        }
+    }
+
+    /// The key's flow for `target`, or its menu when a key is stored and asks about chat.
+    fn open_key(&mut self, target: KeyInfo) -> Vec<Act> {
+        match key::offer(&target) {
+            KeyOfferStep::Show(fx) => self.apply(fx),
+            KeyOfferStep::Start => {
+                let id = self.next();
+                let fx = self.slot.begin_key(id, target, None, false);
+                self.apply(fx)
+            }
+        }
+    }
+
+    /// A key's menu or question answered: the flow takes it when one runs; else the key is looked up first.
+    fn choice(&mut self, provider: &str, option: KeyOption) -> Vec<Act> {
+        if provider == PROVIDER_ID {
+            return match option {
+                KeyOption::SignIn => self.begin_chatgpt(),
+                KeyOption::SignOut => self.apply(chatgpt::sign_out()),
+                KeyOption::Forget => {
+                    let fx = self.slot.chatgpt_forget();
+                    self.apply(fx)
+                }
+                _ => Vec::new(),
+            };
+        }
+        if let Some(target) = self.slot.key().map(|f| f.target().clone()) {
+            let fx = self.slot.key_choice(target, option, &self.keys);
+            return self.apply(fx);
+        }
+        self.target_call(provider.to_string(), Then::Choice(option))
+    }
+
+    fn key_chosen(&mut self, target: KeyInfo, option: KeyOption) -> Vec<Act> {
+        match option {
+            KeyOption::Replace => {
+                let id = self.next();
+                let fx = self.slot.begin_key(id, target, None, false);
+                self.apply(fx)
+            }
+            KeyOption::SignIn => self.begin_chatgpt(),
+            KeyOption::SignOut => self.apply(chatgpt::sign_out()),
+            KeyOption::Forget => {
+                let fx = self.slot.chatgpt_forget();
+                self.apply(fx)
+            }
+            option => {
+                let fx = self.slot.key_choice(target, option, &self.keys);
+                self.apply(fx)
+            }
+        }
+    }
+
+    /// Enter in the field on show, or the sign-in's paste field: the text goes to the flow, and the field is emptied.
+    fn submit(&mut self) -> Vec<Act> {
+        if self.slot.chatgpt().is_some() {
+            let text = self.typed.take().map(|t| t.value).unwrap_or_else(|| Zeroizing::new(String::new()));
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                self.typed = Some(Typed {
+                    input: Input::Text,
+                    label: String::new(),
+                    value: Zeroizing::new(String::new()),
+                    note: None,
+                });
+                return Vec::new();
+            }
+            let fx = self.slot.chatgpt_paste(text);
+            return self.apply(fx);
+        }
+        let Some(t) = self.typed.take() else { return Vec::new() };
+        match t.input {
+            Input::Key | Input::Command => {
+                let text = t.value;
+                let fx = self.slot.key_text(text.as_str());
+                self.apply(fx)
+            }
+            Input::Text => {
+                let text = t.value;
+                let fx = self.slot.mcp_line(text.as_str());
+                self.apply(fx)
+            }
+            Input::CustomText => {
+                let text = t.value;
+                let fx = self.slot.custom_answer(CustomAnswer::Text(text.to_string()));
+                self.apply(fx)
+            }
+            Input::CustomKey => {
+                let key = Secret::new(t.value.to_string());
+                let fx = self.slot.custom_key(&key);
+                self.apply(fx)
+            }
+        }
+    }
+
+    /// `/login chatgpt` or the row: the sign-in's flow, unless one is waiting already.
+    fn begin_chatgpt(&mut self) -> Vec<Act> {
+        if self.slot.chatgpt().is_some() {
+            return vec![Act::Say("a ChatGPT sign-in is already waiting: paste its redirect URL, or press Esc".into())];
+        }
+        let id = self.next();
+        let fx = self.slot.begin_chatgpt(id);
+        self.apply(fx)
+    }
+
+    /// Asks the host for the key `provider`, and then `then` runs with it.
+    fn target_call(&mut self, provider: String, then: Then) -> Vec<Act> {
+        let seq = self.next();
+        self.pending = Some((seq, Pending::Target(then)));
+        vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), KEY_TARGET, Value::String(provider))]
+    }
+
+    fn call(&self, tag: Tag, name: &'static str, args: Value) -> Act {
+        Act::Call { tag, name, args }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// The title a flow's field, link or wait shows.
+    fn flow_title(&self) -> String {
+        if let Some(k) = self.slot.key() {
+            return format!("{} API key", k.target().label);
+        }
+        if self.slot.chatgpt().is_some() {
+            return "Sign in with ChatGPT".into();
+        }
+        if self.slot.mcp().is_some() {
+            return "Add an MCP server".into();
+        }
+        if self.slot.web().is_some() {
+            return "Web search".into();
+        }
+        match &self.screen {
+            Some(Panel::List(l)) => l.common.title.clone(),
+            _ => "Log in".into(),
+        }
+    }
+
+    /// A typed line's panel: a key is masked, a command shown as typed, a wizard's text and a custom field as they are.
+    fn typed_panel(&self, t: &Typed) -> Panel {
+        let title = t.note.clone().unwrap_or_else(|| self.flow_title());
+        let value = t.value.to_string();
+        match t.input {
+            Input::Key => login::paste(&title.replace(" API key", ""), &value, None),
+            Input::Command => login::command(&title.replace(" API key", ""), &value, None),
+            Input::Text => mcp::text("Add an MCP server", &t.label, &value, "", None),
+            Input::CustomText => custom::text(&title, &t.label, &value, false, None),
+            Input::CustomKey => custom::text(&title, &t.label, &value, true, None),
+        }
+    }
+
+    /// The header's host, the status line and the title are the panel's own, whatever screen it is.
+    fn decorate(&self, mut p: Panel) -> Panel {
+        let (common, host) = match &mut p {
+            Panel::Loading(c) => (c, self.host.clone()),
+            Panel::List(l) => (&mut l.common, self.host.clone()),
+            Panel::Field(f) => (&mut f.common, self.host.clone()),
+            Panel::Link(l) => (&mut l.common, self.host.clone()),
+            Panel::Facts(f) => (&mut f.common, self.host.clone()),
+        };
+        if common.host.is_none() {
+            common.host = host;
+        }
+        if common.status.is_none() {
+            common.status = self.status.clone();
+        }
+        p
+    }
+}
+
+/// Opens a sign-in link in the browser, when the window may (`OpenUrl::allowed`). False when it did not open.
+pub fn open_link(url: &OpenUrl) -> bool {
+    if !url.allowed() {
+        return false;
+    }
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(opener).arg(&url.url).stdin(std::process::Stdio::null()).spawn().is_ok()
+}
+
+#[cfg(test)]
+mod tests;

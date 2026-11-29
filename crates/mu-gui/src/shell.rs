@@ -9,6 +9,7 @@ use crate::layouts::{self, LayoutNode, Layouts};
 use crate::notify::{self, Badge, Event, Notifier, Seen};
 use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
 use crate::session::{SessionEvent, SessionView};
+use crate::setup::{self, Act, Setup};
 use crate::theme::{Theme, metrics, ty};
 use crate::tile_views::{TileEvent, TileView};
 use crate::tiling::{Axis, Bar, BarMode, Dir, Focus, Node, Rect, Side, Tab, TileId};
@@ -23,13 +24,18 @@ use gpui::{
     Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
 use mu_base::config::{MuNotify, NotifyKind};
+use mu_base::events::Command;
 use mu_base::wire::Role;
 use mu_common::paths;
 use mu_front::agent_view::AgentView;
 use mu_front::attach::Link;
 use mu_front::block::{BlockId, Fold};
+use mu_front::flow::Tag;
 use mu_front::host::sessions::{ACTION_WAIT, LiveRow, Remote, remote_rows, run_action};
+use mu_front::host::startup::{self, ImportOffer, Startup};
+use mu_front::host::{Pushed, decode};
 use mu_front::keymap::Keymap;
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -213,6 +219,14 @@ pub struct Shell {
     sources: Vec<Vec<String>>,
     polling: bool,
     activation: Option<Subscription>,
+    /// The setup flows (gui-wireframes 7c), and the panel's focus, which takes the keys while it is open.
+    setup: Setup,
+    setup_focus: FocusHandle,
+    /// The session whose host the setup flow calls; its tile shows the flow's notices.
+    setup_key: Option<SessionKey>,
+    /// The hosts whose startup offers were asked for (once per start), and the offers waiting to show.
+    offered: BTreeSet<String>,
+    offers: VecDeque<(SessionKey, String, setup::Offer)>,
 }
 
 impl Focusable for Shell {
@@ -225,6 +239,7 @@ impl Shell {
     /// A shell with no tab yet: `new_tab` opens the first one.
     pub fn new(km: Rc<Keymap>, theme: Theme, opts: AgentOptions, cx: &mut Context<Self>) -> Self {
         let (clicks_tx, clicks) = unbounded_channel();
+        let setup = Setup::new(km.clone());
         let watch = cx.new(|_| Watch::new(opts.notify));
         let _watch = cx.subscribe(&watch, |this, _, ev: &WatchEvent, cx| this.on_watch(ev, cx));
         Self {
@@ -255,6 +270,11 @@ impl Shell {
             sources: Vec::new(),
             polling: false,
             activation: None,
+            setup,
+            setup_focus: cx.focus_handle(),
+            setup_key: None,
+            offered: BTreeSet::new(),
+            offers: VecDeque::new(),
         }
     }
 
@@ -269,6 +289,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let next_key = sessions.keys().map(|k| k.0 + 1).max().unwrap_or(0);
+        let scene_km = km.clone();
         let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded, notify: MuNotify::default() };
         let watch = cx.new(|_| Watch::new(opts.notify));
         let _watch = cx.subscribe(&watch, |this, _, ev: &WatchEvent, cx| this.on_watch(ev, cx));
@@ -300,6 +321,11 @@ impl Shell {
             sources: Vec::new(),
             polling: false,
             activation: None,
+            setup: Setup::new(scene_km),
+            setup_focus: cx.focus_handle(),
+            setup_key: None,
+            offered: BTreeSet::new(),
+            offers: VecDeque::new(),
         };
         s.after_change(window, cx);
         s
@@ -439,7 +465,7 @@ impl Shell {
     /// The session that takes the keys: the palette has them when open, then the floating panel's session, then the
     /// focused session.
     fn shown_session(&self) -> Option<SessionKey> {
-        if self.palette.is_some() {
+        if self.palette.is_some() || self.setup.open() {
             None
         } else if self.float.is_some() {
             self.float
@@ -473,6 +499,10 @@ impl Shell {
         let mut live: BTreeSet<SessionKey> =
             self.tabs.iter().flat_map(|t| t.views()).filter_map(ViewKind::session).collect();
         live.extend(self.float);
+        if self.setup_key.is_some_and(|k| !live.contains(&k)) {
+            self.setup_key = None;
+            self.setup = Setup::new(self.km.clone());
+        }
         self.sessions.retain(|k, _| live.contains(k));
         self.session_subs.retain(|k, _| live.contains(k));
         self.waiting.retain(|k, _| live.contains(k));
@@ -504,7 +534,11 @@ impl Shell {
     /// Tells each view its session, its focus and whether it is a tile.
     fn sync_views(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else { return };
-        let focused = if self.palette.is_some() || self.float.is_some() { None } else { tab.focused_view().cloned() };
+        let focused = if self.palette.is_some() || self.float.is_some() || self.setup.open() {
+            None
+        } else {
+            tab.focused_view().cloned()
+        };
         let tiles: Vec<ViewKind> = tab.tiles.values().cloned().collect();
         for h in &self.views {
             let is_focused = focused.as_ref() == Some(&h.kind);
@@ -521,6 +555,12 @@ impl Shell {
         if let Some(p) = &self.palette {
             if !p.focus.is_focused(window) {
                 window.focus(&p.focus, cx);
+            }
+            return;
+        }
+        if self.setup.open() {
+            if !self.setup_focus.is_focused(window) {
+                window.focus(&self.setup_focus, cx);
             }
             return;
         }
@@ -581,7 +621,204 @@ impl Shell {
             }
             SessionEvent::Attach(command) => self.attach_command(command.clone(), window, cx),
             SessionEvent::Notify { kind, detail } => self.on_notify(key, *kind, detail, window, cx),
+            SessionEvent::Setup(start) => self.start_setup(key, *start, window, cx),
+            SessionEvent::Connected => self.connected_session(key, window, cx),
+            SessionEvent::Pushed(p) => {
+                let acts = self.setup.pushed(Pushed { name: p.name.clone(), data: p.data.clone() });
+                self.run_setup(acts, window, cx);
+            }
         }
+    }
+
+    /// `/login`, `/web` or `/mcp add` typed or picked in a session: its flow opens in the floating panel, and the
+    /// session's host is the one it calls.
+    fn start_setup(&mut self, key: SessionKey, start: setup::Start, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((host, cwd)) = self.sessions.get(&key).map(|v| {
+            let v = v.read(cx);
+            (v.host_name().to_string(), v.cwd().to_path_buf())
+        }) else {
+            return;
+        };
+        self.setup_key = Some(key);
+        let acts = self.setup.start(start, Some(host), &cwd);
+        self.run_setup(acts, window, cx);
+    }
+
+    /// Carries out what the setup driver asked: a call on the session's bridge, lines in its transcript, the
+    /// browser, the composer's bullets, the agent's refreshes. Then the panel and the focus follow the driver.
+    fn run_setup(&mut self, acts: Vec<Act>, window: &mut Window, cx: &mut Context<Self>) {
+        for act in acts {
+            let view = self.setup_view();
+            match act {
+                Act::Call { tag, name, args } => self.setup_call(tag, name, args, window, cx),
+                Act::Say(text) => {
+                    if let Some(v) = view {
+                        v.update(cx, |s, _| s.say(&text));
+                    }
+                }
+                Act::Fail(text) => {
+                    if let Some(v) = view {
+                        v.update(cx, |s, _| s.error(&text));
+                    }
+                }
+                Act::Open { url, refused } => {
+                    if !setup::open_link(&url)
+                        && let Some(v) = view
+                    {
+                        v.update(cx, |s, _| s.say(&refused));
+                    }
+                }
+                Act::Mask(on) => {
+                    if let Some(v) = view {
+                        v.update(cx, |s, cx| s.set_masked(on, window, cx));
+                    }
+                }
+                Act::RefreshModel => {
+                    if let Some(v) = view {
+                        v.update(cx, |s, _| {
+                            s.command(Command::RefreshModel);
+                        });
+                    }
+                }
+                Act::RefreshTools => {
+                    if let Some(v) = view {
+                        v.update(cx, |s, _| {
+                            s.command(Command::RefreshTools);
+                        });
+                    }
+                }
+                Act::RefreshCommands => {
+                    if let Some(v) = view {
+                        v.update(cx, |s, cx| s.refresh_commands(window, cx));
+                    }
+                }
+            }
+        }
+        if !self.setup.open() {
+            self.setup_key = None;
+            self.show_offers(window, cx);
+        }
+        self.after_change(window, cx);
+    }
+
+    /// A session's host answered its first connection: its startup offers are asked for, once per host and start.
+    fn connected_session(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((name, host)) =
+            self.sessions.get(&key).map(|v| (v.read(cx).host_name().to_string(), v.read(cx).host()))
+        else {
+            return;
+        };
+        let Some(host) = host else { return };
+        if !self.offered.insert(name.clone()) {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = host.call(startup::STARTUP, serde_json::Value::Null).await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                if let Ok(start) = decode::<Startup>(reply) {
+                    s.queue_offers(key, name, start, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn queue_offers(
+        &mut self,
+        key: SessionKey,
+        host: String,
+        start: Startup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let import: Vec<ImportOffer> = start.import_offer.into_iter().chain(start.pi_import_offer).collect();
+        if !import.is_empty() {
+            self.offers.push_back((key, host.clone(), setup::Offer::Import(import)));
+        }
+        if !start.untrusted_mcp.is_empty() {
+            self.offers.push_back((key, host, setup::Offer::Trust(start.untrusted_mcp)));
+        }
+        self.show_offers(window, cx);
+    }
+
+    /// The next startup offer shows when no panel does, over the session that was offered it.
+    fn show_offers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup.open() {
+            return;
+        }
+        if let Some((key, host, offer)) = self.offers.pop_front() {
+            self.setup_key = Some(key);
+            self.setup.show_offer(host, offer);
+            self.after_change(window, cx);
+        }
+    }
+
+    /// The host call of the setup driver, made on the session's bridge; its answer comes back to the driver.
+    fn setup_call(
+        &mut self,
+        tag: Tag,
+        name: &'static str,
+        args: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.setup_view().and_then(|v| v.read(cx).host());
+        let Some(host) = host else {
+            let acts = self.setup.reply(tag, Err("not connected to the agent yet".into()));
+            return self.run_setup(acts, window, cx);
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = host.call(name, args).await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                let acts = s.setup.reply(tag, reply);
+                s.run_setup(acts, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn setup_view(&self) -> Option<Entity<SessionView>> {
+        self.setup_key.and_then(|k| self.sessions.get(&k).cloned())
+    }
+
+    /// The panel's keys: its context's actions (`select`, `wizard`, `editor`), and typed text for its field.
+    fn setup_action(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(run.ctx, "select" | "wizard" | "editor") {
+            cx.propagate();
+            return;
+        }
+        let acts = match run.name {
+            "cancel" => self.setup.cancel(),
+            "choose" | "submit" => self.setup.choose(None),
+            "move_up" | "prev" => {
+                self.setup.step(-1);
+                Vec::new()
+            }
+            "move_down" | "next" => {
+                self.setup.step(1);
+                Vec::new()
+            }
+            _ => {
+                cx.propagate();
+                return;
+            }
+        };
+        cx.stop_propagation();
+        self.run_setup(acts, window, cx);
+    }
+
+    /// Typed text and Backspace go to the panel's field; the panel keeps the keys while it is open.
+    fn setup_typed(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        if ks.key == "backspace" {
+            self.setup.type_text(None);
+        } else if let Some(text) = typed(ks) {
+            self.setup.type_text(Some(text));
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// A session's notice: it is marked unread when the window does not show the session, and the notifier posts it
@@ -1714,6 +1951,24 @@ impl Shell {
         )
     }
 
+    /// The setup panel over the window (gui-wireframes 7a): the flow's screen, with the keys its context takes.
+    fn render_setup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = self.setup.panel()?;
+        let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
+        let view = crate::views::setup::view(&c, &panel);
+        Some(
+            div()
+                .key_context("select")
+                .track_focus(&self.setup_focus)
+                .absolute()
+                .inset_0()
+                .on_action(cx.listener(|this, run: &Run, window, cx| this.setup_action(run, window, cx)))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.setup_typed(ev, cx)))
+                .child(floating::layer(&self.theme, view))
+                .into_any_element(),
+        )
+    }
+
     /// The floating panel over the window: the session with its request docked, its header's Open in Tile and
     /// Close. The session is the same entity its tile shows, if a tile shows it.
     fn render_float(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1835,6 +2090,7 @@ impl Render for Shell {
             .child(self.render_status_bar(window, cx))
             .when_some(self.render_float(cx), |d, f| d.child(f))
             .when_some(self.render_palette(cx), |d, p| d.child(p))
+            .when_some(self.render_setup(cx), |d, p| d.child(p))
             .into_any_element()
     }
 }

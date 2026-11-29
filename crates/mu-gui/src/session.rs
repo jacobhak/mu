@@ -9,6 +9,7 @@ use crate::cursor::{Cursor, Out as CursorOut};
 use crate::keys::{self, Run};
 use crate::notify;
 use crate::palette::{self, Item, Kind};
+use crate::setup;
 use crate::theme::{Theme, metrics, ty};
 use crate::views::composer::{Choices, ComposerEvent, ComposerView, render_composer};
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
@@ -31,11 +32,11 @@ use mu_front::child::{ChildThen, Effect as ChildEffect, HostEdit, RunChild, chil
 use mu_front::composer::Action;
 use mu_front::composer::route::{Delivery, Route};
 use mu_front::dialogs::Dialogs;
-use mu_front::host::HostInfo;
 use mu_front::host::completion::{COMPLETIONS, Completions};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::sessions::SESSION_COST;
+use mu_front::host::{HostInfo, Pushed};
 use mu_front::keymap::Keymap;
 use mu_front::keys::{Key, KeyCode, Mods};
 use mu_front::review::{Review, ReviewResult};
@@ -58,6 +59,12 @@ pub enum SessionEvent {
     /// The agent reached a point the user may want to know of (after the `[notify]` switches). `detail` is the
     /// kind's text (`notify::describe`); the window decides whether to post it.
     Notify { kind: NotifyKind, detail: String },
+    /// A setup command (`/login`, `/web`, `/mcp add`): the window opens its flow in the floating panel.
+    Setup(setup::Start),
+    /// A value the host pushed (a sign-in's link or end): the setup flow it belongs to takes it.
+    Pushed(Pushed),
+    /// The agent's host answered the first connection: its startup offers may be asked for.
+    Connected,
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -230,8 +237,7 @@ impl SessionView {
                 self.dialogs.open(Dock::Secret(Box::new(state)));
             }
             SessionOut::Notice(text) => self.notice(&text),
-            // Nothing is pushed to the app before the setup flows (Phase 7).
-            SessionOut::Pushed(_) => {}
+            SessionOut::Pushed(p) => cx.emit(SessionEvent::Pushed(p)),
             SessionOut::Ended(end) => self.ended_by(end),
         }
         self.settle(window, cx);
@@ -243,10 +249,11 @@ impl SessionView {
         self.cwd = info.cwd;
         self.conn = Some(ConnState::Attaching { host: self.host_name.clone(), messages: None });
         self.refresh_commands(window, cx);
+        cx.emit(SessionEvent::Connected);
     }
 
     /// The `/` menu's entries, from the host: again when the directory changes (its paths complete from it).
-    fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.host.clone() else { return };
         cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(COMPLETIONS, serde_json::Value::Null).await;
@@ -762,6 +769,12 @@ impl SessionView {
         let name = words.next().unwrap_or("");
         let arg = words.next().unwrap_or("").trim();
         match (name, arg.is_empty()) {
+            ("login" | "web" | "mcp", _) if self.agent.running => self.notice("busy — Esc to abort first"),
+            ("login", true) => cx.emit(SessionEvent::Setup(setup::Start::Login)),
+            ("login", false) if arg == "chatgpt" => cx.emit(SessionEvent::Setup(setup::Start::ChatGpt)),
+            ("web", true) => cx.emit(SessionEvent::Setup(setup::Start::Web)),
+            ("mcp", false) if arg == "add" => cx.emit(SessionEvent::Setup(setup::Start::McpAdd)),
+            ("mcp", false) if arg == "import" => cx.emit(SessionEvent::Setup(setup::Start::McpImport)),
             ("resume", true) => self.load_resume(cx),
             ("plans", _) => {
                 self.command(Command::ListPlans);
@@ -962,8 +975,13 @@ impl SessionView {
         self.agent.local(Block::Notice { text: text.to_string(), tone: NoticeTone::Info });
     }
 
-    fn error(&mut self, text: &str) {
+    pub fn error(&mut self, text: &str) {
         self.agent.local(Block::Error { text: text.to_string() });
+    }
+
+    /// The composer shows bullets while a setup flow takes a secret, and what it holds again after.
+    pub fn set_masked(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |c, cx| c.set_masked(on, window, cx));
     }
 
     /// A request is docked above the composer (not a connection's state).
