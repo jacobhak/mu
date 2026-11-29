@@ -3,6 +3,7 @@
 //! app opens the file. `Take` and `Attach` are sessions, not programs: the shell opens them through the bridge.
 //! What an exit means is `child_done`'s; the window calls it with the status from `Running::events`.
 use mu_base::events::PtyInput;
+use mu_base::process::terminate_group;
 use mu_base::pty;
 use mu_common::text::sh_quote;
 use mu_front::child::{ChildThen, Effect, RunChild, child_done};
@@ -216,7 +217,14 @@ async fn command(
     };
     let mut cmd = tokio::process::Command::new(program);
     // The window has no terminal to give the program: its streams go nowhere.
-    cmd.args(args).envs(env).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // Its own group, so Cancel reaches what the shell started too.
+    cmd.args(args)
+        .envs(env)
+        .current_dir(cwd)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -230,19 +238,23 @@ async fn command(
     }
 }
 
-/// The child's status once it has exited. A `Kill` (Cancel) kills it first.
+/// The child's status once it has exited. A `Kill` (Cancel) terminates its process group, which the child leads.
 async fn wait_for(
     child: &mut tokio::process::Child,
     input: &mut UnboundedReceiver<PtyInput>,
 ) -> std::io::Result<ExitStatus> {
+    let pgid = child.id().map(|p| p as i32);
     let mut open = true;
     loop {
         tokio::select! {
             status = child.wait() => return status,
             message = input.recv(), if open => match message {
-                Some(PtyInput::Kill) => {
-                    let _ = child.start_kill();
-                }
+                Some(PtyInput::Kill) => match pgid {
+                    Some(pgid) => terminate_group(pgid).await,
+                    None => {
+                        let _ = child.start_kill();
+                    }
+                },
                 Some(_) => {}
                 None => open = false,
             },
@@ -290,9 +302,7 @@ async fn pty_run(
             message = input.recv(), if open => match message {
                 Some(PtyInput::Bytes(b)) => pending.extend(b),
                 Some(PtyInput::Resize { cols, rows }) => io.resize(cols, rows),
-                Some(PtyInput::Kill) => {
-                    let _ = child.start_kill();
-                }
+                Some(PtyInput::Kill) => terminate_group(io.pid()).await,
                 None => open = false,
             },
             status = child.wait() => break status,
@@ -466,7 +476,7 @@ mod tests {
         let dir = scratch("cancel");
         let file = dir.join("draft.md");
         std::fs::write(&file, "before").unwrap();
-        let visual = script(&dir, "exec sleep 20");
+        let visual = script(&dir, "sleep 20");
         let argv = RunChild::editor("vi", &file, composer(&file)).argv;
         let Started::Running(mut run) = run(
             RunChild { argv, env: Vec::new(), cwd: None, then: composer(&file) },
