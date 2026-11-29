@@ -3,7 +3,14 @@
 use std::io::Write;
 use std::path::Path;
 
-/// Replaces `path` with `bytes` atomically: writes `<name>.tmp.<pid>` next to it, fsyncs, then
+/// The temp file's name: the process id, and a count so that two threads writing one path (the same
+/// image stored twice) never share a temp file, which the first rename would take from the second.
+fn tmp_name(name: &str) -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{name}.tmp.{}.{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Replaces `path` with `bytes` atomically: writes `<name>.tmp.<pid>.<n>` next to it, fsyncs, then
 /// renames. A crash leaves either the old file or the new one, never a torn mix. An existing
 /// file's permissions are kept.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -15,7 +22,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn write_atomic_with(path: &Path, bytes: &[u8], new_mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!("{name}.tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name(name));
     let result = (|| {
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(new_mode).open(&tmp)?;
         if let Ok(meta) = std::fs::metadata(path) {
@@ -175,6 +182,25 @@ mod private_tests {
         let d = std::env::temp_dir().join(format!("mu-fs-private-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn threads_writing_one_path_all_succeed_and_leave_no_temp_file() {
+        let d = dir("threads");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("blob");
+        let writers: Vec<_> = (0..16)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || (0..50).try_for_each(|_| write_atomic(&p, b"same bytes")))
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap().expect("a write was taken apart by another thread's");
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), b"same bytes");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temp file left");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
