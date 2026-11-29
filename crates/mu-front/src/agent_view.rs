@@ -6,8 +6,8 @@
 use crate::bell::WokenBell;
 pub use crate::block::TAIL_MAX;
 use crate::block::{
-    Block, BlockId, Call, CallState, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput, NoticeTone, Origin, State,
-    ToolKind,
+    Block, BlockId, Call, CallState, Compaction, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput, NoticeTone, Origin,
+    State, ToolKind,
 };
 use crate::partial_json::Partial;
 use crate::recent::{note_mentioned, note_recent};
@@ -164,6 +164,8 @@ pub struct AgentView {
     pub pty: Option<Terminal>,
     pub running: bool,
     pub compacting: bool,
+    /// The open entry of the compaction in progress.
+    compaction: Option<BlockId>,
     /// A retry wait long enough to count down in the viewport: its end and the attempt that failed.
     pub retry_wait: Option<(Instant, u32, u32)>,
     pub turn_started: Option<Instant>,
@@ -219,6 +221,7 @@ impl AgentView {
             pty: None,
             running: false,
             compacting: false,
+            compaction: None,
             retry_wait: None,
             turn_started: None,
             default_fold: Fold::Folded,
@@ -339,6 +342,16 @@ impl AgentView {
         }
     }
 
+    /// A compaction the turn ended without finishing leaves nothing behind.
+    fn drop_compaction(&mut self) {
+        if let Some(id) = self.compaction.take()
+            && let Some(i) = self.index_of(id)
+        {
+            self.entries.remove(i);
+            self.changes.push(Change::Removed(id));
+        }
+    }
+
     fn remove_open_calls(&mut self, only_streaming: bool) {
         let ids: Vec<String> = self
             .open_calls()
@@ -363,10 +376,6 @@ impl AgentView {
 
     fn notice(&mut self, text: &str) {
         self.push_block(Block::Notice { text: text.to_string(), tone: NoticeTone::Info });
-    }
-
-    fn error(&mut self, text: &str) {
-        self.push_block(Block::Notice { text: text.to_string(), tone: NoticeTone::Error });
     }
 
     /// Moves what the stream committed into `commits`.
@@ -507,7 +516,10 @@ impl AgentView {
                 self.turn_started = Some(Instant::now());
                 self.bell.on_turn_start();
             }
-            AgentEvent::Woken => self.bell.on_woken(),
+            AgentEvent::Woken { jobs, notify } => {
+                self.bell.on_woken();
+                self.push_block(Block::Woken { jobs, notify });
+            }
             AgentEvent::UserPrompt { text, images, command } => {
                 let images = images.iter().map(ImageRef::of).collect();
                 self.push_block(Block::UserPrompt { text, command, images });
@@ -606,20 +618,39 @@ impl AgentView {
                 self.reply_text.clear();
                 self.stream.reset_stream();
                 self.remove_open_calls(true);
-                let msg = format!("↻ {}", mu_base::events::retry_notice(attempt, max_attempts, delay, &reason));
-                self.notice(&msg);
-                self.retry_wait =
-                    (delay >= RETRY_COUNTDOWN_FROM).then(|| (Instant::now() + delay, attempt, max_attempts));
+                let until = (delay >= RETRY_COUNTDOWN_FROM).then(|| Instant::now() + delay);
+                self.push_block(Block::Retry { attempt, max: max_attempts, reason, delay, until });
+                self.retry_wait = until.map(|u| (u, attempt, max_attempts));
             }
             AgentEvent::Notice(s) => self.notice(&s),
             AgentEvent::Answered { approval, summary, host, answer } => {
                 self.push_block(Block::Answered { approval, summary, host, answer });
             }
-            AgentEvent::Error(s) => self.error(&s),
-            AgentEvent::Compacting => self.compacting = true,
+            AgentEvent::Error(text) => {
+                self.push_block(Block::Error { text });
+            }
+            AgentEvent::Compacting => {
+                self.compacting = true;
+                if self.compaction.is_none() {
+                    let block = Block::Compaction(Compaction::Running);
+                    self.compaction = Some(self.next_entry(Some(Key::Compaction), State::Open, Fold::Folded, block));
+                }
+            }
             AgentEvent::Compacted { before, after } => {
                 self.compacting = false;
-                self.notice(&format!("── compacted {before}→{after} tokens"));
+                let block = Block::Compaction(Compaction::Done { before, after });
+                match self.compaction.take().and_then(|id| self.index_of(id)) {
+                    Some(i) => {
+                        let e = &mut self.entries[i];
+                        e.block = block;
+                        e.state = State::Closed;
+                        e.generation += 1;
+                        self.changes.push(Change::Closed(e.id));
+                    }
+                    None => {
+                        self.push_block(block);
+                    }
+                }
             }
             AgentEvent::Jobs(v) => {
                 if v.is_empty() {
@@ -677,7 +708,7 @@ impl AgentView {
                 fx.push(Effect::Review { request, reply });
             }
             AgentEvent::PlanParked { id, path } => {
-                self.notice(&format!("plan parked: {id} · {}", path.display()));
+                self.push_block(Block::ParkedPlan { id, path });
             }
             AgentEvent::PlanList(list) => fx.push(Effect::PlanList(list)),
             AgentEvent::RewindPoints(list) => fx.push(Effect::RewindPoints(list)),
@@ -693,6 +724,7 @@ impl AgentView {
                 self.drain();
                 self.remove_open_calls(false);
                 self.compacting = false;
+                self.drop_compaction();
                 self.retry_wait = None;
                 self.running = false;
                 self.turn_started = None;
@@ -1340,9 +1372,30 @@ mod tests {
         let mut v = view();
         v.on_event(AgentEvent::Compacting);
         assert!(v.compacting && v.busy());
+        assert_eq!(pending(&v), "", "the running row is the UI's own");
+        assert_eq!(v.entries()[0].state, State::Open);
         v.on_event(AgentEvent::Compacted { before: 100, after: 40 });
         assert!(!v.compacting);
         assert!(pending(&v).contains("compacted 100→40 tokens"));
+        assert_eq!(v.entries().len(), 1, "the running entry became the result");
+        assert_eq!(v.entries()[0].block, Block::Compaction(Compaction::Done { before: 100, after: 40 }));
+    }
+
+    #[test]
+    fn a_compaction_the_turn_ends_without_finishing_leaves_nothing() {
+        let mut v = view();
+        v.on_event(AgentEvent::Compacting);
+        v.on_event(AgentEvent::TurnEnd { aborted: false });
+        assert!(v.entries().is_empty());
+        assert!(v.take_changes().last() == Some(&Change::Removed(BlockId(0))));
+    }
+
+    #[test]
+    fn a_parked_plan_is_a_block_that_says_where_it_went() {
+        let mut v = view();
+        v.on_event(AgentEvent::PlanParked { id: "p1".into(), path: PathBuf::from("/plans/p1.md") });
+        assert!(matches!(&v.entries()[0].block, Block::ParkedPlan { id, .. } if id == "p1"));
+        assert_eq!(pending(&v), "plan parked: p1 · /plans/p1.md");
     }
 
     #[test]
@@ -1463,7 +1516,7 @@ mod tests {
         assert!(matches!(fx.as_slice(), [Effect::Ask { .. }]), "one ring per turn");
 
         let mut v = view();
-        v.on_event(AgentEvent::Woken);
+        v.on_event(AgentEvent::Woken { jobs: true, notify: false });
         let fx = v.on_event(ask());
         assert!(matches!(fx.as_slice(), [Effect::Attention, Effect::Ask { .. }]));
     }
@@ -1500,7 +1553,9 @@ mod tests {
     #[test]
     fn a_woken_turn_does_not_ring_when_it_ends() {
         let mut v = view();
-        v.on_event(AgentEvent::Woken);
+        v.on_event(AgentEvent::Woken { jobs: false, notify: true });
+        assert!(matches!(v.entries()[0].block, Block::Woken { jobs: false, notify: true }));
+        assert_eq!(pending(&v), "", "a terminal draws nothing for it");
         v.on_event(AgentEvent::TurnStart);
         let fx = v.on_event(AgentEvent::TurnEnd { aborted: false });
         assert!(matches!(fx.as_slice(), [Effect::TurnEnded { aborted: false }]));

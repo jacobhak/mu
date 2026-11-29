@@ -462,7 +462,7 @@ fn a_wake_with_nothing_pending_starts_no_turn() {
         a.ensure_session().await;
         drain(&mut rx);
         a.turn(None).await;
-        assert!(drain(&mut rx).iter().all(|e| !matches!(e, AgentEvent::TurnStart | AgentEvent::Woken)));
+        assert!(drain(&mut rx).iter().all(|e| !matches!(e, AgentEvent::TurnStart | AgentEvent::Woken { .. })));
     });
 }
 
@@ -899,7 +899,7 @@ fn a_wake_delivers_the_queued_message_and_empties_the_inbox() {
         enqueue(&id, "steward", "say PONG").unwrap();
         a.turn(None).await;
         let evs = drain(&mut rx);
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Woken)));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Woken { .. })));
         assert!(
             evs.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("mu notify from steward: say PONG")))
         );
@@ -933,7 +933,7 @@ fn a_message_during_a_turn_joins_that_turn() {
         assert!(a.ports.providers.scripted.borrow().is_empty(), "two requests in one turn");
         let evs = drain(&mut rx);
         assert_eq!(evs.iter().filter(|e| matches!(e, AgentEvent::TurnStart)).count(), 1);
-        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Woken)));
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Woken { .. })));
         let at = |f: &dyn Fn(&Message) -> bool| a.messages.iter().position(f).unwrap();
         let result = at(&|m| matches!(m, Message::ToolResult { .. }));
         let notice = at(&|m| user_text(m).is_some_and(|t| t.contains("also HELLO")));

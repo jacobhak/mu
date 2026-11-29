@@ -1,7 +1,7 @@
 //! Laying blocks out as rows of neutral spans at a width: user prompts, tool headers and framed
 //! tool cards, thinking, job rows. The cut-offs (`… n more lines`) and summaries live here.
 use super::parts::{Fact, end_quotes, run_time, skill_call, summary, tilde, timeout_part, todo_counts, todo_mark};
-use super::{AskQ, Block, DiffKind, Entry, ImageRef, JobBlock, NoticeTone, Tone, ToolBlock};
+use super::{AskQ, Block, Compaction, DiffKind, Entry, ImageRef, JobBlock, NoticeTone, Tone, ToolBlock};
 use crate::layout::LayoutCx;
 use crate::style::{Attrs, Line, Role, Span, fill, line_width, truncate, wrap};
 use crate::text::diffview;
@@ -55,6 +55,20 @@ impl Block {
             Block::Thinking { md, secs } => thinking(md, *secs, cx),
             Block::Notice { text, tone } => notice(text, *tone),
             Block::Answered { host, answer, .. } => notice(&format!("answered on {host}: {answer}"), NoticeTone::Info),
+            Block::Woken { .. } => Vec::new(),
+            Block::Retry { attempt, max, reason, delay, .. } => {
+                let text = mu_base::events::retry_notice(*attempt, *max, *delay, reason);
+                notice(&format!("↻ {text}"), NoticeTone::Info)
+            }
+            // The running row is the UI's own, with its spinner.
+            Block::Compaction(Compaction::Running) => Vec::new(),
+            Block::Compaction(Compaction::Done { before, after }) => {
+                notice(&format!("── compacted {before}→{after} tokens"), NoticeTone::Info)
+            }
+            Block::ParkedPlan { id, path } => {
+                notice(&format!("plan parked: {id} · {}", path.display()), NoticeTone::Info)
+            }
+            Block::Error { text } => notice(text, NoticeTone::Error),
             Block::Tool(t) => tool(std::slice::from_ref(t), cx),
             Block::Result { blocks, images, .. } => {
                 let mut rows = tool(blocks, cx);

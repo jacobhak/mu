@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–8 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 9.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–8 and 9a done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 9b.
 
 ## Context
 
@@ -143,6 +143,8 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
      - The server takes the answer text from `mu_base::events::{decision_line, answers_line}`, and the local TUI uses the same functions, through `ApproveState::key`/`AskState::key` returning what they said.
      - The in-process emit is skipped when `Host::is_remote()`: an attached TUI gets the line from the agent.
      - `mu_common::host::name()` replaces `src/run/attach.rs::hostname`.
+
+   Step 9a as built: `Woken{jobs, notify}` is wire 16. `Key::Compaction` and a `Compaction::Running` open entry that `Compacted` closes as `Done` (a turn that ends first removes it). `Block::Retry` keeps `until` out of serde. `AgentView::error` is gone; `Block::Error` is made from `AgentEvent::Error`, and 9b routes the TUI's own errors to it.
 9. **Structured notices.**
    - **9a:**
      - `AgentEvent::Woken{jobs: bool, notify: bool}` (WIRE bump).

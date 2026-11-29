@@ -16,7 +16,8 @@ use mu_base::tool::{ToolMeta, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::time::{Instant, SystemTime};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::text::markdown::Markdown;
 pub use kind::ToolKind;
@@ -59,6 +60,15 @@ pub enum Key {
     Call(String),
     Job(String),
     Request(u64),
+    /// The compaction in progress.
+    Compaction,
+}
+
+/// A context compaction: running, then what it came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Compaction {
+    Running,
+    Done { before: u64, after: u64 },
 }
 
 /// Whether a block shows all of itself or its short form.
@@ -230,6 +240,30 @@ pub enum Block {
     Notice {
         text: String,
         tone: NoticeTone,
+    },
+    /// The turn began without user input. A terminal draws nothing for it.
+    Woken {
+        jobs: bool,
+        notify: bool,
+    },
+    /// The agent is retrying a failed request after `delay`. `until` is the end of a wait long
+    /// enough to count down; it is not kept across a wire or a stored history.
+    Retry {
+        attempt: u32,
+        max: u32,
+        reason: String,
+        delay: Duration,
+        #[serde(skip)]
+        until: Option<Instant>,
+    },
+    Compaction(Compaction),
+    /// A plan was saved to the store without being approved.
+    ParkedPlan {
+        id: String,
+        path: PathBuf,
+    },
+    Error {
+        text: String,
     },
     /// A question or approval was answered: `answered on <host>: <answer>`.
     Answered {

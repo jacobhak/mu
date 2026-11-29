@@ -223,10 +223,11 @@ impl Agent {
             }
             Step::Wake => {
                 let jobs = self.take_jobs();
-                if !(self.take_notify() | jobs) {
+                let notify = self.take_notify();
+                if !(notify || jobs) {
                     return false;
                 }
-                self.emit(AgentEvent::Woken);
+                self.emit(AgentEvent::Woken { jobs, notify });
             }
             Step::Retry => {}
         }

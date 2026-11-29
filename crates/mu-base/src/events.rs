@@ -568,8 +568,13 @@ pub enum AgentEvent {
     },
     TurnStart,
     /// Sent right after `TurnStart` when the turn began without user input (a background job
-    /// finished or a `mu notify` message arrived).
-    Woken,
+    /// finished or a `mu notify` message arrived): what woke it.
+    Woken {
+        /// Finished jobs (or output a job was watched for) were handed to the model.
+        jobs: bool,
+        /// `mu notify` messages were handed to the model.
+        notify: bool,
+    },
     /// A user message entered the conversation (initial, steer or follow-up). The images are the
     /// ones attached; an older prompt's come as metadata only (`image::metadata`).
     UserPrompt {

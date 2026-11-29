@@ -30,8 +30,8 @@ use tokio::sync::{mpsc, oneshot};
 /// image, a search's count, a review's verdict and an ask's answers; 14: `UserPrompt` carries its
 /// images and command, `ToolEnd` its images, an older image comes as metadata only, and the
 /// `image_bytes` host call; 15: `Answered`, the agent's word that request `id` was answered, and by
-/// whom).
-pub const WIRE: u32 = 15;
+/// whom; 16: `Woken` says what woke the turn).
+pub const WIRE: u32 = 16;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -774,7 +774,7 @@ mod tests {
     fn every_plain_event_survives_a_line() {
         let events = vec![
             AgentEvent::TurnStart,
-            AgentEvent::Woken,
+            AgentEvent::Woken { jobs: true, notify: false },
             AgentEvent::user_prompt("u"),
             AgentEvent::Text("t".into()),
             AgentEvent::Thinking("t".into()),
