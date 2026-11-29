@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Installs mu (binaries, plugins) under $MU_HOME (default ~/.mu).
-# Usage: install.sh [--tag <tag>] [--from-source <dir>] [--skip-if-dev] [--with-omp] [--with-pi]
+# Usage: install.sh [--tag <tag>] [--from-source <dir>] [--skip-if-dev] [--with-omp] [--with-pi] [--gui]
+#   --gui       also install the desktop app, from a source build (--from-source): /Applications/mu.app on macOS,
+#               $MU_HOME/bin/mu-gui plus a mu-gui.desktop entry on Linux. The app's own `mu` is the one it starts agents with.
 #   --with-omp  also install the pinned omp CLI (about 300 MB) as $MU_HOME/bin/omp, which the gateway plugin runs for
 #               providers that have no API key in mu. An omp already installed there is kept up to date without it.
 #   --with-pi   also install the pinned pi CLI (about 130 MB) as $MU_HOME/bin/pi, which the gateway-pi plugin runs
 #               (choose it with `[gateway] plugin = "gateway-pi"`). A pi already installed there is kept up to date without it.
 set -euo pipefail
 REPO=jacobhak/mu
-tag="" src="" skip_dev=0 with_omp=0 with_pi=0
+tag="" src="" skip_dev=0 with_omp=0 with_pi=0 gui=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --tag) tag="${2:?--tag needs a value}"; shift 2 ;;
@@ -15,9 +17,14 @@ while [ $# -gt 0 ]; do
     --skip-if-dev) skip_dev=1; shift ;;
     --with-omp) with_omp=1; shift ;;
     --with-pi) with_pi=1; shift ;;
+    --gui) gui=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+if [ "$gui" = 1 ] && [ -z "$src" ]; then
+  echo "install.sh: --gui needs --from-source <dir> (releases do not carry the desktop app yet)" >&2
+  exit 2
+fi
 
 link=1
 [ -n "${MU_HOME:-}" ] && link=0
@@ -210,5 +217,25 @@ if [ "$link" = 1 ]; then
   fi
 fi
 
-# 5. Report
+# 5. Desktop app
+if [ "$gui" = 1 ]; then
+  (cd "$src" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$src/target}" scripts/package-gui.sh >/dev/null)
+  case "$(uname -s)" in
+    Darwin)
+      rm -rf /Applications/mu.app.new
+      cp -R "$src/dist/mu.app" /Applications/mu.app.new
+      rm -rf /Applications/mu.app
+      mv /Applications/mu.app.new /Applications/mu.app
+      echo "installed /Applications/mu.app" ;;
+    *)
+      tar -C "$tmp" -xzf "$src/dist/mu-gui-linux-x64.tar.gz"
+      cp "$tmp/mu-gui/mu-gui" "$home/bin/.mu-gui.new"
+      mv -f "$home/bin/.mu-gui.new" "$home/bin/mu-gui"
+      mkdir -p "$HOME/.local/share/applications"
+      sed "s|^Exec=.*|Exec=$home/bin/mu-gui|" "$tmp/mu-gui/mu-gui.desktop" > "$HOME/.local/share/applications/mu-gui.desktop"
+      echo "installed $home/bin/mu-gui" ;;
+  esac
+fi
+
+# 6. Report
 echo "installed $("$home/bin/mu" --version)"
