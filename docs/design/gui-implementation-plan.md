@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Next: Phase 3 step 1 (the bridge).
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: step 1 (the bridge) done. Next: Phase 3 step 2 (busy and unlock in the UI).
 
 ## Context
 
@@ -264,6 +264,12 @@ Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/re
    - The GPUI side spawns a foreground task that drains `SessionOut` into the session entity (`cx.spawn`).
    - `HostProxy` implements a `Send` façade over host calls. Reply handles (`oneshot::Sender`) inside `AgentEvent::Ask/Approve/Review/WebSetup/PtyOpen` are `Send` and cross as they are.
    - Test it over a loopback agent (`tests/` pattern from `tests/agent.rs`), in `crates/mu-gui/tests/bridge.rs`.
+   - **As built** (`crates/mu-gui/src/bridge.rs`, tests in `bridge/tests.rs`):
+     - `Session::start(link)` starts the thread, which connects at once; `Session::send(Command)`, `Session::host() -> HostProxy` and `Session::output` (a tokio receiver, which a GPUI foreground task can await) are the app's end. Dropping the session closes the commands, which ends `drive` and the link.
+     - A host call carries its own `oneshot::Sender` (`SessionIn::HostCall { name, args, reply }`), and the session's thread completes it, so there is no `tag` and no `SessionOut::HostReply`. `HostProxy::call` is an async fn that works from any thread.
+     - There is no `SessionIn::Reply`: the reply handles of an Ask, approval, review, web setup or pty cross inside the `AgentEvent`, and `ClientAdapter`'s tasks send the answer on.
+     - `SessionOut::Connected(HostInfo)` is new: the app needs the host's `cwd` and may make host calls only from then on. `Ended` is `Over`, `Busy { host, since }` or `Failed(why)`; Busy is reported as an end until step 2 moves the question into `drive`. A locked state is only noticed (`NoticeTerminal`) until step 2.
+     - The tests are unit tests, not `tests/bridge.rs`: `mu-gui` has only a bin target, which an integration test cannot import. The agent is a shell script on the other end of the `Link` (as `mu_front::attach`'s tests do), not the `mu` binary, which `cargo test -p mu-gui` does not build.
 2. **Busy and unlock in the UI.**
    - Move the first connect's `Busy` handling into `crates/mu-front/src/attach.rs::drive`: the first connect is the same loop as a reconnect, and `ask_take_over` is asked as an `AgentEvent::Ask`.
    - Make the first unlock run inside `drive` through a `Terminal` given by the UI. Add `pub struct UiTerminal` in mu-front, backed by channels:

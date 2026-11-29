@@ -1,0 +1,187 @@
+//! The bridge between one session and the app: the attach machinery of mu-front (`connect`, `drive`,
+//! `RemoteHost`) is `!Send` and wants a current-thread runtime, as `src/run/attach.rs::run` gives it on
+//! the terminal's thread. Here one OS thread per session owns all of it, and the app talks to that
+//! thread through `Send` channels, so GPUI's thread never blocks on the agent.
+//!
+//! In: `SessionIn` (commands, host calls) through `Session::input` or `HostProxy`. Out: `SessionOut`
+//! from `Session::output`, which the app drains in a foreground task into the session's entity.
+//! The reply handles inside `AgentEvent::Ask` and its kin are `Send` and cross as they are: a task on the
+//! session's thread waits for each and sends the answer on.
+
+use mu_base::events::{AgentEvent, Command};
+use mu_base::wire::ClientAdapter;
+use mu_front::attach::{Join, Link, NoticeTerminal, Refused, Who, Wires, connect, drive, settle_state};
+use mu_front::host::remote::RemoteHost;
+use mu_front::host::{Answer, Host, HostInfo, Pushed, Reply};
+use serde_json::Value;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+
+/// What the app sends to the session's thread.
+pub enum SessionIn {
+    Command(Command),
+    /// A call to the agent's host (`mu_front::host::Host::call`); `reply` gets the answer.
+    HostCall {
+        name: String,
+        args: Value,
+        reply: oneshot::Sender<Reply>,
+    },
+}
+
+/// What the session's thread sends back.
+#[allow(clippy::large_enum_variant)] // almost every message is an event: boxing them all would only add allocations
+pub enum SessionOut {
+    /// The first connection is made: what the host told, which start-up calls may now ask about.
+    Connected(HostInfo),
+    Event(AgentEvent),
+    Notice(String),
+    /// A value the host pushed (a tail update, a sign-in URL).
+    Pushed(Pushed),
+    /// The last message: nothing follows, and the thread is gone.
+    Ended(Ended),
+}
+
+pub enum Ended {
+    /// The agent exited, the client detached, or the app closed the session.
+    Over,
+    /// Another client has the session. (Asking whether to take it over is Phase 3 step 2.)
+    Busy { host: String, since: i64 },
+    /// No connection was made, and why.
+    Failed(String),
+}
+
+/// Host calls from any thread: each is a `SessionIn::HostCall`, answered when the agent replies.
+#[derive(Clone)]
+pub struct HostProxy(UnboundedSender<SessionIn>);
+
+impl HostProxy {
+    pub async fn call(&self, name: &str, args: Value) -> Reply {
+        let (reply, answer) = oneshot::channel();
+        let call = SessionIn::HostCall { name: name.into(), args, reply };
+        if self.0.send(call).is_err() {
+            return Err(GONE.into());
+        }
+        answer.await.unwrap_or_else(|_| Err(GONE.into()))
+    }
+}
+
+const GONE: &str = "the session has ended";
+
+/// The app's end of a session. Dropping it closes the session: the thread leaves the agent's
+/// connection, and the agent keeps running unless it was told to exit.
+pub struct Session {
+    input: UnboundedSender<SessionIn>,
+    pub output: UnboundedReceiver<SessionOut>,
+}
+
+impl Session {
+    /// Starts the thread, which connects to the agent behind `link` at once.
+    pub fn start(link: Link) -> std::io::Result<Self> {
+        let (input, in_rx) = unbounded_channel();
+        let (out, output) = unbounded_channel();
+        std::thread::Builder::new().name("mu-session".into()).spawn(move || run(link, in_rx, out))?;
+        Ok(Self { input, output })
+    }
+
+    pub fn send(&self, c: Command) -> bool {
+        self.input.send(SessionIn::Command(c)).is_ok()
+    }
+
+    pub fn host(&self) -> HostProxy {
+        HostProxy(self.input.clone())
+    }
+}
+
+fn run(link: Link, mut input: UnboundedReceiver<SessionIn>, out: UnboundedSender<SessionOut>) {
+    let ended = match mu_base::runtime::current_thread_runtime() {
+        Ok(rt) => tokio::task::LocalSet::new().block_on(&rt, serve(link, &mut input, &out)),
+        Err(e) => Ended::Failed(format!("cannot start the session's runtime: {e}")),
+    };
+    let _ = out.send(SessionOut::Ended(ended));
+}
+
+async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &UnboundedSender<SessionOut>) -> Ended {
+    let who = Who {
+        host: mu_common::host::name(),
+        client: uuid::Uuid::new_v4().to_string(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    let (notice_tx, mut notices) = unbounded_channel::<String>();
+    let (mut first, info) = match connect(&link, &notice_tx, &who, Join { reconnect: false, take: false }).await {
+        Ok(c) => c,
+        Err(Refused::Busy { host, since }) => return Ended::Busy { host, since },
+        Err(Refused::Failed(e)) => return Ended::Failed(e),
+    };
+    // Nothing can be asked yet: a locked state is reported as a notice (Phase 3 step 2 asks in the UI).
+    settle_state(&mut first, &link, &mut NoticeTerminal(notice_tx.clone())).await;
+    let host = RemoteHost::new(info.clone());
+    // The UI asks the host for start-up facts at once; the driver would connect it too late.
+    host.connect(first.out.clone());
+    let mut pushed = host.pushed();
+    let (cmd_tx, commands) = unbounded_channel();
+    let (events, mut ev_rx) = unbounded_channel();
+    let (replies_tx, replies) = unbounded_channel();
+    let wires = Wires { host: host.clone(), adapter: ClientAdapter::new(replies_tx), replies, commands, events };
+    let driver = tokio::task::spawn_local(drive(link, who, first, wires, notice_tx));
+    let _ = out.send(SessionOut::Connected(info));
+
+    loop {
+        tokio::select! {
+            message = input.recv() => match message {
+                None => break,
+                Some(SessionIn::Command(c)) => {
+                    let _ = cmd_tx.send(c);
+                }
+                Some(SessionIn::HostCall { name, args, reply }) => match host.call(&name, args) {
+                    Answer::Ready(r) => {
+                        let _ = reply.send(r);
+                    }
+                    Answer::Pending(answer) => {
+                        tokio::task::spawn_local(async move {
+                            let _ = reply.send(answer.await);
+                        });
+                    }
+                },
+            },
+            event = ev_rx.recv() => match event {
+                Some(e) => {
+                    let _ = out.send(SessionOut::Event(e));
+                }
+                None => break,
+            },
+            Some(p) = recv(&mut pushed) => {
+                let _ = out.send(SessionOut::Pushed(p));
+            }
+            Some(n) = notices.recv() => {
+                let _ = out.send(SessionOut::Notice(n));
+            }
+        }
+    }
+    // The app closing the session ends the driver by closing its commands; its last events are kept.
+    drop(cmd_tx);
+    let _ = driver.await;
+    while let Ok(e) = ev_rx.try_recv() {
+        let _ = out.send(SessionOut::Event(e));
+    }
+    while let Ok(n) = notices.try_recv() {
+        let _ = out.send(SessionOut::Notice(n));
+    }
+    Ended::Over
+}
+
+#[cfg(test)]
+mod tests;
+
+/// The next pushed value, or never when there is no stream (or it has ended).
+async fn recv(pushed: &mut Option<UnboundedReceiver<Pushed>>) -> Option<Pushed> {
+    match pushed {
+        Some(rx) => match rx.recv().await {
+            Some(p) => Some(p),
+            None => {
+                *pushed = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
+}

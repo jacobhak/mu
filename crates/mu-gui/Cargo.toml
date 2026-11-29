@@ -13,7 +13,11 @@ path = "src/main.rs"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui-component = "=0.11.0"
 mu-base.workspace = true
+mu-common.workspace = true
 mu-front.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+uuid.workspace = true
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 
 # macOS needs both features (the sketch's finding, still true for gpui-pre):
@@ -22,6 +26,9 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 # - `font-kit` compiles the Core Text text system; without it the window draws boxes and no text.
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["runtime_shaders", "font-kit"] }
+
+[dev-dependencies]
+mu-testutil.workspace = true
 
 [lints]
 workspace = true

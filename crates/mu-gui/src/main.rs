@@ -3,6 +3,7 @@
 //! Japanese IME composition, `ctrl-a` bound through an action, Shift+Enter inserting a newline.
 #![allow(dead_code)]
 
+mod bridge;
 mod keys;
 mod theme;
 

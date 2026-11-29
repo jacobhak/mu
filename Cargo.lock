@@ -6499,7 +6499,12 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "mu-base",
+ "mu-common",
  "mu-front",
+ "mu-testutil",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
