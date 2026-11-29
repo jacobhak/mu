@@ -1,0 +1,135 @@
+//! The Settings window's data (gui-wireframes 7f): the values the panes show, the host data they read, the edit in
+//! progress and what a click asks for. Plain data, so the scenes build it from fixtures.
+use crate::views::memory::MemoryFile;
+use crate::views::settings::Pane;
+use mu_base::config::{Configs, DisplayFold, MuDisplay, MuNotify, MuStatus, NotifyKind};
+use mu_front::host::keys::KeyFacts;
+use mu_front::host::mcp::McpServers;
+use mu_front::host::models::{RoleTable, SetTable};
+use mu_front::host::web::WebState;
+
+/// The client's own settings, read from `config.toml` with what the app uses in effect.
+#[derive(Clone, Debug, Default)]
+pub struct Prefs {
+    pub display: MuDisplay,
+    pub notify: MuNotify,
+    pub status: MuStatus,
+    /// `[theme] source`.
+    pub theme: String,
+    /// The switch `[display] hide_thinking_block` has in effect (omp's setting when unset).
+    pub hide_thinking: bool,
+    /// The switch `[display] smooth_streaming` has in effect (omp's setting when unset).
+    pub smooth: bool,
+}
+
+impl Prefs {
+    pub fn of(cfg: &Configs) -> Self {
+        Self {
+            display: cfg.mu.display,
+            notify: cfg.mu.notify,
+            status: cfg.mu.status,
+            theme: cfg.mu.theme.source.clone(),
+            hide_thinking: cfg.hide_thinking_block(),
+            smooth: cfg.smooth_streaming(),
+        }
+    }
+
+    /// The fold default: the TUI folds tool output unless `[display] fold = "expanded"`.
+    pub fn folded(&self) -> bool {
+        !matches!(self.display.fold, Some(DisplayFold::Expanded))
+    }
+
+    /// Whether a switch is on as the app has it now.
+    pub fn on(&self, sw: Switch) -> bool {
+        match sw {
+            Switch::HideThinking => self.hide_thinking,
+            Switch::Smooth => self.smooth,
+            Switch::Fold => self.folded(),
+            Switch::Notify(kind) => self.notify.wants(kind),
+            Switch::StatusWrap => self.status.wrap,
+        }
+    }
+}
+
+/// The defaults the TUI and the app use when a `[display]` cut-off is unset (docs/config.md).
+pub const BASH_TAIL: usize = 10;
+pub const DIFF_CUT: usize = 40;
+pub const TEXT_CUT: usize = 10;
+
+/// A host's answer to one read: `None` while it is on its way.
+pub type Loaded<T> = Option<Result<T, String>>;
+
+/// The host data the host-data panes show, each read from the selected host.
+#[derive(Default)]
+pub struct Facts {
+    pub keys: Loaded<KeyFacts>,
+    pub roles: Loaded<RoleTable>,
+    pub sets: Loaded<SetTable>,
+    pub web: Loaded<WebState>,
+    pub mcp: Loaded<McpServers>,
+    pub memory: Loaded<Vec<MemoryFile>>,
+}
+
+/// A switch in a pane. Each one is one key (or, for a notification, one `[notify]` key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    HideThinking,
+    Smooth,
+    /// On is folded (the default), off is expanded.
+    Fold,
+    Notify(NotifyKind),
+    StatusWrap,
+}
+
+/// A number edited in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    BashTail,
+    DiffCut,
+    TextCut,
+    WarnPercent,
+    WarnTokens,
+    ErrPercent,
+    ErrTokens,
+}
+
+impl Field {
+    /// The field's value as its editor starts with it: the number, without units.
+    pub fn draft(self, p: &Prefs) -> String {
+        match self {
+            Field::BashTail => p.display.bash_tail.unwrap_or(BASH_TAIL).to_string(),
+            Field::DiffCut => p.display.diff_cut.unwrap_or(DIFF_CUT).to_string(),
+            Field::TextCut => p.display.text_cut.unwrap_or(TEXT_CUT).to_string(),
+            Field::WarnPercent => p.status.warn_percent.to_string(),
+            Field::ErrPercent => p.status.err_percent.to_string(),
+            Field::WarnTokens => p.status.warn_tokens.to_string(),
+            Field::ErrTokens => p.status.err_tokens.to_string(),
+        }
+    }
+}
+
+/// A number being typed. `error` is the validator's message for the last Enter; the edit stays open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Editing {
+    pub field: Field,
+    pub draft: String,
+    pub error: Option<String>,
+}
+
+/// What a click or a key asks of the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Msg {
+    Pane(Pane),
+    /// The host picker's next host.
+    NextHost,
+    Toggle(Switch),
+    Begin(Field),
+    /// Applies a theme and saves it (`[theme] source`).
+    Theme(&'static str),
+    /// Focuses the keys search.
+    Search,
+    /// Highlights a row of the keys table and records a new chord for it.
+    Record(usize),
+    /// Drops the highlighted row's own binding.
+    Reset,
+}

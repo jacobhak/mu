@@ -5,6 +5,7 @@ use crate::keys::{self, Run};
 use crate::launch::{self, AgentRow, Started};
 use crate::menus;
 use crate::quit::{self, Choice};
+use crate::settings;
 use crate::shell::{AgentOptions, Shell};
 use crate::theme::{self, Theme};
 use gpui::{
@@ -66,6 +67,13 @@ pub fn start(cx: &mut App) {
         cx.quit();
         return;
     };
+    let settings_shell = shell.clone();
+    cx.on_action(move |run: &Run, cx: &mut App| {
+        if run.ctx == "window" && run.name == "settings" {
+            let hosts = settings_shell.read(cx).session_hosts(cx);
+            settings::open(cx, hosts);
+        }
+    });
     let sources = cfg.mu.sessions.sources.clone();
     shell.update(cx, |s, _| s.set_sources(sources));
     let _ = handle.update(cx, |_, window, cx| {

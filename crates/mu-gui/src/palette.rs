@@ -189,6 +189,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("pin_view", "Tile: pin the view to its session"),
     ("save_layout", "Layout: save"),
     ("switch_layout", "Layout: switch"),
+    ("settings", "Settings…"),
     ("quit", "Quit mu"),
 ];
 

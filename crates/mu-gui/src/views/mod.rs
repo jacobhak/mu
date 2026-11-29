@@ -26,6 +26,7 @@ pub mod request;
 pub mod review;
 pub mod roles;
 pub mod session;
+pub mod settings;
 pub mod setup;
 pub mod subagent;
 pub mod transcript;

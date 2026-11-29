@@ -1311,6 +1311,20 @@ impl Shell {
         self.after_change(window, cx);
     }
 
+    /// The hosts the open sessions are on, once each, with a session's working directory: the Settings window's
+    /// host picker and the host data it reads.
+    pub fn session_hosts(&self, cx: &App) -> Vec<(String, crate::bridge::HostProxy, std::path::PathBuf)> {
+        let mut out: Vec<(String, crate::bridge::HostProxy, std::path::PathBuf)> = Vec::new();
+        for view in self.sessions.values() {
+            let s = view.read(cx);
+            let Some(host) = s.host() else { continue };
+            if out.iter().all(|(name, _, _)| name != s.host_name()) {
+                out.push((s.host_name().to_string(), host, s.cwd().to_path_buf()));
+            }
+        }
+        out
+    }
+
     /// Closes the focused tile (a bar is hidden instead). The last tile stays.
     fn close_focused(&mut self) {
         match self.tab().focus {

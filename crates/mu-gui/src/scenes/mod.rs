@@ -13,6 +13,7 @@ pub mod floating;
 pub mod markdown;
 pub mod palette;
 pub mod session;
+pub mod settings;
 pub mod setup;
 pub mod shell;
 pub mod transcript;
@@ -44,6 +45,7 @@ pub fn all() -> Vec<Scene> {
     all.extend(session::scenes());
     all.extend(shell::scenes());
     all.extend(palette::scenes());
+    all.extend(settings::scenes());
     all.extend(views::scenes());
     all.extend(floating::scenes());
     all.extend(agents::scenes());

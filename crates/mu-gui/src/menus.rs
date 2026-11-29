@@ -63,7 +63,7 @@ pub const MENUS: &[Menu] = &[
         title: "mu",
         items: &[
             i("About mu", N),
-            s("Settings…", N),
+            s("Settings…", k("window", "settings")),
             s("Hide mu", N),
             i("Hide Others", N),
             i("Show All", N),

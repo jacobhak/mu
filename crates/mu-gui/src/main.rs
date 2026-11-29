@@ -17,6 +17,7 @@ mod quit;
 #[cfg(feature = "shots")]
 mod scenes;
 mod session;
+mod settings;
 mod setup;
 mod shell;
 #[cfg(feature = "shots")]
