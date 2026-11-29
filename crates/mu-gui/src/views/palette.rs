@@ -1,1 +1,276 @@
-//! palette view. STUB (Phase 4).
+//! The palette: the agent palette, the full palette, and the palettes narrowed to one list (`/resume`, `/plans`,
+//! `/rewind`, `/copy`, `/open`, the view and layout pickers). Drawn as the sketch draws them
+//! (`sketch/gui/src/views/palette.rs`); the scrim and the placement are the shell's. The model is `crate::palette`.
+use super::{Icon, ViewCtx, icon, meta, prose, row, row_fg, row_state_icon, separator, shortcut, small, ui};
+use crate::palette::{Item, Kind, Mode, Palette, Row, Tag};
+use crate::theme::{Theme, metrics, ty};
+use gpui::prelude::*;
+use gpui::{AnyElement, Div, Hsla, div, px};
+
+use metrics::PALETTE_W;
+
+/// The palette as its mode draws it.
+pub fn view(c: &ViewCtx, p: &Palette) -> AnyElement {
+    let t = c.t;
+    match p.mode {
+        Mode::Agent => {
+            let rows = p.rows().iter().enumerate().map(|(i, r)| agent_row(t, p, r, i == p.selected)).collect();
+            shell(t)
+                .child(query_row(t, &p.query, "Find agent…"))
+                .child(separator(t))
+                .child(list(rows))
+                .into_any_element()
+        }
+        Mode::Full => {
+            let mut rows = Vec::new();
+            for (i, r) in p.rows().iter().enumerate() {
+                if let Some(s) = r.section {
+                    rows.push(section(t, s));
+                }
+                rows.push(full_row(t, p, r, i == p.selected));
+            }
+            shell(t)
+                .child(query_row(t, &p.query, ""))
+                .child(separator(t))
+                .child(list(rows))
+                .child(separator(t))
+                .child(footer(t))
+                .into_any_element()
+        }
+        Mode::Narrow(kind) => narrowed(t, p, kind),
+    }
+}
+
+/// A row of a narrowed palette (`/resume`, `/open`, the view and layout pickers, …).
+#[derive(Clone, Debug)]
+pub struct PickerRow {
+    /// A section title drawn above this row.
+    pub section: Option<&'static str>,
+    pub icon: Option<Icon>,
+    pub label: String,
+    pub detail: String,
+    /// Emacs-style keys, `""` for none.
+    pub key: String,
+}
+
+impl PickerRow {
+    pub fn new(icon: Option<Icon>, label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self { section: None, icon, label: label.into(), detail: detail.into(), key: String::new() }
+    }
+}
+
+/// The palette narrowed to one list: the query field (with `placeholder` when empty), the rows, and the footer's
+/// key hints (`("RET", "Open")`, …).
+pub fn picker(
+    t: &Theme,
+    query: &str,
+    placeholder: &str,
+    rows: &[PickerRow],
+    selected: usize,
+    hints: &[(&'static str, &'static str)],
+) -> AnyElement {
+    let mut list_rows = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        if let Some(s) = r.section {
+            list_rows.push(
+                small(t)
+                    .flex_none()
+                    .px(px(metrics::GRID))
+                    .pt(px(metrics::STACK))
+                    .pb(px(metrics::GRID))
+                    .child(s)
+                    .into_any_element(),
+            );
+        }
+        let on = i == selected;
+        list_rows.push(
+            row(t, on, true)
+                .when_some(r.icon, |d, i| d.child(icon(i, ty::BODY, row_fg(t, on, true, t.tertiary))))
+                .child(div().flex_none().child(r.label.clone()))
+                .child(
+                    meta(t)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(row_fg(t, on, true, t.secondary))
+                        .child(r.detail.clone()),
+                )
+                .when(!r.key.is_empty(), |d| d.child(shortcut(t, &r.key).text_color(row_fg(t, on, true, t.secondary))))
+                .into_any_element(),
+        );
+    }
+    let mut foot =
+        div().flex_none().flex().items_center().gap(px(metrics::STACK)).px(px(metrics::PAD)).py(px(metrics::PAD));
+    for (k, w) in hints {
+        foot = foot.child(key_hint(t, k, w));
+    }
+    let empty = list_rows.is_empty();
+    shell(t)
+        .child(query_row(t, query, placeholder))
+        .child(separator(t))
+        .when(!empty, |d| d.child(list(list_rows)).child(separator(t)))
+        .child(foot)
+        .into_any_element()
+}
+
+/// A key and what it does, the keys drawn as macOS menus draw them.
+pub fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .child(shortcut(t, keys).text_color(t.secondary))
+        .child(small(t).text_color(t.secondary).child(what.to_string()))
+}
+
+// ---------------------------------------------------------------- narrowed palettes
+
+fn narrowed(t: &Theme, p: &Palette, kind: Kind) -> AnyElement {
+    let rows: Vec<PickerRow> = p
+        .rows()
+        .into_iter()
+        .map(|r: Row| PickerRow {
+            section: r.section,
+            icon: picker_icon(&p.items[r.item]),
+            label: r.label,
+            detail: r.detail,
+            key: String::new(),
+        })
+        .collect();
+    let total = p.items.len();
+    let (placeholder, hints): (String, &[(&'static str, &'static str)]) = match kind {
+        Kind::Resume => ("Resume session".into(), &[("Up Down", "Move"), ("RET", "Resume"), ("Esc", "Close")]),
+        Kind::Plans => ("Parked plans".into(), &[("Up Down", "Move"), ("RET", "Open"), ("Esc", "Close")]),
+        Kind::Rewind => (
+            format!("Rewind to before a prompt (you) or after a reply (agent) ({total}); files stay as they are"),
+            &[("Up Down", "Move"), ("RET", "Rewind"), ("Esc", "Close")],
+        ),
+        Kind::Copy => ("Copy".into(), &[("Up Down", "Move"), ("RET", "Copy"), ("Esc", "Close")]),
+        Kind::Open => ("Open a file".into(), &[("Up Down", "Move"), ("RET", "Open"), ("Esc", "Close")]),
+        Kind::Views => ("Open a view in the tile".into(), &[("RET", "Open"), ("Esc", "Close")]),
+        Kind::SwitchLayout => ("Switch to a layout".into(), &[("RET", "Switch"), ("Esc", "Close")]),
+        Kind::SaveLayout => ("Name the layout".into(), &[("RET", "Save"), ("Esc", "Cancel")]),
+    };
+    picker(t, &p.query, &placeholder, &rows, p.selected, hints)
+}
+
+/// The icon a narrowed row shows: the view it opens, what a copied text is, a file.
+fn picker_icon(item: &Item) -> Option<Icon> {
+    match item {
+        Item::View { name } => Some(match *name {
+            "session" => Icon::Terminal,
+            "agents" => Icon::Bot,
+            "jobs" => Icon::Hourglass,
+            "review" => Icon::FileText,
+            "plan" => Icon::Plan,
+            _ => Icon::Folder,
+        }),
+        Item::Layout { .. } => Some(Icon::LayoutGrid),
+        Item::Pick { kind: Kind::Open, .. } => Some(Icon::File),
+        Item::Pick { tag: Tag::Reply, .. } => Some(Icon::Bot),
+        Item::Pick { tag: Tag::Code, .. } => Some(Icon::FileText),
+        Item::Pick { tag: Tag::Command, .. } => Some(Icon::Terminal),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- rows
+
+fn agent_row(t: &Theme, p: &Palette, r: &Row, selected: bool) -> AnyElement {
+    let lead = match r.state {
+        Some(s) => row_state_icon(t, s, ty::BODY, selected, true),
+        None => icon(Icon::Clock, ty::BODY, row_fg(t, selected, true, t.tertiary)),
+    };
+    row(t, selected, true)
+        .child(lead)
+        .child(div().flex_none().child(r.label.clone()))
+        .child(detail(t, &r.detail, selected))
+        .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)))
+        .into_any_element()
+}
+
+fn full_row(t: &Theme, p: &Palette, r: &Row, selected: bool) -> AnyElement {
+    row(t, selected, true)
+        .when_some(r.state, |d, s| d.child(row_state_icon(t, s, ty::BODY, selected, true)))
+        .child(div().flex_none().child(r.label.clone()))
+        .child(detail(t, &r.detail, selected))
+        .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)))
+        .into_any_element()
+}
+
+/// The row's detail in secondary, which the accent selection takes over.
+fn detail(t: &Theme, text: &str, selected: bool) -> Div {
+    meta(t).flex_1().min_w_0().truncate().text_color(row_fg(t, selected, true, t.secondary)).child(text.to_string())
+}
+
+/// A row's binding: macOS glyphs on macOS, the words Linux menus use elsewhere (`views::mac_keys` would respell
+/// `Ctrl+X b` there).
+fn keys(t: &Theme, mac: bool, keys: &str, selected: bool) -> Div {
+    let color: Hsla = row_fg(t, selected, true, t.secondary);
+    if mac {
+        shortcut(t, keys).text_color(color)
+    } else {
+        small(t).flex_none().whitespace_nowrap().text_color(color).child(keys.to_string())
+    }
+}
+
+// ---------------------------------------------------------------- shared
+
+fn shell(t: &Theme) -> Div {
+    ui(t)
+        .w(px(PALETTE_W))
+        .bg(t.raised)
+        .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
+        .shadow(t.overlay_shadow())
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+}
+
+/// The list's rows, inset by `GRID` so their radius is concentric with the palette's.
+fn list(rows: Vec<AnyElement>) -> Div {
+    div().flex().flex_col().p(px(metrics::GRID)).children(rows)
+}
+
+fn query_row(t: &Theme, query: &str, placeholder: &str) -> Div {
+    let field = if query.is_empty() {
+        div().flex().items_center().child(caret(t)).child(ui(t).text_color(t.secondary).child(placeholder.to_string()))
+    } else {
+        div().flex().items_center().child(prose(t).child(query.to_string())).child(caret(t))
+    };
+    ui(t)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .px(px(metrics::PAD))
+        .py(px(metrics::PAD))
+        .child(icon(Icon::Search, ty::BODY, t.tertiary))
+        .child(field)
+}
+
+fn caret(t: &Theme) -> Div {
+    div().flex_none().w(px(1.)).h(px(ty::BODY.line)).bg(t.accent)
+}
+
+fn footer(t: &Theme) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(metrics::STACK))
+        .px(px(metrics::PAD))
+        .py(px(metrics::PAD))
+        .child(key_hint(t, "RET", "Run"))
+        .child(key_hint(t, "Esc", "Close"))
+}
+
+fn section(t: &Theme, title: &str) -> AnyElement {
+    small(t)
+        .flex_none()
+        .px(px(metrics::GRID))
+        .pt(px(metrics::STACK))
+        .pb(px(metrics::GRID))
+        .child(title.to_string())
+        .into_any_element()
+}
