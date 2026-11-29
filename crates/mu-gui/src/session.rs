@@ -12,7 +12,7 @@ use crate::views::composer::{Choices, ComposerEvent, ComposerView, render_compos
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use crate::views::session as tile;
 use crate::views::transcript::{self, Toggle, TranscriptState};
-use crate::views::{ViewCtx, request, separator};
+use crate::views::{ViewCtx, dim, request, separator};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, ScrollHandle,
@@ -73,6 +73,10 @@ pub struct SessionView {
     /// No timers: a scene draws the state as it is.
     pub(crate) still: bool,
     timer: Option<Task<()>>,
+    /// The shell's tile has the focus: this session takes the keys. Set by `set_tile`.
+    tile_focus: bool,
+    /// The shell's tile is unfocused: the tile's content fades (`views::dim`), but not a waiting request.
+    dimmed: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -116,6 +120,8 @@ impl SessionView {
             animating: false,
             still: false,
             timer: None,
+            tile_focus: false,
+            dimmed: false,
             _subs: vec![sub],
         };
         this.settle(window, cx);
@@ -125,6 +131,29 @@ impl SessionView {
     /// Records the agent this tile is attached to, so quitting knows whether the app started it.
     pub fn set_agent_id(&mut self, id: String) {
         self.agent_id = Some(id);
+    }
+
+    pub fn agent_id(&self) -> Option<&str> {
+        self.agent_id.as_deref()
+    }
+
+    /// The shell's tile state: whether this session's tile has the focus (it then takes the keys) and whether it is
+    /// dimmed.
+    pub fn set_tile(&mut self, focused: bool, dimmed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.tile_focus = focused;
+        self.dimmed = dimmed;
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// A request waits in the tile: the tile needs the user.
+    pub fn needs_you(&self) -> bool {
+        self.request_docked()
+    }
+
+    /// A turn is running.
+    pub fn running(&self) -> bool {
+        self.agent.running
     }
 
     /// The agent's session from the bridge: its events come in through `on_out`, which `drain` feeds.
@@ -398,9 +427,9 @@ impl SessionView {
             ("chat", "model_picker") => self.notice("the model picker is not in the app yet"),
             ("chat", "edit_external") => self.notice("editing in another program is not in the app yet"),
             ("chat", "jobs") => self.notice("the jobs panel is not in the app yet"),
-            // Queue, history and completion are the composer's own keys (`on_composer`).
-            ("window", "quit") | ("menu", _) => {}
-            ("window", name) => self.notice(&format!("{} is not in the app yet", name.replace('_', " "))),
+            // Queue, history and completion are the composer's own keys (`on_composer`). The window's actions are the
+            // shell's, which sees the same key (`shell.rs`).
+            ("window", _) | ("menu", _) => {}
             _ => {}
         }
         self.settle(window, cx);
@@ -625,6 +654,10 @@ impl SessionView {
     }
 
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Only the focused tile takes the keys: the others never pull the focus to themselves.
+        if !self.tile_focus {
+            return;
+        }
         let composer_focused = self.composer.read(cx).has_focus(window, cx);
         if self.wants_composer() {
             if !composer_focused {
@@ -684,7 +717,7 @@ impl SessionView {
 
     // ------------------------------------------------------------------ the frame
 
-    fn title(&self) -> String {
+    pub fn title(&self) -> String {
         self.agent
             .status
             .title
@@ -776,9 +809,9 @@ impl Render for SessionView {
         let toggle = Self::toggle_fn(cx);
         let mode = self.key_mode();
         let title = self.title();
-        let c = ViewCtx { t: &self.t, focused, dimmed: false };
+        let c = ViewCtx { t: &self.t, focused, dimmed: self.dimmed };
 
-        let header = tile::header(&c, &title, &self.host_name);
+        let header = dim(&c, tile::header(&c, &title, &self.host_name));
         let units = transcript::content(&c, &self.agent, &self.transcript, &toggle);
         // Flex all the way down: a percentage height under a flex item resolves to nothing. The column fills the
         // scroll view and grows past it when the transcript is taller, bottom-anchored when shorter.
@@ -795,16 +828,16 @@ impl Render for SessionView {
         }
         // The composer floats over the bottom of the body. An invisible copy holds its height in the flow (a hidden
         // element is laid out but not painted, so the field's input is registered once, by the visible copy): the
-        // transcript and the dock keep clear of it, in the same frame.
+        // transcript and the dock keep clear of it, in the same frame. The dock is never dimmed.
         let dock: Option<AnyElement> = request::dock(&c, &self.dialogs, &self.km);
-        let floating = render_composer(&c, self.composer.read(cx), &self.agent);
+        let floating = dim(&c, div().child(render_composer(&c, self.composer.read(cx), &self.agent)));
         let body = div()
             .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(transcript_area)
+            .child(dim(&c, transcript_area))
             .children(dock.map(|d| div().flex().flex_col().flex_shrink(1.0).child(d)))
             .child(div().flex_none().invisible().child(render_composer(&c, self.composer.read(cx), &self.agent)))
             .child(div().absolute().bottom_0().left_0().right_0().child(floating));

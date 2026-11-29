@@ -1,26 +1,25 @@
-//! The app's window: one window with one session tile, the start of the agent behind it, and quitting. The window's
-//! root is gpui-component's `Root` over the `SessionView`, which is what the Textarea needs.
+//! The app's window: the shell (tabs of tiles, `shell.rs`) with its first tab, and quitting. The window's root is
+//! gpui-component's `Root` over the `Shell`, which is what the Textarea needs.
 
-use crate::bridge::Session;
 use crate::keys::{self, Run};
-use crate::launch::{self, Started};
+use crate::launch::Started;
 use crate::menus;
 use crate::quit::{self, Choice};
-use crate::session::SessionView;
+use crate::shell::{AgentOptions, Shell};
 use crate::theme::{self, Theme};
 use gpui::{
-    App, AppContext, Bounds, Entity, PromptButton, PromptLevel, TitlebarOptions, Window, WindowBounds, WindowHandle,
+    App, AppContext, Bounds, PromptButton, PromptLevel, TitlebarOptions, Window, WindowBounds, WindowHandle,
     WindowOptions, px, size,
 };
 use gpui_component::Root;
 use mu_base::config::{Configs, DisplayFold};
-use mu_front::agent_view::AgentView;
 use mu_front::block::Fold;
 use mu_front::keymap::Keymap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
-/// Starts the app: the keys and menus, the window with its tile, and the agent the tile attaches to.
+/// Starts the app: the keys and menus, the window with its first tab (one session tile, attached to a new agent),
+/// and the start-up warnings.
 pub fn start(cx: &mut App) {
     let cfg = Configs::load();
     let mut warnings = cfg.warnings.clone();
@@ -39,82 +38,39 @@ pub fn start(cx: &mut App) {
         Some(DisplayFold::Expanded) => Fold::Expanded,
         _ => Fold::Folded,
     };
-    let agent = AgentView::new(!cfg.hide_thinking_block(), cfg.smooth_streaming()).with_fold(fold);
+    let opts = AgentOptions { show_thinking: !cfg.hide_thinking_block(), smooth: cfg.smooth_streaming(), fold };
 
     let bounds = Bounds::centered(None, size(px(1500.), px(900.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        // The title bar is transparent, so the tile's header sits in it, as the sketch's does.
+        // The title bar is transparent, so the tab bar sits in it, as the sketch's does.
         titlebar: Some(TitlebarOptions { title: Some("mu".into()), appears_transparent: true, ..Default::default() }),
         ..Default::default()
     };
-    let mut session_view = None;
+    let mut shell_view = None;
     let handle = cx.open_window(options, |window, cx| {
         if !cfg!(target_os = "macos") {
             window.on_window_should_close(cx, may_close);
         }
-        let view = cx.new(|cx| SessionView::new(agent, km.clone(), t.clone(), window, cx));
-        session_view = Some(view.clone());
-        cx.new(|cx| Root::new(view, window, cx))
+        let shell = cx.new(|cx| Shell::new(km.clone(), t.clone(), opts, cx));
+        shell_view = Some(shell.clone());
+        cx.new(|cx| Root::new(shell, window, cx))
     });
-    let (Ok(handle), Some(view)) = (handle, session_view) else {
+    let (Ok(handle), Some(shell)) = (handle, shell_view) else {
         eprintln!("mu-gui: cannot open the window");
         cx.quit();
         return;
     };
+    let _ = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.new_tab(window, cx)));
     if !warnings.is_empty() {
         alert(handle, &warnings, cx);
     }
-    start_agent(handle, view, cx);
     cx.activate(true);
 }
 
 /// The palette named by `[theme] source`, or the first one: the app has the sketch's palettes only.
 fn palette_index(source: &str) -> usize {
     theme::palette_names().iter().position(|n| *n == source).unwrap_or(0)
-}
-
-/// Starts the agent in the background (the mu binary runs in a child process) and attaches the tile to it. A
-/// failure is shown in the tile.
-fn start_agent(handle: WindowHandle<Root>, view: Entity<SessionView>, cx: &mut App) {
-    let mu = launch::mu_binary();
-    let cwd = launch::start_dir();
-    cx.spawn(async move |cx| {
-        let started =
-            cx.background_executor().spawn(async move { launch::start_agent(&mu, &cwd).map(|id| (id, mu)) }).await;
-        cx.update(|cx| match started {
-            Ok((id, mu)) => attach(handle, view, id, &mu, cx),
-            Err(why) => {
-                let _ = handle.update(cx, |_, window, cx| {
-                    view.update(cx, |v, cx| v.start_failed(format!("the agent did not start: {why}"), window, cx))
-                });
-            }
-        })
-    })
-    .detach();
-}
-
-fn attach(handle: WindowHandle<Root>, view: Entity<SessionView>, id: String, mu: &Path, cx: &mut App) {
-    if let Err(e) = Started::add(&Started::path(), &id) {
-        let why = format!("cannot record the agent in {}: {e}", Started::path().display());
-        let _ = handle.update(cx, |_, window, cx| view.update(cx, |v, cx| v.start_failed(why, window, cx)));
-        return;
-    }
-    let link = launch::link_to(mu, &id);
-    match Session::start(link) {
-        Ok(session) => {
-            let _ = handle.update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| {
-                    v.set_agent_id(id);
-                    v.attach(session, window, cx);
-                })
-            });
-        }
-        Err(e) => {
-            let why = format!("cannot start the session's thread: {e}");
-            let _ = handle.update(cx, |_, window, cx| view.update(cx, |v, cx| v.start_failed(why, window, cx)));
-        }
-    }
 }
 
 /// The start-up warnings, as one native alert over the window.
@@ -154,15 +110,15 @@ pub fn request_quit(cx: &mut App) {
         let Some(h) = any.downcast::<Root>() else { continue };
         first.get_or_insert(h);
         let facts = h.read_with(cx, |root, cx| {
-            root.view().clone().downcast::<SessionView>().ok().and_then(|v| v.read(cx).attached())
+            root.view().clone().downcast::<Shell>().ok().map(|shell| shell.read(cx).attached(cx))
         });
-        if let Ok(Some(a)) = facts {
-            attached.push(a);
+        if let Ok(Some(list)) = facts {
+            attached.extend(list);
         }
     }
     let path = Started::path();
     let plan = quit::plan(&Started::load(&path), &attached);
-    let mu: PathBuf = launch::mu_binary();
+    let mu: PathBuf = crate::launch::mu_binary();
     if plan.busy == 0 {
         stop_and_quit(cx, mu, path, plan.stop);
         return;

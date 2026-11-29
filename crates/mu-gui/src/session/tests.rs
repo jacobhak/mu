@@ -18,10 +18,13 @@ use tokio::sync::oneshot;
 
 fn setup(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
     cx.update(gpui_component::init);
-    cx.add_window_view(|window, cx| {
+    let (view, vcx) = cx.add_window_view(|window, cx| {
         let agent = AgentView::new(true, false).with_home(Some("/Users/me".into()));
         SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
-    })
+    });
+    // The shell gives the focus to a tile; a lone view here is the focused tile, so it takes the keys.
+    view.update_in(vcx, |v, window, cx| v.set_tile(true, false, window, cx));
+    (view, vcx)
 }
 
 fn feed(vcx: &mut VisualTestContext, view: &Entity<SessionView>, out: SessionOut) {

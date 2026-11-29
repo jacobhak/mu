@@ -20,6 +20,7 @@ mod shell;
 #[cfg(feature = "shots")]
 mod shots;
 mod theme;
+mod tiling;
 mod views;
 
 use gpui::App;
