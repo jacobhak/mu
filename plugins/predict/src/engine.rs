@@ -1,7 +1,7 @@
 //! Ghost-text engine: whole-prompt repeats, word completion (SmolLM when attached, else the n-gram), and
 //! identifiers from the last reply.
 
-use pi_predict::{Config, Predictor, Query, Suggestion};
+use omp_predict::{Config, Predictor, Query, Suggestion};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -20,7 +20,7 @@ impl State {
     pub fn open(state_dir: &Path) -> Result<Self, String> {
         // The model is rebuilt from the corpus on every start and never persisted.
         let cfg = Config { state_dir: state_dir.to_owned(), model_dir: None, show_threshold: Some(0.0) };
-        let ngram = pi_predict::ngram::open(&cfg).map_err(|e| e.to_string())?;
+        let ngram = omp_predict::ngram::open(&cfg).map_err(|e| e.to_string())?;
         Ok(Self { ngram: Some(ngram), smollm: None, lines: HashMap::new() })
     }
 

@@ -8,8 +8,8 @@ use omp_edit::modes::hashline::input::{Patch, SplitOptions};
 use omp_edit::modes::hashline::types::FileOp as HashlineOp;
 use omp_edit::modes::sloppy::SloppyEngine;
 use omp_edit::{
-    ApplyRequest, ArgSnapshot, EditError, EditMode, EditResult, EditWriter, ModeEngine, PathPolicy, Session,
-    UrlResolution, WriteRequest, WriteResponse, engine::FileOp, session::SessionConfig,
+    ApplyRequest, ArgSnapshot, EditError, EditMode, EditResult, EditWriter, ModeEngine, PathPolicy, Session, UrlAnswer,
+    WriteRequest, WriteResponse, engine::FileOp, engine::Location, session::SessionConfig,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -351,18 +351,14 @@ impl Tools {
         }
     }
 
-    fn url_resolution(&self, url: &str) -> UrlResolution {
+    fn url_resolution(&self, url: &str) -> UrlAnswer {
         match self.resolve(url) {
             Ok(r) => match r.scheme {
-                Some(Scheme::Local) => UrlResolution { absolute: Some(r.path), error: None, plan_writable: true },
-                Some(sc) => UrlResolution {
-                    absolute: None,
-                    error: Some(format!("{}:// is read-only", sc.name())),
-                    plan_writable: false,
-                },
-                None => UrlResolution { absolute: Some(r.path), error: None, plan_writable: false },
+                Some(Scheme::Local) => UrlAnswer::Backed { path: r.path, plan_writable: true },
+                Some(sc) => UrlAnswer::Refused(format!("{}:// is read-only", sc.name())),
+                None => UrlAnswer::Backed { path: r.path, plan_writable: false },
             },
-            Err(e) => UrlResolution { absolute: None, error: Some(e), plan_writable: false },
+            Err(e) => UrlAnswer::Refused(e),
         }
     }
 
@@ -402,7 +398,10 @@ impl Tools {
                 if let Some(url) = policy.url_target(&a) {
                     urls.insert(url.to_string(), self.url_resolution(&url));
                 }
-                let abs = policy.resolve(&a, &urls).ok().map(|r| r.absolute);
+                let abs = policy.resolve(&a, &urls).ok().map(|r| {
+                    let Location::Disk(p) = r.location;
+                    p
+                });
                 Target { internal: policy.is_internal_url(&a), abs, authored: a }
             })
             .collect())

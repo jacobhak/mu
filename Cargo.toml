@@ -27,6 +27,7 @@ omp-edit = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.3.0" }
 omp-shell = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.3.0" }
 omp-diff = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.3.0" }
 omp-xfs = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.3.0" }
+omp-predict = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.3.0" }
 encoding_rs = "0.8"
 httpdate = "1"
 tokio = "1"
@@ -39,8 +40,8 @@ ratatui-core = "0.1"
 ratatui-widgets = { version = "0.3", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 unicode-width = "0.2"
-tree-sitter = "0.25"
-tree-sitter-highlight = "0.25"
+tree-sitter = "0.26"
+tree-sitter-highlight = "0.26"
 tree-sitter-rust = "0.24"
 tree-sitter-json = "0.24"
 tree-sitter-bash = "0.25"

@@ -128,6 +128,15 @@ answers `sealed` and `unlocked`), the adapter keeps omp's credentials (`agent/ag
   sealed copy wins.
 - When state encryption is off, or mu is locked, the adapter does nothing of this and omp uses its own files.
 
+The sealed `agent.db` is omp's file byte for byte. omp (since 19.3) can encrypt the credential rows in it under a
+master key kept in the host's OS credential vault (`auth.encrypt` in omp's agent `config.yml`, or
+`OMP_AUTH_ENCRYPT`; unset, a store first created where a vault answers without prompting is encrypted, and stays
+so). Such rows open only on a host whose vault holds that key: restored on another host, or after the vault entry
+is gone, omp cannot read them and you have to log in again. Only `omp auth key` moves the key, and mu never runs
+it. The adapter does not change the rows; when the copy holds encrypted ones it warns once (`ui/notify`, and its
+log). To leave the encryption to mu alone, set `auth.encrypt: false`: omp then rewrites the rows it can open in
+plaintext, inside the memory copy, and mu seals them.
+
 ## Tests and the omp pin
 
 The unit and integration tests run with the workspace (`cargo test --workspace`). The contract tests (`-- --ignored

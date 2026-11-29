@@ -55,6 +55,11 @@ impl Secrets for RpcMu {
     fn put(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         self.call(json!({"op": "put", "name": name, "value": STANDARD.encode(bytes)})).map(|_| ())
     }
+
+    fn notice(&self, message: &str) {
+        eprintln!("mu-gateway: {message}");
+        rpc::notify("ui/notify", json!({"level": "warning", "message": format!("gateway: {message}")}));
+    }
 }
 
 pub fn run() {

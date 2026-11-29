@@ -2,7 +2,7 @@ use super::uri::{Scheme, physical};
 use super::{Tools, diff};
 use crate::context::ModeDef;
 use mu_base::tool::{CHANGE_TEXT_MAX, FileChange, FileMeta, ToolMeta, ToolOutput};
-use omp_edit::{path_policy::canonical_key, text};
+use omp_edit::{Location, path_policy::canonical_key, text};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::io::Read;
@@ -74,7 +74,7 @@ impl Tools {
         };
         let a = Args { path: a.path, content };
         let norm = text::normalize_to_lf(text::strip_bom(&a.content).1).into_owned();
-        let tag = self.edit_store.record(&canonical_key(&abs), &norm, Some(&[]));
+        let tag = self.edit_store.record(&Location::Disk(canonical_key(&abs)), &norm, Some(&[]));
         let mut out = ToolOutput::ok(format!("[{disp}#{tag}]\nSuccessfully wrote {} bytes to {disp}", a.content.len()));
         let suffix = format!("-{}.md", mode.map_or("plan", |m| m.noun()));
         let plan = a.path.starts_with("local://") && a.path.ends_with(&suffix);
