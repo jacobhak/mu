@@ -1,0 +1,25 @@
+[package]
+name = "mu-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "mu's desktop app (docs/design/gui.md)."
+
+[[bin]]
+name = "mu-gui"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui-component = "=0.11.0"
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+
+# macOS needs both features (the sketch's finding, still true for gpui-pre):
+# - `runtime_shaders` compiles GPUI's Metal shaders at run time, so building needs only the Command Line Tools:
+#   the offline `metal` compiler ships with full Xcode.
+# - `font-kit` compiles the Core Text text system; without it the window draws boxes and no text.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["runtime_shaders", "font-kit"] }
+
+[lints]
+workspace = true

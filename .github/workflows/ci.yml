@@ -68,6 +68,27 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install && rustup component add rustfmt clippy
       - run: scripts/ci-checks.sh
+  gui-linux:
+    # The desktop app (crates/mu-gui) on Linux. scripts/ci-checks.sh leaves it out: GPUI needs system libraries
+    # (in the runner image) and takes minutes to build. Nothing gates a merge on this job.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: arc-mu
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install && rustup component add rustfmt clippy
+      - run: scripts/gui-checks.sh
+  gui-macos:
+    # The desktop app on the self-hosted Mac. Same-repo only, as in `macos`.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: mu-ci
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install && rustup component add rustfmt clippy
+      - run: scripts/gui-checks.sh
   macos:
     # macOS platform coverage on the self-hosted Mac. Branch protection is not
     # enabled, so nothing here gates a merge.
