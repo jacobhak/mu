@@ -7,7 +7,7 @@ use std::cell::RefCell;
 mod mu;
 mod retry;
 
-pub use mu::{Cards, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuPermissions, MuStatus, MuTheme};
+pub use mu::{Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuPermissions, MuStatus, MuTheme};
 pub use mu::{MuAgent, StateKey};
 use mu::{MuPredict, check_predict, check_status, load_permissions};
 use retry::check_retry;
@@ -436,6 +436,12 @@ impl Configs {
         self.mu.display.hide_thinking_block.unwrap_or(self.omp.hide_thinking_block)
     }
 
+    /// Whether streamed text is revealed at a steady pace: `[display] smooth_streaming`, else omp's
+    /// `display.smoothStreaming`.
+    pub fn smooth_streaming(&self) -> bool {
+        self.mu.display.smooth_streaming.unwrap_or(self.omp.display.smooth_streaming)
+    }
+
     /// Writes the parts of a pi import that are mu's own files: `models.toml` (never over an
     /// existing one without `force`), `[theme] source` and `[display] hide_thinking_block` (never
     /// over a value `config.toml` already sets without `force`). Each item reports on its own.
@@ -813,6 +819,28 @@ mod tests {
         assert_eq!(toml::from_str::<MuConfig>("").unwrap().bell, MuBell::default());
         let b = toml::from_str::<MuConfig>("[bell]\nturn_end = false").unwrap().bell;
         assert_eq!(b, MuBell { turn_end: false, attention: true });
+    }
+
+    #[test]
+    fn display_cut_offs_and_fold_are_optional_and_a_bad_fold_reads_as_unset() {
+        let d = toml::from_str::<MuConfig>("").unwrap().display;
+        assert_eq!((d.fold, d.smooth_streaming, d.bash_tail, d.diff_cut), (None, None, None, None));
+        let text = "[display]\nfold = \"expanded\"\nsmooth_streaming = false\nbash_tail = 30\ndiff_cut = 100\n";
+        let d = toml::from_str::<MuConfig>(text).unwrap().display;
+        assert_eq!((d.fold, d.smooth_streaming), (Some(DisplayFold::Expanded), Some(false)));
+        assert_eq!((d.bash_tail, d.diff_cut, d.text_cut), (Some(30), Some(100), None));
+        let d = toml::from_str::<MuConfig>("[display]\nfold = \"sideways\"").unwrap().display;
+        assert_eq!(d.fold, None);
+    }
+
+    #[test]
+    fn smooth_streaming_follows_omp_unless_display_sets_it() {
+        let mut cfg = Configs::default();
+        assert!(cfg.smooth_streaming());
+        cfg.omp.display.smooth_streaming = false;
+        assert!(!cfg.smooth_streaming());
+        cfg.mu.display.smooth_streaming = Some(true);
+        assert!(cfg.smooth_streaming());
     }
 
     #[test]

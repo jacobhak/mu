@@ -4,7 +4,6 @@
 //! bell) comes back as an `Effect`.
 
 use crate::bell::WokenBell;
-pub use crate::block::TAIL_MAX;
 use crate::block::{
     Block, BlockId, Call, CallState, Compaction, CostState, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput,
     NoticeTone, Origin, State, ToolKind,
@@ -173,6 +172,8 @@ pub struct AgentView {
     pub turn_started: Option<Instant>,
     /// The fold of blocks opened from now on (Ctrl+O); each block folds on its own after that.
     pub default_fold: Fold,
+    /// The fold a view starts with: the configured one.
+    start_fold: Fold,
     pub queued: QueueState,
     /// The last turn was aborted: input it leaves queued goes back to the composer without a notice.
     pub turn_aborted: bool,
@@ -196,6 +197,13 @@ impl AgentView {
 
     pub fn with_bell(mut self, cfg: MuBell) -> Self {
         self.bell_cfg = cfg;
+        self
+    }
+
+    /// Where blocks start folded or expanded (`[display] fold`), here and after a replay.
+    pub fn with_fold(mut self, fold: Fold) -> Self {
+        self.start_fold = fold;
+        self.default_fold = fold;
         self
     }
 
@@ -228,6 +236,7 @@ impl AgentView {
             retry_wait: None,
             turn_started: None,
             default_fold: Fold::Folded,
+            start_fold: Fold::Folded,
             queued: QueueState::default(),
             turn_aborted: false,
             bell: WokenBell::default(),
@@ -548,8 +557,8 @@ impl AgentView {
             AgentEvent::TurnMark { .. } => {}
             AgentEvent::Replay(true) => {
                 let (bell_cfg, (show, smooth)) = (self.bell_cfg, self.fresh);
-                let size = self.term_size;
-                *self = AgentView::new(show, smooth).with_bell(bell_cfg).with_home(self.home.take());
+                let (size, fold) = (self.term_size, self.start_fold);
+                *self = AgentView::new(show, smooth).with_bell(bell_cfg).with_fold(fold).with_home(self.home.take());
                 self.term_size = size;
                 self.changes.push(Change::Reset);
                 self.catching_up = true;
@@ -1458,6 +1467,15 @@ mod tests {
         assert!(pending(&v).contains("compacted 100→40 tokens"));
         assert_eq!(v.entries().len(), 1, "the running entry became the result");
         assert_eq!(v.entries()[0].block, Block::Compaction(Compaction::Done { before: 100, after: 40 }));
+    }
+
+    #[test]
+    fn the_configured_fold_is_where_a_view_starts_and_where_a_replay_returns_to() {
+        let mut v = AgentView::new(true, false).with_fold(Fold::Expanded);
+        assert_eq!(v.default_fold, Fold::Expanded);
+        v.set_default_fold(Fold::Folded);
+        v.on_event(AgentEvent::Replay(true));
+        assert_eq!(v.default_fold, Fold::Expanded, "a replay starts afresh from the configured fold");
     }
 
     #[test]

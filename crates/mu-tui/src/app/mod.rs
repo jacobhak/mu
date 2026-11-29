@@ -101,6 +101,8 @@ pub struct AppInit {
     /// terminal, so they come from the client's own config, not from the host.
     pub hide_thinking: bool,
     pub smooth_streaming: bool,
+    /// `[display]`: the initial fold and where long blocks are cut off.
+    pub display: mu_base::config::MuDisplay,
     pub status_levels: mu_base::config::MuStatus,
     /// `[display] hyperlinks`: write URLs as OSC 8 links.
     pub hyperlinks: bool,
@@ -252,10 +254,12 @@ pub async fn run(init: AppInit) -> i32 {
         bell,
         hide_thinking,
         smooth_streaming,
+        display,
         status_levels,
         hyperlinks,
     } = init;
     crate::text::line::set_hyperlinks(hyperlinks);
+    crate::chat::blocks::set_limits(mu_front::layout::Limits::of(&display));
     let mut theme_warnings = theme::init(&theme);
     let (keys, key_warnings) = crate::keymap::Keymap::build(&keys);
     theme_warnings.extend(key_warnings);
@@ -275,6 +279,10 @@ pub async fn run(init: AppInit) -> i32 {
     let mut app = App {
         agent: Agent::new(
             AgentView::new(!hide_thinking, smooth_streaming)
+                .with_fold(match display.fold {
+                    Some(mu_base::config::DisplayFold::Expanded) => mu_front::block::Fold::Expanded,
+                    _ => mu_front::block::Fold::Folded,
+                })
                 .with_bell(bell)
                 .with_home(crate::host::host_home(host.info())),
         ),

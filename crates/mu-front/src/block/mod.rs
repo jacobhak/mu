@@ -93,9 +93,6 @@ impl From<bool> for Fold {
     }
 }
 
-/// Most lines of a running tool's output shown under its header.
-pub const TAIL_MAX: usize = 10;
-
 /// Most lines of a running call's output the view keeps; past it the oldest go.
 pub const LIVE_CAP: usize = 2000;
 
@@ -158,14 +155,14 @@ pub struct Call {
 }
 
 impl Call {
-    /// The block a layout draws for the call as it stands.
-    pub fn live_block(&self) -> ToolBlock {
+    /// The block a layout draws for the call as it stands, with the last `tail` lines of its output.
+    pub fn live_block(&self, tail: usize) -> ToolBlock {
         match self.state {
             CallState::Streaming => ToolBlock::Streaming { name: self.name.clone(), args: self.args.clone() },
             CallState::Running => ToolBlock::Running {
                 name: self.name.clone(),
                 args: self.args.clone(),
-                tail: self.live.tail(TAIL_MAX),
+                tail: self.live.tail(tail),
                 elapsed: self.started.elapsed().as_secs(),
             },
         }
@@ -460,9 +457,6 @@ pub enum JobBlock {
     },
 }
 
-/// Most lines of a bash job's newest output kept under its row.
-pub const JOB_TAIL: usize = 8;
-
 fn lines_of(text: &str) -> Vec<String> {
     text.lines().map(str::to_string).collect()
 }
@@ -524,7 +518,8 @@ impl JobBlock {
         }
     }
 
-    pub fn details(r: &SubagentStatus, now: SystemTime, out: Option<&str>) -> JobBlock {
+    /// The rows under a job: `tail` is how many of a bash job's newest output lines it keeps.
+    pub fn details(r: &SubagentStatus, now: SystemTime, out: Option<&str>, tail: usize) -> JobBlock {
         JobBlock::Details {
             task: r.task.lines().filter(|t| !t.is_empty()).map(str::to_string).collect(),
             agent: r.agent.clone(),
@@ -533,7 +528,7 @@ impl JobBlock {
             last: (r.kind == JobKind::Subagent && !r.last.is_empty()).then(|| r.last.clone()),
             output_tail: out.map(|out| {
                 let lines = lines_of(out);
-                lines[lines.len().saturating_sub(JOB_TAIL)..].to_vec()
+                lines[lines.len().saturating_sub(tail)..].to_vec()
             }),
         }
     }
@@ -747,12 +742,14 @@ mod tests {
         roundtrip(&row);
         roundtrip(&JobBlock::pending_row(&job(JobKind::Subagent, SubagentState::Done), now));
         let out: String = (0..20).map(|i| format!("l{i}\n")).collect();
-        let JobBlock::Details { task, last, output_tail, cwd, .. } = JobBlock::details(&r, now, Some(&out)) else {
+        let tail = crate::layout::Limits::default().job_tail;
+        let JobBlock::Details { task, last, output_tail, cwd, .. } = JobBlock::details(&r, now, Some(&out), tail)
+        else {
             unreachable!()
         };
         assert_eq!((task, last, cwd.as_str()), (vec!["make".to_string(), "test".to_string()], None, "/work"));
-        assert_eq!(output_tail.unwrap().len(), JOB_TAIL);
-        let sub = JobBlock::details(&job(JobKind::Subagent, SubagentState::Done), now, None);
+        assert_eq!(output_tail.unwrap().len(), tail);
+        let sub = JobBlock::details(&job(JobKind::Subagent, SubagentState::Done), now, None, tail);
         assert!(matches!(&sub, JobBlock::Details { last: Some(l), output_tail: None, .. } if l == "ran it"));
         roundtrip(&sub);
     }

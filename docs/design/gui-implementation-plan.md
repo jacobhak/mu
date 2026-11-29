@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–12 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 13.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–13 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 14.
 
 ## Context
 
@@ -174,6 +174,14 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
     - `bash_tail`, `stream_tail`, `text_cut`, `error_lines`, `job_tail`, `diff_cut`: `Option<usize>`, with defaults equal to today's constants.
 
     Thread them into `LayoutCx`. Document them in `docs/config.md` `[display]`.
+
+    **As built:**
+    - `fold` is an enum in config (`DisplayFold`), read leniently: anything but `"folded"`/`"expanded"` reads as unset.
+    - The cut-offs are `mu_front::layout::Limits` (`Limits::of(&MuDisplay)`), carried by `LayoutCx::limits`.
+    - The TUI sets them once at start (`chat::blocks::set_limits`).
+    - `TAIL_MAX` and `JOB_TAIL` are gone: a running call's tail and a job's output tail use `bash_tail` and `job_tail`. `JobBlock::details` and `Call::live_block` take the count.
+    - `AgentView::with_fold` sets the starting fold and the one a replay returns to.
+    - `Configs::smooth_streaming()` replaces reading omp's value directly.
 14. **Roles.**
     - `style.rs::Role` gains `Command, Code, Link, Heading, Marker, Cost, Added, Removed, AddedSpan, RemovedSpan, Border`.
     - Map them in `palette.rs::DEFS` to today's colours so the TUI is unchanged: Command→Accent, Code→Strong, Link and Marker→Literal, Heading→Tool, Cost→SynType, Added→Ok, Removed→Err, spans the same, Border→Line.

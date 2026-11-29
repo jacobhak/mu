@@ -15,7 +15,7 @@ use crate::widgets::overlay::Overlay;
 use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
 use mu_base::text::truncate_text as trunc;
 use mu_base::todo::{Status, Task};
-use mu_front::agent_view::{AgentView, Change, Effect, TAIL_MAX};
+use mu_front::agent_view::{AgentView, Change, Effect};
 use mu_front::block::{Block, CallState};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
@@ -143,7 +143,7 @@ impl Agent {
                 out.extend(lines);
                 continue;
             }
-            let tail = t.live.tail(TAIL_MAX);
+            let tail = t.live.tail(blocks::limits().bash_tail);
             out.extend(blocks::tool_live(&t.name, &t.args, &tail, spin, t.started.elapsed().as_secs(), w));
         }
         for (_, c) in calls.iter().filter(|(_, c)| c.state == CallState::Streaming) {

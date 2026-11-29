@@ -12,11 +12,7 @@ use mu_base::todo::{Phase, Status};
 use mu_base::tool::ToolMeta;
 use serde_json::Value;
 
-const BASH_TAIL: usize = 10;
-const STREAM_TAIL: usize = 12;
 const CMD_CUT: usize = 12;
-const TEXT_CUT: usize = 10;
-const ERR_LINES: usize = 10;
 /// Widest a chart card is drawn: a line stretched over a wide terminal reads worse, not better.
 pub const CHART_WIDTH: usize = 100;
 
@@ -78,7 +74,7 @@ impl Block {
                 }
                 rows
             }
-            Block::Call(c) => tool(&[c.live_block()], cx),
+            Block::Call(c) => tool(&[c.live_block(cx.limits.bash_tail)], cx),
             Block::Job(j) => job(j, cx),
             Block::Terminal { .. } => Vec::new(),
         }
@@ -263,18 +259,20 @@ struct Bash<'a> {
     output: &'a [String],
     /// Whether the output's cut-off is lifted.
     expanded: bool,
+    /// How many of the last output lines show while it is not expanded.
+    tail: usize,
     tone: Tone,
     footer: Vec<Fact>,
 }
 
-/// Bash box: `$ command`, an `Output` section (last `BASH_TAIL` lines unless expanded), and the footer facts.
+/// Bash box: `$ command`, an `Output` section (the last `tail` lines unless expanded), and the footer facts.
 fn bash_box(b: Bash, width: usize, bg: Option<Role>) -> Vec<Line> {
     bash_box_at(b, width, bg).0
 }
 
 /// `bash_box`, plus the index of the first output row among the lines (`None` when there is no output).
 fn bash_box_at(b: Bash, width: usize, bg: Option<Role>) -> (Vec<Line>, Option<usize>) {
-    let Bash { command, timeout, output, expanded, tone, mut footer } = b;
+    let Bash { command, timeout, output, expanded, tail, tone, mut footer } = b;
     let cmd_lines: Vec<&str> = command.lines().collect();
     let mut cmd_rows: Vec<Line> = cmd_lines
         .iter()
@@ -290,7 +288,7 @@ fn bash_box_at(b: Bash, width: usize, bg: Option<Role>) -> (Vec<Line>, Option<us
     }
     let mut sections = vec![Section { label: None, rows: cmd_rows }];
     if !output.is_empty() {
-        let skip = if expanded { 0 } else { output.len().saturating_sub(BASH_TAIL) };
+        let skip = if expanded { 0 } else { output.len().saturating_sub(tail) };
         let mut rows = Vec::new();
         if skip > 0 {
             rows.push(more(skip));
@@ -310,7 +308,15 @@ fn bash_box_at(b: Bash, width: usize, bg: Option<Role>) -> (Vec<Line>, Option<us
 pub fn job(b: &JobBlock, cx: &LayoutCx) -> Vec<Line> {
     match b {
         JobBlock::BashResult { command, output, tone, facts } => bash_box(
-            Bash { command, timeout: None, output, expanded: cx.expanded, tone: *tone, footer: facts.clone() },
+            Bash {
+                command,
+                timeout: None,
+                output,
+                expanded: cx.expanded,
+                tail: cx.limits.bash_tail,
+                tone: *tone,
+                footer: facts.clone(),
+            },
             cx.width,
             card_bg(cx),
         ),
@@ -378,10 +384,10 @@ pub fn focused_job(mut row: Line, hints: &[(String, &str)], width: usize) -> Vec
     vec![row, vec![fg(trunc(&hint, width), Role::Faint)]]
 }
 
-/// Plain indented result rows, cut at `TEXT_CUT` unless expanded.
-fn text_rows(text: &str, expanded: bool, style: impl Fn(&str) -> (Role, Attrs)) -> Vec<Line> {
+/// Plain indented result rows, cut at `cut` lines unless expanded.
+fn text_rows(text: &str, expanded: bool, cut: usize, style: impl Fn(&str) -> (Role, Attrs)) -> Vec<Line> {
     let lines: Vec<&str> = text.lines().collect();
-    let shown = if expanded { lines.len() } else { lines.len().min(TEXT_CUT) };
+    let shown = if expanded { lines.len() } else { lines.len().min(cut) };
     let mut rows: Vec<Line> = lines[..shown]
         .iter()
         .map(|l| {
@@ -395,15 +401,15 @@ fn text_rows(text: &str, expanded: bool, style: impl Fn(&str) -> (Role, Attrs)) 
     rows
 }
 
-fn error_rows(text: &str) -> Vec<Line> {
+fn error_rows(text: &str, limit: usize) -> Vec<Line> {
     let lines: Vec<&str> = text.lines().collect();
-    let mut rows: Vec<Line> = lines[..lines.len().min(ERR_LINES)]
+    let mut rows: Vec<Line> = lines[..lines.len().min(limit)]
         .iter()
         .enumerate()
         .map(|(i, l)| vec![fg(*l, if i == 0 { Role::Err } else { Role::Muted })])
         .collect();
-    if lines.len() > ERR_LINES {
-        rows.push(more(lines.len() - ERR_LINES));
+    if lines.len() > limit {
+        rows.push(more(lines.len() - limit));
     }
     rows
 }
@@ -424,7 +430,15 @@ pub fn tool(blocks: &[ToolBlock], cx: &LayoutCx) -> Vec<Line> {
                 lines.push(header_line("●", icon, name, args, meta.as_ref(), width));
             }
             ToolBlock::Bash { command, output, tone, facts, timeout } => lines.extend(bash_box(
-                Bash { command, timeout: *timeout, output, expanded, tone: *tone, footer: facts.clone() },
+                Bash {
+                    command,
+                    timeout: *timeout,
+                    output,
+                    expanded,
+                    tail: cx.limits.bash_tail,
+                    tone: *tone,
+                    footer: facts.clone(),
+                },
                 width,
                 bg,
             )),
@@ -435,7 +449,7 @@ pub fn tool(blocks: &[ToolBlock], cx: &LayoutCx) -> Vec<Line> {
                 let card = Card {
                     tone: Tone::Error,
                     title: None,
-                    sections: vec![Section { label: None, rows: error_rows(text) }],
+                    sections: vec![Section { label: None, rows: error_rows(text, cx.limits.error_lines) }],
                     footer: None,
                 };
                 lines.extend(frame(&card, width, bg));
@@ -504,7 +518,7 @@ pub fn tool(blocks: &[ToolBlock], cx: &LayoutCx) -> Vec<Line> {
                 }
                 lines.extend(rows);
             }
-            ToolBlock::Text { text, heading } => lines.extend(text_rows(text, expanded, |l| {
+            ToolBlock::Text { text, heading } => lines.extend(text_rows(text, expanded, cx.limits.text_cut, |l| {
                 if *heading && l.starts_with("## ") {
                     (Role::Tool, Attrs::BOLD)
                 } else {
@@ -576,6 +590,7 @@ fn running(name: &str, args: &Value, tail: &[String], elapsed: u64, cx: &LayoutC
             timeout: args["timeout"].as_f64(),
             output: tail,
             expanded: false,
+            tail: cx.limits.bash_tail,
             tone: Tone::Pending,
             footer: vec![Fact::Running(elapsed)],
         };
@@ -598,6 +613,7 @@ pub fn pty(b: &ToolBlock, cx: &LayoutCx) -> (Vec<Line>, Option<(usize, usize)>) 
         timeout: args["timeout"].as_f64(),
         output: rows,
         expanded: true,
+        tail: cx.limits.bash_tail,
         tone: Tone::Pending,
         footer,
     };
@@ -617,6 +633,7 @@ fn streaming(name: &str, args: &Value, cx: &LayoutCx) -> Vec<Line> {
             timeout: args["timeout"].as_f64(),
             output: &[],
             expanded: false,
+            tail: cx.limits.bash_tail,
             tone: Tone::Pending,
             footer: vec![],
         };
@@ -630,7 +647,7 @@ fn streaming(name: &str, args: &Value, cx: &LayoutCx) -> Vec<Line> {
     };
     let Some(body) = body.filter(|b| !b.is_empty()) else { return out };
     let lines: Vec<&str> = body.lines().collect();
-    let skip = lines.len().saturating_sub(STREAM_TAIL);
+    let skip = lines.len().saturating_sub(cx.limits.stream_tail);
     let mut rows = Vec::new();
     if skip > 0 {
         rows.push(more(skip));
@@ -728,6 +745,26 @@ mod tests {
         assert!(t[3].starts_with("│ … 20 more lines"), "{t:?}");
         assert!(t[4].starts_with("│ row21") && t[13].starts_with("│ row30"), "{t:?}");
         assert_eq!(tool(&[bash(30)], &cx.expanded(true)).len(), 1 + 1 + 1 + 30 + 1);
+    }
+
+    #[test]
+    fn the_cut_offs_follow_the_limits_the_cx_carries() {
+        use crate::layout::Limits;
+        let syntax = Syntax::new();
+        let cx = LayoutCx::new(40, &syntax).limits(Limits { bash_tail: 3, ..Limits::default() });
+        let t = text(&tool(&[bash(30)], &cx));
+        assert_eq!(t.len(), 1 + 1 + 1 + 1 + 3 + 1, "{t:?}");
+        assert!(t[3].starts_with("│ … 27 more lines"), "{t:?}");
+        let wide = LayoutCx::new(40, &syntax).limits(Limits { bash_tail: 50, ..Limits::default() });
+        assert_eq!(tool(&[bash(30)], &wide).len(), 1 + 1 + 1 + 30 + 1, "a longer tail shows it all");
+
+        let errors = |limit| {
+            let cx = LayoutCx::new(40, &syntax).limits(Limits { error_lines: limit, ..Limits::default() });
+            let body = (1..=20).map(|i| format!("e{i}")).collect::<Vec<_>>().join("\n");
+            text(&tool(&[ToolBlock::Error { text: body }], &cx))
+        };
+        assert!(errors(2).iter().any(|l| l.contains("18 more lines")));
+        assert!(errors(30).iter().all(|l| !l.contains("more lines")));
     }
 
     #[test]

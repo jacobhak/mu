@@ -6,9 +6,6 @@ use crate::style::{Attrs, Line, Role, Span};
 use crate::text::highlight::Syntax;
 use std::ops::Range;
 
-/// Rows shown before the card cuts to `… n more lines` (unless expanded).
-pub const DIFF_CUT: usize = 40;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Context,
@@ -266,9 +263,10 @@ pub fn rows(diff: &str, lang: &str, cx: &LayoutCx) -> (Vec<Line>, usize, usize) 
         }
         out.push(row);
     }
-    if !cx.expanded && out.len() > DIFF_CUT {
-        let more = out.len() - DIFF_CUT;
-        out.truncate(DIFF_CUT);
+    let cut = cx.limits.diff_cut;
+    if !cx.expanded && out.len() > cut {
+        let more = out.len() - cut;
+        out.truncate(cut);
         out.push(vec![faint(format!("… {more} more lines"))]);
     }
     (out, adds, dels)
@@ -343,7 +341,7 @@ mod tests {
         let d: String = (0..50).map(|i| format!("+{i}|l\n")).collect::<String>() + "-1|x\n";
         let (ls, adds, dels) = rows(&d, "", false);
         assert_eq!((adds, dels), (50, 1));
-        assert_eq!(ls.len(), DIFF_CUT + 1);
+        assert_eq!(ls.len(), crate::layout::Limits::default().diff_cut + 1);
         assert_eq!(line_text(ls.last().unwrap()), "… 11 more lines");
     }
 

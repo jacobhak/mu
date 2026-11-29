@@ -11,16 +11,31 @@ use mu_base::events::SubagentStatus;
 use mu_base::tool::ToolOutput;
 use mu_front::block::layout::{self, FOCUSED_JOB_HINTS};
 use mu_front::block::{Block, Entry, JobBlock, ToolBlock};
-use mu_front::layout::LayoutCx;
+use mu_front::layout::{LayoutCx, Limits};
 use serde_json::Value;
 
 fn draw_chart(c: &Chart, width: usize) -> Vec<mu_front::style::Line> {
     chart::render(c, width)
 }
 
-/// The layout context of the TUI: its syntax cache, whether cards are filled, and charts.
+static LIMITS: std::sync::OnceLock<Limits> = std::sync::OnceLock::new();
+
+/// Sets where blocks are cut off (`[display]`), once at start-up; later calls change nothing.
+pub fn set_limits(limits: Limits) {
+    let _ = LIMITS.set(limits);
+}
+
+/// Where this terminal cuts blocks off.
+pub fn limits() -> Limits {
+    LIMITS.get().copied().unwrap_or_default()
+}
+
+/// The layout context of the TUI: its syntax cache, whether cards are filled, charts and cut-offs.
 fn cx<'a>(width: usize) -> LayoutCx<'a> {
-    LayoutCx::new(width, syntax()).filled_cards(theme::get().cards() == Cards::Filled).chart(&draw_chart)
+    LayoutCx::new(width, syntax())
+        .limits(limits())
+        .filled_cards(theme::get().cards() == Cards::Filled)
+        .chart(&draw_chart)
 }
 
 fn styled(lines: &[mu_front::style::Line]) -> Vec<Line> {
@@ -134,7 +149,7 @@ fn job_hints(km: &Keymap) -> Vec<(String, &'static str)> {
 /// Rows under a job's row when expanded: its whole task, agent, run time and directory, the full
 /// last activity and, for a bash job, the tail of its output. Long lines wrap, none is cut.
 pub fn job_details(r: &SubagentStatus, now: std::time::SystemTime, out: Option<&str>, width: usize) -> Vec<Line> {
-    styled(&layout::job(&JobBlock::details(r, now, out), &cx(width)))
+    styled(&layout::job(&JobBlock::details(r, now, out, limits().job_tail), &cx(width)))
 }
 
 /// Live thinking marker in the viewport.
@@ -155,13 +170,13 @@ pub fn tool_streaming(name: &str, args: &Value, spin: char, width: usize) -> Vec
 
 #[cfg(test)]
 mod tests {
+    use super::limits;
     use super::*;
     use crate::text::line::{self, line_text as text_of};
     use crate::theme::Role;
     use crossterm::style::{Attribute, Color, ContentStyle};
     use mu_base::events::{JobKind, SubagentState};
     use mu_base::tool::{BashMeta, FileMeta, ToolMeta};
-    use mu_front::block::JOB_TAIL;
     use mu_front::block::layout::CHART_WIDTH;
     use serde_json::json;
 
@@ -206,7 +221,7 @@ mod tests {
             job_details(&r, std::time::SystemTime::now(), Some(&out), 80).iter().map(text_of).collect();
         assert!(text[0].contains("build it"));
         assert!(text[1].contains("/w"));
-        assert_eq!(text.len(), 2 + JOB_TAIL);
+        assert_eq!(text.len(), 2 + limits().job_tail);
         assert!(text.last().unwrap().contains("l19"));
         assert!(!text.iter().any(|l| l.contains("l11")));
     }

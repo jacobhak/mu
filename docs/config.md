@@ -54,6 +54,14 @@ attention = true      # a running turn asks you something or needs an approval o
 # [display]
 # hide_thinking_block = false  # hide the model's thinking blocks; unset follows omp's `hideThinkingBlock`. `mu models import --from pi` sets it from pi's setting
 # hyperlinks = true           # write URLs in replies as OSC 8 links your terminal opens on click (see remote.md#open-upload-and-ports for tmux)
+# smooth_streaming = true     # reveal streamed text at a steady pace; unset follows omp's `display.smoothStreaming`
+# fold = "folded"             # "folded" (default) or "expanded": where tool cards, thinking and job rows start; Ctrl+O still toggles them all
+# bash_tail = 10              # the last lines of a bash card's output (a running one shows this many too)
+# stream_tail = 12            # the last lines of a `write` or `edit` call's body while it streams
+# text_cut = 10               # the lines of a plain text result
+# error_lines = 10            # the lines of an error
+# job_tail = 8                # the last lines of a bash job's output under its row in the jobs list
+# diff_cut = 40               # the rows of a diff
 
 [mcp]
 lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"

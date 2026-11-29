@@ -497,7 +497,8 @@ async fn tui(
         notify: ui.cfgs.omp.completion.notify,
         bell: ui.cfgs.mu.bell,
         hide_thinking: ui.cfgs.hide_thinking_block(),
-        smooth_streaming: ui.cfgs.omp.display.smooth_streaming,
+        smooth_streaming: ui.cfgs.smooth_streaming(),
+        display: ui.cfgs.mu.display,
         status_levels: ui.cfgs.mu.status,
         hyperlinks: ui.cfgs.mu.display.hyperlinks,
     })

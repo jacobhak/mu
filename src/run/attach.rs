@@ -162,7 +162,8 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
             notify: cfgs.omp.completion.notify,
             bell: cfgs.mu.bell,
             hide_thinking: cfgs.hide_thinking_block(),
-            smooth_streaming: cfgs.omp.display.smooth_streaming,
+            smooth_streaming: cfgs.smooth_streaming(),
+            display: cfgs.mu.display,
             status_levels: cfgs.mu.status,
             hyperlinks: cfgs.mu.display.hyperlinks,
         })

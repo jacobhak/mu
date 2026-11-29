@@ -297,12 +297,56 @@ pub struct MuDisplay {
     pub hide_thinking_block: Option<bool>,
     /// Write URLs in the assistant's replies as clickable terminal hyperlinks (OSC 8).
     pub hyperlinks: bool,
+    /// Reveal streamed text at a steady pace; unset follows omp's `display.smoothStreaming`.
+    pub smooth_streaming: Option<bool>,
+    /// Whether blocks start folded or expanded: `"folded"` (the default) or `"expanded"`; anything
+    /// else reads as unset.
+    #[serde(deserialize_with = "lenient_fold")]
+    pub fold: Option<DisplayFold>,
+    /// The last lines of a bash card's output (default 10).
+    pub bash_tail: Option<usize>,
+    /// The last lines of a `write` or `edit` call's body while it streams (default 12).
+    pub stream_tail: Option<usize>,
+    /// The lines of a plain text result (default 10).
+    pub text_cut: Option<usize>,
+    /// The lines of an error (default 10).
+    pub error_lines: Option<usize>,
+    /// The last lines of a bash job's output under its row (default 8).
+    pub job_tail: Option<usize>,
+    /// The rows of a diff (default 40).
+    pub diff_cut: Option<usize>,
 }
 
 impl Default for MuDisplay {
     fn default() -> Self {
-        Self { hide_thinking_block: None, hyperlinks: true }
+        Self {
+            hide_thinking_block: None,
+            hyperlinks: true,
+            smooth_streaming: None,
+            fold: None,
+            bash_tail: None,
+            stream_tail: None,
+            text_cut: None,
+            error_lines: None,
+            job_tail: None,
+            diff_cut: None,
+        }
     }
+}
+
+/// `[display] fold`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayFold {
+    Folded,
+    Expanded,
+}
+
+fn lenient_fold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DisplayFold>, D::Error> {
+    Ok(match Option::<String>::deserialize(d)?.as_deref() {
+        Some("folded") => Some(DisplayFold::Folded),
+        Some("expanded") => Some(DisplayFold::Expanded),
+        _ => None,
+    })
 }
 
 /// `[theme]`: palette source, accent and card style.
