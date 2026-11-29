@@ -71,7 +71,12 @@ pub fn start(cx: &mut App) {
     cx.on_action(move |run: &Run, cx: &mut App| {
         if run.ctx == "window" && run.name == "settings" {
             let hosts = settings_shell.read(cx).session_hosts(cx);
-            settings::open(cx, hosts);
+            let (shell, main) = (settings_shell.clone(), handle);
+            let launch: settings::model::Launch = Rc::new(move |host, start, cx| {
+                main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.setup_on_host(host, start, window, cx)))
+                    .unwrap_or_else(|_| Err("The main window is closed.".into()))
+            });
+            settings::open(cx, hosts, launch);
         }
     });
     let sources = cfg.mu.sessions.sources.clone();

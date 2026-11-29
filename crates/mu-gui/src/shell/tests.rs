@@ -232,3 +232,13 @@ fn a_remote_rows_attach_line_runs_with_its_helper_and_its_state_key() {
     let why = remote_link(&bare).err().expect("a row with no attach command has no link");
     assert!(why.contains("no way to open it"), "{why}");
 }
+
+#[test]
+fn a_setup_flow_starts_on_an_idle_session_of_the_host() {
+    let (a, b) = (SessionKey(1), SessionKey(2));
+    assert_eq!(pick_on_host(&[(a, false), (b, false)], Some(b), "h"), Ok(b), "the focused one");
+    assert_eq!(pick_on_host(&[(a, false), (b, true)], Some(b), "h"), Ok(a), "a busy focused one is skipped");
+    assert_eq!(pick_on_host(&[(a, false)], None, "h"), Ok(a));
+    assert_eq!(pick_on_host(&[], None, "far"), Err("Open a session on far first.".into()));
+    assert!(pick_on_host(&[(a, true)], Some(a), "h").unwrap_err().contains("busy"));
+}

@@ -1,5 +1,6 @@
 //! The Settings window's data (gui-wireframes 7f): the values the panes show, the host data they read, the edit in
 //! progress and what a click asks for. Plain data, so the scenes build it from fixtures.
+use crate::setup::Start;
 use crate::views::memory::MemoryFile;
 use crate::views::settings::Pane;
 use mu_base::config::{Configs, DisplayFold, MuDisplay, MuNotify, MuStatus, NotifyKind};
@@ -132,4 +133,60 @@ pub enum Msg {
     Record(usize),
     /// Drops the highlighted row's own binding.
     Reset,
+    /// A row that opens a setup flow.
+    Open(Row),
+}
+
+/// The rows that open a setup flow on a session of the selected host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    ChatGpt,
+    ApiKey,
+    Custom,
+    AddCustom,
+    LogIn,
+    LogOut,
+    Role,
+    Sets,
+    ImportOmp,
+    WebBackend,
+    McpServer,
+    McpAdd,
+    McpImport,
+    McpTrust,
+    MemoryFile,
+    MemoryHistory,
+}
+
+impl Row {
+    /// The flow the row opens. Rows with no flow in the setup panel yet have none.
+    pub fn start(self) -> Option<Start> {
+        match self {
+            Row::ChatGpt => Some(Start::ChatGpt),
+            Row::ApiKey | Row::Custom | Row::AddCustom | Row::LogIn => Some(Start::Login),
+            Row::LogOut => Some(Start::Logout),
+            Row::Role => Some(Start::Models),
+            Row::Sets => Some(Start::ModelSets),
+            Row::WebBackend => Some(Start::Web),
+            Row::McpServer => Some(Start::Mcp),
+            Row::McpAdd => Some(Start::McpAdd),
+            Row::McpImport => Some(Start::McpImport),
+            Row::MemoryFile | Row::MemoryHistory => Some(Start::Memory),
+            Row::ImportOmp | Row::McpTrust => None,
+        }
+    }
+}
+
+/// Starts a flow on a session of `host` (the shell's job); the error is the note the window shows.
+pub type Launch = std::rc::Rc<dyn Fn(&str, Start, &mut gpui::App) -> Result<(), String>>;
+
+/// A row's click: the flow starts through `launch`, or the note says why not.
+pub fn open_row(
+    launch: impl FnOnce(&str, Start) -> Result<(), String>,
+    host: Option<&str>,
+    row: Row,
+) -> Result<(), String> {
+    let Some(start) = row.start() else { return Err("This is not in the app yet.".into()) };
+    let Some(host) = host else { return Err("Open a session first.".into()) };
+    launch(host, start)
 }

@@ -3,7 +3,7 @@
 //! toggles on a click, a number becomes a field on a click, a theme applies on a click. A pane that stores data on a
 //! host starts with the host picker, and its rows are the host's data.
 use super::{Ask, Model, Pane, press};
-use crate::settings::model::{BASH_TAIL, DIFF_CUT, Field, Loaded, Msg, Switch, TEXT_CUT};
+use crate::settings::model::{BASH_TAIL, DIFF_CUT, Field, Loaded, Msg, Row, Switch, TEXT_CUT};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::{
     Icon, ViewCtx, button, card, form_group, icon, meta, popup_button, row, row_fg, separator, shortcut, small, switch,
@@ -20,11 +20,11 @@ use mu_front::host::keys::{ChatgptLabel, CustomRow, KeyRow};
 pub fn view(c: &ViewCtx, m: &Model, ask: &Ask) -> AnyElement {
     let t = c.t;
     let body = match m.pane {
-        Pane::Accounts => accounts(t, m),
-        Pane::Models => models(t, m),
-        Pane::WebSearch => web_search_pane(t, m),
-        Pane::Mcp => mcp(t, m),
-        Pane::Memory => memory(t, m),
+        Pane::Accounts => accounts(t, m, ask),
+        Pane::Models => models(t, m, ask),
+        Pane::WebSearch => web_search_pane(t, m, ask),
+        Pane::Mcp => mcp(t, m, ask),
+        Pane::Memory => memory(t, m, ask),
         Pane::Appearance => appearance(t, m, ask),
         Pane::Transcript => transcript(t, m, ask),
         Pane::Notifications => notifications(t, m, ask),
@@ -74,9 +74,14 @@ fn value(t: &Theme, v: &str, chevron: bool) -> Div {
         .when(chevron, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, t.tertiary)))
 }
 
-/// A row that opens a flow: its value and a chevron.
-fn open(t: &Theme, label: impl Into<SharedString>, v: &str) -> Div {
-    row_of(t, label, value(t, v, true))
+/// A row that opens a flow: its value and a chevron; a click starts the flow.
+fn open(t: &Theme, ask: &Ask, row: Row, label: impl Into<SharedString>, v: &str) -> Div {
+    row_of(t, label, value(t, v, true)).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row)))
+}
+
+/// A push button that starts a flow on a click.
+fn action(t: &Theme, ask: &Ask, row: Row, label: &'static str, primary: bool) -> Div {
+    button(t, label, primary).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row)))
 }
 
 /// A row with a value and no chevron: a fact.
@@ -118,14 +123,14 @@ fn alert(t: &Theme, i: Icon, color: Hsla, why: &str) -> Div {
 }
 
 /// The dialog's buttons, trailing: the leading ones, then the primary one.
-fn buttons(t: &Theme, leading: &[&'static str], primary: Option<&'static str>) -> Div {
+fn buttons(t: &Theme, ask: &Ask, leading: (Row, &'static str), primary: (Row, &'static str)) -> Div {
     div()
         .flex()
         .flex_none()
         .justify_end()
         .gap(px(metrics::STACK))
-        .children(leading.iter().map(|l| button(t, l, false)))
-        .children(primary.map(|p| button(t, p, true)))
+        .child(action(t, ask, leading.0, leading.1, false))
+        .child(action(t, ask, primary.0, primary.1, true))
 }
 
 /// Key hints under a list, as the palette's footer draws them.
@@ -166,15 +171,22 @@ fn host_picker(t: &Theme, m: &Model, ask: &Ask) -> Div {
     )
 }
 
-fn accounts(t: &Theme, m: &Model) -> Div {
+fn accounts(t: &Theme, m: &Model, ask: &Ask) -> Div {
     loaded(t, &m.facts.keys, |k| {
-        let mut first = vec![open(t, "ChatGPT", &chatgpt(k.chatgpt.as_ref()))];
-        first.extend(k.rows.iter().map(|r| open(t, format!("API key: {}", r.label), &key_value(r))));
-        first.extend(k.customs.iter().map(|c| open(t, format!("Custom endpoint: {}", c.label), custom_value(c))));
+        let mut first = vec![open(t, ask, Row::ChatGpt, "ChatGPT", &chatgpt(k.chatgpt.as_ref()))];
+        first.extend(k.rows.iter().map(|r| open(t, ask, Row::ApiKey, format!("API key: {}", r.label), &key_value(r))));
+        first.extend(
+            k.customs
+                .iter()
+                .map(|c| open(t, ask, Row::Custom, format!("Custom endpoint: {}", c.label), custom_value(c))),
+        );
         column()
             .child(group(t, first))
-            .child(group(t, vec![open(t, "Add a custom endpoint…", "guided: address, key, models")]))
-            .child(buttons(t, &["Log Out…"], Some("Log In…")))
+            .child(group(
+                t,
+                vec![open(t, ask, Row::AddCustom, "Add a custom endpoint…", "guided: address, key, models")],
+            ))
+            .child(buttons(t, ask, (Row::LogOut, "Log Out…"), (Row::LogIn, "Log In…")))
     })
 }
 
@@ -207,36 +219,38 @@ fn custom_value(c: &CustomRow) -> &'static str {
     }
 }
 
-fn models(t: &Theme, m: &Model) -> Div {
+fn models(t: &Theme, m: &Model, ask: &Ask) -> Div {
     let roles = loaded(t, &m.facts.roles, |r| {
         group(
             t,
             r.roles
                 .iter()
-                .map(|role| open(t, format!("@{}", role.name), role.value.as_deref().unwrap_or("not set")))
+                .map(|role| {
+                    open(t, ask, Row::Role, format!("@{}", role.name), role.value.as_deref().unwrap_or("not set"))
+                })
                 .collect(),
         )
     });
     let sets = loaded(t, &m.facts.sets, |s| {
         let active =
             s.sets.iter().find(|r| r.active).map_or("none active".to_string(), |r| format!("{} · active", r.name));
-        let mut rows = vec![open(t, "Sets", &active)];
+        let mut rows = vec![open(t, ask, Row::Sets, "Sets", &active)];
         if s.import_offer {
-            rows.push(row_of(t, "Import from omp", button(t, "Import", false)));
+            rows.push(row_of(t, "Import from omp", action(t, ask, Row::ImportOmp, "Import", false)));
         }
         group(t, rows)
     });
     column().child(titled_group(t, "Model Roles", roles)).child(titled_group(t, "Model Sets", sets))
 }
 
-fn web_search_pane(t: &Theme, m: &Model) -> Div {
+fn web_search_pane(t: &Theme, m: &Model, ask: &Ask) -> Div {
     loaded(t, &m.facts.web, |w| {
         let (backend, approved) = match &w.current {
             Some(c) => (web_search::label(c.backend, c.keyless).to_string(), c.approved.clone()),
             None => ("Off".to_string(), None),
         };
         let mut out = column()
-            .child(group(t, vec![open(t, "Backend", &backend)]))
+            .child(group(t, vec![open(t, ask, Row::WebBackend, "Backend", &backend)]))
             .child(note(t, "Nothing is contacted until you choose."));
         if let Some(a) = approved {
             out = out.child(group(t, vec![fact(t, "Approved", a.get(..10).unwrap_or(a.as_str()))]));
@@ -245,7 +259,7 @@ fn web_search_pane(t: &Theme, m: &Model) -> Div {
     })
 }
 
-fn mcp(t: &Theme, m: &Model) -> Div {
+fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
     loaded(t, &m.facts.mcp, |s| {
         let mut out = column();
         if !s.servers.is_empty() {
@@ -254,7 +268,7 @@ fn mcp(t: &Theme, m: &Model) -> Div {
                 .iter()
                 .map(|r| {
                     let state = if r.enabled { r.state.as_str() } else { "off" };
-                    open(t, r.name.clone(), &format!("{} · {} · {state}", r.kind_label, r.level))
+                    open(t, ask, Row::McpServer, r.name.clone(), &format!("{} · {} · {state}", r.kind_label, r.level))
                 })
                 .collect();
             out = out.child(group(t, rows));
@@ -272,11 +286,11 @@ fn mcp(t: &Theme, m: &Model) -> Div {
         out = out.child(group(
             t,
             vec![
-                open(t, "Add a server…", "guided: discovered, popular or custom"),
-                open(t, "Import from other tools…", &found),
+                open(t, ask, Row::McpAdd, "Add a server…", "guided: discovered, popular or custom"),
+                open(t, ask, Row::McpImport, "Import from other tools…", &found),
             ],
         ));
-        out = out.child(group(t, vec![row_of(t, "Project servers", button(t, "Trust…", false))]));
+        out = out.child(group(t, vec![row_of(t, "Project servers", action(t, ask, Row::McpTrust, "Trust…", false))]));
         out = out.child(note(t, "Servers in .omp/mcp.json start once you trust them."));
         for w in &s.warnings {
             out = out.child(alert(t, Icon::TriangleAlert, t.warn, w));
@@ -285,14 +299,17 @@ fn mcp(t: &Theme, m: &Model) -> Div {
     })
 }
 
-fn memory(t: &Theme, m: &Model) -> Div {
+fn memory(t: &Theme, m: &Model, ask: &Ask) -> Div {
     loaded(t, &m.facts.memory, |files| {
         let mut out = column();
         if !files.is_empty() {
-            let rows = files.iter().map(|f| open(t, f.label.clone(), &format!("{}/{}", f.size, f.cap))).collect();
+            let rows = files
+                .iter()
+                .map(|f| open(t, ask, Row::MemoryFile, f.label.clone(), &format!("{}/{}", f.size, f.cap)))
+                .collect();
             out = out.child(group(t, rows));
         }
-        out.child(group(t, vec![open(t, "History", "last 50 commits")]))
+        out.child(group(t, vec![open(t, ask, Row::MemoryHistory, "History", "last 50 commits")]))
     })
 }
 

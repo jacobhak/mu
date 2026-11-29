@@ -1378,6 +1378,28 @@ impl Shell {
         out
     }
 
+    /// Starts a setup flow on a session of `host` (the Settings window's rows): the focused one when it is on the
+    /// host, else the first. A session that runs a turn refuses, as its own `/login` does.
+    pub fn setup_on_host(
+        &mut self,
+        host: &str,
+        start: setup::Start,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let focused = self.focused_session();
+        let cands: Vec<(SessionKey, bool)> = self
+            .sessions
+            .iter()
+            .filter(|(_, v)| v.read(cx).host_name() == host)
+            .map(|(k, v)| (*k, v.read(cx).agent().running))
+            .collect();
+        let key = pick_on_host(&cands, focused, host)?;
+        self.focus_session(key, window, cx);
+        self.start_setup(key, start, window, cx);
+        Ok(())
+    }
+
     /// Closes the focused tile (a bar is hidden instead). The last tile stays.
     fn close_focused(&mut self) {
         match self.tab().focus {
@@ -2104,6 +2126,19 @@ fn remote_link(row: &LiveRow) -> Result<Link, String> {
         None => line,
     };
     Ok(Link::new(line, row.state_key.as_ref().map(PathBuf::from)))
+}
+
+/// The session a setup flow starts on, from the host's sessions `(key, running)`: the focused one when it is idle,
+/// else the first idle one.
+fn pick_on_host(cands: &[(SessionKey, bool)], focused: Option<SessionKey>, host: &str) -> Result<SessionKey, String> {
+    if cands.is_empty() {
+        return Err(format!("Open a session on {host} first."));
+    }
+    let idle = |k: &SessionKey| cands.iter().any(|(c, running)| c == k && !running);
+    focused
+        .filter(idle)
+        .or_else(|| cands.iter().find(|(_, running)| !running).map(|(k, _)| *k))
+        .ok_or_else(|| format!("The session on {host} is busy: Esc to abort first."))
 }
 
 /// The text a key types, when it types one: no Ctrl, Alt or Cmd, and no control character.

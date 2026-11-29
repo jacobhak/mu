@@ -4,6 +4,8 @@
 pub mod config;
 pub mod keys;
 pub mod model;
+#[cfg(test)]
+mod tests;
 
 use crate::bridge::HostProxy;
 use crate::theme::{self, Theme};
@@ -17,7 +19,7 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions, div, px, size,
 };
 use keys::Table as Keys;
-use model::{Editing, Facts, Loaded, Msg, Prefs};
+use model::{Editing, Facts, Launch, Loaded, Msg, Prefs};
 use mu_base::config::Configs;
 use mu_common::paths;
 use mu_front::host::keys::{KEY_ROWS, KeyFacts};
@@ -52,6 +54,7 @@ pub struct Settings {
     editing: Option<Editing>,
     searching: bool,
     note: Option<String>,
+    launch: Launch,
     /// Counts the host's reads: an answer that comes after the host changed is dropped.
     generation: u64,
     tasks: Vec<Task<()>>,
@@ -65,7 +68,7 @@ impl Focusable for Settings {
 }
 
 impl Settings {
-    fn new(pane: Pane, hosts: Vec<(String, HostProxy, PathBuf)>, cx: &mut Context<Self>) -> Self {
+    fn new(pane: Pane, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, cx: &mut Context<Self>) -> Self {
         let cfg = Configs::load();
         let local = mu_common::host::name();
         let host = hosts.iter().position(|(name, _, _)| *name == local).unwrap_or(0);
@@ -80,6 +83,7 @@ impl Settings {
             editing: None,
             searching: false,
             note: None,
+            launch,
             generation: 0,
             tasks: Vec::new(),
             focus: cx.focus_handle(),
@@ -160,6 +164,11 @@ impl Settings {
                 self.saved(written, cx);
             }
             Msg::Search => self.searching = true,
+            Msg::Open(row) => {
+                let host = self.hosts.get(self.host).map(|(name, _, _)| name.clone());
+                let launch = self.launch.clone();
+                self.note = model::open_row(|h, s| launch(h, s, cx), host.as_deref(), row).err();
+            }
             Msg::Record(row) => {
                 self.keys.select(row);
                 self.keys.start_recording();
@@ -316,7 +325,7 @@ impl Render for Settings {
 }
 
 /// Opens the window on the pane it last showed, or brings the open one forward. `hosts` are the open sessions' hosts.
-pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>) {
+pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch) {
     if let Some(handle) = cx.try_global::<Open>().map(|o| o.0)
         && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
     {
@@ -331,7 +340,7 @@ pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>) {
             ..Default::default()
         },
         move |window, cx| {
-            let view = cx.new(|cx| Settings::new(pane, hosts, cx));
+            let view = cx.new(|cx| Settings::new(pane, hosts, launch, cx));
             let focus = view.read(cx).focus.clone();
             window.focus(&focus, cx);
             view
