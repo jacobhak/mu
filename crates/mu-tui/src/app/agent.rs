@@ -543,6 +543,37 @@ mod tests {
         press(&mut app, crossterm::event::KeyCode::Enter);
         assert!(app.dialogs.shown.is_none());
         assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, .. })));
+        let line = format!("answered on {}: allow once", mu_common::host::name());
+        assert!(super::super::keys::tests::transcript_text(&app).contains(&line), "the answer leaves a line");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_from_another_client_closes_the_dialog_and_prints_who_answered() {
+        use mu_base::wire::{ClientAdapter, Incoming, WireEvent};
+        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
+        let (out, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let adapter = ClientAdapter::new(out);
+        let feed = |app: &mut App, w: WireEvent| match adapter.incoming(w) {
+            Incoming::Event(e) => app.on_agent(e),
+            Incoming::Skip => {}
+            _ => panic!("not an event"),
+        };
+        feed(&mut app, WireEvent::Approve { id: 3, request: approval("bash", "touch a.txt") });
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))));
+        let answered = WireEvent::Answered {
+            id: 3,
+            approval: true,
+            summary: "bash: touch a.txt".into(),
+            host: "devbox".into(),
+            answer: "deny".into(),
+        };
+        feed(&mut app, answered);
+        assert!(super::super::keys::tests::transcript_text(&app).contains("answered on devbox: deny"));
+        // The request's reply handle is closed when the runtime next runs; the next event closes the dialog.
+        tokio::task::yield_now().await;
+        feed(&mut app, WireEvent::Event(AgentEvent::Notice("x".into())));
+        assert!(app.dialogs.shown.is_none(), "the request was answered elsewhere");
+        assert!(sent.try_recv().is_err(), "the agent is not told: it answered");
     }
 
     #[test]

@@ -9,6 +9,14 @@ use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 
 pub type Pending = (ApprovalRequest, oneshot::Sender<ApprovalDecision>);
 
+/// What an ask or approval dialog answered, for the transcript line `answered on <host>: <answer>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    pub approval: bool,
+    pub summary: String,
+    pub answer: String,
+}
+
 pub trait Dialog: Sized {
     /// An approval, ask or plan review: a queued dialog waits behind it instead of replacing it.
     fn holds_screen(&self) -> bool;

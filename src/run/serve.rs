@@ -323,6 +323,12 @@ impl Server {
         }
     }
 
+    fn send_line(&self, line: String) {
+        if let Some(c) = &self.client {
+            let _ = c.writer.send(line);
+        }
+    }
+
     fn on_event(&mut self, ev: AgentEvent) -> Option<PathBuf> {
         let moved = match &ev {
             AgentEvent::Status(s) => {
@@ -403,8 +409,14 @@ impl Server {
         match line {
             ClientLine::Hello { .. } => {}
             ClientLine::Command(c) => {
-                if let Some(c) = self.catchup.command(c) {
+                let host = self.client.as_ref().map(|c| c.info.host.clone()).filter(|h| !h.is_empty());
+                let host = host.unwrap_or_else(|| "unknown host".into());
+                let (command, answered) = self.catchup.command_from(c, &host);
+                if let Some(c) = command {
                     let _ = self.cmd.send(c);
+                }
+                if let Some(line) = answered {
+                    self.send_line(line);
                 }
             }
             ClientLine::Detach => self.client_gone(),

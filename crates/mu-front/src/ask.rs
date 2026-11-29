@@ -2,6 +2,7 @@
 
 use tokio::sync::oneshot;
 
+use crate::dialogs::Said;
 use crate::keymap::{self, Keymap};
 use crate::keys::Key;
 use crate::select::{Hint, HintKey, Item, Select, SelectResult};
@@ -146,13 +147,14 @@ pub struct AskState {
     /// Reopened from the review: answering the question returns to the review.
     revisit: bool,
     reply: Option<oneshot::Sender<Option<Vec<Answer>>>>,
+    said: Option<Said>,
 }
 
 impl AskState {
     pub fn new(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>) -> Self {
         let answers = vec![None; qs.len()];
         let sel = picker(&qs, 0, &answers);
-        AskState { qs, idx: 0, answers, sel, review: false, revisit: false, reply: Some(reply) }
+        AskState { qs, idx: 0, answers, sel, review: false, revisit: false, reply: Some(reply), said: None }
     }
 
     pub fn select(&self) -> &Select {
@@ -213,15 +215,29 @@ impl AskState {
         self.reply_with(all)
     }
 
-    fn reply_with(&mut self, all: Vec<Answer>) -> Option<Self> {
+    /// Replies, and keeps what it said for `key`. The ask is over once `reply` is gone.
+    fn reply_with(mut self, all: Vec<Answer>) -> Option<Self> {
         if let Some(r) = self.reply.take() {
-            let _ = r.send(Some(all));
+            let all = Some(all);
+            self.said = Some(Said {
+                approval: false,
+                summary: self.qs.first().map(|q| q.question.clone()).unwrap_or_default(),
+                answer: mu_base::events::answers_line(&all),
+            });
+            let _ = r.send(all);
         }
-        None
+        Some(self)
     }
 
-    /// Handles one key. `None` when the ask is over (it has replied).
-    pub fn key(mut self, k: Key, km: &Keymap) -> Option<Self> {
+    /// Handles one key. The ask is `None` once it has replied, with what it answered.
+    pub fn key(self, k: Key, km: &Keymap) -> (Option<Self>, Option<Said>) {
+        match self.on_key(k, km) {
+            Some(mut done) if done.reply.is_none() => (None, done.said.take()),
+            open => (open, None),
+        }
+    }
+
+    fn on_key(mut self, k: Key, km: &Keymap) -> Option<Self> {
         let n = self.qs.len();
         let res = self.sel.on_key(k, km);
         if matches!(res, SelectResult::Pending) {

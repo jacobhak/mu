@@ -2,6 +2,7 @@
 
 use tokio::sync::oneshot;
 
+use crate::dialogs::Said;
 use crate::keymap::{self, Keymap};
 use crate::keys::{Key, KeyCode, Mods};
 use crate::select::{Hint, Item, Select, SelectResult};
@@ -14,6 +15,7 @@ pub struct ApproveState {
     /// A note typed at the width step, carried into the scope step.
     note: Option<String>,
     reply: Option<oneshot::Sender<ApprovalDecision>>,
+    said: Option<Said>,
 }
 
 /// Which question the dialog is on.
@@ -29,7 +31,7 @@ enum Step {
 impl ApproveState {
     pub fn new(req: ApprovalRequest, reply: oneshot::Sender<ApprovalDecision>) -> Self {
         let sel = Self::width_picker(&req);
-        Self { req, step: Some(Step::Width(sel)), note: None, reply: Some(reply) }
+        Self { req, step: Some(Step::Width(sel)), note: None, reply: Some(reply), said: None }
     }
 
     /// The widths on offer: the exact grant, then each named one above it.
@@ -125,15 +127,28 @@ impl ApproveState {
         }
     }
 
+    /// Replies, and keeps what it said for `key`. The dialog is over once `reply` is gone.
     fn answer(mut self, decision: ApprovalDecision) -> Option<Self> {
         if let Some(r) = self.reply.take() {
+            self.said = Some(Said {
+                approval: true,
+                summary: self.req.title.clone(),
+                answer: mu_base::events::decision_line(&decision),
+            });
             let _ = r.send(decision);
         }
-        None
+        Some(self)
     }
 
-    /// Handles one key. `None` when the request is answered.
-    pub fn key(mut self, k: Key, km: &Keymap) -> Option<Self> {
+    /// Handles one key. The dialog is `None` once the request is answered, with what it answered.
+    pub fn key(self, k: Key, km: &Keymap) -> (Option<Self>, Option<Said>) {
+        match self.on_key(k, km) {
+            Some(mut done) if done.reply.is_none() => (None, done.said.take()),
+            open => (open, None),
+        }
+    }
+
+    fn on_key(mut self, k: Key, km: &Keymap) -> Option<Self> {
         let step = self.step.take().expect("an approval dialog always has a step");
         match step {
             Step::Width(sel) => self.width_key(k, sel, km),

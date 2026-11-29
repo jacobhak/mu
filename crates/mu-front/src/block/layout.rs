@@ -54,6 +54,7 @@ impl Block {
             Block::Prose { md, linked } => md.render(cx, *linked),
             Block::Thinking { md, secs } => thinking(md, *secs, cx),
             Block::Notice { text, tone } => notice(text, *tone),
+            Block::Answered { host, answer, .. } => notice(&format!("answered on {host}: {answer}"), NoticeTone::Info),
             Block::Tool(t) => tool(std::slice::from_ref(t), cx),
             Block::Result { blocks, images, .. } => {
                 let mut rows = tool(blocks, cx);

@@ -29,8 +29,9 @@ use tokio::sync::{mpsc, oneshot};
 /// say whether the agent runs a built-in tool of that name; 13: `ToolMeta` records a read's lines and
 /// image, a search's count, a review's verdict and an ask's answers; 14: `UserPrompt` carries its
 /// images and command, `ToolEnd` its images, an older image comes as metadata only, and the
-/// `image_bytes` host call).
-pub const WIRE: u32 = 14;
+/// `image_bytes` host call; 15: `Answered`, the agent's word that request `id` was answered, and by
+/// whom).
+pub const WIRE: u32 = 15;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -101,6 +102,15 @@ pub enum WireEvent {
     /// the client shows for any other id was answered elsewhere and is closed.
     Pending {
         ids: Vec<u64>,
+    },
+    /// The agent took the first answer to request `id`, from the client on `host`: a client that still
+    /// shows the request closes it, and every client prints the line.
+    Answered {
+        id: u64,
+        approval: bool,
+        summary: String,
+        host: String,
+        answer: String,
     },
     /// Another client took the session, or the agent ended the connection: the client prints the
     /// reason and exits.
@@ -451,6 +461,15 @@ impl ClientAdapter {
         }
     }
 
+    /// The request was answered elsewhere: its reply handle closes, which closes its dialog.
+    fn forget(&self, id: u64) {
+        if let Ok(mut l) = self.live.lock()
+            && let Some(task) = l.remove(&id)
+        {
+            task.abort();
+        }
+    }
+
     fn shown(&self, id: u64) -> bool {
         self.live.lock().is_ok_and(|l| l.contains_key(&id))
     }
@@ -483,6 +502,10 @@ impl ClientAdapter {
         match w {
             WireEvent::CaughtUp | WireEvent::Detached { .. } | WireEvent::Pending { .. } => {
                 AgentEvent::Notice(String::new())
+            }
+            WireEvent::Answered { id, approval, summary, host, answer } => {
+                self.forget(id);
+                AgentEvent::Answered { approval, summary, host, answer }
             }
             WireEvent::Event(mut ev) => {
                 event_inputs(&mut ev, &KEEP);

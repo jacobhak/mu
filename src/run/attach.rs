@@ -14,17 +14,6 @@ use mu_tui::host::{Host, HostInfo};
 use std::rc::Rc;
 use tokio::sync::mpsc::unbounded_channel;
 
-fn hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer is as long as the length passed.
-    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } == 0;
-    let end = buf.iter().position(|b| *b == 0).unwrap_or(0);
-    match ok {
-        true if end > 0 => String::from_utf8_lossy(&buf[..end]).into_owned(),
-        _ => "unknown host".into(),
-    }
-}
-
 /// Before the UI draws: the plain terminal.
 struct PlainTerminal;
 
@@ -130,7 +119,11 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
     let cfgs = Configs::load();
     let rt = mu_base::runtime::current_thread_runtime()?;
     let local = tokio::task::LocalSet::new();
-    let who = Who { host: hostname(), client: uuid::Uuid::new_v4().to_string(), version: env!("MU_VERSION").into() };
+    let who = Who {
+        host: mu_common::host::name(),
+        client: uuid::Uuid::new_v4().to_string(),
+        version: env!("MU_VERSION").into(),
+    };
     local.block_on(&rt, async move {
         let (notice_tx, notice_rx) = unbounded_channel::<String>();
         let mut join = Join { reconnect: false, take: false };

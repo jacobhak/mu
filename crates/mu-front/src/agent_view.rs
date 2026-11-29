@@ -612,6 +612,9 @@ impl AgentView {
                     (delay >= RETRY_COUNTDOWN_FROM).then(|| (Instant::now() + delay, attempt, max_attempts));
             }
             AgentEvent::Notice(s) => self.notice(&s),
+            AgentEvent::Answered { approval, summary, host, answer } => {
+                self.push_block(Block::Answered { approval, summary, host, answer });
+            }
             AgentEvent::Error(s) => self.error(&s),
             AgentEvent::Compacting => self.compacting = true,
             AgentEvent::Compacted { before, after } => {

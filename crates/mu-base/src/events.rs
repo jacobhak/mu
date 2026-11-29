@@ -690,6 +690,18 @@ pub enum AgentEvent {
         request: ReviewRequest,
         reply: oneshot::Sender<ActionChoice>,
     },
+    /// A question or an approval was answered, by whichever client got there first. Both UIs print it;
+    /// across a wire it comes from the agent as `WireEvent::Answered`, and a UI that is not attached
+    /// raises it itself.
+    Answered {
+        /// An approval (otherwise a question).
+        approval: bool,
+        summary: String,
+        /// The answering client's host.
+        host: String,
+        /// One line: what was answered.
+        answer: String,
+    },
     /// A plan was saved to the store without being approved.
     PlanParked {
         id: String,
@@ -715,6 +727,60 @@ pub enum AgentEvent {
     /// Queued input a finished turn did not take. Sent after its `TurnEnd`; the front end restores it.
     QueuedDropped(Vec<UserInput>),
     Exit,
+}
+
+/// An approval's answer as one line: `allow once`, `allow for this session (touch *)`, `deny`.
+pub fn decision_line(d: &ApprovalDecision) -> String {
+    use crate::permissions::ApprovalScope;
+    match d {
+        ApprovalDecision::Allow { scope, note, patterns, model } => {
+            let mut s = match scope {
+                ApprovalScope::Once => "allow once".to_string(),
+                ApprovalScope::Session => "allow for this session".into(),
+                ApprovalScope::Project => "allow in this project".into(),
+                ApprovalScope::Global => "allow everywhere".into(),
+            };
+            if let Some(m) = model {
+                s.push_str(&format!(" on {m}"));
+            }
+            if let Some(p) = patterns.as_ref().filter(|p| !p.is_empty()) {
+                s.push_str(&format!(" ({})", p.join(", ")));
+            }
+            if note.is_some() {
+                s.push_str(", with a note");
+            }
+            one_line(&s)
+        }
+        ApprovalDecision::Deny { note } => {
+            if note.is_some() {
+                "deny, with a note".into()
+            } else {
+                "deny".into()
+            }
+        }
+        ApprovalDecision::Unavailable => "unavailable".into(),
+    }
+}
+
+/// A question's answers as one line, the questions' answers joined by `; `.
+pub fn answers_line(answers: &Option<Vec<Answer>>) -> String {
+    let Some(answers) = answers else { return "cancelled".into() };
+    if answers.is_empty() {
+        return "no answer".into();
+    }
+    let part = |a: &Answer| match a {
+        Answer::Options(picks) => picks.join(", "),
+        Answer::Noted { picks, .. } => format!("{}, with a note", picks.join(", ")),
+        Answer::Custom(t) => format!("\"{t}\""),
+        Answer::Skipped => "skipped".to_string(),
+        Answer::Cancelled => "cancelled".to_string(),
+    };
+    one_line(&answers.iter().map(part).collect::<Vec<_>>().join("; "))
+}
+
+/// At most 100 columns, on one line.
+fn one_line(s: &str) -> String {
+    crate::text::truncate_text(&s.replace('\n', " "), 100)
 }
 
 impl AgentEvent {

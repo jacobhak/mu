@@ -492,6 +492,18 @@ impl App {
     /// Carries out what the user chose in an overlay.
     pub(super) fn on_overlay_event(&mut self, e: OverlayEvent) {
         match e {
+            // Attached, the agent says who answered first and every client prints it; this process
+            // is the agent's own front end only when it is not.
+            OverlayEvent::Answered(said) => {
+                if !self.host.is_remote() {
+                    self.on_agent(AgentEvent::Answered {
+                        approval: said.approval,
+                        summary: said.summary,
+                        host: mu_common::host::name(),
+                        answer: said.answer,
+                    });
+                }
+            }
             OverlayEvent::ModelSet(name) => self.switch_to(&name),
             OverlayEvent::ModelImport(Some(source)) => self.import_now(Some(&source)),
             OverlayEvent::ModelImport(None) => {}

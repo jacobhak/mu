@@ -6,7 +6,7 @@
 //! the turn in progress, that turn's events, the latest status, jobs, queue and todo, every request
 //! still waiting for an answer, then `CaughtUp`.
 
-use crate::events::{AgentEvent, Command};
+use crate::events::{AgentEvent, Command, answers_line, decision_line};
 use crate::wire::{AgentAdapter, WireCommand, WireEvent, event_line};
 use std::collections::BTreeMap;
 
@@ -141,9 +141,36 @@ impl Catchup {
 
     /// A command from the client: completes the handle a reply names, or returns the command for the agent.
     pub fn command(&mut self, c: WireCommand) -> Option<Command> {
+        self.command_from(c, "").0
+    }
+
+    /// `command` for a command sent by the client on `host`. When it answers a question or an approval
+    /// that was waiting, the second value is the line that tells every client (and goes in the turn log,
+    /// so a client that attaches later sees it too).
+    pub fn command_from(&mut self, c: WireCommand, host: &str) -> (Option<Command>, Option<String>) {
+        let said = match &c {
+            WireCommand::Answer { id, answers } => self.waiting.get(id).map(|w| (w.clone(), answers_line(answers))),
+            WireCommand::Approval { id, decision } => {
+                self.waiting.get(id).map(|w| (w.clone(), decision_line(decision)))
+            }
+            _ => None,
+        };
         let out = self.adapter.command(c);
         self.forget_answered();
-        out
+        let line = said.filter(|(w, _)| !self.adapter.is_parked(w.id)).map(|(w, answer)| {
+            let line = event_line(WireEvent::Answered {
+                id: w.id,
+                approval: w.approval,
+                summary: w.summary,
+                host: host.to_string(),
+                answer,
+            });
+            if self.base.is_some() {
+                self.log(false, line.clone());
+            }
+            line
+        });
+        (out, line)
     }
 
     fn forget_answered(&mut self) {
@@ -287,6 +314,104 @@ mod tests {
         assert!(matches!(rx.await.unwrap(), ApprovalDecision::Allow { .. }));
         assert_eq!(c.parked(), 0);
         assert!(!shown(&c.catch_up(vec![])).iter().any(|l| l.starts_with("approve")));
+    }
+
+    fn approval(title: &str) -> (AgentEvent, oneshot::Receiver<ApprovalDecision>) {
+        let (reply, rx) = oneshot::channel();
+        let request = ApprovalRequest {
+            tool: "bash".into(),
+            call_id: "c".into(),
+            title: title.into(),
+            reason: "r".into(),
+            body: "b".into(),
+            from: None,
+            grant: None,
+            models: Vec::new(),
+        };
+        (AgentEvent::Approve { request, reply }, rx)
+    }
+
+    /// The `Answered` a line carries, as `(id, approval, summary, host, answer)`.
+    fn answered(line: &str) -> (u64, bool, String, String, String) {
+        match from_line::<AgentLine>(line).unwrap() {
+            AgentLine::Event(WireEvent::Answered { id, approval, summary, host, answer }) => {
+                (id, approval, summary, host, answer)
+            }
+            _ => panic!("not an Answered line: {line}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_answer_is_announced_with_who_gave_it_and_the_second_is_not() {
+        let mut c = Catchup::new();
+        start(&mut c, "e1");
+        let (ev, mut rx) = approval("bash: ls");
+        c.event(ev);
+        let allow = || ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None };
+        let (cmd, line) = c.command_from(WireCommand::Approval { id: 1, decision: allow() }, "devbox");
+        assert!(cmd.is_none());
+        assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { .. })));
+        let line = line.expect("an answer to a waiting approval is announced");
+        assert_eq!(answered(&line), (1, true, "bash: ls".into(), "devbox".into(), "allow once".into()));
+
+        let (_, again) = c.command_from(WireCommand::Approval { id: 1, decision: allow() }, "laptop");
+        assert!(again.is_none(), "a request is answered once");
+
+        // A client that attaches later sees what was answered during the turn.
+        let log = c.catch_up(vec![]);
+        assert!(log.contains(&line), "the turn log keeps it");
+        assert!(shown(&log).contains(&"event:Answered".to_string()), "a late client reads it as an event");
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_question_is_one_line_and_closes_the_dialog_elsewhere() {
+        use crate::events::{Answer, AskQuestion};
+        let mut c = Catchup::new();
+        let (reply, _rx) = oneshot::channel();
+        let q = AskQuestion {
+            question: "Which one?".into(),
+            context: None,
+            header: None,
+            options: Vec::new(),
+            multi: false,
+            recommended: None,
+            confirm: false,
+            skippable: false,
+        };
+        c.event(AgentEvent::Ask { questions: vec![q], reply });
+        let (tx, _out) = mpsc::unbounded_channel();
+        let client = ClientAdapter::new(tx);
+        let mut shown_reply = None;
+        for l in c.catch_up(vec![]) {
+            if let AgentLine::Event(w) = from_line::<AgentLine>(&l).unwrap()
+                && let Incoming::Event(AgentEvent::Ask { reply, .. }) = client.incoming(w)
+            {
+                shown_reply = Some(reply);
+            }
+        }
+        let shown_reply = shown_reply.expect("the question is shown");
+        let answers = Some(vec![Answer::Options(vec!["A".into(), "B".into()]), Answer::Skipped]);
+        let (_, line) = c.command_from(WireCommand::Answer { id: 1, answers }, "devbox");
+        let line = line.expect("announced");
+        assert_eq!(answered(&line), (1, false, "Which one?".into(), "devbox".into(), "A, B; skipped".into()));
+
+        // The client that did not answer closes its dialog and prints the line.
+        let AgentLine::Event(w) = from_line::<AgentLine>(&line).unwrap() else { unreachable!() };
+        match client.incoming(w) {
+            Incoming::Event(AgentEvent::Answered { approval: false, host, answer, .. }) => {
+                assert_eq!((host.as_str(), answer.as_str()), ("devbox", "A, B; skipped"));
+            }
+            _ => panic!("expected the Answered event"),
+        }
+        tokio::task::yield_now().await;
+        assert!(shown_reply.is_closed());
+    }
+
+    #[test]
+    fn an_answer_nobody_waits_for_is_not_announced() {
+        let mut c = Catchup::new();
+        let (_, line) = c.command_from(WireCommand::Answer { id: 9, answers: None }, "h");
+        assert!(line.is_none());
     }
 
     #[test]

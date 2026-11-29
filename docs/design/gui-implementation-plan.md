@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: step 1 done (retained entries and the change log; a finished tool call is one `Block::Tools` entry until step 5 types it). Next: Phase 1 step 2.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–8 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 9.
 
 ## Context
 
@@ -137,6 +137,12 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
    - Add `Block::Answered`. **[TUI change]:** both UIs print the wireframes-3a line `answered on <host>: <answer>` for every answer.
    - WIRE bump.
    - Guards: `wire.rs::each_reply_reaches_the_parked_handle`, `catchup.rs::a_client_that_attaches_mid_turn…` (extended); assert the line in `app/agent.rs::an_approval_opens_and_y_enter_allows_once`.
+   - **As built:**
+     - `AgentEvent::Answered` has no `id` (the id only matters on the wire, where `ClientAdapter` closes the dialog on it).
+     - The line is emitted for `Answer` and `Approval` only: `Catchup::waiting()` tracks those two, and `Review`/`WebSetup` have no summary. Phase 5 step 2 makes Review and WebSetup count as waiting, and can add them then.
+     - The server takes the answer text from `mu_base::events::{decision_line, answers_line}`, and the local TUI uses the same functions, through `ApproveState::key`/`AskState::key` returning what they said.
+     - The in-process emit is skipped when `Host::is_remote()`: an attached TUI gets the line from the agent.
+     - `mu_common::host::name()` replaces `src/run/attach.rs::hostname`.
 9. **Structured notices.**
    - **9a:**
      - `AgentEvent::Woken{jobs: bool, notify: bool}` (WIRE bump).

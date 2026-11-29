@@ -23,6 +23,7 @@ use mu_base::model_config::RoleMeta;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_front::approve::ApproveState;
 use mu_front::ask::AskState;
+use mu_front::dialogs::Said;
 use mu_front::dialogs::{Dialog, Pending};
 
 /// One entry of the `/login` picker.
@@ -238,6 +239,8 @@ macro_rules! picker_select {
 
 /// What the user chose; the app carries it out.
 pub enum OverlayEvent {
+    /// An ask or an approval was answered here.
+    Answered(Said),
     /// Switch this session to the model.
     SetModel(String),
     LoadRoleModels,
@@ -386,12 +389,12 @@ impl Dialog for Overlay {
     }
 }
 
-fn ask_outcome(a: Option<AskState>) -> Outcome {
-    (a.map(|a| Overlay::Ask(Box::new(a))), None)
+fn ask_outcome((a, said): (Option<AskState>, Option<Said>)) -> Outcome {
+    (a.map(|a| Overlay::Ask(Box::new(a))), said.map(OverlayEvent::Answered))
 }
 
-fn approve_outcome(a: Option<ApproveState>) -> Outcome {
-    (a.map(|a| Overlay::Approve(Box::new(a))), None)
+fn approve_outcome((a, said): (Option<ApproveState>, Option<Said>)) -> Outcome {
+    (a.map(|a| Overlay::Approve(Box::new(a))), said.map(OverlayEvent::Answered))
 }
 
 impl Overlay {
@@ -648,11 +651,11 @@ impl Overlay {
             },
             Overlay::Ask(a) => ask_outcome(match key_of(&k) {
                 Some(key) => a.key(key, km),
-                None => Some(*a),
+                None => (Some(*a), None),
             }),
             Overlay::Approve(a) => approve_outcome(match key_of(&k) {
                 Some(key) => a.key(key, km),
-                None => Some(*a),
+                None => (Some(*a), None),
             }),
         }
     }
@@ -984,7 +987,11 @@ mod tests {
         let ov = press(ov, &[KeyCode::Down, KeyCode::Right]);
         let ov = press(ov, &typed("tests later"));
         let (rest, ev) = ov.on_key(key(KeyCode::Enter), &km());
-        assert!(rest.is_none() && ev.is_none());
+        assert!(rest.is_none());
+        match ev {
+            Some(OverlayEvent::Answered(said)) => assert_eq!(said.answer, "Keep, with a note"),
+            _ => panic!("the answer is reported"),
+        }
         assert_eq!(answer(&mut rx), r#"[Noted { picks: ["Keep"], note: "tests later" }]"#);
     }
 

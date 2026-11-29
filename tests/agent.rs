@@ -600,7 +600,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":14,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":15,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -818,7 +818,11 @@ fn a_client_that_attaches_is_told_which_requests_are_pending_and_a_waiting_flag_
 
     // Answered on this client; the next one learns that nothing is pending any more.
     second.send(&ClientLine::Command(allow()));
-    second.until(|v| event_is(v, "TurnEnd"));
+    let lines = second.until(|v| event_is(v, "TurnEnd"));
+    let said = lines.iter().find(|v| v["event"].get("Answered").is_some()).expect("the answer is announced");
+    let said = &said["event"]["Answered"];
+    assert_eq!((said["id"].as_u64(), said["approval"].as_bool()), (Some(1), Some(true)));
+    assert_eq!((said["host"].as_str(), said["answer"].as_str()), (Some("test"), Some("allow once")));
     let mut third = Client::connect(&agent.socket);
     third.hello();
     let lines = third.until(caught_up);

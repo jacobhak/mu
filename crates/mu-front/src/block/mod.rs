@@ -231,6 +231,13 @@ pub enum Block {
         text: String,
         tone: NoticeTone,
     },
+    /// A question or approval was answered: `answered on <host>: <answer>`.
+    Answered {
+        approval: bool,
+        summary: String,
+        host: String,
+        answer: String,
+    },
     Tool(ToolBlock),
     /// A tool call in progress.
     Call(Call),
