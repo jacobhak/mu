@@ -4,7 +4,7 @@ use super::process::sibling_of;
 use crate::mcp;
 use serde_json::json;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -316,9 +316,13 @@ fn cancelling_a_listing_stops_the_server_and_leaves_it_unlisted() {
     run(async {
         let fx = McpFx::new();
         // Never answers `initialize`; `timeout: 0` must not make that wait forever.
+        let pidfile = fx.dir.join("hang.pid");
         std::fs::write(
             fx.dir.join("agent/mcp.json"),
-            r#"{"mcpServers":{"hang":{"command":"sh","args":["-c","sleep 1000"],"timeout":0}}}"#,
+            format!(
+                r#"{{"mcpServers":{{"hang":{{"command":"sh","args":["-c","echo $$ > {}; exec sleep 100000"],"timeout":0}}}}}}"#,
+                pidfile.display()
+            ),
         )
         .unwrap();
         let (servers, _) = mcp::config::load_with(&fx.dir, &fx.dir.join("agent"), &|_| None);
@@ -337,13 +341,13 @@ fn cancelling_a_listing_stops_the_server_and_leaves_it_unlisted() {
         );
         let cancel = CancellationToken::new();
         let c = cancel.clone();
+        let pf = pidfile.clone();
         tokio::task::spawn_local(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            mu_testutil::pid_in(&pf).await;
             c.cancel();
         });
-        let t = Instant::now();
         h.list_missing_until(&cancel).await;
-        assert!(t.elapsed() < Duration::from_secs(10), "returned promptly: {:?}", t.elapsed());
+        mu_testutil::wait_gone(mu_testutil::pid_in(&pidfile).await).await;
         let slot = h.slot(0);
         let m = slot.as_mcp().unwrap();
         assert!(slot.proc.borrow().is_none(), "the server was stopped");

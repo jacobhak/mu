@@ -962,10 +962,17 @@ mod child_line_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_descendant_holding_stderr_does_not_hold_the_result() {
-        let started = std::time::Instant::now();
-        let out = run("#!/bin/sh\nsleep 20 >/dev/null &\necho '{\"type\":\"result\",\"text\":\"fine\"}'\n").await;
+        let dir = mu_testutil::tmp();
+        let pidfile = dir.join("sleeper");
+        let out = run(&format!(
+            "#!/bin/sh\nsleep 100000 >/dev/null &\necho $! > '{}'\necho '{{\"type\":\"result\",\"text\":\"fine\"}}'\n",
+            pidfile.display()
+        ))
+        .await;
         assert!(out.ok && out.text == "fine", "{}", out.text);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        let sleeper = mu_testutil::pid_in(&pidfile).await;
+        let _ = std::process::Command::new("kill").arg(sleeper.to_string()).status();
+        mu_testutil::wait_gone(sleeper).await;
     }
 }
 
@@ -1043,9 +1050,8 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_time_limit_tells_the_child_to_wrap_up() {
-        let started = std::time::Instant::now();
+        // The child blocks on its second line, which only the time limit supplies.
         let out = run(ECHO_SECOND_LINE, ChildControl { steer: None, timeout: Some(Duration::from_secs(1)) }).await;
-        assert!(started.elapsed() >= Duration::from_secs(1), "{:?}", started.elapsed());
         assert!(out.ok, "{}", out.text);
         assert!(out.text.contains("Time limit reached (1s)") && out.text.contains(r#""urgent":true"#), "{}", out.text);
         assert!(out.text.ends_with("[time limit of 1s reached: the subagent was asked to wrap up]"), "{}", out.text);
@@ -1392,12 +1398,6 @@ echo plain >&2
         assert_eq!(parents.split_whitespace().count(), 1, "{parents}");
     }
 
-    fn alive(pid: &str) -> bool {
-        let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
-        let stat = String::from_utf8_lossy(&out.stdout);
-        !stat.trim().is_empty() && !stat.trim().starts_with('Z')
-    }
-
     /// Cancel is `TERM` to the launcher's group: it writes the result it has and exits, and nothing it
     /// started is left.
     #[tokio::test(flavor = "current_thread")]
@@ -1408,7 +1408,7 @@ echo plain >&2
             r#"result() {{
 {result}
 }}
-sleep 60 &
+sleep 100000 &
 echo $! > {l}/sleeper
 trap 'result; echo term > {l}/term; exit 0' TERM
 echo '{{"type":"tool","name":"read","summary":"x"}}'
@@ -1417,7 +1417,6 @@ wait"#,
             result = writing("a.txt", "partial")
         );
         let cancel = CancellationToken::new();
-        let started = std::time::Instant::now();
         let out = tokio::task::LocalSet::new()
             .run_until(async {
                 let scripted = launcher(&body);
@@ -1438,13 +1437,11 @@ wait"#,
                 .await
             })
             .await;
-        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
         assert!(!out.ok && out.text.starts_with("cancelled"), "{}", out.text);
         assert!(out.text.contains("not applied: the task did not finish"), "its partial result is kept: {}", out.text);
         assert_eq!(std::fs::read_to_string(log.join("term")).unwrap().trim(), "term");
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
-        let sleeper = std::fs::read_to_string(log.join("sleeper")).unwrap();
-        assert!(!alive(sleeper.trim()), "the group is gone");
+        mu_testutil::wait_gone(mu_testutil::pid_in(&log.join("sleeper")).await).await;
     }
 }
 

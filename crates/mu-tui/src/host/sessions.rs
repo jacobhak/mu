@@ -327,6 +327,17 @@ async fn run_action(
     dir: Option<&Path>,
     wait: Duration,
 ) -> Result<String, String> {
+    run_action_until(argv, stdin, dir, tokio::time::sleep(wait), &format!("{wait:?}")).await
+}
+
+/// `run_action` with the deadline as a future; `waited` is only what the failure reports.
+async fn run_action_until(
+    argv: &[String],
+    stdin: Option<String>,
+    dir: Option<&Path>,
+    expired: impl std::future::Future<Output = ()>,
+    waited: &str,
+) -> Result<String, String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     let mut cmd = tokio::process::Command::new(&argv[0]);
@@ -346,13 +357,15 @@ async fn run_action(
         let _ = si.write_all(format!("{text}\n").as_bytes()).await;
     }
     let first = |b: &[u8]| String::from_utf8_lossy(b).lines().map(str::trim).find(|l| !l.is_empty()).map(String::from);
-    match tokio::time::timeout(wait, child.wait_with_output()).await {
-        Ok(Ok(out)) if out.status.success() => Ok(first(&out.stdout).unwrap_or_else(|| "done".into())),
-        Ok(Ok(out)) => Err(first(&out.stderr).unwrap_or_else(|| format!("exited with {}", out.status))),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => {
+    tokio::select! {
+        r = child.wait_with_output() => match r {
+            Ok(out) if out.status.success() => Ok(first(&out.stdout).unwrap_or_else(|| "done".into())),
+            Ok(out) => Err(first(&out.stderr).unwrap_or_else(|| format!("exited with {}", out.status))),
+            Err(e) => Err(e.to_string()),
+        },
+        () = expired => {
             mu_base::process::kill_group(pgid, libc::SIGKILL);
-            Err(format!("{} did not finish in {wait:?}", argv[0]))
+            Err(format!("{} did not finish in {waited}", argv[0]))
         }
     }
 }
@@ -843,12 +856,16 @@ mod tests {
         let err = run_action(&["/bin/sh".into(), bad.display().to_string()], None, None, ACTION_WAIT).await;
         assert_eq!(err, Err("no such agent".to_string()));
 
-        let (slow, _) = script("sleep 5");
-        let t = std::time::Instant::now();
+        let (slow, d) = script("echo $$ > \"$(dirname \"$0\")/pid\"; sleep 100000");
         let argv = ["/bin/sh".to_string(), slow.display().to_string()];
-        let err = run_action(&argv, None, None, Duration::from_millis(200)).await.unwrap_err();
+        // The deadline passes once the action has recorded its pid, not after a fixed time.
+        let started = d.join("pid");
+        let expired = async {
+            mu_testutil::pid_in(&started).await;
+        };
+        let err = run_action_until(&argv, None, None, expired, "0s").await.unwrap_err();
         assert!(err.contains("did not finish"), "{err}");
-        assert!(t.elapsed() < Duration::from_secs(4));
+        mu_testutil::wait_gone(mu_testutil::pid_in(&d.join("pid")).await).await;
     }
 
     #[test]

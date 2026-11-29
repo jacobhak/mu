@@ -748,7 +748,7 @@ mod tests {
         let rt = mu_base::runtime::current_thread_runtime().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
-            let link = Link::new("sleep 60".into(), None);
+            let link = Link::new("sleep 100000".into(), None);
             let who = Who { host: "h".into(), client: "c".into() };
             let (notices, _kept) = unbounded_channel();
             let (cmd_tx, mut commands) = unbounded_channel();
@@ -757,10 +757,8 @@ mod tests {
             cmd_tx.send(Command::Cancel).unwrap();
             cmd_tx.send(Command::Exit).unwrap();
             let join = Join { reconnect: true, take: false };
-            let started = std::time::Instant::now();
             let r = connect_unless_quit(&link, &notices, &who, join, &mut commands, &events, &host).await;
             assert!(matches!(r, Attempt::Quit), "the attempt was given up");
-            assert!(started.elapsed() < Duration::from_secs(5), "without waiting for the hello");
             assert!(seen.try_recv().is_err(), "Cancel alone says nothing");
         });
     }
@@ -770,7 +768,7 @@ mod tests {
         let rt = mu_base::runtime::current_thread_runtime().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
-            let link = Link::new("sleep 60".into(), None);
+            let link = Link::new("sleep 100000".into(), None);
             let who = Who { host: "h".into(), client: "c".into() };
             let (notices, _kept) = unbounded_channel();
             let (_cmd_tx, mut commands) = unbounded_channel();
@@ -778,10 +776,8 @@ mod tests {
             let host = RemoteHost::new(HostInfo::default());
             host.call(mu_tui::host::startup::RECONNECT, serde_json::Value::Null);
             let join = Join { reconnect: true, take: false };
-            let started = std::time::Instant::now();
             let r = connect_unless_quit(&link, &notices, &who, join, &mut commands, &events, &host).await;
             assert!(matches!(r, Attempt::Again));
-            assert!(started.elapsed() < Duration::from_secs(5));
         });
     }
 }

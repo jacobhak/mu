@@ -12,7 +12,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 const MU_REMOTE: &str = env!("CARGO_BIN_EXE_mu-remote");
 
@@ -440,12 +439,10 @@ fn terminating_the_launcher_stops_the_worker_writes_a_result_and_exits() {
         json!({"type": "tool", "name": "t", "summary": "working"})
     );
 
-    let started = Instant::now();
     // SAFETY: a plain signal to the launcher this test started.
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let status = child.wait().unwrap();
     assert!(status.success(), "{status}");
-    assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
     let heads = sh(&root, &["bundle", "list-heads", &result.to_string_lossy()]);
     assert!(heads.contains(&format!("refs/mu/result/{id}")), "the result holds what the worker had: {heads:?}");
     let mut rest = String::new();

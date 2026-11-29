@@ -428,6 +428,7 @@ fn interrupt_cancels_only_the_running_tool() {
         let dir = std::env::temp_dir().join(format!("mu-interrupt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let unwanted = dir.join("unwanted");
+        let pidfile = dir.join("pid");
         let bash = |id: &str, command: String| Block::ToolCall {
             id: id.into(),
             name: "bash".into(),
@@ -435,7 +436,10 @@ fn interrupt_cancels_only_the_running_tool() {
         };
         let script = vec![
             Ok(assistant(
-                vec![bash("b1", "sleep 30".into()), bash("b2", format!("touch '{}'", unwanted.display()))],
+                vec![
+                    bash("b1", format!("/bin/sh -c 'echo $$ > {}; exec /bin/sleep 100000'", pidfile.display())),
+                    bash("b2", format!("touch '{}'", unwanted.display())),
+                ],
                 StopReason::ToolUse,
             )),
             Ok(assistant(vec![Block::text("handled stop")], StopReason::Stop)),
@@ -446,14 +450,14 @@ fn interrupt_cancels_only_the_running_tool() {
         let observer = async {
             while let Some(e) = ev.recv().await {
                 if matches!(&e, AgentEvent::ToolStart { id, .. } if id == "b1") {
+                    mu_testutil::pid_in(&pidfile).await;
                     tx.send(Command::Interrupt("stop".to_string().into())).unwrap();
                     break;
                 }
             }
         };
-        let started = std::time::Instant::now();
         let ((), ()) = tokio::join!(drive(a.turn(Some("go".to_string().into())), &mut q), observer);
-        assert!(started.elapsed() < Duration::from_secs(20), "the sleep was cancelled");
+        mu_testutil::wait_gone(mu_testutil::pid_in(&pidfile).await).await;
         let r = crate::testing::results(&a);
         assert!(r[0].1.contains("[interrupted: a new message arrived"), "{:?}", r[0]);
         assert!(r[1].0 && r[1].1.contains("the user sent a new message"), "{:?}", r[1]);

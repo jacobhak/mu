@@ -11,8 +11,16 @@ pub struct Answers {
     pub slots: [Option<Rgb>; 16],
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has queried the terminal.
+    pub static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Queries the controlling terminal; needs raw mode. Returns whatever arrived before `timeout`.
 pub fn query(timeout: Duration) -> Answers {
+    #[cfg(test)]
+    QUERIES.with(|q| q.set(q.get() + 1));
     let Some(fd) = crate::term::term::tty() else { return Answers::default() };
     let mut out = String::from("\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]17;?\x1b\\");
     for i in 0..16 {

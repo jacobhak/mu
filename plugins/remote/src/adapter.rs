@@ -818,15 +818,14 @@ esac
         let e = Adapter::from_config("x", &missing).unwrap().list(None).unwrap_err().to_string();
         assert!(e.contains("cannot run adapter"), "{e}");
         let slow = dir.join("slow");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
+        // `sleep` holds the output pipe: the call returns only once the whole group is killed.
+        std::fs::write(&slow, "#!/bin/sh\nsleep 100000\n").unwrap();
         std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let t = Instant::now();
         let e = Adapter::from_config("x", &remote(&slow, false))
             .unwrap()
             .list(Some(Duration::from_millis(300)))
             .unwrap_err();
         assert!(e.to_string().contains("timed out"), "{e}");
-        assert!(t.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

@@ -1168,9 +1168,7 @@ mod tests {
             stop.cancel();
             ev
         };
-        let started = Instant::now();
         let (out, _kept) = tokio::join!(call, parked);
-        assert!(started.elapsed() < Duration::from_secs(10), "no wait for the 60 s limit");
         assert!(out.text.contains("pty unavailable"), "{}", out.text);
     }
 
@@ -1265,9 +1263,13 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_writing_descendant_does_not_hold_a_background_run_open() {
-        let t = Instant::now();
+        let pidfile = std::env::temp_dir().join(format!("mu-writing-desc-{}", uuid::Uuid::new_v4()));
+        // Held open, the run would end only at its 30 s timeout, not with `exit 0`.
         let r = run_background(
-            "(while :; do echo tick; sleep 0.02; done) & echo leader-done".into(),
+            format!(
+                "/bin/sh -c 'echo $$ > {f}; while :; do echo tick; sleep 0.02; done' & while [ ! -s {f} ]; do sleep 0.02; done; echo leader-done",
+                f = pidfile.display()
+            ),
             std::env::temp_dir(),
             std::env::vars().collect(),
             Some(30.0),
@@ -1277,9 +1279,10 @@ mod tests {
             pgid(),
         )
         .await;
-        assert!(t.elapsed() < Duration::from_secs(5), "held open for {:?}", t.elapsed());
         assert!(r.ok && r.note == "exit 0", "{} / {}", r.note, r.text);
         assert!(r.text.contains("leader-done"), "{}", r.text);
+        mu_testutil::wait_gone(mu_testutil::pid_in(&pidfile).await).await;
+        let _ = std::fs::remove_file(&pidfile);
     }
 
     #[test]
@@ -1304,14 +1307,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_background_run_stops_reading_a_descendant_that_has_gone_quiet() {
-        let t = Instant::now();
         let wrote = std::env::temp_dir().join(format!("mu-quiet-desc-{}", uuid::Uuid::new_v4()));
+        // The quiet descendant records its pid, then sleeps effectively for ever. Uncapped, it
+        // would hold the pipe until the 60 s timeout, which is not `exit 0`.
         let r = run_background(
             // Ignore TERM before forking: the leader's exit sends TERM at once, and a subshell
             // that has not yet run its own `trap` would die before it wrote anything. The leader
             // exits only after the subshell has written.
             format!(
-                "trap '' TERM; (echo once; touch {w}; sleep 30) & while [ ! -f {w} ]; do sleep 0.02; done; echo leader-done",
+                "trap '' TERM; (echo once; /bin/sh -c 'echo $$ > {w}; exec /bin/sleep 100000') & while [ ! -s {w} ]; do sleep 0.02; done; echo leader-done",
                 w = wrote.display()
             ),
             std::env::temp_dir(),
@@ -1323,10 +1327,10 @@ mod tests {
             pgid(),
         )
         .await;
+        assert!(r.ok && r.note == "exit 0", "{} / {}", r.note, r.text);
+        assert!(r.text.contains("leader-done") && r.text.contains("once"), "{}", r.text);
+        mu_testutil::wait_gone(mu_testutil::pid_in(&wrote).await).await;
         let _ = std::fs::remove_file(&wrote);
-        // Uncapped, the quiet descendant would hold the pipe for its whole 30 s.
-        assert!(t.elapsed() < Duration::from_secs(20), "drain took {:?}", t.elapsed());
-        assert!(r.ok && r.text.contains("leader-done") && r.text.contains("once"), "{}", r.text);
     }
 
     #[test]
@@ -1353,29 +1357,38 @@ mod tests {
                     }
                 }
             });
-            let cmd = json!({
-                "command": "trap '' TERM; (trap '' TERM; while :; do echo tick; sleep 0.01; done) & echo leader-done",
-                "pty": true,
-                "timeout": 30
-            });
+            // A writing descendant that records its pid; held open, the run would end only at its
+            // 30 s timeout, which is an error.
+            let cmd = |file: &Path| {
+                json!({
+                    "command": format!(
+                        "trap '' TERM; /bin/sh -c 'trap \"\" TERM; echo $$ > {f}; while :; do echo tick; sleep 0.01; done' & while [ ! -s {f} ]; do sleep 0.02; done; echo leader-done",
+                        f = file.display()
+                    ),
+                    "pty": true,
+                    "timeout": 30
+                })
+            };
             let ctx =
                 ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
-            let t = Instant::now();
-            let out = tools.call("bash", &cmd, &ctx).await;
-            assert!(t.elapsed() < Duration::from_secs(5), "held open for {:?}", t.elapsed());
+            let first = std::env::temp_dir().join(format!("mu-pty-desc-{}", uuid::Uuid::new_v4()));
+            let out = tools.call("bash", &cmd(&first), &ctx).await;
             assert!(!out.is_error, "{}", out.text.chars().take(200).collect::<String>());
             assert!(out.text.contains("leader-done"), "{}", out.text.chars().take(200).collect::<String>());
+            mu_testutil::wait_gone(mu_testutil::pid_in(&first).await).await;
 
+            let second = std::env::temp_dir().join(format!("mu-pty-desc-{}", uuid::Uuid::new_v4()));
             let cancel = CancellationToken::new();
             let ctx = ToolCtx { cancel: cancel.clone(), ..ctx };
             let canceller = async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                mu_testutil::pid_in(&second).await;
                 cancel.cancel();
             };
-            let t = Instant::now();
-            let (out, ()) = tokio::join!(tools.call("bash", &cmd, &ctx), canceller);
-            assert!(t.elapsed() < Duration::from_secs(5), "cancel took {:?}", t.elapsed());
+            let args = cmd(&second);
+            let (out, ()) = tokio::join!(tools.call("bash", &args, &ctx), canceller);
             drop(out);
+            mu_testutil::wait_gone(mu_testutil::pid_in(&second).await).await;
+            let _ = (std::fs::remove_file(&first), std::fs::remove_file(&second));
         }));
     }
 
@@ -1538,13 +1551,12 @@ mod tests {
             });
             let ctx =
                 ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
-            let t = std::time::Instant::now();
+            // Blocked on the queued input, the command would end only at its 20 s timeout, an error.
             let out =
                 tools.call("bash", &json!({"command":"sleep 0.3; echo done","pty":true,"timeout":20}), &ctx).await;
             // The echoed keystrokes flood the output, so "done" may be elided: what matters is that
             // the command finished normally while 4 MB of input was still queued.
             assert!(!out.is_error, "{}", out.text.chars().take(200).collect::<String>());
-            assert!(t.elapsed() < std::time::Duration::from_secs(10));
         }));
     }
 
@@ -1586,7 +1598,6 @@ mod tests {
         }
         let c = ctx();
         let cancel = c.cancel.clone();
-        let t = std::time::Instant::now();
         let pid = std::cell::Cell::new(0);
         let abort = async {
             pid.set(mu_testutil::pid_in(&file).await);
@@ -1594,7 +1605,6 @@ mod tests {
         };
         let cmd = json!({"command": sleep});
         let (out, ()) = tokio::join!(tools.call("bash", &cmd, &c), abort);
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "abort took {:?}", t.elapsed());
         let Some(ToolMeta::Bash(m)) = &out.meta else { panic!("no meta: {:?}", out.text) };
         assert!(m.cancelled, "{}", out.text);
         mu_testutil::wait_gone(pid.get()).await;
