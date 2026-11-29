@@ -23,7 +23,7 @@ use mu_front::select::{Mode, Row};
 type Queue = Option<(usize, usize)>;
 
 /// The dock above the composer for the session's dialogs; `None` when none is shown.
-pub fn dock(c: &ViewCtx, d: &Dialogs<Dock>) -> Option<AnyElement> {
+pub fn dock(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap) -> Option<AnyElement> {
     let shown = d.shown.as_ref()?;
     let queue = dock::place(d);
     let body = match shown {
@@ -33,8 +33,19 @@ pub fn dock(c: &ViewCtx, d: &Dialogs<Dock>) -> Option<AnyElement> {
         Dock::Secret(s) => secret(c, s, queue),
         Dock::Connection(s) => connection(c, s),
     };
+    // A request's keys, under its body (gui-wireframes 3a); a connection's are its buttons.
+    let keys = match shown {
+        Dock::Connection(_) => None,
+        _ => hint_line(c.t, &hints(d, km)),
+    };
     // The border is always drawn so focus never shifts the layout.
-    Some(dock_frame(c.t, c.focused && !dock::typing(shown)).child(body).into_any_element())
+    Some(dock_frame(c.t, c.focused && !dock::typing(shown)).child(body).children(keys).into_any_element())
+}
+
+/// The keys a request takes, as one line of small print: `y yes · n no · Esc cancel`.
+fn hint_line(t: &Theme, hints: &[(String, String)]) -> Option<Div> {
+    let line = hints.iter().map(|(key, what)| format!("{key} {what}")).collect::<Vec<_>>().join("  ·  ");
+    (!line.is_empty()).then(|| small(t).child(line))
 }
 
 /// The key hints of the shown request, for the key layer's footer: `(key glyph, what it does)`.
@@ -48,8 +59,8 @@ pub fn composer_has_keys(c: &ViewCtx, d: &Dialogs<Dock>) -> bool {
 }
 
 /// The dock in a floating panel (wireframe 3d): the session's transcript above it, the request docked at its bottom.
-pub fn in_panel(c: &ViewCtx, d: &Dialogs<Dock>, transcript: impl IntoElement) -> Option<AnyElement> {
-    let dock = dock(c, d)?;
+pub fn in_panel(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, transcript: impl IntoElement) -> Option<AnyElement> {
+    let dock = dock(c, d, km)?;
     Some(
         popover(c.t)
             .w(px(metrics::PALETTE_W))

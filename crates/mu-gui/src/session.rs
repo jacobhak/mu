@@ -796,7 +796,7 @@ impl Render for SessionView {
         // The composer floats over the bottom of the body. An invisible copy holds its height in the flow (a hidden
         // element is laid out but not painted, so the field's input is registered once, by the visible copy): the
         // transcript and the dock keep clear of it, in the same frame.
-        let dock: Option<AnyElement> = request::dock(&c, &self.dialogs);
+        let dock: Option<AnyElement> = request::dock(&c, &self.dialogs, &self.km);
         let floating = render_composer(&c, self.composer.read(cx), &self.agent);
         let body = div()
             .relative()
