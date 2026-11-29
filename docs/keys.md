@@ -20,7 +20,8 @@ Modifiers and one key joined by `+`, case-insensitive: `ctrl+t`, `alt+enter`, `c
 
 - Modifiers: `ctrl`, `alt` (also `meta`, `opt`), `shift`, `super` (also `cmd`, `win`).
 - Keys: a single character, or `enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `space`, `plus`, `f1` to `f24`.
-- A shifted character is the character: write `K`, not `shift+k`; `ctrl+T` is `ctrl+t`. `shift+tab` is the back-tab key.
+- A shifted character is the character: write `K`, not `shift+k`; `ctrl+T` is `ctrl+t`. `shift+tab` is the back-tab key. A symbol with `ctrl`, `alt` or `super` held keeps its `shift`: `ctrl+shift+1` is not `ctrl+1`.
+- A sequence is chords pressed one after the other, written with spaces: `ctrl+x o`, `ctrl+x t 2`. The desktop app reads them; the terminal reads single chords only and ignores a sequence. A warning at start-up names a sequence that is another binding's beginning (pressing the shorter one would act first).
 - Terminals cannot tell some chords apart: `ctrl+i` is Tab, `ctrl+m` is Enter, `ctrl+[` is Esc, and without the kitty keyboard protocol `shift+enter` and `ctrl+enter` arrive as plain Enter. Bind what your terminal sends.
 
 The defaults below are what mu does without any `[keys]` section.
@@ -145,6 +146,54 @@ Counts (`3j`, `3[`) are typed digits, not binds.
 | `unit_start`, `unit_end` | `0`, `^`, `ctrl+a` / `$`, `ctrl+e` | First or last word of the unit. |
 | `block_prev`, `block_next` | `{` / `}` | Previous or next block. |
 | `prev_reply`, `next_reply` | `[`, `shift+tab`, `ctrl+alt+[` / `]`, `tab`, `ctrl+alt+]` | Older or newer reply (`ctrl+alt` is how some terminals report AltGr). |
+
+The desktop app's transcript cursor reads these too (the terminal's reply picker ignores them):
+
+| Action | Default | |
+|---|---|---|
+| `fold` | `z` | Fold or unfold the block under the cursor (not `tab`, which moves to the next reply). |
+| `copy` | `y` | Copy the selection, or the block under the cursor when there is none. |
+| `copy_block` | `Y` | Copy the whole block under the cursor. |
+| `open_in_tile` | `o` | Open the block under the cursor in a tile of its own. |
+
+## window (the desktop app's tabs, tiles, bars and palettes)
+
+The terminal never reads these. The frequent actions sit on the platform's modifier (`cmd` on macOS, `ctrl+shift` on Linux; both are listed, and a keyboard only sends its own). The rest follow the leader key `ctrl+x`, as in Emacs.
+
+| Action | Default | |
+|---|---|---|
+| `agent_palette` | `cmd+p`, `ctrl+shift+p`, `ctrl+x b` | The palette narrowed to agents and sessions. |
+| `full_palette` | `cmd+k`, `ctrl+shift+k`, `alt+x` | The palette over actions, slash commands, agents, layouts and views. |
+| `next_request` | `ctrl+x a` | Jump to the oldest request waiting on you. |
+| `new_tab`, `close_tab` | `cmd+t`, `ctrl+shift+t`, `ctrl+x t 2` / `ctrl+x t 0` | |
+| `next_tab`, `prev_tab` | `cmd+shift+]`, `ctrl+pagedown`, `ctrl+x t o` / `cmd+shift+[`, `ctrl+pageup`, `ctrl+x t O` | |
+| `rename_tab` | `ctrl+x t r` | |
+| `tab_1`, `tab_2`, `tab_3`, `tab_4`, `tab_5`, `tab_6`, `tab_7`, `tab_8`, `tab_9` | `cmd+N`, `ctrl+shift+N`, `ctrl+x t N` | Go to tab N (`tab_2` has no `ctrl+x t 2`: that opens a tab). |
+| `split` | `cmd+\`, `ctrl+x enter` | Split the tile in the spiral order. |
+| `split_right`, `split_down` | `cmd+shift+\`, `ctrl+x 3` / `cmd+shift+-`, `ctrl+x 2` | |
+| `close_tile` | `cmd+w`, `ctrl+shift+w`, `ctrl+x 0` | |
+| `focus_next`, `focus_prev` | `ctrl+x o` / `ctrl+x O` | The next or previous tile, wrapping. |
+| `focus_left`, `focus_down` | `cmd+alt+left`, `ctrl+shift+h`, `ctrl+x left` / `cmd+alt+down`, `ctrl+shift+j`, `ctrl+x down` | |
+| `focus_up`, `focus_right` | `cmd+alt+up`, `ctrl+shift+up`, `ctrl+x up` / `cmd+alt+right`, `ctrl+shift+l`, `ctrl+x right` | `ctrl+shift+k` is the full palette. |
+| `swap_left`, `swap_down`, `swap_up`, `swap_right` | `ctrl+x shift+left`, `ctrl+x shift+down`, `ctrl+x shift+up`, `ctrl+x shift+right` | Swap the tile with its neighbour. |
+| `taller`, `shorter` | `ctrl+x ^` / `ctrl+x -` | |
+| `narrower`, `wider` | `ctrl+x {` / `ctrl+x }` | |
+| `zoom` | `ctrl+x 1` | Zoom the tile, or zoom back. |
+| `toggle_left_bar`, `toggle_right_bar` | `cmd+b`, `ctrl+shift+b`, `ctrl+x [` / `ctrl+x ]` | |
+| `open_view` | `ctrl+x v` | Open a view (agent list, review, jobs, plan, files) in the tile. |
+| `pin_view` | `ctrl+x p` | Pin the view to its session, or unpin it. |
+| `save_layout`, `switch_layout` | `ctrl+x r w` / `ctrl+x r j` | |
+| `quit` | `cmd+q`, `ctrl+x ctrl+c` | End the app, after the alert when agents are busy. |
+
+## palette (the desktop app's palette, once open)
+
+Choosing a row goes through `select`; these are the palette's own.
+
+| Action | Default | |
+|---|---|---|
+| `cancel` | `esc`, `ctrl+g` | Close the palette. |
+| `run` | `enter` | Run the highlighted row. |
+| `next`, `prev` | `down`, `ctrl+n` / `up`, `ctrl+p` | |
 
 ## select (pickers, the ask dialog, overlays)
 

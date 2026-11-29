@@ -23,8 +23,8 @@ fn the_default_table() {
     let km = Keymap::defaults();
     let mut out = String::new();
     for b in all() {
-        let chords: Vec<String> = km.chords(b).iter().map(Chord::label).collect();
-        out.push_str(&format!("{}.{}: {}\n", b.ctx, b.name, chords.join(", ")));
+        let keys: Vec<String> = km.seqs(b).iter().map(Seq::label).collect();
+        out.push_str(&format!("{}.{}: {}\n", b.ctx, b.name, keys.join(", ")));
     }
     golden::check("keys-defaults.txt", &out);
 }
@@ -33,10 +33,13 @@ fn the_default_table() {
 fn every_default_chord_matches_its_key() {
     let km = Keymap::defaults();
     for b in all() {
-        let chords = km.chords(b);
-        assert_eq!(chords.len(), b.keys.len(), "{}.{}: every default parses", b.ctx, b.name);
-        for c in chords {
-            assert!(km.hit(b, &c.key()), "{}.{} misses {}", b.ctx, b.name, c.label());
+        let seqs = km.seqs(b);
+        assert_eq!(seqs.len(), b.keys.len(), "{}.{}: every default parses", b.ctx, b.name);
+        for s in seqs {
+            match s.single() {
+                Some(c) => assert!(km.hit(b, &c.key()), "{}.{} misses {}", b.ctx, b.name, c.label()),
+                None => assert!(!km.hit(b, &s.chords()[0].key()), "{}.{}: {} is not one key", b.ctx, b.name, s.label()),
+            }
         }
     }
 }

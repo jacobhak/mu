@@ -237,6 +237,13 @@ Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/re
    - New contexts `window` and `palette` in new files `keymap/window.rs` and `keymap/palette.rs`, with the actions and defaults of wireframes §6b. Linux defaults use Ctrl+Shift. Change "focus up" on Linux from Ctrl+Shift+K to Ctrl+Shift+Up, to remove the collision with the full palette (`sketch/gui/FINDINGS.md:27`).
    - New `reply` actions: `fold` (`tab`), `copy` (`y`), `copy_block` (`Y`), `open_in_tile` (`o`). Also check them for conflicts.
    - `docs/keys.md` lists every new bind; its include test enforces this.
+   - **As built:**
+     - Sequences are chords separated by spaces (`ctrl+x o`), in the chord syntax the config already has (the plan's dash form would not parse next to `ctrl+t`).
+     - `Keymap::chords` returns the single chords only, `seqs` every binding, and `label` the first one as written. `Keymap::build` also warns when a sequence begins with another binding in its group.
+     - The reply picker's `g g` stays two presses of `goto_prefix`, which the app can read the same way. Making `top` a `g g` sequence would leave the terminal, which reads single chords, without it.
+     - `fold` is `z`, not `tab`: `tab` is the reply picker's `next_reply`, and the app's cursor reads the same context. Plan step 3.8 and the Phase 3 manual check say `z`.
+     - A symbol with Ctrl, Alt or Super held keeps its Shift (`ctrl+shift+1`, `cmd+shift+]`); labels show a capital with a modifier as `Ctrl+Shift+H`.
+     - `window` has the actions of wireframes §6b with both platforms' defaults listed, plus `quit` (`cmd+q`, `ctrl+x ctrl+c`). A test pins that no window default is a composer key and that window, palette and reply defaults do not clash.
 4. **GPUI key bridge** in `crates/mu-gui/src/keys.rs`:
    - turn GPUI `Keystroke` into mu-front `Key`;
    - at start-up, turn every `Bind` (with `[keys.<ctx>]` overrides from `Keymap::build(&cfg.keys)`) into `gpui::KeyBinding`s, with the context names `app`, `chat`, `editor`, `jobs`, `reply`, `review`, `select`, `window`, `palette`;
@@ -435,7 +442,7 @@ All commands run from `/Users/jacobhakansson/code/private/mu-gui-design`.
   2. Send "run `ls` with bash, then ask me a yes/no question". The bash card streams, an approval dock appears, and answering it prints `answered on <host>` in the app.
   3. `mu --attach` in a terminal shows the same session and the Answered line.
   4. Resizing the window reflows prose.
-  5. Ctrl+O refolds every card, and Tab on the cursor folds one.
+  5. Ctrl+O refolds every card, and `z` on the cursor folds one (Tab is the reply picker's "next reply").
   6. Ask for `bash` with `pty: true` running `vim`. The terminal card takes keys, and Esc kills it.
   7. Cmd+Q while a turn runs shows the three-button alert. "Stop Agents and Quit" leaves no `mu agent list` row.
 - **Phase 5** (`tests/agent.rs` new tests): two clients attach, one observing and one controlling. The observer's `Dropped` leaves the request parked. Both see `Answered` after the controller answers. `take` turns the old controller into an observer that is still connected.

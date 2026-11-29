@@ -34,4 +34,13 @@ binds! {
     /// Ctrl+Alt is how some terminals report AltGr, which types `[` and `]` on many layouts.
     REPLY_PREV_REPLY = "reply", "prev_reply", ["[", "shift+tab", "ctrl+alt+["];
     REPLY_NEXT_REPLY = "reply", "next_reply", ["]", "tab", "ctrl+alt+]"];
+    /// The desktop app's transcript cursor: fold or unfold the block under it. Not `tab`: that moves
+    /// to the next reply here.
+    REPLY_FOLD = "reply", "fold", ["z"];
+    /// Copy the selection, or the block under the cursor when nothing is selected.
+    REPLY_COPY = "reply", "copy", ["y"];
+    /// Copy the whole block under the cursor.
+    REPLY_COPY_BLOCK = "reply", "copy_block", ["Y"];
+    /// Open the block under the cursor in a tile of its own.
+    REPLY_OPEN_IN_TILE = "reply", "open_in_tile", ["o"];
 }

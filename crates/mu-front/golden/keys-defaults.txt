@@ -74,6 +74,10 @@ jobs_input.clear: Ctrl+U
 jobs_input.delete_word_back: Ctrl+W
 jobs_confirm.confirm: y
 wizard.cancel: Esc
+palette.cancel: Esc, Ctrl+G
+palette.run: Enter
+palette.next: Down, Ctrl+N
+palette.prev: Up, Ctrl+P
 reply.cancel: Esc, Ctrl+G
 reply.close: q
 reply.up: Up, k, Ctrl+P
@@ -104,6 +108,10 @@ reply.clear: c
 reply.quote: Enter
 reply.prev_reply: [, Shift+Tab, Ctrl+Alt+[
 reply.next_reply: ], Tab, Ctrl+Alt+]
+reply.fold: z
+reply.copy: y
+reply.copy_block: Y
+reply.open_in_tile: o
 review.cancel: Esc, Ctrl+C
 review.feedback_back: Esc
 review.copy: c
@@ -140,3 +148,46 @@ select.context_up: PageUp
 select.context_down: PageDown
 overlay.approval_pattern: e
 overlay.memory_revert: r
+window.agent_palette: Super+p, Ctrl+Shift+P, Ctrl+X b
+window.full_palette: Super+k, Ctrl+Shift+K, Alt+x
+window.next_request: Ctrl+X a
+window.new_tab: Super+t, Ctrl+Shift+T, Ctrl+X t 2
+window.close_tab: Ctrl+X t 0
+window.next_tab: Shift+Super+], Ctrl+PageDown, Ctrl+X t o
+window.prev_tab: Shift+Super+[, Ctrl+PageUp, Ctrl+X t O
+window.rename_tab: Ctrl+X t r
+window.tab_1: Super+1, Ctrl+Shift+1, Ctrl+X t 1
+window.tab_2: Super+2, Ctrl+Shift+2
+window.tab_3: Super+3, Ctrl+Shift+3, Ctrl+X t 3
+window.tab_4: Super+4, Ctrl+Shift+4, Ctrl+X t 4
+window.tab_5: Super+5, Ctrl+Shift+5, Ctrl+X t 5
+window.tab_6: Super+6, Ctrl+Shift+6, Ctrl+X t 6
+window.tab_7: Super+7, Ctrl+Shift+7, Ctrl+X t 7
+window.tab_8: Super+8, Ctrl+Shift+8, Ctrl+X t 8
+window.tab_9: Super+9, Ctrl+Shift+9, Ctrl+X t 9
+window.split: Super+\, Ctrl+X Enter
+window.split_right: Shift+Super+\, Ctrl+X 3
+window.split_down: Shift+Super+-, Ctrl+X 2
+window.close_tile: Super+w, Ctrl+Shift+W, Ctrl+X 0
+window.focus_next: Ctrl+X o
+window.focus_prev: Ctrl+X O
+window.focus_left: Alt+Super+Left, Ctrl+Shift+H, Ctrl+X Left
+window.focus_down: Alt+Super+Down, Ctrl+Shift+J, Ctrl+X Down
+window.focus_up: Alt+Super+Up, Ctrl+Shift+Up, Ctrl+X Up
+window.focus_right: Alt+Super+Right, Ctrl+Shift+L, Ctrl+X Right
+window.swap_left: Ctrl+X Shift+Left
+window.swap_down: Ctrl+X Shift+Down
+window.swap_up: Ctrl+X Shift+Up
+window.swap_right: Ctrl+X Shift+Right
+window.taller: Ctrl+X ^
+window.shorter: Ctrl+X -
+window.narrower: Ctrl+X {
+window.wider: Ctrl+X }
+window.zoom: Ctrl+X 1
+window.toggle_left_bar: Super+b, Ctrl+Shift+B, Ctrl+X [
+window.toggle_right_bar: Ctrl+X ]
+window.open_view: Ctrl+X v
+window.pin_view: Ctrl+X p
+window.save_layout: Ctrl+X r w
+window.switch_layout: Ctrl+X r j
+window.quit: Super+q, Ctrl+X Ctrl+C

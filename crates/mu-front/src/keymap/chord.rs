@@ -18,7 +18,11 @@ impl Chord {
         let code = match code {
             KeyCode::Char(c) => {
                 let shifted = mods.contains(Mods::SHIFT);
-                mods.remove(Mods::SHIFT);
+                // A symbol with Ctrl, Alt or Super held keeps its Shift: `ctrl+shift+1` is not `ctrl+1`.
+                let keep = shifted && !c.is_alphabetic() && mods.intersects(Mods::CTRL | Mods::ALT | Mods::SUPER);
+                if !keep {
+                    mods.remove(Mods::SHIFT);
+                }
                 let mut up = c.to_uppercase();
                 match (shifted, up.next(), up.next()) {
                     (true, Some(u), None) => KeyCode::Char(u),
@@ -104,7 +108,8 @@ impl Chord {
                 let mut cs = key.chars();
                 match (cs.next(), cs.next()) {
                     (Some(c), None) => {
-                        if mods.contains(Mods::SHIFT) && !c.is_alphabetic() {
+                        let held_other = mods.intersects(Mods::CTRL | Mods::ALT | Mods::SUPER);
+                        if mods.contains(Mods::SHIFT) && !c.is_alphabetic() && !held_other {
                             return Err(format!("`{s}`: write the shifted character itself, not shift+{c}"));
                         }
                         // `ctrl+T` names the key T, not a shifted one; only a bare `K` is shifted.
@@ -131,6 +136,15 @@ impl Chord {
                 out.push_str(n);
                 out.push('+');
             }
+        }
+        // A capital with a modifier held is a shifted key: `Ctrl+Shift+H`, not `Ctrl+H`.
+        let held = self.mods.intersects(Mods::CTRL | Mods::ALT | Mods::SUPER);
+        if let KeyCode::Char(c) = self.code
+            && held
+            && c.is_uppercase()
+            && !mods.contains(Mods::SHIFT)
+        {
+            out.push_str("Shift+");
         }
         let key = match self.code {
             KeyCode::Char(' ') => "Space".to_string(),
@@ -187,6 +201,28 @@ mod tests {
         assert_eq!(Chord::parse("K").unwrap(), ev(KeyCode::Char('k'), Mods::SHIFT));
         assert_eq!(Chord::parse("K").unwrap(), ev(KeyCode::Char('K'), Mods::NONE));
         assert!(Chord::parse("shift+1").is_err());
+    }
+
+    #[test]
+    fn a_symbol_keeps_its_shift_only_when_another_modifier_is_held() {
+        let ctrl_shift_1 = Chord::parse("ctrl+shift+1").unwrap();
+        assert_ne!(ctrl_shift_1, Chord::parse("ctrl+1").unwrap());
+        assert_eq!(ctrl_shift_1, ev(KeyCode::Char('1'), Mods::CTRL | Mods::SHIFT));
+        assert_eq!(ctrl_shift_1.label(), "Ctrl+Shift+1");
+        assert_eq!(Chord::parse("cmd+shift+]").unwrap().label(), "Shift+Super+]");
+        assert_eq!(
+            ev(KeyCode::Char('?'), Mods::SHIFT),
+            ev(KeyCode::Char('?'), Mods::NONE),
+            "a bare symbol is the symbol"
+        );
+        assert!(Chord::parse("shift+1").is_err());
+    }
+
+    #[test]
+    fn a_shifted_letter_with_a_modifier_reads_as_shifted() {
+        assert_eq!(Chord::parse("ctrl+shift+h").unwrap().label(), "Ctrl+Shift+H");
+        assert_eq!(Chord::parse("ctrl+h").unwrap().label(), "Ctrl+H");
+        assert_ne!(Chord::parse("ctrl+shift+h").unwrap(), Chord::parse("ctrl+h").unwrap());
     }
 
     #[test]

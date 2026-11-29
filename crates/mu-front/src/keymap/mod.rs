@@ -37,37 +37,54 @@ mod chord;
 mod editor;
 mod jobs;
 mod misc;
+mod palette;
 mod reply;
 mod review;
 mod select;
+mod seq;
+mod window;
 
 pub use chord::Chord;
+pub use seq::Seq;
 
 pub use app::*;
 pub use chat::*;
 pub use editor::*;
 pub use jobs::*;
 pub use misc::*;
+pub use palette::*;
 pub use reply::*;
 pub use review::*;
 pub use select::*;
+pub use window::*;
 
 /// Every declared bind, in declaration order.
 pub fn all() -> impl Iterator<Item = &'static Bind> {
-    [app::ALL, chat::ALL, editor::ALL, jobs::ALL, misc::ALL, reply::ALL, review::ALL, select::ALL]
-        .into_iter()
-        .flat_map(|l| l.iter().copied())
+    [
+        app::ALL,
+        chat::ALL,
+        editor::ALL,
+        jobs::ALL,
+        misc::ALL,
+        palette::ALL,
+        reply::ALL,
+        review::ALL,
+        select::ALL,
+        window::ALL,
+    ]
+    .into_iter()
+    .flat_map(|l| l.iter().copied())
 }
 
-/// Resolved chords per (context, action).
+/// Resolved key sequences per (context, action).
 #[derive(Clone)]
 pub struct Keymap {
-    map: HashMap<(&'static str, &'static str), Vec<Chord>>,
+    map: HashMap<(&'static str, &'static str), Vec<Seq>>,
 }
 
 impl Keymap {
     pub fn defaults() -> Self {
-        Self { map: all().map(|b| ((b.ctx, b.name), default_chords(b))).collect() }
+        Self { map: all().map(|b| ((b.ctx, b.name), default_seqs(b))).collect() }
     }
 
     /// The configured bindings, and warnings (an unknown action, a chord that does not parse, two
@@ -76,23 +93,26 @@ impl Keymap {
         build(cfg)
     }
 
-    /// The chords now bound, for hints.
+    /// The single chords now bound, for hints and for a UI that reads one key at a time. A sequence
+    /// is not one: see `seqs`.
     pub fn chords(&self, b: &Bind) -> Vec<Chord> {
-        self.map.get(&(b.ctx, b.name)).cloned().unwrap_or_else(|| default_chords(b))
+        self.seqs(b).iter().filter_map(Seq::single).collect()
     }
 
-    /// The first chord as shown to the user (`Ctrl+T`), or `unbound`.
+    /// Every sequence now bound, single chords included, for a UI that reads sequences.
+    pub fn seqs(&self, b: &Bind) -> Vec<Seq> {
+        self.map.get(&(b.ctx, b.name)).cloned().unwrap_or_else(|| default_seqs(b))
+    }
+
+    /// The first binding as shown to the user (`Ctrl+T`, `Ctrl+X O`), or `unbound`.
     pub fn label(&self, b: &Bind) -> String {
-        self.chords(b).first().map_or_else(|| "unbound".to_string(), Chord::label)
+        self.seqs(b).first().map_or_else(|| "unbound".to_string(), Seq::label)
     }
 
-    /// Whether `k` is one of the action's chords.
+    /// Whether `k` is one of the action's single chords. A sequence is never a hit of one key.
     pub fn hit(&self, b: &Bind, k: &Key) -> bool {
         let c = Chord::of_key(k);
-        match self.map.get(&(b.ctx, b.name)) {
-            Some(v) => v.contains(&c),
-            None => default_chords(b).contains(&c),
-        }
+        self.seqs(b).iter().any(|s| s.single() == Some(c))
     }
 
     /// The defaults with these replaced; each entry is `(context, action, chords)`. For tests: it
@@ -111,8 +131,8 @@ impl Keymap {
     }
 }
 
-fn default_chords(b: &Bind) -> Vec<Chord> {
-    b.keys.iter().filter_map(|s| Chord::parse(s).ok()).collect()
+fn default_seqs(b: &Bind) -> Vec<Seq> {
+    b.keys.iter().filter_map(|s| Seq::parse(s).ok()).collect()
 }
 
 fn build(cfg: &MuKeys) -> (Keymap, Vec<String>) {
@@ -131,7 +151,7 @@ fn build(cfg: &MuKeys) -> (Keymap, Vec<String>) {
                 if s.eq_ignore_ascii_case("none") {
                     continue;
                 }
-                match Chord::parse(s) {
+                match Seq::parse(s) {
                     Ok(c) => chords.push(c),
                     Err(e) => {
                         warnings.push(format!("config.toml: [keys.{ctx}] {name}: {e}; keeping the default"));
@@ -157,19 +177,41 @@ fn group(ctx: &str) -> &str {
     }
 }
 
-/// Binds that now share a chord with another in their group, where the user moved at least one.
+/// Binds that now share a key or a sequence with another in their group, or whose sequence begins
+/// with another's (pressing the shorter one would act before the longer could finish), where the user
+/// moved at least one.
 fn conflicts(km: &Keymap, overridden: &[&'static Bind]) -> Vec<String> {
-    let mut by_chord: BTreeMap<(String, String), Vec<&'static Bind>> = BTreeMap::new();
+    let moved = |b: &'static Bind| overridden.iter().any(|o| std::ptr::eq(*o, b));
+    let mut by_seq: BTreeMap<(String, String), Vec<&'static Bind>> = BTreeMap::new();
+    let mut in_group: BTreeMap<String, Vec<(Seq, &'static Bind)>> = BTreeMap::new();
     for b in all() {
-        for c in km.chords(b) {
-            by_chord.entry((group(b.ctx).to_string(), c.label())).or_default().push(b);
+        for s in km.seqs(b) {
+            by_seq.entry((group(b.ctx).to_string(), s.label())).or_default().push(b);
+            in_group.entry(group(b.ctx).to_string()).or_default().push((s, b));
         }
     }
     let mut out = Vec::new();
-    for ((_, chord), binds) in by_chord {
-        if binds.len() > 1 && binds.iter().any(|b| overridden.iter().any(|o| std::ptr::eq(*o, *b))) {
+    for ((_, seq), binds) in by_seq {
+        if binds.len() > 1 && binds.iter().any(|b| moved(b)) {
             let names: Vec<String> = binds.iter().map(|b| format!("{}.{}", b.ctx, b.name)).collect();
-            out.push(format!("config.toml: [keys] {chord} is bound to {}; the first one wins", names.join(", ")));
+            out.push(format!("config.toml: [keys] {seq} is bound to {}; the first one wins", names.join(", ")));
+        }
+    }
+    for binds in in_group.values() {
+        for (short, a) in binds {
+            for (long, b) in binds {
+                if short != long && long.starts_with(short) && (moved(a) || moved(b)) {
+                    out.push(format!(
+                        "config.toml: [keys] {} ({}.{}) is also the start of {} ({}.{}); the shorter one wins",
+                        short.label(),
+                        a.ctx,
+                        a.name,
+                        long.label(),
+                        b.ctx,
+                        b.name
+                    ));
+                }
+            }
         }
     }
     out
@@ -193,7 +235,7 @@ mod tests {
         for b in all() {
             assert!(seen.insert((b.ctx, b.name)), "{}.{} is declared twice", b.ctx, b.name);
             for k in b.keys {
-                Chord::parse(k).unwrap_or_else(|e| panic!("{}.{} default {k:?}: {e}", b.ctx, b.name));
+                Seq::parse(k).unwrap_or_else(|e| panic!("{}.{} default {k:?}: {e}", b.ctx, b.name));
             }
         }
     }
@@ -229,6 +271,50 @@ mod tests {
         assert!(w.iter().any(|w| w.contains("ctrl+bogus") || w.contains("bogus")), "{w:?}");
         assert!(w.iter().any(|w| w.contains("Ctrl+A")), "ctrl+a is the editor's home: {w:?}");
         assert!(km.hit(&REPLY, &ctrl('r')), "a bad chord keeps the default");
+    }
+
+    #[test]
+    fn a_sequence_is_bound_and_labelled_but_no_single_key_hits_it() {
+        let km = Keymap::defaults();
+        let seqs: Vec<String> = km.seqs(&WINDOW_FOCUS_NEXT).iter().map(Seq::label).collect();
+        assert_eq!(seqs, ["Ctrl+X o"]);
+        assert_eq!(km.label(&WINDOW_FOCUS_NEXT), "Ctrl+X o");
+        assert!(km.chords(&WINDOW_FOCUS_NEXT).is_empty() && !km.hit(&WINDOW_FOCUS_NEXT, &ctrl('x')));
+        // A bind with both a chord and a sequence keeps each.
+        assert_eq!(km.seqs(&WINDOW_AGENT_PALETTE).len(), 3);
+        assert_eq!(km.chords(&WINDOW_AGENT_PALETTE).len(), 2);
+        assert!(km.hit(&WINDOW_AGENT_PALETTE, &Key::new(KeyCode::Char('p'), Mods::SUPER)));
+        let km = Keymap::with_overrides(&[("window", "focus_next", &["ctrl+x n", "f6"])]);
+        assert_eq!(km.seqs(&WINDOW_FOCUS_NEXT).len(), 2);
+        assert!(km.hit(&WINDOW_FOCUS_NEXT, &Key::plain(KeyCode::F(6))));
+    }
+
+    #[test]
+    fn a_sequence_that_starts_with_another_binding_is_warned_about() {
+        let mut cfg = MuKeys::default();
+        let t = cfg.0.entry("window".into()).or_default();
+        t.insert("zoom".into(), mu_base::config::KeySpec::One("ctrl+x".into()));
+        let (_, w) = build(&cfg);
+        assert!(w.iter().any(|w| w.contains("Ctrl+X") && w.contains("start of") && w.contains("window.")), "{w:?}");
+        let mut cfg = MuKeys::default();
+        let t = cfg.0.entry("window".into()).or_default();
+        t.insert("zoom".into(), mu_base::config::KeySpec::One("ctrl+x o".into()));
+        let (_, w) = build(&cfg);
+        assert!(w.iter().any(|w| w.contains("Ctrl+X o") && w.contains("window.focus_next")), "{w:?}");
+    }
+
+    #[test]
+    fn the_window_defaults_clash_with_nothing_and_take_no_key_from_the_composer() {
+        let km = Keymap::defaults();
+        let own: Vec<&'static Bind> = all().filter(|b| matches!(b.ctx, "window" | "palette" | "reply")).collect();
+        assert_eq!(conflicts(&km, &own), Vec::<String>::new());
+        let composer: Vec<Chord> = all().filter(|b| group(b.ctx) == "composer").flat_map(|b| km.chords(b)).collect();
+        for b in all().filter(|b| b.ctx == "window") {
+            for s in km.seqs(b) {
+                let first = s.chords()[0];
+                assert!(!composer.contains(&first), "{}.{}: {} is the composer's", b.ctx, b.name, s.label());
+            }
+        }
     }
 
     #[test]
