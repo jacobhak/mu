@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: steps 1 (the bridge) and 2 (busy and unlock, for the app; the TUI part is deferred, see the note under step 2) done. Phase 3 steps 1–9 are done for the single-session app: built, and checked headless (`scripts/gui-checks.sh`, the scenes, the tests). The manual checks on the Mac (Phase 3 "manual" list) are not run yet, and nothing has been seen on a screen. The agent palette waits for Phase 4 step 3. Next: Phase 4.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: steps 1 (the bridge) and 2 (busy and unlock, for the app; the TUI part is deferred, see the note under step 2) done. Phase 3 steps 1–9 are done for the single-session app: built, and checked headless (`scripts/gui-checks.sh`, the scenes, the tests). The manual checks on the Mac (Phase 3 "manual" list) are not run yet, and nothing has been seen on a screen. Phase 4 steps 1–6 are built and wired into the shell (headless checks only; see the notes at the end of Phase 4 for the gaps). Next: Phase 5 (agent side and wire), then Phase 6 onward.
 
 ## Context
 
@@ -350,6 +350,13 @@ Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/re
    - else, on macOS run `open -W -n -t <file>`; on Linux run `xdg-open <file>` and show a dock line "Editing in the default app" with a Done button that completes it.
 
    On exit, call `child::child_done(then, status)` and apply its effects. `ChildThen::Take`/`Attach` open a native session tile through the bridge instead of a child.
+
+**As built (Phase 4)** (`shell.rs` + `shell/`, `layouts.rs`, `palette.rs`, `tile_views.rs`, `child.rs`, `views/{palette,review,document,plan,files,jobs,subagent,output,memory,floating}.rs`; scenes `Shell`, `Palette`, `Views`, `Floating`):
+- Tiles, tabs, bars, focus, dimming and the window actions are in `Shell`; one `SessionView` per session tile; `ViewKind` is the one place that knows tile kinds (`render_tile`). Layouts are `<profile home>/gui/layouts.toml`, saved and switched through the palette.
+- The palette (agent, full, narrowed) filters through mu-front's matcher; its `Outcome`s are run by the shell. Narrowed pickers run: `/resume`, `/plans`, `/rewind`, `/copy`, `/open` (bare). Others say "not in the app yet".
+- Floating request panel: `window/next_request` jumps to the oldest waiting session; the panel closes by itself when the request is answered; `⚑` on tabs. `RunChild` runs through `child.rs` (`$VISUAL`, `$EDITOR` in a terminal tile, the OS default); `Take`/`Attach` open a native tile (only `Attach` has an event path).
+- A fix on the way: `SessionView`'s `Run` listener propagates, so window bindings reach the shell while a session has focus.
+- **Gaps (decisions or data sources missing):** the review view has no branch-diff host call and the files view no outline call, so both show their empty states; the plan view shows only the last parked plan; the memory tile opens the first memory file and does not reload after an external edit; no Cancelled job state; the kill-all alert's wording ("Cancel N running jobs?" / "Cancel Jobs" / "Keep Running") is mine and needs the owner; open-port is localhost only; `o` in the floating panel is not bound (the composer takes the letter), only its button; palette rows are not clickable; the agent palette is not ordered by recent use; closing a tile detaches its agent, so a session in no tab shows no requests (Phase 6's observers fix that); `/resume` skips the live-`-p` check; tests drive the window's `Run` actions directly because GPUI's test dispatch does not resolve the bindings.
 
 ### Phase 5: several connections per agent (agent side and wire, one WIRE bump)
 
