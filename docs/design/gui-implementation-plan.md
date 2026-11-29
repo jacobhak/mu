@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: steps 1 (the bridge) and 2 (busy and unlock, for the app; the TUI part is deferred, see the note under step 2) done. Next: Phase 3 step 3.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–17 done, so Phase 1 is done (step 8: asks and approvals only; see the note under it). Phase 2: steps 2–4 done, step 1 done except the owner's three manual checks on the spike (see `gui-sketch.md`). Phase 3: steps 1 (the bridge) and 2 (busy and unlock, for the app; the TUI part is deferred, see the note under step 2) done. Phase 3 step 3: the launch logic is done (`launch.rs`); opening the first window's tile with it and the agent palette wait for the views (steps 4 and 6 of this phase, Phase 4 step 3). Next: Phase 3 step 4.
 
 ## Context
 
@@ -291,6 +291,7 @@ Docs: step 13 updates `docs/config.md`. Steps 5, 7, 8, 9a and 10 update `docs/re
    - Parse `{"id":ID}` and attach through `Link::new(format!("{mu} attach --stdio {ID}"), None)`.
    - Append the id to `<profile home>/gui/started.json` (`{"ids": [..]}`, written atomically).
    - The agent palette (Cmd+P / Ctrl+Shift+P / `C-x b`) lists `mu agent list --json` rows and attaches to the chosen one in the focused tile.
+   - **As built** (`crates/mu-gui/src/launch.rs`, blocking calls to run off the UI thread): `mu_binary`, `start_dir` (the cwd, or `$HOME` when it is `/`), `start_agent(mu, cwd) -> id`, `list_agents(mu) -> Vec<AgentRow>`, `stop_agent`, `link_to(mu, id)` (quotes the binary's path) and `Started` (`started.json`: `add` and `remove` re-read the file first and write atomically). Tested against a fake `mu` shell script. Not wired into a window yet: there is none to show a tile in until step 4.
 4. **Session tile views.** Port these from the sketch, swapping fake `data.rs` types for mu-front state:
    - `sketch/gui/src/views/session.rs`, `transcript.rs`, `markdown.rs`, `diff.rs`, `reply.rs`, `request.rs`, `composer.rs`, `pty.rs`.
 

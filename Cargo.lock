@@ -6502,6 +6502,7 @@ dependencies = [
  "mu-common",
  "mu-front",
  "mu-testutil",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",

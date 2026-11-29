@@ -1,0 +1,246 @@
+//! Starting, listing and stopping the agents the app attaches to, by running the `mu` binary the way a
+//! shell user would: `mu agent --detach`, `mu agent list --json`, `mu agent stop`. These block until
+//! the command ends (an agent takes a moment to start): run them off the UI thread.
+
+use mu_front::attach::Link;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The `mu` binary: the one next to this executable, else `mu` on `PATH`.
+pub fn mu_binary() -> PathBuf {
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("mu")));
+    beside.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("mu"))
+}
+
+/// Where a new agent works: the app's directory, or `$HOME` when that is the root a Dock launch has.
+pub fn start_dir() -> PathBuf {
+    match std::env::current_dir() {
+        Ok(d) if d != Path::new("/") => d,
+        _ => mu_common::paths::home(),
+    }
+}
+
+fn run(mu: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    let mut command = Command::new(mu);
+    command.args(args).stdin(Stdio::null());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let out = command.output().map_err(|e| format!("cannot run {}: {e}", mu.display()))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        return Err(if err.is_empty() {
+            format!("`mu {}` failed: {}", args.join(" "), out.status)
+        } else {
+            err.into()
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Starts a new detached agent in `cwd` and returns its session id.
+pub fn start_agent(mu: &Path, cwd: &Path) -> Result<String, String> {
+    let out = run(mu, &["agent", "--detach"], Some(cwd))?;
+    #[derive(Deserialize)]
+    struct Printed {
+        id: String,
+    }
+    let line = out.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+    serde_json::from_str::<Printed>(line)
+        .map(|p| p.id)
+        .map_err(|e| format!("`mu agent --detach` did not print an id ({e}): {line}"))
+}
+
+/// A row of `mu agent list --json`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AgentRow {
+    pub id: String,
+    #[serde(default)]
+    pub cwd: String,
+    /// Unix seconds.
+    #[serde(default)]
+    pub started: i64,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The host name of the client attached, if any.
+    #[serde(default)]
+    pub client: Option<String>,
+    /// A request waits for an answer.
+    #[serde(default)]
+    pub waiting: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+pub fn list_agents(mu: &Path) -> Result<Vec<AgentRow>, String> {
+    let out = run(mu, &["agent", "list", "--json"], None)?;
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(|e| format!("an unreadable row of `mu agent list`: {e}")))
+        .collect()
+}
+
+/// Stops the agent `id` (`mu agent stop`).
+pub fn stop_agent(mu: &Path, id: &str) -> Result<(), String> {
+    run(mu, &["agent", "stop", id], None).map(drop)
+}
+
+/// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.
+pub fn link_to(mu: &Path, id: &str) -> Link {
+    Link::new(format!("{} attach --stdio {}", shell_quote(&mu.to_string_lossy()), shell_quote(id)), None)
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:@%".contains(c)) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The agents this app started, so quitting stops them and no other: `<profile home>/gui/started.json`.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Started {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+impl Started {
+    pub fn path() -> PathBuf {
+        mu_common::paths::profile_home().join("gui").join("started.json")
+    }
+
+    /// The file's ids; none when it is missing or unreadable.
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.iter().any(|i| i == id)
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_string(self).unwrap_or_default();
+        mu_common::fs::write_atomic(path, text.as_bytes())
+    }
+
+    /// Records `id` in the file at `path`, which is read again first: another window may have added to it.
+    pub fn add(path: &Path, id: &str) -> std::io::Result<()> {
+        let mut now = Self::load(path);
+        if !now.contains(id) {
+            now.ids.push(id.to_string());
+        }
+        now.save(path)
+    }
+
+    pub fn remove(path: &Path, id: &str) -> std::io::Result<()> {
+        let mut now = Self::load(path);
+        now.ids.retain(|i| i != id);
+        now.save(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A `mu` that is a shell script: `body` runs with the arguments of the call.
+    fn fake_mu(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("mu");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_started_agent_is_its_printed_id_and_runs_where_asked() {
+        let dir = mu_testutil::tmp();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let mu =
+            fake_mu(dir.path(), "[ \"$1 $2\" = 'agent --detach' ] && pwd > cwd-seen && echo '{\"id\":\"abc123\"}'");
+        assert_eq!(start_agent(&mu, &work), Ok("abc123".to_string()));
+        let seen = std::fs::read_to_string(work.join("cwd-seen")).unwrap();
+        assert_eq!(Path::new(seen.trim()).canonicalize().unwrap(), work.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn a_failed_start_says_why_and_a_stream_without_an_id_is_an_error() {
+        let dir = mu_testutil::tmp();
+        let mu = fake_mu(dir.path(), "echo 'cannot create the session file' >&2; exit 1");
+        assert_eq!(start_agent(&mu, dir.path()), Err("cannot create the session file".to_string()));
+        let mu = fake_mu(dir.path(), "echo not-json");
+        assert!(start_agent(&mu, dir.path()).unwrap_err().contains("did not print an id"));
+        assert!(start_agent(&dir.path().join("missing"), dir.path()).unwrap_err().contains("cannot run"));
+    }
+
+    #[test]
+    fn the_listing_is_a_row_per_line_with_missing_fields_defaulted() {
+        let dir = mu_testutil::tmp();
+        let rows = "{\"id\":\"a1\",\"cwd\":\"/w\",\"started\":5,\"title\":\"t\",\"client\":\"laptop\",\"waiting\":true,\"locked\":false}\n\
+                    {\"id\":\"b2\"}";
+        let mu = fake_mu(dir.path(), &format!("[ \"$2\" = list ] && printf '%s\\n' '{rows}'"));
+        let got = list_agents(&mu).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got[0],
+            AgentRow {
+                id: "a1".into(),
+                cwd: "/w".into(),
+                started: 5,
+                title: Some("t".into()),
+                client: Some("laptop".into()),
+                waiting: true,
+                locked: false,
+            }
+        );
+        assert_eq!((got[1].id.as_str(), got[1].cwd.as_str(), got[1].client.as_ref()), ("b2", "", None));
+    }
+
+    #[test]
+    fn stopping_runs_mu_agent_stop_with_the_id() {
+        let dir = mu_testutil::tmp();
+        let mu = fake_mu(dir.path(), &format!("echo \"$@\" > '{}/args'", dir.path().display()));
+        stop_agent(&mu, "abc").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("args")).unwrap().trim(), "agent stop abc");
+    }
+
+    #[test]
+    fn the_link_quotes_a_binary_path_with_spaces_and_runs_attach_stdio() {
+        let l = link_to(Path::new("/Applications/Mu App/mu"), "abc");
+        assert_eq!(l.command, "'/Applications/Mu App/mu' attach --stdio abc");
+        assert_eq!(link_to(Path::new("mu"), "abc").command, "mu attach --stdio abc");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn started_ids_are_kept_once_re_read_before_each_write_and_removable() {
+        let dir = mu_testutil::tmp();
+        let path = dir.path().join("gui").join("started.json");
+        assert!(Started::load(&path).ids().is_empty(), "a missing file is no ids");
+        Started::add(&path, "a").unwrap();
+        Started::add(&path, "b").unwrap();
+        Started::add(&path, "a").unwrap();
+        assert_eq!(Started::load(&path).ids(), ["a", "b"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ids\":[\"a\",\"b\"]}");
+        Started::remove(&path, "a").unwrap();
+        assert!(!Started::load(&path).contains("a") && Started::load(&path).contains("b"));
+        std::fs::write(&path, "not json").unwrap();
+        assert!(Started::load(&path).ids().is_empty(), "an unreadable file is no ids");
+    }
+
+    #[test]
+    fn a_dock_launch_starts_agents_in_home_not_the_root() {
+        // The test's own directory is not "/", so it is the start directory.
+        assert_eq!(start_dir(), std::env::current_dir().unwrap());
+    }
+}

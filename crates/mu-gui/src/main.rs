@@ -5,6 +5,7 @@
 
 mod bridge;
 mod keys;
+mod launch;
 mod theme;
 
 use gpui::prelude::*;
