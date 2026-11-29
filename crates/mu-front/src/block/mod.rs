@@ -62,6 +62,8 @@ pub enum Key {
     Request(u64),
     /// The compaction in progress.
     Compaction,
+    /// The session's todo list.
+    Todo,
 }
 
 /// A context compaction: running, then what it came to.
@@ -257,6 +259,11 @@ pub enum Block {
         until: Option<Instant>,
     },
     Compaction(Compaction),
+    /// The session's todo list, one entry that is updated in place and never closes. The terminal
+    /// prints the todo tool's card and shows the list above its composer instead.
+    Todo {
+        phases: Vec<Phase>,
+    },
     /// A plan was saved to the store without being approved.
     ParkedPlan {
         id: String,

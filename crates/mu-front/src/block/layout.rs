@@ -55,7 +55,7 @@ impl Block {
             Block::Thinking { md, secs } => thinking(md, *secs, cx),
             Block::Notice { text, tone } => notice(text, *tone),
             Block::Answered { host, answer, .. } => notice(&format!("answered on {host}: {answer}"), NoticeTone::Info),
-            Block::Woken { .. } => Vec::new(),
+            Block::Woken { .. } | Block::Todo { .. } => Vec::new(),
             Block::Retry { attempt, max, reason, delay, .. } => {
                 let text = mu_base::events::retry_notice(*attempt, *max, *delay, reason);
                 notice(&format!("↻ {text}"), NoticeTone::Info)

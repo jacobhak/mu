@@ -166,6 +166,8 @@ pub struct AgentView {
     pub compacting: bool,
     /// The open entry of the compaction in progress.
     compaction: Option<BlockId>,
+    /// The todo list's entry.
+    todo_entry: Option<BlockId>,
     /// A retry wait long enough to count down in the viewport: its end and the attempt that failed.
     pub retry_wait: Option<(Instant, u32, u32)>,
     pub turn_started: Option<Instant>,
@@ -222,6 +224,7 @@ impl AgentView {
             running: false,
             compacting: false,
             compaction: None,
+            todo_entry: None,
             retry_wait: None,
             turn_started: None,
             default_fold: Fold::Folded,
@@ -364,6 +367,22 @@ impl AgentView {
         {
             self.entries.remove(i);
             self.changes.push(Change::Removed(id));
+        }
+    }
+
+    /// The todo entry follows the list: opened with the first non-empty one, updated in place after.
+    fn sync_todo(&mut self) {
+        let block = Block::Todo { phases: self.todo.clone() };
+        match self.todo_entry.and_then(|id| self.index_of(id)) {
+            Some(i) if self.entries[i].block != block => {
+                self.entries[i].block = block;
+                self.touch(i);
+            }
+            Some(_) => {}
+            None if self.todo.is_empty() => {}
+            None => {
+                self.todo_entry = Some(self.next_entry(Some(Key::Todo), State::Open, Fold::Folded, block));
+            }
         }
     }
 
@@ -743,7 +762,10 @@ impl AgentView {
             AgentEvent::Status(s) => self.status = s,
             AgentEvent::ThinkingLevel(t) => self.status.thinking = t.as_str().into(),
             AgentEvent::PermissionMode(m) => self.status.permissions = m,
-            AgentEvent::Todo(v) => self.todo = serde_json::from_value(v).unwrap_or_default(),
+            AgentEvent::Todo(v) => {
+                self.todo = serde_json::from_value(v).unwrap_or_default();
+                self.sync_todo();
+            }
             AgentEvent::TurnEnd { aborted } => {
                 note_mentioned(&mut self.recent_files, &self.reply_text);
                 self.reply_text.clear();
@@ -1340,6 +1362,32 @@ mod tests {
         assert_eq!(v.todo[0].tasks.len(), 1);
         v.on_event(AgentEvent::Todo(json!([])));
         assert!(v.todo.is_empty());
+        assert!(matches!(&v.entries()[0].block, Block::Todo { phases } if phases.is_empty()));
+    }
+
+    #[test]
+    fn the_todo_list_is_one_entry_updated_in_place() {
+        use mu_base::todo::{Status, Task};
+        let mut v = view();
+        v.on_event(AgentEvent::Todo(json!([])));
+        assert!(v.entries().is_empty(), "an empty list opens nothing");
+        let list = |status| {
+            let task = Task { content: "t".into(), status, blocker: None };
+            let phase = Phase { name: "p".into(), tasks: vec![task] };
+            serde_json::to_value(vec![phase]).unwrap()
+        };
+        v.on_event(AgentEvent::Todo(list(Status::Pending)));
+        v.take_changes();
+        v.on_event(AgentEvent::Todo(list(Status::Pending)));
+        assert!(v.take_changes().is_empty(), "the same list changes nothing");
+        v.on_event(AgentEvent::Todo(list(Status::Completed)));
+        assert_eq!(v.entries().len(), 1);
+        assert_eq!(v.entries()[0].state, State::Open);
+        assert_eq!(v.entries()[0].key, Some(Key::Todo));
+        assert_eq!(v.take_changes(), [Change::Changed(BlockId(0))]);
+        assert_eq!(pending(&v), "", "the terminal prints the card and the HUD instead");
+        v.on_event(AgentEvent::Replay(true));
+        assert!(v.entries().is_empty());
     }
 
     #[test]
