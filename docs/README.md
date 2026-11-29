@@ -21,7 +21,8 @@
 - [Web search and fetch](web.md): choosing a search backend; the `fetch` tool
 - [Secrets](secrets.md): what mu redacts before storing or sending text, and what it does not protect against
 - [Tool permissions](permissions.md): modes (`ask`, `edits`, `yolo`), rules, and the approval prompt
+- [Desktop app](desktop-app.md): installing and using `mu-gui`: how it starts and quits agents, tiles and the palette, notifications, setup panels, the Settings window
 - [Config](config.md): `~/.mu/config.toml`
 - [mu documents itself](self-documentation.md): `mu://`, these pages and generated references for the agent to read and search
 
-Design and measurements: [`DESIGN.md`](../DESIGN.md). mu-remote, the in-tree program built on the remote contracts: [`plugins/remote/`](../plugins/remote/README.md). Ghost-text evaluation record: [`ghost-text/`](ghost-text/README.md). Desktop app design (not built yet): [`design/gui.md`](design/gui.md).
+Design and measurements: [`DESIGN.md`](../DESIGN.md). mu-remote, the in-tree program built on the remote contracts: [`plugins/remote/`](../plugins/remote/README.md). Ghost-text evaluation record: [`ghost-text/`](ghost-text/README.md). Desktop app design and build plan: [`design/gui.md`](design/gui.md).
