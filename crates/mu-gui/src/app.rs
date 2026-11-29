@@ -26,9 +26,10 @@ pub fn start(cx: &mut App) {
     let mut warnings = cfg.warnings.clone();
     warnings.extend(keys::install(cx, &cfg.mu.keys));
     menus::set_menus(cx);
-    // Quit is the window's, whatever window has the focus (a menu item, Cmd+Q, Ctrl+X Ctrl+C).
+    // Quit is the window's, whatever window has the focus (a menu item, Cmd+Q, Ctrl+X Ctrl+C). So is closing the
+    // last tile (Cmd+W): the shell lets it through when it would close the window.
     cx.on_action(|run: &Run, cx: &mut App| {
-        if run.ctx == "window" && run.name == "quit" {
+        if run.ctx == "window" && matches!(run.name, "quit" | "close_tile") {
             request_quit(cx);
         }
     });
@@ -87,7 +88,10 @@ pub fn start(cx: &mut App) {
             s.show_agent_list(window, cx);
             s.start_polling(window, cx);
             s.listen(window, cx);
-        })
+        });
+        // The window has not been drawn yet: the composer takes the keys once it has.
+        let shell = shell.clone();
+        window.defer(cx, move |window, cx| shell.update(cx, |s, cx| s.focus_default(window, cx)));
     });
     if !warnings.is_empty() {
         alert(handle, &warnings, cx);

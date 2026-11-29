@@ -114,7 +114,8 @@ pub fn sync_theme(t: &Theme, cx: &mut App) {
     let same = c.foreground == t.text
         && c.muted_foreground == t.tertiary
         && c.background == t.raised
-        && c.accent == t.text_selection;
+        && c.accent == t.text_selection
+        && c.caret == t.accent;
     if same {
         return;
     }
@@ -124,6 +125,9 @@ pub fn sync_theme(t: &Theme, cx: &mut App) {
         c.muted_foreground = t.tertiary;
         c.background = t.raised;
         c.accent = t.text_selection;
+        // The caret is the accent, as every caret the sketch draws; left unset it is the theme's primary, which
+        // is dark on the dark palettes.
+        c.caret = t.accent;
     });
 }
 

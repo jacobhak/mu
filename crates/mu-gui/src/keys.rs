@@ -131,9 +131,22 @@ pub fn plan(km: &Keymap) -> Vec<Planned> {
     keymap::all()
         .filter(|b: &&Bind| CONTEXTS.contains(&b.ctx))
         .flat_map(|b| {
-            km.seqs(b).into_iter().map(move |s| Planned { ctx: b.ctx, name: b.name, keystrokes: seq_string(&s) })
+            km.seqs(b).into_iter().filter(move |s| !types_text(b.ctx, s)).map(move |s| Planned {
+                ctx: b.ctx,
+                name: b.name,
+                keystrokes: seq_string(&s),
+            })
         })
         .collect()
+}
+
+/// A plain character in a context whose element takes typed text: a binding would swallow the letter. The TUI's
+/// `k` and `x` (cancel a marked job) are of this kind; they are gated on a state the app has no part in.
+fn types_text(ctx: &str, s: &Seq) -> bool {
+    let Key { code, mods } = s.chords()[0].key();
+    matches!(ctx, "chat" | "editor")
+        && matches!(code, KeyCode::Char(_))
+        && !(mods.contains(Mods::CTRL) || mods.contains(Mods::ALT) || mods.contains(Mods::SUPER))
 }
 
 /// Binds the keymap's keys in GPUI. Returns the warnings of the config's `[keys]` (an unknown action,
@@ -214,6 +227,18 @@ mod tests {
                 .collect();
             assert_eq!(&got[..], want.chords(), "{}.{}: {}", p.ctx, p.name, p.keystrokes);
         }
+    }
+
+    #[test]
+    fn no_plain_letter_is_bound_where_text_is_typed() {
+        let planned = plan(&Keymap::defaults());
+        for p in planned.iter().filter(|p| matches!(p.ctx, "chat" | "editor")) {
+            let first = p.keystrokes.split_whitespace().next().unwrap_or("");
+            let plain = first.chars().count() == 1 || (first.starts_with("shift-") && first.chars().count() == 7);
+            assert!(!plain, "{}.{} binds {} in a text context", p.ctx, p.name, p.keystrokes);
+        }
+        assert!(!planned.iter().any(|p| p.name == "job_mark_cancel"), "k and x are typed in the composer");
+        assert!(planned.iter().any(|p| p.ctx == "jobs" && p.name == "up" && p.keystrokes == "k"), "the lists keep k");
     }
 
     #[test]

@@ -1026,6 +1026,11 @@ impl SessionView {
         }
     }
 
+    /// Gives the composer the keys when this tile is the focused one and nothing else in it has them.
+    pub fn ensure_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_focus(window, cx);
+    }
+
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Only the focused tile takes the keys: the others never pull the focus to themselves.
         if !self.tile_focus {

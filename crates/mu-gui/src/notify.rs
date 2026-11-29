@@ -102,6 +102,8 @@ impl Poster for Os {
     fn post(&self, n: &Notification, on_click: Box<dyn FnOnce() + Send>) {
         let n = n.clone();
         std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            deliver_as_app();
             let mut shown = notify_rust::Notification::new();
             shown.appname("mu").summary(&n.title).subtitle(&n.subtitle);
             // Linux has no subtitle: the host leads the body. The "default" action is the click.
@@ -120,6 +122,21 @@ impl Poster for Os {
             }
         });
     }
+}
+
+/// The app a macOS notification is delivered as, set once. Left to the library it looks the placeholder name
+/// "use_default" up with AppleScript, which opens a "Choose Application" dialog on the first notification. The
+/// bundle's own id when run from `mu.app`, else Finder, which is the library's own fallback.
+#[cfg(target_os = "macos")]
+fn deliver_as_app() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let bundled = std::env::current_exe().is_ok_and(|e| e.components().any(|c| c.as_os_str() == "mu.app"));
+        let id = if bundled { "dev.mu.app" } else { "com.apple.Finder" };
+        if let Err(e) = notify_rust::set_application(id) {
+            eprintln!("mu-gui: cannot deliver notifications as {id}: {e}");
+        }
+    });
 }
 
 /// A poster that shows nothing: the scenes and the tests that build a shell without the OS.

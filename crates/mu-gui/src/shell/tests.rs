@@ -70,6 +70,45 @@ fn request(shell: &Entity<Shell>, vcx: &mut VisualTestContext, key: SessionKey, 
 }
 
 #[gpui::test]
+fn quit_and_settings_reach_the_apps_handler_past_the_window(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    vcx.update(|_, cx| {
+        cx.on_action(move |run: &Run, _: &mut App| sink.borrow_mut().push((run.ctx, run.name)));
+    });
+    act(vcx, "window", "quit");
+    act(vcx, "window", "settings");
+    assert_eq!(*seen.borrow(), [("window", "quit"), ("window", "settings")]);
+}
+
+#[gpui::test]
+fn closing_the_last_tile_closes_the_tab_then_the_window(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    session_tab(&shell, vcx);
+    let seen = Rc::new(std::cell::RefCell::new(0));
+    let sink = seen.clone();
+    vcx.update(|_, cx| {
+        cx.on_action(move |run: &Run, _: &mut App| {
+            if run.name == "close_tile" {
+                *sink.borrow_mut() += 1;
+            }
+        });
+    });
+    let tabs = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.tabs.len());
+    let before = tabs(&shell, vcx);
+    act(vcx, "window", "close_tile");
+    assert_eq!((tabs(&shell, vcx), *seen.borrow()), (before - 1, 0), "a tab goes first");
+    while tabs(&shell, vcx) > 1 {
+        act(vcx, "window", "close_tile");
+    }
+    act(vcx, "window", "close_tile");
+    assert_eq!((tabs(&shell, vcx), *seen.borrow()), (1, 1), "the last tile asks the app to close the window");
+}
+
+#[gpui::test]
 fn the_full_palette_filters_on_typing_and_closes(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     session_tab(&shell, vcx);

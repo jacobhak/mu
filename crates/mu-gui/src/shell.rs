@@ -586,6 +586,19 @@ impl Shell {
         }
     }
 
+    /// Nothing has the keys (no focus, or only the shell's own handle, as after a click on blank space): the shown
+    /// session's composer takes them, else the view the focus belongs to.
+    pub fn focus_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let idle = window.focused(cx).is_none_or(|h| h == self.focus);
+        if !idle {
+            return;
+        }
+        match self.shown_session().and_then(|k| self.sessions.get(&k).cloned()) {
+            Some(view) => view.update(cx, |v, cx| v.ensure_focus(window, cx)),
+            None => self.focus_now(window, cx),
+        }
+    }
+
     /// After anything changed: the views and the focus follow it, and the window redraws.
     fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh(window, cx);
@@ -996,6 +1009,7 @@ impl Shell {
         self.activation = Some(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.poll(window, cx);
+                this.focus_default(window, cx);
             }
         }));
         cx.spawn_in(window, async move |this, cx| {
@@ -1420,10 +1434,20 @@ impl Shell {
             Focus::Bar(side) => self.toggle_bar(side),
             Focus::Tile(_) => {
                 if let Err(why) = self.tab_mut().close_tile() {
-                    self.note = Some(why.into());
+                    if self.tabs.len() > 1 {
+                        self.tabs.remove(self.active);
+                        self.active = self.active.min(self.tabs.len() - 1);
+                    } else {
+                        self.note = Some(why.into());
+                    }
                 }
             }
         }
+    }
+
+    /// Closing the focused tile would close the window: it is the only tile of the only tab.
+    fn closes_window(&self) -> bool {
+        self.tabs.len() == 1 && self.tab().tiles.len() == 1 && matches!(self.tab().focus, Focus::Tile(_))
     }
 
     /// A tile view's request: a close, or a view beside it.
@@ -2201,11 +2225,22 @@ impl Render for Shell {
             .bg(t.chrome)
             .text_color(t.text)
             .on_action(cx.listener(|this, run: &Run, window, cx| {
-                if run.ctx == "window" {
+                // Quit and Settings are the app's, handled past the window (`app.rs`): an action stops at its
+                // first listener unless it propagates.
+                let app_owned =
+                    matches!(run.name, "quit" | "settings") || (run.name == "close_tile" && this.closes_window());
+                if run.ctx == "window" && !app_owned {
                     this.window_action(run.name, window, cx);
+                } else {
+                    cx.propagate();
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            // A click on blank space focuses the shell's own handle: the composer takes the keys back.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_, _, window, cx| cx.defer_in(window, |this, window, cx| this.focus_default(window, cx))),
+            )
             .child(self.render_tab_bar(cx))
             .child(body)
             .child(self.render_status_bar(window, cx))
