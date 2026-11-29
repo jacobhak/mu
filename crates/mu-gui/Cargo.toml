@@ -15,6 +15,7 @@ gpui-component = "=0.11.0"
 mu-base.workspace = true
 mu-common.workspace = true
 mu-front = { workspace = true, features = ["syntax"] }
+notify-rust = "4.19"
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

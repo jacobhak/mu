@@ -9,6 +9,7 @@ use crate::keys::Run;
 use crate::palette::{Item, Kind, Mode};
 use crate::session::SessionEvent;
 use gpui::{Entity, TestAppContext, VisualTestContext};
+use mu_base::config::MuNotify;
 use mu_base::events::AgentEvent;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_front::keymap::Keymap;
@@ -18,7 +19,7 @@ use tokio::sync::oneshot;
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     cx.update(gpui_component::init);
     cx.add_window_view(|_, cx| {
-        let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded };
+        let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded, notify: MuNotify::default() };
         Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, cx)
     })
 }
@@ -119,6 +120,25 @@ fn next_request_opens_the_oldest_request_then_the_next(cx: &mut TestAppContext) 
     shell.read_with(vcx, |s, _| assert_eq!(s.float, Some(b), "the oldest request opens in the panel"));
     act(vcx, "window", "next_request");
     shell.read_with(vcx, |s, _| assert_eq!(s.float, Some(a), "pressed again, the next request"));
+}
+
+#[gpui::test]
+fn a_notice_marks_a_hidden_session_unread_and_focusing_it_reads_it(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    // The test shell posts nowhere: the OS is not reached from a test.
+    shell.update(vcx, |s, _| s.notifier = Notifier::quiet());
+    let a = session_tab(&shell, vcx);
+    let b = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.on_notify(b, NotifyKind::TurnEnd, "4m 12s", window, cx));
+    shell.read_with(vcx, |s, cx| assert_eq!(s.badge(b, cx), Badge::None, "a shown session is not unread"));
+    shell.update_in(vcx, |s, window, cx| s.on_notify(a, NotifyKind::TurnEnd, "4m 12s", window, cx));
+    shell.read_with(vcx, |s, cx| assert_eq!(s.badge(a, cx), Badge::Unread, "a hidden session is"));
+    // A click on its notification brings its tab forward and reads it.
+    shell.update_in(vcx, |s, window, cx| s.focus_session(a, window, cx));
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(a)));
+        assert_eq!(s.badge(a, cx), Badge::None);
+    });
 }
 
 #[gpui::test]

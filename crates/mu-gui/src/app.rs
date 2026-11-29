@@ -38,7 +38,12 @@ pub fn start(cx: &mut App) {
         Some(DisplayFold::Expanded) => Fold::Expanded,
         _ => Fold::Folded,
     };
-    let opts = AgentOptions { show_thinking: !cfg.hide_thinking_block(), smooth: cfg.smooth_streaming(), fold };
+    let opts = AgentOptions {
+        show_thinking: !cfg.hide_thinking_block(),
+        smooth: cfg.smooth_streaming(),
+        fold,
+        notify: cfg.mu.notify,
+    };
 
     let bounds = Bounds::centered(None, size(px(1500.), px(900.)), cx);
     let options = WindowOptions {
@@ -61,7 +66,12 @@ pub fn start(cx: &mut App) {
         cx.quit();
         return;
     };
-    let _ = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.new_tab(window, cx)));
+    let _ = handle.update(cx, |_, window, cx| {
+        shell.update(cx, |s, cx| {
+            s.new_tab(window, cx);
+            s.listen(window, cx);
+        })
+    });
     if !warnings.is_empty() {
         alert(handle, &warnings, cx);
     }

@@ -5,6 +5,7 @@
 use super::*;
 use crate::bridge::Session;
 use gpui::{Entity, TestAppContext, VisualTestContext};
+use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, AskOption, AskQuestion, PtyInput};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
 use mu_base::wire::{AgentLine, WIRE, WireEvent, to_line};
@@ -12,7 +13,9 @@ use mu_front::attach::Link;
 use mu_front::host::Reply;
 use mu_front::keys::KeyCode;
 use serde_json::json;
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
@@ -97,6 +100,28 @@ fn events_become_transcript_entries(cx: &mut TestAppContext) {
             "the reply is a prose block"
         );
     });
+}
+
+#[gpui::test]
+fn the_notices_reach_the_window_with_their_detail(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let got: Rc<RefCell<Vec<(NotifyKind, String)>>> = Rc::default();
+    let sink = got.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &SessionEvent, _| {
+            if let SessionEvent::Notify { kind, detail } = ev {
+                sink.borrow_mut().push((*kind, detail.clone()));
+            }
+        })
+    });
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+    event(vcx, &view, AgentEvent::Approve { request: approval("bash", "touch a.txt"), reply: oneshot::channel().0 });
+    assert_eq!(
+        *got.borrow(),
+        [(NotifyKind::TurnEnd, "0s".to_string()), (NotifyKind::Request, "Approve bash: touch a.txt".to_string())],
+        "a finished turn with its run time, then the request with what it asks"
+    );
 }
 
 #[gpui::test]

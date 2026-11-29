@@ -7,6 +7,7 @@ use crate::bridge::{Ended, HostProxy, Session, SessionOut};
 use crate::child::{self, ChildEvent, Editors, Running, Started};
 use crate::cursor::{Cursor, Out as CursorOut};
 use crate::keys::{self, Run};
+use crate::notify;
 use crate::palette::{self, Item, Kind};
 use crate::quit::Attached;
 use crate::theme::{Theme, metrics, ty};
@@ -21,6 +22,7 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Render,
     ScrollHandle, Subscription, Task, WeakEntity, Window, div, point, px,
 };
+use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, Command};
 use mu_base::message::{Image, UserInput};
 use mu_front::agent_view::{AgentView, Effect};
@@ -54,6 +56,9 @@ pub enum SessionEvent {
     Picker { kind: Kind, items: Vec<Item> },
     /// `mu --attach COMMAND` runs as a native session tile on the agent the command names.
     Attach(String),
+    /// The agent reached a point the user may want to know of (after the `[notify]` switches). `detail` is the
+    /// kind's text (`notify::describe`); the window decides whether to post it.
+    Notify { kind: NotifyKind, detail: String },
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -181,6 +186,11 @@ impl SessionView {
         self.agent.running
     }
 
+    /// The view is catching up on what the agent sent while it was away: nothing notifies.
+    pub fn catching_up(&self) -> bool {
+        self.agent.catching_up
+    }
+
     /// The agent's session from the bridge: its events come in through `on_out`, which `drain` feeds.
     pub fn attach(&mut self, mut session: Session, window: &mut Window, cx: &mut Context<Self>) {
         let mut output = session.take_output();
@@ -281,7 +291,10 @@ impl SessionView {
         if matches!(e, AgentEvent::Exit) {
             self.conn = Some(ConnState::Exited { host: host.clone() });
         }
+        // The turn's start is cleared by its end, so a finished turn's run time is read before the event.
+        let started = self.agent.turn_started;
         let fx = self.agent.on_event(e);
+        self.emit_notices(&fx, started, cx);
         match notice.as_deref() {
             Some(text) => {
                 if let Some(secs) = retry_secs(text) {
@@ -304,6 +317,28 @@ impl SessionView {
         }
     }
 
+    /// The reducer's notices, for the window to post (`SessionEvent::Notify`), with the detail each kind shows.
+    fn emit_notices(&self, fx: &[Effect], started: Option<Instant>, cx: &mut Context<Self>) {
+        for f in fx {
+            let Effect::Notify(kind) = f else { continue };
+            let detail = match kind {
+                NotifyKind::Request => fx.iter().find_map(request_text).unwrap_or_default(),
+                NotifyKind::TurnEnd => started.map(|t| notify::elapsed(t.elapsed())).unwrap_or_default(),
+                NotifyKind::TurnFailed => self.last_error().unwrap_or_default(),
+                NotifyKind::JobDone | NotifyKind::Locked => String::new(),
+            };
+            cx.emit(SessionEvent::Notify { kind: *kind, detail });
+        }
+    }
+
+    /// The first line of the transcript's latest error.
+    fn last_error(&self) -> Option<String> {
+        self.agent.entries().iter().rev().find_map(|e| match &e.block {
+            Block::Error { text } => text.lines().next().map(str::to_string),
+            _ => None,
+        })
+    }
+
     /// The images the transcript shows that the view holds no bytes of, as effects that fetch them.
     fn wanted_images(&mut self) -> Vec<Effect> {
         let wanted: Vec<(BlockId, usize)> = self
@@ -323,7 +358,7 @@ impl SessionView {
     /// What the reducer left for the window: the requests, the images, the working directory.
     fn apply(&mut self, effect: Effect, window: &mut Window, cx: &mut Context<Self>) {
         match effect {
-            // OS notifications are Phase 6: a notice's kind is not shown yet.
+            // The notices went out as `SessionEvent::Notify` (`emit_notices`).
             Effect::Notify(_) | Effect::JobsChanged | Effect::JobOutput(_) => {}
             Effect::Restarted => self.cursor = None,
             Effect::ImageBytes { block, index, blob } => {
@@ -1198,6 +1233,17 @@ fn program_screen(c: &ViewCtx, rows: &[String]) -> AnyElement {
 /// The seconds of a reconnect notice: `connection lost; reconnecting in 2s (Ctrl-C quits)`.
 fn retry_secs(text: &str) -> Option<u64> {
     text.strip_prefix("connection lost; reconnecting in ")?.split('s').next()?.parse().ok()
+}
+
+/// What a request effect asks, as the notification says it: the question, the approval's `<tool>: <summary>`.
+fn request_text(f: &Effect) -> Option<String> {
+    match f {
+        Effect::Ask { questions, .. } => questions.first().map(|q| format!("Question: {}", q.question)),
+        Effect::Approve { request, .. } => Some(format!("Approve {}", request.title)),
+        Effect::Review { .. } => Some("Plan ready for review".into()),
+        Effect::WebSetup { .. } => Some("Web search setup needs you".into()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -6699,6 +6699,7 @@ dependencies = [
  "mu-common",
  "mu-front",
  "mu-testutil",
+ "notify-rust",
  "serde",
  "serde_json",
  "tokio",

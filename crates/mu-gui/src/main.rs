@@ -11,6 +11,7 @@ mod keys;
 mod launch;
 mod layouts;
 mod menus;
+mod notify;
 mod palette;
 mod quit;
 #[cfg(feature = "shots")]

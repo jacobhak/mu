@@ -6,6 +6,7 @@ use crate::bridge::Session;
 use crate::keys::Run;
 use crate::launch::{self, Started};
 use crate::layouts::{self, LayoutNode, Layouts};
+use crate::notify::{self, Badge, Event, Notifier, Seen};
 use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
 use crate::quit::Attached;
 use crate::session::{SessionEvent, SessionView};
@@ -20,6 +21,7 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Render,
     Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
+use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::wire::Role;
 use mu_common::paths;
 use mu_front::agent_view::AgentView;
@@ -30,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// A session tile's key in the shell: what a view names the session it shows by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -123,6 +126,8 @@ pub struct AgentOptions {
     pub show_thinking: bool,
     pub smooth: bool,
     pub fold: Fold,
+    /// The `[notify]` switches the agent views gate their notices by, and the notifier posts by.
+    pub notify: MuNotify,
 }
 
 /// The width of a lone session tile as a share of the window's (the content fills the tile).
@@ -188,6 +193,11 @@ pub struct Shell {
     float: Option<SessionKey>,
     /// The panel's session has had a request since it was opened: once it has none, the panel closes itself.
     float_saw_request: bool,
+    notifier: Notifier,
+    /// The clicks on posted notifications, until `listen` takes them.
+    clicks: Option<UnboundedReceiver<SessionKey>>,
+    /// Sessions with an event the window did not show since they were last shown: the `Unread` badge.
+    unread: BTreeSet<SessionKey>,
 }
 
 impl Focusable for Shell {
@@ -199,6 +209,7 @@ impl Focusable for Shell {
 impl Shell {
     /// A shell with no tab yet: `new_tab` opens the first one.
     pub fn new(km: Rc<Keymap>, theme: Theme, opts: AgentOptions, cx: &mut Context<Self>) -> Self {
+        let (clicks_tx, clicks) = unbounded_channel();
         Self {
             km,
             theme,
@@ -216,6 +227,9 @@ impl Shell {
             palette_generation: 0,
             float: None,
             float_saw_request: false,
+            notifier: Notifier::new(opts.notify, Box::new(notify::Os), clicks_tx),
+            clicks: Some(clicks),
+            unread: BTreeSet::new(),
         }
     }
 
@@ -230,7 +244,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let next_key = sessions.keys().map(|k| k.0 + 1).max().unwrap_or(0);
-        let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded };
+        let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded, notify: MuNotify::default() };
         let mut s = Self {
             km,
             theme,
@@ -248,6 +262,9 @@ impl Shell {
             palette_generation: 0,
             float: None,
             float_saw_request: false,
+            notifier: Notifier::quiet(),
+            clicks: None,
+            unread: BTreeSet::new(),
         };
         s.after_change(window, cx);
         s
@@ -283,7 +300,9 @@ impl Shell {
     fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> SessionKey {
         let key = SessionKey(self.next_key);
         self.next_key += 1;
-        let agent = AgentView::new(self.opts.show_thinking, self.opts.smooth).with_fold(self.opts.fold);
+        let agent = AgentView::new(self.opts.show_thinking, self.opts.smooth)
+            .with_fold(self.opts.fold)
+            .with_notify(self.opts.notify);
         let (km, t) = (self.km.clone(), self.theme.clone());
         let view = cx.new(|cx| SessionView::new(agent, km, t, window, cx));
         let changed = cx.observe_in(&view, window, move |this, _, window, cx| this.on_session_changed(key, window, cx));
@@ -404,6 +423,8 @@ impl Shell {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release();
         self.ensure_views(window, cx);
+        let visible = self.visible_sessions();
+        self.unread.retain(|k| !visible.contains(k));
         let shown = self.shown_session();
         // The floating panel leaves the tiles as they are; the scrim dims them.
         let dim_others = shown.is_some() && self.float.is_none();
@@ -424,6 +445,7 @@ impl Shell {
         self.sessions.retain(|k, _| live.contains(k));
         self.session_subs.retain(|k, _| live.contains(k));
         self.waiting.retain(|k, _| live.contains(k));
+        self.unread.retain(|k| live.contains(k));
         if self.float.is_some_and(|k| !live.contains(&k)) {
             self.float = None;
         }
@@ -526,7 +548,94 @@ impl Shell {
                 self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
             }
             SessionEvent::Attach(command) => self.attach_command(command.clone(), window, cx),
+            SessionEvent::Notify { kind, detail } => self.on_notify(key, *kind, detail, window, cx),
         }
+    }
+
+    /// A session's notice: it is marked unread when the window does not show the session, and the notifier posts it
+    /// when the rules allow.
+    fn on_notify(
+        &mut self,
+        key: SessionKey,
+        kind: NotifyKind,
+        detail: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.sessions.get(&key) else { return };
+        let (title, host, catching_up) = {
+            let v = view.read(cx);
+            (v.title(), v.host_name().to_string(), v.catching_up())
+        };
+        let visible = self.visible_sessions().contains(&key);
+        if !visible {
+            self.unread.insert(key);
+        }
+        let seen = Seen { focused: window.is_window_active(), visible, catching_up };
+        self.notifier.handle(key, &Event { kind, title, host, detail: detail.to_string() }, seen);
+        cx.notify();
+    }
+
+    /// The sessions the window shows: the active tab's session tiles, and the floating panel's session.
+    fn visible_sessions(&self) -> Vec<SessionKey> {
+        let mut shown: Vec<SessionKey> = self.tabs.get(self.active).map_or_else(Vec::new, |t| {
+            t.tiles
+                .values()
+                .filter_map(|k| match k {
+                    ViewKind::Session(s) => Some(*s),
+                    _ => None,
+                })
+                .collect()
+        });
+        shown.extend(self.float);
+        shown
+    }
+
+    /// The mark a session's row or tab shows: `Waiting` while a request waits on the user, else `Unread`.
+    pub fn badge(&self, key: SessionKey, cx: &App) -> Badge {
+        let needs = self.sessions.get(&key).is_some_and(|v| v.read(cx).needs_you());
+        notify::badge(needs, self.unread.contains(&key))
+    }
+
+    /// Reads the clicks on the notifications, and focuses their sessions. Called once, with the window.
+    pub fn listen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut clicks) = self.clicks.take() else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(key) = clicks.recv().await {
+                if this.update_in(cx, |s, window, cx| s.focus_session(key, window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Focuses a session that a notification is about. Its tile and tab come forward when a tile shows it. Otherwise
+    /// the floating panel opens over the window with it: the waiting dialog, when a request waits.
+    pub fn focus_session(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sessions.contains_key(&key) {
+            return;
+        }
+        window.activate_window();
+        let tile = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find_map(|(i, t)| t.tiles.iter().find(|(_, k)| **k == ViewKind::Session(key)).map(|(id, _)| (i, *id)));
+        match tile {
+            Some((i, id)) => {
+                self.active = i;
+                self.tabs[i].set_focus(Focus::Tile(id));
+                self.float = None;
+                self.float_saw_request = false;
+            }
+            None => {
+                let needs = self.sessions.get(&key).is_some_and(|v| v.read(cx).needs_you());
+                self.float = Some(key);
+                self.float_saw_request = needs;
+            }
+        }
+        self.after_change(window, cx);
     }
 
     /// `mu --attach COMMAND` as a session tile in the focused tile: the link is the command itself.
