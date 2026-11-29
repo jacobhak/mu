@@ -34,7 +34,7 @@ mod transfer;
 mod ui_msgs;
 mod web;
 
-use self::agent::{Agent, error_lines, notice_lines};
+use self::agent::Agent;
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
 use self::schedule::Schedule;
@@ -60,6 +60,7 @@ use mu_base::message::UserInput;
 use mu_base::text::truncate_text as trunc;
 use mu_common::paths;
 use mu_front::agent_view::AgentView;
+use mu_front::block::{Block, NoticeTone};
 use mu_front::dialogs::Dialogs;
 #[cfg(test)]
 use mu_front::flow::web::Flow as WebFlow;
@@ -465,11 +466,17 @@ impl App {
     }
 
     fn notice(&mut self, s: &str) {
-        self.commit(notice_lines(s));
+        self.local(Block::Notice { text: s.to_string(), tone: NoticeTone::Info });
     }
 
     fn error(&mut self, s: &str) {
-        self.commit(error_lines(s));
+        self.local(Block::Error { text: s.to_string() });
+    }
+
+    fn local(&mut self, b: Block) {
+        let w = self.screen.renderer.size().0;
+        self.agent.local(b, w);
+        self.screen.dirty = true;
     }
 
     fn send(&mut self, c: Command) {

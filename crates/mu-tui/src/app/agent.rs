@@ -16,7 +16,7 @@ use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
 use mu_base::text::truncate_text as trunc;
 use mu_base::todo::{Status, Task};
 use mu_front::agent_view::{AgentView, Change, Effect, TAIL_MAX};
-use mu_front::block::{Block, CallState, JobBlock, NoticeTone};
+use mu_front::block::{Block, CallState, JobBlock};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
@@ -116,6 +116,12 @@ impl Agent {
     /// Adds a block that is final at once.
     pub(super) fn push_block(&mut self, b: Block, w: usize) {
         self.view.push_block(b);
+        self.lay_out(w);
+    }
+
+    /// Adds a block of the terminal's own: a notice or an error.
+    pub(super) fn local(&mut self, b: Block, w: usize) {
+        self.view.local(b);
         self.lay_out(w);
     }
 
@@ -346,20 +352,6 @@ impl App {
             Effect::Popped(p) => self.restore_queued(vec![p]),
         }
     }
-}
-
-fn notice_block(s: &str, tone: NoticeTone) -> Block {
-    Block::Notice { text: s.to_string(), tone }
-}
-
-/// Lines of a notice: dim.
-pub(super) fn notice_lines(s: &str) -> Vec<Line> {
-    blocks::block_lines(&notice_block(s, NoticeTone::Info), 0)
-}
-
-/// Lines of an error: the error colour.
-pub(super) fn error_lines(s: &str) -> Vec<Line> {
-    blocks::block_lines(&notice_block(s, NoticeTone::Error), 0)
 }
 
 #[cfg(test)]

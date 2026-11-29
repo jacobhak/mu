@@ -326,6 +326,16 @@ impl AgentView {
         self.push_folded(block, Fold::Folded)
     }
 
+    /// Adds a block the client made itself (its own notice or error). It is not part of the
+    /// agent's conversation, and a replay drops it with everything else.
+    pub fn local(&mut self, block: Block) -> BlockId {
+        let id = self.push_block(block);
+        if let Some(e) = self.entries.last_mut() {
+            e.origin = Origin::Client;
+        }
+        id
+    }
+
     fn push_folded(&mut self, block: Block, fold: Fold) -> BlockId {
         let id = self.next_entry(None, State::Closed, fold, block);
         self.changes.push(Change::Closed(id));
@@ -1379,6 +1389,18 @@ mod tests {
         assert!(pending(&v).contains("compacted 100→40 tokens"));
         assert_eq!(v.entries().len(), 1, "the running entry became the result");
         assert_eq!(v.entries()[0].block, Block::Compaction(Compaction::Done { before: 100, after: 40 }));
+    }
+
+    #[test]
+    fn a_local_block_is_the_clients_own_and_a_replay_drops_it() {
+        let mut v = view();
+        v.on_event(AgentEvent::Notice("from the agent".into()));
+        v.local(Block::Error { text: "from here".into() });
+        let origins: Vec<Origin> = v.entries().iter().map(|e| e.origin).collect();
+        assert_eq!(origins, [Origin::Agent, Origin::Client]);
+        assert_eq!(pending(&v), "from the agent\nfrom here");
+        v.on_event(AgentEvent::Replay(true));
+        assert!(v.entries().is_empty());
     }
 
     #[test]

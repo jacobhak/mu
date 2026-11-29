@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–8 and 9a done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 9b.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–9 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 10.
 
 ## Context
 
@@ -144,14 +144,15 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
      - The in-process emit is skipped when `Host::is_remote()`: an attached TUI gets the line from the agent.
      - `mu_common::host::name()` replaces `src/run/attach.rs::hostname`.
 
-   Step 9a as built: `Woken{jobs, notify}` is wire 16. `Key::Compaction` and a `Compaction::Running` open entry that `Compacted` closes as `Done` (a turn that ends first removes it). `Block::Retry` keeps `until` out of serde. `AgentView::error` is gone; `Block::Error` is made from `AgentEvent::Error`, and 9b routes the TUI's own errors to it.
 9. **Structured notices.**
    - **9a:**
      - `AgentEvent::Woken{jobs: bool, notify: bool}` (WIRE bump).
      - New blocks: `Block::Woken` (empty TUI layout), `Block::Retry{attempt, max, reason, delay, until}`, `Block::Compaction(Running|Done{before, after})`, `Block::ParkedPlan{id, path}`, `Block::Error{text}`.
      - TUI layouts reproduce today's text.
      - Guards: `agent_view.rs::errors_and_retries_are_printed`, `compaction_is_reported_and_ends`, `delivered_jobs_are_announced`, `a_woken_turn_does_not_ring_when_it_ends`.
+     - **As built:** `Woken{jobs, notify}` is wire 16. `Key::Compaction` and a `Compaction::Running` open entry that `Compacted` closes as `Done` (a turn that ends first removes it). `Block::Retry` keeps `until` out of serde. `AgentView::error` is gone; `Block::Error` is made from `AgentEvent::Error`.
    - **9b:** `AgentView::local(block)` makes `Origin::Client` entries, and `Replay(true)` drops them. `crates/mu-tui/src/app/mod.rs::notice/error` route through it, with signatures unchanged. Guard: `app/agent.rs::a_replay_start_drops_what_was_committed_before`.
+     - **As built:** the TUI's notices are `Block::Notice` and its errors `Block::Error`, laid out when they arrive and in order with the agent's blocks. `notice_lines`/`error_lines` are gone.
 10. **Jobs.**
     - `SubagentStatus` gains `call: Option<String>` and `result_line: Option<String>` (WIRE bump).
     - `JobBlock::Row` gains `key`, `call`, and `cost: CostState` (`Pending | Known(f64) | Unknown`).
