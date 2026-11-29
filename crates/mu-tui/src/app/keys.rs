@@ -235,6 +235,10 @@ impl App {
             if self.chatgpt_key(k) {
                 return;
             }
+        } else if self.gateway_typing() {
+            if self.gateway_key(k) {
+                return;
+            }
         } else if typing {
             if self.key_flow_key(k) {
                 return;
@@ -481,6 +485,7 @@ impl App {
     pub(super) fn typing(&self) -> bool {
         self.flows.key().is_some_and(|f| f.typing().is_some())
             || self.chatgpt_typing()
+            || self.gateway_typing()
             || self.mcp_login_typing()
             || self.custom_typing()
     }
@@ -489,6 +494,7 @@ impl App {
     pub(super) fn key_flow_pending(&self) -> bool {
         self.flows.key().is_some_and(|f| f.typing().is_some() || f.has_pending())
             || self.chatgpt_typing()
+            || self.gateway_typing()
             || self.mcp_login_typing()
             || self.custom_typing()
     }
@@ -537,10 +543,6 @@ impl App {
             let add =
                 Item { label: "+ Add a custom endpoint…".into(), detail: "guided: address, key, models".into() };
             rows.push((add, LoginTarget::CustomProvider(None)));
-            // The gateway's sign-ins run a program on this terminal, so only a local host offers them.
-            if app.host.is_remote() {
-                return then(app, rows);
-            }
             app.host_call(host::gateway_login::GATEWAY_LOGINS, &(), move |app, gw: Result<Vec<LoginRow>, String>| {
                 let gw = super::gateway_login::login_items(gw.unwrap_or_default());
                 rows.splice(1..1, gw);
@@ -740,6 +742,7 @@ pub(super) mod tests {
     fn a_late_chatgpt_result_is_ignored_and_escape_ends_the_sign_in() {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
         app.flows.active = FlowSlot::Chatgpt(mu_front::flow::chatgpt::Flow::new(2));
+        let _ = app.flows.active.reply(mu_front::flow::Tag::owned(2, 1), Ok(serde_json::json!({"flow": 2})));
         app.on_chatgpt_done(1, Err("late".into()));
         assert_eq!(app.flows.chatgpt().map(|f| f.id), Some(2), "the current sign-in survives");
         assert!(app.typing(), "the composer is locked to the redirect URL");
@@ -828,6 +831,7 @@ pub(super) mod tests {
                 web_seq: 0,
                 key_flow_seq: 0,
                 chatgpt_seq: 0,
+                gateway_seq: 0,
                 mcp_login_seq: 0,
                 mcp_seq: 0,
                 custom_wizard_seq: 0,

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Whether an account is saved, and whether it is signed in: `Option<bool>`.
 pub const CHATGPT_STATUS: &str = "chatgpt_status";
+/// `()` -> `Flow`: starts the sign-in; the id the host keys it by, which its pushes and calls carry.
 pub const CHATGPT_START: &str = "chatgpt_start";
 pub const CHATGPT_PASTE: &str = "chatgpt_paste";
 pub const CHATGPT_CANCEL: &str = "chatgpt_cancel";
@@ -21,7 +22,7 @@ pub const NOTICE: &str = "chatgpt_notice";
 /// Pushed: the sign-in ended (`Done`).
 pub const DONE: &str = "chatgpt_done";
 
-/// Names one sign-in; the UI picks the id and tells a late result from the current flow's by it.
+/// Names one sign-in by the id the host minted for it at `CHATGPT_START`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Flow {
     pub flow: u64,

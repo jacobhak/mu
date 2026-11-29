@@ -64,11 +64,11 @@ mu auth test openai-chatgpt                  # does the plan answer?
 
 ## Signing in through a gateway
 
-With a gateway plugin installed (`mu-gateway`, from `install.sh --with-omp` or `--with-pi`), `/login` also lists its providers, after the ChatGPT row: "Claude Pro/Max (omp)", "OpenAI Codex (omp)" and "Another provider (omp)", which opens omp's own provider list (the same rows say `(pi)` for `gateway-pi`). Choosing one hands the terminal to `omp login <provider>` (`pi auth login <provider>`); when it exits, mu reads the gateway's model list again, so the provider's models show up in `/switch` and `/model` without a restart. With state encryption on, the credentials the sign-in writes are sealed like the rest of omp's.
+With a gateway plugin installed (`mu-gateway`, from `install.sh --with-omp` or `--with-pi`), `/login` also lists its providers, after the ChatGPT row: "Claude Pro/Max (omp)", "OpenAI Codex (omp)" and "Another provider (omp)", which opens omp's own provider list (the same rows say `(pi)` for `gateway-pi`). Choosing one runs `omp login <provider>` (`pi auth login <provider>`) in a hidden terminal on the agent's machine, and shows its steps in the same screen as the ChatGPT sign-in: the sign-in link (opened in your browser), the prompts it asks, such as a paste field for the code, and then done or the error. No terminal opens in either UI, and the sign-in works against a remote agent. When it exits, mu reads the gateway's model list again, so the provider's models show up in `/switch` and `/model` without a restart. With state encryption on, the credentials the sign-in writes are sealed like the rest of omp's.
 
 Without a sign-in the gateway lists no models, and `/switch` says so (`gateway models unavailable: the gateway lists no models: no provider is signed in on it; /login adds one`). A profile with some sign-ins lists only those providers' models.
 
-These rows appear only beside a local agent: the sign-in program runs on the terminal mu is on, so for an agent on another machine run `mu-gateway login <provider>` there.
+The rows appear for every agent, local or remote. A prompt the steps do not recognise shows as a plain line of the program's output, so a change in omp's wording degrades the screen rather than breaking it. `mu-gateway login <provider>` on the agent's machine signs in from a shell as before.
 
 ## Custom endpoints (vLLM, Modal, any OpenAI-compatible server)
 
@@ -212,7 +212,7 @@ The base URL must serve `/v1/messages`, `/v1/models` and `/v1/usage`.
 A plugin that holds credentials can also serve three optional methods for `/login`; a plugin without them just offers no sign-in:
 
 - `provider/logins {}` returns `{"providers":[{id,label}]}`, the sign-ins to list. An `id` of `null` means the plugin's own tool asks which provider.
-- `provider/login {provider?}` returns `{"command":[argv…],"env":{NAME:value}}`, the program that signs in (a string `provider` is an id from `provider/logins`). The plugin does the preparation here, such as unsealing the credentials the program will write. mu runs it on its own terminal with `env` added, so it needs a terminal that is on the plugin's machine.
+- `provider/login {provider?}` returns `{"command":[argv…],"env":{NAME:value}}`, the program that signs in (a string `provider` is an id from `provider/logins`). The plugin does the preparation here, such as unsealing the credentials the program will write. mu runs it in a hidden pty on the agent's host with `env` added, and turns its output into the steps the sign-in screen shows.
 - `provider/login_done {}` is sent once the program has exited, whatever its status, so the plugin can seal what it wrote.
 
 Two plugins ship with mu, both from the `mu-gateway` binary:

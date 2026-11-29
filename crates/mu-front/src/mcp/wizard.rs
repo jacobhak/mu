@@ -1,9 +1,10 @@
 //! The interactive `/mcp add` flow as a state machine: arrow-key pickers for choices, text lines
 //! for values. Pure: the app shows each `Step` and feeds back an `Answer`.
 
+use crate::host::mcp::FoundRow;
 use crate::mcp::cmd::{Draft, check_url, http_entry, parse_env, parse_header, split_words, stdio_entry};
 use crate::mcp::presets::{Preset, presets};
-use mu_base::mcp::{Found, Level, check_name};
+use mu_base::mcp::{Level, check_name};
 use serde_json::{Map, Value};
 use std::path::Path;
 
@@ -58,7 +59,9 @@ enum Phase {
 }
 
 pub struct Wizard {
-    found: Vec<Found>,
+    found: Vec<FoundRow>,
+    /// The discovered row the server is imported from; its entry is the host's.
+    import: Option<usize>,
     presets: Vec<Preset>,
     phase: Phase,
     preset: usize,
@@ -76,9 +79,10 @@ impl Wizard {
     /// Starts at the choice of source: discovered servers (when `found` is not empty), popular
     /// presets, a custom command or a custom url. `env_set` tells whether an environment
     /// variable is set (used to default tokens to `${VAR}`).
-    pub fn new(found: Vec<Found>, cwd: &Path, env_set: impl Fn(&str) -> bool) -> Self {
+    pub fn new(found: Vec<FoundRow>, cwd: &Path, env_set: impl Fn(&str) -> bool) -> Self {
         Self {
             found,
+            import: None,
             presets: presets(cwd, env_set),
             phase: Phase::Source,
             preset: 0,
@@ -94,7 +98,7 @@ impl Wizard {
     }
 
     /// Starts at the picker of discovered servers (at the choice of source when there are none).
-    pub fn import(found: Vec<Found>, cwd: &Path, env_set: impl Fn(&str) -> bool) -> Self {
+    pub fn import(found: Vec<FoundRow>, cwd: &Path, env_set: impl Fn(&str) -> bool) -> Self {
         let mut w = Self::new(found, cwd, env_set);
         if !w.found.is_empty() {
             w.phase = Phase::Discovered;
@@ -159,7 +163,12 @@ impl Wizard {
                     PickItem { label: "Cancel".into(), detail: String::new() },
                 ],
             },
-            Phase::Done => Step::Done(Draft { level: self.level, name: self.name.clone(), entry: self.entry.clone() }),
+            Phase::Done => Step::Done(Draft {
+                level: self.level,
+                name: self.name.clone(),
+                entry: self.entry.clone(),
+                found: self.import,
+            }),
             Phase::Cancelled => Step::Cancelled,
         }
     }
@@ -239,14 +248,13 @@ impl Wizard {
             }
             Phase::Discovered => {
                 let f = self.found.get(i).ok_or_else(out_of_range)?;
-                let copied = literal_values(&f.entry);
-                if copied > 0 {
+                if f.secrets > 0 {
                     self.notes.push(format!(
-                        "Copies {copied} env value(s)/header(s) from {} as they are (they may be tokens).",
-                        f.tool
+                        "Copies {} env value(s)/header(s) from {} as they are (they may be tokens).",
+                        f.secrets, f.tool
                     ));
                 }
-                self.entry = f.entry.clone();
+                self.import = Some(i);
                 self.default_name = sanitize_name(&f.name);
                 self.phase = Phase::Level;
             }
@@ -361,6 +369,15 @@ impl Wizard {
             Level::User => "user",
             Level::Project => "project",
         };
+        if let Some(row) = self.import.and_then(|i| self.found.get(i)) {
+            let mut lines = vec![format!("{} · {level} · {}", self.name, row.kind)];
+            let what = if row.kind == "http" { "url" } else { "command" };
+            lines.push(format!("  {what}: {}", row.target));
+            if row.secrets > 0 {
+                lines.push(format!("  {} env value(s)/header(s) copied from {} as they are", row.secrets, row.tool));
+            }
+            return lines;
+        }
         let http = e["type"].as_str() == Some("http") || (e["type"].is_null() && e["url"].is_string());
         let mut lines = vec![format!("{} · {level} · {}", self.name, if http { "http" } else { "stdio" })];
         if http {
@@ -404,7 +421,7 @@ fn masked(v: &Value) -> String {
 }
 
 /// How many env and header values are literals rather than `${…}` references.
-fn literal_values(entry: &Value) -> usize {
+pub fn literal_values(entry: &Value) -> usize {
     ["env", "headers"]
         .iter()
         .filter_map(|k| entry[*k].as_object())
@@ -468,25 +485,23 @@ fn display_url(url: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
 
     fn none_set(_: &str) -> bool {
         false
     }
 
-    fn found(tool: &str, name: &str, entry: Value) -> Found {
+    fn found(tool: &str, name: &str, entry: Value) -> FoundRow {
         let http = entry["type"] == "http";
-        Found {
+        FoundRow {
             tool: tool.into(),
-            file: PathBuf::from("/x/mcp.json"),
             name: name.into(),
             kind: if http { "http" } else { "stdio" }.into(),
             target: if http { "https://h".into() } else { entry["command"].as_str().unwrap().into() },
-            entry,
+            secrets: literal_values(&entry),
         }
     }
 
-    fn stdio_found() -> Found {
+    fn stdio_found() -> FoundRow {
         found(
             "Claude Code",
             "fs",
@@ -494,7 +509,7 @@ mod tests {
         )
     }
 
-    fn http_found() -> Found {
+    fn http_found() -> FoundRow {
         found(
             "Codex",
             "api",
@@ -502,7 +517,7 @@ mod tests {
         )
     }
 
-    fn wiz(f: Vec<Found>) -> Wizard {
+    fn wiz(f: Vec<FoundRow>) -> Wizard {
         Wizard::new(f, Path::new("/work/proj"), none_set)
     }
 
@@ -598,11 +613,12 @@ mod tests {
         text(&mut w, "");
         let summary = w.take_notes();
         assert_eq!(summary[0], "fs · project · stdio");
-        assert_eq!(summary[1], "  command: npx -y pkg");
-        assert_eq!(summary[2], "  env: TOKEN=•••, R=${R}");
+        assert_eq!(summary[1], "  command: npx");
+        assert_eq!(summary[2], "  1 env value(s)/header(s) copied from Claude Code as they are");
+        assert_eq!(summary.len(), 3);
         assert!(!summary.concat().contains("abc"));
         pick(&mut w, 0);
-        assert_eq!(done(&w), Draft { level: Level::Project, name: "fs".into(), entry: stdio_found().entry });
+        assert_eq!(done(&w), Draft { level: Level::Project, name: "fs".into(), entry: Value::Null, found: Some(1) });
     }
 
     #[test]
@@ -619,7 +635,7 @@ mod tests {
         pick(&mut w, 0);
         text(&mut w, "");
         let summary = w.take_notes();
-        assert_eq!(summary[1], "  command: gh-mcp --token [REDACTED:github-token]");
+        assert_eq!(summary[1], "  command: gh-mcp");
         assert!(!summary.concat().contains(&key));
     }
 
@@ -633,10 +649,10 @@ mod tests {
         text(&mut w, "mine");
         let summary = w.take_notes();
         assert_eq!(summary[0], "mine · user · http");
-        assert_eq!(summary[1], "  url: https://h/mcp");
-        assert_eq!(summary[2], "  headers: Authorization=Bearer ${T}");
+        assert_eq!(summary[1], "  url: https://h");
+        assert_eq!(summary.len(), 2, "only references: nothing copied");
         pick(&mut w, 0);
-        assert_eq!(done(&w), Draft { level: Level::User, name: "mine".into(), entry: http_found().entry });
+        assert_eq!(done(&w), Draft { level: Level::User, name: "mine".into(), entry: Value::Null, found: Some(0) });
     }
 
     #[test]
@@ -924,7 +940,7 @@ mod tests {
         pick(&mut w, 1);
         w.take_notes();
         finish(&mut w, 0, "");
-        assert_eq!(done(&w).entry, http_found().entry);
+        assert_eq!(done(&w).found, Some(1));
     }
 
     #[test]

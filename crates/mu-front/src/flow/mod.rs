@@ -5,11 +5,13 @@
 //! set up, so no caller cleans up after it.
 pub mod chatgpt;
 pub mod custom;
+pub mod gateway;
 pub mod key;
 pub mod mcp;
 pub mod mcp_login;
 pub mod web;
 
+use crate::host::gateway_login::GatewayStep;
 use crate::host::keys::KeyInfo;
 use crate::host::web::WebState;
 use crate::keymap::Keymap;
@@ -40,6 +42,45 @@ impl Tag {
     pub fn noted(mut self, note: &str) -> Self {
         self.note = note.to_string();
         self
+    }
+}
+
+/// What a sign-in's host pushed for it, held until its id is known: the link or a line (as its effects),
+/// or its end.
+pub enum Held {
+    Fx(Vec<Effect>),
+    Done(Result<(), String>),
+}
+
+/// A sign-in's id, which the host mints and answers its start with. A push can come ahead of that answer,
+/// so pushes for an id not yet known wait here until the answer names them.
+#[derive(Default)]
+pub struct Minted {
+    id: Option<u64>,
+    early: Vec<(u64, Held)>,
+}
+
+impl Minted {
+    /// The id the start answered with, and the pushes that waited for it (others' pushes are dropped).
+    pub fn set(&mut self, id: u64) -> Vec<Held> {
+        self.id = Some(id);
+        std::mem::take(&mut self.early).into_iter().filter(|(h, _)| *h == id).map(|(_, held)| held).collect()
+    }
+
+    pub fn id(&self) -> Option<u64> {
+        self.id
+    }
+
+    /// A push for `host`: `Some` when it is this sign-in's and its id is known, else it waits or is dropped.
+    pub fn arrive(&mut self, host: u64, held: Held) -> Option<Held> {
+        match self.id {
+            None => {
+                self.early.push((host, held));
+                None
+            }
+            Some(id) if id == host => Some(held),
+            Some(_) => None,
+        }
     }
 }
 
@@ -134,6 +175,7 @@ pub enum FlowSlot {
     Mcp(Box<mcp::Flow>),
     Key(Box<key::Flow>),
     Custom(Box<custom::Flow>),
+    Gateway(gateway::Flow),
 }
 
 impl FlowSlot {
@@ -153,6 +195,7 @@ impl FlowSlot {
             FlowSlot::Idle => Vec::new(),
             FlowSlot::Web(w) => w.left(),
             FlowSlot::Chatgpt(_) | FlowSlot::McpLogin(_) => vec![Effect::Unlock],
+            FlowSlot::Gateway(f) => f.left(),
             FlowSlot::Mcp(f) => f.left(),
             FlowSlot::Key(f) => (*f).left(),
             FlowSlot::Custom(f) => (*f).left(),
@@ -356,6 +399,50 @@ impl FlowSlot {
         fx
     }
 
+    /// Starts a gateway plugin's sign-in (`None`: the program asks which provider): what the displaced
+    /// flow leaves, then the lock and the start call.
+    pub fn begin_gateway(&mut self, id: u64, provider: Option<String>) -> Vec<Effect> {
+        let flow = gateway::Flow::new(id);
+        let mut fx = self.put(FlowSlot::Idle);
+        fx.extend(flow.start(provider));
+        *self = FlowSlot::Gateway(flow);
+        fx
+    }
+
+    pub fn gateway(&self) -> Option<&gateway::Flow> {
+        match self {
+            FlowSlot::Gateway(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// A step the running program pushed.
+    pub fn gateway_step(&mut self, step: GatewayStep, keys: &Keymap) -> Vec<Effect> {
+        self.gateway_do(None, |f| f.step(step, keys))
+    }
+
+    /// The answer typed at a prompt.
+    pub fn gateway_text(&mut self, text: &str) -> Vec<Effect> {
+        self.gateway_do(None, |f| f.text(text))
+    }
+
+    /// Esc while the program runs.
+    pub fn gateway_cancel(&mut self) -> Vec<Effect> {
+        self.gateway_do(None, gateway::Flow::cancel)
+    }
+
+    fn gateway_do(&mut self, flow: Option<u64>, f: impl FnOnce(&mut gateway::Flow) -> Vec<Effect>) -> Vec<Effect> {
+        let FlowSlot::Gateway(c) = self else { return Vec::new() };
+        if flow.is_some_and(|id| id != c.id) {
+            return Vec::new();
+        }
+        let fx = f(c);
+        if c.ended() {
+            *self = FlowSlot::Idle;
+        }
+        fx
+    }
+
     pub fn chatgpt(&self) -> Option<&chatgpt::Flow> {
         match self {
             FlowSlot::Chatgpt(f) => Some(f),
@@ -363,19 +450,19 @@ impl FlowSlot {
         }
     }
 
-    /// The link a waiting sign-in pushed.
+    /// The link a waiting sign-in pushed; `flow` is the id the host minted for it.
     pub fn chatgpt_url(&mut self, flow: u64, url: &str, keys: &Keymap) -> Vec<Effect> {
-        self.chatgpt_do(Some(flow), |f| f.url(url, keys))
+        self.chatgpt_do(None, |f| f.url(flow, url, keys))
     }
 
     /// A line a waiting sign-in reports.
     pub fn chatgpt_notice(&mut self, flow: u64, text: &str) -> Vec<Effect> {
-        self.chatgpt_do(Some(flow), |_| vec![Effect::Notice(text.to_string())])
+        self.chatgpt_do(None, |f| f.notice(flow, text))
     }
 
     /// The sign-in's end, pushed by the host.
     pub fn chatgpt_done(&mut self, flow: u64, r: Result<(), String>) -> Vec<Effect> {
-        self.chatgpt_do(Some(flow), |f| f.done(r))
+        self.chatgpt_do(None, |f| f.finished(flow, r))
     }
 
     /// The redirect URL typed into the composer.
@@ -412,19 +499,19 @@ impl FlowSlot {
         }
     }
 
-    /// The link a waiting login pushed.
+    /// The link a waiting login pushed; `flow` is the id the host minted for it.
     pub fn mcp_login_url(&mut self, flow: u64, url: &str, keys: &Keymap) -> Vec<Effect> {
-        self.mcp_login_do(Some(flow), |f| f.url(url, keys))
+        self.mcp_login_do(None, |f| f.url(flow, url, keys))
     }
 
     /// A line a waiting login reports.
     pub fn mcp_login_notice(&mut self, flow: u64, text: &str) -> Vec<Effect> {
-        self.mcp_login_do(Some(flow), |_| vec![Effect::Notice(text.to_string())])
+        self.mcp_login_do(None, |f| f.notice(flow, text))
     }
 
     /// The login's end, pushed by the host.
     pub fn mcp_login_done(&mut self, flow: u64, r: Result<(), String>) -> Vec<Effect> {
-        self.mcp_login_do(Some(flow), |f| f.done(r))
+        self.mcp_login_do(None, |f| f.finished(flow, r))
     }
 
     /// The redirect URL typed into the composer.
@@ -488,6 +575,9 @@ impl FlowSlot {
                 }
                 return fx;
             }
+            if gateway::ACCOUNT_STEPS.contains(&tag.step) {
+                return gateway::account_reply(tag.step, r);
+            }
             if custom::ACCOUNT_STEPS.contains(&tag.step) {
                 return if custom::starts(tag.step) {
                     self.custom_opened(tag.step, &tag.note, r)
@@ -499,6 +589,7 @@ impl FlowSlot {
         }
         match &*self {
             FlowSlot::Chatgpt(_) => self.chatgpt_do(Some(tag.flow), |c| c.reply(tag, r)),
+            FlowSlot::Gateway(_) => self.gateway_do(Some(tag.flow), |c| c.reply(tag, r)),
             FlowSlot::McpLogin(_) => self.mcp_login_do(Some(tag.flow), |c| c.reply(tag, r)),
             FlowSlot::Mcp(_) => self.mcp_do(Some(tag.flow), |c| c.reply(tag, r)),
             FlowSlot::Key(c) if c.id == tag.flow => self.key_do(|c| c.reply(tag, r)),

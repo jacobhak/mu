@@ -5,11 +5,10 @@
 
 use super::{Args, Effect, Screen, Tag};
 use crate::host::decode;
-use crate::host::mcp::{Applied, MCP_ADD, MCP_APPLY, MCP_ENV_SET, MCP_SERVERS, McpServers};
+use crate::host::mcp::{Applied, FoundRow, MCP_ADD, MCP_APPLY, MCP_ENV_SET, MCP_SERVERS, McpServers, NewEntry};
 use crate::mcp::cmd::Draft;
 use crate::mcp::presets::ENV_NAMES;
 use crate::mcp::wizard::{Answer, Step, Wizard};
-use mu_base::mcp::Found;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -28,7 +27,7 @@ pub struct Flow {
     pub id: u64,
     import: bool,
     cwd: PathBuf,
-    found: Vec<Found>,
+    found: Vec<FoundRow>,
     wizard: Option<Wizard>,
     ended: bool,
 }
@@ -148,9 +147,14 @@ impl Flow {
     }
 }
 
-/// Writes the server to its config file, then brings the running servers in line.
+/// Writes the server to its config file, then brings the running servers in line. An imported server's
+/// entry is the host's, named by its row.
 pub fn add(d: Draft) -> Vec<Effect> {
-    let args = Args::of(&(d.level, &d.name, &d.entry));
+    let entry = match d.found {
+        Some(row) => NewEntry::Found(row),
+        None => NewEntry::Typed(d.entry),
+    };
+    let args = Args::of(&(d.level, &d.name, entry));
     vec![Effect::HostCall { tag: Tag::unowned(ADD).noted(&d.name), name: MCP_ADD, args }]
 }
 
@@ -208,23 +212,22 @@ mod tests {
         (slot, tag)
     }
 
-    fn found() -> Found {
-        Found {
+    fn found() -> FoundRow {
+        FoundRow {
             tool: "Codex".into(),
-            file: "/h/.codex/config.toml".into(),
             name: "api".into(),
-            entry: json!({"type": "http", "url": "https://h/mcp"}),
             kind: "http".into(),
             target: "https://h".into(),
+            secrets: 0,
         }
     }
 
-    fn servers(found: Vec<Found>) -> Result<Value, String> {
+    fn servers(found: Vec<FoundRow>) -> Result<Value, String> {
         Ok(serde_json::to_value(McpServers { found, ..Default::default() }).unwrap())
     }
 
     /// Both questions answered: the wizard runs and shows its first step.
-    fn running(slot: &mut FlowSlot, tag: Tag, found: Vec<Found>) -> Vec<Effect> {
+    fn running(slot: &mut FlowSlot, tag: Tag, found: Vec<FoundRow>) -> Vec<Effect> {
         let fx = slot.reply(tag, servers(found));
         let (tag, args) = call(&fx, MCP_ENV_SET);
         assert_eq!(args, json!(ENV_NAMES));
@@ -257,6 +260,19 @@ mod tests {
         let (mut slot, tag) = started(1, true);
         let fx = running(&mut slot, tag, vec![found()]);
         assert!(matches!(&fx[1], Effect::Screen(Screen::McpPick { title, .. }) if title == "Import a server"));
+    }
+
+    #[test]
+    fn an_import_names_its_row_and_sends_no_entry() {
+        let (mut slot, tag) = started(1, true);
+        running(&mut slot, tag, vec![found()]);
+        slot.mcp_pick(Some(0));
+        slot.mcp_pick(Some(0));
+        slot.mcp_line("");
+        let fx = slot.mcp_pick(Some(0));
+        let (_, args) = call(&fx, MCP_ADD);
+        assert_eq!(args[1], json!("api"));
+        assert_eq!(args[2], json!({"Found": 0}));
     }
 
     #[test]
@@ -355,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_or_apply_is_an_error() {
-        let fx = add(Draft { level: mu_base::mcp::Level::User, name: "s".into(), entry: json!({}) });
+        let fx = add(Draft { level: mu_base::mcp::Level::User, name: "s".into(), entry: json!({}), found: None });
         let (tag, _) = call(&fx, MCP_ADD);
         let mut slot = FlowSlot::Idle;
         assert_eq!(slot.reply(tag, Err("read-only".into())), [Effect::Error("read-only".into())]);

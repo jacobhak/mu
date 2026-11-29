@@ -30,6 +30,8 @@ pub struct Local {
     pub(super) sessions: super::sessions::Held,
     pub(super) chatgpt: super::chatgpt::Held,
     pub(super) mcp_login: super::mcp_login::Held,
+    pub(super) gateway: super::gateway_login::Held,
+    pub(super) mcp: super::mcp::Held,
 }
 
 impl Local {
@@ -121,6 +123,8 @@ impl LocalHost {
                 sessions: super::sessions::Held::new(Vec::new()),
                 chatgpt: Default::default(),
                 mcp_login: Default::default(),
+                gateway: Default::default(),
+                mcp: Default::default(),
             }),
             info,
             handlers: registry.0,
@@ -218,6 +222,8 @@ mod tests {
             sessions: crate::host::sessions::Held::new(Vec::new()),
             chatgpt: Default::default(),
             mcp_login: Default::default(),
+            gateway: Default::default(),
+            mcp: Default::default(),
         });
         TestHost { host: h, _dirs: [auth_dir, profile_dir] }
     }
@@ -329,8 +335,10 @@ mod tests {
         }
         // These change what is stored, so they run after the rest have read it.
         let last = ["chatgpt_sign_out", "chatgpt_forget"];
+        // Starts a sign-in's callback listener, which needs the UI's local set; its own tests run it.
+        let starts = ["chatgpt_start"];
         let mut walked = 0;
-        for name in names.iter().filter(|n| !last.contains(n)).chain(&last) {
+        for name in names.iter().filter(|n| !last.contains(n) && !starts.contains(n)).chain(&last) {
             let mut calls: Vec<Value> = vec![Value::Null];
             calls.extend(with_args.iter().filter(|(n, _)| n == name).map(|(_, a)| a.clone()));
             for args in calls {

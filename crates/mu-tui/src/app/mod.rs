@@ -199,6 +199,7 @@ struct Flows {
     key_flow_seq: u64,
     /// Tells a late sign-in result from another's.
     chatgpt_seq: u64,
+    gateway_seq: u64,
     /// Tells a late MCP sign-in result from another's.
     mcp_login_seq: u64,
     /// Tells a late `/mcp add` answer from another's.
@@ -331,6 +332,7 @@ pub async fn run(init: AppInit) -> i32 {
             web_seq: 0,
             key_flow_seq: 0,
             chatgpt_seq: 0,
+            gateway_seq: 0,
             mcp_login_seq: 0,
             mcp_seq: 0,
             custom_wizard_seq: 0,

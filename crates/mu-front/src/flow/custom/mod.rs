@@ -277,6 +277,15 @@ pub(super) fn starts(step: u32) -> bool {
     step == OPEN || step == GET
 }
 
+/// The panel an `OPEN` or `GET` answer was asked for, which its tag's note names: the answer is taken only
+/// while that panel is the latest one requested.
+pub fn start_flow(step: u32, note: &str) -> Option<u64> {
+    if !starts(step) {
+        return None;
+    }
+    serde_json::from_str::<Start>(note).ok().map(|s| s.flow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

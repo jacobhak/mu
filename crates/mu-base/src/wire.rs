@@ -33,8 +33,12 @@ use tokio::sync::{mpsc, oneshot};
 /// whom; 16: `Woken` says what woke the turn; 17: a job's status carries the `call` that started it
 /// and a subagent's `result_line`; 18: `Thought` says how long replayed thinking took; 19: a hello says
 /// its `role` (`Control` or `Observe`) and whether it `attend`s, `Demoted` says a connection lost
-/// control to another, and `Role` tells a connection which it is).
-pub const WIRE: u32 = 19;
+/// control to another, and `Role` tells a connection which it is); 20: a gateway sign-in runs on the agent's
+/// host and its steps are pushed (`GATEWAY_LOGIN` answers at once, `GATEWAY_LOGIN_INPUT` and
+/// `GATEWAY_LOGIN_CANCEL` answer its prompts, `gateway_login_step` carries a step), `CHATGPT_START` and
+/// `MCP_LOGIN_START` answer the id the host minted for the sign-in, and `MCP_SERVERS` lists found servers
+/// as rows that `MCP_ADD` names by index (`NewEntry::Found`), so their tokens stay on the host.
+pub const WIRE: u32 = 20;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]

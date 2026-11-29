@@ -9,6 +9,8 @@ pub struct Draft {
     pub level: Level,
     pub name: String,
     pub entry: Value,
+    /// The discovered row the server is imported from; the host has its entry, and `entry` is empty then.
+    pub found: Option<usize>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -313,7 +315,7 @@ fn parse_add(words: &[String]) -> Result<Draft, String> {
             stdio_entry(cmd, args, env, timeout)
         }
     };
-    Ok(Draft { level, name, entry })
+    Ok(Draft { level, name, entry, found: None })
 }
 
 #[cfg(test)]

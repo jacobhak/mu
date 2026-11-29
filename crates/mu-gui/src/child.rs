@@ -47,10 +47,6 @@ pub enum Plan {
 pub fn plan(then: &ChildThen, argv: &[OsString], editors: &Editors, macos: bool) -> Option<Plan> {
     match then {
         ChildThen::Take | ChildThen::Attach => None,
-        ChildThen::GatewayLogin => {
-            let first = argv.first()?.to_string_lossy().into_owned();
-            Some(Plan::Terminal { program: program_of(&first), argv: argv.to_vec() })
-        }
         ChildThen::ComposerEdit(_) | ChildThen::DocEdit(_) | ChildThen::MemoryEdit(_) | ChildThen::OpenCopy(_) => {
             // `RunChild::editor` puts the file last.
             let file = PathBuf::from(argv.last()?);

@@ -17,13 +17,13 @@ pub const NOTICE: &str = "mcp_login_notice";
 /// Pushed: the login ended (`Done`).
 pub const DONE: &str = "mcp_login_done";
 
-/// Starts a login for a server; the UI picks the id and tells a late result from the current flow's by it.
+/// Starts a login for a server (`Start` -> `Flow`): the answer names the id the host keys the login by.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Start {
-    pub flow: u64,
     pub name: String,
 }
 
+/// Names one login by the id the host minted for it at `MCP_LOGIN_START`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Flow {
     pub flow: u64,

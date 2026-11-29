@@ -60,7 +60,12 @@ impl App {
 
     /// `/mcp` without arguments: the configured servers, then the add and import rows.
     fn open_mcp_servers(&mut self) {
-        self.host_call(hmcp::MCP_SERVERS, &true, |app, r: Result<McpServers, String>| {
+        // A wizard that began meanwhile makes this listing stale.
+        let seq = self.flows.mcp_seq;
+        self.host_call(hmcp::MCP_SERVERS, &true, move |app, r: Result<McpServers, String>| {
+            if app.flows.mcp_seq != seq {
+                return;
+            }
             let Ok(r) = r.map_err(|e| app.error(&e)) else { return };
             app.show_mcp_servers(r);
         });
@@ -296,11 +301,10 @@ mod tests {
     use super::*;
     use crate::app::ui_msgs::UiMsg;
     use crate::host::local::LocalHost;
-    use crate::host::mcp::Applied;
+    use crate::host::mcp::{Applied, FoundRow};
     use crate::host::mcp_login as hlogin;
     use crate::host::{Answer as HostAnswer, Deferred, HostInfo, Pushed, encode};
     use crossterm::event::{KeyCode, KeyModifiers};
-    use mu_tools::mcp::discover::Found;
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -527,10 +531,7 @@ mod tests {
 
                 let mut r = rig(deferred, login_calls(ok((4, true))));
                 let flow = start_login(&mut r).await;
-                assert_eq!(
-                    r.seen.borrow()[1],
-                    (hlogin::MCP_LOGIN_START.to_string(), json!({"flow": flow, "name": "srv"}))
-                );
+                assert_eq!(r.seen.borrow()[1], (hlogin::MCP_LOGIN_START.to_string(), json!({"name": "srv"})));
                 assert!(r.app.typing(), "the composer is locked to the redirect URL");
                 r.app
                     .on_pushed(Pushed { name: hlogin::DONE.into(), data: encode(&hlogin::Done { flow, error: None }) });
@@ -595,7 +596,7 @@ mod tests {
     fn login_calls(after: Result<Value, String>) -> Vec<(&'static str, Result<Value, String>)> {
         vec![
             (hmcp::MCP_NAMES, ok(vec!["srv"])),
-            (hlogin::MCP_LOGIN_START, ok(())),
+            (hlogin::MCP_LOGIN_START, ok(json!({"flow": 1}))),
             (hlogin::MCP_LOGIN_CANCEL, ok(())),
             (hmcp::MCP_AFTER_LOGIN, after),
         ]
@@ -630,13 +631,12 @@ mod tests {
 
     #[test]
     fn the_replies_survive_the_wire() {
-        let found = Found {
+        let found = FoundRow {
             tool: "Codex".into(),
-            file: "/h/.codex/config.toml".into(),
             name: "api".into(),
-            entry: json!({"type": "http", "url": "https://h/mcp"}),
             kind: "http".into(),
             target: "https://h".into(),
+            secrets: 1,
         };
         let servers = McpServers {
             servers: vec![ServerRow {

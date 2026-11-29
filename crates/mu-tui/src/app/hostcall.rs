@@ -46,6 +46,12 @@ impl App {
     }
 
     pub(super) fn on_flow_reply(&mut self, tag: FlowTag, r: Result<serde_json::Value, String>) {
+        // The answer to a custom panel's start that a newer start displaced is dropped.
+        if mu_front::flow::custom::start_flow(tag.step, &tag.note)
+            .is_some_and(|flow| flow != self.flows.custom_wizard_seq)
+        {
+            return;
+        }
         let fx = self.flows.active.reply(tag, r);
         self.run_effects(fx);
     }
@@ -61,6 +67,7 @@ impl App {
             crate::host::mcp_login::URL | crate::host::mcp_login::NOTICE | crate::host::mcp_login::DONE => {
                 self.on_mcp_login_pushed(p)
             }
+            crate::host::gateway_login::GATEWAY_STEP => self.on_gateway_pushed(p),
             _ => {}
         }
     }

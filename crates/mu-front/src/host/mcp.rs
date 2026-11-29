@@ -1,10 +1,11 @@
 //! MCP servers and plugin status (table row "MCP"): the configured servers and their state, changes to
 //! the config files, trust, and bringing the running servers in line. The sign-in is `mcp_login`.
 
-use mu_base::mcp::Found;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-/// `with_found` -> `McpServers`.
+/// `with_found` -> `McpServers`. The host keeps the entries it found for that listing, which `MCP_ADD`
+/// names by row.
 pub const MCP_SERVERS: &str = "mcp_servers";
 /// `show_warnings` -> `Applied` (pending).
 pub const MCP_APPLY: &str = "mcp_apply";
@@ -17,7 +18,7 @@ pub const MCP_UNTRUST: &str = "mcp_untrust";
 pub const MCP_NAMES: &str = "mcp_names";
 /// Names of environment variables -> those that are set and non-empty.
 pub const MCP_ENV_SET: &str = "mcp_env_set";
-/// `(level, name, entry)` -> the file written.
+/// `(level, name, NewEntry)` -> the file written.
 pub const MCP_ADD: &str = "mcp_add";
 /// `name` -> the files it was removed from.
 pub const MCP_REMOVE: &str = "mcp_remove";
@@ -39,12 +40,34 @@ pub struct ServerRow {
     pub wants_oauth: bool,
 }
 
+/// A server other tools have configured, as the import list shows it. Its entry, with any literal tokens,
+/// stays on the host: importing names the row (`NewEntry::Found`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FoundRow {
+    /// Human label of the source: `Claude Code`, `omp (profile work)`, `Codex`, ...
+    pub tool: String,
+    pub name: String,
+    /// `stdio` or `http`.
+    pub kind: String,
+    /// The command, or `scheme://host` of the url.
+    pub target: String,
+    /// How many of its env and header values are literal, which may be tokens.
+    pub secrets: usize,
+}
+
+/// Where a new server's entry comes from: a row of the last import listing, or an entry typed by the user.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum NewEntry {
+    Found(usize),
+    Typed(Value),
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct McpServers {
     pub servers: Vec<ServerRow>,
     pub warnings: Vec<String>,
     /// Servers other tools have configured; empty unless asked for.
-    pub found: Vec<Found>,
+    pub found: Vec<FoundRow>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -5,7 +5,7 @@ use super::local::{Local, Registry};
 use super::{Answer, Pushed, encode, ready};
 use mu_tools::plugin::McpLoginEvent;
 use serde::Serialize;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -24,6 +24,7 @@ struct Running {
 #[derive(Default)]
 pub(super) struct Held {
     running: RefCell<HashMap<u64, Running>>,
+    next_flow: Cell<u64>,
 }
 
 pub(super) fn register(r: &mut Registry) {
@@ -36,9 +37,12 @@ fn push<T: Serialize>(tx: &UnboundedSender<Pushed>, name: &str, data: &T) {
     let _ = tx.send(Pushed { name: name.into(), data: encode(data) });
 }
 
+/// Starts a login; the login is keyed by an id minted here, which the answer names.
 fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: Start| {
-        let Start { flow, name } = a;
+        let Start { name } = a;
+        let flow = l.mcp_login.next_flow.get() + 1;
+        l.mcp_login.next_flow.set(flow);
         let cancel = CancellationToken::new();
         let (paste, paste_rx) = unbounded_channel();
         let (events, mut events_rx) = unbounded_channel();
@@ -62,7 +66,7 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             l.mcp_login.running.borrow_mut().remove(&flow);
             push(&tx, DONE, &Done { flow, error: r.err() });
         });
-        Ok(())
+        Ok(Flow { flow })
     })
 }
 
@@ -95,7 +99,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<Done>(encode(&done)).unwrap(), done);
         let url = Url { flow: 1, url: "https://x/?a=b".into() };
         assert_eq!(serde_json::from_value::<Url>(encode(&url)).unwrap(), url);
-        let start = Start { flow: 2, name: "srv".into() };
+        let start = Start { name: "srv".into() };
         assert_eq!(serde_json::from_value::<Start>(encode(&start)).unwrap(), start);
     }
 }

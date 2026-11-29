@@ -2,10 +2,12 @@
 //! account management that follows it (sign out, forget, revoke), which is plain host calls. The
 //! sign-in itself runs on the host; this drives it and says what to show.
 //!
-//! A call the flow owns comes back to it under its id. A call that outlives the flow (the save after
-//! it ended, the sign-out and what follows it) is `Tag::unowned`, and `account_reply` answers it.
+//! A call the flow owns comes back to it under its client id. The host mints the sign-in's id and answers
+//! the start with it: its pushes and the calls after the start name that id. A call that outlives the flow
+//! (the save after it ended, the sign-out and what follows it) is `Tag::unowned`, and `account_reply`
+//! answers it.
 
-use super::{Args, Effect, Tag};
+use super::{Args, Effect, Held, Minted, Tag};
 use crate::host::chatgpt::{
     CHATGPT_CANCEL, CHATGPT_FORGET, CHATGPT_PASTE, CHATGPT_REVOKE, CHATGPT_SAVE, CHATGPT_SIGN_OUT, CHATGPT_START,
     Flow as FlowId, Gone, Paste, Revoke, Saved,
@@ -30,49 +32,95 @@ const CANCEL: u32 = 14;
 /// A sign-in waiting for the browser's callback or for the redirect URL typed into the composer.
 /// The composer is locked to that input until the flow ends.
 pub struct Flow {
-    /// Tells a late result from the current flow's.
+    /// Tells a late reply from the current flow's; the client counts its sign-ins.
     pub id: u64,
+    /// The id the host minted for this sign-in, once its start answered.
+    minted: Minted,
+    /// Esc came before the start answered: the cancel goes out when it does.
+    cancelled: bool,
     ended: bool,
 }
 
 impl Flow {
     pub fn new(id: u64) -> Self {
-        Self { id, ended: false }
+        Self { id, minted: Minted::default(), cancelled: false, ended: false }
     }
 
     pub fn ended(&self) -> bool {
         self.ended
     }
 
-    /// Locks the composer to the redirect URL and asks the host to start. The flow is live before the
-    /// host answers: its URL can arrive ahead of the reply.
+    /// Locks the composer and asks the host to start. The flow is live before the host answers: its URL
+    /// can arrive ahead of the reply.
     pub(super) fn start(&self) -> Vec<Effect> {
-        let args = Args::of(&FlowId { flow: self.id });
-        vec![Effect::Lock, Effect::HostCall { tag: Tag::owned(self.id, START), name: CHATGPT_START, args }]
+        vec![
+            Effect::Lock,
+            Effect::HostCall { tag: Tag::owned(self.id, START), name: CHATGPT_START, args: Args::of(&()) },
+        ]
     }
 
     pub(super) fn reply(&mut self, tag: Tag, r: Result<Value, String>) -> Vec<Effect> {
         if tag.flow != self.id {
             return Vec::new();
         }
-        match (tag.step, decode::<()>(r)) {
-            (START, Ok(())) => vec![Effect::Notice("signing in with ChatGPT…".into())],
-            (START, Err(e)) => {
-                self.ended = true;
-                vec![Effect::Unlock, Effect::Error(format!("could not start the ChatGPT sign-in: {e}"))]
-            }
-            (PASTE, Err(e)) => vec![Effect::Error(e)],
+        match tag.step {
+            START => match decode::<FlowId>(r) {
+                Ok(FlowId { flow }) => self.started(flow),
+                Err(_) if self.cancelled => {
+                    self.ended = true;
+                    Vec::new()
+                }
+                Err(e) => {
+                    self.ended = true;
+                    vec![Effect::Unlock, Effect::Error(format!("could not start the ChatGPT sign-in: {e}"))]
+                }
+            },
+            PASTE => match decode::<()>(r) {
+                Err(e) => vec![Effect::Error(e)],
+                Ok(()) => Vec::new(),
+            },
             _ => Vec::new(),
+        }
+    }
+
+    /// The host named the sign-in: a cancel made meanwhile goes now, else what the host pushed meanwhile is shown.
+    fn started(&mut self, flow: u64) -> Vec<Effect> {
+        let held = self.minted.set(flow);
+        if self.cancelled {
+            self.ended = true;
+            return vec![cancel_call(flow)];
+        }
+        let mut fx = vec![Effect::Notice("signing in with ChatGPT…".into())];
+        for h in held {
+            fx.extend(self.take(h));
+        }
+        fx
+    }
+
+    fn take(&mut self, held: Held) -> Vec<Effect> {
+        match held {
+            Held::Fx(fx) => fx,
+            Held::Done(r) => self.done(r),
+        }
+    }
+
+    fn push(&mut self, host: u64, held: Held) -> Vec<Effect> {
+        if self.cancelled {
+            return Vec::new();
+        }
+        match self.minted.arrive(host, held) {
+            Some(held) => self.take(held),
+            None => Vec::new(),
         }
     }
 
     /// The authorization link: opened when it is on the sign-in's own host, and shown with how to
     /// finish by hand.
-    pub(super) fn url(&self, url: &str, keys: &Keymap) -> Vec<Effect> {
-        let host = AUTH_BASE.strip_prefix("https://");
-        vec![
+    pub(super) fn url(&mut self, host: u64, url: &str, keys: &Keymap) -> Vec<Effect> {
+        let host_name = AUTH_BASE.strip_prefix("https://");
+        let fx = vec![
             Effect::OpenUrl {
-                url: OpenUrl::new(url, host),
+                url: OpenUrl::new(url, host_name),
                 refused: "the sign-in link is not on the ChatGPT sign-in host, so no browser was opened".into(),
             },
             Effect::Notice(format!(
@@ -81,45 +129,74 @@ impl Flow {
                 keys.label(&SUBMIT),
                 keys.label(&WIZARD_CANCEL)
             )),
-        ]
+        ];
+        self.push(host, Held::Fx(fx))
+    }
+
+    /// A line the waiting sign-in reports.
+    pub(super) fn notice(&mut self, host: u64, text: &str) -> Vec<Effect> {
+        self.push(host, Held::Fx(vec![Effect::Notice(text.to_string())]))
+    }
+
+    /// The sign-in's end, pushed by the host.
+    pub(super) fn finished(&mut self, host: u64, r: Result<(), String>) -> Vec<Effect> {
+        self.push(host, Held::Done(r))
     }
 
     /// Enter in the redirect-URL input: the host takes the text.
     pub(super) fn paste(&self, text: String) -> Vec<Effect> {
-        let args = Args::of(&Paste { flow: self.id, text });
-        vec![
-            Effect::HostCall { tag: Tag::owned(self.id, PASTE), name: CHATGPT_PASTE, args },
-            Effect::Notice("checking the redirect URL…".into()),
-        ]
+        match self.minted.id() {
+            Some(flow) if !self.cancelled => vec![
+                Effect::HostCall {
+                    tag: Tag::owned(self.id, PASTE),
+                    name: CHATGPT_PASTE,
+                    args: Args::of(&Paste { flow, text }),
+                },
+                Effect::Notice("checking the redirect URL…".into()),
+            ],
+            _ => vec![Effect::Notice("the sign-in is still starting; paste the redirect URL again in a moment".into())],
+        }
     }
 
     /// Esc while the sign-in waits: the flow ends, and its late result is ignored.
     pub(super) fn cancel(&mut self) -> Vec<Effect> {
-        self.ended = true;
-        let args = Args::of(&FlowId { flow: self.id });
-        vec![
-            Effect::HostCall { tag: Tag::unowned(CANCEL), name: CHATGPT_CANCEL, args },
-            Effect::Unlock,
-            Effect::Notice("sign-in cancelled; nothing changed".into()),
-        ]
+        if self.cancelled {
+            return Vec::new();
+        }
+        let notice = Effect::Notice("sign-in cancelled; nothing changed".into());
+        match self.minted.id() {
+            Some(flow) => {
+                self.ended = true;
+                vec![cancel_call(flow), Effect::Unlock, notice]
+            }
+            None => {
+                self.cancelled = true;
+                vec![Effect::Unlock, notice]
+            }
+        }
     }
 
     /// The sign-in ended: a finished one is saved by the host, by the same rules as `mu auth login`.
-    pub(super) fn done(&mut self, r: Result<(), String>) -> Vec<Effect> {
+    fn done(&mut self, r: Result<(), String>) -> Vec<Effect> {
         self.ended = true;
         let mut fx = vec![Effect::Unlock];
-        match r {
-            Ok(()) => fx.push(Effect::HostCall {
+        match (r, self.minted.id()) {
+            (Ok(()), Some(flow)) => fx.push(Effect::HostCall {
                 tag: Tag::unowned(SAVE),
                 name: CHATGPT_SAVE,
-                args: Args::of(&FlowId { flow: self.id }),
+                args: Args::of(&FlowId { flow }),
             }),
-            Err(e) => fx.push(Effect::Error(format!(
+            (Ok(()), None) => {}
+            (Err(e), _) => fx.push(Effect::Error(format!(
                 "ChatGPT sign-in did not finish: {e}. Nothing was saved; /login to try again"
             ))),
         }
         fx
     }
+}
+
+fn cancel_call(flow: u64) -> Effect {
+    Effect::HostCall { tag: Tag::unowned(CANCEL), name: CHATGPT_CANCEL, args: Args::of(&FlowId { flow }) }
 }
 
 /// Drops the tokens now; the host keeps them for `revoke`.
@@ -231,25 +308,40 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name} call in {fx:?}"))
     }
 
-    fn started(id: u64) -> (FlowSlot, Tag) {
+    /// Begins a sign-in whose start the host has not answered.
+    fn begun(id: u64) -> (FlowSlot, Tag) {
         let mut slot = FlowSlot::Idle;
         let fx = slot.begin_chatgpt(id);
         assert_eq!(fx[0], Effect::Lock);
         let (tag, args) = call(&fx, CHATGPT_START);
-        assert_eq!(args, json!({ "flow": id }));
+        assert_eq!(args, Value::Null);
         (slot, tag)
+    }
+
+    /// A sign-in the host has started; its id is `host`.
+    fn started_as(id: u64, host: u64) -> (FlowSlot, Tag) {
+        let (mut slot, tag) = begun(id);
+        assert_eq!(
+            slot.reply(tag.clone(), Ok(json!({ "flow": host }))),
+            [Effect::Notice("signing in with ChatGPT…".into())]
+        );
+        (slot, tag)
+    }
+
+    fn started(id: u64) -> (FlowSlot, Tag) {
+        started_as(id, id)
     }
 
     #[test]
     fn a_sign_in_locks_the_composer_and_says_it_started() {
-        let (mut slot, tag) = started(1);
-        assert_eq!(slot.reply(tag, Ok(Value::Null)), [Effect::Notice("signing in with ChatGPT…".into())]);
+        let (mut slot, tag) = begun(1);
+        assert_eq!(slot.reply(tag, Ok(json!({ "flow": 7 }))), [Effect::Notice("signing in with ChatGPT…".into())]);
         assert!(slot.chatgpt().is_some());
     }
 
     #[test]
     fn a_failed_start_ends_the_flow_and_unlocks() {
-        let (mut slot, tag) = started(1);
+        let (mut slot, tag) = begun(1);
         let fx = slot.reply(tag, Err("no port".into()));
         assert_eq!(fx, [Effect::Unlock, Effect::Error("could not start the ChatGPT sign-in: no port".into())]);
         assert!(slot.chatgpt().is_none());
@@ -264,6 +356,15 @@ mod tests {
         let fx = slot.chatgpt_url(1, "https://evil.example/", &keys());
         let [Effect::OpenUrl { url, .. }, _] = fx.as_slice() else { panic!("{fx:?}") };
         assert!(!url.allowed());
+    }
+
+    #[test]
+    fn a_push_that_comes_before_the_start_answer_is_shown_when_the_answer_names_its_sign_in() {
+        let (mut slot, tag) = begun(1);
+        assert!(slot.chatgpt_url(5, "https://auth.openai.com/a", &keys()).is_empty(), "held until the answer");
+        let fx = slot.reply(tag, Ok(json!({ "flow": 5 })));
+        assert_eq!(fx[0], Effect::Notice("signing in with ChatGPT…".into()));
+        assert!(matches!(fx[1], Effect::OpenUrl { .. }), "{fx:?}");
     }
 
     #[test]
@@ -288,6 +389,13 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_before_the_host_names_the_sign_in_is_refused_not_sent() {
+        let (mut slot, _) = begun(4);
+        let fx = slot.chatgpt_paste("http://localhost/cb?code=c".into());
+        assert!(fx.iter().all(|e| !matches!(e, Effect::HostCall { .. })), "{fx:?}");
+    }
+
+    #[test]
     fn cancelling_tells_the_host_and_ignores_its_late_end() {
         let (mut slot, _) = started(1);
         let fx = slot.chatgpt_cancel();
@@ -295,6 +403,17 @@ mod tests {
         assert_eq!(&fx[1..], [Effect::Unlock, Effect::Notice("sign-in cancelled; nothing changed".into())]);
         assert!(slot.chatgpt().is_none());
         assert!(slot.chatgpt_done(1, Err("cancelled".into())).is_empty());
+    }
+
+    #[test]
+    fn a_cancel_before_the_start_answers_is_sent_when_it_does() {
+        let (mut slot, tag) = begun(1);
+        let fx = slot.chatgpt_cancel();
+        assert_eq!(fx, [Effect::Unlock, Effect::Notice("sign-in cancelled; nothing changed".into())]);
+        assert!(slot.chatgpt().is_some(), "the flow waits for the host's answer");
+        let fx = slot.reply(tag, Ok(json!({ "flow": 9 })));
+        assert_eq!(call(&fx, CHATGPT_CANCEL).1, json!({ "flow": 9 }));
+        assert!(slot.chatgpt().is_none());
     }
 
     #[test]

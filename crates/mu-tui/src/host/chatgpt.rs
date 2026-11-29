@@ -29,6 +29,7 @@ pub(super) struct Held {
     finished: RefCell<HashMap<u64, Account>>,
     to_revoke: RefCell<HashMap<u64, Account>>,
     next_revoke: Cell<u64>,
+    next_flow: Cell<u64>,
 }
 
 pub(super) fn register(r: &mut Registry) {
@@ -50,14 +51,16 @@ fn status(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| Ok(l.providers.store().chatgpt_account().map(|a| a.signed_in())))
 }
 
-/// Starts the browser sign-in; the callback listener binds in this process.
+/// Starts the browser sign-in; the callback listener binds in this process. The sign-in is keyed by an id
+/// minted here, which the answer names.
 fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |a: Flow| {
+    ready(args, |(): ()| {
         let store = l.providers.store().clone();
         let host = store.chatgpt_host_id().map_err(|e| e.to_string())?;
         let endpoints = store.chatgpt_endpoints();
         let known = store.chatgpt_known();
-        let flow = a.flow;
+        let flow = l.chatgpt.next_flow.get() + 1;
+        l.chatgpt.next_flow.set(flow);
         let cancel = CancellationToken::new();
         let (paste, mut paste_rx) = unbounded_channel();
         l.chatgpt.running.borrow_mut().insert(flow, Running { cancel: cancel.clone(), paste });
@@ -78,7 +81,7 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             };
             push(&tx, DONE, &Done { flow, error });
         });
-        Ok(())
+        Ok(Flow { flow })
     })
 }
 

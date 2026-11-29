@@ -1,11 +1,9 @@
 //! What each `ChildThen` does once its program has exited, through `on_child_done`: the composer
 //! edit reads its file back, a plan or memory edit writes the host file back, an `/open` copy goes,
-//! `mu take` and `mu --attach` return to the Sessions tab, the gateway login tells the host.
+//! `mu take` and `mu --attach` return to the Sessions tab.
 
 use super::*;
 use crate::app::keys::tests::{in_local, test_app_with_commands, transcript_text};
-use crate::host::gateway_login::GATEWAY_LOGIN_DONE;
-use crate::host::models::REFRESH_SOURCE;
 use crate::host::{Answer, Host, HostInfo, Pushed};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -133,19 +131,6 @@ fn an_open_copy_is_removed_and_only_a_failure_to_start_the_editor_is_reported() 
         assert!(!dir.exists(), "the copy and its directory go");
         assert_eq!(transcript_text(&app).contains("editor failed: no editor"), said);
     }
-}
-
-#[test]
-fn a_gateway_login_tells_the_host_it_finished_and_refreshes_only_after_a_success() {
-    let (mut app, calls) = fresh();
-    done(&mut app, ChildThen::GatewayLogin, exit(0));
-    assert_eq!(names(&calls), [GATEWAY_LOGIN_DONE, REFRESH_SOURCE]);
-    assert!(transcript_text(&app).contains("signed in; /switch lists the gateway's models"));
-
-    let (mut app, calls) = fresh();
-    done(&mut app, ChildThen::GatewayLogin, exit(1));
-    assert_eq!(names(&calls), [GATEWAY_LOGIN_DONE]);
-    assert!(transcript_text(&app).contains("the sign-in exited with exit status: 1"));
 }
 
 #[test]

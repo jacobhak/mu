@@ -206,7 +206,7 @@ fn assert_redirect_goes_only_to(app: &mut App, calls: &Calls, hist: &Path, paste
 
 #[test]
 fn a_pasted_chatgpt_redirect_is_cleared_from_the_composer_and_never_printed() {
-    let replies = vec![(hchat::CHATGPT_START, ok(())), (hchat::CHATGPT_PASTE, ok(()))];
+    let replies = vec![(hchat::CHATGPT_START, ok(serde_json::json!({ "flow": 1 }))), (hchat::CHATGPT_PASTE, ok(()))];
     let (mut app, calls, hist) = app_with(replies);
     in_local(async {
         app.start_chatgpt();
@@ -217,8 +217,11 @@ fn a_pasted_chatgpt_redirect_is_cleared_from_the_composer_and_never_printed() {
 
 #[test]
 fn a_pasted_mcp_login_redirect_is_cleared_from_the_composer_and_never_printed() {
-    let replies =
-        vec![(hmcp::MCP_NAMES, ok(vec!["srv"])), (hlogin::MCP_LOGIN_START, ok(())), (hlogin::MCP_LOGIN_PASTE, ok(()))];
+    let replies = vec![
+        (hmcp::MCP_NAMES, ok(vec!["srv"])),
+        (hlogin::MCP_LOGIN_START, ok(serde_json::json!({ "flow": 1 }))),
+        (hlogin::MCP_LOGIN_PASTE, ok(())),
+    ];
     let (mut app, calls, hist) = app_with(replies);
     in_local(async {
         app.run_mcp_login("srv");
@@ -239,10 +242,10 @@ fn start_replies() -> Vec<(&'static str, Reply)> {
     vec![
         (WEB_STATE, ok(WebState::default())),
         (hkeys::KEY_TARGET, ok(Some(exa()))),
-        (hchat::CHATGPT_START, ok(())),
+        (hchat::CHATGPT_START, ok(serde_json::json!({ "flow": 1 }))),
         (hchat::CHATGPT_CANCEL, ok(())),
         (hmcp::MCP_NAMES, ok(vec!["srv"])),
-        (hlogin::MCP_LOGIN_START, ok(())),
+        (hlogin::MCP_LOGIN_START, ok(serde_json::json!({ "flow": 1 }))),
         (hmcp::MCP_SERVERS, ok(no_servers())),
         (hmcp::MCP_ENV_SET, ok(Vec::<String>::new())),
         (CUSTOM_OPEN, ok(Open { names: vec![], keys: vec![], dests: dests() })),
@@ -312,12 +315,14 @@ fn displacing_the_custom_panel_gives_the_composer_back() {
 #[test]
 fn a_late_result_of_an_old_sign_in_is_dropped_whatever_it_carries() {
     // ChatGPT: flow 1 is cancelled and flow 2 waits when flow 1's url, notice and end arrive.
-    let replies = vec![(hchat::CHATGPT_START, ok(())), (hchat::CHATGPT_CANCEL, ok(()))];
+    let replies = vec![(hchat::CHATGPT_START, ok(serde_json::json!({ "flow": 1 }))), (hchat::CHATGPT_CANCEL, ok(()))];
     let (mut app, _calls, _) = app_with(replies);
     in_local(async {
         app.start_chatgpt();
         esc(&mut app);
         app.start_chatgpt();
+        // The host's answer for this start (the fake answers each call once): its own id.
+        let _ = app.flows.active.reply(mu_front::flow::Tag::owned(2, 1), Ok(serde_json::json!({ "flow": 2 })));
         let current = app.flows.chatgpt().unwrap().id;
         assert_eq!(current, 2);
         let push = |app: &mut App, name: &str, data: Value| app.on_pushed(Pushed { name: name.into(), data });
@@ -336,13 +341,17 @@ fn a_late_result_of_an_old_sign_in_is_dropped_whatever_it_carries() {
     });
 
     // MCP: the same for a server's sign-in.
-    let replies =
-        vec![(hmcp::MCP_NAMES, ok(vec!["srv"])), (hlogin::MCP_LOGIN_START, ok(())), (hlogin::MCP_LOGIN_CANCEL, ok(()))];
+    let replies = vec![
+        (hmcp::MCP_NAMES, ok(vec!["srv"])),
+        (hlogin::MCP_LOGIN_START, ok(serde_json::json!({ "flow": 1 }))),
+        (hlogin::MCP_LOGIN_CANCEL, ok(())),
+    ];
     let (mut app, _calls, _) = app_with(replies);
     in_local(async {
         app.run_mcp_login("srv");
         esc(&mut app);
         app.run_mcp_login("srv");
+        let _ = app.flows.active.reply(mu_front::flow::Tag::owned(2, 1), Ok(serde_json::json!({ "flow": 2 })));
         let current = app.flows.mcp_login().unwrap().id;
         assert_eq!(current, 2);
         let push = |app: &mut App, name: &str, data: Value| app.on_pushed(Pushed { name: name.into(), data });

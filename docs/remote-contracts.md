@@ -23,18 +23,18 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 19 | - |
+| - | wire | 20 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":19,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":20,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
 **The wire** is the protocol between an attached UI and its agent (`WireCommand`, `WireEvent`, the host calls). It is internal to mu and changes with every release that touches it, so both ends of an attach must be the same mu release. A transport carries it opaquely, line by line, and must not parse or buffer it. Only the first line of each side is stable:
 
 - client to agent: `{"hello":{"wire":N,"version":"…", …}}` (more fields may follow; wire 19 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`));
-- agent to client: `{"hello":{"wire":N,"version":"…", …}}`, or, when the numbers differ, `{"error":"this agent speaks wire 19, the client wire 18"}` and the agent closes the connection.
+- agent to client: `{"hello":{"wire":N,"version":"…", …}}`, or, when the numbers differ, `{"error":"this agent speaks wire 20, the client wire 19"}` and the agent closes the connection.
 
-Wire history: 19 adds the hello's `role` and `attend`, the `demoted` event (a connection lost control to another) and the `role` event (`control`, and the `controller` it watches). Several connections may attach to one agent; see docs/remote.md.
+Wire history: 20 changes the host calls of the sign-ins and of MCP import, and adds the gateway sign-in's pushed steps. `gateway_login` (`Option<provider>`) answers once the program has started; its steps arrive as `gateway_login_step` pushes (`Url`, `Prompt {label, secret}`, `Notice`, `Done`). `gateway_login_input` (`{text}`, a secret) answers a prompt and `gateway_login_cancel` stops the program. `gateway_login_done` is gone: the host seals what the program wrote when it exits. `gateway_login` no longer returns a command (`LoginCommand`). `chatgpt_start` takes no argument and answers `{flow}`, the id the host minted; `mcp_login_start` takes `{name}` and answers `{flow}`. `mcp_servers` lists found servers as rows (`FoundRow`: tool, name, kind, target, a count of literal values) and the host keeps their entries for the listing; `mcp_add` takes a `NewEntry`, `Found(row)` or `Typed(entry)`. 19 adds the hello's `role` and `attend`, the `demoted` event (a connection lost control to another) and the `role` event (`control`, and the `controller` it watches). Several connections may attach to one agent; see docs/remote.md.
 
 ## A. Launcher (contract 2)
 

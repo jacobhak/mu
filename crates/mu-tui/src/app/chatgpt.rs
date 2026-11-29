@@ -277,6 +277,7 @@ mod tests {
                 t.id_token = "id-test-0123456789".into();
             }
             r.app.flows.active = FlowSlot::Chatgpt(chatgpt::Flow::new(4));
+            let _ = r.app.flows.active.reply(mu_front::flow::Tag::owned(4, 1), Ok(serde_json::json!({"flow": 4})));
             crate::host::chatgpt::finish_for_test(&r.local, 4, a);
             r.app.on_chatgpt_done(4, Ok(()));
             r.pump(|app| transcript_text(app).contains("Manage usage")).await;
@@ -285,6 +286,7 @@ mod tests {
             assert!(r.app.services.providers.store().chatgpt_account().is_some_and(|a| a.signed_in()));
             // A second save has nothing to save.
             r.app.flows.active = FlowSlot::Chatgpt(chatgpt::Flow::new(4));
+            let _ = r.app.flows.active.reply(mu_front::flow::Tag::owned(4, 1), Ok(serde_json::json!({"flow": 4})));
             r.app.on_chatgpt_done(4, Ok(()));
             r.pump(|app| transcript_text(app).contains("no finished ChatGPT sign-in")).await;
         });
