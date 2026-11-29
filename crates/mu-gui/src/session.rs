@@ -170,6 +170,12 @@ impl SessionView {
         self.agent_id.as_deref()
     }
 
+    /// The app's theme changed (`/theme`): the tile draws with it from the next frame.
+    pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
+        self.t = t;
+        cx.notify();
+    }
+
     /// The shell's tile state: whether this session's tile has the focus (it then takes the keys) and whether it is
     /// dimmed.
     pub fn set_tile(&mut self, focused: bool, dimmed: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -769,7 +775,7 @@ impl SessionView {
         let name = words.next().unwrap_or("");
         let arg = words.next().unwrap_or("").trim();
         match (name, arg.is_empty()) {
-            ("login" | "web" | "mcp", _) if self.agent.running => self.notice("busy — Esc to abort first"),
+            ("login" | "logout" | "web" | "mcp", _) if self.agent.running => self.notice("busy — Esc to abort first"),
             // A subcommand that needs a server, typed without one, picks it from the list.
             ("mcp", _)
                 if matches!(arg, "" | "remove" | "rm" | "enable" | "disable" | "reconnect" | "test" | "login") =>
@@ -779,6 +785,8 @@ impl SessionView {
             ("login", true) => cx.emit(SessionEvent::Setup(setup::Start::Login)),
             ("login", false) if arg == "chatgpt" => cx.emit(SessionEvent::Setup(setup::Start::ChatGpt)),
             ("web", true) => cx.emit(SessionEvent::Setup(setup::Start::Web)),
+            ("logout", true) => cx.emit(SessionEvent::Setup(setup::Start::Logout)),
+            ("theme", true) => cx.emit(SessionEvent::Setup(setup::Start::Theme)),
             ("mcp", false) if arg == "add" => cx.emit(SessionEvent::Setup(setup::Start::McpAdd)),
             ("mcp", false) if arg == "import" => cx.emit(SessionEvent::Setup(setup::Start::McpImport)),
             ("resume", true) => self.load_resume(cx),

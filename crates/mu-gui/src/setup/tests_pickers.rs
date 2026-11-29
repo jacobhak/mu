@@ -1,0 +1,181 @@
+//! `/logout` and `/theme` over a fake host.
+use super::tests::{answer, calls, driver, only_call, openai};
+use super::*;
+use crate::views::setup::Panel;
+use mu_front::host::chatgpt::CHATGPT_SIGN_OUT;
+use mu_front::host::keys::{KEY_TARGET, LOGOUT_LIST, REMOVE_KEY};
+use serde_json::json;
+use std::path::Path;
+
+fn say(acts: &[Act], text: &str) -> bool {
+    acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains(text)))
+}
+
+fn logout(s: &mut Setup, rows: Value) -> Vec<Act> {
+    let acts = s.start(Start::Logout, Some("laptop".into()), Path::new("/w"));
+    assert_eq!(only_call(&acts).1, LOGOUT_LIST);
+    answer(s, &acts, json!({"rows": rows, "error": null}))
+}
+
+fn labels(s: &Setup) -> Vec<(String, String)> {
+    match s.panel() {
+        Some(Panel::List(l)) => l.rows.iter().map(|r| (r.label.clone(), r.detail.clone())).collect(),
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
+#[test]
+fn logout_lists_the_stored_keys_and_the_sign_in() {
+    let mut s = driver();
+    logout(&mut s, json!([{"id": "openai-chatgpt", "label": "ChatGPT"}, {"id": "openai", "label": "OpenAI"}]));
+    assert_eq!(
+        labels(&s),
+        [
+            ("ChatGPT sign-in".to_string(), "sign out and revoke".to_string()),
+            ("OpenAI".to_string(), "remove this key".to_string())
+        ]
+    );
+    let Some(Panel::List(l)) = s.panel() else { panic!() };
+    assert_eq!((l.common.title.as_str(), l.common.host.as_deref()), ("Remove a key or sign out", Some("laptop")));
+}
+
+#[test]
+fn logout_with_nothing_stored_says_so_and_closes() {
+    let mut s = driver();
+    let acts = logout(&mut s, json!([]));
+    assert!(say(&acts, "no API keys are stored; /login adds one"), "{acts:?}");
+    assert!(!s.open());
+}
+
+#[test]
+fn the_sign_in_row_signs_out_at_once() {
+    let mut s = driver();
+    logout(&mut s, json!([{"id": "openai-chatgpt", "label": "ChatGPT"}]));
+    let acts = s.choose(Some(0));
+    assert_eq!(only_call(&acts).1, CHATGPT_SIGN_OUT);
+}
+
+#[test]
+fn a_key_row_looks_the_key_up_and_removes_it_then_says_what_it_was() {
+    let mut s = driver();
+    logout(&mut s, json!([{"id": "openai", "label": "OpenAI"}]));
+    let acts = s.choose(Some(0));
+    let (_, name, args) = only_call(&acts);
+    assert_eq!((name, args), (KEY_TARGET, json!("openai")));
+    let acts = answer(&mut s, &acts, openai());
+    let (_, name, args) = only_call(&acts);
+    assert_eq!((name, args), (REMOVE_KEY, json!("openai")));
+    let acts = answer(&mut s, &acts, json!(true));
+    assert!(say(&acts, "removed the OpenAI key"), "{acts:?}");
+    assert!(!s.open());
+}
+
+#[test]
+fn a_key_that_routed_chat_sends_the_models_back_to_the_gateway() {
+    let mut s = driver();
+    logout(&mut s, json!([{"id": "openai", "label": "OpenAI"}]));
+    let acts = s.choose(Some(0));
+    let mut target = openai();
+    target["stored_chat"] = json!(true);
+    let acts = answer(&mut s, &acts, target);
+    let acts = answer(&mut s, &acts, json!(true));
+    assert!(
+        say(&acts, "go through the gateway again") && acts.iter().any(|a| matches!(a, Act::RefreshModel)),
+        "{acts:?}"
+    );
+}
+
+#[test]
+fn a_key_that_is_gone_or_a_keyless_endpoint_changes_nothing() {
+    let mut s = driver();
+    logout(&mut s, json!([{"id": "openai", "label": "OpenAI"}]));
+    let acts = s.choose(Some(0));
+    let acts = answer(&mut s, &acts, openai());
+    let acts = answer(&mut s, &acts, json!(false));
+    assert!(say(&acts, "no OpenAI key is stored"));
+
+    logout(&mut s, json!([{"id": "openai", "label": "OpenAI"}]));
+    let acts = s.choose(Some(0));
+    let mut target = openai();
+    target["keyless"] = json!(true);
+    let acts = answer(&mut s, &acts, target);
+    assert!(say(&acts, "takes no key") && calls(&acts).is_empty(), "{acts:?}");
+}
+
+#[test]
+fn a_key_the_host_does_not_know_is_refused() {
+    let mut s = driver();
+    logout(&mut s, json!([{"id": "nope", "label": "Nope"}]));
+    let acts = s.choose(Some(0));
+    let acts = answer(&mut s, &acts, Value::Null);
+    assert!(acts.iter().any(|a| matches!(a, Act::Fail(t) if t.contains("no API key support for `nope`"))), "{acts:?}");
+}
+
+#[test]
+fn a_late_logout_list_is_dropped_once_the_panel_is_cancelled() {
+    let mut s = driver();
+    let acts = s.start(Start::Logout, Some("laptop".into()), Path::new("/w"));
+    let (tag, _, _) = only_call(&acts);
+    s.cancel();
+    assert!(s.reply(tag, Ok(json!({"rows": [{"id": "openai", "label": "OpenAI"}], "error": null}))).is_empty());
+    assert!(!s.open());
+}
+
+// ------------------------------------------------------------------------------------------------ the theme
+
+fn theme(s: &mut Setup, now: &'static str) {
+    s.theme_is(now);
+    assert!(s.start(Start::Theme, Some("laptop".into()), Path::new("/w")).is_empty(), "no host call: client only");
+}
+
+fn themes(acts: &[Act]) -> Vec<&'static str> {
+    acts.iter()
+        .filter_map(|a| match a {
+            Act::Theme(n) => Some(*n),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_theme_picker_lists_the_bundled_themes_marks_the_current_one_and_names_no_host() {
+    let mut s = driver();
+    theme(&mut s, "tokyo-night");
+    let rows = labels(&s);
+    assert_eq!(rows[0], ("catppuccin".to_string(), "dark · bundled".to_string()));
+    assert_eq!(rows[1], ("tokyo-night".to_string(), "dark · bundled · current".to_string()));
+    assert_eq!(rows[2].1, "light · bundled");
+    let Some(Panel::List(l)) = s.panel() else { panic!() };
+    assert_eq!((l.selected, l.common.host.clone(), l.rows[1].check), (1, None, true), "it opens on the current one");
+    assert!(!s.scrim(), "the preview behind it must be true");
+}
+
+#[test]
+fn moving_the_highlight_previews_the_theme_under_it() {
+    let mut s = driver();
+    theme(&mut s, "catppuccin");
+    assert_eq!(themes(&s.step(1)), ["tokyo-night"]);
+    assert_eq!(themes(&s.step(-1)), ["catppuccin"]);
+    assert_eq!(themes(&s.step(-1)), ["flexoki-light"], "up from the first wraps");
+}
+
+#[test]
+fn enter_keeps_the_highlighted_theme_and_saves_it() {
+    let mut s = driver();
+    theme(&mut s, "catppuccin");
+    s.step(1);
+    let acts = s.choose(None);
+    assert!(matches!(acts.as_slice(), [Act::Theme("tokyo-night"), Act::SaveTheme("tokyo-night")]), "{acts:?}");
+    assert!(!s.open() && s.scrim());
+}
+
+#[test]
+fn esc_puts_the_theme_the_window_had_back_and_saves_nothing() {
+    let mut s = driver();
+    theme(&mut s, "catppuccin");
+    s.step(2);
+    let acts = s.cancel();
+    assert!(matches!(acts.as_slice(), [Act::Theme("catppuccin")]), "{acts:?}");
+    assert!(!s.open());
+    assert!(s.cancel().is_empty(), "a second Esc has nothing to restore");
+}

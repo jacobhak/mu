@@ -61,7 +61,7 @@ fn facts() -> KeyFacts {
     }
 }
 
-fn openai() -> Value {
+pub(super) fn openai() -> Value {
     json!({
         "id": "openai",
         "label": "OpenAI",

@@ -640,8 +640,28 @@ impl Shell {
             return;
         };
         self.setup_key = Some(key);
+        self.setup.theme_is(self.theme.name);
         let acts = self.setup.start(start, Some(host), &cwd);
         self.run_setup(acts, window, cx);
+    }
+
+    /// The window shows the palette `name` (`/theme`'s preview, its choice, or Esc's restore): the shell, the sessions
+    /// and the views draw with it, and the text engine takes its colours.
+    fn apply_theme(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = crate::theme::palette_names().iter().position(|n| *n == name) else { return };
+        let t = Theme::build(i);
+        if t.name == self.theme.name {
+            return;
+        }
+        crate::views::composer::input::sync_theme(&t, cx);
+        for s in self.sessions.values() {
+            s.update(cx, |s, cx| s.set_theme(t.clone(), cx));
+        }
+        for h in &self.views {
+            h.view.update(cx, |v, cx| v.set_theme(t.clone(), cx));
+        }
+        self.theme = t;
+        self.after_change(window, cx);
     }
 
     /// Carries out what the setup driver asked: a call on the session's bridge, lines in its transcript, the
@@ -690,6 +710,16 @@ impl Shell {
                 Act::RefreshCommands => {
                     if let Some(v) = view {
                         v.update(cx, |s, cx| s.refresh_commands(window, cx));
+                    }
+                }
+                Act::Theme(name) => self.apply_theme(name, window, cx),
+                Act::SaveTheme(name) => {
+                    if let Some(v) = view {
+                        let saved = mu_base::config::save_theme_source(name);
+                        v.update(cx, |s, _| match saved {
+                            Ok(()) => s.say(&format!("theme {name}, saved to config.toml")),
+                            Err(e) => s.error(&format!("theme {name} is on for this session, but not saved: {e}")),
+                        });
                     }
                 }
                 Act::Confirm { title, detail, ok } => {
@@ -1984,7 +2014,12 @@ impl Shell {
                 .inset_0()
                 .on_action(cx.listener(|this, run: &Run, window, cx| this.setup_action(run, window, cx)))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.setup_typed(ev, cx)))
-                .child(floating::layer(&self.theme, view))
+                .child(if self.setup.scrim() {
+                    floating::layer(&self.theme, view)
+                } else {
+                    // The theme picker has no scrim, so the preview behind it is true.
+                    div().absolute().inset_0().flex().justify_center().items_center().child(view)
+                })
                 .into_any_element(),
         )
     }

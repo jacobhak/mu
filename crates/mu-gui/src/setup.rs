@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use zeroize::Zeroizing;
 
+mod logout_theme;
 mod mcp_panel;
 
 /// The step of the driver's own calls (`Tag::unowned(OWN)`), told apart from the flows' by their `note`, which holds
@@ -42,6 +43,10 @@ pub enum Start {
     ChatGpt,
     /// `/web`.
     Web,
+    /// `/logout`: a key or the sign-in to remove.
+    Logout,
+    /// `/theme`: the themes, previewed as the highlight moves.
+    Theme,
     /// `/mcp`: the servers and their actions.
     Mcp,
     /// `/mcp add`.
@@ -76,6 +81,10 @@ pub enum Act {
     RefreshCommands,
     /// The platform's alert asks `title`; the answer comes back through `Setup::confirmed`.
     Confirm { title: String, detail: String, ok: &'static str },
+    /// The window shows this theme (a preview, or the theme kept, or the one Esc restores).
+    Theme(&'static str),
+    /// The theme is kept: written to `[theme] source`.
+    SaveTheme(&'static str),
 }
 
 /// What an alert the driver asked is about.
@@ -97,6 +106,8 @@ impl std::fmt::Debug for Act {
             Act::RefreshTools => f.write_str("RefreshTools"),
             Act::RefreshCommands => f.write_str("RefreshCommands"),
             Act::Confirm { title, .. } => write!(f, "Confirm({title:?})"),
+            Act::Theme(name) => write!(f, "Theme({name})"),
+            Act::SaveTheme(name) => write!(f, "SaveTheme({name})"),
         }
     }
 }
@@ -114,6 +125,13 @@ enum Pick {
     },
     Web,
     Mcp,
+    /// The keys and the sign-in `/logout` lists, by id.
+    Logout(Vec<String>),
+    /// The themes; Esc puts `original` back.
+    Themes {
+        names: Vec<&'static str>,
+        original: &'static str,
+    },
     /// The configured MCP servers, then Add and Import.
     McpServers(Vec<mcp_panel::Row>),
     /// One server's actions.
@@ -175,6 +193,10 @@ enum Pending {
     Web,
     /// A call of the `/mcp` panel.
     Mcp(mcp_panel::Call),
+    /// The keys `/logout` lists.
+    Logout,
+    /// The removal of a key.
+    RemoveKey(logout_theme::Removing),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +207,8 @@ enum Then {
     Choice(KeyOption),
     /// Add the key for web search.
     Web,
+    /// Remove the key (`/logout`); the id names the provider when the host knows none.
+    Remove(String),
 }
 
 pub struct Setup {
@@ -211,6 +235,8 @@ pub struct Setup {
     masked: bool,
     /// The directory the session works in (the wizard reads its project files from it).
     cwd: PathBuf,
+    /// The window's theme, which `/theme` marks and restores.
+    theme_now: &'static str,
     /// The alert on show, whose answer `confirmed` takes.
     asking: Option<Ask>,
 }
@@ -232,6 +258,7 @@ impl Setup {
             held: None,
             masked: false,
             cwd: PathBuf::new(),
+            theme_now: "",
             asking: None,
         }
     }
@@ -252,6 +279,8 @@ impl Setup {
         self.cwd = cwd.to_path_buf();
         match start {
             Start::Mcp => self.mcp_servers(),
+            Start::Logout => self.logout_list(),
+            Start::Theme => self.start_theme(),
             Start::Login => {
                 let seq = self.next();
                 self.pending = Some((seq, Pending::Login));
@@ -328,6 +357,17 @@ impl Setup {
         let shown = self.screen.take();
         self.status = None;
         match pick {
+            Pick::Logout(ids) => match ids.get(i).cloned() {
+                Some(id) => self.logout_pick(id),
+                None => Vec::new(),
+            },
+            Pick::Themes { names, .. } => match names.get(i).copied() {
+                Some(name) => {
+                    self.pick = None;
+                    vec![Act::Theme(name), Act::SaveTheme(name)]
+                }
+                None => Vec::new(),
+            },
             Pick::McpServers(rows) => match rows.get(i).cloned() {
                 Some(row) => self.mcp_choose(row),
                 None => Vec::new(),
@@ -462,6 +502,10 @@ impl Setup {
             };
         }
         match self.pick.take() {
+            Some(Pick::Themes { original, .. }) => {
+                self.screen = None;
+                vec![Act::Theme(original)]
+            }
             // Back from a server's actions is the list again.
             Some(Pick::McpActions { .. }) => {
                 self.screen = None;
@@ -510,7 +554,7 @@ impl Setup {
         if n > 0 {
             *selected = (*selected as isize + delta).rem_euclid(n as isize) as usize;
         }
-        Vec::new()
+        self.theme_preview()
     }
 
     /// A typed character, or a Backspace (`None`), in the field on show.
@@ -764,7 +808,12 @@ impl Setup {
                         let fx = self.slot.begin_key(id, target, Some(false), true);
                         self.apply(fx)
                     }
+                    Then::Remove(_) => self.remove_key(target),
                 },
+                Ok(None) if matches!(then, Then::Remove(_)) => {
+                    let Then::Remove(id) = then else { return Vec::new() };
+                    self.fail(format!("no API key support for `{id}`"))
+                }
                 Ok(None) if then == Then::Web => {
                     let fx = self.slot.web_key_done(false);
                     self.apply(fx)
@@ -773,6 +822,8 @@ impl Setup {
                 Err(e) => self.fail(e),
             },
             Pending::Mcp(call) => self.mcp_reply(call, r),
+            Pending::Logout => self.logout_listed(r),
+            Pending::RemoveKey(k) => self.key_removed(k, r),
             Pending::Web => match decode::<WebState>(r) {
                 Ok(state) => {
                     let id = self.next();
@@ -1093,3 +1144,5 @@ pub fn open_link(url: &OpenUrl) -> bool {
 mod tests;
 #[cfg(test)]
 mod tests_mcp;
+#[cfg(test)]
+mod tests_pickers;

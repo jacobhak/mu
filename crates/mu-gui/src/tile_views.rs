@@ -83,6 +83,12 @@ pub struct TileView {
 }
 
 impl TileView {
+    /// The app's theme changed (`/theme`): the view draws with it from the next frame.
+    pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
+        self.t = t;
+        cx.notify();
+    }
+
     /// A view of `kind`, drawn in `t`. The shell's `sync` gives it its session and focus.
     pub fn new(kind: ViewKind, t: Theme, cx: &mut Context<Self>) -> Self {
         Self {
