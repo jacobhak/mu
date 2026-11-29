@@ -2,6 +2,7 @@
 //! shell user would: `mu agent --detach`, `mu agent list --json`, `mu agent stop`. These block until
 //! the command ends (an agent takes a moment to start): run them off the UI thread.
 
+use mu_base::live::ClientInfo;
 use mu_front::attach::Link;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -64,9 +65,15 @@ pub struct AgentRow {
     pub started: i64,
     #[serde(default)]
     pub title: Option<String>,
-    /// The host name of the client attached, if any.
+    /// The connection that controls the agent, if one is attached.
     #[serde(default)]
-    pub client: Option<String>,
+    pub client: Option<ClientInfo>,
+    /// Every connection the agent serves, the controller included.
+    #[serde(default)]
+    pub clients: Vec<ClientInfo>,
+    /// A turn runs.
+    #[serde(default)]
+    pub running: bool,
     /// A request waits for an answer.
     #[serde(default)]
     pub waiting: bool,
@@ -82,9 +89,14 @@ pub fn list_agents(mu: &Path) -> Result<Vec<AgentRow>, String> {
         .collect()
 }
 
-/// Stops the agent `id` (`mu agent stop`).
+/// Stops the agent `id` (`mu agent stop`): it exits.
 pub fn stop_agent(mu: &Path, id: &str) -> Result<(), String> {
     run(mu, &["agent", "stop", id], None).map(drop)
+}
+
+/// Cancels the turn the agent `id` runs (`mu agent cancel`); the agent stays.
+pub fn cancel_agent(mu: &Path, id: &str) -> Result<(), String> {
+    run(mu, &["agent", "cancel", id], None).map(drop)
 }
 
 /// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.
@@ -186,7 +198,7 @@ mod tests {
     #[test]
     fn the_listing_is_a_row_per_line_with_missing_fields_defaulted() {
         let dir = mu_testutil::tmp();
-        let rows = "{\"id\":\"a1\",\"cwd\":\"/w\",\"started\":5,\"title\":\"t\",\"client\":\"laptop\",\"waiting\":true,\"locked\":false}\n\
+        let rows = "{\"id\":\"a1\",\"cwd\":\"/w\",\"started\":5,\"title\":\"t\",\"client\":{\"host\":\"laptop\",\"since\":3},\"clients\":[{\"host\":\"laptop\",\"since\":3},{\"host\":\"phone\",\"since\":4,\"observer\":true}],\"running\":true,\"waiting\":true,\"locked\":false}\n\
                     {\"id\":\"b2\"}";
         let mu = fake_mu(dir.path(), &format!("[ \"$2\" = list ] && printf '%s\\n' '{rows}'"));
         let got = list_agents(&mu).unwrap();
@@ -198,12 +210,18 @@ mod tests {
                 cwd: "/w".into(),
                 started: 5,
                 title: Some("t".into()),
-                client: Some("laptop".into()),
+                client: Some(ClientInfo { host: "laptop".into(), since: 3, observer: false }),
+                clients: vec![
+                    ClientInfo { host: "laptop".into(), since: 3, observer: false },
+                    ClientInfo { host: "phone".into(), since: 4, observer: true },
+                ],
+                running: true,
                 waiting: true,
                 locked: false,
             }
         );
         assert_eq!((got[1].id.as_str(), got[1].cwd.as_str(), got[1].client.as_ref()), ("b2", "", None));
+        assert!(!got[1].running && got[1].clients.is_empty());
     }
 
     #[test]

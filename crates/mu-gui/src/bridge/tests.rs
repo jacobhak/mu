@@ -272,6 +272,36 @@ fn a_detach_leaves_the_agent_and_ends_the_session() {
 }
 
 #[test]
+fn an_observer_says_so_in_its_hello_sees_the_events_and_ends_when_the_agent_exits() {
+    block(async {
+        let dir = mu_testutil::tmp();
+        let d = dir.path();
+        write(d, "hello", line(&hello()));
+        write(d, "settle", line(&reply(SETTLE_ID, Err("no such call".into()))));
+        let events = line(&event(AgentEvent::Notice("watched".into()))) + &line(&event(AgentEvent::Exit));
+        write(d, "events", events);
+        let body =
+            format!("cd '{}'; read h; echo \"$h\" > seen; cat hello; read _s; cat settle; cat events", d.display());
+        let mut session = Session::start_as(Link::new(body, None), Role::Observe).unwrap();
+        until(&mut session, connected).await;
+        let notice = until(&mut session, |m| match m {
+            SessionOut::Event(AgentEvent::Notice(text)) => Some(text),
+            _ => None,
+        })
+        .await;
+        assert_eq!(notice, "watched");
+        loop {
+            if let SessionOut::Ended(end) = next(&mut session).await {
+                assert!(matches!(end, Ended::Over), "the agent's exit is a normal end");
+                break;
+            }
+        }
+        let hello = read(d, "seen");
+        assert!(hello.contains("\"role\":\"observe\""), "{hello}");
+    });
+}
+
+#[test]
 fn a_host_call_after_the_session_ended_fails_at_once() {
     block(async {
         let mut session = Session::start(Link::new("exit 1".into(), None)).unwrap();

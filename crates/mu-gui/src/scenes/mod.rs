@@ -5,6 +5,7 @@
 //! One file per area (`transcript.rs`, ...); each exports `scenes()` and `all` lists them. A new state of a view is
 //! a new `Scene` in its area's file, not a new area.
 
+pub mod agents;
 pub mod composer;
 pub mod dock;
 pub mod fixtures;
@@ -44,5 +45,6 @@ pub fn all() -> Vec<Scene> {
     all.extend(palette::scenes());
     all.extend(views::scenes());
     all.extend(floating::scenes());
+    all.extend(agents::scenes());
     all
 }

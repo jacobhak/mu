@@ -8,6 +8,7 @@ use crate::views::ViewCtx;
 use crate::views::palette as palette_view;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Window, div, px};
+use mu_base::live::ClientInfo;
 use mu_front::keymap::Keymap;
 use std::time::{Duration, SystemTime};
 
@@ -146,6 +147,7 @@ fn now_secs() -> i64 {
 
 fn agent_rows() -> Vec<AgentRow> {
     let n = now_secs();
+    let client = |host: &str| Some(ClientInfo { host: host.into(), since: n - 900, observer: false });
     vec![
         AgentRow {
             id: "a1".into(),
@@ -153,6 +155,8 @@ fn agent_rows() -> Vec<AgentRow> {
             started: n - 180,
             title: Some("Desktop app design".into()),
             client: None,
+            clients: Vec::new(),
+            running: true,
             waiting: false,
             locked: false,
         },
@@ -161,7 +165,9 @@ fn agent_rows() -> Vec<AgentRow> {
             cwd: "/Users/me/code/pod-adapter".into(),
             started: n - 900,
             title: Some("Deploy pod adapter".into()),
-            client: Some("test-cluster".into()),
+            client: client("test-cluster"),
+            clients: Vec::new(),
+            running: false,
             waiting: true,
             locked: false,
         },
@@ -171,6 +177,8 @@ fn agent_rows() -> Vec<AgentRow> {
             started: n - 3 * 3600,
             title: Some("Fix flaky attach test".into()),
             client: None,
+            clients: Vec::new(),
+            running: false,
             waiting: false,
             locked: false,
         },
@@ -180,6 +188,8 @@ fn agent_rows() -> Vec<AgentRow> {
             started: n - 86400,
             title: Some("Release notes".into()),
             client: None,
+            clients: Vec::new(),
+            running: false,
             waiting: false,
             locked: false,
         },

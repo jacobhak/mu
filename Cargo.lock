@@ -6637,6 +6637,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "jiff 0.2.38",
+ "libc",
  "mu-base",
  "mu-common",
  "mu-testutil",
@@ -6695,6 +6696,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
+ "jiff 0.2.38",
  "mu-base",
  "mu-common",
  "mu-front",

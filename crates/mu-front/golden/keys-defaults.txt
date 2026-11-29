@@ -56,6 +56,7 @@ jobs.message: n
 jobs.stop: s
 jobs.terminate: S
 jobs.take: t
+jobs.find: /
 jobs.open_port: o
 jobs_view.close: Esc, q
 jobs_view.down: Down, j, Ctrl+N

@@ -1,29 +1,30 @@
 //! Quitting: the agents this app started are stopped with it, after asking when one of them is busy. Other
-//! agents (attached from the palette, or started by a shell) are left alone: the app did not start them.
+//! agents (started by a shell, or by another app) are left alone: the app did not start them.
 
-use crate::launch::{self, Started};
+use crate::launch::{self, AgentRow, Started};
 use gpui::{App, PromptButton, PromptLevel, Window};
 use std::path::Path;
 
-/// An agent the app is attached to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Attached {
-    pub id: String,
-    /// A turn is running or a request waits on the user.
-    pub busy: bool,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// Attached agents the app started: stopped on quit.
+    /// Agents the app started that are listed: stopped on quit.
     pub stop: Vec<String>,
-    /// How many of those are busy.
+    /// Agents the app started that are no longer listed (they exited): forgotten on quit.
+    pub forget: Vec<String>,
+    /// How many of `stop` are busy: a turn runs or a request waits, as the owner record says.
     pub busy: usize,
 }
 
-pub fn plan(started: &Started, attached: &[Attached]) -> Plan {
-    let mine: Vec<&Attached> = attached.iter().filter(|a| started.contains(&a.id)).collect();
-    Plan { stop: mine.iter().map(|a| a.id.clone()).collect(), busy: mine.iter().filter(|a| a.busy).count() }
+/// The plan over every agent the app started (`started.json`), not only the ones a tile shows: `live` is what
+/// `mu agent list` lists now.
+pub fn plan(started: &Started, live: &[AgentRow]) -> Plan {
+    let stop: Vec<&AgentRow> = live.iter().filter(|a| started.contains(&a.id)).collect();
+    let forget = started.ids().iter().filter(|id| !live.iter().any(|a| &a.id == *id)).cloned().collect();
+    Plan {
+        stop: stop.iter().map(|a| a.id.clone()).collect(),
+        forget,
+        busy: stop.iter().filter(|a| a.running || a.waiting).count(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,8 +73,18 @@ pub fn stop_all(mu: &Path, started: &Path, ids: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn at(id: &str, busy: bool) -> Attached {
-        Attached { id: id.into(), busy }
+    fn row(id: &str, running: bool, waiting: bool) -> AgentRow {
+        AgentRow {
+            id: id.into(),
+            cwd: String::new(),
+            started: 0,
+            title: None,
+            client: None,
+            clients: Vec::new(),
+            running,
+            waiting,
+            locked: false,
+        }
     }
 
     fn started(ids: &[&str]) -> Started {
@@ -86,17 +97,17 @@ mod tests {
     }
 
     #[test]
-    fn only_attached_agents_the_app_started_are_stopped() {
-        let p = plan(&started(&["a", "b"]), &[at("a", false), at("c", true), at("d", false)]);
-        assert_eq!(p, Plan { stop: vec!["a".into()], busy: 0 });
+    fn every_started_agent_that_is_listed_is_stopped_and_no_other() {
+        let live = [row("a", false, false), row("c", true, false), row("d", false, false)];
+        let p = plan(&started(&["a", "b"]), &live);
+        assert_eq!(p, Plan { stop: vec!["a".into()], forget: vec!["b".into()], busy: 0 });
     }
 
     #[test]
-    fn a_busy_agent_that_the_app_did_not_start_does_not_ask() {
-        let p = plan(&started(&["a"]), &[at("a", false), at("other", true)]);
-        assert_eq!(p.busy, 0);
-        let p = plan(&started(&["a", "b"]), &[at("a", true), at("b", true)]);
-        assert_eq!((p.stop.len(), p.busy), (2, 2));
+    fn busy_counts_a_running_turn_or_a_waiting_request_of_the_started_agents_only() {
+        let live = [row("a", true, false), row("b", false, true), row("c", false, false), row("other", true, true)];
+        let p = plan(&started(&["a", "b", "c"]), &live);
+        assert_eq!((p.stop.len(), p.busy, p.forget.len()), (3, 2, 0));
     }
 
     #[test]

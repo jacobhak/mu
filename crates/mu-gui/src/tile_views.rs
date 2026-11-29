@@ -8,6 +8,7 @@ use crate::keys::Run;
 use crate::session::SessionView;
 use crate::shell::ViewKind;
 use crate::theme::{Theme, ty};
+use crate::views::agents::{self, Listing, Outcome as AgentOutcome};
 use crate::views::composer::input::Input;
 use crate::views::document::Doc;
 use crate::views::files::{self, Files};
@@ -21,8 +22,8 @@ use crate::views::transcript::{Toggle, TranscriptState};
 use crate::views::{ViewCtx, dim, text};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, PromptButton, PromptLevel, Render, Task, WeakEntity,
-    Window, div,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Keystroke, PromptButton, PromptLevel,
+    Render, Task, WeakEntity, Window, div,
 };
 use mu_base::events::Command;
 use mu_base::message::Message;
@@ -40,6 +41,8 @@ pub enum TileEvent {
     Close,
     /// A view opens beside this one, in a tile of its own.
     Beside(ViewKind),
+    /// The agent list asks the window to act on a row (open it, take it over, stop it, send it a message).
+    Agents(AgentOutcome),
 }
 
 impl EventEmitter<TileEvent> for TileView {}
@@ -73,6 +76,9 @@ pub struct TileView {
     sub_transcript: TranscriptState,
     memory: Option<MemoryState>,
     memory_started: bool,
+    /// The agent list: its selection and fields, and the rows the shell gave it.
+    agents: agents::State,
+    listing: Listing,
     tasks: Vec<Task<()>>,
 }
 
@@ -95,12 +101,22 @@ impl TileView {
             sub_transcript: TranscriptState::default(),
             memory: None,
             memory_started: false,
+            agents: agents::State::default(),
+            listing: Listing::default(),
             tasks: Vec::new(),
         }
     }
 
     pub fn kind(&self) -> &ViewKind {
         &self.kind
+    }
+
+    /// The rows the agent list shows now (the shell's, after a poll or a change of an agent).
+    pub fn set_listing(&mut self, listing: Listing, cx: &mut Context<Self>) {
+        if self.listing != listing {
+            self.listing = listing;
+            cx.notify();
+        }
     }
 
     /// The shell's state for this view, after anything changed: the session it reads, whether its tile has the
@@ -239,6 +255,50 @@ impl TileView {
         match (&self.session, pinned) {
             (Some(s), true) => Scope::Pinned(s.read(cx).title()),
             _ => Scope::Following,
+        }
+    }
+
+    /// A key of the agent list's contexts (`jobs`, or `jobs_input` and `jobs_confirm` while a field or a
+    /// confirmation takes them). The window's actions pass through.
+    fn on_agents_run(&mut self, run: &Run, cx: &mut Context<Self>) {
+        cx.propagate();
+        let outcome = agents::on_action(&mut self.agents, &self.listing, run.ctx, run.name);
+        self.agents_outcome(outcome, cx);
+        cx.notify();
+    }
+
+    /// Typed text and Enter for the agent list's fields, and any key but `y` for a confirmation (`y` is the
+    /// `jobs_confirm` action's, so it is left to it).
+    fn on_agents_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let confirming = matches!(self.agents.mode, agents::Mode::Confirm(_));
+        let typing = matches!(self.agents.mode, agents::Mode::Find(_) | agents::Mode::Message { .. });
+        if confirming {
+            if ks.key == "y" {
+                return;
+            }
+            agents::cancel_confirm(&mut self.agents);
+        } else if typing {
+            if ks.key == "enter" {
+                let outcome = agents::on_enter(&mut self.agents, &self.listing);
+                self.agents_outcome(outcome, cx);
+            } else if let Some(text) = typed(ks) {
+                agents::on_text(&mut self.agents, text);
+            } else {
+                return;
+            }
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn agents_outcome(&mut self, outcome: Option<AgentOutcome>, cx: &mut Context<Self>) {
+        match outcome {
+            None => {}
+            Some(AgentOutcome::Close) => cx.emit(TileEvent::Close),
+            Some(o) => cx.emit(TileEvent::Agents(o)),
         }
     }
 
@@ -426,10 +486,34 @@ impl Render for TileView {
                 }
                 None => self.empty("Reading the memory file from the host"),
             },
-            // The shell draws the session tiles and the agent list.
-            ViewKind::Session(_) | ViewKind::Agents => div().into_any_element(),
+            ViewKind::Agents => {
+                let ctx = match self.agents.mode {
+                    agents::Mode::Plain => "jobs",
+                    agents::Mode::Confirm(_) => "jobs_confirm",
+                    agents::Mode::Find(_) | agents::Mode::Message { .. } => "jobs_input",
+                };
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .key_context(ctx)
+                    .on_action(cx.listener(|this, run: &Run, _, cx| this.on_agents_run(run, cx)))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_agents_key(ev, cx)))
+                    .child(agents::view(&c, self.wide, &self.listing, &self.agents))
+                    .into_any_element()
+            }
+            // The shell draws the session tiles.
+            ViewKind::Session(_) => div().into_any_element(),
         }
     }
+}
+
+/// The text a key types, when it types one: no Ctrl, Alt or Cmd, and no control character.
+fn typed(ks: &Keystroke) -> Option<&str> {
+    ks.key_char
+        .as_deref()
+        .filter(|_| !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform)
+        .filter(|c| !c.chars().any(char::is_control))
 }
 
 /// Opens `url` in the system's browser, without waiting for it.

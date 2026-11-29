@@ -12,6 +12,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use mu_base::config::MuNotify;
 use mu_base::events::AgentEvent;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
+use mu_front::host::sessions::SourceRow;
 use mu_front::keymap::Keymap;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -192,4 +193,42 @@ fn a_layout_snapshot_builds_the_same_tiles_again(cx: &mut TestAppContext) {
     let (root, tiles, _) = crate::layouts::build(&node, &mut attach).expect("the layout builds");
     assert_eq!(root.leaves().len(), 2);
     assert_eq!(tiles.values().cloned().collect::<Vec<_>>(), vec![ViewKind::Session(a), ViewKind::Session(b)]);
+}
+
+#[gpui::test]
+fn opening_a_listed_agent_focuses_the_tile_that_shows_it_in_whichever_tab(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
+    let b = session_tab(&shell, vcx);
+    shell.update(vcx, |s, _| {
+        s.opened.insert(b, "far/r1".into());
+    });
+    assert_eq!(shell.read_with(vcx, |s, cx| s.session_of_row("far/r1", cx)), Some(b));
+    assert_eq!(shell.read_with(vcx, |s, cx| s.session_of_row("agent-a", cx)), Some(a));
+    let sessions = shell.read_with(vcx, |s, _| s.sessions.len());
+    // b's tab is the active one; opening a's agent brings a's tab forward and focuses its tile, and makes no tile.
+    shell.update_in(vcx, |s, window, cx| s.open_agent("agent-a", false, None, window, cx));
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.sessions.len(), sessions, "no session is made for a row already shown");
+        let tab = &s.tabs[s.active];
+        assert_eq!(tab.focused_view(), Some(&ViewKind::Session(a)));
+        assert_eq!(s.tabs.iter().filter(|t| t.views().any(|v| *v == ViewKind::Session(a))).count(), 1);
+    });
+}
+
+#[test]
+fn a_remote_rows_attach_line_runs_with_its_helper_and_its_state_key() {
+    let row = serde_json::from_str::<SourceRow>(
+        r#"{"id":"r1","host":"far","attach":["x","r 1"],"helper":"h --flag","state_key":"/k/id"}"#,
+    )
+    .unwrap()
+    .row("far")
+    .0;
+    let link = remote_link(&row).unwrap();
+    assert_eq!(link.command, "MU_ATTACH_HELPER='h --flag' 'x' 'r 1'");
+    assert_eq!(link.state_key, PathBuf::from("/k/id"));
+    let bare = serde_json::from_str::<SourceRow>(r#"{"id":"r2","host":"far"}"#).unwrap().row("far").0;
+    let why = remote_link(&bare).err().expect("a row with no attach command has no link");
+    assert!(why.contains("no way to open it"), "{why}");
 }

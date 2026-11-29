@@ -620,6 +620,8 @@ mod tests {
             started,
             title: Some(title.into()),
             client: None,
+            clients: Vec::new(),
+            running: false,
             waiting,
             locked: false,
         }

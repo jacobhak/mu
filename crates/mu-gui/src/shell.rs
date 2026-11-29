@@ -4,18 +4,19 @@
 
 use crate::bridge::Session;
 use crate::keys::Run;
-use crate::launch::{self, Started};
+use crate::launch::{self, AgentRow, Started};
 use crate::layouts::{self, LayoutNode, Layouts};
 use crate::notify::{self, Badge, Event, Notifier, Seen};
 use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
-use crate::quit::Attached;
 use crate::session::{SessionEvent, SessionView};
 use crate::theme::{Theme, metrics, ty};
 use crate::tile_views::{TileEvent, TileView};
 use crate::tiling::{Axis, Bar, BarMode, Dir, Focus, Node, Rect, Side, Tab, TileId};
+use crate::views::agents::{Listing, Outcome as AgentOutcome};
 use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
 use crate::views::session::ellipsis;
 use crate::views::{Icon, ViewCtx, dim, icon, segmented, separator, small, text_field, ui};
+use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Render,
@@ -27,11 +28,12 @@ use mu_common::paths;
 use mu_front::agent_view::AgentView;
 use mu_front::attach::Link;
 use mu_front::block::{BlockId, Fold};
+use mu_front::host::sessions::{ACTION_WAIT, LiveRow, Remote, remote_rows, run_action};
 use mu_front::keymap::Keymap;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// A session tile's key in the shell: what a view names the session it shows by.
@@ -101,7 +103,7 @@ impl ViewKind {
 
     /// Whether the shell holds an entity for the view (the session and the agent list are drawn by the shell).
     fn has_entity(&self) -> bool {
-        !matches!(self, ViewKind::Session(_) | ViewKind::Agents)
+        !matches!(self, ViewKind::Session(_))
     }
 
     /// The name a bar's segmented control and a placeholder show.
@@ -198,6 +200,19 @@ pub struct Shell {
     clicks: Option<UnboundedReceiver<SessionKey>>,
     /// Sessions with an event the window did not show since they were last shown: the `Unread` badge.
     unread: BTreeSet<SessionKey>,
+    /// The agent list: the last poll's rows, and the observers of the listed agents no tile shows.
+    roster: Roster,
+    watch: Entity<Watch>,
+    _watch: Subscription,
+    /// The sessions the list opened, by the row they were opened on (a remote row has no agent id here).
+    opened: BTreeMap<SessionKey, String>,
+    /// The notifications of the observers name a session by key, and an agent with no tile has none: one is made
+    /// for each such agent, the first time it notifies.
+    watch_keys: BTreeMap<String, SessionKey>,
+    /// `[sessions] sources`, which each poll reads.
+    sources: Vec<Vec<String>>,
+    polling: bool,
+    activation: Option<Subscription>,
 }
 
 impl Focusable for Shell {
@@ -210,6 +225,8 @@ impl Shell {
     /// A shell with no tab yet: `new_tab` opens the first one.
     pub fn new(km: Rc<Keymap>, theme: Theme, opts: AgentOptions, cx: &mut Context<Self>) -> Self {
         let (clicks_tx, clicks) = unbounded_channel();
+        let watch = cx.new(|_| Watch::new(opts.notify));
+        let _watch = cx.subscribe(&watch, |this, _, ev: &WatchEvent, cx| this.on_watch(ev, cx));
         Self {
             km,
             theme,
@@ -230,6 +247,14 @@ impl Shell {
             notifier: Notifier::new(opts.notify, Box::new(notify::Os), clicks_tx),
             clicks: Some(clicks),
             unread: BTreeSet::new(),
+            roster: Roster::default(),
+            watch,
+            _watch,
+            opened: BTreeMap::new(),
+            watch_keys: BTreeMap::new(),
+            sources: Vec::new(),
+            polling: false,
+            activation: None,
         }
     }
 
@@ -245,6 +270,8 @@ impl Shell {
     ) -> Self {
         let next_key = sessions.keys().map(|k| k.0 + 1).max().unwrap_or(0);
         let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded, notify: MuNotify::default() };
+        let watch = cx.new(|_| Watch::new(opts.notify));
+        let _watch = cx.subscribe(&watch, |this, _, ev: &WatchEvent, cx| this.on_watch(ev, cx));
         let mut s = Self {
             km,
             theme,
@@ -265,6 +292,14 @@ impl Shell {
             notifier: Notifier::quiet(),
             clicks: None,
             unread: BTreeSet::new(),
+            roster: Roster::default(),
+            watch,
+            _watch,
+            opened: BTreeMap::new(),
+            watch_keys: BTreeMap::new(),
+            sources: Vec::new(),
+            polling: false,
+            activation: None,
         };
         s.after_change(window, cx);
         s
@@ -290,11 +325,6 @@ impl Shell {
         let mu = launch::mu_binary();
         self.attach(key, id, false, &mu, window, cx);
         key
-    }
-
-    /// The sessions the app's attached agents are, for quitting.
-    pub fn attached(&self, cx: &App) -> Vec<Attached> {
-        self.sessions.values().filter_map(|v| v.read(cx).attached()).collect()
     }
 
     fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> SessionKey {
@@ -434,6 +464,7 @@ impl Shell {
             view.update(cx, |v, cx| v.set_tile(on, dimmed, window, cx));
         }
         self.sync_views(window, cx);
+        self.push_listing(cx);
         self.focus_now(window, cx);
     }
 
@@ -445,6 +476,7 @@ impl Shell {
         self.sessions.retain(|k, _| live.contains(k));
         self.session_subs.retain(|k, _| live.contains(k));
         self.waiting.retain(|k, _| live.contains(k));
+        self.opened.retain(|k, _| live.contains(k));
         self.unread.retain(|k| live.contains(k));
         if self.float.is_some_and(|k| !live.contains(&k)) {
             self.float = None;
@@ -497,7 +529,7 @@ impl Shell {
         }
         let Some(tab) = self.tabs.get(self.active) else { return };
         let focused = tab.focused_view().cloned();
-        let jobs = focused.filter(|k| matches!(k, ViewKind::Jobs { .. }));
+        let jobs = focused.filter(|k| matches!(k, ViewKind::Jobs { .. } | ViewKind::Agents));
         if let Some(h) = jobs.and_then(|k| self.views.iter().find(|h| h.kind == k)) {
             let handle = h.view.read(cx).focus.clone();
             if !handle.is_focused(window) {
@@ -646,6 +678,291 @@ impl Shell {
         self.after_change(window, cx);
     }
 
+    // ------------------------------------------------------------------ the agent list
+
+    /// The session sources `[sessions] sources` names: each poll reads their rows. Call it before `start_polling`.
+    pub fn set_sources(&mut self, sources: Vec<Vec<String>>) {
+        self.sources = sources;
+    }
+
+    /// The observers of the listed agents: their facts are the list's, and their notifications are the notifier's.
+    pub fn watch(&self) -> Entity<Watch> {
+        self.watch.clone()
+    }
+
+    /// Shows the agent list in the active tab's left bar, beside its session (the first window's layout).
+    pub fn show_agent_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_mut().toggle_bar(Side::Left, ViewKind::Agents);
+        self.after_change(window, cx);
+    }
+
+    /// Starts the list's polls: `mu agent list` and the session sources, every `POLL` and on each activation of the
+    /// window. A poll runs off the UI thread, and none starts while another runs.
+    pub fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activation = Some(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.poll(window, cx);
+            }
+        }));
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                if this.update_in(cx, |this, window, cx| this.poll(window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.poll(window, cx);
+    }
+
+    /// Starts a poll, unless one runs. Its result comes back to `polled`.
+    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.polling {
+            return;
+        }
+        self.polling = true;
+        let mu = launch::mu_binary();
+        let sources = self.sources.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let polled = cx.background_executor().spawn(async move { fetch(&mu, &sources) }).await;
+            let _ = this.update_in(cx, |this, window, cx| this.polled(polled, window, cx));
+        })
+        .detach();
+    }
+
+    /// A poll's result: the rows are replaced (a failed `mu agent list` keeps the last ones), and the observers
+    /// follow the listed agents that no tile shows.
+    fn polled(&mut self, (local, remote): Polled, window: &mut Window, cx: &mut Context<Self>) {
+        self.polling = false;
+        match local {
+            Ok(rows) => {
+                self.roster.local = rows;
+                self.roster.note = None;
+            }
+            Err(why) => self.roster.note = Some(why),
+        }
+        self.roster.remote = remote.rows;
+        self.roster.actions = remote.actions;
+        let tiled = self.tiled_agents(cx);
+        let want: Vec<String> =
+            self.roster.local.iter().map(|r| r.id.clone()).filter(|id| !tiled.contains(id)).collect();
+        let mu = launch::mu_binary();
+        self.watch.update(cx, |w, cx| w.sync(&want, &mu, cx));
+        self.after_change(window, cx);
+    }
+
+    /// The agents the session tiles show, by id.
+    fn tiled_agents(&self, cx: &App) -> Vec<String> {
+        self.sessions.values().filter_map(|v| v.read(cx).agent_id().map(str::to_string)).collect()
+    }
+
+    /// The rows the list shows now: the last poll's, with what each tile (else each observer) says of its agent.
+    fn listing(&self, cx: &App) -> Listing {
+        let mut shown = HashMap::new();
+        for (key, view) in &self.sessions {
+            let s = view.read(cx);
+            if let Some(id) = s.agent_id() {
+                let tile = watch::Shown {
+                    running: s.running(),
+                    waiting: s.needs_you(),
+                    waiting_since: self.waiting.get(key).copied(),
+                    cost: s.agent().status.cost,
+                };
+                shown.insert(id.to_string(), tile);
+            }
+        }
+        let observers = self.watch.read(cx);
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let home = paths::home().display().to_string();
+        let facts = |id: &str| observers.facts(id).unwrap_or_default();
+        Listing::of(watch::rows(&self.roster, facts, &shown, &home, now))
+    }
+
+    /// Gives the agent list views the rows as they are now.
+    fn push_listing(&self, cx: &mut Context<Self>) {
+        let listing = self.listing(cx);
+        for h in self.views.iter().filter(|h| h.kind == ViewKind::Agents) {
+            h.view.update(cx, |v, cx| v.set_listing(listing.clone(), cx));
+        }
+    }
+
+    /// An observer's facts changed: the list reads them again. A notification of a watched agent goes to the
+    /// notifier, as a session's would, under the agent's own key.
+    fn on_watch(&mut self, ev: &WatchEvent, cx: &mut Context<Self>) {
+        match ev {
+            WatchEvent::Changed => {
+                self.push_listing(cx);
+                cx.notify();
+            }
+            WatchEvent::Notify { agent, kind } => {
+                let key = match self.watch_keys.get(agent) {
+                    Some(k) => *k,
+                    None => {
+                        let k = SessionKey(self.next_key);
+                        self.next_key += 1;
+                        self.watch_keys.insert(agent.clone(), k);
+                        k
+                    }
+                };
+                let title = self.roster.local.iter().find(|r| &r.id == agent).and_then(|r| r.title.clone());
+                let event = Event {
+                    kind: *kind,
+                    title: title.unwrap_or_else(|| "Untitled".into()),
+                    host: "here".into(),
+                    detail: String::new(),
+                };
+                // No tile shows a watched agent: the notification is the only sign of it.
+                let seen = Seen { focused: false, visible: false, catching_up: false };
+                self.notifier.handle(key, &event, seen);
+            }
+        }
+    }
+
+    /// The list's row `key` opens in a session: the one that shows it, else a new one in the focused tile (or the
+    /// tab's first tile when a bar has the focus). `take` takes control, asked first when another connection has it;
+    /// `draft` puts text in the session's composer, unsent.
+    fn open_agent(
+        &mut self,
+        key: &str,
+        take: bool,
+        draft: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = match self.session_of_row(key, cx) {
+            Some(s) => s,
+            None => match self.attach_row(key, take, window, cx) {
+                Some(s) => s,
+                None => return,
+            },
+        };
+        if let Some(text) = draft
+            && let Some(view) = self.sessions.get(&session).cloned()
+        {
+            view.update(cx, |v, cx| v.draft(&text, window, cx));
+        }
+        self.show_session(session);
+        self.after_change(window, cx);
+    }
+
+    /// The session that shows the row `key`: one the list opened, or one attached to that agent.
+    fn session_of_row(&self, key: &str, cx: &App) -> Option<SessionKey> {
+        self.sessions
+            .iter()
+            .find(|(k, v)| self.opened.get(k).map(String::as_str) == Some(key) || v.read(cx).agent_id() == Some(key))
+            .map(|(k, _)| *k)
+    }
+
+    /// Starts a session on the row `key`: a local agent by its id, a remote row by its attach command.
+    fn attach_row(&mut self, key: &str, take: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<SessionKey> {
+        let role = if take { Role::Control } else { Role::Observe };
+        let local = self.roster.local.iter().find(|r| r.id == key).map(|r| r.id.clone());
+        let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key);
+        let (link, id) = if let Some(id) = local {
+            (launch::link_to(&launch::mu_binary(), &id), Some(id))
+        } else if let Some(row) = remote {
+            match remote_link(row) {
+                Ok(link) => (link, None),
+                Err(why) => {
+                    self.note = Some(why);
+                    return None;
+                }
+            }
+        } else {
+            self.note = Some(format!("{key} is not listed any more"));
+            return None;
+        };
+        let session = self.new_session(window, cx);
+        self.opened.insert(session, key.to_string());
+        self.attach_link(session, id, link, role, window, cx);
+        Some(session)
+    }
+
+    /// Shows the session `key`: the tile that holds it, in whichever tab, takes the focus and its tab comes forward;
+    /// a bar of the active tab that holds it takes the focus; otherwise it goes in a tile.
+    fn show_session(&mut self, key: SessionKey) {
+        let kind = ViewKind::Session(key);
+        let found = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find_map(|(i, t)| t.tiles.iter().find(|(_, k)| **k == kind).map(|(id, _)| (i, *id)));
+        if let Some((i, id)) = found {
+            self.active = i;
+            self.tabs[i].set_focus(Focus::Tile(id));
+            return;
+        }
+        let tab = self.tab_mut();
+        if tab.left.as_ref().is_some_and(|b| b.views.contains(&kind)) {
+            tab.set_focus(Focus::Bar(Side::Left));
+        } else if tab.right.as_ref().is_some_and(|b| b.views.contains(&kind)) {
+            tab.set_focus(Focus::Bar(Side::Right));
+        } else {
+            self.put_in_tile(kind);
+        }
+    }
+
+    /// Puts `kind` in the focused tile, or in the tab's first tile when a bar has the focus. `false` when the tab
+    /// has no tile.
+    fn put_in_tile(&mut self, kind: ViewKind) -> bool {
+        let tab = self.tab_mut();
+        let id = match tab.focus {
+            Focus::Tile(i) if tab.tiles.contains_key(&i) => i,
+            _ => match tab.tiles.keys().next() {
+                Some(i) => *i,
+                None => return false,
+            },
+        };
+        tab.tiles.insert(id, kind);
+        tab.set_focus(Focus::Tile(id));
+        true
+    }
+
+    /// What the list asks of the window: a row opens, is taken over or gets a message, or its turn stops or it ends.
+    fn agents_action(&mut self, outcome: AgentOutcome, window: &mut Window, cx: &mut Context<Self>) {
+        match outcome {
+            AgentOutcome::Close => self.close_focused(),
+            AgentOutcome::Open(key) => self.open_agent(&key, false, None, window, cx),
+            AgentOutcome::Take(key) => self.open_agent(&key, true, None, window, cx),
+            AgentOutcome::Message { key, text } => self.open_agent(&key, false, Some(text), window, cx),
+            AgentOutcome::Cancel(key) => self.agent_command(&key, true, cx),
+            AgentOutcome::Terminate(key) => self.agent_command(&key, false, cx),
+        }
+        self.after_change(window, cx);
+    }
+
+    /// `s` (`cancel`: the turn stops) or `S` (the agent exits), for a local agent, or the row's own action on another
+    /// machine. A failure is shown in the status bar.
+    fn agent_command(&mut self, key: &str, cancel: bool, cx: &mut Context<Self>) {
+        let local = self.roster.local.iter().find(|r| r.id == key).map(|r| r.id.clone());
+        let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key).map(watch::remote_key);
+        let job = if let Some(id) = local {
+            let mu = launch::mu_binary();
+            cx.background_executor().spawn(async move {
+                if cancel { launch::cancel_agent(&mu, &id) } else { launch::stop_agent(&mu, &id) }
+            })
+        } else if let Some(name) = remote {
+            let action = if cancel { "cancel" } else { "stop" };
+            let Some(argv) = self.roster.actions.get(&name).and_then(|a| a.argv(action).cloned()) else {
+                self.note = Some(format!("this row offers no {action}; the list may be out of date"));
+                return;
+            };
+            cx.background_executor().spawn(async move { run_blocking(&argv).map(drop) })
+        } else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            if let Err(why) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.note = Some(why);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn focus_view(&mut self, f: Focus, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_mut().set_focus(f);
         self.after_change(window, cx);
@@ -773,6 +1090,7 @@ impl Shell {
     fn on_tile_event(&mut self, ev: &TileEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             TileEvent::Close => self.close_focused(),
+            TileEvent::Agents(outcome) => self.agents_action(outcome.clone(), window, cx),
             TileEvent::Beside(kind) => {
                 if self.tab_mut().split(Some(Axis::Row), kind.clone()).is_none() {
                     self.note = Some("no tile is focused to open the view beside".into());
@@ -1423,6 +1741,42 @@ impl Shell {
         };
         Some(floating::layer(&self.theme, floating::view(&c, panel)).into_any_element())
     }
+}
+
+/// The agent list's poll interval.
+const POLL: Duration = Duration::from_secs(2);
+
+/// What one poll read: this machine's agents (or why they could not be listed), and the session sources' rows.
+type Polled = (Result<Vec<AgentRow>, String>, Remote);
+
+/// One poll, on a background thread: `mu agent list`, and the sources' rows when there are sources.
+fn fetch(mu: &Path, sources: &[Vec<String>]) -> Polled {
+    let local = launch::list_agents(mu);
+    let remote = match sources.is_empty() {
+        true => Remote::default(),
+        false => mu_base::runtime::current_thread_runtime()
+            .map_or_else(|_| Remote::default(), |rt| rt.block_on(remote_rows(sources))),
+    };
+    (local, remote)
+}
+
+/// A row action's command, run to its end on a runtime of its own (on a background thread).
+fn run_blocking(argv: &[String]) -> Result<String, String> {
+    match mu_base::runtime::current_thread_runtime() {
+        Ok(rt) => rt.block_on(run_action(argv, None, None, ACTION_WAIT)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The link that opens a row of another machine: its attach command, with its helper in `MU_ATTACH_HELPER` as
+/// `mu --attach` takes it, and the row's state key.
+fn remote_link(row: &LiveRow) -> Result<Link, String> {
+    let line = row.attach.clone().ok_or_else(|| format!("{} offers no way to open it here", watch::row_key(row)))?;
+    let line = match &row.helper {
+        Some(helper) => format!("MU_ATTACH_HELPER={} {line}", mu_common::text::sh_quote(helper)),
+        None => line,
+    };
+    Ok(Link::new(line, row.state_key.as_ref().map(PathBuf::from)))
 }
 
 /// The text a key types, when it types one: no Ctrl, Alt or Cmd, and no control character.

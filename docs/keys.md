@@ -93,6 +93,7 @@ The list, on both of its tabs (Jobs and Sessions), is context `jobs`:
 | `stop` | `s` | Sessions: stop the selected session's turn, or on another machine's agent through its session source. |
 | `terminate` | `S` | Sessions: terminate the session (asks first), or on another machine's agent through its session source. |
 | `take` | `t` | Sessions: take the session over. |
+| `find` | `/` | Sessions: filter the list by a typed text. The desktop app's agent list reads it; the TUI does not yet. |
 | `open_port` | `o` | Jobs: forward the job's listening ports and open the first in the browser. |
 
 A transcript opened from either tab is context `jobs_view`:

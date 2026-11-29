@@ -20,6 +20,8 @@ binds! {
     JOBS_STOP = "jobs", "stop", ["s"];
     JOBS_TERMINATE = "jobs", "terminate", ["S"];
     JOBS_TAKE = "jobs", "take", ["t"];
+    /// Filter the list by a typed text (the desktop app's agent list; the TUI does not read it yet).
+    JOBS_FIND = "jobs", "find", ["/"];
     /// Forward the job's listening ports here and open the first in the browser.
     JOBS_OPEN_PORT = "jobs", "open_port", ["o"];
 

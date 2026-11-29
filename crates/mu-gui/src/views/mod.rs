@@ -8,6 +8,7 @@ use crate::theme::{MONO, SANS, TextStyle, Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, Hsla, Svg, div, px, svg};
 
+pub mod agents;
 pub mod composer;
 pub mod diff;
 pub mod dock;

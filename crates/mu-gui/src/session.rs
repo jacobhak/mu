@@ -9,7 +9,6 @@ use crate::cursor::{Cursor, Out as CursorOut};
 use crate::keys::{self, Run};
 use crate::notify;
 use crate::palette::{self, Item, Kind};
-use crate::quit::Attached;
 use crate::theme::{Theme, metrics, ty};
 use crate::views::composer::{Choices, ComposerEvent, ComposerView, render_composer};
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
@@ -214,9 +213,10 @@ impl SessionView {
         self.settle(window, cx);
     }
 
-    /// What quitting needs of this tile: its agent, and whether it is busy (a turn runs or a request waits).
-    pub fn attached(&self) -> Option<Attached> {
-        self.agent_id.as_ref().map(|id| Attached { id: id.clone(), busy: self.agent.running || self.request_docked() })
+    /// Puts `text` in the composer, unsent: the agent list's message goes this way, and sending it asks to take
+    /// control when another connection has the session.
+    pub fn draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |c, cx| c.set_text(text, window, cx));
     }
 
     // ------------------------------------------------------------------ what the agent and the bridge send

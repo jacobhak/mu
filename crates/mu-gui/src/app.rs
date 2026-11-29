@@ -2,7 +2,7 @@
 //! gpui-component's `Root` over the `Shell`, which is what the Textarea needs.
 
 use crate::keys::{self, Run};
-use crate::launch::Started;
+use crate::launch::{self, AgentRow, Started};
 use crate::menus;
 use crate::quit::{self, Choice};
 use crate::shell::{AgentOptions, Shell};
@@ -66,9 +66,13 @@ pub fn start(cx: &mut App) {
         cx.quit();
         return;
     };
+    let sources = cfg.mu.sessions.sources.clone();
+    shell.update(cx, |s, _| s.set_sources(sources));
     let _ = handle.update(cx, |_, window, cx| {
         shell.update(cx, |s, cx| {
             s.new_tab(window, cx);
+            s.show_agent_list(window, cx);
+            s.start_polling(window, cx);
             s.listen(window, cx);
         })
     });
@@ -112,48 +116,55 @@ fn may_close(_: &mut Window, cx: &mut App) -> bool {
 }
 
 /// Quit: the agents this app started are stopped, after the alert when one of them is busy (a turn running or a
-/// request waiting). Agents the app did not start are left alone.
+/// request waiting). Agents the app did not start are left alone. `mu agent list` is read in the background first;
+/// when it cannot be read, no agent is stopped.
 pub fn request_quit(cx: &mut App) {
-    let mut attached = Vec::new();
-    let mut first = None;
-    for any in cx.windows() {
-        let Some(h) = any.downcast::<Root>() else { continue };
-        first.get_or_insert(h);
-        let facts = h.read_with(cx, |root, cx| {
-            root.view().clone().downcast::<Shell>().ok().map(|shell| shell.read(cx).attached(cx))
-        });
-        if let Ok(Some(list)) = facts {
-            attached.extend(list);
-        }
-    }
     let path = Started::path();
-    let plan = quit::plan(&Started::load(&path), &attached);
-    let mu: PathBuf = crate::launch::mu_binary();
+    let mu: PathBuf = launch::mu_binary();
+    let listed = cx.background_executor().spawn({
+        let mu = mu.clone();
+        async move { launch::list_agents(&mu) }
+    });
+    cx.spawn(async move |cx| {
+        let live: Vec<AgentRow> = listed.await.unwrap_or_else(|why| {
+            eprintln!("mu: cannot list the agents, so none is stopped: {why}");
+            Vec::new()
+        });
+        cx.update(|cx| decide_quit(cx, mu, path, &live))
+    })
+    .detach();
+}
+
+/// The quit once the agents are known: at once when none is busy, else after the alert.
+fn decide_quit(cx: &mut App, mu: PathBuf, path: PathBuf, live: &[AgentRow]) {
+    let plan = quit::plan(&Started::load(&path), live);
     if plan.busy == 0 {
-        stop_and_quit(cx, mu, path, plan.stop);
-        return;
+        return stop_and_quit(cx, mu, path, plan);
     }
-    let asked = match first {
-        Some(h) => match h.update(cx, |_, w, cx| quit::ask(w, cx, plan.busy)) {
-            Ok(task) => task,
-            Err(_) => return,
-        },
-        None => return cx.quit(),
+    let Some(first) = cx.windows().into_iter().find_map(|any| any.downcast::<Root>()) else {
+        return cx.quit();
     };
+    let Ok(asked) = first.update(cx, |_, w, cx| quit::ask(w, cx, plan.busy)) else { return };
     cx.spawn(async move |cx| {
         let choice = asked.await;
         cx.update(|cx| match choice {
             Choice::Cancel => {}
             Choice::LeaveRunning => cx.quit(),
-            Choice::StopAndQuit => stop_and_quit(cx, mu, path, plan.stop),
+            Choice::StopAndQuit => stop_and_quit(cx, mu, path, plan),
         })
     })
     .detach();
 }
 
 /// Stops the agents in the background, prints what did not stop, and quits.
-fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, ids: Vec<String>) {
-    let stopping = cx.background_executor().spawn(async move { quit::stop_all(&mu, &path, &ids) });
+fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, plan: quit::Plan) {
+    let quit::Plan { stop, forget, .. } = plan;
+    let stopping = cx.background_executor().spawn(async move {
+        for id in &forget {
+            let _ = Started::remove(&path, id);
+        }
+        quit::stop_all(&mu, &path, &stop)
+    });
     cx.spawn(async move |cx| {
         for failure in stopping.await {
             eprintln!("mu: {failure}");
