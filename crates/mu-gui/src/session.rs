@@ -511,6 +511,10 @@ impl SessionView {
         } else if let Some(p) = self.agent.pty.as_ref() {
             p.key(key, &self.km);
             true
+        } else if key == Key::plain(KeyCode::Esc) && self.attaching_host().is_some() {
+            // Gives up attaching: the bridge ends when its session is dropped, and the tile shows it detached.
+            self.session = None;
+            true
         } else {
             false
         };

@@ -23,7 +23,7 @@ The app starts agents with the `mu` next to `mu-gui`, and with `mu` on `PATH` wh
 
 ## How it starts, attaches and quits agents
 
-On launch the app opens one window with one tab: the agent list in the left bar and one session tile. The tile's agent is new: the app runs `mu agent --detach` in its working directory (`$HOME` when launched from the Dock or a launcher, which start in `/`) and attaches to the id it prints. Before attaching it records the id in `<profile home>/gui/started.json` (`~/.mu/gui/started.json` for the default profile). Problems found in the config (key clashes, bad values) show as one alert at start.
+On launch the app opens one window with one tab: the agent list in the left bar and one session tile. The tile's agent is new: the app runs `mu agent --detach` in its working directory (`$HOME` when launched from the Dock or a launcher, which start in `/`) and attaches to the id it prints. Before attaching it records the id in `<profile home>/gui/started.json` (`~/.mu/gui/started.json` for the default profile). While a tile attaches, its composer says "attaching to <host>…" and the transcript appears once the history is read; Esc gives up (the agent keeps running). Problems found in the config (key clashes, bad values) show as one alert at start.
 
 Agents are ordinary `mu agent` processes. They keep running when the app lets go of them, and any `mu --attach` can join them (see [Remote use](remote.md)). Closing a tile detaches the app from its agent; it does not stop it.
 

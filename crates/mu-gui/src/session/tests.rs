@@ -111,6 +111,17 @@ fn attaching_shows_no_dock_the_composer_says_so_and_the_replay_is_drawn_once_rea
 }
 
 #[gpui::test]
+fn esc_while_attaching_lets_go_of_the_session(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    // A command that never answers the hello: the session stays attaching.
+    let session = Session::start(Link::new("exec sleep 30".into(), None)).unwrap();
+    view.update_in(vcx, |v, window, cx| v.attach(session, window, cx));
+    view.read_with(vcx, |v, _| assert!(v.attaching_host().is_some() && v.session.is_some()));
+    vcx.simulate_keystrokes("escape");
+    view.read_with(vcx, |v, _| assert!(v.session.is_none(), "Esc gave up attaching"));
+}
+
+#[gpui::test]
 fn events_become_transcript_entries(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     event(vcx, &view, AgentEvent::Notice("hello".into()));
