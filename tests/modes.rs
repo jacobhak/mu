@@ -60,9 +60,10 @@ fn mu(home: &Path, cwd: &Path) -> Command {
 }
 
 fn run_with_stdin(c: &mut Command, stdin: &str) -> Output {
-    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
-    child.wait_with_output().unwrap()
+    let dir = mu_testutil::tmp();
+    let path = dir.join("stdin");
+    std::fs::write(&path, stdin).unwrap();
+    c.stdin(Stdio::from(std::fs::File::open(path).unwrap())).output().unwrap()
 }
 
 fn stdout(o: &Output) -> String {

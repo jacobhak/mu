@@ -5,7 +5,6 @@
 mod common;
 
 use common::tmp;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -39,21 +38,19 @@ esac
     }
 
     fn helper(&self, args: &[&str], stdin: &[u8]) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mu-remote"))
+        let input = self.dir.join("stdin");
+        std::fs::write(&input, stdin).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_mu-remote"))
             .args(["helper", "far", "abc123"])
             .args(args)
             .env("MU_REMOTE_CONFIG", self.dir.join("config.toml"))
             .env("MU_REMOTE_HOME", self.dir.join("state"))
             .env("HOME", &self.dir)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(std::fs::File::open(input).unwrap()))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        input.write_all(stdin).unwrap();
-        drop(input);
-        child.wait_with_output().unwrap()
+            .output()
+            .unwrap()
     }
 
     fn log(&self) -> Vec<String> {
