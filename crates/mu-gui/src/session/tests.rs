@@ -1,0 +1,273 @@
+//! The session tile, headless. The view is a GPUI window in GPUI's test context; the agent is either fed directly
+//! (`on_out`) or a shell script on the other end of a `Link`, as `bridge/tests.rs` does, so the composer's Enter
+//! reaches the bridge and comes back as an event.
+
+use super::*;
+use crate::bridge::Session;
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use mu_base::events::{AgentEvent, AskOption, AskQuestion, PtyInput};
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
+use mu_base::wire::{AgentLine, WIRE, WireEvent, to_line};
+use mu_front::attach::Link;
+use mu_front::host::Reply;
+use mu_front::keys::KeyCode;
+use serde_json::json;
+use std::path::Path;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
+
+fn setup(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    cx.update(gpui_component::init);
+    cx.add_window_view(|window, cx| {
+        let agent = AgentView::new(true, false).with_home(Some("/Users/me".into()));
+        SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    })
+}
+
+fn feed(vcx: &mut VisualTestContext, view: &Entity<SessionView>, out: SessionOut) {
+    view.update_in(vcx, |v, window, cx| v.on_out(out, window, cx));
+}
+
+fn event(vcx: &mut VisualTestContext, view: &Entity<SessionView>, e: AgentEvent) {
+    feed(vcx, view, SessionOut::Event(e));
+}
+
+/// A key the way the window delivers it: the dock takes it, then the tile settles what the answer changed.
+fn key(vcx: &mut VisualTestContext, view: &Entity<SessionView>, k: Key) -> bool {
+    view.update_in(vcx, |v, window, cx| {
+        let handled = v.dock_key(k, cx);
+        v.settle(window, cx);
+        handled
+    })
+}
+
+fn notices(view: &SessionView) -> Vec<String> {
+    view.agent
+        .entries()
+        .iter()
+        .filter_map(|e| match &e.block {
+            Block::Notice { text, .. } | Block::Error { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn approval(tool: &str, body: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        tool: tool.into(),
+        call_id: "c1".into(),
+        title: format!("{tool}: {body}"),
+        reason: "ask mode: bash needs approval".into(),
+        body: body.into(),
+        from: None,
+        grant: None,
+        models: Vec::new(),
+    }
+}
+
+fn question(q: &str, options: &[&str]) -> AskQuestion {
+    AskQuestion {
+        question: q.into(),
+        context: None,
+        header: None,
+        options: options
+            .iter()
+            .map(|o| AskOption { label: (*o).into(), description: None, preview: None, kind: None })
+            .collect(),
+        multi: false,
+        recommended: None,
+        confirm: false,
+        skippable: false,
+    }
+}
+
+#[gpui::test]
+fn events_become_transcript_entries(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Notice("hello".into()));
+    event(vcx, &view, AgentEvent::Text("Hi there".into()));
+    event(vcx, &view, AgentEvent::BlockEnd);
+    view.read_with(vcx, |v, _| {
+        assert_eq!(notices(v), ["hello"]);
+        assert!(
+            v.agent.entries().iter().any(|e| matches!(&e.block, Block::Prose { md, .. } if md.src == "Hi there")),
+            "the reply is a prose block"
+        );
+    });
+}
+
+#[gpui::test]
+fn an_approval_docks_and_the_dock_keys_answer_it(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (tx, mut rx) = oneshot::channel();
+    event(vcx, &view, AgentEvent::Approve { request: approval("bash", "touch a.txt"), reply: tx });
+    assert!(view.read_with(vcx, |v, _| v.request_docked()), "the approval docks above the composer");
+    assert!(view.read_with(vcx, |v, _| !v.wants_composer()), "the composer gives up the keys");
+    key(vcx, &view, Key::plain(KeyCode::Char('y')));
+    assert!(key(vcx, &view, Key::plain(KeyCode::Enter)));
+    assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { scope: ApprovalScope::Once, .. })));
+    assert!(view.read_with(vcx, |v, _| !v.request_docked()), "answered: the dock closes");
+    assert!(view.read_with(vcx, |v, _| v.wants_composer()), "and the composer has the keys back");
+}
+
+#[gpui::test]
+fn a_question_docks_and_a_number_picks_its_option(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (tx, mut rx) = oneshot::channel();
+    let questions = vec![question("Which?", &["alpha", "beta"])];
+    event(vcx, &view, AgentEvent::Ask { questions, reply: tx });
+    assert!(view.read_with(vcx, |v, _| v.request_docked()));
+    key(vcx, &view, Key::plain(KeyCode::Char('2')));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    let answered = rx.try_recv().expect("the question is answered");
+    assert!(answered.is_some(), "an answer, not a decline");
+}
+
+#[gpui::test]
+fn a_passphrase_is_typed_into_the_dock_and_sent(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (tx, mut rx) = oneshot::channel();
+    let ask = mu_front::attach::SecretAsk { prompt: "passphrase".into(), reply: tx };
+    feed(vcx, &view, SessionOut::Secret(ask));
+    for c in "sekrit".chars() {
+        key(vcx, &view, Key::plain(KeyCode::Char(c)));
+    }
+    key(vcx, &view, Key::plain(KeyCode::Backspace));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    let sent = rx.try_recv().expect("answered").expect("a passphrase");
+    assert_eq!(sent.as_str(), "sekri", "the last character is removed, the rest is sent");
+}
+
+#[gpui::test]
+fn a_second_request_waits_behind_the_first(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (t1, mut r1) = oneshot::channel();
+    let (t2, _r2) = oneshot::channel();
+    event(vcx, &view, AgentEvent::Approve { request: approval("bash", "one"), reply: t1 });
+    event(vcx, &view, AgentEvent::Approve { request: approval("bash", "two"), reply: t2 });
+    view.read_with(vcx, |v, _| assert_eq!(v.dialogs.approvals_len(), 1, "the second one waits"));
+    key(vcx, &view, Key::plain(KeyCode::Char('n')));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    assert!(matches!(r1.try_recv(), Ok(ApprovalDecision::Deny { .. })));
+    view.read_with(vcx, |v, _| assert!(v.request_docked(), "the next one is docked now"));
+}
+
+#[gpui::test]
+fn a_dropped_connection_shows_its_state_in_the_dock(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Notice("connection lost; reconnecting in 2s (Ctrl-C quits)".into()));
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.conn, Some(ConnState::Reconnecting { host: v.host_name.clone(), secs: 2 }));
+        assert!(matches!(v.dialogs.shown, Some(Dock::Connection(_))), "the state is the dock");
+        assert!(!v.request_docked(), "but no request");
+    });
+    event(vcx, &view, AgentEvent::Replay(false));
+    view.read_with(vcx, |v, _| assert!(v.conn.is_none(), "live again"));
+}
+
+#[gpui::test]
+fn the_composer_sends_a_prompt_to_the_agent_and_its_reply_comes_back(cx: &mut TestAppContext) {
+    let dir = mu_testutil::tmp();
+    let (view, vcx) = setup(cx);
+    let link = script(dir.path(), &format!("read c; echo \"$c\" > '{0}/got'; cat '{0}/heard'", dir.path().display()));
+    write(dir.path(), "heard", line(&event_line(AgentEvent::Notice("heard".into()))));
+    let mut session = Session::start(link).expect("the session starts");
+    let mut out = session.take_output();
+    view.update(vcx, |v, _| v.session = Some(session));
+    // The attach's first messages: the agent's hello, then the event the script says after the prompt.
+    until(&mut out, |m| matches!(m, SessionOut::Connected(_)).then_some(()));
+    feed(vcx, &view, SessionOut::Connected(connected_info()));
+    // A model is chosen (the agent's status says so), or the composer refuses the prompt.
+    let status = mu_base::events::StatusSnapshot { model_id: "anthropic/haiku-5.5".into(), ..Default::default() };
+    event(vcx, &view, AgentEvent::Status(status));
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.composer.update(cx, |c, cx| c.set_text("hello agent", window, cx)));
+    });
+    vcx.simulate_keystrokes("enter");
+    view.read_with(vcx, |v, _| assert!(v.agent.running, "the enter submitted: {:?}", notices(v)));
+    let heard = until(&mut out, |m| match m {
+        SessionOut::Event(AgentEvent::Notice(t)) => Some(t),
+        _ => None,
+    });
+    assert_eq!(heard, "heard");
+    let got = std::fs::read_to_string(dir.path().join("got")).unwrap();
+    assert!(got.contains("hello agent"), "the agent read the prompt: {got}");
+    feed(vcx, &view, SessionOut::Event(AgentEvent::Notice(heard)));
+    view.read_with(vcx, |v, _| assert!(v.agent.running, "a turn started, as the composer's Enter starts one"));
+}
+
+#[gpui::test]
+fn a_terminal_takes_the_keys_while_it_is_open(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (input, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    let (reply, _size) = oneshot::channel();
+    event(vcx, &view, AgentEvent::PtyOpen { id: "p1".into(), input, reply });
+    view.read_with(vcx, |v, _| assert!(v.agent.pty.is_some() && !v.wants_composer(), "the terminal has the keys"));
+    vcx.simulate_keystrokes("x");
+    assert!(matches!(keys.try_recv(), Ok(PtyInput::Bytes(b)) if b == b"x"), "the key went to the program");
+}
+
+#[gpui::test]
+fn ctrl_r_enters_the_transcript_cursor_and_escape_leaves_it(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Notice("one".into()));
+    vcx.simulate_keystrokes("ctrl-r");
+    view.read_with(vcx, |v, _| assert!(v.cursor.is_some() && !v.wants_composer(), "the cursor has the keys"));
+    vcx.simulate_keystrokes("escape");
+    view.read_with(vcx, |v, _| assert!(v.cursor.is_none() && v.wants_composer(), "escape leaves it"));
+}
+
+#[test]
+fn a_retry_wait_reads_its_seconds_from_the_reconnect_notice() {
+    assert_eq!(retry_secs("connection lost; reconnecting in 2s (Ctrl-C quits)"), Some(2));
+    assert_eq!(retry_secs("connection lost; reconnecting in 30s (Ctrl-C quits)"), Some(30));
+    assert_eq!(retry_secs("not connected: waiting to reconnect"), None);
+}
+
+// ------------------------------------------------------------------ the script agent, as bridge/tests.rs has it
+
+const SETTLE_ID: u64 = u64::MAX - 1;
+
+fn line(l: &AgentLine) -> String {
+    format!("{}\n", to_line(l))
+}
+
+fn event_line(e: AgentEvent) -> AgentLine {
+    AgentLine::Event(WireEvent::Event(e))
+}
+
+fn hello() -> AgentLine {
+    let host = json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"});
+    AgentLine::Hello { wire: WIRE, version: "x".into(), host }
+}
+
+fn connected_info() -> HostInfo {
+    serde_json::from_value(json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"})).unwrap()
+}
+
+fn write(dir: &Path, name: &str, text: String) {
+    std::fs::write(dir.join(name), text).unwrap();
+}
+
+/// A link to a script: it answers the hello and the state call, then runs `rest` in `dir`.
+fn script(dir: &Path, rest: &str) -> Link {
+    write(dir, "hello", line(&hello()));
+    let settle: Reply = Err("no such call".into());
+    write(dir, "settle", line(&AgentLine::HostReply { id: SETTLE_ID, result: settle }));
+    let body = format!("cd '{}'; read _h; cat hello; read _s; cat settle; {rest}", dir.display());
+    Link::new(body, None)
+}
+
+/// The next message the session sends that `pick` takes, within a bounded wait.
+fn until<T>(out: &mut UnboundedReceiver<SessionOut>, mut pick: impl FnMut(SessionOut) -> Option<T>) -> T {
+    let rt = mu_base::runtime::current_thread_runtime().unwrap();
+    loop {
+        let message = rt
+            .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(20), out.recv()).await })
+            .expect("the session said nothing in time")
+            .expect("the session's output closed");
+        if let Some(t) = pick(message) {
+            return t;
+        }
+    }
+}

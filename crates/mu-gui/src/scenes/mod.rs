@@ -9,6 +9,7 @@ pub mod composer;
 pub mod dock;
 pub mod fixtures;
 pub mod markdown;
+pub mod session;
 pub mod transcript;
 
 use crate::theme::Theme;
@@ -34,5 +35,6 @@ pub fn all() -> Vec<Scene> {
     all.extend(transcript::scenes());
     all.extend(dock::scenes());
     all.extend(composer::scenes());
+    all.extend(session::scenes());
     all
 }

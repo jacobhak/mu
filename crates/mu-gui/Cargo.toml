@@ -22,6 +22,7 @@ uuid.workspace = true
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 anyhow = { workspace = true, optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+zeroize.workspace = true
 
 [features]
 # `mu-gui --shots <dir>`: scenes rendered headless (GPUI's offscreen renderer: no window, no focus taken) into PNGs
@@ -37,6 +38,8 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features =
 
 [dev-dependencies]
 mu-testutil.workspace = true
+# The session tile's tests run in GPUI's test context, which needs its test support (the `shots` feature has it too).
+gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
 
 [lints]
 workspace = true

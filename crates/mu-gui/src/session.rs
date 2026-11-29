@@ -1,0 +1,841 @@
+//! One session in a tile: the agent's events applied to an `AgentView`, the requests they open (docked above the
+//! composer), the composer, and the keys. Its end of the bridge (`bridge.rs`) is a thread; this is the window's end,
+//! on GPUI's thread. Every change goes through `on_out` (what the agent or the bridge sends), `on_run` and `on_key`
+//! (the keyboard), or `on_composer` (what was submitted).
+
+use crate::bridge::{Ended, HostProxy, Session, SessionOut};
+use crate::cursor::{Cursor, Out as CursorOut};
+use crate::keys::{self, Run};
+use crate::quit::Attached;
+use crate::theme::{Theme, ty};
+use crate::views::composer::{Choices, ComposerEvent, ComposerView, render_composer};
+use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
+use crate::views::session as tile;
+use crate::views::transcript::{self, Toggle, TranscriptState};
+use crate::views::{ViewCtx, request, separator};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, ScrollHandle,
+    Subscription, Task, WeakEntity, Window, div, point, px,
+};
+use mu_base::events::{AgentEvent, Command};
+use mu_base::message::{Image, UserInput};
+use mu_front::agent_view::{AgentView, Effect};
+use mu_front::ask::AskState;
+use mu_front::block::{Block, BlockId, Fold, NoticeTone};
+use mu_front::composer::Action;
+use mu_front::composer::route::{Delivery, Route};
+use mu_front::dialogs::Dialogs;
+use mu_front::host::HostInfo;
+use mu_front::host::completion::{COMPLETIONS, Completions};
+use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
+use mu_front::host::sessions::SESSION_COST;
+use mu_front::keymap::Keymap;
+use mu_front::keys::{Key, KeyCode, Mods};
+use mu_front::review::{Review, ReviewResult};
+use serde_json::json;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+/// How often the view redraws while something moves: a streamed reveal, a running turn, a retry's countdown.
+const FRAME: Duration = Duration::from_millis(33);
+
+pub struct SessionView {
+    t: Theme,
+    km: Rc<Keymap>,
+    focus: FocusHandle,
+    composer: Entity<ComposerView>,
+    /// The bridge's end; `None` until the agent is started.
+    session: Option<Session>,
+    host: Option<HostProxy>,
+    host_name: String,
+    /// The id of the agent this tile attached to, when the app started it (`Started`).
+    agent_id: Option<String>,
+    cwd: PathBuf,
+    agent: AgentView,
+    dialogs: Dialogs<Dock>,
+    /// The connection's state while it is not live; `None` when it is.
+    conn: Option<ConnState>,
+    /// The bridge has ended: nothing more is sent.
+    ended: bool,
+    /// Queued messages the composer could not take back yet (it was in use).
+    held_back: Vec<UserInput>,
+    cursor: Option<Cursor>,
+    transcript: TranscriptState,
+    scroll: ScrollHandle,
+    /// The view is at its end and follows new output.
+    follow: bool,
+    last_offset: f32,
+    reveal: bool,
+    animating: bool,
+    /// No timers: a scene draws the state as it is.
+    pub(crate) still: bool,
+    timer: Option<Task<()>>,
+    _subs: Vec<Subscription>,
+}
+
+impl Focusable for SessionView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SessionView {
+    /// A tile with no agent yet: `attach` gives it one. `agent` is the view the agent's events go to.
+    pub fn new(agent: AgentView, km: Rc<Keymap>, t: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let host_name = mu_common::host::name();
+        let history = Some(mu_common::paths::profile_home().join("history.jsonl"));
+        let composer = cx.new(|cx| ComposerView::new(history, km.clone(), &t, window, cx));
+        composer.update(cx, |c, _| c.set_choices(Choices::default()));
+        let sub = cx.subscribe_in(&composer, window, |this, _, ev: &ComposerEvent, window, cx| {
+            this.on_composer(ev, window, cx)
+        });
+        let mut this = Self {
+            t,
+            km,
+            focus: cx.focus_handle(),
+            composer,
+            session: None,
+            host: None,
+            host_name: host_name.clone(),
+            agent_id: None,
+            cwd: std::env::current_dir().unwrap_or_default(),
+            agent,
+            dialogs: Dialogs::default(),
+            conn: Some(ConnState::Attaching { host: host_name, messages: None }),
+            ended: false,
+            held_back: Vec::new(),
+            cursor: None,
+            transcript: TranscriptState::default(),
+            scroll: ScrollHandle::new(),
+            follow: true,
+            last_offset: 0.0,
+            reveal: false,
+            animating: false,
+            still: false,
+            timer: None,
+            _subs: vec![sub],
+        };
+        this.settle(window, cx);
+        this
+    }
+
+    /// Records the agent this tile is attached to, so quitting knows whether the app started it.
+    pub fn set_agent_id(&mut self, id: String) {
+        self.agent_id = Some(id);
+    }
+
+    /// The agent's session from the bridge: its events come in through `on_out`, which `drain` feeds.
+    pub fn attach(&mut self, mut session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        let mut output = session.take_output();
+        self.host = Some(session.host());
+        self.session = Some(session);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(out) = output.recv().await {
+                if this.update_in(cx, |this, window, cx| this.on_out(out, window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The agent did not start: the reason is shown in the tile.
+    pub fn start_failed(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent.local(Block::Error { text: why });
+        self.conn = Some(ConnState::Exited { host: self.host_name.clone() });
+        self.ended = true;
+        self.settle(window, cx);
+    }
+
+    /// What quitting needs of this tile: its agent, and whether it is busy (a turn runs or a request waits).
+    pub fn attached(&self) -> Option<Attached> {
+        self.agent_id.as_ref().map(|id| Attached { id: id.clone(), busy: self.agent.running || self.request_docked() })
+    }
+
+    // ------------------------------------------------------------------ what the agent and the bridge send
+
+    pub fn on_out(&mut self, out: SessionOut, window: &mut Window, cx: &mut Context<Self>) {
+        match out {
+            SessionOut::Connected(info) => self.connected(info, window, cx),
+            SessionOut::Event(e) => self.on_event(e, window, cx),
+            SessionOut::Secret(ask) => {
+                let state = SecretState { ask, text: String::new(), status: SecretStatus::First };
+                self.dialogs.open(Dock::Secret(Box::new(state)));
+            }
+            SessionOut::Notice(text) => self.notice(&text),
+            // Nothing is pushed to the app before the setup flows (Phase 7).
+            SessionOut::Pushed(_) => {}
+            SessionOut::Ended(end) => self.ended_by(end),
+        }
+        self.settle(window, cx);
+    }
+
+    fn connected(&mut self, info: HostInfo, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent.set_home(Some(info.home.display().to_string()));
+        self.composer.update(cx, |c, _| c.set_cwd(&info.cwd));
+        self.cwd = info.cwd;
+        self.conn = Some(ConnState::Attaching { host: self.host_name.clone(), messages: None });
+        self.refresh_commands(window, cx);
+    }
+
+    /// The `/` menu's entries, from the host: again when the directory changes (its paths complete from it).
+    fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = host.call(COMPLETIONS, serde_json::Value::Null).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match reply.and_then(|v| serde_json::from_value::<Completions>(v).map_err(|e| e.to_string())) {
+                    Ok(c) => {
+                        if let Some(e) = c.error {
+                            this.error(&e);
+                        }
+                        this.composer.update(cx, |composer, cx| composer.set_commands(c.entries, window, cx));
+                    }
+                    Err(e) => this.error(&format!("cannot read the completion list: {e}")),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ended_by(&mut self, end: Ended) {
+        let host = self.host_name.clone();
+        match end {
+            Ended::Over => {
+                if !matches!(self.conn, Some(ConnState::Exited { .. })) {
+                    self.conn = Some(ConnState::Detached { host });
+                }
+            }
+            Ended::Failed(why) => {
+                self.agent.local(Block::Error { text: why });
+                self.conn = Some(ConnState::Exited { host });
+            }
+        }
+        self.ended = true;
+    }
+
+    fn on_event(&mut self, e: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.host_name.clone();
+        let notice = match &e {
+            AgentEvent::Notice(t) => Some(t.clone()),
+            _ => None,
+        };
+        let streams = !matches!(e, AgentEvent::Status(_));
+        if matches!(e, AgentEvent::Exit) {
+            self.conn = Some(ConnState::Exited { host: host.clone() });
+        }
+        let fx = self.agent.on_event(e);
+        match notice.as_deref() {
+            Some(text) => {
+                if let Some(secs) = retry_secs(text) {
+                    self.conn = Some(ConnState::Reconnecting { host, secs });
+                }
+            }
+            None if !matches!(self.conn, Some(ConnState::Exited { .. } | ConnState::Detached { .. })) => {
+                self.conn = self.agent.catching_up.then_some(ConnState::Attaching { host, messages: None });
+            }
+            None => {}
+        }
+        for f in fx {
+            self.apply(f, window, cx);
+        }
+        for f in self.wanted_images() {
+            self.apply(f, window, cx);
+        }
+        if streams && !self.follow {
+            self.transcript.new_output = true;
+        }
+    }
+
+    /// The images the transcript shows that the view holds no bytes of, as effects that fetch them.
+    fn wanted_images(&mut self) -> Vec<Effect> {
+        let wanted: Vec<(BlockId, usize)> = self
+            .agent
+            .entries()
+            .iter()
+            .flat_map(|e| match &e.block {
+                Block::UserPrompt { images, .. } | Block::Result { images, .. } => {
+                    (0..images.len()).map(|i| (e.id, i)).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        wanted.into_iter().filter_map(|(id, i)| self.agent.want_image(id, i)).collect()
+    }
+
+    /// What the reducer left for the window: the requests, the images, the working directory.
+    fn apply(&mut self, effect: Effect, window: &mut Window, cx: &mut Context<Self>) {
+        match effect {
+            Effect::Attention | Effect::JobsChanged | Effect::JobOutput(_) => {}
+            Effect::Restarted => self.cursor = None,
+            Effect::ImageBytes { block, index, blob } => {
+                let Some(host) = self.host.clone() else { return };
+                let args = serde_json::to_value(ImageBytes { blob }).unwrap_or_default();
+                cx.spawn_in(window, async move |this, cx| {
+                    let image = match host.call(IMAGE_BYTES, args).await {
+                        Ok(v) => serde_json::from_value::<ImageReply>(v)
+                            .ok()
+                            .map(|r| Image { data: r.data_b64, ..Default::default() }),
+                        Err(_) => None,
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.agent.local_image(block, index, image);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Effect::Cwd(p) => {
+                self.composer.update(cx, |c, _| c.set_cwd(&p));
+                self.cwd = p;
+                self.refresh_commands(window, cx);
+            }
+            Effect::Ask { questions, reply } => {
+                if questions.is_empty() {
+                    let _ = reply.send(Some(vec![]));
+                    return;
+                }
+                self.dialogs.set_aside_approval();
+                self.dialogs.open(Dock::Ask(Box::new(AskState::new(questions, reply))));
+            }
+            Effect::Approve { request, reply } => self.dialogs.start_approve(request, reply),
+            Effect::Review { request, reply } => {
+                self.dialogs.set_aside_approval();
+                let context = self
+                    .agent
+                    .status
+                    .context_tokens
+                    .filter(|_| self.agent.status.context_window > 0)
+                    .map(|t| (t, self.agent.status.context_window as u64));
+                let review = Review::new(request, context, Vec::new());
+                self.dialogs.open(Dock::Review(Box::new(ReviewDock::new(review, reply, false))));
+            }
+            Effect::WebSetup { reply } => {
+                let _ = reply.send(false);
+                self.notice("web search setup is not in the app yet");
+            }
+            Effect::PlanList(_) => self.notice("plans are not in the app yet"),
+            Effect::RewindPoints(_) => self.notice("rewind is not in the app yet"),
+            Effect::SubagentCost(row) => {
+                let name = row.name.clone();
+                match (row.session.clone(), self.host.clone()) {
+                    (Some(path), Some(host)) => {
+                        let args = json!(path);
+                        cx.spawn_in(window, async move |this, cx| {
+                            let cost =
+                                host.call(SESSION_COST, args).await.ok().and_then(|v| serde_json::from_value(v).ok());
+                            let _ = this.update(cx, |this, cx| {
+                                this.agent.subagent_cost(&name, cost);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    _ => self.agent.subagent_cost(&name, None),
+                }
+            }
+            Effect::TurnEnded { aborted } => self.agent.turn_aborted = aborted,
+            Effect::Restore { queued } => {
+                if !self.agent.turn_aborted {
+                    self.notice("queued messages were not sent; they are back in the composer");
+                }
+                self.restore(queued, window, cx);
+            }
+            Effect::Popped(input) => self.restore(vec![input], window, cx),
+        }
+    }
+
+    fn restore(&mut self, items: Vec<UserInput>, window: &mut Window, cx: &mut Context<Self>) {
+        if items.is_empty() {
+            return;
+        }
+        if let Err(back) = self.composer.update(cx, |c, cx| c.restore(items, window, cx)) {
+            self.held_back.extend(back);
+        }
+    }
+
+    // ------------------------------------------------------------------ the keyboard
+
+    /// Keys the composer did not take: the dock's, the transcript cursor's and the terminal's, in that order.
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = keys::key_of(&ev.keystroke) else { return };
+        let handled = if self.request_docked() {
+            self.dock_key(key, cx)
+        } else if self.cursor.is_some() {
+            self.cursor_key(key, window, cx)
+        } else if let Some(p) = self.agent.pty.as_ref() {
+            p.key(key, &self.km);
+            true
+        } else {
+            false
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+        self.settle(window, cx);
+    }
+
+    /// The window's and the session's bound actions. The composer's own keys never reach here.
+    fn on_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
+        match (run.ctx, run.name) {
+            ("chat", "abort") => {
+                if self.agent.running {
+                    self.send(Command::Cancel);
+                }
+            }
+            ("chat", "cycle_thinking") => {
+                self.send(Command::CycleThinking);
+            }
+            ("chat", "pop_queue") => {
+                self.send(Command::PopQueue);
+            }
+            ("chat", "toggle_thinking") => self.toggle_thinking(),
+            ("chat", "toggle_expanded") => self.toggle_expanded(),
+            ("chat", "reply") => self.enter_cursor(),
+            ("chat", "model_picker") => self.notice("the model picker is not in the app yet"),
+            ("chat", "edit_external") => self.notice("editing in another program is not in the app yet"),
+            ("chat", "jobs") => self.notice("the jobs panel is not in the app yet"),
+            // Queue, history and completion are the composer's own keys (`on_composer`).
+            ("window", "quit") | ("menu", _) => {}
+            ("window", name) => self.notice(&format!("{} is not in the app yet", name.replace('_', " "))),
+            _ => {}
+        }
+        self.settle(window, cx);
+    }
+
+    fn dock_key(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
+        let Some(shown) = self.dialogs.shown.take() else { return false };
+        match shown {
+            Dock::Ask(a) => {
+                let (rest, _said) = (*a).key(key, &self.km);
+                self.dialogs.shown = rest.map(|r| Dock::Ask(Box::new(r)));
+            }
+            Dock::Approve(a) => {
+                let (rest, _said) = (*a).key(key, &self.km);
+                self.dialogs.shown = rest.map(|r| Dock::Approve(Box::new(r)));
+            }
+            Dock::Review(mut r) => match r.review.on_key(key, &self.km) {
+                ReviewResult::Pending => self.dialogs.shown = Some(Dock::Review(r)),
+                ReviewResult::Copy => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(r.review.content().to_string()));
+                    self.dialogs.shown = Some(Dock::Review(r));
+                }
+                ReviewResult::Edit => {
+                    self.notice("editing a plan in another program is not in the app yet");
+                    self.dialogs.shown = Some(Dock::Review(r));
+                }
+                ReviewResult::Cancelled => {
+                    if r.review.cancel_turn {
+                        self.send(Command::Cancel);
+                    }
+                    let notice = std::mem::take(&mut r.review.cancel_notice);
+                    if !notice.is_empty() {
+                        self.notice(&notice);
+                    }
+                }
+                ReviewResult::Decided(choice) => {
+                    if let Some(tx) = r.reply.take() {
+                        let _ = tx.send(choice);
+                    }
+                }
+            },
+            Dock::Secret(mut s) => match key.code {
+                KeyCode::Enter => {
+                    let SecretState { ask, text, .. } = *s;
+                    let _ = ask.reply.send(Some(Zeroizing::new(text)));
+                }
+                KeyCode::Esc => {
+                    let SecretState { ask, .. } = *s;
+                    let _ = ask.reply.send(None);
+                }
+                KeyCode::Backspace => {
+                    s.text.pop();
+                    self.dialogs.shown = Some(Dock::Secret(s));
+                }
+                KeyCode::Char(c) if !key.mods.intersects(Mods::CTRL | Mods::ALT | Mods::SUPER) => {
+                    s.text.push(c);
+                    self.dialogs.shown = Some(Dock::Secret(s));
+                }
+                _ => self.dialogs.shown = Some(Dock::Secret(s)),
+            },
+            Dock::Connection(c) => {
+                self.dialogs.shown = Some(Dock::Connection(c));
+                return false;
+            }
+        }
+        true
+    }
+
+    fn cursor_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.cursor.as_mut() else { return false };
+        match c.key(&key, &self.agent, &self.km) {
+            CursorOut::Nothing => {}
+            CursorOut::Leave => self.cursor = None,
+            CursorOut::Quote(texts) => {
+                self.cursor = None;
+                self.composer.update(cx, |c, cx| c.quote(&texts, window, cx));
+            }
+            CursorOut::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            CursorOut::Fold(id) => transcript::toggle(&mut self.agent, id),
+            CursorOut::NotYet(what) => self.notice(what),
+        }
+        self.reveal = true;
+        true
+    }
+
+    fn enter_cursor(&mut self) {
+        if self.cursor.is_none() && !self.request_docked() {
+            self.cursor = Some(Cursor::default());
+            self.reveal = true;
+        }
+    }
+
+    fn toggle_thinking(&mut self) {
+        let show = !self.agent.thinking_default();
+        self.agent.set_thinking_default(show);
+    }
+
+    fn toggle_expanded(&mut self) {
+        let f = Fold::from(!self.agent.default_fold.expanded());
+        self.agent.set_default_fold(f);
+    }
+
+    // ------------------------------------------------------------------ what was submitted
+
+    fn on_composer(&mut self, ev: &ComposerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            ComposerEvent::Submitted(route) => self.submit(route.clone(), window, cx),
+            ComposerEvent::Abort => {
+                if self.agent.running {
+                    self.send(Command::Cancel);
+                }
+            }
+            ComposerEvent::CycleThinking => {
+                self.send(Command::CycleThinking);
+            }
+            ComposerEvent::PopQueue => {
+                self.send(Command::PopQueue);
+            }
+            ComposerEvent::Key(action) => self.composer_key(action),
+            ComposerEvent::Error(e) => self.error(e),
+        }
+        self.settle(window, cx);
+    }
+
+    fn submit(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        match route {
+            Route::Wizard(_) | Route::Nothing => {}
+            Route::NoModel(input) => {
+                self.notice("no model is chosen for this session yet");
+                self.restore(vec![input], window, cx);
+            }
+            Route::Bash { cmd, include } => {
+                if self.agent.running {
+                    self.notice("busy — Esc to abort first");
+                } else if !cmd.is_empty() {
+                    self.agent.running = true;
+                    self.send(Command::Bash { cmd, include });
+                }
+            }
+            Route::Slash(cmd) => {
+                let name = cmd.split_whitespace().next().unwrap_or("");
+                self.notice(&format!("/{name} is not in the app yet"));
+            }
+            Route::Send { input, delivery, .. } => self.deliver(input, delivery),
+        }
+    }
+
+    fn deliver(&mut self, input: UserInput, how: Delivery) {
+        let cmd = match how {
+            Delivery::Prompt => {
+                self.agent.running = true;
+                Command::Prompt(input)
+            }
+            Delivery::Steer => Command::Steer(input),
+            Delivery::FollowUp => Command::FollowUp(input),
+        };
+        self.send(cmd);
+    }
+
+    fn composer_key(&mut self, action: &Action) {
+        match action {
+            Action::Reply => self.enter_cursor(),
+            Action::ToggleThinking => self.toggle_thinking(),
+            Action::ToggleExpanded => self.toggle_expanded(),
+            Action::ModelPicker => self.notice("the model picker is not in the app yet"),
+            Action::EditExternal => self.notice("editing in another program is not in the app yet"),
+            Action::Jobs => self.notice("the jobs panel is not in the app yet"),
+            Action::PasteImage => self.notice("pasting an image is not in the app yet"),
+            // The composer's own sends (`Send`), and the job marks, which only a jobs panel sets.
+            Action::None
+            | Action::Redraw
+            | Action::Submit(_)
+            | Action::QueueFollowUp(_)
+            | Action::Abort
+            | Action::CycleThinking
+            | Action::PopQueue
+            | Action::JobFocus(_)
+            | Action::JobCancel => {}
+        }
+    }
+
+    /// Sends a command to the agent. `false` when the bridge has ended: the tile says so.
+    fn send(&mut self, c: Command) -> bool {
+        let sent = !self.ended && self.session.as_ref().is_some_and(|s| s.send(c));
+        if !sent {
+            self.notice("not connected: the message was not sent");
+        }
+        sent
+    }
+
+    // ------------------------------------------------------------------ the notices and the state the tile shows
+
+    fn notice(&mut self, text: &str) {
+        self.agent.local(Block::Notice { text: text.to_string(), tone: NoticeTone::Info });
+    }
+
+    fn error(&mut self, text: &str) {
+        self.agent.local(Block::Error { text: text.to_string() });
+    }
+
+    /// A request is docked above the composer (not a connection's state).
+    fn request_docked(&self) -> bool {
+        matches!(&self.dialogs.shown, Some(d) if !matches!(d, Dock::Connection(_)))
+    }
+
+    /// The composer takes the keys unless a request, the cursor or a terminal has them.
+    fn wants_composer(&self) -> bool {
+        !self.request_docked() && self.cursor.is_none() && self.agent.pty.is_none()
+    }
+
+    /// The dialogs after anything changed: stale ones close, the next queued one opens, and the connection's state
+    /// shows when no request does (it never holds a request back).
+    fn settle_dialogs(&mut self) {
+        self.dialogs.close_stale();
+        if matches!(self.dialogs.shown, Some(Dock::Connection(_))) {
+            self.dialogs.shown = None;
+        }
+        self.dialogs.open_next();
+        if self.dialogs.shown.is_none() {
+            self.dialogs.shown = self.conn.clone().map(Dock::Connection);
+        }
+    }
+
+    fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let composer_focused = self.composer.read(cx).has_focus(window, cx);
+        if self.wants_composer() {
+            if !composer_focused {
+                self.composer.update(cx, |c, cx| c.focus(window, cx));
+            }
+        } else if composer_focused || !self.focus.contains_focused(window, cx) {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    fn sync_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receded = self.request_docked();
+        let agent = &self.agent;
+        self.composer.update(cx, |c, cx| c.sync(agent, receded, None, window, cx));
+        if !self.held_back.is_empty() && !self.composer.read(cx).has_focus(window, cx) {
+            let items = std::mem::take(&mut self.held_back);
+            self.restore(items, window, cx);
+        }
+    }
+
+    /// After anything changed: the dialogs, the composer and the focus follow it, and the frames run while needed.
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle_dialogs();
+        self.sync_composer(window, cx);
+        self.sync_focus(window, cx);
+        self.animate(window, cx);
+        cx.notify();
+    }
+
+    /// Redraws on a timer while the view moves (`AgentView::busy` or a reveal), and stops when it is still.
+    fn animate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.still || self.animating || !self.moving() {
+            return;
+        }
+        self.animating = true;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FRAME).await;
+                let more = this.update_in(cx, |this, _, cx| {
+                    this.agent.tick(Instant::now());
+                    let more = this.moving();
+                    this.animating = more;
+                    cx.notify();
+                    more
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self.timer = Some(task);
+    }
+
+    fn moving(&self) -> bool {
+        self.agent.busy() || self.agent.revealing() || self.agent.retry_wait.is_some()
+    }
+
+    // ------------------------------------------------------------------ the frame
+
+    fn title(&self) -> String {
+        self.agent
+            .status
+            .title
+            .clone()
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    }
+
+    fn key_mode(&self) -> &'static str {
+        if self.request_docked() {
+            "dock"
+        } else if self.cursor.is_some() {
+            "cursor"
+        } else if self.agent.pty.is_some() {
+            "pty"
+        } else {
+            "chat"
+        }
+    }
+
+    /// The scroll position as the last frame left it: at the end, the view follows new output; moved up, it holds.
+    fn follow_scroll(&mut self) {
+        let off = f32::from(self.scroll.offset().y);
+        let max = f32::from(self.scroll.max_offset().y);
+        let at_end = -off >= max - 1.0;
+        if off != self.last_offset && !at_end {
+            self.follow = false;
+        }
+        if at_end {
+            self.follow = true;
+            self.transcript.new_output = false;
+        }
+        if self.follow {
+            self.scroll.scroll_to_bottom();
+        }
+        self.last_offset = off;
+    }
+
+    /// Brings the transcript cursor's block into the viewport, once per move, from last frame's layout.
+    fn reveal_cursor(&mut self) {
+        if !std::mem::take(&mut self.reveal) {
+            return;
+        }
+        let Some(id) = self.cursor.as_ref().and_then(|c| c.at) else { return };
+        let Some(i) = transcript::unit_index(&self.agent, id) else { return };
+        let view = self.scroll.bounds();
+        let unit = self.transcript.bounds.borrow().get(i).copied();
+        let Some(b) = unit else { return };
+        let dy = if b.top() < view.top() {
+            view.top() - b.top()
+        } else if b.bottom() > view.bottom() {
+            view.bottom() - b.bottom()
+        } else {
+            px(0.)
+        };
+        if dy != px(0.) {
+            let off = self.scroll.offset();
+            self.scroll.set_offset(point(off.x, off.y + dy));
+        }
+    }
+
+    /// The terminal's size follows the window, in the cells the terminal uses (its own text metrics).
+    fn fit_pty(&mut self, window: &Window) {
+        let cell_w = ty::CODE.size * 0.6;
+        let size = window.viewport_size();
+        let cols = (f32::from(size.width) / cell_w).max(0.0) as usize;
+        let rows = (f32::from(size.height) / ty::CODE.line).max(0.0) as usize;
+        self.agent.set_size(cols, rows);
+    }
+
+    fn toggle_fn(cx: &mut Context<Self>) -> Toggle {
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        Rc::new(move |id, _window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| {
+                transcript::toggle(&mut s.agent, id);
+                cx.notify();
+            });
+        })
+    }
+}
+
+impl Render for SessionView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_scroll();
+        self.reveal_cursor();
+        self.fit_pty(window);
+        self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
+        let focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
+        let toggle = Self::toggle_fn(cx);
+        let mode = self.key_mode();
+        let title = self.title();
+        let c = ViewCtx { t: &self.t, focused, dimmed: false };
+
+        let header = tile::header(&c, &title, &self.host_name);
+        let units = transcript::content(&c, &self.agent, &self.transcript, &toggle);
+        // Flex all the way down: a percentage height under a flex item resolves to nothing. The column fills the
+        // scroll view and grows past it when the transcript is taller, bottom-anchored when shorter.
+        let scroll = div()
+            .id("transcript")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .child(div().flex().flex_col().justify_end().min_h_full().child(units));
+        let mut transcript_area = div().relative().flex().flex_col().flex_1().min_h_0().child(scroll);
+        if self.transcript.new_output {
+            transcript_area = transcript_area.child(transcript::pill(c.t));
+        }
+        // The composer floats over the bottom of the body. An invisible copy holds its height in the flow (a hidden
+        // element is laid out but not painted, so the field's input is registered once, by the visible copy): the
+        // transcript and the dock keep clear of it, in the same frame.
+        let dock: Option<AnyElement> = request::dock(&c, &self.dialogs);
+        let floating = render_composer(&c, self.composer.read(cx), &self.agent);
+        let body = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(transcript_area)
+            .children(dock.map(|d| div().flex().flex_col().flex_shrink(1.0).child(d)))
+            .child(div().flex_none().invisible().child(render_composer(&c, self.composer.read(cx), &self.agent)))
+            .child(div().absolute().bottom_0().left_0().right_0().child(floating));
+
+        div()
+            .track_focus(&self.focus)
+            .key_context("window")
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .on_action(cx.listener(|this, run: &Run, window, cx| this.on_run(run, window, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            .child(
+                div()
+                    .key_context(mode)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .child(header)
+                    .child(separator(c.t))
+                    .child(body),
+            )
+    }
+}
+
+/// The seconds of a reconnect notice: `connection lost; reconnecting in 2s (Ctrl-C quits)`.
+fn retry_secs(text: &str) -> Option<u64> {
+    text.strip_prefix("connection lost; reconnecting in ")?.split('s').next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests;
