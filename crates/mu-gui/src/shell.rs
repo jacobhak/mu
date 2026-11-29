@@ -1,29 +1,34 @@
 //! The window shell: the tabs (each a tile tree and two bars, `tiling.rs`), the session entities behind the session
-//! tiles, focus, and the window's keys. `render_tile` is the one place that knows the view kinds: a session tile draws
-//! its `SessionView`, the other views draw their tile chrome with a placeholder until their views are integrated.
+//! tiles, the other views' entities (`tile_views.rs`), the palette and the floating request panel over the window,
+//! focus, and the window's keys. `render_tile` is the one place that knows the view kinds.
 
 use crate::bridge::Session;
 use crate::keys::Run;
 use crate::launch::{self, Started};
 use crate::layouts::{self, LayoutNode, Layouts};
+use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
 use crate::quit::Attached;
-use crate::session::SessionView;
+use crate::session::{SessionEvent, SessionView};
 use crate::theme::{Theme, metrics, ty};
+use crate::tile_views::{TileEvent, TileView};
 use crate::tiling::{Axis, Bar, BarMode, Dir, Focus, Node, Rect, Side, Tab, TileId};
+use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
 use crate::views::session::ellipsis;
 use crate::views::{Icon, ViewCtx, dim, icon, segmented, separator, small, text_field, ui};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Render,
-    Window, WindowControlArea, div, px,
+    Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
 use mu_common::paths;
 use mu_front::agent_view::AgentView;
+use mu_front::attach::Link;
 use mu_front::block::{BlockId, Fold};
 use mu_front::keymap::Keymap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 /// A session tile's key in the shell: what a view names the session it shows by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -90,6 +95,11 @@ impl ViewKind {
         }
     }
 
+    /// Whether the shell holds an entity for the view (the session and the agent list are drawn by the shell).
+    fn has_entity(&self) -> bool {
+        !matches!(self, ViewKind::Session(_) | ViewKind::Agents)
+    }
+
     /// The name a bar's segmented control and a placeholder show.
     pub fn label(&self) -> &'static str {
         match self {
@@ -136,18 +146,47 @@ fn divider(t: &Theme, axis: Axis) -> Div {
     }
 }
 
+/// The entity of a tile view, with its subscription to the view's events.
+struct Held {
+    kind: ViewKind,
+    view: Entity<TileView>,
+    _sub: Subscription,
+}
+
+/// The palette over the window: its model, the focus its keys go to, the session its picks act on, and which
+/// opening it is (a load that finishes after the palette closed does nothing).
+struct Overlay {
+    model: Palette,
+    focus: FocusHandle,
+    target: Option<SessionKey>,
+    generation: u64,
+}
+
 pub struct Shell {
     km: Rc<Keymap>,
     theme: Theme,
     opts: AgentOptions,
     tabs: Vec<Tab>,
     active: usize,
-    /// The session entities, by key. An entry is dropped when no tab shows its session: that detaches it.
+    /// The session entities, by key. An entry is dropped when no tab shows its session (or the floating panel does):
+    /// that detaches it.
     sessions: BTreeMap<SessionKey, Entity<SessionView>>,
+    /// Each session's subscriptions (its changes and its events), dropped with it.
+    session_subs: BTreeMap<SessionKey, Vec<Subscription>>,
+    /// When each session's request came, for the jump to the oldest (`next_request`).
+    waiting: BTreeMap<SessionKey, Instant>,
+    /// The entities of the views that are not sessions, one per kind.
+    views: Vec<Held>,
     next_key: u64,
     focus: FocusHandle,
     /// A message for the status bar, until the next action.
     note: Option<String>,
+    palette: Option<Overlay>,
+    palette_generation: u64,
+    /// The session the floating panel shows.
+    float: Option<SessionKey>,
+    /// The panel's session has had a request since it was opened: once it has none, the panel closes itself.
+    float_saw_request: bool,
 }
 
 impl Focusable for Shell {
@@ -166,9 +205,16 @@ impl Shell {
             tabs: Vec::new(),
             active: 0,
             sessions: BTreeMap::new(),
+            session_subs: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            views: Vec::new(),
             next_key: 0,
             focus: cx.focus_handle(),
             note: None,
+            palette: None,
+            palette_generation: 0,
+            float: None,
+            float_saw_request: false,
         }
     }
 
@@ -184,7 +230,24 @@ impl Shell {
     ) -> Self {
         let next_key = sessions.keys().map(|k| k.0 + 1).max().unwrap_or(0);
         let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded };
-        let mut s = Self { km, theme, opts, tabs, active: 0, sessions, next_key, focus: cx.focus_handle(), note: None };
+        let mut s = Self {
+            km,
+            theme,
+            opts,
+            tabs,
+            active: 0,
+            sessions,
+            session_subs: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            views: Vec::new(),
+            next_key,
+            focus: cx.focus_handle(),
+            note: None,
+            palette: None,
+            palette_generation: 0,
+            float: None,
+            float_saw_request: false,
+        };
         s.after_change(window, cx);
         s
     }
@@ -222,6 +285,11 @@ impl Shell {
         let agent = AgentView::new(self.opts.show_thinking, self.opts.smooth).with_fold(self.opts.fold);
         let (km, t) = (self.km.clone(), self.theme.clone());
         let view = cx.new(|cx| SessionView::new(agent, km, t, window, cx));
+        let changed = cx.observe_in(&view, window, move |this, _, window, cx| this.on_session_changed(key, window, cx));
+        let event = cx.subscribe_in(&view, window, move |this, _, ev: &SessionEvent, window, cx| {
+            this.on_session_event(key, ev, window, cx)
+        });
+        self.session_subs.insert(key, vec![changed, event]);
         self.sessions.insert(key, view);
         key
     }
@@ -256,11 +324,26 @@ impl Shell {
             let why = format!("cannot record the agent in {}: {e}", Started::path().display());
             return self.failed(key, why, window, cx);
         }
-        match Session::start(launch::link_to(mu, &id)) {
+        let link = launch::link_to(mu, &id);
+        self.attach_link(key, Some(id), link, window, cx);
+    }
+
+    /// Starts the session's thread on `link`. `id` is the agent's id, when the link names one.
+    fn attach_link(
+        &mut self,
+        key: SessionKey,
+        id: Option<String>,
+        link: Link,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match Session::start(link) {
             Ok(session) => {
                 if let Some(view) = self.sessions.get(&key).cloned() {
                     view.update(cx, |v, cx| {
-                        v.set_agent_id(id);
+                        if let Some(id) = id {
+                            v.set_agent_id(id);
+                        }
                         v.attach(session, window, cx);
                     });
                 }
@@ -301,26 +384,154 @@ impl Shell {
         }
     }
 
-    /// The sessions no tab shows are dropped, which detaches them.
-    fn release(&mut self) {
-        let live: BTreeSet<SessionKey> =
-            self.tabs.iter().flat_map(|t| t.views()).filter_map(ViewKind::session).collect();
-        self.sessions.retain(|k, _| live.contains(k));
+    /// The session that takes the keys: the palette has them when open, then the floating panel's session, then the
+    /// focused session.
+    fn shown_session(&self) -> Option<SessionKey> {
+        if self.palette.is_some() {
+            None
+        } else if self.float.is_some() {
+            self.float
+        } else {
+            self.focused_session()
+        }
     }
 
-    /// After anything changed: the sessions that are dropped go, each session tile is told whether it has the focus,
-    /// and the shell takes the keys when no session does.
-    fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// What the tile views and the sessions are told after anything changed: the dropped entities go, the new ones
+    /// are made, and each view learns whether it has the focus.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release();
-        let shown = self.focused_session();
+        self.ensure_views(window, cx);
+        let shown = self.shown_session();
+        // The floating panel leaves the tiles as they are; the scrim dims them.
+        let dim_others = shown.is_some() && self.float.is_none();
         for (key, view) in &self.sessions {
             let on = Some(*key) == shown;
-            view.update(cx, |v, cx| v.set_tile(on, !on, window, cx));
+            let dimmed = dim_others && !on;
+            view.update(cx, |v, cx| v.set_tile(on, dimmed, window, cx));
         }
-        if shown.is_none() && !self.focus.is_focused(window) {
+        self.sync_views(window, cx);
+        self.focus_now(window, cx);
+    }
+
+    /// The sessions no tab shows are dropped, which detaches them, except the floating panel's session.
+    fn release(&mut self) {
+        let mut live: BTreeSet<SessionKey> =
+            self.tabs.iter().flat_map(|t| t.views()).filter_map(ViewKind::session).collect();
+        live.extend(self.float);
+        self.sessions.retain(|k, _| live.contains(k));
+        self.session_subs.retain(|k, _| live.contains(k));
+        self.waiting.retain(|k, _| live.contains(k));
+        if self.float.is_some_and(|k| !live.contains(&k)) {
+            self.float = None;
+        }
+        let views: Vec<ViewKind> = self.tabs.iter().flat_map(|t| t.views()).cloned().collect();
+        self.views.retain(|h| views.contains(&h.kind));
+    }
+
+    /// Makes an entity for each view a tab shows that has none yet.
+    fn ensure_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kinds: Vec<ViewKind> =
+            self.tabs.iter().flat_map(|t| t.views()).filter(|k| k.has_entity()).cloned().collect();
+        for kind in kinds {
+            if self.views.iter().any(|h| h.kind == kind) {
+                continue;
+            }
+            let t = self.theme.clone();
+            let view = cx.new(|cx| TileView::new(kind.clone(), t, cx));
+            let sub = cx
+                .subscribe_in(&view, window, |this, _, ev: &TileEvent, window, cx| this.on_tile_event(ev, window, cx));
+            self.views.push(Held { kind, view, _sub: sub });
+        }
+    }
+
+    /// Tells each view its session, its focus and whether it is a tile.
+    fn sync_views(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let focused = if self.palette.is_some() || self.float.is_some() { None } else { tab.focused_view().cloned() };
+        let tiles: Vec<ViewKind> = tab.tiles.values().cloned().collect();
+        for h in &self.views {
+            let is_focused = focused.as_ref() == Some(&h.kind);
+            let session = h.kind.session().and_then(|k| self.sessions.get(&k).cloned());
+            let wide = tiles.contains(&h.kind);
+            let dimmed = focused.is_some() && !is_focused;
+            h.view.update(cx, |v, cx| v.sync(session, is_focused, dimmed, wide, window, cx));
+        }
+    }
+
+    /// The keyboard goes where the focus is: the palette's field, the focused tile's view (the jobs view), or the
+    /// shell's own keys when no session has them.
+    fn focus_now(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &self.palette {
+            if !p.focus.is_focused(window) {
+                window.focus(&p.focus, cx);
+            }
+            return;
+        }
+        if self.float.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let focused = tab.focused_view().cloned();
+        let jobs = focused.filter(|k| matches!(k, ViewKind::Jobs { .. }));
+        if let Some(h) = jobs.and_then(|k| self.views.iter().find(|h| h.kind == k)) {
+            let handle = h.view.read(cx).focus.clone();
+            if !handle.is_focused(window) {
+                window.focus(&handle, cx);
+            }
+            return;
+        }
+        if self.shown_session().is_none() && !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
+    }
+
+    /// After anything changed: the views and the focus follow it, and the window redraws.
+    fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh(window, cx);
         cx.notify();
+    }
+
+    /// A session changed: its request, if it waits, is timed for the jump; the panel closes once its request is
+    /// answered; and the views follow.
+    fn on_session_changed(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let needs = self.sessions.get(&key).is_some_and(|v| v.read(cx).needs_you());
+        match (needs, self.waiting.contains_key(&key)) {
+            (true, false) => {
+                self.waiting.insert(key, Instant::now());
+            }
+            (false, true) => {
+                self.waiting.remove(&key);
+            }
+            _ => {}
+        }
+        if self.float == Some(key) {
+            if needs {
+                self.float_saw_request = true;
+            } else if self.float_saw_request {
+                self.float = None;
+                self.float_saw_request = false;
+            }
+        }
+        self.refresh(window, cx);
+        cx.notify();
+    }
+
+    /// What a session asks of the window: a list for the palette, or a native attach.
+    fn on_session_event(&mut self, key: SessionKey, ev: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            SessionEvent::Picker { kind, items } => {
+                self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
+            }
+            SessionEvent::Attach(command) => self.attach_command(command.clone(), window, cx),
+        }
+    }
+
+    /// `mu --attach COMMAND` as a session tile in the focused tile: the link is the command itself.
+    fn attach_command(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.new_session(window, cx);
+        self.attach_link(key, None, Link::new(command, None), window, cx);
+        self.put_focused(ViewKind::Session(key));
+        self.after_change(window, cx);
     }
 
     fn focus_view(&mut self, f: Focus, window: &mut Window, cx: &mut Context<Self>) {
@@ -335,6 +546,34 @@ impl Shell {
         let key = self.new_session(window, cx);
         if self.tab_mut().split(axis, ViewKind::Session(key)).is_some() {
             self.start(key, window, cx);
+        }
+    }
+
+    /// Puts `kind` in the focused tile, or in the focused bar's selected view. `false` when neither has the focus.
+    fn put_focused(&mut self, kind: ViewKind) -> bool {
+        let tab = self.tab_mut();
+        match tab.focus {
+            Focus::Tile(i) if tab.tiles.contains_key(&i) => {
+                tab.tiles.insert(i, kind);
+                let f = tab.focus;
+                tab.set_focus(f);
+                true
+            }
+            Focus::Bar(side) => {
+                let bar = match side {
+                    Side::Left => tab.left.as_mut(),
+                    Side::Right => tab.right.as_mut(),
+                };
+                match bar {
+                    Some(bar) if !bar.views.is_empty() => {
+                        let sel = bar.selected.min(bar.views.len() - 1);
+                        bar.views[sel] = kind;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Focus::Tile(_) => false,
         }
     }
 
@@ -372,11 +611,7 @@ impl Shell {
             "split" => self.split(None, window, cx),
             "split_right" => self.split(Some(Axis::Row), window, cx),
             "split_down" => self.split(Some(Axis::Col), window, cx),
-            "close_tile" => {
-                if let Err(why) = self.tab_mut().close_tile() {
-                    self.note = Some(why.into());
-                }
-            }
+            "close_tile" => self.close_focused(),
             "focus_next" => self.tab_mut().focus_cycle(true),
             "focus_prev" => self.tab_mut().focus_cycle(false),
             "focus_left" => self.tab_mut().focus_dir(Dir::Left),
@@ -394,13 +629,13 @@ impl Shell {
             "zoom" => self.tab_mut().toggle_zoom(),
             "toggle_left_bar" => self.toggle_bar(Side::Left),
             "toggle_right_bar" => self.toggle_bar(Side::Right),
-            "open_view" => self.open_view(),
+            "open_view" => self.open_view_picker(window, cx),
             "pin_view" => self.pin_view(),
-            "save_layout" => self.save_layout_picker(),
-            "switch_layout" => self.switch_layout_picker(),
-            "agent_palette" => self.agent_palette(),
-            "full_palette" => self.full_palette(),
-            "next_request" => self.next_request(),
+            "save_layout" => self.save_layout_picker(window, cx),
+            "switch_layout" => self.switch_layout_picker(window, cx),
+            "agent_palette" => self.agent_palette(window, cx),
+            "full_palette" => self.full_palette(window, cx),
+            "next_request" => self.next_request(window, cx),
             n => {
                 if let Some(i) = n.strip_prefix("tab_").and_then(|i| i.parse::<usize>().ok()) {
                     self.go_tab(i.saturating_sub(1));
@@ -410,27 +645,256 @@ impl Shell {
         self.after_change(window, cx);
     }
 
-    /// Ctrl+X b and Cmd+P: the agent palette, narrowed to agents and sessions.
-    // integrator: the agent palette (Phase 4 step 3).
-    fn agent_palette(&mut self) {}
+    /// Closes the focused tile (a bar is hidden instead). The last tile stays.
+    fn close_focused(&mut self) {
+        match self.tab().focus {
+            Focus::Bar(side) => self.toggle_bar(side),
+            Focus::Tile(_) => {
+                if let Err(why) = self.tab_mut().close_tile() {
+                    self.note = Some(why.into());
+                }
+            }
+        }
+    }
 
-    // integrator: the palette over every action, slash commands, agents, layouts and views (Phase 4 step 3).
-    fn full_palette(&mut self) {}
+    /// A tile view's request: a close, or a view beside it.
+    fn on_tile_event(&mut self, ev: &TileEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            TileEvent::Close => self.close_focused(),
+            TileEvent::Beside(kind) => {
+                if self.tab_mut().split(Some(Axis::Row), kind.clone()).is_none() {
+                    self.note = Some("no tile is focused to open the view beside".into());
+                }
+            }
+        }
+        self.after_change(window, cx);
+    }
 
-    // integrator: jump to the oldest request waiting on you, in the floating panel (Phase 4 step 5).
-    fn next_request(&mut self) {}
+    /// Ctrl+X b and Cmd+P: the agent palette. The agents load in the background and the list fills when they come.
+    fn agent_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.focused_session().or(self.tab().last_session);
+        let generation = self.open_palette(Mode::Agent, Vec::new(), target, window, cx);
+        self.load_agents(generation, cx);
+    }
 
-    // integrator: the view picker (Phase 4 step 3); it opens a view in the focused tile.
-    fn open_view(&mut self) {}
+    /// The full palette: every action with its binding, the layouts, the views, and then the agents and the focused
+    /// session's slash commands as they load.
+    fn full_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.focused_session().or(self.tab().last_session);
+        let mut items = palette::actions(&self.km, palette::MAC);
+        items.extend(palette::layouts(&layout_list()));
+        items.extend(palette::views());
+        let generation = self.open_palette(Mode::Full, items, target, window, cx);
+        self.load_agents(generation, cx);
+        let host = target.and_then(|k| self.sessions.get(&k)).and_then(|v| v.read(cx).host());
+        if let Some(host) = host {
+            cx.spawn(async move |this, cx| {
+                let commands = palette::load_commands(&host).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Ok(items) = commands {
+                        this.extend_palette(generation, items);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
 
-    // integrator: pins the focused review, plan or files view. `Tab::pin` is ready for it.
-    fn pin_view(&mut self) {}
+    /// `C-x v`: the views, narrowed, for the focused tile.
+    fn open_view_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.focused_session().or(self.tab().last_session);
+        self.open_palette(Mode::Narrow(Kind::Views), palette::views(), target, window, cx);
+    }
 
-    // integrator: the save-layout picker, which asks for a name and calls `save_layout`.
-    fn save_layout_picker(&mut self) {}
+    /// `C-x r w`: the layouts, narrowed; a typed name saves the arrangement under it.
+    fn save_layout_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(Mode::Narrow(Kind::SaveLayout), palette::layouts(&layout_list()), None, window, cx);
+    }
 
-    // integrator: the switch-layout picker, which calls `apply_layout`.
-    fn switch_layout_picker(&mut self) {}
+    /// `C-x r j`: the layouts, narrowed, to switch to one.
+    fn switch_layout_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(Mode::Narrow(Kind::SwitchLayout), palette::layouts(&layout_list()), None, window, cx);
+    }
+
+    /// Opens the palette over the window with `items`, its picks acting on `target`. Returns the opening's generation.
+    fn open_palette(
+        &mut self,
+        mode: Mode,
+        items: Vec<Item>,
+        target: Option<SessionKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.palette_generation += 1;
+        let generation = self.palette_generation;
+        let focus = cx.focus_handle();
+        self.palette = Some(Overlay { model: Palette::new(mode, items, palette::MAC), focus, target, generation });
+        self.after_change(window, cx);
+        generation
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.after_change(window, cx);
+    }
+
+    /// The agents `mu agent list` shows, into the open palette of `generation`.
+    fn load_agents(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let mu = launch::mu_binary();
+        cx.spawn(async move |this, cx| {
+            let rows = cx.background_executor().spawn(async move { launch::list_agents(&mu) }).await;
+            let items = rows.map(|rows| palette::agents(&rows));
+            let _ = this.update(cx, |this, cx| {
+                match items {
+                    Ok(items) => this.extend_palette(generation, items),
+                    Err(e) => this.note = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Adds `items` to the palette if it is still the one of `generation`.
+    fn extend_palette(&mut self, generation: u64, items: Vec<Item>) {
+        if let Some(p) = self.palette.as_mut().filter(|p| p.generation == generation) {
+            p.model.items.extend(items);
+        }
+    }
+
+    /// A key the palette's own context takes: its actions, else the typed text (a query or a layout name).
+    fn palette_action(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(run.ctx, "palette" | "select") {
+            cx.propagate();
+            return;
+        }
+        let outcome = self.palette.as_mut().and_then(|p| p.model.on_action(run.ctx, run.name));
+        match outcome {
+            Some(outcome) => self.run_outcome(outcome, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// The palette's typed text and Backspace, which go to its query.
+    fn palette_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.palette.as_mut() else { return };
+        let ks = &ev.keystroke;
+        if ks.key == "backspace" {
+            p.model.backspace();
+        } else if let Some(text) = typed(ks) {
+            p.model.type_text(text);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        self.refresh(window, cx);
+        cx.notify();
+    }
+
+    /// What choosing a palette row asks: the palette closes, then the shell carries it out.
+    fn run_outcome(&mut self, outcome: Outcome, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.palette.as_ref().and_then(|p| p.target);
+        self.close_palette(window, cx);
+        match outcome {
+            Outcome::Close => {}
+            Outcome::RunAction { ctx, name } => {
+                window.dispatch_action(Box::new(Run { ctx, name }), cx);
+            }
+            Outcome::SendSlash(text) => {
+                if let Some(view) = target.and_then(|k| self.sessions.get(&k)).cloned() {
+                    view.update(cx, |v, cx| v.send_slash(&text, window, cx));
+                }
+            }
+            Outcome::AttachAgent(id) => {
+                let key = self.attach_agent(id, window, cx);
+                self.put_focused(ViewKind::Session(key));
+                self.after_change(window, cx);
+            }
+            Outcome::SwitchLayout(name) => {
+                if let Err(why) = self.apply_layout(&name, window, cx) {
+                    self.note = Some(why);
+                }
+            }
+            Outcome::SaveLayout(name) => match self.save_layout(&name, cx) {
+                Ok(()) => self.note = Some(format!("saved the layout {name}")),
+                Err(why) => self.note = Some(why),
+            },
+            Outcome::OpenView(name) => {
+                self.open_view(name, target);
+                self.after_change(window, cx);
+            }
+            Outcome::Picked(kind, value) => {
+                if let Some(view) = target.and_then(|k| self.sessions.get(&k)).cloned() {
+                    view.update(cx, |v, cx| v.pick(kind, &value, cx));
+                }
+            }
+        }
+    }
+
+    /// Puts the named view in the focused tile. It shows the session the picker named, else the last one focused.
+    fn open_view(&mut self, name: &str, target: Option<SessionKey>) {
+        let Some(session) = target.or(self.tab().last_session) else {
+            self.note = Some("no session to show".into());
+            return;
+        };
+        let kind = match name {
+            "session" => ViewKind::Session(session),
+            "agents" => ViewKind::Agents,
+            "jobs" => ViewKind::Jobs { session },
+            "review" => ViewKind::Review { session, pinned: false },
+            "plan" => ViewKind::Plan { session, pinned: false },
+            "files" => ViewKind::Files { session, pinned: false },
+            _ => return,
+        };
+        if !self.put_focused(kind) {
+            self.note = Some("no tile is focused to show the view in".into());
+        }
+    }
+
+    /// Pins the focused review, plan or files view to its session, or unpins it.
+    fn pin_view(&mut self) {
+        if let Err(why) = self.tab_mut().pin() {
+            self.note = Some(why.into());
+        }
+    }
+
+    /// The jump to the request that has waited longest, in the floating panel. Pressed again, it goes to the next one
+    /// (another session, when one waits).
+    fn next_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting: Vec<WaitingRef<SessionKey>> = self
+            .waiting
+            .iter()
+            .filter(|(k, _)| self.sessions.contains_key(k))
+            .map(|(k, since)| WaitingRef { session: *k, since: *since })
+            .collect();
+        let others: Vec<WaitingRef<SessionKey>> =
+            waiting.iter().copied().filter(|w| Some(w.session) != self.float).collect();
+        let pick = if others.is_empty() { &waiting } else { &others };
+        let Some(i) = floating::oldest_waiting(pick) else {
+            self.note = Some("no request is waiting on you".into());
+            return;
+        };
+        self.float = Some(pick[i].session);
+        self.float_saw_request = true;
+        self.after_change(window, cx);
+    }
+
+    /// The floating panel's Open in Tile: its session takes the focused tile.
+    fn open_float_in_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.float.take() else { return };
+        self.float_saw_request = false;
+        if !self.put_focused(ViewKind::Session(key)) {
+            self.note = Some("no tile is focused to open the session in".into());
+        }
+        self.after_change(window, cx);
+    }
+
+    fn close_float(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.float = None;
+        self.float_saw_request = false;
+        self.after_change(window, cx);
+    }
 
     // integrator: the menu button's menus (the menu bar's popovers, Phase 4 step 3).
     fn open_menu(&mut self) {}
@@ -474,19 +938,19 @@ impl Shell {
         Ok(())
     }
 
-    /// Keys on the window: a tab name being typed takes them, and Enter or Escape ends it.
+    /// Keys on the window: Escape closes the floating panel (a request it holds takes Escape first, in the dock), and
+    /// a tab name being typed takes the keys, and Enter or Escape ends it.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.float.is_some() && self.palette.is_none() && ev.keystroke.key == "escape" {
+            cx.stop_propagation();
+            return self.close_float(window, cx);
+        }
         if self.tabs.get(self.active).is_none_or(|t| !t.renaming) {
             return;
         }
         let ks = &ev.keystroke;
-        let typed = ks
-            .key_char
-            .as_deref()
-            .filter(|_| !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform)
-            .filter(|c| !c.chars().any(char::is_control));
         let tab = self.tab_mut();
-        match (ks.key.as_str(), typed) {
+        match (ks.key.as_str(), typed(ks)) {
             ("enter" | "escape", _) => tab.renaming = false,
             ("backspace", _) => {
                 if let Some(name) = tab.name.as_mut() {
@@ -500,13 +964,16 @@ impl Shell {
         self.after_change(window, cx);
     }
 
-    /// The view a tile shows. Each view's own drawing is integrated here; until then the tile chrome holds a
-    /// placeholder. A session tile draws its entity.
+    /// The view a tile shows. A session tile draws its entity, the other views their own; the agent list has no view
+    /// yet (Phase 6), so its tile holds a placeholder.
     fn render_tile(&self, kind: &ViewKind, focused: bool) -> AnyElement {
         if let ViewKind::Session(k) = kind
             && let Some(view) = self.sessions.get(k)
         {
             return view.clone().into_any_element();
+        }
+        if let Some(h) = self.views.iter().find(|h| &h.kind == kind) {
+            return h.view.clone().into_any_element();
         }
         self.placeholder(kind, focused)
     }
@@ -792,6 +1259,71 @@ impl Shell {
             .child(div().flex_1())
             .into_any_element()
     }
+
+    /// The palette over the window, under the title bar on a scrim (the sketch's `Place::Top`). Its keys are its own
+    /// context's, and typed text goes to its query.
+    fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.palette.as_ref()?;
+        let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
+        let list = crate::views::palette::view(&c, &p.model);
+        Some(
+            div()
+                .key_context("palette")
+                .track_focus(&p.focus)
+                .absolute()
+                .inset_0()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
+                .bg(self.theme.scrim)
+                .on_action(cx.listener(|this, run: &Run, window, cx| this.palette_action(run, window, cx)))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.palette_key(ev, window, cx)))
+                .child(list)
+                .into_any_element(),
+        )
+    }
+
+    /// The floating panel over the window: the session with its request docked, its header's Open in Tile and
+    /// Close. The session is the same entity its tile shows, if a tile shows it.
+    fn render_float(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let key = self.float?;
+        let view = self.sessions.get(&key)?.clone();
+        let (title, host) = {
+            let s = view.read(cx);
+            (s.title(), s.host_name().to_string())
+        };
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let (open_weak, close_weak) = (weak.clone(), weak);
+        let on_open: Press = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = open_weak.update(cx, |this, cx| this.open_float_in_tile(window, cx));
+        });
+        let on_close: Press = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = close_weak.update(cx, |this, cx| this.close_float(window, cx));
+        });
+        let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
+        let panel = FloatingPanel {
+            title,
+            host,
+            body: view.into_any_element(),
+            on_open: Some(on_open),
+            on_close: Some(on_close),
+        };
+        Some(floating::layer(&self.theme, floating::view(&c, panel)).into_any_element())
+    }
+}
+
+/// The text a key types, when it types one: no Ctrl, Alt or Cmd, and no control character.
+fn typed(ks: &gpui::Keystroke) -> Option<&str> {
+    ks.key_char
+        .as_deref()
+        .filter(|_| !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform)
+        .filter(|c| !c.chars().any(char::is_control))
+}
+
+/// The saved layouts, by name, with what they hold (nothing yet: the names are the detail).
+fn layout_list() -> Vec<(String, String)> {
+    Layouts::load().names().into_iter().map(|n| (n.to_string(), String::new())).collect()
 }
 
 impl Render for Shell {
@@ -835,6 +1367,11 @@ impl Render for Shell {
             .child(self.render_tab_bar(cx))
             .child(body)
             .child(self.render_status_bar(window, cx))
+            .when_some(self.render_float(cx), |d, f| d.child(f))
+            .when_some(self.render_palette(cx), |d, p| d.child(p))
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests;

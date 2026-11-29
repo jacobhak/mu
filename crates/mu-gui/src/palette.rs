@@ -3,7 +3,7 @@
 //! shell runs the `Outcome`. Filtering is `mu_front::select`'s, so a query matches the rows the TUI's pickers match.
 
 use crate::bridge::HostProxy;
-use crate::launch::{self, AgentRow};
+use crate::launch::AgentRow;
 use crate::views::AgentState;
 use mu_base::events::{PlanMeta, RewindPoint};
 use mu_base::text::truncate_text;
@@ -583,17 +583,6 @@ pub fn open(recent: &[String]) -> Vec<Item> {
 
 // ---------------------------------------------------------------- loaders
 
-/// The agents `mu agent list` shows. The command blocks, so it runs on its own thread: the await is
-/// executor-neutral.
-pub async fn load_agents(mu: PathBuf) -> Result<Vec<Item>, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(launch::list_agents(&mu));
-    });
-    let rows = rx.await.map_err(|_| "the agent list did not answer".to_string())??;
-    Ok(agents(&rows))
-}
-
 /// The focused session's slash commands, from its `completions` host call.
 pub async fn load_commands(host: &HostProxy) -> Result<Vec<Item>, String> {
     let c: Completions = decode(host.call(COMPLETIONS, Value::Null).await)?;
@@ -965,8 +954,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&mu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let items = rt.block_on(load_agents(mu)).unwrap();
+        let items = agents(&crate::launch::list_agents(&mu).unwrap());
         let p = Palette::new(Mode::Agent, items, MAC);
         assert_eq!(p.rows()[0].label, "Deploy");
         assert_eq!(p.rows()[0].state, Some(AgentState::NeedsYou));

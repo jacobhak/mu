@@ -65,6 +65,17 @@ pub fn plan(then: &ChildThen, argv: &[OsString], editors: &Editors, macos: bool)
     }
 }
 
+/// A new private file holding `text`, in the temp dir (mode 0600), for a program to edit. The caller removes it.
+pub fn private_file(text: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let path = std::env::temp_dir().join(format!("mu-edit-{}-{stamp}.md", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+    file.write_all(text.as_bytes())?;
+    Ok(path)
+}
+
 /// The command `RunChild::editor` builds for `editor` on `file`.
 fn editor_argv(editor: &str, file: &Path) -> Vec<OsString> {
     vec!["sh".into(), "-c".into(), format!("{editor} \"$1\"").into(), "sh".into(), file.into()]

@@ -1,0 +1,175 @@
+//! The shell, headless: the palette, the views, the floating panel, a session's list in the palette, and a layout's
+//! round trip. Each window action runs through `act`, which dispatches the `Run` the keymap would dispatch for its
+//! key (GPUI's test dispatch does not resolve the window's bindings here); typed text goes through the key path. The
+//! sessions are made without starting an agent.
+
+use super::*;
+use crate::bridge::SessionOut;
+use crate::keys::Run;
+use crate::palette::{Item, Kind, Mode};
+use crate::session::SessionEvent;
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use mu_base::events::AgentEvent;
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
+use mu_front::keymap::Keymap;
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+    cx.update(gpui_component::init);
+    cx.add_window_view(|_, cx| {
+        let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded };
+        Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, cx)
+    })
+}
+
+/// Runs the action `ctx`/`name` on the focused element, as the key bound to it would.
+fn act(vcx: &mut VisualTestContext, ctx: &'static str, name: &'static str) {
+    vcx.update(|window, cx| window.dispatch_action(Box::new(Run { ctx, name }), cx));
+    vcx.run_until_parked();
+}
+
+/// A new tab whose one tile shows a new session (no agent is started).
+fn session_tab(shell: &Entity<Shell>, vcx: &mut VisualTestContext) -> SessionKey {
+    let key = shell.update_in(vcx, |s, window, cx| {
+        let key = s.new_session(window, cx);
+        s.tabs.push(Tab::new(ViewKind::Session(key)));
+        s.active = s.tabs.len() - 1;
+        s.after_change(window, cx);
+        key
+    });
+    // The window draws the new tab, so its focus is in the dispatch tree the keys go through.
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key
+}
+
+fn session_of(shell: &Entity<Shell>, vcx: &mut VisualTestContext, key: SessionKey) -> Entity<SessionView> {
+    shell.read_with(vcx, |s, _| s.sessions[&key].clone())
+}
+
+/// The session asks to run `title`. The answer is kept (a dropped one would close the dock).
+fn request(shell: &Entity<Shell>, vcx: &mut VisualTestContext, key: SessionKey, title: &str) {
+    let request = ApprovalRequest {
+        tool: "bash".into(),
+        call_id: title.into(),
+        title: format!("bash: {title}"),
+        reason: "not covered by your rules (mode: ask)".into(),
+        body: title.into(),
+        from: None,
+        grant: None,
+        models: Vec::new(),
+    };
+    let (reply, answer) = oneshot::channel::<ApprovalDecision>();
+    std::mem::forget(answer);
+    let view = session_of(shell, vcx, key);
+    view.update_in(vcx, |v, window, cx| {
+        v.on_out(SessionOut::Event(AgentEvent::Approve { request, reply }), window, cx)
+    });
+}
+
+#[gpui::test]
+fn the_full_palette_filters_on_typing_and_closes(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    act(vcx, "window", "full_palette");
+    shell.read_with(vcx, |s, _| assert_eq!(s.palette.as_ref().map(|p| p.model.mode), Some(Mode::Full)));
+    vcx.simulate_keystrokes("v i e w");
+    shell.read_with(vcx, |s, _| {
+        let p = s.palette.as_ref().expect("the palette is open");
+        assert_eq!(p.model.query, "view");
+        assert!(p.model.rows().iter().any(|r| r.label == "View: jobs"), "the views are listed");
+    });
+    act(vcx, "palette", "cancel");
+    shell.read_with(vcx, |s, _| assert!(s.palette.is_none(), "cancel closes the palette"));
+}
+
+#[gpui::test]
+fn a_view_chosen_in_the_palette_takes_the_focused_tile(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    act(vcx, "window", "open_view");
+    shell.read_with(vcx, |s, _| assert_eq!(s.palette.as_ref().map(|p| p.model.mode), Some(Mode::Narrow(Kind::Views))));
+    vcx.simulate_keystrokes("j o b s");
+    act(vcx, "palette", "run");
+    shell.read_with(vcx, |s, _| {
+        assert!(s.palette.is_none(), "choosing a view closes the palette");
+        assert_eq!(
+            s.tab().kind(0),
+            Some(&ViewKind::Jobs { session: key }),
+            "the jobs view replaces the tile's session"
+        );
+        assert!(s.views.iter().any(|h| h.kind == ViewKind::Jobs { session: key }), "the view has its entity");
+    });
+}
+
+#[gpui::test]
+fn next_request_opens_the_oldest_request_then_the_next(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    let b = session_tab(&shell, vcx);
+    request(&shell, vcx, a, "git push a");
+    request(&shell, vcx, b, "git push b");
+    // The shell times each request as it comes; here b's came first.
+    shell.update_in(vcx, |s, _, _| {
+        let now = Instant::now();
+        s.waiting.insert(b, now - Duration::from_secs(60));
+        s.waiting.insert(a, now);
+    });
+    act(vcx, "window", "next_request");
+    shell.read_with(vcx, |s, _| assert_eq!(s.float, Some(b), "the oldest request opens in the panel"));
+    act(vcx, "window", "next_request");
+    shell.read_with(vcx, |s, _| assert_eq!(s.float, Some(a), "pressed again, the next request"));
+}
+
+#[gpui::test]
+fn a_session_list_opens_in_the_palette_and_its_pick_goes_to_that_session(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    let view = session_of(&shell, vcx, key);
+    let items = vec![Item::Pick {
+        kind: Kind::Plans,
+        tag: crate::palette::Tag::Plain,
+        label: "Attach reconnect".into(),
+        detail: "p1".into(),
+        value: "p1".into(),
+    }];
+    view.update(vcx, |_, cx| cx.emit(SessionEvent::Picker { kind: Kind::Plans, items }));
+    shell.read_with(vcx, |s, _| {
+        let p = s.palette.as_ref().expect("the list opened");
+        assert_eq!(p.model.mode, Mode::Narrow(Kind::Plans));
+        assert_eq!(p.target, Some(key));
+    });
+    act(vcx, "palette", "run");
+    shell.read_with(vcx, |s, _| assert!(s.palette.is_none()));
+    // The session is not connected, so the pick is refused in its transcript (no command is sent).
+    view.read_with(vcx, |v, _| {
+        let said =
+            v.agent().entries().iter().any(
+                |e| matches!(&e.block, mu_front::block::Block::Notice { text, .. } if text.contains("not connected")),
+            );
+        assert!(said, "the pick reached the session");
+    });
+}
+
+#[gpui::test]
+fn a_layout_snapshot_builds_the_same_tiles_again(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    let b = session_tab(&shell, vcx);
+    for (key, id) in [(a, "agent-a"), (b, "agent-b")] {
+        session_of(&shell, vcx, key).update(vcx, |v, _| v.set_agent_id(id.into()));
+    }
+    // One tab holds both tiles: b joins a's tab beside it.
+    shell.update_in(vcx, |s, window, cx| {
+        s.tabs.pop();
+        s.active = 0;
+        s.tab_mut().split(Some(Axis::Row), ViewKind::Session(b));
+        s.after_change(window, cx);
+    });
+    let node = shell.read_with(vcx, |s, cx| s.layout_snapshot(cx)).expect("a layout");
+    let keys = [("agent-a", a), ("agent-b", b)];
+    let mut attach = |id: &str| keys.iter().find(|(name, _)| *name == id).map(|(_, k)| *k).expect("an attached agent");
+    let (root, tiles, _) = crate::layouts::build(&node, &mut attach).expect("the layout builds");
+    assert_eq!(root.leaves().len(), 2);
+    assert_eq!(tiles.values().cloned().collect::<Vec<_>>(), vec![ViewKind::Session(a), ViewKind::Session(b)]);
+}

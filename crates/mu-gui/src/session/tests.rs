@@ -38,7 +38,7 @@ fn event(vcx: &mut VisualTestContext, view: &Entity<SessionView>, e: AgentEvent)
 /// A key the way the window delivers it: the dock takes it, then the tile settles what the answer changed.
 fn key(vcx: &mut VisualTestContext, view: &Entity<SessionView>, k: Key) -> bool {
     view.update_in(vcx, |v, window, cx| {
-        let handled = v.dock_key(k, cx);
+        let handled = v.dock_key(k, window, cx);
         v.settle(window, cx);
         handled
     })
@@ -273,4 +273,32 @@ fn until<T>(out: &mut UnboundedReceiver<SessionOut>, mut pick: impl FnMut(Sessio
             return t;
         }
     }
+}
+
+#[gpui::test]
+fn a_program_the_window_runs_shows_its_line_and_its_exit_returns_the_text(cx: &mut TestAppContext) {
+    use crate::child::Editors;
+    let dir = mu_testutil::tmp();
+    write(dir.path(), "visual.sh", "#!/bin/sh\nsleep 30\n".into());
+    let program = dir.path().join("visual.sh");
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (view, vcx) = setup(cx);
+    view.update(vcx, |v, _| v.editors = Editors { visual: Some(program.display().to_string()), editor: None });
+    view.update_in(vcx, |v, window, cx| v.edit_composer(window, cx));
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.child_line().map(|(line, _)| line), Some("Editing in visual.sh…".to_string()));
+        assert!(!v.wants_composer(), "the program holds the window");
+    });
+    // The program's file is the composer's text, which the editor saves before it exits.
+    let file = view.read_with(vcx, |v, _| match v.child.as_ref().map(|c| &c.then) {
+        Some(ChildThen::ComposerEdit(path)) => path.clone(),
+        _ => panic!("the composer's text is the program's file"),
+    });
+    std::fs::write(&file, "edited text\n").unwrap();
+    let exit = <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(0);
+    view.update_in(vcx, |v, window, cx| v.child_event(ChildEvent::Exited(Ok(exit)), window, cx));
+    view.read_with(vcx, |v, cx| {
+        assert!(v.child_line().is_none() && v.child.is_none(), "the program is done");
+        assert_eq!(v.composer.read(cx).text(cx), "edited text", "its text is the composer's");
+    });
 }

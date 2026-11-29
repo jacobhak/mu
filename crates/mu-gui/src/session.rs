@@ -4,31 +4,36 @@
 //! (the keyboard), or `on_composer` (what was submitted).
 
 use crate::bridge::{Ended, HostProxy, Session, SessionOut};
+use crate::child::{self, ChildEvent, Editors, Running, Started};
 use crate::cursor::{Cursor, Out as CursorOut};
 use crate::keys::{self, Run};
+use crate::palette::{self, Item, Kind};
 use crate::quit::Attached;
-use crate::theme::{Theme, ty};
+use crate::theme::{Theme, metrics, ty};
 use crate::views::composer::{Choices, ComposerEvent, ComposerView, render_composer};
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
+use crate::views::floating;
 use crate::views::session as tile;
 use crate::views::transcript::{self, Toggle, TranscriptState};
-use crate::views::{ViewCtx, dim, request, separator};
+use crate::views::{ViewCtx, dim, mono, request, separator};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, ScrollHandle,
-    Subscription, Task, WeakEntity, Window, div, point, px,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Render,
+    ScrollHandle, Subscription, Task, WeakEntity, Window, div, point, px,
 };
 use mu_base::events::{AgentEvent, Command};
 use mu_base::message::{Image, UserInput};
 use mu_front::agent_view::{AgentView, Effect};
 use mu_front::ask::AskState;
 use mu_front::block::{Block, BlockId, Fold, NoticeTone};
+use mu_front::child::{ChildThen, Effect as ChildEffect, HostEdit, RunChild, child_done, reply as child_reply};
 use mu_front::composer::Action;
 use mu_front::composer::route::{Delivery, Route};
 use mu_front::dialogs::Dialogs;
 use mu_front::host::HostInfo;
 use mu_front::host::completion::{COMPLETIONS, Completions};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
+use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::sessions::SESSION_COST;
 use mu_front::keymap::Keymap;
 use mu_front::keys::{Key, KeyCode, Mods};
@@ -37,10 +42,21 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::unbounded_channel;
 use zeroize::Zeroizing;
 
 /// How often the view redraws while something moves: a streamed reveal, a running turn, a retry's countdown.
 const FRAME: Duration = Duration::from_millis(33);
+
+/// What a session asks of the window: a list for the palette, or a native attach.
+pub enum SessionEvent {
+    /// A narrowed list for the palette (`/resume`, `/plans`, `/rewind`, `/copy`, `/open`).
+    Picker { kind: Kind, items: Vec<Item> },
+    /// `mu --attach COMMAND` runs as a native session tile on the agent the command names.
+    Attach(String),
+}
+
+impl EventEmitter<SessionEvent> for SessionView {}
 
 pub struct SessionView {
     t: Theme,
@@ -77,6 +93,10 @@ pub struct SessionView {
     tile_focus: bool,
     /// The shell's tile is unfocused: the tile's content fades (`views::dim`), but not a waiting request.
     dimmed: bool,
+    /// `$VISUAL` and `$EDITOR` as the window reads them (`child::run`).
+    editors: Editors,
+    /// The program the window runs for the agent, if any (`RunChild`); its exit comes back through `child_event`.
+    child: Option<Running>,
     _subs: Vec<Subscription>,
 }
 
@@ -122,6 +142,8 @@ impl SessionView {
             timer: None,
             tile_focus: false,
             dimmed: false,
+            editors: Editors::from_env(),
+            child: None,
             _subs: vec![sub],
         };
         this.settle(window, cx);
@@ -140,6 +162,9 @@ impl SessionView {
     /// The shell's tile state: whether this session's tile has the focus (it then takes the keys) and whether it is
     /// dimmed.
     pub fn set_tile(&mut self, focused: bool, dimmed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tile_focus == focused && self.dimmed == dimmed {
+            return;
+        }
         self.tile_focus = focused;
         self.dimmed = dimmed;
         self.sync_focus(window, cx);
@@ -346,8 +371,14 @@ impl SessionView {
                 let _ = reply.send(false);
                 self.notice("web search setup is not in the app yet");
             }
-            Effect::PlanList(_) => self.notice("plans are not in the app yet"),
-            Effect::RewindPoints(_) => self.notice("rewind is not in the app yet"),
+            Effect::PlanList(list) => {
+                let items = palette::plans(&list);
+                self.list(Kind::Plans, items, "no parked plans for this repository", cx);
+            }
+            Effect::RewindPoints(points) => {
+                let items = palette::rewind(&points);
+                self.list(Kind::Rewind, items, "no prompt or reply to go back to", cx);
+            }
             Effect::SubagentCost(row) => {
                 let name = row.name.clone();
                 match (row.session.clone(), self.host.clone()) {
@@ -392,7 +423,10 @@ impl SessionView {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = keys::key_of(&ev.keystroke) else { return };
         let handled = if self.request_docked() {
-            self.dock_key(key, cx)
+            self.dock_key(key, window, cx)
+        } else if let Some(t) = self.child.as_ref().and_then(|c| c.terminal.as_ref()) {
+            t.key(key, &self.km);
+            true
         } else if self.cursor.is_some() {
             self.cursor_key(key, window, cx)
         } else if let Some(p) = self.agent.pty.as_ref() {
@@ -409,6 +443,8 @@ impl SessionView {
 
     /// The window's and the session's bound actions. The composer's own keys never reach here.
     fn on_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
+        // An action stops at its first listener unless it propagates: the window's actions reach the shell from here.
+        cx.propagate();
         match (run.ctx, run.name) {
             ("chat", "abort") => {
                 if self.agent.running {
@@ -425,7 +461,7 @@ impl SessionView {
             ("chat", "toggle_expanded") => self.toggle_expanded(),
             ("chat", "reply") => self.enter_cursor(),
             ("chat", "model_picker") => self.notice("the model picker is not in the app yet"),
-            ("chat", "edit_external") => self.notice("editing in another program is not in the app yet"),
+            ("chat", "edit_external") => self.edit_composer(window, cx),
             ("chat", "jobs") => self.notice("the jobs panel is not in the app yet"),
             // Queue, history and completion are the composer's own keys (`on_composer`). The window's actions are the
             // shell's, which sees the same key (`shell.rs`).
@@ -435,7 +471,7 @@ impl SessionView {
         self.settle(window, cx);
     }
 
-    fn dock_key(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
+    fn dock_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(shown) = self.dialogs.shown.take() else { return false };
         match shown {
             Dock::Ask(a) => {
@@ -453,8 +489,12 @@ impl SessionView {
                     self.dialogs.shown = Some(Dock::Review(r));
                 }
                 ReviewResult::Edit => {
-                    self.notice("editing a plan in another program is not in the app yet");
+                    let file = r.review.file.clone();
                     self.dialogs.shown = Some(Dock::Review(r));
+                    match file {
+                        Some(file) => self.edit_host_file(file, false, "plan", ChildThen::DocEdit, window, cx),
+                        None => self.notice("this document is not a file, so there is nothing to edit"),
+                    }
                 }
                 ReviewResult::Cancelled => {
                     if r.review.cancel_turn {
@@ -522,6 +562,269 @@ impl SessionView {
         }
     }
 
+    // ------------------------------------------------------------------ programs the window runs
+
+    /// The composer's external editor: the text goes to a private file, and the editor's result comes back as the
+    /// composer's text.
+    fn edit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).text(cx);
+        match child::private_file(&text) {
+            Ok(path) => {
+                let run = RunChild {
+                    argv: vec![path.clone().into_os_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                    then: ChildThen::ComposerEdit(path),
+                };
+                self.run_program(run, window, cx);
+            }
+            Err(e) => self.error(&format!("cannot create temp file: {e}")),
+        }
+    }
+
+    /// Edits a host file here: the host sends its text, the editor works on a private copy, and a changed text is
+    /// written back when the editor exits (`child_done`).
+    pub fn edit_host_file(
+        &mut self,
+        host_path: PathBuf,
+        missing_ok: bool,
+        what: &'static str,
+        then: fn(HostEdit) -> ChildThen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.clone() else { return self.notice("not connected: the file cannot be read") };
+        let args = ReadFile { path: host_path.clone(), missing_ok };
+        cx.spawn_in(window, async move |this, cx| {
+            let read: Result<String, String> = crate::views::plan::call(&host, READ_FILE, &args).await;
+            let _ = this.update_in(cx, |this, window, cx| match read {
+                Err(e) => this.error(&format!("cannot read {what}: {e}")),
+                Ok(before) => match child::private_file(&before) {
+                    Ok(tmp) => {
+                        let run = RunChild {
+                            argv: vec![tmp.clone().into_os_string()],
+                            env: Vec::new(),
+                            cwd: None,
+                            then: then(HostEdit { host: host_path, tmp, before }),
+                        };
+                        this.run_program(run, window, cx);
+                    }
+                    Err(e) => this.error(&format!("cannot create temp file: {e}")),
+                },
+            });
+        })
+        .detach();
+    }
+
+    /// Runs `run` for the agent: `$VISUAL` on its own while the dock waits (Cancel kills it), `$EDITOR` in a terminal
+    /// on this tile, or the default app (Done ends the wait). `mu --attach` is a native session, not a program.
+    fn run_program(&mut self, run: RunChild, window: &mut Window, cx: &mut Context<Self>) {
+        if self.child.is_some() {
+            return self.notice("another program already has the window");
+        }
+        if matches!(run.then, ChildThen::Attach) {
+            let command = run.argv.get(2).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+            return cx.emit(SessionEvent::Attach(command));
+        }
+        let size = self.size(window);
+        match child::run(run, &self.editors, size) {
+            Started::Native(_) => self.notice("taking a session over is not in the app yet"),
+            Started::Failed(fx) => self.child_effects(fx, window, cx),
+            Started::Running(mut running) => {
+                let mut events = std::mem::replace(&mut running.events, unbounded_channel().1);
+                self.child = Some(*running);
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Some(ev) = events.recv().await {
+                        let last = matches!(ev, ChildEvent::Exited(_));
+                        if this.update_in(cx, |this, window, cx| this.child_event(ev, window, cx)).is_err() || last {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    /// The program's screen, or its exit, from the events of `run_program`.
+    fn child_event(&mut self, ev: ChildEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            ChildEvent::Output(text) => {
+                if let Some(t) = self.child.as_mut().and_then(|c| c.terminal.as_mut()) {
+                    t.feed(&text);
+                }
+            }
+            ChildEvent::Exited(status) => {
+                if let Some(running) = self.child.take() {
+                    let fx = child_done(running.then, status);
+                    self.child_effects(fx, window, cx);
+                }
+            }
+        }
+        self.settle(window, cx);
+    }
+
+    /// What a program's exit, or a host call it asked for, leaves for the window.
+    fn child_effects(&mut self, fx: Vec<ChildEffect>, window: &mut Window, cx: &mut Context<Self>) {
+        for e in fx {
+            match e {
+                ChildEffect::Notice(t) => self.notice(&t),
+                ChildEffect::Error(t) => self.error(&t),
+                ChildEffect::SetComposer(t) => self.composer.update(cx, |c, cx| c.set_text(&t, window, cx)),
+                // The agent list is Phase 6.
+                ChildEffect::OpenSessions => {}
+                ChildEffect::SetReview(text) => {
+                    if let Some(Dock::Review(r)) = &mut self.dialogs.shown {
+                        r.review.content = text;
+                    }
+                }
+                ChildEffect::HostCall { name, args, next } => {
+                    let Some(host) = self.host.clone() else { continue };
+                    cx.spawn_in(window, async move |this, cx| {
+                        let reply = host.call(name, args).await;
+                        let _ = this
+                            .update_in(cx, |this, window, cx| this.child_effects(child_reply(next, reply), window, cx));
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
+    /// The dock's Cancel (`cancel`: kills the program) or Done (ends a default app's wait).
+    pub fn child_stop(&mut self, cancel: bool) {
+        if let Some(c) = &self.child {
+            if cancel { c.cancel() } else { c.done() }
+        }
+    }
+
+    /// The program the tile runs, if it is drawn in the tile (`$EDITOR`): its screen rows and cursor.
+    pub fn child_screen(&self) -> Option<(Vec<String>, (usize, usize))> {
+        let s = self.child.as_ref()?.terminal.as_ref()?.screen();
+        Some((s.text_rows(), s.cursor))
+    }
+
+    /// The program's line and kind, when the dock shows it (the terminal is drawn in the tile instead).
+    pub fn child_line(&self) -> Option<(String, child::Mode)> {
+        let c = self.child.as_ref().filter(|c| c.terminal.is_none())?;
+        Some((c.line.clone(), c.mode))
+    }
+
+    /// The window's size in terminal cells, as a child's terminal is drawn.
+    fn size(&self, window: &Window) -> (usize, usize) {
+        let s = window.viewport_size();
+        let cell_w = ty::CODE.size * 0.6;
+        ((f32::from(s.width) / cell_w).max(0.0) as usize, (f32::from(s.height) / ty::CODE.line).max(0.0) as usize)
+    }
+
+    // ------------------------------------------------------------------ slash commands and the palette's lists
+
+    /// A slash command, typed or picked: `line` is the command and its argument, without the slash.
+    fn slash(&mut self, line: &str, cx: &mut Context<Self>) {
+        let mut words = line.trim().trim_start_matches('/').splitn(2, char::is_whitespace);
+        let name = words.next().unwrap_or("");
+        let arg = words.next().unwrap_or("").trim();
+        match (name, arg.is_empty()) {
+            ("resume", true) => self.load_resume(cx),
+            ("plans", _) => {
+                self.command(Command::ListPlans);
+            }
+            ("rewind", _) => {
+                self.command(Command::ListRewind);
+            }
+            ("copy", true) => {
+                let items = palette::copy(self.agent.replies(), &self.agent.bash_cmds);
+                self.list(Kind::Copy, items, "nothing to copy yet", cx);
+            }
+            ("open", true) => {
+                let recent: Vec<String> = self.agent.recent_files.iter().cloned().collect();
+                let items = palette::open(&recent);
+                self.list(Kind::Open, items, "the agent has not touched or mentioned a file yet", cx);
+            }
+            _ => self.notice(&format!("/{name} is not in the app yet")),
+        }
+    }
+
+    /// The palette's slash command, run here as if typed. One that takes an argument is typed into the composer.
+    pub fn send_slash(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if text.ends_with(' ') {
+            self.composer.update(cx, |c, cx| c.set_text(text, window, cx));
+        } else {
+            self.slash(text, cx);
+        }
+    }
+
+    /// `/resume`: this directory's sessions, from the host.
+    fn load_resume(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else { return self.notice("not connected: there is no list to show") };
+        cx.spawn(async move |this, cx| {
+            let items = palette::load_sessions(&host).await;
+            let _ = this.update(cx, |this, cx| match items {
+                Ok(items) => this.list(Kind::Resume, items, "no sessions to resume here", cx),
+                Err(e) => this.error(&e),
+            });
+        })
+        .detach();
+    }
+
+    /// A narrowed palette of `items`, or a notice when there is nothing to choose.
+    fn list(&mut self, kind: Kind, items: Vec<Item>, empty: &str, cx: &mut Context<Self>) {
+        if items.is_empty() {
+            return self.notice(empty);
+        }
+        cx.emit(SessionEvent::Picker { kind, items });
+    }
+
+    /// A row the narrowed palette gave back, done as the TUI's list does it.
+    pub fn pick(&mut self, kind: Kind, value: &str, cx: &mut Context<Self>) {
+        match kind {
+            Kind::Resume => {
+                self.command(Command::Resume(PathBuf::from(value)));
+            }
+            Kind::Rewind => {
+                self.command(Command::Rewind(value.to_string()));
+            }
+            Kind::Plans => {
+                self.command(Command::OpenPlan(value.to_string()));
+            }
+            Kind::Copy => {
+                cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+                self.notice("copied");
+            }
+            Kind::Open => self.notice("opening a file is not in the app yet"),
+            Kind::Views | Kind::SwitchLayout | Kind::SaveLayout => {}
+        }
+    }
+
+    // ------------------------------------------------------------------ what the other views read
+
+    /// Says `text` in the transcript, as a notice.
+    pub fn say(&mut self, text: &str) {
+        self.notice(text);
+    }
+
+    /// Sends `c` to the agent. `false` when the session is not connected (the tile says so).
+    pub fn command(&mut self, c: Command) -> bool {
+        self.send(c)
+    }
+
+    pub fn agent(&self) -> &AgentView {
+        &self.agent
+    }
+
+    pub fn host(&self) -> Option<HostProxy> {
+        self.host.clone()
+    }
+
+    pub fn host_name(&self) -> &str {
+        &self.host_name
+    }
+
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.cwd
+    }
+
     fn toggle_thinking(&mut self) {
         let show = !self.agent.thinking_default();
         self.agent.set_thinking_default(show);
@@ -548,7 +851,7 @@ impl SessionView {
             ComposerEvent::PopQueue => {
                 self.send(Command::PopQueue);
             }
-            ComposerEvent::Key(action) => self.composer_key(action),
+            ComposerEvent::Key(action) => self.composer_key(action, window, cx),
             ComposerEvent::Error(e) => self.error(e),
         }
         self.settle(window, cx);
@@ -569,10 +872,7 @@ impl SessionView {
                     self.send(Command::Bash { cmd, include });
                 }
             }
-            Route::Slash(cmd) => {
-                let name = cmd.split_whitespace().next().unwrap_or("");
-                self.notice(&format!("/{name} is not in the app yet"));
-            }
+            Route::Slash(cmd) => self.slash(&cmd, cx),
             Route::Send { input, delivery, .. } => self.deliver(input, delivery),
         }
     }
@@ -589,13 +889,13 @@ impl SessionView {
         self.send(cmd);
     }
 
-    fn composer_key(&mut self, action: &Action) {
+    fn composer_key(&mut self, action: &Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Reply => self.enter_cursor(),
             Action::ToggleThinking => self.toggle_thinking(),
             Action::ToggleExpanded => self.toggle_expanded(),
             Action::ModelPicker => self.notice("the model picker is not in the app yet"),
-            Action::EditExternal => self.notice("editing in another program is not in the app yet"),
+            Action::EditExternal => self.edit_composer(window, cx),
             Action::Jobs => self.notice("the jobs panel is not in the app yet"),
             Action::PasteImage => self.notice("pasting an image is not in the app yet"),
             // The composer's own sends (`Send`), and the job marks, which only a jobs panel sets.
@@ -637,7 +937,7 @@ impl SessionView {
 
     /// The composer takes the keys unless a request, the cursor or a terminal has them.
     fn wants_composer(&self) -> bool {
-        !self.request_docked() && self.cursor.is_none() && self.agent.pty.is_none()
+        !self.request_docked() && self.cursor.is_none() && self.agent.pty.is_none() && self.child.is_none()
     }
 
     /// The dialogs after anything changed: stale ones close, the next queued one opens, and the connection's state
@@ -829,7 +1129,15 @@ impl Render for SessionView {
         // The composer floats over the bottom of the body. An invisible copy holds its height in the flow (a hidden
         // element is laid out but not painted, so the field's input is registered once, by the visible copy): the
         // transcript and the dock keep clear of it, in the same frame. The dock is never dimmed.
-        let dock: Option<AnyElement> = request::dock(&c, &self.dialogs, &self.km);
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let act: floating::Act = Rc::new(move |cancel, _window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| {
+                s.child_stop(cancel);
+                cx.notify();
+            });
+        });
+        let dock: Option<AnyElement> = request::dock(&c, &self.dialogs, &self.km)
+            .or_else(|| self.child_line().map(|(line, mode)| floating::editing(&c, &line, mode, Some(act))));
         let floating = dim(&c, div().child(render_composer(&c, self.composer.read(cx), &self.agent)));
         let body = div()
             .relative()
@@ -837,7 +1145,10 @@ impl Render for SessionView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(dim(&c, transcript_area))
+            .child(match self.child_screen() {
+                Some((rows, _)) => program_screen(&c, &rows),
+                None => dim(&c, transcript_area).into_any_element(),
+            })
             .children(dock.map(|d| div().flex().flex_col().flex_shrink(1.0).child(d)))
             .child(div().flex_none().invisible().child(render_composer(&c, self.composer.read(cx), &self.agent)))
             .child(div().absolute().bottom_0().left_0().right_0().child(floating));
@@ -863,6 +1174,24 @@ impl Render for SessionView {
                     .child(body),
             )
     }
+}
+
+/// A program's screen in the tile: its text rows as the program printed them.
+fn program_screen(c: &ViewCtx, rows: &[String]) -> AnyElement {
+    let mut screen = mono(c.t)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .px(px(metrics::PAD))
+        .py(px(metrics::PAD))
+        .text_color(c.t.secondary);
+    for row in rows {
+        let line = if row.is_empty() { " ".to_string() } else { row.clone() };
+        screen = screen.child(div().flex_none().whitespace_nowrap().child(line));
+    }
+    dim(c, div().flex().flex_col().flex_1().min_h_0().child(screen)).into_any_element()
 }
 
 /// The seconds of a reconnect notice: `connection lost; reconnecting in 2s (Ctrl-C quits)`.

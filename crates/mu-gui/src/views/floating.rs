@@ -5,21 +5,29 @@ use super::{Icon, ViewCtx, button, dock_frame, icon, separator, shortcut, small,
 use crate::child::Mode;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Svg, div, px};
+use gpui::{AnyElement, App, Div, Svg, Window, div, px};
+use std::rc::Rc;
 use std::time::Instant;
 
+/// A press on a control the window answers: Open in Tile, Close.
+pub type Press = Rc<dyn Fn(&mut Window, &mut App)>;
+/// A dock button of a running program: `true` for Cancel (kills it), `false` for Done.
+pub type Act = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
 /// What the panel shows: the session's title and host, and its body (the transcript, the request's dock and the
-/// composer, drawn by the window from the session's state).
+/// composer, drawn by the window from the session's state). `on_open` and `on_close` are its header's buttons.
 pub struct FloatingPanel {
     pub title: String,
     pub host: String,
     pub body: AnyElement,
+    pub on_open: Option<Press>,
+    pub on_close: Option<Press>,
 }
 
 /// The panel, `FLOAT_W` by `FLOAT_H`: a header (title, host, the actions), a hairline, then the body.
 pub fn view(c: &ViewCtx, panel: FloatingPanel) -> AnyElement {
     let t = c.t;
-    let FloatingPanel { title, host, body } = panel;
+    let FloatingPanel { title, host, body, on_open, on_close } = panel;
     let header = text(t, ty::BODY)
         .flex()
         .flex_none()
@@ -29,7 +37,7 @@ pub fn view(c: &ViewCtx, panel: FloatingPanel) -> AnyElement {
         .px(px(metrics::PAD))
         .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(title))
         .child(div().flex_none().text_color(t.secondary).child(host))
-        .child(actions(t));
+        .child(actions(t, on_open, on_close));
     div()
         .w(px(metrics::FLOAT_W))
         .h(px(metrics::FLOAT_H))
@@ -51,7 +59,7 @@ pub fn layer(t: &Theme, panel: AnyElement) -> Div {
 }
 
 /// The header's actions: the `⚑ Needs You` mark, then Open in Tile (`o`) and Close (Esc).
-fn actions(t: &Theme) -> Div {
+fn actions(t: &Theme, on_open: Option<Press>, on_close: Option<Press>) -> Div {
     div()
         .flex()
         .items_center()
@@ -64,13 +72,17 @@ fn actions(t: &Theme) -> Div {
                 .child(flag(t))
                 .child(small(t).text_color(t.warn).child("Needs You")),
         )
-        .child(action(t, "Open in Tile", "o"))
-        .child(action(t, "Close", "Esc"))
+        .child(action(t, "Open in Tile", "o", on_open))
+        .child(action(t, "Close", "Esc", on_close))
 }
 
-/// A dialog-style action: a button, then its key.
-fn action(t: &Theme, label: &'static str, keys: &str) -> Div {
-    div().flex().items_center().gap(px(metrics::GRID)).child(button(t, label, false)).child(shortcut(t, keys))
+/// A dialog-style action: a button, then its key. A button with no handler draws without one.
+fn action(t: &Theme, label: &'static str, keys: &str, on: Option<Press>) -> AnyElement {
+    let b = match on {
+        Some(f) => button(t, label, false).id(label).on_click(move |_, w, cx| f(w, cx)).into_any_element(),
+        None => button(t, label, false).into_any_element(),
+    };
+    div().flex().items_center().gap(px(metrics::GRID)).child(b).child(shortcut(t, keys)).into_any_element()
 }
 
 /// The `⚑` that marks a request waiting on the user: on a tab, a tile and a session's row.
@@ -87,16 +99,33 @@ pub fn tab_title(t: &Theme, title: &str, waiting: usize) -> Div {
 
 /// The dock while a program the window started runs: its line, then the button that ends the wait. `Visual` is
 /// killed by Cancel; `Default` is completed by Done (the window cannot see the default app close); `Terminal` shows
-/// its own screen, so the dock is only the line.
-pub fn editing(c: &ViewCtx, line: &str, mode: Mode) -> AnyElement {
+/// its own screen, so the dock is only the line. `act` is what the buttons do.
+pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElement {
     let t = c.t;
+    let (cancel, done) = (act.clone(), act);
     let footer = div()
         .flex()
         .flex_none()
         .justify_end()
         .gap(px(metrics::STACK))
-        .when(mode == Mode::Visual, |d| d.child(button(t, "Cancel", false)))
-        .when(mode == Mode::Default, |d| d.child(button(t, "Done", c.focused)));
+        .when(mode == Mode::Visual, |d| {
+            d.child(match cancel {
+                Some(f) => button(t, "Cancel", false)
+                    .id("program-cancel")
+                    .on_click(move |_, w, cx| f(true, w, cx))
+                    .into_any_element(),
+                None => button(t, "Cancel", false).into_any_element(),
+            })
+        })
+        .when(mode == Mode::Default, |d| {
+            d.child(match done {
+                Some(f) => button(t, "Done", c.focused)
+                    .id("program-done")
+                    .on_click(move |_, w, cx| f(false, w, cx))
+                    .into_any_element(),
+                None => button(t, "Done", c.focused).into_any_element(),
+            })
+        });
     let head = div()
         .flex()
         .items_center()

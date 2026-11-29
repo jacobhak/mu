@@ -1,0 +1,439 @@
+//! The views a tile or a bar shows besides a session: jobs, review, plan, files, a subagent's transcript, a tool's
+//! output and the memory editor. Each is an entity with its own state (the jobs selection, the loaded documents, the
+//! editor's text), its loads over the session's host, and its keys. The drawing is in `views/`; the shell owns which
+//! view a tile holds (`ViewKind`) and carries out what a view asks through `TileEvent`.
+
+use crate::bridge::HostProxy;
+use crate::keys::Run;
+use crate::session::SessionView;
+use crate::shell::ViewKind;
+use crate::theme::{Theme, ty};
+use crate::views::composer::input::Input;
+use crate::views::document::Doc;
+use crate::views::files::{self, Files};
+use crate::views::jobs::{self, Job, Outcome as JobOutcome};
+use crate::views::memory::{self, MemoryFile, Outcome as MemoryOutcome};
+use crate::views::output::{self, Output};
+use crate::views::plan::{self, Scope};
+use crate::views::review::{self, Branch};
+use crate::views::subagent::{self, Sub};
+use crate::views::transcript::{Toggle, TranscriptState};
+use crate::views::{ViewCtx, dim, text};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, PromptButton, PromptLevel, Render, Task, WeakEntity,
+    Window, div,
+};
+use mu_base::events::Command;
+use mu_base::message::Message;
+use mu_front::block::{Block, BlockId};
+use mu_front::child::ChildThen;
+use mu_front::composer::Field;
+use mu_front::host::results::{Applied, ResultArgs};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::SystemTime;
+
+/// What a tile view asks of the window.
+pub enum TileEvent {
+    /// The tile closes (the jobs view's `q`).
+    Close,
+    /// A view opens beside this one, in a tile of its own.
+    Beside(ViewKind),
+}
+
+impl EventEmitter<TileEvent> for TileView {}
+
+/// The memory editor's file: the text is in `input`, the heading in `doc`.
+struct MemoryState {
+    doc: memory::Doc,
+    input: Input,
+    path: PathBuf,
+}
+
+pub struct TileView {
+    /// The view this entity draws; its session is `kind.session()`.
+    kind: ViewKind,
+    t: Theme,
+    /// The jobs view takes the keys while its tile has the focus.
+    pub(crate) focus: FocusHandle,
+    /// The session the view reads, as of the last sync.
+    session: Option<Entity<SessionView>>,
+    focused: bool,
+    dimmed: bool,
+    /// The jobs view is drawn as a table (a tile) or as a list (a bar).
+    wide: bool,
+    jobs: jobs::State,
+    /// The plan the view has asked for, and its document once it came.
+    plan_path: Option<PathBuf>,
+    plan: Option<Doc>,
+    /// The subagent's transcript, and how many of its stored lines it was built from.
+    sub: Option<Sub>,
+    sub_lines: Option<usize>,
+    sub_transcript: TranscriptState,
+    memory: Option<MemoryState>,
+    memory_started: bool,
+    tasks: Vec<Task<()>>,
+}
+
+impl TileView {
+    /// A view of `kind`, drawn in `t`. The shell's `sync` gives it its session and focus.
+    pub fn new(kind: ViewKind, t: Theme, cx: &mut Context<Self>) -> Self {
+        Self {
+            kind,
+            t,
+            focus: cx.focus_handle(),
+            session: None,
+            focused: false,
+            dimmed: false,
+            wide: true,
+            jobs: jobs::State::default(),
+            plan_path: None,
+            plan: None,
+            sub: None,
+            sub_lines: None,
+            sub_transcript: TranscriptState::default(),
+            memory: None,
+            memory_started: false,
+            tasks: Vec::new(),
+        }
+    }
+
+    pub fn kind(&self) -> &ViewKind {
+        &self.kind
+    }
+
+    /// The shell's state for this view, after anything changed: the session it reads, whether its tile has the
+    /// focus and is dimmed, and whether it is a tile (not a bar's list). Loads what the view now needs.
+    pub fn sync(
+        &mut self,
+        session: Option<Entity<SessionView>>,
+        focused: bool,
+        dimmed: bool,
+        wide: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session = session;
+        self.focused = focused;
+        self.dimmed = dimmed;
+        self.wide = wide;
+        match self.kind {
+            ViewKind::Plan { .. } => self.sync_plan(cx),
+            ViewKind::SubagentTranscript { .. } => self.sync_subagent(cx),
+            ViewKind::Memory { .. } => self.sync_memory(window, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn host(&self, cx: &App) -> Option<HostProxy> {
+        self.session.as_ref().and_then(|s| s.read(cx).host())
+    }
+
+    /// The plan document is the session's last parked plan, which the host handed out.
+    fn sync_plan(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return };
+        let want = session.read(cx).agent().entries().iter().rev().find_map(|e| match &e.block {
+            Block::ParkedPlan { path, .. } => Some(path.clone()),
+            _ => None,
+        });
+        if want == self.plan_path {
+            return;
+        }
+        self.plan_path = want.clone();
+        self.plan = None;
+        let (Some(path), Some(host)) = (want, self.host(cx)) else { return };
+        let task = cx.spawn(async move |this, cx| {
+            let doc = plan::load(&host, &path).await;
+            let _ = this.update(cx, |this, cx| {
+                this.plan = doc.ok();
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// A subagent's transcript: the lines the parent has mirrored, or else its session file read from the host. It
+    /// is rebuilt when the number of mirrored lines changes.
+    fn sync_subagent(&mut self, cx: &mut Context<Self>) {
+        let ViewKind::SubagentTranscript { job, .. } = self.kind.clone() else { return };
+        let Some(session) = self.session.clone() else { return };
+        let s = session.read(cx);
+        let Some(path) = s.agent().jobs.iter().find(|j| j.name == job).and_then(|j| j.session.clone()) else { return };
+        let file = path.display().to_string();
+        let lines = s.agent().child_messages(&file).len();
+        if self.sub_lines == Some(lines) {
+            return;
+        }
+        self.sub_lines = Some(lines);
+        let host_name = s.host_name().to_string();
+        let title = if job.is_empty() { subagent::title_of(&path) } else { job };
+        if lines > 0 {
+            self.sub = Some(Sub::from_parent(s.agent(), &file, &title, &host_name, true));
+            return;
+        }
+        let Some(host) = s.host() else { return };
+        let task = cx.spawn(async move |this, cx| {
+            let messages: Result<Vec<Message>, String> = subagent::load(&host, path).await;
+            let _ = this.update(cx, |this, cx| {
+                this.sub = messages.ok().map(|m| Sub::from_messages(&title, &host_name, &m, true));
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// The memory editor opens the first memory file the plugin lists, once the host is there.
+    fn sync_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.memory_started {
+            return;
+        }
+        let (Some(session), Some(host)) = (self.session.clone(), self.host(cx)) else { return };
+        self.memory_started = true;
+        let cwd = session.read(cx).cwd().to_path_buf();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let files: Vec<MemoryFile> = memory::files(&host, &cwd).await.unwrap_or_default();
+            let Some(path) = files.first().map(|f| f.path.clone()) else { return };
+            let body = memory::load(&host, &path).await.unwrap_or_default();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mut input = Input::new(window, cx);
+                input.with_field(window, cx, |f| f.set(&body));
+                let doc = memory::Doc::of(&path, &files);
+                this.memory = Some(MemoryState { doc, input, path });
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// The jobs of the session, as the jobs view shows them now.
+    fn job_rows(&self, cx: &App) -> Vec<Job> {
+        self.session.as_ref().map(|s| jobs::rows(s.read(cx).agent(), SystemTime::now())).unwrap_or_default()
+    }
+
+    /// Says `line` in the session's transcript.
+    fn say(&self, line: &str, cx: &mut Context<Self>) {
+        if let Some(s) = &self.session {
+            s.update(cx, |s, _| s.say(line));
+        }
+    }
+
+    /// Sends `c` to the session's agent.
+    fn command(&self, c: Command, cx: &mut Context<Self>) {
+        if let Some(s) = &self.session {
+            s.update(cx, |s, _| {
+                s.command(c);
+            });
+        }
+    }
+
+    /// The scope a document view names: the session it is pinned to, or the session it follows.
+    fn scope(&self, cx: &App) -> Scope {
+        let pinned = matches!(
+            self.kind,
+            ViewKind::Review { pinned: true, .. }
+                | ViewKind::Plan { pinned: true, .. }
+                | ViewKind::Files { pinned: true, .. }
+        );
+        match (&self.session, pinned) {
+            (Some(s), true) => Scope::Pinned(s.read(cx).title()),
+            _ => Scope::Following,
+        }
+    }
+
+    /// A key of the `jobs` context, carried out here or by the session.
+    fn on_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
+        // The window's actions pass through to the shell.
+        cx.propagate();
+        let rows = self.job_rows(cx);
+        if let Some(outcome) = jobs::on_action(&mut self.jobs, &rows, run.ctx, run.name) {
+            self.jobs_outcome(outcome, rows, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn jobs_outcome(&mut self, outcome: JobOutcome, rows: Vec<Job>, window: &mut Window, cx: &mut Context<Self>) {
+        match outcome {
+            JobOutcome::Close => cx.emit(TileEvent::Close),
+            JobOutcome::Open(i) => {
+                let (Some(job), Some(session)) = (rows.get(i), self.kind.session()) else { return };
+                if job.has_session {
+                    cx.emit(TileEvent::Beside(ViewKind::SubagentTranscript { session, job: job.name.clone() }));
+                } else {
+                    self.say("a bash job's output is in its row below the table", cx);
+                }
+            }
+            JobOutcome::Kill(name) => self.command(Command::KillJobs(Some(name)), cx),
+            JobOutcome::KillAll { running } => self.confirm_kill_all(running, window, cx),
+            JobOutcome::Diff { result, .. } => self.load_diff(result, cx),
+            JobOutcome::Apply { result, .. } => self.apply(result, cx),
+            JobOutcome::OpenPorts { ports, .. } => {
+                let Some(lowest) = ports.iter().copied().min() else { return };
+                open_url(&format!("http://localhost:{lowest}"));
+                self.jobs.forwarded();
+            }
+        }
+    }
+
+    /// `X`: cancels every running job once a native alert says so.
+    fn confirm_kill_all(&mut self, running: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let answers = [PromptButton::ok("Cancel Jobs"), PromptButton::cancel("Keep Running")];
+        let title =
+            if running == 1 { "Cancel 1 running job?".to_string() } else { format!("Cancel {running} running jobs?") };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some("The jobs stop where they are. Their results are kept."),
+            &answers,
+            cx,
+        );
+        let task = cx.spawn(async move |this, cx| {
+            if matches!(answer.await, Ok(0)) {
+                let _ = this.update(cx, |this, cx| this.command(Command::KillJobs(None), cx));
+            }
+        });
+        self.tasks.push(task);
+    }
+
+    /// `d`: the finished job's diff, read from the host, is what the jobs view shows below its table.
+    fn load_diff(&mut self, result: ResultArgs, cx: &mut Context<Self>) {
+        let Some(host) = self.host(cx) else { return };
+        let task = cx.spawn(async move |this, cx| {
+            let diff = jobs::load_diff(&host, &result).await;
+            let _ = this.update(cx, |this, cx| {
+                match diff {
+                    Ok(d) => this.jobs.show_diff(d),
+                    Err(e) => this.say(&e, cx),
+                }
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// `a`: the finished job's result is applied to the branch on the host, with a three-way merge.
+    fn apply(&mut self, result: ResultArgs, cx: &mut Context<Self>) {
+        let Some(host) = self.host(cx) else { return };
+        let task = cx.spawn(async move |this, cx| {
+            let applied: Result<Applied, String> = jobs::apply(&host, &result).await;
+            let _ = this.update(cx, |this, cx| {
+                let line = match applied {
+                    Ok(a) if a.conflicts.is_empty() => format!("applied {} files", a.files),
+                    Ok(a) => format!("applied {} files; conflicts in {}", a.files, a.conflicts.join(", ")),
+                    Err(e) => format!("cannot apply the result: {e}"),
+                };
+                this.say(&line, cx);
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// The memory editor's buttons: Save writes the text to the host; Open in External Editor runs the editor.
+    fn memory_press(&mut self, outcome: MemoryOutcome, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = &self.memory else { return };
+        let (text, path) = (m.input.text(cx), m.path.clone());
+        match outcome {
+            MemoryOutcome::Save => {
+                let Some(host) = self.host(cx) else { return };
+                let task = cx.spawn(async move |this, cx| {
+                    let saved = memory::save(&host, &path, text).await;
+                    let _ = this.update(cx, |this, cx| {
+                        let line = match saved {
+                            Ok(()) => "memory saved".to_string(),
+                            Err(e) => format!("cannot save the memory file: {e}"),
+                        };
+                        this.say(&line, cx);
+                    });
+                });
+                self.tasks.push(task);
+            }
+            MemoryOutcome::OpenExternal => {
+                if let Some(s) = self.session.clone() {
+                    s.update(cx, |s, cx| {
+                        s.edit_host_file(path, true, "memory file", ChildThen::MemoryEdit, window, cx)
+                    });
+                }
+            }
+        }
+    }
+
+    /// What a view shows while it has nothing to show yet, in its tile's chrome.
+    fn empty(&self, what: &str) -> AnyElement {
+        let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
+        dim(
+            &c,
+            div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(text(&self.t, ty::BODY).child(what.to_string())),
+        )
+        .into_any_element()
+    }
+}
+
+impl Render for TileView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.session.clone();
+        let agent = session.as_ref().map(|s| s.read(cx).agent());
+        let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
+        match &self.kind {
+            ViewKind::Jobs { .. } => {
+                let rows = self.job_rows(cx);
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .key_context("jobs")
+                    .on_action(cx.listener(|this, run: &Run, window, cx| this.on_run(run, window, cx)))
+                    .child(jobs::view(&c, self.wide, &rows, &self.jobs))
+                    .into_any_element()
+            }
+            // The branch's diff has no host call yet, so the view draws with no files.
+            ViewKind::Review { .. } => {
+                let branch = Branch { scope: String::new(), plus: 0, minus: 0, files: Vec::new() };
+                review::view(&c, &self.scope(cx), &branch)
+            }
+            ViewKind::Plan { .. } => plan::view(&c, &self.scope(cx), self.plan.as_ref()),
+            // The outline has no host call yet: the files are the session's touched and mentioned ones.
+            ViewKind::Files { .. } => match agent {
+                Some(a) => files::view(&c, &self.scope(cx), &Files::of(a, Vec::new())),
+                None => self.empty("No session"),
+            },
+            ViewKind::SubagentTranscript { .. } => match &self.sub {
+                Some(sub) => {
+                    let toggle: Toggle = Rc::new(|_: BlockId, _, _| {});
+                    subagent::view(&c, sub, &self.sub_transcript, &toggle)
+                }
+                None => self.empty("Reading the subagent's transcript"),
+            },
+            ViewKind::ToolOutput { block, .. } => {
+                let out = agent.and_then(|a| a.entry(*block).and_then(|e| Output::of(e, a.home())));
+                match out {
+                    Some(out) => output::view(&c, &out),
+                    None => self.empty("This output is no longer in the transcript"),
+                }
+            }
+            ViewKind::Memory { .. } => match &self.memory {
+                Some(m) => {
+                    let weak: WeakEntity<Self> = cx.weak_entity();
+                    let press: memory::Press = Rc::new(move |outcome, window, cx: &mut App| {
+                        let _ = weak.update(cx, |this, cx| this.memory_press(outcome, window, cx));
+                    });
+                    memory::view(&c, &m.doc, &m.input, &press)
+                }
+                None => self.empty("Reading the memory file from the host"),
+            },
+            // The shell draws the session tiles and the agent list.
+            ViewKind::Session(_) | ViewKind::Agents => div().into_any_element(),
+        }
+    }
+}
+
+/// Opens `url` in the system's browser, without waiting for it.
+fn open_url(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener).arg(url).stdin(std::process::Stdio::null()).spawn();
+}

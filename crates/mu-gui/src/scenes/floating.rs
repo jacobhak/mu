@@ -72,8 +72,16 @@ fn turn() -> Vec<AgentEvent> {
 fn over_window(t: &Theme, title: &str, dialogs: &Dialogs<Dock>) -> AnyElement {
     let c = ViewCtx { t, focused: true, dimmed: false };
     let dock = request::dock(&c, dialogs, &Keymap::defaults());
-    let panel =
-        floating::view(&c, FloatingPanel { title: title.into(), host: "test-cluster".into(), body: body(t, dock) });
+    let panel = floating::view(
+        &c,
+        FloatingPanel {
+            title: title.into(),
+            host: "test-cluster".into(),
+            body: body(t, dock),
+            on_open: None,
+            on_close: None,
+        },
+    );
     div().size_full().relative().child(body(t, None)).child(floating::layer(t, panel)).into_any_element()
 }
 
@@ -142,10 +150,10 @@ fn marks(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 
 fn editing_visual(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let c = ViewCtx { t, focused: true, dimmed: false };
-    body(t, Some(floating::editing(&c, "Editing in vim…", Mode::Visual)))
+    body(t, Some(floating::editing(&c, "Editing in vim…", Mode::Visual, None)))
 }
 
 fn editing_default(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let c = ViewCtx { t, focused: true, dimmed: false };
-    body(t, Some(floating::editing(&c, "Editing in the default app", Mode::Default)))
+    body(t, Some(floating::editing(&c, "Editing in the default app", Mode::Default, None)))
 }
