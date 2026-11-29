@@ -191,4 +191,5 @@ window.open_view: Ctrl+X v
 window.pin_view: Ctrl+X p
 window.save_layout: Ctrl+X r w
 window.switch_layout: Ctrl+X r j
+window.settings: Super+,, Ctrl+Shift+,
 window.quit: Super+q, Ctrl+X Ctrl+C

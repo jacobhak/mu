@@ -65,6 +65,9 @@ binds! {
     WINDOW_SAVE_LAYOUT = "window", "save_layout", ["ctrl+x r w"];
     WINDOW_SWITCH_LAYOUT = "window", "switch_layout", ["ctrl+x r j"];
 
+    /// Opens the Settings window (the App menu's Settings item).
+    WINDOW_SETTINGS = "window", "settings", ["cmd+,", "ctrl+shift+,"];
+
     /// Ends the app, after the alert when agents are busy.
     WINDOW_QUIT = "window", "quit", ["cmd+q", "ctrl+x ctrl+c"];
 }

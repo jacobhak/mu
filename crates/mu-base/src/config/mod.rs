@@ -4,8 +4,11 @@ use mu_common::paths;
 use serde::Deserialize;
 use std::cell::RefCell;
 
+mod edit;
 mod mu;
 mod retry;
+
+pub use edit::{Edit, Setting, edit_config};
 
 pub use mu::{
     Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
