@@ -164,6 +164,11 @@ pub fn install(cx: &mut App, cfg: &MuKeys) -> Vec<String> {
             }
         }
     }
+    // gpui-component's `Root` binds Tab and Shift+Tab to its focus traversal, which takes the key before any key
+    // handler sees it: the dock's note key (Tab) and its back key (Shift+Tab) never arrived. A `NoAction` in the
+    // window's context out-ranks the Root's; the binds of the keymap in deeper contexts (`chat.complete`) still win.
+    bindings.push(KeyBinding::new("tab", gpui::NoAction {}, Some("window")));
+    bindings.push(KeyBinding::new("shift-tab", gpui::NoAction {}, Some("window")));
     cx.bind_keys(bindings);
     warnings
 }

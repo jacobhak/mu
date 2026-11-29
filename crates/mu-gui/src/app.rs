@@ -26,14 +26,6 @@ pub fn start(cx: &mut App) {
     let mut warnings = cfg.warnings.clone();
     warnings.extend(keys::install(cx, &cfg.mu.keys));
     menus::set_menus(cx);
-    // Quit is the window's, whatever window has the focus (a menu item, Cmd+Q, Ctrl+X Ctrl+C). So is closing the
-    // last tile (Cmd+W): the shell lets it through when it would close the window.
-    cx.on_action(|run: &Run, cx: &mut App| {
-        if run.ctx == "window" && matches!(run.name, "quit" | "close_tile") {
-            request_quit(cx);
-        }
-    });
-
     let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
     let t = Theme::build(palette_index(&cfg.mu.theme.source));
     let fold = match cfg.mu.display.fold {
@@ -69,16 +61,14 @@ pub fn start(cx: &mut App) {
         return;
     };
     let settings_shell = shell.clone();
-    cx.on_action(move |run: &Run, cx: &mut App| {
-        if run.ctx == "window" && run.name == "settings" {
-            let hosts = settings_shell.read(cx).session_hosts(cx);
-            let (shell, main) = (settings_shell.clone(), handle);
-            let launch: settings::model::Launch = Rc::new(move |host, start, cx| {
-                main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.setup_on_host(host, start, window, cx)))
-                    .unwrap_or_else(|_| Err("The main window is closed.".into()))
-            });
-            settings::open(cx, hosts, launch);
-        }
+    on_window_actions(cx, request_quit, move |cx: &mut App| {
+        let hosts = settings_shell.read(cx).session_hosts(cx);
+        let (shell, main) = (settings_shell.clone(), handle);
+        let launch: settings::model::Launch = Rc::new(move |host, start, cx| {
+            main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.setup_on_host(host, start, window, cx)))
+                .unwrap_or_else(|_| Err("The main window is closed.".into()))
+        });
+        settings::open(cx, hosts, launch);
     });
     let sources = cfg.mu.sessions.sources.clone();
     shell.update(cx, |s, _| s.set_sources(sources));
@@ -97,6 +87,22 @@ pub fn start(cx: &mut App) {
         alert(handle, &warnings, cx);
     }
     cx.activate(true);
+}
+
+/// The window actions the app takes itself, whatever view has the focus: Quit (a menu item, Cmd+Q, Ctrl+X Ctrl+C)
+/// and closing the last tile (Cmd+W), which the shell lets through when it would close the window; and Settings.
+/// One listener for all of them: GPUI runs the global listeners of a type last to first and stops at the first
+/// that does not propagate, so a second listener would hide the first.
+pub(crate) fn on_window_actions(
+    cx: &mut App,
+    quit: impl Fn(&mut App) + 'static,
+    settings: impl Fn(&mut App) + 'static,
+) {
+    cx.on_action(move |run: &Run, cx: &mut App| match (run.ctx, run.name) {
+        ("window", "quit" | "close_tile") => quit(cx),
+        ("window", "settings") => settings(cx),
+        _ => cx.propagate(),
+    });
 }
 
 /// The palette named by `[theme] source`, or the first one: the app has the sketch's palettes only.
@@ -136,8 +142,13 @@ fn may_close(_: &mut Window, cx: &mut App) -> bool {
 /// request waiting). Agents the app did not start are left alone. `mu agent list` is read in the background first;
 /// when it cannot be read, no agent is stopped.
 pub fn request_quit(cx: &mut App) {
-    let path = Started::path();
-    let mu: PathBuf = launch::mu_binary();
+    quit_with(cx, launch::mu_binary(), Started::path(), Rc::new(|cx| cx.quit()));
+}
+
+/// What ends the app once the agents are dealt with.
+type Done = Rc<dyn Fn(&mut App)>;
+
+fn quit_with(cx: &mut App, mu: PathBuf, path: PathBuf, done: Done) {
     let listed = cx.background_executor().spawn({
         let mu = mu.clone();
         async move { launch::list_agents(&mu) }
@@ -147,34 +158,34 @@ pub fn request_quit(cx: &mut App) {
             eprintln!("mu: cannot list the agents, so none is stopped: {why}");
             Vec::new()
         });
-        cx.update(|cx| decide_quit(cx, mu, path, &live))
+        cx.update(|cx| decide_quit(cx, mu, path, &live, done))
     })
     .detach();
 }
 
 /// The quit once the agents are known: at once when none is busy, else after the alert.
-fn decide_quit(cx: &mut App, mu: PathBuf, path: PathBuf, live: &[AgentRow]) {
+fn decide_quit(cx: &mut App, mu: PathBuf, path: PathBuf, live: &[AgentRow], done: Done) {
     let plan = quit::plan(&Started::load(&path), live);
     if plan.busy == 0 {
-        return stop_and_quit(cx, mu, path, plan);
+        return stop_and_quit(cx, mu, path, plan, done);
     }
     let Some(first) = cx.windows().into_iter().find_map(|any| any.downcast::<Root>()) else {
-        return cx.quit();
+        return done(cx);
     };
     let Ok(asked) = first.update(cx, |_, w, cx| quit::ask(w, cx, plan.busy)) else { return };
     cx.spawn(async move |cx| {
         let choice = asked.await;
         cx.update(|cx| match choice {
             Choice::Cancel => {}
-            Choice::LeaveRunning => cx.quit(),
-            Choice::StopAndQuit => stop_and_quit(cx, mu, path, plan),
+            Choice::LeaveRunning => done(cx),
+            Choice::StopAndQuit => stop_and_quit(cx, mu, path, plan, done),
         })
     })
     .detach();
 }
 
 /// Stops the agents in the background, prints what did not stop, and quits.
-fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, plan: quit::Plan) {
+fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, plan: quit::Plan, done: Done) {
     let quit::Plan { stop, forget, .. } = plan;
     let stopping = cx.background_executor().spawn(async move {
         for id in &forget {
@@ -186,7 +197,10 @@ fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, plan: quit::Plan) {
         for failure in stopping.await {
             eprintln!("mu: {failure}");
         }
-        cx.update(|cx| cx.quit())
+        cx.update(|cx| done(cx))
     })
     .detach();
 }
+
+#[cfg(test)]
+mod tests;

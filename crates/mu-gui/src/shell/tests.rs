@@ -83,6 +83,84 @@ fn quit_and_settings_reach_the_apps_handler_past_the_window(cx: &mut TestAppCont
     assert_eq!(*seen.borrow(), [("window", "quit"), ("window", "settings")]);
 }
 
+/// The window as the app builds it: the shell under gpui-component's `Root`, the keymap's keys bound, the app's
+/// global handlers listening. Returns the shell and what the global handler saw.
+type Seen = Rc<std::cell::RefCell<Vec<(&'static str, &'static str)>>>;
+
+fn app_window(cx: &mut TestAppContext) -> (Entity<Shell>, Seen, &mut VisualTestContext) {
+    cx.update(gpui_component::init);
+    cx.update(|cx| {
+        crate::keys::install(cx, &mu_base::config::MuKeys::default());
+    });
+    let seen: Seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (quits, opens) = (seen.clone(), seen.clone());
+    cx.update(|cx| {
+        crate::app::on_window_actions(
+            cx,
+            move |_| quits.borrow_mut().push(("window", "quit-or-close")),
+            move |_| opens.borrow_mut().push(("window", "settings")),
+        );
+    });
+    let made = Rc::new(std::cell::RefCell::new(None));
+    let slot = made.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded, notify: MuNotify::default() };
+        let shell = cx.new(|cx| Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, cx));
+        *slot.borrow_mut() = Some(shell.clone());
+        gpui_component::Root::new(shell, window, cx)
+    });
+    let shell = made.borrow().clone().expect("the shell");
+    (shell, seen, vcx)
+}
+
+#[gpui::test]
+fn the_apps_keys_reach_its_handlers_through_the_root_with_the_composer_focused(cx: &mut TestAppContext) {
+    let (shell, seen, vcx) = app_window(cx);
+    let key = session_tab(&shell, vcx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    shell.update_in(vcx, |s, window, cx| s.focus_default(window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let view = session_of(&shell, vcx, key);
+    let composer = vcx.update(|window, cx| view.read(cx).composer_focused(window, cx));
+    assert!(composer, "the composer has the focus at the start");
+    vcx.simulate_keystrokes("cmd-q");
+    assert_eq!(*seen.borrow(), [("window", "quit-or-close")], "Cmd+Q reaches the app");
+    seen.borrow_mut().clear();
+    vcx.simulate_keystrokes("cmd-w");
+    assert_eq!(*seen.borrow(), [("window", "quit-or-close")], "Cmd+W on the last tile reaches the app");
+    seen.borrow_mut().clear();
+    vcx.simulate_keystrokes("cmd-,");
+    assert_eq!(*seen.borrow(), [("window", "settings")], "Cmd+, reaches the app");
+}
+
+/// The keys the dock takes are bound actions too: one that no listener lets through never reaches the dock.
+#[gpui::test]
+fn tab_opens_a_questions_note_through_the_real_key_bindings(cx: &mut TestAppContext) {
+    use mu_base::events::{AskOption, AskQuestion};
+    let (shell, _seen, vcx) = app_window(cx);
+    let key = session_tab(&shell, vcx);
+    let view = session_of(&shell, vcx, key);
+    let (reply, _answer) = oneshot::channel();
+    let option = |l: &str| AskOption { label: l.into(), description: None, preview: None, kind: None };
+    let questions = vec![AskQuestion {
+        question: "Which?".into(),
+        context: None,
+        header: None,
+        options: vec![option("alpha"), option("beta")],
+        multi: false,
+        recommended: None,
+        confirm: false,
+        skippable: false,
+    }];
+    view.update_in(vcx, |v, window, cx| v.on_out(SessionOut::Event(AgentEvent::Ask { questions, reply }), window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(!view.read_with(vcx, |v, _| v.dock_is_typing()));
+    vcx.simulate_keystrokes("tab");
+    assert!(view.read_with(vcx, |v, _| v.dock_is_typing()), "Tab opens the note");
+    vcx.simulate_keystrokes("escape shift-tab");
+    assert!(view.read_with(vcx, |v, _| !v.dock_is_typing()), "Esc closes it again; Shift+Tab is not swallowed");
+}
+
 #[gpui::test]
 fn closing_the_last_tile_closes_the_tab_then_the_window(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);

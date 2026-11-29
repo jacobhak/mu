@@ -1003,6 +1003,18 @@ impl SessionView {
         self.composer.update(cx, |c, cx| c.set_masked(on, window, cx));
     }
 
+    /// The composer has the keys.
+    #[cfg(test)]
+    pub(crate) fn composer_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer.read(cx).has_focus(window, cx)
+    }
+
+    /// The docked question's note or free-text row takes the keystrokes.
+    #[cfg(test)]
+    pub(crate) fn dock_is_typing(&self) -> bool {
+        matches!(&self.dialogs.shown, Some(Dock::Ask(a)) if a.select().is_typing())
+    }
+
     /// A request is docked above the composer (not a connection's state).
     fn request_docked(&self) -> bool {
         matches!(&self.dialogs.shown, Some(d) if !matches!(d, Dock::Connection(_)))
