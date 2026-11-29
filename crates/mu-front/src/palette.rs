@@ -82,6 +82,18 @@ const DEFS: [Def; Role::COUNT] = [
     Key("bright_cyan", Slot(14)),
     Key("dark_foreground", Slot(8)),
     Mix("foreground", "background", 20, No),
+    // The content roles, each as the colour its content has always had (see `Role`).
+    Key("accent", Slot(4)),                        // Command: Accent
+    Key("bright_foreground", Slot(15)),            // Code: Strong
+    Mix("cyan", "bright_foreground", 40, Slot(6)), // Link: Literal
+    Key("magenta", Slot(5)),                       // Heading: Tool
+    Mix("cyan", "bright_foreground", 40, Slot(6)), // Marker: Literal
+    Key("bright_cyan", Slot(14)),                  // Cost: SynType
+    Key("green", Slot(2)),                         // Added: Ok
+    Key("red", Slot(1)),                           // Removed: Err
+    Key("green", Slot(2)),                         // AddedSpan: Ok
+    Key("red", Slot(1)),                           // RemovedSpan: Err
+    Mix("background", "foreground", 22, Slot(8)),  // Border: Line
 ];
 
 /// Palette keys the terminal answers by slot. `muted` (slot 8) is read but not emitted by slot:
@@ -399,6 +411,32 @@ mod tests {
             let (t, w) = Paints::build(&p, None, true);
             assert!(w.is_empty(), "{name}");
             assert!(t.paint(Role::Surface).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_content_roles_start_as_the_colours_their_content_always_had() {
+        let same = [
+            (Role::Command, Role::Accent),
+            (Role::Code, Role::Strong),
+            (Role::Link, Role::Literal),
+            (Role::Marker, Role::Literal),
+            (Role::Heading, Role::Tool),
+            (Role::Cost, Role::SynType),
+            (Role::Added, Role::Ok),
+            (Role::AddedSpan, Role::Ok),
+            (Role::Removed, Role::Err),
+            (Role::RemovedSpan, Role::Err),
+            (Role::Border, Role::Line),
+        ];
+        for (name, _) in PALETTES {
+            let p = Palette::bundled(name).unwrap().unwrap();
+            for truecolor in [true, false] {
+                let (t, _) = Paints::build(&p, None, truecolor);
+                for (new, old) in same {
+                    assert_eq!((t.paint(new), t.dim(new)), (t.paint(old), t.dim(old)), "{name} {new:?}");
+                }
+            }
         }
     }
 

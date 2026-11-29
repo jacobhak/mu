@@ -32,7 +32,7 @@ fn key(r: Role) -> Sty {
 }
 
 fn heading_style() -> Sty {
-    key(Role::Tool).with(Attrs::BOLD)
+    key(Role::Heading).with(Attrs::BOLD)
 }
 
 /// A styled character; the working unit before lines are formed. The third part says where it links
@@ -408,7 +408,7 @@ impl<'a> R<'a> {
                 Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => push_str(&mut out, &s, st, cur_link),
                 Event::Code(s) => {
                     let from = out.len();
-                    push_str(&mut out, &s, Sty { fg: Some(Role::Strong), ..st }, cur_link);
+                    push_str(&mut out, &s, Sty { fg: Some(Role::Code), ..st }, cur_link);
                     code.push(from..out.len());
                 }
                 Event::SoftBreak => out.push((' ', st, 0)),
@@ -428,7 +428,7 @@ impl<'a> R<'a> {
                 }
                 Event::Start(Tag::Link { dest_url, .. }) => {
                     stack.push(st);
-                    st = Sty { fg: Some(Role::Literal), ..st.with(Attrs::UNDERLINE) };
+                    st = Sty { fg: Some(Role::Link), ..st.with(Attrs::UNDERLINE) };
                     links.push((out.len(), dest_url.to_string()));
                     if self.linked {
                         cur_link = style::link(&dest_url).map_or(0, |u| self.intern(u));
@@ -478,9 +478,9 @@ impl<'a> R<'a> {
                     self.close();
                     let pad = " ".repeat(mw);
                     if child.is_empty() {
-                        out.push(chs(marker.trim_end(), key(Role::Literal)));
+                        out.push(chs(marker.trim_end(), key(Role::Marker)));
                     } else if first_is_list {
-                        out.push(chs(marker.trim_end(), key(Role::Literal)));
+                        out.push(chs(marker.trim_end(), key(Role::Marker)));
                         for l in child {
                             let mut v = chs(&pad, Sty::default());
                             v.extend(l);
@@ -489,7 +489,7 @@ impl<'a> R<'a> {
                     } else {
                         for (i, l) in child.into_iter().enumerate() {
                             let mut v =
-                                if i == 0 { chs(&marker, key(Role::Literal)) } else { chs(&pad, Sty::default()) };
+                                if i == 0 { chs(&marker, key(Role::Marker)) } else { chs(&pad, Sty::default()) };
                             v.extend(l);
                             out.push(v);
                         }
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(line_text(&ls[0]), "## Title");
         assert!(ls[0].iter().all(|s| s.attrs.has(Attrs::BOLD)));
         assert_eq!(ls[0][0].fg, Some(Role::Faint));
-        assert_eq!(ls[0][1].fg, Some(Role::Tool));
+        assert_eq!(ls[0][1].fg, Some(Role::Heading));
     }
 
     #[test]
@@ -904,9 +904,9 @@ mod tests {
     }
 
     #[test]
-    fn inline_code_is_strong() {
+    fn inline_code_has_its_own_role() {
         let ls = render("use `x`", 40);
-        assert_eq!(ls[0].last().unwrap().fg, Some(Role::Strong));
+        assert_eq!(ls[0].last().unwrap().fg, Some(Role::Code));
     }
 
     #[test]
@@ -1059,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn list_markers_are_cyan() {
-        assert_eq!(render("- a\n- b", 20)[0][0].fg, Some(Role::Literal));
+    fn list_markers_have_their_own_role() {
+        assert_eq!(render("- a\n- b", 20)[0][0].fg, Some(Role::Marker));
     }
 }

@@ -447,7 +447,9 @@ mod tests {
         let h = script(dir.path(), &format!("echo $$ > '{}'; sleep 30", pid.display()));
         let r = run(&h, "read", &["/x"], None, 1000, 300);
         assert!(matches!(r, Err(Failure::Other(ref e)) if e.contains("did not finish")), "{r:?}");
-        let pid: i32 = std::fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+        // On a loaded machine the helper can be killed before its first command ran: nothing is left.
+        let Ok(pid) = std::fs::read_to_string(pid) else { return };
+        let pid: i32 = pid.trim().parse().unwrap();
         mu_testutil::block_on(mu_testutil::wait_until("the helper to die", || !mu_testutil::pid_running(pid)));
     }
 

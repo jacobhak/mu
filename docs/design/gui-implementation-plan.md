@@ -1,6 +1,6 @@
 # Desktop app v1: implementation plan
 
-**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–13 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 14.
+**Progress** (update with each step's commit; `git log` on `docs/gui-design` is the record): Phase 0 done. Phase 1: steps 1–14 done (step 8: asks and approvals only; see the note under it). Next: Phase 1 step 15.
 
 ## Context
 
@@ -187,6 +187,11 @@ The built model is an output stream (`AgentView::take_commits() -> Vec<Commit>`)
     - Map them in `palette.rs::DEFS` to today's colours so the TUI is unchanged: Command→Accent, Code→Strong, Link and Marker→Literal, Heading→Tool, Cost→SynType, Added→Ok, Removed→Err, spans the same, Border→Line.
     - Switch the uses listed in gui-blocks §6.1.
     - Guard: `palette.rs::every_bundled_palette_loads_and_resolves_every_role`.
+    - **As built:**
+      - A new test pins that each new role paints as the role it stands in for, in every bundled palette and both tiers.
+      - `golden/palettes.txt` only gains the new rows.
+      - Switched: bash command, card border (success), diff rows, cost, inline code, links, headings, list markers.
+      - `AddedSpan` and `RemovedSpan` are defined and mapped but unused: the terminal reverses the changed span instead.
 15. **Prose ingest.** Sanitise once in `Stream::ingest_text` and `Markdown::new`. Keep reference definitions out of `Block::Prose.md.src` by passing `md_refs` to rendering. Guards: `markdown.rs::reference_definitions_survive_commits`, `a_stored_document_lays_out_like_the_source`.
 16. **Stored history** (gui-blocks 5.5). **[TUI change]** on resume.
     - Injected job messages replay as `JobsDelivered`, and `<mu-notify>` messages as their `Notice`.

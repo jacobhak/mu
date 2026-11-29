@@ -239,8 +239,8 @@ pub fn rows(diff: &str, lang: &str, cx: &LayoutCx) -> (Vec<Line>, usize, usize) 
         };
         let (sign, role) = match kind {
             Kind::Context => (' ', Role::Faint),
-            Kind::Added => ('+', Role::Ok),
-            Kind::Removed => ('-', Role::Err),
+            Kind::Added => ('+', Role::Added),
+            Kind::Removed => ('-', Role::Removed),
         };
         let n = num.map(|n| n.to_string()).unwrap_or_default();
         let mut row = Line::new();
@@ -352,7 +352,7 @@ mod tests {
         let kw = ls[0].iter().find(|s| s.text == "def").expect("keyword span");
         assert_eq!(kw.fg, Some(Role::SynKeyword));
         let ret = ls[2].iter().find(|s| s.text == "    return ").expect("plain code span");
-        assert_eq!(ret.fg, Some(Role::Ok));
+        assert_eq!(ret.fg, Some(Role::Added));
         assert!(ret.bg.is_none());
     }
 }

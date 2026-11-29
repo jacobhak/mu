@@ -28,6 +28,17 @@ const ROLES: [(Role, &str); Role::COUNT] = [
     (Role::SynType, "syn_type"),
     (Role::SynComment, "syn_comment"),
     (Role::SynPunct, "syn_punct"),
+    (Role::Command, "command"),
+    (Role::Code, "code"),
+    (Role::Link, "link"),
+    (Role::Heading, "heading"),
+    (Role::Marker, "marker"),
+    (Role::Cost, "cost"),
+    (Role::Added, "added"),
+    (Role::Removed, "removed"),
+    (Role::AddedSpan, "added_span"),
+    (Role::RemovedSpan, "removed_span"),
+    (Role::Border, "border"),
 ];
 
 #[test]

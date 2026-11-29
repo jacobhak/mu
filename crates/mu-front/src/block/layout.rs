@@ -163,7 +163,7 @@ fn header_line(icon: &str, icon_role: Role, name: &str, args: &Value, meta: Opti
 fn border(tone: Tone) -> Role {
     match tone {
         Tone::Pending => Role::AccentSoft,
-        Tone::Success => Role::Line,
+        Tone::Success => Role::Border,
         Tone::Error => Role::ErrSoft,
     }
 }
@@ -278,7 +278,7 @@ fn bash_box_at(b: Bash, width: usize, bg: Option<Role>) -> (Vec<Line>, Option<us
         .iter()
         .take(CMD_CUT)
         .enumerate()
-        .map(|(i, l)| vec![fg(if i == 0 { "$ " } else { "  " }, Role::Faint), fg(*l, Role::Accent)])
+        .map(|(i, l)| vec![fg(if i == 0 { "$ " } else { "  " }, Role::Faint), fg(*l, Role::Command)])
         .collect();
     if cmd_lines.len() > CMD_CUT {
         cmd_rows.push(more(cmd_lines.len() - CMD_CUT));
@@ -364,7 +364,7 @@ pub fn job_row(b: &JobBlock, cx: &LayoutCx, with_last: bool) -> Line {
     }
     if let CostState::Known(c) = cost {
         row.push(fg(" · ", Role::Muted));
-        row.push(fg(format!("${c:.2}"), Role::SynType));
+        row.push(fg(format!("${c:.2}"), Role::Cost));
     }
     if with_last {
         row.push(fg(format!(" · {}", trunc(last, 80)), Role::Muted));
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(rows[1].iter().all(|s| s.bg == Some(Role::Surface)));
         assert_eq!(rows[1][1].fg, Some(Role::Strong));
-        assert!(user_prompt("# hi", &[], &cx)[1].iter().any(|s| s.fg == Some(Role::Tool)));
+        assert!(user_prompt("# hi", &[], &cx)[1].iter().any(|s| s.fg == Some(Role::Heading)));
     }
 
     #[test]

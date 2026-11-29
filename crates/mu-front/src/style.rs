@@ -30,10 +30,31 @@ pub enum Role {
     SynType,
     SynComment,
     SynPunct,
+    // Roles that name what the content is. A palette may colour them apart; the defaults are the
+    // colours these things have always had, so a terminal looks the same.
+    /// A command to run: a bash card's `$ command`.
+    Command,
+    /// Inline code.
+    Code,
+    /// Link text.
+    Link,
+    /// A markdown heading.
+    Heading,
+    /// A list marker.
+    Marker,
+    /// What a subagent's session cost.
+    Cost,
+    /// A diff's added row, and the part of a changed row that was added.
+    Added,
+    Removed,
+    AddedSpan,
+    RemovedSpan,
+    /// A card's border when nothing is pending or wrong.
+    Border,
 }
 
 impl Role {
-    pub const COUNT: usize = Role::SynPunct as usize + 1;
+    pub const COUNT: usize = Role::Border as usize + 1;
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
