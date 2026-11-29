@@ -4,14 +4,14 @@ mu is MIT licensed (see `LICENSE`). It includes material from these projects.
 
 ## oh-my-pi
 
-<https://github.com/can1357/oh-my-pi>, release v19.2.1 (commit b55cd1b). mu reimplements much of omp's
+<https://github.com/can1357/oh-my-pi>, release v19.3.0 (commit 828ffec). mu reimplements much of omp's
 behaviour in Rust and copies or adapts this material from it:
 
 - `crates/mu-agent/src/prompts/*.md`: compaction, summarisation and plan-mode prompts; `crates/mu-tools/src/prompts/*.md`: `ask` and `todo` prompts
 - parts of the tool descriptions in `crates/mu-tools/src/tools/`
 - `design/theme/omp-dark-tokyo-night.json`: an omp theme, kept as a design reference
 
-mu also depends on omp's Rust crates (`omp-edit`, `omp-shell`, `omp-diff`, `omp-xfs`),
+mu also depends on omp's Rust crates (`omp-edit`, `omp-shell`, `omp-diff`, `omp-xfs`, `omp-predict`),
 and its gateway plugin runs the `omp` CLI. Those are fetched, not vendored, and carry
 their own licenses.
 
