@@ -12,7 +12,7 @@ use mu_common::secret::Secret;
 
 /// The panel's screen as the picker draws it.
 pub(super) fn select_of(view: View) -> Select {
-    let View { title, context, hint, rows, want, back, preselect } = view;
+    let View { title, context, hint, rows, want, back, preselect, form: _ } = view;
     let mut sel = Select::new(&title, rows).context(&context).back_keys(back);
     if let Some(row) = preselect {
         sel = sel.preselect(row);
