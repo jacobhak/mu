@@ -138,7 +138,7 @@ The app reaches a remote agent as any attach client does: through a row from a `
 ## Not built yet
 
 - Release downloads of the app; a signed or notarised bundle; an icon.
-- **Ghost text** (the prediction after the cursor): the host call and the composer's state exist, but the app's text engine draws nothing after the cursor, so the owner has to decide how it looks.
+- Ghost text (the prediction after the cursor) is not in the app: its text engine draws nothing after the cursor, and the owner chose to leave it to the terminal.
 - Slash commands the app does not run (`/switch`, `/jobs` as a command, and the other built-ins outside the lists above) are not offered and say "not available in the desktop app" when typed. Skills and user commands are expanded by the host and run.
 - Selection inside a block (characters or words): the transcript selects whole blocks.
 - Palette rows are not clickable. The Linux menu button is not drawn until its menu is built.
@@ -147,5 +147,5 @@ The app reaches a remote agent as any attach client does: through a row from a `
 - A state passphrase is asked in the dock, not a panel; the take-over question is a request dialog rather than the dock.
 - Notifications: no action buttons, no job names, nothing for `locked`, no unread mark.
 - Gateway sign-ins are not listed in Settings' Accounts pane.
-- The window of a transcript is bounded by bytes (above); it does not yet follow the viewport's height, and the terminal's resume still asks for the whole conversation.
+- The window of a transcript is bounded by bytes (above), not by the viewport's height; the terminal's resume still asks for the whole conversation.
 - Parts have been checked by tests only and not run on a screen: the Settings window, notification delivery, the quit alert and the quit path, window close on both platforms, terminal tiles, selection and the context menu, pictures and Quick Look.

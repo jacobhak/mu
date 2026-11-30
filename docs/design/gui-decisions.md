@@ -150,6 +150,8 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **The TUI shares the host code, not the `mu host` process.** (S)
 - **A draft's directory and host are pop-up buttons in the tile's header** (the sketch's `Remediation: draft B`), which become the plain title and host once the session starts. After Send the prompt shows at once and "Starting an agent on <host>…" sits in the dock's place; a failed start puts the prompt back in the composer with Close and Try Again; an unreachable host shows in the dock's place with Cancel and Retry Now. (S)
 - **Copying a pointer selection is offered by the context menu** (Copy, Copy Block, Quote in Reply, Open Block in Tile) and Cmd+C; no copy button on blocks. Selected text takes the selected-text tint the transcript cursor uses. (S)
+- **The app has no ghost text.** The text engine draws nothing after the cursor, so the owner chose to leave the prediction out of the app rather than overlay or relocate it; the terminal keeps it. (S)
+- **The transcript window stays bounded by bytes,** as built (`WINDOW_CAP_BYTES`, with `BROWSING_FACTOR` while browsing back), instead of by 2 viewport heights each side; this replaces the viewport wording of the memory-limits decision above. (S)
 - **A split divider keeps its hairline under the pointer;** only the pointer changes to the resize pointer (NSSplitView's thin style). (S)
 
 ## Assumptions

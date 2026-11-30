@@ -279,14 +279,6 @@ impl ComposerView {
         cx.notify();
     }
 
-    /// The prediction after the cursor, from the host. It is shown and taken as the composer's own. Nothing asks the
-    /// host for one yet (Phase 7).
-    #[allow(dead_code)]
-    pub fn set_ghost(&mut self, ghost: Option<String>, cx: &mut Context<Self>) {
-        self.composer.ghost = ghost;
-        cx.notify();
-    }
-
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.edit(window, cx, |c, cmds, f| {
             c.set_text(text, f);
