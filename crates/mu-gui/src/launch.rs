@@ -58,7 +58,8 @@ fn run(mu: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
 
 /// Starts a new detached agent in `cwd` and returns its session id.
 pub fn start_agent(mu: &Path, cwd: &Path) -> Result<String, String> {
-    let out = run(mu, &["agent", "--detach"], Some(cwd))?;
+    let owner = format!("gui:{}", std::process::id());
+    let out = run(mu, &["agent", "--detach", "--owner", &owner], Some(cwd))?;
     #[derive(Deserialize)]
     struct Printed {
         id: String,
@@ -80,6 +81,9 @@ pub struct AgentRow {
     pub started: i64,
     #[serde(default)]
     pub title: Option<String>,
+    /// Who started the agent (`gui:<pid>` for this app), when it said.
+    #[serde(default)]
+    pub owner: Option<String>,
     /// The connection that controls the agent, if one is attached.
     #[serde(default)]
     pub client: Option<ClientInfo>,
@@ -109,21 +113,48 @@ pub fn stop_agent(mu: &Path, id: &str) -> Result<(), String> {
     run(mu, &["agent", "stop", id], None).map(drop)
 }
 
-/// Starts `mu agent stop` for the agent `id` and does not wait for it: the command signals the agent at once, then
-/// waits up to 15 s for it to go, which the app quitting has no use for. It runs on after the app is gone.
-pub fn stop_agent_detached(mu: &Path, id: &str) -> Result<(), String> {
+/// Starts `mu agent stop` for the agent `id` and returns without waiting: the command signals the agent at once, then
+/// waits up to 15 s for it to go, and exits 0 once it has. The caller decides how long to wait; a command left
+/// running carries on after the app is gone.
+pub fn stop_agent_spawned(mu: &Path, id: &str) -> Result<std::process::Child, String> {
     command(mu)
         .args(["agent", "stop", id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
-        .map(drop)
         .map_err(|e| format!("cannot run {}: {e}", mu.display()))
 }
 
 /// Cancels the turn the agent `id` runs (`mu agent cancel`); the agent stays.
 pub fn cancel_agent(mu: &Path, id: &str) -> Result<(), String> {
     run(mu, &["agent", "cancel", id], None).map(drop)
+}
+
+/// The agents some app instance started that died before it recorded them: owned `gui:<pid>` by a pid that no
+/// longer runs (and is not this app). The next start adopts them into `started.json`, so quitting stops them.
+pub fn orphans(rows: &[AgentRow], me: u32) -> Vec<String> {
+    rows.iter()
+        .filter(|r| {
+            let pid = r.owner.as_deref().and_then(|o| o.strip_prefix("gui:")).and_then(|p| p.parse::<u32>().ok());
+            pid.is_some_and(|pid| pid != me && !pid_alive(pid))
+        })
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    // SAFETY: signal 0 only checks that the pid exists; EPERM means it does, under another user.
+    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+/// Adopts the orphans among the listed agents into `started` and returns their ids. Blocks: run it off the UI thread.
+pub fn adopt_orphans(mu: &Path, started: &Path) -> Result<Vec<String>, String> {
+    let ids = orphans(&list_agents(mu)?, std::process::id());
+    for id in &ids {
+        Started::add(started, id).map_err(|e| format!("cannot record {id} in {}: {e}", started.display()))?;
+    }
+    Ok(ids)
 }
 
 /// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.
@@ -138,7 +169,8 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The agents this app started, so quitting stops them and no other: `<profile home>/gui/started.json`.
+/// The agents this app started, so quitting stops them and no other: `<profile home>/gui/started.json`. Every
+/// write holds `started.json.lock` and re-reads the file first, since another window may have written to it.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Started {
     #[serde(default)]
@@ -150,9 +182,29 @@ impl Started {
         mu_common::paths::profile_home().join("gui").join("started.json")
     }
 
-    /// The file's ids; none when it is missing or unreadable.
+    /// The file's ids; none when it is missing. A file that does not parse is read for whatever ids it holds.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        Self::parse(&text).0
+    }
+
+    /// The ids in `text`, and whether it was the file's own format. Text that is not (a torn or hand-edited file)
+    /// still gives every id-looking string in it: forgetting an agent leaks it.
+    fn parse(text: &str) -> (Self, bool) {
+        if text.trim().is_empty() {
+            return (Self::default(), true);
+        }
+        if let Ok(started) = serde_json::from_str::<Self>(text) {
+            return (started, true);
+        }
+        let mut ids: Vec<String> = Vec::new();
+        for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+            let id_like = token.len() >= 8 && token.chars().any(|c| c.is_ascii_digit());
+            if id_like && !ids.iter().any(|i| i == token) {
+                ids.push(token.to_string());
+            }
+        }
+        (Self { ids }, false)
     }
 
     pub fn ids(&self) -> &[String] {
@@ -163,27 +215,40 @@ impl Started {
         self.ids.iter().any(|i| i == id)
     }
 
-    fn save(&self, path: &Path) -> std::io::Result<()> {
+    /// Runs `change` on the file's ids under its lock and writes the result. A file that does not parse is copied
+    /// aside (`started.json.corrupt`) and rewritten from what could be read, never overwritten blind.
+    fn update(path: &Path, change: impl FnOnce(&mut Vec<String>)) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string(self).unwrap_or_default();
+        let lock = path.with_file_name("started.json.lock");
+        let _lock = mu_common::fs::FileLock::exclusive(&lock)?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let (mut now, ok) = Self::parse(&text);
+        if !ok {
+            std::fs::write(path.with_file_name("started.json.corrupt"), &text)?;
+        }
+        change(&mut now.ids);
+        let text = serde_json::to_string(&now).unwrap_or_default();
         mu_common::fs::write_atomic(path, text.as_bytes())
     }
 
-    /// Records `id` in the file at `path`, which is read again first: another window may have added to it.
+    /// Records `id` in the file at `path`.
     pub fn add(path: &Path, id: &str) -> std::io::Result<()> {
-        let mut now = Self::load(path);
-        if !now.contains(id) {
-            now.ids.push(id.to_string());
-        }
-        now.save(path)
+        Self::update(path, |ids| {
+            if !ids.iter().any(|i| i == id) {
+                ids.push(id.to_string());
+            }
+        })
     }
 
+    /// Forgets `id`, which must be gone by now: an id that is still listed leaks its agent.
     pub fn remove(path: &Path, id: &str) -> std::io::Result<()> {
-        let mut now = Self::load(path);
-        now.ids.retain(|i| i != id);
-        now.save(path)
+        Self::update(path, |ids| ids.retain(|i| i != id))
     }
 }
 
@@ -237,6 +302,7 @@ mod tests {
                 cwd: "/w".into(),
                 started: 5,
                 title: Some("t".into()),
+                owner: None,
                 client: Some(ClientInfo { host: "laptop".into(), since: 3, observer: false }),
                 clients: vec![
                     ClientInfo { host: "laptop".into(), since: 3, observer: false },
@@ -281,6 +347,57 @@ mod tests {
         assert!(!Started::load(&path).contains("a") && Started::load(&path).contains("b"));
         std::fs::write(&path, "not json").unwrap();
         assert!(Started::load(&path).ids().is_empty(), "an unreadable file is no ids");
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_keeps_its_ids_and_is_copied_aside() {
+        let dir = mu_testutil::tmp();
+        let path = dir.path().join("started.json");
+        std::fs::write(&path, "{\"ids\":[\"0192f3a1-aaaa\",\"0192f3a1-bbbb\"").unwrap();
+        assert_eq!(Started::load(&path).ids(), ["0192f3a1-aaaa", "0192f3a1-bbbb"]);
+        Started::add(&path, "0192f3a1-cccc").unwrap();
+        assert_eq!(Started::load(&path).ids(), ["0192f3a1-aaaa", "0192f3a1-bbbb", "0192f3a1-cccc"]);
+        let aside = std::fs::read_to_string(dir.path().join("started.json.corrupt")).unwrap();
+        assert!(aside.contains("0192f3a1-bbbb"), "the original is kept: {aside}");
+        assert!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn an_agent_owned_by_a_dead_app_is_an_orphan_and_one_owned_by_a_live_one_is_not() {
+        let dead = {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            child.wait().unwrap();
+            child.id()
+        };
+        let owned = |id: &str, owner: Option<String>| {
+            let json = serde_json::json!({"id": id, "owner": owner});
+            serde_json::from_value::<AgentRow>(json).unwrap()
+        };
+        let me = std::process::id();
+        let rows = [
+            owned("dead", Some(format!("gui:{dead}"))),
+            owned("alive", Some(format!("gui:{me}"))),
+            owned("none", None),
+            owned("shell", Some("cli:1".into())),
+        ];
+        assert_eq!(orphans(&rows, me + 1), ["dead"]);
+        assert_eq!(orphans(&rows, me), ["dead"], "this app's own agents are never orphans");
+    }
+
+    #[test]
+    fn concurrent_adds_all_stay() {
+        let dir = mu_testutil::tmp();
+        let path = dir.path().join("gui").join("started.json");
+        let threads: Vec<_> = (0..16)
+            .map(|n| {
+                let path = path.clone();
+                std::thread::spawn(move || Started::add(&path, &format!("agent-{n:04}")).unwrap())
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(Started::load(&path).ids().len(), 16);
     }
 
     #[test]

@@ -4,6 +4,20 @@
 use crate::launch::{self, AgentRow, Started};
 use gpui::{App, PromptButton, PromptLevel, Window};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// How long a quit waits for the agents to stop.
+pub const STOP_WAIT: Duration = Duration::from_secs(2);
+
+/// The alert when `mu agent list` failed: no agent is stopped, and nothing is forgotten.
+pub fn ask_unlisted(window: &mut Window, cx: &mut App, why: &str) -> gpui::Task<bool> {
+    let answers = [PromptButton::ok("Quit Anyway"), PromptButton::cancel("Cancel")];
+    let detail = format!(
+        "The app could not list the agents, so it cannot tell which are running. None is stopped and none is forgotten: {why}"
+    );
+    let answer = window.prompt(PromptLevel::Warning, "Quit without stopping agents?", Some(&detail), &answers, cx);
+    cx.spawn(async move |_| matches!(answer.await, Ok(0)))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -52,20 +66,48 @@ pub fn ask(window: &mut Window, cx: &mut App, busy: usize) -> gpui::Task<Choice>
     })
 }
 
-/// Starts the stop of each agent and forgets it; the quit does not wait for the agents to go (`mu agent stop` waits
-/// up to 15 s for one that will not, and reports it on its own stderr). A failure to start one is returned, and the
-/// rest are still tried: the app is quitting and has nowhere to show it, so the caller prints them.
-pub fn stop_all(mu: &Path, started: &Path, ids: &[String]) -> Vec<String> {
+/// Starts the stop of every agent at once and waits up to `wait` for them to go. An agent leaves `started.json` only
+/// once its `mu agent stop` has exited 0, which it does when the agent is gone; one that did not stop in time stays
+/// listed, so the next start retries it (`mu agent stop` itself runs on, up to 15 s). Failures are returned, and the
+/// rest are still tried: the app is quitting and has nowhere to show them, so the caller prints them.
+pub fn stop_all(mu: &Path, started: &Path, ids: &[String], wait: Duration) -> Vec<String> {
     let mut failed = Vec::new();
+    let mut running = Vec::new();
     for id in ids {
-        match launch::stop_agent_detached(mu, id) {
-            Ok(()) => {
+        match launch::stop_agent_spawned(mu, id) {
+            Ok(child) => running.push((id, child)),
+            Err(e) => failed.push(format!("{id}: {e}")),
+        }
+    }
+    let deadline = Instant::now() + wait;
+    while !running.is_empty() {
+        running.retain_mut(|(id, child)| match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) if status.success() => {
                 if let Err(e) = Started::remove(started, id) {
                     failed.push(format!("{id}: cannot update {}: {e}", started.display()));
                 }
+                false
             }
-            Err(e) => failed.push(format!("{id}: {e}")),
+            Ok(Some(status)) => {
+                failed.push(format!("{id}: `mu agent stop` failed: {status}"));
+                false
+            }
+            Err(e) => {
+                failed.push(format!("{id}: {e}"));
+                false
+            }
+        });
+        if running.is_empty() || Instant::now() >= deadline {
+            break;
         }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for (id, _) in running {
+        failed.push(format!(
+            "{id}: still running after {} ms; it stays listed and the next start stops it",
+            wait.as_millis()
+        ));
     }
     failed
 }
@@ -80,6 +122,7 @@ mod tests {
             cwd: String::new(),
             started: 0,
             title: None,
+            owner: None,
             client: None,
             clients: Vec::new(),
             running,
@@ -116,37 +159,31 @@ mod tests {
         let dir = mu_testutil::tmp();
         let file = dir.path().join("started.json");
         Started::add(&file, "a").unwrap();
-        let failed = stop_all(&dir.path().join("no-such-mu"), &file, &["a".into()]);
+        let failed = stop_all(&dir.path().join("no-such-mu"), &file, &["a".into()], Duration::from_millis(200));
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(failed[0].starts_with("a: cannot run "), "{failed:?}");
         assert!(Started::load(&file).contains("a"), "still listed, so the next quit tries again");
     }
 
-    /// `mu agent stop` waits up to 15 s for an agent that will not go: the quit starts each stop and goes on. The
-    /// fake `mu` reports on a pipe of its own id and then holds on another, so each is known to run while `stop_all`
-    /// is already back, and no clock is involved.
+    /// An agent leaves `started.json` once its stop has succeeded, and an agent that ignores the stop stays listed
+    /// (and is reported) when the wait is over. The fake `mu` stops `a` at once and holds `b` on a pipe.
     #[test]
-    fn the_stops_are_started_and_not_waited_for() {
+    fn an_agent_is_forgotten_once_gone_and_one_that_ignores_the_stop_stays_listed() {
         use std::os::unix::fs::PermissionsExt;
         let dir = mu_testutil::tmp();
         let (mu, d) = (dir.path().join("mu"), dir.path().display());
-        let script = format!("#!/bin/sh\necho up > '{d}/up-'\"$3\"\nread _ < '{d}/held-'\"$3\"\nexit 0\n");
+        let script = format!("#!/bin/sh\n[ \"$3\" = b ] && read _ < '{d}/held-b'\nexit 0\n");
         std::fs::write(&mu, script).unwrap();
         std::fs::set_permissions(&mu, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for pipe in ["up-a", "up-b", "held-a", "held-b"] {
-            assert!(std::process::Command::new("mkfifo").arg(dir.path().join(pipe)).status().unwrap().success());
-        }
+        assert!(std::process::Command::new("mkfifo").arg(dir.path().join("held-b")).status().unwrap().success());
         let file = dir.path().join("started.json");
         for id in ["a", "b"] {
             Started::add(&file, id).unwrap();
         }
-        let failed = stop_all(&mu, &file, &["a".into(), "b".into()]);
-        assert!(failed.is_empty(), "{failed:?}");
-        assert!(Started::load(&file).ids().is_empty(), "both forgotten");
-        // Each stop is running, held on its `held` pipe: reading its `up` returns once it has said so.
-        for id in ["a", "b"] {
-            assert_eq!(std::fs::read_to_string(dir.path().join(format!("up-{id}"))).unwrap(), "up\n");
-            std::fs::write(dir.path().join(format!("held-{id}")), "go\n").unwrap();
-        }
+        let failed = stop_all(&mu, &file, &["a".into(), "b".into()], Duration::from_millis(300));
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].starts_with("b: still running"), "{failed:?}");
+        assert_eq!(Started::load(&file).ids(), ["b"], "a is gone, b stays for the next start");
+        std::fs::write(dir.path().join("held-b"), "go\n").unwrap();
     }
 }

@@ -49,9 +49,12 @@ fn dispatch() -> Result<i32> {
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Stop { id }), .. }) => cli::agents::stop(&id),
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Cancel { id }), .. }) => cli::agents::cancel(&id),
         Some(Sub::Agent { detach: true, .. }) => run::detach::run(),
-        Some(Sub::Agent { model, thinking, resume, continue_latest, detached, .. }) => {
+        Some(Sub::Agent { model, thinking, resume, continue_latest, detached, owner, .. }) => {
             if detached {
                 run::mark_detached();
+            }
+            if let Some(owner) = owner {
+                mu_session::session::owner::set_run_owner(&owner);
             }
             cli.model = model.or(cli.model.take());
             cli.thinking = thinking.or(cli.thinking.take());

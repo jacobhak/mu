@@ -620,6 +620,7 @@ mod tests {
             cwd: "/w/mu".into(),
             started,
             title: Some(title.into()),
+            owner: None,
             client: None,
             clients: Vec::new(),
             running: false,

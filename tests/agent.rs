@@ -681,6 +681,25 @@ fn an_agent_started_with_sigterm_blocked_stops_within_a_second() {
     assert!(unsafe { libc::kill(pid.0, 0) } != 0, "the agent is gone");
 }
 
+/// A client that dies between starting an agent and recording it finds the agent again by its owner name.
+#[test]
+fn a_detached_agent_lists_who_started_it() {
+    let (home, cwd) = fixture();
+    let o = mu(&home, &cwd)
+        .args(["agent", "--detach", "--owner", "gui:4242", "--model", MODEL, "--permissions", "yolo"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let id = serde_json::from_slice::<Value>(&o.stdout).unwrap()["id"].as_str().unwrap().to_string();
+    let _agent = pid_of(&home, &id);
+    let rows = agent_list(&home, &cwd);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["owner"], "gui:4242");
+    let o = mu(&home, &cwd).args(["agent", "stop", &id]).output().unwrap();
+    assert!(o.status.success());
+}
+
 #[test]
 fn an_agent_is_cancelled_and_stopped_by_id_prefix() {
     let (home, cwd) = fixture();

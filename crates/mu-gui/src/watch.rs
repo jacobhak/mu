@@ -306,6 +306,7 @@ mod tests {
             cwd: "/home/me/code/mu".into(),
             started: 1_000,
             title: title.map(String::from),
+            owner: None,
             client: None,
             clients: Vec::new(),
             running,

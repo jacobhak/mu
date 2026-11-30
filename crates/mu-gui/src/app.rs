@@ -18,6 +18,7 @@ use mu_front::block::Fold;
 use mu_front::keymap::Keymap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 /// Starts the app: the keys and menus, the window with its first tab (one session tile, attached to a new agent),
 /// and the start-up warnings.
@@ -86,7 +87,22 @@ pub fn start(cx: &mut App) {
     if !warnings.is_empty() {
         alert(handle, &warnings, cx);
     }
+    adopt_orphans(cx);
     cx.activate(true);
+}
+
+/// The agents an earlier app instance started and died before recording are adopted, so quitting stops them.
+fn adopt_orphans(cx: &mut App) {
+    let (mu, path) = (launch::mu_binary(), Started::path());
+    cx.background_executor()
+        .spawn(async move {
+            match launch::adopt_orphans(&mu, &path) {
+                Ok(ids) if !ids.is_empty() => eprintln!("mu: adopted {} agent(s) of an earlier run", ids.len()),
+                Ok(_) => {}
+                Err(why) => eprintln!("mu: cannot look for agents of an earlier run: {why}"),
+            }
+        })
+        .detach();
 }
 
 /// The window actions the app takes itself, whatever view has the focus: Quit (a menu item, Cmd+Q, Ctrl+X Ctrl+C)
@@ -142,32 +158,43 @@ fn may_close(_: &mut Window, cx: &mut App) -> bool {
 /// request waiting). Agents the app did not start are left alone. `mu agent list` is read in the background first;
 /// when it cannot be read, no agent is stopped.
 pub fn request_quit(cx: &mut App) {
-    quit_with(cx, launch::mu_binary(), Started::path(), Rc::new(|cx| cx.quit()));
+    quit_with(cx, launch::mu_binary(), Started::path(), quit::STOP_WAIT, Rc::new(|cx| cx.quit()));
 }
 
 /// What ends the app once the agents are dealt with.
 type Done = Rc<dyn Fn(&mut App)>;
 
-fn quit_with(cx: &mut App, mu: PathBuf, path: PathBuf, done: Done) {
+fn quit_with(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, done: Done) {
     let listed = cx.background_executor().spawn({
         let mu = mu.clone();
         async move { launch::list_agents(&mu) }
     });
+    cx.spawn(async move |cx| match listed.await {
+        Ok(live) => cx.update(|cx| decide_quit(cx, mu, path, wait, &live, done)),
+        Err(why) => cx.update(|cx| quit_unlisted(cx, &why, done)),
+    })
+    .detach();
+}
+
+/// `mu agent list` failed: nothing is stopped or forgotten, and the alert says so.
+fn quit_unlisted(cx: &mut App, why: &str, done: Done) {
+    let Some(first) = cx.windows().into_iter().find_map(|any| any.downcast::<Root>()) else {
+        return done(cx);
+    };
+    let Ok(asked) = first.update(cx, |_, w, cx| quit::ask_unlisted(w, cx, why)) else { return };
     cx.spawn(async move |cx| {
-        let live: Vec<AgentRow> = listed.await.unwrap_or_else(|why| {
-            eprintln!("mu: cannot list the agents, so none is stopped: {why}");
-            Vec::new()
-        });
-        cx.update(|cx| decide_quit(cx, mu, path, &live, done))
+        if asked.await {
+            cx.update(|cx| done(cx));
+        }
     })
     .detach();
 }
 
 /// The quit once the agents are known: at once when none is busy, else after the alert.
-fn decide_quit(cx: &mut App, mu: PathBuf, path: PathBuf, live: &[AgentRow], done: Done) {
+fn decide_quit(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, live: &[AgentRow], done: Done) {
     let plan = quit::plan(&Started::load(&path), live);
     if plan.busy == 0 {
-        return stop_and_quit(cx, mu, path, plan, done);
+        return stop_and_quit(cx, mu, path, wait, plan, done);
     }
     let Some(first) = cx.windows().into_iter().find_map(|any| any.downcast::<Root>()) else {
         return done(cx);
@@ -178,20 +205,21 @@ fn decide_quit(cx: &mut App, mu: PathBuf, path: PathBuf, live: &[AgentRow], done
         cx.update(|cx| match choice {
             Choice::Cancel => {}
             Choice::LeaveRunning => done(cx),
-            Choice::StopAndQuit => stop_and_quit(cx, mu, path, plan, done),
+            Choice::StopAndQuit => stop_and_quit(cx, mu, path, wait, plan, done),
         })
     })
     .detach();
 }
 
-/// Stops the agents in the background, prints what did not stop, and quits.
-fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, plan: quit::Plan, done: Done) {
+/// Stops the agents in the background, waiting up to `wait` for them, prints what did not stop, and quits. Only an
+/// agent that is gone leaves `started.json`.
+fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, plan: quit::Plan, done: Done) {
     let quit::Plan { stop, forget, .. } = plan;
     let stopping = cx.background_executor().spawn(async move {
         for id in &forget {
             let _ = Started::remove(&path, id);
         }
-        quit::stop_all(&mu, &path, &stop)
+        quit::stop_all(&mu, &path, &stop, wait)
     });
     cx.spawn(async move |cx| {
         for failure in stopping.await {

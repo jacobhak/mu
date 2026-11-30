@@ -179,15 +179,25 @@ impl RunKind {
 struct RunInfo {
     kind: Option<RunKind>,
     agent: Option<String>,
+    owner: Option<String>,
 }
 
-static RUN_INFO: std::sync::Mutex<RunInfo> = std::sync::Mutex::new(RunInfo { kind: None, agent: None });
+static RUN_INFO: std::sync::Mutex<RunInfo> = std::sync::Mutex::new(RunInfo { kind: None, agent: None, owner: None });
+
+/// Names who started this process (`gui:<pid>`), for its owner records. A client that dies before it records the
+/// agent it started finds it again by this name. Call it before any session is created.
+pub fn set_run_owner(owner: &str) {
+    if let Ok(mut i) = RUN_INFO.lock() {
+        i.owner = Some(owner.to_string());
+    }
+}
 
 /// What this process is, for its owner records, and the custom agent it runs as. Call it before
 /// any session is created.
 pub fn set_run_info(kind: RunKind, agent: Option<&str>) {
     if let Ok(mut i) = RUN_INFO.lock() {
-        *i = RunInfo { kind: Some(kind), agent: agent.map(String::from) };
+        let owner = i.owner.take();
+        *i = RunInfo { kind: Some(kind), agent: agent.map(String::from), owner };
     }
 }
 
@@ -213,6 +223,7 @@ pub(super) struct LiveRecord {
     session: PathBuf,
     kind: Option<String>,
     agent: Option<String>,
+    owner: Option<String>,
     cwd: Option<PathBuf>,
     parent: Option<PathBuf>,
     abort: bool,
@@ -254,6 +265,7 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
         session: PathBuf::from(v["session"].as_str()?),
         kind: text("kind"),
         agent: text("agent"),
+        owner: text("owner"),
         cwd: text("cwd").map(PathBuf::from),
         parent: text("parent").map(PathBuf::from),
         abort: v["abort"].as_bool().unwrap_or(false),
@@ -263,6 +275,11 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
         clients: serde_json::from_value(v["clients"].clone()).unwrap_or_default(),
         running: v["running"].as_bool().unwrap_or(false),
     })
+}
+
+/// Who started the live session `session`, as `set_run_owner` named it.
+pub fn record_owner(session: &Path) -> Option<String> {
+    live_record(session)?.owner
 }
 
 /// The owner record of `session`, trusted only while it names this very file.
@@ -393,6 +410,7 @@ pub(super) struct OwnerRecord {
 struct Extra {
     kind: Option<RunKind>,
     agent: Option<String>,
+    owner: Option<String>,
     cwd: Option<PathBuf>,
     parent: Option<PathBuf>,
     abort: bool,
@@ -406,6 +424,7 @@ impl OwnerRecord {
         let extra = Extra {
             kind: info.kind,
             agent: info.agent,
+            owner: info.owner,
             cwd: cwd.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()),
             parent: parent.map(Path::to_path_buf),
             abort: ABORT.load(std::sync::atomic::Ordering::SeqCst),
@@ -453,6 +472,9 @@ impl OwnerRecord {
             }
             if let Some(a) = &extra.agent {
                 rec["agent"] = json!(a);
+            }
+            if let Some(o) = &extra.owner {
+                rec["owner"] = json!(o);
             }
             if let Some(c) = &extra.cwd {
                 rec["cwd"] = json!(c.to_string_lossy());

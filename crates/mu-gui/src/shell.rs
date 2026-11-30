@@ -406,7 +406,17 @@ impl Shell {
         }
         let link = launch::link_to(mu, &id);
         let role = if started { Role::Control } else { Role::Observe };
-        self.attach_link(key, Some(id), link, role, window, cx);
+        if !self.attach_link(key, Some(id.clone()), link, role, window, cx) && started {
+            // No tile will ever show this agent: it is stopped and forgotten, not left running.
+            let mu = mu.to_path_buf();
+            cx.background_executor()
+                .spawn(async move {
+                    if launch::stop_agent(&mu, &id).is_ok() {
+                        let _ = Started::remove(&Started::path(), &id);
+                    }
+                })
+                .detach();
+        }
     }
 
     /// Starts the session's thread on `link`, in `role`. `id` is the agent's id, when the link names one.
@@ -418,7 +428,7 @@ impl Shell {
         role: Role,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match Session::start_as(link, role) {
             Ok(session) => {
                 if let Some(view) = self.sessions.get(&key).cloned() {
@@ -429,8 +439,12 @@ impl Shell {
                         v.attach(session, window, cx);
                     });
                 }
+                true
             }
-            Err(e) => self.failed(key, format!("cannot start the session's thread: {e}"), window, cx),
+            Err(e) => {
+                self.failed(key, format!("cannot start the session's thread: {e}"), window, cx);
+                false
+            }
         }
     }
 

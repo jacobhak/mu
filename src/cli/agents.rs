@@ -20,6 +20,7 @@ fn agents() -> Vec<Value> {
                 "cwd": s.cwd.map(|c| c.to_string_lossy().into_owned()).unwrap_or_default(),
                 "started": started,
                 "title": title,
+                "owner": owner::record_owner(&s.path),
                 "client": s.client,
                 "clients": s.clients,
                 "running": s.running,

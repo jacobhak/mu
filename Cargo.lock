@@ -6697,6 +6697,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "jiff 0.2.38",
+ "libc",
  "mu-base",
  "mu-common",
  "mu-front",

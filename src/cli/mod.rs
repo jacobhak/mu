@@ -154,6 +154,10 @@ pub enum Sub {
         /// What `--detach` starts: an agent that ignores SIGHUP and has its output in a log.
         #[arg(long, hide = true)]
         detached: bool,
+        /// Who started this agent, for its owner record (`gui:<pid>`): a client that died before it
+        /// recorded the agent finds it again by this name.
+        #[arg(long)]
+        owner: Option<String>,
         #[command(subcommand)]
         cmd: Option<AgentCmd>,
     },
