@@ -140,6 +140,18 @@ Source tags: **S** = said or chose in the session of 2026-11-28. **E** = from ea
 - **Esc is named by what it does:** "Close" where nothing would change, "Cancel" where a choice or an edit is dropped, "Back" for a step inside a flow, "Not now" for offers. (S)
 - **Risky rows are preselected as the TUI preselects them** (MCP Remove…, the project servers' Trust). (S)
 
+### Sessions, hosts and memory (2026-11-30)
+- **A new tile creates no session until the first message.** Opening a tile must not spawn an agent; "the session settings can be known, but the session itself shouldn't be created until the first message." Starting it is asynchronous, never on the UI thread. (S)
+- **A host process answers host calls for tiles without a session** (`mu host --stdio`, one per host), chosen over local-only drafts and an agent with a deferred session file. (S)
+- **Agents no tile shows are followed by slim observers,** one connection each, with no history replay and no transcript, chosen over polling the owner record. (S)
+- **The app never keeps entire transcripts in memory:** "that breaks a core promise of mu". (S)
+- **Builds for the remediation plan run locally.** (S)
+- **Memory limits are fixed values, not settings,** at the defaults proposed: per tile, the visible blocks plus 2 screens above and below and the turn in progress, capped at 1 MB of raw text; attach sends the current and previous turn plus up to 256 KB; an observer lives while its agent runs or waits, plus 60 s. (S)
+- **The TUI shares the host code, not the `mu host` process.** (S)
+- **A draft's directory and host are pop-up buttons in the tile's header** (the sketch's `Remediation: draft B`), which become the plain title and host once the session starts. After Send the prompt shows at once and "Starting an agent on <host>…" sits in the dock's place; a failed start puts the prompt back in the composer with Close and Try Again; an unreachable host shows in the dock's place with Cancel and Retry Now. (S)
+- **Copying a pointer selection is offered by the context menu** (Copy, Copy Block, Quote in Reply, Open Block in Tile) and Cmd+C; no copy button on blocks. Selected text takes the selected-text tint the transcript cursor uses. (S)
+- **A split divider keeps its hairline under the pointer;** only the pointer changes to the resize pointer (NSSplitView's thin style). (S)
+
 ## Assumptions
 
 Owner decisions of 2026-11-28 for the implementation plan:
