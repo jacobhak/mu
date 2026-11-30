@@ -34,6 +34,8 @@ pub enum LoginTarget {
     Gateway(Option<String>),
     /// Local Claude Code CLI runtime readiness check.
     ClaudeCode,
+    /// Local Antigravity CLI ACP runtime readiness check.
+    Antigravity,
 }
 
 /// What the user does next in the API-key picker.

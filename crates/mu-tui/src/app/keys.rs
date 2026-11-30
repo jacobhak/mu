@@ -367,6 +367,9 @@ impl App {
         if provider == mu_base::models::CLAUDE_CODE_PROVIDER {
             return self.claude_code_login();
         }
+        if provider == mu_base::models::ANTIGRAVITY_PROVIDER {
+            return self.antigravity_login();
+        }
         if provider == "custom" {
             return self.start_custom_wizard();
         }
@@ -430,6 +433,36 @@ impl App {
                 app.error(&format!("Claude Code probe failed{where_}: {message}"));
             }
             Err(e) => app.error(&e),
+        });
+    }
+
+    /// `/login antigravity` or the `Antigravity` row: probes ACP readiness on the agent host.
+    pub(super) fn antigravity_login(&mut self) {
+        self.notice("Checking Antigravity ACP readiness…");
+        self.host_call(host::models::ANTIGRAVITY_PROBE, &(), move |app, r: Result<mu_antigravity::Readiness, String>| {
+            match r {
+                Ok(mu_antigravity::Readiness::Ready { path, version, tier, models }) => {
+                    let tier_note = tier.map(|t| format!(" · {}", t.name)).unwrap_or_default();
+                    app.notice(&format!(
+                        "Antigravity ready ({version} at {}{tier_note}, {} models). Pick an `antigravity/…` model in /switch.",
+                        path.display(),
+                        models.len()
+                    ));
+                }
+                Ok(mu_antigravity::Readiness::NotInstalled { command }) => {
+                    app.error(&format!(
+                        "Antigravity CLI `{command}` not found. Install Antigravity or set `[antigravity] command` in config.toml."
+                    ));
+                }
+                Ok(mu_antigravity::Readiness::NotAuthenticated { path, version, detail }) => {
+                    app.error(&format!("Antigravity {version} at {}: {detail}", path.display()));
+                }
+                Ok(mu_antigravity::Readiness::Error { path, message }) => {
+                    let where_ = path.map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                    app.error(&format!("Antigravity probe failed{where_}: {message}"));
+                }
+                Err(e) => app.error(&e),
+            }
         });
     }
 
@@ -578,6 +611,8 @@ impl App {
             }
             let claude_row = Item { label: "Claude Code".into(), detail: "local Claude Code CLI runtime".into() };
             rows.push((claude_row, LoginTarget::ClaudeCode));
+            let antigravity_row = Item { label: "Antigravity".into(), detail: "local Antigravity ACP runtime".into() };
+            rows.push((antigravity_row, LoginTarget::Antigravity));
             let add =
                 Item { label: "+ Add a custom endpoint…".into(), detail: "guided: address, key, models".into() };
             rows.push((add, LoginTarget::CustomProvider(None)));

@@ -287,6 +287,12 @@ impl Providers {
                 m.id
             )));
         }
+        if m.is_antigravity() {
+            return Err(ProviderError::Fatal(format!(
+                "model `{}` uses the Antigravity ACP runtime and cannot be sent through the HTTP provider client",
+                m.id
+            )));
+        }
         if m.native {
             let Some(def) = native_def(&m.provider) else { return self.custom_route(m).await };
             if def.kind == Credential::ChatgptPlan {

@@ -226,6 +226,9 @@ pub struct AnthropicQuirks {
 /// Provider prefix reserved for the Claude Code CLI runtime (`claude-code/<alias-or-id>`).
 pub const CLAUDE_CODE_PROVIDER: &str = "claude-code";
 
+/// Provider prefix reserved for the Antigravity ACP runtime (`antigravity/<model>`).
+pub const ANTIGRAVITY_PROVIDER: &str = "antigravity";
+
 /// Which execution runtime drives a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -235,6 +238,8 @@ pub enum RuntimeKind {
     Provider,
     /// Local Claude Code CLI subprocess (`claude -p` stream-json + in-process SDK MCP).
     ClaudeCode,
+    /// Local Antigravity CLI ACP subprocess (`antigravity acp` + in-process loopback HTTP MCP).
+    Antigravity,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -272,6 +277,14 @@ impl ModelSpec {
         self.runtime == RuntimeKind::ClaudeCode
     }
 
+    pub fn is_antigravity(&self) -> bool {
+        self.runtime == RuntimeKind::Antigravity
+    }
+
+    pub fn is_external_runtime(&self) -> bool {
+        self.runtime != RuntimeKind::Provider
+    }
+
     /// A model driven by the local Claude Code CLI (`claude-code/<alias-or-id>`).
     pub fn claude_code(wire_id: &str) -> Self {
         Self {
@@ -284,6 +297,27 @@ impl ModelSpec {
             runtime: RuntimeKind::ClaudeCode,
             wire_id: wire_id.into(),
             thinking: ThinkingSpec::default(),
+            images: true,
+            compat: None,
+            anthropic: AnthropicQuirks::default(),
+        }
+    }
+
+    /// A model driven by the local Antigravity CLI over ACP (`antigravity/<model>`).
+    pub fn antigravity(wire_id: &str) -> Self {
+        Self {
+            id: format!("{ANTIGRAVITY_PROVIDER}/{wire_id}"),
+            provider: ANTIGRAVITY_PROVIDER.into(),
+            context_window: DEFAULT_WINDOW,
+            max_output: DEFAULT_MAX_OUT,
+            api: Api::AnthropicMessages,
+            native: false,
+            runtime: RuntimeKind::Antigravity,
+            wire_id: wire_id.into(),
+            thinking: ThinkingSpec {
+                mode: ThinkingMode::Effort,
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            },
             images: true,
             compat: None,
             anthropic: AnthropicQuirks::default(),
@@ -405,6 +439,15 @@ pub fn resolve(
             bail!("claude-code model selector cannot be empty");
         }
         let mut spec = ModelSpec::claude_code(model);
+        spec.context_window = lim.and_then(|l| l.context_window).unwrap_or(DEFAULT_WINDOW);
+        spec.max_output = lim.and_then(|l| l.max_tokens).unwrap_or(DEFAULT_MAX_OUT);
+        return Ok((spec, level));
+    }
+    if provider == ANTIGRAVITY_PROVIDER {
+        if model.is_empty() {
+            bail!("antigravity model selector cannot be empty");
+        }
+        let mut spec = ModelSpec::antigravity(model);
         spec.context_window = lim.and_then(|l| l.context_window).unwrap_or(DEFAULT_WINDOW);
         spec.max_output = lim.and_then(|l| l.max_tokens).unwrap_or(DEFAULT_MAX_OUT);
         return Ok((spec, level));

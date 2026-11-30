@@ -22,6 +22,7 @@ pub const PLAN_TIERS: &str = "plan_tiers";
 pub const REFRESH_SOURCES: &str = "refresh_sources";
 pub const REFRESH_SOURCE: &str = "refresh_source";
 pub const CLAUDE_PROBE: &str = "claude_probe";
+pub const ANTIGRAVITY_PROBE: &str = "antigravity_probe";
 pub const EDIT_ROLE: &str = "edit_role";
 pub const EDIT_CUSTOM_ROLE: &str = "edit_custom_role";
 pub const EDIT_FAILOVER: &str = "edit_failover";
@@ -166,6 +167,7 @@ pub(super) fn register(r: &mut Registry) {
     r.add(REFRESH_SOURCES, refresh_sources);
     r.add(REFRESH_SOURCE, refresh_source);
     r.add(CLAUDE_PROBE, claude_probe);
+    r.add(ANTIGRAVITY_PROBE, antigravity_probe);
     r.add(EDIT_ROLE, edit_role);
     r.add(EDIT_CUSTOM_ROLE, edit_custom_role);
     r.add(EDIT_FAILOVER, edit_failover);
@@ -209,6 +211,34 @@ fn store_claude_models(key: ClaudeCacheKey, models: Vec<mu_claude::ModelInfo>) {
     }
 }
 
+type AntigravityCacheKey = (Option<String>, Option<PathBuf>, Option<String>);
+type AntigravityCache = OnceLock<Mutex<Option<(AntigravityCacheKey, Vec<mu_antigravity::ModelInfo>)>>>;
+
+static ANTIGRAVITY_MODELS_CACHE: AntigravityCache = OnceLock::new();
+
+fn antigravity_cache_key(cfg: &Configs) -> AntigravityCacheKey {
+    (cfg.mu.antigravity.command.clone(), cfg.mu.antigravity.gemini_dir.clone(), cfg.mu.antigravity.app_data_dir.clone())
+}
+
+fn cached_antigravity_models(cfg: &Configs) -> Vec<mu_antigravity::ModelInfo> {
+    if !cfg.mu.antigravity.enabled {
+        return Vec::new();
+    }
+    let key = antigravity_cache_key(cfg);
+    ANTIGRAVITY_MODELS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+        .unwrap_or_default()
+}
+
+fn store_antigravity_models(key: AntigravityCacheKey, models: Vec<mu_antigravity::ModelInfo>) {
+    if let Ok(mut g) = ANTIGRAVITY_MODELS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some((key, models));
+    }
+}
+
 /// `()`: the roles and every model the pickers list, from what is cached now (never the network).
 fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
@@ -231,6 +261,12 @@ fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                     id,
                     kind: ModelKind::Runtime { runtime: "Claude Code".into(), detail: m.display_name },
                 });
+            }
+        }
+        for m in cached_antigravity_models(&providers.cfg) {
+            let id = format!("{}/{}", mu_base::models::ANTIGRAVITY_PROVIDER, m.id);
+            if !listed(&rows, &id) {
+                rows.push(ModelRow { id, kind: ModelKind::Runtime { runtime: "Antigravity".into(), detail: m.name } });
             }
         }
         for g in providers.cached_models() {
@@ -287,6 +323,9 @@ fn refresh_sources(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         if l.providers.cfg.mu.claude.enabled {
             out.push(mu_base::models::CLAUDE_CODE_PROVIDER.to_string());
         }
+        if l.providers.cfg.mu.antigravity.enabled {
+            out.push(mu_base::models::ANTIGRAVITY_PROVIDER.to_string());
+        }
         if let Ok(custom) = l.providers.custom_registry().snapshot() {
             out.extend(custom.into_iter().filter(|(_, c)| c.discover).map(|(id, _)| format!("custom:{id}")));
         }
@@ -316,6 +355,26 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 .await;
                 if let mu_claude::Readiness::Ready { models, .. } = res {
                     store_claude_models(key, models);
+                }
+                return Ok(None);
+            }
+            if source == mu_base::models::ANTIGRAVITY_PROVIDER {
+                let cfg = &providers.cfg;
+                if !cfg.mu.antigravity.enabled {
+                    return Ok(None);
+                }
+                let key = antigravity_cache_key(cfg);
+                let base_dir = mu_common::paths::Home::from_env().profile_home();
+                let res = mu_antigravity::probe_readiness(
+                    cfg.mu.antigravity.command.as_deref(),
+                    &base_dir,
+                    cfg.mu.antigravity.gemini_dir.as_deref(),
+                    cfg.mu.antigravity.app_data_dir.as_deref(),
+                    true,
+                )
+                .await;
+                if let mu_antigravity::Readiness::Ready { models, .. } = res {
+                    store_antigravity_models(key, models);
                 }
                 return Ok(None);
             }
@@ -359,6 +418,35 @@ fn claude_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             .await;
             if let mu_claude::Readiness::Ready { models, .. } = &res {
                 store_claude_models(key, models.clone());
+            }
+            Ok(res)
+        }
+    })
+}
+
+/// `()`: probe Antigravity ACP readiness on the agent host (and refresh cached models when ready).
+fn antigravity_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    pending(args, |(): ()| {
+        let cfg = l.providers.cfg.clone();
+        async move {
+            if !cfg.mu.antigravity.enabled {
+                return Ok(mu_antigravity::Readiness::Error {
+                    path: None,
+                    message: "Antigravity runtime is disabled (`[antigravity] enabled = false` in config.toml)".into(),
+                });
+            }
+            let key = antigravity_cache_key(&cfg);
+            let base_dir = mu_common::paths::Home::from_env().profile_home();
+            let res = mu_antigravity::probe_readiness(
+                cfg.mu.antigravity.command.as_deref(),
+                &base_dir,
+                cfg.mu.antigravity.gemini_dir.as_deref(),
+                cfg.mu.antigravity.app_data_dir.as_deref(),
+                true,
+            )
+            .await;
+            if let mu_antigravity::Readiness::Ready { models, .. } = &res {
+                store_antigravity_models(key, models.clone());
             }
             Ok(res)
         }

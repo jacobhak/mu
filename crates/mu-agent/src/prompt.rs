@@ -304,6 +304,86 @@ When the `task` tool is available, SHOULD use it instead of doing everything inl
     s
 }
 
+/// System prompt addendum injected via `_meta.antigravity.systemPrompt.append` (1.0x quota).
+///
+/// Instructs Antigravity to use `mu`'s `mcp_mu_*` tools (Option B) and appends `mu`'s project
+/// context, rules, skills, active mode, plugin context, and workstation metadata.
+pub fn system_prompt_antigravity(i: &PromptInput<'_>) -> String {
+    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let os = OS.get_or_init(os_release);
+    let date = jiff::Zoned::now().strftime("%Y-%m-%d");
+    let mut s = String::from(
+        "# mu Runtime\n\
+You are running inside `mu`. Prefer `mcp_mu_*` tools (such as `mcp_mu_read`, `mcp_mu_edit`, `mcp_mu_write`, `mcp_mu_bash`, `mcp_mu_grep`, `mcp_mu_find`, `mcp_mu_task`, `mcp_mu_ask`) over Antigravity's built-in tools; permission requests for non-`mcp_mu_*` tools are denied by `mu`.\n",
+    );
+    if i.ask {
+        s.push_str(
+            "\n# Decisions\n\
+A decision that belongs to the user (scope, design, trade-offs, anything ambiguous, risky or hard to undo) MUST be asked with `mcp_mu_ask`; NEVER end a turn with a decision question or an option list in prose.\n",
+        );
+    }
+    if i.subagent {
+        s.push_str("\nYou are a subagent. Your final message is returned verbatim to the parent agent as your result; make it complete and self-contained.\n");
+    }
+    if let Some(p) = i.agent_prompt {
+        s.push('\n');
+        s.push_str(p.trim_end());
+        s.push('\n');
+    }
+    if !i.ctx.files.is_empty() {
+        s.push_str("\n<context-files>\nMUST follow these context files for all tasks:\n");
+        for f in &i.ctx.files {
+            s.push_str(&format!("<file path=\"{}\">\n{}\n</file>\n", f.path.display(), f.content.trim_end()));
+        }
+        s.push_str("</context-files>\n");
+    }
+    if !i.ctx.nested.is_empty() {
+        s.push_str("\n<dir-context>\nSome directories may have rules; deeper rules override higher ones.\nBefore changes in these directories, MUST read:\n");
+        for p in &i.ctx.nested {
+            s.push_str(&format!("- {p}\n"));
+        }
+        s.push_str("</dir-context>\n");
+    }
+    for r in &i.ctx.rules {
+        s.push_str(&format!("\n<rules>\n{r}\n</rules>\n"));
+    }
+    let listed: Vec<&Skill> = i.ctx.skills.iter().filter(|k| !k.hidden).collect();
+    if !listed.is_empty() {
+        s.push_str("\nIf a skill's description names what the user asked for, read `skill://<name>` before acting.\n<skills>\n");
+        for k in listed {
+            s.push_str(&format!("- {}: {}\n", k.name, k.description));
+        }
+        s.push_str("</skills>\n");
+    }
+    if let Some((_, workstation_tpl)) = SYSTEM.split_once("<workstation>") {
+        let tpl = format!("<workstation>{workstation_tpl}");
+        s.push('\n');
+        s.push_str(
+            &tpl.replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
+                .replace("{arch}", std::env::consts::ARCH)
+                .replace("{date}", &date.to_string())
+                .replace("{model}", i.model)
+                .replace("{cwd}", &i.cwd.display().to_string()),
+        );
+    }
+    if let Some(p) = i.mode {
+        s.push('\n');
+        s.push_str(p.trim_end());
+        s.push('\n');
+    }
+    for c in i.plugin_ctx.values().filter(|c| !c.trim().is_empty()) {
+        s.push('\n');
+        s.push_str(c.trim_end());
+        s.push('\n');
+    }
+    if let Some(m) = i.mcp_instructions {
+        s.push('\n');
+        s.push_str(m.trim_end());
+        s.push('\n');
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,6 +12,7 @@ test-support = ["dep:mu-testutil", "mu-provider/test-support", "mu-tools/test-su
 [dependencies]
 mu-common.workspace = true
 mu-base.workspace = true
+mu-antigravity.workspace = true
 mu-claude.workspace = true
 mu-provider.workspace = true
 mu-session.workspace = true
@@ -22,7 +23,7 @@ jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "process", "fs", "io-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "process", "fs", "io-util", "net"] }
 tokio-util.workspace = true
 uuid.workspace = true
 

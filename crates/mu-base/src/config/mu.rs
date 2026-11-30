@@ -28,6 +28,7 @@ pub struct MuConfig {
     pub permissions: MuPermissions,
     pub bell: MuBell,
     pub claude: MuClaude,
+    pub antigravity: MuAntigravity,
 }
 
 /// `[claude]`: local Claude Code CLI runtime (`claude-code/<alias-or-id>` models).
@@ -46,6 +47,27 @@ pub struct MuClaude {
 impl Default for MuClaude {
     fn default() -> Self {
         Self { enabled: true, command: None, config_dir: None }
+    }
+}
+
+/// `[antigravity]`: local Antigravity CLI ACP runtime (`antigravity/<model>` models).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MuAntigravity {
+    /// Set to `false` to hide Antigravity models and disable probing/spawning.
+    pub enabled: bool,
+    /// Optional executable path or program name (defaults to `antigravity` or `agy` on `PATH`).
+    /// Relative paths with separators resolve against mu's config directory, never the project cwd.
+    pub command: Option<String>,
+    /// Optional `--gemini-dir` override (otherwise Antigravity's default `.gemini` under `$HOME`).
+    pub gemini_dir: Option<std::path::PathBuf>,
+    /// Optional `--app-data-dir` relative directory name (must not be absolute).
+    pub app_data_dir: Option<String>,
+}
+
+impl Default for MuAntigravity {
+    fn default() -> Self {
+        Self { enabled: true, command: None, gemini_dir: None, app_data_dir: None }
     }
 }
 

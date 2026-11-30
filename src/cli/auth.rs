@@ -81,6 +81,9 @@ fn exec(store: &Store, registry: &Registry, cmd: Cmd, out: &mut impl Write) -> R
         Cmd::Login { provider } if provider.as_deref() == Some(mu_base::models::CLAUDE_CODE_PROVIDER) => {
             claude_code_login_help(out)
         }
+        Cmd::Login { provider } if provider.as_deref() == Some(mu_base::models::ANTIGRAVITY_PROVIDER) => {
+            antigravity_login_help(out)
+        }
         Cmd::Login { provider } => {
             chatgpt_only("login", provider.as_deref())?;
             login(store, out)
@@ -189,6 +192,7 @@ fn exec(store: &Store, registry: &Registry, cmd: Cmd, out: &mut impl Write) -> R
         }
         Cmd::Test { provider } if is_chatgpt(&provider) => chatgpt_test(store, out),
         Cmd::Test { provider } if provider == mu_base::models::CLAUDE_CODE_PROVIDER => claude_code_test(out),
+        Cmd::Test { provider } if provider == mu_base::models::ANTIGRAVITY_PROVIDER => antigravity_test(out),
         Cmd::Test { provider } => {
             let target = target(&provider, registry)?;
             let keyless = matches!(&target, KeyTarget::Custom(c) if c.auth == AuthMode::None);
@@ -512,6 +516,52 @@ fn claude_code_test(out: &mut impl Write) -> Result<i32> {
         mu_claude::Readiness::Error { path, message } => {
             let where_ = path.map(|p| format!(" ({})", p.display())).unwrap_or_default();
             eprintln!("Claude Code: probe failed{where_}: {message}");
+            Ok(1)
+        }
+    }
+}
+
+fn antigravity_login_help(out: &mut impl Write) -> Result<i32> {
+    writeln!(out, "Antigravity manages its own Google OAuth login.")?;
+    writeln!(out, "Sign in with `antigravity` (or `agy`), then verify with `mu auth test antigravity`.")?;
+    writeln!(
+        out,
+        "Optional config in ~/.mu/config.toml: `[antigravity] command = \"...\", gemini_dir = \"...\", app_data_dir = \"...\"`."
+    )?;
+    Ok(0)
+}
+
+fn antigravity_test(out: &mut impl Write) -> Result<i32> {
+    let loaded = mu_base::config::Configs::load();
+    if !loaded.mu.antigravity.enabled {
+        eprintln!("Antigravity: disabled (`[antigravity] enabled = false` in config.toml)");
+        return Ok(1);
+    }
+    let base_dir = mu_common::paths::Home::from_env().profile_home();
+    let res = mu_base::runtime::current_thread_runtime()?.block_on(mu_antigravity::probe_readiness(
+        loaded.mu.antigravity.command.as_deref(),
+        &base_dir,
+        loaded.mu.antigravity.gemini_dir.as_deref(),
+        loaded.mu.antigravity.app_data_dir.as_deref(),
+        true,
+    ));
+    match res {
+        mu_antigravity::Readiness::Ready { path, version, tier, models } => {
+            let tier_note = tier.map(|t| format!(", tier: {}", t.name)).unwrap_or_default();
+            writeln!(out, "Antigravity: ready ({version} at {}{tier_note}, {} models)", path.display(), models.len())?;
+            Ok(0)
+        }
+        mu_antigravity::Readiness::NotInstalled { command } => {
+            eprintln!("Antigravity: `{command}` not found on PATH");
+            Ok(1)
+        }
+        mu_antigravity::Readiness::NotAuthenticated { path, version, detail } => {
+            eprintln!("Antigravity: {version} at {}: {detail}", path.display());
+            Ok(1)
+        }
+        mu_antigravity::Readiness::Error { path, message } => {
+            let where_ = path.map(|p| format!(" ({})", p.display())).unwrap_or_default();
+            eprintln!("Antigravity: probe failed{where_}: {message}");
             Ok(1)
         }
     }
