@@ -648,7 +648,15 @@ impl Render for TileView {
                 Some(Err(why)) => self.empty(&format!("The changes cannot be read: {why}")),
                 None => self.empty("Reading the changes from the host"),
             },
-            ViewKind::Plan { .. } => plan::view(&c, &self.scope(cx), self.plan.as_ref()),
+            // The plan under review is the current document; without one, the last parked plan.
+            ViewKind::Plan { .. } => {
+                let current = session.as_ref().and_then(|s| s.read(cx).plan_under_review()).map(|(title, text)| Doc {
+                    kind: "Plan review".into(),
+                    title,
+                    body: mu_front::text::markdown::Markdown::new(text),
+                });
+                plan::view(&c, &self.scope(cx), current.as_ref().or(self.plan.as_ref()))
+            }
             // The recent files are the session's own; the outline is the host's. A host that cannot list its
             // directory leaves the outline out.
             ViewKind::Files { .. } => match agent {

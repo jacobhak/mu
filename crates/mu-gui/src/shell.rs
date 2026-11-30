@@ -2229,8 +2229,8 @@ impl Shell {
         self.after_change(window, cx);
     }
 
-    /// The view a tile shows. A session tile draws its entity, the other views their own; the agent list has no view
-    /// yet (Phase 6), so its tile holds a placeholder.
+    /// The view a tile shows. A session tile draws its entity, the other views their own; a tile whose entity is gone
+    /// (a session that ended) holds a placeholder.
     fn render_tile(&self, kind: &ViewKind, focused: bool) -> AnyElement {
         if let ViewKind::Session(k) = kind
             && let Some(view) = self.sessions.get(k)
@@ -2255,12 +2255,8 @@ impl Shell {
             .h(px(metrics::ROW_H))
             .px(px(metrics::PAD))
             .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(label));
-        let body = div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(small(t).child(format!("{label} is not in the app yet")));
+        let body =
+            div().flex_1().flex().items_center().justify_center().child(small(t).child(format!("{label} is closed")));
         dim(&c, div().flex().flex_col().size_full().child(header).child(separator(t)).child(body)).into_any_element()
     }
 

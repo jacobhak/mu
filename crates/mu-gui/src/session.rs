@@ -1543,6 +1543,15 @@ impl SessionView {
         self.session.is_some() && !self.ended && self.attaching_host().is_none() && !self.agent.catching_up
     }
 
+    /// The plan the agent asked to review, if one is docked: its title and its text. The plan view shows it as the
+    /// current plan document.
+    pub fn plan_under_review(&self) -> Option<(String, String)> {
+        match &self.dialogs.shown {
+            Some(Dock::Review(r)) => Some((r.review.title.clone(), r.review.content.clone())),
+            _ => None,
+        }
+    }
+
     /// Which request is docked: `ask`, `approve`, `review`, `secret`, `connection`, or none.
     #[cfg(test)]
     pub(crate) fn dock_name(&self) -> &'static str {

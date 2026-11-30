@@ -3,8 +3,11 @@
 
 use super::SessionView;
 use crate::guard;
+use base64::Engine as _;
 use gpui::{ClipboardEntry, Context, PathPromptOptions, Window};
 use mu_base::message::Image;
+use mu_front::host::files::{STREAM_FILE_MAX, WRITE_BYTES, WriteBytes};
+use mu_front::host::{decode, encode};
 use std::path::PathBuf;
 
 /// What a file became: a picture the composer attaches, a path it quotes, or why it could not be read.
@@ -76,17 +79,66 @@ impl SessionView {
                 for t in taken {
                     match t {
                         Taken::Image(img) => this.composer.update(cx, |c, cx| c.attach_image(img, window, cx)),
-                        Taken::Path(p) if remote => this.error(&format!(
-                            "{} is a file on this machine; sending it to an agent on {} is not in the app yet",
-                            p.display(),
-                            this.host_name
-                        )),
+                        Taken::Path(p) if remote => this.upload(p, window, cx),
                         Taken::Path(p) => {
                             let text = format!("{} ", p.display());
                             this.composer.update(cx, |c, cx| c.paste(&text, window, cx));
                         }
                         Taken::Failed(e) => this.error(&format!("image: {e}")),
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A file of this machine for an agent on another one: it is written to the session's `local://uploads/`, and
+    /// its `local://` name goes into the composer.
+    fn upload(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else { return self.error("not connected: the file cannot be sent") };
+        let Some(local_dir) = self.agent.status.local_dir.clone() else {
+            return self.error("no session directory yet: send a message first");
+        };
+        let clean: String = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' })
+            .collect();
+        let name = format!("{}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8], clean.trim_start_matches('.'));
+        let dest = PathBuf::from(local_dir).join("uploads").join(&name);
+        let uri = format!("local://uploads/{name}");
+        let source = file.clone();
+        let read = guard::spawn(cx.background_executor(), move || -> Result<String, String> {
+            guard::blocking("reading a file to send");
+            let meta = std::fs::metadata(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+            if !meta.is_file() {
+                return Err(format!("{} is not a file", source.display()));
+            }
+            if meta.len() > STREAM_FILE_MAX {
+                return Err(format!("{} is larger than {} MiB", source.display(), STREAM_FILE_MAX >> 20));
+            }
+            let bytes = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+            Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let sent = match read.await {
+                Ok(data_b64) => {
+                    let args = WriteBytes { path: dest, data_b64 };
+                    decode::<()>(host.call(WRITE_BYTES, encode(&args)).await)
+                }
+                Err(e) => Err(e),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match sent {
+                    Ok(()) => {
+                        let text = format!("{uri} ");
+                        this.composer.update(cx, |c, cx| c.paste(&text, window, cx));
+                        this.notice(&format!("uploaded {}", file.display()));
+                    }
+                    Err(e) => this.error(&format!("upload: {e}")),
                 }
                 cx.notify();
             });
