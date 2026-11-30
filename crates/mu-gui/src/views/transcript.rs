@@ -23,6 +23,7 @@ use mu_front::text::markdown::Markdown;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -42,6 +43,8 @@ pub enum Touch {
     Over(Vec<BlockId>),
     /// The secondary button went down at the point: the context menu.
     Menu(Vec<BlockId>, Point<Pixels>),
+    /// A thumbnail was clicked: the entry's image by index.
+    Image(BlockId, usize),
 }
 
 /// What the caller does with the pointer's touches.
@@ -61,6 +64,8 @@ pub struct TranscriptState {
     pub marked: Rc<HashSet<BlockId>>,
     /// Where the pointer's touches go; a scene draws none.
     pub pointer: Option<Pointer>,
+    /// The pictures drawn whose bytes the view does not hold yet: the caller asks for them.
+    pub wanted: RefCell<Vec<(BlockId, usize)>>,
     /// Output arrived while the view was not at its end: the "new output" pill.
     pub new_output: bool,
     /// Where long blocks are cut off (`[display]`).
@@ -521,7 +526,7 @@ fn tool_one_line(blocks: &[ToolBlock]) -> bool {
 fn entry(cx: &Cx<'_>, e: &Entry, here: &Here) -> AnyElement {
     let foldable = folds(&e.block, &cx.st.limits);
     match &e.block {
-        Block::UserPrompt { text, images, .. } => user(cx, text, images).into_any_element(),
+        Block::UserPrompt { text, images, .. } => user(cx, e.id, text, images).into_any_element(),
         Block::Prose { md, linked } => prose(cx, md, *linked),
         Block::Thinking { md, secs } => thinking(cx, e, md, *secs, here),
         Block::Notice { text, tone } => notice(cx, text, *tone),
@@ -654,7 +659,7 @@ fn answered(cx: &Cx<'_>, what: &str, host: &str, answer: &str) -> AnyElement {
     icon_row(t, Icon::Check, t.ok, t.secondary, stacked(&text)).into_any_element()
 }
 
-fn user(cx: &Cx<'_>, text: &str, images: &[ImageRef]) -> Div {
+fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
     let t = cx.t;
     let body = match skill_call(text) {
         Some(call) => {
@@ -678,7 +683,7 @@ fn user(cx: &Cx<'_>, text: &str, images: &[ImageRef]) -> Div {
         .gap(px(metrics::STACK))
         .p(px(metrics::PAD))
         .child(body)
-        .children(images.iter().enumerate().map(|(n, img)| thumb_row(t, img, n + 1, 0.0)))
+        .children(images.iter().enumerate().map(|(n, img)| thumb_row(cx, id, n, img, 0.0)))
 }
 
 thread_local! {
@@ -691,9 +696,33 @@ fn md_div(t: &Theme, src: &str, muted: bool, linked: bool) -> Div {
     div().min_w_0().child(markdown::view(t, &md, Style { linked, muted }))
 }
 
-/// An image as a thumbnail: a `THUMB` box (a placeholder until the picture is loaded), its number and what it is.
-fn thumb_row(t: &Theme, img: &ImageRef, n: usize, indent: f32) -> Div {
-    let placeholder = div()
+thread_local! {
+    /// The files that hold the pictures drawn, by the blob reference: looked up once, not for each frame.
+    static PICTURES: RefCell<HashMap<String, PathBuf>> = RefCell::new(HashMap::new());
+}
+
+/// The file of an image whose bytes this machine holds.
+pub fn picture_file(img: &ImageRef) -> Option<PathBuf> {
+    if !img.held() {
+        return None;
+    }
+    PICTURES.with(|p| {
+        if let Some(f) = p.borrow().get(&img.data) {
+            return Some(f.clone());
+        }
+        let file = mu_base::image::blob_file(&img.data)?;
+        p.borrow_mut().insert(img.data.clone(), file.clone());
+        Some(file)
+    })
+}
+
+/// An image as a thumbnail: a `THUMB` box with the picture (an icon until the picture is loaded), its number and
+/// what it is. A click opens the picture (`Touch::Image`). The picture of an image the view holds no bytes of is
+/// asked for as it is drawn.
+fn thumb_row(cx: &Cx<'_>, id: BlockId, index: usize, img: &ImageRef, indent: f32) -> Div {
+    let t = cx.t;
+    let n = index + 1;
+    let frame = div()
         .flex_none()
         .size(px(metrics::THUMB))
         .rounded(px(metrics::RADIUS))
@@ -701,15 +730,38 @@ fn thumb_row(t: &Theme, img: &ImageRef, n: usize, indent: f32) -> Div {
         .bg(t.fill)
         .flex()
         .items_center()
-        .justify_center()
-        .child(icon(Icon::Image, ty::TITLE2, t.tertiary));
-    div().flex().items_center().gap(px(metrics::GRID)).pl(px(indent)).child(placeholder).child(
-        div()
-            .flex()
-            .flex_col()
-            .child(ui(t).whitespace_nowrap().child(format!("image {n}")))
-            .child(small(t).whitespace_nowrap().child(img.label())),
-    )
+        .justify_center();
+    let picture = match picture_file(img) {
+        Some(file) => frame.child(gpui::img(file).size_full().object_fit(gpui::ObjectFit::Cover)),
+        None => {
+            if !img.held() && !img.blob.is_empty() {
+                cx.st.wanted.borrow_mut().push((id, index));
+            }
+            frame.child(icon(Icon::Image, ty::TITLE2, t.tertiary))
+        }
+    };
+    let row = div()
+        .id(("thumb", id.0 * 64 + index as u64))
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .pl(px(indent))
+        .child(picture)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(ui(t).whitespace_nowrap().child(format!("image {n}")))
+                .child(small(t).whitespace_nowrap().child(img.label())),
+        );
+    match cx.st.pointer.clone() {
+        Some(p) => div().flex().child(
+            row.cursor_pointer()
+                .debug_selector(|| "thumbnail".to_string())
+                .on_click(move |_, window, app| p(Touch::Image(id, index), window, app)),
+        ),
+        None => div().flex().child(row),
+    }
 }
 
 /// The "new output" pill, centred under the transcript.
@@ -738,7 +790,6 @@ fn results(
     blocks: &[ToolBlock],
     images: &[ImageRef],
 ) -> AnyElement {
-    let t = cx.t;
     let facts = facts_of(blocks);
     let headed = blocks.iter().any(|b| matches!(b, ToolBlock::Header { .. }));
     let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID));
@@ -749,7 +800,7 @@ fn results(
     }
     let indent = if headed { ty::BODY.line + metrics::GRID } else { 0.0 };
     for (n, img) in images.iter().enumerate() {
-        col = col.child(thumb_row(t, img, n + 1, indent));
+        col = col.child(thumb_row(cx, e.id, n, img, indent));
     }
     col.into_any_element()
 }

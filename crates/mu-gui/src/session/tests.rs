@@ -349,7 +349,11 @@ fn a_program_the_window_runs_shows_its_line_and_its_exit_returns_the_text(cx: &m
     view.update(vcx, |v, _| v.editors = Editors { visual: Some(program.display().to_string()), editor: None });
     view.update_in(vcx, |v, window, cx| v.edit_composer(window, cx));
     // The private file is written in the background, and the program starts when it is there.
-    vcx.run_until_parked();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while view.read_with(vcx, |v, _| v.child_line().is_none()) && std::time::Instant::now() < end {
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     view.read_with(vcx, |v, _| {
         assert_eq!(v.child_line().map(|(line, _)| line), Some("Editing in visual.sh…".to_string()));
         assert!(!v.wants_composer(), "the program holds the window");
@@ -376,7 +380,7 @@ fn every_offered_slash_command_has_a_handler(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     for name in palette::APP_COMMANDS {
         let before = view.read_with(vcx, |v, _| notices(v).len());
-        view.update_in(vcx, |v, _, cx| v.slash(name, cx));
+        view.update_in(vcx, |v, window, cx| v.slash(name, window, cx));
         vcx.run_until_parked();
         let said = view.read_with(vcx, |v, _| notices(v).split_off(before));
         assert!(
@@ -405,7 +409,7 @@ fn commands_the_app_does_not_run_are_not_offered(cx: &mut TestAppContext) {
         ["login", "skill:deploy"]
     );
     let (view, vcx) = setup(cx);
-    view.update_in(vcx, |v, _, cx| v.slash("retry", cx));
+    view.update_in(vcx, |v, window, cx| v.slash("retry", window, cx));
     let said = view.read_with(vcx, |v, _| notices(v));
     assert!(said.iter().any(|t| t == "/retry is not available in the desktop app"), "{said:?}");
 }

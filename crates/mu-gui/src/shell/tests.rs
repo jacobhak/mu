@@ -233,10 +233,10 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
     assert_eq!(mode(&shell, vcx), Find::Plain, "Esc leaves Find, and the filter is gone");
 }
 
-/// Ctrl+V pastes the clipboard's text into the composer; an image on the clipboard does nothing, and nothing is
-/// written into the transcript.
+/// Ctrl+V pastes the clipboard's text into the composer; an image on the clipboard is not text, and one that is not
+/// a picture is said so in the transcript.
 #[gpui::test]
-fn ctrl_v_pastes_text_and_an_image_writes_no_notice(cx: &mut TestAppContext) {
+fn ctrl_v_pastes_text_and_a_bad_image_says_so(cx: &mut TestAppContext) {
     let (shell, _seen, vcx) = app_window(cx);
     let key = session_tab(&shell, vcx);
     shell.update_in(vcx, |s, window, cx| s.focus_default(window, cx));
@@ -249,10 +249,15 @@ fn ctrl_v_pastes_text_and_an_image_writes_no_notice(cx: &mut TestAppContext) {
     let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
     vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(png)] }));
     vcx.simulate_keystrokes("ctrl-v");
+    vcx.run_until_parked();
     view.read_with(vcx, |v, cx| {
         assert_eq!(v.composer_text(cx), "pasted words", "an image is not text");
-        let noticed = v.agent().entries().iter().any(|e| matches!(&e.block, mu_front::block::Block::Notice { .. }));
-        assert!(!noticed, "no notice in the transcript");
+        let said = v
+            .agent()
+            .entries()
+            .iter()
+            .any(|e| matches!(&e.block, mu_front::block::Block::Error { text } if text.starts_with("image: ")));
+        assert!(said, "the transcript says the bytes are not a picture");
     });
 }
 

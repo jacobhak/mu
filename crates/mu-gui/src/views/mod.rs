@@ -25,6 +25,7 @@ pub mod output;
 pub mod palette;
 pub mod plan;
 pub mod pty;
+pub mod quicklook;
 pub mod request;
 pub mod review;
 pub mod roles;

@@ -240,6 +240,53 @@ fn the_context_menu_copies_a_block_and_quotes_it_in_the_reply(cx: &mut TestAppCo
     });
 }
 
+/// A one-pixel PNG.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49,
+    0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xFC, 0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xA7, 0x35, 0x81, 0x84,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+#[gpui::test]
+fn a_pasted_picture_is_sent_shown_as_a_thumbnail_and_opens_like_quick_look(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, PNG.to_vec());
+    app.vcx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(png)] });
+    app.press("cmd-v");
+    app.wait_for("the picture in the composer", |app| {
+        app.vcx.read_entity(&view, |v, cx| v.composer_text(cx).contains("[Image #1]"))
+    });
+    send(&mut app, "look");
+    // The prompt's local entry is replaced by the agent's own as it starts: the picture is opened once it has.
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    app.wait_for("the thumbnail", |app| app.bounds("thumbnail").is_some());
+    app.click("thumbnail");
+    app.wait_for("the panel", |app| app.bounds("quicklook").is_some());
+    app.click("quicklook-close");
+    app.wait_for("the close button to close the panel", |app| app.bounds("quicklook").is_none());
+    app.click("thumbnail");
+    app.wait_for("the panel again", |app| app.bounds("quicklook").is_some());
+    app.press("escape");
+    app.wait_for("Esc to close it too", |app| app.bounds("quicklook").is_none());
+}
+
+#[gpui::test]
+fn the_image_command_attaches_a_file_by_path(cx: &mut TestAppContext) {
+    let env = env();
+    std::fs::write(env.work.path().join("pic.png"), PNG).unwrap();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "/image pic.png");
+    app.wait_for("the picture in the composer", |app| {
+        app.vcx.read_entity(&view, |v, cx| v.composer_text(cx).contains("[Image #1]"))
+    });
+}
+
 #[gpui::test]
 fn open_block_in_tile_shows_a_commands_whole_output_beside_the_session(cx: &mut TestAppContext) {
     let _env = env();

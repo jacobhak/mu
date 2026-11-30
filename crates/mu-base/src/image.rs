@@ -81,6 +81,16 @@ pub fn resolve(data: &str) -> Option<String> {
     Some(STANDARD.encode(bytes))
 }
 
+/// The file that holds the bytes of the blob `data` names (mu's store, then omp's), for a viewer that reads the
+/// picture from disk. `None` for inline base64 or a blob that is gone.
+pub fn blob_file(data: &str) -> Option<PathBuf> {
+    let hash = blob_hash(data)?;
+    [blob_dir(), mu_common::paths::omp_agent_dir().join("blobs")]
+        .into_iter()
+        .map(|d| d.join(hash))
+        .find(|p| p.is_file())
+}
+
 const BLOB_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 const BLOB_GC_EVERY: u64 = 86_400;
 /// Where blob references live: session files and their run, inbox and delivery records.

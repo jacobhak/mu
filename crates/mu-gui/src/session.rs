@@ -17,6 +17,7 @@ use crate::views::composer::{Chip, Choices, ComposerEvent, ComposerView, render_
 use crate::views::context;
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use crate::views::floating;
+use crate::views::quicklook;
 use crate::views::request::{self, Click, Press};
 use crate::views::session as tile;
 use crate::views::transcript::{self, Toggle, TranscriptState, UnitKey};
@@ -618,12 +619,6 @@ impl SessionView {
         if caught_up {
             self.send_first();
         }
-        // A replay is read once it ends: scanning every entry for each of its messages is quadratic.
-        if !self.agent.catching_up {
-            for f in self.wanted_images() {
-                self.apply(f, window, cx);
-            }
-        }
         if streams && !self.list.is_following_tail() {
             self.transcript.new_output = true;
         }
@@ -649,22 +644,6 @@ impl SessionView {
             Block::Error { text } => text.lines().next().map(str::to_string),
             _ => None,
         })
-    }
-
-    /// The images the transcript shows that the view holds no bytes of, as effects that fetch them.
-    fn wanted_images(&mut self) -> Vec<Effect> {
-        let wanted: Vec<(BlockId, usize)> = self
-            .agent
-            .entries()
-            .iter()
-            .flat_map(|e| match &e.block {
-                Block::UserPrompt { images, .. } | Block::Result { images, .. } => {
-                    (0..images.len()).map(|i| (e.id, i)).collect()
-                }
-                _ => Vec::new(),
-            })
-            .collect();
-        wanted.into_iter().filter_map(|(id, i)| self.agent.want_image(id, i)).collect()
     }
 
     /// What the reducer left for the window: the requests, the images, the working directory.
@@ -773,7 +752,7 @@ impl SessionView {
         let handled = if self.request_docked() {
             self.dock_key(key, window, cx)
         } else if key == Key::plain(KeyCode::Esc) && self.cursor.is_none() && self.pointer.is_active() {
-            self.clear_pointer(cx);
+            self.dismiss(cx);
             true
         } else if let Some(t) = self.child.as_ref().and_then(|c| c.terminal.as_ref()) {
             t.key(key, &self.km);
@@ -1198,7 +1177,7 @@ impl SessionView {
     // ------------------------------------------------------------------ slash commands and the palette's lists
 
     /// A slash command, typed or picked: `line` is the command and its argument, without the slash.
-    fn slash(&mut self, line: &str, cx: &mut Context<Self>) {
+    fn slash(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut words = line.trim().trim_start_matches('/').splitn(2, char::is_whitespace);
         let name = words.next().unwrap_or("");
         let arg = words.next().unwrap_or("").trim();
@@ -1226,6 +1205,7 @@ impl SessionView {
             ("theme", true) => cx.emit(SessionEvent::Setup(setup::Start::Theme)),
             ("mcp", false) if arg == "add" => cx.emit(SessionEvent::Setup(setup::Start::McpAdd)),
             ("mcp", false) if arg == "import" => cx.emit(SessionEvent::Setup(setup::Start::McpImport)),
+            ("image" | "upload", _) => self.attach_command(arg, window, cx),
             ("rename", true) => self.notice("usage: /rename <name>"),
             ("rename", false) => {
                 self.send(Command::Rename(arg.to_string()));
@@ -1292,7 +1272,7 @@ impl SessionView {
         if text.ends_with(' ') {
             self.composer.update(cx, |c, cx| c.set_text(text, window, cx));
         } else {
-            self.slash(text, cx);
+            self.slash(text, window, cx);
         }
     }
 
@@ -1454,7 +1434,7 @@ impl SessionView {
                     self.send(Command::Bash { cmd, include });
                 }
             }
-            Route::Slash(cmd) => self.slash(&cmd, cx),
+            Route::Slash(cmd) => self.slash(&cmd, window, cx),
             Route::Send { input, delivery, .. } => self.deliver(input, delivery),
         }
     }
@@ -1477,11 +1457,13 @@ impl SessionView {
             Action::ToggleThinking => self.toggle_thinking(),
             Action::ToggleExpanded => self.toggle_expanded(),
             Action::EditExternal => self.edit_composer(window, cx),
-            // The model picker, the jobs panel and an image on the clipboard have no handler until Phases 6 and 7;
-            // their keys do nothing, and nothing is written into the transcript.
+            Action::PasteImage => {
+                self.paste_image(window, cx);
+            }
+            // The model picker and the jobs panel have no handler until Phase 7; their keys do nothing, and nothing
+            // is written into the transcript.
             Action::ModelPicker
             | Action::Jobs
-            | Action::PasteImage
             // The composer's own sends (`Send`), and the job marks, which only a jobs panel sets.
             | Action::None
             | Action::Redraw
@@ -1764,12 +1746,25 @@ impl SessionView {
     }
 
     /// The unit `ix` of the list, for the list to measure and paint.
-    fn render_unit(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_unit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _frame = crate::guard::Render::begin();
         self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
         let toggle = Self::toggle_fn(cx);
         let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
-        transcript::render_unit(&c, &self.agent, &self.transcript, &toggle, &self.unit_keys, ix)
+        let unit = transcript::render_unit(&c, &self.agent, &self.transcript, &toggle, &self.unit_keys, ix);
+        // The pictures the unit drew an icon for are asked for once the frame is done: images that are never shown
+        // are never fetched.
+        let wanted = std::mem::take(&mut *self.transcript.wanted.borrow_mut());
+        if !wanted.is_empty() {
+            cx.defer_in(window, move |this, window, cx| {
+                for (id, index) in wanted {
+                    if let Some(f) = this.agent.want_image(id, index) {
+                        this.apply(f, window, cx);
+                    }
+                }
+            });
+        }
+        unit
     }
 
     /// A terminal that opens before its card is laid out is sized to the window; the card's own width takes over
@@ -1841,12 +1836,13 @@ impl Render for SessionView {
         // list builds those in view, anchored at the bottom, and keeps following the end until the reader scrolls.
         // The padding is the column's; under the last unit it leaves room for the pill.
         let below = metrics::PAD + if self.transcript.new_output { metrics::CONTROL_H_SM + metrics::PAD } else { 0.0 };
-        let units = list(self.list.clone(), cx.processor(|this, ix: usize, _window, cx| this.render_unit(ix, cx)))
-            .flex_1()
-            .min_h_0()
-            .px(px(metrics::PAD))
-            .pt(px(metrics::PAD))
-            .pb(px(below));
+        let units =
+            list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_unit(ix, window, cx)))
+                .flex_1()
+                .min_h_0()
+                .px(px(metrics::PAD))
+                .pt(px(metrics::PAD))
+                .pb(px(below));
         let mut transcript_area = div().relative().flex().flex_col().flex_1().min_h_0().child(units);
         if self.transcript.new_output {
             transcript_area = transcript_area.child(transcript::pill(c.t));
@@ -1885,10 +1881,19 @@ impl Render for SessionView {
         let pick: context::Pick = Rc::new(move |press, window, cx: &mut App| {
             let _ = weak.update(cx, |s, cx| s.context_press(press, window, cx));
         });
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let close: quicklook::Close = Rc::new(move |_, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| {
+                s.pointer.quick = None;
+                cx.notify();
+            });
+        });
+        let quick = self.quick_image().map(|(n, img)| quicklook::view(&c, &img, n, &close));
         let context_menu = self.pointer.menu.as_ref().map(|m| context::view(c.t, &self.menu_items(), m.at, &pick));
         div()
             .track_focus(&self.focus)
             .key_context("window")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1906,6 +1911,16 @@ impl Render for SessionView {
                     cx.stop_propagation();
                 }
             }))
+            // Cmd+V with only a picture on the clipboard attaches it; text is the engine's paste.
+            .capture_action(cx.listener(|this, _: &gpui_component::input::Paste, window, cx| {
+                if this.paste_image(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            // Files dropped on the tile are attached.
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                this.attach_files(paths.paths().to_vec(), window, cx)
+            }))
             .on_action(cx.listener(|this, run: &Run, window, cx| this.on_run(run, window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
             .child(
@@ -1919,6 +1934,7 @@ impl Render for SessionView {
                     .child(separator(c.t))
                     .child(body),
             )
+            .children(quick)
             .children(context_menu)
     }
 }
@@ -1958,6 +1974,7 @@ fn request_text(f: &Effect) -> Option<String> {
 }
 
 mod history;
+mod images;
 mod pointer;
 
 #[cfg(test)]
