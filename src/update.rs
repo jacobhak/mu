@@ -1,6 +1,6 @@
 //! `mu update`: release check and self-update through the public GitHub API (via `curl`), falling back to
 //! an authenticated `gh` when the repo is private.
-//! Releases are tagged `mu-YYYYMMDD-<sha7>` by the maintenance bot; the installed build knows its own sha.
+//! Releases are tagged `mu-YYYYMMDD-<sha>`; the installed build knows its own sha.
 
 use anyhow::{Result, bail};
 use mu_common::paths;
@@ -70,7 +70,7 @@ fn is_dev_build_at(sha: &str, marker: &std::path::Path) -> bool {
     is_dev_sha(sha) || marker.exists()
 }
 
-/// Last `-`-separated part of `mu-YYYYMMDD-<sha7>`.
+/// Last `-`-separated part of `mu-YYYYMMDD-<sha>`.
 fn tag_sha(tag: &str) -> Option<&str> {
     let mut parts = tag.split('-');
     let (prefix, date, s) = (parts.next()?, parts.next()?, parts.next()?);
@@ -80,7 +80,7 @@ fn tag_sha(tag: &str) -> Option<&str> {
     (s.len() >= 7 && s.chars().all(|c| c.is_ascii_hexdigit())).then_some(s)
 }
 
-/// Whether `t` is a release tag as the bot names them: `mu-YYYYMMDD-` and 7 to 40 lowercase hex digits.
+/// Whether `t` is a release tag: `mu-YYYYMMDD-` and 7 to 40 lowercase hex digits.
 fn is_release_tag(t: &str) -> bool {
     let Some((date, sha)) = t.strip_prefix("mu-").and_then(|r| r.split_once('-')) else { return false };
     date.len() == 8

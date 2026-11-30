@@ -2,17 +2,43 @@ name: release
 on:
   push:
     tags: ['mu-*']
+  schedule:
+    - cron: '0 4 * * *'
   # Dry run: builds and tests both platforms without publishing a release.
   workflow_dispatch:
 # Builds only read the repository; the release job below adds what publishing needs.
 permissions:
   contents: read
+# Serialize publishers, including ordinary tag pushes, against scheduled releases.
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'publish' }}
+  cancel-in-progress: false
 jobs:
+  prepare:
+    runs-on: arc-mu
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.select.outputs.build }}
+      tag: ${{ steps.select.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'schedule'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            scripts/release-nightly.sh select "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
   # The Linux build runs in ubuntu:22.04, so the binary's glibc floor is 2.35.
   build-linux:
-    # Same-repo guard as ci.yml: a no-op while only tags and manual runs trigger this, but it keeps a
-    # fork PR trigger added later off the self-hosted runners.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: arc-mu
     # A hung step otherwise holds the runner for GitHub's 6 h default.
     timeout-minutes: 60
@@ -32,6 +58,8 @@ jobs:
       - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
       - run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       # The checkout is owned by another uid inside the container; without this every git command
       # (scripts/shellcheck.sh's `git ls-files`) fails with "dubious ownership".
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -47,7 +75,8 @@ jobs:
           # Only the release job reads it; the published copy is the release asset.
           retention-days: 1
   build:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +86,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - run: rustup toolchain install
       - run: scripts/ci-checks.sh
       - run: cargo build --release --workspace --locked
@@ -68,9 +99,9 @@ jobs:
           path: dist/mu-${{ matrix.plat }}.tar.gz
           retention-days: 1
   release:
-    needs: [build, build-linux]
-    # A manual run exercises the matrix; only a tag publishes.
-    if: github.event_name == 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: [prepare, build, build-linux]
+    # A manual run exercises the matrix without publishing.
+    if: github.event_name == 'push' || github.event_name == 'schedule'
     runs-on: arc-mu
     timeout-minutes: 60
     permissions:
@@ -82,6 +113,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -91,6 +124,15 @@ jobs:
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/*.tar.gz
-      - run: |
+      - name: Publish tag release
+        if: github.event_name == 'push'
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          [ "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{}")" = "$GITHUB_SHA" ] || { echo 'Tag moved after the build' >&2; exit 1; }
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --title "$GITHUB_REF_NAME" \
-            --notes "oh-my-pi crates $(git show "$GITHUB_REF_NAME:upstream.toml" | sed -n 's/^omp = "\(.*\)"/\1/p')"
+            --notes "oh-my-pi crates $(git show "$GITHUB_SHA:upstream.toml" | sed -n 's/^omp = "\(.*\)"/\1/p')"
+      - name: Publish nightly
+        if: github.event_name == 'schedule'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: scripts/release-nightly.sh publish "$GITHUB_SHA" "$RELEASE_TAG"
