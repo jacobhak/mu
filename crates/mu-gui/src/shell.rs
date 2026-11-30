@@ -843,6 +843,9 @@ impl Shell {
             let v = v.read(cx);
             (v.host_name().to_string(), v.cwd().to_path_buf(), v.agent().status.mode.clone())
         }) else {
+            self.note = Some("the session this was asked in is closed, so nothing was started".into());
+            self.web_done(false);
+            cx.notify();
             return;
         };
         if host == mu_common::host::name() {

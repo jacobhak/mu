@@ -372,3 +372,20 @@ fn a_panel_with_no_flow_is_closed_and_steps_wrap() {
     let Some(Panel::List(l)) = s.panel() else { panic!("list") };
     assert_eq!(l.selected, n - 1, "up from the first row wraps to the last");
 }
+
+#[test]
+fn a_gateway_that_cannot_list_its_sign_ins_is_said_not_swallowed() {
+    let mut s = driver();
+    let acts = s.start(Start::Login, Some("laptop".into()), Path::new("/w"));
+    let acts = answer(&mut s, &acts, serde_json::to_value(facts()).unwrap());
+    let (tag, _, _) = only_call(&acts);
+    s.reply(tag, Err("the gateway is not running".into()));
+    match s.panel() {
+        Some(Panel::List(l)) => {
+            let said = l.common.status.map(|st| st.line).unwrap_or_default();
+            assert!(said.contains("gateway") && said.contains("is not running"), "{said:?}");
+            assert!(!l.rows.is_empty(), "the keys still list");
+        }
+        other => panic!("not a list: {other:?}"),
+    }
+}

@@ -933,7 +933,14 @@ impl Setup {
             },
             Pending::Gateways => {
                 let Some((rows, error)) = self.held.take() else { return Vec::new() };
-                let gateway = decode::<Vec<LoginRow>>(r).unwrap_or_default();
+                // The keys still list when the gateway's sign-ins cannot be read; the picker says so.
+                let (gateway, error) = match decode::<Vec<LoginRow>>(r) {
+                    Ok(g) => (g, error),
+                    Err(e) => {
+                        let why = format!("The gateway's sign-ins could not be read: {e}");
+                        (Vec::new(), Some(error.map_or(why.clone(), |first| format!("{first}\n{why}"))))
+                    }
+                };
                 let rows = login::with_gateway(rows, gateway);
                 let targets = rows.iter().map(|(_, t)| t.clone()).collect();
                 let p = login::picker(rows, 0, error.as_deref(), self.host.clone());
