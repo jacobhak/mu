@@ -26,6 +26,7 @@ use mu_common::paths;
 use mu_front::host::keys::{KEY_ROWS, KeyFacts};
 use mu_front::host::mcp::{MCP_SERVERS, McpServers};
 use mu_front::host::models::{ROLE_TABLE, RoleTable, SET_TABLE, SetTable};
+use mu_front::host::startup::{self, Startup};
 use mu_front::host::web::{WEB_STATE, WebState};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -104,7 +105,15 @@ impl Settings {
         self.tasks.clear();
         self.facts = Facts::default();
         let Some((_, host, cwd)) = self.hosts.get(self.host).cloned() else {
-            self.facts = Facts { keys: none(), roles: none(), sets: none(), web: none(), mcp: none(), memory: none() };
+            self.facts = Facts {
+                keys: none(),
+                roles: none(),
+                sets: none(),
+                web: none(),
+                mcp: none(),
+                memory: none(),
+                startup: none(),
+            };
             return cx.notify();
         };
         let h = host.clone();
@@ -117,6 +126,8 @@ impl Settings {
         self.fetch(cx, async move { call::<(), WebState>(&h, WEB_STATE, &()).await }, |f, r| f.web = r);
         let h = host.clone();
         self.fetch(cx, async move { call::<bool, McpServers>(&h, MCP_SERVERS, &true).await }, |f, r| f.mcp = r);
+        let h = host.clone();
+        self.fetch(cx, async move { call::<(), Startup>(&h, startup::STARTUP, &()).await }, |f, r| f.startup = r);
         self.fetch(cx, async move { memory::files(&host, &cwd).await }, |f, r| f.memory = r);
     }
 

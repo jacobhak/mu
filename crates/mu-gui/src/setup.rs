@@ -15,7 +15,7 @@ use mu_front::host::gateway_login::{GATEWAY_LOGINS, GATEWAY_STEP, GatewayStep, L
 use mu_front::host::keys::{KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo};
 use mu_front::host::mcp::MCP_TRUST;
 use mu_front::host::models::{IMPORT_MODELS, Imported};
-use mu_front::host::startup::{ImportOffer, UntrustedFile};
+use mu_front::host::startup::{self, ImportOffer, Startup, UntrustedFile};
 use mu_front::host::web::{WEB_STATE, WebState};
 use mu_front::host::{Pushed, decode};
 use mu_front::keymap::Keymap;
@@ -59,6 +59,10 @@ pub enum Start {
     Mcp,
     /// `/mcp add`.
     McpAdd,
+    /// Settings: what omp or pi has that can be copied, offered again.
+    ImportOffer,
+    /// Settings: this project's MCP servers that wait for trust, offered again.
+    TrustOffer,
     /// `/mcp import`.
     McpImport,
 }
@@ -226,6 +230,8 @@ enum Pending {
     Target(Then),
     /// The `/web` setup's state.
     Web,
+    /// The host's startup offers, asked for again: the import's or the trust's.
+    Offer(Start),
     /// A call of the `/mcp` panel.
     Mcp(mcp_panel::Call),
     /// A call of the memory plugin.
@@ -333,6 +339,11 @@ impl Setup {
                 let seq = self.next();
                 self.pending = Some((seq, Pending::Login));
                 vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), KEY_ROWS, Value::Null)]
+            }
+            Start::ImportOffer | Start::TrustOffer => {
+                let seq = self.next();
+                self.pending = Some((seq, Pending::Offer(start)));
+                vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), startup::STARTUP, Value::Null)]
             }
             Start::ChatGpt => self.begin_chatgpt(),
             Start::Web => {
@@ -899,6 +910,26 @@ impl Setup {
                 self.show(p, Pick::Login(targets));
                 Vec::new()
             }
+            Pending::Offer(which) => match decode::<Startup>(r) {
+                Ok(start) if which == Start::ImportOffer => {
+                    let list: Vec<ImportOffer> = start.import_offer.into_iter().chain(start.pi_import_offer).collect();
+                    if list.is_empty() {
+                        return self.fail("There is nothing to import: no omp or pi setup is found.".into());
+                    }
+                    let host = self.host.clone().unwrap_or_default();
+                    self.show_offer(host, Offer::Import(list));
+                    Vec::new()
+                }
+                Ok(start) => {
+                    if start.untrusted_mcp.is_empty() {
+                        return self.fail("Every MCP file of this project is trusted.".into());
+                    }
+                    let host = self.host.clone().unwrap_or_default();
+                    self.show_offer(host, Offer::Trust(start.untrusted_mcp));
+                    Vec::new()
+                }
+                Err(e) => self.fail(format!("could not read the host's offers: {e}")),
+            },
             Pending::Import(source) => match decode::<Imported>(r) {
                 Ok(done) => {
                     let mut acts = vec![

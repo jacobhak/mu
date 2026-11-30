@@ -3,7 +3,7 @@ use super::model::{Row, open_row};
 use crate::setup::Start;
 use std::cell::RefCell;
 
-const ROWS: [(Row, Start); 14] = [
+const ROWS: [(Row, Start); 16] = [
     (Row::ChatGpt, Start::ChatGpt),
     (Row::ApiKey, Start::Login),
     (Row::Custom, Start::Login),
@@ -18,6 +18,8 @@ const ROWS: [(Row, Start); 14] = [
     (Row::McpImport, Start::McpImport),
     (Row::MemoryFile, Start::Memory),
     (Row::MemoryHistory, Start::Memory),
+    (Row::ImportOffer, Start::ImportOffer),
+    (Row::TrustOffer, Start::TrustOffer),
 ];
 
 #[test]

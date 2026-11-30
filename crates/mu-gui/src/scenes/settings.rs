@@ -158,6 +158,7 @@ fn facts() -> Facts {
         web: Some(Ok(web)),
         mcp: Some(Ok(mcp)),
         memory: Some(Ok(memory)),
+        startup: Some(Ok(Default::default())),
     }
 }
 

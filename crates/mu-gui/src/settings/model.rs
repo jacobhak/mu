@@ -7,6 +7,7 @@ use mu_base::config::{Configs, DisplayFold, MuDisplay, MuNotify, MuStatus, Notif
 use mu_front::host::keys::KeyFacts;
 use mu_front::host::mcp::McpServers;
 use mu_front::host::models::{RoleTable, SetTable};
+use mu_front::host::startup::Startup;
 use mu_front::host::web::WebState;
 
 /// The client's own settings, read from `config.toml` with what the app uses in effect.
@@ -69,6 +70,7 @@ pub struct Facts {
     pub web: Loaded<WebState>,
     pub mcp: Loaded<McpServers>,
     pub memory: Loaded<Vec<MemoryFile>>,
+    pub startup: Loaded<Startup>,
 }
 
 /// A switch in a pane. Each one is one key (or, for a notification, one `[notify]` key).
@@ -154,6 +156,10 @@ pub enum Row {
     McpImport,
     MemoryFile,
     MemoryHistory,
+    /// What omp or pi has that can be copied.
+    ImportOffer,
+    /// This project's MCP servers that wait for trust.
+    TrustOffer,
 }
 
 impl Row {
@@ -170,6 +176,8 @@ impl Row {
             Row::McpAdd => Start::McpAdd,
             Row::McpImport => Start::McpImport,
             Row::MemoryFile | Row::MemoryHistory => Start::Memory,
+            Row::ImportOffer => Start::ImportOffer,
+            Row::TrustOffer => Start::TrustOffer,
         }
     }
 }

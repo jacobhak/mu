@@ -180,13 +180,27 @@ fn accounts(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 .iter()
                 .map(|c| open(t, ask, Row::Custom, format!("Custom endpoint: {}", c.label), custom_value(c))),
         );
-        column()
-            .child(group(t, first))
-            .child(group(
-                t,
-                vec![open(t, ask, Row::AddCustom, "Add a custom endpoint…", "guided: address, key, models")],
-            ))
-            .child(buttons(t, ask, (Row::LogOut, "Log Out…"), (Row::LogIn, "Log In…")))
+        let mut second = vec![open(t, ask, Row::AddCustom, "Add a custom endpoint…", "guided: address, key, models")];
+        // What omp or pi has that can be copied, when the host found something.
+        if let Some(Ok(s)) = &m.facts.startup {
+            let found: Vec<&str> =
+                s.import_offer.iter().chain(s.pi_import_offer.iter()).map(|o| o.source.as_str()).collect();
+            if !found.is_empty() {
+                second.push(open(
+                    t,
+                    ask,
+                    Row::ImportOffer,
+                    "Import from other tools…",
+                    &format!("{} has models to copy", found.join(", ")),
+                ));
+            }
+        }
+        column().child(group(t, first)).child(group(t, second)).child(buttons(
+            t,
+            ask,
+            (Row::LogOut, "Log Out…"),
+            (Row::LogIn, "Log In…"),
+        ))
     })
 }
 
@@ -279,13 +293,24 @@ fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 format!("{} found: {}", s.found.len(), tools.join(", "))
             }
         };
-        out = out.child(group(
-            t,
-            vec![
-                open(t, ask, Row::McpAdd, "Add a server…", "guided: discovered, popular or custom"),
-                open(t, ask, Row::McpImport, "Import from other tools…", &found),
-            ],
-        ));
+        let mut tools = vec![
+            open(t, ask, Row::McpAdd, "Add a server…", "guided: discovered, popular or custom"),
+            open(t, ask, Row::McpImport, "Import from other tools…", &found),
+        ];
+        // Servers this project's files declare, which wait for trust.
+        if let Some(Ok(s)) = &m.facts.startup {
+            let waiting: usize = s.untrusted_mcp.iter().map(|f| f.servers.len()).sum();
+            if waiting > 0 {
+                tools.push(open(
+                    t,
+                    ask,
+                    Row::TrustOffer,
+                    "Trust this project's servers…",
+                    &format!("{waiting} waiting for your approval"),
+                ));
+            }
+        }
+        out = out.child(group(t, tools));
         for w in &s.warnings {
             out = out.child(alert(t, Icon::TriangleAlert, t.warn, w));
         }
