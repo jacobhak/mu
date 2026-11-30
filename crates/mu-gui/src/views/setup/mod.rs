@@ -4,7 +4,8 @@
 //! content (the scenes pick it) and the mapping from a flow's data to the panel's rows, fields and notes.
 use super::line::Line;
 use super::{
-    Icon, ViewCtx, button, form_group, form_row, icon, meta, popup_button, separator, shortcut, small, text, ui,
+    Icon, ViewCtx, button, form_group, form_row, icon, meta, popup_button, scroll_list, separator, shortcut, small,
+    text, ui,
 };
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
@@ -246,8 +247,11 @@ pub fn panel(c: &ViewCtx, common: &Common, body: Div) -> AnyElement {
 
 /// The panel's body column.
 pub fn body() -> Div {
-    div().flex().flex_col().gap(px(metrics::STACK))
+    div().flex().flex_col().min_h_0().gap(px(metrics::STACK))
 }
+
+/// How tall a list or a form is before it scrolls.
+const LIST_H: f32 = metrics::ROW_H * 10.0;
 
 /// Draws one screen of the panel; `click` is what a press on a row or a button does (none: they are not controls).
 pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<Line>>) -> AnyElement {
@@ -267,7 +271,7 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                 let row = choice(t, i == l.selected, r.check, &r.label, &r.detail);
                 pressable(row, Hit::Row(i), click)
             });
-            b = b.child(div().flex().flex_col().children(rows));
+            b = b.child(scroll_list("setup-list", Some(l.selected)).min_h_0().max_h(px(LIST_H)).children(rows));
             if !l.hints.is_empty() {
                 b = b.child(hints(t, &l.hints));
             }
@@ -314,22 +318,35 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
         Panel::Form(f) => {
             let mut at = 0;
             let mut b = head_of(t, &f.common);
-            for g in &f.groups {
+            // The groups scroll as a column, to the one the selected row is in.
+            let mut shown = None;
+            let mut groups = Vec::new();
+            for (n, g) in f.groups.iter().enumerate() {
                 let rows = g
                     .rows
                     .iter()
                     .map(|r| {
                         at += 1;
+                        if at - 1 == f.selected {
+                            shown = Some(n);
+                        }
                         let line = form_line(t, r, at - 1 == f.selected);
                         pressable(line, Hit::Row(at - 1), click).into_any_element()
                     })
                     .collect();
                 let grouped = form_group(t, rows);
-                b = b.child(match g.title {
+                groups.push(match g.title {
                     Some(title) => section(t, title, grouped),
                     None => grouped,
                 });
             }
+            b = b.child(
+                scroll_list("setup-form", shown)
+                    .min_h_0()
+                    .max_h(px(LIST_H * 2.0))
+                    .gap(px(metrics::STACK))
+                    .children(groups.into_iter().map(|g| g.flex_none())),
+            );
             let focus = f.selected.checked_sub(at);
             panel(c, &f.common, b.child(focused_buttons(t, &f.buttons, focus, click)))
         }

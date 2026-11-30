@@ -3,7 +3,10 @@
 //! context, and its text fields (find, message) read `jobs_input`. `on_action` and `on_enter` turn keys into an
 //! `Outcome` for the shell, which owns the connections; the list itself holds only the selection and the field.
 use super::line::Line;
-use super::{Icon, ViewCtx, dim, icon, meta, row, row_fg, row_state_icon, separator, shortcut, small, text_field, ui};
+use super::{
+    Icon, ViewCtx, dim, icon, meta, row, row_fg, row_state_icon, scroll_list, separator, shortcut, small, text_field,
+    ui,
+};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Entity, Window, div, px};
@@ -30,13 +33,17 @@ pub struct Row {
     pub started: i64,
     /// When a request began to wait on the user: the oldest one leads "Needs You".
     pub waiting_since: Option<Instant>,
+    /// A session that ended, listed under its project's "Recent": `key` names its file, `started` is when it was
+    /// last written and `ran` how long ago. Opening it resumes it in a new agent.
+    pub recent: bool,
 }
 
-/// A project's rows, by name.
+/// A project's rows, by name, and under them the sessions that ended lately.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Group {
     pub name: String,
     pub rows: Vec<Row>,
+    pub recent: Vec<Row>,
 }
 
 /// The list as it is shown: "Needs You" first, then the projects by name.
@@ -55,21 +62,26 @@ struct Section<'a> {
 
 impl Listing {
     /// Splits and orders `rows`: a waiting agent is in "Needs You" (the one waiting longest first), the rest by
-    /// project, and each project's agents newest first.
+    /// project, and each project's agents newest first, then its ended sessions (newest first) as "Recent".
     pub fn of(rows: Vec<Row>) -> Listing {
         let (mut needs, rest): (Vec<Row>, Vec<Row>) =
             rows.into_iter().partition(|r| r.state == super::AgentState::NeedsYou);
         needs.sort_by_key(|r| (r.waiting_since.is_none(), r.waiting_since, std::cmp::Reverse(r.started)));
         let mut groups: Vec<Group> = Vec::new();
         for r in rest {
-            match groups.iter_mut().find(|g| g.name == r.project) {
-                Some(g) => g.rows.push(r),
-                None => groups.push(Group { name: r.project.clone(), rows: vec![r] }),
-            }
+            let g = match groups.iter().position(|g| g.name == r.project) {
+                Some(i) => &mut groups[i],
+                None => {
+                    groups.push(Group { name: r.project.clone(), ..Group::default() });
+                    groups.last_mut().expect("just pushed")
+                }
+            };
+            if r.recent { g.recent.push(r) } else { g.rows.push(r) }
         }
         groups.sort_by(|a, b| a.name.cmp(&b.name));
         for g in &mut groups {
             g.rows.sort_by_key(|r| std::cmp::Reverse(r.started));
+            g.recent.sort_by_key(|r| std::cmp::Reverse(r.started));
         }
         Listing { needs, groups }
     }
@@ -91,8 +103,13 @@ impl Listing {
         }
         for g in &self.groups {
             let rows = held(&g.rows, query);
-            if !rows.is_empty() {
+            let recent = held(&g.recent, query);
+            // A project with only ended sessions still has its heading.
+            if !rows.is_empty() || !recent.is_empty() {
                 out.push(Section { head: &g.name, folder: true, rows });
+            }
+            if !recent.is_empty() {
+                out.push(Section { head: "Recent", folder: false, rows: recent });
             }
         }
         out
@@ -166,6 +183,12 @@ fn selected(st: &mut State, shown: &[&Row]) -> Option<String> {
     shown.get(st.at).map(|r| r.key.clone())
 }
 
+/// `selected`, for a key that acts on a running agent: an ended session has none to act on.
+fn selected_live(st: &mut State, shown: &[&Row]) -> Option<String> {
+    st.at = st.at.min(shown.len().saturating_sub(1));
+    shown.get(st.at).filter(|r| !r.recent).map(|r| r.key.clone())
+}
+
 /// The query a mode filters by; empty when it does not.
 fn query(mode: &Mode) -> &str {
     match mode {
@@ -189,15 +212,15 @@ pub fn on_action(st: &mut State, listing: &Listing, ctx: &str, name: &str) -> Op
         ("jobs", "page_down") => st.at = (st.at + PAGE).min(last),
         ("jobs", "page_up") => st.at = st.at.saturating_sub(PAGE),
         ("jobs", "open") => return selected(st, &shown).map(Outcome::Open),
-        ("jobs", "take") => return selected(st, &shown).map(Outcome::Take),
-        ("jobs", "stop") => return selected(st, &shown).map(Outcome::Cancel),
+        ("jobs", "take") => return selected_live(st, &shown).map(Outcome::Take),
+        ("jobs", "stop") => return selected_live(st, &shown).map(Outcome::Cancel),
         ("jobs", "terminate") => {
-            if let Some(key) = selected(st, &shown) {
+            if let Some(key) = selected_live(st, &shown) {
                 st.mode = Mode::Confirm(key);
             }
         }
         ("jobs", "message") => {
-            if let Some(key) = selected(st, &shown) {
+            if let Some(key) = selected_live(st, &shown) {
                 st.mode = Mode::Message { key, text: String::new() };
             }
         }
@@ -281,13 +304,15 @@ fn div_col() -> Div {
     div().flex().flex_col()
 }
 
-fn scroll_col(id: &'static str) -> gpui::Stateful<Div> {
-    div_col().id(id).flex_1().min_h_0().overflow_y_scroll()
+/// The list's column: it takes the height left, scrolls, and follows the selected child.
+fn scroll_rows(id: &'static str, selected: Option<usize>) -> gpui::Stateful<Div> {
+    scroll_list(id, selected).flex_1().min_h_0()
 }
 
 fn group_label(t: &Theme, folder: bool, text: &str) -> Div {
     small(t)
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(metrics::GRID))
         .font_weight(ty::SUBHEADLINE.emphasized)
@@ -358,13 +383,18 @@ fn narrow_view(
 ) -> AnyElement {
     let t = c.t;
     let q = query(&st.mode);
-    let mut body = div_col().flex_none();
+    let mut body: Vec<AnyElement> = Vec::new();
+    let mut shown = None;
     let mut at = 0;
     for s in listing.sections(q) {
-        body = body.child(group_label(t, s.folder, s.head));
+        body.push(group_label(t, s.folder, s.head).into_any_element());
         for r in s.rows {
             let sel = at == st.at;
-            body = body.child(pickable(narrow_row(c, r, sel), at, pick)).children(under(c, st, r, line));
+            if sel {
+                shown = Some(body.len());
+            }
+            body.push(pickable(narrow_row(c, r, sel), at, pick));
+            body.extend(under(c, st, r, line).map(IntoElement::into_any_element));
             at += 1;
         }
     }
@@ -372,7 +402,7 @@ fn narrow_view(
     let root = div_col()
         .size_full()
         .child(div_col().flex_none().p(px(metrics::PAD)).child(find))
-        .child(scroll_col("agents-scroll").px(px(metrics::PAD)).pb(px(metrics::PAD)).child(body));
+        .child(scroll_rows("agents-scroll", shown).px(px(metrics::PAD)).pb(px(metrics::PAD)).children(body));
     dim(c, root).into_any_element()
 }
 
@@ -380,19 +410,32 @@ fn narrow_view(
 fn narrow_row(c: &ViewCtx, r: &Row, selected: bool) -> Div {
     let t = c.t;
     let (sel, foc) = (selected, c.focused);
-    let title = ui(t).truncate().text_color(row_fg(t, sel, foc, t.label)).child(r.title.clone());
+    // An ended session is muted and has no state: it is not running anywhere.
+    let shade = if r.recent { t.secondary } else { t.label };
+    let title = ui(t).truncate().text_color(row_fg(t, sel, foc, shade)).child(r.title.clone());
     // Age and cost never truncate; the host gives way.
-    let detail = meta(t)
-        .flex()
-        .min_w_0()
-        .text_color(row_fg(t, sel, foc, t.secondary))
-        .child(div().min_w_0().truncate().child(r.host.clone()))
-        .child(div().flex_none().whitespace_nowrap().child(facts(&r.ran, &r.cost)));
+    let detail = meta(t).flex().min_w_0().text_color(row_fg(t, sel, foc, t.secondary)).map(|d| {
+        if r.recent {
+            d.child(div().min_w_0().truncate().child(format!("ended {} ago", r.ran)))
+        } else {
+            d.child(div().min_w_0().truncate().child(r.host.clone()))
+                .child(div().flex_none().whitespace_nowrap().child(facts(&r.ran, &r.cost)))
+        }
+    });
     row(t, sel, foc)
         .items_start()
         .py(px(metrics::GRID))
-        .child(row_state_icon(t, r.state, ty::BODY, sel, foc))
+        .child(lead(t, r, sel, foc))
         .child(div_col().flex_1().min_w_0().child(title).child(detail))
+}
+
+/// A row's leading mark: its state icon, or the same room left empty for an ended session.
+fn lead(t: &Theme, r: &Row, sel: bool, foc: bool) -> AnyElement {
+    if r.recent {
+        div().flex_none().size(px(ty::BODY.line)).into_any_element()
+    } else {
+        row_state_icon(t, r.state, ty::BODY, sel, foc).into_any_element()
+    }
 }
 
 /// `· 4m · $0.41`, the parts that are known.
@@ -425,6 +468,10 @@ fn widths(listing: &Listing) -> Widths {
             *w = (*w).max(k);
         }
     }
+    // An ended session says when it ended in the host's cell.
+    for r in listing.groups.iter().flat_map(|g| g.recent.iter()) {
+        n[0] = n[0].max(format!("ended {} ago", r.ran).chars().count());
+    }
     let em = |i: usize| n[i] as f32 * ty::SUBHEADLINE.size;
     Widths { host: em(0), attached: em(1), ran: em(2), cost: em(3) }
 }
@@ -456,17 +503,22 @@ fn wide_view(
         .child(div().flex_1().min_w_0().child(find_field(t, st, line)))
         .child(small(t).flex_none().child(format!("{count} agents")));
 
-    let mut body = div_col().flex_none().child(header_row(t, w));
+    let mut body: Vec<AnyElement> = vec![header_row(t, w).into_any_element()];
+    let mut shown = None;
     let mut at = 0;
     for s in listing.sections(q) {
-        body = body.child(group_label(t, s.folder, s.head));
+        body.push(group_label(t, s.folder, s.head).into_any_element());
         for r in s.rows {
             let sel = at == st.at;
-            body = body.child(pickable(table_row(c, r, w, sel), at, pick)).children(under(c, st, r, line));
+            if sel {
+                shown = Some(body.len());
+            }
+            body.push(pickable(table_row(c, r, w, sel), at, pick));
+            body.extend(under(c, st, r, line).map(IntoElement::into_any_element));
             at += 1;
         }
     }
-    let body = scroll_col("agents-table-scroll").px(px(metrics::PAD)).pb(px(metrics::PAD)).child(body);
+    let body = scroll_rows("agents-table-scroll", shown).px(px(metrics::PAD)).pb(px(metrics::PAD)).children(body);
     let footer = div()
         .flex_none()
         .flex()
@@ -487,6 +539,7 @@ fn wide_view(
 fn header_row(t: &Theme, w: Widths) -> Div {
     small(t)
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(metrics::COLUMN))
         .min_h(px(metrics::ROW_H))
@@ -501,18 +554,21 @@ fn header_row(t: &Theme, w: Widths) -> Div {
 fn table_row(c: &ViewCtx, r: &Row, w: Widths, selected: bool) -> Div {
     let t = c.t;
     let (sel, foc) = (selected, c.focused);
-    let label = row_fg(t, sel, foc, t.label);
     let muted = row_fg(t, sel, foc, t.secondary);
+    let label = row_fg(t, sel, foc, if r.recent { t.secondary } else { t.label });
+    // An ended session: when it ended, in the host's cell, and nothing else.
+    let host = if r.recent { format!("ended {} ago", r.ran) } else { r.host.clone() };
+    let (attached, ran) = if r.recent { (String::new(), String::new()) } else { (r.attached.clone(), r.ran.clone()) };
     row(t, sel, foc)
         .gap(px(metrics::COLUMN))
         .child(
             title_cell()
-                .child(row_state_icon(t, r.state, ty::BODY, sel, foc))
+                .child(lead(t, r, sel, foc))
                 .child(ui(t).min_w_0().truncate().text_color(label).child(r.title.clone())),
         )
-        .child(cell(small(t).text_color(muted), w.host).child(r.host.clone()))
-        .child(cell(small(t).text_color(muted), w.attached).child(r.attached.clone()))
-        .child(cell(small(t).text_color(muted), w.ran).text_right().child(r.ran.clone()))
+        .child(cell(small(t).text_color(muted), w.host).child(host))
+        .child(cell(small(t).text_color(muted), w.attached).child(attached))
+        .child(cell(small(t).text_color(muted), w.ran).text_right().child(ran))
         .child(cell(small(t).text_color(muted), w.cost).text_right().child(r.cost.clone()))
 }
 
@@ -542,6 +598,7 @@ mod tests {
             project: project.into(),
             started,
             waiting_since: None,
+            recent: false,
         }
     }
 
@@ -575,6 +632,30 @@ mod tests {
         let l = sample();
         assert_eq!(keys(&l.shown("")), ["w", "e", "c", "d", "a"]);
         assert_eq!(l.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["/a", "/b"]);
+    }
+
+    #[test]
+    fn ended_sessions_are_a_recent_group_under_their_project_that_only_opens() {
+        let past = |key: &str, project: &str, started: i64| {
+            let mut r = row(key, project, AgentState::Idle, started);
+            r.recent = true;
+            r
+        };
+        let l = Listing::of(vec![
+            row("live", "/a", AgentState::Idle, 10),
+            past("old", "/a", 1),
+            past("new", "/a", 5),
+            past("only", "/b", 3),
+        ]);
+        assert_eq!(keys(&l.shown("")), ["live", "new", "old", "only"], "a project's live agents, then its recent");
+        let heads: Vec<(&str, bool)> = l.sections("").iter().map(|s| (s.head, s.folder)).collect();
+        assert_eq!(heads, [("/a", true), ("Recent", false), ("/b", true), ("Recent", false)], "{heads:?}");
+        let mut st = State { at: 1, ..State::default() };
+        assert_eq!(on_action(&mut st, &l, "jobs", "open"), Some(Outcome::Open("new".into())), "Enter resumes it");
+        for key in ["take", "stop", "terminate", "message"] {
+            assert_eq!(on_action(&mut st, &l, "jobs", key), None, "{key}");
+            assert_eq!(st.mode, Mode::Plain, "an ended session has no agent to {key}");
+        }
     }
 
     #[test]

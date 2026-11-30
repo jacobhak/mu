@@ -44,6 +44,7 @@ fn row(key: &str, title: &str, host: &str, attached: &str, ran: &str, cost: &str
         project: String::new(),
         started: 0,
         waiting_since: None,
+        recent: false,
     }
 }
 
@@ -71,7 +72,16 @@ pub(super) fn listing() -> Listing {
     let mut audit = row("audit", "Formula audit", "build-pod-3", "—", "2d", "", AgentState::Idle);
     audit.project = "~/code/private/brewery".into();
     audit.started = 500;
-    Listing::of(vec![deploy, flaky, design, omp, notes, audit])
+    let past = |key: &str, title: &str, ago: &str, started: i64| {
+        let mut r = row(key, title, "here", "—", ago, "", AgentState::Idle);
+        r.project = "~/code/private/mu".into();
+        r.started = started;
+        r.recent = true;
+        r
+    };
+    let reconnect = past("recent:a", "Attach reconnect fix", "2d", 600);
+    let pod = past("recent:b", "Pod adapter test", "4d", 300);
+    Listing::of(vec![deploy, flaky, design, omp, notes, audit, reconnect, pod])
 }
 
 fn draw(t: &Theme, wide: bool, st: &State) -> AnyElement {

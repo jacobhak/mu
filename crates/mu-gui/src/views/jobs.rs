@@ -3,7 +3,9 @@
 //! output. The keys are the TUI's `jobs` context (`keymap/jobs.rs`); `on_action` turns them into an `Outcome` for the
 //! caller to carry out, since a kill, a result or a port belongs to the session, not to the view.
 use super::plan::call;
-use super::{Icon, ViewCtx, card, dim, icon, meta, mono, row, row_fg, separator, shortcut, small, text, ui};
+use super::{
+    Icon, ViewCtx, card, dim, icon, meta, mono, row, row_fg, scroll_list, separator, shortcut, small, text, ui,
+};
 use crate::bridge::HostProxy;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
@@ -18,6 +20,8 @@ use std::time::SystemTime;
 const HEADERS: [&str; 5] = ["Agent", "Tools", "Elapsed", "Cost", "Ports"];
 /// How many rows a page moves the selection.
 const PAGE: usize = 10;
+/// The jobs the wide table shows before it scrolls.
+const TABLE_ROWS: f32 = 8.0;
 
 /// A job as the view shows it: a snapshot of `SubagentStatus` with its cost, its output and its keys' facts.
 #[derive(Clone, Debug, PartialEq)]
@@ -290,10 +294,11 @@ fn wide_view(c: &ViewCtx, jobs: &[Job], st: &State) -> AnyElement {
         .child(small(t).child(format!("{running} running · {finished} finished")));
 
     let w = widths(jobs);
-    let mut table = div().flex().flex_col().flex_none().px(px(metrics::PAD)).pb(px(metrics::PAD)).child(head_row(t, w));
-    for (i, j) in jobs.iter().enumerate() {
-        table = table.child(job_row(c, j, w, i == st.at));
-    }
+    let rows = scroll_list("jobs-table", Some(st.at))
+        .max_h(px(metrics::ROW_H * TABLE_ROWS))
+        .children(jobs.iter().enumerate().map(|(i, j)| job_row(c, j, w, i == st.at)));
+    let table =
+        div().flex().flex_col().flex_none().px(px(metrics::PAD)).pb(px(metrics::PAD)).child(head_row(t, w)).child(rows);
 
     let mut root = div().flex().flex_col().size_full().child(header).child(table);
     if let Some(j) = jobs.get(st.at) {
@@ -307,10 +312,12 @@ fn wide_view(c: &ViewCtx, jobs: &[Job], st: &State) -> AnyElement {
 fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State) -> AnyElement {
     let t = c.t;
     let (running, finished) = counts(jobs);
-    let mut list = div().flex().flex_col().flex_none().px(px(metrics::PAD)).pb(px(metrics::GRID));
-    for (i, j) in jobs.iter().enumerate() {
-        list = list.child(narrow_row(c, j, i == st.at));
-    }
+    let list = scroll_list("jobs-list", Some(st.at))
+        .flex_1()
+        .min_h_0()
+        .px(px(metrics::PAD))
+        .pb(px(metrics::GRID))
+        .children(jobs.iter().enumerate().map(|(i, j)| narrow_row(c, j, i == st.at)));
     let mut root = div()
         .flex()
         .flex_col()
@@ -325,7 +332,7 @@ fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State) -> AnyElement {
                 .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Jobs"))
                 .child(small(t).truncate().child(format!("{running} running · {finished} finished"))),
         )
-        .child(div().id("jobs-list").flex_1().min_h_0().overflow_y_scroll().child(list));
+        .child(list);
     if let Some(j) = jobs.get(st.at) {
         root = root
             .child(separator(t))

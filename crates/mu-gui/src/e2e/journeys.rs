@@ -524,3 +524,35 @@ fn a_click_on_an_agent_row_opens_that_agent(cx: &mut TestAppContext) {
         views.iter().any(|v| app.vcx.read_entity(v, |v, _| v.agent_id() == Some(id.as_str())))
     });
 }
+
+/// The window as it was left comes back: a session whose agent stopped (what quitting does) is resumed on its file,
+/// in the tile it was in, with its conversation.
+#[gpui::test]
+fn the_window_comes_back_as_it_was_left(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "hi");
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let first = env.agents().remove(0).id;
+    // The workspace names the session once its agent has said where the file is.
+    app.wait_for("the workspace to be saved", |_| {
+        std::fs::read_to_string(crate::workspace::path()).is_ok_and(|t| t.contains(&first) && t.contains(".jsonl"))
+    });
+    // The first start's agent goes, as quitting stops it, and its window with it.
+    crate::guard::background(|| launch::stop_agent(&env.mu, &first)).expect("the agent stops");
+    app.window.update(&mut app.vcx, |_, window, _| window.remove_window()).expect("the window closes");
+    assert!(env.agents().is_empty(), "no agent runs between the two starts");
+
+    let mut app = App::launch(cx);
+    let view = app.session();
+    app.wait_for("the conversation to come back", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let agents = env.agents();
+    assert_eq!(agents.len(), 1, "the session runs in an agent again: {agents:?}");
+    assert_eq!(agents[0].id, first, "an agent id is its session's: the same session came back");
+    assert!(!app.vcx.read_entity(&view, |v, _| v.is_draft()), "the tile is the session, not a draft");
+}

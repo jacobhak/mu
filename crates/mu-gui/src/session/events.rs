@@ -36,6 +36,17 @@ impl SessionView {
     /// The `/` menu's entries, from the host: again when the directory changes (its paths complete from it).
     pub fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.host.clone() else { return };
+        let models = host.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let rows = models.call(MODEL_ROWS, serde_json::Value::Null).await;
+            let _ = this.update(cx, |this, cx| {
+                // The model chip lists what `/switch` does; a read that fails leaves it with nothing to open.
+                if let Ok(rows) = rows.and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string())) {
+                    this.composer.update(cx, |c, _| c.set_models(&rows));
+                }
+            });
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(COMPLETIONS, serde_json::Value::Null).await;
             let _ = this.update_in(cx, |this, window, cx| {

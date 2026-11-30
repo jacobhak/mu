@@ -195,6 +195,7 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
         project: "/p".into(),
         started: 0,
         waiting_since: None,
+        recent: false,
     };
     shell.update_in(vcx, |s, _, cx| {
         let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
@@ -476,10 +477,11 @@ fn every_window_action_is_carried_out(cx: &mut TestAppContext) {
     session_tab(&shell, vcx);
     // New Tab and the splits start an agent until a tile is a draft (Phase 2): the journeys cover them.
     let starts_an_agent = ["new_tab", "split", "split_right", "split_down"];
-    for name in crate::keys::WINDOW_ACTIONS
-        .iter()
-        .filter(|n| !matches!(**n, "quit" | "settings") && !starts_an_agent.contains(n))
-    {
+    // The test platform's window cannot be zoomed (it panics).
+    let needs_a_real_window = ["zoom_window"];
+    for name in crate::keys::WINDOW_ACTIONS.iter().filter(|n| {
+        !matches!(**n, "quit" | "settings") && !starts_an_agent.contains(n) && !needs_a_real_window.contains(n)
+    }) {
         let done = shell.update_in(vcx, |s, window, cx| s.window_action(name, window, cx));
         assert!(done, "window.{name} is offered but the shell has no arm for it");
     }

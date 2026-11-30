@@ -7,14 +7,14 @@
 pub mod input;
 
 use self::input::{Input, TextField};
-use super::{Icon, ViewCtx, icon, popover, prose, row, row_fg, separator, shortcut, small, ui};
+use super::{Icon, ViewCtx, icon, popover, prose, row, row_fg, scroll_list, separator, shortcut, small, tabular, ui};
 use crate::history::Store;
 use crate::keys;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, Hsla, Keystroke, Subscription, WeakEntity, Window, div,
-    px,
+    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, Hsla, Keystroke, Subscription, WeakEntity, Window,
+    deferred, div, px,
 };
 use gpui_component::input::InputEvent;
 #[cfg(test)]
@@ -27,6 +27,7 @@ use mu_front::composer::route::Delivery;
 use mu_front::composer::route::{self, Route, RouteCx};
 use mu_front::composer::{Action, Composer, Menu, ghost_after};
 use mu_front::host::complete::Entry;
+use mu_front::host::models::ModelRows;
 use mu_front::keymap::Keymap;
 use mu_front::keys::{Key, KeyCode, Mods};
 use std::rc::Rc;
@@ -38,6 +39,8 @@ const WARN_PERCENT: f64 = 50.0;
 const WARN_TOKENS: u64 = 270_000;
 const ERR_PERCENT: f64 = 70.0;
 const ERR_TOKENS: u64 = 500_000;
+/// How many rows a chip's picker shows before it scrolls.
+const PICKER_ROWS: f32 = 12.0;
 
 /// The session bar's chips that open a picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +70,15 @@ impl Choices {
         models.sort_by_key(|m| !m.starts_with('@'));
         let roles = models.iter().take_while(|m| m.starts_with('@')).count();
         Choices { models, roles, thinking: args("thinking"), modes: args("permissions") }
+    }
+
+    /// The model chip's rows as `/switch` lists them: the roles that are set (`@name`), then the models.
+    pub fn models_of(rows: &ModelRows) -> (Vec<String>, usize) {
+        let mut models: Vec<String> =
+            rows.roles.iter().filter(|r| r.value.is_some()).map(|r| format!("@{}", r.name)).collect();
+        let roles = models.len();
+        models.extend(rows.rows.iter().map(|m| m.id.clone()));
+        (models, roles)
     }
 }
 
@@ -125,6 +137,10 @@ pub struct ComposerView {
     model_chosen: bool,
     editing: Option<&'static str>,
     chip: Option<Chip>,
+    /// The highlighted row of the open chip's picker: the keys move it, Enter chooses it.
+    chip_at: usize,
+    /// What each chip shows now (model id, thinking level, mode), which its picker opens on.
+    current: [String; 3],
     _subs: [Subscription; 2],
 }
 
@@ -175,6 +191,8 @@ impl ComposerView {
             model_chosen: false,
             editing: None,
             chip: None,
+            chip_at: 0,
+            current: Default::default(),
             _subs: [change, keys],
         }
     }
@@ -199,8 +217,21 @@ impl ComposerView {
         }
     }
 
-    pub fn set_choices(&mut self, choices: Choices) {
+    /// The completion list's choices. The model list does not come with it (the host has no `/switch` argument
+    /// list, `set_models` fills it), so it is kept when the new choices have none.
+    pub fn set_choices(&mut self, mut choices: Choices) {
+        if choices.models.is_empty() {
+            choices.models = std::mem::take(&mut self.choices.models);
+            choices.roles = self.choices.roles;
+        }
         self.choices = choices;
+    }
+
+    /// The model chip's rows, from the host's model list.
+    pub fn set_models(&mut self, rows: &ModelRows) {
+        let (models, roles) = Choices::models_of(rows);
+        self.choices.models = models;
+        self.choices.roles = roles;
     }
 
     /// Records the directory each prompt is written to the history with.
@@ -221,6 +252,11 @@ impl ComposerView {
     ) {
         self.running = agent.running;
         self.model_chosen = !agent.status.model_id.is_empty();
+        self.current = [
+            agent.status.model_id.clone(),
+            agent.status.thinking.clone(),
+            format!("{:?}", agent.status.permissions).to_lowercase(),
+        ];
         self.receded = receded;
         self.attaching = attaching.map(str::to_string);
         let text = placeholder(observed_by, attaching, receded, self.composer.masked());
@@ -252,15 +288,60 @@ impl ComposerView {
         cx.notify();
     }
 
-    /// The chip whose picker is open.
+    /// The chip whose picker is open. The picker opens on the chip's current value.
     pub fn open_chip(&mut self, chip: Option<Chip>, cx: &mut Context<Self>) {
         self.chip = chip;
+        self.chip_at =
+            chip.map_or(0, |c| self.list(c).iter().position(|m| *m == self.current[c as usize]).unwrap_or(0));
         cx.notify();
     }
 
-    /// A click on a chip: its picker opens, or closes when it is the one open. A chip with nothing to pick from
-    /// does nothing.
-    pub fn toggle_chip(&mut self, which: Chip, cx: &mut Context<Self>) {
+    /// The values a chip's picker lists.
+    fn list(&self, which: Chip) -> &[String] {
+        match which {
+            Chip::Model => &self.choices.models,
+            Chip::Thinking => &self.choices.thinking,
+            Chip::Mode => &self.choices.modes,
+        }
+    }
+
+    /// A key for the open picker: Up and Down (Ctrl+P and Ctrl+N) move the highlight, wrapping; Home and End go to the
+    /// ends; Enter chooses; Esc closes. True when the key was the picker's.
+    fn chip_key(&mut self, key: &Key, cx: &mut Context<Self>) -> bool {
+        let Some(which) = self.chip else { return false };
+        let n = self.list(which).len();
+        let plain = key.mods == Mods::NONE;
+        let ctrl = key.mods == Mods::CTRL;
+        let at = self.chip_at;
+        let to = match key.code {
+            KeyCode::Up if plain => (at + n.saturating_sub(1)) % n.max(1),
+            KeyCode::Char('p') if ctrl => (at + n.saturating_sub(1)) % n.max(1),
+            KeyCode::Down if plain => (at + 1) % n.max(1),
+            KeyCode::Char('n') if ctrl => (at + 1) % n.max(1),
+            KeyCode::Home if plain => 0,
+            KeyCode::End if plain => n.saturating_sub(1),
+            KeyCode::Enter if plain => {
+                if let Some(value) = self.list(which).get(at).cloned() {
+                    self.choose(which, value, cx);
+                } else {
+                    self.open_chip(None, cx);
+                }
+                return true;
+            }
+            KeyCode::Esc if plain => {
+                self.open_chip(None, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        self.chip_at = to;
+        cx.notify();
+        true
+    }
+
+    /// A click on a chip, or its key: its picker opens, or closes when it is the one open. A chip with nothing to
+    /// pick from does nothing. An open picker takes its keys through the field, so the field takes the focus.
+    pub fn toggle_chip(&mut self, which: Chip, window: &mut Window, cx: &mut Context<Self>) {
         let none = match which {
             Chip::Model => self.choices.models.is_empty(),
             Chip::Thinking => self.choices.thinking.is_empty(),
@@ -269,7 +350,11 @@ impl ComposerView {
         if none {
             return;
         }
-        self.open_chip(if self.chip == Some(which) { None } else { Some(which) }, cx);
+        let open = self.chip != Some(which);
+        self.open_chip(open.then_some(which), cx);
+        if open {
+            self.input.focus(window, cx);
+        }
     }
 
     /// A row of a picker was clicked: the choice goes to the session, and the picker closes.
@@ -369,6 +454,8 @@ impl ComposerView {
             return;
         }
         let typed = typed_char(&self.last_text, &text);
+        // Typing is for the field: a picker left open would be answering keys it no longer takes.
+        self.chip = None;
         self.composer.browse = None;
         self.composer.ghost = match (typed, self.composer.ghost.take()) {
             (Some(c), Some(g)) => ghost_after(&Key::plain(KeyCode::Char(c)), &g),
@@ -394,6 +481,9 @@ impl ComposerView {
         }
         if self.input.composing(window, cx) {
             return false;
+        }
+        if self.chip_key(&key, cx) {
+            return true;
         }
         // Ctrl+G grows the composer; the external editor is unbound by default (gui-wireframes 4).
         if key.code == KeyCode::Char('g') && key.mods == Mods::CTRL {
@@ -498,11 +588,14 @@ pub fn queue_rows(queued: &QueueState) -> Vec<QueueRow> {
 pub struct PickItem {
     pub label: String,
     pub on: bool,
+    /// The row the keys are on: Enter chooses it.
+    pub selected: bool,
     pub separator: bool,
 }
 
-/// The rows of a chip's picker. The model list is `/switch`'s (roles first, with a hairline after them).
-pub fn chip_items(choices: &Choices, which: Chip, current: &str) -> Vec<PickItem> {
+/// The rows of a chip's picker. The model list is `/switch`'s (roles first, with a hairline after them). `at` is the
+/// row the keys are on.
+pub fn chip_items(choices: &Choices, which: Chip, current: &str, at: usize) -> Vec<PickItem> {
     let list = match which {
         Chip::Model => &choices.models,
         Chip::Thinking => &choices.thinking,
@@ -513,6 +606,7 @@ pub fn chip_items(choices: &Choices, which: Chip, current: &str) -> Vec<PickItem
         .map(|(i, m)| PickItem {
             label: m.clone(),
             on: m == current,
+            selected: i == at,
             separator: which == Chip::Model && i > 0 && i == choices.roles,
         })
         .collect()
@@ -548,6 +642,38 @@ pub struct BarFacts {
     pub cost: String,
 }
 
+/// One quota window: `5h 34% 3h43m`.
+#[derive(Debug, PartialEq)]
+pub struct UsageFact {
+    pub label: String,
+    pub percent: i64,
+    pub resets: String,
+}
+
+/// Time to a window's reset, as the terminal's status line writes it: minutes for the 5h window, hours and days
+/// for the rest.
+fn reset_text(label: &str, resets_in: Duration) -> String {
+    let secs = resets_in.as_secs_f64();
+    if label == "5h" {
+        let m = (secs / 60.0).round() as u64;
+        return if m < 60 {
+            format!("{m}m")
+        } else if m.is_multiple_of(60) {
+            format!("{}h", m / 60)
+        } else {
+            format!("{}h{}m", m / 60, m % 60)
+        };
+    }
+    let h = (secs / 3600.0).round() as u64;
+    if h < 24 {
+        format!("{h}h")
+    } else if h.is_multiple_of(24) {
+        format!("{}d", h / 24)
+    } else {
+        format!("{}d{}h", h / 24, h % 24)
+    }
+}
+
 pub fn bar_facts(agent: &AgentView, now: Instant) -> BarFacts {
     let s = &agent.status;
     let (dirty, staged, untracked, branch) = s
@@ -569,6 +695,37 @@ pub fn bar_facts(agent: &AgentView, now: Instant) -> BarFacts {
         size: s.context_window,
         cost: if s.cost > 0.0 { format!("${:.2}", s.cost) } else { String::new() },
     }
+}
+
+/// The provider's subscription windows (the gateway's quota) the agent reports, none for a native key. The status bar
+/// shows them: a quota belongs to the account, not to the session.
+pub fn usage_facts(agent: &AgentView) -> Vec<UsageFact> {
+    agent
+        .status
+        .usage
+        .iter()
+        .flat_map(|u| &u.windows)
+        .map(|w| UsageFact {
+            label: w.label.clone(),
+            percent: w.used_percent.round() as i64,
+            resets: reset_text(&w.label, w.resets_in),
+        })
+        .collect()
+}
+
+/// The quota windows as the TUI's footer writes them: warn from half used, err from 80%.
+pub fn usage_row(t: &Theme, usage: &[UsageFact]) -> Div {
+    div().flex().flex_none().whitespace_nowrap().gap(px(metrics::STACK)).children(usage.iter().map(|u| {
+        let level = match u.percent {
+            80.. => t.err,
+            50.. => t.warn,
+            _ => t.secondary,
+        };
+        tabular(div().flex().gap(px(metrics::GRID)))
+            .child(div().text_color(t.tertiary).child(u.label.clone()))
+            .child(div().text_color(level).child(format!("{}%", u.percent)))
+            .child(div().text_color(t.tertiary).child(u.resets.clone()))
+    }))
 }
 
 /// Context share in warn or err once it reaches that level; secondary otherwise.
@@ -718,10 +875,7 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     let mut left = div().flex().items_center().gap(px(metrics::STACK)).min_w_0();
     if let Some(timer) = f.timer {
         left = left.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(metrics::GRID))
+            tabular(div().flex().flex_none().whitespace_nowrap().items_center().gap(px(metrics::GRID)))
                 .text_color(t.accent)
                 .child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent))
                 .child(timer),
@@ -786,46 +940,54 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
         .cursor_pointer()
         .when(open, |d| d.bg(t.fill))
         .hover(|d| d.bg(t.fill))
-        .on_click(move |_, _, cx| {
-            let _ = toggle.update(cx, |this, cx| this.toggle_chip(which, cx));
+        .on_click(move |_, window, cx| {
+            let _ = toggle.update(cx, |this, cx| this.toggle_chip(which, window, cx));
         })
         .debug_selector(move || name.to_string())
         .child(value)
         .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary));
+    // Deferred: it paints after everything else in the window, so no later sibling (a tile divider, the next
+    // tile's border) draws over it.
     div().relative().flex_none().child(button).when(open, |d| {
-        d.child(div().absolute().bottom_full().left_0().pb(px(metrics::GRID)).child(picker(
-            t,
-            &chip_items(&view.choices, which, &current),
-            which,
-            weak,
-        )))
+        d.child(deferred(
+            div()
+                .absolute()
+                .bottom_full()
+                .left_0()
+                .pb(px(metrics::GRID))
+                .child(picker(t, &chip_items(&view.choices, which, &current, view.chip_at), which, weak).occlude()),
+        ))
     })
 }
 
-/// A chip's picker: a popover of rows, the checkmark and highlight on the current value. A click on a row chooses it.
+/// A chip's picker: a popover of rows, the checkmark on the current value and the highlight on the row the keys are
+/// on. A click on a row chooses it, as Enter does. A long list scrolls to keep the highlight in view.
 fn picker(t: &Theme, items: &[PickItem], which: Chip, weak: WeakEntity<ComposerView>) -> Div {
-    popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).children(items.iter().enumerate().flat_map(
-        move |(i, m)| {
-            let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
-            let fg = |c| row_fg(t, m.on, true, c);
-            let (weak, label) = (weak.clone(), m.label.clone());
-            let r = row(t, m.on, true)
-                .id(("chip-choice", i))
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| this.choose(which, label.clone(), cx));
-                })
-                .debug_selector(move || format!("chip-choice-{i}"))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(ty::BODY.line))
-                        .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(m.label.clone()));
-            sep.into_iter().chain(std::iter::once(r.into_any_element()))
-        },
-    ))
+    let selected =
+        items.iter().position(|m| m.selected).map(|i| i + items[..=i].iter().filter(|m| m.separator).count());
+    let rows = items.iter().enumerate().flat_map(move |(i, m)| {
+        let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+        let fg = |c| row_fg(t, m.selected, true, c);
+        let (weak, label) = (weak.clone(), m.label.clone());
+        let r = row(t, m.selected, true)
+            .id(("chip-choice", i))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.choose(which, label.clone(), cx));
+            })
+            .debug_selector(move || format!("chip-choice-{i}"))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(ty::BODY.line))
+                    .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(m.label.clone()));
+        sep.into_iter().chain(std::iter::once(r.into_any_element()))
+    });
+    popover(t)
+        .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+        .child(scroll_list("chip-picker", selected).max_h(px(metrics::ROW_H * PICKER_ROWS)).children(rows))
 }
 
 /// The `/` menu: a popover over the whole composer block, so it sits above the queue rows. Commands are `/name`;
@@ -844,7 +1006,7 @@ fn slash_menu(c: &ViewCtx, m: &Menu) -> Div {
             .child(div().flex_none().child(label))
             .child(small(t).flex_1().min_w_0().truncate().text_color(row_fg(t, on, c.focused, t.secondary)).child(desc))
     });
-    div().absolute().bottom_full().left(px(metrics::PAD)).right(px(metrics::PAD)).pb(px(metrics::GRID)).child(
+    div().absolute().bottom_full().left(px(metrics::PAD)).right(px(metrics::PAD)).pb(px(metrics::GRID)).child(deferred(
         div()
             .flex()
             .flex_col()
@@ -852,8 +1014,9 @@ fn slash_menu(c: &ViewCtx, m: &Menu) -> Div {
             .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
             .bg(t.raised)
             .shadow(t.overlay_shadow())
+            .occlude()
             .children(rows),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -930,15 +1093,52 @@ mod tests {
             thinking: vec!["off".into(), "high".into()],
             modes: vec!["ask".into()],
         };
-        let items = chip_items(&c, Chip::Model, "opus-5");
+        let items = chip_items(&c, Chip::Model, "opus-5", 1);
         assert_eq!(items.iter().map(|i| i.on).collect::<Vec<_>>(), [false, false, true]);
+        assert_eq!(items.iter().map(|i| i.selected).collect::<Vec<_>>(), [false, true, false], "the keys' row");
         assert_eq!(
             items.iter().map(|i| i.separator).collect::<Vec<_>>(),
             [false, false, true],
             "a rule above the first model"
         );
-        assert!(chip_items(&c, Chip::Thinking, "high")[1].on);
-        assert!(!chip_items(&c, Chip::Mode, "ask")[0].separator);
+        assert!(chip_items(&c, Chip::Thinking, "high", 0)[1].on);
+        assert!(!chip_items(&c, Chip::Mode, "ask", 0)[0].separator);
+    }
+
+    #[test]
+    fn the_session_bar_lists_the_quota_windows_with_their_resets() {
+        use mu_base::events::{ProviderUsage, QuotaWindow};
+        let mut agent = AgentView::new(true, false);
+        assert!(usage_facts(&agent).is_empty(), "no quota, nothing to show");
+        let w = |label: &str, used_percent: f64, mins: u64| QuotaWindow {
+            label: label.into(),
+            used_percent,
+            resets_in: Duration::from_secs(mins * 60),
+        };
+        agent.status.usage = Some(ProviderUsage {
+            provider: "anthropic".into(),
+            windows: vec![w("5h", 33.6, 223), w("7d", 25.2, 4 * 24 * 60 - 240)],
+        });
+        let usage = usage_facts(&agent);
+        assert_eq!(
+            usage.iter().map(|u| (u.label.as_str(), u.percent, u.resets.as_str())).collect::<Vec<_>>(),
+            [("5h", 34, "3h43m"), ("7d", 25, "3d20h")]
+        );
+    }
+
+    #[test]
+    fn the_model_chip_lists_the_set_roles_then_the_models() {
+        use mu_base::roles;
+        use mu_front::host::models::{ModelKind, ModelRow};
+        let mut set = roles::unsaved("fast");
+        set.value = Some("a/b".into());
+        let rows = ModelRows {
+            roles: vec![set, roles::unsaved("slow")],
+            rows: vec![ModelRow { id: "a/b".into(), kind: ModelKind::Listed }],
+            error: None,
+        };
+        let (models, roles) = Choices::models_of(&rows);
+        assert_eq!((models, roles), (vec!["@fast".to_string(), "a/b".to_string()], 1), "unset roles are left out");
     }
 
     #[test]

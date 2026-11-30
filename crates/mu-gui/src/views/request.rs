@@ -10,7 +10,7 @@ use super::{shortcut, small, text, text_field, ui};
 use crate::theme::{Theme, metrics, ty};
 use dock::{ApproveStep, ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Svg, Window, div, px};
+use gpui::{AnyElement, App, Div, Window, div, px};
 use mu_base::events::{AskOption, PreviewKind};
 use mu_front::approve::ApproveState;
 use mu_front::ask::AskState;
@@ -550,7 +550,7 @@ fn connection(c: &ViewCtx, s: &ConnState, click: Option<&Click>) -> Div {
         ConnState::Controlled { .. } => (Icon::UserRound, t.accent),
     };
     let (leading, primary) = s.buttons();
-    let lead: Svg = icon(i, ty::BODY, color);
+    let lead = icon(i, ty::BODY, color);
     div()
         .flex()
         .flex_col()

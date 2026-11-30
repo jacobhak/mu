@@ -2,7 +2,9 @@
 //! `/rewind`, `/copy`, `/open`, the view and layout pickers). Drawn as the sketch draws them
 //! (`sketch/gui/src/views/palette.rs`); the scrim and the placement are the shell's. The model is `crate::palette`.
 use super::line::Line;
-use super::{Icon, ViewCtx, icon, meta, prose, row, row_fg, row_state_icon, separator, shortcut, small, ui};
+use super::{
+    Icon, ViewCtx, icon, meta, prose, row, row_fg, row_state_icon, scroll_list, separator, shortcut, small, ui,
+};
 use crate::palette::{Item, Kind, Mode, Palette, Row, Tag};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
@@ -28,21 +30,25 @@ pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>) -> AnyElement
             shell(t)
                 .child(query_row(t, &p.query, "Find agent…", line))
                 .child(separator(t))
-                .child(list(rows))
+                .child(list("palette-list", rows, Some(p.selected)))
                 .into_any_element()
         }
         Mode::Full => {
             let mut rows = Vec::new();
+            let mut at = None;
             for (i, r) in p.rows().iter().enumerate() {
                 if let Some(s) = r.section {
                     rows.push(section(t, s));
+                }
+                if i == p.selected {
+                    at = Some(rows.len());
                 }
                 rows.push(full_row(t, p, r, i == p.selected));
             }
             shell(t)
                 .child(query_row(t, &p.query, "", line))
                 .child(separator(t))
-                .child(list(rows))
+                .child(list("palette-list", rows, at))
                 .child(separator(t))
                 .child(footer(t))
                 .into_any_element()
@@ -75,6 +81,7 @@ pub fn picker(
     line: Option<&Entity<Line>>,
 ) -> AnyElement {
     let mut list_rows = Vec::new();
+    let mut at = None;
     for (i, r) in rows.iter().enumerate() {
         if let Some(s) = r.section {
             list_rows.push(
@@ -88,6 +95,9 @@ pub fn picker(
             );
         }
         let on = i == selected;
+        if on {
+            at = Some(list_rows.len());
+        }
         list_rows.push(
             row(t, on, true)
                 .when_some(r.icon, |d, i| d.child(icon(i, ty::BODY, row_fg(t, on, true, t.tertiary))))
@@ -113,7 +123,7 @@ pub fn picker(
     shell(t)
         .child(query_row(t, query, placeholder, line))
         .child(separator(t))
-        .when(!empty, |d| d.child(list(list_rows)).child(separator(t)))
+        .when(!empty, |d| d.child(list("palette-list", list_rows, at)).child(separator(t)))
         .child(foot)
         .into_any_element()
 }
@@ -236,10 +246,19 @@ fn shell(t: &Theme) -> Div {
         .flex_col()
 }
 
-/// The list's rows, inset by `GRID` so their radius is concentric with the palette's.
-fn list(rows: Vec<AnyElement>) -> Div {
-    div().flex().flex_col().p(px(metrics::GRID)).children(rows)
+/// The list's rows, inset by `GRID` so their radius is concentric with the palette's. It scrolls, following the
+/// selected child (`at`) as the keys move it.
+fn list(id: &'static str, rows: Vec<AnyElement>, at: Option<usize>) -> AnyElement {
+    scroll_list(id, at)
+        .min_h_0()
+        .max_h(px(metrics::ROW_H * LIST_ROWS))
+        .p(px(metrics::GRID))
+        .children(rows)
+        .into_any_element()
 }
+
+/// The rows a palette's list shows before it scrolls.
+const LIST_ROWS: f32 = 12.0;
 
 fn query_row(t: &Theme, query: &str, placeholder: &str, line: Option<&Entity<Line>>) -> Div {
     let field = match line {

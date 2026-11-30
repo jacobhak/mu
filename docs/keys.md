@@ -170,7 +170,7 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `next_tab`, `prev_tab` | `cmd+shift+]`, `ctrl+pagedown`, `ctrl+x t o` / `cmd+shift+[`, `ctrl+pageup`, `ctrl+x t O` | |
 | `rename_tab` | `ctrl+x t r` | |
 | `tab_1`, `tab_2`, `tab_3`, `tab_4`, `tab_5`, `tab_6`, `tab_7`, `tab_8`, `tab_9` | `cmd+N`, `ctrl+shift+N`, `ctrl+x t N` | Go to tab N (`tab_2` has no `ctrl+x t 2`: that opens a tab). |
-| `split` | `cmd+\`, `ctrl+x enter` | Split the tile in the spiral order. |
+| `split` | `cmd+n`, `ctrl+shift+n`, `ctrl+x enter` | Split the tile in the spiral order. |
 | `split_right`, `split_down` | `cmd+shift+\`, `ctrl+x 3` / `cmd+shift+-`, `ctrl+x 2` | |
 | `close_tile` | `cmd+w`, `ctrl+shift+w`, `ctrl+x 0` | |
 | `focus_next`, `focus_prev` | `ctrl+x o` / `ctrl+x O` | The next or previous tile, wrapping. |
@@ -180,6 +180,7 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `taller`, `shorter` | `ctrl+x ^` / `ctrl+x -` | |
 | `narrower`, `wider` | `ctrl+x {` / `ctrl+x }` | |
 | `zoom` | `ctrl+x 1` | Zoom the tile, or zoom back. |
+| `zoom_window` | `cmd+ctrl+m`, `ctrl+shift+m`, `ctrl+x z` | Maximize the window, or restore it. A double click on the tab bar does the same. |
 | `toggle_left_bar`, `toggle_right_bar` | `cmd+b`, `ctrl+shift+b`, `ctrl+x [` / `ctrl+x ]` | |
 | `open_view` | `ctrl+x v` | Open a view (agent list, review, jobs, plan, files) in the tile. |
 | `pin_view` | `ctrl+x p` | Pin the view to its session, or unpin it. |

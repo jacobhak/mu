@@ -14,9 +14,11 @@ use crate::views::agents::{Row, state_of};
 use gpui::{Context, EventEmitter, Task};
 use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::{AgentEvent, SubagentState};
+use mu_base::live::id_of;
 use mu_base::wire::{History, Role};
 use mu_front::bell::{self, WokenBell};
 use mu_front::host::sessions::{Actions, LiveRow};
+use mu_session::session::list::SessionInfo;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -295,6 +297,55 @@ pub struct Roster {
     pub actions: HashMap<(String, String), Actions>,
     /// Why the last poll failed, if it did; the list keeps the rows it had.
     pub note: Option<String>,
+    /// The newest session files of every project, newest first: what "Recent" lists once the live agents are left
+    /// out.
+    pub recent: Vec<SessionInfo>,
+}
+
+/// How far back a session still counts as recent, in seconds.
+const RECENT_SECS: i64 = 7 * 86_400;
+/// How many ended sessions one project lists.
+const RECENT_PER_PROJECT: usize = 5;
+/// How many session files one scan reads.
+pub const RECENT_SCAN: usize = 100;
+
+/// The key of a recent row: its session file, which `launch::resume_agent` resumes.
+pub const RECENT_KEY: &str = "recent:";
+
+/// The ended sessions of the last days, as list rows: those with no live agent, with something said in them, at most
+/// `RECENT_PER_PROJECT` of a project (the newest).
+fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
+    let live: HashSet<&str> = roster.local.iter().map(|a| a.id.as_str()).collect();
+    let mut per_project: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for s in &roster.recent {
+        let modified = s.modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let cwd = s.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let title = s.title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&s.first_prompt);
+        if live.contains(id_of(&s.path).as_str()) || title.trim().is_empty() || now - modified > RECENT_SECS {
+            continue;
+        }
+        let project = project(&cwd, home);
+        let n = per_project.entry(project.clone()).or_default();
+        if *n >= RECENT_PER_PROJECT {
+            continue;
+        }
+        *n += 1;
+        out.push(Row {
+            key: format!("{RECENT_KEY}{}", s.path.display()),
+            title: title.trim().to_string(),
+            host: "here".into(),
+            attached: "—".into(),
+            ran: age(now - modified),
+            cost: String::new(),
+            state: state_of(false, false, None),
+            project,
+            started: modified,
+            waiting_since: None,
+            recent: true,
+        });
+    }
+    out
 }
 
 /// What a tile says of the agent it shows. It is fresher than an observer's facts, so it wins.
@@ -345,6 +396,7 @@ pub fn rows(
             project: project(&a.cwd, home),
             started: a.started,
             waiting_since: tile.and_then(|t| t.waiting_since).or(facts.waiting_since),
+            recent: false,
         }
     });
     let remote = roster.remote.iter().map(|r| {
@@ -362,9 +414,10 @@ pub fn rows(
             host,
             started,
             waiting_since: None,
+            recent: false,
         }
     });
-    local.chain(remote).collect()
+    local.chain(remote).chain(recent_rows(roster, home, now)).collect()
 }
 
 /// `4m`, `2h`, `1d`: how long ago, in the list's terms.
@@ -544,6 +597,41 @@ mod tests {
         let b = got.iter().find(|r| r.key == "b").unwrap();
         assert_eq!((b.state, b.cost.as_str(), b.title.as_str()), (AgentState::NeedsYou, "$1.50", "mu"));
         assert_eq!(b.project, "~/code/mu");
+    }
+
+    #[test]
+    fn recent_rows_leave_out_live_agents_empty_and_old_sessions_and_cap_each_project() {
+        let day = 86_400;
+        let now = 100 * day;
+        let info = |name: &str, title: Option<&str>, prompt: &str, age_secs: i64, cwd: &str| SessionInfo {
+            path: format!("/s/2026-01-01T00-00-00-000Z_{name}.jsonl").into(),
+            title: title.map(String::from),
+            first_prompt: prompt.into(),
+            modified: std::time::UNIX_EPOCH + Duration::from_secs((now - age_secs) as u64),
+            cwd: Some(cwd.into()),
+        };
+        let mut recent = vec![
+            info("live", Some("Running now"), "p", 60, "/home/me/code/mu"),
+            info("titled", Some("Attach fix"), "p", 2 * day, "/home/me/code/mu"),
+            info("prompt", None, "Why is it slow", 3 * day, "/home/me/code/mu"),
+            info("empty", None, "", 60, "/home/me/code/mu"),
+            info("old", Some("Ancient"), "p", 30 * day, "/home/me/code/mu"),
+        ];
+        for n in 0..RECENT_PER_PROJECT {
+            recent.push(info(&format!("fill{n}"), Some("fill"), "p", 4 * day + n as i64, "/home/me/code/mu"));
+        }
+        recent.push(info("elsewhere", Some("Other"), "p", 5 * day, "/srv/x"));
+        let mut running = local("live", Some("Running now"), false, true);
+        running.id = "live".into();
+        let roster = Roster { local: vec![running], recent, ..Roster::default() };
+        let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", now);
+        let ended: Vec<&Row> = got.iter().filter(|r| r.recent).collect();
+        let titles: Vec<&str> = ended.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles[..2], ["Attach fix", "Why is it slow"], "newest first, a first prompt names an untitled one");
+        assert_eq!(ended.iter().filter(|r| r.project == "~/code/mu").count(), RECENT_PER_PROJECT);
+        assert!(titles.contains(&"Other") && !titles.contains(&"Ancient") && !titles.contains(&"Running now"));
+        assert_eq!((ended[0].ran.as_str(), ended[0].state), ("2d", AgentState::Idle));
+        assert!(ended[0].key.starts_with(RECENT_KEY) && ended[0].key.ends_with("_titled.jsonl"), "{}", ended[0].key);
     }
 
     #[test]

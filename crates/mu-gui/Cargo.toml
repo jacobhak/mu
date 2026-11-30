@@ -16,6 +16,7 @@ base64.workspace = true
 mu-base.workspace = true
 mu-common.workspace = true
 mu-front = { workspace = true, features = ["syntax"] }
+mu-session.workspace = true
 notify-rust = "4.19"
 serde.workspace = true
 serde_json.workspace = true

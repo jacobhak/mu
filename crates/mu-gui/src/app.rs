@@ -13,9 +13,10 @@ use crate::session::DraftSettings;
 use crate::settings;
 use crate::shell::{AgentOptions, Shell};
 use crate::theme::{self, Theme};
+use crate::workspace::{Mode, WindowState, Workspace};
 use gpui::{
     App, AppContext, Bounds, PromptButton, PromptLevel, TitlebarOptions, Window, WindowBounds, WindowHandle,
-    WindowOptions, px, size,
+    WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 use mu_base::config::{Configs, DisplayFold};
@@ -29,20 +30,41 @@ use std::time::Duration;
 pub struct Preload {
     cfg: Configs,
     layouts: Layouts,
+    /// The window as it was left, and the agents running now (what its sessions attach to): read together, as a
+    /// session whose agent is not listed is started again on its file.
+    workspace: Option<(Workspace, Result<Vec<AgentRow>, String>)>,
 }
 
 impl Preload {
     pub fn read() -> Self {
         launch::init();
-        Self { cfg: Configs::load(), layouts: Layouts::load() }
+        let workspace = Workspace::load().map(|w| (w, launch::list_agents(&launch::mu_binary())));
+        Self { cfg: Configs::load(), layouts: Layouts::load(), workspace }
     }
 }
+
+/// The window's place as it was saved, when some display still shows enough of it.
+fn saved_bounds(w: &WindowState, cx: &App) -> Option<WindowBounds> {
+    let bounds = Bounds::new(point(px(w.x), px(w.y)), size(px(w.w), px(w.h)));
+    let seen = cx.displays().iter().any(|d| {
+        let shared = d.bounds().intersect(&bounds).size;
+        shared.width > px(MIN_SHOWN) && shared.height > px(MIN_SHOWN)
+    });
+    seen.then_some(match w.mode {
+        Mode::Windowed => WindowBounds::Windowed(bounds),
+        Mode::Maximized => WindowBounds::Maximized(bounds),
+        Mode::Fullscreen => WindowBounds::Fullscreen(bounds),
+    })
+}
+
+/// How much of the saved window a display must show, each way, for the window to open there.
+const MIN_SHOWN: f32 = 120.0;
 
 /// Starts the app: the keys and menus, the window with its first tab (a draft tile, which starts its agent with its
 /// first message), and the start-up warnings. Returns the window and its shell (the end-to-end tests drive them).
 pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> {
     crate::guard::mark_ui_thread();
-    let Preload { cfg, layouts } = pre;
+    let Preload { cfg, layouts, workspace } = pre;
     crate::history::Store::install(cx, mu_common::paths::profile_home().join("history.jsonl"));
     let mut warnings = cfg.warnings.clone();
     warnings.extend(keys::install(cx, &cfg.mu.keys));
@@ -62,8 +84,13 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
     };
 
     let bounds = Bounds::centered(None, size(px(1500.), px(900.)), cx);
+    let window_bounds = workspace
+        .as_ref()
+        .and_then(|(w, _)| w.window.as_ref())
+        .and_then(|w| saved_bounds(w, cx))
+        .unwrap_or(WindowBounds::Windowed(bounds));
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         // The title bar is transparent, so the tab bar sits in it, as the sketch's does.
         titlebar: Some(TitlebarOptions { title: Some("mu".into()), appears_transparent: true, ..Default::default() }),
         ..Default::default()
@@ -84,26 +111,44 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
     };
     let settings_shell = shell.clone();
     on_window_actions(cx, request_quit, move |cx: &mut App| {
-        let hosts = handle
-            .update(cx, |_, window, cx| settings_shell.update(cx, |s, cx| s.settings_hosts(window, cx)))
-            .unwrap_or_default();
-        let (shell, main) = (settings_shell.clone(), handle);
-        let launch: settings::model::Launch = Rc::new(move |host, start, item, cx| {
-            main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.setup_on_host(host, start, item, window, cx)))
+        // Deferred: the action comes from inside the main window's update (a key or its menu), and a window that
+        // is being updated cannot be updated again, so reading the hosts then would find none.
+        let settings_shell = settings_shell.clone();
+        cx.defer(move |cx: &mut App| {
+            let hosts = handle
+                .update(cx, |_, window, cx| settings_shell.update(cx, |s, cx| s.settings_hosts(window, cx)))
+                .unwrap_or_default();
+            let (shell, main) = (settings_shell.clone(), handle);
+            let launch: settings::model::Launch = Rc::new(move |host, start, item, cx| {
+                main.update(cx, |_, window, cx| {
+                    shell.update(cx, |s, cx| s.setup_on_host(host, start, item, window, cx))
+                })
                 .unwrap_or_else(|_| Err("The main window is closed.".into()))
+            });
+            let (shell, main) = (settings_shell.clone(), handle);
+            let apply: settings::model::Apply = Rc::new(move |cfg, cx| {
+                let _ = main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.apply_config(cfg, window, cx)));
+            });
+            settings::open(cx, hosts, launch, apply);
         });
-        let (shell, main) = (settings_shell.clone(), handle);
-        let apply: settings::model::Apply = Rc::new(move |cfg, cx| {
-            let _ = main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.apply_config(cfg, window, cx)));
-        });
-        settings::open(cx, hosts, launch, apply);
     });
     let sources = cfg.mu.sessions.sources.clone();
     shell.update(cx, |s, _| s.set_sources(sources));
     let _ = handle.update(cx, |_, window, cx| {
         shell.update(cx, |s, cx| {
-            s.new_tab(window, cx);
-            s.show_agent_list(window, cx);
+            let restored = match &workspace {
+                Some((saved, Ok(live))) => s.restore_workspace(saved, live, window, cx),
+                Some((_, Err(why))) => {
+                    eprintln!("mu: the window's last layout was not restored, as the agents cannot be listed: {why}");
+                    false
+                }
+                None => false,
+            };
+            if !restored {
+                s.new_tab(window, cx);
+                s.show_agent_list(window, cx);
+            }
+            s.persist_workspace_on();
             s.start_polling(window, cx);
             s.listen(window, cx);
         });
@@ -254,6 +299,10 @@ fn decide_quit(
 /// agent that is gone leaves `started.json`.
 fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, plan: quit::Plan, done: Done) {
     let quit::Plan { stop, forget, .. } = plan;
+    // What the window holds now is what the next start restores: stopping the agents empties the tiles, and that
+    // must not be written over it. (Tests run quits in one process; they do not freeze it.)
+    #[cfg(not(test))]
+    crate::workspace::freeze();
     let stopping = guard::spawn(cx.background_executor(), move || {
         for id in &forget {
             // Best effort: an id left in the file names an agent that is stopped, which quitting finds nothing to stop.

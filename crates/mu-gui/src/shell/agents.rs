@@ -43,8 +43,12 @@ impl Shell {
         self.polling = true;
         let mu = launch::mu_binary();
         let sources = self.sources.clone();
+        let scan = self.recent_at.is_none_or(|t| t.elapsed() >= RECENT_EVERY);
+        if scan {
+            self.recent_at = Some(Instant::now());
+        }
         cx.spawn_in(window, async move |this, cx| {
-            let polled = guard::spawn(cx.background_executor(), move || fetch(&mu, &sources)).await;
+            let polled = guard::spawn(cx.background_executor(), move || fetch(&mu, &sources, scan)).await;
             let _ = this.update_in(cx, |this, window, cx| this.polled(polled, window, cx));
         })
         .detach();
@@ -52,8 +56,11 @@ impl Shell {
 
     /// A poll's result: the rows are replaced (a failed `mu agent list` keeps the last ones), and the observers
     /// follow the listed agents that no tile shows.
-    fn polled(&mut self, (local, remote): Polled, window: &mut Window, cx: &mut Context<Self>) {
+    fn polled(&mut self, (local, remote, recent): Polled, window: &mut Window, cx: &mut Context<Self>) {
         self.polling = false;
+        if let Some(recent) = recent {
+            self.roster.recent = recent;
+        }
         match local {
             Ok(rows) => {
                 self.roster.local = rows;
@@ -201,6 +208,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<SessionKey> {
+        if let Some(path) = key.strip_prefix(watch::RECENT_KEY) {
+            return Some(self.resume_session(PathBuf::from(path), key, window, cx));
+        }
         let role = if take { Role::Control } else { Role::Observe };
         let local = self.roster.local.iter().find(|r| r.id == key).map(|r| r.id.clone());
         let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key);
@@ -222,6 +232,42 @@ impl Shell {
         self.opened.insert(session, key.to_string());
         self.attach_link(session, id, link, role, window, cx);
         Some(session)
+    }
+
+    /// Resumes the ended session `path` (the list's `row`) in a new agent, where the session worked. The tile starts
+    /// empty and attaches once the agent listens; a start that fails says why in it.
+    fn resume_session(&mut self, path: PathBuf, row: &str, window: &mut Window, cx: &mut Context<Self>) -> SessionKey {
+        let cwd = self.roster.recent.iter().find(|s| s.path == path).and_then(|s| s.cwd.clone());
+        let session = self.resume_in_new_session(path, cwd, window, cx);
+        self.opened.insert(session, row.to_string());
+        session
+    }
+
+    /// A new session tile, and an agent started on the session file `path` in `cwd` (the home directory when that is
+    /// gone) for it to attach to.
+    pub(super) fn resume_in_new_session(
+        &mut self,
+        path: PathBuf,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SessionKey {
+        let cwd = cwd.filter(|c| c.is_dir()).unwrap_or_else(paths::home);
+        let session = self.new_session(window, cx);
+        self.starting.insert(session, Instant::now());
+        let mu = launch::mu_binary();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = guard::spawn(cx.background_executor(), move || {
+                start_recorded(mu, |mu| launch::resume_agent(mu, &cwd, &path))
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| match started {
+                Ok((id, mu)) => this.attach(session, id, true, &mu, window, cx),
+                Err(why) => this.failed(session, why, window, cx),
+            });
+        })
+        .detach();
+        session
     }
 
     /// Shows the session `key`: the tile that holds it, in whichever tab, takes the focus and its tab comes forward;

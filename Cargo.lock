@@ -6702,6 +6702,7 @@ dependencies = [
  "mu-base",
  "mu-common",
  "mu-front",
+ "mu-session",
  "mu-testutil",
  "notify-rust",
  "serde",

@@ -69,3 +69,27 @@ fn an_items_row_passes_its_label_on() {
     assert_eq!(r, Ok(()));
     assert_eq!(seen.into_inner().as_deref(), Some("github"));
 }
+
+/// Cmd+W in the Settings window closes that window, and is not the app's Quit.
+#[gpui::test]
+fn close_closes_the_settings_window_and_not_the_app(cx: &mut gpui::TestAppContext) {
+    use super::{Pane, Settings};
+    use crate::keys::Run;
+    use std::rc::Rc;
+    cx.update(gpui_component::init);
+    let reached_app = Rc::new(RefCell::new(0));
+    let sink = reached_app.clone();
+    cx.update(|cx| {
+        cx.on_action(move |_: &Run, _: &mut gpui::App| *sink.borrow_mut() += 1);
+    });
+    let launch: super::Launch = Rc::new(|_, _, _, _| Ok(()));
+    let apply: super::Apply = Rc::new(|_, _| {});
+    let (_, vcx) = cx.add_window_view(|_, cx| {
+        Settings::new(Pane::Accounts, Vec::new(), launch, apply, mu_base::config::Configs::default(), cx)
+    });
+    assert_eq!(vcx.windows().len(), 1);
+    vcx.update(|window, cx| window.dispatch_action(Box::new(Run { ctx: "window", name: "close_tile" }), cx));
+    vcx.run_until_parked();
+    assert_eq!(*reached_app.borrow(), 0, "the app's listener is not reached");
+    assert!(vcx.windows().is_empty(), "the window is closed");
+}

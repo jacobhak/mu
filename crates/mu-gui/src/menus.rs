@@ -165,7 +165,7 @@ pub const MENUS: &[Menu] = &[
         title: "Window",
         items: &[
             i("Minimize", Target::System(System::Minimize)),
-            i("Zoom", Target::System(System::Zoom)),
+            i("Zoom", k("window", "zoom_window")),
             s("Split", k("window", "split")),
             i("Split Right", k("window", "split_right")),
             i("Split Down", k("window", "split_down")),

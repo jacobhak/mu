@@ -62,18 +62,32 @@ pub fn snapshot(
     tiles: &BTreeMap<TileId, ViewKind>,
     agent_of: &dyn Fn(SessionKey) -> Option<String>,
 ) -> Option<LayoutNode> {
+    snapshot_ordered(root, tiles, agent_of).map(|(node, _)| node)
+}
+
+/// `snapshot`, with the ids of the tiles it kept, in the order `build` makes tiles from it: the tile `build` gives id
+/// `n` is the `n`th of them.
+pub fn snapshot_ordered(
+    root: &Node,
+    tiles: &BTreeMap<TileId, ViewKind>,
+    agent_of: &dyn Fn(SessionKey) -> Option<String>,
+) -> Option<(LayoutNode, Vec<TileId>)> {
     match root {
-        Node::Leaf(id) => tiles.get(id).and_then(|k| leaf(k, agent_of)),
-        Node::Split { axis, ratio, a, b } => match (snapshot(a, tiles, agent_of), snapshot(b, tiles, agent_of)) {
-            (Some(a), Some(b)) => {
-                Some(LayoutNode::Split { axis: *axis, ratio: *ratio, a: Box::new(a), b: Box::new(b) })
+        Node::Leaf(id) => tiles.get(id).and_then(|k| leaf(k, agent_of)).map(|n| (n, vec![*id])),
+        Node::Split { axis, ratio, a, b } => {
+            match (snapshot_ordered(a, tiles, agent_of), snapshot_ordered(b, tiles, agent_of)) {
+                (Some((a, mut kept)), Some((b, rest))) => {
+                    kept.extend(rest);
+                    Some((LayoutNode::Split { axis: *axis, ratio: *ratio, a: Box::new(a), b: Box::new(b) }, kept))
+                }
+                (x, y) => x.or(y),
             }
-            (x, y) => x.or(y),
-        },
+        }
     }
 }
 
-fn leaf(kind: &ViewKind, agent_of: &dyn Fn(SessionKey) -> Option<String>) -> Option<LayoutNode> {
+/// The node of one view (a tile's, or a bar's): `None` when it has nothing to show.
+pub fn leaf(kind: &ViewKind, agent_of: &dyn Fn(SessionKey) -> Option<String>) -> Option<LayoutNode> {
     Some(match kind {
         ViewKind::Session(s) => LayoutNode::Session { agent: agent_of(*s)? },
         ViewKind::Agents => LayoutNode::Agents,
@@ -117,6 +131,18 @@ pub fn build(
     let mut b = Builder { tiles: BTreeMap::new(), next: 0, last: None, attach };
     let root = b.node(node)?;
     Some((root, b.tiles, b.last))
+}
+
+/// The view a leaf node names, for a bar. `last` is the session the views that follow the focus take; the session the
+/// node attaches is returned in its place when it names one.
+pub fn build_view(
+    node: &LayoutNode,
+    last: Option<SessionKey>,
+    attach: &mut dyn FnMut(&str) -> SessionKey,
+) -> Option<(ViewKind, Option<SessionKey>)> {
+    let mut b = Builder { tiles: BTreeMap::new(), next: 0, last, attach };
+    let kind = b.kind(node)?;
+    Some((kind, b.last))
 }
 
 struct Builder<'a> {

@@ -6,8 +6,8 @@ use super::{Ask, Model, Pane, press};
 use crate::settings::model::{At, BASH_TAIL, DIFF_CUT, Field, Loaded, Msg, Row, Switch, TEXT_CUT};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::{
-    Icon, ViewCtx, button, card, form_group, icon, meta, popup_button, row, row_fg, separator, shortcut, small, switch,
-    text_field, titled_group, ui,
+    Icon, ViewCtx, button, card, form_group, icon, meta, popup_button, row, row_fg, scroll_list, separator, shortcut,
+    small, switch, text_field, titled_group, ui,
 };
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, Hsla, MouseButton, SharedString, div, px};
@@ -443,8 +443,11 @@ fn keys(t: &Theme, m: &Model, ask: &Ask) -> Div {
         .child(small(t).flex_1().min_w_0().child("Action"))
         .child(small(t).w(context_w).child("Context"))
         .child(small(t).w(binding_w).child("Binding"));
-    let mut table = div().flex().flex_col().gap(px(metrics::GRID));
-    let shown = k.shown();
+    let shown: Vec<usize> = k.shown().into_iter().collect();
+    // The table scrolls to the selected row as the keys move it.
+    let mut table = scroll_list("settings-keys", shown.iter().position(|i| selected == Some(*i)))
+        .max_h(px(metrics::ROW_H * 14.0))
+        .gap(px(metrics::GRID));
     if shown.is_empty() {
         table = table.child(note(t, "No action matches the search."));
     }

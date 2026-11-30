@@ -582,3 +582,92 @@ fn a_chip_opens_its_picker_and_a_choice_changes_the_drafts_settings(cx: &mut Tes
     });
     assert!(vcx.debug_bounds("chip-choice-0").is_none(), "the picker closes once a row is chosen");
 }
+
+/// The agent's todo list is drawn over the tile, not in the transcript, and its header folds it.
+#[gpui::test]
+fn the_todo_list_is_an_overlay_that_folds(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    use mu_base::todo::{Phase, Status, Task};
+    let (view, vcx) = setup(cx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("todo-overlay-head").is_none(), "no list, no overlay");
+    let task = |content: &str, status| Task { content: content.into(), status, blocker: None };
+    let phase = Phase {
+        name: "Tasks".into(),
+        tasks: vec![task("first", Status::Completed), task("second", Status::InProgress)],
+    };
+    event(vcx, &view, AgentEvent::Todo(serde_json::to_value(vec![phase]).unwrap()));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let keys = view.read_with(vcx, |v, _| crate::views::transcript::keys(&v.agent, &v.transcript));
+    assert!(keys.is_empty(), "the list is not a unit of the transcript");
+    let head = vcx.debug_bounds("todo-overlay-head").expect("the overlay is drawn");
+    vcx.simulate_click(head.center(), Modifiers::none());
+    view.read_with(vcx, |v, _| assert!(!v.todo_open, "a click on the header folds the list"));
+}
+
+/// Opening a chip's picker gives it the keys even when the field did not have them (a click on the chip, with the
+/// focus on the tile).
+#[gpui::test]
+fn opening_a_chip_picker_takes_the_focus_for_its_keys(cx: &mut TestAppContext) {
+    use crate::views::composer::Choices;
+    use gpui::Modifiers;
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.composer.update(cx, |c, _| {
+            c.set_choices(Choices {
+                models: Vec::new(),
+                roles: 0,
+                thinking: vec!["off".into(), "low".into(), "high".into()],
+                modes: vec!["ask".into()],
+            })
+        });
+        window.focus(&v.focus, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let composer = view.read_with(vcx, |v, _| v.composer.clone());
+    vcx.update(|window, cx| assert!(!composer.read(cx).has_focus(window, cx), "the field lacks focus"));
+    let b = vcx.debug_bounds("chip-thinking").expect("the chip is drawn");
+    vcx.simulate_click(b.center(), Modifiers::none());
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.thinking.as_deref()), Some("low"));
+    });
+}
+
+/// An open chip picker takes the keys: Down and Up move the highlight, Enter chooses it, Esc closes it, and none of
+/// them reach the field (Enter does not send, Up does not walk the history).
+#[gpui::test]
+fn a_chip_picker_is_chosen_from_with_the_keys(cx: &mut TestAppContext) {
+    use crate::views::composer::{Chip, Choices};
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.composer.update(cx, |c, cx| {
+            c.set_choices(Choices {
+                models: Vec::new(),
+                roles: 0,
+                thinking: vec!["off".into(), "low".into(), "high".into()],
+                modes: vec!["ask".into(), "yolo".into()],
+            });
+            c.open_chip(Some(Chip::Thinking), cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("down down");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, cx| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.thinking.as_deref()), Some("high"));
+        assert_eq!(v.composer_text(cx), "", "the keys were the picker's");
+    });
+    assert!(vcx.debug_bounds("chip-choice-0").is_none(), "the picker closes once a row is chosen");
+    view.update_in(vcx, |v, _, cx| v.composer.update(cx, |c, cx| c.open_chip(Some(Chip::Mode), cx)));
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("down escape");
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.permissions.as_deref()), None, "Esc chose nothing");
+    });
+}

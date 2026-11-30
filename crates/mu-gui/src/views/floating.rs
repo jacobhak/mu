@@ -1,11 +1,11 @@
 //! The floating request panel (gui-wireframes 3d): a session that is not in view, opened over the layout at its
 //! waiting request, with its transcript and its request docked at the foot. Also the marks that show a request waits
 //! (`⚑` on a tab and a tile), and the dock while a program the window runs holds the keys (`Editing in …`).
-use super::{Icon, ViewCtx, button, dock_frame, icon, separator, shortcut, small, text, ui};
+use super::{Glyph, Icon, ViewCtx, button, dock_frame, icon, separator, shortcut, small, text, ui};
 use crate::child::Mode;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Svg, Window, div, px};
+use gpui::{AnyElement, App, Div, Window, div, px};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -88,7 +88,7 @@ fn action(t: &Theme, label: &'static str, keys: &str, on: Option<Press>) -> AnyE
 }
 
 /// The `⚑` that marks a request waiting on the user: on a tab, a tile and a session's row.
-pub fn flag(t: &Theme) -> Svg {
+pub fn flag(t: &Theme) -> Glyph {
     icon(Icon::Flag, ty::SUBHEADLINE, t.warn)
 }
 

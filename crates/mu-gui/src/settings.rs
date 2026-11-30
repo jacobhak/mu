@@ -9,6 +9,7 @@ mod tests;
 
 use crate::bridge::HostProxy;
 use crate::guard;
+use crate::keys::Run;
 use crate::theme::{self, Theme};
 use crate::views::ViewCtx;
 use crate::views::memory;
@@ -371,6 +372,14 @@ impl Render for Settings {
             .key_context("settings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|s, ev: &KeyDownEvent, _, cx| s.on_key(ev, cx)))
+            // Close (Cmd+W) closes this window; the app's own Quit goes on to the app.
+            .on_action(cx.listener(|_, run: &Run, window, cx| {
+                if run.ctx == "window" && run.name == "close_tile" {
+                    window.remove_window();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()

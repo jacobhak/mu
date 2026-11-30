@@ -45,6 +45,7 @@ use mu_front::composer::route::{Delivery, Route};
 use mu_front::dialogs::Dialogs;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
+use mu_front::host::models::{MODEL_ROWS, ModelRows};
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::sessions::SESSION_COST;
 use mu_front::host::{HostInfo, Pushed};
@@ -181,6 +182,8 @@ pub struct SessionView {
     host_name: String,
     /// The id of the agent this tile attached to, when the app started it (`Started`).
     agent_id: Option<String>,
+    /// The todo overlay shows its checklist (its header folds it).
+    todo_open: bool,
     /// The tile has no agent yet (a new tab or split), until its first message starts one.
     draft: Option<Draft>,
     first: Option<First>,
@@ -254,6 +257,7 @@ impl SessionView {
             host: None,
             host_name: host_name.clone(),
             agent_id: None,
+            todo_open: true,
             draft: None,
             first: None,
             failed_first: None,
@@ -1002,7 +1006,7 @@ impl SessionView {
             Action::PasteImage => {
                 self.paste_image(window, cx);
             }
-            Action::ModelPicker => self.composer.update(cx, |c, cx| c.toggle_chip(Chip::Model, cx)),
+            Action::ModelPicker => self.composer.update(cx, |c, cx| c.toggle_chip(Chip::Model, window, cx)),
             Action::Jobs => cx.emit(SessionEvent::OpenView("jobs")),
             // The composer's own sends (`Send`), and the job marks, which only a jobs panel sets.
             Action::None

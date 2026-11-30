@@ -60,6 +60,7 @@ pub const WINDOW_ACTIONS: &[&str] = &[
     "narrower",
     "wider",
     "zoom",
+    "zoom_window",
     "toggle_left_bar",
     "toggle_right_bar",
     "open_view",

@@ -166,7 +166,7 @@ window.tab_6: Super+6, Ctrl+Shift+6, Ctrl+X t 6
 window.tab_7: Super+7, Ctrl+Shift+7, Ctrl+X t 7
 window.tab_8: Super+8, Ctrl+Shift+8, Ctrl+X t 8
 window.tab_9: Super+9, Ctrl+Shift+9, Ctrl+X t 9
-window.split: Super+\, Ctrl+X Enter
+window.split: Super+n, Ctrl+Shift+N, Ctrl+X Enter
 window.split_right: Shift+Super+\, Ctrl+X 3
 window.split_down: Shift+Super+-, Ctrl+X 2
 window.close_tile: Super+w, Ctrl+Shift+W, Ctrl+X 0
@@ -185,6 +185,7 @@ window.shorter: Ctrl+X -
 window.narrower: Ctrl+X {
 window.wider: Ctrl+X }
 window.zoom: Ctrl+X 1
+window.zoom_window: Ctrl+Super+M, Ctrl+Shift+M, Ctrl+X z
 window.toggle_left_bar: Super+b, Ctrl+Shift+B, Ctrl+X [
 window.toggle_right_bar: Ctrl+X ]
 window.open_view: Ctrl+X v

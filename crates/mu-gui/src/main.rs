@@ -37,6 +37,7 @@ mod tile_views;
 mod tiling;
 mod views;
 mod watch;
+mod workspace;
 
 use gpui::App;
 

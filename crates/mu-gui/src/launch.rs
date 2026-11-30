@@ -111,9 +111,18 @@ impl AgentStart {
 
 /// Starts a new detached agent in `cwd` with `start`'s settings and returns its session id.
 pub fn start_agent(mu: &Path, cwd: &Path, start: &AgentStart) -> Result<String, String> {
+    detach_agent(mu, cwd, start.args())
+}
+
+/// Starts a detached agent in `cwd` that resumes the session file `session`, and returns its session id.
+pub fn resume_agent(mu: &Path, cwd: &Path, session: &Path) -> Result<String, String> {
+    detach_agent(mu, cwd, vec!["--resume".into(), session.display().to_string()])
+}
+
+fn detach_agent(mu: &Path, cwd: &Path, extra: Vec<String>) -> Result<String, String> {
     let owner = format!("gui:{}", std::process::id());
     let mut args: Vec<String> = ["agent", "--detach", "--owner", &owner].map(String::from).to_vec();
-    args.extend(start.args());
+    args.extend(extra);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = run(mu, &args, Some(cwd))?;
     #[derive(Deserialize)]
@@ -365,6 +374,26 @@ mod tests {
         let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
         assert!(args.trim().starts_with("agent --detach --owner gui:"), "{args}");
         assert!(args.trim().ends_with("--model m --permissions ask"), "{args}");
+    }
+
+    #[test]
+    fn a_resumed_agent_is_started_on_the_session_file_where_the_session_worked() {
+        let dir = mu_testutil::tmp();
+        let mu = fake_mu(
+            dir.path(),
+            &format!(
+                "echo \"$@\" > '{}/args'; pwd > '{}/cwd'; echo '{{\"id\":\"r1\"}}'",
+                dir.path().display(),
+                dir.path().display()
+            ),
+        );
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        assert_eq!(resume_agent(&mu, &work, Path::new("/s/one.jsonl")), Ok("r1".to_string()));
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert!(args.trim().ends_with("--resume /s/one.jsonl"), "{args}");
+        let seen = std::fs::read_to_string(dir.path().join("cwd")).unwrap();
+        assert_eq!(Path::new(seen.trim()).canonicalize().unwrap(), work.canonicalize().unwrap());
     }
 
     #[test]

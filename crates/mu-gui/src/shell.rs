@@ -40,6 +40,7 @@ use mu_front::host::sessions::{ACTION_WAIT, LiveRow, Remote, remote_rows, run_ac
 use mu_front::host::startup::{self, ImportOffer, Startup};
 use mu_front::host::{Pushed, decode};
 use mu_front::keymap::Keymap;
+use mu_session::session::list::{SessionInfo, list_recent};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -153,6 +154,14 @@ const STEP: f32 = 0.05;
 const HOST_OS: gpui::OperatingSystem =
     if cfg!(target_os = "macos") { gpui::OperatingSystem::Mac } else { gpui::OperatingSystem::Linux };
 
+/// A directory as a tab names it: its last component, `~` for the home directory.
+fn project_name(cwd: &Path) -> Option<String> {
+    if std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == cwd) {
+        return Some("~".into());
+    }
+    cwd.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
 /// A pane of the split view. Panes meet at 1 pt dividers (HIG split-views#macOS), so they have no corners, borders
 /// or shadows of their own.
 fn panel() -> Div {
@@ -233,6 +242,18 @@ pub struct Shell {
     /// `[sessions] sources`, which each poll reads.
     sources: Vec<Vec<String>>,
     polling: bool,
+    /// When the session files were last scanned for the list's "Recent" (a scan reads every project's directory, so
+    /// it runs less often than the poll).
+    recent_at: Option<Instant>,
+    /// Sessions whose agent is being started (a resume), and since when: the workspace is not written until each
+    /// has told its session file (or half a minute has passed), as its tile has no agent to be saved by before.
+    starting: BTreeMap<SessionKey, Instant>,
+    /// The workspace is written as it changes (the app; not a scene or a test).
+    persist: bool,
+    /// The workspace last written or queued, the one waiting for the write in flight, and whether one is in flight.
+    ws_last: Option<crate::workspace::Workspace>,
+    ws_want: Option<crate::workspace::Workspace>,
+    ws_writing: bool,
     activation: Option<Subscription>,
     /// The setup flows (gui-wireframes 7c), and the panel's focus, which takes the keys while it is open.
     setup: Setup,
@@ -303,6 +324,12 @@ impl Shell {
             watch_keys: BTreeMap::new(),
             sources: Vec::new(),
             polling: false,
+            recent_at: None,
+            starting: BTreeMap::new(),
+            persist: false,
+            ws_last: None,
+            ws_want: None,
+            ws_writing: false,
             activation: None,
             setup,
             setup_focus: cx.focus_handle(),
@@ -367,6 +394,12 @@ impl Shell {
             watch_keys: BTreeMap::new(),
             sources: Vec::new(),
             polling: false,
+            recent_at: None,
+            starting: BTreeMap::new(),
+            persist: false,
+            ws_last: None,
+            ws_want: None,
+            ws_writing: false,
             activation: None,
             setup: Setup::new(scene_km),
             setup_focus: cx.focus_handle(),
@@ -471,18 +504,8 @@ impl Shell {
     ) {
         let mu = launch::mu_binary();
         cx.spawn_in(window, async move |this, cx| {
-            // The agent is recorded as this app's before the tile attaches, so that quitting stops it whatever
-            // happens next; a start that cannot be recorded is stopped.
             let started = guard::spawn(cx.background_executor(), move || {
-                let id = launch::start_agent(&mu, &cwd, &start)?;
-                let file = Started::path();
-                if let Err(e) = Started::add(&file, &id) {
-                    // Best effort: the start is reported as failed either way, and a stop that fails leaves what
-                    // `mu agent list` shows as an orphan.
-                    let _ = launch::stop_agent(&mu, &id);
-                    return Err(format!("cannot record the agent in {}: {e}", file.display()));
-                }
-                Ok((id, mu))
+                start_recorded(mu, |mu| launch::start_agent(mu, &cwd, &start))
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| match started {
@@ -592,6 +615,7 @@ impl Shell {
     }
 
     fn failed(&mut self, key: SessionKey, why: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.starting.remove(&key);
         if let Some(view) = self.sessions.get(&key).cloned() {
             view.update(cx, |v, cx| v.start_failed(why, window, cx));
         }
@@ -657,6 +681,7 @@ impl Shell {
         self.sync_views(window, cx);
         self.push_listing(cx);
         self.focus_now(window, cx);
+        self.persist_workspace(window, cx);
     }
 
     /// The sessions no tab shows are dropped, which detaches them, except the floating panel's session.
@@ -669,6 +694,7 @@ impl Shell {
             self.setup = Setup::new(self.km.clone());
         }
         self.sessions.retain(|k, _| live.contains(k));
+        self.starting.retain(|k, _| live.contains(k));
         self.session_subs.retain(|k, _| live.contains(k));
         self.waiting.retain(|k, _| live.contains(k));
         self.opened.retain(|k, _| live.contains(k));
@@ -1031,12 +1057,15 @@ impl Shell {
         }
     }
 
-    /// The tab's name, or else its first session's title.
+    /// The tab's name, or else the project: the directory its first session works in (`~` for the home directory).
     fn tab_title(&self, n: usize, cx: &App) -> String {
         let tab = &self.tabs[n];
         tab.name
             .clone()
-            .or_else(|| tab.first_session().and_then(|k| self.sessions.get(&k)).map(|v| v.read(cx).title()))
+            .or_else(|| {
+                let session = self.sessions.get(&tab.first_session()?)?;
+                project_name(session.read(cx).cwd())
+            })
             .unwrap_or_else(|| "New tab".into())
     }
 
@@ -1082,6 +1111,7 @@ impl Shell {
             "wider" => self.tab_mut().resize(Axis::Row, STEP),
             "narrower" => self.tab_mut().resize(Axis::Row, -STEP),
             "zoom" => self.tab_mut().toggle_zoom(),
+            "zoom_window" => window.zoom_window(),
             "toggle_left_bar" => self.toggle_bar(Side::Left),
             "toggle_right_bar" => self.toggle_bar(Side::Right),
             "open_view" => self.open_view_picker(window, cx),
@@ -1328,18 +1358,44 @@ impl Shell {
 /// The agent list's poll interval.
 const POLL: Duration = Duration::from_secs(2);
 
-/// What one poll read: this machine's agents (or why they could not be listed), and the session sources' rows.
-type Polled = (Result<Vec<AgentRow>, String>, Remote);
+/// What one poll read: this machine's agents (or why they could not be listed), the session sources' rows, and the
+/// newest session files when the poll scanned for them.
+type Polled = (Result<Vec<AgentRow>, String>, Remote, Option<Vec<SessionInfo>>);
 
-/// One poll, on a background thread: `mu agent list`, and the sources' rows when there are sources.
-fn fetch(mu: &Path, sources: &[Vec<String>]) -> Polled {
+/// How often the session files are scanned for "Recent".
+const RECENT_EVERY: Duration = Duration::from_secs(30);
+
+/// One poll, on a background thread: `mu agent list`, the sources' rows when there are sources, and (when `scan`)
+/// the newest session files of every project.
+fn fetch(mu: &Path, sources: &[Vec<String>], scan: bool) -> Polled {
     let local = launch::list_agents(mu);
     let remote = match sources.is_empty() {
         true => Remote::default(),
         false => mu_base::runtime::current_thread_runtime()
             .map_or_else(|_| Remote::default(), |rt| rt.block_on(remote_rows(sources))),
     };
-    (local, remote)
+    let recent = scan.then(|| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| paths::home());
+        list_recent(&cwd, None, watch::RECENT_SCAN)
+    });
+    (local, remote, recent)
+}
+
+/// Runs `start` (which makes a detached agent with the `mu` at `mu`) and records the agent as this app's, so that
+/// quitting stops it whatever happens next; a start that cannot be recorded is stopped.
+fn start_recorded(
+    mu: PathBuf,
+    start: impl FnOnce(&Path) -> Result<String, String>,
+) -> Result<(String, PathBuf), String> {
+    let id = start(&mu)?;
+    let file = Started::path();
+    if let Err(e) = Started::add(&file, &id) {
+        // Best effort: the start is reported as failed either way, and a stop that fails leaves what `mu agent list`
+        // shows as an orphan.
+        let _ = launch::stop_agent(&mu, &id);
+        return Err(format!("cannot record the agent in {}: {e}", file.display()));
+    }
+    Ok((id, mu))
 }
 
 /// A row action's command, run to its end on a runtime of its own (on a background thread).
@@ -1392,6 +1448,7 @@ fn layout_list(layouts: &Layouts) -> Vec<(String, String)> {
 mod agents;
 mod overlays;
 mod render;
+mod restore;
 mod setup_panel;
 
 #[cfg(test)]

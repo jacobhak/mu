@@ -59,6 +59,7 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
         gpui_platform::current_headless_renderer,
     );
     cx.allow_parking();
+    cx.update(|cx| cx.set_global(crate::views::StillGlyphs));
 
     let mut areas: Vec<Area> = vec![];
     for scene in scenes::all().iter().filter(|s| only.is_empty() || s.area.contains(only) || s.name.contains(only)) {

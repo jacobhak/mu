@@ -1,6 +1,7 @@
 //! How the shell draws: the tile tree with its dividers, the bars, the tab bar, the status bar, and the layers over
 //! the window (the palette, the setup panel, the floating panel).
 use super::*;
+use crate::views::composer::{usage_facts, usage_row};
 
 impl Shell {
     /// The view a tile shows. A session tile draws its entity, the other views their own; a tile whose entity is gone
@@ -239,6 +240,20 @@ impl Shell {
             .pr(px(metrics::PAD))
             .gap(px(metrics::GRID))
             .window_control_area(WindowControlArea::Drag)
+            // A double click on the bar, as on a title bar. The tabs and the plus stop their own presses.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, ev: &MouseDownEvent, window, _| {
+                    if ev.click_count == 2 {
+                        // macOS does what the system setting says (zoom, minimize or nothing).
+                        if cfg!(target_os = "macos") {
+                            window.titlebar_double_click();
+                        } else {
+                            window.zoom_window();
+                        }
+                    }
+                }),
+            )
             .text_color(t.secondary);
         for (n, tab) in self.tabs.iter().enumerate() {
             let active = n == self.active;
@@ -260,6 +275,7 @@ impl Shell {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
                             this.go_tab(n);
                             this.after_change(window, cx);
                         }),
@@ -277,7 +293,10 @@ impl Shell {
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, window, cx| this.new_tab(window, cx)),
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.new_tab(window, cx)
+                    }),
                 )
                 .child(icon(Icon::Plus, ty::BODY, t.tertiary)),
         );
@@ -294,6 +313,14 @@ impl Shell {
         let pending = window
             .pending_input_keystrokes()
             .map(|k| k.iter().map(|k| k.unparse(HOST_OS)).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        // The account's quota, from the session the focus has (else the tab's last): it is the same for every session
+        // of one provider.
+        let usage = self
+            .focused_session()
+            .or(self.tab().last_session)
+            .and_then(|k| self.sessions.get(&k))
+            .map(|v| usage_facts(v.read(cx).agent()))
             .unwrap_or_default();
         let item = || div().flex().items_center().gap(px(metrics::GRID));
         let left = div()
@@ -324,6 +351,7 @@ impl Shell {
             .when(!pending.is_empty(), |d| d.child(div().text_color(t.accent).child(format!("{pending} …"))))
             .when_some(self.note.clone(), |d, n| d.child(div().child(n)))
             .child(div().flex_1())
+            .when(!usage.is_empty(), |d| d.child(usage_row(t, &usage)))
             .into_any_element()
     }
 

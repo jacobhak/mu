@@ -266,7 +266,9 @@ impl App {
     pub fn launch(cx: &mut TestAppContext) -> Self {
         cx.update(gpui_component::init);
         cx.executor().allow_parking();
-        let pre = crate::app::Preload::read();
+        // The real app reads before its window exists; a second launch in one test runs after the first marked the
+        // thread, so the read says it is background work.
+        let pre = crate::guard::background(crate::app::Preload::read);
         let started = cx.update(|cx| crate::app::start(cx, pre));
         let (window, shell) = started.expect("the window opens");
         let vcx = VisualTestContext::from_window(window.into(), cx);

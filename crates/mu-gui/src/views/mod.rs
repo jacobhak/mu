@@ -6,7 +6,11 @@
 //! the same. Sizes come from `theme::ty` and `theme::metrics`, colours from `Theme`'s roles; views add no others.
 use crate::theme::{MONO, SANS, TextStyle, Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Hsla, Svg, div, px, svg};
+use gpui::{
+    Animation, AnimationExt, AnyElement, App, Div, Global, Hsla, RenderOnce, ScrollHandle, Stateful, Svg,
+    Transformation, Window, div, percentage, px, svg,
+};
+use std::time::Duration;
 
 pub mod agents;
 pub mod composer;
@@ -275,13 +279,74 @@ impl Icon {
     }
 }
 
+thread_local! {
+    /// Each list's scroll handle by id, with the child the keys were last on. The views hold no state, and the
+    /// window draws on one thread.
+    static SCROLLS: std::cell::RefCell<std::collections::HashMap<&'static str, (ScrollHandle, Option<usize>)>> =
+        std::cell::RefCell::default();
+}
+
+/// A scrolling column for a list the keys move a selection through: when `selected` (the index of the selected
+/// child) changes, the list scrolls to show it. The caller sets the height limit and adds the children.
+pub fn scroll_list(id: &'static str, selected: Option<usize>) -> Stateful<Div> {
+    let handle = SCROLLS.with(|s| {
+        let mut s = s.borrow_mut();
+        let (handle, last) = s.entry(id).or_default();
+        if selected.is_some() && *last != selected {
+            handle.scroll_to_item(selected.unwrap_or(0));
+        }
+        *last = selected;
+        handle.clone()
+    });
+    div().id(id).flex().flex_col().overflow_y_scroll().track_scroll(&handle)
+}
+
+/// Digits of one width (`tnum`), for a number that changes in place (a running timer), so its neighbours stay put.
+pub fn tabular<T: Styled>(el: T) -> T {
+    el.font_features(gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)])))
+}
+
+/// Set by the scene renderer: a spinner is drawn at rest, as no frame clock runs there to turn it.
+pub struct StillGlyphs;
+
+impl Global for StillGlyphs {}
+
+/// An icon. The loader turns, once a second, while the window draws.
+#[derive(IntoElement)]
+pub struct Glyph {
+    svg: Svg,
+    spin: bool,
+}
+
+impl Glyph {
+    pub fn text_color(mut self, color: Hsla) -> Self {
+        self.svg = self.svg.text_color(color);
+        self
+    }
+}
+
+impl RenderOnce for Glyph {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.spin && !cx.has_global::<StillGlyphs>() {
+            self.svg
+                .with_animation("spin", Animation::new(Duration::from_secs(1)).repeat(), |svg, delta| {
+                    svg.with_transformation(Transformation::rotate(percentage(delta)))
+                })
+                .into_any_element()
+        } else {
+            self.svg.into_any_element()
+        }
+    }
+}
+
 /// An icon sized to the text beside it (HIG icons#Best-practices): its box is that style's line height.
-pub fn icon(i: Icon, s: TextStyle, color: Hsla) -> Svg {
-    svg().path(format!("icons/{}.svg", i.file())).flex_none().size(px(s.line)).text_color(color)
+pub fn icon(i: Icon, s: TextStyle, color: Hsla) -> Glyph {
+    let svg = svg().path(format!("icons/{}.svg", i.file())).flex_none().size(px(s.line)).text_color(color);
+    Glyph { svg, spin: i == Icon::Loader }
 }
 
 /// An agent's state as an icon whose shape, not only its colour, tells the states apart.
-pub fn state_icon(t: &Theme, state: AgentState, s: TextStyle) -> Svg {
+pub fn state_icon(t: &Theme, state: AgentState, s: TextStyle) -> Glyph {
     let (i, c) = match state {
         AgentState::NeedsYou => (Icon::Flag, t.warn),
         AgentState::Running => (Icon::Loader, t.accent),
@@ -293,7 +358,7 @@ pub fn state_icon(t: &Theme, state: AgentState, s: TextStyle) -> Svg {
 }
 
 /// `state_icon` inside a list row: on the focused accent selection it takes the selection's text colour.
-pub fn row_state_icon(t: &Theme, state: AgentState, s: TextStyle, selected: bool, focused: bool) -> Svg {
+pub fn row_state_icon(t: &Theme, state: AgentState, s: TextStyle, selected: bool, focused: bool) -> Glyph {
     let i = state_icon(t, state, s);
     if selected && focused { i.text_color(t.on_selection) } else { i }
 }

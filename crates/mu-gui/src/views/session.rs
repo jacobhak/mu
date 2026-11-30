@@ -4,7 +4,7 @@
 use super::{Icon, ViewCtx, icon, popover, row, separator, text};
 use crate::theme::{metrics, ty};
 use gpui::prelude::*;
-use gpui::{App, Div, Window, div, px};
+use gpui::{App, Div, Window, deferred, div, px};
 use std::rc::Rc;
 
 /// What the `⋯` menu holds (the owner's decision, gui-decisions.md): Rename…, Fork, Detach and Close Tile,
@@ -95,9 +95,10 @@ pub fn header(c: &ViewCtx, title: &str, host: &str, menu: &Menu, pick: Option<&P
     if menu.open {
         let close = pick.clone();
         row_ = row_.child(
-            div().absolute().top_full().right(px(metrics::PAD)).child(
+            div().absolute().top_full().right(px(metrics::PAD)).child(deferred(
                 popover(t)
                     .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+                    .occlude()
                     .on_mouse_down_out(move |_, window, cx| close(Press::Close, window, cx))
                     .children(menu.items().iter().enumerate().flat_map(|(n, item)| {
                         let choose = pick.clone();
@@ -114,7 +115,7 @@ pub fn header(c: &ViewCtx, title: &str, host: &str, menu: &Menu, pick: Option<&P
                             .child(div().flex_1().min_w_0().truncate().child(item.label()));
                         sep.into_iter().chain(std::iter::once(r.into_any_element()))
                     })),
-            ),
+            )),
         );
     }
     row_

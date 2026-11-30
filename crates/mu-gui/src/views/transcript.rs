@@ -4,10 +4,12 @@
 //! in place of its icon while the pointer or the cursor rests on it, and a click on its head calls the `Toggle` the
 //! caller passes in; `toggle` does the folding on the view.
 use super::markdown::{self, Style};
-use super::{Icon, ViewCtx, card, diff, icon, memo, meta, mono, pty, roles, separator, small, ui};
+use super::{
+    Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, roles, scroll_list, separator, small, ui,
+};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Hsla, MouseButton, Pixels, Point, Svg, Window, div, px};
+use gpui::{AnyElement, App, Div, Hsla, MouseButton, Pixels, Point, Window, div, px};
 use mu_base::chart::Chart;
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
@@ -360,6 +362,7 @@ fn units<'a>(v: &'a AgentView, st: &TranscriptState) -> Vec<Unit<'a>> {
                 },
                 None => out.push(Unit::Subagents(Group { rows: vec![e], running: Vec::new() })),
             },
+            Block::Todo { .. } => {}
             _ => out.push(Unit::Entry(e)),
         }
     }
@@ -533,7 +536,8 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here) -> AnyElement {
         Block::Woken { jobs, notify } => woken(cx, *jobs, *notify),
         Block::Retry { attempt, max, reason, delay, until } => retry(cx, *attempt, *max, reason, *delay, *until),
         Block::Compaction(c) => compaction(cx, *c),
-        Block::Todo { phases } => todo(cx, phases),
+        // The agent's list is drawn over the tile (`todo_overlay`), not in the column.
+        Block::Todo { .. } => div().into_any_element(),
         Block::ParkedPlan { id, path } => parked(cx, id, path),
         Block::Error { text } => error(cx, text),
         Block::Answered { summary: what, host, answer, .. } => answered(cx, what, host, answer),
@@ -556,17 +560,13 @@ fn retry_text(attempt: u32, max: u32, delay: Duration, reason: &str, until: Opti
     mu_base::events::retry_notice(attempt, max, left, reason)
 }
 
-/// Live thinking: its time so far, and its text while it streams (when thinking is shown).
+/// Live thinking: its text while it streams (when thinking is shown), then its time so far. The marker is the last
+/// row, as the TUI's is: the stream commits each stable paragraph as a block above this unit, so a marker drawn over
+/// the open text would sit below the committed paragraphs and jump down every time one is committed.
 fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
     let t = cx.t;
     let indent = ty::BODY.line + metrics::GRID;
-    let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID)).child(icon_row(
-        t,
-        Icon::Brain,
-        t.accent,
-        t.secondary,
-        format!("Thinking… {}s", l.secs),
-    ));
+    let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID));
     if let Some(md) = &l.md {
         col = col.child(div().pl(px(indent)).min_w_0().child(markdown::view(
             t,
@@ -574,7 +574,7 @@ fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
             Style { linked: false, muted: true },
         )));
     }
-    col.into_any_element()
+    col.child(icon_row(t, Icon::Brain, t.accent, t.secondary, format!("Thinking… {}s", l.secs))).into_any_element()
 }
 
 fn prose(cx: &Cx<'_>, md: &Markdown, linked: bool) -> AnyElement {
@@ -1022,24 +1022,52 @@ fn ask(cx: &Cx<'_>, questions: &[AskQ], answers: &[Option<String>], indent: f32)
     col.into_any_element()
 }
 
-fn todo(cx: &Cx<'_>, phases: &[Phase]) -> AnyElement {
-    let t = cx.t;
+/// What a click on the todo overlay's header calls.
+pub type TodoFold = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The width of the todo overlay.
+const TODO_W: f32 = 300.0;
+/// How many rows of the checklist the overlay shows before it scrolls.
+const TODO_ROWS: f32 = 10.0;
+
+/// The agent's todo list, over the top right of the tile: a header (the count, and a chevron that folds the list to
+/// it) and the checklist. The list is the agent's current one, not an entry that scrolls away with the transcript.
+/// `None` while the agent has no list. `toggle` folds or unfolds it.
+pub fn todo_overlay(t: &Theme, phases: &[Phase], open: bool, toggle: TodoFold) -> Option<Div> {
     let (done, total) = todo_counts(phases);
+    if total == 0 {
+        return None;
+    }
     let head = ui(t)
+        .id("todo-overlay-head")
         .flex()
         .items_center()
         .gap(px(metrics::GRID))
+        .px(px(metrics::GRID))
+        .h(px(metrics::ROW_H))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| toggle(window, cx))
+        .debug_selector(|| "todo-overlay-head".to_string())
         .child(icon(Icon::ListTodo, ty::BODY, t.secondary))
-        .child(ui(t).font_weight(ty::BODY.emphasized).child("Todo"))
-        .child(meta(t).child(format!("· {done}/{total}")));
-    card(t)
-        .w_full()
-        .min_w_0()
-        .gap(px(metrics::STACK))
-        .p(px(metrics::PAD))
-        .child(head)
-        .child(todo_rows(t, phases))
-        .into_any_element()
+        .child(ui(t).flex_1().font_weight(ty::BODY.emphasized).child("Todo"))
+        .child(meta(t).child(format!("{done}/{total}")))
+        .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, ty::SUBHEADLINE, t.tertiary));
+    let body = open.then(|| {
+        scroll_list("todo-overlay", None)
+            .max_h(px(metrics::ROW_H * TODO_ROWS))
+            .px(px(metrics::GRID))
+            .pb(px(metrics::GRID))
+            .child(todo_rows(t, phases))
+    });
+    Some(
+        div()
+            .absolute()
+            .top(px(metrics::PAD))
+            .right(px(metrics::PAD))
+            .w(px(TODO_W))
+            .max_w_full()
+            .child(popover(t).p(px(0.0)).occlude().child(head).children(body)),
+    )
 }
 
 /// The checklist: a row per task, the phase's name above each phase when there are several.
@@ -1369,7 +1397,7 @@ fn lead(t: &Theme, here: &Here, fold: Option<Fold>, i: Icon, fg: Hsla) -> Div {
     let slot = div().flex_none().relative().size(px(ty::BODY.line));
     let Some(fold) = fold else { return slot.child(icon(i, ty::BODY, fg)) };
     let chevron = if fold == Fold::Folded { Icon::ChevronRight } else { Icon::ChevronDown };
-    let layer = |el: Svg| div().absolute().inset_0().flex().items_center().justify_center().child(el);
+    let layer = |el: Glyph| div().absolute().inset_0().flex().items_center().justify_center().child(el);
     let group = here.group.clone();
     let shown = here.on;
     slot.child(

@@ -30,7 +30,7 @@ binds! {
 
     // Tiles.
     /// Split in the spiral order.
-    WINDOW_SPLIT = "window", "split", ["cmd+\\", "ctrl+x enter"];
+    WINDOW_SPLIT = "window", "split", ["cmd+n", "ctrl+shift+n", "ctrl+x enter"];
     WINDOW_SPLIT_RIGHT = "window", "split_right", ["cmd+shift+\\", "ctrl+x 3"];
     WINDOW_SPLIT_DOWN = "window", "split_down", ["cmd+shift+-", "ctrl+x 2"];
     WINDOW_CLOSE_TILE = "window", "close_tile", ["cmd+w", "ctrl+shift+w", "ctrl+x 0"];
@@ -52,6 +52,8 @@ binds! {
     WINDOW_WIDER = "window", "wider", ["ctrl+x }"];
     /// Zoom the tile, or zoom back.
     WINDOW_ZOOM = "window", "zoom", ["ctrl+x 1"];
+    /// Maximize the window, or restore it.
+    WINDOW_ZOOM_WINDOW = "window", "zoom_window", ["cmd+ctrl+m", "ctrl+shift+m", "ctrl+x z"];
 
     // Bars.
     WINDOW_TOGGLE_LEFT_BAR = "window", "toggle_left_bar", ["cmd+b", "ctrl+shift+b", "ctrl+x ["];

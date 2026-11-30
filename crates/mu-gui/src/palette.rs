@@ -183,6 +183,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("narrower", "Tile: narrower"),
     ("wider", "Tile: wider"),
     ("zoom", "Tile: zoom"),
+    ("zoom_window", "Window: maximize"),
     ("toggle_left_bar", "Bar: toggle left"),
     ("toggle_right_bar", "Bar: toggle right"),
     ("open_view", "Tile: open a view"),
