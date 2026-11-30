@@ -85,9 +85,9 @@ impl Agent {
         self.model.model.provider == chatgpt::PROVIDER_ID
     }
 
-    /// Nothing is asked of the gateway: the model is native or none is chosen yet.
+    /// Nothing is asked of the gateway: the model is native, external runtime, or none is chosen yet.
     fn gateway_idle(&self) -> bool {
-        self.model.model.native || self.model.model.is_claude_code() || self.model.model.is_unselected()
+        self.model.model.native || self.model.model.is_external_runtime() || self.model.model.is_unselected()
     }
 
     /// A native model's reasoning support is what its spec says; unknown-price catalogue heuristics
@@ -363,6 +363,9 @@ impl Agent {
                 }
                 if !spec.is_claude_code() {
                     self.drop_claude();
+                }
+                if !spec.is_antigravity() {
+                    self.drop_antigravity();
                 }
                 self.model.model = spec;
                 self.sync_model_state();

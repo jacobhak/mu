@@ -269,6 +269,8 @@ impl Agent {
             let prompt = summary_prompt(chunk, prev.as_deref(), focus, &extra);
             let completed = if self.model.model.is_claude_code() {
                 self.complete_via_claude(&self.model.model.wire_id, SYSTEM_PROMPT, &prompt).await
+            } else if self.model.model.is_antigravity() {
+                self.complete_via_antigravity(&self.model.model.wire_id, SYSTEM_PROMPT, &prompt, cancel).await
             } else {
                 self.ports
                     .providers
@@ -304,6 +306,11 @@ impl Agent {
             // Start a fresh Claude Code epoch seeded with the compaction summary on the next turn.
             self.drop_claude();
             self.claude_checkpoint = None;
+        }
+        if self.model.model.is_antigravity() {
+            // Start a fresh Antigravity ACP session seeded with the compaction summary on the next turn.
+            self.drop_antigravity();
+            self.antigravity_checkpoint = None;
         }
         self.emit(AgentEvent::Compacted { before, after: after_est });
         self.emit_status();
@@ -342,6 +349,39 @@ impl Agent {
                     .await
                     .ok()
                     .and_then(|s| extract_title(&s))
+                } else {
+                    None
+                };
+                let chosen = title.or_else(|| (!fallback.is_empty()).then_some(fallback));
+                if !cancel.is_cancelled()
+                    && let Some(t) = chosen
+                {
+                    let _ = tx.send((sid, t));
+                }
+            });
+            return;
+        }
+        if self.model.model.is_antigravity() {
+            let ag_env = self.resolve_antigravity_env().ok();
+            let cwd = self.cwd.clone();
+            let fallback: String = prompt.lines().next().unwrap_or("").trim().chars().take(60).collect();
+            tokio::task::spawn_local(async move {
+                let title = if let Some((cmd, gemini_dir, app_data_dir)) = ag_env {
+                    let mut opts = mu_antigravity::SpawnOpts::new(cmd, cwd);
+                    opts.gemini_dir = gemini_dir;
+                    opts.app_data_dir = app_data_dir;
+                    opts.init_timeout = std::time::Duration::from_secs(20);
+                    opts.request_timeout = std::time::Duration::from_secs(20);
+                    mu_antigravity::complete_once(
+                        opts,
+                        Some("gemini-3.8-flash"),
+                        Some(TITLE_SYSTEM),
+                        &prompt,
+                        cancel.clone(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|(s, _)| extract_title(&s))
                 } else {
                     None
                 };

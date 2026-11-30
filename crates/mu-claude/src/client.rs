@@ -307,8 +307,30 @@ impl Client {
             cmd.env(k, v);
         }
 
-        let mut child =
-            cmd.spawn().with_context(|| format!("failed to spawn Claude Code at {}", opts.command.display()))?;
+        let mut child = {
+            let mut spawned = None;
+            for attempt in 0..5 {
+                match cmd.spawn() {
+                    Ok(c) => {
+                        spawned = Some(c);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("failed to spawn Claude Code at {}", opts.command.display()));
+                    }
+                }
+            }
+            match spawned {
+                Some(c) => c,
+                None => {
+                    cmd.spawn().with_context(|| format!("failed to spawn Claude Code at {}", opts.command.display()))?
+                }
+            }
+        };
         let (stdin, stdout, stderr) = match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
             (Some(i), Some(o), Some(e)) => (i, o, e),
             _ => bail!("claude child stdio pipes missing"),

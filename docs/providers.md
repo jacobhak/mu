@@ -5,6 +5,7 @@ mu reaches a model one of three ways:
 - **Natively**, for Anthropic, OpenAI and Baseten, with an API key you add in mu. Requests go straight to the provider's API. No gateway runs.
 - **Natively, on your ChatGPT plan**, for `openai-chatgpt/*` models after [Sign in with ChatGPT](#sign-in-with-chatgpt). Requests go straight to `api.openai.com`. No gateway runs.
 - **Through the local Claude Code CLI**, for `claude-code/*` models (`claude-code/sonnet`, `claude-code/haiku`, `claude-code/opus`, etc.). mu drives your installed `claude` binary (`>= 2.1.332`) in stream-json mode while serving mu's own tools, permissions, approvals, and v3 JSONL transcript in-process. `claude` owns its own login (`claude auth login` / `CLAUDE_CONFIG_DIR`); no gateway runs.
+- **Through the local Antigravity CLI over ACP**, for `antigravity/*` models (`antigravity/gemini-4-neon-low`, `antigravity/gemini-3.8-flash`, etc.). mu drives `antigravity acp` over JSON-RPC 2.0 (injecting mu's instructions via `_meta.antigravity.systemPrompt.append` at 1.0x quota) while serving mu's own tools, permissions, approvals, and v3 JSONL transcript over an in-process loopback HTTP MCP server. Antigravity owns its own Google OAuth login; no gateway runs.
 - **Through a gateway provider plugin** for everything else: subscription logins (Claude Pro/Max, Codex), every other provider omp supports, and any of the three providers you have not given a key to. The gateway holds those credentials. Two gateway plugins ship with mu, see [Gateway plugins](#gateway-plugins): `gateway` wraps omp's auth broker and gateway (it needs the omp CLI, which `install.sh --with-omp` adds, 300 MB so opt-in), and `gateway-pi` goes through the pi coding agent (`install.sh --with-pi`). You sign in to either from `/login`, which lists the gateway's providers ([Signing in](#signing-in-through-a-gateway)). mu itself runs neither, and without one of them or another gateway plugin these models are unavailable.
 
 How a gateway starts, is shared between mu processes and stops when idle is up to the plugin; see its README. mu starts it with the first request that needs it.
@@ -61,6 +62,8 @@ mu auth logout openai-chatgpt --forget       # also forget the registration, to 
 mu auth test openai-chatgpt                  # does the plan answer?
 mu auth login claude-code                    # prints Claude Code CLI login instructions
 mu auth test claude-code                     # checks `claude --version`, `claude auth status`, and model list
+mu auth login antigravity                    # prints Antigravity CLI login instructions
+mu auth test antigravity                     # probes `antigravity acp` initialize, auth, and model list
 ```
 
 `--no-validate` saves without asking the provider. `--env` and `--cmd` are exclusive.

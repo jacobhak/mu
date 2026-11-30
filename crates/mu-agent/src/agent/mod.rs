@@ -1,3 +1,4 @@
+mod antigravity;
 mod budget;
 mod claude;
 mod compaction;
@@ -5,6 +6,7 @@ mod cwd;
 #[cfg(test)]
 mod cwd_tests;
 mod history;
+mod mcp_http_loopback;
 mod state;
 pub use state::RunConfig;
 use state::{
@@ -89,6 +91,10 @@ pub struct Agent {
     claude: Option<claude::ClaudeRuntime>,
     /// Latest `claude_runtime_v1` checkpoint on the active chain for exact `--resume`.
     claude_checkpoint: Option<claude::ClaudeCheckpoint>,
+    /// Warm local Antigravity ACP subprocess, when driving an `antigravity/...` model.
+    antigravity: Option<antigravity::AntigravityRuntime>,
+    /// Latest `antigravity_runtime_v1` checkpoint on the active chain for `session/resume`.
+    antigravity_checkpoint: Option<antigravity::AntigravityCheckpoint>,
     /// Test seam: the executable `/review` runs as its child instead of this mu.
     #[cfg(test)]
     review_child: Option<PathBuf>,
@@ -381,6 +387,8 @@ impl Agent {
             budget,
             claude: None,
             claude_checkpoint: None,
+            antigravity: None,
+            antigravity_checkpoint: None,
             #[cfg(test)]
             review_child: None,
         }

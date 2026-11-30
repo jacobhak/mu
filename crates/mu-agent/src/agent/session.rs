@@ -96,6 +96,8 @@ impl Agent {
     pub(super) fn reset_conversation(&mut self) {
         self.drop_claude();
         self.claude_checkpoint = None;
+        self.drop_antigravity();
+        self.antigravity_checkpoint = None;
         self.session = None;
         self.messages.clear();
         self.mail.seen.clear();
@@ -122,6 +124,7 @@ impl Agent {
 
     pub(super) async fn end_session(&mut self) {
         self.shutdown_claude().await;
+        self.shutdown_antigravity().await;
         if let Some(jobs) = &self.tools.jobs {
             jobs.clear();
         }
@@ -315,6 +318,7 @@ impl Agent {
         }
         self.plan.review_base = loaded.review_base.and_then(|v| serde_json::from_value(v).ok());
         self.claude_checkpoint = loaded.claude_runtime.and_then(|v| serde_json::from_value(v).ok());
+        self.antigravity_checkpoint = loaded.antigravity_runtime.and_then(|v| serde_json::from_value(v).ok());
         let phases = loaded.todo.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         self.tools.set_todo(phases);
         self.emit(AgentEvent::Todo(self.tools.todo_json()));

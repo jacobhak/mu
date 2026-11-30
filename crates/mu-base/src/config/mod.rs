@@ -322,6 +322,7 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
         keys: parse(section("keys"), "keys", warn),
         cwd: parse(section("cwd"), "cwd", warn),
         claude: parse(section("claude"), "claude", warn),
+        antigravity: parse(section("antigravity"), "antigravity", warn),
     }
 }
 
