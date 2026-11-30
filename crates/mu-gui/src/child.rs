@@ -361,10 +361,25 @@ mod tests {
         ChildThen::ComposerEdit(file.to_path_buf())
     }
 
+    /// The program's next event, waiting at most 10 s: a hang fails the test instead of the job.
+    fn next_event(run: &mut Running) -> Option<ChildEvent> {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match run.events.try_recv() {
+                Ok(e) => return Some(e),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return None,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    assert!(std::time::Instant::now() < end, "timed out waiting for the program");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
     /// The run's exit, once the output is drained.
     fn exit_of(run: &mut Running) -> Result<ExitStatus, String> {
         loop {
-            match run.events.blocking_recv() {
+            match next_event(run) {
                 Some(ChildEvent::Exited(status)) => return status,
                 Some(ChildEvent::Output(_)) => {}
                 None => panic!("the program ended without an exit"),
@@ -517,7 +532,7 @@ mod tests {
         assert_eq!(run.mode, Mode::Terminal);
         let mut said = String::new();
         let status = loop {
-            match run.events.blocking_recv() {
+            match next_event(&mut run) {
                 Some(ChildEvent::Output(t)) => said.push_str(&t),
                 Some(ChildEvent::Exited(s)) => break s,
                 None => panic!("no exit"),
