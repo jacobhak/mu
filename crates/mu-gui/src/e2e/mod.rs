@@ -340,6 +340,14 @@ impl App {
         self.vcx.simulate_click(b.center(), Modifiers::none());
     }
 
+    /// Presses at `from`, moves to `to` with the button held, and lets go.
+    pub fn drag(&mut self, from: gpui::Point<Pixels>, to: gpui::Point<Pixels>) {
+        let none = Modifiers::none();
+        self.vcx.simulate_mouse_down(from, gpui::MouseButton::Left, none);
+        self.vcx.simulate_mouse_move(to, gpui::MouseButton::Left, none);
+        self.vcx.simulate_mouse_up(to, gpui::MouseButton::Left, none);
+    }
+
     /// The clipboard's text.
     #[allow(dead_code)] // the copy journey of Phase 6
     pub fn clipboard(&mut self) -> Option<String> {

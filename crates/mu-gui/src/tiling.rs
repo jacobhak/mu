@@ -155,6 +155,19 @@ impl Node {
         }
     }
 
+    /// Sets the ratio of the split at `path` (`false` goes to `a`, `true` to `b`, from the root).
+    fn set_ratio(&mut self, path: &[bool], to: f32) -> bool {
+        let Node::Split { ratio, a, b, .. } = self else { return false };
+        match path.split_first() {
+            None => {
+                *ratio = to.clamp(RATIO.0, RATIO.1);
+                true
+            }
+            Some((false, rest)) => a.set_ratio(rest, to),
+            Some((true, rest)) => b.set_ratio(rest, to),
+        }
+    }
+
     /// Moves the nearest edge of `axis` above `id`: `delta` > 0 grows `id`'s side.
     fn resize(&mut self, id: TileId, axis: Axis, delta: f32) -> bool {
         let Node::Split { axis: ax, ratio, a, b } = self else { return false };
@@ -433,6 +446,11 @@ impl Tab {
         if let Some(id) = self.focused_tile() {
             self.root.resize(id, axis, delta);
         }
+    }
+
+    /// Drags the split at `path` to `ratio` of its extent.
+    pub fn set_ratio(&mut self, path: &[bool], ratio: f32) -> bool {
+        self.root.set_ratio(path, ratio)
     }
 
     /// Fills the tab with the focused tile, or gives the tab back its tiles.

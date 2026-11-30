@@ -7,7 +7,8 @@ use super::{
 };
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Hsla, div, px};
+use gpui::{AnyElement, App, Div, Hsla, Window, div, px};
+use std::rc::Rc;
 
 pub mod custom;
 pub mod login;
@@ -19,6 +20,38 @@ pub mod signin;
 pub mod state;
 pub mod themes;
 pub mod web;
+
+/// What a click on the panel presses: a row, or one of its buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Row(usize),
+    /// The leading button of this place in the row of buttons.
+    Leading(usize),
+    Primary,
+}
+
+pub type Click = Rc<dyn Fn(Hit, &mut Window, &mut App)>;
+
+/// `el` as a control when the panel takes clicks: the pointing hand over it, and a click is `hit`.
+fn pressable(el: Div, hit: Hit, click: Option<&Click>) -> AnyElement {
+    let Some(click) = click else { return el.into_any_element() };
+    let click = click.clone();
+    let name = match hit {
+        Hit::Row(i) => format!("setup-row-{i}"),
+        Hit::Leading(i) => format!("setup-leading-{i}"),
+        Hit::Primary => "setup-primary".to_string(),
+    };
+    let id = match hit {
+        Hit::Row(i) => ("setup-row", i),
+        Hit::Leading(i) => ("setup-leading", i),
+        Hit::Primary => ("setup-primary", 0),
+    };
+    el.id(id)
+        .cursor_pointer()
+        .on_click(move |_, window, cx| click(hit, window, cx))
+        .debug_selector(move || name.clone())
+        .into_any_element()
+}
 
 /// One screen of the panel, as the driver describes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -215,8 +248,8 @@ pub fn body() -> Div {
     div().flex().flex_col().gap(px(metrics::STACK))
 }
 
-/// Draws one screen of the panel.
-pub fn view(c: &ViewCtx, p: &Panel) -> AnyElement {
+/// Draws one screen of the panel; `click` is what a press on a row or a button does (none: they are not controls).
+pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>) -> AnyElement {
     let t = c.t;
     match p {
         Panel::Loading(common) => {
@@ -229,8 +262,11 @@ pub fn view(c: &ViewCtx, p: &Panel) -> AnyElement {
             for block in &l.blocks {
                 b = b.child(code(t, &block.iter().map(String::as_str).collect::<Vec<_>>()));
             }
-            let rows = l.rows.iter().enumerate().map(|(i, r)| choice(t, i == l.selected, r.check, &r.label, &r.detail));
-            b = b.child(list(rows.collect()));
+            let rows = l.rows.iter().enumerate().map(|(i, r)| {
+                let row = choice(t, i == l.selected, r.check, &r.label, &r.detail);
+                pressable(row, Hit::Row(i), click)
+            });
+            b = b.child(div().flex().flex_col().children(rows));
             if !l.hints.is_empty() {
                 b = b.child(hints(t, &l.hints));
             }
@@ -239,7 +275,7 @@ pub fn view(c: &ViewCtx, p: &Panel) -> AnyElement {
         Panel::Field(f) => {
             let b = head_of(t, &f.common)
                 .child(field(t, &f.label, &f.value, &f.placeholder, true, f.masked))
-                .child(buttons(t, &f.buttons.leading, f.buttons.primary));
+                .child(buttons(t, &f.buttons.leading, f.buttons.primary, click));
             panel(c, &f.common, b)
         }
         Panel::Link(l) => {
@@ -252,7 +288,7 @@ pub fn view(c: &ViewCtx, p: &Panel) -> AnyElement {
                     "If the browser can't reach this machine, paste the final redirect URL here and press Enter (Esc cancels).",
                 ))
                 .child(field(t, "Redirect URL", &l.paste, "Paste the redirect URL", true, false))
-                .child(buttons(t, &["Cancel"], Some("Continue")));
+                .child(buttons(t, &["Cancel"], Some("Continue"), click));
             panel(c, &l.common, b)
         }
         Panel::Facts(f) => {
@@ -265,6 +301,7 @@ pub fn view(c: &ViewCtx, p: &Panel) -> AnyElement {
                 t,
                 &f.buttons.leading,
                 f.buttons.primary,
+                click,
             ));
             panel(c, &f.common, b)
         }
@@ -277,17 +314,18 @@ pub fn view(c: &ViewCtx, p: &Panel) -> AnyElement {
                     .iter()
                     .map(|r| {
                         at += 1;
-                        form_line(t, r, at - 1 == f.selected)
+                        let line = form_line(t, r, at - 1 == f.selected);
+                        pressable(line, Hit::Row(at - 1), click).into_any_element()
                     })
                     .collect();
-                let grouped = group(t, rows);
+                let grouped = form_group(t, rows);
                 b = b.child(match g.title {
                     Some(title) => section(t, title, grouped),
                     None => grouped,
                 });
             }
             let focus = f.selected.checked_sub(at);
-            panel(c, &f.common, b.child(focused_buttons(t, &f.buttons, focus)))
+            panel(c, &f.common, b.child(focused_buttons(t, &f.buttons, focus, click)))
         }
         Panel::Diff(d) => {
             let b = head_of(t, &d.common).child(note(t, &d.stat)).child(
@@ -298,7 +336,7 @@ pub fn view(c: &ViewCtx, p: &Panel) -> AnyElement {
                     .py(px(metrics::PAD))
                     .child(super::diff::view(t, &d.name, "md", &d.diff, true)),
             );
-            panel(c, &d.common, b.child(buttons(t, &d.buttons.leading, d.buttons.primary)))
+            panel(c, &d.common, b.child(buttons(t, &d.buttons.leading, d.buttons.primary, click)))
         }
     }
 }
@@ -323,14 +361,14 @@ fn head_of(t: &Theme, common: &Common) -> Div {
 }
 
 /// The buttons of a dialog, trailing: the leading ones (Cancel), then the primary one (accent, Return).
-pub fn buttons(t: &Theme, leading: &[&'static str], primary: Option<&'static str>) -> Div {
+pub fn buttons(t: &Theme, leading: &[&'static str], primary: Option<&'static str>, click: Option<&Click>) -> Div {
     div()
         .flex()
         .flex_none()
         .justify_end()
         .gap(px(metrics::STACK))
-        .children(leading.iter().map(|l| button(t, l, false)))
-        .children(primary.map(|p| button(t, p, true)))
+        .children(leading.iter().enumerate().map(|(i, l)| pressable(button(t, l, false), Hit::Leading(i), click)))
+        .children(primary.map(|p| pressable(button(t, p, true), Hit::Primary, click)))
 }
 
 /// A form row, with the list rows' highlight when it is the one the keys are on.
@@ -360,7 +398,7 @@ fn form_line(t: &Theme, r: &FormRow, selected: bool) -> Div {
 }
 
 /// The form's buttons, the one the keys are on (a stop past the rows) drawn as the primary one is.
-fn focused_buttons(t: &Theme, b: &Buttons, focus: Option<usize>) -> Div {
+fn focused_buttons(t: &Theme, b: &Buttons, focus: Option<usize>, click: Option<&Click>) -> Div {
     let lit = |d: Div| d.bg(t.selection).text_color(t.on_selection);
     div()
         .flex()
@@ -369,9 +407,11 @@ fn focused_buttons(t: &Theme, b: &Buttons, focus: Option<usize>) -> Div {
         .gap(px(metrics::STACK))
         .children(b.leading.iter().enumerate().map(|(i, l)| {
             let on = focus == Some(i);
-            button(t, l, false).when(on, lit)
+            pressable(button(t, l, false).when(on, lit), Hit::Leading(i), click)
         }))
-        .children(b.primary.map(|p| button(t, p, focus.is_none_or(|f| f == b.leading.len()))))
+        .children(
+            b.primary.map(|p| pressable(button(t, p, focus.is_none_or(|f| f == b.leading.len())), Hit::Primary, click)),
+        )
 }
 
 /// Key hints under a list, as the palette's footer draws them: a key glyph, then what it does.
@@ -407,11 +447,6 @@ pub fn choice(t: &Theme, selected: bool, check: bool, label: &str, detail: &str)
                 .text_color(fg(t.secondary))
                 .when(!detail.is_empty(), |d| d.child(detail.to_string())),
         )
-}
-
-/// A list of rows.
-pub fn list(rows: Vec<Div>) -> Div {
-    div().flex().flex_col().children(rows)
 }
 
 /// A grouped form's group (see `views::form_group`), from rows of `form_row`.

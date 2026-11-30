@@ -79,7 +79,9 @@ fn actions(t: &Theme, on_open: Option<Press>, on_close: Option<Press>) -> Div {
 /// A dialog-style action: a button, then its key. A button with no handler draws without one.
 fn action(t: &Theme, label: &'static str, keys: &str, on: Option<Press>) -> AnyElement {
     let b = match on {
-        Some(f) => button(t, label, false).id(label).on_click(move |_, w, cx| f(w, cx)).into_any_element(),
+        Some(f) => {
+            button(t, label, false).id(label).cursor_pointer().on_click(move |_, w, cx| f(w, cx)).into_any_element()
+        }
         None => button(t, label, false).into_any_element(),
     };
     div().flex().items_center().gap(px(metrics::GRID)).child(b).child(shortcut(t, keys)).into_any_element()
@@ -112,6 +114,7 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
             d.child(match cancel {
                 Some(f) => button(t, "Cancel", false)
                     .id("program-cancel")
+                    .cursor_pointer()
                     .on_click(move |_, w, cx| f(true, w, cx))
                     .into_any_element(),
                 None => button(t, "Cancel", false).into_any_element(),
@@ -121,6 +124,7 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
             d.child(match done {
                 Some(f) => button(t, "Done", c.focused)
                     .id("program-done")
+                    .cursor_pointer()
                     .on_click(move |_, w, cx| f(false, w, cx))
                     .into_any_element(),
                 None => button(t, "Done", c.focused).into_any_element(),

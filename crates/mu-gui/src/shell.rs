@@ -21,8 +21,8 @@ use crate::views::{Icon, ViewCtx, dim, icon, segmented, separator, small, text_f
 use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    PromptButton, PromptLevel, Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    Pixels, Point, PromptButton, PromptLevel, Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
 use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::Command;
@@ -36,6 +36,7 @@ use mu_front::host::sessions::{ACTION_WAIT, LiveRow, Remote, remote_rows, run_ac
 use mu_front::host::startup::{self, ImportOffer, Startup};
 use mu_front::host::{Pushed, decode};
 use mu_front::keymap::Keymap;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -236,6 +237,15 @@ pub struct Shell {
     offers: VecDeque<(SessionKey, String, setup::Offer)>,
     /// The saved layouts as the app last knew them: read before the window existed, and replaced by each save.
     layouts: Layouts,
+    /// The divider under the pointer's button, while it is dragged.
+    drag: Option<Drag>,
+}
+
+/// A split being resized: its place in the tile tree, its direction, and its bounds as the last frame drew them.
+struct Drag {
+    path: Vec<bool>,
+    axis: Axis,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl Focusable for Shell {
@@ -288,6 +298,7 @@ impl Shell {
             offered: BTreeSet::new(),
             offers: VecDeque::new(),
             layouts,
+            drag: None,
         }
     }
 
@@ -348,6 +359,7 @@ impl Shell {
             offered: BTreeSet::new(),
             offers: VecDeque::new(),
             layouts: Layouts::empty(),
+            drag: None,
         };
         s.after_change(window, cx);
         s
@@ -2110,32 +2122,84 @@ impl Shell {
     fn render_node(
         &self,
         node: &Node,
+        path: &mut Vec<bool>,
         tab: &Tab,
         vw: f32,
         rects: &[(TileId, Rect)],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let t = &self.theme;
         match node {
             Node::Leaf(id) => self.render_leaf(*id, tab, vw, rects, cx),
             Node::Split { axis, ratio, a, b } => {
-                let part = |n: &Node, grow: f32, cx: &mut Context<Self>| {
+                let mut part = |n: &Node, side: bool, grow: f32, cx: &mut Context<Self>| {
                     let c = div().flex_basis(px(0.)).flex_grow(grow).flex_shrink(1.0).min_w_0().min_h_0();
                     let c = match axis {
                         Axis::Row => c.h_full(),
                         Axis::Col => c.w_full(),
                     };
-                    c.child(self.render_node(n, tab, vw, rects, cx))
+                    path.push(side);
+                    let child = self.render_node(n, path, tab, vw, rects, cx);
+                    path.pop();
+                    c.child(child)
                 };
-                let first = part(a, *ratio, cx);
-                let second = part(b, 1.0 - ratio, cx);
-                let d = div().flex().size_full();
+                let first = part(a, false, *ratio, cx);
+                let second = part(b, true, 1.0 - ratio, cx);
+                let bounds = Rc::new(Cell::new(Bounds::default()));
+                let handle = self.handle(*axis, path.clone(), bounds.clone(), cx);
+                let measure = {
+                    let bounds = bounds.clone();
+                    gpui::canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full()
+                };
+                let d = div().relative().flex().size_full();
                 let d = match axis {
                     Axis::Row => d.flex_row(),
                     Axis::Col => d.flex_col(),
                 };
-                d.child(first).child(divider(t, *axis)).child(second).into_any_element()
+                d.child(measure).child(first).child(handle).child(second).into_any_element()
             }
+        }
+    }
+
+    /// A split's divider: a hairline with a few points either side that take the pointer, which turns to the resize
+    /// cursor over it (NSSplitView's thin style: nothing else changes).
+    fn handle(&self, axis: Axis, path: Vec<bool>, bounds: Rc<Cell<Bounds<Pixels>>>, cx: &mut Context<Self>) -> Div {
+        let t = &self.theme;
+        const GRAB: f32 = 3.0;
+        let line = divider(t, axis);
+        let h = div().flex_none().relative().occlude();
+        let h = match axis {
+            Axis::Row => h.w(px(GRAB)).ml(px(-(GRAB - metrics::DIVIDER))).h_full().cursor_col_resize(),
+            Axis::Col => h.h(px(GRAB)).mt(px(-(GRAB - metrics::DIVIDER))).w_full().cursor_row_resize(),
+        };
+        let line = match axis {
+            Axis::Row => line.absolute().right_0().top_0(),
+            Axis::Col => line.absolute().bottom_0().left_0(),
+        };
+        h.debug_selector(|| "split-divider".to_string()).child(line).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                this.drag = Some(Drag { path: path.clone(), axis, bounds: bounds.clone() });
+                cx.stop_propagation();
+            }),
+        )
+    }
+
+    /// The pointer moved with a divider held: its split takes the pointer's place as its ratio.
+    fn drag_to(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = &self.drag else { return };
+        let b = drag.bounds.get();
+        let (from, size, pos) = match drag.axis {
+            Axis::Row => (b.origin.x, b.size.width, at.x),
+            Axis::Col => (b.origin.y, b.size.height, at.y),
+        };
+        let size: f32 = size.into();
+        if size <= 0.0 {
+            return;
+        }
+        let ratio = (f32::from(pos) - f32::from(from)) / size;
+        let path = drag.path.clone();
+        if self.tab_mut().set_ratio(&path, ratio) {
+            cx.notify();
         }
     }
 
@@ -2277,6 +2341,7 @@ impl Shell {
                     .px(px(metrics::STACK))
                     .rounded(px(metrics::RADIUS))
                     .when(active && !tab.renaming, |d| d.bg(t.fill).text_color(t.label))
+                    .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -2294,6 +2359,7 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .size(px(metrics::CONTROL_H))
+                .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, window, cx| this.new_tab(window, cx)),
@@ -2374,7 +2440,15 @@ impl Shell {
     fn render_setup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let panel = self.setup.panel()?;
         let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
-        let view = crate::views::setup::view(&c, &panel);
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let click: crate::views::setup::Click = Rc::new(move |hit, window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| {
+                let acts = this.setup.press(hit);
+                this.run_setup(acts, window, cx);
+                cx.notify();
+            });
+        });
+        let view = crate::views::setup::view(&c, &panel, Some(&click));
         Some(
             div()
                 .key_context("select")
@@ -2494,7 +2568,7 @@ impl Render for Shell {
         let rects = tab.rects();
         let main = match tab.zoom {
             Some(z) => self.render_leaf(z, tab, vw, &rects, cx),
-            None => self.render_node(&tab.root, tab, vw, &rects, cx),
+            None => self.render_node(&tab.root, &mut Vec::new(), tab, vw, &rects, cx),
         };
         let body = div()
             .flex()
@@ -2530,10 +2604,21 @@ impl Render for Shell {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
-            // A click on blank space focuses the shell's own handle: the composer takes the keys back.
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if ev.dragging() {
+                    this.drag_to(ev.position, cx);
+                }
+            }))
+            // A click on blank space focuses the shell's own handle: the composer takes the keys back. A held
+            // divider lets go.
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|_, _, window, cx| cx.defer_in(window, |this, window, cx| this.focus_default(window, cx))),
+                cx.listener(|this, _, window, cx| {
+                    if this.drag.take().is_some() {
+                        return;
+                    }
+                    cx.defer_in(window, |this, window, cx| this.focus_default(window, cx))
+                }),
             )
             .child(self.render_tab_bar(cx))
             .child(body)

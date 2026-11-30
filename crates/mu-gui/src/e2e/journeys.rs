@@ -1,7 +1,7 @@
 //! The user's journeys through the real app. One test each.
 
 use super::*;
-use gpui::TestAppContext;
+use gpui::{TestAppContext, px};
 
 /// The fake model: a prompt that says `run it` calls `bash` (which asks), the result of a call is answered, and
 /// anything else gets a greeting.
@@ -144,6 +144,44 @@ fn new_tabs_splits_and_closed_tiles_start_no_agent(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(env.agents().is_empty(), "no draft started an agent: {:?}", env.agents());
+}
+
+#[gpui::test]
+fn a_click_on_a_row_of_the_setup_panel_chooses_it(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    send(&mut app, "/theme");
+    app.wait_for("the theme picker", |app| app.shell.read_with(&app.vcx, |s, _| s.setup_open()));
+    app.wait_for("its rows", |app| app.bounds("setup-row-1").is_some());
+    app.click("setup-row-1");
+    assert!(!app.shell.read_with(&app.vcx, |s, _| s.setup_open()), "choosing a theme by click closes the picker");
+}
+
+#[gpui::test]
+fn dragging_a_divider_resizes_its_split_and_stays_within_the_limits(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    app.press("ctrl-x 3");
+    let before = app.bounds("split-divider").expect("a split draws its divider");
+    let vertical = before.size.height > before.size.width;
+    let at = |b: gpui::Bounds<Pixels>, by: f32| {
+        let c = b.center();
+        if vertical { gpui::point(c.x + px(by), c.y) } else { gpui::point(c.x, c.y + px(by)) }
+    };
+    let along = |b: gpui::Bounds<Pixels>| if vertical { f32::from(b.origin.x) } else { f32::from(b.origin.y) };
+    app.drag(before.center(), at(before, 120.0));
+    let after = app.bounds("split-divider").unwrap();
+    let moved = along(after) - along(before);
+    assert!((moved - 120.0).abs() < 2.0, "the divider follows the pointer: moved {moved}");
+    app.drag(after.center(), at(after, -(along(after) - 5.0)));
+    let far = app.bounds("split-divider").unwrap();
+    assert!(
+        along(far) > 20.0 && along(far) < along(before),
+        "a split keeps both its tiles: {} {} {}",
+        along(before),
+        along(after),
+        along(far)
+    );
 }
 
 #[gpui::test]

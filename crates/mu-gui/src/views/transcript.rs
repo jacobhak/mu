@@ -1282,7 +1282,7 @@ fn fold_head(cx: &Cx<'_>, e: &Entry, foldable: bool, head: Div) -> AnyElement {
 /// `el` clickable: a click calls `toggle` with the block's id.
 fn click(el: Div, key: (&'static str, u64), id: BlockId, toggle: &Toggle) -> AnyElement {
     let toggle = toggle.clone();
-    el.id(key).on_click(move |_, w, cx| toggle(id, w, cx)).into_any_element()
+    el.id(key).cursor_pointer().on_click(move |_, w, cx| toggle(id, w, cx)).into_any_element()
 }
 
 /// A row: its leading slot, then its text, both in the row's tone.

@@ -89,7 +89,12 @@ pub fn external(c: &ViewCtx) -> AnyElement {
             status: None,
             notes: vec!["mu reads the file back when TextEdit quits.".into()],
         },
-        body().child(status(t, Icon::Loader, t.accent, "Editing in TextEdit…")).child(buttons(t, &["Cancel"], None)),
+        body().child(status(t, Icon::Loader, t.accent, "Editing in TextEdit…")).child(buttons(
+            t,
+            &["Cancel"],
+            None,
+            None,
+        )),
     )
 }
 

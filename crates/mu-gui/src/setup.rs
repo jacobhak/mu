@@ -4,7 +4,7 @@
 //! and pushed values come back through `reply` and `pushed`. Typed text is kept here, zeroized, and leaves only in
 //! the argument of the call that sends it.
 use crate::views::setup::login::{self, Target};
-use crate::views::setup::{Common, Panel, Row, Status, Tone, custom, mcp, offers, signin, web};
+use crate::views::setup::{Common, Hit, Panel, Row, Status, Tone, custom, mcp, offers, signin, web};
 use mu_base::chatgpt::PROVIDER_ID;
 use mu_common::secret::Secret;
 use mu_front::flow::custom::panel::{Answer as CustomAnswer, Want};
@@ -614,6 +614,29 @@ impl Setup {
             }
         }
         Vec::new()
+    }
+
+    /// A click on the panel: a row is chosen; a button does what its key does (Return for the primary one, Esc for
+    /// Cancel, and `r` for a memory diff's Revert). A form's buttons are stops after its rows.
+    pub fn press(&mut self, hit: Hit) -> Vec<Act> {
+        let form = match &self.screen {
+            Some(Panel::Form(f)) => {
+                let leading = f.buttons.leading.len();
+                Some((f.stops() - leading - f.buttons.primary.iter().count(), leading))
+            }
+            _ => None,
+        };
+        match (form, hit) {
+            (Some((rows, leading)), hit) => match hit {
+                Hit::Row(i) => self.choose(Some(i)),
+                Hit::Leading(i) => self.choose(Some(rows + i)),
+                Hit::Primary => self.choose(Some(rows + leading)),
+            },
+            (None, Hit::Leading(_)) if matches!(self.screen, Some(Panel::Diff(_))) => self.memory_key("r"),
+            (_, Hit::Row(i)) => self.choose(Some(i)),
+            (_, Hit::Primary) => self.choose(None),
+            (_, Hit::Leading(_)) => self.cancel(),
+        }
     }
 
     /// What the panel shows now, or nothing when it is closed.

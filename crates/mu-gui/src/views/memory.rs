@@ -88,9 +88,15 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
         .child(
             button(t, "Open in External Editor", false)
                 .id("memory-external")
+                .cursor_pointer()
                 .on_click(move |_, w, cx| external(Outcome::OpenExternal, w, cx)),
         )
-        .child(button(t, "Save", true).id("memory-save").on_click(move |_, w, cx| save(Outcome::Save, w, cx)));
+        .child(
+            button(t, "Save", true)
+                .id("memory-save")
+                .cursor_pointer()
+                .on_click(move |_, w, cx| save(Outcome::Save, w, cx)),
+        );
     let root = div().flex().flex_col().size_full().child(header).child(separator(t)).child(page).child(footer);
     dim(c, root).into_any_element()
 }
