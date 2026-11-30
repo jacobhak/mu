@@ -883,6 +883,7 @@ mod tests {
             detached: Rc::new(Cell::new(false)),
             backlog: VecDeque::new(),
             role: Role::Control,
+            history: History::All,
             controller: None,
         };
         let host = RemoteHost::new(HostInfo::default());
