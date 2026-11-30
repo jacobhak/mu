@@ -84,6 +84,7 @@ impl Row {
             max_output: self.max_tokens.unwrap_or(default_max),
             api,
             native: true,
+            runtime: mu_base::models::RuntimeKind::Provider,
             wire_id: self.id.clone(),
             thinking: ThinkingSpec {
                 mode,

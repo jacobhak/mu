@@ -225,7 +225,7 @@ impl Agent {
 
     /// Replaces secrets in a tool's output before anyone sees it: the UI, plugins, the session and
     /// the model. `note` tells the model what happened.
-    fn redact_output(&self, out: &mut ToolOutput, note: bool) -> Vec<secrets::Hit> {
+    pub(super) fn redact_output(&self, out: &mut ToolOutput, note: bool) -> Vec<secrets::Hit> {
         let mut hits = Vec::new();
         let mut red = |s: &mut String| {
             let r = secrets::redact(s, &self.cwd);
@@ -336,7 +336,7 @@ impl Agent {
 
     /// Acts on a verdict: asks the user for an `Ask`. Returns the output of a call that must not run,
     /// and the user's note on an approved one.
-    async fn settle_verdict(
+    pub(super) async fn settle_verdict(
         &mut self,
         id: &str,
         name: &str,

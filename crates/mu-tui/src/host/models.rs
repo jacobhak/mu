@@ -14,12 +14,14 @@ use mu_tools::context::Context;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 pub const MODEL_ROWS: &str = "model_rows";
 pub const ROLE_TABLE: &str = "role_table";
 pub const PLAN_TIERS: &str = "plan_tiers";
 pub const REFRESH_SOURCES: &str = "refresh_sources";
 pub const REFRESH_SOURCE: &str = "refresh_source";
+pub const CLAUDE_PROBE: &str = "claude_probe";
 pub const EDIT_ROLE: &str = "edit_role";
 pub const EDIT_CUSTOM_ROLE: &str = "edit_custom_role";
 pub const EDIT_FAILOVER: &str = "edit_failover";
@@ -41,6 +43,8 @@ pub enum ModelKind {
     Direct { provider: String, key: Option<KeyState> },
     /// The gateway's; `native` names the provider when its models run on the user's own key or plan.
     Gateway { native: Option<String>, context_length: Option<u32> },
+    /// A local CLI runtime's model (e.g. Claude Code).
+    Runtime { runtime: String, detail: String },
     /// Only named in `models.toml`.
     Listed,
 }
@@ -161,6 +165,7 @@ pub(super) fn register(r: &mut Registry) {
     r.add(PLAN_TIERS, plan_tiers);
     r.add(REFRESH_SOURCES, refresh_sources);
     r.add(REFRESH_SOURCE, refresh_source);
+    r.add(CLAUDE_PROBE, claude_probe);
     r.add(EDIT_ROLE, edit_role);
     r.add(EDIT_CUSTOM_ROLE, edit_custom_role);
     r.add(EDIT_FAILOVER, edit_failover);
@@ -176,6 +181,34 @@ pub(super) fn register(r: &mut Registry) {
     r.add(IMPORT_OFFERS, import_offers);
 }
 
+type ClaudeCacheKey = (Option<String>, Option<PathBuf>);
+type ClaudeCache = OnceLock<Mutex<Option<(ClaudeCacheKey, Vec<mu_claude::ModelInfo>)>>>;
+
+static CLAUDE_MODELS_CACHE: ClaudeCache = OnceLock::new();
+
+fn claude_cache_key(cfg: &Configs) -> ClaudeCacheKey {
+    (cfg.mu.claude.command.clone(), cfg.mu.claude.config_dir.clone())
+}
+
+fn cached_claude_models(cfg: &Configs) -> Vec<mu_claude::ModelInfo> {
+    if !cfg.mu.claude.enabled {
+        return Vec::new();
+    }
+    let key = claude_cache_key(cfg);
+    CLAUDE_MODELS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+        .unwrap_or_default()
+}
+
+fn store_claude_models(key: ClaudeCacheKey, models: Vec<mu_claude::ModelInfo>) {
+    if let Ok(mut g) = CLAUDE_MODELS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some((key, models));
+    }
+}
+
 /// `()`: the roles and every model the pickers list, from what is cached now (never the network).
 fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
@@ -189,6 +222,15 @@ fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         for m in direct {
             if !listed(&rows, &m.id) {
                 rows.push(ModelRow { id: m.id, kind: ModelKind::Direct { provider: m.provider, key: m.key } });
+            }
+        }
+        for m in cached_claude_models(&providers.cfg) {
+            let id = format!("{}/{}", mu_base::models::CLAUDE_CODE_PROVIDER, m.value);
+            if !listed(&rows, &id) {
+                rows.push(ModelRow {
+                    id,
+                    kind: ModelKind::Runtime { runtime: "Claude Code".into(), detail: m.display_name },
+                });
             }
         }
         for g in providers.cached_models() {
@@ -242,6 +284,9 @@ fn plan_tiers(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 fn refresh_sources(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
         let mut out = vec!["gateway".to_string()];
+        if l.providers.cfg.mu.claude.enabled {
+            out.push(mu_base::models::CLAUDE_CODE_PROVIDER.to_string());
+        }
         if let Ok(custom) = l.providers.custom_registry().snapshot() {
             out.extend(custom.into_iter().filter(|(_, c)| c.discover).map(|(id, _)| format!("custom:{id}")));
         }
@@ -255,6 +300,25 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |source: String| {
         let providers = l.providers.clone();
         async move {
+            if source == mu_base::models::CLAUDE_CODE_PROVIDER {
+                let cfg = &providers.cfg;
+                if !cfg.mu.claude.enabled {
+                    return Ok(None);
+                }
+                let key = claude_cache_key(cfg);
+                let base_dir = mu_common::paths::Home::from_env().profile_home();
+                let res = mu_claude::probe_readiness(
+                    cfg.mu.claude.command.as_deref(),
+                    &base_dir,
+                    cfg.mu.claude.config_dir.as_deref(),
+                    true,
+                )
+                .await;
+                if let mu_claude::Readiness::Ready { models, .. } = res {
+                    store_claude_models(key, models);
+                }
+                return Ok(None);
+            }
             let Some(id) = source.strip_prefix("custom:") else {
                 return Ok(providers
                     .gateway_models()
@@ -269,6 +333,34 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 .await
                 .err()
                 .map(|e| format!("{}: its models were not refreshed: {e:#}", c.label())))
+        }
+    })
+}
+
+/// `()`: probe Claude Code CLI readiness on the agent host (and refresh cached models when ready).
+fn claude_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    pending(args, |(): ()| {
+        let cfg = l.providers.cfg.clone();
+        async move {
+            if !cfg.mu.claude.enabled {
+                return Ok(mu_claude::Readiness::Error {
+                    path: None,
+                    message: "Claude Code runtime is disabled (`[claude] enabled = false` in config.toml)".into(),
+                });
+            }
+            let key = claude_cache_key(&cfg);
+            let base_dir = mu_common::paths::Home::from_env().profile_home();
+            let res = mu_claude::probe_readiness(
+                cfg.mu.claude.command.as_deref(),
+                &base_dir,
+                cfg.mu.claude.config_dir.as_deref(),
+                true,
+            )
+            .await;
+            if let mu_claude::Readiness::Ready { models, .. } = &res {
+                store_claude_models(key, models.clone());
+            }
+            Ok(res)
         }
     })
 }

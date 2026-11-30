@@ -48,6 +48,13 @@ fn model_items(rows: Vec<ModelRow>) -> (Vec<Item>, Vec<String>) {
                 ModelKind::Gateway { native: None, context_length } => {
                     context_length.map_or(String::new(), |c| format!("{}k ctx", c / 1000))
                 }
+                ModelKind::Runtime { runtime, detail } => {
+                    if detail.is_empty() {
+                        runtime.clone()
+                    } else {
+                        format!("{runtime} · {detail}")
+                    }
+                }
                 ModelKind::Listed => "models.toml".into(),
             };
             ids.push(m.id.clone());
@@ -569,6 +576,7 @@ impl App {
             OverlayEvent::DeleteRole { set, role } => self.delete_role(&set, &role),
             OverlayEvent::Login(LoginTarget::ChatGpt) => self.chatgpt_row(),
             OverlayEvent::Login(LoginTarget::Gateway(id)) => self.start_gateway_login(id),
+            OverlayEvent::Login(LoginTarget::ClaudeCode) => self.claude_code_login(),
             OverlayEvent::Login(LoginTarget::CustomProvider(None)) => self.start_custom_wizard(),
             OverlayEvent::Login(LoginTarget::CustomProvider(Some(id))) => self.start_custom_edit(&id),
             OverlayEvent::Login(LoginTarget::ApiKey(id)) => {

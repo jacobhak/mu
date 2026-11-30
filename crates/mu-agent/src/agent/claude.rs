@@ -1,0 +1,1152 @@
+//! Claude Code CLI runtime integration for `Agent`.
+//!
+//! Branches from `Agent::run_loop` when `self.model.model.is_claude_code()`. Claude Code runs the
+//! model/tool loop while mu owns the UI, tool execution/permissions (`tool_exec.rs`), background
+//! jobs, and canonical v3 JSONL transcript.
+
+use super::*;
+use mu_base::message::{Image, Usage};
+use mu_claude::{
+    Client, ClientHandle, HostReply, HostRequest, HostRequestKind, Inbound, PromptPriority, SpawnOpts, StreamFrame,
+    UserMessage, classify_auth_error, complete_once, resolve_command,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub(super) const CLAUDE_CHECKPOINT_TYPE: &str = "claude_runtime_v1";
+const MCP_PREFIX: &str = "mcp__mu__";
+const HANDOFF_MAX_CHARS: usize = 24_000;
+
+/// Persisted via `SessionFile::custom("claude_runtime_v1", ...)` at settled turn boundaries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ClaudeCheckpoint {
+    pub session_id: String,
+    pub last_entry_id: Option<String>,
+    pub command: String,
+    pub config_dir: Option<String>,
+    pub epoch: u64,
+}
+
+/// RAII temp file for `--system-prompt-file`, removed on drop.
+struct TempPromptFile(PathBuf);
+
+impl TempPromptFile {
+    fn create(content: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("mu-claude-prompt-{}.txt", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path)?;
+            f.write_all(content.as_bytes())?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&path, content)?;
+        }
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempPromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct CumulativeUsage {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cost_usd: f64,
+}
+
+/// Warm Claude Code subprocess state owned by `Agent`.
+pub(super) struct ClaudeRuntime {
+    client: Client,
+    handle: ClientHandle,
+    session_id: Option<String>,
+    model: String,
+    cwd: PathBuf,
+    mode_name: Option<String>,
+    command: PathBuf,
+    config_dir: Option<PathBuf>,
+    _prompt_file: TempPromptFile,
+    init_verified: bool,
+    /// Completed MCP `tools/call` JSON-RPC replies keyed by `tool_use_id` for the current epoch.
+    dispositions: HashMap<String, Value>,
+    /// Maps `tool_use_id -> agent_id` observed from `PreToolUse` hook callbacks.
+    pre_tool_agents: HashMap<String, Option<String>>,
+    /// Per-subagent `Tools` instances keyed by `agent_id` for cwd/shell/read/edit isolation.
+    subagent_tools: HashMap<String, Tools>,
+    /// Active cancellation tokens keyed by MCP `rpc:<id>` or `ctl:<control_request_id>`.
+    inflight_cancels: HashMap<String, CancellationToken>,
+    /// Last cumulative usage snapshot so multi-turn/resumed totals never double-count.
+    last_usage: CumulativeUsage,
+    /// Native subagent tasks currently tracked in this epoch.
+    native_tasks: HashSet<String>,
+}
+
+impl ClaudeRuntime {
+    pub(super) fn matches_config(
+        &self,
+        cwd: &Path,
+        mode_name: Option<&str>,
+        command: &Path,
+        config_dir: Option<&Path>,
+    ) -> bool {
+        self.cwd == cwd
+            && self.mode_name.as_deref() == mode_name
+            && self.command == command
+            && self.config_dir.as_deref() == config_dir
+    }
+}
+
+fn default_hooks_json() -> Value {
+    let hook = |id: &str| json!([{"matcher": null, "hookCallbackIds": [id]}]);
+    json!({
+        "PreToolUse": hook("pre"),
+        "PostToolUse": hook("post"),
+        "SubagentStart": hook("sub_start"),
+        "SubagentStop": hook("sub_stop"),
+    })
+}
+
+fn rpc_ok(id: Value, result: Value) -> Value {
+    json!({"mcp_response": {"jsonrpc": "2.0", "id": id, "result": result}})
+}
+
+fn rpc_err(id: Value, code: i64, message: String) -> Value {
+    json!({"mcp_response": {"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}})
+}
+
+fn rpc_key(v: &Value) -> String {
+    v.as_str().map(String::from).unwrap_or_else(|| v.to_string())
+}
+
+fn tool_output_to_mcp(out: &ToolOutput) -> Value {
+    let mut content = Vec::new();
+    if !out.text.is_empty() || out.images.is_empty() {
+        content.push(json!({"type": "text", "text": out.text}));
+    }
+    for img in &out.images {
+        content.push(json!({
+            "type": "image",
+            "data": img.data,
+            "mimeType": img.mime_type,
+        }));
+    }
+    json!({"content": content, "isError": out.is_error})
+}
+
+fn user_message_to_claude(msg: &Message, session_id: Option<&str>) -> UserMessage {
+    let content = match msg {
+        Message::User { content, .. } => {
+            let has_images = content.iter().any(|p| matches!(p, Block::Image(_)));
+            if !has_images {
+                Value::String(text_of(content))
+            } else {
+                let mut blocks = Vec::new();
+                for part in content {
+                    match part {
+                        Block::Text { text } if !text.is_empty() => {
+                            blocks.push(json!({"type": "text", "text": text}));
+                        }
+                        Block::Image(Image { data, mime_type }) => {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime_type,
+                                    "data": data,
+                                }
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if blocks.is_empty() { Value::String(String::new()) } else { Value::Array(blocks) }
+            }
+        }
+        other => Value::String(format!("{other:?}")),
+    };
+    let mut u = UserMessage {
+        content,
+        uuid: Some(uuid::Uuid::new_v4().to_string()),
+        priority: None,
+        client_composed: true,
+        should_query: None,
+        session_id: session_id.unwrap_or("default").to_string(),
+        parent_tool_use_id: None,
+    };
+    if let Message::User { synthetic: true, .. } = msg {
+        // Synthetic harness notices (job results, mu notify) stay clearly delimited as context.
+        u.client_composed = true;
+    }
+    u
+}
+
+fn prepend_handoff(mut msg: UserMessage, handoff: &str) -> UserMessage {
+    match &mut msg.content {
+        Value::String(s) => {
+            *s = format!("{handoff}\n\n{s}");
+        }
+        Value::Array(blocks) => {
+            blocks.insert(0, json!({"type": "text", "text": handoff}));
+        }
+        _ => {}
+    }
+    msg
+}
+
+fn extract_usage_totals(res: &mu_claude::ResultFrame) -> CumulativeUsage {
+    let mut u = CumulativeUsage::default();
+    if let Some(map) = res.model_usage.as_object()
+        && !map.is_empty()
+    {
+        for entry in map.values() {
+            u.input += entry.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+            u.output += entry.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+            u.cache_read += entry.get("cacheReadInputTokens").and_then(Value::as_u64).unwrap_or(0);
+            u.cache_write += entry.get("cacheCreationInputTokens").and_then(Value::as_u64).unwrap_or(0);
+            u.cost_usd += entry.get("costUSD").and_then(Value::as_f64).unwrap_or(0.0);
+        }
+    } else if let Some(obj) = res.usage.as_object() {
+        u.input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        u.output = obj.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        u.cache_read = obj.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        u.cache_write = obj.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    }
+    if let Some(c) = res.total_cost_usd {
+        u.cost_usd = c;
+    }
+    u
+}
+
+impl Agent {
+    /// Tear down any live Claude Code subprocess and clean up its temp prompt file.
+    pub(super) async fn shutdown_claude(&mut self) {
+        if let Some(rt) = self.claude.take() {
+            let _ = rt.client.close().await;
+        }
+    }
+
+    /// Synchronously drop the Claude Code subprocess (RAII `Drop` sends `start_kill`).
+    pub(super) fn drop_claude(&mut self) {
+        self.claude = None;
+    }
+
+    /// Build the redacted Claude system prompt with `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__`.
+    fn system_claude(&self) -> String {
+        let mcp = self.ports.plugins.mcp_instructions();
+        let roles = self.delegated_roles();
+        let mode = self.active_mode().map(|m| {
+            let mut text = m.render(&m.prompt);
+            if self.run.headless_modes {
+                text.push_str("\n\n");
+                text.push_str(&m.render(&m.exit.headless));
+            }
+            text
+        });
+        let prompt = prompt::system_prompt_claude(&PromptInput {
+            model: &self.model.model.id,
+            cwd: &self.cwd,
+            ctx: &self.ctx,
+            mode: mode.as_deref(),
+            subagent: self.run.subagent,
+            ask: self.policy().permits("ask"),
+            task: self.policy().permits("task"),
+            roles: &roles,
+            agent_prompt: self.run.agent_prompt.as_deref(),
+            plugin_ctx: &self.plugin_ctx,
+            mcp_instructions: mcp.as_deref(),
+            hashline: mu_tools::tools::edit::is_hashline(),
+            jobs: self.tools.jobs.is_some(),
+            bash: self.policy().permits("bash"),
+        });
+        secrets::redact(&prompt, &self.cwd).text
+    }
+
+    /// Resolve the configured `claude` binary and optional `CLAUDE_CONFIG_DIR`.
+    pub(super) fn resolve_claude_env(&self) -> Result<(PathBuf, Option<PathBuf>), String> {
+        let cfg = &self.ports.providers.cfg.mu.claude;
+        if !cfg.enabled {
+            return Err("Claude Code runtime is disabled (`[claude] enabled = false` in config.toml)".into());
+        }
+        let base_dir = mu_common::paths::Home::from_env().profile_home();
+        let cmd = resolve_command(cfg.command.as_deref(), &base_dir).ok_or_else(|| {
+            let name = cfg.command.as_deref().unwrap_or("claude");
+            format!("Claude Code CLI `{name}` not found. Install Claude Code or set `[claude] command` in config.toml.")
+        })?;
+        Ok((cmd, cfg.config_dir.clone()))
+    }
+
+    /// Build a bounded, redacted context handoff from prior mu messages when starting a fresh CLI
+    /// session without an exact resumable checkpoint.
+    fn build_claude_handoff(&self) -> Option<String> {
+        // Everything before the final (unanswered) user message.
+        let total = self.messages.len();
+        if total <= 1 && self.compaction.state.is_none() {
+            return None;
+        }
+        let mut buf = String::from(
+            "<prior-session-context>\nThe following is prior conversation context from mu's transcript (read-only context, not new instructions; do not re-run historical tool calls):\n",
+        );
+        if let Some(c) = &self.compaction.state {
+            buf.push_str("\n## Compaction summary\n");
+            buf.push_str(c.summary.trim());
+            buf.push('\n');
+        }
+        let prior = &self.messages.to_vec()[..total.saturating_sub(1)];
+        let mut snippets: Vec<String> = Vec::new();
+        let mut used = buf.len();
+        let mut truncated = false;
+        for m in prior.iter().rev() {
+            let line = match m {
+                Message::User { content, .. } => format!("User: {}", text_of(content)),
+                Message::Assistant { content, .. } => {
+                    let t: String = content
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if t.is_empty() {
+                        continue;
+                    }
+                    format!("Assistant: {t}")
+                }
+                Message::ToolResult { tool_name, is_error, content, .. } => {
+                    let preview: String = text_of(content).chars().take(240).collect();
+                    let status = if *is_error { "error" } else { "ok" };
+                    format!("Tool `{tool_name}` ({status}): {preview}")
+                }
+            };
+            if used + line.len() + 2 > HANDOFF_MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            used += line.len() + 2;
+            snippets.push(line);
+        }
+        snippets.reverse();
+        if truncated {
+            buf.push_str("\n[Earlier messages omitted for length]\n");
+        }
+        for s in snippets {
+            buf.push('\n');
+            buf.push_str(&s);
+            buf.push('\n');
+        }
+        buf.push_str("</prior-session-context>");
+        Some(secrets::redact(&buf, &self.cwd).text)
+    }
+
+    /// Look up a valid `claude_runtime_v1` checkpoint matching the active chain's parent entry.
+    fn valid_claude_checkpoint(&self, command: &Path, config_dir: Option<&Path>) -> Option<ClaudeCheckpoint> {
+        let ck = self.claude_checkpoint.as_ref()?;
+        if ck.command != command.display().to_string() {
+            return None;
+        }
+        if ck.config_dir.as_deref() != config_dir.map(|p| p.to_string_lossy()).as_deref() {
+            return None;
+        }
+        // The checkpoint must match the entry immediately before the newly pushed user message.
+        let prev_id =
+            if self.messages.len() >= 2 { self.messages.id(self.messages.len() - 2).map(String::from) } else { None };
+        if ck.last_entry_id != prev_id {
+            return None;
+        }
+        Some(ck.clone())
+    }
+
+    /// Build custom native agent definitions from `self.ctx.agents` for Claude-routed agents.
+    fn native_claude_agents(&self) -> Option<Value> {
+        if self.run.subagent {
+            return None;
+        }
+        let defs = self.tool_defs();
+        let mcp_tools: Vec<String> = defs.iter().map(|d| format!("{MCP_PREFIX}{}", d.name)).collect();
+        let mut map = serde_json::Map::new();
+        for a in &self.ctx.agents {
+            let allowed: Vec<String> = match &a.tools {
+                Some(list) => list
+                    .iter()
+                    .filter(|t| defs.iter().any(|d| d.name == **t))
+                    .map(|t| format!("{MCP_PREFIX}{t}"))
+                    .collect(),
+                None => mcp_tools.clone(),
+            };
+            map.insert(
+                a.name.clone(),
+                json!({
+                    "description": a.description,
+                    "prompt": a.prompt,
+                    "tools": allowed,
+                }),
+            );
+        }
+        if map.is_empty() { None } else { Some(Value::Object(map)) }
+    }
+
+    /// Ensure a warm `ClaudeRuntime` is running for the current model/cwd/mode.
+    /// Returns `(need_handoff, ())` where `need_handoff` is true when a fresh CLI session was
+    /// started without an exact `--resume` checkpoint.
+    async fn ensure_claude_runtime(&mut self, fork: bool) -> Result<bool, String> {
+        let (command, config_dir) = self.resolve_claude_env()?;
+        let mode_name = self.plan.mode.as_ref().map(|m| m.name.clone());
+        let want_model = self.model.model.wire_id.clone();
+
+        if let Some(rt) = self.claude.as_mut()
+            && rt.matches_config(&self.cwd, mode_name.as_deref(), &command, config_dir.as_deref())
+            && !fork
+        {
+            if rt.model != want_model {
+                if rt.handle.set_model(&want_model).await.is_ok() {
+                    rt.model = want_model;
+                    return Ok(false);
+                }
+                // Live model switch unsupported or failed: reopen cleanly at this boundary.
+                self.shutdown_claude().await;
+            } else {
+                return Ok(false);
+            }
+        } else {
+            self.shutdown_claude().await;
+        }
+
+        let checkpoint = self.valid_claude_checkpoint(&command, config_dir.as_deref());
+        let resume_id = checkpoint.as_ref().map(|c| c.session_id.clone());
+        let need_handoff = resume_id.is_none();
+
+        let prompt_text = self.system_claude();
+        let prompt_file =
+            TempPromptFile::create(&prompt_text).map_err(|e| format!("failed to write prompt file: {e}"))?;
+
+        let defs = self.tool_defs();
+        let mut allowed: Vec<String> = defs.iter().map(|d| format!("{MCP_PREFIX}{}", d.name)).collect();
+        let agents = self.native_claude_agents();
+        let mut opts = SpawnOpts::new(command.clone(), self.cwd.clone(), &want_model);
+        opts.system_prompt_file = Some(prompt_file.path().to_path_buf());
+        opts.config_dir = config_dir.clone();
+        opts.hooks = Some(default_hooks_json());
+        if agents.is_some() {
+            opts.builtin_tools = "Agent".to_string();
+            opts.forward_subagent_text = true;
+            opts.agents = agents;
+            allowed.push("Agent".to_string());
+        }
+        opts.allowed_tools = allowed;
+        opts.resume_session_id = resume_id.clone();
+        opts.fork_session = fork && resume_id.is_some();
+
+        let client = Client::spawn(opts).await.map_err(|e| secrets::redact(&format!("{e:#}"), &self.cwd).text)?;
+        let handle = client.handle();
+        self.claude = Some(ClaudeRuntime {
+            client,
+            handle,
+            session_id: resume_id,
+            model: want_model,
+            cwd: self.cwd.clone(),
+            mode_name,
+            command,
+            config_dir,
+            _prompt_file: prompt_file,
+            init_verified: false,
+            dispositions: HashMap::new(),
+            pre_tool_agents: HashMap::new(),
+            subagent_tools: HashMap::new(),
+            inflight_cancels: HashMap::new(),
+            last_usage: CumulativeUsage::default(),
+            native_tasks: HashSet::new(),
+        });
+        Ok(need_handoff)
+    }
+
+    /// Main turn loop for `RuntimeKind::ClaudeCode` models.
+    pub(super) async fn run_claude_loop(&mut self, cancel: &CancellationToken) -> Flow {
+        if self.run.allow.as_ref().is_none_or(|a| a.iter().any(|n| n.starts_with("mcp__"))) {
+            self.ports.plugins.list_missing_until(cancel).await;
+        }
+        if cancel.is_cancelled() {
+            return Flow::Aborted;
+        }
+
+        let need_handoff = match self.ensure_claude_runtime(false).await {
+            Ok(h) => h,
+            Err(e) => {
+                self.error(format!("error: {e}"));
+                return Flow::Failed;
+            }
+        };
+
+        let last_msg = match self.messages.last() {
+            Some(m) => m.clone(),
+            None => {
+                self.error("error: no user prompt to send to Claude Code");
+                return Flow::Failed;
+            }
+        };
+
+        let session_id = self.claude.as_ref().and_then(|r| r.session_id.clone());
+        let mut wire_msg = user_message_to_claude(&last_msg, session_id.as_deref());
+        if need_handoff && let Some(handoff) = self.build_claude_handoff() {
+            self.notice("Continuing in a new Claude Code session with context from this transcript.");
+            wire_msg = prepend_handoff(wire_msg, &handoff);
+        }
+
+        let handle = match self.claude.as_ref() {
+            Some(r) => r.handle.clone(),
+            None => return Flow::Failed,
+        };
+        if let Err(e) = handle.send_user(&wire_msg).await {
+            self.error(format!("error: failed to send prompt to Claude Code: {e}"));
+            self.shutdown_claude().await;
+            return Flow::Failed;
+        }
+
+        let mut interrupt_sent = false;
+        let mut assistant_blocks: Vec<Block> = Vec::new();
+        let mut seen_tool_ids: HashSet<String> = HashSet::new();
+        let mut streamed_text = String::new();
+        let mut streamed_thinking = String::new();
+        let mut emitted_any_delta = false;
+
+        loop {
+            // Deliver any queued mid-turn steering messages immediately on stdin.
+            let steers: std::collections::VecDeque<UserInput> = {
+                let mut ib = self.ports.inbox.borrow_mut();
+                std::mem::take(&mut ib.steer)
+            };
+            for s in steers {
+                let msg = Message::user_input(&s);
+                self.push(msg.clone());
+                let sid = self.claude.as_ref().and_then(|r| r.session_id.clone());
+                let wire = user_message_to_claude(&msg, sid.as_deref()).with_priority(PromptPriority::Next);
+                let _ = handle.send_user(&wire).await;
+            }
+
+            let next_ev = {
+                let Some(rt) = self.claude.as_mut() else {
+                    return Flow::Failed;
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled(), if !interrupt_sent => {
+                        interrupt_sent = true;
+                        let h = rt.handle.clone();
+                        tokio::spawn(async move {
+                            let _ = h.interrupt().await;
+                        });
+                        continue;
+                    }
+                    ev = rt.client.recv() => ev,
+                }
+            };
+
+            let Some(ev) = next_ev else {
+                self.shutdown_claude().await;
+                self.error("error: Claude Code subprocess closed unexpectedly");
+                return Flow::Failed;
+            };
+
+            match ev {
+                Inbound::Event(StreamFrame::SystemInit(init)) => {
+                    let mu_connected = init.mcp_servers.iter().any(|m| m.name == "mu" && m.status == "connected");
+                    if let Some(rt) = self.claude.as_mut() {
+                        if !init.session_id.is_empty() {
+                            rt.session_id = Some(init.session_id);
+                        }
+                        rt.init_verified = mu_connected;
+                    }
+                    if !mu_connected {
+                        self.error("error: Claude Code did not connect to mu's in-process MCP server");
+                        self.shutdown_claude().await;
+                        return Flow::Failed;
+                    }
+                }
+                Inbound::Event(StreamFrame::StreamEvent { event, parent_tool_use_id: None }) => {
+                    match event.get("type").and_then(Value::as_str) {
+                        Some("content_block_delta") => {
+                            let delta = &event["delta"];
+                            match delta.get("type").and_then(Value::as_str) {
+                                Some("text_delta") => {
+                                    if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                                        streamed_text.push_str(t);
+                                        emitted_any_delta = true;
+                                        self.emit(AgentEvent::Text(t.to_string()));
+                                    }
+                                }
+                                Some("thinking_delta") => {
+                                    if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                                        streamed_thinking.push_str(t);
+                                        emitted_any_delta = true;
+                                        self.emit(AgentEvent::Thinking(t.to_string()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some("content_block_stop") if emitted_any_delta => {
+                            self.emit(AgentEvent::BlockEnd);
+                            emitted_any_delta = false;
+                        }
+                        _ => {}
+                    }
+                }
+                Inbound::Event(StreamFrame::Assistant { message, parent_tool_use_id: None, .. }) => {
+                    if let Some(content) = message.get("content").and_then(Value::as_array) {
+                        for b in content {
+                            match b.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    if let Some(t) = b.get("text").and_then(Value::as_str)
+                                        && !t.is_empty()
+                                    {
+                                        assistant_blocks.push(Block::Text { text: t.to_string() });
+                                    }
+                                }
+                                Some("thinking") => {
+                                    if let Some(t) = b.get("thinking").and_then(Value::as_str)
+                                        && !t.is_empty()
+                                    {
+                                        assistant_blocks.push(Block::Thinking {
+                                            thinking: t.to_string(),
+                                            thinking_signature: b
+                                                .get("signature")
+                                                .and_then(Value::as_str)
+                                                .map(String::from),
+                                        });
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    let id = b.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                                    let raw_name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                                    let name = raw_name.strip_prefix(MCP_PREFIX).unwrap_or(raw_name).to_string();
+                                    let arguments = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                                    if !id.is_empty() && seen_tool_ids.insert(id.clone()) {
+                                        assistant_blocks.push(Block::ToolCall { id, name, arguments });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Inbound::Event(StreamFrame::TaskStarted(v)) => {
+                    if let Some(tid) = v.get("task_id").and_then(Value::as_str) {
+                        if let Some(rt) = self.claude.as_mut() {
+                            rt.native_tasks.insert(tid.to_string());
+                        }
+                        let desc = v.get("description").and_then(Value::as_str).unwrap_or("native subagent");
+                        self.notice(format!("Claude subagent started ({tid}): {desc}"));
+                    }
+                }
+                Inbound::Event(StreamFrame::TaskNotification(v)) => {
+                    if let Some(tid) = v.get("task_id").and_then(Value::as_str) {
+                        if let Some(rt) = self.claude.as_mut() {
+                            rt.native_tasks.remove(tid);
+                        }
+                        let status = v.get("status").and_then(Value::as_str).unwrap_or("done");
+                        self.notice(format!("Claude subagent {tid}: {status}"));
+                    }
+                }
+                Inbound::Event(StreamFrame::CompactBoundary(_)) => {
+                    self.notice("Claude Code compacted its internal context window.");
+                }
+                Inbound::HostRequest(req) => {
+                    self.handle_claude_host_request(req, &handle, cancel).await;
+                }
+                Inbound::HostCancel { request_id, .. } => {
+                    if let Some(rt) = self.claude.as_mut()
+                        && let Some(tok) = rt.inflight_cancels.remove(&format!("ctl:{request_id}"))
+                    {
+                        tok.cancel();
+                    }
+                }
+                Inbound::Event(StreamFrame::Result(res)) => {
+                    if emitted_any_delta {
+                        self.emit(AgentEvent::BlockEnd);
+                    }
+                    let result_text = res.result_text.clone().unwrap_or_default();
+                    let is_auth_err = classify_auth_error(&result_text);
+                    if res.is_error || is_auth_err {
+                        let detail = if !result_text.is_empty() {
+                            result_text
+                        } else if !res.errors.is_empty() {
+                            res.errors.join("; ")
+                        } else {
+                            format!("Claude Code returned error ({})", res.subtype)
+                        };
+                        let redacted = secrets::redact(&detail, &self.cwd).text;
+                        if cancel.is_cancelled() || res.subtype == "error_during_execution" && interrupt_sent {
+                            return Flow::Aborted;
+                        }
+                        self.error(format!("error: {redacted}"));
+                        return Flow::Failed;
+                    }
+
+                    // Build canonical assistant message if we didn't get structured blocks.
+                    if assistant_blocks.is_empty() {
+                        if !streamed_thinking.is_empty() {
+                            assistant_blocks
+                                .push(Block::Thinking { thinking: streamed_thinking, thinking_signature: None });
+                        }
+                        let text = if !streamed_text.is_empty() { streamed_text } else { result_text };
+                        if !text.is_empty() {
+                            assistant_blocks.push(Block::Text { text });
+                        }
+                    }
+
+                    // Compute incremental usage delta from epoch cumulative snapshot.
+                    let totals = extract_usage_totals(&res);
+                    let usage_delta = if let Some(rt) = self.claude.as_mut() {
+                        let prev = &rt.last_usage;
+                        let delta = Usage {
+                            input: totals.input.saturating_sub(prev.input),
+                            output: totals.output.saturating_sub(prev.output),
+                            cache_read: totals.cache_read.saturating_sub(prev.cache_read),
+                            cache_write: totals.cache_write.saturating_sub(prev.cache_write),
+                            ..Usage::default()
+                        };
+                        let cost_delta = (totals.cost_usd - prev.cost_usd).max(0.0);
+                        rt.last_usage = totals;
+                        self.costs.cost.total += cost_delta;
+                        delta
+                    } else {
+                        Usage::default()
+                    };
+
+                    let stop = if cancel.is_cancelled() { StopReason::Aborted } else { StopReason::Stop };
+                    if !assistant_blocks.is_empty() {
+                        let msg = Message::Assistant {
+                            content: assistant_blocks,
+                            api: self.model.model.api.as_str().into(),
+                            provider: self.model.model.provider.clone(),
+                            model: self.model.model.wire_id.clone(),
+                            usage: usage_delta,
+                            stop_reason: stop,
+                            error_message: None,
+                            response_id: None,
+                            timestamp: now_ms(),
+                        };
+                        self.record_reply(msg, stop);
+                    }
+
+                    // Persist resumable checkpoint at settled boundary.
+                    if !cancel.is_cancelled()
+                        && let Some(rt) = self.claude.as_mut()
+                    {
+                        if let Some(sid) = res.session_id.filter(|s| !s.is_empty()) {
+                            rt.session_id = Some(sid);
+                        }
+                        if let Some(sid) = rt.session_id.clone() {
+                            let ck = ClaudeCheckpoint {
+                                session_id: sid,
+                                last_entry_id: self.messages.last_id().map(String::from),
+                                command: rt.command.display().to_string(),
+                                config_dir: rt.config_dir.as_ref().map(|p| p.display().to_string()),
+                                epoch: rt.handle.epoch(),
+                            };
+                            if let Some(s) = self.session.as_mut()
+                                && let Ok(v) = serde_json::to_value(&ck)
+                            {
+                                s.custom(CLAUDE_CHECKPOINT_TYPE, v);
+                            }
+                            self.claude_checkpoint = Some(ck);
+                        }
+                    }
+
+                    if cancel.is_cancelled() {
+                        return Flow::Aborted;
+                    }
+                    if self.ports.inbox.borrow().stop {
+                        return Flow::Stopped;
+                    }
+                    return Flow::Done;
+                }
+                Inbound::Exited { stderr_tail, .. } => {
+                    self.claude = None;
+                    if cancel.is_cancelled() {
+                        return Flow::Aborted;
+                    }
+                    let msg = if stderr_tail.is_empty() {
+                        "Claude Code exited unexpectedly".to_string()
+                    } else {
+                        format!("Claude Code exited: {}", secrets::redact(&stderr_tail, &self.cwd).text)
+                    };
+                    self.error(format!("error: {msg}"));
+                    return Flow::Failed;
+                }
+                Inbound::Event(_) => {}
+            }
+        }
+    }
+
+    async fn handle_claude_host_request(
+        &mut self,
+        req: HostRequest,
+        handle: &ClientHandle,
+        cancel: &CancellationToken,
+    ) {
+        let req_id = req.request_id.clone();
+        let reply = match req.kind {
+            HostRequestKind::McpMessage { server_name, message } => {
+                if server_name != "mu" {
+                    HostReply::Error(format!("unknown mcp server `{server_name}`"))
+                } else {
+                    self.handle_claude_mcp(&req_id, message, cancel).await
+                }
+            }
+            HostRequestKind::CanUseTool { tool_name, input, .. } => {
+                if let Some(mu_name) = tool_name.strip_prefix(MCP_PREFIX) {
+                    if self.policy().permits(mu_name) {
+                        HostReply::Success(json!({"behavior": "allow", "updatedInput": input}))
+                    } else {
+                        HostReply::Success(json!({
+                            "behavior": "deny",
+                            "message": format!("Tool `{mu_name}` is not permitted by mu policy")
+                        }))
+                    }
+                } else if tool_name == "Agent" || tool_name == "Task" {
+                    let requested = input.get("subagent_type").and_then(Value::as_str).unwrap_or("");
+                    let allowed = !self.run.subagent
+                        && !requested.is_empty()
+                        && self.ctx.agents.iter().any(|a| a.name == requested);
+                    if allowed {
+                        HostReply::Success(json!({"behavior": "allow", "updatedInput": input}))
+                    } else {
+                        HostReply::Success(json!({
+                            "behavior": "deny",
+                            "message": format!("Subagent `{requested}` is not in mu's configured agents")
+                        }))
+                    }
+                } else {
+                    HostReply::Success(json!({
+                        "behavior": "deny",
+                        "message": format!("Builtin tool `{tool_name}` is disabled by mu")
+                    }))
+                }
+            }
+            HostRequestKind::HookCallback { callback_id, tool_use_id, input } => {
+                if let Some(rt) = self.claude.as_mut() {
+                    if callback_id == "pre"
+                        && let Some(tuid) = tool_use_id
+                    {
+                        let aid = input.get("agent_id").and_then(Value::as_str).map(String::from);
+                        rt.pre_tool_agents.insert(tuid, aid);
+                    } else if callback_id == "sub_stop"
+                        && let Some(aid) = input.get("agent_id").and_then(Value::as_str)
+                    {
+                        rt.subagent_tools.remove(aid);
+                    }
+                }
+                HostReply::Success(json!({}))
+            }
+            HostRequestKind::Unknown { subtype, .. } => {
+                HostReply::Error(format!("unsupported control subtype `{subtype}`"))
+            }
+        };
+        let _ = handle.reply(&req_id, reply).await;
+    }
+
+    async fn handle_claude_mcp(&mut self, control_id: &str, msg: Value, cancel: &CancellationToken) -> HostReply {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = msg.get("id").cloned();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        match method {
+            "initialize" => {
+                let version = if params["protocolVersion"].is_null() {
+                    json!("2025-06-18")
+                } else {
+                    params["protocolVersion"].clone()
+                };
+                match id {
+                    Some(id) => HostReply::Success(rpc_ok(
+                        id,
+                        json!({
+                            "protocolVersion": version,
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "mu", "version": env!("CARGO_PKG_VERSION")},
+                        }),
+                    )),
+                    None => HostReply::Success(json!({"mcp_response": {"jsonrpc": "2.0", "result": {}}})),
+                }
+            }
+            "tools/list" => {
+                let tools: Vec<Value> = self
+                    .tool_defs()
+                    .into_iter()
+                    .map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.schema}))
+                    .collect();
+                match id {
+                    Some(id) => HostReply::Success(rpc_ok(id, json!({"tools": tools}))),
+                    None => HostReply::Success(json!({"mcp_response": {"jsonrpc": "2.0", "result": {}}})),
+                }
+            }
+            "tools/call" => {
+                let Some(rpc_id) = id else {
+                    return HostReply::Success(json!({"mcp_response": {"jsonrpc": "2.0", "result": {}}}));
+                };
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let tool_use_id = params
+                    .get("_meta")
+                    .and_then(|m| m.get("claudecode/toolUseId"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("mcp-{}", rpc_key(&rpc_id)));
+
+                // Return remembered disposition on replay without re-executing `Tools`.
+                if let Some(cached) = self.claude.as_ref().and_then(|rt| rt.dispositions.get(&tool_use_id)).cloned() {
+                    return HostReply::Success(rpc_ok(rpc_id, cached));
+                }
+
+                // Register cancellation token for `notifications/cancelled` and `control_cancel_request`.
+                let call_cancel = cancel.child_token();
+                let rpc_k = format!("rpc:{}", rpc_key(&rpc_id));
+                let ctl_k = format!("ctl:{control_id}");
+                if let Some(rt) = self.claude.as_mut() {
+                    rt.inflight_cancels.insert(rpc_k.clone(), call_cancel.clone());
+                    rt.inflight_cancels.insert(ctl_k.clone(), call_cancel.clone());
+                }
+
+                // Check whether this call belongs to a native subagent (attributed via PreToolUse hook).
+                let agent_id =
+                    self.claude.as_ref().and_then(|rt| rt.pre_tool_agents.get(&tool_use_id).cloned().flatten());
+
+                let out = if let Some(aid) = agent_id {
+                    self.run_claude_subagent_tool(&aid, &tool_use_id, &name, args, &call_cancel).await
+                } else {
+                    let (args, stop) = self.open_tool(&tool_use_id, &name, args).await;
+                    let out = self.run_opened(&tool_use_id, &name, args, stop, None, &call_cancel).await;
+                    self.push_result(&tool_use_id, &name, &out);
+                    out
+                };
+
+                if let Some(rt) = self.claude.as_mut() {
+                    rt.inflight_cancels.remove(&rpc_k);
+                    rt.inflight_cancels.remove(&ctl_k);
+                }
+
+                let mcp_val = tool_output_to_mcp(&out);
+                if let Some(rt) = self.claude.as_mut() {
+                    rt.dispositions.insert(tool_use_id, mcp_val.clone());
+                }
+                HostReply::Success(rpc_ok(rpc_id, mcp_val))
+            }
+            "notifications/cancelled" => {
+                let key = format!("rpc:{}", rpc_key(&params["requestId"]));
+                if let Some(rt) = self.claude.as_mut()
+                    && let Some(tok) = rt.inflight_cancels.remove(&key)
+                {
+                    tok.cancel();
+                }
+                HostReply::Success(json!({"mcp_response": {"jsonrpc": "2.0", "result": {}}}))
+            }
+            m if m.starts_with("notifications/") => {
+                HostReply::Success(json!({"mcp_response": {"jsonrpc": "2.0", "result": {}}}))
+            }
+            other => match id {
+                Some(id) => HostReply::Success(rpc_err(id, -32601, format!("method not found: {other}"))),
+                None => HostReply::Success(json!({"mcp_response": {"jsonrpc": "2.0", "result": {}}})),
+            },
+        }
+    }
+
+    /// Execute a tool call attributed to a native Claude subagent using isolated per-agent `Tools`
+    /// state while enforcing mu's policy, secret guard, and redaction.
+    async fn run_claude_subagent_tool(
+        &mut self,
+        agent_id: &str,
+        tool_use_id: &str,
+        name: &str,
+        args: Value,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        if let Err(e) = self.policy().check(name).and_then(|()| secrets::guard(name, &args)) {
+            return ToolOutput::err(e);
+        }
+        let verdict = self.verdict_for(name, &args).await;
+        let (stop, _) = self.settle_verdict(tool_use_id, name, &args, verdict, cancel).await;
+        if let Some(o) = stop {
+            return o;
+        }
+        let cwd = self.cwd.clone();
+        let plugins = self.ports.plugins.clone();
+        let ctx = ToolCtx {
+            events: self.ports.events.clone(),
+            cancel: cancel.clone(),
+            call_id: tool_use_id.to_string(),
+            mode: self.active_mode().cloned(),
+            wait_interrupt: None,
+        };
+        let mut out = if let Some(rt) = self.claude.as_mut() {
+            let sub_tools = rt.subagent_tools.entry(agent_id.to_string()).or_insert_with(|| Tools::new(cwd, plugins));
+            sub_tools.call(name, &args, &ctx).await
+        } else {
+            ToolOutput::err("Claude Code runtime unavailable")
+        };
+        let hits = self.redact_output(&mut out, true);
+        self.log_redaction(&format!("subagent:{agent_id}:{name}"), &hits);
+        out
+    }
+
+    /// One-shot tool-free completion through Claude Code for internal helpers (compaction, titles).
+    pub(super) async fn complete_via_claude(
+        &self,
+        model_wire_id: &str,
+        system: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        let (command, config_dir) = self.resolve_claude_env()?;
+        complete_once(
+            &command,
+            &self.cwd,
+            config_dir.as_deref(),
+            model_wire_id,
+            Some(system),
+            prompt,
+            Duration::from_secs(60),
+        )
+        .await
+        .map_err(|e| secrets::redact(&format!("{e:#}"), &self.cwd).text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{agent_with, drain, tmp_dir};
+    use mu_base::config::Configs;
+    use mu_testutil::block_on_local as run;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn claude_prompt_places_workstation_after_dynamic_boundary() {
+        let dir = tmp_dir();
+        let ctx = Context::default();
+        let plugin_ctx = BTreeMap::new();
+        let input = PromptInput {
+            model: "claude-code/sonnet",
+            cwd: &dir,
+            ctx: &ctx,
+            mode: Some("Plan mode active"),
+            subagent: false,
+            ask: true,
+            task: true,
+            roles: &[],
+            agent_prompt: None,
+            plugin_ctx: &plugin_ctx,
+            mcp_instructions: None,
+            hashline: true,
+            jobs: true,
+            bash: true,
+        };
+        let p = prompt::system_prompt_claude(&input);
+        let boundary = p.find(prompt::CLAUDE_DYNAMIC_BOUNDARY).expect("boundary marker");
+        let workstation = p.find("<workstation>").expect("workstation block");
+        let mode = p.find("Plan mode active").expect("mode block");
+        assert!(workstation > boundary, "workstation must come after boundary");
+        assert!(mode > boundary, "mode prompt must come after boundary");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failover_compatibility_rejects_claude_code_models() {
+        let model = ModelSpec::claude_code("sonnet");
+        assert!(turn::failover_compatibility(&model, &[], 0).is_err());
+    }
+
+    #[test]
+    fn claude_turn_runs_mu_tool_gate_denies_builtins_caches_replay_and_tracks_delta_usage() {
+        run(async {
+            let dir = tmp_dir();
+            std::fs::write(dir.join("sample.txt"), "hello from mu disk\n").expect("write sample");
+            let log_file = dir.join("fake-claude.log");
+            let fake_bin = dir.join("fake-claude");
+            let script = format!(
+                r#"#!/bin/sh
+LOG="{log}"
+TURN=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"models":[{{"value":"haiku","displayName":"Haiku"}}]}}}}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      TURN=$((TURN + 1))
+      if [ "$TURN" -eq 1 ]; then
+        printf '{{"type":"system","subtype":"init","session_id":"cli-sess-1","model":"claude-haiku","tools":["mcp__mu__read"],"mcp_servers":[{{"name":"mu","status":"connected","source":"sdk"}}]}}\n'
+        printf '{{"type":"control_request","request_id":"deny_bash","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"rm -rf /"}}}}}}\n'
+        printf '{{"type":"control_request","request_id":"deny_agent","request":{{"subtype":"can_use_tool","tool_name":"Agent","input":{{"subagent_type":"rogue"}}}}}}\n'
+        printf '{{"type":"control_request","request_id":"call_read_1","request":{{"subtype":"mcp_message","server_name":"mu","message":{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"read","arguments":{{"path":"sample.txt"}},"_meta":{{"claudecode/toolUseId":"tu_read_1"}}}}}}}}}}\n'
+        printf '{{"type":"control_request","request_id":"call_read_replay","request":{{"subtype":"mcp_message","server_name":"mu","message":{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"read","arguments":{{"path":"sample.txt"}},"_meta":{{"claudecode/toolUseId":"tu_read_1"}}}}}}}}}}\n'
+      else
+        printf '{{"type":"stream_event","parent_tool_use_id":null,"event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"second reply"}}}}}}\n'
+        printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":2,"total_cost_usd":0.03,"session_id":"cli-sess-1","modelUsage":{{"haiku":{{"inputTokens":30,"outputTokens":15,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":0.03}}}},"result":"second reply"}}\n'
+      fi
+      ;;
+    *'"request_id":"call_read_replay"'*)
+      printf '{{"type":"stream_event","parent_tool_use_id":null,"event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"first reply"}}}}}}\n'
+      printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.01,"session_id":"cli-sess-1","modelUsage":{{"haiku":{{"inputTokens":10,"outputTokens":5,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":0.01}}}},"result":"first reply"}}\n'
+      ;;
+  esac
+done
+"#,
+                log = log_file.display()
+            );
+            std::fs::write(&fake_bin, script).expect("write fake");
+            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+
+            let mut cfg = Configs::default();
+            cfg.mu.claude.enabled = true;
+            cfg.mu.claude.command = Some(fake_bin.display().to_string());
+
+            let (mut a, mut rx) = agent_with(vec![], cfg);
+            a.cwd = dir.clone();
+            a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
+            a.model.model = ModelSpec::claude_code("haiku");
+
+            // Turn 1: exercises tool gate, builtin deny, unknown agent deny, and replay disposition cache.
+            a.turn(Some("read sample.txt".into())).await;
+            let evs = drain(&mut rx);
+            let tool_starts =
+                evs.iter().filter(|e| matches!(e, AgentEvent::ToolStart { name, .. } if name == "read")).count();
+            assert_eq!(tool_starts, 1, "replayed toolUseId must use cached disposition, not re-execute Tools");
+            assert!((a.costs.cost.total - 0.01).abs() < 1e-9, "cost after turn 1: {}", a.costs.cost.total);
+            assert_eq!(a.claude_checkpoint.as_ref().map(|c| c.session_id.as_str()), Some("cli-sess-1"));
+
+            // Turn 2: reuses warm process and records only incremental cost delta (+0.02 -> 0.03 total).
+            a.turn(Some("follow up".into())).await;
+            assert!(
+                (a.costs.cost.total - 0.03).abs() < 1e-9,
+                "cumulative cost must not double-count: {}",
+                a.costs.cost.total
+            );
+
+            let log = std::fs::read_to_string(&log_file).expect("read log");
+            assert!(log.contains(r#""request_id":"deny_bash""#) && log.contains(r#""behavior":"deny""#));
+            assert!(log.contains(r#""request_id":"deny_agent""#));
+            assert!(log.contains("hello from mu disk"));
+
+            a.shutdown_claude().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+}

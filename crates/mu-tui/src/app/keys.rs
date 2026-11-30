@@ -364,6 +364,9 @@ impl App {
         if chatgpt::is_chatgpt(provider) {
             return self.start_chatgpt();
         }
+        if provider == mu_base::models::CLAUDE_CODE_PROVIDER {
+            return self.claude_code_login();
+        }
         if provider == "custom" {
             return self.start_custom_wizard();
         }
@@ -392,6 +395,41 @@ impl App {
         self.leave_custom_wizard();
         self.with_api_key_rows(move |app, rows| {
             app.overlay = Some(Overlay::Login { pick: Picker::from_rows(rows, |items| Select::new("Log in", items)) });
+        });
+    }
+
+    /// `/login claude-code` or the `Claude Code` row: probes readiness on the agent host.
+    pub(super) fn claude_code_login(&mut self) {
+        self.notice("Checking Claude Code CLI readiness…");
+        self.host_call(host::models::CLAUDE_PROBE, &(), move |app, r: Result<mu_claude::Readiness, String>| match r {
+            Ok(mu_claude::Readiness::Ready { path, version, config_dir, auth_method, models }) => {
+                let cfg_note = config_dir.map(|d| format!(" · config {}", d.display())).unwrap_or_default();
+                app.notice(&format!(
+                    "Claude Code ready ({version} at {}, auth: {auth_method}{cfg_note}, {} models). Pick a `claude-code/…` model in /switch.",
+                    path.display(),
+                    models.len()
+                ));
+            }
+            Ok(mu_claude::Readiness::NotInstalled { command }) => {
+                app.error(&format!(
+                    "Claude Code CLI `{command}` not found. Install Claude Code or set `[claude] command` in config.toml."
+                ));
+            }
+            Ok(mu_claude::Readiness::UnsupportedVersion { path, version, minimum }) => {
+                app.error(&format!(
+                    "Claude Code at {} is {version}; upgrade to >= {minimum}.",
+                    path.display()
+                ));
+            }
+            Ok(mu_claude::Readiness::NotAuthenticated { path, version, config_dir, detail }) => {
+                let cfg_note = config_dir.map(|d| format!(" (config {})", d.display())).unwrap_or_default();
+                app.error(&format!("Claude Code {version} at {}{cfg_note}: {detail}", path.display()));
+            }
+            Ok(mu_claude::Readiness::Error { path, message }) => {
+                let where_ = path.map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                app.error(&format!("Claude Code probe failed{where_}: {message}"));
+            }
+            Err(e) => app.error(&e),
         });
     }
 
@@ -538,6 +576,8 @@ impl App {
                 };
                 rows.push((edit, LoginTarget::CustomProvider(Some(c.id.clone()))));
             }
+            let claude_row = Item { label: "Claude Code".into(), detail: "local Claude Code CLI runtime".into() };
+            rows.push((claude_row, LoginTarget::ClaudeCode));
             let add =
                 Item { label: "+ Add a custom endpoint…".into(), detail: "guided: address, key, models".into() };
             rows.push((add, LoginTarget::CustomProvider(None)));

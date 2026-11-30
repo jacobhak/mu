@@ -281,6 +281,12 @@ impl Providers {
 
     /// Where a request for `m` goes. `refresh` forces a new ChatGPT access token (after a 401).
     async fn route(&self, m: &ModelSpec, refresh: bool) -> Result<Route, ProviderError> {
+        if m.is_claude_code() {
+            return Err(ProviderError::Fatal(format!(
+                "model `{}` uses the Claude Code runtime and cannot be sent through the HTTP provider client",
+                m.id
+            )));
+        }
         if m.native {
             let Some(def) = native_def(&m.provider) else { return self.custom_route(m).await };
             if def.kind == Credential::ChatgptPlan {

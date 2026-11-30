@@ -223,6 +223,20 @@ pub struct AnthropicQuirks {
     pub supports_context_management: Option<bool>,
 }
 
+/// Provider prefix reserved for the Claude Code CLI runtime (`claude-code/<alias-or-id>`).
+pub const CLAUDE_CODE_PROVIDER: &str = "claude-code";
+
+/// Which execution runtime drives a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeKind {
+    /// mu's built-in HTTP provider loop (direct API, custom endpoint, or gateway).
+    #[default]
+    Provider,
+    /// Local Claude Code CLI subprocess (`claude -p` stream-json + in-process SDK MCP).
+    ClaudeCode,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModelSpec {
     /// `provider/model`
@@ -233,6 +247,9 @@ pub struct ModelSpec {
     pub api: Api,
     /// Routed to the provider's own API with the user's key rather than through the gateway.
     pub native: bool,
+    /// Which runtime executes this model (`Provider` by default for older wire/session records).
+    #[serde(default)]
+    pub runtime: RuntimeKind,
     /// The id without the `provider/` prefix, which a native request sends; the gateway takes `id`.
     pub wire_id: String,
     pub thinking: ThinkingSpec,
@@ -251,6 +268,28 @@ impl ModelSpec {
         self.id.is_empty()
     }
 
+    pub fn is_claude_code(&self) -> bool {
+        self.runtime == RuntimeKind::ClaudeCode
+    }
+
+    /// A model driven by the local Claude Code CLI (`claude-code/<alias-or-id>`).
+    pub fn claude_code(wire_id: &str) -> Self {
+        Self {
+            id: format!("{CLAUDE_CODE_PROVIDER}/{wire_id}"),
+            provider: CLAUDE_CODE_PROVIDER.into(),
+            context_window: DEFAULT_WINDOW,
+            max_output: DEFAULT_MAX_OUT,
+            api: Api::AnthropicMessages,
+            native: false,
+            runtime: RuntimeKind::ClaudeCode,
+            wire_id: wire_id.into(),
+            thinking: ThinkingSpec::default(),
+            images: true,
+            compat: None,
+            anthropic: AnthropicQuirks::default(),
+        }
+    }
+
     /// A gateway-routed Anthropic Messages model.
     pub fn gateway(id: &str, context_window: u32, max_output: u32) -> Self {
         let (provider, wire_id) = id.split_once('/').unwrap_or(("", id));
@@ -261,6 +300,7 @@ impl ModelSpec {
             max_output,
             api: Api::AnthropicMessages,
             native: false,
+            runtime: RuntimeKind::Provider,
             wire_id: wire_id.into(),
             thinking: ThinkingSpec::default(),
             images: true,
@@ -360,6 +400,15 @@ pub fn resolve(
         bail!("model must be provider/model or @role, got `{base}`");
     };
     let lim = cfg.model_limits(&base);
+    if provider == CLAUDE_CODE_PROVIDER {
+        if model.is_empty() {
+            bail!("claude-code model selector cannot be empty");
+        }
+        let mut spec = ModelSpec::claude_code(model);
+        spec.context_window = lim.and_then(|l| l.context_window).unwrap_or(DEFAULT_WINDOW);
+        spec.max_output = lim.and_then(|l| l.max_tokens).unwrap_or(DEFAULT_MAX_OUT);
+        return Ok((spec, level));
+    }
     let gw = gateway_models.and_then(|g| g.iter().find(|m| m.id == base));
     let mut spec = match native_spec(provider, model) {
         Some(s) => s,

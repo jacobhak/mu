@@ -345,6 +345,7 @@ pub fn spec(provider: &str, d: &Discovered, default_window: u32, default_max: u3
         max_output: d.max_completion_tokens.unwrap_or(default_max),
         api: def.api,
         native: true,
+        runtime: mu_base::models::RuntimeKind::Provider,
         wire_id: d.id.clone(),
         thinking: ThinkingSpec { mode: ThinkingMode::None, efforts: Vec::new() },
         images: d.images && def.api != Api::AnthropicMessages,

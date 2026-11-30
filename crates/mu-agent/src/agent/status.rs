@@ -87,7 +87,7 @@ impl Agent {
 
     /// Nothing is asked of the gateway: the model is native or none is chosen yet.
     fn gateway_idle(&self) -> bool {
-        self.model.model.native || self.model.model.is_unselected()
+        self.model.model.native || self.model.model.is_claude_code() || self.model.model.is_unselected()
     }
 
     /// A native model's reasoning support is what its spec says; unknown-price catalogue heuristics
@@ -360,6 +360,9 @@ impl Agent {
                 }
                 if self.model.model.provider != spec.provider {
                     self.costs.quota.borrow_mut().provider_changed();
+                }
+                if !spec.is_claude_code() {
+                    self.drop_claude();
                 }
                 self.model.model = spec;
                 self.sync_model_state();

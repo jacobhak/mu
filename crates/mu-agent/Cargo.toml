@@ -12,6 +12,7 @@ test-support = ["dep:mu-testutil", "mu-provider/test-support", "mu-tools/test-su
 [dependencies]
 mu-common.workspace = true
 mu-base.workspace = true
+mu-claude.workspace = true
 mu-provider.workspace = true
 mu-session.workspace = true
 mu-tools.workspace = true

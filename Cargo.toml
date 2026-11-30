@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [workspace]
-members = ["crates/mu-agent", "crates/mu-common", "crates/mu-base", "crates/mu-bench", "crates/mu-provider", "crates/mu-session", "crates/mu-testutil", "crates/mu-tools", "crates/mu-tui", "plugins/gateway", "plugins/memory", "plugins/predict", "plugins/remote", "plugins/web"]
+members = ["crates/mu-agent", "crates/mu-claude", "crates/mu-common", "crates/mu-base", "crates/mu-bench", "crates/mu-provider", "crates/mu-session", "crates/mu-testutil", "crates/mu-tools", "crates/mu-tui", "plugins/gateway", "plugins/memory", "plugins/predict", "plugins/remote", "plugins/web"]
 exclude = ["plugins/mcp-http"]
 resolver = "3"
 
@@ -16,6 +16,7 @@ license = "MIT"
 
 [workspace.dependencies]
 mu-agent = { path = "crates/mu-agent" }
+mu-claude = { path = "crates/mu-claude" }
 mu-common = { path = "crates/mu-common" }
 mu-base = { path = "crates/mu-base" }
 mu-testutil = { path = "crates/mu-testutil" }
@@ -94,6 +95,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 [dependencies]
 mu-common.workspace = true
 mu-agent.workspace = true
+mu-claude.workspace = true
 mu-base.workspace = true
 mu-provider.workspace = true
 mu-session.workspace = true
