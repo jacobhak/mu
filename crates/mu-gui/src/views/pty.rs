@@ -4,7 +4,11 @@
 use super::{Icon, ViewCtx, icon, meta, mono, separator, shortcut, small};
 use crate::theme::{metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, div, px};
+use gpui::{AnyElement, App, Pixels, Window, canvas, div, px};
+use std::rc::Rc;
+
+/// Told the width of the card's screen as each frame lays it out: the terminal is sized to the card, not to the window.
+pub type Fit = Rc<dyn Fn(Pixels, &mut Window, &mut App)>;
 
 /// The card of a terminal running `command`: `rows` are the screen's text rows (`Screen::text_rows`) and `cursor`
 /// its `(row, col)`. Focused, it takes the ring, the caret and the Esc hint.
@@ -15,6 +19,7 @@ pub fn card(
     waiting: bool,
     rows: &[String],
     cursor: (usize, usize),
+    fit: Option<&Fit>,
 ) -> AnyElement {
     let t = c.t;
     let mut status = meta(t).flex().flex_none().items_center().gap(px(metrics::GRID));
@@ -34,7 +39,15 @@ pub fn card(
     if c.focused {
         head = head.child(shortcut(t, "Esc")).child(small(t).child("Kill and leave"));
     }
-    let mut screen = mono(t).flex().flex_col().px(px(metrics::PAD)).py(px(metrics::PAD)).text_color(t.secondary);
+    let mut screen =
+        mono(t).relative().flex().flex_col().px(px(metrics::PAD)).py(px(metrics::PAD)).text_color(t.secondary);
+    if let Some(fit) = fit {
+        let fit = fit.clone();
+        let inner = 2.0 * metrics::PAD;
+        let measure =
+            canvas(move |bounds, window, cx| fit(bounds.size.width - px(inner), window, cx), |_, (), _, _| {});
+        screen = screen.child(measure.absolute().size_full());
+    }
     for (n, row) in rows.iter().enumerate() {
         let line = div().flex_none().flex().items_center().whitespace_nowrap();
         let line = if c.focused && n == cursor.0 {

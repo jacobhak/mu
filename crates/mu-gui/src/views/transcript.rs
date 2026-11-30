@@ -4,10 +4,10 @@
 //! in place of its icon while the pointer or the cursor rests on it, and a click on its head calls the `Toggle` the
 //! caller passes in; `toggle` does the folding on the view.
 use super::markdown::{self, Style};
-use super::{Icon, ViewCtx, card, diff, icon, meta, mono, pty, roles, separator, small, ui};
+use super::{Icon, ViewCtx, card, diff, icon, memo, meta, mono, pty, roles, separator, small, ui};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, Div, Hsla, Pixels, Svg, Window, div, px};
+use gpui::{AnyElement, App, Div, Hsla, Svg, Window, div, px};
 use mu_base::chart::Chart;
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
@@ -45,8 +45,33 @@ pub struct TranscriptState {
     pub new_output: bool,
     /// Where long blocks are cut off (`[display]`).
     pub limits: Limits,
-    /// Where each unit was laid out last frame, in window coordinates (the scroll reveal reads it).
-    pub bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// The streaming text, parsed for the generation of the stream it was parsed at (`Stream::live_gen`): a frame
+    /// draws it again without parsing it.
+    pub(crate) live: RefCell<Option<(u64, Rc<Markdown>, bool)>>,
+    /// Told the width of the live terminal card's screen, as each frame lays it out.
+    pub pty_fit: Option<pty::Fit>,
+}
+
+impl TranscriptState {
+    /// The open text, as a markdown document.
+    fn live_prose(&self, v: &AgentView) -> Option<(Rc<Markdown>, bool)> {
+        let gen_ = v.stream.live_gen();
+        let mut live = self.live.borrow_mut();
+        if let Some((_, md, linked)) = live.as_ref().filter(|(g, ..)| *g == gen_) {
+            return Some((md.clone(), *linked));
+        }
+        match v.stream.live_prose() {
+            Some(Block::Prose { md, linked }) => {
+                let md = Rc::new(md);
+                *live = Some((gen_, md.clone(), linked));
+                Some((md, linked))
+            }
+            _ => {
+                *live = None;
+                None
+            }
+        }
+    }
 }
 
 /// Folds or expands the block `id`. A subagent row folds with its call's rows, so they stay in one state.
@@ -68,53 +93,118 @@ pub fn toggle(v: &mut AgentView, id: BlockId) {
 }
 
 /// The session's transcript in a box of its own size: the blocks bottom-anchored, cut at the top when taller, with
-/// the "new output" pill over the bottom.
+/// the "new output" pill over the bottom. (A short transcript, drawn whole: a scene or a subagent's tail. The
+/// session's own is a virtual list, `keys` and `render_unit`.)
 pub fn view(c: &ViewCtx, v: &AgentView, st: &TranscriptState, toggle: &Toggle) -> AnyElement {
     let cut = div().size_full().overflow_hidden().flex().flex_col().justify_end().child(content(c, v, st, toggle));
     div().size_full().relative().child(cut).when(st.new_output, |d| d.child(pill(c.t))).into_any_element()
 }
 
-/// Which unit of the column holds the block `id`, as the column lays them out.
-pub fn unit_index(v: &AgentView, id: BlockId) -> Option<usize> {
-    units(v).iter().position(|u| u.ids().contains(&id))
+/// Which unit of `keys` holds the block `id`.
+pub fn unit_index(keys: &[UnitKey], id: BlockId) -> Option<usize> {
+    keys.iter().position(|k| k.ids().contains(&id))
 }
 
-/// The units as one column, for a scroll view to hold: each unit's bounds are recorded in `st.bounds` as it is laid
-/// out.
+/// The units as one column, every one of them built.
 pub fn content(c: &ViewCtx, v: &AgentView, st: &TranscriptState, toggle: &Toggle) -> Div {
     let t = c.t;
-    let cx = Cx { t, focused: c.focused, v, st, toggle };
-    let bounds = st.bounds.clone();
-    let mut col = ui(t)
-        .flex()
-        .flex_none()
-        .flex_col()
-        .w_full()
-        .px(px(metrics::PAD))
-        .py(px(metrics::PAD))
-        .on_children_prepainted(move |b, _, _| *bounds.borrow_mut() = b);
-    let mut prev: Option<bool> = None;
-    for (i, u) in units(v).iter().enumerate() {
-        let one = u.one_line();
-        let top = match prev {
-            None => 0.0,
-            Some(true) if one => metrics::GRID,
-            Some(_) => metrics::STACK,
-        };
-        let here = Here {
-            group: format!("unit{i}"),
-            on: u.ids().iter().any(|id| Some(*id) == st.hover || Some(*id) == st.cursor),
-        };
-        col = col.child(
-            div().flex_none().w_full().min_w_0().mt(px(top)).group(here.group.clone()).child(u.render(&cx, &here)),
-        );
-        prev = Some(one);
+    let mut col = ui(t).flex().flex_none().flex_col().w_full().px(px(metrics::PAD)).py(px(metrics::PAD));
+    let keys = keys(v, st);
+    for i in 0..keys.len() {
+        col = col.child(render_unit(c, v, st, toggle, &keys, i));
     }
     // Room under the last block so the pill never covers it.
     if st.new_output {
         col = col.child(div().flex_none().h(px(metrics::CONTROL_H_SM + metrics::PAD)));
     }
     col
+}
+
+/// What a unit holds and how it looks beside the one above, as a cheap value to compare: when a unit's key changes
+/// its drawn height may have, and the list that holds the units re-measures it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnitKey {
+    what: What,
+    /// The space above the unit.
+    top: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum What {
+    /// An entry, and the generation of its content (which a fold bumps too).
+    Entry(BlockId, u64),
+    /// The subagent rows of one call, and the names of its running jobs.
+    Subagents { rows: Vec<(BlockId, u64)>, running: Vec<String> },
+    /// A bash job still running.
+    Job(String),
+    /// Thinking in progress, and how much of it is shown.
+    Thinking(usize),
+    /// The text streaming, at this generation of the stream.
+    Prose(u64),
+}
+
+impl UnitKey {
+    /// The entries the unit holds.
+    pub fn ids(&self) -> Vec<BlockId> {
+        match &self.what {
+            What::Entry(id, _) => vec![*id],
+            What::Subagents { rows, .. } => rows.iter().map(|(id, _)| *id).collect(),
+            What::Job(_) | What::Thinking(_) | What::Prose(_) => Vec::new(),
+        }
+    }
+}
+
+/// The keys of the column's units, in order.
+pub fn keys(v: &AgentView, st: &TranscriptState) -> Vec<UnitKey> {
+    let mut prev: Option<bool> = None;
+    units(v, st)
+        .iter()
+        .map(|u| {
+            let one = u.one_line();
+            let top = match prev {
+                None => 0.0,
+                Some(true) if one => metrics::GRID,
+                Some(_) => metrics::STACK,
+            };
+            prev = Some(one);
+            UnitKey { what: u.what(), top }
+        })
+        .collect()
+}
+
+/// The unit `ix` of `keys`, drawn: only the units a scroll view shows are built.
+pub fn render_unit(
+    c: &ViewCtx,
+    v: &AgentView,
+    st: &TranscriptState,
+    toggle: &Toggle,
+    keys: &[UnitKey],
+    ix: usize,
+) -> AnyElement {
+    let Some(key) = keys.get(ix) else { return div().into_any_element() };
+    let Some(unit) = Unit::of(&key.what, v, st) else { return div().into_any_element() };
+    #[cfg(test)]
+    BUILT.with(|n| n.set(n.get() + 1));
+    let cx = Cx { t: c.t, focused: c.focused, v, st, toggle };
+    let here = Here {
+        group: format!("unit{ix}"),
+        on: unit.ids().iter().any(|id| Some(*id) == st.hover || Some(*id) == st.cursor),
+    };
+    // Padding, not a margin: the space above belongs to the unit's own height, which the list measures.
+    div()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .pt(px(key.top))
+        .group(here.group.clone())
+        .child(unit.render(&cx, &here))
+        .into_any_element()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many units were built: a virtual list builds only those in view.
+    pub static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The units the column draws, in order.
@@ -125,8 +215,9 @@ enum Unit<'a> {
     Job(JobBlock),
     Thinking(LiveThinking),
     Prose {
-        md: Markdown,
+        md: Rc<Markdown>,
         linked: bool,
+        gen_: u64,
     },
 }
 
@@ -136,9 +227,58 @@ struct Group<'a> {
     running: Vec<JobBlock>,
 }
 
+impl<'a> Unit<'a> {
+    /// The unit a key names, as the view holds it now.
+    fn of(what: &What, v: &'a AgentView, st: &TranscriptState) -> Option<Unit<'a>> {
+        let now = SystemTime::now();
+        match what {
+            What::Entry(id, _) => v.entry(*id).map(Unit::Entry),
+            What::Subagents { rows, running } => {
+                let rows: Vec<&Entry> = rows.iter().filter_map(|(id, _)| v.entry(*id)).collect();
+                let running = running
+                    .iter()
+                    .filter_map(|n| v.jobs.iter().find(|j| &j.name == n && j.state == SubagentState::Running))
+                    .map(|j| JobBlock::row(j, now, None))
+                    .collect();
+                Some(Unit::Subagents(Group { rows, running }))
+            }
+            What::Job(name) => v
+                .jobs
+                .iter()
+                .find(|j| &j.name == name && j.kind == JobKind::Bash && j.state == SubagentState::Running)
+                .map(|j| Unit::Job(JobBlock::row(j, now, None))),
+            What::Thinking(_) => v.stream.live_thinking().map(Unit::Thinking),
+            What::Prose(_) => {
+                st.live_prose(v).map(|(md, linked)| Unit::Prose { md, linked, gen_: v.stream.live_gen() })
+            }
+        }
+    }
+
+    fn what(&self) -> What {
+        match self {
+            Unit::Entry(e) => What::Entry(e.id, e.generation),
+            Unit::Subagents(g) => What::Subagents {
+                rows: g.rows.iter().map(|e| (e.id, e.generation)).collect(),
+                running: g
+                    .running
+                    .iter()
+                    .filter_map(|r| match r {
+                        JobBlock::Row { name, .. } => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            },
+            Unit::Job(JobBlock::Row { name, .. }) => What::Job(name.clone()),
+            Unit::Job(_) => What::Job(String::new()),
+            Unit::Thinking(l) => What::Thinking(l.md.as_ref().map_or(0, |m| m.src.len())),
+            Unit::Prose { gen_, .. } => What::Prose(*gen_),
+        }
+    }
+}
+
 /// The column's units: each entry, with the subagent rows of one call gathered under the first of them; then the
 /// jobs running now and the text streaming.
-fn units(v: &AgentView) -> Vec<Unit<'_>> {
+fn units<'a>(v: &'a AgentView, st: &TranscriptState) -> Vec<Unit<'a>> {
     let mut out: Vec<Unit> = Vec::new();
     let mut by_call: HashMap<&str, usize> = HashMap::new();
     for e in v.entries() {
@@ -182,8 +322,8 @@ fn units(v: &AgentView) -> Vec<Unit<'_>> {
     if let Some(l) = v.stream.live_thinking() {
         out.push(Unit::Thinking(l));
     }
-    if let Some(Block::Prose { md, linked }) = v.stream.live_prose() {
-        out.push(Unit::Prose { md, linked });
+    if let Some((md, linked)) = st.live_prose(v) {
+        out.push(Unit::Prose { md, linked, gen_: v.stream.live_gen() });
     }
     out
 }
@@ -211,7 +351,7 @@ impl Unit<'_> {
             Unit::Subagents(g) => group(cx, g, here),
             Unit::Job(row) => sub_row(cx, row).into_any_element(),
             Unit::Thinking(l) => live_thinking(cx, l),
-            Unit::Prose { md, linked } => prose(cx, md, *linked),
+            Unit::Prose { md, linked, .. } => prose(cx, md, *linked),
         }
     }
 }
@@ -483,9 +623,14 @@ fn user(cx: &Cx<'_>, text: &str, images: &[ImageRef]) -> Div {
         .children(images.iter().enumerate().map(|(n, img)| thumb_row(t, img, n + 1, 0.0)))
 }
 
-/// Markdown source as a block of its own.
+thread_local! {
+    static PARSED: memo::Memo<Markdown> = memo::Memo::default();
+}
+
+/// Markdown source as a block of its own. A prompt or a review is parsed once, not for each frame that draws it.
 fn md_div(t: &Theme, src: &str, muted: bool, linked: bool) -> Div {
-    div().min_w_0().child(markdown::view(t, &Markdown::new(src), Style { linked, muted }))
+    let md = PARSED.with(|m| m.get(memo::key(&[&src]), src.len(), || Markdown::new(src)));
+    div().min_w_0().child(markdown::view(t, &md, Style { linked, muted }))
 }
 
 /// An image as a thumbnail: a `THUMB` box (a placeholder until the picture is loaded), its number and what it is.
@@ -611,7 +756,7 @@ fn tool_block(
         ToolBlock::Streaming { name, args } => streaming(cx, here, name, args),
         ToolBlock::Running { name, args, tail, elapsed } => running(cx, here, name, args, tail, *elapsed),
         ToolBlock::Pty { args, rows, cursor, elapsed, waiting } => {
-            pty_card(cx, command_of(args), *elapsed, *waiting, rows, *cursor)
+            pty_card(cx, command_of(args), *elapsed, *waiting, rows, *cursor, None)
         }
     };
     Some(el)
@@ -625,7 +770,7 @@ fn call(cx: &Cx<'_>, here: &Here, c: &Call) -> AnyElement {
         CallState::Running => match cx.v.pty.as_ref().filter(|p| p.id == c.id) {
             Some(p) => {
                 let s = p.screen();
-                pty_card(cx, command_of(&c.args), secs, p.waiting, &s.text_rows(), s.cursor)
+                pty_card(cx, command_of(&c.args), secs, p.waiting, &s.text_rows(), s.cursor, cx.st.pty_fit.as_ref())
             }
             None => running(cx, here, &c.name, &c.args, &c.live.tail(cx.st.limits.bash_tail), secs),
         },
@@ -699,9 +844,10 @@ fn pty_card(
     waiting: bool,
     rows: &[String],
     cursor: (usize, usize),
+    fit: Option<&pty::Fit>,
 ) -> AnyElement {
     let c = ViewCtx { t: cx.t, focused: cx.focused, dimmed: false };
-    pty::card(&c, command, elapsed, waiting, rows, cursor)
+    pty::card(&c, command, elapsed, waiting, rows, cursor, fit)
 }
 
 fn text_rows(cx: &Cx<'_>, e: &Entry, text: &str, heading: bool, indent: f32) -> AnyElement {
@@ -1252,7 +1398,8 @@ mod tests {
             job("c", SubagentState::Done, None),
             job("d", SubagentState::Running, Some("t1")),
         ])]);
-        let u = units(&v);
+        let st = TranscriptState::default();
+        let u = units(&v, &st);
         assert_eq!(u.len(), 2, "one group for t1 and one for the row with no call");
         assert!(matches!(&u[0], Unit::Subagents(g) if g.rows.len() == 2 && g.running.len() == 1));
         assert!(matches!(&u[1], Unit::Subagents(g) if g.rows.len() == 1 && g.running.is_empty()));

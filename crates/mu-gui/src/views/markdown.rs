@@ -1,6 +1,6 @@
 //! A markdown document as elements: the model's replies, thinking, a prompt, a document. Reads `Markdown.doc`'s
 //! events (`mu_front::text::doc`) and lays them out natively, so text reflows with the tile's width.
-use super::{Icon, card, icon, mono, prose, roles, separator, small, text};
+use super::{Icon, card, icon, memo, mono, prose, roles, separator, small, text};
 use crate::theme::{MONO, SANS, Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{
@@ -14,6 +14,7 @@ use mu_front::text::markdown::{Markdown, links};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 pub struct Style {
@@ -564,10 +565,9 @@ fn quote(t: &Theme, inner: Vec<AnyElement>) -> AnyElement {
 /// A code block: a card with the language in small tertiary text above the code, highlighted when the language is
 /// known. A line too long for the card is cut at its edge, as the sketch cuts it.
 fn code_block(t: &Theme, lang: &str, body: &str) -> AnyElement {
-    let highlighted = if lang.is_empty() { None } else { syntax().highlight(body, lang) };
-    let lines: Vec<Vec<Span>> = highlighted.unwrap_or_else(|| body.lines().map(|l| vec![Span::new(l)]).collect());
+    let lines = highlighted(lang, body);
     let mut code = mono(t).flex().flex_col();
-    for line in &lines {
+    for line in lines.iter() {
         code = code.child(div().flex_none().truncate().child(code_line(t, line)));
     }
     let mut out = card(t).w_full().min_w_0().overflow_hidden().gap(px(metrics::GRID)).p(px(metrics::PAD));
@@ -575,6 +575,21 @@ fn code_block(t: &Theme, lang: &str, body: &str) -> AnyElement {
         out = out.child(small(t).text_color(t.tertiary).child(lang.to_string()));
     }
     out.child(code).into_any_element()
+}
+
+thread_local! {
+    static HIGHLIGHTED: memo::Memo<Vec<Vec<Span>>> = memo::Memo::default();
+}
+
+/// The lines of `body` as spans, highlighted when `lang` is known. Highlighting is the costly part of a code block,
+/// and a frame draws the same blocks again, so the lines are kept (`memo`).
+fn highlighted(lang: &str, body: &str) -> Rc<Vec<Vec<Span>>> {
+    HIGHLIGHTED.with(|m| {
+        m.get(memo::key(&[&lang, &body]), body.len(), || {
+            let found = if lang.is_empty() { None } else { syntax().highlight(body, lang) };
+            found.unwrap_or_else(|| body.lines().map(|l| vec![Span::new(l)]).collect())
+        })
+    })
 }
 
 /// One line of code: its spans in their roles' colours, the text colour where a span has no role.

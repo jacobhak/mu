@@ -16,12 +16,12 @@ use crate::views::composer::{Choices, ComposerEvent, ComposerView, render_compos
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use crate::views::floating;
 use crate::views::session as tile;
-use crate::views::transcript::{self, Toggle, TranscriptState};
+use crate::views::transcript::{self, Toggle, TranscriptState, UnitKey};
 use crate::views::{ViewCtx, dim, mono, request, separator};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Render,
-    ScrollHandle, Subscription, Task, WeakEntity, Window, div, point, px,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode, KeyDownEvent,
+    ListAlignment, ListState, Render, Subscription, Task, WeakEntity, Window, div, list, px,
 };
 use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, Command};
@@ -49,10 +49,33 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
 use zeroize::Zeroizing;
 
-/// How often the view redraws while something moves: a streamed reveal, a running turn, a retry's countdown.
+/// How often the view redraws while text is being revealed.
 const FRAME: Duration = Duration::from_millis(33);
+/// How often it redraws while only a clock moves (a turn's or a call's elapsed seconds, a retry's countdown).
+const SECOND: Duration = Duration::from_secs(1);
+
+/// How fast the frame loop runs: nothing on screen moves, only a clock does, or text is being revealed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pace {
+    Still,
+    Clock,
+    Reveal,
+}
+
+impl Pace {
+    fn every(self) -> Option<Duration> {
+        match self {
+            Pace::Still => None,
+            Pace::Clock => Some(SECOND),
+            Pace::Reveal => Some(FRAME),
+        }
+    }
+}
+
 /// The most messages from the bridge taken before the window gets a turn.
 const BATCH: usize = 256;
+/// How far above and below the viewport, in pixels, the list measures units it does not paint.
+const OVERDRAW: f32 = 600.0;
 
 /// What a draft tile starts its agent with, and what its chips show until it has an agent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -140,15 +163,17 @@ pub struct SessionView {
     held_back: Vec<UserInput>,
     cursor: Option<Cursor>,
     transcript: TranscriptState,
-    scroll: ScrollHandle,
+    /// The transcript's units, drawn by a virtual list: only those in view are built.
+    list: ListState,
+    /// What the list holds, by key: a change in them is told to the list (`sync_units`).
+    unit_keys: Vec<UnitKey>,
     /// A page of earlier history is being read (`history.rs`).
     paging: bool,
-    anchor: Option<history::Anchor>,
-    /// The view is at its end and follows new output.
-    follow: bool,
-    last_offset: f32,
-    reveal: bool,
+    /// The tile has the focus, as the last frame saw it.
+    focused: bool,
     animating: bool,
+    /// The tile is on screen (a tile of another tab ticks nothing).
+    visible: bool,
     /// No timers: a scene draws the state as it is.
     pub(crate) still: bool,
     timer: Option<Task<()>>,
@@ -198,13 +223,17 @@ impl SessionView {
             held_back: Vec::new(),
             cursor: None,
             transcript: TranscriptState::default(),
-            scroll: ScrollHandle::new(),
+            list: {
+                // Anchored at the bottom, and following the end until the reader scrolls up.
+                let list = ListState::new(0, ListAlignment::Bottom, px(OVERDRAW));
+                list.set_follow_mode(FollowMode::Tail);
+                list
+            },
+            unit_keys: Vec::new(),
             paging: false,
-            anchor: None,
-            follow: true,
-            last_offset: 0.0,
-            reveal: false,
+            focused: false,
             animating: false,
+            visible: true,
             still: false,
             timer: None,
             tile_focus: false,
@@ -213,6 +242,7 @@ impl SessionView {
             child: None,
             _subs: vec![sub],
         };
+        this.transcript.pty_fit = Some(Self::pty_fit(cx));
         this.settle(window, cx);
         this
     }
@@ -459,6 +489,9 @@ impl SessionView {
             AgentEvent::Notice(t) => Some(t.clone()),
             _ => None,
         };
+        if matches!(e, AgentEvent::PtyOpen { .. }) {
+            self.fit_pty_to_window(window);
+        }
         let streams = !matches!(e, AgentEvent::Status(_));
         let caught_up = matches!(e, AgentEvent::Replay(false));
         if matches!(e, AgentEvent::UserPrompt { .. }) {
@@ -494,7 +527,7 @@ impl SessionView {
                 self.apply(f, window, cx);
             }
         }
-        if streams && !self.follow {
+        if streams && !self.list.is_following_tail() {
             self.transcript.new_output = true;
         }
     }
@@ -770,14 +803,14 @@ impl SessionView {
             CursorOut::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             CursorOut::Fold(id) => transcript::toggle(&mut self.agent, id),
         }
-        self.reveal = true;
+        self.reveal_cursor();
         true
     }
 
     fn enter_cursor(&mut self) {
         if self.cursor.is_none() && !self.request_docked() {
             self.cursor = Some(Cursor::default());
-            self.reveal = true;
+            self.reveal_cursor();
         }
     }
 
@@ -1339,24 +1372,30 @@ impl SessionView {
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle_dialogs();
         self.sync_history();
+        self.sync_units();
         self.sync_composer(window, cx);
         self.sync_focus(window, cx);
         self.animate(window, cx);
         cx.notify();
     }
 
-    /// Redraws on a timer while the view moves (`AgentView::busy` or a reveal), and stops when it is still.
+    /// Redraws on a timer only while something on screen moves: text being revealed at the frame rate, a clock
+    /// (elapsed seconds, a retry's countdown) once a second, and nothing when the tile is not on screen.
     fn animate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.still || self.animating || !self.moving() {
+        if self.still || self.animating || self.pace() == Pace::Still {
             return;
         }
         self.animating = true;
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor().timer(FRAME).await;
+                let Ok(Some(every)) = this.read_with(cx, |this, _| this.pace().every()) else {
+                    let _ = this.update(cx, |this, _| this.animating = false);
+                    break;
+                };
+                cx.background_executor().timer(every).await;
                 let more = this.update_in(cx, |this, _, cx| {
                     this.agent.tick(Instant::now());
-                    let more = this.moving();
+                    let more = this.pace() != Pace::Still;
                     this.animating = more;
                     cx.notify();
                     more
@@ -1369,8 +1408,25 @@ impl SessionView {
         self.timer = Some(task);
     }
 
-    fn moving(&self) -> bool {
-        self.agent.busy() || self.agent.revealing() || self.agent.retry_wait.is_some()
+    /// How fast the frame loop must run now.
+    pub(crate) fn pace(&self) -> Pace {
+        if !self.visible {
+            Pace::Still
+        } else if self.agent.revealing() {
+            Pace::Reveal
+        } else if self.agent.busy() || self.agent.retry_wait.is_some() {
+            Pace::Clock
+        } else {
+            Pace::Still
+        }
+    }
+
+    /// The tile is on screen, or no longer is: a hidden tile ticks nothing, and ticks again when it is shown.
+    pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible != visible {
+            self.visible = visible;
+            self.animate(window, cx);
+        }
     }
 
     // ------------------------------------------------------------------ the frame
@@ -1399,57 +1455,76 @@ impl SessionView {
         }
     }
 
-    /// The scroll position as the last frame left it: at the end, the view follows new output; moved up, it holds.
-    fn follow_scroll(&mut self) {
-        if self.hold_anchor() {
-            return;
-        }
-        let off = f32::from(self.scroll.offset().y);
-        let max = f32::from(self.scroll.max_offset().y);
-        let at_end = -off >= max - 1.0;
-        if off != self.last_offset && !at_end {
-            self.follow = false;
-        }
-        if at_end {
-            self.follow = true;
-            self.transcript.new_output = false;
-        }
-        if self.follow {
-            self.scroll.scroll_to_bottom();
-        }
-        self.last_offset = off;
-    }
-
-    /// Brings the transcript cursor's block into the viewport, once per move, from last frame's layout.
-    fn reveal_cursor(&mut self) {
-        if !std::mem::take(&mut self.reveal) {
-            return;
-        }
-        let Some(id) = self.cursor.as_ref().and_then(|c| c.at) else { return };
-        let Some(i) = transcript::unit_index(&self.agent, id) else { return };
-        let view = self.scroll.bounds();
-        let unit = self.transcript.bounds.borrow().get(i).copied();
-        let Some(b) = unit else { return };
-        let dy = if b.top() < view.top() {
-            view.top() - b.top()
-        } else if b.bottom() > view.bottom() {
-            view.bottom() - b.bottom()
+    /// Tells the list what the transcript's units are now: units that came, went or changed above or below what
+    /// the reader sees are spliced in or out, so the reader's place holds (the list keeps it by unit, not by pixel).
+    fn sync_units(&mut self) {
+        let keys = if self.agent.catching_up || self.draft.is_some() {
+            Vec::new()
         } else {
-            px(0.)
+            transcript::keys(&self.agent, &self.transcript)
         };
-        if dy != px(0.) {
-            let off = self.scroll.offset();
-            self.scroll.set_offset(point(off.x, off.y + dy));
+        if keys == self.unit_keys {
+            return;
         }
+        let old = &self.unit_keys;
+        let most = old.len().min(keys.len());
+        let head = old.iter().zip(&keys).take_while(|(a, b)| a == b).count();
+        let tail = old.iter().rev().zip(keys.iter().rev()).take(most - head).take_while(|(a, b)| a == b).count();
+        let (gone, came) = (head..old.len() - tail, head..keys.len() - tail);
+        if gone.len() == came.len() {
+            self.list.remeasure_items(gone);
+        } else {
+            self.list.splice(gone, came.len());
+        }
+        self.unit_keys = keys;
     }
 
-    /// The terminal's size follows the window, in the cells the terminal uses (its own text metrics).
-    fn fit_pty(&mut self, window: &Window) {
+    /// Brings the transcript cursor's block into the viewport.
+    fn reveal_cursor(&mut self) {
+        let Some(id) = self.cursor.as_ref().and_then(|c| c.at) else { return };
+        self.sync_units();
+        let Some(i) = transcript::unit_index(&self.unit_keys, id) else { return };
+        // The list follows the end while it is there; the cursor's block is wanted wherever it is.
+        self.list.pause_following_tail();
+        self.list.scroll_to_reveal_item(i);
+    }
+
+    /// The unit `ix` of the list, for the list to measure and paint.
+    fn render_unit(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
+        let toggle = Self::toggle_fn(cx);
+        let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
+        transcript::render_unit(&c, &self.agent, &self.transcript, &toggle, &self.unit_keys, ix)
+    }
+
+    /// A terminal that opens before its card is laid out is sized to the window; the card's own width takes over
+    /// from its first frame (`fit_pty`).
+    fn fit_pty_to_window(&mut self, window: &Window) {
+        let s = window.viewport_size();
+        self.fit_pty(s.width, s.height);
+    }
+
+    /// The terminal's size follows its card: its columns from the card's width, its rows from how much of the list
+    /// the card can have, in the cells the terminal uses (its own text metrics). The terminal hears of a change only.
+    fn fit_pty(&mut self, width: gpui::Pixels, height: gpui::Pixels) {
         let cell_w = ty::CODE.size * 0.6;
-        let size = window.viewport_size();
-        let cols = (f32::from(size.width) / cell_w).max(0.0) as usize;
-        let rows = (f32::from(size.height) / ty::CODE.line).max(0.0) as usize;
+        let cols = (f32::from(width) / cell_w).max(0.0) as usize;
+        let rows = (f32::from(height) / ty::CODE.line).max(0.0) as usize;
         self.agent.set_size(cols, rows);
+    }
+
+    /// What the live terminal card tells of its width as it is laid out: the terminal is sized by it, after the frame.
+    fn pty_fit(cx: &mut Context<Self>) -> crate::views::pty::Fit {
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        Rc::new(move |width, window, cx: &mut App| {
+            let weak = weak.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = weak.update(cx, |this, _| {
+                    let height = this.list.viewport_bounds().size.height;
+                    this.fit_pty(width, height);
+                });
+            });
+        })
     }
 
     fn toggle_fn(cx: &mut Context<Self>) -> Toggle {
@@ -1465,41 +1540,33 @@ impl SessionView {
 
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.follow_scroll();
-        self.reveal_cursor();
         // Reading back or returning to the end changes what the window may hold.
-        if self.follow == self.agent.browsing() {
+        if self.list.is_following_tail() == self.agent.browsing() {
             self.sync_history();
         }
-        self.page_if_needed(cx);
-        if self.anchor.is_some() {
-            cx.notify();
+        if self.list.is_following_tail() {
+            self.transcript.new_output = false;
         }
-        self.fit_pty(window);
-        self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
-        let focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
-        let toggle = Self::toggle_fn(cx);
+        self.sync_units();
+        self.page_if_needed(cx);
+        self.focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
+        let focused = self.focused;
         let mode = self.key_mode();
         let title = self.title();
         let c = ViewCtx { t: &self.t, focused, dimmed: self.dimmed };
 
         let header = dim(&c, tile::header(&c, &title, &self.host_name));
-        // The history is drawn once it is all read, not as each message arrives.
-        let units = if self.agent.catching_up {
-            div().into_any_element()
-        } else {
-            transcript::content(&c, &self.agent, &self.transcript, &toggle).into_any_element()
-        };
-        // Flex all the way down: a percentage height under a flex item resolves to nothing. The column fills the
-        // scroll view and grows past it when the transcript is taller, bottom-anchored when shorter.
-        let scroll = div()
-            .id("transcript")
+        // The history is drawn once it is all read, not as each message arrives. The units are a virtual list: the
+        // list builds those in view, anchored at the bottom, and keeps following the end until the reader scrolls.
+        // The padding is the column's; under the last unit it leaves room for the pill.
+        let below = metrics::PAD + if self.transcript.new_output { metrics::CONTROL_H_SM + metrics::PAD } else { 0.0 };
+        let units = list(self.list.clone(), cx.processor(|this, ix: usize, _window, cx| this.render_unit(ix, cx)))
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(div().flex().flex_col().justify_end().min_h_full().child(units));
-        let mut transcript_area = div().relative().flex().flex_col().flex_1().min_h_0().child(scroll);
+            .px(px(metrics::PAD))
+            .pt(px(metrics::PAD))
+            .pb(px(below));
+        let mut transcript_area = div().relative().flex().flex_col().flex_1().min_h_0().child(units);
         if self.transcript.new_output {
             transcript_area = transcript_area.child(transcript::pill(c.t));
         }
@@ -1527,8 +1594,7 @@ impl Render for SessionView {
                 None => dim(&c, transcript_area).into_any_element(),
             })
             .children(dock.map(|d| div().flex().flex_col().flex_shrink(1.0).child(d)))
-            .child(div().flex_none().invisible().child(render_composer(&c, self.composer.read(cx), &self.agent)))
-            .child(div().absolute().bottom_0().left_0().right_0().child(floating));
+            .child(div().flex_none().child(floating));
 
         div()
             .track_focus(&self.focus)

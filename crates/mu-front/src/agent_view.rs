@@ -632,6 +632,9 @@ impl AgentView {
 
     /// Reveals the smooth-streamed text that `now` is due (`Stream::tick`).
     pub fn tick(&mut self, now: Instant) {
+        if self.retry_wait.is_some_and(|(until, ..)| until <= now) {
+            self.retry_wait = None;
+        }
         self.stream.tick(now);
         self.drain();
     }

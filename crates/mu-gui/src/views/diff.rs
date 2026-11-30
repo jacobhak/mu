@@ -1,6 +1,6 @@
 //! A diff card: rows with a line-number gutter, whole-line add and delete bands and a stronger band on the changed
 //! part of a line. The rows come from `mu_front::text::diffview`, so the counts and the cut-off are the terminal's.
-use super::{card, mono, small, ui};
+use super::{card, memo, mono, small, ui};
 use super::{markdown, roles};
 use crate::theme::{MONO, Theme, metrics};
 use gpui::prelude::*;
@@ -33,9 +33,11 @@ struct Piece {
 
 /// The lines of an edit's diff. `expanded`: every row, else the head the terminal shows, then "N more lines".
 pub fn view(t: &Theme, path: &str, lang: &str, diff: &str, expanded: bool) -> AnyElement {
-    let (rows, adds, dels) = parse_rows(diff, lang, expanded);
+    let parsed =
+        DIFFS.with(|m| m.get(memo::key(&[&lang, &diff, &expanded]), diff.len(), || parse_rows(diff, lang, expanded)));
+    let (rows, adds, dels) = (&parsed.0, parsed.1, parsed.2);
     let mut body = mono(t).flex().flex_col().w_full().min_w_0();
-    for r in &rows {
+    for r in rows {
         body = body.child(row_el(t, r));
     }
     let header = ui(t)
@@ -53,6 +55,10 @@ pub fn view(t: &Theme, path: &str, lang: &str, diff: &str, expanded: bool) -> An
         out = out.child(div().py(px(metrics::PAD)).child(body));
     }
     out.into_any_element()
+}
+
+thread_local! {
+    static DIFFS: memo::Memo<(Vec<Row>, usize, usize)> = memo::Memo::default();
 }
 
 /// The rows of `diff` as the terminal lays them out (cut to its head unless `expanded`), and the added and removed

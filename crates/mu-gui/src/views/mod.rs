@@ -17,6 +17,7 @@ pub mod files;
 pub mod floating;
 pub mod jobs;
 pub mod markdown;
+pub mod memo;
 pub mod memory;
 pub mod output;
 pub mod palette;

@@ -606,7 +606,11 @@ impl Shell {
         for (key, view) in &self.sessions {
             let on = Some(*key) == shown;
             let dimmed = dim_others && !on;
-            view.update(cx, |v, cx| v.set_tile(on, dimmed, window, cx));
+            let shown = visible.contains(key);
+            view.update(cx, |v, cx| {
+                v.set_visible(shown, window, cx);
+                v.set_tile(on, dimmed, window, cx)
+            });
         }
         self.sync_views(window, cx);
         self.push_listing(cx);

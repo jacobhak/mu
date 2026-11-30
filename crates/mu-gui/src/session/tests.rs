@@ -405,3 +405,48 @@ fn commands_the_app_does_not_run_are_not_offered(cx: &mut TestAppContext) {
     let said = view.read_with(vcx, |v, _| notices(v));
     assert!(said.iter().any(|t| t == "/compact is not available in the desktop app"), "{said:?}");
 }
+
+/// The frame loop runs only while something on screen moves: a clock once a second, a reveal at the frame rate, and
+/// nothing for an idle tile or one that is not on screen.
+#[gpui::test]
+fn the_frame_loop_runs_only_while_something_moves(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Still, "an idle tile ticks nothing"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "a turn waiting on the model: its elapsed time"));
+    view.update_in(vcx, |v, window, cx| v.set_visible(false, window, cx));
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Still, "a tile that is not on screen"));
+    view.update_in(vcx, |v, window, cx| v.set_visible(true, window, cx));
+}
+
+#[gpui::test]
+fn text_being_revealed_runs_the_frame_loop_at_the_frame_rate(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        SessionView::new(AgentView::new(true, true), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    });
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Text("a long reply that is revealed a few characters at a time".into()));
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Reveal));
+}
+
+/// A transcript of thousands of units builds only those in view, however long it is, and a frame builds the same
+/// few again and again (the list keeps the rest as heights).
+#[gpui::test]
+fn a_long_transcript_builds_only_the_units_in_view(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Replay(true));
+    for i in 0..3000 {
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    event(vcx, &view, AgentEvent::Replay(false));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let built = crate::views::transcript::BUILT.with(|n| n.replace(0));
+    assert!(built > 0, "something is drawn");
+    assert!(built < 300, "{built} units built for a screen of a 3000-unit transcript");
+    let at_end = view.read_with(vcx, |v, _| v.list.is_following_tail());
+    assert!(at_end, "the list follows the end");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let again = crate::views::transcript::BUILT.with(|n| n.replace(0));
+    assert!(again < 100, "{again} units built for a second frame");
+}
