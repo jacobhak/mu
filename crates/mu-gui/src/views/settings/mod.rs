@@ -98,7 +98,7 @@ pub struct Model<'a> {
     /// The keys search has the keyboard.
     pub searching: bool,
     /// The last write's outcome, or what a refusal said.
-    pub note: Option<&'a str>,
+    pub note: Option<&'a crate::settings::model::Note>,
     /// The themes the Appearance pane lists, in palette order.
     pub themes: Vec<&'static str>,
 }

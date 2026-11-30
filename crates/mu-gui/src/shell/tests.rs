@@ -489,3 +489,31 @@ fn every_window_action_is_carried_out(cx: &mut TestAppContext) {
         assert!(crate::keys::handled(b.ctx, b.name), "window.{} is bound in the keymap but not handled", b.name);
     }
 }
+
+#[gpui::test]
+fn settings_written_to_the_config_apply_to_the_window_now(cx: &mut TestAppContext) {
+    let (shell, _seen, vcx) = app_window(cx);
+    session_tab(&shell, vcx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    shell.update_in(vcx, |s, window, cx| s.focus_default(window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let before = shell.read_with(vcx, |s, _| s.tab_count());
+    vcx.simulate_keystrokes("cmd-t");
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab_count()), before + 1, "the default key opens a tab");
+    let before = before + 1;
+
+    let mut cfg = mu_base::config::Configs::default();
+    let other = crate::theme::palette_names().into_iter().find(|n| *n != Theme::build(0).name).expect("two themes");
+    cfg.mu.theme.source = other.to_string();
+    let mut table = std::collections::BTreeMap::new();
+    table.insert("new_tab".to_string(), mu_base::config::KeySpec::One("ctrl+shift+y".into()));
+    cfg.mu.keys.0.insert("window".into(), table);
+    shell.update_in(vcx, |s, window, cx| s.apply_config(&cfg, window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert_eq!(shell.read_with(vcx, |s, _| s.theme.name), other, "the theme applies without a restart");
+    vcx.simulate_keystrokes("ctrl-shift-y");
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab_count()), before + 1, "the new key opens a tab");
+    vcx.simulate_keystrokes("cmd-t");
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab_count()), before + 1, "the key it replaced does nothing");
+}

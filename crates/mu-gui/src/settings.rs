@@ -20,7 +20,7 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions, div, px, size,
 };
 use keys::Table as Keys;
-use model::{Editing, Facts, Launch, Loaded, Msg, Prefs};
+use model::{Apply, At, Editing, Facts, Launch, Loaded, Msg, Note, Prefs};
 use mu_base::config::Configs;
 use mu_common::paths;
 use mu_front::host::keys::{KEY_ROWS, KeyFacts};
@@ -55,8 +55,9 @@ pub struct Settings {
     keys: Keys,
     editing: Option<Editing>,
     searching: bool,
-    note: Option<String>,
+    note: Option<Note>,
     launch: Launch,
+    apply: Apply,
     /// Counts the host's reads: an answer that comes after the host changed is dropped.
     generation: u64,
     tasks: Vec<Task<()>>,
@@ -74,6 +75,7 @@ impl Settings {
         pane: Pane,
         hosts: Vec<(String, HostProxy, PathBuf)>,
         launch: Launch,
+        apply: Apply,
         cfg: Configs,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -91,12 +93,42 @@ impl Settings {
             searching: false,
             note: None,
             launch,
+            apply,
             generation: 0,
             tasks: Vec::new(),
             focus: cx.focus_handle(),
         };
         s.read_host(cx);
         s
+    }
+
+    /// Cmd+, on the open window: the hosts and the closures are the app's current ones, and the config and each
+    /// host's data are read again, so the panes show what is there now.
+    fn reopen(
+        &mut self,
+        hosts: Vec<(String, HostProxy, PathBuf)>,
+        launch: Launch,
+        apply: Apply,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.hosts.get(self.host).map(|(n, _, _)| n.clone());
+        self.host = name.and_then(|n| hosts.iter().position(|(h, _, _)| *h == n)).unwrap_or(0);
+        self.hosts = hosts;
+        self.launch = launch;
+        self.apply = apply;
+        self.editing = None;
+        self.note = None;
+        let path_read = guard::spawn(cx.background_executor(), Configs::load);
+        cx.spawn(async move |this, cx| {
+            let cfg = path_read.await;
+            let _ = this.update(cx, |s, cx| {
+                s.prefs = Prefs::of(&cfg);
+                s.keys.apply(&cfg.mu.keys);
+                s.read_host(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Reads the selected host's data for the host-data panes, each read as its own call.
@@ -159,6 +191,7 @@ impl Settings {
             Msg::Pane(p) => {
                 self.pane = p;
                 self.editing = None;
+                self.note = None;
                 self.searching = false;
                 cx.set_global(LastPane(p));
             }
@@ -170,30 +203,34 @@ impl Settings {
             }
             Msg::Toggle(sw) => {
                 let on = !self.prefs.on(sw);
-                let prefs = self.prefs.clone();
-                self.persist(cx, false, move |path| config::write_switch(path, sw, on, &prefs));
+                self.persist(cx, false, Some(At::Switch(sw)), move |path| config::write_switch(path, sw, on));
             }
             Msg::Begin(field) => {
                 self.editing = Some(Editing { field, draft: field.draft(&self.prefs), error: None });
             }
-            Msg::Theme(name) => self.persist(cx, false, move |path| config::write_theme(path, name)),
+            Msg::Theme(name) => self.persist(cx, false, None, move |path| config::write_theme(path, name)),
             Msg::Search => self.searching = true,
-            Msg::Open(row) => {
-                let host = self.hosts.get(self.host).map(|(name, _, _)| name.clone());
-                let launch = self.launch.clone();
-                self.note = model::open_row(|h, s| launch(h, s, cx), host.as_deref(), row).err();
-            }
+            Msg::Open(row) => self.open_row(row, None, cx),
+            Msg::OpenAt(row, item) => self.open_row(row, Some(item), cx),
             Msg::Record(row) => {
                 self.keys.select(row);
                 self.keys.start_recording();
             }
             Msg::Reset => {
                 if let Some(c) = self.keys.reset() {
-                    self.persist(cx, false, move |path| config::write_keys(path, &c));
+                    self.persist(cx, false, None, move |path| config::write_keys(path, &c));
                 }
             }
         }
         cx.notify();
+    }
+
+    fn open_row(&mut self, row: model::Row, item: Option<String>, cx: &mut Context<Self>) {
+        let host = self.hosts.get(self.host).map(|(name, _, _)| name.clone());
+        let launch = self.launch.clone();
+        let at = At::Open(row, item.clone());
+        let refused = model::open_row(|h, s, item| launch(h, s, item, cx), host.as_deref(), row, item).err();
+        self.note = refused.map(|text| Note { at: Some(at), text });
     }
 
     /// Writes the config in the background, and reads it again, so the panes show what was written. A refusal is the
@@ -202,6 +239,7 @@ impl Settings {
         &mut self,
         cx: &mut Context<Self>,
         field: bool,
+        at: Option<At>,
         write: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
     ) {
         let path = self.path();
@@ -210,14 +248,15 @@ impl Settings {
             let _ = this.update(cx, |this, cx| {
                 match done {
                     Ok(cfg) => {
+                        (this.apply)(&cfg, cx);
                         this.prefs = Prefs::of(&cfg);
                         this.keys.apply(&cfg.mu.keys);
                         this.editing = None;
-                        this.note = Some("Saved to config.toml. The app reads it at its next start.".into());
+                        this.note = Some(Note { at, text: "Saved to config.toml.".into() });
                     }
                     Err(why) => match this.editing.as_mut().filter(|_| field) {
                         Some(e) => e.error = Some(why),
-                        None => this.note = Some(why),
+                        None => this.note = Some(Note { at, text: why }),
                     },
                 }
                 cx.notify();
@@ -229,7 +268,7 @@ impl Settings {
     /// Enter in a number's editor: writes it when the validator takes it, else keeps the editor open with the message.
     fn commit(&mut self, cx: &mut Context<Self>) {
         let Some(ed) = self.editing.clone() else { return };
-        self.persist(cx, true, move |path| config::write_field(path, ed.field, &ed.draft));
+        self.persist(cx, true, None, move |path| config::write_field(path, ed.field, &ed.draft));
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -240,8 +279,8 @@ impl Settings {
                 self.keys.cancel_recording();
             } else {
                 match self.keys.record(ks) {
-                    Ok(c) => self.persist(cx, false, move |path| config::write_keys(path, &c)),
-                    Err(why) => self.note = Some(why),
+                    Ok(c) => self.persist(cx, false, None, move |path| config::write_keys(path, &c)),
+                    Err(why) => self.note = Some(Note { at: None, text: why }),
                 }
             }
             return cx.notify();
@@ -323,7 +362,7 @@ impl Render for Settings {
             keys: &self.keys,
             editing: self.editing.as_ref(),
             searching: self.searching,
-            note: self.note.as_deref(),
+            note: self.note.as_ref(),
             themes: theme::palette_names(),
         };
         let c = ViewCtx { t: &t, focused: true, dimmed: false };
@@ -342,9 +381,15 @@ impl Render for Settings {
 }
 
 /// Opens the window on the pane it last showed, or brings the open one forward. `hosts` are the open sessions' hosts.
-pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch) {
+pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, apply: Apply) {
+    // An open window is brought forward and reads the config and the hosts' data again.
     if let Some(handle) = cx.try_global::<Open>().map(|o| o.0)
-        && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+        && handle
+            .update(cx, |s, window, cx| {
+                window.activate_window();
+                s.reopen(hosts.clone(), launch.clone(), apply.clone(), cx);
+            })
+            .is_ok()
     {
         return;
     }
@@ -352,13 +397,13 @@ pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Laun
     let read = guard::spawn(cx.background_executor(), Configs::load);
     cx.spawn(async move |cx| {
         let cfg = read.await;
-        cx.update(|cx| open_with(cx, hosts, launch, cfg));
+        cx.update(|cx| open_with(cx, hosts, launch, apply, cfg));
     })
     .detach();
 }
 
 /// The window, opened on `cfg`.
-fn open_with(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, cfg: Configs) {
+fn open_with(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, apply: Apply, cfg: Configs) {
     let pane = cx.try_global::<LastPane>().map_or(Pane::Accounts, |p| p.0);
     let bounds = Bounds::centered(None, size(px(view::WIDTH), px(view::HEIGHT)), cx);
     let opened = cx.open_window(
@@ -368,7 +413,7 @@ fn open_with(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Lau
             ..Default::default()
         },
         move |window, cx| {
-            let view = cx.new(|cx| Settings::new(pane, hosts, launch, cfg, cx));
+            let view = cx.new(|cx| Settings::new(pane, hosts, launch, apply, cfg, cx));
             let focus = view.read(cx).focus.clone();
             window.focus(&focus, cx);
             view

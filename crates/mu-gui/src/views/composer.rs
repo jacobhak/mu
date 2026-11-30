@@ -131,6 +131,11 @@ pub struct ComposerView {
 impl EventEmitter<ComposerEvent> for ComposerView {}
 
 impl ComposerView {
+    /// The keymap the composer's keys are read with, after Settings changed a key.
+    pub fn set_keymap(&mut self, km: Rc<Keymap>) {
+        self.km = km;
+    }
+
     /// The prompt history is the app's (`history::Store`), shared by every composer. `km` is the keymap the
     /// composer's keys are read with: the app's, with the user's `[keys]`.
     pub fn new(km: Rc<Keymap>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {

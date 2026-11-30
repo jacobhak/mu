@@ -86,11 +86,15 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
             .update(cx, |_, window, cx| settings_shell.update(cx, |s, cx| s.settings_hosts(window, cx)))
             .unwrap_or_default();
         let (shell, main) = (settings_shell.clone(), handle);
-        let launch: settings::model::Launch = Rc::new(move |host, start, cx| {
-            main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.setup_on_host(host, start, window, cx)))
+        let launch: settings::model::Launch = Rc::new(move |host, start, item, cx| {
+            main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.setup_on_host(host, start, item, window, cx)))
                 .unwrap_or_else(|_| Err("The main window is closed.".into()))
         });
-        settings::open(cx, hosts, launch);
+        let (shell, main) = (settings_shell.clone(), handle);
+        let apply: settings::model::Apply = Rc::new(move |cfg, cx| {
+            let _ = main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.apply_config(cfg, window, cx)));
+        });
+        settings::open(cx, hosts, launch, apply);
     });
     let sources = cfg.mu.sessions.sources.clone();
     shell.update(cx, |s, _| s.set_sources(sources));

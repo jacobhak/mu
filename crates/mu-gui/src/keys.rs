@@ -180,6 +180,11 @@ pub fn seq_string(s: &Seq) -> String {
     s.chords().iter().map(chord_string).collect::<Vec<_>>().join(" ")
 }
 
+/// The (context, keystrokes) pairs `install` bound last.
+struct Installed(Vec<(&'static str, String)>);
+
+impl gpui::Global for Installed {}
+
 /// A binding to make: `keystrokes` in `ctx` runs `Run { ctx, name }`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Planned {
@@ -214,10 +219,24 @@ fn types_text(ctx: &str, s: &Seq) -> bool {
 
 /// Binds the keymap's keys in GPUI. Returns the warnings of the config's `[keys]` (an unknown action,
 /// a chord that does not parse, a clash), to show at start-up.
+///
+/// Called again when Settings changes a key: GPUI has no way to unbind one, so a keystroke the earlier call bound
+/// that the new plan no longer has is bound to `NoAction` first (the new bindings come after it and win).
 pub fn install(cx: &mut App, cfg: &MuKeys) -> Vec<String> {
     let (km, mut warnings) = Keymap::build(cfg);
     let mut bindings = Vec::new();
-    for p in plan(&km) {
+    let planned = plan(&km);
+    let before = cx.try_global::<Installed>().map(|i| i.0.clone()).unwrap_or_default();
+    for old in &before {
+        if !planned.iter().any(|p| p.ctx == old.0 && p.keystrokes == old.1) {
+            let predicate = KeyBindingContextPredicate::parse(old.0).ok().map(Rc::new);
+            if let Ok(b) = KeyBinding::load(&old.1, Box::new(gpui::NoAction {}), predicate, false, None, cx) {
+                bindings.push(b);
+            }
+        }
+    }
+    cx.set_global(Installed(planned.iter().map(|p| (p.ctx, p.keystrokes.clone())).collect()));
+    for p in planned {
         let predicate = KeyBindingContextPredicate::parse(p.ctx).ok().map(Rc::new);
         let action = Box::new(Run { ctx: p.ctx, name: p.name });
         match KeyBinding::load(&p.keystrokes, action, predicate, false, None, cx) {

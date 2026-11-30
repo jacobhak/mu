@@ -111,6 +111,21 @@ impl Field {
     }
 }
 
+/// The row a note is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum At {
+    Switch(Switch),
+    /// A row that opens a flow, with the item it opens on.
+    Open(Row, Option<String>),
+}
+
+/// What the last click or write said: shown under the row it was about (`at`), or at the foot of the pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub at: Option<At>,
+    pub text: String,
+}
+
 /// A number being typed. `error` is the validator's message for the last Enter; the edit stays open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Editing {
@@ -137,6 +152,8 @@ pub enum Msg {
     Reset,
     /// A row that opens a setup flow.
     Open(Row),
+    /// A row of one item (a key, a role, a server, a memory file): the flow opens on that item, by its label.
+    OpenAt(Row, String),
 }
 
 /// The rows that open a setup flow on a session of the selected host.
@@ -183,14 +200,19 @@ impl Row {
 }
 
 /// Starts a flow on a session of `host` (the shell's job); the error is the note the window shows.
-pub type Launch = std::rc::Rc<dyn Fn(&str, Start, &mut gpui::App) -> Result<(), String>>;
+/// The third argument is the label of the item the flow opens on, when the click was on one.
+pub type Launch = std::rc::Rc<dyn Fn(&str, Start, Option<String>, &mut gpui::App) -> Result<(), String>>;
+
+/// Hands the app's window the config Settings has just written, so its theme and keys apply now.
+pub type Apply = std::rc::Rc<dyn Fn(&mu_base::config::Configs, &mut gpui::App)>;
 
 /// A row's click: the flow starts through `launch`, or the note says why not.
 pub fn open_row(
-    launch: impl FnOnce(&str, Start) -> Result<(), String>,
+    launch: impl FnOnce(&str, Start, Option<String>) -> Result<(), String>,
     host: Option<&str>,
     row: Row,
+    item: Option<String>,
 ) -> Result<(), String> {
     let Some(host) = host else { return Err("Open a session first.".into()) };
-    launch(host, row.start())
+    launch(host, row.start(), item)
 }

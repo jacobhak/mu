@@ -6,7 +6,9 @@ use mu_base::chatgpt::PROVIDER_ID;
 use mu_front::flow::chatgpt;
 use mu_front::host::decode;
 use mu_front::host::keys::{KeyInfo, LOGOUT_LIST, LogoutList, REMOVE_KEY, TargetKind};
+use mu_front::keymap::Keymap;
 use serde_json::Value;
+use std::rc::Rc;
 
 /// What a removed key says, kept with the call that removes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +95,11 @@ impl Setup {
             Ok(false) => vec![Act::Say(format!("no {label} key is stored"))],
             Err(e) => self.fail(format!("could not remove the {label} key: {e}")),
         }
+    }
+
+    /// The keymap the panel reads its keys with, after Settings changed a key.
+    pub fn keys_are(&mut self, keys: Rc<Keymap>) {
+        self.keys = keys;
     }
 
     /// The app's theme now, which `/theme` marks and Esc restores.

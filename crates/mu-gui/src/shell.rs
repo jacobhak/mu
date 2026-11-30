@@ -25,7 +25,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
     Pixels, Point, PromptButton, PromptLevel, Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
-use mu_base::config::{MuNotify, NotifyKind};
+use mu_base::config::{Configs, MuNotify, NotifyKind};
 use mu_base::events::Command;
 use mu_base::wire::Role;
 use mu_common::paths;
@@ -794,12 +794,12 @@ impl Shell {
             }
             SessionEvent::Attach(command) => self.attach_command(command.clone(), window, cx),
             SessionEvent::Notify { kind, detail } => self.on_notify(key, *kind, detail, window, cx),
-            SessionEvent::Setup(start) => self.start_setup(key, *start, window, cx),
+            SessionEvent::Setup(start) => self.start_setup(key, *start, None, window, cx),
             SessionEvent::WebSetup(reply) => {
                 // Another call waiting on a flow is told no: one flow runs at a time.
                 self.web_done(false);
                 self.web_reply = reply.take();
-                self.start_setup(key, setup::Start::Web, window, cx);
+                self.start_setup(key, setup::Start::Web, None, window, cx);
             }
             SessionEvent::Connected => self.connected_session(key, window, cx),
             SessionEvent::CloseTile => self.close_session_tile(key, window, cx),
@@ -830,7 +830,15 @@ impl Shell {
 
     /// `/login`, `/web` or `/mcp add` typed or picked in a session: its flow opens in the floating panel, and the
     /// session's host is the one it calls.
-    fn start_setup(&mut self, key: SessionKey, start: setup::Start, window: &mut Window, cx: &mut Context<Self>) {
+    /// `item` is the label of the row the flow opens on (Settings' per-item rows).
+    fn start_setup(
+        &mut self,
+        key: SessionKey,
+        start: setup::Start,
+        item: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((host, cwd, mode)) = self.sessions.get(&key).map(|v| {
             let v = v.read(cx);
             (v.host_name().to_string(), v.cwd().to_path_buf(), v.agent().status.mode.clone())
@@ -844,8 +852,21 @@ impl Shell {
         self.setup_key = Some(key);
         self.setup.theme_is(self.theme.name);
         self.setup.mode_is(mode);
-        let acts = self.setup.start(start, Some(host), &cwd);
+        let acts = self.setup.start_at(start, Some(host), &cwd, item);
         self.run_setup(acts, window, cx);
+    }
+
+    /// Settings wrote the config: the window takes its theme and its keys now, as `/theme` does, not at the next start.
+    pub fn apply_config(&mut self, cfg: &Configs, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_theme(&cfg.mu.theme.source, window, cx);
+        let _ = crate::keys::install(cx, &cfg.mu.keys);
+        let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
+        self.km = km.clone();
+        self.setup.keys_are(km.clone());
+        for s in self.sessions.values() {
+            s.update(cx, |s, cx| s.set_keymap(km.clone(), cx));
+        }
+        self.after_change(window, cx);
     }
 
     /// The window shows the palette `name` (`/theme`'s preview, its choice, or Esc's restore): the shell, the sessions
@@ -1806,6 +1827,7 @@ impl Shell {
         &mut self,
         host: &str,
         start: setup::Start,
+        item: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1825,7 +1847,7 @@ impl Shell {
             pick_on_host(&cands, focused, host)?
         };
         self.focus_session(key, window, cx);
-        self.start_setup(key, start, window, cx);
+        self.start_setup(key, start, item, window, cx);
         Ok(())
     }
 

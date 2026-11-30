@@ -431,6 +431,13 @@ impl SessionView {
         self.agent_id.as_deref()
     }
 
+    /// Settings changed a key: the tile and its composer read keys with the new keymap.
+    pub fn set_keymap(&mut self, km: Rc<Keymap>, cx: &mut Context<Self>) {
+        self.composer.update(cx, |c, _| c.set_keymap(km.clone()));
+        self.km = km;
+        cx.notify();
+    }
+
     /// The app's theme changed (`/theme`): the tile draws with it from the next frame.
     pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
         self.t = t;

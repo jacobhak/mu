@@ -288,6 +288,8 @@ pub struct Setup {
     mode: Option<String>,
     /// The alert on show, whose answer `confirmed` takes.
     asking: Option<Ask>,
+    /// The label of the row to choose in the first picker (`start_at`).
+    aim: Option<String>,
 }
 
 impl Setup {
@@ -311,6 +313,7 @@ impl Setup {
             roles: None,
             mode: None,
             asking: None,
+            aim: None,
         }
     }
 
@@ -325,6 +328,7 @@ impl Setup {
 
     /// Starts a command's flow on `host`, in `cwd` (what `/mcp add` reads its directory from).
     pub fn start(&mut self, start: Start, host: Option<String>, cwd: &Path) -> Vec<Act> {
+        self.aim = None;
         self.host = host;
         self.status = None;
         self.cwd = cwd.to_path_buf();
@@ -361,11 +365,37 @@ impl Setup {
 
     /// The host's answer to a call of the driver's or of a flow.
     pub fn reply(&mut self, tag: Tag, r: Result<Value, String>) -> Vec<Act> {
-        if tag.flow == 0 && tag.step == OWN {
-            return self.own_reply(&tag.note, r);
+        let mut acts = if tag.flow == 0 && tag.step == OWN {
+            self.own_reply(&tag.note, r)
+        } else {
+            let fx = self.slot.reply(tag, r);
+            self.apply(fx)
+        };
+        acts.extend(self.settle());
+        acts
+    }
+
+    /// Starts a flow on the item a Settings row named: when the flow's first picker shows, the row whose label begins
+    /// with `item` is chosen at once, as if it had been clicked there.
+    pub fn start_at(&mut self, start: Start, host: Option<String>, cwd: &Path, item: Option<String>) -> Vec<Act> {
+        let mut acts = self.start(start, host, cwd);
+        self.aim = item;
+        acts.extend(self.settle());
+        acts
+    }
+
+    /// Chooses the aimed-at row once a picker is on show. The aim is spent by the first picker, found or not.
+    fn settle(&mut self) -> Vec<Act> {
+        let Some(aim) = self.aim.clone() else { return Vec::new() };
+        let Some(Panel::List(l)) = &mut self.screen else { return Vec::new() };
+        self.aim = None;
+        match l.rows.iter().position(|r| r.label.starts_with(&aim)) {
+            Some(i) => {
+                l.selected = i;
+                self.choose(Some(i))
+            }
+            None => Vec::new(),
         }
-        let fx = self.slot.reply(tag, r);
-        self.apply(fx)
     }
 
     /// A value the host pushed: a sign-in's link, a line it reports, or its end.

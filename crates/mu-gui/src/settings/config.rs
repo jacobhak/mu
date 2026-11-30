@@ -2,7 +2,7 @@
 //! comments and unknown keys stay. The validators are the bounds the loader enforces (`check_status`), and a cut-off
 //! needs at least one line.
 use super::keys::Change;
-use super::model::{Field, Prefs, Switch};
+use super::model::{Field, Switch};
 use mu_base::config::{Edit, MuNotify, NotifyKind, Setting, edit_config};
 use std::path::Path;
 
@@ -28,9 +28,9 @@ fn write(path: &Path, edits: &[Edit]) -> Result<(), String> {
     edit_config(path, edits)
 }
 
-/// Writes a switch. A notification switch writes all five `[notify]` keys, from the switches in effect, so a first
-/// edit does not change the others (a missing `[notify]` table means what `[bell]` implies).
-pub fn write_switch(path: &Path, sw: Switch, on: bool, prefs: &Prefs) -> Result<(), String> {
+/// Writes a switch, reading the file first. A notification switch writes its own `[notify]` key; with no `[notify]`
+/// table yet it writes all five, from what `[bell]` implies, so the first edit does not change the others.
+pub fn write_switch(path: &Path, sw: Switch, on: bool) -> Result<(), String> {
     let edits = match sw {
         Switch::HideThinking => {
             vec![Edit { table: &["display"], key: "hide_thinking_block", value: Some(Setting::Bool(on)) }]
@@ -42,15 +42,40 @@ pub fn write_switch(path: &Path, sw: Switch, on: bool, prefs: &Prefs) -> Result<
             value: Some(Setting::Str(if on { "folded" } else { "expanded" })),
         }],
         Switch::StatusWrap => vec![Edit { table: &["status"], key: "wrap", value: Some(Setting::Bool(on)) }],
-        Switch::Notify(kind) => notify_edits(prefs.notify, kind, on),
+        Switch::Notify(kind) => notify_edits(path, kind, on)?,
     };
     write(path, &edits)
 }
 
-fn notify_edits(n: MuNotify, kind: NotifyKind, on: bool) -> Vec<Edit<'static>> {
+fn notify_key(kind: NotifyKind) -> &'static str {
+    match kind {
+        NotifyKind::Request => "request",
+        NotifyKind::TurnEnd => "turn_end",
+        NotifyKind::TurnFailed => "turn_failed",
+        NotifyKind::JobDone => "job_done",
+        NotifyKind::Locked => "locked",
+    }
+}
+
+fn notify_edits(path: &Path, kind: NotifyKind, on: bool) -> Result<Vec<Edit<'static>>, String> {
+    crate::guard::blocking("reading config.toml");
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let table: toml::Table = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if table.contains_key("notify") {
+        return Ok(vec![Edit { table: &["notify"], key: notify_key(kind), value: Some(Setting::Bool(on)) }]);
+    }
+    let bell = table.get("bell").and_then(|b| b.clone().try_into().ok()).unwrap_or_default();
+    Ok(all_notify_edits(MuNotify::from_bell(bell), kind, on))
+}
+
+fn all_notify_edits(n: MuNotify, kind: NotifyKind, on: bool) -> Vec<Edit<'static>> {
     let is = |k: NotifyKind, now: bool| if k == kind { on } else { now };
     [
-        ("request", is(NotifyKind::Request, n.request)),
+        (notify_key(NotifyKind::Request), is(NotifyKind::Request, n.request)),
         ("turn_end", is(NotifyKind::TurnEnd, n.turn_end)),
         ("turn_failed", is(NotifyKind::TurnFailed, n.turn_failed)),
         ("job_done", is(NotifyKind::JobDone, n.job_done)),
@@ -126,9 +151,8 @@ mod tests {
     #[test]
     fn a_switch_keeps_the_file_around_it() {
         let path = file("switch", "# my settings\n[display]\nbash_tail = 20 # long\nfuture = true\n");
-        let prefs = Prefs::default();
-        write_switch(&path, Switch::Smooth, false, &prefs).unwrap();
-        write_switch(&path, Switch::Fold, false, &prefs).unwrap();
+        write_switch(&path, Switch::Smooth, false).unwrap();
+        write_switch(&path, Switch::Fold, false).unwrap();
         let (text, cfg) = read(&path);
         assert!(text.contains("# my settings") && text.contains("# long") && text.contains("future = true"), "{text}");
         assert_eq!(cfg.display.smooth_streaming, Some(false));
@@ -141,11 +165,7 @@ mod tests {
     fn a_first_notification_switch_writes_the_others_as_they_are_in_effect() {
         let path = file("notify", "[bell]\nturn_end = false\n");
         // With no [notify] table, [bell] decides: turn_end is off, request is on.
-        let prefs = Prefs {
-            notify: MuNotify::from_bell(mu_base::config::MuBell { turn_end: false, attention: true }),
-            ..Prefs::default()
-        };
-        write_switch(&path, Switch::Notify(NotifyKind::JobDone), true, &prefs).unwrap();
+        write_switch(&path, Switch::Notify(NotifyKind::JobDone), true).unwrap();
         let (text, _) = read(&path);
         assert!(text.contains("[bell]") && text.contains("[notify]"), "{text}");
         // `MuConfig` skips [notify] (the loader fills it), so read the table itself.
@@ -155,6 +175,20 @@ mod tests {
             notify,
             MuNotify { request: true, turn_end: false, turn_failed: false, job_done: true, locked: false }
         );
+        done(&path);
+    }
+
+    #[test]
+    fn a_later_notification_switch_writes_its_own_key_only() {
+        let path = file("notify-own", "[notify]\nrequest = false\nturn_end = true\n");
+        // Another client changed the file after the window read it: only the one key changes.
+        write_switch(&path, Switch::Notify(NotifyKind::Locked), true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        let notify = table["notify"].as_table().unwrap();
+        assert_eq!(notify.len(), 3, "{text}");
+        assert_eq!(notify["request"].as_bool(), Some(false));
+        assert_eq!(notify["locked"].as_bool(), Some(true));
         done(&path);
     }
 

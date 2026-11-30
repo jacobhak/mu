@@ -3,7 +3,7 @@
 //! toggles on a click, a number becomes a field on a click, a theme applies on a click. A pane that stores data on a
 //! host starts with the host picker, and its rows are the host's data.
 use super::{Ask, Model, Pane, press};
-use crate::settings::model::{BASH_TAIL, DIFF_CUT, Field, Loaded, Msg, Row, Switch, TEXT_CUT};
+use crate::settings::model::{At, BASH_TAIL, DIFF_CUT, Field, Loaded, Msg, Row, Switch, TEXT_CUT};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::{
     Icon, ViewCtx, button, card, form_group, icon, meta, popup_button, row, row_fg, separator, shortcut, small, switch,
@@ -32,7 +32,7 @@ pub fn view(c: &ViewCtx, m: &Model, ask: &Ask) -> AnyElement {
         Pane::Status => status(t, m, ask),
     };
     let body = if m.pane.stores_on_host() { column().child(host_picker(t, m, ask)).child(body) } else { body };
-    let body = body.children(m.note.map(|n| note(t, n)));
+    let body = body.children(m.note.filter(|n| n.at.is_none()).map(|n| note(t, &n.text)));
     div()
         .flex()
         .justify_center()
@@ -75,8 +75,33 @@ fn value(t: &Theme, v: &str, chevron: bool) -> Div {
 }
 
 /// A row that opens a flow: its value and a chevron; a click starts the flow.
-fn open(t: &Theme, ask: &Ask, row: Row, label: impl Into<SharedString>, v: &str) -> Div {
-    row_of(t, label, value(t, v, true)).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row)))
+fn open(t: &Theme, ask: &Ask, m: &Model, row: Row, label: impl Into<SharedString>, v: &str) -> Div {
+    let at = At::Open(row, None);
+    noted(
+        t,
+        m,
+        at,
+        row_of(t, label, value(t, v, true))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row))),
+    )
+}
+
+/// `row`, with the note under it when the last click that left a note was on it.
+fn noted(t: &Theme, m: &Model, at: At, row: Div) -> Div {
+    match m.note.filter(|n| n.at.as_ref() == Some(&at)) {
+        Some(n) => column().child(row).child(note(t, &n.text)),
+        None => row,
+    }
+}
+
+/// A row of one item: the flow opens on the row of the picker whose label begins with `item`.
+fn open_item(t: &Theme, ask: &Ask, m: &Model, row: Row, item: String, label: impl Into<SharedString>, v: &str) -> Div {
+    let at = At::Open(row, Some(item.clone()));
+    let line = row_of(t, label, value(t, v, true))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, press(ask, Msg::OpenAt(row, item)));
+    noted(t, m, at, line)
 }
 
 /// A push button that starts a flow on a click.
@@ -90,8 +115,10 @@ fn fact(t: &Theme, label: impl Into<SharedString>, v: &str) -> Div {
 }
 
 /// A row that toggles a switch on a click.
-fn switch_row(ask: &Ask, t: &Theme, label: impl Into<SharedString>, on: bool, sw: Switch) -> Div {
-    row_of(t, label, switch(t, on)).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::Toggle(sw)))
+fn switch_row(ask: &Ask, t: &Theme, m: &Model, label: impl Into<SharedString>, on: bool, sw: Switch) -> Div {
+    let line =
+        row_of(t, label, switch(t, on)).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::Toggle(sw)));
+    noted(t, m, At::Switch(sw), line)
 }
 
 /// A number edited in place: a click makes it a field; Enter writes it, Esc cancels, and a refused value keeps the
@@ -173,14 +200,17 @@ fn host_picker(t: &Theme, m: &Model, ask: &Ask) -> Div {
 
 fn accounts(t: &Theme, m: &Model, ask: &Ask) -> Div {
     loaded(t, &m.facts.keys, |k| {
-        let mut first = vec![open(t, ask, Row::ChatGpt, "ChatGPT", &chatgpt(k.chatgpt.as_ref()))];
-        first.extend(k.rows.iter().map(|r| open(t, ask, Row::ApiKey, format!("API key: {}", r.label), &key_value(r))));
-        first.extend(
-            k.customs
-                .iter()
-                .map(|c| open(t, ask, Row::Custom, format!("Custom endpoint: {}", c.label), custom_value(c))),
-        );
-        let mut second = vec![open(t, ask, Row::AddCustom, "Add a custom endpoint…", "guided: address, key, models")];
+        let mut first = vec![open(t, ask, m, Row::ChatGpt, "ChatGPT", &chatgpt(k.chatgpt.as_ref()))];
+        first.extend(k.rows.iter().map(|r| {
+            let label = format!("API key: {}", r.label);
+            open_item(t, ask, m, Row::ApiKey, label.clone(), label, &key_value(r))
+        }));
+        first.extend(k.customs.iter().map(|c| {
+            let item = format!("Edit custom endpoint: {}", c.label);
+            open_item(t, ask, m, Row::Custom, item, format!("Custom endpoint: {}", c.label), custom_value(c))
+        }));
+        let mut second =
+            vec![open(t, ask, m, Row::AddCustom, "Add a custom endpoint…", "guided: address, key, models")];
         // What omp or pi has that can be copied, when the host found something.
         if let Some(Ok(s)) = &m.facts.startup {
             let found: Vec<&str> =
@@ -189,6 +219,7 @@ fn accounts(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 second.push(open(
                     t,
                     ask,
+                    m,
                     Row::ImportOffer,
                     "Import from other tools…",
                     &format!("{} has models to copy", found.join(", ")),
@@ -240,7 +271,8 @@ fn models(t: &Theme, m: &Model, ask: &Ask) -> Div {
             r.roles
                 .iter()
                 .map(|role| {
-                    open(t, ask, Row::Role, format!("@{}", role.name), role.value.as_deref().unwrap_or("not set"))
+                    let label = format!("@{}", role.name);
+                    open_item(t, ask, m, Row::Role, label.clone(), label, role.value.as_deref().unwrap_or("not set"))
                 })
                 .collect(),
         )
@@ -248,7 +280,7 @@ fn models(t: &Theme, m: &Model, ask: &Ask) -> Div {
     let sets = loaded(t, &m.facts.sets, |s| {
         let active =
             s.sets.iter().find(|r| r.active).map_or("none active".to_string(), |r| format!("{} · active", r.name));
-        group(t, vec![open(t, ask, Row::Sets, "Sets", &active)])
+        group(t, vec![open(t, ask, m, Row::Sets, "Sets", &active)])
     });
     column().child(titled_group(t, "Model Roles", roles)).child(titled_group(t, "Model Sets", sets))
 }
@@ -260,7 +292,7 @@ fn web_search_pane(t: &Theme, m: &Model, ask: &Ask) -> Div {
             None => ("Off".to_string(), None),
         };
         let mut out = column()
-            .child(group(t, vec![open(t, ask, Row::WebBackend, "Backend", &backend)]))
+            .child(group(t, vec![open(t, ask, m, Row::WebBackend, "Backend", &backend)]))
             .child(note(t, "Nothing is contacted until you choose."));
         if let Some(a) = approved {
             out = out.child(group(t, vec![fact(t, "Approved", a.get(..10).unwrap_or(a.as_str()))]));
@@ -278,7 +310,8 @@ fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 .iter()
                 .map(|r| {
                     let state = if r.enabled { r.state.as_str() } else { "off" };
-                    open(t, ask, Row::McpServer, r.name.clone(), &format!("{} · {} · {state}", r.kind_label, r.level))
+                    let detail = format!("{} · {} · {state}", r.kind_label, r.level);
+                    open_item(t, ask, m, Row::McpServer, r.name.clone(), r.name.clone(), &detail)
                 })
                 .collect();
             out = out.child(group(t, rows));
@@ -294,8 +327,8 @@ fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
             }
         };
         let mut tools = vec![
-            open(t, ask, Row::McpAdd, "Add a server…", "guided: discovered, popular or custom"),
-            open(t, ask, Row::McpImport, "Import from other tools…", &found),
+            open(t, ask, m, Row::McpAdd, "Add a server…", "guided: discovered, popular or custom"),
+            open(t, ask, m, Row::McpImport, "Import from other tools…", &found),
         ];
         // Servers this project's files declare, which wait for trust.
         if let Some(Ok(s)) = &m.facts.startup {
@@ -304,6 +337,7 @@ fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 tools.push(open(
                     t,
                     ask,
+                    m,
                     Row::TrustOffer,
                     "Trust this project's servers…",
                     &format!("{waiting} waiting for your approval"),
@@ -324,11 +358,14 @@ fn memory(t: &Theme, m: &Model, ask: &Ask) -> Div {
         if !files.is_empty() {
             let rows = files
                 .iter()
-                .map(|f| open(t, ask, Row::MemoryFile, f.label.clone(), &format!("{}/{}", f.size, f.cap)))
+                .map(|f| {
+                    let detail = format!("{}/{}", f.size, f.cap);
+                    open_item(t, ask, m, Row::MemoryFile, f.label.clone(), f.label.clone(), &detail)
+                })
                 .collect();
             out = out.child(group(t, rows));
         }
-        out.child(group(t, vec![open(t, ask, Row::MemoryHistory, "History", "last 50 commits")]))
+        out.child(group(t, vec![open(t, ask, m, Row::MemoryHistory, "History", "last 50 commits")]))
     })
 }
 
@@ -352,9 +389,9 @@ fn transcript(t: &Theme, m: &Model, ask: &Ask) -> Div {
         .child(group(
             t,
             vec![
-                switch_row(ask, t, "Fold tool output by default", p.folded(), Switch::Fold),
-                switch_row(ask, t, "Hide thinking blocks by default", p.hide_thinking, Switch::HideThinking),
-                switch_row(ask, t, "Smooth streaming", p.smooth, Switch::Smooth),
+                switch_row(ask, t, m, "Fold tool output by default", p.folded(), Switch::Fold),
+                switch_row(ask, t, m, "Hide thinking blocks by default", p.hide_thinking, Switch::HideThinking),
+                switch_row(ask, t, m, "Smooth streaming", p.smooth, Switch::Smooth),
             ],
         ))
         .child(titled_group(
@@ -384,7 +421,7 @@ fn notifications(t: &Theme, m: &Model, ask: &Ask) -> Div {
         ("A sealed agent needs unlocking", NotifyKind::Locked),
     ]
     .into_iter()
-    .map(|(label, k)| switch_row(ask, t, label, m.prefs.notify.wants(k), Switch::Notify(k)))
+    .map(|(label, k)| switch_row(ask, t, m, label, m.prefs.notify.wants(k), Switch::Notify(k)))
     .collect();
     column().child(group(t, rows)).child(note(t, "A notification leads with the session: its title, then its host."))
 }
@@ -477,7 +514,7 @@ fn status(t: &Theme, m: &Model, ask: &Ask) -> Div {
             ],
         ))
         .child(note(t, "A level is reached at its percent or its token count, whichever is lower."))
-        .child(group(t, vec![switch_row(ask, t, "Wrap the footer", p.status.wrap, Switch::StatusWrap)]))
+        .child(group(t, vec![switch_row(ask, t, m, "Wrap the footer", p.status.wrap, Switch::StatusWrap)]))
 }
 
 /// A token count with thousands separators: `270,000`.

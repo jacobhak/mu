@@ -320,3 +320,20 @@ fn a_form_row_opens_its_field_and_the_cancel_stop_ends_the_panel() {
     s.choose(None);
     assert!(!s.open(), "Cancel closes and writes nothing");
 }
+
+#[test]
+fn a_settings_row_opens_its_server_rather_than_the_list() {
+    let mut s = driver();
+    let acts = s.start_at(Start::Mcp, Some("laptop".into()), Path::new("/w"), Some("beta".into()));
+    let (tag, _, _) = only_call(&acts);
+    let list = json!({"servers": [server("alpha", "ok", true, false), server("beta", "ok", true, false)],
+        "warnings": [], "found": []});
+    let acts = s.reply(tag, Ok(list.clone()));
+    let (tag, name, args) = only_call(&acts);
+    assert_eq!((name, args), (MCP_SERVERS, json!(false)), "the second row's actions are asked for, not the first's");
+    s.reply(tag, Ok(json!({"servers": [server("beta", "ok", true, false)], "warnings": [], "found": []})));
+    match s.panel() {
+        Some(Panel::List(l)) => assert!(l.common.title.starts_with("mcp:beta"), "{}", l.common.title),
+        other => panic!("not the server's actions: {other:?}"),
+    }
+}
