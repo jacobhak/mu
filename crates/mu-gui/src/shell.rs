@@ -799,6 +799,13 @@ impl Shell {
                 self.open_view(name, Some(key));
                 self.after_change(window, cx);
             }
+            SessionEvent::OpenBlock(block) => {
+                let kind = ViewKind::ToolOutput { session: key, block: *block };
+                if self.tab_mut().split(Some(Axis::Row), kind).is_none() {
+                    self.note = Some("no tile is focused to open the block beside".into());
+                }
+                self.after_change(window, cx);
+            }
             SessionEvent::Pushed(p) => {
                 let acts = self.setup.pushed(Pushed { name: p.name.clone(), data: p.data.clone() });
                 self.run_setup(acts, window, cx);

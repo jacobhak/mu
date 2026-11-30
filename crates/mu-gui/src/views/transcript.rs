@@ -7,7 +7,7 @@ use super::markdown::{self, Style};
 use super::{Icon, ViewCtx, card, diff, icon, memo, meta, mono, pty, roles, separator, small, ui};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Hsla, Svg, Window, div, px};
+use gpui::{AnyElement, App, Div, Hsla, MouseButton, Pixels, Point, Svg, Window, div, px};
 use mu_base::chart::Chart;
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
@@ -22,7 +22,7 @@ use mu_front::stream::LiveThinking;
 use mu_front::text::markdown::Markdown;
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,6 +33,20 @@ const SUB_META_CH: f32 = 6.0;
 /// What a click on a foldable block's head calls: the caller folds the block with `toggle` and redraws.
 pub type Toggle = Rc<dyn Fn(BlockId, &mut Window, &mut App)>;
 
+/// What the pointer does on a unit, by the entries the unit holds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Touch {
+    /// The primary button went down: a selection may start here.
+    Down(Vec<BlockId>),
+    /// The pointer moved over the unit with the primary button down: the selection reaches here.
+    Over(Vec<BlockId>),
+    /// The secondary button went down at the point: the context menu.
+    Menu(Vec<BlockId>, Point<Pixels>),
+}
+
+/// What the caller does with the pointer's touches.
+pub type Pointer = Rc<dyn Fn(Touch, &mut Window, &mut App)>;
+
 /// What the transcript shows besides the view's blocks.
 #[derive(Default)]
 pub struct TranscriptState {
@@ -41,6 +55,12 @@ pub struct TranscriptState {
     pub hover: Option<BlockId>,
     /// The transcript cursor's block. Its fold slot shows the chevron, as hover does.
     pub cursor: Option<BlockId>,
+    /// The blocks the pointer selected, in the selected-text tint.
+    pub selected: Rc<HashSet<BlockId>>,
+    /// The blocks the cursor marked, in the unfocused tint.
+    pub marked: Rc<HashSet<BlockId>>,
+    /// Where the pointer's touches go; a scene draws none.
+    pub pointer: Option<Pointer>,
     /// Output arrived while the view was not at its end: the "new output" pill.
     pub new_output: bool,
     /// Where long blocks are cut off (`[display]`).
@@ -190,14 +210,52 @@ pub fn render_unit(
         group: format!("unit{ix}"),
         on: unit.ids().iter().any(|id| Some(*id) == st.hover || Some(*id) == st.cursor),
     };
+    let ids = unit.ids();
+    let tint = if ids.iter().any(|i| st.selected.contains(i) || Some(*i) == st.cursor) {
+        Some(c.t.text_selection)
+    } else if ids.iter().any(|i| st.marked.contains(i)) {
+        Some(c.t.text_selection_unfocused)
+    } else {
+        None
+    };
     // Padding, not a margin: the space above belongs to the unit's own height, which the list measures.
-    div()
-        .flex_none()
-        .w_full()
-        .min_w_0()
+    let mut el = div().flex_none().w_full().min_w_0().group(here.group.clone());
+    el = match st.pointer.as_ref().filter(|_| !ids.is_empty()) {
+        Some(p) => {
+            let (down, over, menu) = (p.clone(), p.clone(), p.clone());
+            let (a, b, m) = (ids.clone(), ids.clone(), ids);
+            el.on_mouse_down(MouseButton::Left, move |_, window, cx| down(Touch::Down(a.clone()), window, cx))
+                .on_mouse_move(move |ev, window, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        over(Touch::Over(b.clone()), window, cx);
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                    menu(Touch::Menu(m.clone(), ev.position), window, cx)
+                })
+        }
+        None => el,
+    };
+    let name = match &unit {
+        Unit::Entry(e) => match &e.block {
+            Block::UserPrompt { .. } => "block-prompt",
+            Block::Prose { .. } => "block-reply",
+            Block::Tool(ToolBlock::Bash { .. }) => "block-bash",
+            Block::Result { blocks, .. } if blocks.iter().any(|b| matches!(b, ToolBlock::Bash { .. })) => "block-bash",
+            Block::Job(JobBlock::BashResult { .. }) => "block-bash",
+            _ => "block",
+        },
+        _ => "block",
+    };
+    el.debug_selector(move || name.to_string())
         .pt(px(key.top))
-        .group(here.group.clone())
-        .child(unit.render(&cx, &here))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .when_some(tint, |d, bg| d.bg(bg).rounded(px(metrics::RADIUS)))
+                .child(unit.render(&cx, &here)),
+        )
         .into_any_element()
 }
 

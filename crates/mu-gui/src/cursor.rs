@@ -33,6 +33,8 @@ pub enum Out {
     Copy(String),
     /// Fold or unfold the block.
     Fold(BlockId),
+    /// Show the block in a tile of its own.
+    Open(BlockId),
 }
 
 impl Cursor {
@@ -147,6 +149,12 @@ impl Cursor {
             "fold" => {
                 return match self.here(v) {
                     Some(i) => Out::Fold(v.entries()[i].id),
+                    None => Out::Nothing,
+                };
+            }
+            "open_in_tile" => {
+                return match self.here(v) {
+                    Some(i) => Out::Open(v.entries()[i].id),
                     None => Out::Nothing,
                 };
             }
@@ -278,6 +286,13 @@ mod tests {
         let v = view(&[]);
         let mut c = Cursor::default();
         assert_eq!(press(&mut c, &v, 'Y'), Out::Nothing);
-        assert_eq!(press(&mut c, &v, 'o'), Out::Nothing, "opening a block in a tile does nothing until it is built");
+        assert_eq!(press(&mut c, &v, 'o'), Out::Nothing, "no block, nothing to open");
+    }
+
+    #[test]
+    fn o_opens_the_cursor_block_in_a_tile() {
+        let v = view(&["a", "b"]);
+        let mut c = Cursor::default();
+        assert_eq!(press(&mut c, &v, 'o'), Out::Open(v.entries()[1].id));
     }
 }

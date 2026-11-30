@@ -10,6 +10,7 @@ use gpui::{AnyElement, Div, Hsla, Svg, div, px, svg};
 
 pub mod agents;
 pub mod composer;
+pub mod context;
 pub mod diff;
 pub mod dock;
 pub mod document;

@@ -14,6 +14,7 @@ use crate::palette::{self, Item, Kind};
 use crate::setup;
 use crate::theme::{Theme, metrics, ty};
 use crate::views::composer::{Chip, Choices, ComposerEvent, ComposerView, render_composer};
+use crate::views::context;
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use crate::views::floating;
 use crate::views::request::{self, Click, Press};
@@ -23,7 +24,8 @@ use crate::views::{ViewCtx, dim, mono, separator};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode, KeyDownEvent,
-    ListAlignment, ListState, Render, Subscription, Task, WeakEntity, Window, div, list, px,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, Render, Subscription, Task, WeakEntity, Window, div, list,
+    px,
 };
 use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, Command};
@@ -153,6 +155,8 @@ pub enum SessionEvent {
     OpenView(&'static str),
     /// The tile menu's `Stop Agent…`: the shell asks, and stops the agent.
     StopAgent,
+    /// A block of this session in a tile of its own (the context menu's `Open Block in Tile`, the cursor's `o`).
+    OpenBlock(BlockId),
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -187,6 +191,8 @@ pub struct SessionView {
     /// Queued messages the composer could not take back yet (it was in use).
     held_back: Vec<UserInput>,
     cursor: Option<Cursor>,
+    /// The pointer's selection in the transcript, and its context menu.
+    pointer: pointer::Pointer,
     transcript: TranscriptState,
     /// The transcript's units, drawn by a virtual list: only those in view are built.
     list: ListState,
@@ -249,6 +255,7 @@ impl SessionView {
             ended: false,
             held_back: Vec::new(),
             cursor: None,
+            pointer: pointer::Pointer::default(),
             transcript: TranscriptState::default(),
             list: {
                 // Anchored at the bottom, and following the end until the reader scrolls up.
@@ -270,6 +277,12 @@ impl SessionView {
             _subs: vec![sub],
         };
         this.transcript.pty_fit = Some(Self::pty_fit(cx));
+        {
+            let weak: WeakEntity<Self> = cx.weak_entity();
+            this.transcript.pointer = Some(Rc::new(move |touch, window, cx: &mut App| {
+                let _ = weak.update(cx, |s, cx| s.touch(touch, window, cx));
+            }));
+        }
         // Earlier history is read when the reader scrolls near the top, not by a frame.
         let weak: WeakEntity<Self> = cx.weak_entity();
         this.list.set_scroll_handler(move |_, window, cx| {
@@ -759,6 +772,9 @@ impl SessionView {
         let Some(key) = keys::key_of(&ev.keystroke) else { return };
         let handled = if self.request_docked() {
             self.dock_key(key, window, cx)
+        } else if key == Key::plain(KeyCode::Esc) && self.cursor.is_none() && self.pointer.is_active() {
+            self.clear_pointer(cx);
+            true
         } else if let Some(t) = self.child.as_ref().and_then(|c| c.terminal.as_ref()) {
             t.key(key, &self.km);
             true
@@ -991,6 +1007,7 @@ impl SessionView {
             }
             CursorOut::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             CursorOut::Fold(id) => transcript::toggle(&mut self.agent, id),
+            CursorOut::Open(id) => cx.emit(SessionEvent::OpenBlock(id)),
         }
         self.reveal_cursor();
     }
@@ -1807,6 +1824,7 @@ impl Render for SessionView {
             self.transcript.new_output = false;
         }
         self.sync_units();
+        self.sync_marks();
         self.focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
         let focused = self.focused;
         let mode = self.key_mode();
@@ -1863,6 +1881,11 @@ impl Render for SessionView {
             .children(dock.map(|d| div().flex().flex_col().flex_shrink(1.0).child(d)))
             .child(div().flex_none().child(floating));
 
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let pick: context::Pick = Rc::new(move |press, window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| s.context_press(press, window, cx));
+        });
+        let context_menu = self.pointer.menu.as_ref().map(|m| context::view(c.t, &self.menu_items(), m.at, &pick));
         div()
             .track_focus(&self.focus)
             .key_context("window")
@@ -1870,6 +1893,19 @@ impl Render for SessionView {
             .flex()
             .flex_col()
             .min_h_0()
+            // Before the children: a press in the transcript starts its selection afresh, and one elsewhere (the
+            // composer) lets go of it. An open menu stays for its own click.
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                if ev.button == MouseButton::Left && this.pointer.menu.is_none() {
+                    this.clear_pointer(cx);
+                }
+            }))
+            // Cmd+C copies the pointer's selection; with none, the key is the composer's.
+            .capture_action(cx.listener(|this, _: &gpui_component::input::Copy, _, cx| {
+                if this.copy_selection(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, run: &Run, window, cx| this.on_run(run, window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
             .child(
@@ -1883,6 +1919,7 @@ impl Render for SessionView {
                     .child(separator(c.t))
                     .child(body),
             )
+            .children(context_menu)
     }
 }
 
@@ -1921,6 +1958,7 @@ fn request_text(f: &Effect) -> Option<String> {
 }
 
 mod history;
+mod pointer;
 
 #[cfg(test)]
 mod tests;

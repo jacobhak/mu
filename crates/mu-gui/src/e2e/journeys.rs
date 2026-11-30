@@ -13,7 +13,11 @@ fn model() -> Say {
         if is_title_request(body) {
             text_reply("A title")
         } else if results < wanted {
-            tool_reply(&format!("t{wanted}"), "bash", &json!({"command": "echo e2e-ran > made-by-the-test"}))
+            tool_reply(
+                &format!("t{wanted}"),
+                "bash",
+                &json!({"command": "echo e2e-ran > made-by-the-test; echo e2e-said-this"}),
+            )
         } else if results > 0 && body.matches("the terminal said it").count() < results {
             text_reply("the terminal said it")
         } else {
@@ -181,6 +185,77 @@ fn a_click_on_a_row_of_the_setup_panel_chooses_it(cx: &mut TestAppContext) {
     app.wait_for("its rows", |app| app.bounds("setup-row-1").is_some());
     app.click("setup-row-1");
     assert!(!app.shell.read_with(&app.vcx, |s, _| s.setup_open()), "choosing a theme by click closes the picker");
+}
+
+/// A session with a prompt and the fake's reply on screen.
+fn a_short_conversation(app: &mut App) -> Entity<SessionView> {
+    let view = app.session();
+    send(app, "hi");
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    app.wait_for("the blocks to be laid out", |app| {
+        app.bounds("block-prompt").is_some() && app.bounds("block-reply").is_some()
+    });
+    view
+}
+
+#[gpui::test]
+fn dragging_over_blocks_selects_them_and_cmd_c_copies_them(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    a_short_conversation(&mut app);
+    let (from, to) = (app.bounds("block-prompt").unwrap().center(), app.bounds("block-reply").unwrap().center());
+    app.drag(from, to);
+    app.press("cmd-c");
+    assert_eq!(app.clipboard().as_deref(), Some("hi\n\nhello from the fake"), "the blocks, in order");
+    // a click elsewhere lets go: the key is the composer's again, which has nothing selected to copy
+    app.vcx.write_to_clipboard(gpui::ClipboardItem::new_string("kept".into()));
+    app.vcx.simulate_click(from, gpui::Modifiers::none());
+    app.press("cmd-c");
+    assert_eq!(app.clipboard().as_deref(), Some("kept"), "a click clears the selection");
+}
+
+#[gpui::test]
+fn the_context_menu_copies_a_block_and_quotes_it_in_the_reply(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let view = a_short_conversation(&mut app);
+    let at = app.bounds("block-reply").unwrap().center();
+    let none = gpui::Modifiers::none();
+    app.vcx.simulate_mouse_down(at, gpui::MouseButton::Right, none);
+    app.vcx.simulate_mouse_up(at, gpui::MouseButton::Right, none);
+    app.wait_for("the menu", |app| app.bounds("context-copy-block").is_some());
+    assert!(app.bounds("context-open").is_none(), "a reply has no output to open in a tile");
+    app.click("context-copy-block");
+    assert_eq!(app.clipboard().as_deref(), Some("hello from the fake"));
+    assert!(app.bounds("context-copy-block").is_none(), "choosing an item closes the menu");
+
+    app.vcx.simulate_mouse_down(at, gpui::MouseButton::Right, none);
+    app.vcx.simulate_mouse_up(at, gpui::MouseButton::Right, none);
+    app.wait_for("the menu again", |app| app.bounds("context-quote").is_some());
+    app.click("context-quote");
+    app.vcx.read_entity(&view, |v, cx| {
+        assert!(v.composer_text(cx).contains("hello from the fake"), "the block is quoted in the composer");
+    });
+}
+
+#[gpui::test]
+fn open_block_in_tile_shows_a_commands_whole_output_beside_the_session(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "run it");
+    app.wait_for("the approval", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "approve"));
+    app.press("y enter");
+    app.wait_for("the command's block", |app| app.bounds("block-bash").is_some());
+    let at = app.bounds("block-bash").unwrap().center();
+    let none = gpui::Modifiers::none();
+    app.vcx.simulate_mouse_down(at, gpui::MouseButton::Right, none);
+    app.vcx.simulate_mouse_up(at, gpui::MouseButton::Right, none);
+    app.wait_for("the menu", |app| app.bounds("context-open").is_some());
+    app.click("context-open");
+    app.wait_for("the output tile", |app| app.bounds("tool-output").is_some());
 }
 
 #[gpui::test]

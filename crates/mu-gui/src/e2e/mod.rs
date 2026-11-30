@@ -328,13 +328,11 @@ impl App {
     }
 
     /// The bounds of the element a view marked with `debug_selector`.
-    #[allow(dead_code)] // the mouse journeys of Phase 6
     pub fn bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
         self.vcx.debug_bounds(selector)
     }
 
     /// Clicks the centre of the element marked `selector`.
-    #[allow(dead_code)] // the mouse journeys of Phase 6
     pub fn click(&mut self, selector: &'static str) {
         let b = self.bounds(selector).unwrap_or_else(|| panic!("nothing is drawn with the selector `{selector}`"));
         self.vcx.simulate_click(b.center(), Modifiers::none());
@@ -349,7 +347,6 @@ impl App {
     }
 
     /// The clipboard's text.
-    #[allow(dead_code)] // the copy journey of Phase 6
     pub fn clipboard(&mut self) -> Option<String> {
         self.vcx.read_from_clipboard().and_then(|c| c.text())
     }

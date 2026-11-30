@@ -4,8 +4,9 @@ use super::{ViewCtx, dim, mono, separator, text};
 use crate::theme::{metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, div, px};
+use mu_front::block::parts::Fact;
 use mu_front::block::parts::{summary, tilde};
-use mu_front::block::{Block, Call, Entry, ToolBlock};
+use mu_front::block::{Block, Call, Entry, JobBlock, ToolBlock};
 
 /// A call's header (its verb, its target and its facts) and the lines of its output.
 pub struct Output {
@@ -19,13 +20,19 @@ impl Output {
     /// The output of a block that has one: a bash command's, or a call still running. `home` shortens paths in the
     /// target as the transcript does.
     pub fn of(entry: &Entry, home: Option<&str>) -> Option<Output> {
+        let bash = |command: &String, output: &Vec<String>, facts: &[Fact]| Output {
+            verb: "Bash".into(),
+            target: command.clone(),
+            facts: facts.iter().map(|f| f.label()).collect::<Vec<_>>().join(" · "),
+            lines: output.clone(),
+        };
         let out = match &entry.block {
-            Block::Tool(ToolBlock::Bash { command, output, facts, .. }) => Output {
-                verb: "Bash".into(),
-                target: command.clone(),
-                facts: facts.iter().map(|f| f.label()).collect::<Vec<_>>().join(" · "),
-                lines: output.clone(),
-            },
+            Block::Tool(ToolBlock::Bash { command, output, facts, .. }) => bash(command, output, facts),
+            Block::Result { blocks, .. } => blocks.iter().find_map(|b| match b {
+                ToolBlock::Bash { command, output, facts, .. } => Some(bash(command, output, facts)),
+                _ => None,
+            })?,
+            Block::Job(JobBlock::BashResult { command, output, facts, .. }) => bash(command, output, facts),
             Block::Call(Call { name, args, live, .. }) => Output {
                 verb: name.clone(),
                 target: tilde(&summary(name, args, None), home),
@@ -60,6 +67,7 @@ pub fn view(c: &ViewCtx, out: &Output) -> AnyElement {
         lines = lines.child(div().flex_none().child(if l.is_empty() { " ".to_string() } else { l.clone() }));
     }
     let root = div()
+        .debug_selector(|| "tool-output".to_string())
         .flex()
         .flex_col()
         .size_full()
