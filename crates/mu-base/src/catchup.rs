@@ -245,6 +245,21 @@ impl Catchup {
         out
     }
 
+    /// The catch-up of a client that only follows the agent (`History::None`): the agent's state, no conversation.
+    /// The latest status, jobs, queue, todo, permission mode, thinking level and directory; a `TurnStart` when a
+    /// turn runs (its events are not sent); the requests that wait; then `CaughtUp`. `observer` as in `catch_up_as`.
+    pub fn catch_up_state(&self, observer: bool) -> Vec<String> {
+        let mut out: Vec<String> = self.last.values().cloned().collect();
+        if self.base.is_some() {
+            out.push(event_line(WireEvent::Event(AgentEvent::TurnStart)));
+        }
+        let shown: Vec<(&u64, &Request)> = self.requests.iter().filter(|(_, r)| !(observer && r.pty)).collect();
+        out.push(event_line(WireEvent::Pending { ids: shown.iter().map(|(id, _)| **id).collect() }));
+        out.extend(shown.iter().map(|(_, r)| r.line.clone()));
+        out.push(event_line(WireEvent::CaughtUp));
+        out
+    }
+
     /// Requests that wait for an answer.
     pub fn parked(&self) -> usize {
         self.adapter.parked()

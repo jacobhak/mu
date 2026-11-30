@@ -207,6 +207,7 @@ fn hello_as(wire: u32, host: &str, take: bool, role: Role, attend: bool) -> Clie
         role,
         attend,
         host_only: false,
+        history: mu_base::wire::History::All,
     }
 }
 
@@ -279,6 +280,7 @@ fn a_host_only_hello_is_refused_by_an_agent() {
         role: Role::Control,
         attend: true,
         host_only: true,
+        history: mu_base::wire::History::All,
     });
     let reply = c.next().unwrap();
     assert!(reply["error"].as_str().unwrap().contains("not a host process"), "{reply}");
@@ -1603,4 +1605,98 @@ fn a_session_a_terminal_hosts_is_observed_and_its_control_is_refused() {
     term.command("again");
     let seen = watch.until(|v| event_is(v, "TurnEnd"));
     assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "again"), "{seen:?}");
+}
+
+/// A hello for an observer that asks for `history`.
+fn hello_history(host: &str, history: mu_base::wire::History, attend: bool) -> ClientLine {
+    ClientLine::Hello {
+        wire: WIRE,
+        version: "test".into(),
+        reconnect: false,
+        host: host.into(),
+        client: format!("client-of-{host}"),
+        take: false,
+        role: Role::Observe,
+        attend,
+        host_only: false,
+        history,
+    }
+}
+
+/// The names of the events among `lines`.
+fn event_names(lines: &[Value]) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|v| {
+            let e = &v["event"]["Event"];
+            e.as_str().map(String::from).or_else(|| e.as_object().and_then(|o| o.keys().next().cloned()))
+        })
+        .collect()
+}
+
+#[test]
+fn an_observer_that_asks_for_no_history_is_sent_the_agents_state_and_no_prose() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut control = Client::connect(&agent.socket);
+    control.hello();
+    control.until(caught_up);
+    control.command(AgentCommand::Prompt("first".into()));
+    control.until(|v| event_is(v, "TurnEnd"));
+
+    // a late observer with no history: state, no conversation
+    let mut slim = Client::connect(&agent.socket);
+    slim.send(&hello_history("slim", History::None, true));
+    slim.next().unwrap();
+    let caught = slim.until(caught_up);
+    let names = event_names(&caught);
+    assert!(names.iter().any(|n| n == "Status"), "the latest status: {names:?}");
+    assert!(
+        !names.iter().any(|n| matches!(n.as_str(), "UserPrompt" | "Text" | "ToolStart" | "ToolOutput" | "BlockEnd")),
+        "no conversation in the catch-up: {names:?}"
+    );
+
+    // and live: the turn's start and end and its state, not its prose
+    control.command(AgentCommand::Prompt("second".into()));
+    let live = slim.until(|v| event_is(v, "TurnEnd"));
+    let names = event_names(&live);
+    assert!(names.iter().any(|n| n == "TurnStart"), "{names:?}");
+    assert!(!names.iter().any(|n| matches!(n.as_str(), "UserPrompt" | "Text" | "BlockEnd")), "{names:?}");
+    // the controller still gets everything
+    let seen = control.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["Text"] == "hello from the fake"), "{seen:?}");
+}
+
+#[test]
+fn an_observer_that_asks_for_a_tail_is_sent_the_last_messages_then_the_turn() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut control = Client::connect(&agent.socket);
+    control.hello();
+    control.until(caught_up);
+    for text in ["one", "two"] {
+        control.command(AgentCommand::Prompt(text.into()));
+        control.until(|v| event_is(v, "TurnEnd"));
+    }
+    let mut tail = Client::connect(&agent.socket);
+    tail.send(&hello_history("tail", History::Tail(2), true));
+    tail.next().unwrap();
+    let caught = tail.until(caught_up);
+    let prompts: Vec<&str> = caught.iter().filter_map(|v| v["event"]["Event"]["UserPrompt"]["text"].as_str()).collect();
+    assert_eq!(prompts, ["two"], "the last two messages are the second prompt and its reply: {caught:?}");
+}
+
+#[test]
+fn a_follower_that_does_not_attend_does_not_keep_an_idle_agent_alive() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    std::fs::write(home.join("config.toml"), "[agent]\nidle_stop = \"2s\"\n").unwrap();
+    let mut agent = Agent::start(&home, &cwd, &[]);
+    let mut slim = Client::connect(&agent.socket);
+    slim.send(&hello_history("slim", History::None, false));
+    slim.next().unwrap();
+    slim.until(caught_up);
+    assert!(agent.wait_exit().success(), "the idle agent ends although a follower is connected");
 }

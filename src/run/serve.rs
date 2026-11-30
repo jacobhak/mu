@@ -17,7 +17,7 @@ use mu_base::config::{MuAgent, MuNotify, NotifyKind, parse_duration};
 use mu_base::events::{AgentEvent, Command};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
-use mu_base::wire::{AgentLine, ClientLine, Role, WIRE, WireCommand, WireEvent, event_line, to_line};
+use mu_base::wire::{AgentLine, ClientLine, History, Role, WIRE, WireCommand, WireEvent, event_line, to_line};
 use mu_common::paths;
 use mu_common::rpc::{Framed, Line};
 use mu_session::session::format;
@@ -69,6 +69,7 @@ struct Hello {
     take: bool,
     role: Role,
     attend: bool,
+    history: History,
 }
 
 /// What a connection's tasks tell the loop.
@@ -93,6 +94,7 @@ struct Conn {
     since: i64,
     role: Role,
     attend: bool,
+    history: History,
     writer: UnboundedSender<String>,
     written: oneshot::Receiver<()>,
 }
@@ -100,6 +102,11 @@ struct Conn {
 impl Conn {
     fn info(&self) -> ClientInfo {
         ClientInfo { host: self.host.clone(), since: self.since, observer: self.role == Role::Observe }
+    }
+
+    /// A connection that only follows the agent and does not notify its user: it keeps nothing alive (`idle_stop`).
+    fn idle_ok(&self) -> bool {
+        self.history == History::None && !self.attend
     }
 }
 
@@ -347,7 +354,7 @@ impl Server {
         let idle = self.hosted.is_none()
             && self.catchup.turn_base().is_none()
             && self.catchup.parked() == 0
-            && self.conns.is_empty();
+            && self.conns.iter().all(Conn::idle_ok);
         self.idle_since = if idle { self.idle_since.or_else(|| Some(Instant::now())) } else { None };
     }
 
@@ -490,11 +497,14 @@ impl Server {
         self.note(&ev);
         // A pseudo-terminal waits for the controller alone; the others are told of everything else.
         let pty = matches!(ev, AgentEvent::PtyOpen { .. });
+        let follows = mu_base::wire::follows(&ev);
         let line = self.catchup.event(ev);
         if pty {
             self.to_controller(&line);
         } else {
-            self.broadcast(&line);
+            for c in self.conns.iter().filter(|c| follows || c.history != History::None) {
+                let _ = c.writer.send(line.clone());
+            }
         }
         moved
     }
@@ -515,8 +525,9 @@ impl Server {
         }
     }
 
-    /// The stored conversation up to where the turn in progress began, as lines.
-    fn history(&self) -> Vec<String> {
+    /// The stored conversation up to where the turn in progress began, as lines: the last `tail` messages of it, or
+    /// all of them.
+    fn history(&self, tail: Option<usize>) -> Vec<String> {
         let Some(path) = &self.session else { return Vec::new() };
         let Ok(loaded) = format::load(path) else { return Vec::new() };
         let upto = match self.catchup.turn_base() {
@@ -528,7 +539,8 @@ impl Server {
                 .position(|id| !id.is_empty() && id == leaf)
                 .map_or(loaded.messages.len(), |i| i + 1),
         };
-        mu_base::message::history_events(&loaded.messages[..upto])
+        let from = tail.map_or(0, |n| upto.saturating_sub(n));
+        mu_base::message::history_events(&loaded.messages[from..upto])
             .into_iter()
             .map(|mut e| {
                 // Older images go as metadata: the turn in progress carries its own in full.
@@ -569,6 +581,7 @@ impl Server {
             since,
             role: hello.role,
             attend: hello.attend,
+            history: hello.history,
             writer,
             written,
         };
@@ -581,7 +594,12 @@ impl Server {
         let control = conn.role == Role::Control;
         let controller = if control { None } else { self.controller_info() };
         let _ = conn.writer.send(event_line(WireEvent::Event(AgentEvent::Role { control, controller })));
-        for line in self.catchup.catch_up_as(self.history(), !control) {
+        let lines = match hello.history {
+            History::None => self.catchup.catch_up_state(!control),
+            History::All => self.catchup.catch_up_as(self.history(None), !control),
+            History::Tail(n) => self.catchup.catch_up_as(self.history(Some(n)), !control),
+        };
+        for line in lines {
             let _ = conn.writer.send(line);
         }
         self.conns.push(conn);
@@ -758,8 +776,10 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
     let hello = tokio::time::timeout(limit, lines.next_line()).await;
     let Ok(Some(Line::Value(v))) = hello else { return };
     let hello = match serde_json::from_value::<ClientLine>(v) {
-        Ok(ClientLine::Hello { wire, host, client, take, role, attend, host_only: false, .. }) if wire == WIRE => {
-            Hello { client, host, take, role, attend }
+        Ok(ClientLine::Hello { wire, host, client, take, role, attend, host_only: false, history, .. })
+            if wire == WIRE =>
+        {
+            Hello { client, host, take, role, attend, history }
         }
         Ok(ClientLine::Hello { wire, host_only, .. }) => {
             let refusal = if wire == WIRE && host_only {

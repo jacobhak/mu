@@ -102,7 +102,14 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
     let mut wait = RETRY_FIRST;
     loop {
         let (notice_tx, mut notices) = unbounded_channel::<String>();
-        let join = Join { reconnect: false, take: false, role: Role::Control, attend: false, host_only: true };
+        let join = Join {
+            reconnect: false,
+            take: false,
+            role: Role::Control,
+            attend: false,
+            host_only: true,
+            history: mu_base::wire::History::All,
+        };
         let why = match connect(&link, &notice_tx, &who, join).await {
             Ok((mut conn, info)) => {
                 wait = RETRY_FIRST;

@@ -136,7 +136,8 @@ async fn serve(
     // The first connection may ask (take the session over? a passphrase?), so the app hears events and
     // answers them while it is made.
     let (first, info) = {
-        let opening = open(&link, &who, &notice_tx, &events, &secrets, &mut commands, role);
+        let opening =
+            open(&link, &who, &notice_tx, &events, &secrets, &mut commands, role, mu_base::wire::History::All);
         tokio::pin!(opening);
         loop {
             tokio::select! {

@@ -126,7 +126,14 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
     };
     local.block_on(&rt, async move {
         let (notice_tx, notice_rx) = unbounded_channel::<String>();
-        let mut join = Join { reconnect: false, take: false, role: Role::Control, attend: true, host_only: false };
+        let mut join = Join {
+            reconnect: false,
+            take: false,
+            role: Role::Control,
+            attend: true,
+            host_only: false,
+            history: mu_base::wire::History::All,
+        };
         let (first, info): (_, HostInfo) = loop {
             match connect(&link, &notice_tx, &who, join).await {
                 Ok(c) => break c,

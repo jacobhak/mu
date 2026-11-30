@@ -39,8 +39,24 @@ use tokio::sync::{mpsc, oneshot};
 /// `MCP_LOGIN_START` answer the id the host minted for the sign-in, and `MCP_SERVERS` lists found servers
 /// as rows that `MCP_ADD` names by index (`NewEntry::Found`), so their tokens stay on the host; 21: a hello
 /// may say `host_only`, a connection to a host process (`mu host --stdio`) that answers host calls and pushes
-/// the values they produce, with no session, no catch-up and no events.
-pub const WIRE: u32 = 21;
+/// the values they produce, with no session, no catch-up and no events; 22: a hello may say how much `history`
+/// it wants: `None` for a client that only follows what the agent is doing (it is sent the agent's state and the
+/// events that change it, no prose, no tool output and no stored conversation), `Tail(n)` for the last `n`
+/// stored messages.
+pub const WIRE: u32 = 22;
+
+/// How much of the conversation a connection is sent: the catch-up and the live events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum History {
+    /// All of it (what a client that does not say gets).
+    #[default]
+    All,
+    /// None: the agent's state and the events that change it, for a client that only follows the agent.
+    None,
+    /// The last `n` stored messages, then the turn in progress.
+    Tail(usize),
+}
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -177,6 +193,9 @@ pub enum ClientLine {
         /// agent refuses a hello that says so, and a host process refuses one that does not.
         #[serde(default)]
         host_only: bool,
+        /// How much conversation the connection is sent.
+        #[serde(default)]
+        history: History,
     },
     Command(WireCommand),
     /// A request for host state; answered by an `AgentLine::HostReply` with the same id.
@@ -240,6 +259,34 @@ pub enum AgentLine {
     },
     /// The agent refuses the connection (a different `wire`) and closes it.
     Error(String),
+}
+
+/// Whether a connection that follows the agent only (`History::None`) is sent this event: the requests that wait,
+/// the turn's start and end, the state a client keeps (status, jobs, queue, todo, mode, thinking, directory),
+/// what woke a turn, errors and the end of the agent. Prose, thinking, tool calls and their output are not.
+pub fn follows(e: &AgentEvent) -> bool {
+    matches!(
+        e,
+        AgentEvent::Ask { .. }
+            | AgentEvent::Approve { .. }
+            | AgentEvent::WebSetup { .. }
+            | AgentEvent::Review { .. }
+            | AgentEvent::Answered { .. }
+            | AgentEvent::Role { .. }
+            | AgentEvent::TurnStart
+            | AgentEvent::TurnEnd { .. }
+            | AgentEvent::TurnFailed
+            | AgentEvent::Woken { .. }
+            | AgentEvent::Status(_)
+            | AgentEvent::Jobs(_)
+            | AgentEvent::Queue(_)
+            | AgentEvent::Todo(_)
+            | AgentEvent::PermissionMode(_)
+            | AgentEvent::ThinkingLevel(_)
+            | AgentEvent::Cwd(_)
+            | AgentEvent::Error(_)
+            | AgentEvent::Exit
+    )
 }
 
 pub fn to_line<T: Serialize>(v: &T) -> String {

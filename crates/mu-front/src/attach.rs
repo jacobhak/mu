@@ -15,7 +15,7 @@ use crate::host::{HostInfo, Tunnel, TunnelIn};
 use crate::unlock::{self, Calls, Terminal};
 use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, Command};
 use mu_base::live::ClientInfo;
-use mu_base::wire::{AgentLine, ClientAdapter, ClientLine, Incoming, Role, WIRE, WireCommand, to_line};
+use mu_base::wire::{AgentLine, ClientAdapter, ClientLine, History, Incoming, Role, WIRE, WireCommand, to_line};
 use mu_common::rpc::{Framed, Line};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -49,6 +49,8 @@ pub struct Join {
     pub attend: bool,
     /// The link is to a host process (`mu host --stdio`), which answers host calls and holds no session.
     pub host_only: bool,
+    /// How much conversation the agent sends this connection (`History::None` for one that only follows it).
+    pub history: History,
 }
 
 pub enum Refused {
@@ -133,6 +135,8 @@ pub struct Conn {
     backlog: VecDeque<AgentLine>,
     /// What this connection is now: it becomes `Observe` when another connection takes control.
     pub role: Role,
+    /// How much conversation it was asked for: a reconnect asks again for the same.
+    pub history: History,
     /// The connection that controls the session, as the agent last said.
     pub controller: Option<ClientInfo>,
 }
@@ -174,6 +178,7 @@ pub async fn connect(
         role: join.role,
         attend: join.attend,
         host_only: join.host_only,
+        history: join.history,
     };
     if let Err(e) = stdin.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await {
         return Err(ended(&mut child, stderr_task, &seen, format!("{command}: {e}")).await);
@@ -241,7 +246,19 @@ pub async fn connect(
             }
         }
     });
-    Ok((Conn { child, lines, out, detached, backlog: VecDeque::new(), role: join.role, controller: None }, info))
+    Ok((
+        Conn {
+            child,
+            lines,
+            out,
+            detached,
+            backlog: VecDeque::new(),
+            role: join.role,
+            history: join.history,
+            controller: None,
+        },
+        info,
+    ))
 }
 
 pub enum End {
@@ -518,8 +535,9 @@ pub async fn open(
     secrets: &UnboundedSender<SecretAsk>,
     commands: &mut UnboundedReceiver<Command>,
     role: Role,
+    history: History,
 ) -> Opened {
-    let mut join = Join { reconnect: false, take: false, role, attend: true, host_only: false };
+    let mut join = Join { reconnect: false, take: false, role, attend: true, host_only: false, history };
     loop {
         match connect(link, notices, who, join).await {
             Ok((mut conn, info)) => {
@@ -613,6 +631,7 @@ async fn ask_pick(
 /// answer ends the retrying until the user decides.
 pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: UnboundedSender<String>) {
     let mut role = first.role;
+    let history = first.history;
     let mut next = Some(first);
     let mut pause = FIRST_PAUSE;
     let mut take = false;
@@ -648,7 +667,7 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                     &link,
                     &notices,
                     &who,
-                    Join { reconnect: true, take, role, attend: true, host_only: false },
+                    Join { reconnect: true, take, role, attend: true, host_only: false, history },
                 )
                 .await
                 {
@@ -796,7 +815,14 @@ mod tests {
             link,
             &tx,
             &who(),
-            Join { reconnect: false, take: false, role: Role::Control, attend: true, host_only: false },
+            Join {
+                reconnect: false,
+                take: false,
+                role: Role::Control,
+                attend: true,
+                host_only: false,
+                history: History::All,
+            },
         )
         .await
         {
@@ -957,7 +983,14 @@ mod tests {
                 file.0.display()
             );
             let (tx, mut notices) = unbounded_channel();
-            let join = Join { reconnect: true, take: true, role: Role::Observe, attend: false, host_only: false };
+            let join = Join {
+                reconnect: true,
+                take: true,
+                role: Role::Observe,
+                attend: false,
+                host_only: false,
+                history: History::All,
+            };
             let Ok((_conn, info)) = connect(&Link::new(script, None), &tx, &who(), join).await else {
                 panic!("refused")
             };
