@@ -71,75 +71,86 @@ impl Cursor {
         }
     }
 
-    /// One key in the cursor's context.
+    /// A key the keymap did not turn into an action: a digit is a count, and anything else is looked up in the
+    /// `reply` binds (the same names `run` takes).
     pub fn key(&mut self, key: &Key, v: &AgentView, km: &Keymap) -> Out {
-        let goto = std::mem::take(&mut self.goto);
         if let KeyCode::Char(c @ '0'..='9') = key.code
             && key.mods == Mods::NONE
             && (c != '0' || self.count.is_some())
         {
+            self.goto = false;
             self.count = Some(self.count.unwrap_or(0) * 10 + c.to_digit(10).unwrap_or(0) as usize);
             return Out::Nothing;
         }
-        let n = self.count.take().unwrap_or(1) as isize;
-        if km.hit(&k::REPLY_CANCEL, key) {
-            return if !self.marks.is_empty() {
-                self.marks.clear();
+        match k::all().filter(|b| b.ctx == "reply").find(|b| km.hit(b, key)) {
+            Some(bind) => self.run(bind.name, v),
+            None => {
+                self.goto = false;
+                self.count = None;
                 Out::Nothing
-            } else {
-                Out::Leave
-            };
-        }
-        if km.hit(&k::REPLY_CLOSE, key) {
-            return Out::Leave;
-        }
-        if km.hit(&k::REPLY_UP, key) || km.hit(&k::REPLY_BLOCK_PREV, key) {
-            self.step(v, -n);
-        } else if km.hit(&k::REPLY_DOWN, key) || km.hit(&k::REPLY_BLOCK_NEXT, key) {
-            self.step(v, n);
-        } else if km.hit(&k::REPLY_PAGE_UP, key) {
-            self.step(v, -(PAGE as isize) * n);
-        } else if km.hit(&k::REPLY_PAGE_DOWN, key) {
-            self.step(v, PAGE as isize * n);
-        } else if km.hit(&k::REPLY_PREV_REPLY, key) {
-            self.reply(v, false);
-        } else if km.hit(&k::REPLY_NEXT_REPLY, key) {
-            self.reply(v, true);
-        } else if km.hit(&k::REPLY_GOTO_PREFIX, key) {
-            if goto {
-                self.move_to(v, 0);
-            } else {
-                self.goto = true;
             }
-        } else if km.hit(&k::REPLY_TOP, key) {
-            self.move_to(v, 0);
-        } else if km.hit(&k::REPLY_BOTTOM, key) {
-            self.move_to(v, v.entries().len().saturating_sub(1));
-        } else if km.hit(&k::REPLY_MARK, key) {
-            if let Some(id) = self.here(v).and_then(|i| v.entries().get(i)).map(|e| e.id) {
-                match self.marks.iter().position(|m| *m == id) {
-                    Some(i) => drop(self.marks.remove(i)),
-                    None => self.marks.push(id),
+        }
+    }
+
+    /// The bind `reply.<name>` (what the keymap's `reply` context runs): the cursor moves, marks or answers.
+    pub fn run(&mut self, name: &str, v: &AgentView) -> Out {
+        let goto = std::mem::take(&mut self.goto);
+        let n = self.count.take().unwrap_or(1) as isize;
+        match name {
+            "cancel" => {
+                return if !self.marks.is_empty() {
+                    self.marks.clear();
+                    Out::Nothing
+                } else {
+                    Out::Leave
+                };
+            }
+            "close" => return Out::Leave,
+            "up" | "block_prev" => self.step(v, -n),
+            "down" | "block_next" => self.step(v, n),
+            "page_up" => self.step(v, -(PAGE as isize) * n),
+            "page_down" => self.step(v, PAGE as isize * n),
+            "prev_reply" => self.reply(v, false),
+            "next_reply" => self.reply(v, true),
+            "goto_prefix" => {
+                if goto {
+                    self.move_to(v, 0);
+                } else {
+                    self.goto = true;
                 }
             }
-        } else if km.hit(&k::REPLY_CLEAR, key) {
-            self.marks.clear();
-        } else if km.hit(&k::REPLY_QUOTE, key) {
-            let texts = self.selected_texts(v);
-            return if texts.is_empty() { Out::Nothing } else { Out::Quote(texts) };
-        } else if km.hit(&k::REPLY_COPY, key) {
-            let texts = self.selected_texts(v);
-            return if texts.is_empty() { Out::Nothing } else { Out::Copy(texts.join("\n\n")) };
-        } else if km.hit(&k::REPLY_COPY_BLOCK, key) {
-            return match self.here(v).and_then(|i| v.entries().get(i)).and_then(|e| text_of(&e.block)) {
-                Some(t) => Out::Copy(t),
-                None => Out::Nothing,
-            };
-        } else if km.hit(&k::REPLY_FOLD, key) {
-            return match self.here(v) {
-                Some(i) => Out::Fold(v.entries()[i].id),
-                None => Out::Nothing,
-            };
+            "top" => self.move_to(v, 0),
+            "bottom" => self.move_to(v, v.entries().len().saturating_sub(1)),
+            "mark" => {
+                if let Some(id) = self.here(v).and_then(|i| v.entries().get(i)).map(|e| e.id) {
+                    match self.marks.iter().position(|m| *m == id) {
+                        Some(i) => drop(self.marks.remove(i)),
+                        None => self.marks.push(id),
+                    }
+                }
+            }
+            "clear" => self.marks.clear(),
+            "quote" => {
+                let texts = self.selected_texts(v);
+                return if texts.is_empty() { Out::Nothing } else { Out::Quote(texts) };
+            }
+            "copy" => {
+                let texts = self.selected_texts(v);
+                return if texts.is_empty() { Out::Nothing } else { Out::Copy(texts.join("\n\n")) };
+            }
+            "copy_block" => {
+                return match self.here(v).and_then(|i| v.entries().get(i)).and_then(|e| text_of(&e.block)) {
+                    Some(t) => Out::Copy(t),
+                    None => Out::Nothing,
+                };
+            }
+            "fold" => {
+                return match self.here(v) {
+                    Some(i) => Out::Fold(v.entries()[i].id),
+                    None => Out::Nothing,
+                };
+            }
+            _ => {}
         }
         Out::Nothing
     }

@@ -131,8 +131,8 @@ impl ConnState {
     pub fn buttons(&self) -> (&'static [&'static str], Option<&'static str>) {
         match self {
             ConnState::Attaching { .. } => (&["Cancel"], None),
-            ConnState::Reconnecting { .. } => (&["Cancel"], Some("Reconnect Now")),
-            ConnState::Exited { .. } => (&["Close Tile"], Some("Resume")),
+            ConnState::Reconnecting { .. } => (&["Cancel"], None),
+            ConnState::Exited { .. } => (&["Close Tile"], None),
             ConnState::Detached { .. } => (&["Close Tile"], Some("Attach")),
             ConnState::Busy { .. } => (&["Close Tile"], Some("Take Control")),
             ConnState::Locked => (&["Leave Locked"], Some("Unlock…")),
@@ -346,7 +346,7 @@ mod tests {
     fn connection_lines_and_buttons() {
         let reconnecting = ConnState::Reconnecting { host: "test-cluster".into(), secs: 4 };
         assert_eq!(reconnecting.line(), "Connection to test-cluster lost · reconnecting in 4s");
-        assert_eq!(reconnecting.buttons(), (&["Cancel"][..], Some("Reconnect Now")));
+        assert_eq!(reconnecting.buttons(), (&["Cancel"][..], None), "there is nothing to reconnect now with");
         let attaching = |messages| ConnState::Attaching { host: "devbox".into(), messages };
         assert_eq!(attaching(Some(214)).line(), "Attaching to devbox and catching up on 214 messages");
         assert_eq!(attaching(None).line(), "Attaching to devbox");
@@ -424,6 +424,6 @@ mod tests {
     fn connection_hints_read_its_buttons() {
         let d = Dock::Connection(ConnState::Reconnecting { host: "h".into(), secs: 1 });
         let km = Keymap::defaults();
-        assert_eq!(hints(&d, &km), [("↩".to_string(), "Reconnect Now".to_string()), ("⎋".into(), "Cancel".into())]);
+        assert_eq!(hints(&d, &km), [("⎋".to_string(), "Cancel".to_string())]);
     }
 }

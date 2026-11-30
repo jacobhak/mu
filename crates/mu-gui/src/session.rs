@@ -13,12 +13,13 @@ use crate::notify;
 use crate::palette::{self, Item, Kind};
 use crate::setup;
 use crate::theme::{Theme, metrics, ty};
-use crate::views::composer::{Choices, ComposerEvent, ComposerView, render_composer};
+use crate::views::composer::{Chip, Choices, ComposerEvent, ComposerView, render_composer};
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use crate::views::floating;
+use crate::views::request::{self, Click, Press};
 use crate::views::session as tile;
 use crate::views::transcript::{self, Toggle, TranscriptState, UnitKey};
-use crate::views::{ViewCtx, dim, mono, request, separator};
+use crate::views::{ViewCtx, dim, mono, separator};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode, KeyDownEvent,
@@ -27,6 +28,7 @@ use gpui::{
 use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, Command};
 use mu_base::message::{Image, UserInput};
+use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
 use mu_front::agent_view::{AgentView, Effect};
 use mu_front::ask::AskState;
@@ -40,7 +42,7 @@ use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::sessions::SESSION_COST;
 use mu_front::host::{HostInfo, Pushed};
-use mu_front::keymap::Keymap;
+use mu_front::keymap::{self, Keymap};
 use mu_front::keys::{Key, KeyCode, Mods};
 use mu_front::review::{Review, ReviewResult};
 use serde_json::json;
@@ -121,20 +123,36 @@ struct First {
 /// What a session asks of the window: a list for the palette, or a native attach.
 pub enum SessionEvent {
     /// A draft's first message: the window starts an agent with `start` in `cwd` and attaches the tile to it.
-    StartAgent { start: AgentStart, cwd: PathBuf },
+    StartAgent {
+        start: AgentStart,
+        cwd: PathBuf,
+    },
     /// A narrowed list for the palette (`/resume`, `/plans`, `/rewind`, `/copy`, `/open`).
-    Picker { kind: Kind, items: Vec<Item> },
+    Picker {
+        kind: Kind,
+        items: Vec<Item>,
+    },
     /// `mu --attach COMMAND` runs as a native session tile on the agent the command names.
     Attach(String),
     /// The agent reached a point the user may want to know of (after the `[notify]` switches). `detail` is the
     /// kind's text (`notify::describe`); the window decides whether to post it.
-    Notify { kind: NotifyKind, detail: String },
+    Notify {
+        kind: NotifyKind,
+        detail: String,
+    },
     /// A setup command (`/login`, `/web`, `/mcp add`): the window opens its flow in the floating panel.
     Setup(setup::Start),
     /// A value the host pushed (a sign-in's link or end): the setup flow it belongs to takes it.
     Pushed(Pushed),
     /// The agent's host answered the first connection: its startup offers may be asked for.
     Connected,
+    /// The connection's button: close this tile, or attach to the agent again (as its controller).
+    CloseTile,
+    Reattach,
+    /// A view of this session in the focused tile (`Open in Tile`).
+    OpenView(&'static str),
+    /// The tile menu's `Stop Agent…`: the shell asks, and stops the agent.
+    StopAgent,
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -153,6 +171,12 @@ pub struct SessionView {
     /// The tile has no agent yet (a new tab or split), until its first message starts one.
     draft: Option<Draft>,
     first: Option<First>,
+    /// The message of the last start that failed, for `Try Again`.
+    failed_first: Option<UserInput>,
+    /// The `⋯` menu of the tile's header.
+    menu: tile::Menu,
+    /// When the menu last closed on a click outside it: the click on the `⋯` that closed it is not a reopening.
+    menu_closed: Option<Instant>,
     cwd: PathBuf,
     agent: AgentView,
     dialogs: Dialogs<Dock>,
@@ -215,6 +239,9 @@ impl SessionView {
             agent_id: None,
             draft: None,
             first: None,
+            failed_first: None,
+            menu: tile::Menu::default(),
+            menu_closed: None,
             cwd: crate::launch::start_dir(),
             agent,
             dialogs: Dialogs::default(),
@@ -297,6 +324,39 @@ impl SessionView {
         self.agent.local(Block::UserPrompt { text: input.text.clone(), command: None, images })
     }
 
+    /// A click in the tile header: the `⋯` menu opens, closes, or runs one of its items.
+    fn menu_press(&mut self, press: tile::Press, window: &mut Window, cx: &mut Context<Self>) {
+        match press {
+            tile::Press::Toggle => {
+                let just_closed = self.menu_closed.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                self.menu.open = !self.menu.open && !just_closed;
+            }
+            tile::Press::Close => {
+                if self.menu.open {
+                    self.menu.open = false;
+                    self.menu_closed = Some(Instant::now());
+                }
+            }
+            tile::Press::Item(item) => {
+                self.menu.open = false;
+                match item {
+                    tile::Item::Rename => {
+                        self.composer.update(cx, |c, cx| {
+                            c.set_text("/rename ", window, cx);
+                            c.focus(window, cx);
+                        });
+                    }
+                    tile::Item::Fork => {
+                        self.send(Command::Fork);
+                    }
+                    tile::Item::Detach => cx.emit(SessionEvent::CloseTile),
+                    tile::Item::Stop => cx.emit(SessionEvent::StopAgent),
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// The agent did not start: the message is back in the composer, and the dock says why.
     pub fn start_failed_draft(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(first) = self.first.take() else { return self.start_failed(why, window, cx) };
@@ -304,8 +364,17 @@ impl SessionView {
             self.agent.drop_local(id);
         }
         self.conn = Some(ConnState::StartFailed { host: self.host_name.clone(), why });
+        self.failed_first = Some(first.input.clone());
         self.restore(vec![first.input], window, cx);
         self.settle(window, cx);
+    }
+
+    /// The failed start's `Try Again`: the message that was sent goes again, as the first message of the draft.
+    fn start_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.failed_first.take() else { return };
+        self.composer.update(cx, |c, cx| c.set_text("", window, cx));
+        self.conn = None;
+        self.start_from_draft(input, cx);
     }
 
     /// The history is read: a draft's first message goes to its new agent, and shows again (a replay empties what
@@ -376,6 +445,9 @@ impl SessionView {
     /// The agent's session from the bridge: its events come in through `on_out`, which `drain` feeds.
     pub fn attach(&mut self, mut session: Session, window: &mut Window, cx: &mut Context<Self>) {
         self.draft = None;
+        // An attach after a detach starts the tile's connection afresh.
+        self.ended = false;
+        self.conn = Some(ConnState::Attaching { host: self.host_name.clone(), messages: None });
         let mut output = session.take_output();
         self.host = Some(session.host());
         self.session = Some(session);
@@ -465,8 +537,12 @@ impl SessionView {
                         if let Some(e) = c.error {
                             this.error(&e);
                         }
+                        let choices = Choices::of(&c.entries);
                         let entries = palette::offered(c.entries);
-                        this.composer.update(cx, |composer, cx| composer.set_commands(entries, window, cx));
+                        this.composer.update(cx, |composer, cx| {
+                            composer.set_choices(choices);
+                            composer.set_commands(entries, window, cx);
+                        });
                     }
                     Err(e) => this.error(&format!("cannot read the completion list: {e}")),
                 }
@@ -724,6 +800,7 @@ impl SessionView {
             ("chat", "toggle_expanded") => self.toggle_expanded(),
             ("chat", "reply") => self.enter_cursor(),
             ("chat", "edit_external") => self.edit_composer(window, cx),
+            ("reply", name) => self.cursor_run(name, window, cx),
             // Queue, history and completion are the composer's own keys (`on_composer`). The window's actions are the
             // shell's, which sees the same key (`shell.rs`).
             ("window", _) | ("menu", _) => {}
@@ -799,9 +876,113 @@ impl SessionView {
         true
     }
 
+    /// What a click in the dock stands for: the key the same control has (a row's number, the choose key, the
+    /// cancel key), pressed as a key would be, so a click and a key can never differ.
+    fn dock_press(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Dock::Connection(state)) = &self.dialogs.shown {
+            let state = state.clone();
+            return self.connection_press(&state, press, window, cx);
+        }
+        let km = self.km.clone();
+        let bind = |b: &'static keymap::Bind| km.seqs(b).first().and_then(|s| s.single()).map(|c| c.key());
+        let (select, review) = match &self.dialogs.shown {
+            Some(Dock::Ask(_) | Dock::Approve(_)) => (true, false),
+            Some(Dock::Review(_)) => (false, true),
+            _ => (false, false),
+        };
+        let keys: Vec<Key> = match press {
+            Press::Primary if select => bind(&keymap::SELECT_CHOOSE).into_iter().collect(),
+            Press::Primary if review => bind(&keymap::REVIEW_CONFIRM).into_iter().collect(),
+            Press::Primary => vec![Key::plain(KeyCode::Enter)],
+            Press::Cancel if select => bind(&keymap::SELECT_CANCEL).into_iter().collect(),
+            Press::Cancel if review => bind(&keymap::REVIEW_CANCEL).into_iter().collect(),
+            Press::Cancel => vec![Key::plain(KeyCode::Esc)],
+            Press::Other(label) if label == "Back" => bind(&keymap::SELECT_BACK).into_iter().collect(),
+            Press::Other(label) if label == "Open in Tile" => {
+                cx.emit(SessionEvent::OpenView("review"));
+                Vec::new()
+            }
+            Press::Other(_) => Vec::new(),
+            Press::Row(i) => self.row_keys(i),
+        };
+        for key in keys {
+            self.dock_key(key, window, cx);
+        }
+        self.settle(window, cx);
+    }
+
+    /// The keys a click on row `i` of the docked request presses: its number (a confirm's `y` or `n`, a multiple
+    /// choice's Space after moving to it), or a move to the row and Return for the free-text and skip rows.
+    fn row_keys(&mut self, i: usize) -> Vec<Key> {
+        let digit =
+            |i: usize| char::from_digit(i as u32 + 1, 10).filter(|_| i < 9).map(|c| Key::plain(KeyCode::Char(c)));
+        match self.dialogs.shown.as_mut() {
+            Some(Dock::Ask(a)) => {
+                let q = a.question();
+                let (items, multi, confirm) = (q.options.len(), q.multi, q.confirm);
+                if i >= items {
+                    a.select_mut().sel = i;
+                    return vec![Key::plain(KeyCode::Enter)];
+                }
+                if multi {
+                    a.select_mut().select_row(i);
+                    vec![Key::plain(KeyCode::Char(' '))]
+                } else if confirm {
+                    vec![Key::plain(KeyCode::Char(if i == 0 { 'y' } else { 'n' }))]
+                } else {
+                    digit(i).into_iter().collect()
+                }
+            }
+            Some(Dock::Approve(a)) => match digit(i) {
+                Some(k) => vec![k],
+                None => {
+                    a.select_mut().select_row(i);
+                    Vec::new()
+                }
+            },
+            Some(Dock::Review(_)) => digit(i).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A button of the connection's state.
+    fn connection_press(&mut self, state: &ConnState, press: Press, window: &mut Window, cx: &mut Context<Self>) {
+        match (state, press) {
+            (ConnState::Attaching { .. } | ConnState::Reconnecting { .. }, Press::Cancel) => {
+                // Gives up: the bridge ends when its session is dropped, and the tile shows it detached.
+                self.session = None;
+                self.conn = Some(ConnState::Detached { host: self.host_name.clone() });
+                self.ended = true;
+            }
+            (_, Press::Cancel | Press::Other(_)) if state.buttons().0.contains(&"Close Tile") => {
+                cx.emit(SessionEvent::CloseTile);
+            }
+            (ConnState::Detached { .. } | ConnState::Controlled { .. } | ConnState::Busy { .. }, Press::Primary) => {
+                cx.emit(SessionEvent::Reattach);
+            }
+            (ConnState::StartFailed { .. }, Press::Primary) => self.start_again(window, cx),
+            _ => {}
+        }
+        self.settle(window, cx);
+    }
+
     fn cursor_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(c) = self.cursor.as_mut() else { return false };
-        match c.key(&key, &self.agent, &self.km) {
+        let out = c.key(&key, &self.agent, &self.km);
+        self.cursor_out(out, window, cx);
+        true
+    }
+
+    /// A `reply` bind the keymap ran while the transcript cursor is on.
+    fn cursor_run(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.cursor.as_mut() else { return };
+        let out = c.run(name, &self.agent);
+        self.cursor_out(out, window, cx);
+    }
+
+    /// What the cursor answers: it leaves, quotes, copies or folds, and the view follows it.
+    fn cursor_out(&mut self, out: CursorOut, window: &mut Window, cx: &mut Context<Self>) {
+        match out {
             CursorOut::Nothing => {}
             CursorOut::Leave => self.cursor = None,
             CursorOut::Quote(texts) => {
@@ -812,7 +993,6 @@ impl SessionView {
             CursorOut::Fold(id) => transcript::toggle(&mut self.agent, id),
         }
         self.reveal_cursor();
-        true
     }
 
     fn enter_cursor(&mut self) {
@@ -1029,6 +1209,16 @@ impl SessionView {
             ("theme", true) => cx.emit(SessionEvent::Setup(setup::Start::Theme)),
             ("mcp", false) if arg == "add" => cx.emit(SessionEvent::Setup(setup::Start::McpAdd)),
             ("mcp", false) if arg == "import" => cx.emit(SessionEvent::Setup(setup::Start::McpImport)),
+            ("rename", true) => self.notice("usage: /rename <name>"),
+            ("rename", false) => {
+                self.send(Command::Rename(arg.to_string()));
+            }
+            ("fork", _) => {
+                self.send(Command::Fork);
+            }
+            ("compact", _) => {
+                self.send(Command::Compact((!arg.is_empty()).then(|| arg.to_string())));
+            }
             ("resume", true) => self.load_resume(cx),
             ("plans", _) => {
                 self.command(Command::ListPlans);
@@ -1186,8 +1376,46 @@ impl SessionView {
             }
             ComposerEvent::Key(action) => self.composer_key(action, window, cx),
             ComposerEvent::Error(e) => self.error(e),
+            ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
         }
         self.settle(window, cx);
+    }
+
+    /// A value picked from a chip: a draft's settings change (they are what its agent starts with), and a running
+    /// agent is told to switch.
+    fn chose(&mut self, chip: Chip, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.draft.as_mut() {
+            let (start, status) = (&mut draft.settings.start, &mut self.agent.status);
+            match chip {
+                Chip::Model => {
+                    start.model = Some(value.to_string());
+                    status.model_id = value.to_string();
+                    status.model_name = value.trim_start_matches('@').to_string();
+                }
+                Chip::Thinking => {
+                    start.thinking = Some(value.to_string());
+                    status.thinking = value.to_string();
+                }
+                Chip::Mode => {
+                    start.permissions = Some(value.to_string());
+                    if let Some(mode) = PermissionMode::parse(value) {
+                        status.permissions = mode;
+                    }
+                }
+            }
+            return self.composer.update(cx, |c, cx| c.sync(&self.agent, false, None, None, window, cx));
+        }
+        let command = match chip {
+            Chip::Model => Some(Command::SetModel(value.to_string())),
+            Chip::Thinking => Thinking::parse(value).map(Command::SetThinking),
+            Chip::Mode => PermissionMode::parse(value).map(Command::SetPermissionMode),
+        };
+        match command {
+            Some(c) => {
+                self.send(c);
+            }
+            None => self.error(&format!("\"{value}\" is not a value this setting takes")),
+        }
     }
 
     fn submit(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
@@ -1476,7 +1704,7 @@ impl SessionView {
         if self.request_docked() {
             "dock"
         } else if self.cursor.is_some() {
-            "cursor"
+            "reply"
         } else if self.agent.pty.is_some() {
             "pty"
         } else {
@@ -1585,7 +1813,12 @@ impl Render for SessionView {
         let title = self.title();
         let c = ViewCtx { t: &self.t, focused, dimmed: self.dimmed };
 
-        let header = dim(&c, tile::header(&c, &title, &self.host_name));
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let menu_pick: tile::Pick = Rc::new(move |press, window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| s.menu_press(press, window, cx));
+        });
+        self.menu.has_agent = self.draft.is_none() && self.agent_id.is_some();
+        let header = dim(&c, tile::header(&c, &title, &self.host_name, &self.menu, Some(&menu_pick)));
         // The history is drawn once it is all read, not as each message arrives. The units are a virtual list: the
         // list builds those in view, anchored at the bottom, and keeps following the end until the reader scrolls.
         // The padding is the column's; under the last unit it leaves room for the pill.
@@ -1610,7 +1843,11 @@ impl Render for SessionView {
                 cx.notify();
             });
         });
-        let dock: Option<AnyElement> = request::dock(&c, &self.dialogs, &self.km)
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let press: Click = Rc::new(move |press, window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| s.dock_press(press, window, cx));
+        });
+        let dock: Option<AnyElement> = request::dock(&c, &self.dialogs, &self.km, Some(&press))
             .or_else(|| self.child_line().map(|(line, mode)| floating::editing(&c, &line, mode, Some(act))));
         let floating = dim(&c, div().child(render_composer(&c, self.composer.read(cx), &self.agent)));
         let body = div()

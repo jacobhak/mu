@@ -65,6 +65,18 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
     });
     assert!(env.work.path().join("made-by-the-test").exists(), "the approved call ran in the tile's directory");
 
+    // a second call, answered by clicks: the row highlights Allow once, the primary button chooses it
+    std::fs::remove_file(env.work.path().join("made-by-the-test")).unwrap();
+    send(&mut app, "run it");
+    app.wait_for("the approval to click", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "approve"));
+    app.wait_for("the buttons to be laid out", |app| app.bounds("dock-primary").is_some());
+    app.click("dock-row-0");
+    app.click("dock-primary");
+    app.wait_for("the second result", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().matches("the terminal said it").count() == 2)
+    });
+    assert!(env.work.path().join("made-by-the-test").exists(), "a click on Allow once ran the call");
+
     // quit with a request waiting: the alert asks, and Stop Agents and Quit stops the agent
     send(&mut app, "run it");
     app.wait_for("the second approval", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "approve"));
@@ -268,4 +280,20 @@ fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppC
     });
     let row = &env.agents()[0];
     assert!(row.running && row.clients.iter().any(|c| c.observer), "the follower is an observer: {row:?}");
+}
+
+#[gpui::test]
+fn a_click_on_an_agent_row_opens_that_agent(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    // an agent the app has no tile for
+    let id = env.start_agent(&launch::AgentStart::default());
+    let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list");
+    app.wait_for("the agent in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown() == [id.clone()]));
+    app.wait_for("its row to be laid out", |app| app.bounds("agent-row-0").is_some());
+    app.click("agent-row-0");
+    app.wait_for("a tile to show the agent", |app| {
+        let views = app.shell.read_with(&app.vcx, |s, _| s.session_views());
+        views.iter().any(|v| app.vcx.read_entity(v, |v, _| v.agent_id() == Some(id.as_str())))
+    });
 }

@@ -458,8 +458,10 @@ pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
 /// The built-in slash commands the app runs. The host lists every command of the TUI; one the app has no handler
 /// for is not offered (the full palette and the composer's `/` menu) until it has one (Phase 7). A command that is
 /// not a built-in (a skill, a user command) is the host's to expand, and is offered.
-pub const APP_COMMANDS: &[&str] =
-    &["login", "logout", "web", "mcp", "model", "modelset", "theme", "memory", "resume", "plans", "rewind", "copy"];
+pub const APP_COMMANDS: &[&str] = &[
+    "login", "logout", "web", "mcp", "model", "modelset", "theme", "memory", "resume", "plans", "rewind", "copy",
+    "rename", "fork", "compact",
+];
 
 /// The entries of the host's completion list that the app runs.
 pub fn offered(entries: Vec<Command>) -> Vec<Command> {
@@ -875,7 +877,7 @@ mod tests {
             paths: false,
             sub: vec![],
         };
-        let entries = vec![entry("copy", "Copy a reply"), entry("compact", "Compact the context")];
+        let entries = vec![entry("copy", "Copy a reply"), entry("retry", "Resend the last request")];
         assert_eq!(
             commands(&entries),
             [slash("copy", "Copy a reply")],

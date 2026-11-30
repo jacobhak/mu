@@ -5,7 +5,8 @@
 use super::{Icon, ViewCtx, dim, icon, meta, row, row_fg, row_state_icon, separator, shortcut, small, text_field, ui};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, div, px};
+use gpui::{AnyElement, App, Div, Window, div, px};
+use std::rc::Rc;
 use std::time::Instant;
 
 /// One row: an agent the app can open, local or on another machine.
@@ -270,12 +271,26 @@ fn edit(st: &mut State, f: impl FnOnce(&mut String)) {
 /// How many rows a page moves the selection.
 const PAGE: usize = 10;
 
-pub fn view(c: &ViewCtx, wide: bool, listing: &Listing, st: &State) -> AnyElement {
+/// What a click on a row calls: the row's place among the rows shown.
+pub type Pick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// A row that a click picks (`pick`); a list drawn with none (a scene) is not clickable.
+fn pickable(row: Div, at: usize, pick: Option<&Pick>) -> AnyElement {
+    let Some(pick) = pick else { return row.into_any_element() };
+    let pick = pick.clone();
+    row.id(("agent-row", at))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| pick(at, window, cx))
+        .debug_selector(move || format!("agent-row-{at}"))
+        .into_any_element()
+}
+
+pub fn view(c: &ViewCtx, wide: bool, listing: &Listing, st: &State, pick: Option<&Pick>) -> AnyElement {
     if listing.is_empty() {
         // An empty list shows nothing, not even its find field (the owner's empty-state rule).
         return dim(c, div().size_full()).into_any_element();
     }
-    if wide { wide_view(c, listing, st) } else { narrow_view(c, listing, st) }
+    if wide { wide_view(c, listing, st, pick) } else { narrow_view(c, listing, st, pick) }
 }
 
 fn div_col() -> Div {
@@ -342,7 +357,7 @@ fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
 
 // ---------------------------------------------------------------- narrow
 
-fn narrow_view(c: &ViewCtx, listing: &Listing, st: &State) -> AnyElement {
+fn narrow_view(c: &ViewCtx, listing: &Listing, st: &State, pick: Option<&Pick>) -> AnyElement {
     let t = c.t;
     let q = query(&st.mode);
     let mut body = div_col().flex_none();
@@ -351,7 +366,7 @@ fn narrow_view(c: &ViewCtx, listing: &Listing, st: &State) -> AnyElement {
         body = body.child(group_label(t, s.folder, s.head));
         for r in s.rows {
             let sel = at == st.at;
-            body = body.child(narrow_row(c, r, sel)).children(under(c, st, r));
+            body = body.child(pickable(narrow_row(c, r, sel), at, pick)).children(under(c, st, r));
             at += 1;
         }
     }
@@ -416,7 +431,7 @@ fn widths(listing: &Listing) -> Widths {
     Widths { host: em(0), attached: em(1), ran: em(2), cost: em(3) }
 }
 
-fn wide_view(c: &ViewCtx, listing: &Listing, st: &State) -> AnyElement {
+fn wide_view(c: &ViewCtx, listing: &Listing, st: &State, pick: Option<&Pick>) -> AnyElement {
     let t = c.t;
     let q = query(&st.mode);
     let count = listing.needs.len() + listing.groups.iter().map(|g| g.rows.len()).sum::<usize>();
@@ -435,7 +450,7 @@ fn wide_view(c: &ViewCtx, listing: &Listing, st: &State) -> AnyElement {
         body = body.child(group_label(t, s.folder, s.head));
         for r in s.rows {
             let sel = at == st.at;
-            body = body.child(table_row(c, r, w, sel)).children(under(c, st, r));
+            body = body.child(pickable(table_row(c, r, w, sel), at, pick)).children(under(c, st, r));
             at += 1;
         }
     }

@@ -83,7 +83,7 @@ fn shown(d: Dock) -> Dialogs<Dock> {
 /// A tile with the dock at its foot.
 fn frame(t: &Theme, d: &Dialogs<Dock>, focused: bool, dimmed: bool) -> AnyElement {
     let c = ViewCtx { t, focused, dimmed };
-    div().size_full().bg(t.window).children(request::dock(&c, d, &Keymap::defaults())).into_any_element()
+    div().size_full().bg(t.window).children(request::dock(&c, d, &Keymap::defaults(), None)).into_any_element()
 }
 
 /// The transcript above a dock, in the look of the rest of a tile.
@@ -240,7 +240,12 @@ fn approval_unfocused(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let c = ViewCtx { t, focused: false, dimmed: true };
     let d = shown(Dock::Approve(Box::new(a)));
     let km = Keymap::defaults();
-    div().size_full().bg(t.window).child(dim(&c, transcript(t))).children(request::dock(&c, &d, &km)).into_any_element()
+    div()
+        .size_full()
+        .bg(t.window)
+        .child(dim(&c, transcript(t)))
+        .children(request::dock(&c, &d, &km, None))
+        .into_any_element()
 }
 
 fn approval_queued(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {

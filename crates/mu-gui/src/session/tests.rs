@@ -401,13 +401,13 @@ fn commands_the_app_does_not_run_are_not_offered(cx: &mut TestAppContext) {
     };
     let names = |v: Vec<mu_front::host::complete::Entry>| v.into_iter().map(|e| e.name).collect::<Vec<_>>();
     assert_eq!(
-        names(palette::offered(vec![entry("login"), entry("compact"), entry("skill:deploy"), entry("fork")])),
+        names(palette::offered(vec![entry("login"), entry("retry"), entry("skill:deploy"), entry("hotkeys")])),
         ["login", "skill:deploy"]
     );
     let (view, vcx) = setup(cx);
-    view.update_in(vcx, |v, _, cx| v.slash("compact", cx));
+    view.update_in(vcx, |v, _, cx| v.slash("retry", cx));
     let said = view.read_with(vcx, |v, _| notices(v));
-    assert!(said.iter().any(|t| t == "/compact is not available in the desktop app"), "{said:?}");
+    assert!(said.iter().any(|t| t == "/retry is not available in the desktop app"), "{said:?}");
 }
 
 /// The frame loop runs only while something on screen moves: a clock once a second, a reveal at the frame rate, and
@@ -507,4 +507,74 @@ fn the_composer_reads_and_adds_to_the_apps_prompt_history(cx: &mut TestAppContex
     vcx.run_until_parked();
     let (prompts, _) = store.since(u64::MAX).unwrap();
     assert_eq!(prompts.last().map(String::as_str), Some("an earlier prompt and more"), "{prompts:?}");
+}
+
+/// The transcript cursor runs on the keymap's own contexts: Ctrl+R enters it, the tile's context is `reply` while
+/// it is on, and its keys (the binds of `reply`, and a digit's count) move it, through the real bindings.
+#[gpui::test]
+fn the_transcript_cursor_is_the_reply_context_and_its_keys_are_the_keymaps(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::keys::install(cx, &mu_base::config::MuKeys::default());
+    });
+    let (view, vcx) = setup(cx);
+    for i in 0..5 {
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    vcx.run_until_parked();
+    let at = |vcx: &mut VisualTestContext| {
+        view.read_with(vcx, |v, _| {
+            let id = v.cursor.as_ref().and_then(|c| c.at)?;
+            v.agent.entries().iter().position(|e| e.id == id)
+        })
+    };
+    vcx.simulate_keystrokes("ctrl-r");
+    view.read_with(vcx, |v, _| assert_eq!(v.key_mode(), "reply", "the cursor's context is the keymap's"));
+    vcx.simulate_keystrokes("k");
+    assert_eq!(at(vcx), Some(3), "k moves up one block, from the end");
+    vcx.simulate_keystrokes("2 k");
+    assert_eq!(at(vcx), Some(1), "a count moves by that many");
+    vcx.simulate_keystrokes("g g");
+    assert_eq!(at(vcx), Some(0), "g g goes to the top");
+    vcx.simulate_keystrokes("G");
+    assert_eq!(at(vcx), Some(4));
+    vcx.simulate_keystrokes("escape");
+    view.read_with(vcx, |v, _| assert!(v.cursor.is_none() && v.key_mode() == "chat", "Esc leaves the cursor"));
+}
+
+/// A chip is a pop-up button: a click opens its picker, a click on a row chooses, and a draft's settings (what its
+/// agent starts with) change, with the chip showing it.
+#[gpui::test]
+fn a_chip_opens_its_picker_and_a_choice_changes_the_drafts_settings(cx: &mut TestAppContext) {
+    use crate::views::composer::Choices;
+    use gpui::Modifiers;
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.composer.update(cx, |c, _| {
+            c.set_choices(Choices {
+                models: vec!["@fast".into(), "opus-5".into()],
+                roles: 1,
+                thinking: vec!["off".into(), "high".into()],
+                modes: vec!["ask".into(), "yolo".into()],
+            })
+        });
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let click = |vcx: &mut VisualTestContext, selector: &'static str| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let b = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("nothing is drawn as {selector}"));
+        vcx.simulate_click(b.center(), Modifiers::none());
+    };
+    click(vcx, "chip-thinking");
+    click(vcx, "chip-choice-1");
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.thinking.as_deref()), Some("high"));
+        assert_eq!(v.agent.status.thinking, "high", "the chip shows the choice");
+    });
+    click(vcx, "chip-mode");
+    click(vcx, "chip-choice-1");
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.permissions.as_deref()), Some("yolo"));
+    });
+    assert!(vcx.debug_bounds("chip-choice-0").is_none(), "the picker closes once a row is chosen");
 }

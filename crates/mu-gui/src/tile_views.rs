@@ -327,6 +327,19 @@ impl TileView {
         cx.notify();
     }
 
+    /// A click on row `at` of the agent list: it opens (in the focused tile, or in the tile that already shows it).
+    /// A click ends a message or a confirmation that was waiting.
+    fn pick_agent(&mut self, at: usize, cx: &mut Context<Self>) {
+        agents::cancel_confirm(&mut self.agents);
+        if matches!(self.agents.mode, agents::Mode::Message { .. }) {
+            self.agents.mode = agents::Mode::Plain;
+        }
+        self.agents.at = at;
+        let outcome = agents::on_enter(&mut self.agents, &self.listing);
+        self.agents_outcome(outcome, cx);
+        cx.notify();
+    }
+
     fn agents_outcome(&mut self, outcome: Option<AgentOutcome>, cx: &mut Context<Self>) {
         match outcome {
             None => {}
@@ -525,6 +538,10 @@ impl Render for TileView {
                     agents::Mode::Confirm(_) => "jobs_confirm",
                     agents::Mode::Find(_) | agents::Mode::Message { .. } => "jobs_input",
                 };
+                let weak: WeakEntity<Self> = cx.weak_entity();
+                let pick: agents::Pick = Rc::new(move |at, _, cx: &mut App| {
+                    let _ = weak.update(cx, |this, cx| this.pick_agent(at, cx));
+                });
                 div()
                     .size_full()
                     .min_h_0()
@@ -532,7 +549,7 @@ impl Render for TileView {
                     .key_context(ctx)
                     .on_action(cx.listener(|this, run: &Run, _, cx| this.on_agents_run(run, cx)))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_agents_key(ev, cx)))
-                    .child(agents::view(&c, self.wide, &self.listing, &self.agents))
+                    .child(agents::view(&c, self.wide, &self.listing, &self.agents, Some(&pick)))
                     .into_any_element()
             }
             // The shell draws the session tiles.

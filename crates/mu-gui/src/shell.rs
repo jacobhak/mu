@@ -768,6 +768,13 @@ impl Shell {
             SessionEvent::Notify { kind, detail } => self.on_notify(key, *kind, detail, window, cx),
             SessionEvent::Setup(start) => self.start_setup(key, *start, window, cx),
             SessionEvent::Connected => self.connected_session(key, window, cx),
+            SessionEvent::CloseTile => self.close_session_tile(key, window, cx),
+            SessionEvent::StopAgent => self.stop_session_agent(key, window, cx),
+            SessionEvent::Reattach => self.reattach(key, window, cx),
+            SessionEvent::OpenView(name) => {
+                self.open_view(name, Some(key));
+                self.after_change(window, cx);
+            }
             SessionEvent::Pushed(p) => {
                 let acts = self.setup.pushed(Pushed { name: p.name.clone(), data: p.data.clone() });
                 self.run_setup(acts, window, cx);
@@ -1413,19 +1420,91 @@ impl Shell {
         match outcome {
             AgentOutcome::Close => self.close_focused(),
             AgentOutcome::Open(key) => self.open_agent(&key, false, None, window, cx),
-            AgentOutcome::Take(key) => self.open_agent(&key, true, None, window, cx),
+            AgentOutcome::Take(key) => {
+                // Taking an agent another connection controls ends that connection's control: asked first.
+                let controller = self.roster.local.iter().find(|r| r.id == key).and_then(|r| r.client.clone());
+                match controller {
+                    Some(c) => {
+                        let detail = format!("{} controls this agent now. Taking it over ends their control.", c.host);
+                        self.confirm(
+                            window,
+                            cx,
+                            "Take over this agent?",
+                            &detail,
+                            "Take Over",
+                            move |this, window, cx| {
+                                this.open_agent(&key, true, None, window, cx);
+                                this.after_change(window, cx);
+                            },
+                        );
+                    }
+                    None => self.open_agent(&key, true, None, window, cx),
+                }
+            }
             AgentOutcome::Message { key, text } => self.open_agent(&key, false, Some(text), window, cx),
-            AgentOutcome::Cancel(key) => self.agent_command(&key, true, cx),
+            AgentOutcome::Cancel(key) => {
+                // A turn that is stopped is lost work: asked first when one runs.
+                let running = self.roster.local.iter().find(|r| r.id == key).is_some_and(|r| r.running);
+                if running {
+                    let detail = "The agent's turn stops where it is. The agent stays.";
+                    self.confirm(window, cx, "Stop this turn?", detail, "Stop Turn", move |this, _, cx| {
+                        this.agent_command(&key, true, cx)
+                    });
+                } else {
+                    self.agent_command(&key, true, cx);
+                }
+            }
             AgentOutcome::Terminate(key) => self.agent_command(&key, false, cx),
         }
         self.after_change(window, cx);
     }
 
+    /// A native alert with `ok` as its default button and Cancel; `then` runs when `ok` is chosen.
+    fn confirm(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        title: &str,
+        detail: &str,
+        ok: &str,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let answers = [PromptButton::ok(ok), PromptButton::cancel("Cancel")];
+        let answer = window.prompt(PromptLevel::Warning, title, Some(detail), &answers, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if matches!(answer.await, Ok(0)) {
+                let _ = this.update_in(cx, |this, window, cx| then(this, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The tile menu's `Stop Agent…`: the agent of the session `key` exits once the alert says so.
+    fn stop_session_agent(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, title)) = self.sessions.get(&key).and_then(|v| {
+            let v = v.read(cx);
+            v.agent_id().map(|id| (id.to_string(), v.title()))
+        }) else {
+            return;
+        };
+        let detail = format!("{title} exits, and its work stops. Its conversation stays on disk.");
+        self.confirm(window, cx, "Stop this agent?", &detail, "Stop Agent", move |this, _, cx| {
+            this.agent_command(&id, false, cx)
+        });
+    }
+
     /// `s` (`cancel`: the turn stops) or `S` (the agent exits), for a local agent, or the row's own action on another
     /// machine. A failure is shown in the status bar.
     fn agent_command(&mut self, key: &str, cancel: bool, cx: &mut Context<Self>) {
-        let local = self.roster.local.iter().find(|r| r.id == key).map(|r| r.id.clone());
         let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key).map(watch::remote_key);
+        // An agent no row lists yet (one a tile just started) is still this machine's, by its id.
+        let local = self
+            .roster
+            .local
+            .iter()
+            .find(|r| r.id == key)
+            .map(|r| r.id.clone())
+            .or_else(|| remote.is_none().then(|| key.to_string()));
         let job = if let Some(id) = local {
             let mu = launch::mu_binary();
             guard::spawn(cx.background_executor(), move || {
@@ -1622,6 +1701,23 @@ impl Shell {
             return Some(conn.proxy.clone());
         }
         s.host()
+    }
+
+    /// The tile of the session `key` closes (a connection's `Close Tile`); the last tile of the window stays.
+    fn close_session_tile(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let tile = self.tab().tiles.iter().find(|(_, k)| **k == ViewKind::Session(key)).map(|(id, _)| *id);
+        if let Some(id) = tile {
+            self.tab_mut().set_focus(Focus::Tile(id));
+            self.close_focused();
+            self.after_change(window, cx);
+        }
+    }
+
+    /// The session `key` attaches to its agent again, as its controller (a detached tile's `Attach`).
+    fn reattach(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.sessions.get(&key).and_then(|v| v.read(cx).agent_id().map(str::to_string)) else { return };
+        let link = launch::link_to(&launch::mu_binary(), &id);
+        self.attach_link(key, Some(id), link, Role::Control, window, cx);
     }
 
     /// Closes the focused tile (a bar is hidden instead). The last tile stays.

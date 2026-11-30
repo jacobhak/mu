@@ -57,6 +57,19 @@ pub struct Choices {
     pub modes: Vec<String>,
 }
 
+impl Choices {
+    /// The choices the host's completion list holds: the arguments of `/switch` (roles, `@name`, first),
+    /// `/thinking` and `/permissions`.
+    pub fn of(entries: &[Entry]) -> Choices {
+        let args = |name: &str| entries.iter().find(|e| e.name == name).map(|e| e.args.clone()).unwrap_or_default();
+        let mut models = args("switch");
+        // Roles first, as `/switch` lists them.
+        models.sort_by_key(|m| !m.starts_with('@'));
+        let roles = models.iter().take_while(|m| m.starts_with('@')).count();
+        Choices { models, roles, thinking: args("thinking"), modes: args("permissions") }
+    }
+}
+
 /// What the composer tells the session. The app runs it: `command_for` gives the command a route sends.
 pub enum ComposerEvent {
     /// Text was submitted (Enter, or Ctrl+Q for a follow-up): a prompt, a `/` command or a `!` line.
@@ -71,6 +84,8 @@ pub enum ComposerEvent {
     Key(Action),
     /// A paste could not be read (an image path that does not load).
     Error(String),
+    /// A value picked from a chip's picker: the model, thinking level or permission mode to change to.
+    Chose(Chip, String),
 }
 
 /// The command a submitted route sends. `None` for the routes the app runs itself (commands, the wizard, no model).
@@ -232,9 +247,30 @@ impl ComposerView {
         cx.notify();
     }
 
-    /// The chip whose picker is open (the chip's click is the session's to wire).
+    /// The chip whose picker is open.
     pub fn open_chip(&mut self, chip: Option<Chip>, cx: &mut Context<Self>) {
         self.chip = chip;
+        cx.notify();
+    }
+
+    /// A click on a chip: its picker opens, or closes when it is the one open. A chip with nothing to pick from
+    /// does nothing.
+    fn toggle_chip(&mut self, which: Chip, cx: &mut Context<Self>) {
+        let none = match which {
+            Chip::Model => self.choices.models.is_empty(),
+            Chip::Thinking => self.choices.thinking.is_empty(),
+            Chip::Mode => self.choices.modes.is_empty(),
+        };
+        if none {
+            return;
+        }
+        self.open_chip(if self.chip == Some(which) { None } else { Some(which) }, cx);
+    }
+
+    /// A row of a picker was clicked: the choice goes to the session, and the picker closes.
+    fn choose(&mut self, which: Chip, value: String, cx: &mut Context<Self>) {
+        self.chip = None;
+        cx.emit(ComposerEvent::Chose(which, value));
         cx.notify();
     }
 
@@ -729,43 +765,70 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     bar
 }
 
-/// A session bar chip. Until its picker is wired (Phase 6) it is a fact, drawn as plain text: a pop-up button's fill
-/// and chevron would promise a click that does nothing. Its picker opens above it while the composer says it is open,
-/// marking `current` (the model's id: `/switch` lists ids, the chip shows the name).
+/// A session bar chip: a pop-up button (a click opens its picker). Its picker opens above it while the composer says
+/// it is open, marking `current` (the model's id: `/switch` lists ids, the chip shows the name).
 fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: String) -> Div {
     let t = c.t;
     let open = view.chip == Some(which);
-    div()
-        .relative()
+    let weak = view.weak.clone();
+    let toggle = weak.clone();
+    let name = match which {
+        Chip::Model => "chip-model",
+        Chip::Thinking => "chip-thinking",
+        Chip::Mode => "chip-mode",
+    };
+    let button = div()
+        .id(name)
+        .flex()
         .flex_none()
-        .child(div().flex().flex_none().items_center().h(px(metrics::CONTROL_H_SM)).child(value))
-        .when(open, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .bottom_full()
-                    .left_0()
-                    .pb(px(metrics::GRID))
-                    .child(picker(t, &chip_items(&view.choices, which, &current))),
-            )
+        .items_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::CONTROL_H_SM))
+        .px(px(metrics::GRID))
+        .rounded(px(metrics::RADIUS))
+        .cursor_pointer()
+        .when(open, |d| d.bg(t.fill))
+        .hover(|d| d.bg(t.fill))
+        .on_click(move |_, _, cx| {
+            let _ = toggle.update(cx, |this, cx| this.toggle_chip(which, cx));
         })
+        .debug_selector(move || name.to_string())
+        .child(value)
+        .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary));
+    div().relative().flex_none().child(button).when(open, |d| {
+        d.child(div().absolute().bottom_full().left_0().pb(px(metrics::GRID)).child(picker(
+            t,
+            &chip_items(&view.choices, which, &current),
+            which,
+            weak,
+        )))
+    })
 }
 
-/// A chip's picker: a popover of rows, the checkmark and highlight on the current value.
-fn picker(t: &Theme, items: &[PickItem]) -> Div {
-    popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).children(items.iter().flat_map(|m| {
-        let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
-        let fg = |c| row_fg(t, m.on, true, c);
-        let r = row(t, m.on, true)
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(ty::BODY.line))
-                    .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(m.label.clone()));
-        sep.into_iter().chain(std::iter::once(r.into_any_element()))
-    }))
+/// A chip's picker: a popover of rows, the checkmark and highlight on the current value. A click on a row chooses it.
+fn picker(t: &Theme, items: &[PickItem], which: Chip, weak: WeakEntity<ComposerView>) -> Div {
+    popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).children(items.iter().enumerate().flat_map(
+        move |(i, m)| {
+            let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+            let fg = |c| row_fg(t, m.on, true, c);
+            let (weak, label) = (weak.clone(), m.label.clone());
+            let r = row(t, m.on, true)
+                .id(("chip-choice", i))
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| this.choose(which, label.clone(), cx));
+                })
+                .debug_selector(move || format!("chip-choice-{i}"))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(ty::BODY.line))
+                        .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(m.label.clone()));
+            sep.into_iter().chain(std::iter::once(r.into_any_element()))
+        },
+    ))
 }
 
 /// The `/` menu: a popover over the whole composer block, so it sits above the queue rows. Commands are `/name`;

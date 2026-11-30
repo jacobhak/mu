@@ -75,7 +75,7 @@ pub(super) fn listing() -> Listing {
 }
 
 fn draw(t: &Theme, wide: bool, st: &State) -> AnyElement {
-    agents::view(&ctx(t), wide, &listing(), st)
+    agents::view(&ctx(t), wide, &listing(), st, None)
 }
 
 fn tile(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
@@ -100,5 +100,5 @@ fn terminate(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 fn empty(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    agents::view(&ctx(t), true, &Listing::default(), &State::default())
+    agents::view(&ctx(t), true, &Listing::default(), &State::default(), None)
 }

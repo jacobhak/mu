@@ -10,7 +10,7 @@ use super::{shortcut, small, text, text_field, ui};
 use crate::theme::{Theme, metrics, ty};
 use dock::{ApproveStep, ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Svg, div, px};
+use gpui::{AnyElement, App, Div, Svg, Window, div, px};
 use mu_base::events::{AskOption, PreviewKind};
 use mu_front::approve::ApproveState;
 use mu_front::ask::AskState;
@@ -18,20 +18,53 @@ use mu_front::dialogs::Dialogs;
 use mu_front::keymap::Keymap;
 use mu_front::review::{Focus, Review};
 use mu_front::select::{Mode, Row};
+use std::rc::Rc;
 
 /// The dock's top line: `k of n` for the queue, when several requests wait.
 type Queue = Option<(usize, usize)>;
 
+/// What a click in the dock stands for: the same as the key the control has (a row's number, Return, Esc).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Press {
+    /// A row of the request's list: the index among its rows (the options, then a free-text row, then a skip row).
+    Row(usize),
+    /// The primary button: Return.
+    Primary,
+    /// The leading button: Esc.
+    Cancel,
+    /// Another button, by its label (`Back`, `Open in Tile`).
+    Other(String),
+}
+
+/// What the dock calls when its controls are clicked. A dock drawn with none (a scene) is not clickable.
+pub type Click = Rc<dyn Fn(Press, &mut Window, &mut App)>;
+
+/// `el` as a control: the pointing hand over it, and a click is `press`.
+fn pressable(el: Div, id: (&'static str, usize), press: Press, click: Option<&Click>) -> AnyElement {
+    let Some(click) = click else { return el.into_any_element() };
+    let click = click.clone();
+    let el = el.id(id).cursor_pointer().on_click(move |_, window, cx| click(press.clone(), window, cx));
+    el.debug_selector(move || selector(id)).into_any_element()
+}
+
+/// The name a test finds a control of the dock by: `dock-row-2`, `dock-primary`, `dock-cancel`, `dock-button-0`.
+fn selector((kind, n): (&'static str, usize)) -> String {
+    match kind {
+        "dock-primary" | "dock-cancel" => kind.to_string(),
+        _ => format!("{kind}-{n}"),
+    }
+}
+
 /// The dock above the composer for the session's dialogs; `None` when none is shown.
-pub fn dock(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap) -> Option<AnyElement> {
+pub fn dock(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, click: Option<&Click>) -> Option<AnyElement> {
     let shown = d.shown.as_ref()?;
     let queue = dock::place(d);
     let body = match shown {
-        Dock::Ask(a) => ask(c, a, queue),
-        Dock::Approve(a) => approval(c, a, queue),
-        Dock::Review(r) => review(c, r, queue),
-        Dock::Secret(s) => secret(c, s, queue),
-        Dock::Connection(s) => connection(c, s),
+        Dock::Ask(a) => ask(c, a, queue, click),
+        Dock::Approve(a) => approval(c, a, queue, click),
+        Dock::Review(r) => review(c, r, queue, click),
+        Dock::Secret(s) => secret(c, s, queue, click),
+        Dock::Connection(s) => connection(c, s, click),
     };
     // A request's keys, under its body (gui-wireframes 3a); a connection's are its buttons.
     let keys = match shown {
@@ -55,7 +88,7 @@ pub fn hints(d: &Dialogs<Dock>, km: &Keymap) -> Vec<(String, String)> {
 
 /// The dock in a floating panel (wireframe 3d): the session's transcript above it, the request docked at its bottom.
 pub fn in_panel(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, transcript: impl IntoElement) -> Option<AnyElement> {
-    let dock = dock(c, d, km)?;
+    let dock = dock(c, d, km, None)?;
     Some(
         popover(c.t)
             .w(px(metrics::PALETTE_W))
@@ -95,30 +128,34 @@ fn button_of(t: &Theme, label: &str, primary: bool) -> Div {
 }
 
 /// The buttons, trailing: the leading ones, then the primary. In an unfocused tile the primary is drawn as a plain
-/// button, as macOS draws the default button of an inactive window.
-fn buttons(c: &ViewCtx, leading: &[&str], primary: Option<&str>) -> Div {
+/// button, as macOS draws the default button of an inactive window. The first leading button is Esc's, when it names
+/// a way out (`first_cancels`), as the key hints say.
+fn buttons(c: &ViewCtx, leading: &[&str], primary: Option<&str>, first_cancels: bool, click: Option<&Click>) -> Div {
     let t = c.t;
     div()
         .flex()
         .flex_none()
         .justify_end()
         .gap(px(metrics::STACK))
-        .children(leading.iter().map(|l| button_of(t, l, false)))
-        .children(primary.map(|p| button_of(t, p, c.focused)))
+        .children(leading.iter().enumerate().map(|(i, l)| {
+            let press = if i == 0 && first_cancels { Press::Cancel } else { Press::Other((*l).to_string()) };
+            pressable(button_of(t, l, false), ("dock-button", i), press, click)
+        }))
+        .children(primary.map(|p| pressable(button_of(t, p, c.focused), ("dock-primary", 0), Press::Primary, click)))
 }
 
 /// A dialog's buttons: Cancel, then the primary. With a third button (Back, Open in Tile), Cancel moves to the
 /// leading edge and the third sits beside the primary (the owner's decision).
-fn footer(c: &ViewCtx, leading: &[&str], primary: Option<&str>) -> Div {
+fn footer(c: &ViewCtx, leading: &[&str], primary: Option<&str>, click: Option<&Click>) -> Div {
     if leading.is_empty() {
-        return buttons(c, &["Cancel"], primary);
+        return buttons(c, &["Cancel"], primary, true, click);
     }
     div()
         .flex()
         .flex_none()
         .justify_between()
-        .child(button_of(c.t, "Cancel", false))
-        .child(buttons(c, leading, primary))
+        .child(pressable(button_of(c.t, "Cancel", false), ("dock-cancel", 0), Press::Cancel, click))
+        .child(buttons(c, leading, primary, false, click))
 }
 
 /// A pattern or a path reads as code (`git push *`, `~/code/mu`); prose ("until it ends") does not.
@@ -213,9 +250,9 @@ enum Kind {
     Confirm,
 }
 
-fn ask(c: &ViewCtx, a: &AskState, queue: Queue) -> Div {
+fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) -> Div {
     if a.on_review() {
-        return ask_review(c, a, queue);
+        return ask_review(c, a, queue, click);
     }
     let t = c.t;
     let q = a.question();
@@ -248,15 +285,18 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue) -> Div {
             checked: sel.checked.contains(&i),
             recommended: q.recommended == Some(i),
         };
-        rows = rows.child(option_row(c, kind, i, o, state));
+        rows = rows.child(pressable(option_row(c, kind, i, o, state), ("dock-row", i), Press::Row(i), click));
     }
+    let mut at = q.options.len();
     if let Some(label) = sel.free.as_deref() {
-        rows = rows.child(free_row(c, label, &sel.text.text(), cur == Some(Row::Free), sel.mode == Mode::Text));
+        let free = free_row(c, label, &sel.text.text(), cur == Some(Row::Free), sel.mode == Mode::Text);
+        rows = rows.child(pressable(free, ("dock-row", at), Press::Row(at), click));
+        at += 1;
     }
     if let Some(label) = sel.skip.as_deref() {
-        rows = rows.child(
-            row(t, cur == Some(Row::Skip), c.focused).py(px(metrics::GRID)).child(ui(t).child(label.to_string())),
-        );
+        let skip =
+            row(t, cur == Some(Row::Skip), c.focused).py(px(metrics::GRID)).child(ui(t).child(label.to_string()));
+        rows = rows.child(pressable(skip, ("dock-row", at), Press::Row(at), click));
     }
     // The highlighted option's preview sits beside the list (wireframe 3b).
     let preview = match cur {
@@ -274,6 +314,7 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue) -> Div {
         c,
         leading,
         Some("Next"),
+        click,
     ))
 }
 
@@ -307,7 +348,7 @@ fn option_row(c: &ViewCtx, kind: Kind, i: usize, o: &AskOption, state: OptionSta
     }
 }
 
-fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue) -> Div {
+fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) -> Div {
     let t = c.t;
     let sel = a.select();
     // The last item is the Submit row; the answers are the rows before it.
@@ -332,12 +373,12 @@ fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue) -> Div {
         .gap(px(metrics::STACK))
         .child(top_line(c, queue, text(t, ty::HEADLINE).child(sel.title.clone())))
         .child(list)
-        .child(footer(c, &["Back"], Some("Submit")))
+        .child(footer(c, &["Back"], Some("Submit"), click))
 }
 
 // ---------------------------------------------------------------- approvals
 
-fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue) -> Div {
+fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue, click: Option<&Click>) -> Div {
     let t = c.t;
     let sel = a.select();
     let step = dock::approve_step(a);
@@ -348,7 +389,7 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue) -> Div {
             .gap(px(metrics::STACK))
             .child(top_line(c, queue, text(t, ty::HEADLINE).child(sel.title.clone())))
             .child(text_field(t, &sel.text.text(), "pattern", c.focused, false))
-            .child(footer(c, &["Back"], Some("Next")));
+            .child(footer(c, &["Back"], Some("Next"), click));
     }
     let cur = sel.highlighted();
     let items = &sel.items;
@@ -371,12 +412,10 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue) -> Div {
             command = Some(card(t).p(px(metrics::PAD)).child(code_lines(t, parts.body)));
         }
     }
-    let choices = div().flex().flex_col().children(
-        items
-            .iter()
-            .enumerate()
-            .map(|(i, it)| choice_row(c, body, cur == Some(i), &it.label, &it.detail, &(i + 1).to_string())),
-    );
+    let choices = div().flex().flex_col().children(items.iter().enumerate().map(|(i, it)| {
+        let row = choice_row(c, body, cur == Some(i), &it.label, &it.detail, &(i + 1).to_string());
+        pressable(row, ("dock-row", i), Press::Row(i), click)
+    }));
     let note = sel.note.text();
     let note_on = sel.mode == Mode::Note;
     let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, note_on));
@@ -390,12 +429,12 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue) -> Div {
         .children(command)
         .child(choices)
         .children(note)
-        .child(footer(c, leading, primary))
+        .child(footer(c, leading, primary, click))
 }
 
 // ---------------------------------------------------------------- plans and reports
 
-fn review(c: &ViewCtx, r: &ReviewDock, queue: Queue) -> Div {
+fn review(c: &ViewCtx, r: &ReviewDock, queue: Queue, click: Option<&Click>) -> Div {
     let t = c.t;
     let rv: &Review = &r.review;
     let mut body = div().flex_1().min_h_0().flex().flex_col().gap(px(metrics::STACK)).child(top_line(
@@ -424,17 +463,18 @@ fn review(c: &ViewCtx, r: &ReviewDock, queue: Queue) -> Div {
     let actions = div().flex().flex_col().children(rv.actions.iter().enumerate().map(|(i, a)| {
         let selected = i == rv.sel;
         let fg = |normal| row_fg(t, selected, actions_focused, normal);
-        row(t, selected, actions_focused)
+        let action = row(t, selected, actions_focused)
             .py(px(metrics::GRID))
             .child(div().flex_1().min_w_0().truncate().when(a.off, |d| d.text_color(t.tertiary)).child(a.label.clone()))
-            .child(shortcut(t, &(i + 1).to_string()).text_color(fg(t.secondary)))
+            .child(shortcut(t, &(i + 1).to_string()).text_color(fg(t.secondary)));
+        pressable(action, ("dock-row", i), Press::Row(i), click)
     }));
     let primary = rv.actions.get(rv.sel).map(|a| a.label.as_str());
     let leading: &[&str] = if r.in_tile { &[] } else { &["Open in Tile"] };
     body.child(actions)
         .children(rv.editing.then(|| note_field(c, &rv.text, true)))
         .children(rv.slider().then(|| model_control(t, rv)))
-        .child(footer(c, leading, primary))
+        .child(footer(c, leading, primary, click))
 }
 
 /// The model the actions continue with, as a pop-up button: a fill control at control height with the name and a
@@ -458,7 +498,7 @@ fn model_control(t: &Theme, rv: &Review) -> Div {
 
 // ---------------------------------------------------------------- passphrase and connection
 
-fn secret(c: &ViewCtx, s: &SecretState, queue: Queue) -> Div {
+fn secret(c: &ViewCtx, s: &SecretState, queue: Queue, click: Option<&Click>) -> Div {
     let t = c.t;
     let mut body = div().flex().flex_col().gap(px(metrics::STACK)).child(top_line(
         c,
@@ -495,10 +535,10 @@ fn secret(c: &ViewCtx, s: &SecretState, queue: Queue) -> Div {
                 .child(small(t).child("Passphrase"))
                 .child(text_field(t, "", "", focused, false)),
         )
-        .child(buttons(c, &["Leave Locked"], Some("Unlock")))
+        .child(buttons(c, &["Leave Locked"], Some("Unlock"), true, click))
 }
 
-fn connection(c: &ViewCtx, s: &ConnState) -> Div {
+fn connection(c: &ViewCtx, s: &ConnState, click: Option<&Click>) -> Div {
     let t = c.t;
     let (i, color) = match s {
         ConnState::Attaching { .. } | ConnState::Starting { .. } => (Icon::Loader, t.accent),
@@ -523,5 +563,5 @@ fn connection(c: &ViewCtx, s: &ConnState) -> Div {
                 .child(lead)
                 .child(ui(t).flex_1().min_w_0().truncate().child(s.line())),
         )
-        .child(buttons(c, leading, primary))
+        .child(buttons(c, leading, primary, true, click))
 }
