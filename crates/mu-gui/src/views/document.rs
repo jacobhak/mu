@@ -6,7 +6,6 @@ use super::{ViewCtx, dim, markdown, meta, separator};
 use crate::theme::metrics;
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, Stateful, div, px};
-use mu_front::review::Review;
 use mu_front::text::markdown::Markdown;
 
 /// A document: its kind (the review's header, e.g. "Plan review"), its title and its markdown.
@@ -14,13 +13,6 @@ pub struct Doc {
     pub kind: String,
     pub title: String,
     pub body: Markdown,
-}
-
-impl Doc {
-    /// The document of a pending review, as the dock shows it.
-    pub fn of_review(r: &Review) -> Doc {
-        Doc { kind: r.header.clone(), title: r.title.clone(), body: Markdown::new(r.content()) }
-    }
 }
 
 pub fn view(c: &ViewCtx, scope: &Scope, doc: &Doc) -> AnyElement {

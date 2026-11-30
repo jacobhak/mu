@@ -21,6 +21,68 @@ pub struct Run {
 pub const CONTEXTS: [&str; 11] =
     ["app", "chat", "editor", "jobs", "jobs_input", "jobs_confirm", "reply", "review", "select", "window", "palette"];
 
+/// The `window` actions the app carries out: the shell's `window_action`, and the app's own (`app.rs`: quit,
+/// settings, closing the last tile). A test runs each through the shell.
+pub const WINDOW_ACTIONS: &[&str] = &[
+    "agent_palette",
+    "full_palette",
+    "next_request",
+    "new_tab",
+    "close_tab",
+    "next_tab",
+    "prev_tab",
+    "rename_tab",
+    "tab_1",
+    "tab_2",
+    "tab_3",
+    "tab_4",
+    "tab_5",
+    "tab_6",
+    "tab_7",
+    "tab_8",
+    "tab_9",
+    "split",
+    "split_right",
+    "split_down",
+    "close_tile",
+    "focus_next",
+    "focus_prev",
+    "focus_left",
+    "focus_down",
+    "focus_up",
+    "focus_right",
+    "swap_left",
+    "swap_down",
+    "swap_up",
+    "swap_right",
+    "taller",
+    "shorter",
+    "narrower",
+    "wider",
+    "zoom",
+    "toggle_left_bar",
+    "toggle_right_bar",
+    "open_view",
+    "pin_view",
+    "save_layout",
+    "switch_layout",
+    "settings",
+    "quit",
+];
+
+/// The `chat` actions a session carries out on top of the composer's own keys (`session.rs` `on_run`).
+pub const CHAT_ACTIONS: &[&str] =
+    &["abort", "cycle_thinking", "pop_queue", "toggle_thinking", "toggle_expanded", "reply", "edit_external"];
+
+/// Whether the app carries out the bind `ctx`.`name`: what a menu or the palette may offer.
+pub fn handled(ctx: &str, name: &str) -> bool {
+    match ctx {
+        "window" => WINDOW_ACTIONS.contains(&name),
+        "chat" => CHAT_ACTIONS.contains(&name),
+        _ => false,
+    }
+}
+
 /// A key as mu-front reads it, from what GPUI reports. `None` for a key mu has no name for.
 pub fn key_of(ks: &Keystroke) -> Option<Key> {
     let m = &ks.modifiers;

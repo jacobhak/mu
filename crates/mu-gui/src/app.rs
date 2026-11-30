@@ -117,6 +117,10 @@ pub(crate) fn on_window_actions(
     cx.on_action(move |run: &Run, cx: &mut App| match (run.ctx, run.name) {
         ("window", "quit" | "close_tile") => quit(cx),
         ("window", "settings") => settings(cx),
+        ("menu", name) => match menus::System::of(name) {
+            Some(op) => menus::run_system(op, cx),
+            None => cx.propagate(),
+        },
         _ => cx.propagate(),
     });
 }

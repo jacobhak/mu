@@ -53,11 +53,6 @@ pub fn hints(d: &Dialogs<Dock>, km: &Keymap) -> Vec<(String, String)> {
     d.shown.as_ref().map(|s| dock::hints(s, km)).unwrap_or_default()
 }
 
-/// The composer takes the keys when its tile has focus and no request is docked: it recedes while one waits.
-pub fn composer_has_keys(c: &ViewCtx, d: &Dialogs<Dock>) -> bool {
-    c.focused && d.shown.is_none()
-}
-
 /// The dock in a floating panel (wireframe 3d): the session's transcript above it, the request docked at its bottom.
 pub fn in_panel(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, transcript: impl IntoElement) -> Option<AnyElement> {
     let dock = dock(c, d, km)?;

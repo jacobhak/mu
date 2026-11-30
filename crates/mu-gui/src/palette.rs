@@ -39,7 +39,6 @@ pub enum Kind {
     Plans,
     Rewind,
     Copy,
-    Open,
     Views,
     SwitchLayout,
     SaveLayout,
@@ -446,7 +445,7 @@ fn action_label(name: &str) -> &'static str {
 /// The `window` actions, with their bindings as `keymap` resolves them (so `[keys]` overrides show).
 pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
     keymap::all()
-        .filter(|b| b.ctx == "window")
+        .filter(|b| b.ctx == "window" && crate::keys::handled(b.ctx, b.name))
         .map(|b| Item::Action {
             ctx: b.ctx,
             name: b.name,
@@ -456,10 +455,25 @@ pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
         .collect()
 }
 
+/// The built-in slash commands the app runs. The host lists every command of the TUI; one the app has no handler
+/// for is not offered (the full palette and the composer's `/` menu) until it has one (Phase 7). A command that is
+/// not a built-in (a skill, a user command) is the host's to expand, and is offered.
+pub const APP_COMMANDS: &[&str] =
+    &["login", "logout", "web", "mcp", "model", "modelset", "theme", "memory", "resume", "plans", "rewind", "copy"];
+
+/// The entries of the host's completion list that the app runs.
+pub fn offered(entries: Vec<Command>) -> Vec<Command> {
+    entries
+        .into_iter()
+        .filter(|e| mu_front::commands::find(&e.name).is_none() || APP_COMMANDS.contains(&e.name.as_str()))
+        .collect()
+}
+
 /// The slash commands the focused session offers (the composer's `/` menu's entries).
 pub fn commands(entries: &[Command]) -> Vec<Item> {
     entries
         .iter()
+        .filter(|e| mu_front::commands::find(&e.name).is_none() || APP_COMMANDS.contains(&e.name.as_str()))
         .map(|e| Item::Slash { command: e.name.clone(), description: e.desc.clone(), needs_arg: e.needs_arg })
         .collect()
 }
@@ -481,8 +495,11 @@ pub fn layouts(list: &[(String, String)]) -> Vec<Item> {
     list.iter().map(|(name, detail)| Item::Layout { name: name.clone(), detail: detail.clone() }).collect()
 }
 
+/// The views with nothing to show yet: the review's branch diff has no host call (Phase 7), so it is not offered.
+const NOT_BUILT: &[&str] = &["review"];
+
 pub fn views() -> Vec<Item> {
-    VIEWS.iter().map(|(name, _, _)| Item::View { name }).collect()
+    VIEWS.iter().filter(|(name, _, _)| !NOT_BUILT.contains(name)).map(|(name, _, _)| Item::View { name }).collect()
 }
 
 /// One session of `/resume`'s list, read the way the host sends it (its `SessionInfo`).
@@ -566,20 +583,6 @@ pub fn copy(replies: &[String], commands: &[String]) -> Vec<Item> {
         out.push(pick(Tag::Command, format!("Command: {}", truncate_text(&first(c), 60)), c));
     }
     out
-}
-
-/// `/open` with no path: the files the agent touched or mentioned, in the order the session has them.
-pub fn open(recent: &[String]) -> Vec<Item> {
-    recent
-        .iter()
-        .map(|p| Item::Pick {
-            kind: Kind::Open,
-            tag: Tag::Plain,
-            label: p.clone(),
-            detail: String::new(),
-            value: p.clone(),
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------- loaders
@@ -863,16 +866,21 @@ mod tests {
 
     #[test]
     fn slash_entries_become_commands_with_their_description() {
-        let entries = vec![Command {
-            name: "compact".into(),
-            desc: "Compact the context".into(),
+        let entry = |name: &str, desc: &str| Command {
+            name: name.into(),
+            desc: desc.into(),
             needs_arg: false,
             args: vec![],
             arg_descs: vec![],
             paths: false,
             sub: vec![],
-        }];
-        assert_eq!(commands(&entries), [slash("compact", "Compact the context")]);
+        };
+        let entries = vec![entry("copy", "Copy a reply"), entry("compact", "Compact the context")];
+        assert_eq!(
+            commands(&entries),
+            [slash("copy", "Copy a reply")],
+            "a built-in the app does not run is not listed"
+        );
     }
 
     #[test]
@@ -932,17 +940,13 @@ mod tests {
     }
 
     #[test]
-    fn open_lists_the_files_the_agent_touched_and_returns_the_path() {
-        let p = Palette::new(Mode::Narrow(Kind::Open), open(&["src/run/serve.rs".into()]), MAC);
-        assert_eq!(labels(&p), ["src/run/serve.rs"]);
-        let mut p = p;
-        assert_eq!(p.on_action("palette", "run"), Some(Outcome::Picked(Kind::Open, "src/run/serve.rs".into())));
-    }
-
-    #[test]
     fn the_views_picker_opens_the_view_it_names() {
         let mut p = Palette::new(Mode::Narrow(Kind::Views), views(), MAC);
-        assert_eq!(labels(&p), ["Session", "Agent list", "Jobs", "Review", "Plan", "Files"]);
+        assert_eq!(
+            labels(&p),
+            ["Session", "Agent list", "Jobs", "Plan", "Files"],
+            "the review has nothing to show yet"
+        );
         p.on_action("palette", "next");
         p.on_action("palette", "next");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::OpenView("jobs")));

@@ -1,9 +1,10 @@
-//! The menu bar (the owner's decision: the HIG set plus a Session menu, every action in a menu). macOS shows it
-//! as the real menu bar (`set_menus`); on Linux a menu button in the tab bar opens the same menus (Phase 4).
+//! The menu bar (the owner's decision: the HIG set plus a Session menu). macOS shows it as the real menu bar
+//! (`set_menus`); elsewhere there is no menu button until its menu is built (Phase 6).
 //!
 //! An item fires the keymap action of its `(context, name)` (`keys::Run`), so the key it shows is the keymap's
-//! own, with the user's `[keys]` overrides. The Edit items are the text engine's standard actions. An item whose
-//! action has no handler yet is drawn disabled: nothing is shown as working that does not.
+//! own, with the user's `[keys]` overrides. The Edit items are the text engine's standard actions, and the
+//! application and window items are the system's (`System`). An item that nothing handles is not in a menu: the
+//! test below holds every one to a handler.
 
 use crate::keys::Run;
 use gpui::{Action, App, Menu as NativeMenu, MenuItem as NativeItem, OsAction};
@@ -15,8 +16,8 @@ pub enum Target {
     Key(&'static str, &'static str),
     /// A standard text action, routed to the focused text.
     Text(Text),
-    /// Nothing handles it yet.
-    None,
+    /// An operation of the system's, carried out by the app (`run_system`).
+    System(System),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +28,56 @@ pub enum Text {
     Copy,
     Paste,
     SelectAll,
+}
+
+/// What the application and window menus ask of the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum System {
+    Hide,
+    HideOthers,
+    ShowAll,
+    Minimize,
+    Zoom,
+    FullScreen,
+}
+
+impl System {
+    /// The name its `Run` carries, in the `menu` context.
+    const fn name(self) -> &'static str {
+        match self {
+            System::Hide => "hide",
+            System::HideOthers => "hide_others",
+            System::ShowAll => "show_all",
+            System::Minimize => "minimize",
+            System::Zoom => "zoom_window",
+            System::FullScreen => "full_screen",
+        }
+    }
+
+    /// The operation a `menu` action names.
+    pub fn of(name: &str) -> Option<System> {
+        [System::Hide, System::HideOthers, System::ShowAll, System::Minimize, System::Zoom, System::FullScreen]
+            .into_iter()
+            .find(|s| s.name() == name)
+    }
+}
+
+/// Carries out a system operation: the app's windows and the application itself.
+pub fn run_system(op: System, cx: &mut App) {
+    match op {
+        System::Hide => cx.hide(),
+        System::HideOthers => cx.hide_other_apps(),
+        System::ShowAll => cx.unhide_other_apps(),
+        System::Minimize | System::Zoom | System::FullScreen => {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| match op {
+                    System::Minimize => window.minimize_window(),
+                    System::Zoom => window.zoom_window(),
+                    _ => window.toggle_fullscreen(),
+                });
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,26 +107,21 @@ pub struct Menu {
     pub items: &'static [Item],
 }
 
-const N: Target = Target::None;
-
 pub const MENUS: &[Menu] = &[
     Menu {
         title: "mu",
         items: &[
-            i("About mu", N),
-            s("Settings…", k("window", "settings")),
-            s("Hide mu", N),
-            i("Hide Others", N),
-            i("Show All", N),
+            i("Settings…", k("window", "settings")),
+            s("Hide mu", Target::System(System::Hide)),
+            i("Hide Others", Target::System(System::HideOthers)),
+            i("Show All", Target::System(System::ShowAll)),
             s("Quit mu", k("window", "quit")),
         ],
     },
     Menu {
         title: "File",
         items: &[
-            i("New Session", N),
             i("New Tab", k("window", "new_tab")),
-            s("Upload Files…", N),
             s("Close Tile", k("window", "close_tile")),
             i("Close Tab", k("window", "close_tab")),
         ],
@@ -89,7 +135,6 @@ pub const MENUS: &[Menu] = &[
             i("Copy", Target::Text(Text::Copy)),
             i("Paste", Target::Text(Text::Paste)),
             i("Select All", Target::Text(Text::SelectAll)),
-            s("Find…", N),
         ],
     },
     Menu {
@@ -104,7 +149,7 @@ pub const MENUS: &[Menu] = &[
             i("Zoom Tile", k("window", "zoom")),
             s("Show Thinking", k("chat", "toggle_thinking")),
             i("Expand Tool Output", k("chat", "toggle_expanded")),
-            s("Enter Full Screen", N),
+            s("Enter Full Screen", Target::System(System::FullScreen)),
         ],
     },
     Menu {
@@ -112,23 +157,15 @@ pub const MENUS: &[Menu] = &[
         items: &[
             i("Stop Turn", k("chat", "abort")),
             i("Quote from Transcript", k("chat", "reply")),
-            s("Model…", k("chat", "model_picker")),
-            i("Thinking Level…", k("chat", "cycle_thinking")),
-            i("Permission Mode…", N),
-            s("Compact", N),
-            i("Fork", N),
-            i("Rewind…", N),
-            i("Rename…", N),
+            s("Cycle Thinking Level", k("chat", "cycle_thinking")),
             s("Jump to Next Request", k("window", "next_request")),
-            s("Detach and Close Tile", N),
-            i("Stop Agent…", N),
         ],
     },
     Menu {
         title: "Window",
         items: &[
-            i("Minimize", N),
-            i("Zoom", N),
+            i("Minimize", Target::System(System::Minimize)),
+            i("Zoom", Target::System(System::Zoom)),
             s("Split", k("window", "split")),
             i("Split Right", k("window", "split_right")),
             i("Split Down", k("window", "split_down")),
@@ -141,7 +178,6 @@ pub const MENUS: &[Menu] = &[
             i("Switch Layout…", k("window", "switch_layout")),
         ],
     },
-    Menu { title: "Help", items: &[i("mu Help", N), i("Keyboard Shortcuts", N)] },
 ];
 
 /// Sets the macOS menu bar from `MENUS`. Call after `keys::install`: the menu shows the first binding of each
@@ -156,17 +192,11 @@ fn native_item(item: &Item) -> Vec<NativeItem> {
         out.push(NativeItem::Separator);
     }
     let (action, os_action) = action_of(item.target);
-    out.push(NativeItem::Action {
-        name: item.label.into(),
-        action,
-        os_action,
-        checked: false,
-        disabled: matches!(item.target, Target::None),
-    });
+    out.push(NativeItem::Action { name: item.label.into(), action, os_action, checked: false, disabled: false });
     out
 }
 
-/// What an item runs. A disabled item still needs an action to carry: one no binding or handler has.
+/// What an item runs.
 fn action_of(target: Target) -> (Box<dyn Action>, Option<OsAction>) {
     match target {
         Target::Key(ctx, name) => (Box::new(Run { ctx, name }), None),
@@ -178,13 +208,14 @@ fn action_of(target: Target) -> (Box<dyn Action>, Option<OsAction>) {
             Text::Paste => (Box::new(input::Paste), Some(OsAction::Paste)),
             Text::SelectAll => (Box::new(input::SelectAll), Some(OsAction::SelectAll)),
         },
-        Target::None => (Box::new(Run { ctx: "menu", name: "none" }), None),
+        Target::System(op) => (Box::new(Run { ctx: "menu", name: op.name() }), None),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys;
     use mu_front::keymap;
 
     #[test]
@@ -194,6 +225,22 @@ mod tests {
             for item in m.items {
                 if let Target::Key(ctx, name) = item.target {
                     assert!(binds.contains(&(ctx, name)), "{} runs {ctx}/{name}, which the keymap lacks", item.label);
+                }
+            }
+        }
+    }
+
+    /// No item is a stub: each one's action has a handler (`keys::handled`), and a system item's is `run_system`.
+    #[test]
+    fn every_menu_item_has_a_handler() {
+        for m in MENUS {
+            for item in m.items {
+                match item.target {
+                    Target::Key(ctx, name) => {
+                        assert!(keys::handled(ctx, name), "{} / {}: {ctx}.{name} has no handler", m.title, item.label)
+                    }
+                    Target::System(op) => assert_eq!(System::of(op.name()), Some(op)),
+                    Target::Text(_) => {}
                 }
             }
         }

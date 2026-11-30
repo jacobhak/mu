@@ -123,10 +123,6 @@ impl TileView {
         }
     }
 
-    pub fn kind(&self) -> &ViewKind {
-        &self.kind
-    }
-
     /// The rows the agent list shows now (the shell's, after a poll or a change of an agent).
     pub fn set_listing(&mut self, listing: Listing, cx: &mut Context<Self>) {
         if self.listing != listing {

@@ -7,7 +7,7 @@ use crate::views::ViewCtx;
 use crate::views::floating;
 use crate::views::setup::login;
 use crate::views::setup::{
-    Common, Control, FormRow, Group, List, Panel, Row, custom, mcp, memory, models, offers, signin, state, themes, web,
+    Control, FormRow, Group, Panel, Row, custom, mcp, memory, models, offers, signin, state, themes, web,
 };
 use gpui::prelude::*;
 use gpui::{AnyElement, App, div};
@@ -144,16 +144,6 @@ fn unscrimmed(t: &Theme, p: Panel) -> AnyElement {
 
 fn row(label: &str, detail: &str, check: bool) -> Row {
     login::row(label, detail, check)
-}
-
-fn list(title: &str, rows: Vec<Row>, selected: usize, hints: Vec<(&'static str, &'static str)>) -> Panel {
-    Panel::List(List {
-        common: Common { title: title.into(), ..Common::default() },
-        rows,
-        selected,
-        blocks: Vec::new(),
-        hints,
-    })
 }
 
 fn custom_form() -> Panel {

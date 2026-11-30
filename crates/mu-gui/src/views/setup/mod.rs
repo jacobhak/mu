@@ -161,10 +161,6 @@ impl Form {
             + self.buttons.leading.len()
             + self.buttons.primary.iter().count()
     }
-
-    pub fn rows(&self) -> usize {
-        self.groups.iter().map(|g| g.rows.len()).sum()
-    }
 }
 
 /// A commit of the memory files: its stat, the diff and the buttons.
@@ -442,11 +438,6 @@ pub fn value(t: &Theme, v: &str, chevron: bool) -> Div {
         .gap(px(metrics::GRID))
         .child(ui(t).text_color(t.secondary).child(v.to_string()))
         .when(chevron, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, t.tertiary)))
-}
-
-/// A form row whose control is a pop-up button showing `v`.
-pub fn popup(t: &Theme, label: &'static str, v: &str) -> Div {
-    form_row(t, label, popup_button(t, v))
 }
 
 /// A status line: an icon in `color`, then one line of interface text.

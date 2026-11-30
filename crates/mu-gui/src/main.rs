@@ -1,6 +1,10 @@
 //! mu's desktop app: one window, and the tiles in it (docs/design/gui.md). The views draw mu-front's state; the
 //! session tile (`session.rs`) is the one the first window opens, attached to an agent the app starts.
-#![allow(dead_code)] // the helpers of Phase 4 and later (palettes, tiles, settings, the floating panel) are not drawn yet
+
+// Views the scenes draw (`--features shots`) before the app wires them are the one kind of dead code left: the
+// shots build has no dead code, the app build allows what only scenes reach. Phases 6 and 7 of
+// docs/design/gui-remediation-plan.md wire them, and Phase 8 deletes this line.
+#![cfg_attr(not(feature = "shots"), allow(dead_code))]
 
 mod app;
 mod assets;

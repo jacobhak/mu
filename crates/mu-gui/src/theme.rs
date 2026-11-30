@@ -238,7 +238,8 @@ pub struct Theme {
     // Fills, laid over whatever surface is below.
     /// `systemFill`: a box on a surface (cards, the dock, the composer, chips, code boxes).
     pub fill: Hsla,
-    /// `quaternarySystemFill`: hover.
+    /// `quaternarySystemFill`: hover. Nothing hovers until Phase 6 wires the controls.
+    #[allow(dead_code)]
     pub fill_faint: Hsla,
 
     // Selection and focus.
@@ -254,7 +255,8 @@ pub struct Theme {
     /// hue at a fixed saturation and lightness per appearance (read on macOS 27: 100 %/85 % light, 38 %/40 % dark).
     pub text_selection: Hsla,
     /// `unemphasizedSelectedTextBackgroundColor`: marks, and a selection without focus (the same ink step as
-    /// `selection_unfocused`, read on macOS 27).
+    /// `selection_unfocused`, read on macOS 27). Phase 6's pointer selection uses it.
+    #[allow(dead_code)]
     pub text_selection_unfocused: Hsla,
 
     // Hue carries state and interaction only.

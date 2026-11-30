@@ -6,6 +6,7 @@
 use super::*;
 use crate::bridge::SessionOut;
 use crate::keys::Run;
+use crate::notify::Badge;
 use crate::palette::{Item, Kind, Mode};
 use crate::session::SessionEvent;
 use gpui::{Entity, TestAppContext, VisualTestContext};
@@ -410,4 +411,22 @@ fn a_setup_flow_starts_on_an_idle_session_of_the_host() {
     assert_eq!(pick_on_host(&[(a, false)], None, "h"), Ok(a));
     assert_eq!(pick_on_host(&[], None, "far"), Err("Open a session on far first.".into()));
     assert!(pick_on_host(&[(a, true)], Some(a), "h").unwrap_err().contains("busy"));
+}
+
+/// Every window action the app offers (the keymap's, the palette's, the menus') has an arm in the shell, or is the
+/// app's own (Quit and Settings, `app.rs`).
+#[gpui::test]
+fn every_window_action_is_carried_out(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    session_tab(&shell, vcx);
+    for name in crate::keys::WINDOW_ACTIONS.iter().filter(|n| !matches!(**n, "quit" | "settings")) {
+        let done = shell.update_in(vcx, |s, window, cx| s.window_action(name, window, cx));
+        assert!(done, "window.{name} is offered but the shell has no arm for it");
+    }
+    let bad = shell.update_in(vcx, |s, window, cx| s.window_action("no_such_action", window, cx));
+    assert!(!bad);
+    for b in mu_front::keymap::all().filter(|b| b.ctx == "window") {
+        assert!(crate::keys::handled(b.ctx, b.name), "window.{} is bound in the keymap but not handled", b.name);
+    }
 }

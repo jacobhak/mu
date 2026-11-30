@@ -135,21 +135,6 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
     dock_frame(t, c.focused).child(head).child(footer).into_any_element()
 }
 
-/// The floating panel's keys, as the key layer names them: `o` puts the session in the focused tile, Esc closes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    OpenInTile,
-    Dismiss,
-}
-
-pub fn on_action(name: &str) -> Option<Outcome> {
-    match name {
-        "open_in_tile" => Some(Outcome::OpenInTile),
-        "close" => Some(Outcome::Dismiss),
-        _ => None,
-    }
-}
-
 /// A session with a request waiting on the user, and when that request came.
 #[derive(Clone, Copy, Debug)]
 pub struct WaitingRef<T> {
@@ -184,12 +169,5 @@ mod tests {
         let now = Instant::now();
         let waiting = [WaitingRef { session: 'a', since: now }, WaitingRef { session: 'b', since: now }];
         assert_eq!(oldest_waiting(&waiting), Some(0));
-    }
-
-    #[test]
-    fn o_opens_in_tile_and_esc_closes() {
-        assert_eq!(on_action("open_in_tile"), Some(Outcome::OpenInTile));
-        assert_eq!(on_action("close"), Some(Outcome::Dismiss));
-        assert_eq!(on_action("copy"), None);
     }
 }

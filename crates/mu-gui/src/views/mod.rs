@@ -439,7 +439,9 @@ pub fn popup_button(t: &Theme, value: &str) -> Div {
         .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.secondary))
 }
 
-/// One item of a menu. `checked` draws the checkmark column's mark; `separator` draws a hairline above it.
+/// One item of a menu. `checked` draws the checkmark column's mark; `separator` draws a hairline above it. The
+/// tile's `⋯` menu draws with it (Phase 6).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuItem {
     pub label: &'static str,
@@ -453,6 +455,7 @@ pub struct MenuItem {
     pub submenu: bool,
 }
 
+#[allow(dead_code)]
 impl MenuItem {
     pub const fn new(label: &'static str, key: &'static str) -> Self {
         Self { label, key, checked: false, selected: false, separator: false, disabled: false, submenu: false }
@@ -471,6 +474,7 @@ pub fn popover(t: &Theme) -> Div {
 }
 
 /// A menu, as the `/` menu's popover: a checkmark column, the label, the shortcut trailing. The caller positions it.
+#[allow(dead_code)]
 pub fn menu(t: &Theme, items: &[MenuItem]) -> Div {
     popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).children(items.iter().flat_map(|m| {
         let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());

@@ -33,8 +33,6 @@ pub enum Out {
     Copy(String),
     /// Fold or unfold the block.
     Fold(BlockId),
-    /// Something the app does not do yet.
-    NotYet(&'static str),
 }
 
 impl Cursor {
@@ -142,8 +140,6 @@ impl Cursor {
                 Some(i) => Out::Fold(v.entries()[i].id),
                 None => Out::Nothing,
             };
-        } else if km.hit(&k::REPLY_OPEN_IN_TILE, key) {
-            return Out::NotYet("opening a block in a tile is not in the app yet");
         }
         Out::Nothing
     }
@@ -271,6 +267,6 @@ mod tests {
         let v = view(&[]);
         let mut c = Cursor::default();
         assert_eq!(press(&mut c, &v, 'Y'), Out::Nothing);
-        assert!(matches!(press(&mut c, &v, 'o'), Out::NotYet(_)), "opening in a tile is Phase 4");
+        assert_eq!(press(&mut c, &v, 'o'), Out::Nothing, "opening a block in a tile does nothing until it is built");
     }
 }

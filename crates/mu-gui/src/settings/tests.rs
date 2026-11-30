@@ -3,23 +3,21 @@ use super::model::{Row, open_row};
 use crate::setup::Start;
 use std::cell::RefCell;
 
-const ROWS: [(Row, Option<Start>); 16] = [
-    (Row::ChatGpt, Some(Start::ChatGpt)),
-    (Row::ApiKey, Some(Start::Login)),
-    (Row::Custom, Some(Start::Login)),
-    (Row::AddCustom, Some(Start::Login)),
-    (Row::LogIn, Some(Start::Login)),
-    (Row::LogOut, Some(Start::Logout)),
-    (Row::Role, Some(Start::Models)),
-    (Row::Sets, Some(Start::ModelSets)),
-    (Row::ImportOmp, None),
-    (Row::WebBackend, Some(Start::Web)),
-    (Row::McpServer, Some(Start::Mcp)),
-    (Row::McpAdd, Some(Start::McpAdd)),
-    (Row::McpImport, Some(Start::McpImport)),
-    (Row::McpTrust, None),
-    (Row::MemoryFile, Some(Start::Memory)),
-    (Row::MemoryHistory, Some(Start::Memory)),
+const ROWS: [(Row, Start); 14] = [
+    (Row::ChatGpt, Start::ChatGpt),
+    (Row::ApiKey, Start::Login),
+    (Row::Custom, Start::Login),
+    (Row::AddCustom, Start::Login),
+    (Row::LogIn, Start::Login),
+    (Row::LogOut, Start::Logout),
+    (Row::Role, Start::Models),
+    (Row::Sets, Start::ModelSets),
+    (Row::WebBackend, Start::Web),
+    (Row::McpServer, Start::Mcp),
+    (Row::McpAdd, Start::McpAdd),
+    (Row::McpImport, Start::McpImport),
+    (Row::MemoryFile, Start::Memory),
+    (Row::MemoryHistory, Start::Memory),
 ];
 
 #[test]
@@ -35,15 +33,8 @@ fn each_row_opens_its_flow_on_the_selected_host() {
             Some("far"),
             row,
         );
-        match start {
-            Some(s) => {
-                assert_eq!(r, Ok(()), "{row:?}");
-                assert_eq!(*calls.borrow(), vec![("far".to_string(), s)], "{row:?}");
-            }
-            None => {
-                assert!(r.is_err() && calls.borrow().is_empty(), "{row:?} has no flow to start");
-            }
-        }
+        assert_eq!(r, Ok(()), "{row:?}");
+        assert_eq!(*calls.borrow(), vec![("far".to_string(), start)], "{row:?}");
     }
 }
 

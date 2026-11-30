@@ -6,7 +6,7 @@ use crate::bridge::Session;
 use crate::keys::Run;
 use crate::launch::{self, AgentRow, Started};
 use crate::layouts::{self, LayoutNode, Layouts};
-use crate::notify::{self, Badge, Event, Notifier, Seen};
+use crate::notify::{self, Event, Notifier, Seen};
 use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
 use crate::session::{SessionEvent, SessionView};
 use crate::setup::{self, Act, Setup};
@@ -15,7 +15,6 @@ use crate::tile_views::{TileEvent, TileView};
 use crate::tiling::{Axis, Bar, BarMode, Dir, Focus, Node, Rect, Side, Tab, TileId};
 use crate::views::agents::{Listing, Outcome as AgentOutcome};
 use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
-use crate::views::session::ellipsis;
 use crate::views::{Icon, ViewCtx, dim, icon, segmented, separator, small, text_field, ui};
 use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::prelude::*;
@@ -945,7 +944,8 @@ impl Shell {
     }
 
     /// The mark a session's row or tab shows: `Waiting` while a request waits on the user, else `Unread`.
-    pub fn badge(&self, key: SessionKey, cx: &App) -> Badge {
+    #[cfg(test)]
+    pub fn badge(&self, key: SessionKey, cx: &App) -> notify::Badge {
         let needs = self.sessions.get(&key).is_some_and(|v| v.read(cx).needs_you());
         notify::badge(needs, self.unread.contains(&key))
     }
@@ -1004,11 +1004,6 @@ impl Shell {
     /// The session sources `[sessions] sources` names: each poll reads their rows. Call it before `start_polling`.
     pub fn set_sources(&mut self, sources: Vec<Vec<String>>) {
         self.sources = sources;
-    }
-
-    /// The observers of the listed agents: their facts are the list's, and their notifications are the notifier's.
-    pub fn watch(&self) -> Entity<Watch> {
-        self.watch.clone()
     }
 
     /// Shows the agent list in the active tab's left bar, beside its session (the first window's layout).
@@ -1347,10 +1342,11 @@ impl Shell {
             .unwrap_or_else(|| "New tab".into())
     }
 
-    /// The window's actions. Keys the focused session takes itself never reach here.
-    fn window_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// The window's actions. Keys the focused session takes itself never reach here. False when `name` is not an
+    /// action of the shell's (Quit and Settings are the app's, `app.rs`).
+    fn window_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.tabs.is_empty() {
-            return;
+            return false;
         }
         self.note = None;
         match name {
@@ -1397,13 +1393,13 @@ impl Shell {
             "agent_palette" => self.agent_palette(window, cx),
             "full_palette" => self.full_palette(window, cx),
             "next_request" => self.next_request(window, cx),
-            n => {
-                if let Some(i) = n.strip_prefix("tab_").and_then(|i| i.parse::<usize>().ok()) {
-                    self.go_tab(i.saturating_sub(1));
-                }
-            }
+            n => match n.strip_prefix("tab_").and_then(|i| i.parse::<usize>().ok()) {
+                Some(i) => self.go_tab(i.saturating_sub(1)),
+                None => return false,
+            },
         }
         self.after_change(window, cx);
+        true
     }
 
     /// The hosts the open sessions are on, once each, with a session's working directory: the Settings window's
@@ -1704,9 +1700,6 @@ impl Shell {
         self.after_change(window, cx);
     }
 
-    // integrator: the menu button's menus (the menu bar's popovers, Phase 4 step 3).
-    fn open_menu(&mut self) {}
-
     fn toggle_bar(&mut self, side: Side) {
         let default = match side {
             Side::Left => ViewKind::Agents,
@@ -1797,8 +1790,7 @@ impl Shell {
             .gap(px(metrics::GRID))
             .h(px(metrics::ROW_H))
             .px(px(metrics::PAD))
-            .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(label))
-            .child(ellipsis(t));
+            .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(label));
         let body = div()
             .flex_1()
             .flex()
@@ -2001,28 +1993,7 @@ impl Shell {
                 )
                 .child(icon(Icon::Plus, ty::BODY, t.tertiary)),
         );
-        // On macOS the menus are the platform's; elsewhere a menu button opens the same menus.
-        if cfg!(not(target_os = "macos")) {
-            bar = bar.child(div().flex_1()).child(
-                div()
-                    .id("menu-button")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(metrics::CONTROL_H))
-                    .rounded(px(metrics::RADIUS))
-                    .hover(|d| d.bg(t.fill_faint))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.open_menu();
-                            cx.notify();
-                        }),
-                    )
-                    .child(icon(Icon::Menu, ty::BODY, t.secondary)),
-            );
-        }
+        // On macOS the menus are the platform's. Elsewhere there is no menu button until its menu is built (Phase 6).
         bar.into_any_element()
     }
 
@@ -2244,7 +2215,9 @@ impl Render for Shell {
                 let app_owned =
                     matches!(run.name, "quit" | "settings") || (run.name == "close_tile" && this.closes_window());
                 if run.ctx == "window" && !app_owned {
-                    this.window_action(run.name, window, cx);
+                    if !this.window_action(run.name, window, cx) {
+                        cx.propagate();
+                    }
                 } else {
                     cx.propagate();
                 }

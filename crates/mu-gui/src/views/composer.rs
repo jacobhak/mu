@@ -7,7 +7,7 @@
 pub mod input;
 
 use self::input::{Input, TextField};
-use super::{Icon, ViewCtx, button, icon, popover, prose, row, row_fg, separator, shortcut, small, ui};
+use super::{Icon, ViewCtx, icon, popover, prose, row, row_fg, separator, shortcut, small, ui};
 use crate::keys;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
@@ -16,10 +16,14 @@ use gpui::{
     px,
 };
 use gpui_component::input::InputEvent;
-use mu_base::events::{Command, QueueState};
+#[cfg(test)]
+use mu_base::events::Command;
+use mu_base::events::QueueState;
 use mu_base::message::{Image, UserInput};
 use mu_front::agent_view::AgentView;
-use mu_front::composer::route::{self, Delivery, Route, RouteCx};
+#[cfg(test)]
+use mu_front::composer::route::Delivery;
+use mu_front::composer::route::{self, Route, RouteCx};
 use mu_front::composer::{Action, Composer, Menu, ghost_after};
 use mu_front::host::complete::Entry;
 use mu_front::keymap::Keymap;
@@ -70,6 +74,7 @@ pub enum ComposerEvent {
 }
 
 /// The command a submitted route sends. `None` for the routes the app runs itself (commands, the wizard, no model).
+#[cfg(test)]
 pub fn command_for(route: &Route) -> Option<Command> {
     match route {
         Route::Send { input, delivery: Delivery::Prompt, .. } => Some(Command::Prompt(input.clone())),
@@ -202,10 +207,6 @@ impl ComposerView {
         self.input.focused(window, cx)
     }
 
-    pub fn grown(&self) -> bool {
-        self.grown
-    }
-
     /// Ctrl+G: the composer fills its tile, or goes back to its own height.
     pub fn toggle_grow(&mut self, cx: &mut Context<Self>) {
         self.grown = !self.grown;
@@ -224,7 +225,9 @@ impl ComposerView {
         cx.notify();
     }
 
-    /// The prediction after the cursor, from the host. It is shown and taken as the composer's own.
+    /// The prediction after the cursor, from the host. It is shown and taken as the composer's own. Nothing asks the
+    /// host for one yet (Phase 7).
+    #[allow(dead_code)]
     pub fn set_ghost(&mut self, ghost: Option<String>, cx: &mut Context<Self>) {
         self.composer.ghost = ghost;
         cx.notify();
@@ -269,11 +272,6 @@ impl ComposerView {
     /// The field's text, as the engine holds it.
     pub fn text(&self, cx: &App) -> String {
         self.input.text(cx)
-    }
-
-    /// The theme the field's colours come from, after a palette change.
-    pub fn set_theme(&mut self, t: &Theme, cx: &mut App) {
-        input::sync_theme(t, cx);
     }
 
     /// A paste: long text becomes a paste token, a paste of image paths attaches the images.
@@ -657,7 +655,6 @@ fn editing_row(t: &Theme, app: &'static str) -> Div {
         .min_h(px(metrics::CONTROL_H))
         .child(icon(Icon::Loader, ty::BODY, t.accent))
         .child(ui(t).flex_1().min_w_0().truncate().text_color(t.secondary).child(format!("Editing in {app}…")))
-        .child(button(t, "Cancel", false))
 }
 
 /// The session bar in small text: the turn timer, then the model, thinking and mode chips and the branch with its
@@ -691,7 +688,7 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
                 .child(div().min_w_0().truncate().child(f.branch)),
         );
     let size_label = window_label(f.size);
-    let mut bar = small(t)
+    let bar = small(t)
         .flex()
         .items_center()
         .gap(px(metrics::STACK))
@@ -708,33 +705,20 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
             }
         }))
         .when(!f.cost.is_empty(), |d| d.child(div().flex_none().whitespace_nowrap().child(f.cost)));
-    if agent.running {
-        bar = bar.child(stop_button(t));
-    }
+    // The stop control is not drawn until it has a click (Phase 6); Esc stops the turn.
     bar
 }
 
-/// A session bar chip, as a macOS pop-up button: its value and a chevron on `fill`. Its picker opens above it while
-/// the composer says it is open, marking `current` (the model's id: `/switch` lists ids, the chip shows the name).
+/// A session bar chip. Until its picker is wired (Phase 6) it is a fact, drawn as plain text: a pop-up button's fill
+/// and chevron would promise a click that does nothing. Its picker opens above it while the composer says it is open,
+/// marking `current` (the model's id: `/switch` lists ids, the chip shows the name).
 fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: String) -> Div {
     let t = c.t;
     let open = view.chip == Some(which);
     div()
         .relative()
         .flex_none()
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(metrics::GRID))
-                .h(px(metrics::CONTROL_H_SM))
-                .px(px(metrics::GRID))
-                .rounded(px(metrics::RADIUS))
-                .bg(t.fill)
-                .child(value)
-                .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary)),
-        )
+        .child(div().flex().flex_none().items_center().h(px(metrics::CONTROL_H_SM)).child(value))
         .when(open, |d| {
             d.child(
                 div()
@@ -762,20 +746,6 @@ fn picker(t: &Theme, items: &[PickItem]) -> Div {
             .child(div().flex_1().min_w_0().truncate().child(m.label.clone()));
         sep.into_iter().chain(std::iter::once(r.into_any_element()))
     }))
-}
-
-/// The stop control while a turn runs: a control-height hit area around a small filled square.
-fn stop_button(t: &Theme) -> Div {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(metrics::CONTROL_H_SM))
-        .h(px(metrics::CONTROL_H_SM))
-        .rounded(px(metrics::RADIUS))
-        .hover(|d| d.bg(t.fill_faint))
-        .child(div().w(px(ty::SUBHEADLINE.size)).h(px(ty::SUBHEADLINE.size)).bg(t.label))
 }
 
 /// The `/` menu: a popover over the whole composer block, so it sits above the queue rows. Commands are `/name`;

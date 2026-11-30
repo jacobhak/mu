@@ -365,3 +365,43 @@ fn a_program_the_window_runs_shows_its_line_and_its_exit_returns_the_text(cx: &m
         assert_eq!(v.composer.read(cx).text(cx), "edited text", "its text is the composer's");
     });
 }
+
+/// No offered slash command is a stub: every built-in the app lists runs, and none ends in a "not available" notice.
+#[gpui::test]
+fn every_offered_slash_command_has_a_handler(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    for name in palette::APP_COMMANDS {
+        let before = view.read_with(vcx, |v, _| notices(v).len());
+        view.update_in(vcx, |v, _, cx| v.slash(name, cx));
+        vcx.run_until_parked();
+        let said = view.read_with(vcx, |v, _| notices(v).split_off(before));
+        assert!(
+            !said.iter().any(|t| t.contains("not available") || t.contains("does not take")),
+            "/{name} is offered but not handled: {said:?}"
+        );
+    }
+}
+
+/// A built-in the app does not run says so when typed, and is not offered; a skill or user command is expanded by
+/// the host, so it is offered.
+#[gpui::test]
+fn commands_the_app_does_not_run_are_not_offered(cx: &mut TestAppContext) {
+    let entry = |name: &str| mu_front::host::complete::Entry {
+        name: name.into(),
+        desc: String::new(),
+        needs_arg: false,
+        args: Vec::new(),
+        arg_descs: Vec::new(),
+        paths: false,
+        sub: Vec::new(),
+    };
+    let names = |v: Vec<mu_front::host::complete::Entry>| v.into_iter().map(|e| e.name).collect::<Vec<_>>();
+    assert_eq!(
+        names(palette::offered(vec![entry("login"), entry("compact"), entry("skill:deploy"), entry("fork")])),
+        ["login", "skill:deploy"]
+    );
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, _, cx| v.slash("compact", cx));
+    let said = view.read_with(vcx, |v, _| notices(v));
+    assert!(said.iter().any(|t| t == "/compact is not available in the desktop app"), "{said:?}");
+}

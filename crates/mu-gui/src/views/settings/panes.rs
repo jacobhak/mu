@@ -234,11 +234,7 @@ fn models(t: &Theme, m: &Model, ask: &Ask) -> Div {
     let sets = loaded(t, &m.facts.sets, |s| {
         let active =
             s.sets.iter().find(|r| r.active).map_or("none active".to_string(), |r| format!("{} · active", r.name));
-        let mut rows = vec![open(t, ask, Row::Sets, "Sets", &active)];
-        if s.import_offer {
-            rows.push(row_of(t, "Import from omp", action(t, ask, Row::ImportOmp, "Import", false)));
-        }
-        group(t, rows)
+        group(t, vec![open(t, ask, Row::Sets, "Sets", &active)])
     });
     column().child(titled_group(t, "Model Roles", roles)).child(titled_group(t, "Model Sets", sets))
 }
@@ -290,8 +286,6 @@ fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 open(t, ask, Row::McpImport, "Import from other tools…", &found),
             ],
         ));
-        out = out.child(group(t, vec![row_of(t, "Project servers", action(t, ask, Row::McpTrust, "Trust…", false))]));
-        out = out.child(note(t, "Servers in .omp/mcp.json start once you trust them."));
         for w in &s.warnings {
             out = out.child(alert(t, Icon::TriangleAlert, t.warn, w));
         }

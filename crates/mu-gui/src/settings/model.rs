@@ -148,31 +148,28 @@ pub enum Row {
     LogOut,
     Role,
     Sets,
-    ImportOmp,
     WebBackend,
     McpServer,
     McpAdd,
     McpImport,
-    McpTrust,
     MemoryFile,
     MemoryHistory,
 }
 
 impl Row {
-    /// The flow the row opens. Rows with no flow in the setup panel yet have none.
-    pub fn start(self) -> Option<Start> {
+    /// The flow the row opens. Every row drawn has one: a row with no flow is not drawn.
+    pub fn start(self) -> Start {
         match self {
-            Row::ChatGpt => Some(Start::ChatGpt),
-            Row::ApiKey | Row::Custom | Row::AddCustom | Row::LogIn => Some(Start::Login),
-            Row::LogOut => Some(Start::Logout),
-            Row::Role => Some(Start::Models),
-            Row::Sets => Some(Start::ModelSets),
-            Row::WebBackend => Some(Start::Web),
-            Row::McpServer => Some(Start::Mcp),
-            Row::McpAdd => Some(Start::McpAdd),
-            Row::McpImport => Some(Start::McpImport),
-            Row::MemoryFile | Row::MemoryHistory => Some(Start::Memory),
-            Row::ImportOmp | Row::McpTrust => None,
+            Row::ChatGpt => Start::ChatGpt,
+            Row::ApiKey | Row::Custom | Row::AddCustom | Row::LogIn => Start::Login,
+            Row::LogOut => Start::Logout,
+            Row::Role => Start::Models,
+            Row::Sets => Start::ModelSets,
+            Row::WebBackend => Start::Web,
+            Row::McpServer => Start::Mcp,
+            Row::McpAdd => Start::McpAdd,
+            Row::McpImport => Start::McpImport,
+            Row::MemoryFile | Row::MemoryHistory => Start::Memory,
         }
     }
 }
@@ -186,7 +183,6 @@ pub fn open_row(
     host: Option<&str>,
     row: Row,
 ) -> Result<(), String> {
-    let Some(start) = row.start() else { return Err("This is not in the app yet.".into()) };
     let Some(host) = host else { return Err("Open a session first.".into()) };
-    launch(host, start)
+    launch(host, row.start())
 }

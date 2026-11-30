@@ -77,6 +77,7 @@ pub struct Session {
 
 impl Session {
     /// Starts the thread, which connects to the agent behind `link` at once, as its controller.
+    #[cfg(test)]
     pub fn start(link: Link) -> std::io::Result<Self> {
         Self::start_as(link, Role::Control)
     }

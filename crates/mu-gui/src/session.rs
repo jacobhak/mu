@@ -32,7 +32,7 @@ use mu_front::child::{ChildThen, Effect as ChildEffect, HostEdit, RunChild, chil
 use mu_front::composer::Action;
 use mu_front::composer::route::{Delivery, Route};
 use mu_front::dialogs::Dialogs;
-use mu_front::host::completion::{COMPLETIONS, Completions};
+use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::sessions::SESSION_COST;
@@ -296,7 +296,8 @@ impl SessionView {
                         if let Some(e) = c.error {
                             this.error(&e);
                         }
-                        this.composer.update(cx, |composer, cx| composer.set_commands(c.entries, window, cx));
+                        let entries = palette::offered(c.entries);
+                        this.composer.update(cx, |composer, cx| composer.set_commands(entries, window, cx));
                     }
                     Err(e) => this.error(&format!("cannot read the completion list: {e}")),
                 }
@@ -543,9 +544,7 @@ impl SessionView {
             ("chat", "toggle_thinking") => self.toggle_thinking(),
             ("chat", "toggle_expanded") => self.toggle_expanded(),
             ("chat", "reply") => self.enter_cursor(),
-            ("chat", "model_picker") => self.notice("the model picker is not in the app yet"),
             ("chat", "edit_external") => self.edit_composer(window, cx),
-            ("chat", "jobs") => self.notice("the jobs panel is not in the app yet"),
             // Queue, history and completion are the composer's own keys (`on_composer`). The window's actions are the
             // shell's, which sees the same key (`shell.rs`).
             ("window", _) | ("menu", _) => {}
@@ -632,7 +631,6 @@ impl SessionView {
             }
             CursorOut::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             CursorOut::Fold(id) => transcript::toggle(&mut self.agent, id),
-            CursorOut::NotYet(what) => self.notice(what),
         }
         self.reveal = true;
         true
@@ -839,13 +837,44 @@ impl SessionView {
                 let items = palette::copy(self.agent.replies(), &self.agent.bash_cmds);
                 self.list(Kind::Copy, items, "nothing to copy yet", cx);
             }
-            ("open", true) => {
-                let recent: Vec<String> = self.agent.recent_files.iter().cloned().collect();
-                let items = palette::open(&recent);
-                self.list(Kind::Open, items, "the agent has not touched or mentioned a file yet", cx);
+            _ if palette::APP_COMMANDS.contains(&name) => {
+                self.notice(&format!("/{name} does not take \"{arg}\" in the app"))
             }
-            _ => self.notice(&format!("/{name} is not in the app yet")),
+            _ if mu_front::commands::find(name).is_some() => {
+                self.notice(&format!("/{name} is not available in the desktop app"))
+            }
+            _ if self.agent.running => self.notice("busy — Esc to abort first"),
+            _ => self.expand_slash(name, arg, line, cx),
         }
+    }
+
+    /// A command that is not a built-in (a skill, a user command): the host expands it to the prompt it stands for,
+    /// or to a mode.
+    fn expand_slash(&mut self, name: &str, arg: &str, line: &str, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else { return self.notice("not connected: the command cannot be expanded") };
+        let (name, shown, args) =
+            (name.to_string(), format!("/{}", line.trim().trim_start_matches('/')), json!((name, arg)));
+        cx.spawn(async move |this, cx| {
+            let reply = host.call(EXPAND, args).await;
+            let _ = this.update(cx, |this, cx| {
+                match reply.and_then(|v| serde_json::from_value::<Expanded>(v).map_err(|e| e.to_string())) {
+                    Ok(Expanded::Prompt(text)) => {
+                        this.agent.running = true;
+                        this.send(Command::Prompt(UserInput { text, images: Vec::new(), command: Some(shown) }));
+                    }
+                    Ok(Expanded::Mode { name, prompt }) => {
+                        this.send(Command::Mode { name, prompt });
+                    }
+                    Ok(Expanded::UnknownSkill) => {
+                        this.error(&format!("unknown skill {}", name.trim_start_matches("skill:")))
+                    }
+                    Ok(Expanded::UnknownCommand) => this.error(&format!("unknown command /{name}")),
+                    Err(e) => this.error(&e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The palette's slash command, run here as if typed. One that takes an argument is typed into the composer.
@@ -894,7 +923,6 @@ impl SessionView {
                 cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
                 self.notice("copied");
             }
-            Kind::Open => self.notice("opening a file is not in the app yet"),
             Kind::Views | Kind::SwitchLayout | Kind::SaveLayout => {}
         }
     }
@@ -996,12 +1024,12 @@ impl SessionView {
             Action::Reply => self.enter_cursor(),
             Action::ToggleThinking => self.toggle_thinking(),
             Action::ToggleExpanded => self.toggle_expanded(),
-            Action::ModelPicker => self.notice("the model picker is not in the app yet"),
             Action::EditExternal => self.edit_composer(window, cx),
-            Action::Jobs => self.notice("the jobs panel is not in the app yet"),
-            // An image on the clipboard: Phase 6 attaches it. Until then nothing happens, and nothing is written
-            // into the transcript.
-            Action::PasteImage
+            // The model picker, the jobs panel and an image on the clipboard have no handler until Phases 6 and 7;
+            // their keys do nothing, and nothing is written into the transcript.
+            Action::ModelPicker
+            | Action::Jobs
+            | Action::PasteImage
             // The composer's own sends (`Send`), and the job marks, which only a jobs panel sets.
             | Action::None
             | Action::Redraw

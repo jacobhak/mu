@@ -53,12 +53,6 @@ pub struct PickerRow {
     pub key: String,
 }
 
-impl PickerRow {
-    pub fn new(icon: Option<Icon>, label: impl Into<String>, detail: impl Into<String>) -> Self {
-        Self { section: None, icon, label: label.into(), detail: detail.into(), key: String::new() }
-    }
-}
-
 /// The palette narrowed to one list: the query field (with `placeholder` when empty), the rows, and the footer's
 /// key hints (`("RET", "Open")`, …).
 pub fn picker(
@@ -146,7 +140,6 @@ fn narrowed(t: &Theme, p: &Palette, kind: Kind) -> AnyElement {
             &[("Up Down", "Move"), ("RET", "Rewind"), ("Esc", "Close")],
         ),
         Kind::Copy => ("Copy".into(), &[("Up Down", "Move"), ("RET", "Copy"), ("Esc", "Close")]),
-        Kind::Open => ("Open a file".into(), &[("Up Down", "Move"), ("RET", "Open"), ("Esc", "Close")]),
         Kind::Views => ("Open a view in the tile".into(), &[("RET", "Open"), ("Esc", "Close")]),
         Kind::SwitchLayout => ("Switch to a layout".into(), &[("RET", "Switch"), ("Esc", "Close")]),
         Kind::SaveLayout => ("Name the layout".into(), &[("RET", "Save"), ("Esc", "Cancel")]),
@@ -166,7 +159,6 @@ fn picker_icon(item: &Item) -> Option<Icon> {
             _ => Icon::Folder,
         }),
         Item::Layout { .. } => Some(Icon::LayoutGrid),
-        Item::Pick { kind: Kind::Open, .. } => Some(Icon::File),
         Item::Pick { tag: Tag::Reply, .. } => Some(Icon::Bot),
         Item::Pick { tag: Tag::Code, .. } => Some(Icon::FileText),
         Item::Pick { tag: Tag::Command, .. } => Some(Icon::Terminal),

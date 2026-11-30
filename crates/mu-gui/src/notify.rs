@@ -37,7 +37,8 @@ pub struct Seen {
 }
 
 /// The mark on a session's row or tab. A request waiting on the user is `Waiting`; an event the window did not show
-/// is `Unread`.
+/// is `Unread`. Only the tests read it: no unread mark is drawn.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
     None,
@@ -81,6 +82,7 @@ pub fn elapsed(d: Duration) -> String {
 
 /// The mark for a session: `Waiting` while a request waits on the user, else `Unread` when it has an event the window
 /// did not show.
+#[cfg(test)]
 pub fn badge(needs_you: bool, unread: bool) -> Badge {
     match (needs_you, unread) {
         (true, _) => Badge::Waiting,

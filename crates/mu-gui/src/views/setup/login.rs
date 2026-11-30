@@ -5,7 +5,7 @@
 use super::{Buttons, Common, Field, List, Panel, Row, Status, Tone};
 use mu_base::custom::KeyState;
 use mu_front::host::gateway_login::LoginRow;
-use mu_front::host::keys::{KeyFacts, KeyInfo, KeyRow, TargetKind};
+use mu_front::host::keys::{KeyFacts, KeyRow, TargetKind};
 
 /// A row of the login picker, and what choosing it opens.
 #[derive(Clone, Debug, PartialEq)]
@@ -229,11 +229,6 @@ pub fn state_word(state: KeyState) -> &'static str {
     }
 }
 
-/// A key's label for the screens: the provider's name.
-pub fn label_of(info: &KeyInfo) -> &str {
-    &info.label
-}
-
 /// The sample screens the scenes draw, in the sketch's states.
 pub mod sample {
     use super::*;
@@ -358,9 +353,5 @@ pub mod sample {
             ],
             Some("this Mac".into()),
         )
-    }
-
-    pub fn status_line(line: &str) -> Status {
-        Status { tone: Tone::Err, line: line.into() }
     }
 }
