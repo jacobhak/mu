@@ -1,0 +1,20 @@
+[package]
+name = "mu-claude-spike"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mu-base.workspace = true
+mu-tools.workspace = true
+mu-agent.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+jiff.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "process", "io-util", "sync", "time"] }
+tokio-util.workspace = true
+
+[lints]
+workspace = true

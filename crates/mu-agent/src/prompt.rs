@@ -91,7 +91,7 @@ fn os_release() -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn system_prompt(i: &PromptInput) -> String {
+pub fn system_prompt(i: &PromptInput) -> String {
     // The kernel release does not change under a running process: read it once.
     static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let os = OS.get_or_init(os_release);

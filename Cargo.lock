@@ -4379,6 +4379,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mu-claude-spike"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "jiff",
+ "mu-agent",
+ "mu-base",
+ "mu-tools",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "mu-common"
 version = "0.1.0"
 dependencies = [
