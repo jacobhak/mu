@@ -20,6 +20,7 @@ pub mod host;
 pub mod keymap;
 pub mod keys;
 pub mod layout;
+pub mod limits;
 pub mod mcp;
 pub mod open;
 pub mod palette;

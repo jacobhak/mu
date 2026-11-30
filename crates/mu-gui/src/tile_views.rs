@@ -26,7 +26,6 @@ use gpui::{
     Render, Task, WeakEntity, Window, div,
 };
 use mu_base::events::Command;
-use mu_base::message::Message;
 use mu_front::block::{Block, BlockId};
 use mu_front::child::ChildThen;
 use mu_front::composer::Field;
@@ -70,9 +69,9 @@ pub struct TileView {
     /// The plan the view has asked for, and its document once it came.
     plan_path: Option<PathBuf>,
     plan: Option<Doc>,
-    /// The subagent's transcript, and how many of its stored lines it was built from.
+    /// The subagent's transcript, and what its job row said when it was read.
     sub: Option<Sub>,
-    sub_lines: Option<usize>,
+    sub_stamp: Option<String>,
     sub_transcript: TranscriptState,
     memory: Option<MemoryState>,
     memory_started: bool,
@@ -128,7 +127,7 @@ impl TileView {
             plan_path: None,
             plan: None,
             sub: None,
-            sub_lines: None,
+            sub_stamp: None,
             sub_transcript: TranscriptState::default(),
             memory: None,
             memory_started: false,
@@ -198,30 +197,26 @@ impl TileView {
         self.tasks.push(task);
     }
 
-    /// A subagent's transcript: the lines the parent has mirrored, or else its session file read from the host. It
-    /// is rebuilt when the number of mirrored lines changes.
+    /// A subagent's transcript: the tail of its session file, read from the host. It is read again when the job's
+    /// row changes (a tool ran, it finished).
     fn sync_subagent(&mut self, cx: &mut Context<Self>) {
         let ViewKind::SubagentTranscript { job, .. } = self.kind.clone() else { return };
         let Some(session) = self.session.clone() else { return };
         let s = session.read(cx);
-        let Some(path) = s.agent().jobs.iter().find(|j| j.name == job).and_then(|j| j.session.clone()) else { return };
-        let file = path.display().to_string();
-        let lines = s.agent().child_messages(&file).len();
-        if self.sub_lines == Some(lines) {
+        let Some(row) = s.agent().jobs.iter().find(|j| j.name == job) else { return };
+        let Some(path) = row.session.clone() else { return };
+        let stamp = format!("{}|{:?}|{}", row.tools, row.state, row.last);
+        if self.sub_stamp.as_deref() == Some(&stamp) {
             return;
         }
-        self.sub_lines = Some(lines);
+        self.sub_stamp = Some(stamp);
         let host_name = s.host_name().to_string();
         let title = if job.is_empty() { subagent::title_of(&path) } else { job };
-        if lines > 0 {
-            self.sub = Some(Sub::from_parent(s.agent(), &file, &title, &host_name, true));
-            return;
-        }
         let Some(host) = s.host() else { return };
         let task = cx.spawn(async move |this, cx| {
-            let messages: Result<Vec<Message>, String> = subagent::load(&host, path).await;
+            let events = subagent::load(&host, path).await;
             let _ = this.update(cx, |this, cx| {
-                this.sub = messages.ok().map(|m| Sub::from_messages(&title, &host_name, &m, true));
+                this.sub = events.ok().map(|e| Sub::from_events(&title, &host_name, e, true));
                 cx.notify();
             });
         });

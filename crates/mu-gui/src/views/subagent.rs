@@ -1,7 +1,7 @@
 //! A subagent's own transcript in a tile beside the session (gui-wireframes 5b, "Enter opens a job"): its title and host
 //! in the header, its blocks below. Read-only, so it has no composer. Its conversation is an `AgentView` fed the stored
-//! messages: the ones the parent has mirrored (`AgentView::child_messages`), or, for a worker whose file is not here,
-//! the host's read of the file (`tail_read`).
+//! messages: the tail of its session file, which the host reads by page (`history_page`), so a long subagent session
+//! is never held whole.
 use super::plan::call;
 use super::transcript::{self, Toggle, TranscriptState};
 use super::{ViewCtx, dim, separator, text};
@@ -9,13 +9,12 @@ use crate::bridge::HostProxy;
 use crate::theme::{metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, div, px};
+use mu_base::events::AgentEvent;
 use mu_base::message::{Message, history_events};
 use mu_front::agent_view::AgentView;
-use mu_front::host::sessions::{TAIL_READ, TailArgs, TailDelta};
+use mu_front::host::history::{HISTORY_PAGE, Page, PageArgs};
+use mu_front::limits::CATCHUP_BYTES;
 use std::path::{Path, PathBuf};
-
-/// Reads of the file that may run before it is caught up: a session file is read in pieces.
-const MAX_READS: usize = 1000;
 
 /// The transcript of one subagent: its title and host, and its conversation.
 pub struct Sub {
@@ -34,31 +33,21 @@ impl Sub {
         Sub { title: title.into(), host: host.into(), view }
     }
 
-    /// The conversation the parent view has mirrored from the subagent's session `file`.
-    pub fn from_parent(parent: &AgentView, file: &str, title: &str, host: &str, show_thinking: bool) -> Sub {
-        Self::from_messages(title, host, &parent.child_messages(file), show_thinking)
+    /// The conversation `events` (a page of a session's history) as a view.
+    pub fn from_events(title: &str, host: &str, events: Vec<AgentEvent>, show_thinking: bool) -> Sub {
+        let mut view = AgentView::new(show_thinking, false);
+        for e in events {
+            let _ = view.on_event(e);
+        }
+        Sub { title: title.into(), host: host.into(), view }
     }
 }
 
-/// The stored messages of a subagent's session file, read from the host to the end.
-pub async fn load(host: &HostProxy, path: PathBuf) -> Result<Vec<Message>, String> {
-    let mut messages = Vec::new();
-    let mut offset = 0;
-    let mut caught_up = false;
-    for _ in 0..MAX_READS {
-        let args = TailArgs { path: path.clone(), offset, caught_up, messages: true };
-        let d: TailDelta = call(host, TAIL_READ, &args).await?;
-        if d.reset {
-            messages.clear();
-        }
-        messages.extend(d.messages);
-        offset = d.offset;
-        caught_up = d.caught_up;
-        if caught_up {
-            break;
-        }
-    }
-    Ok(messages)
+/// The tail of a subagent's session file, read from the host: the events of its last turns.
+pub async fn load(host: &HostProxy, path: PathBuf) -> Result<Vec<AgentEvent>, String> {
+    let args = PageArgs { session: path, upto: None, budget: CATCHUP_BYTES };
+    let page: Page = call(host, HISTORY_PAGE, &args).await?;
+    Ok(page.events)
 }
 
 /// The file's name, for a subagent whose session file the caller has only the path of.

@@ -566,6 +566,11 @@ pub enum AgentEvent {
     /// `Replay(true)` before what it missed (the view starts afresh and stays quiet: no bell), and
     /// `Replay(false)` when it is caught up.
     Replay(bool),
+    /// Sent first in a catch-up that was cut to its tail (`History::Recent`): the stored conversation goes further
+    /// back, up to and including the session entry `upto`, which the host call `history_page` reads.
+    Earlier {
+        upto: String,
+    },
     /// Sent immediately before every `TurnStart`: the session entry the turn begins after (`None`
     /// with no session file yet). A client that attaches mid-turn shows history up to here and
     /// replays the turn's events after it.

@@ -20,6 +20,7 @@ pub mod cwd;
 pub mod endpoint;
 pub mod files;
 pub mod gateway_login;
+pub mod history;
 pub mod images;
 pub mod keys;
 pub mod mcp;

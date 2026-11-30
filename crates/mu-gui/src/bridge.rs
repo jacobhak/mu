@@ -89,7 +89,7 @@ impl Session {
     /// `start` with the role the connection asks for: an agent the app started or took is controlled, one it
     /// only looks at is observed (a command then asks to take control first).
     pub fn start_as(link: Link, role: Role) -> std::io::Result<Self> {
-        Self::start_with(link, role, History::All)
+        Self::start_with(link, role, History::Recent(mu_front::limits::CATCHUP_BYTES))
     }
 
     /// `start_as` asking the agent for `history`: `History::None` follows the agent without its conversation.

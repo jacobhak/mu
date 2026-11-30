@@ -8,6 +8,7 @@ use crate::block::{
     Block, BlockId, Call, CallState, Compaction, CostState, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput,
     NoticeTone, Origin, State, ToolKind,
 };
+use crate::limits;
 use crate::partial_json::Partial;
 use crate::recent::{note_mentioned, note_recent};
 use crate::stream::{Kind, Stream};
@@ -29,9 +30,6 @@ use tokio::sync::oneshot;
 
 /// Bash commands kept for `/copy`.
 const BASH_CMDS_MAX: usize = 50;
-
-/// Lines kept of each nested session file; past it the oldest go.
-const CHILD_LINES_MAX: usize = 5000;
 
 /// A retry wait at least this long counts down in the viewport; a shorter one only gets the notice.
 const RETRY_COUNTDOWN_FROM: std::time::Duration = std::time::Duration::from_secs(10);
@@ -108,11 +106,43 @@ pub enum Change {
     Reset,
     /// An image's bytes came (`AgentView::local_image`).
     Image(BlockId),
+    /// The view let go of the closed entries before this id (`Retention::Window`): the history before it is on disk.
+    Evicted(BlockId),
+    /// An earlier page of history came (`AgentView::prepend`): entries `first` to `last` are new, before all others.
+    Prepended {
+        first: BlockId,
+        last: BlockId,
+    },
     /// The request queue changed.
     Requests,
     /// Session state that is not transcript changed.
     Session,
 }
+
+/// What a view keeps of the entries it has closed. The owner of the view decides: a front end never holds a whole
+/// transcript (DESIGN.md, "Memory discipline").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Retention {
+    /// Every one: a view of a stored conversation that is read whole (a subagent's page).
+    #[default]
+    All,
+    /// Only what is open, and what has not been handed on: a closed entry stays until `take_changes` has reported it
+    /// once, so a UI that prints a block when it closes (the terminal) can read it, and then it goes.
+    Open,
+    /// Open entries and the newest turns whose closed blocks hold at most this many bytes (`Block::weight`); the
+    /// older turns go when `take_changes` is called, and `prepend` brings earlier pages back.
+    Window { cap: usize },
+}
+
+/// Where a turn's first entry is, and the session entry before it, for `history_page`.
+#[derive(Clone, Debug)]
+struct TurnStart {
+    first: BlockId,
+    leaf: Option<String>,
+}
+
+/// The first id a view hands out: earlier pages (`prepend`) take the ids below.
+const FIRST_ID: u64 = 1 << 40;
 
 /// Where the read of the subagents' costs stands: one is asked for at a time.
 #[derive(Default)]
@@ -136,7 +166,15 @@ pub struct AgentView {
     /// Every block since the view began, closed ones included, oldest first (ids rise).
     entries: Vec<Entry>,
     next_id: u64,
+    /// The lowest id handed out: `prepend` goes below it.
+    low_id: u64,
     changes: Vec<Change>,
+    retention: Retention,
+    /// The turns whose entries the view holds, oldest first (not kept under `Retention::Open`).
+    turns: VecDeque<TurnStart>,
+    /// The entries the last batch of changes reported closed (`Retention::Open`).
+    reported: HashSet<BlockId>,
+    browsing: bool,
     /// The open call entry of each call id, and the arguments of those still streaming.
     open_calls: HashMap<String, BlockId>,
     streaming: HashMap<String, StreamingArgs>,
@@ -172,8 +210,6 @@ pub struct AgentView {
     compaction: Option<BlockId>,
     /// The todo list's entry.
     todo_entry: Option<BlockId>,
-    /// Lines of nested session files that passed through, by file.
-    child_files: HashMap<String, Vec<String>>,
     /// A retry wait long enough to count down in the viewport: its end and the attempt that failed.
     pub retry_wait: Option<(Instant, u32, u32)>,
     pub turn_started: Option<Instant>,
@@ -188,6 +224,9 @@ pub struct AgentView {
     notify_cfg: MuNotify,
     /// A client is being shown what it missed: nothing rings.
     pub catching_up: bool,
+    /// The stored conversation goes further back than the view holds: the session entry the earlier history ends at
+    /// (`AgentEvent::Earlier`, `host::history::HISTORY_PAGE`). `None` when the view holds it all.
+    earlier: Option<String>,
     /// `show_thinking` and `smooth`, for a view that starts afresh.
     fresh: (bool, bool),
     /// The host's home directory, to show a skill's path under it as `~`.
@@ -207,6 +246,12 @@ impl AgentView {
         self.home = home;
     }
 
+    /// What the view keeps of what it has closed (`Retention`).
+    pub fn with_retention(mut self, retention: Retention) -> Self {
+        self.retention = retention;
+        self
+    }
+
     pub fn with_notify(mut self, cfg: MuNotify) -> Self {
         self.notify_cfg = cfg;
         self
@@ -223,8 +268,13 @@ impl AgentView {
         Self {
             stream: Stream::new(show_thinking, smooth),
             entries: Vec::new(),
-            next_id: 0,
+            next_id: FIRST_ID,
+            low_id: FIRST_ID,
             changes: Vec::new(),
+            retention: Retention::All,
+            turns: VecDeque::new(),
+            reported: HashSet::new(),
+            browsing: false,
             open_calls: HashMap::new(),
             streaming: HashMap::new(),
             images_asked: HashSet::new(),
@@ -246,7 +296,6 @@ impl AgentView {
             compacting: false,
             compaction: None,
             todo_entry: None,
-            child_files: HashMap::new(),
             retry_wait: None,
             turn_started: None,
             default_fold: Fold::Folded,
@@ -256,6 +305,7 @@ impl AgentView {
             bell: WokenBell::default(),
             notify_cfg: MuNotify::default(),
             catching_up: false,
+            earlier: None,
             fresh: (show_thinking, smooth),
             home: None,
             term_size: (80, 24),
@@ -439,28 +489,124 @@ impl AgentView {
         }
     }
 
-    /// The conversation of a nested session file that passed through (a mirrored worker's), as its
-    /// stored messages: feed them to `history_events` for a view of that subagent. Lines that are not
-    /// messages are skipped.
-    pub fn child_messages(&self, file: &str) -> Vec<mu_base::message::Message> {
-        use serde::Deserialize;
-        let Some(lines) = self.child_files.get(file) else { return Vec::new() };
-        lines
-            .iter()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter(|v| v["type"] == "message")
-            .filter_map(|v| mu_base::message::Message::deserialize(&v["message"]).ok())
-            .collect()
-    }
-
     /// The retained blocks, oldest first.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
 
-    /// What happened to the entries since the last call.
+    /// What happened to the entries since the last call. What the view's `Retention` lets go of goes first, so it
+    /// is reported (`Change::Evicted`) in the same batch.
     pub fn take_changes(&mut self) -> Vec<Change> {
+        match self.retention {
+            Retention::All => {}
+            Retention::Open => {
+                // An entry the previous batch reported as closed has been laid out: it may go now.
+                let gone = std::mem::take(&mut self.reported);
+                if !gone.is_empty() {
+                    self.entries.retain(|e| e.state == State::Open || !gone.contains(&e.id));
+                }
+                self.reported = self
+                    .changes
+                    .iter()
+                    .filter_map(|c| match c {
+                        Change::Closed(id) => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            Retention::Window { cap } => self.evict_to(cap),
+        }
         std::mem::take(&mut self.changes)
+    }
+
+    /// The stored conversation goes further back than the view holds: the session entry the earlier history ends
+    /// at, for `history_page`.
+    pub fn earlier(&self) -> Option<&str> {
+        self.earlier.as_deref()
+    }
+
+    /// A page could not be read: the view stops asking for earlier history.
+    pub fn give_up_earlier(&mut self) {
+        self.earlier = None;
+    }
+
+    /// The user is browsing history (the view is not at its end): the window may be `BROWSING_FACTOR` times as big
+    /// until it follows the end again.
+    pub fn set_browsing(&mut self, browsing: bool) {
+        self.browsing = browsing;
+    }
+
+    pub fn browsing(&self) -> bool {
+        self.browsing
+    }
+
+    /// The raw text the closed entries hold, as `Block::weight` counts it.
+    pub fn held_bytes(&self) -> usize {
+        self.entries.iter().filter(|e| e.state == State::Closed).map(|e| e.block.weight()).sum()
+    }
+
+    /// Lets go of the oldest turns until the closed entries hold at most `cap` bytes (`BROWSING_FACTOR` times as
+    /// many while browsing). The last turn stays whatever it weighs, and so does what is open.
+    fn evict_to(&mut self, cap: usize) {
+        let cap = if self.browsing { cap.saturating_mul(limits::BROWSING_FACTOR) } else { cap };
+        while self.held_bytes() > cap {
+            // Entries before the first turn's mark go first, then the first turn.
+            let (cut, leaf, pop) = match (self.entries.first(), self.turns.front(), self.turns.get(1)) {
+                (Some(e), Some(t0), _) if e.id < t0.first => (t0.first, t0.leaf.clone(), false),
+                (_, Some(_), Some(t1)) => (t1.first, t1.leaf.clone(), true),
+                _ => break,
+            };
+            let before = self.entries.len();
+            self.entries.retain(|e| e.id >= cut || e.state == State::Open);
+            if pop {
+                self.turns.pop_front();
+            }
+            if leaf.is_some() {
+                self.earlier = leaf;
+            }
+            if self.entries.len() == before && !pop {
+                break;
+            }
+            self.changes.push(Change::Evicted(cut));
+        }
+    }
+
+    /// Entries for an earlier page of the stored conversation (`history_page`: its events and the entry the history
+    /// before it ends at) go in front of the ones held. The page is read as a conversation would be and its entries
+    /// take ids below the first, so every id keeps its meaning.
+    pub fn prepend(&mut self, events: Vec<AgentEvent>, earlier: Option<String>) {
+        let mut page = AgentView::new(self.stream.show_thinking(), self.fresh.1)
+            .with_fold(self.default_fold)
+            .with_home(self.home.clone());
+        for e in events {
+            page.on_event(e);
+        }
+        page.stream.flush_reveal();
+        page.drain();
+        page.finish_thinking();
+        // A call the page ends before the result of is not running.
+        page.remove_open_calls(false);
+        page.drop_compaction();
+        let span = page.next_id - FIRST_ID;
+        let base = self.low_id - span;
+        let moved = |id: BlockId| BlockId(base + (id.0 - FIRST_ID));
+        let mut entries = std::mem::take(&mut page.entries);
+        for e in &mut entries {
+            e.id = moved(e.id);
+        }
+        let first = entries.first().map(|e| e.id);
+        let last = entries.last().map(|e| e.id);
+        entries.append(&mut self.entries);
+        self.entries = entries;
+        let mut turns: VecDeque<TurnStart> =
+            page.turns.drain(..).map(|t| TurnStart { first: moved(t.first), leaf: t.leaf }).collect();
+        turns.append(&mut self.turns);
+        self.turns = turns;
+        self.low_id = base;
+        self.earlier = earlier;
+        if let (Some(first), Some(last)) = (first, last) {
+            self.changes.push(Change::Prepended { first, last });
+        }
     }
 
     fn notice(&mut self, text: &str) {
@@ -590,18 +736,28 @@ impl AgentView {
         let mut fx = Vec::new();
         match e {
             AgentEvent::Cwd(p) => fx.push(Effect::Cwd(p)),
-            AgentEvent::TurnMark { .. } => {}
+            AgentEvent::TurnMark { leaf } => {
+                if self.retention != Retention::Open {
+                    self.turns.push_back(TurnStart { first: BlockId(self.next_id), leaf });
+                }
+            }
             AgentEvent::Replay(true) => {
                 let (notify_cfg, (show, smooth)) = (self.notify_cfg, self.fresh);
-                let (size, fold) = (self.term_size, self.start_fold);
-                *self =
-                    AgentView::new(show, smooth).with_notify(notify_cfg).with_fold(fold).with_home(self.home.take());
+                let (size, fold, retention, browsing) =
+                    (self.term_size, self.start_fold, self.retention, self.browsing);
+                *self = AgentView::new(show, smooth)
+                    .with_notify(notify_cfg)
+                    .with_fold(fold)
+                    .with_retention(retention)
+                    .with_home(self.home.take());
+                self.browsing = browsing;
                 self.term_size = size;
                 self.changes.push(Change::Reset);
                 self.catching_up = true;
                 fx.push(Effect::Restarted);
             }
             AgentEvent::Replay(false) => self.catching_up = false,
+            AgentEvent::Earlier { upto } => self.earlier = Some(upto),
             AgentEvent::TurnStart => {
                 self.running = true;
                 self.turn_started = Some(Instant::now());
@@ -842,13 +998,8 @@ impl AgentView {
             AgentEvent::QueuePopped(p) => fx.push(Effect::Popped(p)),
             AgentEvent::TurnFailed => self.bell.on_turn_failed(),
             AgentEvent::Exit | AgentEvent::ToolSkipped { .. } => {}
-            AgentEvent::ChildEntry { file, line } => {
-                let lines = self.child_files.entry(file).or_default();
-                if lines.len() == CHILD_LINES_MAX {
-                    lines.remove(0);
-                }
-                lines.push(line);
-            }
+            // A nested session's lines are read from its file, on demand (`history_page`).
+            AgentEvent::ChildEntry { .. } => {}
         }
         fx
     }
@@ -961,6 +1112,11 @@ mod tests {
         AgentView::new(true, false)
     }
 
+    /// The `n`th id a view hands out.
+    fn id(n: u64) -> BlockId {
+        BlockId(FIRST_ID + n)
+    }
+
     /// What is closed so far, laid out at 80 columns.
     fn pending(v: &AgentView) -> String {
         static SYNTAX: LazyLock<Syntax> = LazyLock::new(Syntax::new);
@@ -1015,7 +1171,7 @@ mod tests {
         let mut v = view();
         v.on_event(AgentEvent::Notice("one".into()));
         v.on_event(AgentEvent::Notice("two".into()));
-        let ids: Vec<u64> = v.entries().iter().map(|e| e.id.0).collect();
+        let ids: Vec<u64> = v.entries().iter().map(|e| e.id.0 - FIRST_ID).collect();
         assert_eq!(ids, [0, 1]);
         assert!(v.entries().iter().all(|e| e.state == State::Closed && e.origin == Origin::Agent));
         v.take_changes();
@@ -1023,7 +1179,7 @@ mod tests {
         v.on_event(AgentEvent::Replay(true));
         assert!(v.entries().is_empty());
         v.on_event(AgentEvent::Notice("again".into()));
-        assert_eq!(v.entries()[0].id, BlockId(0));
+        assert_eq!(v.entries()[0].id, id(0));
     }
 
     #[test]
@@ -1035,7 +1191,7 @@ mod tests {
         v.on_event(AgentEvent::ToolEnd { id: "t2".into(), name: "bash".into(), output: output("ok") });
         v.take_changes();
         let (a, b) = (v.entries()[0].id, v.entries()[1].id);
-        assert_eq!(v.entries()[a.0 as usize].fold, Fold::Folded);
+        assert_eq!(v.entries()[0].fold, Fold::Folded);
         let before = v.entries()[0].generation;
         v.set_fold(a, Fold::Expanded);
         assert_eq!(v.take_changes(), [Change::Changed(a)]);
@@ -1076,7 +1232,7 @@ mod tests {
         v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: output("ok") });
         v.on_event(AgentEvent::Text("done".into()));
         v.on_event(AgentEvent::BlockEnd);
-        let (a, b, c) = (BlockId(0), BlockId(1), BlockId(2));
+        let (a, b, c) = (id(0), id(1), id(2));
         assert_eq!(
             v.take_changes(),
             [
@@ -1404,7 +1560,7 @@ mod tests {
             reason: "x".into(),
         });
         assert!(v.open_calls().is_empty());
-        assert!(v.take_changes().contains(&Change::Removed(BlockId(0))));
+        assert!(v.take_changes().contains(&Change::Removed(id(0))));
         v.on_event(start("c2", "bash", json!({})));
         v.on_event(AgentEvent::TurnEnd { aborted: true });
         assert!(v.open_calls().is_empty(), "a call the turn left behind goes with it");
@@ -1445,7 +1601,7 @@ mod tests {
         assert_eq!(v.entries().len(), 1);
         assert_eq!(v.entries()[0].state, State::Open);
         assert_eq!(v.entries()[0].key, Some(Key::Todo));
-        assert_eq!(v.take_changes(), [Change::Changed(BlockId(0))]);
+        assert_eq!(v.take_changes(), [Change::Changed(id(0))]);
         assert_eq!(pending(&v), "", "the terminal prints the card and the HUD instead");
         v.on_event(AgentEvent::Replay(true));
         assert!(v.entries().is_empty());
@@ -1521,26 +1677,98 @@ mod tests {
     }
 
     #[test]
-    fn nested_session_lines_are_kept_by_file_and_read_back_as_messages() {
+    fn a_nested_sessions_lines_are_not_this_transcript_and_are_not_kept() {
         let mut v = view();
-        let entry = |text: &str| {
-            json!({"type":"message","id":"e","parentId":null,"message":
-                {"role":"user","content":text,"timestamp":1}})
-            .to_string()
-        };
-        let file = |name: &str, line: String| AgentEvent::ChildEntry { file: name.into(), line };
-        v.on_event(file("a.jsonl", entry("one")));
-        v.on_event(file("b.jsonl", entry("other")));
-        v.on_event(file("a.jsonl", "{\"type\":\"session\"}".into()));
-        v.on_event(file("a.jsonl", entry("two")));
-        let a = v.child_messages("a.jsonl");
-        assert_eq!(a.len(), 2, "the header line is not a message");
-        assert_eq!(v.child_messages("b.jsonl").len(), 1);
-        assert!(v.child_messages("none.jsonl").is_empty());
-        assert!(v.entries().is_empty(), "a nested session's lines are not this transcript");
-        // They read as a view of that subagent.
-        let events = mu_base::message::history_events(&a);
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::UserPrompt { text, .. } if text == "two")));
+        let line = json!({"type":"message","id":"e","parentId":null,"message":
+            {"role":"user","content":"one","timestamp":1}})
+        .to_string();
+        v.on_event(AgentEvent::ChildEntry { file: "a.jsonl".into(), line });
+        assert!(v.entries().is_empty());
+    }
+
+    /// A turn as the live stream sends it: its mark, the prompt and a reply of `size` bytes.
+    fn turn(v: &mut AgentView, leaf: Option<&str>, size: usize) {
+        v.on_event(AgentEvent::TurnMark { leaf: leaf.map(String::from) });
+        v.on_event(AgentEvent::TurnStart);
+        v.on_event(AgentEvent::UserPrompt { text: "ask".into(), images: Vec::new(), command: None });
+        v.on_event(AgentEvent::Text("x".repeat(size)));
+        v.on_event(AgentEvent::BlockEnd);
+        v.on_event(AgentEvent::TurnEnd { aborted: false });
+    }
+
+    #[test]
+    fn a_view_that_keeps_only_what_is_open_lets_a_closed_entry_go_once_it_was_reported() {
+        let mut v = AgentView::new(true, false).with_retention(Retention::Open);
+        v.on_event(AgentEvent::UserPrompt { text: "ask".into(), images: Vec::new(), command: None });
+        let first = v.entries()[0].id;
+        assert!(v.take_changes().contains(&Change::Closed(first)));
+        assert!(v.entry(first).is_some(), "the batch that reports a closed entry can still read it");
+        v.on_event(AgentEvent::Text("reply".into()));
+        v.on_event(AgentEvent::BlockEnd);
+        v.take_changes();
+        assert!(v.entry(first).is_none(), "the next batch lets it go");
+        assert_eq!(v.entries().len(), 1, "the reply is read once more");
+        v.take_changes();
+        assert!(v.entries().is_empty());
+    }
+
+    #[test]
+    fn a_window_lets_go_of_the_oldest_turns_and_says_where_the_rest_is() {
+        let mut v = AgentView::new(true, false).with_retention(Retention::Window { cap: 3100 });
+        for (i, leaf) in [None, Some("e2"), Some("e4"), Some("e6")].into_iter().enumerate() {
+            turn(&mut v, leaf, 1000);
+            let changes = v.take_changes();
+            if i == 3 {
+                assert!(changes.iter().any(|c| matches!(c, Change::Evicted(_))), "{changes:?}");
+            }
+        }
+        assert!(v.held_bytes() <= 3100, "{}", v.held_bytes());
+        assert_eq!(v.earlier(), Some("e4"), "the turn before the oldest one held ends at its entry");
+        assert!(v.entries().iter().any(|e| matches!(&e.block, Block::UserPrompt { .. })));
+        // Only the newest turn is certain to stay.
+        let mut v = AgentView::new(true, false).with_retention(Retention::Window { cap: 10 });
+        turn(&mut v, None, 5000);
+        turn(&mut v, Some("e2"), 5000);
+        v.take_changes();
+        assert_eq!(v.entries().len(), 2, "the newest turn stays whatever it weighs: its prompt and its reply");
+        assert_eq!(v.earlier(), Some("e2"));
+    }
+
+    #[test]
+    fn browsing_lets_the_window_grow_and_following_the_end_brings_it_back() {
+        let mut v = AgentView::new(true, false).with_retention(Retention::Window { cap: 3000 });
+        v.set_browsing(true);
+        for leaf in [None, Some("e2"), Some("e4"), Some("e6")] {
+            turn(&mut v, leaf, 1000);
+        }
+        v.take_changes();
+        assert_eq!(v.entries().len(), 8, "four turns fit in four times the cap");
+        v.set_browsing(false);
+        v.take_changes();
+        assert!(v.held_bytes() <= 3000);
+    }
+
+    #[test]
+    fn an_earlier_page_goes_in_front_under_ids_below_the_first() {
+        let mut v = AgentView::new(true, false).with_retention(Retention::Window { cap: 100_000 });
+        turn(&mut v, Some("e4"), 10);
+        v.take_changes();
+        let (newest, first_id) = (v.entries().last().unwrap().id, v.entries()[0].id);
+        let page = vec![
+            AgentEvent::TurnMark { leaf: None },
+            AgentEvent::UserPrompt { text: "older".into(), images: Vec::new(), command: None },
+            AgentEvent::Text("older reply".into()),
+            AgentEvent::BlockEnd,
+        ];
+        v.prepend(page, None);
+        assert_eq!(v.earlier(), None, "the page starts the conversation");
+        let ids: Vec<BlockId> = v.entries().iter().map(|e| e.id).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids still rise: {ids:?}");
+        assert!(ids[1] < first_id && ids[2] == first_id, "the page's two entries are before the old ones");
+        assert_eq!(v.entries().last().unwrap().id, newest);
+        assert!(matches!(&v.entries()[0].block, Block::UserPrompt { text, .. } if text == "older"));
+        assert!(v.entry(first_id).is_some() && v.entry(ids[0]).is_some(), "lookup by id still works");
+        assert!(matches!(v.take_changes().last(), Some(Change::Prepended { .. })));
     }
 
     #[test]
@@ -1586,7 +1814,7 @@ mod tests {
         v.on_event(AgentEvent::Compacting);
         v.on_event(AgentEvent::TurnEnd { aborted: false });
         assert!(v.entries().is_empty());
-        assert!(v.take_changes().last() == Some(&Change::Removed(BlockId(0))));
+        assert!(v.take_changes().last() == Some(&Change::Removed(id(0))));
     }
 
     #[test]
@@ -1612,7 +1840,7 @@ mod tests {
         v.subagent_cost("j1", Some(0.25));
         assert_eq!(closed(&v), 1);
         assert!(pending(&v).contains("$0.25"), "{}", pending(&v));
-        assert_eq!(v.take_changes().last(), Some(&Change::Closed(BlockId(0))));
+        assert_eq!(v.take_changes().last(), Some(&Change::Closed(id(0))));
         // A cost nobody waits for is left alone.
         v.subagent_cost("j1", Some(9.0));
         v.subagent_cost("nobody", Some(9.0));

@@ -167,6 +167,51 @@ impl Env {
     pub fn agents(&self) -> Vec<AgentRow> {
         launch::list_agents(&self.mu).expect("mu agent list")
     }
+
+    /// A stored session of `turns` turns (a prompt `q<n>`, a `bash` call, its result and a reply, the result and the
+    /// reply `kb` KB long), and a detached agent resumed on it: its id. The file is the agent's, so it is what
+    /// `history_page` reads.
+    pub fn long_session(&self, turns: usize, kb: usize) -> String {
+        let file = self.home.path().join("long-session.jsonl");
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&file).expect("the session file"));
+        let header = json!({"type":"session","version":3,"id":"00000000-0000-4000-8000-000000000001",
+            "timestamp":"2026-11-30T00:00:00.000Z","cwd":self.work.path()});
+        writeln!(out, "{header}").unwrap();
+        let filler = "x".repeat(kb * 1024);
+        let usage = json!({"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"total":0.0}});
+        let (mut parent, mut n) = (Value::Null, 0u64);
+        let mut entry = |message: Value| {
+            n += 1;
+            let id = format!("e{n:08x}");
+            writeln!(out, "{}", json!({"type":"message","id":id,"parentId":parent,"message":message})).unwrap();
+            parent = json!(id);
+        };
+        let assistant = |blocks: Value, stop: &str| {
+            json!({"role":"assistant","content":blocks,"api":"a","provider":"p","model":"m","usage":usage,
+                   "stopReason":stop,"timestamp":2})
+        };
+        for i in 1..=turns {
+            entry(json!({"role":"user","content":format!("q{i}"),"timestamp":1}));
+            let call = json!([{"type":"toolCall","id":format!("c{i}"),"name":"bash","arguments":{"command":"ls"}}]);
+            entry(assistant(call, "toolUse"));
+            entry(json!({"role":"toolResult","toolCallId":format!("c{i}"),"toolName":"bash",
+                         "content":[{"type":"text","text":filler}],"isError":false,"timestamp":3}));
+            entry(assistant(json!([{"type":"text","text":filler}]), "stop"));
+        }
+        drop(entry);
+        out.flush().unwrap();
+        drop(out);
+        let owner = format!("gui:{}", std::process::id());
+        let started = std::process::Command::new(&self.mu)
+            .args(["agent", "--detach", "--owner", &owner, "--model", "anthropic/claude-sonnet-5-5", "--resume"])
+            .arg(&file)
+            .current_dir(self.work.path())
+            .output()
+            .expect("mu agent --detach");
+        assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+        let line = String::from_utf8_lossy(&started.stdout).lines().find(|l| !l.trim().is_empty()).unwrap().to_string();
+        serde_json::from_str::<Value>(&line).unwrap()["id"].as_str().expect("an id").to_string()
+    }
 }
 
 impl Drop for Env {

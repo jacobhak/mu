@@ -41,9 +41,10 @@ use tokio::sync::{mpsc, oneshot};
 /// may say `host_only`, a connection to a host process (`mu host --stdio`) that answers host calls and pushes
 /// the values they produce, with no session, no catch-up and no events; 22: a hello may say how much `history`
 /// it wants: `None` for a client that only follows what the agent is doing (it is sent the agent's state and the
-/// events that change it, no prose, no tool output and no stored conversation), `Tail(n)` for the last `n`
-/// stored messages.
-pub const WIRE: u32 = 22;
+/// events that change it, no prose, no tool output and no stored conversation), `Recent(bytes)` for the previous
+/// turn and up to that many bytes of the stored conversation before the turn in progress, with `Earlier` saying
+/// where the rest is; 23: `history_page`, the host call that reads stored history by page.
+pub const WIRE: u32 = 23;
 
 /// How much of the conversation a connection is sent: the catch-up and the live events.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,8 +55,9 @@ pub enum History {
     All,
     /// None: the agent's state and the events that change it, for a client that only follows the agent.
     None,
-    /// The last `n` stored messages, then the turn in progress.
-    Tail(usize),
+    /// The tail of it: the previous turn and up to this many bytes of earlier stored conversation (whole turns), then
+    /// the turn in progress. `Earlier { before }` is sent first when there is more, for `history_page` to read.
+    Recent(usize),
 }
 
 /// Front end to agent.
@@ -356,6 +358,11 @@ fn event_inputs(e: &mut AgentEvent, carry: &Carry) {
         AgentEvent::ToolEnd { output, .. } => output.images.iter_mut().for_each(carry.image),
         _ => {}
     }
+}
+
+/// How many bytes of wire lines these events come to, close enough to budget a page of history by.
+pub fn events_size(events: &[AgentEvent]) -> usize {
+    events.iter().map(|e| serde_json::to_string(e).map_or(0, |s| s.len() + 16)).sum()
 }
 
 /// Catch-up history: an older prompt's and result's images go as metadata only (their type and

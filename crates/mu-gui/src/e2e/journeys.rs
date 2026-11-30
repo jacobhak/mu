@@ -164,6 +164,79 @@ fn a_setup_flow_opens_in_a_draft_through_the_host_process_and_leaves_no_agent(cx
     assert!(env.agents().is_empty(), "a flow on a draft starts no agent");
 }
 
+/// The number of the prompt `q<n>` that begins the oldest turn a tile holds, and of the newest.
+fn held_turns(app: &mut App, view: &Entity<SessionView>) -> (usize, usize, usize) {
+    app.vcx.read_entity(view, |v, _| {
+        let prompts: Vec<usize> = v
+            .agent()
+            .entries()
+            .iter()
+            .filter_map(|e| match &e.block {
+                mu_front::block::Block::UserPrompt { text, .. } => text.trim_start_matches('q').parse().ok(),
+                _ => None,
+            })
+            .collect();
+        (prompts.first().copied().unwrap_or(0), prompts.last().copied().unwrap_or(0), v.agent().held_bytes())
+    })
+}
+
+#[gpui::test]
+fn a_long_session_shows_its_tail_and_pages_earlier_history_in_and_out_within_the_window(cx: &mut TestAppContext) {
+    use mu_front::limits::{BROWSING_FACTOR, WINDOW_CAP_BYTES};
+    let env = env();
+    // 1,500 turns, 6,000 messages, 30 MB on disk
+    let id = env.long_session(1500, 10);
+    let mut app = App::launch(cx);
+    app.shell.update_in(&mut app.vcx, |s, window, cx| s.show_agent(id.clone(), window, cx));
+    let view = app
+        .shell
+        .read_with(&app.vcx, |s, cx| s.session_views().into_iter().find(|v| v.read(cx).agent_id() == Some(&id)))
+        .expect("the tile of the agent");
+    app.wait_for("the newest turn", |app| held_turns(app, &view).1 == 1500);
+    let (oldest, newest, held) = held_turns(&mut app, &view);
+    assert_eq!(newest, 1500);
+    assert!(held < 2 * 1024 * 1024, "attaching to a 30 MB session holds {held} bytes");
+    assert!(oldest > 1000, "attaching holds a tail of the turns, not all: from q{oldest}");
+    assert!(app.vcx.read_entity(&view, |v, _| v.agent().earlier().is_some()), "the rest is on disk");
+
+    // reading back: wheel up over the transcript until it stops reading (a page at a time, in front)
+    let centre = app.vcx.update(|w, _| w.viewport_size()).center();
+    let mut before = oldest;
+    for _ in 0..200 {
+        app.vcx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(4000.))),
+            ..Default::default()
+        });
+        app.wait_for("a frame", |_| true);
+        let (now, _, _) = held_turns(&mut app, &view);
+        if now < before {
+            before = now;
+        }
+        if app.vcx.read_entity(&view, |v, _| v.agent().held_bytes()) >= WINDOW_CAP_BYTES * BROWSING_FACTOR {
+            break;
+        }
+    }
+    let (oldest_now, newest_now, held) = held_turns(&mut app, &view);
+    assert!(oldest_now < oldest, "reading back brought earlier turns in: q{oldest_now} against q{oldest}");
+    assert_eq!(newest_now, 1500, "the end is still held");
+    assert!(held <= WINDOW_CAP_BYTES * BROWSING_FACTOR + 256 * 1024, "browsing holds {held} bytes");
+
+    // back to the end: the window shrinks to its size again
+    for _ in 0..200 {
+        app.vcx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-4000.))),
+            ..Default::default()
+        });
+        app.wait_for("a frame", |_| true);
+        if app.vcx.read_entity(&view, |v, _| !v.agent().browsing()) {
+            break;
+        }
+    }
+    app.wait_for("the window back to its size", |app| held_turns(app, &view).2 <= WINDOW_CAP_BYTES);
+}
+
 #[gpui::test]
 fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppContext) {
     let env = env();

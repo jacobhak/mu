@@ -288,6 +288,7 @@ pub async fn run(init: AppInit) -> i32 {
                     _ => mu_front::block::Fold::Folded,
                 })
                 .with_notify(switches)
+                .with_retention(mu_front::agent_view::Retention::Open)
                 .with_home(crate::host::host_home(host.info())),
         ),
         host,

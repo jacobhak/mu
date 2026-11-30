@@ -27,7 +27,7 @@ use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::Command;
 use mu_base::wire::Role;
 use mu_common::paths;
-use mu_front::agent_view::AgentView;
+use mu_front::agent_view::{AgentView, Retention};
 use mu_front::attach::Link;
 use mu_front::block::{BlockId, Fold};
 use mu_front::flow::Tag;
@@ -465,11 +465,19 @@ impl Shell {
         key
     }
 
+    /// The agent `id` in the focused tile (a row of the palette or the agent list).
+    pub fn show_agent(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.attach_agent(id, window, cx);
+        self.put_focused(ViewKind::Session(key));
+        self.after_change(window, cx);
+    }
+
     fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> SessionKey {
         let key = SessionKey(self.next_key);
         self.next_key += 1;
         let agent = AgentView::new(self.opts.show_thinking, self.opts.smooth)
             .with_fold(self.opts.fold)
+            .with_retention(Retention::Window { cap: mu_front::limits::WINDOW_CAP_BYTES })
             .with_notify(self.opts.notify);
         let (km, t) = (self.km.clone(), self.theme.clone());
         let view = cx.new(|cx| SessionView::new(agent, km, t, window, cx));
@@ -1776,11 +1784,7 @@ impl Shell {
                     view.update(cx, |v, cx| v.send_slash(&text, window, cx));
                 }
             }
-            Outcome::AttachAgent(id) => {
-                let key = self.attach_agent(id, window, cx);
-                self.put_focused(ViewKind::Session(key));
-                self.after_change(window, cx);
-            }
+            Outcome::AttachAgent(id) => self.show_agent(id, window, cx),
             Outcome::SwitchLayout(name) => {
                 if let Err(why) = self.apply_layout(&name, window, cx) {
                     self.note = Some(why);

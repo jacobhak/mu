@@ -438,9 +438,67 @@ pub fn stamp_thinking(msg: &mut Message, took: &[u64]) {
     }
 }
 
+/// A user message that begins a turn: a prompt (or an injected one), not a plan approval or a reminder.
+fn starts_turn(m: &Message) -> bool {
+    matches!(m, Message::User { content, synthetic: false, .. } if !ask_nudge::is_reminder(&text_of(content)))
+}
+
+/// The page of stored history that ends before message index `before`: where it starts. It reaches back until the wire
+/// lines of its events are `budget` bytes or more, then on to the user message that began the turn it stopped in, so a
+/// page never starts in the middle of a turn. `size` gives the bytes of a message's events in the caller's wire
+/// encoding. An empty range starts at `before`.
+pub fn page_back(messages: &[Message], before: usize, budget: usize, size: impl Fn(&[AgentEvent]) -> usize) -> usize {
+    let before = before.min(messages.len());
+    let mut from = before;
+    let mut bytes = 0usize;
+    while from > 0 {
+        from -= 1;
+        // A message is sized alone: a page's tool-call classification (`history_events`) looks across it, but a
+        // message's own size does not change by much.
+        bytes += size(&history_events(&messages[from..=from]));
+        if bytes >= budget && starts_turn(&messages[from]) {
+            break;
+        }
+    }
+    from
+}
+
+/// The entry before message `i`: the nearest earlier one that has an id (repaired messages have none), `None` at
+/// the start of the conversation.
+pub fn entry_before(ids: &[String], i: usize) -> Option<String> {
+    ids[..i.min(ids.len())].iter().rev().find(|id| !id.is_empty()).cloned()
+}
+
+/// A page of stored history: the events of the messages up to and including the entry `upto` (all of them for
+/// `None`), from where `size` says `budget` bytes are reached back to a turn's start, with a `TurnMark` before
+/// each turn (its leaf is the entry before it, as the live stream's marks are), and the entry the conversation
+/// before the page ends at (`None` when the page starts it).
+pub fn history_page(
+    messages: &[Message],
+    ids: &[String],
+    upto: Option<&str>,
+    budget: usize,
+    size: impl Fn(&[AgentEvent]) -> usize,
+) -> (Vec<AgentEvent>, Option<String>) {
+    let end = match upto {
+        None => messages.len(),
+        Some(leaf) => ids.iter().position(|id| id == leaf).map_or(0, |i| i + 1),
+    };
+    let from = page_back(messages, end, budget, size);
+    let earlier = entry_before(ids, from);
+    let ids = &ids[from.min(ids.len())..end.min(ids.len())];
+    (events_of(&messages[from..end], Some((ids, earlier.as_deref()))), earlier)
+}
+
 /// The UI events that show a stored conversation: what a resumed session replays and what the jobs
 /// panel renders for a subagent's session.
 pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
+    events_of(messages, None)
+}
+
+/// `history_events`, with a `TurnMark` before each turn's first message when `marks` gives the entry ids of
+/// `messages` and the entry before the first.
+fn events_of(messages: &[Message], marks: Option<(&[String], Option<&str>)>) -> Vec<AgentEvent> {
     let mut out = Vec::new();
     let mut after_reminder = false;
     // A call is a built-in's unless its stored result says otherwise (older sessions say nothing).
@@ -455,11 +513,17 @@ pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
             _ => None,
         })
         .collect();
-    for m in messages {
+    for (i, m) in messages.iter().enumerate() {
         let reminded = std::mem::replace(
             &mut after_reminder,
             matches!(m, Message::User { content, .. } if ask_nudge::is_reminder(&text_of(content))),
         );
+        if let Some((ids, before)) = marks
+            && starts_turn(m)
+        {
+            let leaf = entry_before(ids, i).or_else(|| before.map(String::from));
+            out.push(AgentEvent::TurnMark { leaf });
+        }
         if let Message::User { content, synthetic: false, .. } = m
             && let Some(events) = injected_events(&text_of(content))
         {

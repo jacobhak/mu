@@ -476,6 +476,45 @@ impl Block {
     }
 }
 
+/// What a block with no text of its own is counted as.
+const BASE_WEIGHT: usize = 256;
+
+fn lines_weight(lines: &[String]) -> usize {
+    lines.iter().map(|l| l.len() + 1).sum()
+}
+
+impl ToolBlock {
+    /// About how many bytes of raw text the block holds (`Block::weight`).
+    fn weight(&self) -> usize {
+        BASE_WEIGHT
+            + match self {
+                ToolBlock::Bash { command, output, .. } => command.len() + lines_weight(output),
+                ToolBlock::Diff { path, diff, .. } => path.len() + diff.len(),
+                ToolBlock::Review { md, .. } => md.len(),
+                ToolBlock::Text { text, .. } | ToolBlock::Error { text } => text.len(),
+                ToolBlock::Header { args, .. } | ToolBlock::Streaming { args, .. } => args.to_string().len(),
+                _ => 0,
+            }
+    }
+}
+
+impl Block {
+    /// About how many bytes of raw text the block holds, for the limit on what a view keeps (`limits::WINDOW_CAP_BYTES`).
+    /// An estimate: it counts the text that grows, not each field.
+    pub fn weight(&self) -> usize {
+        BASE_WEIGHT
+            + match self {
+                Block::UserPrompt { text, .. } => text.len(),
+                Block::Prose { md, .. } | Block::Thinking { md, .. } => md.src.len(),
+                Block::Notice { text, .. } | Block::Error { text } => text.len(),
+                Block::Tool(b) => b.weight(),
+                Block::Result { blocks, .. } => blocks.iter().map(ToolBlock::weight).sum(),
+                Block::Job(JobBlock::BashResult { command, output, .. }) => command.len() + lines_weight(output),
+                _ => 0,
+            }
+    }
+}
+
 impl ToolBlock {
     /// The blocks of one finished tool call, as the terminal draws them.
     pub fn result(name: &str, args: &Value, out: &ToolOutput) -> Vec<ToolBlock> {

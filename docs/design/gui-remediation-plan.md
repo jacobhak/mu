@@ -227,6 +227,14 @@ Needing no new drawing:
    - `history.jsonl` is read once per app, off the UI thread, into a shared store. Today `Composer::new` reads and parses it per tile on the UI thread (`composer/state.rs:142`).
    - Each tile's composer reads from the shared store and appends to it, so tiles do not diverge.
 
+**Progress (Phase 3, partly done):** wire 23, `history_page`, `History::Recent`, `Retention` (`Open` for the TUI, `Window` for the app), `prepend`, the app's paging and scroll anchoring, and the subagent tile reading its tail by page are built and tested (`tests/agent.rs` long-session test, the `a_long_session_…` journey). Not done:
+- step 1's `mu-bench check` numbers and the `BENCHMARKS.md` record;
+- the window is bounded by bytes (`WINDOW_CAP_BYTES`, 4× while browsing), not yet by viewport heights (`WINDOW_SCREENS` is used only to decide when to page), and past 4× the cap paging stops until the reader returns to the end (no tail eviction);
+- block heights are not kept by id, and large tool output is not yet spilled until expanded;
+- the TUI's resume still asks for `History::All` (it prints into scrollback);
+- `history_page` loads the whole session file on the host for each page (`format::load`); a ranged read would avoid the transient copy;
+- step 5, the shared prompt-history store, and the app's private-memory measurement.
+
 ## Phase 4: rendering cost
 
 1. **A virtual list.**

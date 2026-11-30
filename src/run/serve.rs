@@ -525,9 +525,9 @@ impl Server {
         }
     }
 
-    /// The stored conversation up to where the turn in progress began, as lines: the last `tail` messages of it, or
-    /// all of them.
-    fn history(&self, tail: Option<usize>) -> Vec<String> {
+    /// The stored conversation up to where the turn in progress began, as lines: all of it, or (`Recent`) its tail
+    /// with `Earlier` first when there is more.
+    fn history(&self, how: History) -> Vec<String> {
         let Some(path) = &self.session else { return Vec::new() };
         let Ok(loaded) = format::load(path) else { return Vec::new() };
         let upto = match self.catchup.turn_base() {
@@ -539,15 +539,28 @@ impl Server {
                 .position(|id| !id.is_empty() && id == leaf)
                 .map_or(loaded.messages.len(), |i| i + 1),
         };
-        let from = tail.map_or(0, |n| upto.saturating_sub(n));
-        mu_base::message::history_events(&loaded.messages[from..upto])
-            .into_iter()
-            .map(|mut e| {
-                // Older images go as metadata: the turn in progress carries its own in full.
-                mu_base::wire::without_image_data(&mut e);
-                event_line(WireEvent::Event(e))
-            })
-            .collect()
+        let strip = |mut e: AgentEvent| {
+            // Older images go as metadata: the turn in progress carries its own in full.
+            mu_base::wire::without_image_data(&mut e);
+            event_line(WireEvent::Event(e))
+        };
+        match how {
+            History::Recent(budget) => {
+                let (events, earlier) = mu_base::message::history_page(
+                    &loaded.messages[..upto],
+                    &loaded.entry_ids,
+                    None,
+                    budget,
+                    mu_base::wire::events_size,
+                );
+                earlier
+                    .map(|upto| event_line(WireEvent::Event(AgentEvent::Earlier { upto })))
+                    .into_iter()
+                    .chain(events.into_iter().map(strip))
+                    .collect()
+            }
+            _ => mu_base::message::history_events(&loaded.messages[..upto]).into_iter().map(strip).collect(),
+        }
     }
 
     /// Admits a connection. An observer always joins. A controller joins unless another controls the session
@@ -596,8 +609,7 @@ impl Server {
         let _ = conn.writer.send(event_line(WireEvent::Event(AgentEvent::Role { control, controller })));
         let lines = match hello.history {
             History::None => self.catchup.catch_up_state(!control),
-            History::All => self.catchup.catch_up_as(self.history(None), !control),
-            History::Tail(n) => self.catchup.catch_up_as(self.history(Some(n)), !control),
+            how => self.catchup.catch_up_as(self.history(how), !control),
         };
         for line in lines {
             let _ = conn.writer.send(line);

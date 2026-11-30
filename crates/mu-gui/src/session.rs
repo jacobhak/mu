@@ -141,6 +141,9 @@ pub struct SessionView {
     cursor: Option<Cursor>,
     transcript: TranscriptState,
     scroll: ScrollHandle,
+    /// A page of earlier history is being read (`history.rs`).
+    paging: bool,
+    anchor: Option<history::Anchor>,
     /// The view is at its end and follows new output.
     follow: bool,
     last_offset: f32,
@@ -196,6 +199,8 @@ impl SessionView {
             cursor: None,
             transcript: TranscriptState::default(),
             scroll: ScrollHandle::new(),
+            paging: false,
+            anchor: None,
             follow: true,
             last_offset: 0.0,
             reveal: false,
@@ -1333,6 +1338,7 @@ impl SessionView {
     /// After anything changed: the dialogs, the composer and the focus follow it, and the frames run while needed.
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle_dialogs();
+        self.sync_history();
         self.sync_composer(window, cx);
         self.sync_focus(window, cx);
         self.animate(window, cx);
@@ -1395,6 +1401,9 @@ impl SessionView {
 
     /// The scroll position as the last frame left it: at the end, the view follows new output; moved up, it holds.
     fn follow_scroll(&mut self) {
+        if self.hold_anchor() {
+            return;
+        }
         let off = f32::from(self.scroll.offset().y);
         let max = f32::from(self.scroll.max_offset().y);
         let at_end = -off >= max - 1.0;
@@ -1458,6 +1467,14 @@ impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_scroll();
         self.reveal_cursor();
+        // Reading back or returning to the end changes what the window may hold.
+        if self.follow == self.agent.browsing() {
+            self.sync_history();
+        }
+        self.page_if_needed(cx);
+        if self.anchor.is_some() {
+            cx.notify();
+        }
         self.fit_pty(window);
         self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
         let focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
@@ -1569,6 +1586,8 @@ fn request_text(f: &Effect) -> Option<String> {
         _ => None,
     }
 }
+
+mod history;
 
 #[cfg(test)]
 mod tests;

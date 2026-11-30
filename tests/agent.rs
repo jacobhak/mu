@@ -636,7 +636,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":22,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":23,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -1669,7 +1669,7 @@ fn an_observer_that_asks_for_no_history_is_sent_the_agents_state_and_no_prose() 
 }
 
 #[test]
-fn an_observer_that_asks_for_a_tail_is_sent_the_last_messages_then_the_turn() {
+fn a_client_that_asks_for_recent_history_is_sent_whole_turns_from_the_end_and_where_the_rest_is() {
     use mu_base::wire::History;
     let (home, cwd) = fixture();
     let agent = Agent::start(&home, &cwd, &[]);
@@ -1681,11 +1681,128 @@ fn an_observer_that_asks_for_a_tail_is_sent_the_last_messages_then_the_turn() {
         control.until(|v| event_is(v, "TurnEnd"));
     }
     let mut tail = Client::connect(&agent.socket);
-    tail.send(&hello_history("tail", History::Tail(2), true));
+    tail.send(&hello_history("tail", History::Recent(1), true));
     tail.next().unwrap();
     let caught = tail.until(caught_up);
     let prompts: Vec<&str> = caught.iter().filter_map(|v| v["event"]["Event"]["UserPrompt"]["text"].as_str()).collect();
-    assert_eq!(prompts, ["two"], "the last two messages are the second prompt and its reply: {caught:?}");
+    assert_eq!(prompts, ["two"], "the last turn is the second prompt and its reply: {caught:?}");
+    let earlier = caught.iter().find_map(|v| v["event"]["Event"]["Earlier"]["upto"].as_str());
+    assert!(earlier.is_some_and(|e| !e.is_empty()), "the catch-up says where the first turn ends: {caught:?}");
+    assert!(
+        caught.iter().any(|v| v["event"]["Event"]["TurnMark"].is_object()),
+        "each turn carries its mark, for a client that pages: {caught:?}"
+    );
+    // A budget that holds everything is sent all of it, and nothing is said to be earlier.
+    let mut all = Client::connect(&agent.socket);
+    all.send(&hello_history("all", History::Recent(1 << 20), true));
+    all.next().unwrap();
+    let caught = all.until(caught_up);
+    let prompts: Vec<&str> = caught.iter().filter_map(|v| v["event"]["Event"]["UserPrompt"]["text"].as_str()).collect();
+    assert_eq!(prompts, ["one", "two"], "{caught:?}");
+    assert!(caught.iter().all(|v| v["event"]["Event"]["Earlier"].is_null()), "{caught:?}");
+}
+
+/// A session file of one real exchange (so the agent can resume it) with `turns` more turns appended, each a
+/// prompt, a tool call, its result and a reply, the result and the reply `kb` kilobytes long. Returns the file and
+/// its size in bytes.
+fn big_session(home: &Path, cwd: &Path, turns: usize, kb: usize) -> (PathBuf, u64) {
+    let mut first = Agent::start(home, cwd, &[]);
+    let mut c = Client::connect(&first.socket);
+    c.hello();
+    c.until(caught_up);
+    c.command(AgentCommand::Prompt("q0".into()));
+    c.until(|v| event_is(v, "TurnEnd"));
+    c.command(AgentCommand::Exit);
+    assert!(first.wait_exit().success());
+    let file = session_file(home, &first.session);
+    let text = fs_text(&file);
+    let mut parent = text
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| v["id"].as_str().map(String::from)))
+        .expect("the session has an entry");
+    let filler = "x".repeat(kb * 1024);
+    let usage = json!({"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"total":0.0}});
+    let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(&file).unwrap());
+    let mut n = 0u64;
+    let mut entry = |message: Value| {
+        n += 1;
+        let id = format!("b{n:08x}");
+        let line = json!({"type":"message","id":id,"parentId":parent,"message":message});
+        writeln!(out, "{line}").unwrap();
+        parent = id;
+    };
+    let assistant = |blocks: Value, stop: &str| {
+        json!({"role":"assistant","content":blocks,"api":"a","provider":"p","model":"m","usage":usage,
+               "stopReason":stop,"timestamp":2})
+    };
+    for i in 1..=turns {
+        entry(json!({"role":"user","content":format!("q{i}"),"timestamp":1}));
+        let call = json!([{"type":"toolCall","id":format!("c{i}"),"name":"bash","arguments":{"command":"ls"}}]);
+        entry(assistant(call, "toolUse"));
+        entry(json!({"role":"toolResult","toolCallId":format!("c{i}"),"toolName":"bash",
+                     "content":[{"type":"text","text":filler}],"isError":false,"timestamp":3}));
+        entry(assistant(json!([{"type":"text","text":filler}]), "stop"));
+    }
+    drop(entry);
+    out.flush().unwrap();
+    drop(out);
+    let size = std::fs::metadata(&file).unwrap().len();
+    (file, size)
+}
+
+fn fs_text(file: &Path) -> String {
+    String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned()
+}
+
+#[test]
+fn attaching_to_a_long_session_sends_a_tail_and_the_rest_is_read_by_page() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    // 2,500 turns of four messages, each of the long two about 10 KB: some 50 MB and 10,000 messages.
+    let (file, size) = big_session(&home, &cwd, 2500, 10);
+    assert!(size > 48_000_000, "the fixture is a long session: {size} bytes");
+    let agent = Agent::start(&home, &cwd, &["--resume", file.to_str().unwrap()]);
+    let mut c = Client::connect(&agent.socket);
+    c.send(&hello_history("page", History::Recent(mu_front::limits::CATCHUP_BYTES), true));
+    c.next().unwrap();
+    let caught = c.until(caught_up);
+    let sent: usize = caught.iter().map(|v| v.to_string().len()).sum();
+    assert!(sent < 300 * 1024, "attaching sent {sent} bytes of a {size} byte session");
+    let prompt = |v: &Value| v["event"]["Event"]["UserPrompt"]["text"].as_str().map(String::from);
+    let prompts: Vec<String> = caught.iter().filter_map(prompt).collect();
+    assert_eq!(prompts.last().map(String::as_str), Some("q2500"), "the newest turn is there: {prompts:?}");
+    let upto = caught
+        .iter()
+        .find_map(|v| v["event"]["Event"]["Earlier"]["upto"].as_str())
+        .expect("the catch-up says there is more")
+        .to_string();
+
+    // The rest is read by page, turn by turn, back from where the catch-up stopped.
+    let first_held: usize = prompts.first().unwrap().trim_start_matches('q').parse().unwrap();
+    let mut upto = Some(upto);
+    let mut expect = first_held - 1;
+    for call in 1..=3u64 {
+        let args = json!({"session": file, "upto": upto, "budget": mu_front::limits::PAGE_BYTES});
+        c.send(&ClientLine::Host { id: call, call: "history_page".into(), args });
+        let reply = c.until(|v| v["hostReply"]["id"] == call).pop().unwrap();
+        let page = &reply["hostReply"]["result"]["Ok"];
+        assert!(page["events"].is_array(), "{reply}");
+        let size = page.to_string().len();
+        assert!(size < 400 * 1024, "a page of {size} bytes");
+        let events = page["events"].as_array().unwrap();
+        let prompts: Vec<usize> = events
+            .iter()
+            .filter_map(|v| v["UserPrompt"]["text"].as_str())
+            .map(|t| t.trim_start_matches('q').parse().unwrap())
+            .collect();
+        assert_eq!(prompts.last().copied(), Some(expect), "page {call} ends where the one after it began");
+        assert!(prompts.windows(2).all(|w| w[1] == w[0] + 1), "the page is whole turns in order: {prompts:?}");
+        expect = prompts[0] - 1;
+        assert!(events.iter().any(|v| v["TurnMark"].is_object()));
+        upto = page["earlier"].as_str().map(String::from);
+        assert!(upto.is_some(), "there is more before q{}", prompts[0]);
+    }
 }
 
 #[test]
