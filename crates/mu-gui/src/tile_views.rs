@@ -79,10 +79,19 @@ pub struct TileView {
     /// The agent list: its selection and fields, and the rows the shell gave it.
     agents: agents::State,
     listing: Listing,
+    /// A key's action changed the list's mode (`/`, `n`, `S`): GPUI runs the action before the key-down handler, so
+    /// the same key must not then be typed into the field or cancel the confirmation it opened.
+    mode_key: bool,
     tasks: Vec<Task<()>>,
 }
 
 impl TileView {
+    /// The agent list's selection and mode, for the tests.
+    #[cfg(test)]
+    pub(crate) fn agents_state(&self) -> &agents::State {
+        &self.agents
+    }
+
     /// The app's theme changed (`/theme`): the view draws with it from the next frame.
     pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
         self.t = t;
@@ -109,6 +118,7 @@ impl TileView {
             memory_started: false,
             agents: agents::State::default(),
             listing: Listing::default(),
+            mode_key: false,
             tasks: Vec::new(),
         }
     }
@@ -273,7 +283,9 @@ impl TileView {
     /// confirmation takes them). The window's actions pass through.
     fn on_agents_run(&mut self, run: &Run, cx: &mut Context<Self>) {
         cx.propagate();
+        let before = self.agents.mode.clone();
         let outcome = agents::on_action(&mut self.agents, &self.listing, run.ctx, run.name);
+        self.mode_key = self.agents.mode != before;
         self.agents_outcome(outcome, cx);
         cx.notify();
     }
@@ -282,6 +294,9 @@ impl TileView {
     /// `jobs_confirm` action's, so it is left to it).
     fn on_agents_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if std::mem::take(&mut self.mode_key) {
+            return;
+        }
         let confirming = matches!(self.agents.mode, agents::Mode::Confirm(_));
         let typing = matches!(self.agents.mode, agents::Mode::Find(_) | agents::Mode::Message { .. });
         if confirming {

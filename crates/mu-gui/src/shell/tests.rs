@@ -161,6 +161,58 @@ fn tab_opens_a_questions_note_through_the_real_key_bindings(cx: &mut TestAppCont
     assert!(view.read_with(vcx, |v, _| !v.dock_is_typing()), "Esc closes it again; Shift+Tab is not swallowed");
 }
 
+/// The agent list's fields take Esc and Backspace through the real bindings: `jobs_input` and `jobs_confirm` are
+/// bound contexts, so `/` does not trap the keys.
+#[gpui::test]
+fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext) {
+    use crate::views::agents::Mode as Find;
+    let (shell, _seen, vcx) = app_window(cx);
+    session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let mode = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, cx| {
+            let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list");
+            list.view.read(cx).agents_state().mode.clone()
+        })
+    };
+    shell.update_in(vcx, |s, window, cx| {
+        let focus = s.views.iter().find(|h| h.kind == ViewKind::Agents).map(|h| h.view.read(cx).focus.clone());
+        window.focus(&focus.expect("the list's focus"), cx);
+    });
+    vcx.simulate_keystrokes("/");
+    assert_eq!(mode(&shell, vcx), Find::Find(String::new()), "/ opens Find and is not part of the filter");
+    vcx.simulate_keystrokes("z z");
+    assert_eq!(mode(&shell, vcx), Find::Find("zz".into()));
+    vcx.simulate_keystrokes("backspace");
+    assert_eq!(mode(&shell, vcx), Find::Find("z".into()), "Backspace deletes");
+    vcx.simulate_keystrokes("escape");
+    assert_eq!(mode(&shell, vcx), Find::Plain, "Esc leaves Find, and the filter is gone");
+}
+
+/// Ctrl+V pastes the clipboard's text into the composer; an image on the clipboard does nothing, and nothing is
+/// written into the transcript.
+#[gpui::test]
+fn ctrl_v_pastes_text_and_an_image_writes_no_notice(cx: &mut TestAppContext) {
+    let (shell, _seen, vcx) = app_window(cx);
+    let key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.focus_default(window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let view = session_of(&shell, vcx, key);
+    vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted words".into())));
+    vcx.simulate_keystrokes("ctrl-v");
+    let text = view.read_with(vcx, |v, cx| v.composer_text(cx));
+    assert_eq!(text, "pasted words");
+    let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
+    vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(png)] }));
+    vcx.simulate_keystrokes("ctrl-v");
+    view.read_with(vcx, |v, cx| {
+        assert_eq!(v.composer_text(cx), "pasted words", "an image is not text");
+        let noticed = v.agent().entries().iter().any(|e| matches!(&e.block, mu_front::block::Block::Notice { .. }));
+        assert!(!noticed, "no notice in the transcript");
+    });
+}
+
 #[gpui::test]
 fn closing_the_last_tile_closes_the_tab_then_the_window(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);

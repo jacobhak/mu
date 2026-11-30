@@ -999,9 +999,11 @@ impl SessionView {
             Action::ModelPicker => self.notice("the model picker is not in the app yet"),
             Action::EditExternal => self.edit_composer(window, cx),
             Action::Jobs => self.notice("the jobs panel is not in the app yet"),
-            Action::PasteImage => self.notice("pasting an image is not in the app yet"),
+            // An image on the clipboard: Phase 6 attaches it. Until then nothing happens, and nothing is written
+            // into the transcript.
+            Action::PasteImage
             // The composer's own sends (`Send`), and the job marks, which only a jobs panel sets.
-            Action::None
+            | Action::None
             | Action::Redraw
             | Action::Submit(_)
             | Action::QueueFollowUp(_)
@@ -1041,6 +1043,12 @@ impl SessionView {
     #[cfg(test)]
     pub(crate) fn composer_focused(&self, window: &Window, cx: &App) -> bool {
         self.composer.read(cx).has_focus(window, cx)
+    }
+
+    /// What the composer holds.
+    #[cfg(test)]
+    pub(crate) fn composer_text(&self, cx: &App) -> String {
+        self.composer.read(cx).text(cx)
     }
 
     /// The docked question's note or free-text row takes the keystrokes.

@@ -349,6 +349,13 @@ impl ComposerView {
             self.toggle_grow(cx);
             return true;
         }
+        // Ctrl+V is the image paste, but text on the clipboard is pasted as text, as Cmd+V does.
+        if key == Key::new(KeyCode::Char('v'), Mods::CTRL)
+            && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+        {
+            self.paste(&text, window, cx);
+            return true;
+        }
         let (running, km) = (self.running, self.km.clone());
         let (action, unhandled) = self.edit(window, cx, |c, cmds, f| {
             let action = c.on_key(&key, running, cmds, f, &km);

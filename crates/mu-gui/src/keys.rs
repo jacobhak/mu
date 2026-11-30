@@ -18,7 +18,8 @@ pub struct Run {
 }
 
 /// The keymap contexts the app binds. The others (`wizard`, `terminal`, ...) are the terminal's.
-pub const CONTEXTS: [&str; 9] = ["app", "chat", "editor", "jobs", "reply", "review", "select", "window", "palette"];
+pub const CONTEXTS: [&str; 11] =
+    ["app", "chat", "editor", "jobs", "jobs_input", "jobs_confirm", "reply", "review", "select", "window", "palette"];
 
 /// A key as mu-front reads it, from what GPUI reports. `None` for a key mu has no name for.
 pub fn key_of(ks: &Keystroke) -> Option<Key> {
