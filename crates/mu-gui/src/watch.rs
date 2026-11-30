@@ -333,11 +333,7 @@ pub fn rows(
         let waiting = a.waiting || a.locked || facts.waiting_since.is_some() || tile.is_some_and(|t| t.waiting);
         Row {
             key: a.id.clone(),
-            title: a
-                .title
-                .clone()
-                .or_else(|| facts.title.clone())
-                .filter(|t| !t.trim().is_empty())
+            title: session_title(a.title.as_deref().or(facts.title.as_deref()), &a.cwd)
                 .unwrap_or_else(|| "Untitled".into()),
             host: "here".into(),
             attached: a.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
@@ -355,7 +351,7 @@ pub fn rows(
         let cwd = r.live.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         Row {
             key: row_key(r),
-            title: r.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Untitled".into()),
+            title: session_title(r.title.as_deref(), &cwd).unwrap_or_else(|| "Untitled".into()),
             attached: r.live.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
             ran: if started > 0 { age(now - started) } else { String::new() },
             cost: String::new(),
@@ -382,6 +378,16 @@ pub fn age(secs: i64) -> String {
 /// `$0.41`, or nothing when nothing has been spent (or it is not known).
 fn money(cost: f64) -> String {
     if cost > 0.0 { format!("${cost:.2}") } else { String::new() }
+}
+
+/// The one name a session has everywhere (tab, header, agent list, palette, notifications): its title, else the name
+/// of its working directory, else nothing (callers say "Untitled" or fall back to the id).
+pub fn session_title(title: Option<&str>, cwd: &str) -> Option<String> {
+    title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::path::Path::new(cwd).file_name().map(|n| n.to_string_lossy().into_owned()))
 }
 
 /// A working directory as the list groups it: `~` for the home directory, `~/code/x` under it.
@@ -534,7 +540,7 @@ mod tests {
         let a = got.iter().find(|r| r.key == "a").unwrap();
         assert_eq!((a.state, a.cost.as_str(), a.ran.as_str()), (AgentState::Running, "$0.20", "4m"));
         let b = got.iter().find(|r| r.key == "b").unwrap();
-        assert_eq!((b.state, b.cost.as_str(), b.title.as_str()), (AgentState::NeedsYou, "$1.50", "Untitled"));
+        assert_eq!((b.state, b.cost.as_str(), b.title.as_str()), (AgentState::NeedsYou, "$1.50", "mu"));
         assert_eq!(b.project, "~/code/mu");
     }
 

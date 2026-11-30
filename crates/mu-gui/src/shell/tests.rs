@@ -497,23 +497,22 @@ fn settings_written_to_the_config_apply_to_the_window_now(cx: &mut TestAppContex
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     shell.update_in(vcx, |s, window, cx| s.focus_default(window, cx));
     vcx.update(|window, cx| window.draw(cx).clear(cx));
-    let before = shell.read_with(vcx, |s, _| s.tab_count());
-    vcx.simulate_keystrokes("cmd-t");
-    assert_eq!(shell.read_with(vcx, |s, _| s.tab_count()), before + 1, "the default key opens a tab");
-    let before = before + 1;
 
     let mut cfg = mu_base::config::Configs::default();
     let other = crate::theme::palette_names().into_iter().find(|n| *n != Theme::build(0).name).expect("two themes");
     cfg.mu.theme.source = other.to_string();
     let mut table = std::collections::BTreeMap::new();
-    table.insert("new_tab".to_string(), mu_base::config::KeySpec::One("ctrl+shift+y".into()));
+    table.insert("rename_tab".to_string(), mu_base::config::KeySpec::One("ctrl+shift+y".into()));
     cfg.mu.keys.0.insert("window".into(), table);
     shell.update_in(vcx, |s, window, cx| s.apply_config(&cfg, window, cx));
     vcx.update(|window, cx| window.draw(cx).clear(cx));
 
     assert_eq!(shell.read_with(vcx, |s, _| s.theme.name), other, "the theme applies without a restart");
+    let renaming =
+        |shell: &Entity<Shell>, vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.tabs[s.active].renaming);
     vcx.simulate_keystrokes("ctrl-shift-y");
-    assert_eq!(shell.read_with(vcx, |s, _| s.tab_count()), before + 1, "the new key opens a tab");
-    vcx.simulate_keystrokes("cmd-t");
-    assert_eq!(shell.read_with(vcx, |s, _| s.tab_count()), before + 1, "the key it replaced does nothing");
+    assert!(renaming(&shell, vcx), "the new key renames the tab");
+    shell.update_in(vcx, |s, _, _| s.tabs[s.active].renaming = false);
+    vcx.simulate_keystrokes("ctrl-x t r");
+    assert!(!renaming(&shell, vcx), "the keys it replaced do nothing");
 }

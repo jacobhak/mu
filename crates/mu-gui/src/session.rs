@@ -1724,12 +1724,8 @@ impl SessionView {
         if self.draft.is_some() {
             return "New session".into();
         }
-        self.agent
-            .status
-            .title
-            .clone()
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        crate::watch::session_title(self.agent.status.title.as_deref(), &self.cwd.to_string_lossy())
+            .unwrap_or_else(|| "Untitled".into())
     }
 
     fn key_mode(&self) -> &'static str {

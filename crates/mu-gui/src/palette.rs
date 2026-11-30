@@ -19,7 +19,7 @@ use mu_front::text::markdown;
 use mu_front::time::ago;
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 /// Whether this platform's own chords (Cmd) are the ones a key label shows; elsewhere Ctrl+Shift.
@@ -383,13 +383,7 @@ fn agent_state(row: &AgentRow) -> AgentState {
 }
 
 fn agent_label(row: &AgentRow) -> String {
-    row.title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-        .or_else(|| Path::new(&row.cwd).file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| row.id.clone())
+    crate::watch::session_title(row.title.as_deref(), &row.cwd).unwrap_or_else(|| row.id.clone())
 }
 
 /// The key a row shows for a bind's sequences. On macOS the first one held with Cmd, on Linux the first one

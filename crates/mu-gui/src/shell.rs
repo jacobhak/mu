@@ -1464,7 +1464,12 @@ impl Shell {
                         k
                     }
                 };
-                let title = self.roster.local.iter().find(|r| &r.id == agent).and_then(|r| r.title.clone());
+                let title = self
+                    .roster
+                    .local
+                    .iter()
+                    .find(|r| &r.id == agent)
+                    .and_then(|r| crate::watch::session_title(r.title.as_deref(), &r.cwd));
                 let event = Event {
                     kind: *kind,
                     title: title.unwrap_or_else(|| "Untitled".into()),
