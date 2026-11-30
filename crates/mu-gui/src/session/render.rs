@@ -1,0 +1,250 @@
+//! How a session draws: the transcript as a virtual list of units, the dock and the composer over it, the program's
+//! screen, and the layers of the pointer (the context menu, Quick Look).
+use super::*;
+
+impl SessionView {
+    /// Tells the list what the transcript's units are now: units that came, went or changed above or below what
+    /// the reader sees are spliced in or out, so the reader's place holds (the list keeps it by unit, not by pixel).
+    pub(super) fn sync_units(&mut self) {
+        let keys = if self.agent.catching_up || self.draft.is_some() {
+            Vec::new()
+        } else {
+            transcript::keys(&self.agent, &self.transcript)
+        };
+        if keys == self.unit_keys {
+            return;
+        }
+        let old = &self.unit_keys;
+        let most = old.len().min(keys.len());
+        let head = old.iter().zip(&keys).take_while(|(a, b)| a == b).count();
+        let tail = old.iter().rev().zip(keys.iter().rev()).take(most - head).take_while(|(a, b)| a == b).count();
+        let (gone, came) = (head..old.len() - tail, head..keys.len() - tail);
+        if gone.len() == came.len() {
+            self.list.remeasure_items(gone);
+        } else {
+            self.list.splice(gone, came.len());
+        }
+        self.unit_keys = keys;
+    }
+
+    /// Brings the transcript cursor's block into the viewport.
+    pub(super) fn reveal_cursor(&mut self) {
+        let Some(id) = self.cursor.as_ref().and_then(|c| c.at) else { return };
+        self.sync_units();
+        let Some(i) = transcript::unit_index(&self.unit_keys, id) else { return };
+        // The list follows the end while it is there; the cursor's block is wanted wherever it is.
+        self.list.pause_following_tail();
+        self.list.scroll_to_reveal_item(i);
+    }
+
+    /// The unit `ix` of the list, for the list to measure and paint.
+    fn render_unit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let _frame = crate::guard::Render::begin();
+        self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
+        let toggle = Self::toggle_fn(cx);
+        let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
+        let unit = transcript::render_unit(&c, &self.agent, &self.transcript, &toggle, &self.unit_keys, ix);
+        // The pictures the unit drew an icon for are asked for once the frame is done: images that are never shown
+        // are never fetched.
+        let wanted = std::mem::take(&mut *self.transcript.wanted.borrow_mut());
+        if !wanted.is_empty() {
+            cx.defer_in(window, move |this, window, cx| {
+                for (id, index) in wanted {
+                    if let Some(f) = this.agent.want_image(id, index) {
+                        this.apply(f, window, cx);
+                    }
+                }
+            });
+        }
+        unit
+    }
+
+    /// A terminal that opens before its card is laid out is sized to the window; the card's own width takes over
+    /// from its first frame (`fit_pty`).
+    pub(super) fn fit_pty_to_window(&mut self, window: &Window) {
+        let s = window.viewport_size();
+        self.fit_pty(s.width, s.height);
+    }
+
+    /// The terminal's size follows its card: its columns from the card's width, its rows from how much of the list
+    /// the card can have, in the cells the terminal uses (its own text metrics). The terminal hears of a change only.
+    fn fit_pty(&mut self, width: gpui::Pixels, height: gpui::Pixels) {
+        let cell_w = ty::CODE.size * 0.6;
+        let cols = (f32::from(width) / cell_w).max(0.0) as usize;
+        let rows = (f32::from(height) / ty::CODE.line).max(0.0) as usize;
+        self.agent.set_size(cols, rows);
+    }
+
+    /// What the live terminal card tells of its width as it is laid out: the terminal is sized by it, after the frame.
+    pub(super) fn pty_fit(cx: &mut Context<Self>) -> crate::views::pty::Fit {
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        Rc::new(move |width, window, cx: &mut App| {
+            let weak = weak.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = weak.update(cx, |this, _| {
+                    let height = this.list.viewport_bounds().size.height;
+                    this.fit_pty(width, height);
+                });
+            });
+        })
+    }
+
+    fn toggle_fn(cx: &mut Context<Self>) -> Toggle {
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        Rc::new(move |id, _window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| {
+                transcript::toggle(&mut s.agent, id);
+                cx.notify();
+            });
+        })
+    }
+}
+
+impl Render for SessionView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _frame = crate::guard::Render::begin();
+        // Reading back or returning to the end changes what the window may hold.
+        if self.list.is_following_tail() == self.agent.browsing() {
+            self.sync_history();
+        }
+        if self.list.is_following_tail() {
+            self.transcript.new_output = false;
+        }
+        self.sync_units();
+        self.sync_marks();
+        self.focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
+        let focused = self.focused;
+        let mode = self.key_mode();
+        let title = self.title();
+        let c = ViewCtx { t: &self.t, focused, dimmed: self.dimmed };
+
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let menu_pick: tile::Pick = Rc::new(move |press, window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| s.menu_press(press, window, cx));
+        });
+        self.menu.has_agent = self.draft.is_none() && self.agent_id.is_some();
+        let header = dim(&c, tile::header(&c, &title, &self.host_name, &self.menu, Some(&menu_pick)));
+        // The history is drawn once it is all read, not as each message arrives. The units are a virtual list: the
+        // list builds those in view, anchored at the bottom, and keeps following the end until the reader scrolls.
+        // The padding is the column's; under the last unit it leaves room for the pill.
+        let below = metrics::PAD + if self.transcript.new_output { metrics::CONTROL_H_SM + metrics::PAD } else { 0.0 };
+        let units =
+            list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_unit(ix, window, cx)))
+                .flex_1()
+                .min_h_0()
+                .px(px(metrics::PAD))
+                .pt(px(metrics::PAD))
+                .pb(px(below));
+        let mut transcript_area = div().relative().flex().flex_col().flex_1().min_h_0().child(units);
+        if self.transcript.new_output {
+            transcript_area = transcript_area.child(transcript::pill(c.t));
+        }
+        // The composer floats over the bottom of the body. An invisible copy holds its height in the flow (a hidden
+        // element is laid out but not painted, so the field's input is registered once, by the visible copy): the
+        // transcript and the dock keep clear of it, in the same frame. The dock is never dimmed.
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let act: floating::Act = Rc::new(move |cancel, _window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| {
+                s.child_stop(cancel);
+                cx.notify();
+            });
+        });
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let press: Click = Rc::new(move |press, window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| s.dock_press(press, window, cx));
+        });
+        let dock: Option<AnyElement> = request::dock(&c, &self.dialogs, &self.km, Some(&press))
+            .or_else(|| self.child_line().map(|(line, mode)| floating::editing(&c, &line, mode, Some(act))));
+        let floating = dim(&c, div().child(render_composer(&c, self.composer.read(cx), &self.agent)));
+        let body = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(match self.child_screen() {
+                Some((rows, _)) => program_screen(&c, &rows),
+                None => dim(&c, transcript_area).into_any_element(),
+            })
+            .children(dock.map(|d| div().flex().flex_col().flex_shrink(1.0).child(d)))
+            .child(div().flex_none().child(floating));
+
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let pick: context::Pick = Rc::new(move |press, window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| s.context_press(press, window, cx));
+        });
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let close: quicklook::Close = Rc::new(move |_, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| {
+                s.pointer.quick = None;
+                cx.notify();
+            });
+        });
+        let quick = self.quick_image().map(|(n, img)| quicklook::view(&c, &img, n, &close));
+        let context_menu = self.pointer.menu.as_ref().map(|m| context::view(c.t, &self.menu_items(), m.at, &pick));
+        div()
+            .track_focus(&self.focus)
+            .key_context("window")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            // Before the children: a press in the transcript starts its selection afresh, and one elsewhere (the
+            // composer) lets go of it. An open menu stays for its own click.
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                if ev.button == MouseButton::Left && this.pointer.menu.is_none() {
+                    this.clear_pointer(cx);
+                }
+            }))
+            // Cmd+C copies the pointer's selection; with none, the key is the composer's.
+            .capture_action(cx.listener(|this, _: &gpui_component::input::Copy, _, cx| {
+                if this.copy_selection(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            // Cmd+V with only a picture on the clipboard attaches it; text is the engine's paste.
+            .capture_action(cx.listener(|this, _: &gpui_component::input::Paste, window, cx| {
+                if this.paste_image(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            // Files dropped on the tile are attached.
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                this.attach_files(paths.paths().to_vec(), window, cx)
+            }))
+            .on_action(cx.listener(|this, run: &Run, window, cx| this.on_run(run, window, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            .child(
+                div()
+                    .key_context(mode)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .child(header)
+                    .child(separator(c.t))
+                    .child(body),
+            )
+            .children(quick)
+            .children(context_menu)
+    }
+}
+
+/// A program's screen in the tile: its text rows as the program printed them.
+fn program_screen(c: &ViewCtx, rows: &[String]) -> AnyElement {
+    let mut screen = mono(c.t)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .px(px(metrics::PAD))
+        .py(px(metrics::PAD))
+        .text_color(c.t.secondary);
+    for row in rows {
+        let line = if row.is_empty() { " ".to_string() } else { row.clone() };
+        screen = screen.child(div().flex_none().whitespace_nowrap().child(line));
+    }
+    dim(c, div().flex().flex_col().flex_1().min_h_0().child(screen)).into_any_element()
+}
