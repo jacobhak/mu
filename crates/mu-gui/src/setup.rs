@@ -97,6 +97,8 @@ pub enum Act {
     Theme(&'static str),
     /// The theme is kept: written to `[theme] source`.
     SaveTheme(&'static str),
+    /// The web search setup an agent's call waits on ended: whether a backend is ready.
+    WebDone(bool),
 }
 
 /// What an alert the driver asked is about.
@@ -123,6 +125,7 @@ impl std::fmt::Debug for Act {
             Act::SetModel(m) => write!(f, "SetModel({m})"),
             Act::Theme(name) => write!(f, "Theme({name})"),
             Act::SaveTheme(name) => write!(f, "SaveTheme({name})"),
+            Act::WebDone(ready) => write!(f, "WebDone({ready})"),
         }
     }
 }
@@ -853,7 +856,7 @@ impl Setup {
                     });
                 }
                 Effect::AddKey(id) => acts.extend(self.target_call(id, Then::Web)),
-                Effect::WebSetupDone(_) => {}
+                Effect::WebSetupDone(ready) => acts.push(Act::WebDone(ready)),
             }
         }
         if !self.open() {

@@ -236,6 +236,8 @@ pub struct Shell {
     setup_focus: FocusHandle,
     /// The session whose host the setup flow calls; its tile shows the flow's notices.
     setup_key: Option<SessionKey>,
+    /// The agent's web search call, waiting on the setup flow it asked for.
+    web_reply: Option<tokio::sync::oneshot::Sender<bool>>,
     /// The hosts whose startup offers were asked for (once per start), and the offers waiting to show.
     offered: BTreeSet<String>,
     offers: VecDeque<(SessionKey, String, setup::Offer)>,
@@ -302,6 +304,7 @@ impl Shell {
             setup,
             setup_focus: cx.focus_handle(),
             setup_key: None,
+            web_reply: None,
             offered: BTreeSet::new(),
             offers: VecDeque::new(),
             layouts,
@@ -365,6 +368,7 @@ impl Shell {
             setup: Setup::new(scene_km),
             setup_focus: cx.focus_handle(),
             setup_key: None,
+            web_reply: None,
             offered: BTreeSet::new(),
             offers: VecDeque::new(),
             layouts: Layouts::empty(),
@@ -791,6 +795,12 @@ impl Shell {
             SessionEvent::Attach(command) => self.attach_command(command.clone(), window, cx),
             SessionEvent::Notify { kind, detail } => self.on_notify(key, *kind, detail, window, cx),
             SessionEvent::Setup(start) => self.start_setup(key, *start, window, cx),
+            SessionEvent::WebSetup(reply) => {
+                // Another call waiting on a flow is told no: one flow runs at a time.
+                self.web_done(false);
+                self.web_reply = reply.take();
+                self.start_setup(key, setup::Start::Web, window, cx);
+            }
             SessionEvent::Connected => self.connected_session(key, window, cx),
             SessionEvent::CloseTile => self.close_session_tile(key, window, cx),
             SessionEvent::StopAgent => self.stop_session_agent(key, window, cx),
@@ -962,6 +972,7 @@ impl Shell {
                     }
                 }
                 Act::Theme(name) => self.apply_theme(name, window, cx),
+                Act::WebDone(ready) => self.web_done(ready),
                 Act::SaveTheme(name) => {
                     if let Some(v) = view {
                         let saved = mu_base::config::save_theme_source(name);
@@ -987,9 +998,18 @@ impl Shell {
         }
         if !self.setup.open() {
             self.setup_key = None;
+            // A flow closed some other way leaves the waiting call told no.
+            self.web_done(false);
             self.show_offers(window, cx);
         }
         self.after_change(window, cx);
+    }
+
+    /// The web search setup an agent's call waits on ended: the call is answered.
+    fn web_done(&mut self, ready: bool) {
+        if let Some(reply) = self.web_reply.take() {
+            let _ = reply.send(ready);
+        }
     }
 
     /// A session's host answered its first connection: its startup offers are asked for, once per host and start.

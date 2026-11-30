@@ -255,7 +255,7 @@ impl ComposerView {
 
     /// A click on a chip: its picker opens, or closes when it is the one open. A chip with nothing to pick from
     /// does nothing.
-    fn toggle_chip(&mut self, which: Chip, cx: &mut Context<Self>) {
+    pub fn toggle_chip(&mut self, which: Chip, cx: &mut Context<Self>) {
         let none = match which {
             Chip::Model => self.choices.models.is_empty(),
             Chip::Thinking => self.choices.thinking.is_empty(),

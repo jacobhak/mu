@@ -288,6 +288,22 @@ fn the_image_command_attaches_a_file_by_path(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_agents_web_search_call_opens_the_web_setup_and_is_answered_when_it_is_closed(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    view.update_in(&mut app.vcx, |v, window, cx| {
+        let ev = mu_base::events::AgentEvent::WebSetup { reply };
+        v.on_out(crate::bridge::SessionOut::Event(ev), window, cx);
+    });
+    app.wait_for("the web setup", |app| app.shell.read_with(&app.vcx, |s, _| s.setup_open()));
+    app.press("escape");
+    app.wait_for("the setup to close", |app| !app.shell.read_with(&app.vcx, |s, _| s.setup_open()));
+    assert_eq!(answer.try_recv(), Ok(false), "closing the flow answers the call: no");
+}
+
+#[gpui::test]
 fn open_block_in_tile_shows_a_commands_whole_output_beside_the_session(cx: &mut TestAppContext) {
     let _env = env();
     let mut app = App::launch(cx);

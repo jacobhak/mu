@@ -49,6 +49,7 @@ use mu_front::keymap::{self, Keymap};
 use mu_front::keys::{Key, KeyCode, Mods};
 use mu_front::review::{Review, ReviewResult};
 use serde_json::json;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -145,6 +146,8 @@ pub enum SessionEvent {
     },
     /// A setup command (`/login`, `/web`, `/mcp add`): the window opens its flow in the floating panel.
     Setup(setup::Start),
+    /// The agent's web search call needs a backend: the web setup flow opens, and the call is answered when it ends.
+    WebSetup(Rc<RefCell<Option<tokio::sync::oneshot::Sender<bool>>>>),
     /// A value the host pushed (a sign-in's link or end): the setup flow it belongs to takes it.
     Pushed(Pushed),
     /// The agent's host answered the first connection: its startup offers may be asked for.
@@ -694,10 +697,7 @@ impl SessionView {
                 let review = Review::new(request, context, Vec::new());
                 self.dialogs.open(Dock::Review(Box::new(ReviewDock::new(review, reply, false))));
             }
-            Effect::WebSetup { reply } => {
-                let _ = reply.send(false);
-                self.notice("web search setup is not in the app yet");
-            }
+            Effect::WebSetup { reply } => cx.emit(SessionEvent::WebSetup(Rc::new(RefCell::new(Some(reply))))),
             Effect::PlanList(list) => {
                 let items = palette::plans(&list);
                 self.list(Kind::Plans, items, "no parked plans for this repository", cx);
@@ -1460,12 +1460,10 @@ impl SessionView {
             Action::PasteImage => {
                 self.paste_image(window, cx);
             }
-            // The model picker and the jobs panel have no handler until Phase 7; their keys do nothing, and nothing
-            // is written into the transcript.
-            Action::ModelPicker
-            | Action::Jobs
+            Action::ModelPicker => self.composer.update(cx, |c, cx| c.toggle_chip(Chip::Model, cx)),
+            Action::Jobs => cx.emit(SessionEvent::OpenView("jobs")),
             // The composer's own sends (`Send`), and the job marks, which only a jobs panel sets.
-            | Action::None
+            Action::None
             | Action::Redraw
             | Action::Submit(_)
             | Action::QueueFollowUp(_)
