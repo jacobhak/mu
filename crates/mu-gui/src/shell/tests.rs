@@ -32,7 +32,7 @@ fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     cx.update(gpui_component::init);
     cx.add_window_view(|_, cx| {
         let opts = options();
-        Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, cx)
+        Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, crate::layouts::Layouts::empty(), cx)
     })
 }
 
@@ -116,7 +116,9 @@ fn app_window(cx: &mut TestAppContext) -> (Entity<Shell>, Seen, &mut VisualTestC
     let slot = made.clone();
     let (_root, vcx) = cx.add_window_view(move |window, cx| {
         let opts = options();
-        let shell = cx.new(|cx| Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, cx));
+        let shell = cx.new(|cx| {
+            Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, crate::layouts::Layouts::empty(), cx)
+        });
         *slot.borrow_mut() = Some(shell.clone());
         gpui_component::Root::new(shell, window, cx)
     });

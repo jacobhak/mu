@@ -5,12 +5,26 @@
 use mu_base::live::ClientInfo;
 use mu_front::attach::Link;
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The `mu` binary: `MU_BIN` (the end-to-end tests run the one the checks built), the one next to this executable,
 /// else `mu` on `PATH`.
+///
+/// The UI thread looks it up once, before the window exists (`init`): it asks the file system, and the UI thread
+/// never does. Another thread looks it up each time.
 pub fn mu_binary() -> PathBuf {
+    MU_BINARY.with(|c| c.get_or_init(find_mu_binary).clone())
+}
+
+thread_local! {
+    static MU_BINARY: OnceCell<PathBuf> = const { OnceCell::new() };
+    static START_DIR: OnceCell<PathBuf> = const { OnceCell::new() };
+}
+
+fn find_mu_binary() -> PathBuf {
+    crate::guard::blocking("looking for the mu binary");
     if let Some(path) = std::env::var_os("MU_BIN").filter(|p| !p.is_empty()) {
         return PathBuf::from(path);
     }
@@ -18,12 +32,26 @@ pub fn mu_binary() -> PathBuf {
     beside.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("mu"))
 }
 
-/// Where a new agent works: the app's directory, or `$HOME` when that is the root a Dock launch has.
+/// Where a new agent works: the app's directory, or `$HOME` when that is the root a Dock launch has. Looked up once
+/// (`init`).
 pub fn start_dir() -> PathBuf {
-    match std::env::current_dir() {
-        Ok(d) if d != Path::new("/") => d,
-        _ => mu_common::paths::home(),
-    }
+    START_DIR.with(|c| {
+        c.get_or_init(|| {
+            crate::guard::blocking("looking for the start directory");
+            match std::env::current_dir() {
+                Ok(d) if d != Path::new("/") => d,
+                _ => mu_common::paths::home(),
+            }
+        })
+        .clone()
+    })
+}
+
+/// Looks up what the app asks the file system for once: the `mu` binary and the start directory. Called before the
+/// window exists.
+pub fn init() {
+    mu_binary();
+    start_dir();
 }
 
 /// A command whose child starts with no blocked signals. GPUI's executor threads on macOS block SIGTERM, and
@@ -42,6 +70,7 @@ pub fn unmask(command: &mut Command) {
 }
 
 fn run(mu: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    crate::guard::blocking("running mu");
     let mut command = command(mu);
     command.args(args).stdin(Stdio::null());
     if let Some(cwd) = cwd {
@@ -147,6 +176,7 @@ pub fn stop_agent(mu: &Path, id: &str) -> Result<(), String> {
 /// waits up to 15 s for it to go, and exits 0 once it has. The caller decides how long to wait; a command left
 /// running carries on after the app is gone.
 pub fn stop_agent_spawned(mu: &Path, id: &str) -> Result<std::process::Child, String> {
+    crate::guard::blocking("starting mu agent stop");
     command(mu)
         .args(["agent", "stop", id])
         .stdin(Stdio::null())
@@ -219,6 +249,7 @@ impl Started {
 
     /// The file's ids; none when it is missing. A file that does not parse is read for whatever ids it holds.
     pub fn load(path: &Path) -> Self {
+        crate::guard::blocking("reading started.json");
         let text = std::fs::read_to_string(path).unwrap_or_default();
         Self::parse(&text).0
     }
@@ -253,6 +284,7 @@ impl Started {
     /// Runs `change` on the file's ids under its lock and writes the result. A file that does not parse is copied
     /// aside (`started.json.corrupt`) and rewritten from what could be read, never overwritten blind.
     fn update(path: &Path, change: impl FnOnce(&mut Vec<String>)) -> std::io::Result<()> {
+        crate::guard::blocking("writing started.json");
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }

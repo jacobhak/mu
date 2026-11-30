@@ -115,6 +115,9 @@ pub struct Composer {
     /// How often each slash command appears in `history`; rebuilt only when history changes.
     slash_usage: HashMap<String, u32>,
     history_path: Option<PathBuf>,
+    /// The prompts submitted since `take_fresh`, with the directory each was written in, when there is no file to
+    /// append them to (a front end that keeps the history itself).
+    fresh: Vec<(String, String)>,
     /// History index being browsed, and the draft it replaces.
     pub browse: Option<(usize, Draft)>,
     pastes: Vec<Paste>,
@@ -140,10 +143,17 @@ pub struct Composer {
 impl Composer {
     pub fn new(history_path: Option<PathBuf>) -> Self {
         let history = history::read(history_path.as_deref());
+        Self::with_history(history, history_path)
+    }
+
+    /// A composer over `history` (the prompts, oldest first), which reads no file. With a `history_path` each prompt
+    /// submitted is appended to it; without, `take_fresh` hands them to whoever keeps the history.
+    pub fn with_history(history: Vec<String>, history_path: Option<PathBuf>) -> Self {
         Self {
             slash_usage: slash_usage(&history),
             history,
             history_path,
+            fresh: Vec::new(),
             browse: None,
             pastes: vec![],
             images: vec![],
@@ -597,9 +607,26 @@ impl Composer {
         if queue { Action::QueueFollowUp(text) } else { Action::Submit(text) }
     }
 
+    /// The history replaced by `history` (the prompts, oldest first): another composer submitted something, or the
+    /// file was read after this one began.
+    pub fn replace_history(&mut self, history: Vec<String>) {
+        self.slash_usage = slash_usage(&history);
+        self.history = history;
+        self.browse = None;
+    }
+
+    /// The prompts submitted since the last call, with the directory each was written in. Only a composer with no
+    /// history file has any.
+    pub fn take_fresh(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.fresh)
+    }
+
     pub fn push_history(&mut self, text: &str) {
         if self.private || withheld(text) || text.trim().is_empty() || self.history.last().is_some_and(|h| h == text) {
             return;
+        }
+        if self.history_path.is_none() {
+            self.fresh.push((text.to_owned(), self.cwd.clone()));
         }
         if let Some(path) = &self.history_path {
             // Best effort: history persistence must not block the prompt. Prompts are private text.

@@ -348,6 +348,8 @@ fn a_program_the_window_runs_shows_its_line_and_its_exit_returns_the_text(cx: &m
     vcx.executor().allow_parking();
     view.update(vcx, |v, _| v.editors = Editors { visual: Some(program.display().to_string()), editor: None });
     view.update_in(vcx, |v, window, cx| v.edit_composer(window, cx));
+    // The private file is written in the background, and the program starts when it is there.
+    vcx.run_until_parked();
     view.read_with(vcx, |v, _| {
         assert_eq!(v.child_line().map(|(line, _)| line), Some("Editing in visual.sh…".to_string()));
         assert!(!v.wants_composer(), "the program holds the window");
@@ -360,6 +362,8 @@ fn a_program_the_window_runs_shows_its_line_and_its_exit_returns_the_text(cx: &m
     std::fs::write(&file, "edited text\n").unwrap();
     let exit = <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(0);
     view.update_in(vcx, |v, window, cx| v.child_event(ChildEvent::Exited(Ok(exit)), window, cx));
+    // What the exit means reads the file in the background.
+    vcx.run_until_parked();
     view.read_with(vcx, |v, cx| {
         assert!(v.child_line().is_none() && v.child.is_none(), "the program is done");
         assert_eq!(v.composer.read(cx).text(cx), "edited text", "its text is the composer's");
@@ -449,4 +453,58 @@ fn a_long_transcript_builds_only_the_units_in_view(cx: &mut TestAppContext) {
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     let again = crate::views::transcript::BUILT.with(|n| n.replace(0));
     assert!(again < 100, "{again} units built for a second frame");
+}
+
+/// A reply streaming into a 2,000-unit transcript builds only the units in view for each frame, the streaming
+/// text's parse is kept for as long as it does not change, and an idle window does nothing at all.
+#[gpui::test]
+fn a_streaming_reply_in_a_long_session_costs_a_few_units_a_frame(cx: &mut TestAppContext) {
+    use crate::views::transcript::BUILT;
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Replay(true));
+    for i in 0..2000 {
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    event(vcx, &view, AgentEvent::Replay(false));
+    event(vcx, &view, AgentEvent::TurnStart);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    BUILT.with(|n| n.set(0));
+    let mut most = 0;
+    let mut times = Vec::new();
+    for i in 0..100 {
+        event(vcx, &view, AgentEvent::Text(format!("word{i} ")));
+        let t = std::time::Instant::now();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        times.push(t.elapsed());
+        most = most.max(BUILT.with(|n| n.replace(0)));
+    }
+    // The test window is 1920 x 1080: about 85 one-line units are in view.
+    assert!(most < 120, "a frame of a streaming reply built {most} units");
+    times.sort();
+    eprintln!("frame time while streaming into 2,000 units, debug build: p50 {:?}, p95 {:?}", times[50], times[95]);
+    // Nothing changed: the next frame reuses everything, so it builds only what is in view, and sets nothing going.
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let idle = BUILT.with(|n| n.replace(0));
+    assert!(idle < 120, "an idle frame built {idle} units");
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "waiting on the model: a clock, once a second"));
+}
+
+/// Every tile's composer reads the app's prompt history and adds to it: what the file held is there for the first
+/// Up, and what a tile submits is in the store, for the others.
+#[gpui::test]
+fn the_composer_reads_and_adds_to_the_apps_prompt_history(cx: &mut TestAppContext) {
+    let store = crate::history::Store::new(None);
+    store.fill(vec!["an earlier prompt".into()]);
+    cx.update(|cx| cx.set_global(store.clone()));
+    let (view, vcx) = setup(cx);
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("up");
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, cx| assert_eq!(v.composer_text(cx), "an earlier prompt"));
+    vcx.simulate_keystrokes("escape");
+    vcx.simulate_input(" and more");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let (prompts, _) = store.since(u64::MAX).unwrap();
+    assert_eq!(prompts.last().map(String::as_str), Some("an earlier prompt and more"), "{prompts:?}");
 }

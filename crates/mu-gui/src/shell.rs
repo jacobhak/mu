@@ -3,6 +3,7 @@
 //! focus, and the window's keys. `render_tile` is the one place that knows the view kinds.
 
 use crate::bridge::{HostProxy, Session};
+use crate::guard;
 use crate::hosts::{HostConn, HostOut};
 use crate::keys::Run;
 use crate::launch::{self, AgentRow, Started};
@@ -233,6 +234,8 @@ pub struct Shell {
     /// The hosts whose startup offers were asked for (once per start), and the offers waiting to show.
     offered: BTreeSet<String>,
     offers: VecDeque<(SessionKey, String, setup::Offer)>,
+    /// The saved layouts as the app last knew them: read before the window existed, and replaced by each save.
+    layouts: Layouts,
 }
 
 impl Focusable for Shell {
@@ -243,7 +246,7 @@ impl Focusable for Shell {
 
 impl Shell {
     /// A shell with no tab yet: `new_tab` opens the first one.
-    pub fn new(km: Rc<Keymap>, theme: Theme, opts: AgentOptions, cx: &mut Context<Self>) -> Self {
+    pub fn new(km: Rc<Keymap>, theme: Theme, opts: AgentOptions, layouts: Layouts, cx: &mut Context<Self>) -> Self {
         let (clicks_tx, clicks) = unbounded_channel();
         let setup = Setup::new(km.clone());
         let notify_switches = opts.notify;
@@ -284,6 +287,7 @@ impl Shell {
             setup_key: None,
             offered: BTreeSet::new(),
             offers: VecDeque::new(),
+            layouts,
         }
     }
 
@@ -343,6 +347,7 @@ impl Shell {
             setup_key: None,
             offered: BTreeSet::new(),
             offers: VecDeque::new(),
+            layouts: Layouts::empty(),
         };
         s.after_change(window, cx);
         s
@@ -436,10 +441,18 @@ impl Shell {
     ) {
         let mu = launch::mu_binary();
         cx.spawn_in(window, async move |this, cx| {
-            let started = cx
-                .background_executor()
-                .spawn(async move { launch::start_agent(&mu, &cwd, &start).map(|id| (id, mu)) })
-                .await;
+            // The agent is recorded as this app's before the tile attaches, so that quitting stops it whatever
+            // happens next; a start that cannot be recorded is stopped.
+            let started = guard::spawn(cx.background_executor(), move || {
+                let id = launch::start_agent(&mu, &cwd, &start)?;
+                let file = Started::path();
+                if let Err(e) = Started::add(&file, &id) {
+                    let _ = launch::stop_agent(&mu, &id);
+                    return Err(format!("cannot record the agent in {}: {e}", file.display()));
+                }
+                Ok((id, mu))
+            })
+            .await;
             let _ = this.update_in(cx, |this, window, cx| match started {
                 Ok((id, mu)) => this.attach(key, id, true, &mu, window, cx),
                 Err(why) => {
@@ -501,22 +514,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if started && let Err(e) = Started::add(&Started::path(), &id) {
-            let why = format!("cannot record the agent in {}: {e}", Started::path().display());
-            return self.failed(key, why, window, cx);
-        }
         let link = launch::link_to(mu, &id);
         let role = if started { Role::Control } else { Role::Observe };
         if !self.attach_link(key, Some(id.clone()), link, role, window, cx) && started {
             // No tile will ever show this agent: it is stopped and forgotten, not left running.
             let mu = mu.to_path_buf();
-            cx.background_executor()
-                .spawn(async move {
-                    if launch::stop_agent(&mu, &id).is_ok() {
-                        let _ = Started::remove(&Started::path(), &id);
-                    }
-                })
-                .detach();
+            guard::spawn(cx.background_executor(), move || {
+                if launch::stop_agent(&mu, &id).is_ok() {
+                    let _ = Started::remove(&Started::path(), &id);
+                }
+            })
+            .detach();
         }
     }
 
@@ -824,7 +832,7 @@ impl Shell {
                     }
                 }
                 Act::Open { url, refused } => {
-                    if !setup::open_link(&url)
+                    if !setup::open_link(&url, cx)
                         && let Some(v) = view
                     {
                         v.update(cx, |s, _| s.say(&refused));
@@ -1191,7 +1199,7 @@ impl Shell {
         let mu = launch::mu_binary();
         let sources = self.sources.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let polled = cx.background_executor().spawn(async move { fetch(&mu, &sources) }).await;
+            let polled = guard::spawn(cx.background_executor(), move || fetch(&mu, &sources)).await;
             let _ = this.update_in(cx, |this, window, cx| this.polled(polled, window, cx));
         })
         .detach();
@@ -1420,7 +1428,7 @@ impl Shell {
         let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key).map(watch::remote_key);
         let job = if let Some(id) = local {
             let mu = launch::mu_binary();
-            cx.background_executor().spawn(async move {
+            guard::spawn(cx.background_executor(), move || {
                 if cancel { launch::cancel_agent(&mu, &id) } else { launch::stop_agent(&mu, &id) }
             })
         } else if let Some(name) = remote {
@@ -1429,7 +1437,7 @@ impl Shell {
                 self.note = Some(format!("this row offers no {action}; the list may be out of date"));
                 return;
             };
-            cx.background_executor().spawn(async move { run_blocking(&argv).map(drop) })
+            guard::spawn(cx.background_executor(), move || run_blocking(&argv).map(drop))
         } else {
             return;
         };
@@ -1664,7 +1672,7 @@ impl Shell {
     fn full_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.focused_session().or(self.tab().last_session);
         let mut items = palette::actions(&self.km, palette::MAC);
-        items.extend(palette::layouts(&layout_list()));
+        items.extend(palette::layouts(&layout_list(&self.layouts)));
         items.extend(palette::views());
         let generation = self.open_palette(Mode::Full, items, target, window, cx);
         self.load_agents(generation, cx);
@@ -1691,12 +1699,24 @@ impl Shell {
 
     /// `C-x r w`: the layouts, narrowed; a typed name saves the arrangement under it.
     fn save_layout_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_palette(Mode::Narrow(Kind::SaveLayout), palette::layouts(&layout_list()), None, window, cx);
+        self.open_palette(
+            Mode::Narrow(Kind::SaveLayout),
+            palette::layouts(&layout_list(&self.layouts)),
+            None,
+            window,
+            cx,
+        );
     }
 
     /// `C-x r j`: the layouts, narrowed, to switch to one.
     fn switch_layout_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_palette(Mode::Narrow(Kind::SwitchLayout), palette::layouts(&layout_list()), None, window, cx);
+        self.open_palette(
+            Mode::Narrow(Kind::SwitchLayout),
+            palette::layouts(&layout_list(&self.layouts)),
+            None,
+            window,
+            cx,
+        );
     }
 
     /// Opens the palette over the window with `items`, its picks acting on `target`. Returns the opening's generation.
@@ -1725,7 +1745,7 @@ impl Shell {
     fn load_agents(&mut self, generation: u64, cx: &mut Context<Self>) {
         let mu = launch::mu_binary();
         cx.spawn(async move |this, cx| {
-            let rows = cx.background_executor().spawn(async move { launch::list_agents(&mu) }).await;
+            let rows = guard::spawn(cx.background_executor(), move || launch::list_agents(&mu)).await;
             let items = rows.map(|rows| palette::agents(&rows));
             let _ = this.update(cx, |this, cx| {
                 match items {
@@ -1794,10 +1814,11 @@ impl Shell {
                     self.note = Some(why);
                 }
             }
-            Outcome::SaveLayout(name) => match self.save_layout(&name, cx) {
-                Ok(()) => self.note = Some(format!("saved the layout {name}")),
-                Err(why) => self.note = Some(why),
-            },
+            Outcome::SaveLayout(name) => {
+                if let Err(why) = self.save_layout(&name, cx) {
+                    self.note = Some(why);
+                }
+            }
             Outcome::OpenView(name) => {
                 self.open_view(name, target);
                 self.after_change(window, cx);
@@ -1892,17 +1913,33 @@ impl Shell {
         layouts::snapshot(&tab.root, &tab.tiles, &agent_of)
     }
 
-    /// Saves the active tab's arrangement under `name`, replacing a layout of that name.
-    pub fn save_layout(&self, name: &str, cx: &App) -> Result<(), String> {
+    /// Saves the active tab's arrangement under `name`, replacing a layout of that name. The file is written in the
+    /// background; the status bar says when it is done, or why it could not be.
+    pub fn save_layout(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
         let node = self.layout_snapshot(cx).ok_or("nothing to save: no tile is attached to an agent")?;
-        let mut layouts = Layouts::load();
-        layouts.save_as(name, node).map_err(|e| format!("cannot save the layout {name}: {e}"))
+        let (layouts, name) = (self.layouts.clone(), name.to_string());
+        cx.spawn(async move |this, cx| {
+            let named = name.clone();
+            let saved = guard::spawn(cx.background_executor(), move || layouts.saved(&named, node)).await;
+            let _ = this.update(cx, |this, cx| {
+                match saved {
+                    Ok(layouts) => {
+                        this.layouts = layouts;
+                        this.note = Some(format!("saved the layout {name}"));
+                    }
+                    Err(e) => this.note = Some(format!("cannot save the layout {name}: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
     }
 
     /// Shows the layout `name` in the active tab: its agents are attached (or found attached) and its tiles replace
     /// the tab's.
     pub fn apply_layout(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        let node = Layouts::load().get(name).cloned().ok_or_else(|| format!("there is no layout named {name}"))?;
+        let node = self.layouts.get(name).cloned().ok_or_else(|| format!("there is no layout named {name}"))?;
         let built = {
             let mut attach = |id: &str| self.attach_agent(id.to_string(), window, cx);
             layouts::build(&node, &mut attach)
@@ -2347,8 +2384,8 @@ fn typed(ks: &gpui::Keystroke) -> Option<&str> {
 }
 
 /// The saved layouts, by name, with what they hold (nothing yet: the names are the detail).
-fn layout_list() -> Vec<(String, String)> {
-    Layouts::load().names().into_iter().map(|n| (n.to_string(), String::new())).collect()
+fn layout_list(layouts: &Layouts) -> Vec<(String, String)> {
+    layouts.names().into_iter().map(|n| (n.to_string(), String::new())).collect()
 }
 
 impl Render for Shell {

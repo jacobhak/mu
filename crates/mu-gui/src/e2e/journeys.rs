@@ -72,7 +72,7 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
     app.wait_for("the quit alert", |app| app.vcx.has_pending_prompt());
     app.vcx.simulate_prompt_answer("Stop Agents and Quit");
     app.wait_for("mu agent list to be empty after Stop Agents and Quit", |_| env.agents().is_empty());
-    let started = launch::Started::load(&launch::Started::path());
+    let started = env.started();
     assert!(started.ids().is_empty(), "started.json forgot the agent: {:?}", started.ids());
 }
 
@@ -84,7 +84,7 @@ fn the_agent_list_filters_confirms_and_terminates(cx: &mut TestAppContext) {
     send(&mut app, "hi");
     app.wait_for("the tile to attach to its agent", |app| app.vcx.read_entity(&view, |v, _| v.ready()));
     // a second agent, started as the app starts one
-    launch::start_agent(&env.mu, env.work.path(), &launch::AgentStart::default()).expect("a second agent");
+    env.start_agent(&launch::AgentStart::default());
     let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list is in the first tab");
     app.wait_for("both agents in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown().len() == 2));
 
@@ -247,7 +247,7 @@ fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppC
         thinking: None,
         permissions: Some("ask".into()),
     };
-    let id = launch::start_agent(&env.mu, env.work.path(), &start).expect("an agent");
+    let id = env.start_agent(&start);
     let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list");
     app.wait_for("the agent in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown() == [id.clone()]));
     // idle: the app holds no connection to it, however long the list shows it

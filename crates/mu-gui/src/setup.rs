@@ -1184,13 +1184,14 @@ impl Setup {
     }
 }
 
-/// Opens a sign-in link in the browser, when the window may (`OpenUrl::allowed`). False when it did not open.
-pub fn open_link(url: &OpenUrl) -> bool {
+/// Opens a sign-in link in the browser, when the window may (`OpenUrl::allowed`), through the platform (which does
+/// not make the UI thread wait). False when it was not opened.
+pub fn open_link(url: &OpenUrl, cx: &mut gpui::App) -> bool {
     if !url.allowed() {
         return false;
     }
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    crate::launch::command(opener).arg(&url.url).stdin(std::process::Stdio::null()).spawn().is_ok()
+    cx.open_url(&url.url);
+    true
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 use crate::bridge::{Ended, HostProxy, Session, SessionOut};
 use crate::child::{self, ChildEvent, Editors, Running, Started};
 use crate::cursor::{Cursor, Out as CursorOut};
+use crate::guard;
 use crate::keys::{self, Run};
 use crate::launch::AgentStart;
 use crate::notify;
@@ -198,8 +199,7 @@ impl SessionView {
     /// A tile with no agent yet: `attach` gives it one. `agent` is the view the agent's events go to.
     pub fn new(agent: AgentView, km: Rc<Keymap>, t: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let host_name = mu_common::host::name();
-        let history = Some(mu_common::paths::profile_home().join("history.jsonl"));
-        let composer = cx.new(|cx| ComposerView::new(history, km.clone(), &t, window, cx));
+        let composer = cx.new(|cx| ComposerView::new(km.clone(), &t, window, cx));
         composer.update(cx, |c, _| c.set_choices(Choices::default()));
         let sub = cx.subscribe_in(&composer, window, |this, _, ev: &ComposerEvent, window, cx| {
             this.on_composer(ev, window, cx)
@@ -243,6 +243,14 @@ impl SessionView {
             _subs: vec![sub],
         };
         this.transcript.pty_fit = Some(Self::pty_fit(cx));
+        // Earlier history is read when the reader scrolls near the top, not by a frame.
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        this.list.set_scroll_handler(move |_, window, cx| {
+            let weak = weak.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = weak.update(cx, |this, cx| this.page_if_needed(cx));
+            });
+        });
         this.settle(window, cx);
         this
     }
@@ -820,18 +828,24 @@ impl SessionView {
     /// composer's text.
     fn edit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text(cx);
-        match child::private_file(&text) {
-            Ok(path) => {
-                let run = RunChild {
-                    argv: vec![path.clone().into_os_string()],
-                    env: Vec::new(),
-                    cwd: None,
-                    then: ChildThen::ComposerEdit(path),
-                };
-                self.run_program(run, window, cx);
-            }
-            Err(e) => self.error(&format!("cannot create temp file: {e}")),
-        }
+        // The private file is written in the background; the editor starts once it is there.
+        let file = guard::spawn(cx.background_executor(), move || child::private_file(&text));
+        cx.spawn_in(window, async move |this, cx| {
+            let file = file.await;
+            let _ = this.update_in(cx, |this, window, cx| match file {
+                Ok(path) => {
+                    let run = RunChild {
+                        argv: vec![path.clone().into_os_string()],
+                        env: Vec::new(),
+                        cwd: None,
+                        then: ChildThen::ComposerEdit(path),
+                    };
+                    this.run_program(run, window, cx);
+                }
+                Err(e) => this.error(&format!("cannot create temp file: {e}")),
+            });
+        })
+        .detach();
     }
 
     /// Edits a host file here: the host sends its text, the editor works on a private copy, and a changed text is
@@ -849,20 +863,26 @@ impl SessionView {
         let args = ReadFile { path: host_path.clone(), missing_ok };
         cx.spawn_in(window, async move |this, cx| {
             let read: Result<String, String> = crate::views::plan::call(&host, READ_FILE, &args).await;
-            let _ = this.update_in(cx, |this, window, cx| match read {
+            let made = match read {
+                Ok(before) => {
+                    let text = before.clone();
+                    let tmp = guard::spawn(cx.background_executor(), move || child::private_file(&text)).await;
+                    Ok((before, tmp))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = this.update_in(cx, |this, window, cx| match made {
                 Err(e) => this.error(&format!("cannot read {what}: {e}")),
-                Ok(before) => match child::private_file(&before) {
-                    Ok(tmp) => {
-                        let run = RunChild {
-                            argv: vec![tmp.clone().into_os_string()],
-                            env: Vec::new(),
-                            cwd: None,
-                            then: then(HostEdit { host: host_path, tmp, before }),
-                        };
-                        this.run_program(run, window, cx);
-                    }
-                    Err(e) => this.error(&format!("cannot create temp file: {e}")),
-                },
+                Ok((before, Ok(tmp))) => {
+                    let run = RunChild {
+                        argv: vec![tmp.clone().into_os_string()],
+                        env: Vec::new(),
+                        cwd: None,
+                        then: then(HostEdit { host: host_path, tmp, before }),
+                    };
+                    this.run_program(run, window, cx);
+                }
+                Ok((_, Err(e))) => this.error(&format!("cannot create temp file: {e}")),
             });
         })
         .detach();
@@ -909,8 +929,16 @@ impl SessionView {
             }
             ChildEvent::Exited(status) => {
                 if let Some(running) = self.child.take() {
-                    let fx = child_done(running.then, status);
-                    self.child_effects(fx, window, cx);
+                    // What an exit means reads and removes the files the program worked on: not on this thread.
+                    let done = guard::spawn(cx.background_executor(), move || child_done(running.then, status));
+                    cx.spawn_in(window, async move |this, cx| {
+                        let fx = done.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.child_effects(fx, window, cx);
+                            this.settle(window, cx);
+                        });
+                    })
+                    .detach();
                 }
             }
         }
@@ -1373,6 +1401,7 @@ impl SessionView {
         self.settle_dialogs();
         self.sync_history();
         self.sync_units();
+        self.page_if_needed(cx);
         self.sync_composer(window, cx);
         self.sync_focus(window, cx);
         self.animate(window, cx);
@@ -1491,6 +1520,7 @@ impl SessionView {
 
     /// The unit `ix` of the list, for the list to measure and paint.
     fn render_unit(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let _frame = crate::guard::Render::begin();
         self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
         let toggle = Self::toggle_fn(cx);
         let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
@@ -1540,6 +1570,7 @@ impl SessionView {
 
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _frame = crate::guard::Render::begin();
         // Reading back or returning to the end changes what the window may hold.
         if self.list.is_following_tail() == self.agent.browsing() {
             self.sync_history();
@@ -1548,7 +1579,6 @@ impl Render for SessionView {
             self.transcript.new_output = false;
         }
         self.sync_units();
-        self.page_if_needed(cx);
         self.focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
         let focused = self.focused;
         let mode = self.key_mode();

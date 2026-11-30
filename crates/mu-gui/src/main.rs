@@ -13,6 +13,8 @@ mod child;
 mod cursor;
 #[cfg(test)]
 mod e2e;
+mod guard;
+mod history;
 mod hosts;
 mod keys;
 mod launch;
@@ -58,8 +60,10 @@ fn main() {
         eprintln!("shots: build with `--features shots`");
         std::process::exit(2);
     }
+    // What the app reads from disk is read here, before the window exists: the UI thread reads nothing after.
+    let pre = app::Preload::read();
     gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
-        app::start(cx);
+        app::start(cx, pre);
     });
 }

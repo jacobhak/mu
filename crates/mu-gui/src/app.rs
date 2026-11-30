@@ -1,8 +1,10 @@
 //! The app's window: the shell (tabs of tiles, `shell.rs`) with its first tab, and quitting. The window's root is
 //! gpui-component's `Root` over the `Shell`, which is what the Textarea needs.
 
+use crate::guard;
 use crate::keys::{self, Run};
 use crate::launch::{self, AgentRow, Started};
+use crate::layouts::Layouts;
 use crate::menus;
 use crate::quit::{self, Choice};
 use crate::session::DraftSettings;
@@ -21,10 +23,25 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// Starts the app: the keys and menus, the window with its first tab (one session tile, attached to a new agent),
-/// and the start-up warnings. Returns the window and its shell (the end-to-end tests drive them).
-pub fn start(cx: &mut App) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> {
-    let cfg = Configs::load();
+/// What the app reads from the file system before its window exists: the UI thread asks it for nothing after that.
+pub struct Preload {
+    cfg: Configs,
+    layouts: Layouts,
+}
+
+impl Preload {
+    pub fn read() -> Self {
+        launch::init();
+        Self { cfg: Configs::load(), layouts: Layouts::load() }
+    }
+}
+
+/// Starts the app: the keys and menus, the window with its first tab (a draft tile, which starts its agent with its
+/// first message), and the start-up warnings. Returns the window and its shell (the end-to-end tests drive them).
+pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> {
+    crate::guard::mark_ui_thread();
+    let Preload { cfg, layouts } = pre;
+    crate::history::Store::install(cx, mu_common::paths::profile_home().join("history.jsonl"));
     let mut warnings = cfg.warnings.clone();
     warnings.extend(keys::install(cx, &cfg.mu.keys));
     menus::set_menus(cx);
@@ -54,7 +71,7 @@ pub fn start(cx: &mut App) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> 
         if !cfg!(target_os = "macos") {
             window.on_window_should_close(cx, may_close);
         }
-        let shell = cx.new(|cx| Shell::new(km.clone(), t.clone(), opts, cx));
+        let shell = cx.new(|cx| Shell::new(km.clone(), t.clone(), opts, layouts, cx));
         shell_view = Some(shell.clone());
         cx.new(|cx| Root::new(shell, window, cx))
     });
@@ -99,15 +116,12 @@ pub fn start(cx: &mut App) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> 
 /// The agents an earlier app instance started and died before recording are adopted, so quitting stops them.
 fn adopt_orphans(cx: &mut App) {
     let (mu, path) = (launch::mu_binary(), Started::path());
-    cx.background_executor()
-        .spawn(async move {
-            match launch::adopt_orphans(&mu, &path) {
-                Ok(ids) if !ids.is_empty() => eprintln!("mu: adopted {} agent(s) of an earlier run", ids.len()),
-                Ok(_) => {}
-                Err(why) => eprintln!("mu: cannot look for agents of an earlier run: {why}"),
-            }
-        })
-        .detach();
+    guard::spawn(cx.background_executor(), move || match launch::adopt_orphans(&mu, &path) {
+        Ok(ids) if !ids.is_empty() => eprintln!("mu: adopted {} agent(s) of an earlier run", ids.len()),
+        Ok(_) => {}
+        Err(why) => eprintln!("mu: cannot look for agents of an earlier run: {why}"),
+    })
+    .detach();
 }
 
 /// The window actions the app takes itself, whatever view has the focus: Quit (a menu item, Cmd+Q, Ctrl+X Ctrl+C)
@@ -174,12 +188,13 @@ pub fn request_quit(cx: &mut App) {
 type Done = Rc<dyn Fn(&mut App)>;
 
 fn quit_with(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, done: Done) {
-    let listed = cx.background_executor().spawn({
-        let mu = mu.clone();
-        async move { launch::list_agents(&mu) }
+    // The listing and the agents this app started are read together, off the UI thread.
+    let listed = guard::spawn(cx.background_executor(), {
+        let (mu, path) = (mu.clone(), path.clone());
+        move || launch::list_agents(&mu).map(|live| (live, Started::load(&path)))
     });
     cx.spawn(async move |cx| match listed.await {
-        Ok(live) => cx.update(|cx| decide_quit(cx, mu, path, wait, &live, done)),
+        Ok((live, started)) => cx.update(|cx| decide_quit(cx, mu, path, wait, &live, &started, done)),
         Err(why) => cx.update(|cx| quit_unlisted(cx, &why, done)),
     })
     .detach();
@@ -200,8 +215,16 @@ fn quit_unlisted(cx: &mut App, why: &str, done: Done) {
 }
 
 /// The quit once the agents are known: at once when none is busy, else after the alert.
-fn decide_quit(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, live: &[AgentRow], done: Done) {
-    let plan = quit::plan(&Started::load(&path), live);
+fn decide_quit(
+    cx: &mut App,
+    mu: PathBuf,
+    path: PathBuf,
+    wait: Duration,
+    live: &[AgentRow],
+    started: &Started,
+    done: Done,
+) {
+    let plan = quit::plan(started, live);
     if plan.busy == 0 {
         return stop_and_quit(cx, mu, path, wait, plan, done);
     }
@@ -224,7 +247,7 @@ fn decide_quit(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, live: &
 /// agent that is gone leaves `started.json`.
 fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, plan: quit::Plan, done: Done) {
     let quit::Plan { stop, forget, .. } = plan;
-    let stopping = cx.background_executor().spawn(async move {
+    let stopping = guard::spawn(cx.background_executor(), move || {
         for id in &forget {
             let _ = Started::remove(&path, id);
         }

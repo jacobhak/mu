@@ -19,7 +19,13 @@ pub fn write_field(path: &Path, field: Field, text: &str) -> Result<(), String> 
         Field::WarnTokens => ("status", "warn_tokens", Setting::Int(tokens(text)?)),
         Field::ErrTokens => ("status", "err_tokens", Setting::Int(tokens(text)?)),
     };
-    edit_config(path, &[Edit { table: &[table], key, value: Some(value) }])
+    write(path, &[Edit { table: &[table], key, value: Some(value) }])
+}
+
+/// `edit_config`, for the background: it reads and writes the file.
+fn write(path: &Path, edits: &[Edit]) -> Result<(), String> {
+    crate::guard::blocking("writing config.toml");
+    edit_config(path, edits)
 }
 
 /// Writes a switch. A notification switch writes all five `[notify]` keys, from the switches in effect, so a first
@@ -38,7 +44,7 @@ pub fn write_switch(path: &Path, sw: Switch, on: bool, prefs: &Prefs) -> Result<
         Switch::StatusWrap => vec![Edit { table: &["status"], key: "wrap", value: Some(Setting::Bool(on)) }],
         Switch::Notify(kind) => notify_edits(prefs.notify, kind, on),
     };
-    edit_config(path, &edits)
+    write(path, &edits)
 }
 
 fn notify_edits(n: MuNotify, kind: NotifyKind, on: bool) -> Vec<Edit<'static>> {
@@ -57,14 +63,14 @@ fn notify_edits(n: MuNotify, kind: NotifyKind, on: bool) -> Vec<Edit<'static>> {
 
 /// Sets `[theme] source`, which the app reads at its next start.
 pub fn write_theme(path: &Path, name: &str) -> Result<(), String> {
-    edit_config(path, &[Edit { table: &["theme"], key: "source", value: Some(Setting::Str(name)) }])
+    write(path, &[Edit { table: &["theme"], key: "source", value: Some(Setting::Str(name)) }])
 }
 
 /// Writes one keys entry: `[keys.<ctx>] <name>` replaced, or removed.
 pub fn write_keys(path: &Path, c: &Change) -> Result<(), String> {
     let table = ["keys", c.ctx];
     let value = c.chords.as_deref().map(Setting::List);
-    edit_config(path, &[Edit { table: &table, key: c.name, value }])
+    write(path, &[Edit { table: &table, key: c.name, value }])
 }
 
 /// A cut-off in lines: a whole number, at least 1.

@@ -165,7 +165,18 @@ impl Env {
 
     /// The agents `mu agent list` shows now.
     pub fn agents(&self) -> Vec<AgentRow> {
-        launch::list_agents(&self.mu).expect("mu agent list")
+        crate::guard::background(|| launch::list_agents(&self.mu)).expect("mu agent list")
+    }
+
+    /// An agent started here as the app would, with `start`'s settings: its id. The test's thread is the window's, so
+    /// the blocking call says it is background work.
+    pub fn start_agent(&self, start: &launch::AgentStart) -> String {
+        crate::guard::background(|| launch::start_agent(&self.mu, self.work.path(), start)).expect("an agent")
+    }
+
+    /// The ids `started.json` holds.
+    pub fn started(&self) -> launch::Started {
+        crate::guard::background(|| launch::Started::load(&launch::Started::path()))
     }
 
     /// A stored session of `turns` turns (a prompt `q<n>`, a `bash` call, its result and a reply, the result and the
@@ -217,7 +228,7 @@ impl Env {
 impl Drop for Env {
     fn drop(&mut self) {
         for row in self.agents() {
-            let _ = launch::stop_agent(&self.mu, &row.id);
+            let _ = crate::guard::background(|| launch::stop_agent(&self.mu, &row.id));
         }
         let _ = std::env::set_current_dir(&self.cwd);
         // SAFETY: see `new`.
@@ -255,7 +266,8 @@ impl App {
     pub fn launch(cx: &mut TestAppContext) -> Self {
         cx.update(gpui_component::init);
         cx.executor().allow_parking();
-        let started = cx.update(crate::app::start);
+        let pre = crate::app::Preload::read();
+        let started = cx.update(|cx| crate::app::start(cx, pre));
         let (window, shell) = started.expect("the window opens");
         let vcx = VisualTestContext::from_window(window.into(), cx);
         Self { window, shell, vcx }

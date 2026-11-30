@@ -136,7 +136,7 @@ fn mode_picker(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
 /// The composer in the state `spec` describes, as the session shows it in a tile.
 fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement {
     let agent = agent(&spec);
-    let view = cx.new(|cx| ComposerView::new(None, Rc::new(Keymap::defaults()), t, window, cx));
+    let view = cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), t, window, cx));
     view.update(cx, |v, cx| {
         v.set_choices(choices());
         v.set_commands(commands(&spec), window, cx);

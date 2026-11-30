@@ -61,6 +61,7 @@ impl HostProxy {
         Self(input)
     }
     pub async fn call(&self, name: &str, args: Value) -> Reply {
+        crate::guard::host_send();
         let (reply, answer) = oneshot::channel();
         let call = SessionIn::HostCall { name: name.into(), args, reply };
         if self.0.send(call).is_err() {
@@ -101,6 +102,7 @@ impl Session {
     }
 
     pub fn send(&self, c: Command) -> bool {
+        crate::guard::host_send();
         self.input.send(SessionIn::Command(c)).is_ok()
     }
 

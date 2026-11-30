@@ -194,17 +194,25 @@ pub fn path() -> PathBuf {
 }
 
 /// The layouts of a file. A missing or unreadable file holds none.
+#[derive(Clone)]
 pub struct Layouts {
     path: PathBuf,
     map: BTreeMap<String, LayoutNode>,
 }
 
 impl Layouts {
+    /// Reads the layouts file: before the window exists, or off the UI thread.
     pub fn load() -> Self {
         Self::load_from(&path())
     }
 
+    /// No layouts, with the default file as where they would be saved: a scene's.
+    pub fn empty() -> Self {
+        Self { path: path(), map: BTreeMap::new() }
+    }
+
     pub fn load_from(path: &Path) -> Self {
+        crate::guard::blocking("reading the layouts file");
         let map = std::fs::read_to_string(path)
             .ok()
             .and_then(|t| toml::from_str::<File>(&t).ok())
@@ -223,7 +231,16 @@ impl Layouts {
 
     /// Saves `tree` under `name`, replacing a layout of that name. The file is read again first, as another window
     /// may have saved since.
+    #[cfg(test)]
     pub fn save_as(&mut self, name: &str, tree: LayoutNode) -> io::Result<()> {
+        *self = self.saved(name, tree)?;
+        Ok(())
+    }
+
+    /// The layouts with `tree` saved under `name`, as the file holds them after the write. Reads and writes the file:
+    /// the caller runs it off the UI thread, on a copy of the layouts.
+    pub fn saved(&self, name: &str, tree: LayoutNode) -> io::Result<Layouts> {
+        crate::guard::blocking("writing the layouts file");
         let mut file = File { layouts: Self::load_from(&self.path).map };
         file.layouts.insert(name.to_string(), tree);
         let text = toml::to_string(&file).map_err(io::Error::other)?;
@@ -231,8 +248,7 @@ impl Layouts {
             std::fs::create_dir_all(dir)?;
         }
         mu_common::fs::write_atomic(&self.path, text.as_bytes())?;
-        self.map = file.layouts;
-        Ok(())
+        Ok(Layouts { path: self.path.clone(), map: file.layouts })
     }
 }
 

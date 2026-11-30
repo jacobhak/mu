@@ -8,6 +8,7 @@ pub mod input;
 
 use self::input::{Input, TextField};
 use super::{Icon, ViewCtx, icon, popover, prose, row, row_fg, separator, shortcut, small, ui};
+use crate::history::Store;
 use crate::keys;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
@@ -28,7 +29,6 @@ use mu_front::composer::{Action, Composer, Menu, ghost_after};
 use mu_front::host::complete::Entry;
 use mu_front::keymap::Keymap;
 use mu_front::keys::{Key, KeyCode, Mods};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,9 @@ pub fn command_for(route: &Route) -> Option<Command> {
 /// the agent is doing. Views read it (`render_composer`); the session changes it through its methods.
 pub struct ComposerView {
     composer: Composer,
+    /// The app's prompt history, and the version of it this composer holds.
+    store: Store,
+    seen: u64,
     input: Input,
     commands: Vec<Entry>,
     choices: Choices,
@@ -113,15 +116,9 @@ pub struct ComposerView {
 impl EventEmitter<ComposerEvent> for ComposerView {}
 
 impl ComposerView {
-    /// `history` is the prompt history file (`None` keeps nothing). `km` is the keymap the composer's keys are read
-    /// with: the app's, with the user's `[keys]`.
-    pub fn new(
-        history: Option<PathBuf>,
-        km: Rc<Keymap>,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// The prompt history is the app's (`history::Store`), shared by every composer. `km` is the keymap the
+    /// composer's keys are read with: the app's, with the user's `[keys]`.
+    pub fn new(km: Rc<Keymap>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = Input::new(window, cx);
         input::sync_theme(t, cx);
         let change = cx.subscribe_in(input.state(), window, |this, _, event: &InputEvent, window, cx| {
@@ -140,7 +137,9 @@ impl ComposerView {
         let placeholder = placeholder(None, None, false, false);
         input.set_placeholder(&placeholder, window, cx);
         Self {
-            composer: Composer::new(history),
+            composer: Composer::with_history(Vec::new(), None),
+            store: Store::of(cx),
+            seen: u64::MAX,
             input,
             commands: vec![],
             choices: Choices::default(),
@@ -164,6 +163,20 @@ impl ComposerView {
     pub fn set_commands(&mut self, commands: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
         self.commands = commands;
         self.edit(window, cx, |c, cmds, f| c.refresh(cmds, f));
+    }
+
+    /// The prompts submitted go into the shared history, and a history another composer (or the file's read) has
+    /// changed is taken in, unless the history is being browsed.
+    fn sync_history(&mut self, cx: &mut Context<Self>) {
+        for (text, cwd) in self.composer.take_fresh() {
+            self.store.record(&text, &cwd, cx.background_executor());
+        }
+        if self.composer.browse.is_none()
+            && let Some((prompts, version)) = self.store.since(self.seen)
+        {
+            self.composer.replace_history(prompts);
+            self.seen = version;
+        }
     }
 
     pub fn set_choices(&mut self, choices: Choices) {
@@ -288,9 +301,11 @@ impl ComposerView {
         cx: &mut Context<Self>,
         op: impl FnOnce(&mut Composer, &[Entry], &mut TextField<'_, '_>) -> R,
     ) -> R {
+        self.sync_history(cx);
         let Self { input, composer, commands, .. } = self;
         let r = input.with_field(window, cx, |f| op(composer, commands, f));
         self.settle(window, cx);
+        self.sync_history(cx);
         cx.notify();
         r
     }
@@ -922,7 +937,7 @@ mod headless {
         let t = Theme::build(0);
         let host_theme = t.clone();
         let (host, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| ComposerView::new(None, Rc::new(Keymap::defaults()), &host_theme, window, cx));
+            let view = cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), &host_theme, window, cx));
             let mut agent = AgentView::new(true, false);
             agent.status.model_id = "anthropic/haiku-5.5".into();
             Host { view, agent, t: host_theme }

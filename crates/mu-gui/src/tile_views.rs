@@ -363,7 +363,7 @@ impl TileView {
             JobOutcome::Apply { result, .. } => self.apply(result, cx),
             JobOutcome::OpenPorts { ports, .. } => {
                 let Some(lowest) = ports.iter().copied().min() else { return };
-                open_url(&format!("http://localhost:{lowest}"));
+                cx.open_url(&format!("http://localhost:{lowest}"));
                 self.jobs.forwarded();
             }
         }
@@ -547,10 +547,4 @@ fn typed(ks: &Keystroke) -> Option<&str> {
         .as_deref()
         .filter(|_| !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform)
         .filter(|c| !c.chars().any(char::is_control))
-}
-
-/// Opens `url` in the system's browser, without waiting for it.
-fn open_url(url: &str) {
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let _ = crate::launch::command(opener).arg(url).stdin(std::process::Stdio::null()).spawn();
 }

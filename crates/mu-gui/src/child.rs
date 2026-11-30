@@ -64,6 +64,7 @@ pub fn plan(then: &ChildThen, argv: &[OsString], editors: &Editors, macos: bool)
 /// A new private file holding `text`, in the temp dir (mode 0600), for a program to edit. The caller removes it.
 pub fn private_file(text: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
+    crate::guard::blocking("writing the private file for the editor");
     use std::os::unix::fs::OpenOptionsExt;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let path = std::env::temp_dir().join(format!("mu-edit-{}-{stamp}.md", std::process::id()));
@@ -157,7 +158,7 @@ pub fn run(run: RunChild, editors: &Editors, area: (usize, usize)) -> Started {
         let why = then.no_program().to_string();
         return Started::Failed(child_done(then, Err(why)));
     };
-    let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| mu_common::paths::home()));
+    let cwd = cwd.unwrap_or_else(crate::launch::start_dir);
     let (events_tx, events) = unbounded_channel();
     let (input_tx, input_rx) = unbounded_channel();
     let (line, mode, job, terminal) = match plan {
