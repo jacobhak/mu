@@ -306,6 +306,23 @@ impl TileView {
         self.tasks.push(task);
     }
 
+    /// A file of the host was written (an external edit ended): the memory editor on it reads it again.
+    pub fn file_written(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = self.memory.as_ref().filter(|m| m.path == path) else { return };
+        let Some(host) = self.host(cx) else { return };
+        let path = m.path.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let Ok(body) = memory::load(&host, &path).await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(m) = this.memory.as_mut() {
+                    m.input.with_field(window, cx, |f| f.set(&body));
+                }
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
+    }
+
     /// The jobs of the session, as the jobs view shows them now.
     fn job_rows(&self, cx: &App) -> Vec<Job> {
         self.session.as_ref().map(|s| jobs::rows(s.read(cx).agent(), SystemTime::now())).unwrap_or_default()

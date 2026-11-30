@@ -161,6 +161,8 @@ pub enum SessionEvent {
     StopAgent,
     /// A block of this session in a tile of its own (the context menu's `Open Block in Tile`, the cursor's `o`).
     OpenBlock(BlockId),
+    /// A file of the agent's host was written back after an external edit: views of it read it again.
+    HostFileWritten(PathBuf),
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -197,6 +199,8 @@ pub struct SessionView {
     cursor: Option<Cursor>,
     /// The pointer's selection in the transcript, and its context menu.
     pointer: pointer::Pointer,
+    /// The private directories holding the copies `/open` made for the system's app; they go with the tile.
+    opened: Vec<PathBuf>,
     transcript: TranscriptState,
     /// The transcript's units, drawn by a virtual list: only those in view are built.
     list: ListState,
@@ -260,6 +264,7 @@ impl SessionView {
             held_back: Vec::new(),
             cursor: None,
             pointer: pointer::Pointer::default(),
+            opened: Vec::new(),
             transcript: TranscriptState::default(),
             list: {
                 // Anchored at the bottom, and following the end until the reader scrolls up.
@@ -1076,7 +1081,8 @@ impl SessionView {
         }
         let size = self.size(window);
         match child::run(run, &self.editors, size) {
-            Started::Native(_) => self.notice("taking a session over is not in the app yet"),
+            // A session taken over is a native tile: the agent list takes it (`t`) and attaches the tile.
+            Started::Native(_) => cx.emit(SessionEvent::OpenView("agents")),
             Started::Failed(fx) => self.child_effects(fx, window, cx),
             Started::Running(mut running) => {
                 let mut events = std::mem::replace(&mut running.events, unbounded_channel().1);
@@ -1128,8 +1134,7 @@ impl SessionView {
                 ChildEffect::Notice(t) => self.notice(&t),
                 ChildEffect::Error(t) => self.error(&t),
                 ChildEffect::SetComposer(t) => self.composer.update(cx, |c, cx| c.set_text(&t, window, cx)),
-                // The agent list is Phase 6.
-                ChildEffect::OpenSessions => {}
+                ChildEffect::OpenSessions => cx.emit(SessionEvent::OpenView("agents")),
                 ChildEffect::SetReview(text) => {
                     if let Some(Dock::Review(r)) = &mut self.dialogs.shown {
                         r.review.content = text;
@@ -1137,10 +1142,18 @@ impl SessionView {
                 }
                 ChildEffect::HostCall { name, args, next } => {
                     let Some(host) = self.host.clone() else { continue };
+                    let written = (name == mu_front::host::plans::WRITE_FILE)
+                        .then(|| args["path"].as_str().map(PathBuf::from))
+                        .flatten();
                     cx.spawn_in(window, async move |this, cx| {
                         let reply = host.call(name, args).await;
-                        let _ = this
-                            .update_in(cx, |this, window, cx| this.child_effects(child_reply(next, reply), window, cx));
+                        let ok = reply.is_ok();
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.child_effects(child_reply(next, reply), window, cx);
+                            if let Some(path) = written.filter(|_| ok) {
+                                cx.emit(SessionEvent::HostFileWritten(path));
+                            }
+                        });
                     })
                     .detach();
                 }
@@ -1206,6 +1219,11 @@ impl SessionView {
             ("mcp", false) if arg == "add" => cx.emit(SessionEvent::Setup(setup::Start::McpAdd)),
             ("mcp", false) if arg == "import" => cx.emit(SessionEvent::Setup(setup::Start::McpImport)),
             ("image" | "upload", _) => self.attach_command(arg, window, cx),
+            ("open", true) => {
+                let items = palette::recent_files(&self.agent.recent_files.iter().cloned().collect::<Vec<_>>());
+                self.list(Kind::Open, items, "the agent has not touched or mentioned a file yet: /open <path>", cx);
+            }
+            ("open", false) => self.open_file(arg, window, cx),
             ("rename", true) => self.notice("usage: /rename <name>"),
             ("rename", false) => {
                 self.send(Command::Rename(arg.to_string()));
@@ -1298,7 +1316,7 @@ impl SessionView {
     }
 
     /// A row the narrowed palette gave back, done as the TUI's list does it.
-    pub fn pick(&mut self, kind: Kind, value: &str, cx: &mut Context<Self>) {
+    pub fn pick(&mut self, kind: Kind, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         match kind {
             Kind::Resume => {
                 self.command(Command::Resume(PathBuf::from(value)));
@@ -1313,6 +1331,7 @@ impl SessionView {
                 cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
                 self.notice("copied");
             }
+            Kind::Open => self.open_file(value, window, cx),
             Kind::Views | Kind::SwitchLayout | Kind::SaveLayout => {}
         }
     }
@@ -1973,6 +1992,7 @@ fn request_text(f: &Effect) -> Option<String> {
 
 mod history;
 mod images;
+mod open;
 mod pointer;
 
 #[cfg(test)]

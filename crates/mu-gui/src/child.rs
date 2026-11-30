@@ -106,7 +106,7 @@ pub enum Mode {
 
 /// What `run` made of a program.
 pub enum Started {
-    /// `Take` and `Attach` open a native session tile through the bridge (Phase 7 builds that).
+    /// `Take` and `Attach` are native session tiles, not programs: the agent list and the attach command open them.
     Native(#[allow(dead_code)] ChildThen),
     /// It did not start: these are `child_done`'s effects for a run that failed.
     Failed(Vec<Effect>),

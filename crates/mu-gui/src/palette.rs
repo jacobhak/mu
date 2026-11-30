@@ -39,6 +39,7 @@ pub enum Kind {
     Plans,
     Rewind,
     Copy,
+    Open,
     Views,
     SwitchLayout,
     SaveLayout,
@@ -461,7 +462,7 @@ pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
 /// not a built-in (a skill, a user command) is the host's to expand, and is offered.
 pub const APP_COMMANDS: &[&str] = &[
     "login", "logout", "web", "mcp", "model", "modelset", "theme", "memory", "resume", "plans", "rewind", "copy",
-    "rename", "fork", "compact", "image", "upload",
+    "rename", "fork", "compact", "image", "upload", "open",
 ];
 
 /// The entries of the host's completion list that the app runs.
@@ -522,6 +523,20 @@ pub fn sessions(list: &[RecentSession]) -> Vec<Item> {
             label: s.title.clone().unwrap_or_else(|| truncate_text(&s.first_prompt, 80)),
             detail: ago(s.modified),
             value: s.path.display().to_string(),
+        })
+        .collect()
+}
+
+/// The files the agent touched or mentioned, newest first, for `/open`.
+pub fn recent_files(files: &[String]) -> Vec<Item> {
+    files
+        .iter()
+        .map(|p| Item::Pick {
+            kind: Kind::Open,
+            tag: Tag::Plain,
+            label: p.clone(),
+            detail: String::new(),
+            value: p.clone(),
         })
         .collect()
 }

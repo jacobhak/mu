@@ -809,6 +809,11 @@ impl Shell {
                 self.open_view(name, Some(key));
                 self.after_change(window, cx);
             }
+            SessionEvent::HostFileWritten(path) => {
+                for held in &self.views {
+                    held.view.update(cx, |v, cx| v.file_written(path, window, cx));
+                }
+            }
             SessionEvent::OpenBlock(block) => {
                 let kind = ViewKind::ToolOutput { session: key, block: *block };
                 if self.tab_mut().split(Some(Axis::Row), kind).is_none() {
@@ -2073,7 +2078,7 @@ impl Shell {
             }
             Outcome::Picked(kind, value) => {
                 if let Some(view) = target.and_then(|k| self.sessions.get(&k)).cloned() {
-                    view.update(cx, |v, cx| v.pick(kind, &value, cx));
+                    view.update(cx, |v, cx| v.pick(kind, &value, window, cx));
                 }
             }
         }

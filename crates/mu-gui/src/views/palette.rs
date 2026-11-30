@@ -157,6 +157,7 @@ fn narrowed_head(p: &Palette, kind: Kind) -> (String, &'static [(&'static str, &
             &[("Up Down", "Move"), ("RET", "Rewind"), ("Esc", "Close")],
         ),
         Kind::Copy => ("Copy".into(), &[("Up Down", "Move"), ("RET", "Copy"), ("Esc", "Close")]),
+        Kind::Open => ("Open a file".into(), &[("Up Down", "Move"), ("RET", "Open"), ("Esc", "Close")]),
         Kind::Views => ("Open a view in the tile".into(), &[("RET", "Open"), ("Esc", "Close")]),
         Kind::SwitchLayout => ("Switch to a layout".into(), &[("RET", "Switch"), ("Esc", "Close")]),
         Kind::SaveLayout => ("Name the layout".into(), &[("RET", "Save"), ("Esc", "Cancel")]),

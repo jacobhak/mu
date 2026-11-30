@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui-component = "=0.11.0"
+base64.workspace = true
 mu-base.workspace = true
 mu-common.workspace = true
 mu-front = { workspace = true, features = ["syntax"] }
