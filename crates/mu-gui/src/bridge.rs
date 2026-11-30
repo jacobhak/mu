@@ -159,21 +159,29 @@ async fn serve(
                 },
                 message = input.recv() => match message {
                     None => return Ended::Over,
+                    // `open` owns the commands' receiver until it returns; a send fails only when it has failed.
                     Some(SessionIn::Command(c)) => {
                         let _ = cmd_tx.send(c);
                     }
+                    // The caller that asked has given up waiting when its receiver is gone.
                     Some(SessionIn::HostCall { reply, .. }) => {
                         let _ = reply.send(Err("not connected to the agent yet".into()));
                     }
                 },
                 Some(e) = ev_rx.recv() => {
-                    let _ = out.send(SessionOut::Event(e));
+                    if out.send(SessionOut::Event(e)).is_err() {
+                        return Ended::Over;
+                    }
                 }
                 Some(s) = secrets_rx.recv() => {
-                    let _ = out.send(SessionOut::Secret(s));
+                    if out.send(SessionOut::Secret(s)).is_err() {
+                        return Ended::Over;
+                    }
                 }
                 Some(n) = notices.recv() => {
-                    let _ = out.send(SessionOut::Notice(n));
+                    if out.send(SessionOut::Notice(n)).is_err() {
+                        return Ended::Over;
+                    }
                 }
             }
         }
@@ -192,16 +200,22 @@ async fn serve(
         events,
     };
     let driver = tokio::task::spawn_local(drive(link, who, *first, wires, notice_tx));
-    let _ = out.send(SessionOut::Connected(info));
+    if out.send(SessionOut::Connected(info)).is_err() {
+        return Ended::Over;
+    }
 
+    // Any send to the app failing means its end is gone (the session was closed): the loop ends, and so does the
+    // connection.
     loop {
         tokio::select! {
             message = input.recv() => match message {
                 None => break,
                 Some(SessionIn::Command(c)) => {
+                    // The driver has ended when this fails; its events end the loop next.
                     let _ = cmd_tx.send(c);
                 }
                 Some(SessionIn::HostCall { name, args, reply }) => match host.call(&name, args) {
+                    // The caller that asked has given up waiting when its receiver is gone.
                     Answer::Ready(r) => {
                         let _ = reply.send(r);
                     }
@@ -214,23 +228,33 @@ async fn serve(
             },
             event = ev_rx.recv() => match event {
                 Some(e) => {
-                    let _ = out.send(SessionOut::Event(e));
+                    if out.send(SessionOut::Event(e)).is_err() {
+                        break;
+                    }
                 }
                 None => break,
             },
             Some(s) = secrets_rx.recv() => {
-                let _ = out.send(SessionOut::Secret(s));
+                if out.send(SessionOut::Secret(s)).is_err() {
+                    break;
+                }
             }
             Some(p) = recv(&mut pushed) => {
-                let _ = out.send(SessionOut::Pushed(p));
+                if out.send(SessionOut::Pushed(p)).is_err() {
+                    break;
+                }
             }
             Some(n) = notices.recv() => {
-                let _ = out.send(SessionOut::Notice(n));
+                if out.send(SessionOut::Notice(n)).is_err() {
+                    break;
+                }
             }
         }
     }
-    // The app closing the session ends the driver by closing its commands; its last events are kept.
+    // The app closing the session ends the driver by closing its commands; its last events are kept (and dropped
+    // with the rest when the app's end is gone: the sends below then fail, which is why they are not checked).
     drop(cmd_tx);
+    // The driver's own end carries nothing the app needs: what it had to say came through the channels.
     let _ = driver.await;
     while let Ok(e) = ev_rx.try_recv() {
         let _ = out.send(SessionOut::Event(e));

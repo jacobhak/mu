@@ -139,11 +139,13 @@ pub struct Running {
 impl Running {
     /// Cancel: kills the program (`Visual`, `Terminal`).
     pub fn cancel(&self) {
+        // The program's thread has ended (it exited) when this fails: there is nothing left to kill.
         let _ = self.input.send(PtyInput::Kill);
     }
 
     /// Done: completes the default app's edit now, whether or not the app has closed.
     pub fn done(&self) {
+        // The app's end is gone when this fails: the program was closed already.
         let _ = self.done.send(ChildEvent::Exited(Ok(ExitStatus::from_raw(0))));
     }
 }
@@ -193,11 +195,13 @@ enum Job {
     Pty { command: String, env: Vec<(String, String)>, cwd: PathBuf, size: (u16, u16) },
 }
 
-/// The thread a program runs on: its own current-thread runtime, so the pty and the child's exit stay on it.
+/// The thread a program runs on: its own current-thread runtime, so the pty and the child's exit stay on it. A send
+/// to `out` fails only when the app's end is gone (the tile was closed), and then nobody wants what it carries.
 fn work(job: Job, input: UnboundedReceiver<PtyInput>, out: UnboundedSender<ChildEvent>) {
     let rt = match mu_base::runtime::current_thread_runtime() {
         Ok(rt) => rt,
         Err(e) => {
+            // The app's end is gone when this fails: the program was closed before it started.
             let _ = out.send(ChildEvent::Exited(Err(format!("cannot start the program's runtime: {e}"))));
             return;
         }
@@ -261,6 +265,7 @@ async fn wait_for(
                 Some(PtyInput::Kill) => match pgid {
                     Some(pgid) => terminate_group(pgid).await,
                     None => {
+                        // The child has exited already when this fails.
                         let _ = child.start_kill();
                     }
                 },

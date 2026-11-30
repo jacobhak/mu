@@ -129,6 +129,7 @@ impl SessionView {
 impl Drop for SessionView {
     fn drop(&mut self) {
         for dir in &self.opened {
+            // Private copies in a temporary directory: one that stays is the OS's to clean.
             let _ = std::fs::remove_dir_all(dir);
         }
     }

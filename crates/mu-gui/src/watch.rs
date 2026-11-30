@@ -6,6 +6,8 @@
 //! here. A follower attaches when `mu agent list` shows its agent running or waiting, and lets go `OBSERVER_LINGER`
 //! after it shows neither: an idle agent holds no connection from the app, and a request is noticed within one
 //! poll at worst.
+//!
+//! `let _ = this.update(..)` in a task: the error is the list having closed while the task waited.
 use crate::bridge::{Session, SessionOut};
 use crate::launch::{self, AgentRow};
 use crate::views::agents::{Row, state_of};

@@ -1,5 +1,6 @@
 //! Images and files into the composer: an image on the clipboard (Ctrl+V, Cmd+V), files dropped on the tile, and
 //! `/image` and `/upload` (the OS file chooser when bare). Reading and storing are off the UI thread.
+//! (`let _ = this.update_in(..)`: the error is the session having closed while the file was read.)
 
 use super::SessionView;
 use crate::guard;

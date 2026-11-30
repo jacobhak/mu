@@ -1,6 +1,9 @@
 //! The window shell: the tabs (each a tile tree and two bars, `tiling.rs`), the session entities behind the session
 //! tiles, the other views' entities (`tile_views.rs`), the palette and the floating request panel over the window,
 //! focus, and the window's keys. `render_tile` is the one place that knows the view kinds.
+//!
+//! `let _ = this.update(..)` in a task: the error is the shell or its window having closed while the task waited, and
+//! then there is nothing left to update.
 
 use crate::bridge::{HostProxy, Session};
 use crate::guard;
@@ -474,6 +477,8 @@ impl Shell {
                 let id = launch::start_agent(&mu, &cwd, &start)?;
                 let file = Started::path();
                 if let Err(e) = Started::add(&file, &id) {
+                    // Best effort: the start is reported as failed either way, and a stop that fails leaves what
+                    // `mu agent list` shows as an orphan.
                     let _ = launch::stop_agent(&mu, &id);
                     return Err(format!("cannot record the agent in {}: {e}", file.display()));
                 }
@@ -548,6 +553,8 @@ impl Shell {
             let mu = mu.to_path_buf();
             guard::spawn(cx.background_executor(), move || {
                 if launch::stop_agent(&mu, &id).is_ok() {
+                    // Best effort: an id left in the file names an agent that is stopped, which quitting finds
+                    // nothing to stop.
                     let _ = Started::remove(&Started::path(), &id);
                 }
             })
@@ -862,6 +869,7 @@ impl Shell {
     /// Settings wrote the config: the window takes its theme and its keys now, as `/theme` does, not at the next start.
     pub fn apply_config(&mut self, cfg: &Configs, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_theme(&cfg.mu.theme.source, window, cx);
+        // The warnings (an unknown action, a clash) are Settings' own to show: its Keys pane lists them.
         let _ = crate::keys::install(cx, &cfg.mu.keys);
         let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
         self.km = km.clone();
@@ -1037,6 +1045,7 @@ impl Shell {
     /// The web search setup an agent's call waits on ended: the call is answered.
     fn web_done(&mut self, ready: bool) {
         if let Some(reply) = self.web_reply.take() {
+            // The agent's call has gone (its turn was aborted) when this fails.
             let _ = reply.send(ready);
         }
     }

@@ -2,6 +2,7 @@
 //! of the oldest turns when it holds more than `WINDOW_CAP_BYTES` (`Retention::Window`), and reads earlier pages from
 //! the host (`history_page`) when the reader gets near the top. The list that draws the units keeps its place by unit,
 //! so what the reader is looking at stays where it is while either happens above it (`SessionView::sync_units`).
+//! (`let _ = this.update(..)`: the error is the session having closed while the page was read.)
 
 use super::SessionView;
 use gpui::Context;
@@ -14,6 +15,7 @@ impl SessionView {
     /// Takes what the view reports (`take_changes`, which also lets go of what the window no longer holds) and tells
     /// it whether the reader is browsing.
     pub(super) fn sync_history(&mut self) {
+        // Taking is what lets go of what the window no longer holds; the list reads the entries, not the changes.
         let _ = self.agent.take_changes();
         self.agent.set_browsing(!self.list.is_following_tail());
     }

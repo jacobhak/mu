@@ -1,7 +1,10 @@
 //! One session in a tile: the agent's events applied to an `AgentView`, the requests they open (docked above the
-//! composer), the composer, and the keys. Its end of the bridge (`bridge.rs`) is a thread; this is the window's end,
-//! on GPUI's thread. Every change goes through `on_out` (what the agent or the bridge sends), `on_run` and `on_key`
-//! (the keyboard), or `on_composer` (what was submitted).
+//! composer), the composer, and the keys. Its end of the bridge (`bridge.rs`) is a task on the I/O thread; this is the
+//! window's end, on GPUI's thread. Every change goes through `on_out` (what the agent or the bridge sends), `on_run`
+//! and `on_key` (the keyboard), or `on_composer` (what was submitted).
+//!
+//! `let _ = this.update(..)` in a task, here and in the other files of the app: the error is the entity or its window
+//! having closed while the task waited, and then there is nothing left to update.
 
 use crate::bridge::{Ended, HostProxy, Session, SessionOut};
 use crate::child::{self, ChildEvent, Editors, Running, Started};
@@ -691,6 +694,7 @@ impl SessionView {
             }
             Effect::Ask { questions, reply } => {
                 if questions.is_empty() {
+                    // The agent gave up waiting (its receiver is gone) when this fails.
                     let _ = reply.send(Some(vec![]));
                     return;
                 }
@@ -852,6 +856,7 @@ impl SessionView {
                 }
                 ReviewResult::Decided(choice) => {
                     if let Some(tx) = r.reply.take() {
+                        // The agent gave up waiting (its receiver is gone) when this fails.
                         let _ = tx.send(choice);
                     }
                 }
@@ -859,10 +864,12 @@ impl SessionView {
             Dock::Secret(mut s) => match key.code {
                 KeyCode::Enter => {
                     let SecretState { ask, text, .. } = *s;
+                    // The agent gave up waiting (its receiver is gone) when this fails.
                     let _ = ask.reply.send(Some(Zeroizing::new(text)));
                 }
                 KeyCode::Esc => {
                     let SecretState { ask, .. } = *s;
+                    // The agent gave up waiting (its receiver is gone) when this fails.
                     let _ = ask.reply.send(None);
                 }
                 KeyCode::Backspace => {

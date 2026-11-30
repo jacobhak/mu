@@ -1,5 +1,7 @@
 //! The app's window: the shell (tabs of tiles, `shell.rs`) with its first tab, and quitting. The window's root is
 //! gpui-component's `Root` over the `Shell`, which is what the Textarea needs.
+//!
+//! `let _ = handle.update(..)`: the error is the window having closed, and then there is nothing to tell.
 
 use crate::guard;
 use crate::keys::{self, Run};
@@ -165,6 +167,7 @@ fn alert(handle: WindowHandle<Root>, lines: &[String], cx: &mut App) {
             cx,
         );
         cx.spawn(async move |_, _| {
+            // OK is the only button: the answer says nothing (a closed window answers with an error).
             let _ = answer.await;
         })
         .detach();
@@ -253,6 +256,7 @@ fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, plan:
     let quit::Plan { stop, forget, .. } = plan;
     let stopping = guard::spawn(cx.background_executor(), move || {
         for id in &forget {
+            // Best effort: an id left in the file names an agent that is stopped, which quitting finds nothing to stop.
             let _ = Started::remove(&path, id);
         }
         quit::stop_all(&mu, &path, &stop, wait)

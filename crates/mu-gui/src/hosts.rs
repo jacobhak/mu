@@ -85,6 +85,7 @@ async fn run(link: Link, mut input: UnboundedReceiver<SessionIn>, out: Unbounded
 /// Answers a call while the host is not there.
 fn refuse(message: SessionIn, why: &str) {
     if let SessionIn::HostCall { reply, .. } = message {
+        // The caller that asked has given up waiting when its receiver is gone.
         let _ = reply.send(Err(why.to_string()));
     }
 }
@@ -112,17 +113,23 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
                 let host = RemoteHost::new(info.clone());
                 host.connect(conn.out.clone());
                 let mut pushed = host.pushed();
-                let _ = out.send(HostOut::Connected(info));
+                // A send to `out` failing means the app dropped its end: the process ends with its connection.
+                if out.send(HostOut::Connected(info)).is_err() {
+                    let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
+                    return;
+                }
                 let ended = loop {
                     tokio::select! {
                         message = input.recv() => match message {
-                            // The app dropped its end: the process ends with its connection.
+                            // The app dropped its end: the process ends with its connection. Detach is best effort,
+                            // the connection may be gone already.
                             None => {
                                 let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
                                 return;
                             }
                             Some(SessionIn::Command(_)) => {}
                             Some(SessionIn::HostCall { name, args, reply }) => match host.call(&name, args) {
+                                // The caller that asked has given up waiting when its receiver is gone.
                                 Answer::Ready(r) => {
                                     let _ = reply.send(r);
                                 }
@@ -138,19 +145,29 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
                             Some(AgentLine::HostReply { id, result }) => host.reply(id, result),
                             Some(AgentLine::Pushed { name, data }) => host.push(name, data),
                             Some(AgentLine::Error(e)) => {
-                                let _ = out.send(HostOut::Notice(e));
+                                if out.send(HostOut::Notice(e)).is_err() {
+                                    let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
+                                    return;
+                                }
                             }
                             Some(_) => {}
                         },
                         Some(p) = recv(&mut pushed) => {
-                            let _ = out.send(HostOut::Pushed(p));
+                            if out.send(HostOut::Pushed(p)).is_err() {
+                                let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
+                                return;
+                            }
                         }
                         Some(n) = notices.recv() => {
-                            let _ = out.send(HostOut::Notice(n));
+                            if out.send(HostOut::Notice(n)).is_err() {
+                                let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
+                                return;
+                            }
                         }
                     }
                 };
                 host.disconnect();
+                // What was pushed last is kept when the app is still there; when it is gone the loop above ended.
                 while let Some(p) = pushed.as_mut().and_then(|r| r.try_recv().ok()) {
                     let _ = out.send(HostOut::Pushed(p));
                 }
@@ -161,6 +178,7 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
                 mu_front::attach::Refused::Busy { host, .. } => format!("the host process is busy with {host}"),
             },
         };
+        // The loop below ends at the next call when the app's end is gone.
         let _ = out.send(HostOut::Lost { why: why.clone(), retry: wait });
         let sleep = tokio::time::sleep(wait);
         tokio::pin!(sleep);

@@ -2,6 +2,9 @@
 //! output and the memory editor. Each is an entity with its own state (the jobs selection, the loaded documents, the
 //! editor's text), its loads over the session's host, and its keys. The drawing is in `views/`; the shell owns which
 //! view a tile holds (`ViewKind`) and carries out what a view asks through `TileEvent`.
+//!
+//! `let _ = this.update(..)` in a task: the error is the view or its window having closed while the load waited, and
+//! then there is nothing left to show it in.
 
 use crate::bridge::HostProxy;
 use crate::keys::Run;
