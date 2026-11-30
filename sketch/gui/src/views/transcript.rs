@@ -7,7 +7,7 @@ use super::reply::{self, TEXT_CUT, Walk, barred, take_sentences, wrap};
 use super::{
     Icon, ViewCtx, card, diff, dim, icon, markdown, meta, mono, popover, prose, pty, separator, small, text, ui,
 };
-use crate::data::{Bash, Block, Body, Fold, Pic, Sub, SubState, Subagents, TodoItem, Tool, TranscriptState};
+use crate::data::{Bash, Block, Body, CopyLook, Fold, Pic, Sub, SubState, Subagents, TodoItem, Tool, TranscriptState};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, Hsla, ObjectFit, div, img, px};
@@ -37,7 +37,11 @@ pub fn view(c: &ViewCtx) -> AnyElement {
         let top = prev.map_or(0.0, |p| if one_line(p) && one_line(b) { metrics::GRID } else { metrics::STACK });
         let here = Here { group: format!("blk{i}"), on: st.hover == Some(i) || cursor_at == Some(i) };
         let el = block(t, b, &here, &mut walk);
-        col = col.child(div().flex_none().w_full().min_w_0().mt(px(top)).group(here.group.clone()).child(el));
+        let mut cell = div().relative().flex_none().w_full().min_w_0().mt(px(top)).group(here.group.clone()).child(el);
+        if st.hover == Some(i) && matches!(s.copy, CopyLook::Button | CopyLook::Copied) {
+            cell = cell.child(div().absolute().top_0().right_0().child(copy_button(t, s.copy == CopyLook::Copied)));
+        }
+        col = col.child(cell);
         prev = Some(b);
     }
     // Room under the last block so the pill never covers it.
@@ -68,6 +72,24 @@ pub fn view(c: &ViewCtx) -> AnyElement {
             )
         })
         .into_any_element()
+}
+
+/// The hovered block's copy control: a small icon button on `raised`, or "Copied" with a check just after a click.
+fn copy_button(t: &Theme, copied: bool) -> Div {
+    let (i, color) = if copied { (Icon::Check, t.ok) } else { (Icon::Copy, t.secondary) };
+    small(t)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::CONTROL_H_SM))
+        .min_w(px(metrics::CONTROL_H_SM))
+        .when(copied, |d| d.px(px(metrics::GRID)))
+        .rounded(px(metrics::RADIUS))
+        .bg(t.raised)
+        .shadow(t.overlay_shadow())
+        .child(icon(i, ty::SUBHEADLINE, color))
+        .when(copied, |d| d.child("Copied"))
 }
 
 /// A subagent's own transcript in a tile beside the session (a block opened from the transcript): its title and host

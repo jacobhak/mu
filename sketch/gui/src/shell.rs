@@ -240,6 +240,41 @@ fn divider(t: &Theme, axis: Axis) -> gpui::Div {
     }
 }
 
+/// How a divider looks under the pointer, for the owner to choose (a sketch scene sets it per tab).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum DividerLook {
+    #[default]
+    Rest,
+    /// The hairline stays as it is; only the pointer becomes the resize pointer (NSSplitView's thin style).
+    Pointer,
+    /// The hairline widens to the focus ring's colour while the pointer is on it or drags it.
+    Highlight,
+}
+
+/// A split's divider in `look`, with the mock resize pointer over its middle when the pointer is on it.
+fn divider_as(t: &Theme, axis: Axis, look: DividerLook) -> gpui::Div {
+    match look {
+        DividerLook::Highlight => {
+            let d = div().flex_none().bg(t.focus_ring);
+            match axis {
+                Axis::Row => d.w(px(metrics::DIVIDER * 3.0)).h_full(),
+                Axis::Col => d.h(px(metrics::DIVIDER * 3.0)).w_full(),
+            }
+        }
+        _ => divider(t, axis),
+    }
+}
+
+/// The mock resize pointer over a vertical divider at `ratio` of the split's width, drawn over both panes.
+fn resize_pointer(t: &Theme, ratio: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .top(px(320.0))
+        .left(gpui::relative(ratio))
+        .ml(px(-ty::TITLE2.line / 2.0))
+        .child(crate::views::icon(crate::views::Icon::MoveHorizontal, ty::TITLE2, t.label))
+}
+
 // ---------------------------------------------------------------- tiling
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -518,6 +553,8 @@ pub(crate) struct Tab {
     pub last_session: SessionId,
     /// What draws over this tab until Esc: a flow's step, a picker, a menu (a flow's steps are a scene's tabs).
     pub overlay: Option<SceneOverlay>,
+    /// How its split dividers look under the pointer.
+    pub divider: DividerLook,
 }
 
 impl Tab {
@@ -540,7 +577,14 @@ impl Tab {
             list_mode: ListMode::Plain,
             grown: false,
             overlay: None,
+            divider: DividerLook::Rest,
         }
+    }
+
+    /// With its dividers drawn as the pointer on them would show them.
+    pub(crate) fn with_divider(mut self, look: DividerLook) -> Self {
+        self.divider = look;
+        self
     }
 
     pub(crate) fn with_overlay(mut self, render: fn(&ViewCtx) -> AnyElement, session: SessionId, place: Place) -> Self {
@@ -1294,7 +1338,13 @@ impl Shell {
                     Axis::Row => d.flex_row(),
                     Axis::Col => d.flex_col(),
                 };
-                d.child(child(a, *ratio)).child(divider(t, *axis)).child(child(b, 1.0 - *ratio)).into_any_element()
+                let pointer = tab.divider != DividerLook::Rest && *axis == Axis::Row;
+                d.relative()
+                    .child(child(a, *ratio))
+                    .child(divider_as(t, *axis, tab.divider))
+                    .child(child(b, 1.0 - *ratio))
+                    .when(pointer, |d| d.child(resize_pointer(t, *ratio)))
+                    .into_any_element()
             }
         }
     }

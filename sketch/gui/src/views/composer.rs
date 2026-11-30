@@ -3,7 +3,7 @@
 //! (bullets), "Editing in <app>…" while an external editor has the prompt, a grown composer that fills its tile, and
 //! the session bar's chips, each opening its picker above itself.
 use super::{Icon, MenuItem, ViewCtx, button, icon, menu, prose, row, row_fg, separator, shortcut, small, text, ui};
-use crate::data::{Chip, ContextWindow, QueueRow, Session, SlashMenu};
+use crate::data::{Chip, ContextWindow, DraftLook, QueueRow, Session, SlashMenu};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, Hsla, div, px};
@@ -226,19 +226,26 @@ fn session_bar(c: &ViewCtx) -> Div {
                 .child(timer),
         );
     }
-    left = left
-        .child(chip(c, Chip::Model, s.model))
-        .child(chip(c, Chip::Thinking, s.thinking))
-        .child(chip(c, Chip::Mode, s.mode))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(metrics::GRID))
-                .min_w_0()
-                .child(icon(Icon::Branch, ty::SUBHEADLINE, t.secondary))
-                .child(div().min_w_0().truncate().child(format!("{}{counts}", s.branch))),
-        );
+    left = left.child(chip(c, Chip::Model, s.model)).child(chip(c, Chip::Thinking, s.thinking)).child(chip(
+        c,
+        Chip::Mode,
+        s.mode,
+    ));
+    // A draft with its directory and host in the bar: two more pop-up chips, the branch after them.
+    if let Some(d) = s.draft.filter(|d| d.look == DraftLook::Bar) {
+        left = left
+            .child(place_chip(t, Icon::Folder, s.title, d.folder_open, &folder_menu(s.title)))
+            .child(place_chip(t, Icon::Server, s.host, d.host_open, &host_menu(s.host)));
+    }
+    left = left.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(metrics::GRID))
+            .min_w_0()
+            .child(icon(Icon::Branch, ty::SUBHEADLINE, t.secondary))
+            .child(div().min_w_0().truncate().child(format!("{}{counts}", s.branch))),
+    );
     let mut bar = small(t)
         .flex()
         .items_center()
@@ -283,6 +290,53 @@ fn chip(c: &ViewCtx, which: Chip, value: &'static str) -> Div {
                 .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary)),
         )
         .when(open, |d| d.child(chip_menu(c, which)))
+}
+
+/// A draft's directory or host as a pop-up chip, its icon leading; its picker opens above it, as the other chips' do.
+fn place_chip(t: &Theme, i: Icon, value: &'static str, open: bool, items: &[MenuItem]) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(metrics::GRID))
+                .h(px(metrics::CONTROL_H_SM))
+                .px(px(metrics::GRID))
+                .rounded(px(metrics::RADIUS))
+                .bg(t.fill)
+                .child(icon(i, ty::SUBHEADLINE, t.secondary))
+                .child(value)
+                .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary)),
+        )
+        .when(open, |d| d.child(div().absolute().bottom_full().left_0().pb(px(metrics::GRID)).child(menu(t, items))))
+}
+
+/// A draft's directory picker: the recent directories, the current one checked, then the file chooser.
+pub fn folder_menu(current: &'static str) -> Vec<MenuItem> {
+    let recent = ["mu-gui-design", "mu", "brewery", "data-pipelines"];
+    let mut items: Vec<MenuItem> = recent
+        .iter()
+        .map(|n| {
+            let on = *n == current;
+            MenuItem { checked: on, selected: on, ..MenuItem::new(n, "") }
+        })
+        .collect();
+    items.push(MenuItem { separator: true, ..MenuItem::new("Choose Folder…", "") });
+    items
+}
+
+/// A draft's host picker: this Mac, then the hosts of `[sessions] sources`.
+pub fn host_menu(current: &'static str) -> Vec<MenuItem> {
+    ["Mac.home", "devbox", "build-pod-3"]
+        .iter()
+        .map(|n| {
+            let on = *n == current;
+            MenuItem { checked: on, selected: on, ..MenuItem::new(n, "") }
+        })
+        .collect()
 }
 
 /// The chip's picker, the `/` menu's popover above the chip: the checkmark and highlight on the current value. The

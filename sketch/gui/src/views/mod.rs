@@ -185,6 +185,7 @@ pub enum Icon {
     Save,
     TextCursor,
     AtSign,
+    MoveHorizontal,
 }
 
 impl Icon {
@@ -270,6 +271,7 @@ impl Icon {
             Icon::Save => "save",
             Icon::TextCursor => "text-cursor-input",
             Icon::AtSign => "at-sign",
+            Icon::MoveHorizontal => "move-horizontal",
         }
     }
 }

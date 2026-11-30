@@ -95,7 +95,9 @@ fn inline(t: &Theme, spans: &[Span], tone: Tone, tints: &[(Range<usize>, Hsla)])
         let mut weight = if tone == Tone::Head { ty::BODY.emphasized } else { ty::BODY.weight };
         let mut underline = None;
         let mut strikethrough = None;
+        let mut background = None;
         match s.style {
+            SpanStyle::Selected => background = Some(t.text_selection),
             SpanStyle::Plain => {}
             SpanStyle::Code => f = font(MONO),
             SpanStyle::Bold => weight = ty::BODY.emphasized,
@@ -110,7 +112,14 @@ fn inline(t: &Theme, spans: &[Span], tone: Tone, tints: &[(Range<usize>, Hsla)])
             }
         }
         f.weight = weight;
-        runs.push(TextRun { len: s.text.len(), font: f, color, background_color: None, underline, strikethrough });
+        runs.push(TextRun {
+            len: s.text.len(),
+            font: f,
+            color,
+            background_color: background,
+            underline,
+            strikethrough,
+        });
     }
     if plain.is_empty() {
         return StyledText::new(" ");

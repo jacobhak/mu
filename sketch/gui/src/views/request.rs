@@ -362,6 +362,9 @@ fn attach(c: &ViewCtx, a: &Attach) -> Div {
         AttachState::Detached => (Icon::Unplug, t.secondary, &["Close Tile"], Some("Attach")),
         AttachState::Busy => (Icon::UserRound, t.warn, &["Close Tile"], Some("Take Control")),
         AttachState::Locked => (Icon::Lock, t.warn, &["Leave Locked"], Some("Unlock…")),
+        AttachState::Starting => (Icon::Loader, t.accent, &["Cancel"], None),
+        AttachState::StartFailed => (Icon::CircleX, t.err, &["Close"], Some("Try Again")),
+        AttachState::Unreachable => (Icon::WifiOff, t.warn, &["Cancel"], Some("Retry Now")),
     };
     line_and_buttons(c, icon(i, ty::BODY, color), a.line.to_string(), leading, primary)
 }

@@ -7,6 +7,7 @@ use crate::data::Session;
 use crate::shell::Scene;
 
 pub mod app;
+pub mod drafts;
 pub mod requests;
 pub mod setup;
 pub mod transcript;
@@ -19,6 +20,7 @@ pub fn scenes() -> Vec<Scene> {
     out.extend(workspace::scenes());
     out.extend(setup::scenes());
     out.extend(app::scenes());
+    out.extend(drafts::scenes());
     out
 }
 
@@ -29,5 +31,6 @@ pub fn sessions() -> Vec<Session> {
     out.extend(workspace::sessions());
     out.extend(setup::sessions());
     out.extend(app::sessions());
+    out.extend(drafts::sessions());
     out
 }

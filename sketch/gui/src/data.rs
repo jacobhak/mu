@@ -42,6 +42,8 @@ pub enum SpanStyle {
     Link,
     /// Crossed out: the TUI's `CrossedOut`, in the surrounding colour.
     Strike,
+    /// Selected with the pointer: the text sits on the selected-text tint.
+    Selected,
 }
 
 #[derive(Clone, Debug)]
@@ -412,6 +414,12 @@ pub enum AttachState {
     Busy,
     /// The agent's state is locked.
     Locked,
+    /// A draft's first message was sent: its agent is starting.
+    Starting,
+    /// A draft's agent did not start; the prompt is back in the composer.
+    StartFailed,
+    /// A draft's host cannot be reached yet.
+    Unreachable,
 }
 
 #[derive(Clone, Debug)]
@@ -511,6 +519,41 @@ pub struct Session {
     pub request_place: Option<(usize, usize)>,
     /// The transcript's cursor, marks and pointer.
     pub transcript: TranscriptState,
+    /// A tile with no session yet: its settings show, and nothing has started.
+    pub draft: Option<Draft>,
+    /// How the pointer's text selection offers a copy.
+    pub copy: CopyLook,
+}
+
+/// Where a draft shows its directory and host, and which of their pickers is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Draft {
+    pub look: DraftLook,
+    /// The directory's picker is open.
+    pub folder_open: bool,
+    /// The host's picker is open.
+    pub host_open: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftLook {
+    /// Pop-up chips in the session bar, beside model, thinking and mode.
+    Bar,
+    /// Pop-up buttons in the tile's header, in place of the title and the host.
+    Header,
+}
+
+/// How copying a pointer selection is offered (the options for the owner).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyLook {
+    #[default]
+    None,
+    /// The context menu at the pointer (a secondary click on the selection).
+    Menu,
+    /// A copy button at the hovered block's top trailing corner.
+    Button,
+    /// The button just after a click: a check and "Copied".
+    Copied,
 }
 
 /// The TUI's git segment: unstaged (`*`), staged (`+`) and untracked (`?`) counts. All zero is a clean branch.
@@ -817,6 +860,8 @@ pub fn session(
         header_menu: false,
         request_place: None,
         transcript: TranscriptState::default(),
+        draft: None,
+        copy: CopyLook::None,
     }
 }
 
