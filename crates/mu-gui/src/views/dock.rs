@@ -97,6 +97,15 @@ pub enum ConnState {
     Controlled {
         host: String,
     },
+    /// A draft tile's first message was sent: an agent is being started on `host`.
+    Starting {
+        host: String,
+    },
+    /// The agent did not start; the message is back in the composer.
+    StartFailed {
+        host: String,
+        why: String,
+    },
 }
 
 impl ConnState {
@@ -113,6 +122,8 @@ impl ConnState {
             ConnState::Busy { host, since } => format!("{host} has this session since {since}"),
             ConnState::Locked => "The agent's state is locked".into(),
             ConnState::Controlled { host } => format!("{host} controls this session"),
+            ConnState::Starting { host } => format!("Starting an agent on {host}…"),
+            ConnState::StartFailed { host, why } => format!("The agent did not start on {host}: {why}"),
         }
     }
 
@@ -126,6 +137,8 @@ impl ConnState {
             ConnState::Busy { .. } => (&["Close Tile"], Some("Take Control")),
             ConnState::Locked => (&["Leave Locked"], Some("Unlock…")),
             ConnState::Controlled { .. } => (&["Cancel"], Some("Take Control")),
+            ConnState::Starting { .. } => (&[], None),
+            ConnState::StartFailed { .. } => (&["Close Tile"], Some("Try Again")),
         }
     }
 }

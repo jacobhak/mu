@@ -501,9 +501,9 @@ fn secret(c: &ViewCtx, s: &SecretState, queue: Queue) -> Div {
 fn connection(c: &ViewCtx, s: &ConnState) -> Div {
     let t = c.t;
     let (i, color) = match s {
-        ConnState::Attaching { .. } => (Icon::Loader, t.accent),
+        ConnState::Attaching { .. } | ConnState::Starting { .. } => (Icon::Loader, t.accent),
         ConnState::Reconnecting { .. } => (Icon::WifiOff, t.warn),
-        ConnState::Exited { .. } => (Icon::CircleX, t.err),
+        ConnState::Exited { .. } | ConnState::StartFailed { .. } => (Icon::CircleX, t.err),
         ConnState::Detached { .. } => (Icon::Unplug, t.secondary),
         ConnState::Busy { .. } => (Icon::UserRound, t.warn),
         ConnState::Locked => (Icon::Lock, t.warn),

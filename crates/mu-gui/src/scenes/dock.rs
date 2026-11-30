@@ -50,6 +50,8 @@ pub fn scenes() -> Vec<Scene> {
         s("plan review, document in its tile", 300.0, false, plan_in_tile),
         s("review report", 560.0, false, report),
         s("connection, reconnecting", 120.0, false, reconnecting),
+        s("connection, starting an agent", 120.0, false, starting),
+        s("connection, the agent did not start", 120.0, false, start_failed),
         s("connection, exited", 120.0, false, exited),
         s("connection, detached", 120.0, false, detached),
         s("connection, busy", 120.0, false, busy),
@@ -473,6 +475,14 @@ fn connection(t: &Theme, state: ConnState) -> AnyElement {
 
 fn reconnecting(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     connection(t, ConnState::Reconnecting { host: "test-cluster".into(), secs: 8 })
+}
+
+fn starting(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    connection(t, ConnState::Starting { host: "devbox".into() })
+}
+
+fn start_failed(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    connection(t, ConnState::StartFailed { host: "devbox".into(), why: "cannot create the session file".into() })
 }
 
 fn exited(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {

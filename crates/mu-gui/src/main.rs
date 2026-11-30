@@ -13,6 +13,7 @@ mod child;
 mod cursor;
 #[cfg(test)]
 mod e2e;
+mod hosts;
 mod keys;
 mod launch;
 mod layouts;

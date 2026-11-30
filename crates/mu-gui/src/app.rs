@@ -5,6 +5,7 @@ use crate::keys::{self, Run};
 use crate::launch::{self, AgentRow, Started};
 use crate::menus;
 use crate::quit::{self, Choice};
+use crate::session::DraftSettings;
 use crate::settings;
 use crate::shell::{AgentOptions, Shell};
 use crate::theme::{self, Theme};
@@ -38,6 +39,7 @@ pub fn start(cx: &mut App) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> 
         smooth: cfg.smooth_streaming(),
         fold,
         notify: cfg.mu.notify,
+        draft: DraftSettings::from_config(&cfg),
     };
 
     let bounds = Bounds::centered(None, size(px(1500.), px(900.)), cx);

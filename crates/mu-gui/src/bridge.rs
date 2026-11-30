@@ -56,6 +56,10 @@ pub enum Ended {
 pub struct HostProxy(UnboundedSender<SessionIn>);
 
 impl HostProxy {
+    /// A proxy for calls sent on `input`, which something answers (a session's thread, a host connection's).
+    pub fn new(input: UnboundedSender<SessionIn>) -> Self {
+        Self(input)
+    }
     pub async fn call(&self, name: &str, args: Value) -> Reply {
         let (reply, answer) = oneshot::channel();
         let call = SessionIn::HostCall { name: name.into(), args, reply };

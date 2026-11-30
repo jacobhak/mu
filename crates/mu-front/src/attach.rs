@@ -116,6 +116,13 @@ async fn ended(child: &mut Child, task: tokio::task::JoinHandle<()>, seen: &Stde
     Refused::Failed(if lines.is_empty() { fallback } else { lines })
 }
 
+impl Conn {
+    /// The next line from the other end, `None` once the stream has ended.
+    pub async fn recv(&mut self) -> Option<AgentLine> {
+        next_line(&mut self.backlog, &mut self.lines).await
+    }
+}
+
 pub struct Conn {
     child: Child,
     lines: UnboundedReceiver<AgentLine>,

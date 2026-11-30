@@ -60,10 +60,33 @@ fn run(mu: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Starts a new detached agent in `cwd` and returns its session id.
-pub fn start_agent(mu: &Path, cwd: &Path) -> Result<String, String> {
+/// The settings a new agent starts with: what a draft tile's chips show. A setting left out is the agent's own
+/// default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentStart {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub permissions: Option<String>,
+}
+
+impl AgentStart {
+    /// The arguments of `mu agent --detach` that carry the settings.
+    fn args(&self) -> Vec<String> {
+        [("--model", &self.model), ("--thinking", &self.thinking), ("--permissions", &self.permissions)]
+            .into_iter()
+            .filter_map(|(flag, v)| v.as_ref().map(|v| [flag.to_string(), v.clone()]))
+            .flatten()
+            .collect()
+    }
+}
+
+/// Starts a new detached agent in `cwd` with `start`'s settings and returns its session id.
+pub fn start_agent(mu: &Path, cwd: &Path, start: &AgentStart) -> Result<String, String> {
     let owner = format!("gui:{}", std::process::id());
-    let out = run(mu, &["agent", "--detach", "--owner", &owner], Some(cwd))?;
+    let mut args: Vec<String> = ["agent", "--detach", "--owner", &owner].map(String::from).to_vec();
+    args.extend(start.args());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run(mu, &args, Some(cwd))?;
     #[derive(Deserialize)]
     struct Printed {
         id: String,
@@ -162,6 +185,11 @@ pub fn adopt_orphans(mu: &Path, started: &Path) -> Result<Vec<String>, String> {
         Started::add(started, id).map_err(|e| format!("cannot record {id} in {}: {e}", started.display()))?;
     }
     Ok(ids)
+}
+
+/// The link to this machine's host process: `mu host --stdio`, a raw pipe to it.
+pub fn host_link(mu: &Path) -> Link {
+    Link::new(format!("{} host --stdio", shell_quote(&mu.to_string_lossy())), None)
 }
 
 /// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.
@@ -279,7 +307,7 @@ mod tests {
         std::fs::create_dir(&work).unwrap();
         let mu =
             fake_mu(dir.path(), "[ \"$1 $2\" = 'agent --detach' ] && pwd > cwd-seen && echo '{\"id\":\"abc123\"}'");
-        assert_eq!(start_agent(&mu, &work), Ok("abc123".to_string()));
+        assert_eq!(start_agent(&mu, &work, &AgentStart::default()), Ok("abc123".to_string()));
         let seen = std::fs::read_to_string(work.join("cwd-seen")).unwrap();
         assert_eq!(Path::new(seen.trim()).canonicalize().unwrap(), work.canonicalize().unwrap());
     }
@@ -288,10 +316,23 @@ mod tests {
     fn a_failed_start_says_why_and_a_stream_without_an_id_is_an_error() {
         let dir = mu_testutil::tmp();
         let mu = fake_mu(dir.path(), "echo 'cannot create the session file' >&2; exit 1");
-        assert_eq!(start_agent(&mu, dir.path()), Err("cannot create the session file".to_string()));
+        let none = AgentStart::default();
+        assert_eq!(start_agent(&mu, dir.path(), &none), Err("cannot create the session file".to_string()));
         let mu = fake_mu(dir.path(), "echo not-json");
-        assert!(start_agent(&mu, dir.path()).unwrap_err().contains("did not print an id"));
-        assert!(start_agent(&dir.path().join("missing"), dir.path()).unwrap_err().contains("cannot run"));
+        assert!(start_agent(&mu, dir.path(), &none).unwrap_err().contains("did not print an id"));
+        assert!(start_agent(&dir.path().join("missing"), dir.path(), &none).unwrap_err().contains("cannot run"));
+    }
+
+    #[test]
+    fn the_start_settings_are_flags_of_the_agent() {
+        let dir = mu_testutil::tmp();
+        let mu =
+            fake_mu(dir.path(), &format!("echo \"$@\" > '{}/args'; echo '{{\"id\":\"x\"}}'", dir.path().display()));
+        let start = AgentStart { model: Some("m".into()), thinking: None, permissions: Some("ask".into()) };
+        start_agent(&mu, dir.path(), &start).unwrap();
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert!(args.trim().starts_with("agent --detach --owner gui:"), "{args}");
+        assert!(args.trim().ends_with("--model m --permissions ask"), "{args}");
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::bridge::{Ended, HostProxy, Session, SessionOut};
 use crate::child::{self, ChildEvent, Editors, Running, Started};
 use crate::cursor::{Cursor, Out as CursorOut};
 use crate::keys::{self, Run};
+use crate::launch::AgentStart;
 use crate::notify;
 use crate::palette::{self, Item, Kind};
 use crate::setup;
@@ -25,6 +26,7 @@ use gpui::{
 use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, Command};
 use mu_base::message::{Image, UserInput};
+use mu_base::permissions::PermissionMode;
 use mu_front::agent_view::{AgentView, Effect};
 use mu_front::ask::AskState;
 use mu_front::block::{Block, BlockId, Fold, NoticeTone};
@@ -52,8 +54,50 @@ const FRAME: Duration = Duration::from_millis(33);
 /// The most messages from the bridge taken before the window gets a turn.
 const BATCH: usize = 256;
 
+/// What a draft tile starts its agent with, and what its chips show until it has an agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftSettings {
+    pub start: AgentStart,
+    pub model_label: String,
+    pub thinking_label: String,
+    pub permissions: PermissionMode,
+}
+
+impl DraftSettings {
+    /// The settings a new tile starts with, from the config: the `default` model role, the permission mode.
+    pub fn from_config(cfg: &mu_base::config::Configs) -> Self {
+        let model = cfg.role("default");
+        let permissions = cfg.mu.permissions.mode;
+        let (id, thinking) = match model.as_deref().map(|m| m.split_once(':').unwrap_or((m, ""))) {
+            Some((id, thinking)) => (id.to_string(), thinking.to_string()),
+            None => ("default".to_string(), String::new()),
+        };
+        Self {
+            start: AgentStart { model, thinking: None, permissions: Some(permissions.as_str().to_string()) },
+            model_label: id,
+            thinking_label: if thinking.is_empty() { "default".into() } else { thinking },
+            permissions,
+        }
+    }
+}
+
+/// A tile with no agent: what it will start with. It has no session and no bridge until the first message.
+struct Draft {
+    settings: DraftSettings,
+}
+
+/// The first message of a draft, from the send until the agent echoes it.
+struct First {
+    input: UserInput,
+    /// The block that shows it meanwhile.
+    shown: Option<BlockId>,
+    sent: bool,
+}
+
 /// What a session asks of the window: a list for the palette, or a native attach.
 pub enum SessionEvent {
+    /// A draft's first message: the window starts an agent with `start` in `cwd` and attaches the tile to it.
+    StartAgent { start: AgentStart, cwd: PathBuf },
     /// A narrowed list for the palette (`/resume`, `/plans`, `/rewind`, `/copy`, `/open`).
     Picker { kind: Kind, items: Vec<Item> },
     /// `mu --attach COMMAND` runs as a native session tile on the agent the command names.
@@ -82,6 +126,9 @@ pub struct SessionView {
     host_name: String,
     /// The id of the agent this tile attached to, when the app started it (`Started`).
     agent_id: Option<String>,
+    /// The tile has no agent yet (a new tab or split), until its first message starts one.
+    draft: Option<Draft>,
+    first: Option<First>,
     cwd: PathBuf,
     agent: AgentView,
     dialogs: Dialogs<Dock>,
@@ -138,7 +185,9 @@ impl SessionView {
             host: None,
             host_name: host_name.clone(),
             agent_id: None,
-            cwd: std::env::current_dir().unwrap_or_default(),
+            draft: None,
+            first: None,
+            cwd: crate::launch::start_dir(),
             agent,
             dialogs: Dialogs::default(),
             conn: Some(ConnState::Attaching { host: host_name, messages: None }),
@@ -161,6 +210,83 @@ impl SessionView {
         };
         this.settle(window, cx);
         this
+    }
+
+    /// Makes this tile a draft: it has no agent, starts none until its first message, and shows `settings` in its
+    /// chips. `host` answers its host calls (the `/` menu, the setup flows) until an agent has one of its own.
+    pub fn make_draft(
+        &mut self,
+        settings: DraftSettings,
+        host: Option<HostProxy>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let status = &mut self.agent.status;
+        status.model_id = settings.start.model.clone().unwrap_or_else(|| "default".into());
+        status.model_name = settings.model_label.clone();
+        status.thinking = settings.thinking_label.clone();
+        status.permissions = settings.permissions;
+        self.conn = None;
+        self.host = host;
+        self.draft = Some(Draft { settings });
+        self.refresh_commands(window, cx);
+        self.settle(window, cx);
+    }
+
+    /// The tile has no agent yet.
+    #[cfg(test)]
+    pub fn is_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// The first message of a draft: it shows at once, and an agent starts for it.
+    fn start_from_draft(&mut self, input: UserInput, cx: &mut Context<Self>) {
+        let Some(draft) = &self.draft else { return };
+        let start = draft.settings.start.clone();
+        let shown = self.show_sending(&input);
+        self.first = Some(First { input, shown: Some(shown), sent: false });
+        self.conn = Some(ConnState::Starting { host: self.host_name.clone() });
+        cx.emit(SessionEvent::StartAgent { start, cwd: self.cwd.clone() });
+    }
+
+    /// The prompt as the transcript shows it while the agent has not echoed it.
+    fn show_sending(&mut self, input: &UserInput) -> BlockId {
+        let images = input.images.iter().map(mu_front::block::ImageRef::of).collect();
+        self.agent.local(Block::UserPrompt { text: input.text.clone(), command: None, images })
+    }
+
+    /// The agent did not start: the message is back in the composer, and the dock says why.
+    pub fn start_failed_draft(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(first) = self.first.take() else { return self.start_failed(why, window, cx) };
+        if let Some(id) = first.shown {
+            self.agent.drop_local(id);
+        }
+        self.conn = Some(ConnState::StartFailed { host: self.host_name.clone(), why });
+        self.restore(vec![first.input], window, cx);
+        self.settle(window, cx);
+    }
+
+    /// The history is read: a draft's first message goes to its new agent, and shows again (a replay empties what
+    /// the client added) until the agent's own echo replaces it.
+    fn send_first(&mut self) {
+        let Some(first) = self.first.as_mut().filter(|f| !f.sent) else { return };
+        first.sent = true;
+        let input = first.input.clone();
+        let shown = self.show_sending(&input);
+        if let Some(first) = self.first.as_mut() {
+            first.shown = Some(shown);
+        }
+        self.agent.running = true;
+        self.send(Command::Prompt(input));
+    }
+
+    /// The agent echoed the first message: the stand-in goes.
+    fn first_echoed(&mut self) {
+        if let Some(first) = self.first.take()
+            && let Some(id) = first.shown
+        {
+            self.agent.drop_local(id);
+        }
     }
 
     /// Records the agent this tile is attached to, so quitting knows whether the app started it.
@@ -207,6 +333,7 @@ impl SessionView {
 
     /// The agent's session from the bridge: its events come in through `on_out`, which `drain` feeds.
     pub fn attach(&mut self, mut session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft = None;
         let mut output = session.take_output();
         self.host = Some(session.host());
         self.session = Some(session);
@@ -329,6 +456,10 @@ impl SessionView {
             _ => None,
         };
         let streams = !matches!(e, AgentEvent::Status(_));
+        let caught_up = matches!(e, AgentEvent::Replay(false));
+        if matches!(e, AgentEvent::UserPrompt { .. }) {
+            self.first_echoed();
+        }
         if matches!(e, AgentEvent::Exit) {
             self.conn = Some(ConnState::Exited { host: host.clone() });
         }
@@ -349,6 +480,9 @@ impl SessionView {
         }
         for f in fx {
             self.apply(f, window, cx);
+        }
+        if caught_up {
+            self.send_first();
         }
         // A replay is read once it ends: scanning every entry for each of its messages is quadratic.
         if !self.agent.catching_up {
@@ -990,6 +1124,10 @@ impl SessionView {
     fn submit(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         match route {
             Route::Wizard(_) | Route::Nothing => {}
+            Route::Send { input, .. } if self.draft.is_some() => self.start_from_draft(input, cx),
+            Route::Bash { .. } if self.draft.is_some() => {
+                self.notice("this tile has no agent yet: send a message to start one");
+            }
             Route::NoModel(input) => {
                 self.notice("no model is chosen for this session yet");
                 self.restore(vec![input], window, cx);
@@ -1047,7 +1185,11 @@ impl SessionView {
     fn send(&mut self, c: Command) -> bool {
         let sent = !self.ended && self.session.as_ref().is_some_and(|s| s.send(c));
         if !sent {
-            self.notice("not connected: the message was not sent");
+            if self.draft.is_some() {
+                self.notice("this tile has no agent yet: send a message to start one");
+            } else {
+                self.notice("not connected: the message was not sent");
+            }
         }
         sent
     }
@@ -1073,10 +1215,13 @@ impl SessionView {
         self.composer.read(cx).has_focus(window, cx)
     }
 
-    /// The tile's own focus handle holds the focus (a docked request takes the keys here).
+    /// The line the dock shows in place of a request: the connection's state.
     #[cfg(test)]
-    pub(crate) fn tile_focused(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx)
+    pub(crate) fn dock_line(&self) -> String {
+        match &self.dialogs.shown {
+            Some(Dock::Connection(c)) => c.line(),
+            _ => String::new(),
+        }
     }
 
     /// The tile is attached to its agent and has read its history: it takes a message.
@@ -1222,6 +1367,9 @@ impl SessionView {
     // ------------------------------------------------------------------ the frame
 
     pub fn title(&self) -> String {
+        if self.draft.is_some() {
+            return "New session".into();
+        }
         self.agent
             .status
             .title

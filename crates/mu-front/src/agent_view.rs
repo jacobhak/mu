@@ -377,6 +377,14 @@ impl AgentView {
         id
     }
 
+    /// Drops the entry `id` a client added with `local`; an entry of the agent's stays.
+    pub fn drop_local(&mut self, id: BlockId) {
+        if let Some(i) = self.index_of(id).filter(|i| self.entries[*i].origin == Origin::Client) {
+            self.entries.remove(i);
+            self.changes.push(Change::Removed(id));
+        }
+    }
+
     fn push_folded(&mut self, block: Block, fold: Fold) -> BlockId {
         let id = self.next_entry(None, State::Closed, fold, block);
         self.changes.push(Change::Closed(id));

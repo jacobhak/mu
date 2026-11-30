@@ -27,10 +27,6 @@ pub const WAIT: Duration = Duration::from_secs(10);
 /// What the fake model says to a request: its body, as the model API would receive it.
 pub type Say = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
-pub fn sse(body: &str) -> String {
-    body.to_string()
-}
-
 /// A model turn that says `text`.
 pub fn text_reply(text: &str) -> String {
     format!(
@@ -153,6 +149,20 @@ impl Env {
         Self { _turn: turn, home, work, mu, saved, cwd }
     }
 
+    /// From now on the app's `mu agent --detach` fails with `why` on stderr; everything else runs the real `mu`.
+    pub fn agents_fail_to_start(&self, why: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = self.home.path().join("mu-that-cannot-start-agents");
+        let text = format!(
+            "#!/bin/sh\nif [ \"$1\" = agent ] && [ \"$2\" = --detach ]; then echo '{why}' >&2; exit 1; fi\nexec '{}' \"$@\"\n",
+            self.mu.display()
+        );
+        std::fs::write(&script, text).expect("the script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        // SAFETY: see `new`.
+        unsafe { std::env::set_var("MU_BIN", &script) };
+    }
+
     /// The agents `mu agent list` shows now.
     pub fn agents(&self) -> Vec<AgentRow> {
         launch::list_agents(&self.mu).expect("mu agent list")
@@ -189,6 +199,7 @@ fn mu_bin() -> PathBuf {
 
 /// The running app: its window, its shell, and the context to drive it.
 pub struct App {
+    #[allow(dead_code)] // the window's own handle, for the journeys that need it
     pub window: WindowHandle<Root>,
     pub shell: Entity<Shell>,
     pub vcx: VisualTestContext,
@@ -199,7 +210,7 @@ impl App {
     pub fn launch(cx: &mut TestAppContext) -> Self {
         cx.update(gpui_component::init);
         cx.executor().allow_parking();
-        let started = cx.update(|cx| crate::app::start(cx));
+        let started = cx.update(crate::app::start);
         let (window, shell) = started.expect("the window opens");
         let vcx = VisualTestContext::from_window(window.into(), cx);
         Self { window, shell, vcx }
@@ -260,17 +271,20 @@ impl App {
     }
 
     /// The bounds of the element a view marked with `debug_selector`.
+    #[allow(dead_code)] // the mouse journeys of Phase 6
     pub fn bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
         self.vcx.debug_bounds(selector)
     }
 
     /// Clicks the centre of the element marked `selector`.
+    #[allow(dead_code)] // the mouse journeys of Phase 6
     pub fn click(&mut self, selector: &'static str) {
         let b = self.bounds(selector).unwrap_or_else(|| panic!("nothing is drawn with the selector `{selector}`"));
         self.vcx.simulate_click(b.center(), Modifiers::none());
     }
 
     /// The clipboard's text.
+    #[allow(dead_code)] // the copy journey of Phase 6
     pub fn clipboard(&mut self) -> Option<String> {
         self.vcx.read_from_clipboard().and_then(|c| c.text())
     }

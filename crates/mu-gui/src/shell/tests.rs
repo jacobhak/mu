@@ -18,10 +18,20 @@ use mu_front::keymap::Keymap;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+fn options() -> AgentOptions {
+    AgentOptions {
+        show_thinking: true,
+        smooth: false,
+        fold: Fold::Folded,
+        notify: MuNotify::default(),
+        draft: DraftSettings::default(),
+    }
+}
+
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     cx.update(gpui_component::init);
     cx.add_window_view(|_, cx| {
-        let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded, notify: MuNotify::default() };
+        let opts = options();
         Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, cx)
     })
 }
@@ -105,7 +115,7 @@ fn app_window(cx: &mut TestAppContext) -> (Entity<Shell>, Seen, &mut VisualTestC
     let made = Rc::new(std::cell::RefCell::new(None));
     let slot = made.clone();
     let (_root, vcx) = cx.add_window_view(move |window, cx| {
-        let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded, notify: MuNotify::default() };
+        let opts = options();
         let shell = cx.new(|cx| Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, cx));
         *slot.borrow_mut() = Some(shell.clone());
         gpui_component::Root::new(shell, window, cx)

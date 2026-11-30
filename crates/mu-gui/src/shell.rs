@@ -2,13 +2,14 @@
 //! tiles, the other views' entities (`tile_views.rs`), the palette and the floating request panel over the window,
 //! focus, and the window's keys. `render_tile` is the one place that knows the view kinds.
 
-use crate::bridge::Session;
+use crate::bridge::{HostProxy, Session};
+use crate::hosts::{HostConn, HostOut};
 use crate::keys::Run;
 use crate::launch::{self, AgentRow, Started};
 use crate::layouts::{self, LayoutNode, Layouts};
 use crate::notify::{self, Event, Notifier, Seen};
 use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
-use crate::session::{SessionEvent, SessionView};
+use crate::session::{DraftSettings, SessionEvent, SessionView};
 use crate::setup::{self, Act, Setup};
 use crate::theme::{Theme, metrics, ty};
 use crate::tile_views::{TileEvent, TileView};
@@ -127,14 +128,16 @@ impl ViewKind {
     }
 }
 
-/// How a new session's agent view draws, from the app's settings.
-#[derive(Clone, Copy, Debug)]
+/// How a new session's agent view draws, and what a new tile starts with, from the app's settings.
+#[derive(Clone, Debug)]
 pub struct AgentOptions {
     pub show_thinking: bool,
     pub smooth: bool,
     pub fold: Fold,
     /// The `[notify]` switches the agent views gate their notices by, and the notifier posts by.
     pub notify: MuNotify,
+    /// What a draft tile shows in its chips and starts its agent with.
+    pub draft: DraftSettings,
 }
 
 /// The width of a lone session tile as a share of the window's (the content fills the tile).
@@ -211,6 +214,8 @@ pub struct Shell {
     fixed_rows: Option<Listing>,
     watch: Entity<Watch>,
     _watch: Subscription,
+    /// The connections to the hosts' processes (`mu host --stdio`), by host name; started on first use.
+    hosts: BTreeMap<String, HostConn>,
     /// The sessions the list opened, by the row they were opened on (a remote row has no agent id here).
     opened: BTreeMap<SessionKey, String>,
     /// The notifications of the observers name a session by key, and an agent with no tile has none: one is made
@@ -241,7 +246,8 @@ impl Shell {
     pub fn new(km: Rc<Keymap>, theme: Theme, opts: AgentOptions, cx: &mut Context<Self>) -> Self {
         let (clicks_tx, clicks) = unbounded_channel();
         let setup = Setup::new(km.clone());
-        let watch = cx.new(|_| Watch::new(opts.notify));
+        let notify_switches = opts.notify;
+        let watch = cx.new(|_| Watch::new(notify_switches));
         let _watch = cx.subscribe(&watch, |this, _, ev: &WatchEvent, cx| this.on_watch(ev, cx));
         Self {
             km,
@@ -260,13 +266,14 @@ impl Shell {
             palette_generation: 0,
             float: None,
             float_saw_request: false,
-            notifier: Notifier::new(opts.notify, Box::new(notify::Os), clicks_tx),
+            notifier: Notifier::new(notify_switches, Box::new(notify::Os), clicks_tx),
             clicks: Some(clicks),
             unread: BTreeSet::new(),
             roster: Roster::default(),
             fixed_rows: None,
             watch,
             _watch,
+            hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
             watch_keys: BTreeMap::new(),
             sources: Vec::new(),
@@ -292,7 +299,13 @@ impl Shell {
     ) -> Self {
         let next_key = sessions.keys().map(|k| k.0 + 1).max().unwrap_or(0);
         let scene_km = km.clone();
-        let opts = AgentOptions { show_thinking: true, smooth: false, fold: Fold::Folded, notify: MuNotify::default() };
+        let opts = AgentOptions {
+            show_thinking: true,
+            smooth: false,
+            fold: Fold::Folded,
+            notify: MuNotify::default(),
+            draft: DraftSettings::default(),
+        };
         let watch = cx.new(|_| Watch::new(opts.notify));
         let _watch = cx.subscribe(&watch, |this, _, ev: &WatchEvent, cx| this.on_watch(ev, cx));
         let mut s = Self {
@@ -319,6 +332,7 @@ impl Shell {
             fixed_rows: None,
             watch,
             _watch,
+            hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
             watch_keys: BTreeMap::new(),
             sources: Vec::new(),
@@ -336,11 +350,106 @@ impl Shell {
 
     /// Opens a tab with a new session, started as a new agent.
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = self.new_session(window, cx);
+        let key = self.new_draft(window, cx);
         self.tabs.push(Tab::new(ViewKind::Session(key)));
         self.active = self.tabs.len() - 1;
-        self.start(key, window, cx);
         self.after_change(window, cx);
+    }
+
+    /// A session with no agent: a draft, which shows its settings and starts an agent at its first message. It needs
+    /// no session and no bridge, and closing it costs nothing.
+    fn new_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> SessionKey {
+        let key = self.new_session(window, cx);
+        let host = self.local_host(window, cx);
+        let settings = self.opts.draft.clone();
+        if let Some(view) = self.sessions.get(&key).cloned() {
+            view.update(cx, |v, cx| v.make_draft(settings, Some(host), window, cx));
+        }
+        key
+    }
+
+    /// This machine's host process, started on first use: its proxy answers host calls with no session behind
+    /// them, and what it pushes goes to the setup flow.
+    pub fn local_host(&mut self, window: &mut Window, cx: &mut Context<Self>) -> HostProxy {
+        let name = mu_common::host::name();
+        if let Some(conn) = self.hosts.get(&name) {
+            return conn.proxy.clone();
+        }
+        match HostConn::local(&launch::mu_binary()) {
+            Ok((conn, mut output)) => {
+                let proxy = conn.proxy.clone();
+                self.hosts.insert(name.clone(), conn);
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Some(out) = output.recv().await {
+                        let name = name.clone();
+                        let alive = this.update_in(cx, |this, window, cx| this.on_host_out(&name, out, window, cx));
+                        if alive.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                proxy
+            }
+            Err(e) => {
+                // A proxy whose thread is gone answers every call with an error, which the caller shows.
+                self.note = Some(format!("cannot start the host process: {e}"));
+                HostProxy::new(unbounded_channel().0)
+            }
+        }
+    }
+
+    /// What a host connection reported: its state, or a value it pushed for a setup flow.
+    fn on_host_out(&mut self, name: &str, out: HostOut, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(conn) = self.hosts.get_mut(name) {
+            conn.on_out(&out);
+        }
+        match out {
+            HostOut::Pushed(p) => {
+                let acts = self.setup.pushed(Pushed { name: p.name, data: p.data });
+                self.run_setup(acts, window, cx);
+            }
+            HostOut::Lost { why, retry } => {
+                self.note = Some(format!(
+                    "the host process of {name} is not reachable ({why}); trying again in {} s",
+                    retry.as_secs()
+                ));
+                cx.notify();
+            }
+            HostOut::Notice(text) => {
+                self.note = Some(format!("{name}: {text}"));
+                cx.notify();
+            }
+            HostOut::Connected(_) => cx.notify(),
+        }
+    }
+
+    /// A draft's first message: starts an agent in the background and attaches the tile to it. A failure puts the
+    /// message back in the composer and says why in the dock.
+    fn start_draft(
+        &mut self,
+        key: SessionKey,
+        start: launch::AgentStart,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mu = launch::mu_binary();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = cx
+                .background_executor()
+                .spawn(async move { launch::start_agent(&mu, &cwd, &start).map(|id| (id, mu)) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match started {
+                Ok((id, mu)) => this.attach(key, id, true, &mu, window, cx),
+                Err(why) => {
+                    if let Some(view) = this.sessions.get(&key).cloned() {
+                        view.update(cx, |v, cx| v.start_failed_draft(why, window, cx));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// The agent `id` in a session tile, attaching one first unless a session already has it. The caller puts the key
@@ -371,21 +480,6 @@ impl Shell {
         self.session_subs.insert(key, vec![changed, event]);
         self.sessions.insert(key, view);
         key
-    }
-
-    /// Starts a new agent in the background and attaches the session to it. A failure is shown in the tile.
-    fn start(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
-        let mu = launch::mu_binary();
-        let cwd = launch::start_dir();
-        cx.spawn_in(window, async move |this, cx| {
-            let started =
-                cx.background_executor().spawn(async move { launch::start_agent(&mu, &cwd).map(|id| (id, mu)) }).await;
-            let _ = this.update_in(cx, |this, window, cx| match started {
-                Ok((id, mu)) => this.attach(key, id, true, &mu, window, cx),
-                Err(why) => this.failed(key, format!("the agent did not start: {why}"), window, cx),
-            });
-        })
-        .detach();
     }
 
     /// Attaches the session to the agent `id`. `started` records the agent as one the app started, which quitting
@@ -646,6 +740,7 @@ impl Shell {
     /// What a session asks of the window: a list for the palette, or a native attach.
     fn on_session_event(&mut self, key: SessionKey, ev: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
+            SessionEvent::StartAgent { start, cwd } => self.start_draft(key, start.clone(), cwd.clone(), window, cx),
             SessionEvent::Picker { kind, items } => {
                 self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
             }
@@ -1006,6 +1101,12 @@ impl Shell {
         self.sources = sources;
     }
 
+    /// How many tabs the window has (the tests).
+    #[cfg(test)]
+    pub(crate) fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
     /// The agent list's view, when a tab shows it (the tests).
     #[cfg(test)]
     pub(crate) fn agent_list(&self) -> Option<Entity<crate::tile_views::TileView>> {
@@ -1311,10 +1412,8 @@ impl Shell {
         if self.tab().focused_tile().is_none() {
             return;
         }
-        let key = self.new_session(window, cx);
-        if self.tab_mut().split(axis, ViewKind::Session(key)).is_some() {
-            self.start(key, window, cx);
-        }
+        let key = self.new_draft(window, cx);
+        self.tab_mut().split(axis, ViewKind::Session(key));
     }
 
     /// Puts `kind` in the focused tile, or in the focused bar's selected view. `false` when neither has the focus.

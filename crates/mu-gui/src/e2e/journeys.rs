@@ -37,13 +37,23 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
     let env = env();
     let mut app = App::launch(cx);
     let view = app.session();
-    app.wait_for("the tile to attach to its agent", |app| app.vcx.read_entity(&view, |v, _| v.ready()));
-    // a first message, and the streamed reply
+    // the window opens on a draft: no agent runs yet, and the chips show what one will start with
+    assert!(env.agents().is_empty(), "launching starts no agent");
+    assert!(app.vcx.read_entity(&view, |v, _| v.is_draft()));
+    // a first message starts the agent; it shows at once, then the streamed reply comes
     send(&mut app, "hi");
     app.wait_for("the reply", |app| {
         app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
     });
-    assert_eq!(env.agents().len(), 1, "one agent runs");
+    let started = env.agents();
+    assert_eq!(started.len(), 1, "one agent runs");
+    assert_eq!(started[0].owner.as_deref(), Some(format!("gui:{}", std::process::id()).as_str()));
+    app.vcx.read_entity(&view, |v, _| {
+        let s = &v.agent().status;
+        assert_eq!(s.model_id, "anthropic/claude-sonnet-5-5", "the chip's model is the agent's");
+        assert_eq!(format!("{:?}", s.permissions), "Ask", "the chip's mode is the agent's");
+        assert_eq!(v.transcript_text().matches("hi").count(), 1, "the prompt shows once: {}", v.transcript_text());
+    });
 
     // a call that asks: answered by key
     send(&mut app, "run it");
@@ -71,9 +81,10 @@ fn the_agent_list_filters_confirms_and_terminates(cx: &mut TestAppContext) {
     let env = env();
     let mut app = App::launch(cx);
     let view = app.session();
+    send(&mut app, "hi");
     app.wait_for("the tile to attach to its agent", |app| app.vcx.read_entity(&view, |v, _| v.ready()));
     // a second agent, started as the app starts one
-    launch::start_agent(&env.mu, env.work.path()).expect("a second agent");
+    launch::start_agent(&env.mu, env.work.path(), &launch::AgentStart::default()).expect("a second agent");
     let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list is in the first tab");
     app.wait_for("both agents in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown().len() == 2));
 
@@ -100,4 +111,42 @@ fn the_agent_list_filters_confirms_and_terminates(cx: &mut TestAppContext) {
     app.press("y");
     app.wait_for("the selected agent to be gone", |_| !env.agents().iter().any(|a| a.id == selected));
     assert_eq!(env.agents().len(), 1, "the other agent runs on");
+}
+
+#[gpui::test]
+fn new_tabs_splits_and_closed_tiles_start_no_agent(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let tabs = |app: &mut App| app.shell.read_with(&app.vcx, |s, _| s.tab_count());
+    let tiles = |app: &mut App| app.shell.read_with(&app.vcx, |s, _| s.session_views().len());
+    app.press("cmd-t");
+    assert_eq!((tabs(&mut app), tiles(&mut app)), (2, 2), "a new tab holds a draft");
+    app.press("ctrl-x 3");
+    assert_eq!(tiles(&mut app), 3, "a split makes a draft");
+    app.press("cmd-w");
+    app.press("cmd-w");
+    assert_eq!(tiles(&mut app), 1, "closing the drafts costs nothing");
+    // let anything that would start an agent have its time
+    for _ in 0..10 {
+        app.wait_for("a moment", |_| true);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(env.agents().is_empty(), "no draft started an agent: {:?}", env.agents());
+}
+
+#[gpui::test]
+fn an_agent_that_does_not_start_gives_the_message_back_and_says_why(cx: &mut TestAppContext) {
+    let env = env();
+    env.agents_fail_to_start("no agent for you");
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "first words");
+    app.wait_for("the failure", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "connection"));
+    app.vcx.read_entity(&view, |v, cx| {
+        assert_eq!(v.composer_text(cx), "first words", "the message is back in the composer");
+        assert!(!v.transcript_text().contains("first words"), "and no longer in the transcript");
+        assert!(v.is_draft(), "the tile is still a draft");
+        assert!(v.dock_line().contains("no agent for you"), "{}", v.dock_line());
+    });
+    assert!(env.agents().is_empty());
 }
