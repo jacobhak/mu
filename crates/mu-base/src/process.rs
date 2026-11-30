@@ -29,6 +29,23 @@ pub fn signal_pid(pid: u32, sig: libc::c_int) -> std::io::Result<()> {
     if unsafe { libc::kill(pid, sig) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+/// Unblocks every signal on the calling thread. A process started from a thread that blocks SIGTERM
+/// (a GCD worker thread on macOS does) inherits the mask through `exec`, and then `mu agent stop` cannot
+/// end it. For `main` before any thread starts, and for `pre_exec`: only async-signal-safe calls.
+pub fn clear_signal_mask() -> std::io::Result<()> {
+    // SAFETY: sigemptyset and pthread_sigmask read and write a stack sigset_t only.
+    unsafe {
+        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(set.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        match libc::pthread_sigmask(libc::SIG_SETMASK, set.as_ptr(), std::ptr::null_mut()) {
+            0 => Ok(()),
+            e => Err(std::io::Error::from_raw_os_error(e)),
+        }
+    }
+}
+
 /// Starts a new session with no controlling terminal. For `pre_exec`: only async-signal-safe calls.
 pub fn new_session() -> std::io::Result<()> {
     // SAFETY: plain syscall, no memory involved.

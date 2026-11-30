@@ -654,6 +654,33 @@ fn a_detached_agent_prints_its_id_and_survives_sighup() {
     c.until(|v| event_is(v, "Exit"));
 }
 
+/// An agent started by a process that blocks SIGTERM (GPUI's executor threads on macOS do) still stops.
+#[test]
+fn an_agent_started_with_sigterm_blocked_stops_within_a_second() {
+    let (home, cwd) = fixture();
+    let mut cmd = mu(&home, &cwd);
+    cmd.args(["agent", "--detach", "--model", MODEL, "--permissions", "yolo"]).stdin(Stdio::null());
+    // SAFETY: only pthread_sigmask and sigset calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            Ok(())
+        })
+    };
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let id = serde_json::from_slice::<Value>(&o.stdout).unwrap()["id"].as_str().unwrap().to_string();
+    let pid = pid_of(&home, &id);
+    let started = std::time::Instant::now();
+    let o = mu(&home, &cwd).args(["agent", "stop", &id]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(started.elapsed() < Duration::from_secs(1), "stopping took {:?}", started.elapsed());
+    assert!(unsafe { libc::kill(pid.0, 0) } != 0, "the agent is gone");
+}
+
 #[test]
 fn an_agent_is_cancelled_and_stopped_by_id_prefix() {
     let (home, cwd) = fixture();

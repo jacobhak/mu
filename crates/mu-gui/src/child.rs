@@ -225,6 +225,7 @@ async fn command(
     let mut cmd = tokio::process::Command::new(program);
     // The window has no terminal to give the program: its streams go nowhere.
     // Its own group, so Cancel reaches what the shell started too.
+    crate::launch::unmask(cmd.as_std_mut());
     cmd.args(args)
         .envs(env)
         .current_dir(cwd)

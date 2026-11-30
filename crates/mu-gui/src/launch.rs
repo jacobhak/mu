@@ -22,8 +22,23 @@ pub fn start_dir() -> PathBuf {
     }
 }
 
+/// A command whose child starts with no blocked signals. GPUI's executor threads on macOS block SIGTERM, and
+/// a child that inherits that mask cannot be stopped. Every `Command` the app runs is made here.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    unmask(&mut command);
+    command
+}
+
+/// Makes `command`'s child start with no blocked signals (see `command`).
+pub fn unmask(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `clear_signal_mask` makes async-signal-safe calls only.
+    unsafe { command.pre_exec(mu_base::process::clear_signal_mask) };
+}
+
 fn run(mu: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
-    let mut command = Command::new(mu);
+    let mut command = command(mu);
     command.args(args).stdin(Stdio::null());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
@@ -97,7 +112,7 @@ pub fn stop_agent(mu: &Path, id: &str) -> Result<(), String> {
 /// Starts `mu agent stop` for the agent `id` and does not wait for it: the command signals the agent at once, then
 /// waits up to 15 s for it to go, which the app quitting has no use for. It runs on after the app is gone.
 pub fn stop_agent_detached(mu: &Path, id: &str) -> Result<(), String> {
-    Command::new(mu)
+    command(mu)
         .args(["agent", "stop", id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

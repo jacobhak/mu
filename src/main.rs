@@ -20,6 +20,8 @@ fn main() {
 }
 
 fn dispatch() -> Result<i32> {
+    // Before any thread starts: every thread inherits the mask, and a blocked SIGTERM cannot be handled.
+    let _ = mu_base::process::clear_signal_mask();
     mu_common::paths::check_home().map_err(anyhow::Error::msg)?;
     mu_provider::net::install_crypto();
     secrets::set_stored_refresh(mu_provider::auth::store::sync_redaction).map_err(anyhow::Error::msg)?;

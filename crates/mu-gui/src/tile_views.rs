@@ -530,5 +530,5 @@ fn typed(ks: &Keystroke) -> Option<&str> {
 /// Opens `url` in the system's browser, without waiting for it.
 fn open_url(url: &str) {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let _ = std::process::Command::new(opener).arg(url).stdin(std::process::Stdio::null()).spawn();
+    let _ = crate::launch::command(opener).arg(url).stdin(std::process::Stdio::null()).spawn();
 }

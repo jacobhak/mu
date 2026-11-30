@@ -1190,7 +1190,7 @@ pub fn open_link(url: &OpenUrl) -> bool {
         return false;
     }
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    std::process::Command::new(opener).arg(&url.url).stdin(std::process::Stdio::null()).spawn().is_ok()
+    crate::launch::command(opener).arg(&url.url).stdin(std::process::Stdio::null()).spawn().is_ok()
 }
 
 #[cfg(test)]
