@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 mu-common.workspace = true
 mu-base.workspace = true
+mu-claude.workspace = true
 mu-provider.workspace = true
 mu-session.workspace = true
 mu-tools.workspace = true

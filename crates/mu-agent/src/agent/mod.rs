@@ -1,4 +1,5 @@
 mod budget;
+mod claude;
 mod compaction;
 mod cwd;
 #[cfg(test)]
@@ -84,6 +85,10 @@ pub struct Agent {
     turn_msgs: Vec<Value>,
     /// A subagent's soft request budget; `None` on every other run.
     budget: Option<budget::Budget>,
+    /// Warm local Claude Code CLI subprocess, when driving a `claude-code/...` model.
+    claude: Option<claude::ClaudeRuntime>,
+    /// Latest `claude_runtime_v1` checkpoint on the active chain for exact `--resume`.
+    claude_checkpoint: Option<claude::ClaudeCheckpoint>,
     /// Test seam: the executable `/review` runs as its child instead of this mu.
     #[cfg(test)]
     review_child: Option<PathBuf>,
@@ -374,6 +379,8 @@ impl Agent {
             user_turn: 0,
             turn_msgs: Vec::new(),
             budget,
+            claude: None,
+            claude_checkpoint: None,
             #[cfg(test)]
             review_child: None,
         }

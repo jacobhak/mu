@@ -321,6 +321,7 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
         sessions: parse(section("sessions"), "sessions", warn),
         keys: parse(section("keys"), "keys", warn),
         cwd: parse(section("cwd"), "cwd", warn),
+        claude: parse(section("claude"), "claude", warn),
     }
 }
 

@@ -237,6 +237,12 @@ impl Relay for StdioRelay {
         ev: &'a mut dyn FnMut(StreamEvent),
     ) -> LocalFuture<'a, Result<Message, ProviderError>> {
         Box::pin(async move {
+            if req.model.is_claude_code() {
+                return Err(ProviderError::Fatal(format!(
+                    "model `{}` uses the Claude Code runtime and cannot be relayed through the parent HTTP provider",
+                    req.model.id
+                )));
+            }
             self.send_blobs(req.messages);
             let mut p = self.start(Call::Stream(Box::new(StreamCall::of(req))))?;
             let done = self.finish(&mut p, cancel, |e| ev(e.to_stream())).await?;
@@ -252,6 +258,12 @@ impl Relay for StdioRelay {
         threshold: std::time::Duration,
     ) -> LocalFuture<'a, Result<Message, ProviderError>> {
         Box::pin(async move {
+            if req.model.is_claude_code() {
+                return Err(ProviderError::Fatal(format!(
+                    "model `{}` uses the Claude Code runtime and cannot be relayed through the parent HTTP provider",
+                    req.model.id
+                )));
+            }
             self.send_blobs(req.messages);
             let mut call = StreamCall::of(req);
             call.rate_limit_threshold_ms = Some(u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX));

@@ -527,6 +527,7 @@ mod tests {
             max_output: 1000,
             api: Api::OpenAiResponses,
             native: true,
+            runtime: mu_base::models::RuntimeKind::Provider,
             wire_id: "gpt-5.5".into(),
             thinking: ThinkingSpec {
                 mode: if reasoning { ThinkingMode::Effort } else { ThinkingMode::None },

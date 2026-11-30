@@ -30,6 +30,9 @@ impl Default for LoopState {
 }
 
 pub(super) fn failover_compatibility(model: &ModelSpec, wire: &[Message], overhead: u64) -> Result<(), &'static str> {
+    if model.is_claude_code() {
+        return Err("claude-code runtime models cannot be used as HTTP provider failovers");
+    }
     if !model.images && wire.iter().any(|m| m.image_stats().0 > 0) {
         return Err("model does not support images");
     }
@@ -270,6 +273,9 @@ impl Agent {
 
     /// Runs requests until the pass ends: one per tool round, plus the retry after an overflow.
     async fn run_loop(&mut self, cancel: &CancellationToken) -> Flow {
+        if self.model.model.is_claude_code() {
+            return self.run_claude_loop(cancel).await;
+        }
         let mut st = LoopState::default();
         loop {
             if st.compaction == CompactionCheck::Due && self.compaction_due(0) {
@@ -599,7 +605,7 @@ impl Agent {
 
     /// Stores an assistant reply and refreshes the status line. Context, cost and quota move with
     /// every response, not just at turn end.
-    fn record_reply(&mut self, msg: Message, stop: StopReason) {
+    pub(super) fn record_reply(&mut self, msg: Message, stop: StopReason) {
         self.push(msg);
         self.request_title();
         self.refresh_model_meta();

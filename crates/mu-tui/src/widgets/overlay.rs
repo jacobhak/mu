@@ -32,6 +32,8 @@ pub enum LoginTarget {
     CustomProvider(Option<String>),
     /// A sign-in through the gateway plugin, for this provider id (`None`: the plugin's own picker).
     Gateway(Option<String>),
+    /// Local Claude Code CLI runtime readiness check.
+    ClaudeCode,
 }
 
 /// What the user does next in the API-key picker.

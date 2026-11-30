@@ -27,6 +27,26 @@ pub struct MuConfig {
     #[serde(skip)]
     pub permissions: MuPermissions,
     pub bell: MuBell,
+    pub claude: MuClaude,
+}
+
+/// `[claude]`: local Claude Code CLI runtime (`claude-code/<alias-or-id>` models).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MuClaude {
+    /// Set to `false` to hide Claude Code models and disable probing/spawning.
+    pub enabled: bool,
+    /// Optional executable path or program name (defaults to `claude` on `PATH`).
+    /// Relative paths with separators resolve against mu's config directory, never the project cwd.
+    pub command: Option<String>,
+    /// Optional `CLAUDE_CONFIG_DIR` override (otherwise inherited from the environment or CLI default).
+    pub config_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for MuClaude {
+    fn default() -> Self {
+        Self { enabled: true, command: None, config_dir: None }
+    }
 }
 
 /// `[cwd]`: `restore = false` keeps the working directory where `/cd` or the model's `set_cwd` left it

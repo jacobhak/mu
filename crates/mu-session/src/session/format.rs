@@ -69,6 +69,8 @@ pub struct Loaded {
     pub mode: Option<(String, Value)>,
     pub plugin_context: BTreeMap<String, String>,
     pub review_base: Option<Value>,
+    /// Latest `claude_runtime_v1` checkpoint on the active chain, if any.
+    pub claude_runtime: Option<Value>,
     /// Where the active branch last worked: its newest `cwd_change`, `None` if it never switched.
     pub cwd: Option<std::path::PathBuf>,
     pub todo: Option<Value>,
@@ -130,6 +132,8 @@ struct Index {
     plugin_ctx: bool,
     /// A `review_base` custom entry.
     review_base: bool,
+    /// A `claude_runtime_v1` custom entry.
+    claude_runtime: bool,
     /// A `cwd_change` custom entry.
     cwd_change: bool,
     model_chain: bool,
@@ -271,6 +275,7 @@ fn scan(path: &Path) -> Result<Scan> {
             && p.message.is_some_and(|m| m.tool_name.as_deref() == Some("todo") && m.is_error == Some(false));
         let plugin_ctx = kind == "custom" && p.custom_type.as_deref() == Some("plugin_context");
         let review_base = kind == "custom" && p.custom_type.as_deref() == Some("review_base");
+        let claude_runtime = kind == "custom" && p.custom_type.as_deref() == Some("claude_runtime_v1");
         let cwd_change = kind == "custom" && p.custom_type.as_deref() == Some(super::file::CWD_CHANGE);
         let model_chain = kind == "custom" && p.custom_type.as_deref() == Some("model_chain");
         by_id.insert(id.clone(), index.len());
@@ -283,6 +288,7 @@ fn scan(path: &Path) -> Result<Scan> {
             todo,
             plugin_ctx,
             review_base,
+            claude_runtime,
             cwd_change,
             model_chain,
         });
@@ -323,7 +329,7 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
             "message" => in_window || last_todo == Some(pos),
             "custom_message" => in_window,
             "model_change" | "thinking_level_change" | "title_change" | "mode_change" => true,
-            "custom" => e.plugin_ctx || e.review_base || e.cwd_change || e.model_chain,
+            "custom" => e.plugin_ctx || e.review_base || e.claude_runtime || e.cwd_change || e.model_chain,
             _ => false,
         };
         if !needed {
@@ -382,6 +388,8 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                     }
                 } else if e.review_base {
                     loaded.review_base = Some(v["data"].clone());
+                } else if e.claude_runtime {
+                    loaded.claude_runtime = Some(v["data"].clone());
                 } else if e.cwd_change {
                     loaded.cwd = v["data"]["cwd"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
                 } else if let (Some(p), Some(c)) = (v["data"]["plugin"].as_str(), v["data"]["context"].as_str()) {
