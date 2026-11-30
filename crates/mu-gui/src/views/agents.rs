@@ -2,10 +2,11 @@
 //! under a pinned "Needs You" group. In a bar it is a list, as a tile a table. The keys are the TUI's `jobs`
 //! context, and its text fields (find, message) read `jobs_input`. `on_action` and `on_enter` turn keys into an
 //! `Outcome` for the shell, which owns the connections; the list itself holds only the selection and the field.
+use super::line::Line;
 use super::{Icon, ViewCtx, dim, icon, meta, row, row_fg, row_state_icon, separator, shortcut, small, text_field, ui};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Window, div, px};
+use gpui::{AnyElement, App, Div, Entity, Window, div, px};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -202,16 +203,6 @@ pub fn on_action(st: &mut State, listing: &Listing, ctx: &str, name: &str) -> Op
         }
         ("jobs", "find") => st.mode = Mode::Find(String::new()),
         ("jobs_input", "cancel") => st.mode = Mode::Plain,
-        ("jobs_input", "backspace") => edit(st, |s| {
-            s.pop();
-        }),
-        ("jobs_input", "clear") => edit(st, |s| s.clear()),
-        ("jobs_input", "delete_word_back") => edit(st, |s| {
-            let kept = s.trim_end().len();
-            let cut =
-                s[..kept].char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
-            s.truncate(cut);
-        }),
         ("jobs_confirm", "confirm") => {
             if let Mode::Confirm(key) = std::mem::take(&mut st.mode) {
                 return Some(Outcome::Terminate(key));
@@ -235,17 +226,15 @@ pub fn on_enter(st: &mut State, listing: &Listing) -> Option<Outcome> {
     }
 }
 
-/// Typed text: into the find query or the message. Any other key cancels a confirmation, which is the caller's
-/// to decide (see `Mode::Confirm`); typed text there cancels it.
-pub fn on_text(st: &mut State, s: &str) {
+/// The field's text changed (the field edits it; the mode keeps a copy, which the filter and the send read).
+pub fn set_text(st: &mut State, s: &str) {
     match &mut st.mode {
         Mode::Find(q) => {
-            q.push_str(s);
+            *q = s.to_string();
             st.at = 0;
         }
-        Mode::Message { text, .. } => text.push_str(s),
-        Mode::Plain => {}
-        Mode::Confirm(_) => st.mode = Mode::Plain,
+        Mode::Message { text, .. } => *text = s.to_string(),
+        Mode::Plain | Mode::Confirm(_) => {}
     }
 }
 
@@ -253,18 +242,6 @@ pub fn on_text(st: &mut State, s: &str) {
 pub fn cancel_confirm(st: &mut State) {
     if let Mode::Confirm(_) = st.mode {
         st.mode = Mode::Plain;
-    }
-}
-
-/// Edits the text of the find query or the message.
-fn edit(st: &mut State, f: impl FnOnce(&mut String)) {
-    match &mut st.mode {
-        Mode::Find(q) => {
-            f(q);
-            st.at = 0;
-        }
-        Mode::Message { text, .. } => f(text),
-        _ => {}
     }
 }
 
@@ -285,12 +262,19 @@ fn pickable(row: Div, at: usize, pick: Option<&Pick>) -> AnyElement {
         .into_any_element()
 }
 
-pub fn view(c: &ViewCtx, wide: bool, listing: &Listing, st: &State, pick: Option<&Pick>) -> AnyElement {
+pub fn view(
+    c: &ViewCtx,
+    wide: bool,
+    listing: &Listing,
+    st: &State,
+    pick: Option<&Pick>,
+    line: Option<&Entity<Line>>,
+) -> AnyElement {
     if listing.is_empty() {
         // An empty list shows nothing, not even its find field (the owner's empty-state rule).
         return dim(c, div().size_full()).into_any_element();
     }
-    if wide { wide_view(c, listing, st, pick) } else { narrow_view(c, listing, st, pick) }
+    if wide { wide_view(c, listing, st, pick, line) } else { narrow_view(c, listing, st, pick, line) }
 }
 
 fn div_col() -> Div {
@@ -314,8 +298,16 @@ fn group_label(t: &Theme, folder: bool, text: &str) -> Div {
         .child(text.to_string())
 }
 
+/// The field of the mode that has one: the live one when the view has made it, else (a scene) a drawn one.
+fn field(t: &Theme, line: Option<&Entity<Line>>, text: &str, placeholder: &str) -> AnyElement {
+    match line {
+        Some(line) => line.clone().into_any_element(),
+        None => text_field(t, text, placeholder, true, false).into_any_element(),
+    }
+}
+
 /// The text under the selected row while it has a message or a confirmation: the field, or the question.
-fn under(c: &ViewCtx, st: &State, r: &Row) -> Option<Div> {
+fn under(c: &ViewCtx, st: &State, r: &Row, line: Option<&Entity<Line>>) -> Option<Div> {
     let t = c.t;
     match &st.mode {
         Mode::Message { key, text } if *key == r.key => Some(
@@ -324,7 +316,7 @@ fn under(c: &ViewCtx, st: &State, r: &Row) -> Option<Div> {
                 .gap(px(metrics::GRID))
                 .px(px(metrics::GRID))
                 .pb(px(metrics::GRID))
-                .child(text_field(t, text, &format!("Message {}…", r.title), true, false))
+                .child(field(t, line, text, &format!("Message {}…", r.title)))
                 .child(
                     div()
                         .flex()
@@ -357,7 +349,13 @@ fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
 
 // ---------------------------------------------------------------- narrow
 
-fn narrow_view(c: &ViewCtx, listing: &Listing, st: &State, pick: Option<&Pick>) -> AnyElement {
+fn narrow_view(
+    c: &ViewCtx,
+    listing: &Listing,
+    st: &State,
+    pick: Option<&Pick>,
+    line: Option<&Entity<Line>>,
+) -> AnyElement {
     let t = c.t;
     let q = query(&st.mode);
     let mut body = div_col().flex_none();
@@ -366,11 +364,11 @@ fn narrow_view(c: &ViewCtx, listing: &Listing, st: &State, pick: Option<&Pick>) 
         body = body.child(group_label(t, s.folder, s.head));
         for r in s.rows {
             let sel = at == st.at;
-            body = body.child(pickable(narrow_row(c, r, sel), at, pick)).children(under(c, st, r));
+            body = body.child(pickable(narrow_row(c, r, sel), at, pick)).children(under(c, st, r, line));
             at += 1;
         }
     }
-    let find = text_field(t, q, "Find", matches!(st.mode, Mode::Find(_)), false);
+    let find = find_field(t, st, line);
     let root = div_col()
         .size_full()
         .child(div_col().flex_none().p(px(metrics::PAD)).child(find))
@@ -431,7 +429,21 @@ fn widths(listing: &Listing) -> Widths {
     Widths { host: em(0), attached: em(1), ran: em(2), cost: em(3) }
 }
 
-fn wide_view(c: &ViewCtx, listing: &Listing, st: &State, pick: Option<&Pick>) -> AnyElement {
+/// The find field: the live one while `/` is on, else the drawn empty one.
+fn find_field(t: &Theme, st: &State, line: Option<&Entity<Line>>) -> AnyElement {
+    match &st.mode {
+        Mode::Find(q) => field(t, line, q, "Find"),
+        _ => text_field(t, "", "Find", false, false).into_any_element(),
+    }
+}
+
+fn wide_view(
+    c: &ViewCtx,
+    listing: &Listing,
+    st: &State,
+    pick: Option<&Pick>,
+    line: Option<&Entity<Line>>,
+) -> AnyElement {
     let t = c.t;
     let q = query(&st.mode);
     let count = listing.needs.len() + listing.groups.iter().map(|g| g.rows.len()).sum::<usize>();
@@ -441,7 +453,7 @@ fn wide_view(c: &ViewCtx, listing: &Listing, st: &State, pick: Option<&Pick>) ->
         .items_center()
         .gap(px(metrics::STACK))
         .p(px(metrics::PAD))
-        .child(text_field(t, q, "Find", matches!(st.mode, Mode::Find(_)), false).flex_1().min_w_0())
+        .child(div().flex_1().min_w_0().child(find_field(t, st, line)))
         .child(small(t).flex_none().child(format!("{count} agents")));
 
     let mut body = div_col().flex_none().child(header_row(t, w));
@@ -450,7 +462,7 @@ fn wide_view(c: &ViewCtx, listing: &Listing, st: &State, pick: Option<&Pick>) ->
         body = body.child(group_label(t, s.folder, s.head));
         for r in s.rows {
             let sel = at == st.at;
-            body = body.child(pickable(table_row(c, r, w, sel), at, pick)).children(under(c, st, r));
+            body = body.child(pickable(table_row(c, r, w, sel), at, pick)).children(under(c, st, r, line));
             at += 1;
         }
     }
@@ -593,10 +605,10 @@ mod tests {
         let l = sample();
         let mut st = State::default();
         on_action(&mut st, &l, "jobs", "find");
-        on_text(&mut st, "/a");
+        set_text(&mut st, "/a");
         assert_eq!(st.mode, Mode::Find("/a".into()));
         assert_eq!(on_enter(&mut st, &l), Some(Outcome::Open("e".into())), "Enter opens the first shown row");
-        on_action(&mut st, &l, "jobs_input", "backspace");
+        set_text(&mut st, "/");
         assert_eq!(st.mode, Mode::Find("/".into()));
         on_action(&mut st, &l, "jobs_input", "cancel");
         assert_eq!(st.mode, Mode::Plain);
@@ -611,10 +623,8 @@ mod tests {
         assert_eq!(st.mode, Mode::Message { key: "e".into(), text: String::new() });
         assert_eq!(on_enter(&mut st, &l), None, "nothing typed sends nothing");
         on_action(&mut st, &l, "jobs", "message");
-        on_text(&mut st, "try the");
-        on_action(&mut st, &l, "jobs_input", "delete_word_back");
-        on_text(&mut st, "retry this");
-        assert_eq!(on_enter(&mut st, &l), Some(Outcome::Message { key: "e".into(), text: "try retry this".into() }));
+        set_text(&mut st, "retry this");
+        assert_eq!(on_enter(&mut st, &l), Some(Outcome::Message { key: "e".into(), text: "retry this".into() }));
         assert_eq!(st.mode, Mode::Plain);
     }
 
@@ -626,7 +636,7 @@ mod tests {
         assert_eq!(st.mode, Mode::Confirm("w".into()));
         assert_eq!(on_action(&mut st, &l, "jobs_confirm", "confirm"), Some(Outcome::Terminate("w".into())));
         on_action(&mut st, &l, "jobs", "terminate");
-        on_text(&mut st, "n");
+        cancel_confirm(&mut st);
         assert_eq!(st.mode, Mode::Plain, "any other key cancels");
     }
 

@@ -225,6 +225,25 @@ fn a_pasted_key_is_masked_and_leaves_only_in_its_check() {
 }
 
 #[test]
+fn a_secret_field_deletes_by_word_and_by_line_and_a_plain_field_is_the_live_editors() {
+    let mut s = driver();
+    open_login(&mut s);
+    let row = picker_rows(&s).iter().position(|r| r == "API key: OpenAI").unwrap();
+    let (tag, _, _) = only_call(&s.choose(Some(row)));
+    s.reply(tag, Ok(openai()));
+    s.choose(Some(0));
+    assert!(s.has_field());
+    assert_eq!(s.plain_field(), None, "a secret is kept by the panel, not the live editor");
+    s.type_text(Some("one two three"));
+    s.delete(Delete::Word);
+    let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
+    assert_eq!(f.value, "one two ");
+    s.delete(Delete::Line);
+    let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
+    assert!(f.value.is_empty());
+}
+
+#[test]
 fn esc_in_the_paste_field_writes_nothing_and_closes() {
     let mut s = driver();
     open_login(&mut s);

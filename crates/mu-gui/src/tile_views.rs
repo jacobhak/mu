@@ -13,6 +13,7 @@ use crate::views::composer::input::Input;
 use crate::views::document::Doc;
 use crate::views::files::{self, Files};
 use crate::views::jobs::{self, Job, Outcome as JobOutcome};
+use crate::views::line::{Line, LineEvent};
 use crate::views::memory::{self, MemoryFile, Outcome as MemoryOutcome};
 use crate::views::output::{self, Output};
 use crate::views::plan::{self, Scope};
@@ -22,8 +23,8 @@ use crate::views::transcript::{Toggle, TranscriptState};
 use crate::views::{ViewCtx, dim, text};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Keystroke, PromptButton, PromptLevel,
-    Render, Task, WeakEntity, Window, div,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, PromptButton, PromptLevel, Render,
+    Subscription, Task, WeakEntity, Window, div,
 };
 use mu_base::events::Command;
 use mu_front::block::{Block, BlockId};
@@ -81,6 +82,9 @@ pub struct TileView {
     /// A key's action changed the list's mode (`/`, `n`, `S`): GPUI runs the action before the key-down handler, so
     /// the same key must not then be typed into the field or cancel the confirmation it opened.
     mode_key: bool,
+    /// The agent list's Find or Message field while `/` or `n` is on: it edits the text, and the mode keeps a copy.
+    pub(crate) line: Option<Entity<Line>>,
+    _line_sub: Option<Subscription>,
     tasks: Vec<Task<()>>,
 }
 
@@ -101,6 +105,12 @@ impl TileView {
         self.listing.shown(query).into_iter().map(|r| r.key.clone()).collect()
     }
 
+    /// The agent list's field exists and holds the focus (the tests).
+    #[cfg(test)]
+    pub(crate) fn line_focused(&self, window: &Window, cx: &App) -> Option<bool> {
+        self.line.as_ref().map(|l| l.read(cx).focused(window, cx))
+    }
+
     /// The view's key handler holds the focus (the tests).
     #[cfg(test)]
     pub(crate) fn has_focus(&self, window: &Window) -> bool {
@@ -109,6 +119,9 @@ impl TileView {
 
     /// The app's theme changed (`/theme`): the view draws with it from the next frame.
     pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
+        if let Some(line) = &self.line {
+            line.update(cx, |l, cx| l.set_theme(t.clone(), cx));
+        }
         self.t = t;
         cx.notify();
     }
@@ -134,7 +147,49 @@ impl TileView {
             agents: agents::State::default(),
             listing: Listing::default(),
             mode_key: false,
+            line: None,
+            _line_sub: None,
             tasks: Vec::new(),
+        }
+    }
+
+    /// The agent list's field follows its mode: made (and focused) when `/` or `n` opens one, dropped when the mode
+    /// ends, which gives the list its keys back.
+    fn sync_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A list with no agents draws no field, so none is made.
+        let wanted = match &self.agents.mode {
+            _ if self.listing.is_empty() => None,
+            agents::Mode::Find(_) => Some("Find".to_string()),
+            agents::Mode::Message { key, .. } => {
+                let title = self.listing.shown("").into_iter().find(|r| r.key == *key).map(|r| r.title.clone());
+                Some(format!("Message {}…", title.unwrap_or_default()))
+            }
+            _ => None,
+        };
+        match (wanted, self.line.is_some()) {
+            (Some(placeholder), false) => {
+                let t = self.t.clone();
+                let line = cx.new(|cx| Line::new(&t, &placeholder, "", window, cx));
+                self._line_sub = Some(cx.subscribe_in(&line, window, |this, _, ev: &LineEvent, _, cx| match ev {
+                    LineEvent::Changed(text) => {
+                        agents::set_text(&mut this.agents, text);
+                        cx.notify();
+                    }
+                    LineEvent::Enter => {
+                        let outcome = agents::on_enter(&mut this.agents, &this.listing);
+                        this.agents_outcome(outcome, cx);
+                        cx.notify();
+                    }
+                }));
+                line.update(cx, |l, cx| l.focus(window, cx));
+                self.line = Some(line);
+            }
+            (None, true) => {
+                self.line = None;
+                self._line_sub = None;
+                self.focus.focus(window, cx);
+            }
+            _ => {}
         }
     }
 
@@ -288,41 +343,26 @@ impl TileView {
 
     /// A key of the agent list's contexts (`jobs`, or `jobs_input` and `jobs_confirm` while a field or a
     /// confirmation takes them). The window's actions pass through.
-    fn on_agents_run(&mut self, run: &Run, cx: &mut Context<Self>) {
+    fn on_agents_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
         cx.propagate();
         let before = self.agents.mode.clone();
         let outcome = agents::on_action(&mut self.agents, &self.listing, run.ctx, run.name);
         self.mode_key = self.agents.mode != before;
         self.agents_outcome(outcome, cx);
+        self.sync_line(window, cx);
         cx.notify();
     }
 
-    /// Typed text and Enter for the agent list's fields, and any key but `y` for a confirmation (`y` is the
-    /// `jobs_confirm` action's, so it is left to it).
+    /// Any key but `y` cancels a confirmation (`y` is the `jobs_confirm` action's, so it is left to it). The
+    /// fields take their own keys.
     fn on_agents_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
         if std::mem::take(&mut self.mode_key) {
             return;
         }
-        let confirming = matches!(self.agents.mode, agents::Mode::Confirm(_));
-        let typing = matches!(self.agents.mode, agents::Mode::Find(_) | agents::Mode::Message { .. });
-        if confirming {
-            if ks.key == "y" {
-                return;
-            }
-            agents::cancel_confirm(&mut self.agents);
-        } else if typing {
-            if ks.key == "enter" {
-                let outcome = agents::on_enter(&mut self.agents, &self.listing);
-                self.agents_outcome(outcome, cx);
-            } else if let Some(text) = typed(ks) {
-                agents::on_text(&mut self.agents, text);
-            } else {
-                return;
-            }
-        } else {
+        if !matches!(self.agents.mode, agents::Mode::Confirm(_)) || ev.keystroke.key == "y" {
             return;
         }
+        agents::cancel_confirm(&mut self.agents);
         cx.stop_propagation();
         cx.notify();
     }
@@ -481,7 +521,10 @@ impl TileView {
 }
 
 impl Render for TileView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.kind == ViewKind::Agents {
+            self.sync_line(window, cx);
+        }
         let session = self.session.clone();
         let agent = session.as_ref().map(|s| s.read(cx).agent());
         let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
@@ -547,21 +590,13 @@ impl Render for TileView {
                     .min_h_0()
                     .track_focus(&self.focus)
                     .key_context(ctx)
-                    .on_action(cx.listener(|this, run: &Run, _, cx| this.on_agents_run(run, cx)))
+                    .on_action(cx.listener(|this, run: &Run, window, cx| this.on_agents_run(run, window, cx)))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_agents_key(ev, cx)))
-                    .child(agents::view(&c, self.wide, &self.listing, &self.agents, Some(&pick)))
+                    .child(agents::view(&c, self.wide, &self.listing, &self.agents, Some(&pick), self.line.as_ref()))
                     .into_any_element()
             }
             // The shell draws the session tiles.
             ViewKind::Session(_) => div().into_any_element(),
         }
     }
-}
-
-/// The text a key types, when it types one: no Ctrl, Alt or Cmd, and no control character.
-fn typed(ks: &Keystroke) -> Option<&str> {
-    ks.key_char
-        .as_deref()
-        .filter(|_| !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform)
-        .filter(|c| !c.chars().any(char::is_control))
 }

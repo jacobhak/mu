@@ -183,6 +183,23 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
     session_tab(&shell, vcx);
     shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
     vcx.update(|window, cx| window.draw(cx).clear(cx));
+    // a list with no agents draws nothing, not even its field
+    let row = crate::views::agents::Row {
+        key: "a".into(),
+        title: "an agent".into(),
+        host: "here".into(),
+        attached: "—".into(),
+        ran: "1m".into(),
+        cost: String::new(),
+        state: crate::views::AgentState::Idle,
+        project: "/p".into(),
+        started: 0,
+        waiting_since: None,
+    };
+    shell.update_in(vcx, |s, _, cx| {
+        let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
+        list.update(cx, |v, cx| v.set_listing(crate::views::agents::Listing::of(vec![row]), cx));
+    });
     let mode = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
         shell.read_with(vcx, |s, cx| {
             let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list");
@@ -195,10 +212,23 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
     });
     vcx.simulate_keystrokes("/");
     assert_eq!(mode(&shell, vcx), Find::Find(String::new()), "/ opens Find and is not part of the filter");
-    vcx.simulate_keystrokes("z z");
+    // the field is in the next frame's dispatch tree
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let list = shell.read_with(vcx, |s, _| s.views.iter().find(|h| h.kind == ViewKind::Agents).unwrap().view.clone());
+    let lf = vcx.update(|w, cx| list.read(cx).line_focused(w, cx));
+    assert_eq!(lf, Some(true), "the field has the focus");
+    vcx.simulate_input("zz");
+    let held = vcx.update(|_, cx| list.read(cx).line.as_ref().map(|l| l.read(cx).text(cx)));
+    assert_eq!(held.as_deref(), Some("zz"), "the engine holds the text");
     assert_eq!(mode(&shell, vcx), Find::Find("zz".into()));
     vcx.simulate_keystrokes("backspace");
     assert_eq!(mode(&shell, vcx), Find::Find("z".into()), "Backspace deletes");
+    vcx.simulate_input("y x");
+    vcx.simulate_keystrokes("alt-backspace");
+    assert_eq!(mode(&shell, vcx), Find::Find("zy ".into()), "Option+Backspace deletes a word");
+    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_input("q");
+    assert_eq!(mode(&shell, vcx), Find::Find("q".into()), "Cmd+A selects it all, and typing replaces it");
     vcx.simulate_keystrokes("escape");
     assert_eq!(mode(&shell, vcx), Find::Plain, "Esc leaves Find, and the filter is gone");
 }
@@ -263,6 +293,13 @@ fn the_full_palette_filters_on_typing_and_closes(cx: &mut TestAppContext) {
         assert_eq!(p.model.query, "view");
         assert!(p.model.rows().iter().any(|r| r.label == "View: jobs"), "the views are listed");
     });
+    vcx.simulate_keystrokes("alt-backspace");
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.palette.as_ref().unwrap().model.query, "", "Option+Backspace deletes a word")
+    });
+    vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted query".into())));
+    vcx.simulate_keystrokes("cmd-v");
+    shell.read_with(vcx, |s, _| assert_eq!(s.palette.as_ref().unwrap().model.query, "pasted query"));
     act(vcx, "palette", "cancel");
     shell.read_with(vcx, |s, _| assert!(s.palette.is_none(), "cancel closes the palette"));
 }

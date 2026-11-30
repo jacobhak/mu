@@ -282,8 +282,9 @@ impl Palette {
         self.selected = 0;
     }
 
-    pub fn backspace(&mut self) {
-        self.query.pop();
+    /// The query field's text changed (the field edits it; the palette keeps a copy for the filter).
+    pub fn set_query(&mut self, s: &str) {
+        self.query = clean_paste(s);
         self.selected = 0;
     }
 
@@ -711,7 +712,7 @@ mod tests {
         assert_eq!(p.selected, 0);
         // The view's detail says "focused", so the TUI matcher finds it too.
         assert_eq!(labels(&p), ["Tile: focus left", "View: jobs"]);
-        p.backspace();
+        p.set_query("focu");
         assert_eq!(labels(&p), ["Tile: focus left", "View: jobs"], "one letter less still matches the same");
         p.query = "ompact".into();
         assert_eq!(labels(&p), ["/compact"]);

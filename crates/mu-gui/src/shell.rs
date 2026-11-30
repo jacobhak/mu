@@ -11,12 +11,13 @@ use crate::layouts::{self, LayoutNode, Layouts};
 use crate::notify::{self, Event, Notifier, Seen};
 use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
 use crate::session::{DraftSettings, SessionEvent, SessionView};
-use crate::setup::{self, Act, Setup};
+use crate::setup::{self, Act, Delete, Setup};
 use crate::theme::{Theme, metrics, ty};
 use crate::tile_views::{TileEvent, TileView};
 use crate::tiling::{Axis, Bar, BarMode, Dir, Focus, Node, Rect, Side, Tab, TileId};
 use crate::views::agents::{Listing, Outcome as AgentOutcome};
 use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
+use crate::views::line::{Line, LineEvent};
 use crate::views::{Icon, ViewCtx, dim, icon, segmented, separator, small, text_field, ui};
 use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::prelude::*;
@@ -176,6 +177,9 @@ struct Held {
 struct Overlay {
     model: Palette,
     focus: FocusHandle,
+    /// The query field, which edits the text the model filters by.
+    line: Entity<Line>,
+    _line_sub: Subscription,
     target: Option<SessionKey>,
     generation: u64,
 }
@@ -239,6 +243,9 @@ pub struct Shell {
     layouts: Layouts,
     /// The divider under the pointer's button, while it is dragged.
     drag: Option<Drag>,
+    /// The setup panel's text field when the screen has one that is not a secret.
+    setup_line: Option<Entity<Line>>,
+    _setup_line_sub: Option<Subscription>,
 }
 
 /// A split being resized: its place in the tile tree, its direction, and its bounds as the last frame drew them.
@@ -299,6 +306,8 @@ impl Shell {
             offers: VecDeque::new(),
             layouts,
             drag: None,
+            setup_line: None,
+            _setup_line_sub: None,
         }
     }
 
@@ -360,6 +369,8 @@ impl Shell {
             offers: VecDeque::new(),
             layouts: Layouts::empty(),
             drag: None,
+            setup_line: None,
+            _setup_line_sub: None,
         };
         s.after_change(window, cx);
         s
@@ -695,14 +706,15 @@ impl Shell {
     /// The keyboard goes where the focus is: the palette's field, the focused tile's view (the jobs view), or the
     /// shell's own keys when no session has them.
     fn focus_now(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // A field inside a handle holds the keys the handle's view takes: the focus stays there.
         if let Some(p) = &self.palette {
-            if !p.focus.is_focused(window) {
-                window.focus(&p.focus, cx);
+            if !p.focus.contains_focused(window, cx) {
+                window.focus(&p.line.read(cx).focus_handle(cx), cx);
             }
             return;
         }
         if self.setup.open() {
-            if !self.setup_focus.is_focused(window) {
+            if !self.setup_focus.contains_focused(window, cx) {
                 window.focus(&self.setup_focus, cx);
             }
             return;
@@ -715,7 +727,7 @@ impl Shell {
         let jobs = focused.filter(|k| matches!(k, ViewKind::Jobs { .. } | ViewKind::Agents));
         if let Some(h) = jobs.and_then(|k| self.views.iter().find(|h| h.kind == k)) {
             let handle = h.view.read(cx).focus.clone();
-            if !handle.is_focused(window) {
+            if !handle.contains_focused(window, cx) {
                 window.focus(&handle, cx);
             }
             return;
@@ -829,13 +841,58 @@ impl Shell {
         for h in &self.views {
             h.view.update(cx, |v, cx| v.set_theme(t.clone(), cx));
         }
+        let lines = self.palette.iter().map(|p| p.line.clone()).chain(self.setup_line.clone());
+        for line in lines {
+            line.update(cx, |l, cx| l.set_theme(t.clone(), cx));
+        }
         self.theme = t;
         self.after_change(window, cx);
+    }
+
+    /// The setup panel's text field follows its screen: made when a screen has a plain field, dropped when it has
+    /// none, and told the text when the flow changes it (a field emptied after a paste).
+    fn sync_setup_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match (self.setup.plain_field(), self.setup_line.clone()) {
+            (Some((placeholder, text)), None) => {
+                let t = self.theme.clone();
+                let line = cx.new(|cx| Line::new(&t, &placeholder, &text, window, cx));
+                self._setup_line_sub = Some(cx.subscribe_in(&line, window, |this, _, ev: &LineEvent, window, cx| {
+                    match ev {
+                        LineEvent::Changed(text) => this.setup.set_text(text),
+                        LineEvent::Enter => {
+                            let acts = this.setup.choose(None);
+                            this.run_setup(acts, window, cx);
+                        }
+                    }
+                    cx.notify();
+                }));
+                line.update(cx, |l, cx| l.focus(window, cx));
+                self.setup_line = Some(line);
+            }
+            (Some((_, text)), Some(line)) => {
+                if line.read(cx).text(cx) != text {
+                    line.update(cx, |l, cx| l.set_text(&text, window, cx));
+                }
+            }
+            (None, Some(_)) => {
+                self.setup_line = None;
+                self._setup_line_sub = None;
+                if self.setup.open() {
+                    window.focus(&self.setup_focus, cx);
+                }
+            }
+            (None, None) => {}
+        }
     }
 
     /// Carries out what the setup driver asked: a call on the session's bridge, lines in its transcript, the
     /// browser, the composer's bullets, the agent's refreshes. Then the panel and the focus follow the driver.
     fn run_setup(&mut self, acts: Vec<Act>, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_setup_acts(acts, window, cx);
+        self.sync_setup_line(window, cx);
+    }
+
+    fn run_setup_acts(&mut self, acts: Vec<Act>, window: &mut Window, cx: &mut Context<Self>) {
         for act in acts {
             let view = self.setup_view();
             match act {
@@ -1030,8 +1087,25 @@ impl Shell {
 
     /// Typed text and Backspace go to the panel's field; the panel keeps the keys while it is open.
     fn setup_typed(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A screen with a live field edits its own text.
+        if self.setup_line.is_some() {
+            return;
+        }
         let ks = &ev.keystroke;
-        let acts = if ks.key == "backspace" {
+        let m = &ks.modifiers;
+        let paste = (ks.key == "v" && (m.platform || m.control)) || (ks.key == "insert" && m.shift);
+        let acts = if !self.setup.has_field() && (paste || ks.key == "backspace" || m.control) {
+            return;
+        } else if paste {
+            // A secret is one line: what a paste brings of line breaks and control characters is dropped.
+            let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+            let text: String = text.chars().filter(|c| !c.is_control()).collect();
+            self.setup.type_text(Some(&text))
+        } else if ks.key == "backspace" && (m.platform || m.control) || ks.key == "u" && m.control {
+            self.setup.delete(Delete::Line)
+        } else if ks.key == "backspace" && m.alt || ks.key == "w" && m.control {
+            self.setup.delete(Delete::Word)
+        } else if ks.key == "backspace" {
             self.setup.type_text(None)
         } else if let Some(text) = typed(ks) {
             self.setup.type_text(Some(text))
@@ -1162,6 +1236,27 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn setup_loaded(&self) -> bool {
         self.setup.panel().is_some_and(|p| !matches!(p, crate::views::setup::Panel::Loading(_)))
+    }
+
+    /// The setup panel's live text field exists, and what it holds (the tests).
+    #[cfg(test)]
+    pub(crate) fn setup_line_text(&self, cx: &App) -> Option<String> {
+        self.setup_line.as_ref().map(|l| l.read(cx).text(cx))
+    }
+
+    /// The labels of the rows the setup panel lists (the tests).
+    #[cfg(test)]
+    pub(crate) fn setup_rows(&self) -> Vec<String> {
+        match self.setup.panel() {
+            Some(crate::views::setup::Panel::List(l)) => l.rows.into_iter().map(|r| r.label).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The text the setup flow has for its field (the tests).
+    #[cfg(test)]
+    pub(crate) fn setup_plain_text(&self) -> Option<String> {
+        self.setup.plain_field().map(|(_, t)| t)
     }
 
     /// How many tabs the window has (the tests).
@@ -1839,7 +1934,32 @@ impl Shell {
         self.palette_generation += 1;
         let generation = self.palette_generation;
         let focus = cx.focus_handle();
-        self.palette = Some(Overlay { model: Palette::new(mode, items, palette::MAC), focus, target, generation });
+        let model = Palette::new(mode, items, palette::MAC);
+        let placeholder = crate::views::palette::placeholder(&model);
+        let t = self.theme.clone();
+        let line = cx.new(|cx| Line::new(&t, &placeholder, "", window, cx).bare());
+        let _line_sub = cx.subscribe_in(&line, window, move |this, _, ev: &LineEvent, window, cx| {
+            match ev {
+                LineEvent::Changed(text) => {
+                    if let Some(p) = this.palette.as_mut().filter(|p| p.generation == generation) {
+                        p.model.set_query(text);
+                    }
+                }
+                LineEvent::Enter => {
+                    let outcome = this
+                        .palette
+                        .as_mut()
+                        .filter(|p| p.generation == generation)
+                        .and_then(|p| p.model.on_action("palette", "choose"));
+                    if let Some(outcome) = outcome {
+                        this.run_outcome(outcome, window, cx);
+                    }
+                }
+            }
+            cx.notify();
+        });
+        line.update(cx, |l, cx| l.focus(window, cx));
+        self.palette = Some(Overlay { model, focus, line, _line_sub, target, generation });
         self.after_change(window, cx);
         generation
     }
@@ -1882,24 +2002,17 @@ impl Shell {
         let outcome = self.palette.as_mut().and_then(|p| p.model.on_action(run.ctx, run.name));
         match outcome {
             Some(outcome) => self.run_outcome(outcome, window, cx),
-            None => cx.notify(),
+            None => {
+                // Esc drops a typed layout name first: the field follows the model.
+                if let Some(p) = &self.palette {
+                    let (line, query) = (p.line.clone(), p.model.query.clone());
+                    if line.read(cx).text(cx) != query {
+                        line.update(cx, |l, cx| l.set_text(&query, window, cx));
+                    }
+                }
+                cx.notify()
+            }
         }
-    }
-
-    /// The palette's typed text and Backspace, which go to its query.
-    fn palette_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.palette.as_mut() else { return };
-        let ks = &ev.keystroke;
-        if ks.key == "backspace" {
-            p.model.backspace();
-        } else if let Some(text) = typed(ks) {
-            p.model.type_text(text);
-        } else {
-            return;
-        }
-        cx.stop_propagation();
-        self.refresh(window, cx);
-        cx.notify();
     }
 
     /// What choosing a palette row asks: the palette closes, then the shell carries it out.
@@ -2417,7 +2530,7 @@ impl Shell {
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
         let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
-        let list = crate::views::palette::view(&c, &p.model);
+        let list = crate::views::palette::view(&c, &p.model, Some(&p.line));
         Some(
             div()
                 .key_context("palette")
@@ -2430,7 +2543,6 @@ impl Shell {
                 .pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
                 .bg(self.theme.scrim)
                 .on_action(cx.listener(|this, run: &Run, window, cx| this.palette_action(run, window, cx)))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.palette_key(ev, window, cx)))
                 .child(list)
                 .into_any_element(),
         )
@@ -2448,7 +2560,7 @@ impl Shell {
                 cx.notify();
             });
         });
-        let view = crate::views::setup::view(&c, &panel, Some(&click));
+        let view = crate::views::setup::view(&c, &panel, Some(&click), self.setup_line.as_ref());
         Some(
             div()
                 .key_context("select")
@@ -2545,11 +2657,13 @@ fn pick_on_host(cands: &[(SessionKey, bool)], focused: Option<SessionKey>, host:
         .ok_or_else(|| format!("The session on {host} is busy: Esc to abort first."))
 }
 
-/// The text a key types, when it types one: no Ctrl, Alt or Cmd, and no control character.
+/// The text a key types, when it types one: no Ctrl or Cmd, and no control character. Option types characters on
+/// macOS (`@`, `é`), and the key's `key_char` is then what it typed.
 fn typed(ks: &gpui::Keystroke) -> Option<&str> {
+    let option_types = cfg!(target_os = "macos");
     ks.key_char
         .as_deref()
-        .filter(|_| !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform)
+        .filter(|_| !ks.modifiers.control && !ks.modifiers.platform && (option_types || !ks.modifiers.alt))
         .filter(|c| !c.chars().any(char::is_control))
 }
 

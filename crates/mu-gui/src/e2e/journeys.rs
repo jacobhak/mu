@@ -147,6 +147,32 @@ fn new_tabs_splits_and_closed_tiles_start_no_agent(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_setup_panels_text_field_edits_like_a_native_one_and_the_flow_reads_its_text(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    send(&mut app, "/login");
+    app.wait_for("the sign-in list", |app| app.shell.read_with(&app.vcx, |s, _| s.setup_loaded()));
+    let rows = app.shell.read_with(&app.vcx, |s, _| s.setup_rows());
+    let custom = rows.iter().position(|r| r.contains("custom endpoint")).unwrap_or_else(|| panic!("{rows:?}"));
+    app.press(&"down ".repeat(custom));
+    app.press("enter");
+    // the endpoint's form: a row asks for its text in a field of its own
+    app.wait_for("the form", |app| app.bounds("setup-row-0").is_some());
+    app.press("enter");
+    app.wait_for("a text field", |app| app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx).is_some()));
+    app.type_text("some words");
+    app.press("alt-backspace");
+    assert_eq!(app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx)), Some("some ".into()));
+    assert_eq!(
+        app.shell.read_with(&app.vcx, |s, _| s.setup_plain_text()),
+        Some("some ".into()),
+        "the flow's text follows the field"
+    );
+    app.press("escape");
+    assert_eq!(app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx)), None, "Esc leaves the field");
+}
+
+#[gpui::test]
 fn a_click_on_a_row_of_the_setup_panel_chooses_it(cx: &mut TestAppContext) {
     let _env = env();
     let mut app = App::launch(cx);

@@ -2,12 +2,13 @@
 //! the host the flow acts on. The driver (`setup.rs`) turns a flow's state into a `Panel`; this module draws it with
 //! the helpers the sketch's setup views use. The modules are one area of 7c each: they hold the screens' fixed
 //! content (the scenes pick it) and the mapping from a flow's data to the panel's rows, fields and notes.
+use super::line::Line;
 use super::{
     Icon, ViewCtx, button, form_group, form_row, icon, meta, popup_button, separator, shortcut, small, text, ui,
 };
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Hsla, Window, div, px};
+use gpui::{AnyElement, App, Div, Entity, Hsla, Window, div, px};
 use std::rc::Rc;
 
 pub mod custom;
@@ -249,7 +250,7 @@ pub fn body() -> Div {
 }
 
 /// Draws one screen of the panel; `click` is what a press on a row or a button does (none: they are not controls).
-pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>) -> AnyElement {
+pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<Line>>) -> AnyElement {
     let t = c.t;
     match p {
         Panel::Loading(common) => {
@@ -273,9 +274,11 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>) -> AnyElement {
             panel(c, &l.common, b)
         }
         Panel::Field(f) => {
-            let b = head_of(t, &f.common)
-                .child(field(t, &f.label, &f.value, &f.placeholder, true, f.masked))
-                .child(buttons(t, &f.buttons.leading, f.buttons.primary, click));
+            let shown = match line {
+                Some(line) if !f.masked => live_field(t, &f.label, line),
+                _ => field(t, &f.label, &f.value, &f.placeholder, true, f.masked),
+            };
+            let b = head_of(t, &f.common).child(shown).child(buttons(t, &f.buttons.leading, f.buttons.primary, click));
             panel(c, &f.common, b)
         }
         Panel::Link(l) => {
@@ -287,7 +290,10 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>) -> AnyElement {
                     t,
                     "If the browser can't reach this machine, paste the final redirect URL here and press Enter (Esc cancels).",
                 ))
-                .child(field(t, "Redirect URL", &l.paste, "Paste the redirect URL", true, false))
+                .child(match line {
+                    Some(line) => live_field(t, "Redirect URL", line),
+                    None => field(t, "Redirect URL", &l.paste, "Paste the redirect URL", true, false),
+                })
                 .child(buttons(t, &["Cancel"], Some("Continue"), click));
             panel(c, &l.common, b)
         }
@@ -463,6 +469,11 @@ pub fn field(t: &Theme, label: &str, value: &str, placeholder: &str, focused: bo
         focused,
         masked,
     ))
+}
+
+/// A labelled field whose text the live `line` edits (a scene, or a secret, which the panel keeps itself, draws it).
+fn live_field(t: &Theme, label: &str, line: &Entity<Line>) -> Div {
+    div().flex().flex_col().gap(px(metrics::GRID)).child(small(t).child(label.to_string())).child(line.clone())
 }
 
 /// A form row's trailing value: text in `secondary`, then the chevron of a row that opens something.

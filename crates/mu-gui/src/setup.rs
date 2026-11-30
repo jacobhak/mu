@@ -172,6 +172,13 @@ enum Pick {
     },
 }
 
+/// What deletes from the secret field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delete {
+    Word,
+    Line,
+}
+
 /// What a typed line is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Input {
@@ -614,6 +621,47 @@ impl Setup {
             }
         }
         Vec::new()
+    }
+
+    /// A field takes typed text.
+    pub fn has_field(&self) -> bool {
+        self.typed.is_some()
+    }
+
+    /// Deletes a word or the whole line of the secret field on show.
+    pub fn delete(&mut self, what: Delete) -> Vec<Act> {
+        if let Some(t) = self.typed.as_mut() {
+            match what {
+                Delete::Line => t.value.clear(),
+                Delete::Word => {
+                    let kept = t.value.trim_end().len();
+                    let cut = t.value[..kept]
+                        .char_indices()
+                        .rev()
+                        .find(|(_, c)| c.is_whitespace())
+                        .map_or(0, |(i, c)| i + c.len_utf8());
+                    t.value.truncate(cut);
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// The field's text changed in the live field (a field that is not a secret): the flow's typed line is this.
+    pub fn set_text(&mut self, text: &str) {
+        if let Some(t) = self.typed.as_mut() {
+            t.value = Zeroizing::new(text.to_string());
+        }
+    }
+
+    /// The text field the panel shows for the live editor: its placeholder and what it holds. `None` for a secret,
+    /// which the panel keeps itself, zeroized, and for a screen with no field.
+    pub fn plain_field(&self) -> Option<(String, String)> {
+        match self.panel()? {
+            Panel::Field(f) if !f.masked => Some((f.placeholder, f.value)),
+            Panel::Link(l) => Some(("Paste the redirect URL".into(), l.paste)),
+            _ => None,
+        }
     }
 
     /// A click on the panel: a row is chosen; a button does what its key does (Return for the primary one, Esc for

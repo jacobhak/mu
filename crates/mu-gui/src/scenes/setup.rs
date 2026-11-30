@@ -125,7 +125,7 @@ fn panel(t: &Theme, p: Panel) -> AnyElement {
         .size_full()
         .relative()
         .child(body)
-        .child(floating::layer(t, crate::views::setup::view(&c, &p, None)))
+        .child(floating::layer(t, crate::views::setup::view(&c, &p, None, None)))
         .into_any_element()
 }
 
@@ -143,7 +143,7 @@ fn unscrimmed(t: &Theme, p: Panel) -> AnyElement {
                 .flex()
                 .justify_center()
                 .items_center()
-                .child(crate::views::setup::view(&c, &p, None)),
+                .child(crate::views::setup::view(&c, &p, None, None)),
         )
         .into_any_element()
 }

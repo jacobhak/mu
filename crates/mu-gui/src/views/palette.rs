@@ -1,22 +1,32 @@
 //! The palette: the agent palette, the full palette, and the palettes narrowed to one list (`/resume`, `/plans`,
 //! `/rewind`, `/copy`, `/open`, the view and layout pickers). Drawn as the sketch draws them
 //! (`sketch/gui/src/views/palette.rs`); the scrim and the placement are the shell's. The model is `crate::palette`.
+use super::line::Line;
 use super::{Icon, ViewCtx, icon, meta, prose, row, row_fg, row_state_icon, separator, shortcut, small, ui};
 use crate::palette::{Item, Kind, Mode, Palette, Row, Tag};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Hsla, div, px};
+use gpui::{AnyElement, Div, Entity, Hsla, div, px};
 
 use metrics::PALETTE_W;
 
-/// The palette as its mode draws it.
-pub fn view(c: &ViewCtx, p: &Palette) -> AnyElement {
+/// What the query field says while it is empty.
+pub fn placeholder(p: &Palette) -> String {
+    match p.mode {
+        Mode::Agent => "Find agent…".into(),
+        Mode::Full => String::new(),
+        Mode::Narrow(kind) => narrowed_head(p, kind).0,
+    }
+}
+
+/// The palette as its mode draws it; `line` is the live query field (a scene draws the query as text).
+pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>) -> AnyElement {
     let t = c.t;
     match p.mode {
         Mode::Agent => {
             let rows = p.rows().iter().enumerate().map(|(i, r)| agent_row(t, p, r, i == p.selected)).collect();
             shell(t)
-                .child(query_row(t, &p.query, "Find agent…"))
+                .child(query_row(t, &p.query, "Find agent…", line))
                 .child(separator(t))
                 .child(list(rows))
                 .into_any_element()
@@ -30,14 +40,14 @@ pub fn view(c: &ViewCtx, p: &Palette) -> AnyElement {
                 rows.push(full_row(t, p, r, i == p.selected));
             }
             shell(t)
-                .child(query_row(t, &p.query, ""))
+                .child(query_row(t, &p.query, "", line))
                 .child(separator(t))
                 .child(list(rows))
                 .child(separator(t))
                 .child(footer(t))
                 .into_any_element()
         }
-        Mode::Narrow(kind) => narrowed(t, p, kind),
+        Mode::Narrow(kind) => narrowed(t, p, kind, line),
     }
 }
 
@@ -62,6 +72,7 @@ pub fn picker(
     rows: &[PickerRow],
     selected: usize,
     hints: &[(&'static str, &'static str)],
+    line: Option<&Entity<Line>>,
 ) -> AnyElement {
     let mut list_rows = Vec::new();
     for (i, r) in rows.iter().enumerate() {
@@ -100,7 +111,7 @@ pub fn picker(
     }
     let empty = list_rows.is_empty();
     shell(t)
-        .child(query_row(t, query, placeholder))
+        .child(query_row(t, query, placeholder, line))
         .child(separator(t))
         .when(!empty, |d| d.child(list(list_rows)).child(separator(t)))
         .child(foot)
@@ -119,7 +130,7 @@ pub fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
 
 // ---------------------------------------------------------------- narrowed palettes
 
-fn narrowed(t: &Theme, p: &Palette, kind: Kind) -> AnyElement {
+fn narrowed(t: &Theme, p: &Palette, kind: Kind, line: Option<&Entity<Line>>) -> AnyElement {
     let rows: Vec<PickerRow> = p
         .rows()
         .into_iter()
@@ -131,8 +142,14 @@ fn narrowed(t: &Theme, p: &Palette, kind: Kind) -> AnyElement {
             key: String::new(),
         })
         .collect();
+    let (placeholder, hints) = narrowed_head(p, kind);
+    picker(t, &p.query, &placeholder, &rows, p.selected, hints, line)
+}
+
+/// A narrowed palette's placeholder and its footer's key hints.
+fn narrowed_head(p: &Palette, kind: Kind) -> (String, &'static [(&'static str, &'static str)]) {
     let total = p.items.len();
-    let (placeholder, hints): (String, &[(&'static str, &'static str)]) = match kind {
+    match kind {
         Kind::Resume => ("Resume session".into(), &[("Up Down", "Move"), ("RET", "Resume"), ("Esc", "Close")]),
         Kind::Plans => ("Parked plans".into(), &[("Up Down", "Move"), ("RET", "Open"), ("Esc", "Close")]),
         Kind::Rewind => (
@@ -143,8 +160,7 @@ fn narrowed(t: &Theme, p: &Palette, kind: Kind) -> AnyElement {
         Kind::Views => ("Open a view in the tile".into(), &[("RET", "Open"), ("Esc", "Close")]),
         Kind::SwitchLayout => ("Switch to a layout".into(), &[("RET", "Switch"), ("Esc", "Close")]),
         Kind::SaveLayout => ("Name the layout".into(), &[("RET", "Save"), ("Esc", "Cancel")]),
-    };
-    picker(t, &p.query, &placeholder, &rows, p.selected, hints)
+    }
 }
 
 /// The icon a narrowed row shows: the view it opens, what a copied text is, a file.
@@ -224,11 +240,16 @@ fn list(rows: Vec<AnyElement>) -> Div {
     div().flex().flex_col().p(px(metrics::GRID)).children(rows)
 }
 
-fn query_row(t: &Theme, query: &str, placeholder: &str) -> Div {
-    let field = if query.is_empty() {
-        div().flex().items_center().child(caret(t)).child(ui(t).text_color(t.secondary).child(placeholder.to_string()))
-    } else {
-        div().flex().items_center().child(prose(t).child(query.to_string())).child(caret(t))
+fn query_row(t: &Theme, query: &str, placeholder: &str, line: Option<&Entity<Line>>) -> Div {
+    let field = match line {
+        Some(line) => div().flex_1().min_w_0().child(line.clone()).into_any_element(),
+        None if query.is_empty() => div()
+            .flex()
+            .items_center()
+            .child(caret(t))
+            .child(ui(t).text_color(t.secondary).child(placeholder.to_string()))
+            .into_any_element(),
+        None => div().flex().items_center().child(prose(t).child(query.to_string())).child(caret(t)).into_any_element(),
     };
     ui(t)
         .flex_none()
