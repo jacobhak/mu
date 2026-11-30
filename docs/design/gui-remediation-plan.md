@@ -2,6 +2,19 @@
 
 Status: proposed, 2026-11-30. Follows the audit of 2026-11-29 (the app run by hand on the Mac, plus code reading). It replaces nothing in `gui-implementation-plan.md`; it fixes what that plan built and adds what it left out. Precedence is unchanged: `gui-decisions.md` first.
 
+## Progress
+
+Status on `feat/gui-remediation` (`git log` is the record). Checked by `scripts/gui-checks.sh`-equivalent runs (clippy `-D warnings` for `-p mu-gui` with and without `--features shots`, `cargo test -p mu-gui` with the real `mu`); nothing has been seen on a screen, so the owner checks below are still the owner's.
+
+- **Phase 0, 1, 2:** done (leaks and traps, the end-to-end harness, drafts, `mu host --stdio`, slim observers).
+- **Phase 3:** done except two items. Done: the measure of what the app holds (`BENCHMARKS.md`), retention in `AgentView` (`Retention::Window`), `history_page` and the tail-only catch-up (wire 23), the app's window with paging, the shared prompt-history store. Open: the window is bounded by bytes (`WINDOW_CAP_BYTES`, with `BROWSING_FACTOR`) and not by viewport heights (`WINDOW_SCREENS` is used only to decide when to page), and the TUI's resume still asks for the whole conversation. `mu-bench check` was not run (Linux only, and the disk was short), so the TUI's numbers against `main` are missing.
+- **Phase 4:** done (virtual list, per-block caches, the frame loop that stops, one composer per frame; the budget test and `BENCHMARKS.md`).
+- **Phase 5:** done (nothing slow on the UI thread; the debug guard in `guard.rs`).
+- **Phase 6:** done (key contexts; mouse in the dock, the agent list, chips, `⋯`, setup and Settings rows, dividers; real text fields; selection by blocks, copy and the context menu; images, Quick Look; the agent list's `s` and `t` ask first).
+- **Phase 7:** done except ghost text. Stubs are features (model picker, jobs, web setup, `/open`, `/upload`, `/rename` `/fork` `/compact`, opening a block, take-over, Import and Trust in Settings, review diff, files outline, the plan under review, the memory tile's reload). Settings re-reads the config before a write and when reopened, applies the theme and keys live, shows notes beside their row, and opens a row's own item. Setup failures say what failed. One title rule. Open: **ghost text**. The host call and the composer's state exist, but the text engine (gpui-component's `Textarea`) draws nothing after the cursor and exposes no caret position, so drawing it needs an engine change or a different place for it; the owner decides which (wireframes: "dimmed after the cursor").
+- **Phase 8:** done. `shell.rs` (2,806 → ~1,400 lines) is `shell/{render,overlays,setup_panel,agents}.rs` plus the state and routing; `session.rs` (2,011 → ~1,285) is `session/{events,input,render}.rs` plus the existing `history`, `images`, `open` and `pointer`. Dropped results carry a comment or are handled, and a bridge or host connection whose app side is gone ends. Every connection runs on one I/O thread (`io.rs`), tested for sharing the thread; the thread count with 20 agents listed was not measured. `docs/desktop-app.md`, `docs/remote-contracts.md` (`review_diff`, `files_outline`) and `DESIGN.md` (Threads) are updated.
+- **Not done anywhere:** merging `origin/main` (about 23 files conflict: `contracts.rs`, `wire.rs`, `jobs.rs`, `tools/mod.rs`, `task.rs`, the mu-tui files, `src/run/attach.rs`), and `scripts/ci-checks.sh` and `scripts/gui-checks.sh` as scripts (the equivalent commands were run; `--shots` was last run in Phase 4).
+
 ## Why the app is unusable
 
 Seen on the screen (debug build, keys and clicks sent to the focused app):

@@ -1,6 +1,6 @@
 # Desktop app
 
-`mu-gui` is mu's desktop app: tabs of tiles, each tile a session with the transcript and composer, drawn natively. It is a separate program from `mu` and uses the same agents, config and profile home. It does not run a model itself: every session is a [`mu agent`](remote.md) the app starts or attaches to. The app has been built and tested headless (scenes, logic tests); parts of it have not yet been run on a screen, and the end of this page lists what is not built.
+`mu-gui` is mu's desktop app: tabs of tiles, each tile a session with the transcript and composer, drawn natively. It is a separate program from `mu` and uses the same agents, config and profile home. It does not run a model itself: every session is a [`mu agent`](remote.md) the app starts or attaches to. The app is checked by logic tests, scene renders and end-to-end tests that drive the real `mu` behind a headless window (`scripts/gui-checks.sh`). Those tests do not see pixels: how the app looks and feels on a screen is checked by hand, and the end of this page lists what is not built.
 
 ## Install
 
@@ -23,7 +23,24 @@ The app starts agents with the `mu` next to `mu-gui`, and with `mu` on `PATH` wh
 
 ## How it starts, attaches and quits agents
 
-On launch the app opens one window with one tab: the agent list in the left bar and one session tile. The tile's agent is new: the app runs `mu agent --detach` in its working directory (`$HOME` when launched from the Dock or a launcher, which start in `/`) and attaches to the id it prints. Before attaching it records the id in `<profile home>/gui/started.json` (`~/.mu/gui/started.json` for the default profile). While a tile attaches, its composer says "attaching to <host>…" and the transcript appears once the history is read; Esc gives up (the agent keeps running). Problems found in the config (key clashes, bad values) show as one alert at start.
+On launch the app opens one window with one tab: the agent list in the left bar and one **draft** tile. A new tab, a split and `new_tab` make drafts too. A draft has **no agent and no connection**: its composer and its chips (model, thinking, permission mode) show what an agent would start with, from the config's `default` model role and permission mode, and the chips change those for the draft. The agent starts with the first message: the app runs `mu agent --detach` in the app's working directory (`$HOME` when launched from the Dock or a launcher, which start in `/`) with the draft's settings, records the id in `<profile home>/gui/started.json` (`~/.mu/gui/started.json` for the default profile), attaches the tile to it, and shows the message at once. If the start fails the tile says why and offers to try again. While a tile attaches, its composer says "attaching to <host>…" and the transcript appears once the history is read; Esc gives up (the agent keeps running). Problems found in the config (key clashes, bad values) show as one alert at start.
+
+**The host process.** Setting up providers, reading Settings, the start-up offers and the review and files views need the agent's host, not an agent. For this machine the app starts `mu host --stdio` with the first tile and answers those calls from it, so they work in a draft, with no agent, and while a turn runs. For an agent on another machine they go through that agent's own connection, and a running turn on it keeps them busy ("busy — Esc to abort first"). The host process holds no session and exits with the app.
+
+**One I/O thread.** Every connection the app makes (a session, an observer, the host process) is a task on one I/O thread, so the thread count does not grow with the number of agents listed.
+
+**Memory.** A tile never holds a whole conversation. The limits are fixed (they are not settings, so they cannot be loosened by accident) and live in `crates/mu-front/src/limits.rs`:
+
+| Limit | Value | Meaning |
+|---|---|---|
+| `CATCHUP_BYTES` | 256 KB | what an attach is sent beyond the turn in progress and the previous turn; the rest is read from disk as the reader scrolls back |
+| `PAGE_BYTES` | 128 KB | one page of stored history read from the host (`history_page`) |
+| `WINDOW_CAP_BYTES` | 1 MB | the most raw block text a tile keeps as closed blocks; the oldest whole turns go first |
+| `BROWSING_FACTOR` | 4 | while the reader is back in history the window may hold this many times the cap, and returns to the cap at the end |
+| `OBSERVER_LINGER` | 60 s | how long an observer stays after its agent shows neither a running turn nor a waiting request |
+| `LIST_POLL` | 2 s | how often `mu agent list` is read |
+
+Observers are slim: they ask for no history and keep only the agent's state, never prose or tool output. The prompt history (`history.jsonl`) is read once for the whole app, off the UI thread, and every composer shares it. The frame loop runs only while text is being revealed (30 Hz) or a clock moves (1 Hz); a tile that is not on screen runs no timer.
 
 Agents are ordinary `mu agent` processes. They keep running when the app lets go of them, and any `mu --attach` can join them (see [Remote use](remote.md)). Closing a tile detaches the app from its agent; it does not stop it.
 
@@ -43,13 +60,21 @@ An agent that has [`[agent] idle_stop`](config.md) set ends itself after that lo
 
 A window holds tabs; a tab holds a tree of tiles. Split, close, move focus, swap, resize and zoom tiles, switch tabs, and toggle the left and right bars from the keyboard or the menus. Every key is in [keys.md](keys.md#window-the-desktop-apps-tabs-tiles-bars-and-palettes), under `window`, `palette` and the others the app reads; rebind them in `[keys.window]`. Defaults use `cmd` on macOS and `ctrl+shift` on Linux, plus a `ctrl+x` leader as in Emacs.
 
-- **Tiles** show a session or a view: the agent list, review, jobs, plan, files, a subagent's transcript, a tool's full output, a memory file, or an `$EDITOR` terminal. `open_view` picks a view for the focused tile; `pin_view` ties it to its session.
+- **Tiles** show a session or a view: the agent list, review (the changed files since the branch's base, each foldable to its diff), jobs, plan (the plan under review, else the last parked one), files (recent files and an outline of the directory), a subagent's transcript, a tool's full output, a memory file (reloaded when it changes on disk), or an `$EDITOR` terminal. `open_view` picks a view for the focused tile; `pin_view` ties it to its session. Dividers between tiles are dragged with the pointer.
+- **A session has one name everywhere** (tab, header, agent list, palette, notifications): its title, else the name of its working directory; a draft is "New session".
 - **Layouts**: `save_layout` and `switch_layout` store a tab's tiles by name in `<profile home>/gui/layouts.toml`.
-- **The palette**: `agent_palette` lists agents and sessions to attach to in the focused tile; `full_palette` adds actions, slash commands, layouts and views. Rows are chosen with the keyboard (palette rows are not clickable yet). The narrowed lists `/resume`, `/plans`, `/rewind`, `/copy` and `/open` run there.
+- **The palette**: `agent_palette` lists agents and sessions to attach to in the focused tile; `full_palette` adds actions, slash commands, layouts and views. Rows are chosen with the keyboard (palette rows are not clickable yet). `/open` lists the files the agent touched or mentioned; a file opens in `$EDITOR` (as a private copy, so the original is not touched) or, if it is not text, in the system's app. The narrowed lists `/resume`, `/plans`, `/rewind`, `/copy` and `/open` run there.
 - **A request on an agent you are not looking at** shows `⚑` on its tab. `next_request` jumps to the oldest waiting one; one with no tile opens in a floating panel.
 - **Menus**: every item does something; an item that has a key shows it. An action nothing handles is not in a menu, the palette or the `/` menu (a test holds each to a handler).
 
-The composer is the same editor as the terminal's (the `editor` and `chat` keys in [keys.md](keys.md)). A program that needs a terminal (`$EDITOR`) runs in a terminal tile; a GUI `$VISUAL` is launched and waited for.
+The composer is the same editor as the terminal's (the `editor` and `chat` keys in [keys.md](keys.md)); its text field is the app's own text engine, so the mouse, selection and the system's input methods work. A program that needs a terminal (`$EDITOR`) runs in a terminal tile; a GUI `$VISUAL` is launched and waited for.
+
+### In a transcript
+
+- **Selecting and copying.** Dragging in the transcript selects whole blocks (tinted), and the platform's copy key (Cmd+C) copies their text. Whole blocks, not characters, so that what is copied does not depend on which part of a block is loaded. With nothing selected, Cmd+C is the composer's. There is no copy button.
+- **The context menu** (right click on a block): Copy (the selection), Copy Block, Quote in Reply (the block goes into the composer as a quote) and Open Block in Tile (a command's whole output, a file, a diff beside the session). With the transcript cursor on (the `reply` keys), `y` copies, Enter quotes and `o` opens a block in a tile.
+- **Images.** Cmd+V (Ctrl+V) with a picture on the clipboard attaches it, a file dropped on a tile attaches it, and `/image PATH` or `/upload` (the OS file chooser when bare) attach files. An attached picture is a `[Image #N]` chip in the composer and a thumbnail in the transcript; clicking a thumbnail opens it large (Esc closes). For an agent on another machine `/upload` and a dropped file are written to the session's `local://uploads/` through the host, and the `local://` name goes into the composer. Pictures are fetched when they are first drawn.
+- **Stopping** a turn: Esc. The tile's `⋯` menu has Rename…, Fork, Detach and Stop Agent… (a draft has only Detach); `/rename`, `/fork` and `/compact` work from the composer too, and a fork switches the tile to the copy. The chips in the composer's bar open the model, thinking and mode pickers; on a draft they set what the agent will start with.
 
 ## Agent list, observers and remote agents
 
@@ -83,7 +108,7 @@ Platforms: on macOS the host is the subtitle and the system asks permission the 
 
 ## Setting up providers, tools and the theme
 
-These run in a panel over the session and use the same host calls as the terminal, so they work against a remote agent too: they change the agent's host, not yours. Slash commands open them (busy sessions refuse, as in the terminal):
+These run in a panel over the session and use the same host calls as the terminal, so they work against a remote agent too: they change the agent's host, not yours. Slash commands open them. On this machine they run through the host process, so a turn does not keep them busy; on another machine's agent a running turn does ("busy — Esc to abort first"). A step that fails says what failed (the gateway's sign-ins that cannot be read, a session that closed meanwhile). An agent's web search call that needs setup opens `/web` and is answered when it closes.
 
 - `/login`: ChatGPT sign-in, API keys, custom endpoints, and the gateway plugin's sign-ins (steps drawn natively; against a remote agent the OAuth redirect is pasted into the panel). `/logout` signs out.
 - `/mcp`: the servers with their state, "Add a server…", "Import from other tools…", and per server Enable, Log in, Test, Reconnect, Disable, Remove.
@@ -102,7 +127,9 @@ Cmd+, (Ctrl+Shift+, on Linux) or the App menu's Settings opens a second window; 
 - Appearance, Transcript, Notifications and Status edit the client's `config.toml` (`[theme]`, `[display]`, `[notify]`, `[status]`): a switch toggles on a click; a number becomes a field (Enter writes, Esc cancels, a refused value stays with the reason).
 - Keys is a searchable table of every action. Enter or a click records a chord for the highlighted row (Esc cancels); Reset to Default drops your entry. Writes go to `[keys.<context>]`, and key clashes are listed under the table.
 
-Every write edits `config.toml` in place and atomically, one key group at a time, keeping comments and keys the app does not know; under a [profile](usage.md#profile-home) it writes the profile's file. **Changes apply at the app's next start**: the window does not rebind keys or re-theme live. (`/theme` in a session does re-theme at once.) The app has four bundled palettes; `[theme] source` names outside them (your own `~/.mu/themes`, `terminal`, `omarchy`) fall back to the first, in the app only.
+Every write edits `config.toml` in place and atomically, one key (or key group) at a time, keeping comments and keys the app does not know; it reads the file first, so another edit made meanwhile is kept, and a notification switch writes its own `[notify]` key (the first one writes all five, from what `[bell]` implies). Under a [profile](usage.md#profile-home) it writes the profile's file. **The theme and the keys apply at once**: the main window re-themes and rebinds its keys when a write succeeds, as `/theme` does. Other settings (the transcript's cut-offs, notifications, status levels) are read when the app starts or a new session begins. Reopening the window re-reads the config and each host's data. A note appears under the row that caused it. The app has four bundled palettes; `[theme] source` names outside them (your own `~/.mu/themes`, `terminal`, `omarchy`) fall back to the first, in the app only.
+
+A row for one item (an API key, a custom endpoint, a role, an MCP server, a memory file) opens that item in the flow, not the flow's first screen. Import from other tools and Trust this project's servers are rows of their own. With no idle session on the host the window says so.
 
 ## Remote use
 
@@ -111,12 +138,14 @@ The app reaches a remote agent as any attach client does: through a row from a `
 ## Not built yet
 
 - Release downloads of the app; a signed or notarised bundle; an icon.
-- Slash commands the app does not run (`/compact`, `/fork`, `/rename`, `/switch`, `/open`, `/jobs`, `/image`, `/upload` and the other built-ins outside the list above) are not offered and say "not available in the desktop app" when typed. Skills and user commands are expanded by the host and run. The model picker, the jobs panel from the composer, opening a block in a tile, pasting an image, ghost text and the web search setup when an agent asks for it mid-turn do nothing yet; so do the `⋯` menu, the chips, the stop control and the Linux menu button, which are not drawn until they work.
-- Settings rows that open a flow (ChatGPT, API keys, Log out, roles, sets, web backend, MCP, memory) start that flow's first screen on a session of the selected host, not on the row's own item; with no idle session on that host the window says so. Import from omp and project trust are not offered. Gateway sign-ins are not listed there.
-- Menu items for About, Upload Files, Find, Compact, Fork, Rewind, Rename and Stop Agent are not in the menus until they are built.
-- Review's branch diff and the files view's outline have no data source and show their empty states. The plan view shows only the last parked plan.
+- **Ghost text** (the prediction after the cursor): the host call and the composer's state exist, but the app's text engine draws nothing after the cursor, so the owner has to decide how it looks.
+- Slash commands the app does not run (`/switch`, `/jobs` as a command, and the other built-ins outside the lists above) are not offered and say "not available in the desktop app" when typed. Skills and user commands are expanded by the host and run.
+- Selection inside a block (characters or words): the transcript selects whole blocks.
+- Palette rows are not clickable. The Linux menu button is not drawn until its menu is built.
+- Menu items for About and Find are not in the menus until they are built.
 - Agent list: no Recent group, no subagent rows, no branch column, no finished state.
 - A state passphrase is asked in the dock, not a panel; the take-over question is a request dialog rather than the dock.
 - Notifications: no action buttons, no job names, nothing for `locked`, no unread mark.
-- Settings changes do not apply live.
-- Parts have been checked by tests only and not run on a screen: the Settings window, notification delivery, the quit alert and the quit path, window close on both platforms, and terminal tiles.
+- Gateway sign-ins are not listed in Settings' Accounts pane.
+- The window of a transcript is bounded by bytes (above); it does not yet follow the viewport's height, and the terminal's resume still asks for the whole conversation.
+- Parts have been checked by tests only and not run on a screen: the Settings window, notification delivery, the quit alert and the quit path, window close on both platforms, terminal tiles, selection and the context menu, pictures and Quick Look.
