@@ -65,7 +65,9 @@ pub fn start(cx: &mut App) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> 
     };
     let settings_shell = shell.clone();
     on_window_actions(cx, request_quit, move |cx: &mut App| {
-        let hosts = settings_shell.read(cx).session_hosts(cx);
+        let hosts = handle
+            .update(cx, |_, window, cx| settings_shell.update(cx, |s, cx| s.settings_hosts(window, cx)))
+            .unwrap_or_default();
         let (shell, main) = (settings_shell.clone(), handle);
         let launch: settings::model::Launch = Rc::new(move |host, start, cx| {
             main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.setup_on_host(host, start, window, cx)))

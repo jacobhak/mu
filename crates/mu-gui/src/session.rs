@@ -234,7 +234,6 @@ impl SessionView {
     }
 
     /// The tile has no agent yet.
-    #[cfg(test)]
     pub fn is_draft(&self) -> bool {
         self.draft.is_some()
     }
@@ -941,7 +940,11 @@ impl SessionView {
         let name = words.next().unwrap_or("");
         let arg = words.next().unwrap_or("").trim();
         match (name, arg.is_empty()) {
-            ("login" | "logout" | "web" | "mcp" | "model", _) if self.agent.running => {
+            // A flow on another machine's agent runs through the session, which a turn keeps busy; one on this
+            // machine runs through the host process, which no turn touches.
+            ("login" | "logout" | "web" | "mcp" | "model", _)
+                if self.agent.running && self.host_name != mu_common::host::name() =>
+            {
                 self.notice("busy — Esc to abort first")
             }
             // A subcommand that needs a server, typed without one, picks it from the list.

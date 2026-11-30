@@ -150,3 +150,16 @@ fn an_agent_that_does_not_start_gives_the_message_back_and_says_why(cx: &mut Tes
     });
     assert!(env.agents().is_empty());
 }
+
+#[gpui::test]
+fn a_setup_flow_opens_in_a_draft_through_the_host_process_and_leaves_no_agent(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    send(&mut app, "/login");
+    app.wait_for("the sign-in panel", |app| app.shell.read_with(&app.vcx, |s, _| s.setup_open()));
+    // the panel's screens are the host process's answers: its first screen shows once they come back
+    app.wait_for("the host to answer", |app| app.shell.read_with(&app.vcx, |s, _| s.setup_loaded()));
+    app.press("escape");
+    assert!(!app.shell.read_with(&app.vcx, |s, _| s.setup_open()), "Esc closes the panel");
+    assert!(env.agents().is_empty(), "a flow on a draft starts no agent");
+}

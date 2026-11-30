@@ -764,6 +764,10 @@ impl Shell {
         }) else {
             return;
         };
+        if host == mu_common::host::name() {
+            // Its calls go to the host process, which a flow on this machine needs started.
+            self.local_host(window, cx);
+        }
         self.setup_key = Some(key);
         self.setup.theme_is(self.theme.name);
         self.setup.mode_is(mode);
@@ -820,14 +824,15 @@ impl Shell {
                     }
                 }
                 Act::RefreshModel => {
-                    if let Some(v) = view {
+                    // A draft has no agent whose model could change.
+                    if let Some(v) = view.filter(|v| !v.read(cx).is_draft()) {
                         v.update(cx, |s, _| {
                             s.command(Command::RefreshModel);
                         });
                     }
                 }
                 Act::RefreshTools => {
-                    if let Some(v) = view {
+                    if let Some(v) = view.filter(|v| !v.read(cx).is_draft()) {
                         v.update(cx, |s, _| {
                             s.command(Command::RefreshTools);
                         });
@@ -945,7 +950,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let host = self.setup_view().and_then(|v| v.read(cx).host());
+        let host = self.setup_host(cx);
         let Some(host) = host else {
             let acts = self.setup.reply(tag, Err("not connected to the agent yet".into()));
             return self.run_setup(acts, window, cx);
@@ -1099,6 +1104,18 @@ impl Shell {
     /// The session sources `[sessions] sources` names: each poll reads their rows. Call it before `start_polling`.
     pub fn set_sources(&mut self, sources: Vec<Vec<String>>) {
         self.sources = sources;
+    }
+
+    /// The setup panel is open (the tests).
+    #[cfg(test)]
+    pub(crate) fn setup_open(&self) -> bool {
+        self.setup.open()
+    }
+
+    /// The setup panel shows its first screen, not the wait for the host's answer (the tests).
+    #[cfg(test)]
+    pub(crate) fn setup_loaded(&self) -> bool {
+        self.setup.panel().is_some_and(|p| !matches!(p, crate::views::setup::Panel::Loading(_)))
     }
 
     /// How many tabs the window has (the tests).
@@ -1513,10 +1530,15 @@ impl Shell {
         true
     }
 
-    /// The hosts the open sessions are on, once each, with a session's working directory: the Settings window's
-    /// host picker and the host data it reads.
-    pub fn session_hosts(&self, cx: &App) -> Vec<(String, crate::bridge::HostProxy, std::path::PathBuf)> {
-        let mut out: Vec<(String, crate::bridge::HostProxy, std::path::PathBuf)> = Vec::new();
+    /// The hosts the Settings window lists: this machine first, through its host process (started now if it was not),
+    /// then the other hosts the open sessions are on, once each, through their agents.
+    pub fn settings_hosts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, HostProxy, std::path::PathBuf)> {
+        let local = mu_common::host::name();
+        let mut out = vec![(local.clone(), self.local_host(window, cx), launch::start_dir())];
         for view in self.sessions.values() {
             let s = view.read(cx);
             let Some(host) = s.host() else { continue };
@@ -1527,8 +1549,9 @@ impl Shell {
         out
     }
 
-    /// Starts a setup flow on a session of `host` (the Settings window's rows): the focused one when it is on the
-    /// host, else the first. A session that runs a turn refuses, as its own `/login` does.
+    /// Starts a setup flow on `host` (the Settings window's rows), in the focused session when it is on that host,
+    /// else the first one there. On this machine it runs through the host process, so it does not wait for a turn; on
+    /// another machine it runs through an idle session's agent, and a session that runs a turn refuses.
     pub fn setup_on_host(
         &mut self,
         host: &str,
@@ -1543,10 +1566,30 @@ impl Shell {
             .filter(|(_, v)| v.read(cx).host_name() == host)
             .map(|(k, v)| (*k, v.read(cx).agent().running))
             .collect();
-        let key = pick_on_host(&cands, focused, host)?;
+        let key = if host == mu_common::host::name() {
+            focused
+                .filter(|k| cands.iter().any(|(c, _)| c == k))
+                .or_else(|| cands.first().map(|(k, _)| *k))
+                .ok_or_else(|| format!("Open a session on {host} first."))?
+        } else {
+            pick_on_host(&cands, focused, host)?
+        };
         self.focus_session(key, window, cx);
         self.start_setup(key, start, window, cx);
         Ok(())
+    }
+
+    /// The host the setup flow's calls go to: this machine's host process when the flow's session is on this machine,
+    /// else the session's own host (its agent).
+    fn setup_host(&self, cx: &App) -> Option<HostProxy> {
+        let session = self.setup_view()?;
+        let s = session.read(cx);
+        if s.host_name() == mu_common::host::name()
+            && let Some(conn) = self.hosts.get(s.host_name())
+        {
+            return Some(conn.proxy.clone());
+        }
+        s.host()
     }
 
     /// Closes the focused tile (a bar is hidden instead). The last tile stays.
