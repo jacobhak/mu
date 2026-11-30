@@ -1,7 +1,7 @@
 //! The bridge between one session and the app: the attach machinery of mu-front (`connect`, `drive`,
 //! `RemoteHost`) is `!Send` and wants a current-thread runtime, as `src/run/attach.rs::run` gives it on
-//! the terminal's thread. Here one OS thread per session owns all of it, and the app talks to that
-//! thread through `Send` channels, so GPUI's thread never blocks on the agent.
+//! the terminal's thread. Here every session is a task on the app's one I/O thread (`io.rs`) that owns all of it,
+//! and the app talks to that task through `Send` channels, so GPUI's thread never blocks on the agent.
 //!
 //! In: `SessionIn` (commands, host calls) through `Session::input` or `HostProxy`. Out: `SessionOut`
 //! from `Session::output`, which the app drains in a foreground task into the session's entity.
@@ -97,7 +97,7 @@ impl Session {
     pub fn start_with(link: Link, role: Role, history: History) -> std::io::Result<Self> {
         let (input, in_rx) = unbounded_channel();
         let (out, output) = unbounded_channel();
-        std::thread::Builder::new().name("mu-session".into()).spawn(move || run(link, role, history, in_rx, out))?;
+        crate::io::connect(move || run(link, role, history, in_rx, out))?;
         Ok(Self { input, output })
     }
 
@@ -116,17 +116,15 @@ impl Session {
     }
 }
 
-fn run(
+async fn run(
     link: Link,
     role: Role,
     history: History,
     mut input: UnboundedReceiver<SessionIn>,
     out: UnboundedSender<SessionOut>,
 ) {
-    let ended = match mu_base::runtime::current_thread_runtime() {
-        Ok(rt) => tokio::task::LocalSet::new().block_on(&rt, serve(link, role, history, &mut input, &out)),
-        Err(e) => Ended::Failed(format!("cannot start the session's runtime: {e}")),
-    };
+    let ended = serve(link, role, history, &mut input, &out).await;
+    // The app's end is gone when it closed the session: there is no one left to tell.
     let _ = out.send(SessionOut::Ended(ended));
 }
 

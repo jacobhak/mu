@@ -54,7 +54,7 @@ impl HostConn {
     pub fn start(link: Link) -> std::io::Result<(Self, UnboundedReceiver<HostOut>)> {
         let (input, in_rx) = unbounded_channel();
         let (out, output) = unbounded_channel();
-        std::thread::Builder::new().name("mu-host".into()).spawn(move || run(link, in_rx, out))?;
+        crate::io::connect(move || run(link, in_rx, out))?;
         let conn =
             Self { proxy: HostProxy::new(input.clone()), state: HostState::Connecting, info: None, _input: input };
         Ok((conn, output))
@@ -78,12 +78,8 @@ impl HostConn {
     }
 }
 
-fn run(link: Link, mut input: UnboundedReceiver<SessionIn>, out: UnboundedSender<HostOut>) {
-    let Ok(rt) = mu_base::runtime::current_thread_runtime() else {
-        let _ = out.send(HostOut::Lost { why: "cannot start the host connection's runtime".into(), retry: RETRY_MAX });
-        return;
-    };
-    tokio::task::LocalSet::new().block_on(&rt, serve(link, &mut input, &out));
+async fn run(link: Link, mut input: UnboundedReceiver<SessionIn>, out: UnboundedSender<HostOut>) {
+    serve(link, &mut input, &out).await;
 }
 
 /// Answers a call while the host is not there.

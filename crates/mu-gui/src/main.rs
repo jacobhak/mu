@@ -16,6 +16,7 @@ mod e2e;
 mod guard;
 mod history;
 mod hosts;
+mod io;
 mod keys;
 mod launch;
 mod layouts;
