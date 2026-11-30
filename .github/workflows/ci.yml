@@ -80,6 +80,13 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install && rustup component add rustfmt clippy
       - run: scripts/gui-checks.sh
+      # The scenes the check rendered, for the reviewer to look at.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-scenes
+          path: target/shots
+          if-no-files-found: ignore
   gui-macos:
     # The desktop app on the self-hosted Mac. Same-repo only, as in `macos`.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -89,6 +96,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install && rustup component add rustfmt clippy
       - run: scripts/gui-checks.sh
+      # The app bundle builds and its signature holds (a debug build: the release one is the release job's).
+      - run: |
+          cargo build -p mu-gui -p mu --locked
+          MU_PACKAGE_PROFILE=debug scripts/package-gui.sh
+          codesign -v dist/mu.app
   macos:
     # macOS platform coverage on the self-hosted Mac. Branch protection is not
     # enabled, so nothing here gates a merge.

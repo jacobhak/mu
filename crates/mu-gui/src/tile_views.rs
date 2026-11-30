@@ -92,6 +92,22 @@ impl TileView {
         &self.agents
     }
 
+    /// The rows the agent list shows now, with its filter applied (the tests).
+    #[cfg(test)]
+    pub(crate) fn agents_shown(&self) -> Vec<String> {
+        let query = match &self.agents.mode {
+            agents::Mode::Find(q) => q.as_str(),
+            _ => "",
+        };
+        self.listing.shown(query).into_iter().map(|r| r.key.clone()).collect()
+    }
+
+    /// The view's key handler holds the focus (the tests).
+    #[cfg(test)]
+    pub(crate) fn has_focus(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
     /// The app's theme changed (`/theme`): the view draws with it from the next frame.
     pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
         self.t = t;

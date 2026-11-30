@@ -333,6 +333,11 @@ impl ComposerView {
     /// bindings do not then run). Typed characters and composing keys are the engine's.
     fn intercept(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(key) = keys::key_of(ks) else { return false };
+        // The second key of a chord that began elsewhere (`Ctrl+X Left`, `Ctrl+X Enter`) is the keymap's, not the
+        // field's: this runs before the keymap does, so it must stand aside while a chord is pending.
+        if window.pending_input_keystrokes().is_some() {
+            return false;
+        }
         if self.receded || self.editing.is_some() || self.composer.masked() || !takes_key(&key) {
             return false;
         }

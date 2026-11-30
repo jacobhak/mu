@@ -5,7 +5,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# The end-to-end tests (crates/mu-gui/src/e2e) run the real `mu`: build it first and hand them its path.
+cargo build -p mu --locked
+export MU_BIN="$PWD/target/debug/mu"
+
 cargo clippy -p mu-gui --all-targets --locked -- -D warnings
 # The scenes of `mu-gui --shots` (headless review renders) are only built with this feature.
 cargo clippy -p mu-gui --all-targets --features shots --locked -- -D warnings
 cargo test -p mu-gui --locked
+
+# Every scene renders: none panics, none stays unsettled for 20 s (the watchdog), none draws a single colour. The
+# PNGs are left in $MU_SHOTS_DIR for the job to upload.
+shots="${MU_SHOTS_DIR:-$PWD/target/shots}"
+rm -rf "$shots"
+MU_SHOTS_TIMEOUT=20 cargo run -p mu-gui --features shots --locked -- --shots "$shots" >/dev/null

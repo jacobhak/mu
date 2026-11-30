@@ -1006,6 +1006,18 @@ impl Shell {
         self.sources = sources;
     }
 
+    /// The agent list's view, when a tab shows it (the tests).
+    #[cfg(test)]
+    pub(crate) fn agent_list(&self) -> Option<Entity<crate::tile_views::TileView>> {
+        self.views.iter().find(|h| h.kind == ViewKind::Agents).map(|h| h.view.clone())
+    }
+
+    /// The sessions the shell holds, for the tests.
+    #[cfg(test)]
+    pub(crate) fn session_views(&self) -> Vec<Entity<SessionView>> {
+        self.sessions.values().cloned().collect()
+    }
+
     /// Shows the agent list in the active tab's left bar, beside its session (the first window's layout).
     pub fn show_agent_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_mut().toggle_bar(Side::Left, ViewKind::Agents);

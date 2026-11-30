@@ -31,8 +31,11 @@ Agents are ordinary `mu agent` processes. They keep running when the app lets go
 
 - stops the agents listed in `started.json`, and no other: agents you started in a shell or that another app started are left running;
 - asks first when one of those is busy (a turn running or a request waiting): **Stop Agents and Quit**, **Leave Running** (quits, keeps them going) or **Cancel**;
+- waits up to 2 s, off the UI thread, for the stops to finish. An id leaves `started.json` only once its agent is gone (its `mu agent stop` exited 0), so an agent that ignores the stop stays listed and the next start stops it. `started.json` is written under `started.json.lock` and is never overwritten when it does not parse: the file is copied to `started.json.corrupt` and the ids that could be read are kept;
 - forgets ids in `started.json` whose agent has already exited;
-- stops nothing when the listing fails, and prints why to stderr.
+- stops and forgets nothing when the listing fails: an alert says so (**Quit Anyway** or **Cancel**).
+
+An agent the app started carries `--owner gui:<pid>` in its owner record. If the app dies between starting an agent and recording it, the next start adopts every agent whose owner pid is gone, so quitting stops it. An agent whose tile cannot attach is stopped at once rather than left running.
 
 An agent that has [`[agent] idle_stop`](config.md) set ends itself after that long with no turn, no waiting request and no connection. While the app watches an agent (see below) that agent has a connection, so it does not idle-stop.
 
@@ -44,7 +47,7 @@ A window holds tabs; a tab holds a tree of tiles. Split, close, move focus, swap
 - **Layouts**: `save_layout` and `switch_layout` store a tab's tiles by name in `<profile home>/gui/layouts.toml`.
 - **The palette**: `agent_palette` lists agents and sessions to attach to in the focused tile; `full_palette` adds actions, slash commands, layouts and views. Rows are chosen with the keyboard (palette rows are not clickable yet). The narrowed lists `/resume`, `/plans`, `/rewind`, `/copy` and `/open` run there.
 - **A request on an agent you are not looking at** shows `⚑` on its tab. `next_request` jumps to the oldest waiting one; one with no tile opens in a floating panel.
-- **Menus**: an item that has a key shows it. Items without one are drawn and do nothing yet (see below).
+- **Menus**: every item does something; an item that has a key shows it. An action nothing handles is not in a menu, the palette or the `/` menu (a test holds each to a handler).
 
 The composer is the same editor as the terminal's (the `editor` and `chat` keys in [keys.md](keys.md)). A program that needs a terminal (`$EDITOR`) runs in a terminal tile; a GUI `$VISUAL` is launched and waited for.
 
@@ -108,9 +111,9 @@ The app reaches a remote agent as any attach client does: through a row from a `
 ## Not built yet
 
 - Release downloads of the app; a signed or notarised bundle; an icon.
-- Slash commands without an app implementation say "not in the app yet": the model picker, `/switch`, the jobs panel from the composer, opening a block in a tile, pasting an image, ghost text, the web search setup when an agent asks for it mid-turn, Ctrl+V and `/image`.
-- Settings rows that open a flow (ChatGPT, API keys, Log out, roles, sets, web backend, MCP, memory) start that flow's first screen on a session of the selected host, not on the row's own item; with no idle session on that host the window says so. Import from omp and project trust do nothing yet. Gateway sign-ins are not listed there.
-- Menu items without a key (About, Upload Files, Find, Compact, Fork, Rewind, Rename, Stop Agent and others) are drawn and do nothing.
+- Slash commands the app does not run (`/compact`, `/fork`, `/rename`, `/switch`, `/open`, `/jobs`, `/image`, `/upload` and the other built-ins outside the list above) are not offered and say "not available in the desktop app" when typed. Skills and user commands are expanded by the host and run. The model picker, the jobs panel from the composer, opening a block in a tile, pasting an image, ghost text and the web search setup when an agent asks for it mid-turn do nothing yet; so do the `⋯` menu, the chips, the stop control and the Linux menu button, which are not drawn until they work.
+- Settings rows that open a flow (ChatGPT, API keys, Log out, roles, sets, web backend, MCP, memory) start that flow's first screen on a session of the selected host, not on the row's own item; with no idle session on that host the window says so. Import from omp and project trust are not offered. Gateway sign-ins are not listed there.
+- Menu items for About, Upload Files, Find, Compact, Fork, Rewind, Rename and Stop Agent are not in the menus until they are built.
 - Review's branch diff and the files view's outline have no data source and show their empty states. The plan view shows only the last parked plan.
 - Agent list: no Recent group, no subagent rows, no branch column, no finished state.
 - A state passphrase is asked in the dock, not a panel; the take-over question is a request dialog rather than the dock.

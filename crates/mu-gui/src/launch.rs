@@ -8,8 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The `mu` binary: the one next to this executable, else `mu` on `PATH`.
+/// The `mu` binary: `MU_BIN` (the end-to-end tests run the one the checks built), the one next to this executable,
+/// else `mu` on `PATH`.
 pub fn mu_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("MU_BIN").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("mu")));
     beside.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("mu"))
 }
@@ -70,14 +74,14 @@ pub fn start_agent(mu: &Path, cwd: &Path) -> Result<String, String> {
         .map_err(|e| format!("`mu agent --detach` did not print an id ({e}): {line}"))
 }
 
-/// A row of `mu agent list --json`.
+/// A row of `mu agent list --json`. Every field `mu agent list` always prints is required: a `mu` that prints
+/// fewer (an older one) is an error naming the mismatch, not rows that quietly read as idle. The golden row
+/// `tests/golden/agent-list-row.json` is what the `mu` side prints, and a test below reads it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AgentRow {
     pub id: String,
-    #[serde(default)]
     pub cwd: String,
     /// Unix seconds.
-    #[serde(default)]
     pub started: i64,
     #[serde(default)]
     pub title: Option<String>,
@@ -88,15 +92,11 @@ pub struct AgentRow {
     #[serde(default)]
     pub client: Option<ClientInfo>,
     /// Every connection the agent serves, the controller included.
-    #[serde(default)]
     pub clients: Vec<ClientInfo>,
     /// A turn runs.
-    #[serde(default)]
     pub running: bool,
     /// A request waits for an answer.
-    #[serde(default)]
     pub waiting: bool,
-    #[serde(default)]
     pub locked: bool,
 }
 
@@ -104,7 +104,14 @@ pub fn list_agents(mu: &Path) -> Result<Vec<AgentRow>, String> {
     let out = run(mu, &["agent", "list", "--json"], None)?;
     out.lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).map_err(|e| format!("an unreadable row of `mu agent list`: {e}")))
+        .map(|l| {
+            serde_json::from_str(l).map_err(|e| {
+                format!(
+                    "`mu agent list` printed a row this app cannot read ({e}); the mu at {} is not this app's version",
+                    mu.display()
+                )
+            })
+        })
         .collect()
 }
 
@@ -288,10 +295,10 @@ mod tests {
     }
 
     #[test]
-    fn the_listing_is_a_row_per_line_with_missing_fields_defaulted() {
+    fn the_listing_is_a_row_per_line_and_a_row_missing_a_field_is_an_error() {
         let dir = mu_testutil::tmp();
         let rows = "{\"id\":\"a1\",\"cwd\":\"/w\",\"started\":5,\"title\":\"t\",\"client\":{\"host\":\"laptop\",\"since\":3},\"clients\":[{\"host\":\"laptop\",\"since\":3},{\"host\":\"phone\",\"since\":4,\"observer\":true}],\"running\":true,\"waiting\":true,\"locked\":false}\n\
-                    {\"id\":\"b2\"}";
+                    {\"id\":\"b2\",\"cwd\":\"\",\"started\":0,\"clients\":[],\"running\":false,\"waiting\":false,\"locked\":false}";
         let mu = fake_mu(dir.path(), &format!("[ \"$2\" = list ] && printf '%s\\n' '{rows}'"));
         let got = list_agents(&mu).unwrap();
         assert_eq!(got.len(), 2);
@@ -313,8 +320,25 @@ mod tests {
                 locked: false,
             }
         );
-        assert_eq!((got[1].id.as_str(), got[1].cwd.as_str(), got[1].client.as_ref()), ("b2", "", None));
+        assert_eq!((got[1].id.as_str(), got[1].title.as_deref(), got[1].client.as_ref()), ("b2", None, None));
         assert!(!got[1].running && got[1].clients.is_empty());
+        // an older `mu` that prints no `running`, `waiting` or `clients` is refused, not read as idle
+        let old = fake_mu(dir.path(), "[ \"$2\" = list ] && echo '{\"id\":\"b2\",\"cwd\":\"/w\",\"started\":1}'");
+        let err = list_agents(&old).unwrap_err();
+        assert!(err.contains("cannot read") && err.contains("not this app's version"), "{err}");
+    }
+
+    /// What `mu agent list` prints for one agent (the `mu` crate's golden) is a row this app reads, with every field.
+    #[test]
+    fn the_row_mu_prints_is_the_row_the_app_reads() {
+        let golden = include_str!("../../../tests/golden/agent-list-row.json");
+        let row: AgentRow = serde_json::from_str(golden).unwrap();
+        assert_eq!(row.id, "0192f3a1-aaaa");
+        assert_eq!((row.started, row.cwd.as_str(), row.title.as_deref()), (1_796_032_800, "/work", Some("A title")));
+        assert_eq!(row.owner.as_deref(), Some("gui:4242"));
+        assert_eq!(row.client.as_ref().map(|c| c.host.as_str()), Some("laptop"));
+        assert_eq!(row.clients.len(), 2);
+        assert!(row.clients[1].observer && row.running && row.waiting && !row.locked);
     }
 
     #[test]
@@ -370,7 +394,10 @@ mod tests {
             child.id()
         };
         let owned = |id: &str, owner: Option<String>| {
-            let json = serde_json::json!({"id": id, "owner": owner});
+            let json = serde_json::json!({
+                "id": id, "owner": owner, "cwd": "/w", "started": 1,
+                "running": false, "waiting": false, "locked": false, "clients": []
+            });
             serde_json::from_value::<AgentRow>(json).unwrap()
         };
         let me = std::process::id();

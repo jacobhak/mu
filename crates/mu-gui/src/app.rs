@@ -21,8 +21,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 /// Starts the app: the keys and menus, the window with its first tab (one session tile, attached to a new agent),
-/// and the start-up warnings.
-pub fn start(cx: &mut App) {
+/// and the start-up warnings. Returns the window and its shell (the end-to-end tests drive them).
+pub fn start(cx: &mut App) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> {
     let cfg = Configs::load();
     let mut warnings = cfg.warnings.clone();
     warnings.extend(keys::install(cx, &cfg.mu.keys));
@@ -59,7 +59,7 @@ pub fn start(cx: &mut App) {
     let (Ok(handle), Some(shell)) = (handle, shell_view) else {
         eprintln!("mu-gui: cannot open the window");
         cx.quit();
-        return;
+        return None;
     };
     let settings_shell = shell.clone();
     on_window_actions(cx, request_quit, move |cx: &mut App| {
@@ -89,6 +89,7 @@ pub fn start(cx: &mut App) {
     }
     adopt_orphans(cx);
     cx.activate(true);
+    Some((handle, shell))
 }
 
 /// The agents an earlier app instance started and died before recording are adopted, so quitting stops them.

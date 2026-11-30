@@ -1073,6 +1073,39 @@ impl SessionView {
         self.composer.read(cx).has_focus(window, cx)
     }
 
+    /// The tile's own focus handle holds the focus (a docked request takes the keys here).
+    #[cfg(test)]
+    pub(crate) fn tile_focused(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
+    /// The tile is attached to its agent and has read its history: it takes a message.
+    #[cfg(test)]
+    pub(crate) fn ready(&self) -> bool {
+        self.session.is_some() && !self.ended && self.attaching_host().is_none() && !self.agent.catching_up
+    }
+
+    /// Which request is docked: `ask`, `approve`, `review`, `secret`, `connection`, or none.
+    #[cfg(test)]
+    pub(crate) fn dock_name(&self) -> &'static str {
+        match &self.dialogs.shown {
+            None => "none",
+            Some(Dock::Ask(_)) => "ask",
+            Some(Dock::Approve(_)) => "approve",
+            Some(Dock::Review(_)) => "review",
+            Some(Dock::Secret(_)) => "secret",
+            Some(Dock::Connection(_)) => "connection",
+        }
+    }
+
+    /// Everything the transcript says, one block per line.
+    #[cfg(test)]
+    pub(crate) fn transcript_text(&self) -> String {
+        let blocks: Vec<String> =
+            self.agent.entries().iter().filter_map(|e| crate::cursor::text_of(&e.block)).collect();
+        blocks.join("\n")
+    }
+
     /// What the composer holds.
     #[cfg(test)]
     pub(crate) fn composer_text(&self, cx: &App) -> String {

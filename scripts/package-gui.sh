@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Usage: scripts/package-gui.sh   Packages the desktop app from an existing target/release (mu-gui and mu).
+#   MU_PACKAGE_PROFILE=debug packages target/debug instead (the gui-macos job checks the bundle that way).
 #   macOS: dist/mu.app (Contents/MacOS/{mu-gui,mu}, Info.plist, ad-hoc signed) and dist/mu-gui-darwin-arm64.tar.gz of it
 #   Linux: dist/mu-gui-linux-x64.tar.gz (mu-gui, mu, mu-gui.desktop under mu-gui/)
 # An icon is optional: assets/mu.icns (macOS) and assets/mu.png (Linux) are used when present.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-rel="${CARGO_TARGET_DIR:-$root/target}/release"
+profile="${MU_PACKAGE_PROFILE:-release}"
+rel="${CARGO_TARGET_DIR:-$root/target}/$profile"
+flag="--release"
+[ "$profile" = release ] || flag=""
 for b in mu-gui mu; do
-  [ -x "$rel/$b" ] || { echo "package-gui: $rel/$b is missing; run cargo build --release -p mu-gui -p mu first" >&2; exit 1; }
+  [ -x "$rel/$b" ] || { echo "package-gui: $rel/$b is missing; run cargo build $flag -p mu-gui -p mu first" >&2; exit 1; }
 done
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
 version="${version:-0}"

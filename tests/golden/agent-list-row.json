@@ -1,0 +1,1 @@
+{"id":"0192f3a1-aaaa","kind":"agent","cwd":"/work","started":1796032800,"title":"A title","owner":"gui:4242","client":{"host":"laptop","since":1700000000},"clients":[{"host":"laptop","since":1700000000},{"host":"phone","since":1700000001,"observer":true}],"running":true,"waiting":true,"locked":false}

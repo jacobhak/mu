@@ -11,6 +11,8 @@ mod assets;
 mod bridge;
 mod child;
 mod cursor;
+#[cfg(test)]
+mod e2e;
 mod keys;
 mod launch;
 mod layouts;

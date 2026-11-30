@@ -958,7 +958,7 @@ mod tests {
         let mu = dir.path().join("mu");
         std::fs::write(
             &mu,
-            "#!/bin/sh\necho '{\"id\":\"a1\",\"cwd\":\"/w/mu\",\"started\":5,\"title\":\"Deploy\",\"waiting\":true}'\n",
+            "#!/bin/sh\necho '{\"id\":\"a1\",\"cwd\":\"/w/mu\",\"started\":5,\"title\":\"Deploy\",\"waiting\":true,\"running\":false,\"locked\":false,\"clients\":[]}'\n",
         )
         .unwrap();
         std::fs::set_permissions(&mu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();

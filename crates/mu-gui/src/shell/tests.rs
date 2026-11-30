@@ -420,7 +420,12 @@ fn every_window_action_is_carried_out(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     session_tab(&shell, vcx);
     session_tab(&shell, vcx);
-    for name in crate::keys::WINDOW_ACTIONS.iter().filter(|n| !matches!(**n, "quit" | "settings")) {
+    // New Tab and the splits start an agent until a tile is a draft (Phase 2): the journeys cover them.
+    let starts_an_agent = ["new_tab", "split", "split_right", "split_down"];
+    for name in crate::keys::WINDOW_ACTIONS
+        .iter()
+        .filter(|n| !matches!(**n, "quit" | "settings") && !starts_an_agent.contains(n))
+    {
         let done = shell.update_in(vcx, |s, window, cx| s.window_action(name, window, cx));
         assert!(done, "window.{name} is offered but the shell has no arm for it");
     }

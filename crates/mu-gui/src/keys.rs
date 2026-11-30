@@ -333,3 +333,86 @@ mod tests {
         assert_eq!(s("cmd+\\"), "cmd-\\");
     }
 }
+
+/// Every default binding of the app's contexts, pressed in a window that has the context: the action that arrives
+/// is the one the keymap names. A chord two binds of one context share (`Up` is both the history's and the menu's)
+/// reaches the first of them.
+#[cfg(test)]
+mod pressed {
+    use super::*;
+    use gpui::prelude::*;
+    use gpui::{Context, FocusHandle, TestAppContext, Window, div};
+    use std::cell::RefCell;
+
+    struct Probe {
+        ctx: &'static str,
+        focus: FocusHandle,
+        got: Rc<RefCell<Vec<(&'static str, &'static str)>>>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let got = self.got.clone();
+            div()
+                .id("probe")
+                .size_full()
+                .track_focus(&self.focus)
+                .key_context(self.ctx)
+                .on_action(cx.listener(move |_, run: &Run, _, _| got.borrow_mut().push((run.ctx, run.name))))
+        }
+    }
+
+    /// The golden's `ctx.name` lines of the app's contexts.
+    fn golden() -> Vec<(String, String)> {
+        let text = include_str!("../../mu-front/golden/keys-defaults.txt");
+        text.lines()
+            .filter_map(|l| l.split_once(": ").map(|(id, _)| id))
+            .filter_map(|id| id.split_once('.'))
+            .filter(|(ctx, _)| CONTEXTS.contains(ctx))
+            .map(|(c, n)| (c.to_string(), n.to_string()))
+            .collect()
+    }
+
+    #[gpui::test]
+    fn every_default_binding_of_the_apps_contexts_reaches_its_action(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            install(cx, &MuKeys::default());
+        });
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let sink = got.clone();
+        let (probe, vcx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Probe { ctx: "app", focus, got: sink }
+        });
+        let planned = plan(&Keymap::defaults());
+        // the golden and the plan agree: a bind of the golden is planned, or is a plain letter that is typed
+        for (ctx, name) in golden() {
+            let any = planned.iter().any(|p| p.ctx == ctx && p.name == name);
+            let typed_only = matches!(ctx.as_str(), "chat" | "editor") && name == "job_mark_cancel";
+            assert!(any || typed_only, "{ctx}.{name} is in the golden but nothing binds it");
+        }
+        let mut pressed = 0;
+        for p in &planned {
+            probe.update_in(vcx, |probe, window, cx| {
+                probe.ctx = p.ctx;
+                window.focus(&probe.focus, cx);
+                cx.notify();
+            });
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            got.borrow_mut().clear();
+            vcx.simulate_keystrokes(&p.keystrokes);
+            let named: Vec<&str> =
+                planned.iter().filter(|o| o.ctx == p.ctx && o.keystrokes == p.keystrokes).map(|o| o.name).collect();
+            let arrived = got.borrow().clone();
+            assert!(
+                arrived.len() == 1 && arrived[0].0 == p.ctx && named.contains(&arrived[0].1),
+                "pressing {} in {} should run one of {named:?}, got {arrived:?}",
+                p.keystrokes,
+                p.ctx
+            );
+            pressed += 1;
+        }
+        assert!(pressed > 100, "the table pressed {pressed} bindings");
+    }
+}

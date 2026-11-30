@@ -22,6 +22,10 @@ const GAP: u32 = 24;
 const KEEP_ROWS: u32 = 32;
 const SHEET_BG: Rgba<u8> = Rgba([128, 128, 128, 255]);
 
+/// Scenes that draw one colour on purpose: the empty agent list shows nothing, not even its find field (the owner's
+/// empty-state rule in gui-decisions.md).
+const BLANK_BY_DESIGN: &[&str] = &["agents, empty"];
+
 /// The scene being drawn, for the watchdog's message.
 static CURRENT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -72,6 +76,10 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
         }
     }
 
+    // Packing and writing the sheets is not a scene: the watchdog's clock is for scenes.
+    if let Ok(mut c) = CURRENT.lock() {
+        c.clear();
+    }
     let mut n = 0;
     for a in &areas {
         for (kind, items) in [("", &a.dark), ("-light", &a.light)] {
@@ -98,6 +106,15 @@ struct Area {
 fn shot(cx: &mut HeadlessAppContext, scene: &Scene, palette: usize) -> Result<RgbaImage> {
     let build = scene.build;
     let img = render(cx, scene.width, scene.height, move |_, cx| cx.new(|_| Shot { t: Theme::build(palette), build }))?;
+    // A scene that draws nothing (an empty window, a panic swallowed into a blank frame) is a failure, except the
+    // ones whose point is that nothing shows.
+    let first = img.pixels().next().copied();
+    anyhow::ensure!(
+        BLANK_BY_DESIGN.contains(&scene.name) || img.pixels().any(|p| Some(*p) != first),
+        "the scene `{} · {}` renders a single colour",
+        scene.area,
+        scene.name
+    );
     Ok(collapse(&img))
 }
 

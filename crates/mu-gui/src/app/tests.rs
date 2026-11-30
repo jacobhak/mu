@@ -43,7 +43,7 @@ fn stops(dir: &Path) -> Vec<String> {
 }
 
 fn row(id: &str, running: bool) -> String {
-    format!(r#"{{"id":"{id}","cwd":"/w","started":1,"running":{running},"waiting":false}}"#)
+    format!(r#"{{"id":"{id}","cwd":"/w","started":1,"running":{running},"waiting":false,"locked":false,"clients":[]}}"#)
 }
 
 fn window(cx: &mut TestAppContext) -> &mut VisualTestContext {
