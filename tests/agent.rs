@@ -206,6 +206,7 @@ fn hello_as(wire: u32, host: &str, take: bool, role: Role, attend: bool) -> Clie
         take,
         role,
         attend,
+        host_only: false,
     }
 }
 
@@ -260,6 +261,27 @@ fn a_different_wire_number_is_refused() {
     c.send(&hello_line(WIRE + 1, "test", false));
     let reply = c.next().unwrap();
     assert!(reply["error"].as_str().unwrap().contains("wire"), "{reply}");
+    assert!(c.next().is_none(), "and the connection closes");
+}
+
+#[test]
+fn a_host_only_hello_is_refused_by_an_agent() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut c = Client::connect(&agent.socket);
+    c.send(&ClientLine::Hello {
+        wire: WIRE,
+        version: "test".into(),
+        reconnect: false,
+        host: "test".into(),
+        client: "c".into(),
+        take: false,
+        role: Role::Control,
+        attend: true,
+        host_only: true,
+    });
+    let reply = c.next().unwrap();
+    assert!(reply["error"].as_str().unwrap().contains("not a host process"), "{reply}");
     assert!(c.next().is_none(), "and the connection closes");
 }
 
@@ -612,7 +634,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":20,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":21,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 

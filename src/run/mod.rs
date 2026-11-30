@@ -5,6 +5,7 @@ mod acp;
 pub mod attach;
 pub mod detach;
 mod headless;
+pub mod host;
 mod relay;
 mod serve;
 pub mod setup;

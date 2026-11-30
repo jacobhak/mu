@@ -47,6 +47,8 @@ pub struct Join {
     pub role: Role,
     /// Whether this client notifies its user itself (the agent leaves a waiting request to it).
     pub attend: bool,
+    /// The link is to a host process (`mu host --stdio`), which answers host calls and holds no session.
+    pub host_only: bool,
 }
 
 pub enum Refused {
@@ -164,6 +166,7 @@ pub async fn connect(
         take: join.take,
         role: join.role,
         attend: join.attend,
+        host_only: join.host_only,
     };
     if let Err(e) = stdin.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await {
         return Err(ended(&mut child, stderr_task, &seen, format!("{command}: {e}")).await);
@@ -509,7 +512,7 @@ pub async fn open(
     commands: &mut UnboundedReceiver<Command>,
     role: Role,
 ) -> Opened {
-    let mut join = Join { reconnect: false, take: false, role, attend: true };
+    let mut join = Join { reconnect: false, take: false, role, attend: true, host_only: false };
     loop {
         match connect(link, notices, who, join).await {
             Ok((mut conn, info)) => {
@@ -634,7 +637,14 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                         },
                     }
                 }
-                match connect(&link, &notices, &who, Join { reconnect: true, take, role, attend: true }).await {
+                match connect(
+                    &link,
+                    &notices,
+                    &who,
+                    Join { reconnect: true, take, role, attend: true, host_only: false },
+                )
+                .await
+                {
                     Ok((mut c, _)) => {
                         match &w.secrets {
                             Some(secrets) => {
@@ -775,8 +785,13 @@ mod tests {
 
     async fn refused(link: &Link) -> Refused {
         let (tx, _rx) = unbounded_channel();
-        match connect(link, &tx, &who(), Join { reconnect: false, take: false, role: Role::Control, attend: true })
-            .await
+        match connect(
+            link,
+            &tx,
+            &who(),
+            Join { reconnect: false, take: false, role: Role::Control, attend: true, host_only: false },
+        )
+        .await
         {
             Err(r) => r,
             Ok(_) => panic!("the connection was accepted"),
@@ -935,13 +950,13 @@ mod tests {
                 file.0.display()
             );
             let (tx, mut notices) = unbounded_channel();
-            let join = Join { reconnect: true, take: true, role: Role::Observe, attend: false };
+            let join = Join { reconnect: true, take: true, role: Role::Observe, attend: false, host_only: false };
             let Ok((_conn, info)) = connect(&Link::new(script, None), &tx, &who(), join).await else {
                 panic!("refused")
             };
             assert_eq!((info.home, info.cwd), (PathBuf::from("/h"), PathBuf::from("/work")));
             let sent = from_line::<ClientLine>(&std::fs::read_to_string(&file.0).unwrap()).unwrap();
-            let ClientLine::Hello { wire, version, reconnect, host, client, take, role, attend } = sent else {
+            let ClientLine::Hello { wire, version, reconnect, host, client, take, role, attend, .. } = sent else {
                 panic!("not a hello")
             };
             assert_eq!((wire, version.as_str(), reconnect, take), (WIRE, "9.9.9-test", true, true));

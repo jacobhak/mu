@@ -758,11 +758,17 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
     let hello = tokio::time::timeout(limit, lines.next_line()).await;
     let Ok(Some(Line::Value(v))) = hello else { return };
     let hello = match serde_json::from_value::<ClientLine>(v) {
-        Ok(ClientLine::Hello { wire, host, client, take, role, attend, .. }) if wire == WIRE => {
+        Ok(ClientLine::Hello { wire, host, client, take, role, attend, host_only: false, .. }) if wire == WIRE => {
             Hello { client, host, take, role, attend }
         }
-        Ok(ClientLine::Hello { wire, .. }) => {
-            let refusal = AgentLine::Error(format!("this agent speaks wire {WIRE}, the client wire {wire}"));
+        Ok(ClientLine::Hello { wire, host_only, .. }) => {
+            let refusal = if wire == WIRE && host_only {
+                AgentLine::Error(
+                    "this is an agent, not a host process: connect to `mu host --stdio` for host calls".into(),
+                )
+            } else {
+                AgentLine::Error(format!("this agent speaks wire {WIRE}, the client wire {wire}"))
+            };
             let _ = write.write_all(format!("{}\n", to_line(&refusal)).as_bytes()).await;
             // Closing with the client's next bytes unread would reset the connection and could drop the answer.
             let _ = write.shutdown().await;

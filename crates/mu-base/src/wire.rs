@@ -37,8 +37,10 @@ use tokio::sync::{mpsc, oneshot};
 /// host and its steps are pushed (`GATEWAY_LOGIN` answers at once, `GATEWAY_LOGIN_INPUT` and
 /// `GATEWAY_LOGIN_CANCEL` answer its prompts, `gateway_login_step` carries a step), `CHATGPT_START` and
 /// `MCP_LOGIN_START` answer the id the host minted for the sign-in, and `MCP_SERVERS` lists found servers
-/// as rows that `MCP_ADD` names by index (`NewEntry::Found`), so their tokens stay on the host.
-pub const WIRE: u32 = 20;
+/// as rows that `MCP_ADD` names by index (`NewEntry::Found`), so their tokens stay on the host; 21: a hello
+/// may say `host_only`, a connection to a host process (`mu host --stdio`) that answers host calls and pushes
+/// the values they produce, with no session, no catch-up and no events.
+pub const WIRE: u32 = 21;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -171,6 +173,10 @@ pub enum ClientLine {
         /// Whether this connection notifies its user itself: while one attends, the agent does not.
         #[serde(default = "attends")]
         attend: bool,
+        /// The connection is to a host process, not an agent: it asks host calls and nothing else. An
+        /// agent refuses a hello that says so, and a host process refuses one that does not.
+        #[serde(default)]
+        host_only: bool,
     },
     Command(WireCommand),
     /// A request for host state; answered by an `AgentLine::HostReply` with the same id.
