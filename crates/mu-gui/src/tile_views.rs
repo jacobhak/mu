@@ -17,7 +17,7 @@ use crate::views::line::{Line, LineEvent};
 use crate::views::memory::{self, MemoryFile, Outcome as MemoryOutcome};
 use crate::views::output::{self, Output};
 use crate::views::plan::{self, Scope};
-use crate::views::review::{self, Branch};
+use crate::views::review::{self, Branch, FileDiff};
 use crate::views::subagent::{self, Sub};
 use crate::views::transcript::{Toggle, TranscriptState};
 use crate::views::{ViewCtx, dim, text};
@@ -31,6 +31,8 @@ use mu_front::block::{Block, BlockId};
 use mu_front::child::ChildThen;
 use mu_front::composer::Field;
 use mu_front::host::results::{Applied, ResultArgs};
+use mu_front::host::review::{Changes, DiffArgs, FILES_OUTLINE, OutlineArgs, OutlineLine, REVIEW_DIFF};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
@@ -70,6 +72,12 @@ pub struct TileView {
     /// The plan the view has asked for, and its document once it came.
     plan_path: Option<PathBuf>,
     plan: Option<Doc>,
+    /// The branch's changes (review) or the directory's outline (files) the host last sent, for the directory and
+    /// turn count they were read at; the files of the review shown unfolded.
+    changes: Option<Result<Changes, String>>,
+    outline: Option<Result<Vec<OutlineLine>, String>>,
+    unfolded: HashSet<String>,
+    read_at: Option<(PathBuf, bool)>,
     /// The subagent's transcript, and what its job row said when it was read.
     sub: Option<Sub>,
     sub_stamp: Option<String>,
@@ -139,6 +147,10 @@ impl TileView {
             jobs: jobs::State::default(),
             plan_path: None,
             plan: None,
+            changes: None,
+            outline: None,
+            unfolded: HashSet::new(),
+            read_at: None,
             sub: None,
             sub_stamp: None,
             sub_transcript: TranscriptState::default(),
@@ -218,6 +230,7 @@ impl TileView {
         self.wide = wide;
         match self.kind {
             ViewKind::Plan { .. } => self.sync_plan(cx),
+            ViewKind::Review { .. } | ViewKind::Files { .. } => self.sync_tree(cx),
             ViewKind::SubagentTranscript { .. } => self.sync_subagent(cx),
             ViewKind::Memory { .. } => self.sync_memory(window, cx),
             _ => {}
@@ -304,6 +317,56 @@ impl TileView {
             });
         });
         self.tasks.push(task);
+    }
+
+    /// The review's changes and the files' outline are read from the host when the view opens, when the session's
+    /// directory changes and each time a turn ends (what the agent did is what changed).
+    fn sync_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return };
+        let (cwd, running) = {
+            let s = session.read(cx);
+            (s.cwd().to_path_buf(), s.agent().running)
+        };
+        let key = (cwd.clone(), running);
+        // A turn that began changes nothing; the read is for its end, and for the first sight of the directory.
+        let stale = match &self.read_at {
+            None => true,
+            Some((was, was_running)) => *was != cwd || (*was_running && !running),
+        };
+        self.read_at = Some(key);
+        if !stale {
+            return;
+        }
+        let Some(host) = self.host(cx) else {
+            self.read_at = None;
+            return;
+        };
+        let review = matches!(self.kind, ViewKind::Review { .. });
+        let task = cx.spawn(async move |this, cx| {
+            if review {
+                let read = crate::views::plan::call::<_, Changes>(&host, REVIEW_DIFF, &DiffArgs { cwd }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.changes = Some(read);
+                    cx.notify();
+                });
+            } else {
+                let args = OutlineArgs { cwd, depth: 3 };
+                let read = crate::views::plan::call::<_, Vec<OutlineLine>>(&host, FILES_OUTLINE, &args).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.outline = Some(read);
+                    cx.notify();
+                });
+            }
+        });
+        self.tasks.push(task);
+    }
+
+    /// A click on a file of the review: its diff unfolds, or folds again.
+    fn toggle_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.unfolded.remove(&path) {
+            self.unfolded.insert(path);
+        }
+        cx.notify();
     }
 
     /// A file of the host was written (an external edit ended): the memory editor on it reads it again.
@@ -557,15 +620,48 @@ impl Render for TileView {
                     .child(jobs::view(&c, self.wide, &rows, &self.jobs))
                     .into_any_element()
             }
-            // The branch's diff has no host call yet, so the view draws with no files.
-            ViewKind::Review { .. } => {
-                let branch = Branch { scope: String::new(), plus: 0, minus: 0, files: Vec::new() };
-                review::view(&c, &self.scope(cx), &branch)
-            }
+            ViewKind::Review { .. } => match &self.changes {
+                Some(Ok(changes)) => {
+                    let files: Vec<FileDiff> = changes
+                        .files
+                        .iter()
+                        .map(|f| FileDiff {
+                            path: f.path.clone(),
+                            plus: f.plus,
+                            minus: f.minus,
+                            diff: f.diff.clone(),
+                            expanded: self.unfolded.contains(&f.path),
+                        })
+                        .collect();
+                    let branch = Branch {
+                        scope: changes.scope.clone(),
+                        plus: files.iter().map(|f| f.plus).sum(),
+                        minus: files.iter().map(|f| f.minus).sum(),
+                        files,
+                    };
+                    let weak: WeakEntity<Self> = cx.weak_entity();
+                    let toggle: review::Toggle = Rc::new(move |path, _, cx: &mut App| {
+                        let _ = weak.update(cx, |this, cx| this.toggle_file(path, cx));
+                    });
+                    review::view(&c, &self.scope(cx), &branch, Some(&toggle))
+                }
+                Some(Err(why)) => self.empty(&format!("The changes cannot be read: {why}")),
+                None => self.empty("Reading the changes from the host"),
+            },
             ViewKind::Plan { .. } => plan::view(&c, &self.scope(cx), self.plan.as_ref()),
-            // The outline has no host call yet: the files are the session's touched and mentioned ones.
+            // The recent files are the session's own; the outline is the host's. A host that cannot list its
+            // directory leaves the outline out.
             ViewKind::Files { .. } => match agent {
-                Some(a) => files::view(&c, &self.scope(cx), &Files::of(a, Vec::new())),
+                Some(a) => {
+                    let outline = match &self.outline {
+                        Some(Ok(lines)) => lines
+                            .iter()
+                            .map(|l| files::Outline { name: l.name.clone(), depth: l.depth, dir: l.dir })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    files::view(&c, &self.scope(cx), &Files::of(a, outline))
+                }
                 None => self.empty("No session"),
             },
             ViewKind::SubagentTranscript { .. } => match &self.sub {

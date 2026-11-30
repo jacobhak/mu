@@ -499,11 +499,8 @@ pub fn layouts(list: &[(String, String)]) -> Vec<Item> {
     list.iter().map(|(name, detail)| Item::Layout { name: name.clone(), detail: detail.clone() }).collect()
 }
 
-/// The views with nothing to show yet: the review's branch diff has no host call (Phase 7), so it is not offered.
-const NOT_BUILT: &[&str] = &["review"];
-
 pub fn views() -> Vec<Item> {
-    VIEWS.iter().filter(|(name, _, _)| !NOT_BUILT.contains(name)).map(|(name, _, _)| Item::View { name }).collect()
+    VIEWS.iter().map(|(name, _, _)| Item::View { name }).collect()
 }
 
 /// One session of `/resume`'s list, read the way the host sends it (its `SessionInfo`).
@@ -960,11 +957,7 @@ mod tests {
     #[test]
     fn the_views_picker_opens_the_view_it_names() {
         let mut p = Palette::new(Mode::Narrow(Kind::Views), views(), MAC);
-        assert_eq!(
-            labels(&p),
-            ["Session", "Agent list", "Jobs", "Plan", "Files"],
-            "the review has nothing to show yet"
-        );
+        assert_eq!(labels(&p), ["Session", "Agent list", "Jobs", "Review", "Plan", "Files"]);
         p.on_action("palette", "next");
         p.on_action("palette", "next");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::OpenView("jobs")));

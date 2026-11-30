@@ -304,6 +304,31 @@ fn an_agents_web_search_call_opens_the_web_setup_and_is_answered_when_it_is_clos
 }
 
 #[gpui::test]
+fn the_review_view_lists_the_changed_files_and_unfolds_one(cx: &mut TestAppContext) {
+    let env = env();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(env.work.path())
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(env.work.path().join("a.txt"), "one\ntwo\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "first"]);
+    std::fs::write(env.work.path().join("a.txt"), "one\nTWO\n").unwrap();
+    let mut app = App::launch(cx);
+    let view = a_short_conversation(&mut app);
+    view.update_in(&mut app.vcx, |_, _, cx| cx.emit(crate::session::SessionEvent::OpenView("review")));
+    app.wait_for("the changed file", |app| app.bounds("review-file").is_some());
+    app.click("review-file");
+    app.wait_for("its diff", |app| app.bounds("review-file-open").is_some());
+}
+
+#[gpui::test]
 fn open_block_in_tile_shows_a_commands_whole_output_beside_the_session(cx: &mut TestAppContext) {
     let _env = env();
     let mut app = App::launch(cx);

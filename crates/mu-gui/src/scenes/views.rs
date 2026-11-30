@@ -93,12 +93,12 @@ fn branch() -> Branch {
 }
 
 fn review_following(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    review::view(&ctx(t), &Scope::Following, &branch())
+    review::view(&ctx(t), &Scope::Following, &branch(), None)
 }
 
 fn review_pinned(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let scope = Scope::Pinned("Desktop app design".into());
-    review::view(&ctx(t), &scope, &branch())
+    review::view(&ctx(t), &scope, &branch(), None)
 }
 
 // ---------------------------------------------------------------- document and plan

@@ -30,6 +30,7 @@ pub mod models;
 pub mod plans;
 pub mod remote;
 pub mod results;
+pub mod review;
 pub mod sessions;
 pub mod startup;
 pub mod state;

@@ -5,8 +5,12 @@ use super::plan::{Scope, heading};
 use super::{Icon, ViewCtx, diff, dim, icon, meta, mono, row, separator, small};
 use crate::theme::{metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, div, px};
+use gpui::{AnyElement, App, Div, Window, div, px};
 use std::path::Path;
+use std::rc::Rc;
+
+/// What a click on a file's row asks: its path, to fold or unfold.
+pub type Toggle = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 /// The branch's changes: the scope it is taken over (e.g. "Branch since main"), the totals and the files.
 pub struct Branch {
@@ -25,7 +29,7 @@ pub struct FileDiff {
     pub expanded: bool,
 }
 
-pub fn view(c: &ViewCtx, scope: &Scope, branch: &Branch) -> AnyElement {
+pub fn view(c: &ViewCtx, scope: &Scope, branch: &Branch, toggle: Option<&Toggle>) -> AnyElement {
     let t = c.t;
     let header = div()
         .flex()
@@ -43,8 +47,8 @@ pub fn view(c: &ViewCtx, scope: &Scope, branch: &Branch) -> AnyElement {
         .overflow_y_scroll()
         .px(px(metrics::PAD))
         .pb(px(metrics::PAD));
-    for f in &branch.files {
-        body = body.child(file(c, f).flex_none());
+    for (n, f) in branch.files.iter().enumerate() {
+        body = body.child(file(c, f, n, toggle).flex_none());
     }
     let root = div().flex().flex_col().size_full().child(header).child(separator(t)).child(body);
     dim(c, root).into_any_element()
@@ -62,23 +66,40 @@ fn counts(t: &crate::theme::Theme, scope: &str, plus: usize, minus: usize) -> Di
 }
 
 /// A file row: a disclosure chevron, the path in mono and the counts trailing. Expanded, its diff replaces the row.
-fn file(c: &ViewCtx, f: &FileDiff) -> Div {
+fn file(c: &ViewCtx, f: &FileDiff, n: usize, toggle: Option<&Toggle>) -> Div {
     let t = c.t;
+    let click = |el: gpui::Stateful<Div>| match toggle {
+        Some(toggle) => {
+            let (toggle, path) = (toggle.clone(), f.path.clone());
+            el.cursor_pointer().on_click(move |_, window, cx| toggle(path.clone(), window, cx))
+        }
+        None => el,
+    };
     if f.expanded {
         let lang = Path::new(&f.path).extension().and_then(|e| e.to_str()).unwrap_or_default();
-        return div().flex().flex_col().pb(px(metrics::GRID)).child(diff::view(t, &f.path, lang, &f.diff, true));
+        return div().flex().flex_col().pb(px(metrics::GRID)).child(click(
+            div()
+                .id(("review-file", n))
+                .debug_selector(|| "review-file-open".to_string())
+                .child(diff::view(t, &f.path, lang, &f.diff, true)),
+        ));
     }
-    let head = row(t, false, false)
-        .child(icon(Icon::ChevronRight, ty::BODY, t.tertiary))
-        .child(mono(t).flex_1().min_w_0().truncate().child(f.path.clone()))
-        .child(
-            small(t)
-                .flex()
-                .items_center()
-                .gap(px(metrics::GRID))
-                .flex_none()
-                .child(div().text_color(t.ok).child(format!("+{}", f.plus)))
-                .child(div().text_color(t.err).child(format!("−{}", f.minus))),
-        );
+    let head = click(
+        row(t, false, false)
+            .id(("review-file", n))
+            .debug_selector(|| "review-file".to_string())
+            .hover(|d| d.bg(t.fill)),
+    )
+    .child(icon(Icon::ChevronRight, ty::BODY, t.tertiary))
+    .child(mono(t).flex_1().min_w_0().truncate().child(f.path.clone()))
+    .child(
+        small(t)
+            .flex()
+            .items_center()
+            .gap(px(metrics::GRID))
+            .flex_none()
+            .child(div().text_color(t.ok).child(format!("+{}", f.plus)))
+            .child(div().text_color(t.err).child(format!("−{}", f.minus))),
+    );
     div().flex().flex_col().child(head)
 }
