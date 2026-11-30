@@ -6,7 +6,9 @@ mod cwd_tests;
 mod history;
 mod state;
 pub use state::RunConfig;
-use state::{CompactionFlow, Costs, Mailbox, Memo, ModelState, PlanFlow, Ports, SharedInbox, TitleState, new_inbox};
+use state::{
+    CompactionFlow, Costs, Mailbox, Memo, ModelChain, ModelState, PlanFlow, Ports, SharedInbox, TitleState, new_inbox,
+};
 use std::cell::Cell;
 mod inbox;
 use inbox::{inbox_cmd, promote_queued, report_dropped, steer_now};
@@ -90,6 +92,7 @@ pub struct Agent {
 pub struct ModeState {
     name: String,
     prev_model: Option<String>,
+    prev_chain: Option<ModelChain>,
     prev_thinking: Thinking,
     /// The model entered the mode itself (`enter_mode`), so it may carry on after a park.
     by_model: bool,
@@ -277,6 +280,23 @@ async fn drive<F: std::future::Future<Output = ()>>(fut: F, q: &mut Queue) {
     report_dropped(&q.inbox, &q.events);
 }
 
+fn model_chain(cfg: &mu_base::config::Configs, selector: &str, primary: &str) -> Option<ModelChain> {
+    let role = mu_base::models::split_level(selector.strip_prefix('@')?).0;
+    let assigned = mu_base::models::task_role_chain(&role, cfg).into_iter().find(|r| cfg.role(r).is_some())?;
+    let set = cfg.active_set()?;
+    let mut models = vec![primary.to_string()];
+    for selector in cfg.failover_chain(&set, &assigned) {
+        if !models.contains(&selector) {
+            models.push(selector);
+        }
+    }
+    (models.len() > 1).then(|| ModelChain {
+        models,
+        index: 0,
+        threshold_ms: cfg.failover_wait_threshold().as_millis().min(u64::MAX as u128) as u64,
+    })
+}
+
 impl Agent {
     pub fn new(i: AgentInit) -> Self {
         let mut tools = Tools::new(i.cwd.clone(), i.plugins.clone());
@@ -296,6 +316,13 @@ impl Agent {
         let budget = (i.run.subagent && (i.run.request_budget > 0 || i.run.cost_cap > 0.0))
             .then(|| budget::Budget::new(i.run.request_budget, i.run.budget_notice, i.run.cost_cap));
         let (title_tx, title_rx) = unbounded_channel();
+        let chain = if let Some((fallbacks, threshold_ms)) = &i.run.relayed_model_chain {
+            let mut models = vec![i.model.id.clone()];
+            models.extend(fallbacks.iter().filter(|s| *s != &i.model.id).cloned());
+            (models.len() > 1).then_some(ModelChain { models, index: 0, threshold_ms: *threshold_ms })
+        } else {
+            i.run.model_selector.as_deref().and_then(|s| model_chain(&i.providers.cfg, s, &i.model.id))
+        };
         Self {
             tools,
             cwd: i.cwd.clone(),
@@ -315,6 +342,7 @@ impl Agent {
                 thinking: i.thinking,
                 live_thinking: Rc::new(Cell::new(i.thinking)),
                 pricing_checked: false,
+                chain,
             },
             title: TitleState {
                 text: None,

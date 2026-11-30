@@ -27,11 +27,14 @@ impl Agent {
         let prev = ModeState {
             name: def.name.clone(),
             prev_model: Some(self.model.model.id.clone()),
+            prev_chain: self.model.chain.clone(),
             prev_thinking: self.model.thinking,
             by_model,
         };
         if let Some(sel) = &chosen {
-            self.set_model(sel);
+            if sel != &self.model.model.id {
+                self.set_model(sel);
+            }
         } else {
             if let Some(sel) = def.model.iter().find(|s| self.selector_usable(s)) {
                 self.set_model(sel);
@@ -43,7 +46,7 @@ impl Agent {
         if let Some(s) = self.session.as_mut() {
             s.mode_change(
                 name,
-                json!({"prevModel": prev.prev_model, "prevThinking": prev.prev_thinking.as_str(), "byModel": by_model}),
+                json!({"prevModel": prev.prev_model, "prevChain": prev.prev_chain, "prevThinking": prev.prev_thinking.as_str(), "byModel": by_model}),
             );
         }
         self.plan.mode = Some(prev);
@@ -90,6 +93,12 @@ impl Agent {
         if restore {
             if let Some(m) = p.prev_model {
                 self.set_model(&m);
+                if self.model.model.id == m {
+                    self.model.chain = p.prev_chain;
+                    if let Some(s) = self.session.as_mut() {
+                        s.custom("model_chain", json!(self.model.chain));
+                    }
+                }
             }
             self.set_thinking(p.prev_thinking);
         }

@@ -459,6 +459,9 @@ fn texts_of(parts: &Value, sep: &str) -> String {
 
 /// Maps an in-stream error by OpenAI's error code.
 fn stream_failure(code: &str, msg: &str, param: &str) -> ProviderError {
+    if code == "rate_limit_exceeded" {
+        return ProviderError::RateLimit { msg: msg.into(), retry_after: retry::hint(msg) };
+    }
     if let Some((retryable, text)) = retry::chatgpt_text(code, msg, param) {
         return retry::classify(text, None, retryable, false);
     }
@@ -932,7 +935,7 @@ mod tests {
             let (_, res) = run(frame(code).as_bytes(), 1);
             res.unwrap_err()
         };
-        assert!(matches!(class("rate_limit_exceeded"), ProviderError::Retryable { .. }));
+        assert!(matches!(class("rate_limit_exceeded"), ProviderError::RateLimit { .. }));
         assert!(matches!(class("server_error"), ProviderError::Retryable { .. }));
         assert!(matches!(class("context_length_exceeded"), ProviderError::Overflow(_)));
         let fatal = class("invalid_prompt");

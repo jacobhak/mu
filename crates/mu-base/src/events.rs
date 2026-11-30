@@ -643,6 +643,16 @@ pub enum AgentEvent {
         delay: Duration,
         reason: String,
     },
+    Failover {
+        from: String,
+        to: String,
+        attempt: usize,
+        total: usize,
+    },
+    FailoverEnd {
+        model: String,
+        success: bool,
+    },
     Notice(String),
     /// A line of a nested child's session file, passing through a mirrored worker to its parent.
     ChildEntry {

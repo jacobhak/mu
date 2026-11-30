@@ -349,6 +349,9 @@ describe("mapError", () => {
 
   it("serialises as an Anthropic error body", () => {
     assert.deepEqual(mapError(wrap(429, "rate_limit_error", "slow")).body(), { type: "error", error: { type: "rate_limit_error", message: "slow" } });
+    assert.equal(mapError(`${wrap(429, "rate_limit_error", "slow")} retry-after-ms=1500`).message, "slow retry-after-ms=1500");
+    assert.equal(mapError('429 {"error":{"code":"rate_limit_exceeded","message":"slow"}}').status, 429);
+    assert.equal(mapError('{"error":{"code":"rate_limit_exceeded","message":"slow"}}').body().error.type, "rate_limit_error");
   });
 });
 

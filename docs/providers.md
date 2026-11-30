@@ -26,9 +26,9 @@ OpenAI lets open-source tools run requests on a ChatGPT Plus or Pro plan. mu sig
 
 Sign in from `/login` (the first row, "Continue with ChatGPT") or with `mu auth login openai-chatgpt`. mu opens the sign-in page in your browser; the browser returns to `127.0.0.1:1455`. Over SSH, or wherever the browser cannot reach that address, the browser ends on a page that does not load. Copy its address and paste it into mu (or the terminal running `mu auth login`), then press Enter. Esc cancels, and nothing is saved.
 
-Plan models come from your account's own list and appear in `/switch` and `/model` marked `ChatGPT plan`. `openai/<model>` (your API key) and `openai-chatgpt/<model>` (your plan) are separate choices; mu has no preference between them.
+Plan models come from your account's own list and appear in `/switch` and `/model` marked `ChatGPT plan`. `openai/<model>` (your API key) and `openai-chatgpt/<model>` (your plan) are separate choices; mu has no preference between them. You can explicitly configure [rate-limit failover](model-roles.md#rate-limit-failover) between role-selected models; mu does not automatically pick an alternative.
 
-Plan usage counts against your plan's limits. At a limit, mu stops with OpenAI's message: open https://chatgpt.com/settings/usage (Manage usage) to see or change usage, or ask your workspace admin for a workspace plan. The first time you sign in, mu says "You're using your ChatGPT plan" once.
+Plan usage counts against your plan's limits. If the request stops at a limit, mu shows OpenAI's message: open https://chatgpt.com/settings/usage (Manage usage) to see or change usage, or ask your workspace admin for a workspace plan. The first time you sign in, mu says "You're using your ChatGPT plan" once.
 
 Sign out with `/logout` (or `mu auth logout openai-chatgpt`). mu revokes the refresh token at OpenAI. If OpenAI does not confirm the revocation, mu says so; disconnect mu under your ChatGPT settings, apps, then. The client registration is kept, so a later sign-in reuses it. `mu auth rm openai-chatgpt` does the same.
 

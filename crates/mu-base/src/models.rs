@@ -324,6 +324,15 @@ pub fn role_chain_for(role: &str, cfg: &Configs) -> Vec<String> {
     chain
 }
 
+/// Role assignment chain for a task, including the implicit task fallback for custom roles.
+pub fn task_role_chain(role: &str, cfg: &Configs) -> Vec<String> {
+    if crate::roles::is_builtin(role) {
+        role_chain(role)
+    } else {
+        crate::roles::custom_chain(role, &cfg.role_meta(role).unwrap_or_default().fallback)
+    }
+}
+
 /// First configured role in the chain, as a selector string (`@role`).
 pub fn role_selector(role: &str, cfg: &Configs) -> Option<String> {
     role_chain_for(role, cfg).into_iter().find(|r| cfg.role(r).is_some()).map(|r| format!("@{r}"))

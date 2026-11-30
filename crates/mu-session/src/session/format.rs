@@ -72,6 +72,8 @@ pub struct Loaded {
     /// Where the active branch last worked: its newest `cwd_change`, `None` if it never switched.
     pub cwd: Option<std::path::PathBuf>,
     pub todo: Option<Value>,
+    /// The role-selected model chain and its committed position on the active branch.
+    pub model_chain: Option<Value>,
     /// Problems found (and repaired) while loading.
     pub warnings: Vec<String>,
 }
@@ -130,6 +132,7 @@ struct Index {
     review_base: bool,
     /// A `cwd_change` custom entry.
     cwd_change: bool,
+    model_chain: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -269,9 +272,20 @@ fn scan(path: &Path) -> Result<Scan> {
         let plugin_ctx = kind == "custom" && p.custom_type.as_deref() == Some("plugin_context");
         let review_base = kind == "custom" && p.custom_type.as_deref() == Some("review_base");
         let cwd_change = kind == "custom" && p.custom_type.as_deref() == Some(super::file::CWD_CHANGE);
+        let model_chain = kind == "custom" && p.custom_type.as_deref() == Some("model_chain");
         by_id.insert(id.clone(), index.len());
         last = Some(index.len());
-        index.push(Index { id, parent: p.parent_id, offset: start, kind, todo, plugin_ctx, review_base, cwd_change });
+        index.push(Index {
+            id,
+            parent: p.parent_id,
+            offset: start,
+            kind,
+            todo,
+            plugin_ctx,
+            review_base,
+            cwd_change,
+            model_chain,
+        });
     }
     if !header_seen {
         bail!("not a v3 session file: {}", path.display());
@@ -309,7 +323,7 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
             "message" => in_window || last_todo == Some(pos),
             "custom_message" => in_window,
             "model_change" | "thinking_level_change" | "title_change" | "mode_change" => true,
-            "custom" => e.plugin_ctx || e.review_base || e.cwd_change,
+            "custom" => e.plugin_ctx || e.review_base || e.cwd_change || e.model_chain,
             _ => false,
         };
         if !needed {
@@ -348,6 +362,7 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                 loaded.messages.push(Message::user(&format!("<system-reminder>\n{text}\n</system-reminder>")));
             }
             "model_change" => {
+                loaded.model_chain = None;
                 // omp writes `model: "provider/id"`; pi writes `provider` and `modelId`.
                 loaded.model = match (v["provider"].as_str(), v["modelId"].as_str()) {
                     (Some(p), Some(m)) => Some(format!("{p}/{m}")),
@@ -360,7 +375,12 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                 loaded.mode = Some((v["mode"].as_str().unwrap_or("none").into(), v["data"].clone()));
             }
             "custom" => {
-                if e.review_base {
+                if e.model_chain {
+                    loaded.model_chain = Some(v["data"].clone());
+                    if let Some(model) = v["data"]["committed_model"].as_str() {
+                        loaded.model = Some(model.to_string());
+                    }
+                } else if e.review_base {
                     loaded.review_base = Some(v["data"].clone());
                 } else if e.cwd_change {
                     loaded.cwd = v["data"]["cwd"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
@@ -391,6 +411,39 @@ mod tests {
         let d = std::env::temp_dir().join(format!("mu-test-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn model_chain_tracks_the_active_branch_even_before_compaction() {
+        let d = tmp("model-chain");
+        let p = d.join("s.jsonl");
+        let header = json!({"type":"session","version":3,"id":"a","timestamp":"t","cwd":"/"});
+        let first = json!({"type":"custom","id":"1","parentId":null,"customType":"model_chain","data":{"models":["a/one","a/two"],"index":0}});
+        let abandoned = json!({"type":"custom","id":"2","parentId":"1","customType":"model_chain","data":{"models":["a/one","a/two"],"index":1}});
+        let active = json!({"type":"custom","id":"3","parentId":"1","customType":"rewind","data":{}});
+        std::fs::write(&p, format!("{header}\n{first}\n{abandoned}\n{active}\n")).unwrap();
+        assert_eq!(load(&p).unwrap().model_chain, Some(first["data"].clone()));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn model_change_clears_old_chain_and_later_chain_records_progress() {
+        let d = tmp("model-chain-switch");
+        let p = d.join("s.jsonl");
+        let header = json!({"type":"session","version":3,"id":"a","timestamp":"t","cwd":"/"});
+        let first = json!({"type":"custom","id":"1","parentId":null,"customType":"model_chain","data":{"models":["a/one","a/two"],"index":1,"committed_model":"a/two"}});
+        let switch = json!({"type":"model_change","id":"2","parentId":"1","model":"b/one"});
+        std::fs::write(&p, format!("{header}\n{first}\n{switch}\n")).unwrap();
+        let loaded = load(&p).unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("b/one"));
+        assert_eq!(loaded.model_chain, None);
+
+        let progress = json!({"type":"custom","id":"3","parentId":"2","customType":"model_chain","data":{"models":["b/one","b/two"],"index":1,"committed_model":"b/two"}});
+        std::fs::write(&p, format!("{header}\n{first}\n{switch}\n{progress}\n")).unwrap();
+        let loaded = load(&p).unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("b/two"));
+        assert_eq!(loaded.model_chain, Some(progress["data"].clone()));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

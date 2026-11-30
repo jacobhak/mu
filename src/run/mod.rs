@@ -192,7 +192,15 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
     if task_resume.is_some() {
         resume = task_resume.clone();
     }
-    let sel = select_model(cli, &cfgs, agent_def.as_ref(), task.as_ref())?;
+    let resume_model = task
+        .as_ref()
+        .filter(|p| relays(p) && task_resume.is_some() && cli.model.is_none() && !p["model"].is_string())
+        .and_then(|p| p["resumeModel"].as_str())
+        .map(String::from);
+    let sel = match resume_model {
+        Some(model) => Some(model),
+        None => select_model(cli, &cfgs, agent_def.as_ref(), task.as_ref())?,
+    };
     let def_thinking = agent_def.as_ref().and_then(|d| d.thinking.as_deref()).and_then(models::Thinking::parse);
     let role_sel = sel.clone();
     let level = cli_thinking.or(def_thinking);
@@ -212,7 +220,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
             // A locked agent cannot read the key store yet: it starts with no model and takes this one
             // once a client has unlocked it.
             Err(e) if agent && is_locked(&e) => {
-                deferred_model = sel.or_else(|| cfgs.role("default"));
+                deferred_model = crate::cli::select::selector_provenance(&cfgs, sel.as_deref());
                 (models::ModelSpec::unselected(), cli_thinking.or(level).unwrap_or(models::Thinking::Medium))
             }
             picked => picked?,
@@ -246,11 +254,20 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
     let mut run = agent::RunConfig {
         exit_on_resume_failure: cli.print.is_some() || task_resume.is_some(),
         pin_model: (cli.model.is_some() || task.as_ref().is_some_and(|t| t["model"].is_string())) && resume.is_some(),
+        model_selector: crate::cli::select::selector_provenance(&cfgs, role_sel.as_deref()),
         pin_thinking: cli_thinking.is_some() && resume.is_some(),
         permission_mode: permissions,
         ..Default::default()
     };
     if let Some(p) = &task {
+        if stdio.is_some()
+            && let (Some(role), Ok(allow)) = (
+                role_sel.as_deref().and_then(|s| s.strip_prefix('@')).map(|s| models::split_level(s).0),
+                serde_json::from_value::<mu_tools::tools::relay::RelayAllow>(p["relayModels"].clone()),
+            )
+        {
+            run.relayed_model_chain = allow.failover.get(&role).cloned().map(|c| (c, allow.failover_threshold_ms));
+        }
         apply_task(&mut run, p, &cfgs);
     }
     run.task_launch = task_launch(task.as_ref(), &cfgs);

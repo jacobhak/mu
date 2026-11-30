@@ -1,6 +1,6 @@
 # Config
 
-`~/.mu/config.toml` is optional, and so is every key in it. Under a [profile](usage.md#profile-home) (`--profile`, `MU_PROFILE`) `~/.mu/profiles/<name>/config.toml` is merged over it: a table is merged key by key, any other value (an array included) replaces the shared one, and what mu saves itself (`/theme`, an "everywhere" permission grant) is written to the profile's file. A file that does not parse is skipped with a warning naming it. The values below are the defaults. Model roles, per-model limits and compaction thresholds live in [`models.toml`](model-roles.md#models-toml), not here; a `[compaction]` table left in `config.toml` is no longer read and warns at startup.
+`~/.mu/config.toml` is optional, and so is every key in it. Under a [profile](usage.md#profile-home) (`--profile`, `MU_PROFILE`) `~/.mu/profiles/<name>/config.toml` is merged over it: a table is merged key by key, any other value (an array included) replaces the shared one, and what mu saves itself (`/theme`, an "everywhere" permission grant) is written to the profile's file. A file that does not parse is skipped with a warning naming it. The values below are the defaults. Model roles, [rate-limit failover](model-roles.md#rate-limit-failover), per-model limits and compaction thresholds live in [`models.toml`](model-roles.md#models-toml), not here; a `[compaction]` table left in `config.toml` is no longer read and warns at startup.
 
 ```toml
 [theme]

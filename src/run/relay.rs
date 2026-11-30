@@ -244,6 +244,23 @@ impl Relay for StdioRelay {
         })
     }
 
+    fn stream_with_rate_limit<'a>(
+        &'a self,
+        req: &'a Request<'a>,
+        cancel: &'a CancellationToken,
+        ev: &'a mut dyn FnMut(StreamEvent),
+        threshold: std::time::Duration,
+    ) -> LocalFuture<'a, Result<Message, ProviderError>> {
+        Box::pin(async move {
+            self.send_blobs(req.messages);
+            let mut call = StreamCall::of(req);
+            call.rate_limit_threshold_ms = Some(u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX));
+            let mut p = self.start(Call::Stream(Box::new(call)))?;
+            let done = self.finish(&mut p, cancel, |e| ev(e.to_stream())).await?;
+            done.message.ok_or_else(|| ProviderError::Fatal("the parent's answer to stream has no message".into()))
+        })
+    }
+
     fn complete<'a>(
         &'a self,
         target: &'a str,
@@ -410,6 +427,28 @@ mod tests {
         assert_eq!(seen, "hello");
         let m = got.expect("a message");
         assert_eq!(serde_json::to_value(&m).expect("json")["content"][0]["text"], "done");
+    }
+
+    #[test]
+    fn a_rate_limit_threshold_reaches_the_parent() {
+        let (w, parent) = Wire::new();
+        let providers = w.providers();
+        let h = std::thread::spawn(move || {
+            let (id, call) = parent.next_call();
+            let Call::Stream(call) = call else { panic!("not a stream call") };
+            assert_eq!(call.rate_limit_threshold_ms, Some(1234));
+            parent.say(id, Reply::Done(Box::new(Done::message(assistant("done")))));
+        });
+        let spec = spec();
+        let msgs = [Message::user("hi")];
+        let result = block_on(providers.stream_with_rate_limit(
+            &request(&spec, &msgs),
+            &CancellationToken::new(),
+            &mut |_| {},
+            std::time::Duration::from_millis(1234),
+        ));
+        h.join().expect("parent");
+        assert!(result.is_ok());
     }
 
     #[test]

@@ -190,15 +190,19 @@ export function mapError(raw) {
   const m = /^\s*(\d{3})\s+([\s\S]*)$/.exec(msg);
   const status = m ? Number(m[1]) : undefined;
   let detail = m ? m[2] : msg;
+  const retryHint = /(?:^|\s)(retry-after-ms=\d+(?:\.\d+)?)(?:\s|$)/.exec(detail)?.[1];
+  if (retryHint) detail = detail.replace(/\s*retry-after-ms=\d+(?:\.\d+)?(?=\s|$)/, "").trim();
   let kind;
   try {
     const j = JSON.parse(detail);
     const e = j.error ?? j;
     if (typeof e?.message === "string") detail = e.message;
     if (typeof e?.type === "string") kind = e.type;
+    if (e?.code === "rate_limit_exceeded" || e?.code === 429 || e?.code === "429") kind = "rate_limit_error";
   } catch {
     /* plain text */
   }
+  if (retryHint) detail = `${detail} ${retryHint}`.trim();
   const authText = /not configured|no api key|unauthori|authentication|credential|oauth|log ?in\b|token (has )?expired/i;
   if (status === 401 || status === 403 || kind === "authentication_error" || kind === "permission_error" || (!status && authText.test(msg))) {
     return new ApiError(401, "authentication_error", detail);

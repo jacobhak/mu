@@ -21,8 +21,8 @@ use tokio::sync::{mpsc, oneshot};
 /// 5: the plan dialog became a generic document review; 6: the `read_bytes` and `write_bytes` host
 /// calls, and listening `ports` on a job; 7: session rows carry `helper`, `state_key` and `actions`;
 /// the `remote_action` host call; 8: the `new_agent` host call, and `targets` in the live sessions;
-/// 9: `SubagentState::Queued` and `Command::Interrupt`).
-pub const WIRE: u32 = 9;
+/// 9: `SubagentState::Queued` and `Command::Interrupt`; 10: failover events).
+pub const WIRE: u32 = 10;
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]

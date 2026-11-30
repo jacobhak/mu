@@ -345,6 +345,20 @@ fn invalid_set_name(name: &str) -> String {
     format!("invalid set name `{name}`: use a letter, then letters, digits, - or _")
 }
 
+fn validate_failover_chain(chain: &[String]) -> Result<(), String> {
+    if chain.iter().any(|s| !model_config::concrete_selector(s)) {
+        return Err("failover models must be concrete provider/model selectors".into());
+    }
+    Ok(())
+}
+
+fn validate_failover_threshold(threshold: &str) -> Result<(), String> {
+    if parse_duration(threshold).is_none() {
+        return Err("invalid wait threshold; use a duration such as 30s".into());
+    }
+    Ok(())
+}
+
 impl Configs {
     /// Test and tool helper: a `Configs` holding just this `models.toml` text.
     pub fn from_models_toml(text: &str) -> Self {
@@ -354,6 +368,75 @@ impl Configs {
     /// Configured `provider/model[:level]` for a role in the active set.
     pub fn role(&self, name: &str) -> Option<String> {
         self.models.borrow().role(name).cloned()
+    }
+
+    /// Ordered concrete alternatives for an assigned role in a particular set.
+    pub fn failover_chain(&self, set: &str, role: &str) -> Vec<String> {
+        self.models.borrow().failover.sets.get(set).and_then(|roles| roles.get(role)).cloned().unwrap_or_default()
+    }
+
+    pub fn failover_wait_threshold(&self) -> std::time::Duration {
+        parse_duration(&self.models.borrow().failover.wait_threshold).unwrap_or(std::time::Duration::from_secs(30))
+    }
+
+    pub fn failover_wait_threshold_text(&self) -> String {
+        self.models.borrow().failover.wait_threshold.clone()
+    }
+
+    /// Atomically saves a role's failover chain and the global threshold.
+    pub fn edit_failover(&self, set: &str, role: &str, chain: &[String], threshold: &str) -> Result<(), String> {
+        validate_failover_threshold(threshold)?;
+        validate_failover_chain(chain)?;
+        self.edit_models(|text| {
+            model_config::validate_role_target(text, set)?;
+            model_config::write_failover(text, set, role, chain, threshold)
+        })
+    }
+
+    /// Saves the global failover threshold without changing any role's chain.
+    pub fn edit_failover_threshold(&self, threshold: &str) -> Result<(), String> {
+        validate_failover_threshold(threshold)?;
+        self.edit_models(|text| model_config::write_failover_threshold(text, threshold))
+    }
+
+    /// Saves a role assignment and its failover chain in one transaction.
+    pub fn edit_role_with_failover(
+        &self,
+        set: &str,
+        name: &str,
+        model: Option<&str>,
+        chain: &[String],
+    ) -> Result<(), String> {
+        validate_failover_chain(chain)?;
+        self.edit_models(|text| {
+            model_config::validate_role_target(text, set)?;
+            let text = match model {
+                Some(model) => model_config::write_role(text, set, name, model)?,
+                None => model_config::remove_role(text, set, name)?,
+            };
+            model_config::write_failover_chain(&text, set, name, chain)
+        })
+    }
+
+    /// Saves a custom role assignment, metadata and failover chain in one transaction.
+    pub fn edit_custom_role_with_failover(
+        &self,
+        set: &str,
+        name: &str,
+        model: Option<&str>,
+        meta: &RoleMeta,
+        chain: &[String],
+    ) -> Result<(), String> {
+        validate_failover_chain(chain)?;
+        self.edit_models(|text| {
+            model_config::validate_role_target(text, set)?;
+            let text = model_config::write_role_meta(text, name, meta)?;
+            let text = match model {
+                Some(model) => model_config::write_role(&text, set, name, model)?,
+                None => model_config::remove_role(&text, set, name)?,
+            };
+            model_config::write_failover_chain(&text, set, name, chain)
+        })
     }
 
     pub fn role_cycle(&self) -> Vec<String> {
@@ -374,6 +457,9 @@ impl Configs {
             .map(|roles| roles.keys().cloned().collect())
             .unwrap_or_default();
         names.extend(models.roles.keys().cloned());
+        if let Some(roles) = models.failover.sets.get(models.active().unwrap_or(model_config::MAIN_SET)) {
+            names.extend(roles.keys().cloned());
+        }
         names.retain(|n| !crate::roles::is_builtin(n));
         names.sort_unstable();
         names.dedup();
@@ -512,10 +598,13 @@ impl Configs {
         if self.set_names().iter().any(|n| n == name) {
             return Err(format!("model set `{name}` already exists"));
         }
-        let from = self.active_set();
-        let roles = from.as_ref().and_then(|f| self.models.borrow().sets.get(f).cloned()).unwrap_or_default();
+        let mut from = None;
         self.edit_models(|t| {
+            let current = model_config::parse(t).0;
+            from = current.active().map(String::from);
+            let roles = from.as_ref().and_then(|f| current.sets.get(f)).cloned().unwrap_or_default();
             let t = model_config::write_set(t, name, &roles)?;
+            let t = model_config::copy_set_failover(&t, from.as_deref(), name)?;
             model_config::write_active(&t, name)
         })?;
         Ok(from)
@@ -663,6 +752,37 @@ mod tests {
         let out = std::fs::read_to_string(&path).unwrap();
         assert!(!out.contains("[roles") && !out.contains("writer"), "{out}");
         assert_eq!((cfg.role("writer"), cfg.sets_with_role("writer")), (None, vec![]));
+
+        std::fs::write(&path, "# disk\n[sets.main]\ndefault = 'old/model'\n[failover]\nwait_threshold = '10s'\n[failover.sets.main]\nsmol = ['other/model']\n").unwrap();
+        cfg.edit_role_with_failover("main", "default", Some("new/model"), &["backup/model".into()]).unwrap();
+        assert_eq!(cfg.role("default").as_deref(), Some("new/model"));
+        assert_eq!(cfg.failover_chain("main", "default"), ["backup/model"]);
+        cfg.edit_custom_role_with_failover("main", "writer", Some("w/m"), &meta, &["w/backup".into()]).unwrap();
+        assert_eq!(cfg.role_meta("writer"), Some(meta.clone()));
+        assert_eq!(cfg.failover_chain("main", "writer"), ["w/backup"]);
+        cfg.edit_failover_threshold("45s").unwrap();
+        assert_eq!(cfg.failover_wait_threshold_text(), "45s");
+        assert_eq!(cfg.failover_chain("main", "smol"), ["other/model"]);
+        assert_eq!(cfg.failover_chain("main", "default"), ["backup/model"]);
+        assert_eq!(cfg.failover_chain("main", "writer"), ["w/backup"]);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(before.contains("# disk"));
+        assert!(cfg.edit_failover_threshold("invalid").is_err());
+        assert!(cfg.edit_role_with_failover("main", "default", Some("x/y"), &["@smol".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(cfg.role("default").as_deref(), Some("new/model"));
+        cfg.edit_custom_role_with_failover("main", "writer", None, &RoleMeta::default(), &[]).unwrap();
+        assert_eq!(cfg.role("writer"), None);
+        assert_eq!(cfg.role_meta("writer"), None);
+        assert!(cfg.failover_chain("main", "writer").is_empty());
+        cfg.edit_custom_role_with_failover("main", "writer", None, &RoleMeta::default(), &["w/backup".into()]).unwrap();
+        assert!(cfg.custom_role_names().contains(&"writer".to_string()));
+        std::fs::write(&path, "[sets.main]\ndefault = 'old/model'\nfailover = 'bad'\n[failover]\nsets = 1\n").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let cached = cfg.models.borrow().clone();
+        assert!(cfg.edit_role_with_failover("main", "default", Some("new/model"), &["b/m".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(*cfg.models.borrow(), cached);
         std::fs::remove_file(path).unwrap();
     }
 

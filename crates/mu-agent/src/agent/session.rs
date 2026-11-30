@@ -27,6 +27,7 @@ impl Agent {
             Ok(mut s) => {
                 self.attach_error_sink(&mut s);
                 s.model_change(&self.model.model.id);
+                s.custom("model_chain", json!(self.model.chain));
                 s.thinking_change(self.model.thinking.as_str());
                 self.session = Some(s);
                 self.tools.set_session(&self.session_id(), self.session.as_ref().map(|s| s.path.clone()));
@@ -197,6 +198,16 @@ impl Agent {
         self.reset_conversation();
         let stored_mode = loaded.mode.as_ref().filter(|(m, _)| m != "none").cloned();
         let last_cwd = loaded.cwd.clone();
+        if self.ports.providers.is_relayed() {
+            if !self.run.pin_model
+                && let Some(model) = loaded.model.as_deref()
+            {
+                let _ = self.ports.providers.resolve_relayed(model).await;
+            }
+            if let Some(model) = stored_mode.as_ref().and_then(|(_, data)| data["prevModel"].as_str()) {
+                let _ = self.ports.providers.resolve_relayed(model).await;
+            }
+        }
         self.apply_loaded_settings(&loaded, &mut s);
         let resume_hits = self.restore_history(loaded);
         s.set_owner_cwd(&self.cwd);
@@ -223,7 +234,10 @@ impl Agent {
                 let prev_thinking =
                     data["prevThinking"].as_str().and_then(Thinking::parse).unwrap_or(self.model.thinking);
                 let by_model = data["byModel"].as_bool().unwrap_or(false);
-                self.plan.mode = Some(ModeState { name, prev_model, prev_thinking, by_model });
+                let prev_chain = serde_json::from_value::<ModelChain>(data["prevChain"].clone())
+                    .ok()
+                    .filter(|c| c.index < c.models.len());
+                self.plan.mode = Some(ModeState { name, prev_model, prev_chain, prev_thinking, by_model });
             }
         }
         self.resumed = true;
@@ -245,13 +259,25 @@ impl Agent {
 
     /// Model, thinking level and stored costs of a loaded session; a pinned flag wins over the file.
     fn apply_loaded_settings(&mut self, loaded: &Loaded, s: &mut SessionFile) {
-        if let Some(m) = loaded.model.as_deref().filter(|_| !self.run.pin_model) {
-            match self.ports.providers.resolve(m) {
-                Ok((spec, _)) => self.model.model = spec,
-                Err(e) => self.error(format!("session model {m}: {e}")),
-            }
-        } else if self.run.pin_model && loaded.model.as_deref() != Some(self.model.model.id.as_str()) {
+        if self.run.pin_model {
             s.model_change(&self.model.model.id);
+            s.custom("model_chain", json!(self.model.chain));
+        } else {
+            self.model.chain = None;
+            if let Some(m) = loaded.model.as_deref() {
+                match self.ports.providers.resolve(m) {
+                    Ok((spec, _)) => {
+                        self.model.model = spec;
+                        self.model.chain = loaded.model_chain.as_ref().and_then(|v| {
+                            if v["committed_model"].as_str().is_some_and(|id| id != self.model.model.id) {
+                                return None;
+                            }
+                            serde_json::from_value::<ModelChain>(v.clone()).ok().filter(|c| c.index < c.models.len())
+                        });
+                    }
+                    Err(e) => self.error(format!("session model {m}: {e}")),
+                }
+            }
         }
         if let Some(t) = loaded.thinking.as_deref().and_then(Thinking::parse).filter(|_| !self.run.pin_thinking) {
             self.model.thinking = t;
@@ -318,5 +344,42 @@ impl Agent {
             from.join(", ")
         ));
         self.mail.announced.extend(waiting.into_iter().map(|n| n.name));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::agent;
+    use mu_testutil::block_on_local as run;
+
+    #[test]
+    fn pinned_resume_persists_the_selected_chain_even_for_the_same_model() {
+        run(async {
+            let (mut a, _) = agent(vec![]);
+            assert!(a.ensure_session().await);
+            let path = a.session.as_ref().unwrap().path.clone();
+            let id = a.model.model.id.clone();
+            a.model.chain =
+                Some(ModelChain { models: vec![id, "example/fallback".into()], index: 0, threshold_ms: 123 });
+            a.run.pin_model = true;
+            assert!(a.load_session(&path).await);
+            let loaded = format::load(&path).unwrap();
+            assert_eq!(loaded.model_chain.unwrap()["threshold_ms"], 123);
+        });
+    }
+
+    #[test]
+    fn resume_drops_chain_when_the_stored_model_cannot_resolve() {
+        run(async {
+            let (mut a, _) = agent(vec![]);
+            assert!(a.ensure_session().await);
+            let path = a.session.as_ref().unwrap().path.clone();
+            let s = a.session.as_mut().unwrap();
+            s.model_change("invalid");
+            s.custom("model_chain", json!({"models":["invalid", "example/fallback"], "index":0, "threshold_ms":123}));
+            assert!(a.load_session(&path).await);
+            assert!(a.model.chain.is_none());
+        });
     }
 }

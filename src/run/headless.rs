@@ -20,7 +20,10 @@ impl Accum {
         match e {
             AgentEvent::Text(t) => self.buf.push_str(t),
             // The provider starts the reply over, so the partial text is not part of the answer.
-            AgentEvent::Retry { .. } => self.buf.clear(),
+            AgentEvent::Retry { .. } | AgentEvent::Failover { .. } => {
+                self.buf.clear();
+                self.last.clear();
+            }
             AgentEvent::BlockEnd => {
                 if !self.buf.is_empty() {
                     self.last = std::mem::take(&mut self.buf);
@@ -150,6 +153,16 @@ pub async fn print_mode_with(
                 eprintln!("↻ {}", retry_notice(attempt, max_attempts, delay, &reason))
             }
             AgentEvent::Compacted { before, after } => eprintln!("── compacted {before}→{after} tokens"),
+            AgentEvent::Failover { from, to, attempt, total } => {
+                eprintln!("Rate limit: {from}. Partial response abandoned; trying failover {attempt}/{total}: {to}");
+            }
+            AgentEvent::FailoverEnd { model, success } => {
+                if success {
+                    eprintln!("Switched session model to {model}");
+                } else {
+                    eprintln!("Failover stopped; session model remains {model}");
+                }
+            }
             AgentEvent::Notice(s) => eprintln!("{s}"),
             AgentEvent::Error(s) => {
                 eprintln!("{s}");
@@ -394,6 +407,16 @@ pub(crate) async fn run_subagent(
             AgentEvent::Retry { attempt, max_attempts, delay, reason } => {
                 eprintln!("{}", retry_notice(attempt, max_attempts, delay, &reason))
             }
+            AgentEvent::Failover { from, to, attempt, total } => {
+                eprintln!("Rate limit: {from}. Partial response abandoned; trying failover {attempt}/{total}: {to}");
+            }
+            AgentEvent::FailoverEnd { model, success } => {
+                if success {
+                    eprintln!("Switched session model to {model}");
+                } else {
+                    eprintln!("Failover stopped; session model remains {model}");
+                }
+            }
             AgentEvent::Notice(s) => eprintln!("{s}"),
             AgentEvent::Error(s) => {
                 eprintln!("{s}");
@@ -628,6 +651,18 @@ mod tests {
         acc.fold(&AgentEvent::Text("full".into()));
         acc.fold(&AgentEvent::BlockEnd);
         assert_eq!(acc.text(), "full");
+    }
+
+    #[test]
+    fn failover_discards_all_partial_answer_blocks() {
+        let mut acc = Accum::default();
+        acc.fold(&AgentEvent::Text("partial block".into()));
+        acc.fold(&AgentEvent::BlockEnd);
+        acc.fold(&AgentEvent::Text("more partial".into()));
+        acc.fold(&AgentEvent::Failover { from: "a/m".into(), to: "b/m".into(), attempt: 1, total: 1 });
+        acc.fold(&AgentEvent::Text("replacement".into()));
+        acc.fold(&AgentEvent::BlockEnd);
+        assert_eq!(acc.text(), "replacement");
     }
 
     #[test]

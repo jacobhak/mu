@@ -36,6 +36,15 @@ smol = "anthropic/claude-haiku-5-5"
 [sets.openai]
 default = "openai/gpt-5.6:high"
 
+[failover]
+wait_threshold = "30s"                # global; independent of retry wait
+
+[failover.sets.main]
+default = ["openai/gpt-5.6:high", "other/model"] # ordered concrete alternatives
+
+[failover.sets.openai]
+default = ["anthropic/claude-opus-5-5:high"] # independent chain for this set
+
 [roles.writer]                        # settings only a custom role has
 description = "Long-form docs"        # what the model reads when it may delegate the role
 fallback = ["smol"]                   # roles tried, in order, when @writer has no model
@@ -52,6 +61,24 @@ max_tokens = 65536
 Every role lives in a **set**: a complete role list, usually one per provider. With one set (`main` by default) you never see sets. A role a set leaves out falls back along the chain in the table above, within that set. The active set is `set` if it names one; otherwise the only set, else `main`, else the first by name (and the file warns at startup when `set` is missing or wrong with several sets). `[roles.<name>]` is not part of a set: a custom role's `description`, `fallback` and `delegate` belong to the role in every set, while the model it points at is per set.
 
 `/modelset` switches sets: bare it lists them, `/modelset <name>` makes one active for this profile (new sessions and subagents follow, and the current session moves to the set's `@default`, or the active mode's model). `/modelset new <name>` copies the active set and switches to it, `delete`, `rename`, and `import` complete it. `/model` edits roles in the active set.
+
+### Rate-limit failover
+
+Failover is opt-in: configure an ordered list of concrete `provider/model` selectors, optionally with a thinking suffix, for a role in each set where you want it. In `/model`, open the role, choose **Rate-limit failover…**, then **Add model…**; select an existing entry to move or remove it. **Done** returns to the role draft, and the role's **Save** persists its assignment and chain together; **Cancel** discards the draft. **Failover settings…** on the role list saves the global wait threshold separately. The example above shows the equivalent `models.toml` settings. Invalid selectors in the file are ignored with a warning; role selectors such as `@smol` are not alternatives.
+
+This chain is distinct from the fallback between *roles* when a role is unset. If `@task` resolves to an assigned `@default`, for example, mu uses `default`'s failover chain in the active set, not `task`'s. Selecting a concrete model directly instead of a role does not attach a chain. An absent or empty chain leaves ordinary provider retry behavior unchanged; there is no automatic choice of another model.
+
+The threshold defaults to `30s` and applies across sets and roles. For a classified rate limit, a missing advertised delay or one greater than the threshold advances immediately; a delay at or below it is retried subject to the normal [`[retry]` policy](config.md) and attempt limit. Exhausting attempts advances to the next candidate. The retry policy's own wait limit still applies: if it rejects a delay within the failover threshold, mu advances instead of waiting. A provider instruction not to retry the rate-limited request also advances immediately.
+
+Classification includes HTTP 429 and recognized in-stream rate-limit errors: Anthropic `rate_limit_error` and certain gateway 429 messages, OpenAI Chat Completions rate-limit/too-many codes or types, and OpenAI Responses `rate_limit_exceeded`. Not every quota or provider error is recognized as a rate limit. Authentication errors, context overflow, server overload, other retryable errors and cancellation do not themselves trigger the chain. In particular, a non-rate-limit failure from a candidate stops the attempt rather than trying the rest.
+
+Before trying a candidate, mu skips models it cannot resolve, models without image support when the history contains images, and models whose estimated history plus system and tool overhead reaches their context window. It reports skips. If no candidate remains, the rate-limit error is returned; the committed model stays unchanged. Compatibility checks do not guarantee that a provider will accept the request.
+
+The TUI leaves any partial response visible as incomplete, announces the candidate, and marks it as trying failover in the status line. The request starts again on that candidate without adding the abandoned partial response to history or executing its tools. Only a successful candidate response changes the session's model; later requests continue from that position in the chain, not back at the primary. A candidate's explicit thinking suffix applies on success. Manually switching to a role constructs a fresh chain; switching directly to a model clears it.
+
+The chain, threshold and progress are saved in the session and restored on resume (or fork/rewind on the active branch), rather than silently adopting later configuration edits. A pinned model on resume takes precedence. To use changed settings in an existing session, switch to the role again. `/modelset new` copies the active set's failover settings; rename moves them and delete removes them. Switching sets selects the new set's session model and policy as described above; editing a saved role alone does not switch the current session.
+
+Role-selected subagents also use their role's chain. For relayed task workers, the parent passes the allowed role alternatives and threshold through the provider relay; a direct model selection has no role chain. This is not a general failover policy for one-shot internal requests such as title generation, compaction or plugin model calls.
 
 ### Importing omp's config
 

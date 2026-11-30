@@ -22,6 +22,10 @@ pub const REFRESH_SOURCES: &str = "refresh_sources";
 pub const REFRESH_SOURCE: &str = "refresh_source";
 pub const EDIT_ROLE: &str = "edit_role";
 pub const EDIT_CUSTOM_ROLE: &str = "edit_custom_role";
+pub const EDIT_FAILOVER: &str = "edit_failover";
+pub const EDIT_ROLE_WITH_FAILOVER: &str = "edit_role_with_failover";
+pub const EDIT_CUSTOM_ROLE_WITH_FAILOVER: &str = "edit_custom_role_with_failover";
+pub const EDIT_FAILOVER_THRESHOLD: &str = "edit_failover_threshold";
 pub const SET_TABLE: &str = "set_table";
 pub const SWITCH_SET: &str = "switch_set";
 pub const NEW_SET: &str = "new_set";
@@ -62,6 +66,18 @@ pub struct RoleTable {
     pub set: String,
     pub path: PathBuf,
     pub roles: Vec<RoleView>,
+    #[serde(default)]
+    pub failover: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub wait_threshold: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditFailover {
+    pub set: String,
+    pub role: String,
+    pub chain: Vec<String>,
+    pub threshold: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,6 +93,23 @@ pub struct EditCustomRole {
     pub role: String,
     pub model: Option<String>,
     pub meta: RoleMeta,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditRoleWithFailover {
+    pub set: String,
+    pub role: String,
+    pub model: Option<String>,
+    pub chain: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditCustomRoleWithFailover {
+    pub set: String,
+    pub role: String,
+    pub model: Option<String>,
+    pub meta: RoleMeta,
+    pub chain: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,6 +163,10 @@ pub(super) fn register(r: &mut Registry) {
     r.add(REFRESH_SOURCE, refresh_source);
     r.add(EDIT_ROLE, edit_role);
     r.add(EDIT_CUSTOM_ROLE, edit_custom_role);
+    r.add(EDIT_FAILOVER, edit_failover);
+    r.add(EDIT_ROLE_WITH_FAILOVER, edit_role_with_failover);
+    r.add(EDIT_CUSTOM_ROLE_WITH_FAILOVER, edit_custom_role_with_failover);
+    r.add(EDIT_FAILOVER_THRESHOLD, edit_failover_threshold);
     r.add(SET_TABLE, set_table);
     r.add(SWITCH_SET, switch_set);
     r.add(NEW_SET, new_set);
@@ -173,11 +210,10 @@ fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 fn role_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
         let cfg = &l.providers.cfg;
-        Ok(RoleTable {
-            set: cfg.active_set().unwrap_or_else(|| MAIN_SET.into()),
-            path: models_path(),
-            roles: role_views(cfg, &l.ctx()),
-        })
+        let set = cfg.active_set().unwrap_or_else(|| MAIN_SET.into());
+        let roles = role_views(cfg, &l.ctx());
+        let failover = roles.iter().map(|r| (r.name.clone(), cfg.failover_chain(&set, &r.name))).collect();
+        Ok(RoleTable { set, path: models_path(), roles, failover, wait_threshold: cfg.failover_wait_threshold_text() })
     })
 }
 
@@ -237,12 +273,32 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     })
 }
 
+fn edit_failover(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |a: EditFailover| l.providers.cfg.edit_failover(&a.set, &a.role, &a.chain, &a.threshold))
+}
+
 fn edit_role(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: EditRole| l.providers.cfg.edit_role(&a.set, &a.role, a.model.as_deref()))
 }
 
 fn edit_custom_role(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: EditCustomRole| l.providers.cfg.edit_custom_role(&a.set, &a.role, a.model.as_deref(), &a.meta))
+}
+
+fn edit_role_with_failover(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |a: EditRoleWithFailover| {
+        l.providers.cfg.edit_role_with_failover(&a.set, &a.role, a.model.as_deref(), &a.chain)
+    })
+}
+
+fn edit_custom_role_with_failover(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |a: EditCustomRoleWithFailover| {
+        l.providers.cfg.edit_custom_role_with_failover(&a.set, &a.role, a.model.as_deref(), &a.meta, &a.chain)
+    })
+}
+
+fn edit_failover_threshold(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |threshold: String| l.providers.cfg.edit_failover_threshold(&threshold))
 }
 
 fn set_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {
@@ -385,7 +441,13 @@ mod tests {
         let back = round(&rows);
         assert_eq!((back.roles, back.rows, back.error), (rows.roles, rows.rows, rows.error));
 
-        let table = RoleTable { set: "main".into(), path: "/m.toml".into(), roles: vec![roles::unsaved("x")] };
+        let table = RoleTable {
+            set: "main".into(),
+            path: "/m.toml".into(),
+            roles: vec![roles::unsaved("x")],
+            failover: Default::default(),
+            wait_threshold: "30s".into(),
+        };
         let back = round(&table);
         assert_eq!((back.set, back.path, back.roles), (table.set, table.path, table.roles));
 

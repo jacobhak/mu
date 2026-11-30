@@ -143,6 +143,11 @@ fn resolve_cwd(raw: Option<&str>, default: &Path) -> Result<PathBuf, String> {
     Ok(p.to_path_buf())
 }
 
+fn resume_model(allow: &RelayAllow, session: &Path) -> Option<String> {
+    let loaded = mu_session::session::format::load(session).ok()?;
+    loaded.model.filter(|selector| allow.ids.contains(&mu_base::models::split_level(selector).0))
+}
+
 impl Tools {
     /// The models a relayed `agent` may call: what this process was itself allowed to pass on, else
     /// the role chain of the task's model (its `model` role, else the agent's own) and `smol`.
@@ -151,6 +156,9 @@ impl Tools {
             return a;
         }
         let Some(p) = self.plugins.providers() else { return RelayAllow::default() };
+        if p.is_relayed() {
+            return RelayAllow::default();
+        }
         let role = model.map_or(if agent == "scout" { "scout" } else { "task" }, |m| m.trim_start_matches('@'));
         let extra = self.agent_models.borrow().get(agent).cloned().unwrap_or_default();
         RelayAllow::for_task(&p, role, &extra)
@@ -295,7 +303,14 @@ impl Tools {
             });
             if relayed_here || launched {
                 p["relay"] = json!(true);
-                p["relayModels"] = json!(self.relay_allow(agent, model));
+                let allow = self.relay_allow(agent, model);
+                if model.is_none()
+                    && let Some(r) = &resumed[i]
+                    && let Some(id) = resume_model(&allow, &r.session)
+                {
+                    p["resumeModel"] = json!(id);
+                }
+                p["relayModels"] = json!(allow);
                 if !relay_tools.is_empty() {
                     p["relayTools"] = json!(relay_tools);
                 }
@@ -774,6 +789,23 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
         ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None }
     }
 
+    #[test]
+    fn resume_model_requires_inherited_authorization() {
+        let dir = std::env::temp_dir().join(format!("mu-resume-allow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let header = json!({"type":"session","version":3,"id":"a","timestamp":"t","cwd":"/"});
+        let model = json!({"type":"model_change","id":"1","parentId":null,"model":"old/current:high"});
+        let chain = json!({"type":"custom","id":"2","parentId":"1","customType":"model_chain","data":{"models":["old/current","other/model"],"index":0}});
+        std::fs::write(&path, format!("{header}\n{model}\n{chain}\n")).unwrap();
+        let mut allow = RelayAllow::default();
+        assert_eq!(resume_model(&allow, &path), None);
+        allow.ids.push("old/current".into());
+        assert_eq!(resume_model(&allow, &path).as_deref(), Some("old/current:high"));
+        assert_eq!(allow.ids, ["old/current"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_task_model_must_be_offered_and_reaches_the_child_payload() {
         use std::os::unix::fs::PermissionsExt;
@@ -823,8 +855,16 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
     fn a_relayed_parent_passes_its_own_models_on_unchanged() {
         let t = Tools::for_test();
         assert_eq!(t.relay_allow("task", None), RelayAllow::default(), "no providers, nothing to allow");
-        t.plugins.set_relay_allow(Some(&json!({"ids": ["a/b"], "roles": ["task"]})));
-        let given = RelayAllow { ids: vec!["a/b".into()], roles: vec!["task".into()] };
+        t.plugins.set_relay_allow(Some(&json!({
+            "ids": ["a/b", "a/c"], "roles": ["task"],
+            "failover": {"task": ["a/c:high"]}, "failover_threshold_ms": 1200
+        })));
+        let given = RelayAllow {
+            ids: vec!["a/b".into(), "a/c".into()],
+            roles: vec!["task".into()],
+            failover: [("task".into(), vec!["a/c:high".into()])].into(),
+            failover_threshold_ms: 1200,
+        };
         for (agent, model) in [("task", None), ("scout", None), ("task", Some("@other"))] {
             assert_eq!(t.relay_allow(agent, model), given, "{agent} {model:?}: a grandchild cannot widen it");
         }

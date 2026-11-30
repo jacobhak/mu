@@ -1697,8 +1697,23 @@ pub(super) mod tests {
             role: "default".into(),
             value: Some("a/new:low".into()),
             meta: None,
+            chain: vec!["backup/model".into()],
         });
         assert_eq!(cfg.role("default").as_deref(), Some("a/new:low"));
+        assert_eq!(cfg.failover_chain("main", "default"), vec!["backup/model"]);
+        app.on_overlay_event(OverlayEvent::SaveThreshold { threshold: "2m".into() });
+        assert_eq!(cfg.failover_wait_threshold_text(), "2m");
+        assert_eq!(cfg.failover_chain("main", "default"), vec!["backup/model"]);
+        app.on_overlay_event(OverlayEvent::SaveRole {
+            set: "main".into(),
+            role: "default".into(),
+            value: Some("a/invalid".into()),
+            meta: None,
+            chain: vec!["@smol".into()],
+        });
+        assert_eq!(cfg.role("default").as_deref(), Some("a/new:low"));
+        assert_eq!(cfg.failover_chain("main", "default"), vec!["backup/model"]);
+        assert_eq!(cfg.failover_wait_threshold_text(), "2m");
         assert!(std::fs::read_to_string(&path).unwrap().contains("default = \"a/new:low\""));
         assert_eq!(app.agent.status.model_id, "");
         assert!(commands.try_recv().is_err(), "role saves do not send commands to the session");
@@ -1728,9 +1743,11 @@ pub(super) mod tests {
             role: "writer".into(),
             value: Some("w/n".into()),
             meta: Some(meta.clone()),
+            chain: vec!["backup/model".into()],
         });
         assert_eq!(cfg.role("writer").as_deref(), Some("w/n"));
         assert_eq!(cfg.role_meta("writer"), Some(meta));
+        assert_eq!(cfg.failover_chain("main", "writer"), vec!["backup/model"]);
         let disk = std::fs::read_to_string(&path).unwrap();
         assert!(disk.contains("[roles.writer]") && disk.contains("delegate = true"), "{disk}");
 
@@ -1738,6 +1755,7 @@ pub(super) mod tests {
         let disk = std::fs::read_to_string(&path).unwrap();
         assert!(!disk.contains("writer") && !disk.contains("[roles"), "{disk}");
         assert_eq!((cfg.role("writer"), cfg.role_meta("writer")), (None, None));
+        assert!(cfg.failover_chain("main", "writer").is_empty());
         assert!(commands.try_recv().is_err(), "role edits never reach the session");
         std::fs::remove_file(path).unwrap();
     }
@@ -1895,6 +1913,7 @@ pub(super) mod tests {
                 role: "default".into(),
                 value: Some("a/new:low".into()),
                 meta: None,
+                chain: vec![],
             });
             assert!(!transcript_text(&app).contains("saved @default"), "nothing is said before the answer");
             pump_all(&mut app, &mut ui).await;

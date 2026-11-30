@@ -353,8 +353,10 @@ impl Agent {
     pub(crate) fn set_model(&mut self, sel: &str) {
         match self.ports.providers.resolve(sel) {
             Ok((spec, level)) => {
+                self.model.chain = model_chain(&self.ports.providers.cfg, sel, &spec.id);
                 if let Some(s) = self.session.as_mut() {
                     s.model_change(&spec.id);
+                    s.custom("model_chain", json!(self.model.chain));
                 }
                 if self.model.model.provider != spec.provider {
                     self.costs.quota.borrow_mut().provider_changed();

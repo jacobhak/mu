@@ -38,6 +38,10 @@ pub struct RunConfig {
     pub exit_on_resume_failure: bool,
     /// `--resume` with an explicit `--model`: the resumed session keeps the flag's model.
     pub pin_model: bool,
+    /// Selector that chose the initial model, preserving role provenance.
+    pub model_selector: Option<String>,
+    /// Chain received from the parent of a relayed worker, with its wait threshold in milliseconds.
+    pub relayed_model_chain: Option<(Vec<String>, u64)>,
     /// `--resume` with an explicit `--thinking`: the resumed session keeps the flag's level.
     pub pin_thinking: bool,
     /// `--permissions`: overrides the config's mode.
@@ -96,6 +100,13 @@ pub(super) struct Ports {
     pub(super) deliver: DeliverFn,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct ModelChain {
+    pub(super) models: Vec<String>,
+    pub(super) index: usize,
+    pub(super) threshold_ms: u64,
+}
+
 pub(super) struct ModelState {
     pub(super) model: ModelSpec,
     pub(super) thinking: Thinking,
@@ -103,6 +114,7 @@ pub(super) struct ModelState {
     /// applies to the next attempt.
     pub(super) live_thinking: Rc<Cell<Thinking>>,
     pub(super) pricing_checked: bool,
+    pub(super) chain: Option<ModelChain>,
 }
 
 pub(super) struct TitleState {

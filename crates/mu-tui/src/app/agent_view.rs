@@ -143,6 +143,7 @@ pub(super) struct AgentView {
     pub(super) job_focus: Option<String>,
     pub(super) todo: Vec<Phase>,
     pub(super) status: StatusSnapshot,
+    pub(super) failover_candidate: Option<String>,
     /// Bash commands run, for `/copy`.
     pub(super) bash_cmds: Vec<String>,
     /// Files the tools touched or replies mentioned, newest first, for `/open`.
@@ -187,6 +188,7 @@ impl AgentView {
             job_focus: None,
             todo: Vec::new(),
             status: StatusSnapshot::default(),
+            failover_candidate: None,
             bash_cmds: Vec::new(),
             recent_files: Default::default(),
             reply_text: String::new(),
@@ -362,6 +364,28 @@ impl AgentView {
                 self.retry_wait =
                     (delay >= RETRY_COUNTDOWN_FROM).then(|| (Instant::now() + delay, attempt, max_attempts));
             }
+            AgentEvent::Failover { from, to, attempt, total } => {
+                self.tr.end_block(w);
+                self.reply_text.clear();
+                self.refresh_call_args();
+                for call in self.calls.drain(..) {
+                    self.tr.commit(blocks::tool_streaming(&call.name, &call.args, '!', w));
+                }
+                self.retry_wait = None;
+                self.tr.commit(notice_lines(&format!(
+                    "Rate limit: {from}. Partial response abandoned; trying failover {attempt}/{total}: {to}"
+                )));
+                self.failover_candidate = Some(to);
+            }
+            AgentEvent::FailoverEnd { model, success } => {
+                self.failover_candidate = None;
+                let msg = if success {
+                    format!("Switched session model to {model}")
+                } else {
+                    format!("Failover stopped; session model remains {model}")
+                };
+                self.tr.commit(notice_lines(&msg));
+            }
             AgentEvent::Notice(s) => self.tr.commit(notice_lines(&s)),
             AgentEvent::Error(s) => self.tr.commit(error_lines(&s)),
             AgentEvent::Compacting => self.compacting = true,
@@ -448,6 +472,7 @@ impl AgentView {
                 self.tools.clear();
                 self.compacting = false;
                 self.retry_wait = None;
+                self.failover_candidate = None;
                 self.running = false;
                 self.turn_started = None;
                 let jobs_running = self.jobs.iter().any(|j| j.state.is_active());
@@ -970,6 +995,24 @@ mod tests {
         );
         assert!(pending(&v).contains("retrying in 4s (timeout) [attempt 2/7]"));
         assert!(v.calls.is_empty());
+    }
+
+    #[test]
+    fn failover_preserves_partial_output_and_marks_candidate() {
+        let mut v = view();
+        v.on_event(AgentEvent::Text("unfinished answer".into()), SIZE);
+        v.on_event(AgentEvent::ToolCallStart { id: "c".into(), name: "write".into() }, SIZE);
+        v.on_event(AgentEvent::ToolCallDelta { id: "c".into(), json: "{\"path\":\"file\"}".into() }, SIZE);
+        v.on_event(AgentEvent::Failover { from: "a/m".into(), to: "b/m".into(), attempt: 1, total: 2 }, SIZE);
+        let shown = pending(&v);
+        assert!(shown.contains("unfinished answer"), "{shown}");
+        assert!(shown.contains("abandoned"), "{shown}");
+        assert!(shown.contains("Write file"), "{shown}");
+        assert!(v.calls.is_empty());
+        assert_eq!(v.failover_candidate.as_deref(), Some("b/m"));
+        v.on_event(AgentEvent::FailoverEnd { model: "b/m".into(), success: true }, SIZE);
+        assert!(v.failover_candidate.is_none());
+        assert!(pending(&v).contains("Switched session model"));
     }
 
     #[test]

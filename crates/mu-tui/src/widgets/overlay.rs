@@ -258,12 +258,16 @@ pub enum OverlayEvent {
     /// Switch this session to the model.
     SetModel(String),
     LoadRoleModels,
+    SaveThreshold {
+        threshold: String,
+    },
     SaveRole {
         set: String,
         role: String,
         value: Option<String>,
         /// A custom role's `[roles.<name>]` settings; `None` for a role mu uses itself.
         meta: Option<RoleMeta>,
+        chain: Vec<String>,
     },
     /// Remove a custom role from this set and its `[roles.<name>]` settings.
     DeleteRole {
@@ -1031,8 +1035,11 @@ impl Overlay {
                 RoleEditorAction::RequestModels => {
                     (Some(Overlay::ModelRoles { st }), Some(OverlayEvent::LoadRoleModels))
                 }
-                RoleEditorAction::Save { set, role, value, meta } => {
-                    (Some(Overlay::ModelRoles { st }), Some(OverlayEvent::SaveRole { set, role, value, meta }))
+                RoleEditorAction::SaveThreshold { threshold } => {
+                    (Some(Overlay::ModelRoles { st }), Some(OverlayEvent::SaveThreshold { threshold }))
+                }
+                RoleEditorAction::Save { set, role, value, meta, chain } => {
+                    (Some(Overlay::ModelRoles { st }), Some(OverlayEvent::SaveRole { set, role, value, meta, chain }))
                 }
                 RoleEditorAction::Delete { set, role } => {
                     (Some(Overlay::ModelRoles { st }), Some(OverlayEvent::DeleteRole { set, role }))
