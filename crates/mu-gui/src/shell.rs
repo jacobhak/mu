@@ -1106,6 +1106,13 @@ impl Shell {
         self.sources = sources;
     }
 
+    /// How many followers the app holds, and what the one of agent `id` has seen (the tests).
+    #[cfg(test)]
+    pub(crate) fn followers(&self, id: &str, cx: &App) -> (usize, Option<watch::AgentStatus>) {
+        let w = self.watch.read(cx);
+        (w.len(), w.status(id))
+    }
+
     /// The setup panel is open (the tests).
     #[cfg(test)]
     pub(crate) fn setup_open(&self) -> bool {
@@ -1192,10 +1199,15 @@ impl Shell {
         self.roster.remote = remote.rows;
         self.roster.actions = remote.actions;
         let tiled = self.tiled_agents(cx);
-        let want: Vec<String> =
-            self.roster.local.iter().map(|r| r.id.clone()).filter(|id| !tiled.contains(id)).collect();
+        let listed: Vec<(String, bool)> = self
+            .roster
+            .local
+            .iter()
+            .filter(|r| !tiled.contains(&r.id))
+            .map(|r| (r.id.clone(), r.running || r.waiting))
+            .collect();
         let mu = launch::mu_binary();
-        self.watch.update(cx, |w, cx| w.sync(&want, &mu, cx));
+        self.watch.update(cx, |w, cx| w.sync(&listed, &mu, Instant::now(), cx));
         self.after_change(window, cx);
     }
 
@@ -1225,7 +1237,7 @@ impl Shell {
         let observers = self.watch.read(cx);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let home = paths::home().display().to_string();
-        let facts = |id: &str| observers.facts(id).unwrap_or_default();
+        let facts = |id: &str| observers.status(id).unwrap_or_default();
         Listing::of(watch::rows(&self.roster, facts, &shown, &home, now))
     }
 

@@ -534,9 +534,9 @@ pub async fn open(
     events: &UnboundedSender<AgentEvent>,
     secrets: &UnboundedSender<SecretAsk>,
     commands: &mut UnboundedReceiver<Command>,
-    role: Role,
-    history: History,
+    how: (Role, History),
 ) -> Opened {
+    let (role, history) = how;
     let mut join = Join { reconnect: false, take: false, role, attend: true, host_only: false, history };
     loop {
         match connect(link, notices, who, join).await {

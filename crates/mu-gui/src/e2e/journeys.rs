@@ -8,7 +8,7 @@ use gpui::TestAppContext;
 fn model() -> Say {
     Arc::new(|body: &str| {
         // The body holds the whole conversation: a call is wanted while the `run it` prompts outnumber the results.
-        let wanted = body.matches("\"text\":\"run it").count();
+        let wanted = body.matches("run it").count();
         let results = body.matches("\"type\":\"tool_result\"").count();
         if is_title_request(body) {
             text_reply("A title")
@@ -162,4 +162,37 @@ fn a_setup_flow_opens_in_a_draft_through_the_host_process_and_leaves_no_agent(cx
     app.press("escape");
     assert!(!app.shell.read_with(&app.vcx, |s, _| s.setup_open()), "Esc closes the panel");
     assert!(env.agents().is_empty(), "a flow on a draft starts no agent");
+}
+
+#[gpui::test]
+fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    // an agent the app did not start a tile for, in ask mode so that its call waits for an answer
+    let start = launch::AgentStart {
+        model: Some("anthropic/claude-sonnet-5-5".into()),
+        thinking: None,
+        permissions: Some("ask".into()),
+    };
+    let id = launch::start_agent(&env.mu, env.work.path(), &start).expect("an agent");
+    let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list");
+    app.wait_for("the agent in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown() == [id.clone()]));
+    // idle: the app holds no connection to it, however long the list shows it
+    for _ in 0..5 {
+        app.wait_for("a poll", |_| true);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let followers = |app: &mut App| app.shell.read_with(&app.vcx, |s, cx| s.followers(&id, cx));
+    assert_eq!(followers(&mut app).0, 0, "an idle agent has no follower");
+    assert!(env.agents()[0].clients.is_empty(), "and no client: {:?}", env.agents()[0].clients);
+
+    // a message wakes it, its call asks, and the follower sees the request
+    let said = std::process::Command::new(&env.mu).args(["notify", &id, "run it"]).output().expect("mu notify");
+    assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+    app.wait_for("the request to be seen", |app| {
+        let (n, status) = followers(app);
+        n == 1 && status.is_some_and(|s| s.waiting.is_some())
+    });
+    let row = &env.agents()[0];
+    assert!(row.running && row.clients.iter().any(|c| c.observer), "the follower is an observer: {row:?}");
 }

@@ -1,51 +1,160 @@
-//! Observers (Phase 6): one connection per agent the list shows and no tile holds, so the list shows what each
-//! agent is doing and what it waits for, live. A watcher is an observer (`Role::Observe`): it never controls the
-//! agent, and the requests it is shown are not answered from here. Its events go through an `AgentView`, the same
-//! reducer the tiles use, so its running state, cost and `[notify]` effects are the tiles' own.
+//! Followers: a connection to a listed agent that no tile shows while that agent runs a turn or waits on the user,
+//! so the list shows what it is doing and what it waits for, live, and notifications fire for it. A follower is an
+//! observer (`Role::Observe`) that asks the agent for no history (`History::None`): the agent sends it its state
+//! and the events that change it, never prose or tool output, so what the app keeps for an agent is a small
+//! `AgentStatus`, not a transcript. It never controls the agent, and the requests it is shown are not answered from
+//! here. A follower attaches when `mu agent list` shows its agent running or waiting, and lets go `OBSERVER_LINGER`
+//! after it shows neither: an idle agent holds no connection from the app, and a request is noticed within one
+//! poll at worst.
 use crate::bridge::{Session, SessionOut};
 use crate::launch::{self, AgentRow};
 use crate::views::agents::{Row, state_of};
 use gpui::{Context, EventEmitter, Task};
 use mu_base::config::{MuNotify, NotifyKind};
-use mu_base::events::AgentEvent;
-use mu_base::wire::Role;
-use mu_front::agent_view::{AgentView, Effect};
+use mu_base::events::{AgentEvent, SubagentState};
+use mu_base::wire::{History, Role};
+use mu_front::bell::{self, WokenBell};
 use mu_front::host::sessions::{Actions, LiveRow};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long a follower stays after its agent shows neither a running turn nor a waiting request.
+pub const OBSERVER_LINGER: Duration = Duration::from_secs(60);
 
 /// What the watchers tell the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchEvent {
-    /// A watched agent's facts changed: the list reads them again.
+    /// A watched agent's status changed: the list reads it again.
     Changed,
     /// A watched agent asks for the user, as `[notify]` says to tell: the OS notification is the app's to post.
     Notify { agent: String, kind: NotifyKind },
 }
 
-/// What a watched agent is doing, as its observer has seen it so far.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Facts {
+/// What a followed agent is doing, as its follower has seen it so far: all the app keeps of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentStatus {
     /// A turn runs.
     pub running: bool,
     /// The session's spend in dollars.
     pub cost: f64,
+    /// The session's title, when it has one.
+    pub title: Option<String>,
     /// When a request began to wait on the user (a question, an approval, a review or a web setup), until it is
-    /// answered or its turn ends.
+    /// answered or its turn ends, and what it asks.
     pub waiting_since: Option<Instant>,
-    /// The agent's connection ended; the list keeps its last facts until the agent leaves the list.
+    pub waiting: Option<String>,
+    /// The last error the agent reported.
+    pub last_error: Option<String>,
+    /// The agent's connection ended; the list keeps its last status until the agent leaves the list.
     pub ended: bool,
 }
 
+/// The reducer of a follower: the events that come to a follower (see `mu_base::wire::follows`) into an
+/// `AgentStatus`, and the notifications `[notify]` asks for.
+pub struct Follower {
+    pub status: AgentStatus,
+    bell: WokenBell,
+    notify: MuNotify,
+    catching_up: bool,
+    jobs_committed: HashSet<String>,
+    jobs_running: bool,
+}
+
+impl Follower {
+    pub fn new(notify: MuNotify) -> Self {
+        Self {
+            status: AgentStatus::default(),
+            bell: WokenBell::default(),
+            notify,
+            catching_up: false,
+            jobs_committed: HashSet::new(),
+            jobs_running: false,
+        }
+    }
+
+    fn gate(&self, kind: NotifyKind, notes: &mut Vec<NotifyKind>) {
+        if let Some(kind) = bell::gate(kind, &self.notify, self.catching_up) {
+            notes.push(kind);
+        }
+    }
+
+    fn request(&mut self, summary: String, notes: &mut Vec<NotifyKind>) {
+        self.status.waiting_since.get_or_insert_with(Instant::now);
+        self.status.waiting = Some(summary);
+        if self.bell.on_attention() {
+            self.gate(NotifyKind::Request, notes);
+        }
+    }
+
+    /// One event; the notifications it asks for.
+    pub fn event(&mut self, e: AgentEvent) -> Vec<NotifyKind> {
+        let mut notes = Vec::new();
+        match e {
+            AgentEvent::Replay(on) => self.catching_up = on,
+            AgentEvent::TurnStart => {
+                self.status.running = true;
+                self.bell.on_turn_start();
+            }
+            AgentEvent::Woken { .. } => self.bell.on_woken(),
+            AgentEvent::TurnFailed => self.bell.on_turn_failed(),
+            AgentEvent::TurnEnd { aborted } => {
+                self.status.running = false;
+                self.status.waiting_since = None;
+                self.status.waiting = None;
+                if let Some(kind) = self.bell.on_turn_end(aborted, self.jobs_running) {
+                    self.gate(bell::finished_as(kind, &self.notify), &mut notes);
+                }
+            }
+            AgentEvent::Status(s) => {
+                self.status.cost = s.cost;
+                self.status.title = s.title.filter(|t| !t.trim().is_empty());
+            }
+            AgentEvent::Jobs(jobs) => {
+                if jobs.is_empty() {
+                    self.jobs_committed.clear();
+                }
+                self.jobs_running = jobs.iter().any(|j| j.state == SubagentState::Running);
+                for j in jobs.iter().filter(|j| j.state != SubagentState::Running) {
+                    if self.jobs_committed.insert(j.name.clone()) {
+                        self.gate(NotifyKind::JobDone, &mut notes);
+                    }
+                }
+            }
+            AgentEvent::Ask { questions, .. } => {
+                let summary = questions.first().map(|q| q.question.clone()).unwrap_or_default();
+                self.request(summary, &mut notes);
+            }
+            AgentEvent::Approve { request, .. } => self.request(request.title, &mut notes),
+            AgentEvent::Review { request, .. } => self.request(request.title, &mut notes),
+            AgentEvent::WebSetup { .. } => self.request(String::new(), &mut notes),
+            AgentEvent::Answered { .. } => {
+                self.status.waiting_since = None;
+                self.status.waiting = None;
+            }
+            AgentEvent::Error(text) => self.status.last_error = text.lines().next().map(str::to_string),
+            AgentEvent::Exit => {
+                self.status.running = false;
+                self.status.waiting_since = None;
+                self.status.waiting = None;
+                self.status.ended = true;
+            }
+            _ => {}
+        }
+        notes
+    }
+}
+
 struct Watched {
-    /// The observer's connection. Dropping it leaves the agent, which then runs on as before.
+    /// The follower's connection. Dropping it leaves the agent, which then runs on as before.
     _session: Session,
-    facts: Facts,
+    status: AgentStatus,
+    /// Since when the agent shows neither a running turn nor a waiting request, for `OBSERVER_LINGER`.
+    quiet_since: Option<Instant>,
     _task: Task<()>,
 }
 
-/// The observers of the listed agents, by agent id.
+/// The followers of the listed agents, by agent id.
 pub struct Watch {
     watched: BTreeMap<String, Watched>,
     notify: MuNotify,
@@ -54,22 +163,35 @@ pub struct Watch {
 impl EventEmitter<WatchEvent> for Watch {}
 
 impl Watch {
-    /// No observers yet; `notify` is the `[notify]` policy the watchers' effects follow.
+    /// No followers yet; `notify` is the `[notify]` policy the followers' notifications follow.
     pub fn new(notify: MuNotify) -> Self {
         Self { watched: BTreeMap::new(), notify }
     }
 
-    /// The facts of the watched agent `id`, if one is watched.
-    pub fn facts(&self, id: &str) -> Option<Facts> {
-        self.watched.get(id).map(|w| w.facts)
+    /// The status of the followed agent `id`, if one is followed.
+    pub fn status(&self, id: &str) -> Option<AgentStatus> {
+        self.watched.get(id).map(|w| w.status.clone())
     }
 
-    /// Brings the observers in line with `want`, the agents that need one (see `plan`).
-    pub fn sync(&mut self, want: &[String], mu: &Path, cx: &mut Context<Self>) {
-        let watched: Vec<String> = self.watched.keys().cloned().collect();
-        let (drop, start) = plan(&watched, want);
+    /// How many followers there are.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.watched.len()
+    }
+
+    /// Brings the followers in line with the last poll: `listed` is every agent the list shows that no tile does,
+    /// with whether it runs a turn or waits on the user. `now` is the poll's time (see `plan`).
+    pub fn sync(&mut self, listed: &[(String, bool)], mu: &Path, now: Instant, cx: &mut Context<Self>) {
+        let watched: Vec<(String, Option<Instant>)> =
+            self.watched.iter().map(|(id, w)| (id.clone(), w.quiet_since)).collect();
+        let Plan { drop, start, quiet } = plan(&watched, listed, now);
         for id in drop {
             self.watched.remove(&id);
+        }
+        for (id, since) in quiet {
+            if let Some(w) = self.watched.get_mut(&id) {
+                w.quiet_since = since;
+            }
         }
         for id in start {
             self.start(&id, mu, cx);
@@ -77,80 +199,89 @@ impl Watch {
     }
 
     fn start(&mut self, id: &str, mu: &Path, cx: &mut Context<Self>) {
-        let Ok(mut session) = Session::start_as(launch::link_to(mu, id), Role::Observe) else { return };
+        let Ok(mut session) = Session::start_with(launch::link_to(mu, id), Role::Observe, History::None) else {
+            return;
+        };
         let mut output = session.take_output();
         let notify = self.notify;
         let agent = id.to_string();
         let task = cx.spawn(async move |this, cx| {
-            let mut view = AgentView::new(false, false).with_notify(notify);
-            let mut waiting = None;
+            let mut follower = Follower::new(notify);
             while let Some(out) = output.recv().await {
                 let mut notes = Vec::new();
                 match out {
-                    SessionOut::Event(e) => {
-                        if matches!(e, AgentEvent::Answered { .. }) {
-                            waiting = None;
-                        }
-                        for fx in view.on_event(e) {
-                            match fx {
-                                Effect::Notify(kind) => notes.push(kind),
-                                Effect::Ask { .. }
-                                | Effect::Approve { .. }
-                                | Effect::Review { .. }
-                                | Effect::WebSetup { .. } => {
-                                    waiting.get_or_insert_with(Instant::now);
-                                }
-                                Effect::TurnEnded { .. } => waiting = None,
-                                _ => {}
-                            }
-                        }
-                    }
+                    SessionOut::Event(e) => notes = follower.event(e),
                     SessionOut::Ended(_) => {
                         let _ = this.update(cx, |w, cx| w.ended(&agent, cx));
                         return;
                     }
                     _ => {}
                 }
-                let facts =
-                    Facts { running: view.running, cost: view.status.cost, waiting_since: waiting, ended: false };
+                let status = follower.status.clone();
                 let _ = this.update(cx, |w, cx| {
-                    w.record(&agent, facts, cx);
+                    w.record(&agent, status, cx);
                     for kind in notes {
                         cx.emit(WatchEvent::Notify { agent: agent.clone(), kind });
                     }
                 });
             }
         });
-        self.watched.insert(id.to_string(), Watched { _session: session, facts: Facts::default(), _task: task });
+        self.watched.insert(
+            id.to_string(),
+            Watched { _session: session, status: AgentStatus::default(), quiet_since: None, _task: task },
+        );
     }
 
-    /// Records the facts a watcher read; the list is told only when they differ.
-    fn record(&mut self, id: &str, facts: Facts, cx: &mut Context<Self>) {
+    /// Records the status a follower read; the list is told only when it differs.
+    fn record(&mut self, id: &str, status: AgentStatus, cx: &mut Context<Self>) {
         let Some(w) = self.watched.get_mut(id) else { return };
-        if w.facts.running != facts.running
-            || w.facts.cost != facts.cost
-            || w.facts.waiting_since != facts.waiting_since
-            || w.facts.ended != facts.ended
-        {
-            w.facts = facts;
+        if w.status != status {
+            w.status = status;
             cx.emit(WatchEvent::Changed);
         }
     }
 
-    /// The agent's connection ended: its facts stop changing, and it is not started again until it leaves the list.
+    /// The agent's connection ended: its status stops changing, and it is not followed again until it leaves the list.
     fn ended(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(w) = self.watched.get_mut(id) else { return };
-        w.facts = Facts { running: false, waiting_since: None, ended: true, ..w.facts };
+        w.status = AgentStatus { running: false, waiting_since: None, waiting: None, ended: true, ..w.status.clone() };
         cx.emit(WatchEvent::Changed);
     }
 }
 
-/// Which observers a sync drops (the watched agents no longer wanted) and which it starts (the wanted agents not
-/// watched yet). An agent that stays wanted keeps its connection.
-pub fn plan(watched: &[String], want: &[String]) -> (Vec<String>, Vec<String>) {
-    let drop = watched.iter().filter(|w| !want.contains(w)).cloned().collect();
-    let start = want.iter().filter(|w| !watched.contains(w)).cloned().collect();
-    (drop, start)
+/// What a sync does: the followers it drops, the agents it starts one for, and the new `quiet_since` of the
+/// followers it keeps whose agent has changed between busy and quiet.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub drop: Vec<String>,
+    pub start: Vec<String>,
+    pub quiet: Vec<(String, Option<Instant>)>,
+}
+
+/// Which followers a sync drops and which it starts. `watched` is each follower and since when its agent has been
+/// quiet; `listed` is each listed agent that no tile shows and whether it is busy (a turn runs or a request waits).
+/// An agent that is not listed any more loses its follower; a busy one that has none gets one; a quiet one keeps
+/// its follower for `OBSERVER_LINGER` and then loses it. A quiet agent that has no follower gets none.
+pub fn plan(watched: &[(String, Option<Instant>)], listed: &[(String, bool)], now: Instant) -> Plan {
+    let mut plan = Plan::default();
+    for (id, quiet_since) in watched {
+        match listed.iter().find(|(l, _)| l == id) {
+            None => plan.drop.push(id.clone()),
+            Some((_, true)) if quiet_since.is_some() => plan.quiet.push((id.clone(), None)),
+            Some((_, true)) => {}
+            Some((_, false)) => match quiet_since {
+                None => plan.quiet.push((id.clone(), Some(now))),
+                Some(since) if now.saturating_duration_since(*since) >= OBSERVER_LINGER => plan.drop.push(id.clone()),
+                Some(_) => {}
+            },
+        }
+    }
+    for (id, busy) in listed {
+        if *busy && !watched.iter().any(|(w, _)| w == id) {
+            plan.start.push(id.clone());
+        }
+    }
+    plan
 }
 
 /// The agents the last polls listed: `mu agent list` for this machine, and the `[sessions] sources` rows.
@@ -190,7 +321,7 @@ pub fn row_key(r: &LiveRow) -> String {
 /// unix seconds, for the ages.
 pub fn rows(
     roster: &Roster,
-    facts: impl Fn(&str) -> Facts,
+    facts: impl Fn(&str) -> AgentStatus,
     shown: &HashMap<String, Shown>,
     home: &str,
     now: i64,
@@ -202,7 +333,12 @@ pub fn rows(
         let waiting = a.waiting || a.locked || facts.waiting_since.is_some() || tile.is_some_and(|t| t.waiting);
         Row {
             key: a.id.clone(),
-            title: a.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Untitled".into()),
+            title: a
+                .title
+                .clone()
+                .or_else(|| facts.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Untitled".into()),
             host: "here".into(),
             attached: a.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
             ran: age(now - a.started),
@@ -274,12 +410,79 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
+    fn quiet(ids: &[&str]) -> Vec<(String, Option<Instant>)> {
+        ids.iter().map(|i| (i.to_string(), None)).collect()
+    }
+
+    fn listed(v: &[(&str, bool)]) -> Vec<(String, bool)> {
+        v.iter().map(|(i, busy)| (i.to_string(), *busy)).collect()
+    }
+
     #[test]
-    fn a_sync_drops_the_unwanted_and_starts_only_the_new() {
-        let (drop, start) = plan(&s(&["a", "b"]), &s(&["b", "c"]));
-        assert_eq!((drop, start), (s(&["a"]), s(&["c"])));
-        assert_eq!(plan(&s(&["a"]), &s(&["a"])), (vec![], vec![]), "a kept observer is not started again");
-        assert_eq!(plan(&[], &s(&["x", "y"])), (vec![], s(&["x", "y"])));
+    fn a_follower_attaches_while_its_agent_is_busy_and_never_to_an_idle_agent() {
+        let now = Instant::now();
+        let p = plan(&[], &listed(&[("busy", true), ("idle", false)]), now);
+        assert_eq!(p.start, s(&["busy"]), "an idle agent holds no connection from the app");
+        let kept = plan(&quiet(&["busy"]), &listed(&[("busy", true)]), now);
+        assert_eq!(kept, Plan::default(), "a follower is not started again");
+    }
+
+    #[test]
+    fn a_follower_stays_for_the_linger_after_its_agent_goes_quiet_and_then_lets_go() {
+        let t0 = Instant::now();
+        let busy = plan(&quiet(&["a"]), &listed(&[("a", false)]), t0);
+        assert_eq!(busy.quiet, [("a".to_string(), Some(t0))], "the clock starts when the agent goes quiet");
+        let within = plan(&[("a".into(), Some(t0))], &listed(&[("a", false)]), t0 + OBSERVER_LINGER / 2);
+        assert_eq!(within, Plan::default());
+        let after = plan(&[("a".into(), Some(t0))], &listed(&[("a", false)]), t0 + OBSERVER_LINGER);
+        assert_eq!(after.drop, s(&["a"]));
+        let again = plan(&[("a".into(), Some(t0))], &listed(&[("a", true)]), t0 + OBSERVER_LINGER / 2);
+        assert_eq!(again.quiet, [("a".to_string(), None)], "busy again: the clock stops");
+        let gone = plan(&quiet(&["a"]), &[], t0);
+        assert_eq!(gone.drop, s(&["a"]), "an agent that left the list loses its follower");
+    }
+
+    #[test]
+    fn a_follower_reads_the_agents_state_from_the_events_it_is_sent() {
+        use mu_base::events::{AskQuestion, StatusSnapshot};
+        let mut f = Follower::new(MuNotify::default());
+        f.event(AgentEvent::Status(StatusSnapshot { cost: 0.5, title: Some("Deploy".into()), ..Default::default() }));
+        assert_eq!((f.status.cost, f.status.title.as_deref()), (0.5, Some("Deploy")));
+        f.event(AgentEvent::TurnStart);
+        assert!(f.status.running);
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        let question = AskQuestion {
+            question: "Which?".into(),
+            context: None,
+            header: None,
+            options: Vec::new(),
+            multi: false,
+            recommended: None,
+            confirm: false,
+            skippable: false,
+        };
+        let notes = f.event(AgentEvent::Ask { questions: vec![question], reply });
+        assert_eq!(notes, [NotifyKind::Request], "a request notifies once");
+        assert_eq!(f.status.waiting.as_deref(), Some("Which?"));
+        assert!(f.status.waiting_since.is_some());
+        f.event(AgentEvent::Error("boom\nmore".into()));
+        assert_eq!(f.status.last_error.as_deref(), Some("boom"));
+        let notes = f.event(AgentEvent::TurnEnd { aborted: false });
+        assert!(!f.status.running && f.status.waiting_since.is_none(), "the turn's end clears the wait");
+        assert!(notes.is_empty(), "the request already notified for this turn");
+        f.event(AgentEvent::Exit);
+        assert!(f.status.ended);
+    }
+
+    #[test]
+    fn a_follower_notifies_when_a_turn_ends_with_nothing_asked() {
+        let mut f = Follower::new(MuNotify::default());
+        f.event(AgentEvent::TurnStart);
+        assert_eq!(f.event(AgentEvent::TurnEnd { aborted: false }), [NotifyKind::TurnEnd]);
+        // what it was sent while it caught up has already happened
+        f.event(AgentEvent::Replay(true));
+        f.event(AgentEvent::TurnStart);
+        assert!(f.event(AgentEvent::TurnEnd { aborted: false }).is_empty());
     }
 
     #[test]
@@ -322,8 +525,8 @@ mod tests {
             ..Roster::default()
         };
         let observed = |id: &str| match id {
-            "a" => Facts { running: true, cost: 0.2, ..Facts::default() },
-            _ => Facts::default(),
+            "a" => AgentStatus { running: true, cost: 0.2, ..AgentStatus::default() },
+            _ => AgentStatus::default(),
         };
         let mut shown = HashMap::new();
         shown.insert("b".to_string(), Shown { running: false, waiting: true, waiting_since: None, cost: 1.5 });
@@ -368,7 +571,7 @@ mod tests {
         };
         assert_eq!(remote_key(&r), ("far".to_string(), "r1".to_string()));
         let roster = Roster { remote: vec![r], ..Roster::default() };
-        let got = rows(&roster, |_| Facts::default(), &HashMap::new(), "/home/me", 0);
+        let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", 0);
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].key.as_str(), got[0].host.as_str(), got[0].attached.as_str()), ("far/r1", "far", "laptop"));
         assert_eq!((got[0].state, got[0].title.as_str()), (AgentState::NeedsYou, "Deploy"));
