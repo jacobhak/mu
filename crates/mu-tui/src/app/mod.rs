@@ -157,6 +157,15 @@ struct Screen {
     notify: bool,
 }
 
+impl Screen {
+    /// Whether a redraw is pending and this process currently owns the terminal. Both the draw
+    /// check and the frame-rate timer share this gate so `sleep_until(last_draw + FRAME)` does
+    /// not spin while a child owns the terminal.
+    fn wants_draw(&self) -> bool {
+        self.dirty && !self.child_busy
+    }
+}
+
 /// The composer, its completion list, the prediction asked for, and input held back while a key
 /// is typed.
 struct Prompt {
@@ -498,7 +507,7 @@ pub async fn run(init: AppInit) -> i32 {
         if let Some(p) = term::take_panic() {
             app.error(&p);
         }
-        if app.screen.dirty && !app.screen.child_busy && Instant::now() >= app.screen.last_draw + FRAME {
+        if app.screen.wants_draw() && Instant::now() >= app.screen.last_draw + FRAME {
             match app.draw() {
                 Ok(()) => {}
                 // The terminal hung up: nothing can be drawn on it again. Ask the agent to stop and
@@ -543,7 +552,7 @@ pub async fn run(init: AppInit) -> i32 {
             _ = clock.tick(), if app.schedule_pending() => app.screen.dirty = true,
             // The footer turns `cache cold` when the cache's TTL passes, with nothing else to redraw it.
             () = async { match cache_expiry { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => app.screen.dirty = true,
-            _ = tokio::time::sleep_until(due.into()), if app.screen.dirty => {}
+            _ = tokio::time::sleep_until(due.into()), if app.screen.wants_draw() => {}
         }
         app.sync_key_flow();
     }

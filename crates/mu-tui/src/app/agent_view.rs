@@ -704,7 +704,9 @@ impl App {
                 }
             }
             Effect::ClearScreen => {
-                let _ = self.screen.renderer.clear_all();
+                if !self.screen.child_busy {
+                    let _ = self.screen.renderer.clear_all();
+                }
             }
             Effect::Cwd(p) => self.on_cwd(p),
             Effect::Ask { questions, reply } => self.start_ask(questions, reply),

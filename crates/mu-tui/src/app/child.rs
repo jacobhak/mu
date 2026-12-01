@@ -545,3 +545,44 @@ mod take_socket_tests {
         assert!(!dir.exists(), "the socket and its directory are gone");
     }
 }
+
+#[cfg(test)]
+mod child_busy_tests {
+    use super::*;
+    use crate::app::keys::tests::test_app_with_commands;
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dirty_screen_does_not_want_draw_or_clear_while_child_owns_terminal() {
+        let (mut app, _cmds) = test_app_with_commands(std::env::temp_dir().join("mu-child-busy-history"));
+        let sink = Sink::default();
+        app.screen.renderer = Renderer::fixed(sink.clone(), (80, 24));
+        app.screen.child_busy = true;
+        app.screen.dirty = true;
+        assert!(!app.screen.wants_draw(), "frame timer must stay off while a child owns the terminal");
+
+        app.on_agent(AgentEvent::Replay(true));
+        assert!(sink.0.lock().unwrap().is_empty(), "replay must not clear the child's terminal");
+        assert!(!app.screen.wants_draw());
+
+        app.on_child_done(ChildThen::Attach, Ok(std::process::ExitStatus::from_raw(0)));
+        assert!(!app.screen.child_busy);
+        assert!(app.screen.wants_draw(), "screen redraws once the child exits");
+    }
+}
