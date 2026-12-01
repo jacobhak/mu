@@ -70,7 +70,7 @@ pub fn header(c: &ViewCtx, title: &str, host: &str, menu: &Menu, pick: Option<&P
         .flex_none()
         .items_center()
         .gap(px(metrics::GRID))
-        .h(px(metrics::ROW_H))
+        .h(px(metrics::ROW_H + 4.0))
         .px(px(metrics::PAD))
         .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(title.to_string()))
         .child(div().flex_none().text_color(t.secondary).child(host.to_string()));

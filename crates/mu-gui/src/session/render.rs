@@ -175,7 +175,16 @@ impl Render for SessionView {
                 Some((rows, _)) => program_screen(&c, &rows),
                 None => dim(&c, transcript_area).into_any_element(),
             })
-            .children(dock.map(|d| div().flex().flex_col().flex_shrink(1.0).child(d)))
+            .children(dock.map(|d| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink(1.0)
+                    .w_full()
+                    .max_w(px(metrics::PROSE_MAX_W + 2.0 * metrics::PAD))
+                    .mx_auto()
+                    .child(d)
+            }))
             .child(div().flex_none().child(floating));
 
         let weak: WeakEntity<Self> = cx.weak_entity();

@@ -1,6 +1,6 @@
 //! A diff card: rows with a line-number gutter, whole-line add and delete bands and a stronger band on the changed
 //! part of a line. The rows come from `mu_front::text::diffview`, so the counts and the cut-off are the terminal's.
-use super::{card, memo, mono, small, ui};
+use super::{card, memo, mono, separator, small, ui};
 use super::{markdown, roles};
 use crate::theme::{MONO, Theme, metrics};
 use gpui::prelude::*;
@@ -45,14 +45,13 @@ pub fn view(t: &Theme, path: &str, lang: &str, diff: &str, expanded: bool) -> An
         .items_center()
         .gap(px(metrics::GRID))
         .px(px(metrics::PAD))
-        .pt(px(metrics::PAD))
-        .when(rows.is_empty(), |h| h.pb(px(metrics::PAD)))
+        .py(px(8.0))
         .child(mono(t).flex_1().min_w_0().truncate().child(path.to_string()))
         .child(ui(t).flex_none().text_color(t.ok).child(format!("+{adds}")))
         .child(ui(t).flex_none().text_color(t.err).child(format!("−{dels}")));
     let mut out = card(t).w_full().min_w_0().overflow_hidden().child(header);
     if !rows.is_empty() {
-        out = out.child(div().py(px(metrics::PAD)).child(body));
+        out = out.child(separator(t)).child(div().w_full().min_w_0().bg(t.well).py(px(8.0)).child(body));
     }
     out.into_any_element()
 }

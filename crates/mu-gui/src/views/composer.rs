@@ -746,7 +746,15 @@ fn ctx_colour(t: &Theme, used: u64, size: u32) -> Hsla {
 pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> AnyElement {
     let t = c.t;
     let rows = queue_rows(&agent.queued);
-    let mut block = div().relative().flex().flex_col().gap(px(metrics::STACK)).p(px(metrics::PAD));
+    let mut block = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_w(px(metrics::PROSE_MAX_W + 2.0 * metrics::PAD))
+        .mx_auto()
+        .gap(px(metrics::STACK))
+        .p(px(metrics::PAD));
     if view.grown {
         block = block.flex_1().min_h_0();
     }
@@ -797,10 +805,10 @@ fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     div()
         .flex()
         .flex_col()
-        .rounded(px(metrics::RADIUS))
+        .rounded(px(metrics::CARD_RADIUS))
         .bg(t.raised)
         .border_1()
-        .border_color(if keys { t.focus_ring } else { t.separator })
+        .border_color(if keys { t.focus_ring } else { t.border })
         .shadow(t.overlay_shadow())
         .p(px(metrics::PAD))
         .gap(px(metrics::STACK))

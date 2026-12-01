@@ -188,10 +188,12 @@ pub fn keys(v: &AgentView, st: &TranscriptState) -> Vec<UnitKey> {
         .iter()
         .map(|u| {
             let one = u.one_line();
+            let is_user = matches!(u, Unit::Entry(e) if matches!(e.block, Block::UserPrompt { .. }));
             let top = match prev {
                 None => 0.0,
+                Some(_) if is_user => metrics::TURN_GAP,
                 Some(true) if one => metrics::GRID,
-                Some(_) => metrics::STACK,
+                Some(_) => metrics::PARA_GAP,
             };
             prev = Some(one);
             UnitKey { what: u.what(), top }
@@ -259,6 +261,8 @@ pub fn render_unit(
         .child(
             div()
                 .w_full()
+                .max_w(px(metrics::PROSE_MAX_W))
+                .mx_auto()
                 .min_w_0()
                 .when_some(tint, |d, bg| d.bg(bg).rounded(px(metrics::RADIUS)))
                 .child(unit.render(&cx, &here)),
@@ -560,19 +564,26 @@ fn retry_text(attempt: u32, max: u32, delay: Duration, reason: &str, until: Opti
     mu_base::events::retry_notice(attempt, max, left, reason)
 }
 
+/// A quiet left-railed box for thinking prose so reasoning stays visually distinct from the reply.
+fn thinking_rail(t: &Theme, md: &Markdown) -> Div {
+    div()
+        .flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(metrics::PAD))
+        .pl(px(metrics::GRID))
+        .child(div().flex_none().w(px(2.0)).rounded(px(1.0)).bg(t.border))
+        .child(div().flex_1().min_w_0().child(markdown::view(t, md, Style { linked: false, muted: true })))
+}
+
 /// Live thinking: its text while it streams (when thinking is shown), then its time so far. The marker is the last
 /// row, as the TUI's is: the stream commits each stable paragraph as a block above this unit, so a marker drawn over
 /// the open text would sit below the committed paragraphs and jump down every time one is committed.
 fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
     let t = cx.t;
-    let indent = ty::BODY.line + metrics::GRID;
     let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID));
     if let Some(md) = &l.md {
-        col = col.child(div().pl(px(indent)).min_w_0().child(markdown::view(
-            t,
-            md,
-            Style { linked: false, muted: true },
-        )));
+        col = col.child(thinking_rail(t, md));
     }
     col.child(icon_row(t, Icon::Brain, t.accent, t.secondary, format!("Thinking… {}s", l.secs))).into_any_element()
 }
@@ -583,18 +594,16 @@ fn prose(cx: &Cx<'_>, md: &Markdown, linked: bool) -> AnyElement {
 
 fn thinking(cx: &Cx<'_>, e: &Entry, md: &Markdown, secs: Option<u64>, here: &Here) -> AnyElement {
     let t = cx.t;
-    let indent = ty::BODY.line + metrics::GRID;
     let body = !md.src.trim().is_empty();
-    let text = || div().pl(px(indent)).min_w_0().child(markdown::view(t, md, Style { linked: false, muted: true }));
     let Some(s) = secs else {
         // A chunk the stream committed while thinking was shown: its text, with no marker.
-        return if body { text().into_any_element() } else { div().into_any_element() };
+        return if body { thinking_rail(t, md).into_any_element() } else { div().into_any_element() };
     };
     let slot = lead(t, here, body.then_some(e.fold), Icon::Brain, t.tertiary);
     let head = row_of(t, slot, t.secondary, format!("Thought for {s}s"));
     let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID)).child(fold_head(cx, e, body, head));
     if body && e.fold.expanded() {
-        col = col.child(text());
+        col = col.child(thinking_rail(t, md));
     }
     col.into_any_element()
 }
@@ -677,13 +686,28 @@ fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
         }
         None => md_div(t, &end_quotes(text), false, false),
     };
-    card(t)
-        .w_full()
+    let inner = div()
+        .flex()
+        .flex_col()
+        .flex_1()
         .min_w_0()
         .gap(px(metrics::STACK))
-        .p(px(metrics::PAD))
+        .px(px(metrics::PAD))
+        .py(px(10.0))
         .child(body)
-        .children(images.iter().enumerate().map(|(n, img)| thumb_row(cx, id, n, img, 0.0)))
+        .children(images.iter().enumerate().map(|(n, img)| thumb_row(cx, id, n, img, 0.0)));
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded(px(metrics::CARD_RADIUS))
+        .bg(t.accent_soft)
+        .border_1()
+        .border_color(t.accent_border)
+        .child(div().flex_none().w(px(3.0)).bg(t.accent))
+        .child(inner)
 }
 
 thread_local! {
@@ -859,7 +883,9 @@ fn tool_block(
         ToolBlock::Chart(c) => {
             card(t).w_full().min_w_0().p(px(metrics::PAD)).child(meta(t).child(chart_text(c))).into_any_element()
         }
-        ToolBlock::Todo { phases } => div().pl(px(indent)).child(todo_rows(t, phases)).into_any_element(),
+        ToolBlock::Todo { phases } => {
+            card(t).w_full().min_w_0().px(px(metrics::PAD)).py(px(10.0)).child(todo_rows(t, phases)).into_any_element()
+        }
         ToolBlock::Text { text, heading } => text_rows(cx, e, text, *heading, indent),
         ToolBlock::Error { text } => error_rows(cx, e, text, indent),
         ToolBlock::Streaming { name, args } => streaming(cx, here, name, args),
@@ -918,10 +944,9 @@ fn streaming(cx: &Cx<'_>, here: &Here, name: &str, args: &Value) -> AnyElement {
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .p(px(metrics::PAD))
-        .gap(px(metrics::GRID))
-        .child(head)
-        .child(rows)
+        .child(div().px(px(metrics::PAD)).py(px(8.0)).child(head))
+        .child(separator(t))
+        .child(div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(rows))
         .into_any_element()
 }
 
@@ -1038,19 +1063,29 @@ pub fn todo_overlay(t: &Theme, phases: &[Phase], open: bool, toggle: TodoFold) -
     if total == 0 {
         return None;
     }
+    let count_bg = if done == total { t.ok_soft } else { t.fill };
+    let count_fg = if done == total { t.ok } else { t.secondary };
     let head = ui(t)
         .id("todo-overlay-head")
         .flex()
         .items_center()
         .gap(px(metrics::GRID))
-        .px(px(metrics::GRID))
+        .px(px(metrics::STACK))
         .h(px(metrics::ROW_H))
         .cursor_pointer()
         .on_click(move |_, window, cx| toggle(window, cx))
         .debug_selector(|| "todo-overlay-head".to_string())
         .child(icon(Icon::ListTodo, ty::BODY, t.secondary))
         .child(ui(t).flex_1().font_weight(ty::BODY.emphasized).child("Todo"))
-        .child(meta(t).child(format!("{done}/{total}")))
+        .child(
+            small(t)
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(count_bg)
+                .text_color(count_fg)
+                .child(format!("{done}/{total}")),
+        )
         .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, ty::SUBHEADLINE, t.tertiary));
     let body = open.then(|| {
         scroll_list("todo-overlay", None)
@@ -1097,7 +1132,9 @@ fn todo_row(t: &Theme, task: &Task) -> Div {
         (Status::Blocked, Some(b)) => format!("{} ({b})", task.content),
         _ => task.content.clone(),
     };
-    row_of(t, icon(i, ty::BODY, fg), tone, text)
+    let lead =
+        div().flex().flex_none().items_center().justify_center().size(px(ty::BODY.line)).child(icon(i, ty::BODY, fg));
+    row_of(t, lead, tone, text)
 }
 
 fn bash_job(
@@ -1119,8 +1156,8 @@ fn bash_body<'a>(e: &Entry, output: &'a [String]) -> Option<&'a [String]> {
     (e.fold.expanded() && !output.is_empty()).then_some(output)
 }
 
-/// A bash card: the command and its status on the head, and the output under a hairline when `body` is given. A
-/// head that folds its entry (`fold_of`) is clickable.
+/// A bash card: a compact single-line header (icon, command summary, status), a recessed code well for multi-line
+/// commands, and output under a hairline when `body` is given. A head that folds its entry (`fold_of`) is clickable.
 fn bash_card(
     cx: &Cx<'_>,
     here: &Here,
@@ -1130,25 +1167,37 @@ fn bash_card(
     body: Option<&[String]>,
 ) -> AnyElement {
     let t = cx.t;
+    let trimmed = command.trim_end();
+    let multiline = trimmed.contains('\n');
+    let summary = trimmed.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     let slot = lead(t, here, fold_of.map(|e| e.fold), Icon::Terminal, t.tertiary);
     let head = div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(px(metrics::STACK))
         .px(px(metrics::PAD))
-        .py(px(metrics::PAD))
+        .py(px(8.0))
         .child(slot)
-        .child(mono(t).flex_1().min_w_0().truncate().child(command.to_string()))
+        .child(mono(t).flex_1().min_w_0().truncate().child(summary.to_string()))
         .child(status);
     let head = match fold_of {
         Some(e) => click(head, ("fold", e.id.0), e.id, cx.toggle),
         None => head.into_any_element(),
     };
-    let mut out = card(t).w_full().min_w_0().child(head);
+    let mut out = card(t).w_full().min_w_0().overflow_hidden().child(head);
+    if multiline {
+        let cmd_lines =
+            mono(t).flex().flex_col().text_color(t.text).children(trimmed.lines().map(|l| {
+                div().flex_none().truncate().child(if l.is_empty() { " ".to_string() } else { l.to_string() })
+            }));
+        out = out
+            .child(separator(t))
+            .child(div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(cmd_lines));
+    }
     if let Some(lines) = body {
         out = out
             .child(separator(t))
-            .child(div().px(px(metrics::PAD)).py(px(metrics::PAD)).child(output_lines(t, lines)));
+            .child(div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(output_lines(t, lines)));
     }
     out.into_any_element()
 }
@@ -1396,7 +1445,9 @@ fn command_of(args: &Value) -> &str {
 /// cursor, and its icon otherwise; both layers sit in one box, so the slot never moves.
 fn lead(t: &Theme, here: &Here, fold: Option<Fold>, i: Icon, fg: Hsla) -> Div {
     let slot = div().flex_none().relative().size(px(ty::BODY.line));
-    let Some(fold) = fold else { return slot.child(icon(i, ty::BODY, fg)) };
+    let Some(fold) = fold else {
+        return slot.flex().items_center().justify_center().child(icon(i, ty::BODY, fg));
+    };
     let chevron = if fold == Fold::Folded { Icon::ChevronRight } else { Icon::ChevronDown };
     let layer = |el: Glyph| div().absolute().inset_0().flex().items_center().justify_center().child(el);
     let group = here.group.clone();
@@ -1435,7 +1486,12 @@ fn row_of(t: &Theme, lead: impl IntoElement, fg: Hsla, text: impl IntoElement) -
 }
 
 fn icon_row(t: &Theme, i: Icon, icon_fg: Hsla, fg: Hsla, text: impl IntoElement) -> Div {
-    row_of(t, icon(i, ty::BODY, icon_fg), fg, text)
+    let lead = div().flex().flex_none().items_center().justify_center().size(px(ty::BODY.line)).child(icon(
+        i,
+        ty::BODY,
+        icon_fg,
+    ));
+    row_of(t, lead, fg, text)
 }
 
 /// Text with one row per line of `text`.

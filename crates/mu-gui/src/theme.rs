@@ -10,7 +10,7 @@ pub type Rgb = (u8, u8, u8);
 #[cfg(target_os = "macos")]
 pub const SANS: &str = ".SystemUIFont";
 #[cfg(target_os = "macos")]
-pub const MONO: &str = "Menlo";
+pub const MONO: &str = "SF Mono";
 #[cfg(not(target_os = "macos"))]
 pub const SANS: &str = "sans-serif";
 #[cfg(not(target_os = "macos"))]
@@ -22,7 +22,7 @@ pub struct TextStyle {
     pub size: f32,
     pub line: f32,
     pub weight: FontWeight,
-    /// The weight the HIG gives the style when emphasized.
+    /// The weight the style takes when emphasized.
     pub emphasized: FontWeight,
 }
 
@@ -30,43 +30,52 @@ const fn style(size: f32, line: f32, weight: FontWeight, emphasized: FontWeight)
     TextStyle { size, line, weight, emphasized }
 }
 
-/// The HIG's macOS built-in text styles (typography#macOS-built-in-text-styles), the ones this UI uses.
+/// Text styles: editorial 14/22 prose for reading, compact UI chrome for bars and lists, and crisp 12.5/19 code.
 pub mod ty {
     use super::{TextStyle, style};
     use gpui::FontWeight as W;
-    pub const TITLE2: TextStyle = style(17., 22., W::NORMAL, W::BOLD);
-    pub const TITLE3: TextStyle = style(15., 20., W::NORMAL, W::SEMIBOLD);
-    pub const HEADLINE: TextStyle = style(13., 16., W::BOLD, W::BLACK);
-    pub const BODY: TextStyle = style(13., 16., W::NORMAL, W::SEMIBOLD);
-    pub const CALLOUT: TextStyle = style(12., 15., W::NORMAL, W::SEMIBOLD);
-    pub const SUBHEADLINE: TextStyle = style(11., 14., W::NORMAL, W::SEMIBOLD);
-    /// Code: the user fixed-pitch font (the HIG's "Monospaced document text"), whose default size AppKit reports as
-    /// 11; its line height is the 11 pt style's (Subheadline).
-    pub const CODE: TextStyle = style(11., 14., W::NORMAL, W::BOLD);
+    pub const TITLE2: TextStyle = style(18., 24., W::NORMAL, W::BOLD);
+    pub const TITLE3: TextStyle = style(15.5, 22., W::NORMAL, W::SEMIBOLD);
+    pub const HEADLINE: TextStyle = style(14., 20., W::SEMIBOLD, W::BOLD);
+    /// Long-form reading prose (transcript replies, user prompts, documents).
+    pub const PROSE: TextStyle = style(14., 22., W::NORMAL, W::SEMIBOLD);
+    /// Interface text (sidebars, menus, buttons, tabs, rows).
+    pub const BODY: TextStyle = style(13., 18., W::NORMAL, W::SEMIBOLD);
+    pub const CALLOUT: TextStyle = style(12.5, 18., W::NORMAL, W::SEMIBOLD);
+    pub const SUBHEADLINE: TextStyle = style(11.5, 16., W::NORMAL, W::SEMIBOLD);
+    /// Monospace for commands, code blocks, diffs, and inline technical tokens.
+    pub const CODE: TextStyle = style(12.5, 19., W::NORMAL, W::BOLD);
 }
 
-/// Spacing, heights and radii, each from AppKit's defaults or the HIG. Nothing else is used.
+/// Spacing, heights and radii.
 pub mod metrics {
-    /// `NSGridView` row and column spacing: between an icon and its text, and inside a row.
+    /// Between an icon and its text, and inside a compact row.
     pub const GRID: f32 = 6.0;
-    /// `NSStackView` spacing: between siblings in a row or a column.
+    /// Between siblings in a row or a column.
     pub const STACK: f32 = 8.0;
-    /// `NSTableView` intercell spacing: between table columns.
+    /// Between paragraphs and blocks inside markdown prose.
+    pub const PARA_GAP: f32 = 12.0;
+    /// Vertical breathing room before a new user turn in the transcript.
+    pub const TURN_GAP: f32 = 24.0;
+    /// Maximum reading width of the transcript and composer column.
+    pub const PROSE_MAX_W: f32 = 780.0;
+    /// Intercell spacing between table columns.
     pub const COLUMN: f32 = 17.0;
-    /// `NSOutlineView` indentation per level.
+    /// Outline indentation per level.
     pub const INDENT: f32 = 12.0;
-    /// Padding around an element with a bezel (HIG accessibility#Mobility): inside cards, the dock, the composer
-    /// and overlays, and the inset of a tile's content.
+    /// Padding around an element with a bezel: inside cards, the dock, the composer and overlays.
     pub const PAD: f32 = 12.0;
-    /// Padding around an element without one (same source).
+    /// Padding around an element without one.
     pub const PAD_WIDE: f32 = 24.0;
-    /// `NSTableView` and source-list row height.
-    pub const ROW_H: f32 = 24.0;
-    /// `NSButton` heights for the regular and small control sizes.
-    pub const CONTROL_H: f32 = 24.0;
+    /// Source-list and table row height.
+    pub const ROW_H: f32 = 26.0;
+    /// Regular and small control heights.
+    pub const CONTROL_H: f32 = 26.0;
     pub const CONTROL_H_SM: f32 = 20.0;
-    /// A rounded `NSTextField`'s corner radius, measured: controls, rows, chips, code boxes.
+    /// Control, row, and chip corner radius.
     pub const RADIUS: f32 = 6.0;
+    /// Card and container corner radius.
+    pub const CARD_RADIUS: f32 = 8.0;
     /// The window's title bar height on this macOS, measured; the tab bar sits in it, after the window controls.
     pub const TITLE_BAR_H: f32 = 32.0;
     /// Where the window controls end, measured, so the tabs start after them.
@@ -283,6 +292,19 @@ pub struct Theme {
     pub chrome: Hsla,
     /// An unfocused tile (the owner's sunk background).
     pub sunk: Hsla,
+    /// A card surface (tool headers, review cards, todo cards): lifted off `window` with a crisp `border`.
+    pub surface: Hsla,
+    /// A recessed code/output well inside a card: darker than `window` in dark themes, softly inset in light.
+    pub well: Hsla,
+    /// Subtle hairline border for cards and wells.
+    pub border: Hsla,
+    /// Subtle tinted surface and border for user prompt turns.
+    pub accent_soft: Hsla,
+    pub accent_border: Hsla,
+    /// Inline code pill background in prose.
+    pub code_bg: Hsla,
+    /// Subtle success badge fill (e.g. completed todo count).
+    pub ok_soft: Hsla,
     /// Overlays: palettes, menus, the floating panel.
     pub raised: Hsla,
     /// Behind overlays: the HIG's 35% dark dimming layer (materials#Liquid-Glass).
@@ -337,6 +359,13 @@ impl Theme {
             window: h(bg),
             chrome: h(over(bg, ink, s.under_page)),
             sunk: h(pal.get("dark_background")),
+            surface: h(if dark { over(bg, ink, 0.045) } else { over(bg, (255, 255, 255), 0.72) }),
+            well: h(if dark { pal.get("dark_background") } else { over(bg, ink, 0.04) }),
+            border: alpha(ink, if dark { 0.10 } else { 0.11 }),
+            accent_soft: alpha(accent, if dark { 0.11 } else { 0.08 }),
+            accent_border: alpha(accent, if dark { 0.34 } else { 0.32 }),
+            code_bg: alpha(ink, if dark { 0.075 } else { 0.06 }),
+            ok_soft: alpha(green, if dark { 0.12 } else { 0.10 }),
             raised: h(if dark { pal.get("lighter_background") } else { bg }),
             scrim: gpui::hsla(0.0, 0.0, 0.0, 0.35),
         }

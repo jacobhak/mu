@@ -79,9 +79,9 @@ pub fn ui(t: &Theme) -> Div {
     text(t, ty::BODY)
 }
 
-/// Prose (the model's replies, the user's prompt, documents): Body in `text`.
+/// Prose (the model's replies, the user's prompt, documents): editorial 14/22 in `text`.
 pub fn prose(t: &Theme) -> Div {
-    text(t, ty::BODY).text_color(t.text)
+    text(t, ty::PROSE).text_color(t.text)
 }
 
 /// Meta lines and secondary facts: Callout in `secondary`.
@@ -339,9 +339,10 @@ impl RenderOnce for Glyph {
     }
 }
 
-/// An icon sized to the text beside it (HIG icons#Best-practices): its box is that style's line height.
+/// An icon sized proportionally to the text beside it (never oversized by a tall editorial line height).
 pub fn icon(i: Icon, s: TextStyle, color: Hsla) -> Glyph {
-    let svg = svg().path(format!("icons/{}.svg", i.file())).flex_none().size(px(s.line)).text_color(color);
+    let dim = (s.size + 2.0).min(s.line);
+    let svg = svg().path(format!("icons/{}.svg", i.file())).flex_none().size(px(dim)).text_color(color);
     Glyph { svg, spin: i == Icon::Loader }
 }
 
@@ -365,9 +366,9 @@ pub fn row_state_icon(t: &Theme, state: AgentState, s: TextStyle, selected: bool
 
 // ---------------------------------------------------------------- boxes, rows, buttons
 
-/// A box on a surface: the `fill` layer, the control radius, the bezel padding. No border, no shadow.
+/// A card on a surface: lifted `surface` fill, hairline `border`, card corner radius.
 pub fn card(t: &Theme) -> Div {
-    div().flex().flex_col().rounded(px(metrics::RADIUS)).bg(t.fill)
+    div().flex().flex_col().rounded(px(metrics::CARD_RADIUS)).bg(t.surface).border_1().border_color(t.border)
 }
 
 /// A horizontal hairline.
@@ -531,7 +532,7 @@ impl MenuItem {
     }
 }
 
-/// An overlay box: `raised`, the overlay shadow, a radius concentric with the rows inset by `GRID`.
+/// An overlay box: `raised`, a hairline border, the overlay shadow, a radius concentric with rows inset by `GRID`.
 pub fn popover(t: &Theme) -> Div {
     div()
         .flex()
@@ -539,6 +540,8 @@ pub fn popover(t: &Theme) -> Div {
         .p(px(metrics::GRID))
         .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
         .bg(t.raised)
+        .border_1()
+        .border_color(t.border)
         .shadow(t.overlay_shadow())
 }
 

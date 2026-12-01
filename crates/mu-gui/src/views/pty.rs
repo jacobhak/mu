@@ -30,17 +30,25 @@ pub fn card(
     let mut head = div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(px(metrics::STACK))
         .px(px(metrics::PAD))
-        .py(px(metrics::PAD))
+        .py(px(8.0))
         .child(icon(Icon::Terminal, ty::BODY, t.tertiary))
         .child(mono(t).flex_1().min_w_0().truncate().child(command.to_string()))
         .child(status);
     if c.focused {
         head = head.child(shortcut(t, "Esc")).child(small(t).child("Kill and leave"));
     }
-    let mut screen =
-        mono(t).relative().flex().flex_col().px(px(metrics::PAD)).py(px(metrics::PAD)).text_color(t.secondary);
+    let mut screen = mono(t)
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .bg(t.well)
+        .px(px(metrics::PAD))
+        .py(px(10.0))
+        .text_color(t.secondary);
     if let Some(fit) = fit {
         let fit = fit.clone();
         let inner = 2.0 * metrics::PAD;
@@ -63,8 +71,7 @@ pub fn card(
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .border_1()
-        .border_color(if c.focused { t.focus_ring } else { gpui::transparent_black() })
+        .border_color(if c.focused { t.focus_ring } else { t.border })
         .child(head)
         .child(separator(t))
         .child(screen)

@@ -50,6 +50,7 @@ pub fn view(t: &Theme, items: &[Item], at: Point<Pixels>, pick: &Pick) -> AnyEle
     let close = pick.clone();
     let menu = popover(t)
         .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+        .occlude()
         .on_mouse_down_out(move |_, window, cx| close(Press::Close, window, cx))
         .children(items.iter().map(|item| {
             let choose = pick.clone();

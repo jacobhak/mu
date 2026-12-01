@@ -1,6 +1,6 @@
 //! A markdown document as elements: the model's replies, thinking, a prompt, a document. Reads `Markdown.doc`'s
 //! events (`mu_front::text::doc`) and lays them out natively, so text reflows with the tile's width.
-use super::{Icon, card, icon, memo, mono, prose, roles, separator, small, text};
+use super::{Icon, card, icon, memo, meta, mono, prose, roles, separator, small, text};
 use crate::theme::{MONO, SANS, Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{
@@ -30,8 +30,9 @@ pub fn syntax() -> &'static Syntax {
     &SYNTAX
 }
 
-/// A list's marker column: three characters of body text, enough for `10.` (the sketch's `MARKER_CH`).
-const MARKER_CH: f32 = 3.0;
+/// A bullet list's marker column and a numbered list's marker column, in multiples of prose size.
+const BULLET_CH: f32 = 1.5;
+const NUMBER_CH: f32 = 2.2;
 
 pub fn view(t: &Theme, md: &Markdown, style: Style) -> AnyElement {
     let mut cur = Cur {
@@ -48,7 +49,9 @@ pub fn view(t: &Theme, md: &Markdown, style: Style) -> AnyElement {
         blocks.extend(cur.blocks());
         cur.pos += 1; // a stray End
     }
-    prose(t).flex().flex_col().w_full().min_w_0().gap(px(metrics::STACK)).children(blocks).into_any_element()
+    let gap = if style.muted { metrics::STACK } else { metrics::PARA_GAP };
+    let base = if style.muted { meta(t) } else { prose(t) };
+    base.flex().flex_col().w_full().min_w_0().gap(px(gap)).children(blocks).into_any_element()
 }
 
 /// Walks a document's events and builds its elements, each container consuming its own events.
@@ -78,7 +81,7 @@ struct Look {
 impl Look {
     fn body(t: &Theme, muted: bool) -> Look {
         let color = if muted { t.secondary } else { t.text };
-        Look { color, weight: ty::BODY.weight, bold: ty::BODY.emphasized, italic: muted }
+        Look { color, weight: ty::PROSE.weight, bold: ty::PROSE.emphasized, italic: false }
     }
 
     fn quote(t: &Theme) -> Look {
@@ -368,6 +371,7 @@ impl<'a> Cur<'a> {
             text(self.t, s)
                 .text_color(self.t.text)
                 .font_weight(weight)
+                .pt(px(metrics::GRID))
                 .min_w_0()
                 .child(self.text_el(p, look))
                 .into_any_element(),
@@ -454,15 +458,28 @@ impl<'a> Cur<'a> {
         self.close();
 
         let t = self.t;
-        let width = px(ty::BODY.size * MARKER_CH);
-        let mark = div().flex().flex_none().justify_end().w(width).pr(px(metrics::GRID)).text_color(t.secondary);
+        let width = px(ty::PROSE.size
+            * match (task, marker) {
+                (None, Marker::Number(_)) => NUMBER_CH,
+                _ => BULLET_CH,
+            });
+        let mark = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_end()
+            .h(px(ty::PROSE.line))
+            .w(width)
+            .pr(px(metrics::STACK))
+            .text_color(t.tertiary);
         let mark = match (task, marker) {
             (Some(done), _) => {
                 let i = if done { Icon::SquareCheck } else { Icon::Square };
-                mark.child(icon(i, ty::BODY, t.secondary))
+                let fg = if done { t.ok } else { t.tertiary };
+                mark.child(icon(i, ty::PROSE, fg))
             }
             (None, Marker::Bullet) => mark.child("•"),
-            (None, Marker::Number(k)) => mark.child(format!("{k}.")),
+            (None, Marker::Number(k)) => mark.text_color(t.secondary).child(format!("{k}.")),
         };
         if kids.is_empty() {
             return mark.into_any_element();
@@ -540,7 +557,7 @@ fn run(t: &Theme, look: Look, sty: Sty, len: usize) -> TextRun {
         len,
         font: f,
         color,
-        background_color: None,
+        background_color: sty.code.then_some(t.code_bg),
         underline: linked.then_some(UnderlineStyle {
             thickness: px(metrics::DIVIDER),
             color: Some(t.accent),
@@ -550,31 +567,34 @@ fn run(t: &Theme, look: Look, sty: Sty, len: usize) -> TextRun {
     }
 }
 
-/// A quote: a hairline down its left edge, its blocks in the secondary tone.
+/// A quote: a subtle vertical rail down its left edge, its blocks in the secondary tone.
 fn quote(t: &Theme, inner: Vec<AnyElement>) -> AnyElement {
     div()
         .flex()
         .w_full()
         .min_w_0()
-        .gap(px(metrics::GRID))
-        .child(div().flex_none().w(px(metrics::DIVIDER)).bg(t.separator))
-        .child(div().flex_1().min_w_0().child(stack(inner, metrics::GRID)))
+        .gap(px(metrics::PAD))
+        .child(div().flex_none().w(px(2.0)).rounded(px(1.0)).bg(t.border))
+        .child(div().flex_1().min_w_0().child(stack(inner, metrics::STACK)))
         .into_any_element()
 }
 
-/// A code block: a card with the language in small tertiary text above the code, highlighted when the language is
-/// known. A line too long for the card is cut at its edge, as the sketch cuts it.
+/// A code block: a bordered two-part card with a compact language header and a recessed code well, highlighted when
+/// the language is known.
 fn code_block(t: &Theme, lang: &str, body: &str) -> AnyElement {
     let lines = highlighted(lang, body);
     let mut code = mono(t).flex().flex_col();
     for line in lines.iter() {
         code = code.child(div().flex_none().truncate().child(code_line(t, line)));
     }
-    let mut out = card(t).w_full().min_w_0().overflow_hidden().gap(px(metrics::GRID)).p(px(metrics::PAD));
+    let well = div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(code);
+    let mut out = card(t).w_full().min_w_0().overflow_hidden();
     if !lang.is_empty() {
-        out = out.child(small(t).text_color(t.tertiary).child(lang.to_string()));
+        out = out
+            .child(small(t).text_color(t.tertiary).px(px(metrics::PAD)).py(px(metrics::GRID)).child(lang.to_string()))
+            .child(separator(t));
     }
-    out.child(code).into_any_element()
+    out.child(well).into_any_element()
 }
 
 thread_local! {
