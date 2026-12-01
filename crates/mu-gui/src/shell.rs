@@ -21,7 +21,7 @@ use crate::tiling::{Axis, Bar, BarMode, Dir, Focus, Node, Rect, Side, Tab, TileI
 use crate::views::agents::{Listing, Outcome as AgentOutcome};
 use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
 use crate::views::line::{Line, LineEvent};
-use crate::views::{Icon, ViewCtx, dim, icon, segmented, separator, small, text_field, ui};
+use crate::views::{Icon, ViewCtx, dim, icon, separator, small, text_field, ui};
 use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::prelude::*;
 use gpui::{
@@ -272,6 +272,8 @@ pub struct Shell {
     /// The setup panel's text field when the screen has one that is not a secret.
     setup_line: Option<Entity<Line>>,
     _setup_line_sub: Option<Subscription>,
+    /// The tab's previous name while renaming it, so Esc restores it.
+    rename_before: Option<Option<String>>,
 }
 
 /// A split being resized: its place in the tile tree, its direction, and its bounds as the last frame drew them.
@@ -341,6 +343,7 @@ impl Shell {
             drag: None,
             setup_line: None,
             _setup_line_sub: None,
+            rename_before: None,
         }
     }
 
@@ -411,6 +414,7 @@ impl Shell {
             drag: None,
             setup_line: None,
             _setup_line_sub: None,
+            rename_before: None,
         };
         s.after_change(window, cx);
         s
@@ -740,33 +744,38 @@ impl Shell {
         }
     }
 
-    /// The keyboard goes where the focus is: the palette's field, the focused tile's view (the jobs view), or the
-    /// shell's own keys when no session has them.
+    /// The keyboard goes where the focus is: the palette's field, the setup panel, the floating session, the focused
+    /// tile's view, or the shell's own keys when no session has them.
     fn focus_now(&self, window: &mut Window, cx: &mut Context<Self>) {
         // A field inside a handle holds the keys the handle's view takes: the focus stays there.
         if let Some(p) = &self.palette {
-            if !p.focus.contains_focused(window, cx) {
-                window.focus(&p.line.read(cx).focus_handle(cx), cx);
+            let line_focus = p.line.read(cx).focus_handle(cx);
+            if !line_focus.is_focused(window) {
+                window.focus(&line_focus, cx);
             }
             return;
         }
         if self.setup.open() {
-            if !self.setup_focus.contains_focused(window, cx) {
+            if let Some(line) = &self.setup_line {
+                let line_focus = line.read(cx).focus_handle(cx);
+                if !line_focus.is_focused(window) {
+                    window.focus(&line_focus, cx);
+                }
+            } else if !self.setup_focus.contains_focused(window, cx) {
                 window.focus(&self.setup_focus, cx);
             }
             return;
         }
-        if self.float.is_some() {
+        if let Some(key) = self.float {
+            if let Some(view) = self.sessions.get(&key).cloned() {
+                view.update(cx, |v, cx| v.ensure_focus(window, cx));
+            }
             return;
         }
         let Some(tab) = self.tabs.get(self.active) else { return };
         let focused = tab.focused_view().cloned();
-        let jobs = focused.filter(|k| matches!(k, ViewKind::Jobs { .. } | ViewKind::Agents));
-        if let Some(h) = jobs.and_then(|k| self.views.iter().find(|h| h.kind == k)) {
-            let handle = h.view.read(cx).focus.clone();
-            if !handle.contains_focused(window, cx) {
-                window.focus(&handle, cx);
-            }
+        if let Some(h) = focused.and_then(|k| self.views.iter().find(|h| h.kind == k)) {
+            h.view.update(cx, |v, cx| v.focus_view(window, cx));
             return;
         }
         if self.shown_session().is_none() && !self.focus.is_focused(window) {
@@ -1016,8 +1025,36 @@ impl Shell {
         self.sessions.values().cloned().collect()
     }
 
+    fn cancel_rename(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.renaming
+        {
+            if let Some(before) = self.rename_before.take() {
+                tab.name = before;
+            }
+            tab.renaming = false;
+        }
+    }
+
     fn focus_view(&mut self, f: Focus, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_rename();
         self.tab_mut().set_focus(f);
+        self.after_change(window, cx);
+    }
+
+    fn bar_select(&mut self, side: Side, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_rename();
+        let tab = self.tab_mut();
+        let bar = match side {
+            Side::Left => tab.left.as_mut(),
+            Side::Right => tab.right.as_mut(),
+        };
+        if let Some(bar) = bar
+            && idx < bar.views.len()
+        {
+            bar.selected = idx;
+        }
+        tab.set_focus(Focus::Bar(side));
         self.after_change(window, cx);
     }
 
@@ -1088,6 +1125,7 @@ impl Shell {
             "prev_tab" => self.go_tab((self.active + self.tabs.len() - 1) % self.tabs.len()),
             "rename_tab" => {
                 let title = self.tab_title(self.active, cx);
+                self.rename_before = Some(self.tab().name.clone());
                 let tab = self.tab_mut();
                 tab.name = Some(title);
                 tab.renaming = true;
@@ -1328,26 +1366,40 @@ impl Shell {
         Ok(())
     }
 
-    /// Keys on the window: Escape closes the floating panel (a request it holds takes Escape first, in the dock), and
-    /// a tab name being typed takes the keys, and Enter or Escape ends it.
+    /// Keys on the window: Escape closes the floating panel (a request it holds takes Escape first, in the dock), `o`
+    /// promotes it into a tile, and a tab name being typed takes the keys (Enter keeps, Escape reverts).
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.float.is_some() && self.palette.is_none() && ev.keystroke.key == "escape" {
-            cx.stop_propagation();
-            return self.close_float(window, cx);
+        if let Some(key) = self.float
+            && self.palette.is_none()
+            && !self.setup.open()
+        {
+            let ks = &ev.keystroke;
+            if ks.key == "escape" {
+                cx.stop_propagation();
+                return self.close_float(window, cx);
+            }
+            let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
+            if plain && ks.key == "o" && self.sessions.get(&key).is_none_or(|v| !v.read(cx).wants_composer()) {
+                cx.stop_propagation();
+                return self.open_float_in_tile(window, cx);
+            }
         }
         if self.tabs.get(self.active).is_none_or(|t| !t.renaming) {
             return;
         }
         let ks = &ev.keystroke;
-        let tab = self.tab_mut();
         match (ks.key.as_str(), typed(ks)) {
-            ("enter" | "escape", _) => tab.renaming = false,
+            ("enter", _) => {
+                self.tab_mut().renaming = false;
+                self.rename_before = None;
+            }
+            ("escape", _) => self.cancel_rename(),
             ("backspace", _) => {
-                if let Some(name) = tab.name.as_mut() {
+                if let Some(name) = self.tab_mut().name.as_mut() {
                     name.pop();
                 }
             }
-            (_, Some(c)) => tab.name.get_or_insert_with(String::new).push_str(c),
+            (_, Some(c)) => self.tab_mut().name.get_or_insert_with(String::new).push_str(c),
             _ => return,
         }
         cx.stop_propagation();

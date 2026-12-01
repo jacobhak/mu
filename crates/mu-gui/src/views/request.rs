@@ -5,7 +5,7 @@
 //! unfocused tile.
 
 use super::dock;
-use super::{Icon, ViewCtx, card, checkbox, dock_frame, icon, markdown, meta, mono, popover, row, row_fg, separator};
+use super::{Icon, ViewCtx, card, checkbox, dock_frame, icon, markdown, meta, mono, popover, row, row_fg};
 use super::{shortcut, small, text, text_field, ui};
 use crate::theme::{Theme, metrics, ty};
 use dock::{ApproveStep, ConnState, Dock, ReviewDock, SecretState, SecretStatus};
@@ -57,12 +57,22 @@ fn selector((kind, n): (&'static str, usize)) -> String {
 
 /// The dock above the composer for the session's dialogs; `None` when none is shown.
 pub fn dock(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, click: Option<&Click>) -> Option<AnyElement> {
+    dock_with(c, d, km, click, None)
+}
+
+pub fn dock_with(
+    c: &ViewCtx,
+    d: &Dialogs<Dock>,
+    km: &Keymap,
+    click: Option<&Click>,
+    scroll: Option<&gpui::ScrollHandle>,
+) -> Option<AnyElement> {
     let shown = d.shown.as_ref()?;
     let queue = dock::place(d);
     let body = match shown {
-        Dock::Ask(a) => ask(c, a, queue, click),
+        Dock::Ask(a) => ask(c, a, queue, click, scroll),
         Dock::Approve(a) => approval(c, a, queue, click),
-        Dock::Review(r) => review(c, r, queue, click),
+        Dock::Review(r) => review(c, r, queue, click, scroll),
         Dock::Secret(s) => secret(c, s, queue, click),
         Dock::Connection(s) => connection(c, s, click),
     };
@@ -250,7 +260,7 @@ enum Kind {
     Confirm,
 }
 
-fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) -> Div {
+fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: Option<&gpui::ScrollHandle>) -> Div {
     if a.on_review() {
         return ask_review(c, a, queue, click);
     }
@@ -267,7 +277,14 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) -> Div {
     };
     let mut head = div().flex().flex_col().gap(px(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
     if let Some(ctx) = q.context.as_deref().filter(|s| !s.trim().is_empty()) {
-        head = head.child(meta(t).child(ctx.to_string()));
+        head = head.child(
+            div()
+                .id("ask-context")
+                .max_h(px(metrics::ROW_H * 4.0))
+                .overflow_y_scroll()
+                .when_some(scroll, |d, h| d.track_scroll(h))
+                .child(meta(t).child(ctx.to_string())),
+        );
     }
     head = head.child(text(t, ty::HEADLINE).child(q.question.clone()));
 
@@ -353,27 +370,32 @@ fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) ->
     let sel = a.select();
     // The last item is the Submit row; the answers are the rows before it.
     let answers = sel.items.len().saturating_sub(1);
-    let mut list = div().flex().flex_col().gap(px(metrics::STACK));
+    let mut list = div().flex().flex_col().gap(px(metrics::GRID));
     for (i, it) in sel.items.iter().take(answers).enumerate() {
-        if i > 0 {
-            list = list.child(separator(t));
-        }
-        list = list.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(metrics::GRID))
-                .child(meta(t).child(it.label.clone()))
-                .child(ui(t).child(it.detail.clone())),
-        );
+        let selected = sel.sel == i;
+        let fg = |normal| row_fg(t, selected, c.focused, normal);
+        let item_row = row(t, selected, c.focused)
+            .flex_col()
+            .items_start()
+            .py(px(metrics::GRID))
+            .gap(px(metrics::GRID / 2.0))
+            .child(meta(t).text_color(fg(t.secondary)).child(it.label.clone()))
+            .child(ui(t).text_color(fg(t.label)).child(it.detail.clone()));
+        list = list.child(pressable(item_row, ("dock-row", i), Press::Row(i), click));
     }
+    let submit_focused = sel.sel >= answers;
     div()
         .flex()
         .flex_col()
         .gap(px(metrics::STACK))
         .child(top_line(c, queue, text(t, ty::HEADLINE).child(sel.title.clone())))
         .child(list)
-        .child(footer(c, &["Back"], Some("Submit"), click))
+        .child(footer(
+            &ViewCtx { t, focused: c.focused && submit_focused, dimmed: c.dimmed },
+            &["Back"],
+            Some("Submit"),
+            click,
+        ))
 }
 
 // ---------------------------------------------------------------- approvals
@@ -434,7 +456,13 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue, click: Option<&Click>) 
 
 // ---------------------------------------------------------------- plans and reports
 
-fn review(c: &ViewCtx, r: &ReviewDock, queue: Queue, click: Option<&Click>) -> Div {
+fn review(
+    c: &ViewCtx,
+    r: &ReviewDock,
+    queue: Queue,
+    click: Option<&Click>,
+    scroll: Option<&gpui::ScrollHandle>,
+) -> Div {
     let t = c.t;
     let rv: &Review = &r.review;
     let mut body = div().flex_1().min_h_0().flex().flex_col().gap(px(metrics::STACK)).child(top_line(
@@ -455,6 +483,7 @@ fn review(c: &ViewCtx, r: &ReviewDock, queue: Queue, click: Option<&Click>) -> D
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .when_some(scroll, |d, h| d.track_scroll(h))
                 .p(px(metrics::PAD))
                 .child(markdown::view(t, &r.doc, markdown::Style { linked: true, muted: false })),
         );

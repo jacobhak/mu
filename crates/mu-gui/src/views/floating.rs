@@ -114,20 +114,27 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
             d.child(match cancel {
                 Some(f) => button(t, "Cancel", false)
                     .id("program-cancel")
+                    .gap(px(metrics::GRID))
                     .cursor_pointer()
+                    .child(shortcut(t, "Esc"))
                     .on_click(move |_, w, cx| f(true, w, cx))
                     .into_any_element(),
-                None => button(t, "Cancel", false).into_any_element(),
+                None => button(t, "Cancel", false).gap(px(metrics::GRID)).child(shortcut(t, "Esc")).into_any_element(),
             })
         })
         .when(mode == Mode::Default, |d| {
             d.child(match done {
                 Some(f) => button(t, "Done", c.focused)
                     .id("program-done")
+                    .gap(px(metrics::GRID))
                     .cursor_pointer()
+                    .child(shortcut(t, "Enter").when(c.focused, |d| d.text_color(t.on_selection)))
                     .on_click(move |_, w, cx| f(false, w, cx))
                     .into_any_element(),
-                None => button(t, "Done", c.focused).into_any_element(),
+                None => button(t, "Done", c.focused)
+                    .gap(px(metrics::GRID))
+                    .child(shortcut(t, "Enter").when(c.focused, |d| d.text_color(t.on_selection)))
+                    .into_any_element(),
             })
         });
     let head = div()

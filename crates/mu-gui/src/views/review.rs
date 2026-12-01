@@ -5,7 +5,7 @@ use super::plan::{Scope, heading};
 use super::{Icon, ViewCtx, diff, dim, icon, meta, mono, row, separator, small};
 use crate::theme::{metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Window, div, px};
+use gpui::{AnyElement, App, Div, ScrollHandle, Window, div, px};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -30,6 +30,17 @@ pub struct FileDiff {
 }
 
 pub fn view(c: &ViewCtx, scope: &Scope, branch: &Branch, toggle: Option<&Toggle>) -> AnyElement {
+    view_with(c, scope, branch, toggle, None, None)
+}
+
+pub fn view_with(
+    c: &ViewCtx,
+    scope: &Scope,
+    branch: &Branch,
+    toggle: Option<&Toggle>,
+    selected: Option<usize>,
+    scroll: Option<&ScrollHandle>,
+) -> AnyElement {
     let t = c.t;
     let header = div()
         .flex()
@@ -45,10 +56,11 @@ pub fn view(c: &ViewCtx, scope: &Scope, branch: &Branch, toggle: Option<&Toggle>
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .when_some(scroll, |d, h| d.track_scroll(h))
         .px(px(metrics::PAD))
         .pb(px(metrics::PAD));
     for (n, f) in branch.files.iter().enumerate() {
-        body = body.child(file(c, f, n, toggle).flex_none());
+        body = body.child(file(c, f, n, selected == Some(n), toggle).flex_none());
     }
     let root = div().flex().flex_col().size_full().child(header).child(separator(t)).child(body);
     dim(c, root).into_any_element()
@@ -66,7 +78,7 @@ fn counts(t: &crate::theme::Theme, scope: &str, plus: usize, minus: usize) -> Di
 }
 
 /// A file row: a disclosure chevron, the path in mono and the counts trailing. Expanded, its diff replaces the row.
-fn file(c: &ViewCtx, f: &FileDiff, n: usize, toggle: Option<&Toggle>) -> Div {
+fn file(c: &ViewCtx, f: &FileDiff, n: usize, selected: bool, toggle: Option<&Toggle>) -> Div {
     let t = c.t;
     let click = |el: gpui::Stateful<Div>| match toggle {
         Some(toggle) => {
@@ -81,11 +93,12 @@ fn file(c: &ViewCtx, f: &FileDiff, n: usize, toggle: Option<&Toggle>) -> Div {
             div()
                 .id(("review-file", n))
                 .debug_selector(|| "review-file-open".to_string())
+                .when(selected && c.focused, |d| d.rounded(px(metrics::RADIUS)).border_1().border_color(t.accent))
                 .child(diff::view(t, &f.path, lang, &f.diff, true)),
         ));
     }
     let head = click(
-        row(t, false, false)
+        row(t, selected, c.focused)
             .id(("review-file", n))
             .debug_selector(|| "review-file".to_string())
             .hover(|d| d.bg(t.fill)),

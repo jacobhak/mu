@@ -182,7 +182,16 @@ impl Field for TextField<'_, '_> {
     }
 
     /// The editing keys are the TUI's: `Editor` does them on a copy of the text, and the result is written back.
+    /// When a text selection is active, Backspace/Delete are left to GPUI's native engine so the whole selection is
+    /// removed cleanly without wiping undo history.
     fn key(&mut self, key: &Key, multiline: bool, km: &Keymap) -> Edit {
+        if !self.state.selected_range().is_empty()
+            && key.mods == mu_front::keys::Mods::NONE
+            && matches!(key.code, mu_front::keys::KeyCode::Backspace | mu_front::keys::KeyCode::Delete)
+        {
+            self.unhandled = true;
+            return Edit::Unhandled;
+        }
         let text = self.text();
         let at = self.cursor();
         let mut e = Editor::from_text(&text);

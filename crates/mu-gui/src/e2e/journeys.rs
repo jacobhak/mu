@@ -165,7 +165,7 @@ fn the_setup_panels_text_field_edits_like_a_native_one_and_the_flow_reads_its_te
     app.press("enter");
     app.wait_for("a text field", |app| app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx).is_some()));
     app.type_text("some words");
-    app.press("alt-backspace");
+    app.press(if cfg!(target_os = "macos") { "alt-backspace" } else { "ctrl-backspace" });
     assert_eq!(app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx)), Some("some ".into()));
     assert_eq!(
         app.shell.read_with(&app.vcx, |s, _| s.setup_plain_text()),
@@ -207,12 +207,12 @@ fn dragging_over_blocks_selects_them_and_cmd_c_copies_them(cx: &mut TestAppConte
     a_short_conversation(&mut app);
     let (from, to) = (app.bounds("block-prompt").unwrap().center(), app.bounds("block-reply").unwrap().center());
     app.drag(from, to);
-    app.press("cmd-c");
+    app.press("secondary-c");
     assert_eq!(app.clipboard().as_deref(), Some("hi\n\nhello from the fake"), "the blocks, in order");
     // a click elsewhere lets go: the key is the composer's again, which has nothing selected to copy
     app.vcx.write_to_clipboard(gpui::ClipboardItem::new_string("kept".into()));
     app.vcx.simulate_click(from, gpui::Modifiers::none());
-    app.press("cmd-c");
+    app.press("secondary-c");
     assert_eq!(app.clipboard().as_deref(), Some("kept"), "a click clears the selection");
 }
 
@@ -255,7 +255,7 @@ fn a_pasted_picture_is_sent_shown_as_a_thumbnail_and_opens_like_quick_look(cx: &
     let view = app.session();
     let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, PNG.to_vec());
     app.vcx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(png)] });
-    app.press("cmd-v");
+    app.press("secondary-v");
     app.wait_for("the picture in the composer", |app| {
         app.vcx.read_entity(&view, |v, cx| v.composer_text(cx).contains("[Image #1]"))
     });

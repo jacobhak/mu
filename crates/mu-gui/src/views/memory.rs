@@ -79,22 +79,28 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
             |_, _, _| false,
         ));
     let (external, save) = (press.clone(), press.clone());
+    let save_key = if cfg!(target_os = "macos") { "s-s" } else { "C-s" };
     let footer = div()
         .flex()
         .justify_end()
+        .items_center()
         .gap(px(metrics::STACK))
         .px(px(metrics::PAD))
         .pb(px(metrics::PAD))
         .child(
             button(t, "Open in External Editor", false)
                 .id("memory-external")
+                .gap(px(metrics::GRID))
                 .cursor_pointer()
+                .child(super::shortcut(t, "C-g"))
                 .on_click(move |_, w, cx| external(Outcome::OpenExternal, w, cx)),
         )
         .child(
             button(t, "Save", true)
                 .id("memory-save")
+                .gap(px(metrics::GRID))
                 .cursor_pointer()
+                .child(super::shortcut(t, save_key).text_color(t.on_selection))
                 .on_click(move |_, w, cx| save(Outcome::Save, w, cx)),
         );
     let root = div().flex().flex_col().size_full().child(header).child(separator(t)).child(page).child(footer);

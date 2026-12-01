@@ -56,6 +56,16 @@ pub fn title_of(path: &Path) -> String {
 }
 
 pub fn view(c: &ViewCtx, sub: &Sub, st: &TranscriptState, toggle: &Toggle) -> AnyElement {
+    view_with(c, sub, st, toggle, None)
+}
+
+pub fn view_with(
+    c: &ViewCtx,
+    sub: &Sub,
+    st: &TranscriptState,
+    toggle: &Toggle,
+    scroll: Option<&gpui::ScrollHandle>,
+) -> AnyElement {
     let t = c.t;
     let header = text(t, ty::BODY)
         .flex()
@@ -66,16 +76,17 @@ pub fn view(c: &ViewCtx, sub: &Sub, st: &TranscriptState, toggle: &Toggle) -> An
         .px(px(metrics::PAD))
         .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(sub.title.clone()))
         .child(div().flex_none().text_color(t.secondary).child(sub.host.clone()));
-    let root = div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .min_h_0()
-        .child(div().flex_none().child(header))
-        .child(separator(t))
-        .child(div().flex_1().min_h_0().child(
-            div().id("subtranscript").size_full().overflow_hidden().child(transcript::view(c, &sub.view, st, toggle)),
-        ));
+    let root =
+        div().flex().flex_col().size_full().min_h_0().child(div().flex_none().child(header)).child(separator(t)).child(
+            div().flex_1().min_h_0().child(
+                div()
+                    .id("subtranscript")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .when_some(scroll, |d, h| d.track_scroll(h))
+                    .child(transcript::view(c, &sub.view, st, toggle)),
+            ),
+        );
     dim(c, root).into_any_element()
 }
 

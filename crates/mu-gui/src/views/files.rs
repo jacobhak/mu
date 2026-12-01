@@ -5,7 +5,7 @@ use super::plan::{Scope, heading};
 use super::{Icon, ViewCtx, dim, icon, mono, row, separator, small, ui};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, div, px};
+use gpui::{AnyElement, Div, ScrollHandle, div, px};
 use mu_front::agent_view::AgentView;
 
 /// What the files view lists: the recent paths, newest first, and the outline of the working directory.
@@ -29,6 +29,10 @@ impl Files {
 }
 
 pub fn view(c: &ViewCtx, scope: &Scope, files: &Files) -> AnyElement {
+    view_with(c, scope, files, None)
+}
+
+pub fn view_with(c: &ViewCtx, scope: &Scope, files: &Files, scroll: Option<&ScrollHandle>) -> AnyElement {
     let t = c.t;
     let header = div().flex().flex_col().gap(px(metrics::GRID)).p(px(metrics::PAD)).child(heading(t, "Files", scope));
     let mut body = div()
@@ -36,6 +40,7 @@ pub fn view(c: &ViewCtx, scope: &Scope, files: &Files) -> AnyElement {
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .when_some(scroll, |d, h| d.track_scroll(h))
         .flex()
         .flex_col()
         .px(px(metrics::PAD))

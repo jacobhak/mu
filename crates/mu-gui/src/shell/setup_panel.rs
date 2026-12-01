@@ -308,8 +308,11 @@ impl Shell {
         let acts = match run.name {
             "cancel" => self.setup.cancel(),
             "choose" | "submit" => self.setup.choose(None),
-            "move_up" | "prev" => self.setup.step(-1),
-            "move_down" | "next" => self.setup.step(1),
+            "move_up" | "prev" | "back" => self.setup.step(-1),
+            "move_down" | "next" | "note" => self.setup.step(1),
+            "toggle" if !self.setup.has_field() => self.setup.choose(None),
+            "context_up" => self.setup.step(-5),
+            "context_down" => self.setup.step(5),
             _ => {
                 cx.propagate();
                 return;
@@ -328,8 +331,23 @@ impl Shell {
         let ks = &ev.keystroke;
         let m = &ks.modifiers;
         let paste = (ks.key == "v" && (m.platform || m.control)) || (ks.key == "insert" && m.shift);
-        let acts = if !self.setup.has_field() && (paste || ks.key == "backspace" || m.control) {
-            return;
+        let acts = if !self.setup.has_field() {
+            let plain = !m.control && !m.alt && !m.platform && !m.shift;
+            if plain && ks.key == "j" {
+                self.setup.step(1)
+            } else if plain && ks.key == "k" {
+                self.setup.step(-1)
+            } else if plain && ks.key == "home" {
+                self.setup.step(-10_000)
+            } else if plain && ks.key == "end" {
+                self.setup.step(10_000)
+            } else if paste || ks.key == "backspace" || m.control {
+                return;
+            } else if let Some(text) = typed(ks) {
+                self.setup.type_text(Some(text))
+            } else {
+                return;
+            }
         } else if paste {
             // A secret is one line: what a paste brings of line breaks and control characters is dropped.
             let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();

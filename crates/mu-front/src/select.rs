@@ -378,6 +378,8 @@ impl Select {
         if km.hit(&keymap::SELECT_CANCEL, &key) {
             self.mode = Mode::List;
             SelectResult::Pending
+        } else if self.back && km.hit(&keymap::SELECT_BACK, &key) {
+            SelectResult::Back
         } else if km.hit(&keymap::SUBMIT, &key) {
             if self.text.is_blank() {
                 SelectResult::Pending

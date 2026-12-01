@@ -5,7 +5,7 @@ use super::plan::{Scope, heading};
 use super::{ViewCtx, dim, markdown, meta, separator};
 use crate::theme::metrics;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Stateful, div, px};
+use gpui::{AnyElement, Div, ScrollHandle, Stateful, div, px};
 use mu_front::text::markdown::Markdown;
 
 /// A document: its kind (the review's header, e.g. "Plan review"), its title and its markdown.
@@ -34,6 +34,10 @@ pub fn view(c: &ViewCtx, scope: &Scope, doc: &Doc) -> AnyElement {
 
 /// A document's text, scrolling in the space below the header.
 pub fn body(c: &ViewCtx, id: &'static str, md: &Markdown) -> Stateful<Div> {
+    body_with(c, id, md, None)
+}
+
+pub fn body_with(c: &ViewCtx, id: &'static str, md: &Markdown, scroll: Option<&ScrollHandle>) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -41,6 +45,7 @@ pub fn body(c: &ViewCtx, id: &'static str, md: &Markdown) -> Stateful<Div> {
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .when_some(scroll, |d, h| d.track_scroll(h))
         .px(px(metrics::PAD))
         .pb(px(metrics::PAD))
         .child(markdown::view(c.t, md, markdown::Style { linked: true, muted: false }))

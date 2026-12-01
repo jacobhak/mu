@@ -101,18 +101,24 @@ pub struct Model<'a> {
     pub note: Option<&'a crate::settings::model::Note>,
     /// The themes the Appearance pane lists, in palette order.
     pub themes: Vec<&'static str>,
+    /// The keyboard-highlighted control index on non-Keys panes.
+    pub selected: Option<usize>,
+    /// Scroll handle for the pane container.
+    pub scroll: Option<&'a gpui::ScrollHandle>,
 }
 
 /// The window's content: the toolbar, a hairline, then the pane's form, scrolling.
 pub fn window(c: &ViewCtx, m: &Model, ask: &Ask) -> Div {
     let t = c.t;
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(toolbar(t, m.pane, ask))
-        .child(separator(t))
-        .child(div().id("settings-pane").flex_1().min_h_0().overflow_y_scroll().child(panes::view(c, m, ask)))
+    div().size_full().flex().flex_col().child(toolbar(t, m.pane, ask)).child(separator(t)).child(
+        div()
+            .id("settings-pane")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .when_some(m.scroll, |d, h| d.track_scroll(h))
+            .child(panes::view(c, m, ask)),
+    )
 }
 
 /// A click handler that asks the window for `msg`.

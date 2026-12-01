@@ -6,7 +6,7 @@ use super::{Icon, ViewCtx, dim, icon, meta, separator, small, ui};
 use crate::bridge::HostProxy;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, div, px};
+use gpui::{AnyElement, Div, ScrollHandle, div, px};
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -36,6 +36,10 @@ pub fn heading(t: &Theme, name: &str, scope: &Scope) -> Div {
 }
 
 pub fn view(c: &ViewCtx, scope: &Scope, plan: Option<&Doc>) -> AnyElement {
+    view_with(c, scope, plan, None)
+}
+
+pub fn view_with(c: &ViewCtx, scope: &Scope, plan: Option<&Doc>, scroll: Option<&ScrollHandle>) -> AnyElement {
     let t = c.t;
     let header = div()
         .flex()
@@ -45,7 +49,7 @@ pub fn view(c: &ViewCtx, scope: &Scope, plan: Option<&Doc>) -> AnyElement {
         .child(heading(t, "Plan", scope))
         .when_some(plan, |h, d| h.child(meta(t).truncate().child(d.title.clone())));
     let body = match plan {
-        Some(d) => document::body(c, "plan-scroll", &d.body).into_any_element(),
+        Some(d) => document::body_with(c, "plan-scroll", &d.body, scroll).into_any_element(),
         None => div().flex_1().into_any_element(),
     };
     dim(c, div().flex().flex_col().size_full().child(header).child(separator(t)).child(body)).into_any_element()

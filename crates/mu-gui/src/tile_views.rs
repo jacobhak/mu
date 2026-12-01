@@ -96,6 +96,12 @@ pub struct TileView {
     /// The agent list's Find or Message field while `/` or `n` is on: it edits the text, and the mode keeps a copy.
     pub(crate) line: Option<Entity<Line>>,
     _line_sub: Option<Subscription>,
+    /// Scroll handle for scrollable tile views (Review, Plan, Files, ToolOutput, SubagentTranscript).
+    scroll: gpui::ScrollHandle,
+    /// Scroll handle for the Jobs detail/output/diff card.
+    jobs_scroll: gpui::ScrollHandle,
+    /// Selected file index in Review view.
+    review_at: usize,
     tasks: Vec<Task<()>>,
 }
 
@@ -164,7 +170,30 @@ impl TileView {
             mode_key: false,
             line: None,
             _line_sub: None,
+            scroll: gpui::ScrollHandle::new(),
+            jobs_scroll: gpui::ScrollHandle::new(),
+            review_at: 0,
             tasks: Vec::new(),
+        }
+    }
+
+    /// Gives GPUI keyboard focus to this tile view (its editor/line input when active, else its own focus handle).
+    pub fn focus_view(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = &self.memory {
+            if !m.input.focused(window, cx) {
+                m.input.focus(window, cx);
+            }
+            return;
+        }
+        if let Some(line) = &self.line {
+            let h = line.read(cx).focus_handle(cx);
+            if !h.is_focused(window) {
+                window.focus(&h, cx);
+            }
+            return;
+        }
+        if !self.focus.contains_focused(window, cx) {
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -314,6 +343,9 @@ impl TileView {
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut input = Input::new(window, cx);
                 input.with_field(window, cx, |f| f.set(&body));
+                if this.focused {
+                    input.focus(window, cx);
+                }
                 let doc = memory::Doc::of(&path, &files);
                 this.memory = Some(MemoryState { doc, input, path });
                 cx.notify();
@@ -436,10 +468,28 @@ impl TileView {
         cx.notify();
     }
 
-    /// Any key but `y` cancels a confirmation (`y` is the `jobs_confirm` action's, so it is left to it). The
-    /// fields take their own keys.
+    /// Any key but `y` cancels a confirmation (`y` is the `jobs_confirm` action's, so it is left to it). In Find
+    /// mode, Up/Down/Ctrl+P/Ctrl+N move the selection through the filtered results.
     fn on_agents_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.mode_key) {
+            return;
+        }
+        if matches!(self.agents.mode, agents::Mode::Find(_)) {
+            let ks = &ev.keystroke;
+            let ctrl = ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+            let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+            let dir = match ks.key.as_str() {
+                "down" if plain => Some("down"),
+                "up" if plain => Some("up"),
+                "n" if ctrl => Some("down"),
+                "p" if ctrl => Some("up"),
+                _ => None,
+            };
+            if let Some(name) = dir {
+                agents::on_action(&mut self.agents, &self.listing, "jobs", name);
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
         if !matches!(self.agents.mode, agents::Mode::Confirm(_)) || ev.keystroke.key == "y" {
@@ -587,6 +637,130 @@ impl TileView {
         }
     }
 
+    /// Keyboard scrolling helper for `ScrollHandle`-backed views. Returns true if the key was handled.
+    fn scroll_handle_key(handle: &gpui::ScrollHandle, ev: &KeyDownEvent) -> bool {
+        let ks = &ev.keystroke;
+        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
+        let ctrl = ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
+        let shift_only = ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+        let cur = handle.offset();
+        let max_y = f32::from(handle.max_offset().y).max(0.0);
+        let step = 48.0_f32;
+        let page = 240.0_f32;
+        let next_y: f32 = match ks.key.as_str() {
+            "j" | "down" if plain => f32::from(cur.y) - step,
+            "k" | "up" if plain => f32::from(cur.y) + step,
+            "pagedown" if plain => f32::from(cur.y) - page,
+            "pageup" if plain => f32::from(cur.y) + page,
+            "d" if ctrl => f32::from(cur.y) - page,
+            "u" if ctrl => f32::from(cur.y) + page,
+            "g" | "home" if plain => 0.0,
+            "g" if shift_only => -max_y,
+            "end" if plain => -max_y,
+            _ => return false,
+        };
+        let clamped = next_y.clamp(-max_y, 0.0);
+        handle.set_offset(gpui::point(cur.x, gpui::px(clamped)));
+        true
+    }
+
+    fn on_scroll_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
+        if plain && ks.key == "q" {
+            cx.stop_propagation();
+            cx.emit(TileEvent::Close);
+            return;
+        }
+        if Self::scroll_handle_key(&self.scroll, ev) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn on_review_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
+        let len = self.changes.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |c| c.files.len());
+        if plain && ks.key == "q" {
+            cx.stop_propagation();
+            cx.emit(TileEvent::Close);
+            return;
+        }
+        if len > 0 && plain {
+            match ks.key.as_str() {
+                "j" | "down" => {
+                    self.review_at = (self.review_at + 1).min(len - 1);
+                    self.scroll.scroll_to_item(self.review_at);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "k" | "up" => {
+                    self.review_at = self.review_at.saturating_sub(1);
+                    self.scroll.scroll_to_item(self.review_at);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" | "space" => {
+                    if let Some(path) = self
+                        .changes
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .and_then(|c| c.files.get(self.review_at))
+                        .map(|f| f.path.clone())
+                    {
+                        self.toggle_file(path, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if Self::scroll_handle_key(&self.scroll, ev) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn on_jobs_detail_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let ctrl = ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
+        let shift = ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+        let delta: Option<f32> = match ks.key.as_str() {
+            "d" if ctrl => Some(-200.0),
+            "u" if ctrl => Some(200.0),
+            "down" if shift => Some(-48.0),
+            "up" if shift => Some(48.0),
+            _ => None,
+        };
+        if let Some(dy) = delta {
+            let cur = self.jobs_scroll.offset();
+            let max_y = f32::from(self.jobs_scroll.max_offset().y).max(0.0);
+            let clamped = (f32::from(cur.y) + dy).clamp(-max_y, 0.0);
+            self.jobs_scroll.set_offset(gpui::point(cur.x, gpui::px(clamped)));
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn on_memory_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let save = ks.key == "s"
+            && ((cfg!(target_os = "macos") && ks.modifiers.platform && !ks.modifiers.control)
+                || (ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform));
+        let ext = ks.key == "g" && ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+        if save {
+            cx.stop_propagation();
+            self.memory_press(MemoryOutcome::Save, window, cx);
+        } else if ext {
+            cx.stop_propagation();
+            self.memory_press(MemoryOutcome::OpenExternal, window, cx);
+        }
+    }
+
     /// What a view shows while it has nothing to show yet, in its tile's chrome.
     fn empty(&self, what: &str) -> AnyElement {
         let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
@@ -620,37 +794,48 @@ impl Render for TileView {
                     .track_focus(&self.focus)
                     .key_context("jobs")
                     .on_action(cx.listener(|this, run: &Run, window, cx| this.on_run(run, window, cx)))
-                    .child(jobs::view(&c, self.wide, &rows, &self.jobs))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_jobs_detail_key(ev, cx)))
+                    .child(jobs::view_with(&c, self.wide, &rows, &self.jobs, Some(&self.jobs_scroll)))
                     .into_any_element()
             }
-            ViewKind::Review { .. } => match &self.changes {
-                Some(Ok(changes)) => {
-                    let files: Vec<FileDiff> = changes
-                        .files
-                        .iter()
-                        .map(|f| FileDiff {
-                            path: f.path.clone(),
-                            plus: f.plus,
-                            minus: f.minus,
-                            diff: f.diff.clone(),
-                            expanded: self.unfolded.contains(&f.path),
-                        })
-                        .collect();
-                    let branch = Branch {
-                        scope: changes.scope.clone(),
-                        plus: files.iter().map(|f| f.plus).sum(),
-                        minus: files.iter().map(|f| f.minus).sum(),
-                        files,
-                    };
-                    let weak: WeakEntity<Self> = cx.weak_entity();
-                    let toggle: review::Toggle = Rc::new(move |path, _, cx: &mut App| {
-                        let _ = weak.update(cx, |this, cx| this.toggle_file(path, cx));
-                    });
-                    review::view(&c, &self.scope(cx), &branch, Some(&toggle))
-                }
-                Some(Err(why)) => self.empty(&format!("The changes cannot be read: {why}")),
-                None => self.empty("Reading the changes from the host"),
-            },
+            ViewKind::Review { .. } => {
+                let inner = match &self.changes {
+                    Some(Ok(changes)) => {
+                        let files: Vec<FileDiff> = changes
+                            .files
+                            .iter()
+                            .map(|f| FileDiff {
+                                path: f.path.clone(),
+                                plus: f.plus,
+                                minus: f.minus,
+                                diff: f.diff.clone(),
+                                expanded: self.unfolded.contains(&f.path),
+                            })
+                            .collect();
+                        let sel = (!files.is_empty()).then(|| self.review_at.min(files.len() - 1));
+                        let branch = Branch {
+                            scope: changes.scope.clone(),
+                            plus: files.iter().map(|f| f.plus).sum(),
+                            minus: files.iter().map(|f| f.minus).sum(),
+                            files,
+                        };
+                        let weak: WeakEntity<Self> = cx.weak_entity();
+                        let toggle: review::Toggle = Rc::new(move |path, _, cx: &mut App| {
+                            let _ = weak.update(cx, |this, cx| this.toggle_file(path, cx));
+                        });
+                        review::view_with(&c, &self.scope(cx), &branch, Some(&toggle), sel, Some(&self.scroll))
+                    }
+                    Some(Err(why)) => self.empty(&format!("The changes cannot be read: {why}")),
+                    None => self.empty("Reading the changes from the host"),
+                };
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_review_key(ev, cx)))
+                    .child(inner)
+                    .into_any_element()
+            }
             // The plan under review is the current document; without one, the last parked plan.
             ViewKind::Plan { .. } => {
                 let current = session.as_ref().and_then(|s| s.read(cx).plan_under_review()).map(|(title, text)| Doc {
@@ -658,47 +843,100 @@ impl Render for TileView {
                     title,
                     body: mu_front::text::markdown::Markdown::new(text),
                 });
-                plan::view(&c, &self.scope(cx), current.as_ref().or(self.plan.as_ref()))
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_scroll_key(ev, cx)))
+                    .child(plan::view_with(
+                        &c,
+                        &self.scope(cx),
+                        current.as_ref().or(self.plan.as_ref()),
+                        Some(&self.scroll),
+                    ))
+                    .into_any_element()
             }
             // The recent files are the session's own; the outline is the host's. A host that cannot list its
             // directory leaves the outline out.
-            ViewKind::Files { .. } => match agent {
-                Some(a) => {
-                    let outline = match &self.outline {
-                        Some(Ok(lines)) => lines
-                            .iter()
-                            .map(|l| files::Outline { name: l.name.clone(), depth: l.depth, dir: l.dir })
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    files::view(&c, &self.scope(cx), &Files::of(a, outline))
-                }
-                None => self.empty("No session"),
-            },
-            ViewKind::SubagentTranscript { .. } => match &self.sub {
-                Some(sub) => {
-                    let toggle: Toggle = Rc::new(|_: BlockId, _, _| {});
-                    subagent::view(&c, sub, &self.sub_transcript, &toggle)
-                }
-                None => self.empty("Reading the subagent's transcript"),
-            },
+            ViewKind::Files { .. } => {
+                let inner = match agent {
+                    Some(a) => {
+                        let outline = match &self.outline {
+                            Some(Ok(lines)) => lines
+                                .iter()
+                                .map(|l| files::Outline { name: l.name.clone(), depth: l.depth, dir: l.dir })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        files::view_with(&c, &self.scope(cx), &Files::of(a, outline), Some(&self.scroll))
+                    }
+                    None => self.empty("No session"),
+                };
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_scroll_key(ev, cx)))
+                    .child(inner)
+                    .into_any_element()
+            }
+            ViewKind::SubagentTranscript { .. } => {
+                let inner = match &self.sub {
+                    Some(sub) => {
+                        let weak: WeakEntity<Self> = cx.weak_entity();
+                        let toggle: Toggle = Rc::new(move |id: BlockId, _, cx: &mut App| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if let Some(sub) = &mut this.sub {
+                                    crate::views::transcript::toggle(&mut sub.view, id);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                        subagent::view_with(&c, sub, &self.sub_transcript, &toggle, Some(&self.scroll))
+                    }
+                    None => self.empty("Reading the subagent's transcript"),
+                };
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_scroll_key(ev, cx)))
+                    .child(inner)
+                    .into_any_element()
+            }
             ViewKind::ToolOutput { block, .. } => {
                 let out = agent.and_then(|a| a.entry(*block).and_then(|e| Output::of(e, a.home())));
-                match out {
-                    Some(out) => output::view(&c, &out),
+                let inner = match out {
+                    Some(out) => output::view_with(&c, &out, Some(&self.scroll)),
                     None => self.empty("This output is no longer in the transcript"),
-                }
+                };
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_scroll_key(ev, cx)))
+                    .child(inner)
+                    .into_any_element()
             }
-            ViewKind::Memory { .. } => match &self.memory {
-                Some(m) => {
-                    let weak: WeakEntity<Self> = cx.weak_entity();
-                    let press: memory::Press = Rc::new(move |outcome, window, cx: &mut App| {
-                        let _ = weak.update(cx, |this, cx| this.memory_press(outcome, window, cx));
-                    });
-                    memory::view(&c, &m.doc, &m.input, &press)
-                }
-                None => self.empty("Reading the memory file from the host"),
-            },
+            ViewKind::Memory { .. } => {
+                let inner = match &self.memory {
+                    Some(m) => {
+                        let weak: WeakEntity<Self> = cx.weak_entity();
+                        let press: memory::Press = Rc::new(move |outcome, window, cx: &mut App| {
+                            let _ = weak.update(cx, |this, cx| this.memory_press(outcome, window, cx));
+                        });
+                        memory::view(&c, &m.doc, &m.input, &press)
+                    }
+                    None => self.empty("Reading the memory file from the host"),
+                };
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_memory_key(ev, window, cx)))
+                    .child(inner)
+                    .into_any_element()
+            }
             ViewKind::Agents => {
                 let ctx = match self.agents.mode {
                     agents::Mode::Plain => "jobs",

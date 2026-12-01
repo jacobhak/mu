@@ -322,6 +322,20 @@ async fn pty_run(
             status = child.wait() => break status,
         }
     };
+    // Drain any output still buffered in the PTY after the child exits (Linux returns EIO once empty).
+    if !eof {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), io.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    let text = decode(&mut carry, &buf[..n]);
+                    if !text.is_empty() {
+                        let _ = out.send(ChildEvent::Output(text));
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
     let _ = out.send(ChildEvent::Exited(status.map_err(|e| e.to_string())));
 }
 

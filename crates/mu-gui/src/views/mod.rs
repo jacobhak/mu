@@ -10,6 +10,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, App, Div, Global, Hsla, RenderOnce, ScrollHandle, Stateful, Svg,
     Transformation, Window, div, percentage, px, svg,
 };
+use std::rc::Rc;
 use std::time::Duration;
 
 pub mod agents;
@@ -469,8 +470,11 @@ pub fn switch(t: &Theme, on: bool) -> Div {
         .child(knob)
 }
 
-/// A segmented control: a capsule track in `fill`, the selected segment raised on it.
-pub fn segmented(t: &Theme, labels: &[&'static str], selected: usize) -> Div {
+/// Callback when clicking a segment of a segmented control.
+pub type SegSelect = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// A clickable segmented control: clicking segment `i` invokes `on_select(i, window, cx)`.
+pub fn segmented_click(t: &Theme, labels: &[&'static str], selected: usize, on_select: SegSelect) -> Div {
     let inset = (metrics::CONTROL_H - metrics::CONTROL_H_SM) / 2.0;
     div()
         .flex()
@@ -481,7 +485,9 @@ pub fn segmented(t: &Theme, labels: &[&'static str], selected: usize) -> Div {
         .rounded(px(metrics::capsule(metrics::CONTROL_H)))
         .bg(t.fill)
         .children(labels.iter().enumerate().map(|(i, l)| {
+            let on_select = on_select.clone();
             small(t)
+                .id(("seg", i))
                 .flex()
                 .flex_1()
                 .items_center()
@@ -490,6 +496,8 @@ pub fn segmented(t: &Theme, labels: &[&'static str], selected: usize) -> Div {
                 .px(px(metrics::PAD))
                 .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
                 .when(i == selected, |d| d.bg(t.raised).text_color(t.label).shadow_sm())
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_select(i, window, cx))
                 .child(*l)
         }))
 }
@@ -614,9 +622,53 @@ pub fn dock_frame(t: &Theme, focused: bool) -> Div {
         .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })
 }
 
-/// A key hint as macOS menus draw a shortcut: glyphs in `secondary` (or `color`), no box.
+/// A key hint formatted for the current platform: macOS glyphs on macOS, readable names (`Ctrl+`, `Enter`, `Esc`)
+/// on Linux/other platforms.
 pub fn shortcut(t: &Theme, keys: &str) -> Div {
-    small(t).flex_none().whitespace_nowrap().child(mac_keys(keys))
+    small(t).flex_none().whitespace_nowrap().child(platform_keys(keys))
+}
+
+/// Formats Emacs-style key names for the current platform (`mac_keys` on macOS, `Ctrl+`/`Alt+`/`Enter`/`Esc` on Linux).
+pub fn platform_keys(keys: &str) -> String {
+    if cfg!(target_os = "macos") {
+        return mac_keys(keys);
+    }
+    keys.split(' ')
+        .map(|chord| {
+            let mut mods = String::new();
+            let mut rest = chord;
+            loop {
+                if let Some(r) = rest.strip_prefix("C-") {
+                    mods.push_str("Ctrl+");
+                    rest = r;
+                } else if let Some(r) = rest.strip_prefix("M-") {
+                    mods.push_str("Alt+");
+                    rest = r;
+                } else if let Some(r) = rest.strip_prefix("S-") {
+                    mods.push_str("Shift+");
+                    rest = r;
+                } else if let Some(r) = rest.strip_prefix("s-") {
+                    mods.push_str("Super+");
+                    rest = r;
+                } else {
+                    break;
+                }
+            }
+            let key = match rest {
+                "RET" | "Enter" | "enter" => "Enter".to_string(),
+                "Esc" | "esc" => "Esc".to_string(),
+                "Tab" | "tab" => "Tab".to_string(),
+                "Up" | "up" => "↑".to_string(),
+                "Down" | "down" => "↓".to_string(),
+                "Left" | "left" => "←".to_string(),
+                "Right" | "right" => "→".to_string(),
+                k if k.chars().count() == 1 && !mods.is_empty() => k.to_uppercase(),
+                k => k.to_string(),
+            };
+            format!("{mods}{key}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Emacs-style key names (`C-x 3`, `M-x`, `S-Up`) and plain keys (`Enter`, `Esc`) in the macOS glyphs, modifiers

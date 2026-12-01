@@ -137,7 +137,18 @@ impl Render for SessionView {
                 .pb(px(below));
         let mut transcript_area = div().relative().flex().flex_col().flex_1().min_h_0().child(units);
         if self.transcript.new_output {
-            transcript_area = transcript_area.child(transcript::pill(c.t));
+            let weak: WeakEntity<Self> = cx.weak_entity();
+            let jump: transcript::PillClick = Rc::new(move |_, cx| {
+                let _ = weak.update(cx, |s, cx| {
+                    s.list.set_follow_mode(FollowMode::Tail);
+                    if let Some(last) = s.unit_keys.len().checked_sub(1) {
+                        s.list.scroll_to_reveal_item(last);
+                    }
+                    s.transcript.new_output = false;
+                    cx.notify();
+                });
+            });
+            transcript_area = transcript_area.child(transcript::pill_click(c.t, jump));
         }
         let weak: WeakEntity<Self> = cx.weak_entity();
         let fold_todo: transcript::TodoFold = Rc::new(move |_, cx: &mut App| {
@@ -162,8 +173,9 @@ impl Render for SessionView {
         let press: Click = Rc::new(move |press, window, cx: &mut App| {
             let _ = weak.update(cx, |s, cx| s.dock_press(press, window, cx));
         });
-        let dock: Option<AnyElement> = request::dock(&c, &self.dialogs, &self.km, Some(&press))
-            .or_else(|| self.child_line().map(|(line, mode)| floating::editing(&c, &line, mode, Some(act))));
+        let dock: Option<AnyElement> =
+            request::dock_with(&c, &self.dialogs, &self.km, Some(&press), Some(&self.dock_scroll))
+                .or_else(|| self.child_line().map(|(line, mode)| floating::editing(&c, &line, mode, Some(act))));
         let floating = dim(&c, div().child(render_composer(&c, self.composer.read(cx), &self.agent)));
         let body = div()
             .relative()
@@ -221,9 +233,9 @@ impl Render for SessionView {
                     cx.stop_propagation();
                 }
             }))
-            // Cmd+V with only a picture on the clipboard attaches it; text is the engine's paste.
+            // Cmd+V: paste into an active request dock first; else attach a clipboard image; else the composer's paste.
             .capture_action(cx.listener(|this, _: &gpui_component::input::Paste, window, cx| {
-                if this.paste_image(window, cx) {
+                if this.paste_into_dock(cx) || this.paste_image(window, cx) {
                     cx.stop_propagation();
                 }
             }))

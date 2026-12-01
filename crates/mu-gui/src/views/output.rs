@@ -3,7 +3,7 @@
 use super::{ViewCtx, dim, mono, separator, text};
 use crate::theme::{metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, div, px};
+use gpui::{AnyElement, ScrollHandle, div, px};
 use mu_front::block::parts::Fact;
 use mu_front::block::parts::{summary, tilde};
 use mu_front::block::{Block, Call, Entry, JobBlock, ToolBlock};
@@ -51,6 +51,10 @@ impl Output {
 }
 
 pub fn view(c: &ViewCtx, out: &Output) -> AnyElement {
+    view_with(c, out, None)
+}
+
+pub fn view_with(c: &ViewCtx, out: &Output, scroll: Option<&ScrollHandle>) -> AnyElement {
     let t = c.t;
     let header = text(t, ty::BODY)
         .flex()
@@ -74,6 +78,14 @@ pub fn view(c: &ViewCtx, out: &Output) -> AnyElement {
         .min_h_0()
         .child(div().flex_none().child(header))
         .child(separator(t))
-        .child(div().id("output-scroll").flex_1().min_h_0().overflow_y_scroll().child(lines));
+        .child(
+            div()
+                .id("output-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .when_some(scroll, |d, h| d.track_scroll(h))
+                .child(lines),
+        );
     dim(c, root).into_any_element()
 }

@@ -154,6 +154,10 @@ impl Review {
                 return self.choice(Some(self.text.clone()));
             } else if km.hit(&k::BACKSPACE, k) {
                 self.text.pop();
+            } else if km.hit(&k::DELETE_WORD_BACK, k) {
+                let trimmed = self.text.trim_end();
+                let keep = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                self.text.truncate(keep);
             } else if km.hit(&k::REVIEW_CANCEL, k) {
                 return ReviewResult::Cancelled;
             } else if km.hit(&k::KILL_BOL, k) {
@@ -228,6 +232,21 @@ impl Review {
                 return ReviewResult::Pending;
             }
             return self.choice(None);
+        } else if k.mods == Mods::NONE
+            && let KeyCode::Char(c @ '1'..='9') = k.code
+        {
+            let i = (c as u8 - b'1') as usize;
+            if let Some(row) = self.actions.get(i)
+                && !row.off
+            {
+                self.sel = i;
+                self.focus = Focus::Actions;
+                if row.input == ActionInput::Required {
+                    self.editing = true;
+                    return ReviewResult::Pending;
+                }
+                return self.choice(None);
+            }
         }
         ReviewResult::Pending
     }

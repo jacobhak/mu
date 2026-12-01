@@ -133,12 +133,14 @@ impl Shell {
         // A lone tile (the only one shown, zoomed or not) is capped, and the chrome shows either side of it.
         let lone = rects.len() == 1;
         let max = if lone && matches!(kind, ViewKind::Session(_)) { vw * MAX_TILE_SHARE } else { f32::MAX };
+        let multi = rects.len() > 1 || tab.left_on || tab.right_on;
         let pane = panel()
             .id(("tile", id))
             .h_full()
             .w_full()
             .max_w(px(max))
             .bg(if focused { t.window } else { t.sunk })
+            .when(multi, |d| d.border_t_2().border_color(if focused { t.accent } else { gpui::transparent_black() }))
             .when(lone && max < f32::MAX, |d| d.border_x_1().border_color(t.separator))
             .on_mouse_down(
                 MouseButton::Left,
@@ -170,9 +172,7 @@ impl Shell {
                 .w_full()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                        this.focus_view(Focus::Bar(side), window, cx)
-                    }),
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| this.bar_select(side, i, window, cx)),
                 )
                 .child(self.render_tile(kind, focused))
         };
@@ -189,12 +189,21 @@ impl Shell {
             }
             BarMode::Tabbed => {
                 let labels: Vec<&'static str> = bar.views.iter().map(ViewKind::label).collect();
+                let weak = cx.weak_entity();
+                let on_seg: crate::views::SegSelect = Rc::new(move |i, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.bar_select(side, i, window, cx));
+                });
                 div()
                     .flex()
                     .flex_col()
                     .size_full()
                     .min_h_0()
-                    .child(div().flex_none().p(px(metrics::PAD)).child(segmented(t, &labels, sel).w_full()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .p(px(metrics::PAD))
+                            .child(crate::views::segmented_click(t, &labels, sel, on_seg).w_full()),
+                    )
                     .child(section(sel, &bar.views[sel], cx))
                     .into_any_element()
             }
@@ -204,6 +213,8 @@ impl Shell {
                 .w(px(w))
                 .h_full()
                 .flex_none()
+                .border_t_2()
+                .border_color(if bar_focused { t.accent } else { gpui::transparent_black() })
                 .bg(if bar_focused { t.window } else { t.sunk })
                 .child(body)
                 .into_any_element(),
@@ -372,8 +383,21 @@ impl Shell {
                 .items_start()
                 .pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
                 .bg(self.theme.scrim)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_palette(window, cx)),
+                )
                 .on_action(cx.listener(|this, run: &Run, window, cx| this.palette_action(run, window, cx)))
-                .child(list)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    let ks = &ev.keystroke;
+                    let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+                    if plain && matches!(ks.key.as_str(), "pageup" | "pagedown") {
+                        let name = if ks.key == "pageup" { "context_up" } else { "context_down" };
+                        this.palette_action(&Run { ctx: "select", name }, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(list))
                 .into_any_element(),
         )
     }
@@ -476,6 +500,13 @@ impl Render for Shell {
                 let app_owned =
                     matches!(run.name, "quit" | "settings") || (run.name == "close_tile" && this.closes_window());
                 if run.ctx == "window" && !app_owned {
+                    // Modal overlays block background tile/tab mutations (next_request still cycles waiting floats).
+                    let modal = this.palette.is_some()
+                        || this.setup.open()
+                        || (this.float.is_some() && run.name != "next_request");
+                    if modal {
+                        return;
+                    }
                     if !this.window_action(run.name, window, cx) {
                         cx.propagate();
                     }

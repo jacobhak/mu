@@ -222,6 +222,8 @@ fn render(t: &Theme, pane: Pane, st: &State) -> AnyElement {
         searching: st.searching,
         note: None,
         themes: theme::palette_names(),
+        selected: None,
+        scroll: None,
     };
     let c = ViewCtx { t, focused: true, dimmed: false };
     div()

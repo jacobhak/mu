@@ -788,21 +788,34 @@ fn thumb_row(cx: &Cx<'_>, id: BlockId, index: usize, img: &ImageRef, indent: f32
     }
 }
 
+/// Callback when clicking the "new output" pill.
+pub type PillClick = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// The "new output" pill, centred under the transcript.
 pub fn pill(t: &Theme) -> Div {
-    div().absolute().bottom(px(metrics::PAD)).left_0().right_0().flex().justify_center().child(
-        ui(t)
-            .flex()
-            .items_center()
-            .gap(px(metrics::GRID))
-            .h(px(metrics::CONTROL_H_SM))
-            .px(px(metrics::PAD))
-            .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
-            .bg(t.raised)
-            .shadow(t.overlay_shadow())
-            .child(icon(Icon::ArrowDown, ty::BODY, t.label))
-            .child("new output"),
-    )
+    pill_with(t, None)
+}
+
+/// Clickable "new output" pill: clicking jumps to the bottom and resumes tail-following.
+pub fn pill_click(t: &Theme, on_click: PillClick) -> Div {
+    pill_with(t, Some(on_click))
+}
+
+fn pill_with(t: &Theme, on_click: Option<PillClick>) -> Div {
+    let badge = ui(t)
+        .id("new-output-pill")
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::CONTROL_H_SM))
+        .px(px(metrics::PAD))
+        .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+        .bg(t.raised)
+        .shadow(t.overlay_shadow())
+        .when_some(on_click, |d, cb| d.cursor_pointer().on_click(move |_, w, cx| cb(w, cx)))
+        .child(icon(Icon::ArrowDown, ty::BODY, t.label))
+        .child("new output");
+    div().absolute().bottom(px(metrics::PAD)).left_0().right_0().flex().justify_center().child(badge)
 }
 
 /// A call's results under one head: the header's row, then what each of the call's blocks shows.

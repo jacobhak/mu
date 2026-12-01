@@ -35,9 +35,18 @@ pub enum Out {
     Fold(BlockId),
     /// Show the block in a tile of its own.
     Open(BlockId),
+    /// Open the block's first image in Quick Look.
+    QuickLook(BlockId),
 }
 
 impl Cursor {
+    /// Places the cursor on the last block immediately so entering cursor mode gives visual feedback.
+    pub fn init_last(&mut self, v: &AgentView) {
+        if self.at.is_none() {
+            self.at = v.entries().last().map(|e| e.id);
+        }
+    }
+
     /// The block the cursor is on, starting at the transcript's end.
     fn here(&mut self, v: &AgentView) -> Option<usize> {
         let ids: Vec<BlockId> = v.entries().iter().map(|e| e.id).collect();
@@ -76,6 +85,12 @@ impl Cursor {
     /// A key the keymap did not turn into an action: a digit is a count, and anything else is looked up in the
     /// `reply` binds (the same names `run` takes).
     pub fn key(&mut self, key: &Key, v: &AgentView, km: &Keymap) -> Out {
+        if key.code == KeyCode::Char('i') && key.mods == Mods::NONE {
+            return match self.here(v) {
+                Some(i) => Out::QuickLook(v.entries()[i].id),
+                None => Out::Nothing,
+            };
+        }
         if let KeyCode::Char(c @ '0'..='9') = key.code
             && key.mods == Mods::NONE
             && (c != '0' || self.count.is_some())
@@ -112,6 +127,8 @@ impl Cursor {
             "down" | "block_next" => self.step(v, n),
             "page_up" => self.step(v, -(PAGE as isize) * n),
             "page_down" => self.step(v, PAGE as isize * n),
+            "half_up" => self.step(v, -((PAGE / 2).max(1) as isize) * n),
+            "half_down" => self.step(v, (PAGE / 2).max(1) as isize * n),
             "prev_reply" => self.reply(v, false),
             "next_reply" => self.reply(v, true),
             "goto_prefix" => {

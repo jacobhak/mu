@@ -121,7 +121,7 @@ pub struct ComposerView {
     seen: u64,
     input: Input,
     commands: Vec<Entry>,
-    choices: Choices,
+    pub(crate) choices: Choices,
     km: Rc<Keymap>,
     weak: WeakEntity<Self>,
     /// The engine's text as the composer last saw it: a change to anything else was typed (or composed).
@@ -134,6 +134,7 @@ pub struct ComposerView {
     grown: bool,
     receded: bool,
     running: bool,
+    has_queue: bool,
     model_chosen: bool,
     editing: Option<&'static str>,
     chip: Option<Chip>,
@@ -188,6 +189,7 @@ impl ComposerView {
             grown: false,
             receded: false,
             running: false,
+            has_queue: false,
             model_chosen: false,
             editing: None,
             chip: None,
@@ -251,6 +253,7 @@ impl ComposerView {
         cx: &mut App,
     ) {
         self.running = agent.running;
+        self.has_queue = !agent.queued.steer.is_empty() || !agent.queued.follow_up.is_empty();
         self.model_chosen = !agent.status.model_id.is_empty();
         self.current = [
             agent.status.model_id.clone(),
@@ -318,6 +321,30 @@ impl ComposerView {
             KeyCode::Char('p') if ctrl => (at + n.saturating_sub(1)) % n.max(1),
             KeyCode::Down if plain => (at + 1) % n.max(1),
             KeyCode::Char('n') if ctrl => (at + 1) % n.max(1),
+            KeyCode::Left if plain => {
+                let order = [Chip::Model, Chip::Thinking, Chip::Mode];
+                let pos = order.iter().position(|&c| c == which).unwrap_or(0);
+                for step in 1..=order.len() {
+                    let next = order[(pos + order.len() - step) % order.len()];
+                    if !self.list(next).is_empty() {
+                        self.open_chip(Some(next), cx);
+                        return true;
+                    }
+                }
+                return true;
+            }
+            KeyCode::Right if plain => {
+                let order = [Chip::Model, Chip::Thinking, Chip::Mode];
+                let pos = order.iter().position(|&c| c == which).unwrap_or(0);
+                for step in 1..=order.len() {
+                    let next = order[(pos + step) % order.len()];
+                    if !self.list(next).is_empty() {
+                        self.open_chip(Some(next), cx);
+                        return true;
+                    }
+                }
+                return true;
+            }
             KeyCode::Home if plain => 0,
             KeyCode::End if plain => n.saturating_sub(1),
             KeyCode::Enter if plain => {
@@ -342,6 +369,9 @@ impl ComposerView {
     /// A click on a chip, or its key: its picker opens, or closes when it is the one open. A chip with nothing to
     /// pick from does nothing. An open picker takes its keys through the field, so the field takes the focus.
     pub fn toggle_chip(&mut self, which: Chip, window: &mut Window, cx: &mut Context<Self>) {
+        if self.receded {
+            return;
+        }
         let none = match which {
             Chip::Model => self.choices.models.is_empty(),
             Chip::Thinking => self.choices.thinking.is_empty(),
@@ -485,10 +515,19 @@ impl ComposerView {
         if self.chip_key(&key, cx) {
             return true;
         }
-        // Ctrl+G grows the composer; the external editor is unbound by default (gui-wireframes 4).
-        if key.code == KeyCode::Char('g') && key.mods == Mods::CTRL {
+        // Alt+Shift+M opens the permission mode chip picker (Alt+M is model, Shift+Tab is thinking).
+        if matches!(key.code, KeyCode::Char('m' | 'M')) && key.mods == (Mods::ALT | Mods::SHIFT) {
+            self.toggle_chip(Chip::Mode, window, cx);
+            return true;
+        }
+        // Ctrl+Shift+G grows/shrinks the composer; Ctrl+G stays bound to chat.edit_external.
+        if matches!(key.code, KeyCode::Char('g' | 'G')) && key.mods == (Mods::CTRL | Mods::SHIFT) {
             self.toggle_grow(cx);
             return true;
+        }
+        // Let Shift+Up extend text selection in multiline prompts when nothing is queued.
+        if key == Key::new(KeyCode::Up, Mods::SHIFT) && !self.has_queue {
+            return false;
         }
         // Ctrl+V is the image paste, but text on the clipboard is pasted as text, as Cmd+V does.
         if key == Key::new(KeyCode::Char('v'), Mods::CTRL)
@@ -971,6 +1010,7 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
 /// A chip's picker: a popover of rows, the checkmark on the current value and the highlight on the row the keys are
 /// on. A click on a row chooses it, as Enter does. A long list scrolls to keep the highlight in view.
 fn picker(t: &Theme, items: &[PickItem], which: Chip, weak: WeakEntity<ComposerView>) -> Div {
+    let close = weak.clone();
     let selected =
         items.iter().position(|m| m.selected).map(|i| i + items[..=i].iter().filter(|m| m.separator).count());
     let rows = items.iter().enumerate().flat_map(move |(i, m)| {
@@ -995,6 +1035,9 @@ fn picker(t: &Theme, items: &[PickItem], which: Chip, weak: WeakEntity<ComposerV
     });
     popover(t)
         .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+        .on_mouse_down_out(move |_, _, cx| {
+            let _ = close.update(cx, |this, cx| this.open_chip(None, cx));
+        })
         .child(scroll_list("chip-picker", selected).max_h(px(metrics::ROW_H * PICKER_ROWS)).children(rows))
 }
 
@@ -1023,7 +1066,7 @@ fn slash_menu(c: &ViewCtx, m: &Menu) -> Div {
             .bg(t.raised)
             .shadow(t.overlay_shadow())
             .occlude()
-            .children(rows),
+            .child(scroll_list("slash-menu", Some(m.sel)).max_h(px(metrics::ROW_H * PICKER_ROWS)).children(rows)),
     ))
 }
 

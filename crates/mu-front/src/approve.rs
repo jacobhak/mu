@@ -93,6 +93,7 @@ impl ApproveState {
         Select::new("Pattern to remember", Vec::new())
             .free_text("pattern")
             .edit_text(&prefill)
+            .back_keys(true)
             .hint(Hint::of(&[("Enter", "saves what you type")]).then_action(&keymap::SELECT_CANCEL, "goes back"))
     }
 
@@ -106,6 +107,7 @@ impl ApproveState {
             .context(&format!("{} goes back to the widths.", km.label(&keymap::SELECT_CANCEL)))
             .notes()
             .note_text(self.note.as_deref().unwrap_or(""))
+            .back_keys(true)
             .hint(
                 Hint::of(&[("1–3", "pick"), ("Enter", "choose"), ("Tab/→", "note")])
                     .then_action(&keymap::SELECT_CANCEL, "back"),
@@ -240,7 +242,7 @@ impl ApproveState {
                 self.step = Some(Step::Scope { patterns, sel: picker });
                 Some(self)
             }
-            SelectResult::Cancelled => {
+            SelectResult::Cancelled | SelectResult::Back => {
                 let sel = Self::width_picker(&self.req);
                 self.step = Some(Step::Width(sel));
                 Some(self)
@@ -276,7 +278,7 @@ impl ApproveState {
             }
             SelectResult::Chosen(i) => self.scope_chosen(patterns, i.first().copied(), None),
             SelectResult::Noted(i, note) => self.scope_chosen(patterns, i.first().copied(), Some(note)),
-            SelectResult::Cancelled => {
+            SelectResult::Cancelled | SelectResult::Back => {
                 let sel = Self::width_picker(&self.req);
                 self.step = Some(Step::Width(sel));
                 Some(self)

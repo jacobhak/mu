@@ -192,6 +192,14 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("switch_layout", "Layout: switch"),
     ("settings", "Settings…"),
     ("quit", "Quit mu"),
+    // Chat actions.
+    ("abort", "Session: stop running turn"),
+    ("cycle_thinking", "Session: cycle thinking level"),
+    ("pop_queue", "Session: edit queued message"),
+    ("toggle_thinking", "Session: toggle thinking blocks"),
+    ("toggle_expanded", "Session: toggle tool output"),
+    ("reply", "Session: transcript cursor"),
+    ("edit_external", "Session: edit prompt in external editor"),
 ];
 
 /// The full palette's sections, in the order they are drawn.
@@ -311,6 +319,14 @@ impl Palette {
             }
             "prev" | "move_up" => {
                 self.step(-1);
+                None
+            }
+            "context_down" => {
+                self.step(5);
+                None
+            }
+            "context_up" => {
+                self.step(-5);
                 None
             }
             _ => None,
@@ -439,10 +455,10 @@ fn action_label(name: &str) -> &'static str {
 
 // ---------------------------------------------------------------- item lists
 
-/// The `window` actions, with their bindings as `keymap` resolves them (so `[keys]` overrides show).
+/// The `window` and `chat` actions, with their bindings as `keymap` resolves them (so `[keys]` overrides show).
 pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
     keymap::all()
-        .filter(|b| b.ctx == "window" && crate::keys::handled(b.ctx, b.name))
+        .filter(|b| matches!(b.ctx, "window" | "chat") && crate::keys::handled(b.ctx, b.name))
         .map(|b| Item::Action {
             ctx: b.ctx,
             name: b.name,
@@ -662,7 +678,7 @@ mod tests {
             let Item::Action { name, label, .. } = it else { panic!("only actions") };
             assert!(!label.is_empty(), "window.{name} has no palette label");
         }
-        assert_eq!(items.len(), keymap::all().filter(|b| b.ctx == "window").count());
+        assert_eq!(items.len(), keymap::all().filter(|b| crate::keys::handled(b.ctx, b.name)).count());
     }
 
     #[test]

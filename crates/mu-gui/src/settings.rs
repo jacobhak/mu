@@ -63,6 +63,10 @@ pub struct Settings {
     generation: u64,
     tasks: Vec<Task<()>>,
     focus: FocusHandle,
+    /// Keyboard-highlighted control index on non-Keys panes.
+    pane_at: usize,
+    /// Scroll handle for the active pane.
+    pane_scroll: gpui::ScrollHandle,
 }
 
 impl Focusable for Settings {
@@ -98,6 +102,8 @@ impl Settings {
             generation: 0,
             tasks: Vec::new(),
             focus: cx.focus_handle(),
+            pane_at: 0,
+            pane_scroll: gpui::ScrollHandle::new(),
         };
         s.read_host(cx);
         s
@@ -191,6 +197,8 @@ impl Settings {
         match msg {
             Msg::Pane(p) => {
                 self.pane = p;
+                self.pane_at = 0;
+                self.pane_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
                 self.editing = None;
                 self.note = None;
                 self.searching = false;
@@ -272,9 +280,35 @@ impl Settings {
         self.persist(cx, true, None, move |path| config::write_field(path, ed.field, &ed.draft));
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn pane_actions(&self) -> Vec<Msg> {
+        let model = Model {
+            pane: self.pane,
+            hosts: self.hosts.iter().map(|(name, _, _)| name.clone()).collect(),
+            host: self.host,
+            prefs: &self.prefs,
+            facts: &self.facts,
+            keys: &self.keys,
+            editing: self.editing.as_ref(),
+            searching: self.searching,
+            note: self.note.as_ref(),
+            themes: theme::palette_names(),
+            selected: Some(self.pane_at),
+            scroll: None,
+        };
+        view::panes::actions(&model)
+    }
+
+    fn scroll_pane(&self, delta_y: f32) {
+        let cur = self.pane_scroll.offset();
+        let max_y = f32::from(self.pane_scroll.max_offset().y).max(0.0);
+        let clamped = (f32::from(cur.y) + delta_y).clamp(-max_y, 0.0);
+        self.pane_scroll.set_offset(gpui::point(cur.x, gpui::px(clamped)));
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        let typed = ks.key_char.clone().filter(|_| !ks.modifiers.control && !ks.modifiers.platform);
+        let m = &ks.modifiers;
+        let typed = ks.key_char.clone().filter(|_| !m.control && !m.platform);
         if self.pane == Pane::Keys && self.keys.recording() {
             if ks.key == "escape" {
                 self.keys.cancel_recording();
@@ -287,10 +321,93 @@ impl Settings {
             return cx.notify();
         }
         if self.editing.is_some() {
-            return self.edit_key(ks.key.as_str(), typed.as_deref(), cx);
+            return self.edit_key(ks, typed.as_deref(), cx);
+        }
+        // Pane switching: Ctrl+Tab / Ctrl+Shift+Tab, or Cmd/Alt + 1..0.
+        if ks.key == "tab" && m.control && !m.alt && !m.platform {
+            let pos = Pane::ALL.iter().position(|&p| p == self.pane).unwrap_or(0);
+            let next =
+                if m.shift { (pos + Pane::ALL.len() - 1) % Pane::ALL.len() } else { (pos + 1) % Pane::ALL.len() };
+            return self.on_msg(Msg::Pane(Pane::ALL[next]), cx);
+        }
+        if (m.platform || m.alt) && !m.control && !m.shift {
+            let idx = match ks.key.as_str() {
+                "1" => Some(0),
+                "2" => Some(1),
+                "3" => Some(2),
+                "4" => Some(3),
+                "5" => Some(4),
+                "6" => Some(5),
+                "7" => Some(6),
+                "8" => Some(7),
+                "9" => Some(8),
+                "0" => Some(9),
+                _ => None,
+            };
+            if let Some(i) = idx {
+                return self.on_msg(Msg::Pane(Pane::ALL[i]), cx);
+            }
         }
         if self.pane != Pane::Keys {
-            return;
+            let plain = !m.control && !m.alt && !m.platform && !m.shift;
+            let ctrl = m.control && !m.alt && !m.platform && !m.shift;
+            let actions = self.pane_actions();
+            let len = actions.len();
+            match ks.key.as_str() {
+                "escape" if plain => {
+                    window.remove_window();
+                    return;
+                }
+                "left" | "h" if plain => {
+                    let pos = Pane::ALL.iter().position(|&p| p == self.pane).unwrap_or(0);
+                    let prev = (pos + Pane::ALL.len() - 1) % Pane::ALL.len();
+                    return self.on_msg(Msg::Pane(Pane::ALL[prev]), cx);
+                }
+                "right" | "l" if plain => {
+                    let pos = Pane::ALL.iter().position(|&p| p == self.pane).unwrap_or(0);
+                    let next = (pos + 1) % Pane::ALL.len();
+                    return self.on_msg(Msg::Pane(Pane::ALL[next]), cx);
+                }
+                "up" | "k" if plain => {
+                    self.pane_at = self.pane_at.saturating_sub(1);
+                    self.scroll_pane(40.0);
+                }
+                "p" if ctrl => {
+                    self.pane_at = self.pane_at.saturating_sub(1);
+                    self.scroll_pane(40.0);
+                }
+                "down" | "j" if plain => {
+                    if len > 0 {
+                        self.pane_at = (self.pane_at + 1).min(len - 1);
+                    }
+                    self.scroll_pane(-40.0);
+                }
+                "n" if ctrl => {
+                    if len > 0 {
+                        self.pane_at = (self.pane_at + 1).min(len - 1);
+                    }
+                    self.scroll_pane(-40.0);
+                }
+                "pageup" if plain => self.scroll_pane(200.0),
+                "pagedown" if plain => self.scroll_pane(-200.0),
+                "u" if ctrl => self.scroll_pane(200.0),
+                "d" if ctrl => self.scroll_pane(-200.0),
+                "home" if plain => {
+                    self.pane_at = 0;
+                    self.scroll_pane(1e6);
+                }
+                "end" if plain => {
+                    self.pane_at = len.saturating_sub(1);
+                    self.scroll_pane(-1e6);
+                }
+                "enter" | "space" if plain => {
+                    if let Some(msg) = actions.get(self.pane_at).cloned() {
+                        return self.on_msg(msg, cx);
+                    }
+                }
+                _ => return,
+            }
+            return cx.notify();
         }
         if self.searching {
             match ks.key.as_str() {
@@ -301,6 +418,10 @@ impl Settings {
                 "backspace" => self.keys.backspace(),
                 "up" => self.keys.move_by(-1),
                 "down" => self.keys.move_by(1),
+                "pageup" => self.keys.move_by(-10),
+                "pagedown" => self.keys.move_by(10),
+                "home" => self.keys.move_by(-1000),
+                "end" => self.keys.move_by(1000),
                 "enter" => self.keys.start_recording(),
                 _ => {
                     if let Some(t) = &typed {
@@ -310,9 +431,18 @@ impl Settings {
             }
         } else {
             match ks.key.as_str() {
+                "escape" => {
+                    window.remove_window();
+                    return;
+                }
                 "up" => self.keys.move_by(-1),
                 "down" => self.keys.move_by(1),
+                "pageup" => self.keys.move_by(-10),
+                "pagedown" => self.keys.move_by(10),
+                "home" => self.keys.move_by(-1000),
+                "end" => self.keys.move_by(1000),
                 "enter" => self.keys.start_recording(),
+                "backspace" | "delete" => return self.on_msg(Msg::Reset, cx),
                 _ => {
                     if let Some(t) = &typed {
                         self.searching = true;
@@ -324,8 +454,25 @@ impl Settings {
         cx.notify();
     }
 
-    fn edit_key(&mut self, key: &str, typed: Option<&str>, cx: &mut Context<Self>) {
-        match key {
+    fn edit_key(&mut self, ks: &gpui::Keystroke, typed: Option<&str>, cx: &mut Context<Self>) {
+        let m = &ks.modifiers;
+        let paste = (ks.key == "v" && (m.platform || m.control)) || (ks.key == "insert" && m.shift);
+        if paste {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                && let Some(e) = self.editing.as_mut()
+            {
+                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                e.draft.push_str(&clean);
+            }
+            return cx.notify();
+        }
+        if ks.key == "u" && m.control && !m.alt && !m.platform {
+            if let Some(e) = self.editing.as_mut() {
+                e.draft.clear();
+            }
+            return cx.notify();
+        }
+        match ks.key.as_str() {
             "enter" => return self.commit(cx),
             "escape" => self.editing = None,
             "backspace" => {
@@ -365,13 +512,15 @@ impl Render for Settings {
             searching: self.searching,
             note: self.note.as_ref(),
             themes: theme::palette_names(),
+            selected: (self.pane != Pane::Keys).then_some(self.pane_at),
+            scroll: Some(&self.pane_scroll),
         };
         let c = ViewCtx { t: &t, focused: true, dimmed: false };
         let body = view::window(&c, &model, &ask);
         div()
-            .key_context("settings")
+            .key_context("window settings")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|s, ev: &KeyDownEvent, _, cx| s.on_key(ev, cx)))
+            .on_key_down(cx.listener(|s, ev: &KeyDownEvent, window, cx| s.on_key(ev, window, cx)))
             // Close (Cmd+W) closes this window; the app's own Quit goes on to the app.
             .on_action(cx.listener(|_, run: &Run, window, cx| {
                 if run.ctx == "window" && run.name == "close_tile" {

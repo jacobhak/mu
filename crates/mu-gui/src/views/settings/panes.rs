@@ -16,23 +16,158 @@ use mu_base::custom::KeyState;
 use mu_base::web_search;
 use mu_front::host::keys::{ChatgptLabel, CustomRow, KeyRow};
 
+/// Tracks the sequential index of interactive controls on a pane so keyboard focus and `actions()` stay in lockstep.
+struct RowCursor {
+    idx: usize,
+    selected: Option<usize>,
+}
+
+impl RowCursor {
+    fn new(selected: Option<usize>) -> Self {
+        Self { idx: 0, selected }
+    }
+
+    fn next_selected(&mut self) -> bool {
+        let on = self.selected == Some(self.idx);
+        self.idx += 1;
+        on
+    }
+}
+
+/// Returns the ordered interactive `Msg`s for the current non-Keys pane (in exact visual order).
+pub fn actions(m: &Model) -> Vec<Msg> {
+    let mut out = Vec::new();
+    if m.pane.stores_on_host() {
+        out.push(Msg::NextHost);
+    }
+    match m.pane {
+        Pane::Accounts => {
+            if let Some(Ok(k)) = &m.facts.keys {
+                out.push(Msg::Open(Row::ChatGpt));
+                for r in &k.rows {
+                    let label = format!("API key: {}", r.label);
+                    out.push(Msg::OpenAt(Row::ApiKey, label));
+                }
+                for c in &k.customs {
+                    let item = format!("Edit custom endpoint: {}", c.label);
+                    out.push(Msg::OpenAt(Row::Custom, item));
+                }
+                out.push(Msg::Open(Row::AddCustom));
+                if let Some(Ok(s)) = &m.facts.startup {
+                    let any = s.import_offer.is_some() || s.pi_import_offer.is_some();
+                    if any {
+                        out.push(Msg::Open(Row::ImportOffer));
+                    }
+                }
+                out.push(Msg::Open(Row::LogOut));
+                out.push(Msg::Open(Row::LogIn));
+            }
+        }
+        Pane::Models => {
+            if let Some(Ok(r)) = &m.facts.roles {
+                for role in &r.roles {
+                    out.push(Msg::OpenAt(Row::Role, format!("@{}", role.name)));
+                }
+            }
+            if let Some(Ok(_)) = &m.facts.sets {
+                out.push(Msg::Open(Row::Sets));
+            }
+        }
+        Pane::WebSearch => {
+            if let Some(Ok(_)) = &m.facts.web {
+                out.push(Msg::Open(Row::WebBackend));
+            }
+        }
+        Pane::Mcp => {
+            if let Some(Ok(s)) = &m.facts.mcp {
+                for r in &s.servers {
+                    out.push(Msg::OpenAt(Row::McpServer, r.name.clone()));
+                }
+                out.push(Msg::Open(Row::McpAdd));
+                out.push(Msg::Open(Row::McpImport));
+                if let Some(Ok(st)) = &m.facts.startup {
+                    let waiting: usize = st.untrusted_mcp.iter().map(|f| f.servers.len()).sum();
+                    if waiting > 0 {
+                        out.push(Msg::Open(Row::TrustOffer));
+                    }
+                }
+            }
+        }
+        Pane::Memory => {
+            if let Some(Ok(files)) = &m.facts.memory {
+                for f in files {
+                    out.push(Msg::OpenAt(Row::MemoryFile, f.label.clone()));
+                }
+                out.push(Msg::Open(Row::MemoryHistory));
+            }
+        }
+        Pane::Appearance => {
+            for name in &m.themes {
+                out.push(Msg::Theme(name));
+            }
+        }
+        Pane::Transcript => {
+            out.extend([
+                Msg::Toggle(Switch::Fold),
+                Msg::Toggle(Switch::HideThinking),
+                Msg::Toggle(Switch::Smooth),
+                Msg::Begin(Field::BashTail),
+                Msg::Begin(Field::DiffCut),
+                Msg::Begin(Field::TextCut),
+            ]);
+        }
+        Pane::Notifications => {
+            for k in [
+                NotifyKind::Request,
+                NotifyKind::TurnEnd,
+                NotifyKind::TurnFailed,
+                NotifyKind::JobDone,
+                NotifyKind::Locked,
+            ] {
+                out.push(Msg::Toggle(Switch::Notify(k)));
+            }
+        }
+        Pane::Status => {
+            out.extend([
+                Msg::Begin(Field::WarnPercent),
+                Msg::Begin(Field::WarnTokens),
+                Msg::Begin(Field::ErrPercent),
+                Msg::Begin(Field::ErrTokens),
+                Msg::Toggle(Switch::StatusWrap),
+            ]);
+        }
+        Pane::Keys => {}
+    }
+    out
+}
+
 /// The pane's column: a form at most `PALETTE_W` wide, centred in the window.
 pub fn view(c: &ViewCtx, m: &Model, ask: &Ask) -> AnyElement {
     let t = c.t;
+    let mut cur = RowCursor::new(m.selected);
+    let host = m.pane.stores_on_host().then(|| host_picker(t, m, ask, cur.next_selected()));
     let body = match m.pane {
-        Pane::Accounts => accounts(t, m, ask),
-        Pane::Models => models(t, m, ask),
-        Pane::WebSearch => web_search_pane(t, m, ask),
-        Pane::Mcp => mcp(t, m, ask),
-        Pane::Memory => memory(t, m, ask),
-        Pane::Appearance => appearance(t, m, ask),
-        Pane::Transcript => transcript(t, m, ask),
-        Pane::Notifications => notifications(t, m, ask),
+        Pane::Accounts => accounts(t, m, ask, &mut cur),
+        Pane::Models => models(t, m, ask, &mut cur),
+        Pane::WebSearch => web_search_pane(t, m, ask, &mut cur),
+        Pane::Mcp => mcp(t, m, ask, &mut cur),
+        Pane::Memory => memory(t, m, ask, &mut cur),
+        Pane::Appearance => appearance(t, m, ask, &mut cur),
+        Pane::Transcript => transcript(t, m, ask, &mut cur),
+        Pane::Notifications => notifications(t, m, ask, &mut cur),
         Pane::Keys => keys(t, m, ask),
-        Pane::Status => status(t, m, ask),
+        Pane::Status => status(t, m, ask, &mut cur),
     };
-    let body = if m.pane.stores_on_host() { column().child(host_picker(t, m, ask)).child(body) } else { body };
+    let body = match host {
+        Some(h) => column().child(h).child(body),
+        None => body,
+    };
     let body = body.children(m.note.filter(|n| n.at.is_none()).map(|n| note(t, &n.text)));
+    let body = if m.pane != Pane::Keys {
+        body.child(hints(t, &[("↑↓", "Move"), ("Enter", "Select"), ("C-Tab", "Pane"), ("Esc", "Close")]))
+    } else {
+        body
+    };
     div()
         .flex()
         .justify_center()
@@ -74,16 +209,24 @@ fn value(t: &Theme, v: &str, chevron: bool) -> Div {
         .when(chevron, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, t.tertiary)))
 }
 
+fn focus_row(t: &Theme, on: bool, el: Div) -> Div {
+    el.when(on, |d| d.bg(t.fill))
+}
+
 /// A row that opens a flow: its value and a chevron; a click starts the flow.
-fn open(t: &Theme, ask: &Ask, m: &Model, row: Row, label: impl Into<SharedString>, v: &str) -> Div {
+fn open(t: &Theme, ask: &Ask, m: &Model, row: Row, label: impl Into<SharedString>, v: &str, on: bool) -> Div {
     let at = At::Open(row, None);
     noted(
         t,
         m,
         at,
-        row_of(t, label, value(t, v, true))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row))),
+        focus_row(
+            t,
+            on,
+            row_of(t, label, value(t, v, true))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row))),
+        ),
     )
 }
 
@@ -96,17 +239,34 @@ fn noted(t: &Theme, m: &Model, at: At, row: Div) -> Div {
 }
 
 /// A row of one item: the flow opens on the row of the picker whose label begins with `item`.
-fn open_item(t: &Theme, ask: &Ask, m: &Model, row: Row, item: String, label: impl Into<SharedString>, v: &str) -> Div {
+#[allow(clippy::too_many_arguments)]
+fn open_item(
+    t: &Theme,
+    ask: &Ask,
+    m: &Model,
+    row: Row,
+    item: String,
+    label: impl Into<SharedString>,
+    v: &str,
+    on: bool,
+) -> Div {
     let at = At::Open(row, Some(item.clone()));
-    let line = row_of(t, label, value(t, v, true))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, press(ask, Msg::OpenAt(row, item)));
+    let line = focus_row(
+        t,
+        on,
+        row_of(t, label, value(t, v, true))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, press(ask, Msg::OpenAt(row, item))),
+    );
     noted(t, m, at, line)
 }
 
 /// A push button that starts a flow on a click.
-fn action(t: &Theme, ask: &Ask, row: Row, label: &'static str, primary: bool) -> Div {
-    button(t, label, primary).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row)))
+fn action(t: &Theme, ask: &Ask, row: Row, label: &'static str, primary: bool, on: bool) -> Div {
+    button(t, label, primary)
+        .when(on, |d| d.border_2().border_color(t.accent))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row)))
 }
 
 /// A row with a value and no chevron: a fact.
@@ -115,22 +275,39 @@ fn fact(t: &Theme, label: impl Into<SharedString>, v: &str) -> Div {
 }
 
 /// A row that toggles a switch on a click.
-fn switch_row(ask: &Ask, t: &Theme, m: &Model, label: impl Into<SharedString>, on: bool, sw: Switch) -> Div {
-    let line =
-        row_of(t, label, switch(t, on)).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::Toggle(sw)));
+fn switch_row(
+    ask: &Ask,
+    t: &Theme,
+    m: &Model,
+    label: impl Into<SharedString>,
+    on_val: bool,
+    sw: Switch,
+    sel: bool,
+) -> Div {
+    let line = focus_row(
+        t,
+        sel,
+        row_of(t, label, switch(t, on_val))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, press(ask, Msg::Toggle(sw))),
+    );
     noted(t, m, At::Switch(sw), line)
 }
 
 /// A number edited in place: a click makes it a field; Enter writes it, Esc cancels, and a refused value keeps the
 /// field open with the validator's message under it.
-fn number(t: &Theme, ask: &Ask, m: &Model, label: &'static str, field: Field, shown: String) -> Div {
+fn number(t: &Theme, ask: &Ask, m: &Model, label: &'static str, field: Field, shown: String, on: bool) -> Div {
     match m.editing.filter(|e| e.field == field) {
         Some(e) => column()
             .child(row_of(t, label, text_field(t, &e.draft, "", true, false)))
             .children(e.error.as_deref().map(|why| alert(t, Icon::CircleAlert, t.err, why))),
-        None => row_of(t, label, value(t, &shown, false))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, press(ask, Msg::Begin(field))),
+        None => focus_row(
+            t,
+            on,
+            row_of(t, label, value(t, &shown, false))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, press(ask, Msg::Begin(field))),
+        ),
     }
 }
 
@@ -150,14 +327,22 @@ fn alert(t: &Theme, i: Icon, color: Hsla, why: &str) -> Div {
 }
 
 /// The dialog's buttons, trailing: the leading ones, then the primary one.
-fn buttons(t: &Theme, ask: &Ask, leading: (Row, &'static str), primary: (Row, &'static str)) -> Div {
+fn buttons(
+    t: &Theme,
+    ask: &Ask,
+    leading: (Row, &'static str),
+    primary: (Row, &'static str),
+    cur: &mut RowCursor,
+) -> Div {
+    let on_lead = cur.next_selected();
+    let on_prim = cur.next_selected();
     div()
         .flex()
         .flex_none()
         .justify_end()
         .gap(px(metrics::STACK))
-        .child(action(t, ask, leading.0, leading.1, false))
-        .child(action(t, ask, primary.0, primary.1, true))
+        .child(action(t, ask, leading.0, leading.1, false, on_lead))
+        .child(action(t, ask, primary.0, primary.1, true, on_prim))
 }
 
 /// Key hints under a list, as the palette's footer draws them.
@@ -182,7 +367,7 @@ fn loaded<'a, T>(t: &Theme, l: &'a Loaded<T>, body: impl FnOnce(&'a T) -> Div) -
 }
 
 /// The host picker: which host the pane edits. A click moves to the next one.
-fn host_picker(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn host_picker(t: &Theme, m: &Model, ask: &Ask, on: bool) -> Div {
     let name = match m.hosts.get(m.host) {
         Some(h) if *h == mu_common::host::name() => "local".to_string(),
         Some(h) => h.clone(),
@@ -190,27 +375,48 @@ fn host_picker(t: &Theme, m: &Model, ask: &Ask) -> Div {
     };
     group(
         t,
-        vec![row_of(
+        vec![focus_row(
             t,
-            "Host",
-            popup_button(t, &name).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::NextHost)),
+            on,
+            row_of(
+                t,
+                "Host",
+                popup_button(t, &name).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::NextHost)),
+            ),
         )],
     )
 }
 
-fn accounts(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn accounts(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     loaded(t, &m.facts.keys, |k| {
-        let mut first = vec![open(t, ask, m, Row::ChatGpt, "ChatGPT", &chatgpt(k.chatgpt.as_ref()))];
+        let mut first =
+            vec![open(t, ask, m, Row::ChatGpt, "ChatGPT", &chatgpt(k.chatgpt.as_ref()), cur.next_selected())];
         first.extend(k.rows.iter().map(|r| {
             let label = format!("API key: {}", r.label);
-            open_item(t, ask, m, Row::ApiKey, label.clone(), label, &key_value(r))
+            open_item(t, ask, m, Row::ApiKey, label.clone(), label, &key_value(r), cur.next_selected())
         }));
         first.extend(k.customs.iter().map(|c| {
             let item = format!("Edit custom endpoint: {}", c.label);
-            open_item(t, ask, m, Row::Custom, item, format!("Custom endpoint: {}", c.label), custom_value(c))
+            open_item(
+                t,
+                ask,
+                m,
+                Row::Custom,
+                item,
+                format!("Custom endpoint: {}", c.label),
+                custom_value(c),
+                cur.next_selected(),
+            )
         }));
-        let mut second =
-            vec![open(t, ask, m, Row::AddCustom, "Add a custom endpoint…", "guided: address, key, models")];
+        let mut second = vec![open(
+            t,
+            ask,
+            m,
+            Row::AddCustom,
+            "Add a custom endpoint…",
+            "guided: address, key, models",
+            cur.next_selected(),
+        )];
         // What omp or pi has that can be copied, when the host found something.
         if let Some(Ok(s)) = &m.facts.startup {
             let found: Vec<&str> =
@@ -223,6 +429,7 @@ fn accounts(t: &Theme, m: &Model, ask: &Ask) -> Div {
                     Row::ImportOffer,
                     "Import from other tools…",
                     &format!("{} has models to copy", found.join(", ")),
+                    cur.next_selected(),
                 ));
             }
         }
@@ -231,6 +438,7 @@ fn accounts(t: &Theme, m: &Model, ask: &Ask) -> Div {
             ask,
             (Row::LogOut, "Log Out…"),
             (Row::LogIn, "Log In…"),
+            cur,
         ))
     })
 }
@@ -264,7 +472,7 @@ fn custom_value(c: &CustomRow) -> &'static str {
     }
 }
 
-fn models(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn models(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     let roles = loaded(t, &m.facts.roles, |r| {
         group(
             t,
@@ -272,7 +480,16 @@ fn models(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 .iter()
                 .map(|role| {
                     let label = format!("@{}", role.name);
-                    open_item(t, ask, m, Row::Role, label.clone(), label, role.value.as_deref().unwrap_or("not set"))
+                    open_item(
+                        t,
+                        ask,
+                        m,
+                        Row::Role,
+                        label.clone(),
+                        label,
+                        role.value.as_deref().unwrap_or("not set"),
+                        cur.next_selected(),
+                    )
                 })
                 .collect(),
         )
@@ -280,19 +497,19 @@ fn models(t: &Theme, m: &Model, ask: &Ask) -> Div {
     let sets = loaded(t, &m.facts.sets, |s| {
         let active =
             s.sets.iter().find(|r| r.active).map_or("none active".to_string(), |r| format!("{} · active", r.name));
-        group(t, vec![open(t, ask, m, Row::Sets, "Sets", &active)])
+        group(t, vec![open(t, ask, m, Row::Sets, "Sets", &active, cur.next_selected())])
     });
     column().child(titled_group(t, "Model Roles", roles)).child(titled_group(t, "Model Sets", sets))
 }
 
-fn web_search_pane(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn web_search_pane(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     loaded(t, &m.facts.web, |w| {
         let (backend, approved) = match &w.current {
             Some(c) => (web_search::label(c.backend, c.keyless).to_string(), c.approved.clone()),
             None => ("Off".to_string(), None),
         };
         let mut out = column()
-            .child(group(t, vec![open(t, ask, m, Row::WebBackend, "Backend", &backend)]))
+            .child(group(t, vec![open(t, ask, m, Row::WebBackend, "Backend", &backend, cur.next_selected())]))
             .child(note(t, "Nothing is contacted until you choose."));
         if let Some(a) = approved {
             out = out.child(group(t, vec![fact(t, "Approved", a.get(..10).unwrap_or(a.as_str()))]));
@@ -301,7 +518,7 @@ fn web_search_pane(t: &Theme, m: &Model, ask: &Ask) -> Div {
     })
 }
 
-fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn mcp(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     loaded(t, &m.facts.mcp, |s| {
         let mut out = column();
         if !s.servers.is_empty() {
@@ -311,7 +528,7 @@ fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 .map(|r| {
                     let state = if r.enabled { r.state.as_str() } else { "off" };
                     let detail = format!("{} · {} · {state}", r.kind_label, r.level);
-                    open_item(t, ask, m, Row::McpServer, r.name.clone(), r.name.clone(), &detail)
+                    open_item(t, ask, m, Row::McpServer, r.name.clone(), r.name.clone(), &detail, cur.next_selected())
                 })
                 .collect();
             out = out.child(group(t, rows));
@@ -327,8 +544,8 @@ fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
             }
         };
         let mut tools = vec![
-            open(t, ask, m, Row::McpAdd, "Add a server…", "guided: discovered, popular or custom"),
-            open(t, ask, m, Row::McpImport, "Import from other tools…", &found),
+            open(t, ask, m, Row::McpAdd, "Add a server…", "guided: discovered, popular or custom", cur.next_selected()),
+            open(t, ask, m, Row::McpImport, "Import from other tools…", &found, cur.next_selected()),
         ];
         // Servers this project's files declare, which wait for trust.
         if let Some(Ok(s)) = &m.facts.startup {
@@ -341,6 +558,7 @@ fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
                     Row::TrustOffer,
                     "Trust this project's servers…",
                     &format!("{waiting} waiting for your approval"),
+                    cur.next_selected(),
                 ));
             }
         }
@@ -352,7 +570,7 @@ fn mcp(t: &Theme, m: &Model, ask: &Ask) -> Div {
     })
 }
 
-fn memory(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn memory(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     loaded(t, &m.facts.memory, |files| {
         let mut out = column();
         if !files.is_empty() {
@@ -360,38 +578,62 @@ fn memory(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 .iter()
                 .map(|f| {
                     let detail = format!("{}/{}", f.size, f.cap);
-                    open_item(t, ask, m, Row::MemoryFile, f.label.clone(), f.label.clone(), &detail)
+                    open_item(
+                        t,
+                        ask,
+                        m,
+                        Row::MemoryFile,
+                        f.label.clone(),
+                        f.label.clone(),
+                        &detail,
+                        cur.next_selected(),
+                    )
                 })
                 .collect();
             out = out.child(group(t, rows));
         }
-        out.child(group(t, vec![open(t, ask, m, Row::MemoryHistory, "History", "last 50 commits")]))
+        out.child(group(
+            t,
+            vec![open(t, ask, m, Row::MemoryHistory, "History", "last 50 commits", cur.next_selected())],
+        ))
     })
 }
 
-fn appearance(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     let rows = m
         .themes
         .iter()
         .map(|name| {
             let current = if *name == m.prefs.theme { "current" } else { "" };
-            row_of(t, *name, value(t, current, false))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, press(ask, Msg::Theme(name)))
+            focus_row(
+                t,
+                cur.next_selected(),
+                row_of(t, *name, value(t, current, false))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, press(ask, Msg::Theme(name))),
+            )
         })
         .collect();
     column().child(titled_group(t, "Theme", group(t, rows)))
 }
 
-fn transcript(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn transcript(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     let p = m.prefs;
     column()
         .child(group(
             t,
             vec![
-                switch_row(ask, t, m, "Fold tool output by default", p.folded(), Switch::Fold),
-                switch_row(ask, t, m, "Hide thinking blocks by default", p.hide_thinking, Switch::HideThinking),
-                switch_row(ask, t, m, "Smooth streaming", p.smooth, Switch::Smooth),
+                switch_row(ask, t, m, "Fold tool output by default", p.folded(), Switch::Fold, cur.next_selected()),
+                switch_row(
+                    ask,
+                    t,
+                    m,
+                    "Hide thinking blocks by default",
+                    p.hide_thinking,
+                    Switch::HideThinking,
+                    cur.next_selected(),
+                ),
+                switch_row(ask, t, m, "Smooth streaming", p.smooth, Switch::Smooth, cur.next_selected()),
             ],
         ))
         .child(titled_group(
@@ -400,9 +642,33 @@ fn transcript(t: &Theme, m: &Model, ask: &Ask) -> Div {
             group(
                 t,
                 vec![
-                    number(t, ask, m, "Bash output", Field::BashTail, lines(p.display.bash_tail.unwrap_or(BASH_TAIL))),
-                    number(t, ask, m, "Diff lines", Field::DiffCut, lines(p.display.diff_cut.unwrap_or(DIFF_CUT))),
-                    number(t, ask, m, "Tool output", Field::TextCut, lines(p.display.text_cut.unwrap_or(TEXT_CUT))),
+                    number(
+                        t,
+                        ask,
+                        m,
+                        "Bash output",
+                        Field::BashTail,
+                        lines(p.display.bash_tail.unwrap_or(BASH_TAIL)),
+                        cur.next_selected(),
+                    ),
+                    number(
+                        t,
+                        ask,
+                        m,
+                        "Diff lines",
+                        Field::DiffCut,
+                        lines(p.display.diff_cut.unwrap_or(DIFF_CUT)),
+                        cur.next_selected(),
+                    ),
+                    number(
+                        t,
+                        ask,
+                        m,
+                        "Tool output",
+                        Field::TextCut,
+                        lines(p.display.text_cut.unwrap_or(TEXT_CUT)),
+                        cur.next_selected(),
+                    ),
                 ],
             ),
         ))
@@ -412,7 +678,7 @@ fn lines(n: usize) -> String {
     format!("{n} lines")
 }
 
-fn notifications(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn notifications(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     let rows = [
         ("A request needs you", NotifyKind::Request),
         ("A turn you started finished", NotifyKind::TurnEnd),
@@ -421,7 +687,7 @@ fn notifications(t: &Theme, m: &Model, ask: &Ask) -> Div {
         ("A sealed agent needs unlocking", NotifyKind::Locked),
     ]
     .into_iter()
-    .map(|(label, k)| switch_row(ask, t, m, label, m.prefs.notify.wants(k), Switch::Notify(k)))
+    .map(|(label, k)| switch_row(ask, t, m, label, m.prefs.notify.wants(k), Switch::Notify(k), cur.next_selected()))
     .collect();
     column().child(group(t, rows)).child(note(t, "A notification leads with the session: its title, then its host."))
 }
@@ -495,29 +761,64 @@ fn keys(t: &Theme, m: &Model, ask: &Ask) -> Div {
         .child(if recording {
             hints(t, &[("Esc", "Cancel")])
         } else {
-            hints(t, &[("↩", "Record"), ("Esc", "Cancel")])
+            hints(t, &[("Enter", "Record"), ("Delete", "Reset"), ("Esc", "Close")])
         })
 }
 
-fn status(t: &Theme, m: &Model, ask: &Ask) -> Div {
+fn status(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     let p = m.prefs;
     column()
         .child(group(
             t,
             vec![
-                number(t, ask, m, "Warn at", Field::WarnPercent, format!("{}% of the window", p.status.warn_percent)),
-                number(t, ask, m, "Warn at tokens", Field::WarnTokens, grouped(p.status.warn_tokens)),
+                number(
+                    t,
+                    ask,
+                    m,
+                    "Warn at",
+                    Field::WarnPercent,
+                    format!("{}% of the window", p.status.warn_percent),
+                    cur.next_selected(),
+                ),
+                number(
+                    t,
+                    ask,
+                    m,
+                    "Warn at tokens",
+                    Field::WarnTokens,
+                    grouped(p.status.warn_tokens),
+                    cur.next_selected(),
+                ),
             ],
         ))
         .child(group(
             t,
             vec![
-                number(t, ask, m, "Error at", Field::ErrPercent, format!("{}% of the window", p.status.err_percent)),
-                number(t, ask, m, "Error at tokens", Field::ErrTokens, grouped(p.status.err_tokens)),
+                number(
+                    t,
+                    ask,
+                    m,
+                    "Error at",
+                    Field::ErrPercent,
+                    format!("{}% of the window", p.status.err_percent),
+                    cur.next_selected(),
+                ),
+                number(
+                    t,
+                    ask,
+                    m,
+                    "Error at tokens",
+                    Field::ErrTokens,
+                    grouped(p.status.err_tokens),
+                    cur.next_selected(),
+                ),
             ],
         ))
         .child(note(t, "A level is reached at its percent or its token count, whichever is lower."))
-        .child(group(t, vec![switch_row(ask, t, m, "Wrap the footer", p.status.wrap, Switch::StatusWrap)]))
+        .child(group(
+            t,
+            vec![switch_row(ask, t, m, "Wrap the footer", p.status.wrap, Switch::StatusWrap, cur.next_selected())],
+        ))
 }
 
 /// A token count with thousands separators: `270,000`.

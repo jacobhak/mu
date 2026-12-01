@@ -230,6 +230,8 @@ pub struct SessionView {
     editors: Editors,
     /// The program the window runs for the agent, if any (`RunChild`); its exit comes back through `child_event`.
     child: Option<Running>,
+    /// Scroll handle for the active request dock's document or context card.
+    dock_scroll: gpui::ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -290,6 +292,7 @@ impl SessionView {
             dimmed: false,
             editors: Editors::from_env(),
             child: None,
+            dock_scroll: gpui::ScrollHandle::new(),
             _subs: vec![sub],
         };
         this.transcript.pty_fit = Some(Self::pty_fit(cx));
@@ -911,9 +914,7 @@ impl SessionView {
                     self.send(Command::Cancel);
                 }
             }
-            ComposerEvent::CycleThinking => {
-                self.send(Command::CycleThinking);
-            }
+            ComposerEvent::CycleThinking => self.cycle_thinking(window, cx),
             ComposerEvent::PopQueue => {
                 self.send(Command::PopQueue);
             }
@@ -922,6 +923,22 @@ impl SessionView {
             ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
         }
         self.settle(window, cx);
+    }
+
+    /// Cycles thinking level: on a draft tile updates draft settings directly; on a live agent sends CycleThinking.
+    pub(super) fn cycle_thinking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.is_some() {
+            let list = self.composer.read(cx).choices.thinking.clone();
+            if list.is_empty() {
+                return;
+            }
+            let cur = self.agent.status.thinking.as_str();
+            let pos = list.iter().position(|t| t == cur).map_or(0, |i| (i + 1) % list.len());
+            let next = list[pos].clone();
+            self.chose(Chip::Thinking, &next, window, cx);
+        } else {
+            self.send(Command::CycleThinking);
+        }
     }
 
     /// A value picked from a chip: a draft's settings change (they are what its agent starts with), and a running
@@ -1126,9 +1143,15 @@ impl SessionView {
         matches!(&self.dialogs.shown, Some(d) if !matches!(d, Dock::Connection(_)))
     }
 
-    /// The composer takes the keys unless a request, the cursor or a terminal has them.
-    fn wants_composer(&self) -> bool {
-        !self.request_docked() && self.cursor.is_none() && self.agent.pty.is_none() && self.child.is_none()
+    /// The composer takes the keys unless a request, connection dock, overlay, cursor or terminal has them.
+    pub fn wants_composer(&self) -> bool {
+        !self.request_docked()
+            && !matches!(self.dialogs.shown, Some(Dock::Connection(_)))
+            && self.cursor.is_none()
+            && self.agent.pty.is_none()
+            && self.child.is_none()
+            && !self.pointer.is_active()
+            && !self.menu.open
     }
 
     /// The dialogs after anything changed: stale ones close, the next queued one opens, and the connection's state

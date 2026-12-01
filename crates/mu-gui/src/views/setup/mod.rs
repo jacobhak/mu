@@ -359,7 +359,13 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                     .py(px(metrics::PAD))
                     .child(super::diff::view(t, &d.name, "md", &d.diff, true)),
             );
-            panel(c, &d.common, b.child(buttons(t, &d.buttons.leading, d.buttons.primary, click)))
+            let mut leading = d.buttons.leading.clone();
+            for label in &mut leading {
+                if *label == "Revert" {
+                    *label = "Revert (r)";
+                }
+            }
+            panel(c, &d.common, b.child(buttons(t, &leading, d.buttons.primary, click)))
         }
     }
 }

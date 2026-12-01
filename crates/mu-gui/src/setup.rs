@@ -439,8 +439,8 @@ impl Setup {
         let selected = match &self.screen {
             Some(Panel::List(l)) => l.selected,
             Some(Panel::Form(f)) => f.selected,
-            // A diff's Done is its only choice.
-            Some(Panel::Diff(_)) => 0,
+            // A diff's or facts screen's primary button is its only choice.
+            Some(Panel::Diff(_) | Panel::Facts(_)) => 0,
             _ => return Vec::new(),
         };
         let i = row.unwrap_or(selected);

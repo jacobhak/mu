@@ -220,7 +220,11 @@ pub async fn apply(host: &HostProxy, result: &ResultArgs) -> Result<Applied, Str
 }
 
 pub fn view(c: &ViewCtx, wide: bool, jobs: &[Job], st: &State) -> AnyElement {
-    if wide { wide_view(c, jobs, st) } else { narrow_view(c, jobs, st) }
+    view_with(c, wide, jobs, st, None)
+}
+
+pub fn view_with(c: &ViewCtx, wide: bool, jobs: &[Job], st: &State, scroll: Option<&gpui::ScrollHandle>) -> AnyElement {
+    if wide { wide_view(c, jobs, st, scroll) } else { narrow_view(c, jobs, st, scroll) }
 }
 
 /// The state icon: a running job spins in accent, a finished one is ok, a failed one err.
@@ -283,7 +287,7 @@ fn counts(jobs: &[Job]) -> (usize, usize) {
     (running, jobs.len() - running)
 }
 
-fn wide_view(c: &ViewCtx, jobs: &[Job], st: &State) -> AnyElement {
+fn wide_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::ScrollHandle>) -> AnyElement {
     let t = c.t;
     let (running, finished) = counts(jobs);
     let header = div()
@@ -303,14 +307,14 @@ fn wide_view(c: &ViewCtx, jobs: &[Job], st: &State) -> AnyElement {
 
     let mut root = div().flex().flex_col().size_full().child(header).child(table);
     if let Some(j) = jobs.get(st.at) {
-        root = root.child(separator(t)).child(details(c, j, st));
+        root = root.child(separator(t)).child(details(c, j, st, scroll));
     }
     root = root.child(separator(t)).child(footer(t, jobs.get(st.at), running > 0));
     dim(c, root).into_any_element()
 }
 
 /// In a bar: the jobs as a list above the selected job's details, which scroll rather than clip.
-fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State) -> AnyElement {
+fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::ScrollHandle>) -> AnyElement {
     let t = c.t;
     let (running, finished) = counts(jobs);
     let list = scroll_list("jobs-list", Some(st.at))
@@ -335,9 +339,15 @@ fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State) -> AnyElement {
         )
         .child(list);
     if let Some(j) = jobs.get(st.at) {
-        root = root
-            .child(separator(t))
-            .child(div().id("jobs-details").flex_shrink(1.0).min_h_0().overflow_y_scroll().child(details(c, j, st)));
+        root = root.child(separator(t)).child(
+            div()
+                .id("jobs-details")
+                .flex_shrink(1.0)
+                .min_h_0()
+                .overflow_y_scroll()
+                .when_some(scroll, |d, h| d.track_scroll(h))
+                .child(details(c, j, st, None)),
+        );
     }
     dim(c, root).into_any_element()
 }
@@ -379,7 +389,7 @@ fn footer(t: &Theme, j: Option<&Job>, any_running: bool) -> Div {
         .py(px(metrics::GRID))
         .children(j.is_some().then(|| key_hint(t, "Enter", "Open")))
         .children(running.then(|| key_hint(t, "x", "Cancel")))
-        .children(any_running.then(|| key_hint(t, "S-x", "Cancel all")))
+        .children(any_running.then(|| key_hint(t, "X", "Cancel all")))
         .children(result.then(|| key_hint(t, "d", "Diff")))
         .children(unapplied.then(|| key_hint(t, "a", "Apply")))
         .children(j.is_some_and(|j| running && !j.ports.is_empty()).then(|| key_hint(t, "o", "Ports")))
@@ -428,7 +438,7 @@ fn job_row(c: &ViewCtx, j: &Job, w: Widths, selected: bool) -> Div {
 
 /// The selected job: its name with the state icon, label and value pairs, then its card: the result's diff, the
 /// forwarded port's line, or the output, which takes the rest of the height.
-fn details(c: &ViewCtx, j: &Job, st: &State) -> Div {
+fn details(c: &ViewCtx, j: &Job, st: &State, scroll: Option<&gpui::ScrollHandle>) -> Div {
     let t = c.t;
     let (i, color) = job_icon(t, &j.state);
     let ports = port_list(&j.ports);
@@ -484,9 +494,9 @@ fn details(c: &ViewCtx, j: &Job, st: &State) -> Div {
     let body: AnyElement = match st.mode {
         Mode::Diff => {
             let lines = st.diff.as_deref().unwrap_or("loading the result…");
-            output_card(c, lines.lines().collect(), "jobs-diff", "")
+            output_card(c, lines.lines().collect(), "jobs-diff", "", scroll)
         }
-        _ => output_card(c, j.output.iter().map(String::as_str).collect(), "jobs-output", "(no output yet)"),
+        _ => output_card(c, j.output.iter().map(String::as_str).collect(), "jobs-output", "(no output yet)", scroll),
     };
 
     div()
@@ -503,7 +513,13 @@ fn details(c: &ViewCtx, j: &Job, st: &State) -> Div {
 }
 
 /// A card of mono lines that scrolls; `empty` is said when there are none.
-fn output_card(c: &ViewCtx, lines: Vec<&str>, id: &'static str, empty: &'static str) -> AnyElement {
+fn output_card(
+    c: &ViewCtx,
+    lines: Vec<&str>,
+    id: &'static str,
+    empty: &'static str,
+    scroll: Option<&gpui::ScrollHandle>,
+) -> AnyElement {
     let t = c.t;
     let mut body = mono(t).flex().flex_col();
     if lines.is_empty() {
@@ -512,7 +528,15 @@ fn output_card(c: &ViewCtx, lines: Vec<&str>, id: &'static str, empty: &'static 
     for l in lines {
         body = body.child(div().min_w_0().child(if l.is_empty() { " ".to_string() } else { l.to_string() }));
     }
-    card(t).id(id).flex_1().min_h_0().overflow_y_scroll().p(px(metrics::PAD)).child(body).into_any_element()
+    card(t)
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .when_some(scroll, |d, h| d.track_scroll(h))
+        .p(px(metrics::PAD))
+        .child(body)
+        .into_any_element()
 }
 
 #[cfg(test)]

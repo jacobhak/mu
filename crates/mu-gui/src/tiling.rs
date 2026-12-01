@@ -380,30 +380,60 @@ impl Tab {
                     self.set_focus(Focus::Tile(*i));
                 }
             }
-            Focus::Bar(_) => {}
+            Focus::Bar(side) => {
+                let bar = match side {
+                    Side::Left => self.left.as_mut(),
+                    Side::Right => self.right.as_mut(),
+                };
+                if let Some(bar) = bar
+                    && bar.views.len() > 1
+                    && matches!(dir, Dir::Up | Dir::Down)
+                {
+                    let len = bar.views.len();
+                    bar.selected = match dir {
+                        Dir::Up => bar.selected.saturating_sub(1),
+                        Dir::Down => (bar.selected + 1).min(len - 1),
+                        _ => bar.selected,
+                    };
+                }
+            }
         }
     }
 
-    /// Emacs's `other-window`: the next tile in tree order, wrapping; from a bar, the first (or last) tile.
+    /// Emacs's `other-window`: cycles across visible bars and tiles in order, wrapping.
     pub fn focus_cycle(&mut self, forward: bool) {
-        let order: Vec<TileId> = self.rects().into_iter().map(|(i, _)| i).collect();
+        let mut order: Vec<Focus> = Vec::new();
+        if self.left_on && self.left.as_ref().is_some_and(|b| !b.views.is_empty()) {
+            order.push(Focus::Bar(Side::Left));
+        }
+        order.extend(self.rects().into_iter().map(|(i, _)| Focus::Tile(i)));
+        if self.right_on && self.right.as_ref().is_some_and(|b| !b.views.is_empty()) {
+            order.push(Focus::Bar(Side::Right));
+        }
         if order.is_empty() {
             return;
         }
-        let at = self.focused_tile().and_then(|f| order.iter().position(|i| *i == f));
+        let at = order.iter().position(|f| *f == self.focus);
         let next = match (at, forward) {
             (Some(p), true) => order[(p + 1) % order.len()],
             (Some(p), false) => order[(p + order.len() - 1) % order.len()],
             (None, true) => order[0],
             (None, false) => order[order.len() - 1],
         };
-        self.set_focus(Focus::Tile(next));
+        self.set_focus(next);
     }
 
-    /// Splits the focused tile and shows `kind` in the new tile, which takes the focus. Without an `axis` the split
-    /// follows the spiral: the first goes right, the next down, and so on.
+    /// Splits the focused tile (or the last-session / first tile when a bar is focused) and shows `kind` in the new
+    /// tile, which takes the focus. Without an `axis` the split follows the spiral.
     pub fn split(&mut self, axis: Option<Axis>, kind: ViewKind) -> Option<TileId> {
-        let id = self.focused_tile()?;
+        let id = self
+            .focused_tile()
+            .or_else(|| {
+                self.last_session.and_then(|s| {
+                    self.tiles.iter().find_map(|(&id, k)| matches!(k, ViewKind::Session(k) if *k == s).then_some(id))
+                })
+            })
+            .unwrap_or_else(|| self.root.first_leaf());
         self.zoom = None;
         let depth = self.root.depth_of(id, 0).unwrap_or(0);
         let axis = axis.unwrap_or(if depth % 2 == 0 { Axis::Row } else { Axis::Col });
@@ -415,15 +445,17 @@ impl Tab {
         Some(new)
     }
 
-    /// Closes the focused tile; its neighbour takes its space. The last tile stays.
+    /// Closes the focused tile; its neighbour takes its space and focus. The last tile stays.
     pub fn close_tile(&mut self) -> Result<(), &'static str> {
         let Some(id) = self.focused_tile() else { return Ok(()) };
+        let rects = self.rects();
+        let adjacent = [Dir::Left, Dir::Right, Dir::Up, Dir::Down].into_iter().find_map(|d| neighbor(&rects, id, d));
         match self.root.clone().remove(id) {
             Some(root) => {
                 self.root = root;
                 self.tiles.remove(&id);
                 self.zoom = None;
-                let next = self.root.first_leaf();
+                let next = adjacent.filter(|n| self.tiles.contains_key(n)).unwrap_or_else(|| self.root.first_leaf());
                 self.set_focus(Focus::Tile(next));
                 Ok(())
             }
@@ -463,8 +495,20 @@ impl Tab {
     /// Pins a review, plan or files view to the session it shows now, or unpins it.
     pub fn pin(&mut self) -> Result<(), &'static str> {
         let last = self.last_session;
-        let id = self.focused_tile().ok_or("only a review, plan or files view can be pinned")?;
-        match self.tiles.get_mut(&id) {
+        let kind = match self.focus {
+            Focus::Tile(id) => self.tiles.get_mut(&id),
+            Focus::Bar(side) => {
+                let bar = match side {
+                    Side::Left => self.left.as_mut(),
+                    Side::Right => self.right.as_mut(),
+                };
+                bar.and_then(|b| {
+                    let sel = b.selected.min(b.views.len().saturating_sub(1));
+                    b.views.get_mut(sel)
+                })
+            }
+        };
+        match kind {
             Some(ViewKind::Review { session, pinned })
             | Some(ViewKind::Plan { session, pinned })
             | Some(ViewKind::Files { session, pinned }) => {

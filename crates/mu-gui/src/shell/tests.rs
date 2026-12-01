@@ -225,11 +225,11 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
     vcx.simulate_keystrokes("backspace");
     assert_eq!(mode(&shell, vcx), Find::Find("z".into()), "Backspace deletes");
     vcx.simulate_input("y x");
-    vcx.simulate_keystrokes("alt-backspace");
-    assert_eq!(mode(&shell, vcx), Find::Find("zy ".into()), "Option+Backspace deletes a word");
-    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "alt-backspace" } else { "ctrl-backspace" });
+    assert_eq!(mode(&shell, vcx), Find::Find("zy ".into()), "word backspace deletes a word");
+    vcx.simulate_keystrokes("secondary-a");
     vcx.simulate_input("q");
-    assert_eq!(mode(&shell, vcx), Find::Find("q".into()), "Cmd+A selects it all, and typing replaces it");
+    assert_eq!(mode(&shell, vcx), Find::Find("q".into()), "Select All selects it all, and typing replaces it");
     vcx.simulate_keystrokes("escape");
     assert_eq!(mode(&shell, vcx), Find::Plain, "Esc leaves Find, and the filter is gone");
 }
@@ -299,12 +299,12 @@ fn the_full_palette_filters_on_typing_and_closes(cx: &mut TestAppContext) {
         assert_eq!(p.model.query, "view");
         assert!(p.model.rows().iter().any(|r| r.label == "View: jobs"), "the views are listed");
     });
-    vcx.simulate_keystrokes("alt-backspace");
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "alt-backspace" } else { "ctrl-backspace" });
     shell.read_with(vcx, |s, _| {
-        assert_eq!(s.palette.as_ref().unwrap().model.query, "", "Option+Backspace deletes a word")
+        assert_eq!(s.palette.as_ref().unwrap().model.query, "", "word backspace deletes a word")
     });
     vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted query".into())));
-    vcx.simulate_keystrokes("cmd-v");
+    vcx.simulate_keystrokes("secondary-v");
     shell.read_with(vcx, |s, _| assert_eq!(s.palette.as_ref().unwrap().model.query, "pasted query"));
     act(vcx, "palette", "cancel");
     shell.read_with(vcx, |s, _| assert!(s.palette.is_none(), "cancel closes the palette"));
