@@ -109,10 +109,192 @@ pub async fn fake_server(replies: Vec<Reply>) -> (String, std::sync::Arc<std::sy
 
 /// A fresh, empty, canonical temp dir. It is under `/tmp` and its name is short: macOS's `$TMPDIR` alone is ~50
 /// bytes, and the agent's and worker's Unix sockets live below this dir (the limit is 104 bytes there).
-pub fn tmp() -> PathBuf {
+/// When the guard drops, any `mu` or `mu-remote` processes recorded under it are killed and the directory is
+/// removed, so keep the guard for as long as the path is used.
+pub fn tmp() -> TempDir {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| sweep_stale_in(Path::new("/tmp"), STALE_TMP_AGE));
     let d = PathBuf::from("/tmp").join(format!("mrit-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
     std::fs::create_dir_all(&d).unwrap();
-    d.canonicalize().unwrap()
+    TempDir(d.canonicalize().unwrap())
+}
+
+/// Guard for a directory made by `tmp()`: reaps any recorded `mu`/`mu-remote` processes and removes it on drop.
+#[derive(Debug)]
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        reap_dir(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+const STALE_TMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether process `pid` is running (gone or zombie is not). Portable across Linux and macOS.
+pub fn pid_running(pid: i32) -> bool {
+    let Ok(out) = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output() else {
+        return false;
+    };
+    out.status.success() && !String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z')
+}
+
+/// Kills any live `mu` or `mu-remote` processes whose pid is recorded under `dir` (`run/*.json` or
+/// `workers/*/state.json`) and waits briefly for them to exit. Never panics: safe to call from `Drop`.
+pub fn reap_dir(dir: &Path) {
+    let mut pids = Vec::new();
+    collect_recorded_pids(dir, 0, &mut pids);
+    if pids.is_empty() {
+        return;
+    }
+    let self_pid = std::process::id() as i32;
+    let self_pgid = unsafe { libc::getpgrp() };
+    let mut killed = Vec::new();
+    for pid in pids {
+        if pid <= 1 || pid == self_pid || killed.contains(&pid) {
+            continue;
+        }
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            continue;
+        }
+        if !is_mu_process(pid) {
+            continue;
+        }
+        let pgid = unsafe { libc::getpgid(pid) };
+        if pgid == pid && pgid != self_pgid {
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        } else {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        killed.push(pid);
+    }
+    if killed.is_empty() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        killed.retain(|&pid| pid_running(pid));
+        if killed.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn collect_recorded_pids(dir: &Path, depth: usize, out: &mut Vec<i32>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let path = entry.path();
+        if name == "run" {
+            collect_json_pids(&path, out);
+        } else if name == "workers" {
+            if let Ok(workers) = std::fs::read_dir(&path) {
+                for w in workers.flatten() {
+                    if let Some(pid) = read_pid_json(&w.path().join("state.json")) {
+                        out.push(pid);
+                    }
+                }
+            }
+        } else if name != ".git" && name != "sessions" && name != "blobs" && name != "empty-bin" {
+            collect_recorded_pids(&path, depth + 1, out);
+        }
+    }
+}
+
+fn collect_json_pids(run_dir: &Path, out: &mut Vec<i32>) {
+    let Ok(entries) = std::fs::read_dir(run_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "json")
+            && let Some(pid) = read_pid_json(&path)
+        {
+            out.push(pid);
+        }
+    }
+}
+
+fn read_pid_json(path: &Path) -> Option<i32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let pid = v.get("pid")?.as_i64()?;
+    i32::try_from(pid).ok()
+}
+
+fn is_mu_process(pid: i32) -> bool {
+    let Ok(out) = Command::new("ps").args(["-o", "stat=,comm=", "-p", &pid.to_string()]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    let Some((stat, comm)) = trimmed.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if stat.starts_with('Z') {
+        return false;
+    }
+    Path::new(comm.trim()).file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "mu" || n == "mu-remote")
+}
+
+fn sweep_stale_in(root: &Path, max_age: Duration) {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() };
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("mu-t-") && !name.starts_with("mrit-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.is_dir() || meta.uid() != uid {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else { continue };
+        let Ok(age) = now.duration_since(modified) else { continue };
+        if age >= max_age {
+            reap_dir(&path);
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// Runs `git` in `dir` with a fixed identity, panics on failure, returns stdout.
@@ -128,7 +310,7 @@ pub fn sh(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A fresh git repo whose initial commit holds `a.txt` and `b.txt`, both `one\n`.
-pub fn repo() -> PathBuf {
+pub fn repo() -> TempDir {
     let d = tmp();
     sh(&d, &["init", "-q"]);
     std::fs::write(d.join("a.txt"), "one\n").unwrap();
@@ -166,7 +348,7 @@ pub fn sse(body: &str) -> Reply {
 }
 
 /// A `MU_HOME` (also `HOME`) whose key store holds an Anthropic key that points at `base`.
-pub fn home_with_key(base: &str) -> PathBuf {
+pub fn home_with_key(base: &str) -> TempDir {
     let home = tmp();
     let store = json!({"version": 1, "providers": {"anthropic": {"key": "sk-test-key", "baseUrl": base}}});
     std::fs::write(home.join("auth.json"), store.to_string()).unwrap();
@@ -371,6 +553,11 @@ impl Term {
 
 impl Drop for Term {
     fn drop(&mut self) {
+        let pgid = self.child.id() as i32;
+        if pgid > 1 {
+            // SAFETY: Term::spawn called setsid(), so pgid is this child's own process group.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
