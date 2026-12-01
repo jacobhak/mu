@@ -4,7 +4,7 @@
 //! `MU_TASK_RESULT_BUNDLE` and stops it.
 
 use crate::adapter::{Adapter, Start};
-use crate::config::Config;
+use crate::config::{Config, Remote};
 use crate::link::{End, Link, Opts, Stream};
 use crate::trust;
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,20 +27,27 @@ struct Task {
     result_bundle: PathBuf,
 }
 
+fn opt_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 fn var(name: &str) -> Result<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|v| !v.is_empty())
+    opt_var(name)
         .with_context(|| format!("{name} is not set: `mu-remote launch` runs as mu's [task] launcher (contract 2)"))
+}
+
+fn check_contract() -> Result<()> {
+    if let Ok(c) = std::env::var("MU_TASK_CONTRACT")
+        && c != "2"
+    {
+        bail!("mu speaks launcher contract {c}; this mu-remote speaks 2");
+    }
+    Ok(())
 }
 
 impl Task {
     fn from_env() -> Result<Task> {
-        if let Ok(c) = std::env::var("MU_TASK_CONTRACT")
-            && c != "2"
-        {
-            bail!("mu speaks launcher contract {c}; this mu-remote speaks 2");
-        }
+        check_contract()?;
         Ok(Task {
             name: var("MU_TASK_NAME")?,
             root: var("MU_TASK_ROOT")?.into(),
@@ -55,13 +62,74 @@ fn progress(text: &str) {
     eprintln!("{}", serde_json::json!({ "progress": text }));
 }
 
+fn check_adapter_installed(name: &str, remote: &Remote) -> Result<()> {
+    let adapter = remote.adapter.trim();
+    if adapter == "pod" || adapter == "local" {
+        let bin = crate::paths::state_dir().join(format!("bin/mu-remote-{adapter}"));
+        if !bin.is_file() {
+            bail!(
+                "adapter `{adapter}` for remote `{name}` is not installed; run `mu-remote install-adapter {adapter}`, \
+                 or drop `[task] launcher` to run subagents locally"
+            );
+        }
+    } else if adapter.contains('/') {
+        if !Path::new(adapter).is_file() {
+            bail!("adapter `{adapter}` for remote `{name}` was not found");
+        }
+    } else if !adapter.is_empty() {
+        let found =
+            std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(adapter).is_file()));
+        if !found {
+            bail!("adapter `{adapter}` for remote `{name}` was not found on PATH");
+        }
+    }
+    Ok(())
+}
+
+fn resolve_worker_remote<'a>(cfg: &'a Config, name: &str) -> Result<(&'a str, &'a Remote)> {
+    let Some((k, remote)) = cfg.remote.get_key_value(name) else {
+        if cfg.remote.is_empty() {
+            bail!(
+                "unknown remote `{name}` (none is configured; add a [remote.NAME] section with a pod or local adapter \
+                 to {}, or drop `[task] launcher` to run subagents locally)",
+                crate::paths::config_file().display()
+            );
+        }
+        let configured: Vec<String> = cfg.remote.iter().map(|(k, r)| format!("{k} ({})", r.adapter.trim())).collect();
+        let ssh_note =
+            if cfg.remote.values().all(|r| r.adapter.trim() == "ssh") { "; ssh cannot run workers" } else { "" };
+        bail!(
+            "unknown remote `{name}` (configured: {}{ssh_note}; use a pod or local remote, or drop `[task] launcher` \
+             to run subagents locally)",
+            configured.join(", ")
+        );
+    };
+    if remote.adapter.trim() == "ssh" {
+        bail!(
+            "remote `{k}` uses the ssh adapter, which cannot run workers; use a pod or local remote, or drop \
+             `[task] launcher` to run subagents locally"
+        );
+    }
+    check_adapter_installed(k, remote)?;
+    Ok((k.as_str(), remote))
+}
+
+/// Checks locally that remote `name` is configured and can run workers, without starting one or touching the network.
+pub fn check(name: &str) -> Result<i32> {
+    check_contract()?;
+    let cfg = Config::load()?;
+    let (name, remote) = resolve_worker_remote(&cfg, name)?;
+    let _adapter = Adapter::from_config(name, remote)?;
+    if let (Some(root), Some(agent_dir)) = (opt_var("MU_TASK_ROOT"), opt_var("MU_TASK_AGENT_DIR")) {
+        trust::admit(name, remote, Path::new(&root), Path::new(&agent_dir)).map_err(|e| anyhow!(e))?;
+    }
+    Ok(0)
+}
+
 pub fn run(name: &str) -> Result<i32> {
     let task = Task::from_env()?;
     let cfg = Config::load()?;
-    let (name, remote) = cfg.pick(Some(name))?;
-    if remote.adapter.trim() == "ssh" {
-        bail!("remote {name} uses the ssh adapter, which cannot run workers; use another adapter");
-    }
+    let (name, remote) = resolve_worker_remote(&cfg, name)?;
     trust::admit(name, remote, &task.root, &task.agent_dir).map_err(|e| anyhow!(e))?;
     let adapter = Arc::new(Adapter::from_config(name, remote)?);
     let give_up = remote.reconnect_timeout();
@@ -188,5 +256,41 @@ mod tests {
     fn a_worker_checks_out_under_the_remotes_work_dir() {
         assert_eq!(worker_dir(&adapter(None), "fix-ab12cd34"), "/work/fix-ab12cd34");
         assert_eq!(worker_dir(&adapter(Some("/w/")), "fix-ab12cd34"), "/w/fix-ab12cd34");
+    }
+
+    #[test]
+    fn resolve_worker_remote_explains_missing_and_ssh_remotes() {
+        let empty = Config::default();
+        let e = resolve_worker_remote(&empty, "workers").unwrap_err().to_string();
+        assert!(e.contains("unknown remote `workers`"), "{e}");
+        assert!(e.contains("pod or local") && e.contains("[task] launcher"), "{e}");
+
+        let mut ssh_only = Config::default();
+        ssh_only.remote.insert(
+            "devbox".into(),
+            Remote { adapter: "ssh".into(), host: Some("devbox".into()), ..Default::default() },
+        );
+        let e = resolve_worker_remote(&ssh_only, "workers").unwrap_err().to_string();
+        assert!(e.contains("configured: devbox (ssh); ssh cannot run workers"), "{e}");
+        assert!(e.contains("drop `[task] launcher`"), "{e}");
+
+        let e = resolve_worker_remote(&ssh_only, "devbox").unwrap_err().to_string();
+        assert!(e.contains("remote `devbox` uses the ssh adapter, which cannot run workers"), "{e}");
+        assert!(e.contains("pod or local") && e.contains("drop `[task] launcher`"), "{e}");
+
+        let mut missing_bin = Config::default();
+        missing_bin
+            .remote
+            .insert("broken".into(), Remote { adapter: "/nonexistent/mu-remote-adapter".into(), ..Default::default() });
+        let e = resolve_worker_remote(&missing_bin, "broken").unwrap_err().to_string();
+        assert!(e.contains("was not found"), "{e}");
+
+        let dir = crate::testutil::tmp();
+        let script = dir.join("fake-adapter");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let mut ok = Config::default();
+        ok.remote
+            .insert("workers".into(), Remote { adapter: script.to_string_lossy().into_owned(), ..Default::default() });
+        assert_eq!(resolve_worker_remote(&ok, "workers").unwrap().0, "workers");
     }
 }

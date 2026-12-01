@@ -444,3 +444,55 @@ fn terminating_the_launcher_stops_the_worker_writes_a_result_and_exits() {
         && !std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default().contains(") Z");
     assert!(!alive, "the worker process ended");
 }
+
+/// A `[task] launcher` pointing at a missing or ssh-only remote warns at startup, before any subagent runs.
+#[test]
+fn a_bad_task_launcher_warns_at_startup() {
+    let _mu_bin = need_mu!();
+    let (home, cwd, _seen) = fixture();
+    let remote_cfg = home.join("mu-remote.toml");
+    std::fs::write(&remote_cfg, "[remote.devbox]\nadapter = \"ssh\"\nhost = \"devbox\"\ntrusted = true\n").unwrap();
+
+    // 1. Unknown remote `workers` when only `devbox` (ssh) is configured.
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[task]\nlaunch = [\"scout\"]\nlauncher = [{MU_REMOTE:?}, \"launch\", \"workers\"]\n"),
+    )
+    .unwrap();
+    let o = mu(&home, &cwd)
+        .args(["-p", "hi", "--model", MODEL, "--permissions", "yolo"])
+        .env("MU_REMOTE_CONFIG", &remote_cfg)
+        .env("MU_REMOTE_HOME", home.join("launcher-state"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("warning: [task] launcher:")
+            && err.contains("unknown remote `workers`")
+            && err.contains("devbox (ssh)")
+            && err.contains("ssh cannot run workers"),
+        "expected startup warning on stderr, got: {err}"
+    );
+
+    // 2. Pointing the launcher at the ssh remote `devbox` directly also warns at startup.
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[task]\nlaunch = [\"scout\"]\nlauncher = [{MU_REMOTE:?}, \"launch\", \"devbox\"]\n"),
+    )
+    .unwrap();
+    let o = mu(&home, &cwd)
+        .args(["-p", "hi", "--model", MODEL, "--permissions", "yolo"])
+        .env("MU_REMOTE_CONFIG", &remote_cfg)
+        .env("MU_REMOTE_HOME", home.join("launcher-state"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("warning: [task] launcher:")
+            && err.contains("remote `devbox` uses the ssh adapter, which cannot run workers")
+            && err.contains("pod or local"),
+        "expected startup warning on stderr, got: {err}"
+    );
+}

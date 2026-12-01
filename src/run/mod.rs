@@ -175,7 +175,6 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
             }
         });
     }
-    drop(notice_tx);
 
     let mut agent_def = named_agent(cli, &ctx)?;
     let task = if cli.headless {
@@ -271,6 +270,12 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
         apply_task(&mut run, p, &cfgs);
     }
     run.task_launch = task_launch(task.as_ref(), &cfgs);
+    if let Some(launch) = &run.task_launch
+        && let Some(w) = check_task_launch(launch, &cwd)
+    {
+        let _ = notice_tx.send(format!("warning: {w}"));
+    }
+    drop(notice_tx);
     if let Some(d) = &agent_def {
         apply_agent(&mut run, d);
     }
@@ -486,6 +491,92 @@ pub(crate) fn task_launch(
     Some(mu_tools::tools::subagent::WorkerLaunch { launcher: t.launcher.clone(), kinds: t.launch.clone() })
 }
 
+fn program_exists(prog: &str) -> bool {
+    if prog.is_empty() {
+        return false;
+    }
+    if prog.contains('/') || prog.contains(std::path::MAIN_SEPARATOR) {
+        return std::path::Path::new(prog).is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(prog).is_file()))
+}
+
+fn find_git_root(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    cwd.ancestors().find(|d| d.join(".git").exists()).map(std::path::Path::to_path_buf)
+}
+
+/// Checks at startup that `[task] launcher` is usable, returning a warning message if not.
+///
+/// For any launcher, verifies that `launcher[0]` exists. When the launcher is `mu-remote launch ...`,
+/// also runs it with `--check` (a local config/adapter/trust check with no network calls) so a
+/// missing remote, an ssh-only remote, an uninstalled adapter or a trust refusal is reported at
+/// startup rather than burning a turn on a failed subagent.
+pub(crate) fn check_task_launch(
+    launch: &mu_tools::tools::subagent::WorkerLaunch,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    let prog = launch.launcher.first()?;
+    if !program_exists(prog) {
+        return Some(format!(
+            "[task] launcher `{prog}` was not found; subagents for {} will fail until it is installed or `[task] launcher` is removed",
+            launch.kinds.join(", ")
+        ));
+    }
+    let is_mu_remote_launch = std::path::Path::new(prog).file_name().is_some_and(|n| n == "mu-remote")
+        && launch.launcher.get(1).is_some_and(|s| s == "launch");
+    if !is_mu_remote_launch {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(&launch.launcher[1..])
+        .arg("--check")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .env(mu_base::contracts::LAUNCHER_ENV, mu_base::contracts::LAUNCHER.to_string())
+        .env("MU_TASK_AGENT_DIR", paths::omp_agent_dir());
+    if let Some(root) = find_git_root(cwd) {
+        cmd.env("MU_TASK_ROOT", root);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return Some(format!("[task] launcher `{prog}` could not be started"));
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(format!("[task] launcher `{}` timed out during startup check", launch.launcher.join(" ")));
+            }
+        }
+    };
+    if status.success() {
+        return None;
+    }
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
+    }
+    // Older `mu-remote` builds without `--check` exit 2 with clap's unknown-argument error.
+    if status.code() == Some(2) && stderr.contains("unexpected argument '--check'") {
+        return None;
+    }
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let detail = lines
+        .iter()
+        .rev()
+        .find_map(|l| l.strip_prefix("mu-remote: "))
+        .or_else(|| lines.first().copied())
+        .unwrap_or("startup check failed");
+    Some(format!("[task] launcher: {detail}"))
+}
+
 fn require_output_schema(run: &mut agent::RunConfig, s: &Value) -> Result<()> {
     if let Err(e) = schema::check_schema(s) {
         bail!("bad subagent input: {e}");
@@ -682,5 +773,55 @@ mod tests {
         let (_, def) = task_line(&ctx, "{\"task\":\"t\"}\n").unwrap();
         assert!(def.is_none(), "no agent in the payload means the default worker");
         assert!(task_line(&ctx, "{\"task\":\"t\",\"agent\":\"nope\"}\n").is_err());
+    }
+
+    #[test]
+    fn check_task_launch_warns_on_missing_binary_and_mu_remote_check_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mu-check-launch-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = mu_tools::tools::subagent::WorkerLaunch {
+            launcher: vec!["/nonexistent/mu-launcher".into()],
+            kinds: vec!["scout".into()],
+        };
+        let w = check_task_launch(&missing, &dir).expect("missing binary warns");
+        assert!(w.contains("/nonexistent/mu-launcher") && w.contains("scout"), "{w}");
+
+        // A non-mu-remote launcher is not executed during startup validation.
+        let other = dir.join("custom-launcher");
+        std::fs::write(&other, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let custom = mu_tools::tools::subagent::WorkerLaunch {
+            launcher: vec![other.to_string_lossy().into_owned(), "launch".into(), "x".into()],
+            kinds: vec!["task".into()],
+        };
+        assert!(check_task_launch(&custom, &dir).is_none());
+
+        // A fake `mu-remote` failing `--check` produces a clean warning.
+        let fake = dir.join("mu-remote");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'mu-remote: unknown remote `workers` (configured: devbox (ssh); ssh cannot run workers)' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad = mu_tools::tools::subagent::WorkerLaunch {
+            launcher: vec![fake.to_string_lossy().into_owned(), "launch".into(), "workers".into()],
+            kinds: vec!["scout".into()],
+        };
+        let w = check_task_launch(&bad, &dir).expect("failing mu-remote --check warns");
+        assert_eq!(w, "[task] launcher: unknown remote `workers` (configured: devbox (ssh); ssh cannot run workers)");
+
+        // An older `mu-remote` without `--check` exits 2 with clap's message and is ignored.
+        std::fs::write(&fake, "#!/bin/sh\necho \"error: unexpected argument '--check' found\" >&2\nexit 2\n").unwrap();
+        assert!(check_task_launch(&bad, &dir).is_none());
+
+        // A passing `--check` produces no warning.
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(check_task_launch(&bad, &dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

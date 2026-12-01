@@ -125,7 +125,11 @@ fn start_agent(a: &StartAgent) -> Result<String> {
 pub fn start(s: &Start) -> Result<String> {
     match s {
         Start::Agent(a) => start_agent(a),
-        Start::Worker { .. } => bail!("the ssh adapter cannot run workers; use another adapter for `[task] remote`"),
+        Start::Worker { .. } => {
+            bail!(
+                "the ssh adapter cannot run workers; use a pod or local remote, or drop `[task] launcher` to run subagents locally"
+            )
+        }
     }
 }
 
