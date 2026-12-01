@@ -71,7 +71,7 @@ impl Job {
     }
 
     fn running(&self) -> bool {
-        self.state == SubagentState::Running
+        self.state.is_active()
     }
 
     /// The result's arguments for the host, when the job left one.
@@ -226,6 +226,7 @@ pub fn view(c: &ViewCtx, wide: bool, jobs: &[Job], st: &State) -> AnyElement {
 /// The state icon: a running job spins in accent, a finished one is ok, a failed one err.
 fn job_icon(t: &Theme, s: &SubagentState) -> (Icon, Hsla) {
     match s {
+        SubagentState::Queued => (Icon::Loader, t.tertiary),
         SubagentState::Running => (Icon::Loader, t.accent),
         SubagentState::Done => (Icon::CircleCheck, t.ok),
         SubagentState::Failed => (Icon::CircleX, t.err),

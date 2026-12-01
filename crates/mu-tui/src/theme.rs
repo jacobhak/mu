@@ -361,10 +361,10 @@ mod tests {
 
     #[test]
     fn an_unknown_palette_falls_back_without_probing_the_terminal() {
-        let started = std::time::Instant::now();
+        let before = probe::QUERIES.with(|q| q.get());
         let err = load_palette("no-such-palette").err().expect("unknown palette is an error");
         assert!(err.contains("unknown palette"));
-        assert!(started.elapsed() < Duration::from_millis(500), "no terminal probe for a name lookup");
+        assert_eq!(probe::QUERIES.with(|q| q.get()), before, "no terminal probe for a name lookup");
         assert!(!bundled_default().is_empty());
     }
 }

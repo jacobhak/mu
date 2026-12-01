@@ -337,6 +337,13 @@ impl Setup {
                 ModelKind::Gateway { native: None, context_length } => {
                     context_length.map_or(String::new(), |c| format!("{}k ctx", c / 1000))
                 }
+                ModelKind::Runtime { runtime, detail } => {
+                    if detail.is_empty() {
+                        runtime.clone()
+                    } else {
+                        format!("{runtime} · {detail}")
+                    }
+                }
                 ModelKind::Listed => "models.toml".into(),
             };
             shown.push(row(&m.id, &detail, current.as_deref() == Some(m.id.as_str())));

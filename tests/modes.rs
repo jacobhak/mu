@@ -60,9 +60,10 @@ fn mu(home: &Path, cwd: &Path) -> Command {
 }
 
 fn run_with_stdin(c: &mut Command, stdin: &str) -> Output {
-    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
-    child.wait_with_output().unwrap()
+    let dir = mu_testutil::tmp();
+    let path = dir.join("stdin");
+    std::fs::write(&path, stdin).unwrap();
+    c.stdin(Stdio::from(std::fs::File::open(path).unwrap())).output().unwrap()
 }
 
 fn stdout(o: &Output) -> String {
@@ -547,6 +548,22 @@ fn max_cost_counts_what_a_relayed_worker_spent() {
     assert!(stderr(&o).contains("cost cap $1.00 exceeded"), "stderr: {}", stderr(&o));
     let o = run(false);
     assert!(o.status.success(), "stdout: {} stderr: {}", stdout(&o), stderr(&o));
+}
+
+#[test]
+fn a_local_relay_authorizes_the_task_role_model() {
+    let (home, cwd, seen) = relay_fixture("role model result");
+    std::fs::write(
+        home.join("models.toml"),
+        format!("[sets.main]\ndefault = \"{MODEL}\"\ntask = \"anthropic/claude-haiku-5-5\"\n"),
+    )
+    .unwrap();
+    let o = mu(&home, &cwd).env("MU_TASK_RELAY", "1").args(["-p", "delegate it", "--model", MODEL]).output().unwrap();
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let requests = seen.lock().unwrap();
+    let children = child_requests(&requests);
+    assert!(children.iter().any(|r| r.contains("claude-haiku-5-5")), "child requests: {children:?}");
+    assert!(requests.iter().any(|r| r.contains("\"tool_result\"") && r.contains("role model result")), "{requests:?}");
 }
 
 /// `MU_TASK_RELAY=1` relays for a local child too.

@@ -7,6 +7,8 @@ use std::path::PathBuf;
 pub const STARTUP: &str = "startup";
 /// `/detach`: leave the agent running and end this client. Only an attached client has anyone to leave.
 pub const DETACH: &str = "detach";
+/// `/reconnect`: connect to the agent again now. Only an attached client has a connection.
+pub const RECONNECT: &str = "reconnect";
 
 /// One MCP server of an untrusted project file, with its definition as written.
 #[derive(Clone, Debug, Serialize, Deserialize)]

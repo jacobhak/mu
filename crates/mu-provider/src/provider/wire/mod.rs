@@ -82,6 +82,7 @@ mod wire_contract_tests {
             max_output: 8000,
             api,
             native: true,
+            runtime: mu_base::models::RuntimeKind::Provider,
             wire_id: wire_id.into(),
             thinking: ThinkingSpec { mode, efforts: vec!["low".into(), "high".into()] },
             images: true,

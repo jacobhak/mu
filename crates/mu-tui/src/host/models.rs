@@ -9,12 +9,16 @@ use mu_base::model_config::MAIN_SET;
 use mu_base::roles::{self, RoleView};
 use mu_provider::pi_import;
 use mu_tools::context::Context;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 pub use mu_front::host::models::{
-    DELETE_SET, EDIT_CUSTOM_ROLE, EDIT_ROLE, EditCustomRole, EditRole, IMPORT_MODELS, IMPORT_OFFERS, Imported,
-    MODEL_ROWS, ModelKind, ModelRow, ModelRows, NEW_SET, PLAN_TIERS, REFRESH_SOURCE, REFRESH_SOURCES, RENAME_SET,
-    ROLE_TABLE, Rename, RoleTable, SET_TABLE, SWITCH_SET, SetRow, SetTable, Switched, Tier,
+    ANTIGRAVITY_PROBE, CLAUDE_PROBE, DELETE_SET, EDIT_CUSTOM_ROLE, EDIT_CUSTOM_ROLE_WITH_FAILOVER, EDIT_FAILOVER,
+    EDIT_FAILOVER_THRESHOLD, EDIT_ROLE, EDIT_ROLE_WITH_FAILOVER, EditCustomRole, EditCustomRoleWithFailover,
+    EditFailover, EditRole, EditRoleWithFailover, IMPORT_MODELS, IMPORT_OFFERS, Imported, MODEL_ROWS, ModelKind,
+    ModelRow, ModelRows, NEW_SET, PLAN_TIERS, REFRESH_SOURCE, REFRESH_SOURCES, RENAME_SET, ROLE_TABLE, Rename,
+    RoleTable, SET_TABLE, SWITCH_SET, SetRow, SetTable, Switched, Tier,
 };
 
 pub(crate) fn role_views(cfg: &Configs, ctx: &Context) -> Vec<RoleView> {
@@ -28,8 +32,14 @@ pub(super) fn register(r: &mut Registry) {
     r.add(PLAN_TIERS, plan_tiers);
     r.add(REFRESH_SOURCES, refresh_sources);
     r.add(REFRESH_SOURCE, refresh_source);
+    r.add(CLAUDE_PROBE, claude_probe);
+    r.add(ANTIGRAVITY_PROBE, antigravity_probe);
     r.add(EDIT_ROLE, edit_role);
     r.add(EDIT_CUSTOM_ROLE, edit_custom_role);
+    r.add(EDIT_FAILOVER, edit_failover);
+    r.add(EDIT_ROLE_WITH_FAILOVER, edit_role_with_failover);
+    r.add(EDIT_CUSTOM_ROLE_WITH_FAILOVER, edit_custom_role_with_failover);
+    r.add(EDIT_FAILOVER_THRESHOLD, edit_failover_threshold);
     r.add(SET_TABLE, set_table);
     r.add(SWITCH_SET, switch_set);
     r.add(NEW_SET, new_set);
@@ -37,6 +47,62 @@ pub(super) fn register(r: &mut Registry) {
     r.add(RENAME_SET, rename_set);
     r.add(IMPORT_MODELS, import_models);
     r.add(IMPORT_OFFERS, import_offers);
+}
+
+type ClaudeCacheKey = (Option<String>, Option<PathBuf>);
+type ClaudeCache = OnceLock<Mutex<Option<(ClaudeCacheKey, Vec<mu_claude::ModelInfo>)>>>;
+
+static CLAUDE_MODELS_CACHE: ClaudeCache = OnceLock::new();
+
+fn claude_cache_key(cfg: &Configs) -> ClaudeCacheKey {
+    (cfg.mu.claude.command.clone(), cfg.mu.claude.config_dir.clone())
+}
+
+fn cached_claude_models(cfg: &Configs) -> Vec<mu_claude::ModelInfo> {
+    if !cfg.mu.claude.enabled {
+        return Vec::new();
+    }
+    let key = claude_cache_key(cfg);
+    CLAUDE_MODELS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+        .unwrap_or_default()
+}
+
+fn store_claude_models(key: ClaudeCacheKey, models: Vec<mu_claude::ModelInfo>) {
+    if let Ok(mut g) = CLAUDE_MODELS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some((key, models));
+    }
+}
+
+type AntigravityCacheKey = (Option<String>, Option<PathBuf>, Option<String>);
+type AntigravityCache = OnceLock<Mutex<Option<(AntigravityCacheKey, Vec<mu_antigravity::ModelInfo>)>>>;
+
+static ANTIGRAVITY_MODELS_CACHE: AntigravityCache = OnceLock::new();
+
+fn antigravity_cache_key(cfg: &Configs) -> AntigravityCacheKey {
+    (cfg.mu.antigravity.command.clone(), cfg.mu.antigravity.gemini_dir.clone(), cfg.mu.antigravity.app_data_dir.clone())
+}
+
+fn cached_antigravity_models(cfg: &Configs) -> Vec<mu_antigravity::ModelInfo> {
+    if !cfg.mu.antigravity.enabled {
+        return Vec::new();
+    }
+    let key = antigravity_cache_key(cfg);
+    ANTIGRAVITY_MODELS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+        .unwrap_or_default()
+}
+
+fn store_antigravity_models(key: AntigravityCacheKey, models: Vec<mu_antigravity::ModelInfo>) {
+    if let Ok(mut g) = ANTIGRAVITY_MODELS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some((key, models));
+    }
 }
 
 /// `()`: the roles and every model the pickers list, from what is cached now (never the network).
@@ -52,6 +118,21 @@ fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         for m in direct {
             if !listed(&rows, &m.id) {
                 rows.push(ModelRow { id: m.id, kind: ModelKind::Direct { provider: m.provider, key: m.key } });
+            }
+        }
+        for m in cached_claude_models(&providers.cfg) {
+            let id = format!("{}/{}", mu_base::models::CLAUDE_CODE_PROVIDER, m.value);
+            if !listed(&rows, &id) {
+                rows.push(ModelRow {
+                    id,
+                    kind: ModelKind::Runtime { runtime: "Claude Code".into(), detail: m.display_name },
+                });
+            }
+        }
+        for m in cached_antigravity_models(&providers.cfg) {
+            let id = format!("{}/{}", mu_base::models::ANTIGRAVITY_PROVIDER, m.id);
+            if !listed(&rows, &id) {
+                rows.push(ModelRow { id, kind: ModelKind::Runtime { runtime: "Antigravity".into(), detail: m.name } });
             }
         }
         for g in providers.cached_models() {
@@ -73,11 +154,10 @@ fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 fn role_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
         let cfg = &l.providers.cfg;
-        Ok(RoleTable {
-            set: cfg.active_set().unwrap_or_else(|| MAIN_SET.into()),
-            path: models_path(),
-            roles: role_views(cfg, &l.ctx()),
-        })
+        let set = cfg.active_set().unwrap_or_else(|| MAIN_SET.into());
+        let roles = role_views(cfg, &l.ctx());
+        let failover = roles.iter().map(|r| (r.name.clone(), cfg.failover_chain(&set, &r.name))).collect();
+        Ok(RoleTable { set, path: models_path(), roles, failover, wait_threshold: cfg.failover_wait_threshold_text() })
     })
 }
 
@@ -106,6 +186,12 @@ fn plan_tiers(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 fn refresh_sources(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
         let mut out = vec!["gateway".to_string()];
+        if l.providers.cfg.mu.claude.enabled {
+            out.push(mu_base::models::CLAUDE_CODE_PROVIDER.to_string());
+        }
+        if l.providers.cfg.mu.antigravity.enabled {
+            out.push(mu_base::models::ANTIGRAVITY_PROVIDER.to_string());
+        }
         if let Ok(custom) = l.providers.custom_registry().snapshot() {
             out.extend(custom.into_iter().filter(|(_, c)| c.discover).map(|(id, _)| format!("custom:{id}")));
         }
@@ -119,6 +205,45 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |source: String| {
         let providers = l.providers.clone();
         async move {
+            if source == mu_base::models::CLAUDE_CODE_PROVIDER {
+                let cfg = &providers.cfg;
+                if !cfg.mu.claude.enabled {
+                    return Ok(None);
+                }
+                let key = claude_cache_key(cfg);
+                let base_dir = mu_common::paths::Home::from_env().profile_home();
+                let res = mu_claude::probe_readiness(
+                    cfg.mu.claude.command.as_deref(),
+                    &base_dir,
+                    cfg.mu.claude.config_dir.as_deref(),
+                    true,
+                )
+                .await;
+                if let mu_claude::Readiness::Ready { models, .. } = res {
+                    store_claude_models(key, models);
+                }
+                return Ok(None);
+            }
+            if source == mu_base::models::ANTIGRAVITY_PROVIDER {
+                let cfg = &providers.cfg;
+                if !cfg.mu.antigravity.enabled {
+                    return Ok(None);
+                }
+                let key = antigravity_cache_key(cfg);
+                let base_dir = mu_common::paths::Home::from_env().profile_home();
+                let res = mu_antigravity::probe_readiness(
+                    cfg.mu.antigravity.command.as_deref(),
+                    &base_dir,
+                    cfg.mu.antigravity.gemini_dir.as_deref(),
+                    cfg.mu.antigravity.app_data_dir.as_deref(),
+                    true,
+                )
+                .await;
+                if let mu_antigravity::Readiness::Ready { models, .. } = res {
+                    store_antigravity_models(key, models);
+                }
+                return Ok(None);
+            }
             let Some(id) = source.strip_prefix("custom:") else {
                 return Ok(providers
                     .gateway_models()
@@ -137,12 +262,89 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     })
 }
 
+/// `()`: probe Claude Code CLI readiness on the agent host (and refresh cached models when ready).
+fn claude_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    pending(args, |(): ()| {
+        let cfg = l.providers.cfg.clone();
+        async move {
+            if !cfg.mu.claude.enabled {
+                return Ok(mu_claude::Readiness::Error {
+                    path: None,
+                    message: "Claude Code runtime is disabled (`[claude] enabled = false` in config.toml)".into(),
+                });
+            }
+            let key = claude_cache_key(&cfg);
+            let base_dir = mu_common::paths::Home::from_env().profile_home();
+            let res = mu_claude::probe_readiness(
+                cfg.mu.claude.command.as_deref(),
+                &base_dir,
+                cfg.mu.claude.config_dir.as_deref(),
+                true,
+            )
+            .await;
+            if let mu_claude::Readiness::Ready { models, .. } = &res {
+                store_claude_models(key, models.clone());
+            }
+            Ok(res)
+        }
+    })
+}
+
+/// `()`: probe Antigravity ACP readiness on the agent host (and refresh cached models when ready).
+fn antigravity_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    pending(args, |(): ()| {
+        let cfg = l.providers.cfg.clone();
+        async move {
+            if !cfg.mu.antigravity.enabled {
+                return Ok(mu_antigravity::Readiness::Error {
+                    path: None,
+                    message: "Antigravity runtime is disabled (`[antigravity] enabled = false` in config.toml)".into(),
+                });
+            }
+            let key = antigravity_cache_key(&cfg);
+            let base_dir = mu_common::paths::Home::from_env().profile_home();
+            let res = mu_antigravity::probe_readiness(
+                cfg.mu.antigravity.command.as_deref(),
+                &base_dir,
+                cfg.mu.antigravity.gemini_dir.as_deref(),
+                cfg.mu.antigravity.app_data_dir.as_deref(),
+                true,
+            )
+            .await;
+            if let mu_antigravity::Readiness::Ready { models, .. } = &res {
+                store_antigravity_models(key, models.clone());
+            }
+            Ok(res)
+        }
+    })
+}
+
+fn edit_failover(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |a: EditFailover| l.providers.cfg.edit_failover(&a.set, &a.role, &a.chain, &a.threshold))
+}
+
 fn edit_role(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: EditRole| l.providers.cfg.edit_role(&a.set, &a.role, a.model.as_deref()))
 }
 
 fn edit_custom_role(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: EditCustomRole| l.providers.cfg.edit_custom_role(&a.set, &a.role, a.model.as_deref(), &a.meta))
+}
+
+fn edit_role_with_failover(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |a: EditRoleWithFailover| {
+        l.providers.cfg.edit_role_with_failover(&a.set, &a.role, a.model.as_deref(), &a.chain)
+    })
+}
+
+fn edit_custom_role_with_failover(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |a: EditCustomRoleWithFailover| {
+        l.providers.cfg.edit_custom_role_with_failover(&a.set, &a.role, a.model.as_deref(), &a.meta, &a.chain)
+    })
+}
+
+fn edit_failover_threshold(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |threshold: String| l.providers.cfg.edit_failover_threshold(&threshold))
 }
 
 fn set_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {

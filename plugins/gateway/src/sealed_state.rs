@@ -16,6 +16,12 @@
 //! fresh login), so the sealed copy can hold a stale token. Otherwise (no encryption, or locked) nothing
 //! happens and omp uses its own files.
 //!
+//! omp can encrypt the credential rows of `agent.db` itself, under a master key in the host's OS credential vault
+//! (`auth.encrypt`; by default a store first created where a vault answers is encrypted). The sealed copy is those
+//! bytes as they are, so on a host whose vault lacks that key omp cannot read the restored credentials; only
+//! `omp auth key` moves the key, and mu never runs it. `note_vault_sealed` tells mu once per mirror when the copy
+//! holds such rows; it does not change them.
+//!
 //! `materialize`, `flush` and `envs` block on mu's replies: call them from a blocking thread, never from the
 //! async runtime that serves the replies.
 
@@ -26,6 +32,7 @@ use sha2_10::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,7 +51,14 @@ pub trait Secrets: Send + Sync {
     fn info(&self) -> io::Result<Info>;
     fn get(&self, name: &str) -> io::Result<Option<Vec<u8>>>;
     fn put(&self, name: &str, bytes: &[u8]) -> io::Result<()>;
+    /// A warning for the user (`ui/notify`).
+    fn notice(&self, message: &str);
 }
+
+const VAULT_NOTICE: &str = "omp has encrypted its stored credentials under this host's OS credential vault key \
+     (omp's `auth.encrypt`). mu seals them as they are, so on a host whose vault lacks that key they cannot be read \
+     and need a new login (`omp auth key` moves the key). To leave the encryption to mu, set `auth.encrypt: false` \
+     in omp's agent `config.yml`.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -107,6 +121,8 @@ struct Mirror {
     key: PathBuf,
     lock: PathBuf,
     pid: u32,
+    /// `VAULT_NOTICE` was sent for this mirror.
+    vault_noted: AtomicBool,
     _stop: Option<mpsc::Sender<()>>,
 }
 
@@ -322,6 +338,24 @@ fn snapshot(src: &Path, scratch: &Path) -> io::Result<Vec<u8>> {
     out
 }
 
+/// Whether omp's credential store at `db` holds rows encrypted under the OS-vault master key: omp marks such a
+/// row with a non-NULL `salt`. False when it cannot be read or predates the column.
+fn vault_sealed(db: &Path) -> bool {
+    use rusqlite::{Connection, OpenFlags};
+    let Ok(c) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return false };
+    c.query_row("SELECT 1 FROM auth_credentials WHERE salt IS NOT NULL LIMIT 1", [], |_| Ok(())).is_ok()
+}
+
+/// Sends `VAULT_NOTICE` the first time the mirror's `agent.db` holds vault-encrypted rows.
+fn note_vault_sealed(s: &Mirror) {
+    if !s.vault_noted.load(Ordering::SeqCst)
+        && vault_sealed(&s.root.join("agent/agent.db"))
+        && !s.vault_noted.swap(true, Ordering::SeqCst)
+    {
+        s.mu.notice(VAULT_NOTICE);
+    }
+}
+
 fn read_current(s: &Mirror, c: &Cred) -> io::Result<Option<Vec<u8>>> {
     let path = s.root.join(c.rel);
     if !path.exists() {
@@ -347,6 +381,9 @@ fn flush_locked(s: &Mirror) -> io::Result<bool> {
         s.mu.put(c.name, &bytes)?;
         s.record(c.name, &hash)?;
         wrote = true;
+        if c.kind == Kind::Db {
+            note_vault_sealed(s);
+        }
     }
     Ok(wrote)
 }
@@ -418,7 +455,18 @@ fn attach(mu: Arc<dyn Secrets>, key: &Path, layout: Layout, pid: u32) -> io::Res
         None => top.clone(),
     };
     let config_dir = relative_to_home(&layout.home, &top)?;
-    let s = Mirror { layout, mu, mem, root, config_dir, key: key.to_path_buf(), lock, pid, _stop: None };
+    let s = Mirror {
+        layout,
+        mu,
+        mem,
+        root,
+        config_dir,
+        key: key.to_path_buf(),
+        lock,
+        pid,
+        vault_noted: AtomicBool::new(false),
+        _stop: None,
+    };
     let _guard = s.lock()?;
     let mut joined = s.mem.join("ready").exists();
     if joined && prune_users(&s.mem) && !daemon_alive(key) {
@@ -449,6 +497,7 @@ fn attach(mu: Arc<dyn Secrets>, key: &Path, layout: Layout, pid: u32) -> io::Res
             return Err(e);
         }
     }
+    note_vault_sealed(&s);
     vfs::write_private(&users_dir(&s.mem).join(pid.to_string()), b"")?;
     Ok(s)
 }
@@ -570,6 +619,7 @@ mod tests {
         unlocked: AtomicBool,
         store: Mutex<HashMap<String, Vec<u8>>>,
         puts: AtomicUsize,
+        notices: Mutex<Vec<String>>,
     }
 
     impl Secrets for FakeMu {
@@ -586,6 +636,9 @@ mod tests {
             self.puts.fetch_add(1, Ordering::SeqCst);
             self.store.lock().unwrap().insert(name.to_string(), bytes.to_vec());
             Ok(())
+        }
+        fn notice(&self, message: &str) {
+            self.notices.lock().unwrap().push(message.to_string());
         }
     }
 
@@ -611,6 +664,7 @@ mod tests {
                 unlocked: AtomicBool::new(true),
                 store: Mutex::new(HashMap::new()),
                 puts: AtomicUsize::new(0),
+                notices: Mutex::new(Vec::new()),
             });
             Self { dir, mu, _serial: serial }
         }
@@ -866,6 +920,43 @@ mod tests {
         assert!(!mem.exists());
         assert!(f.sealed("agent.db").is_none());
         assert_eq!(std::fs::read(f.real_agent().join("history.db")).unwrap(), b"h");
+    }
+
+    /// An `agent.db` as omp 19.3 lays it out, with one row sealed under the vault key when `sealed`.
+    fn plant_credentials(path: &Path, sealed: bool) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch("create table auth_credentials(id integer primary key, data text, salt text default null)")
+            .unwrap();
+        c.execute("insert into auth_credentials(data, salt) values (?1, ?2)", (MARKER, sealed.then_some("c2FsdA==")))
+            .unwrap();
+    }
+
+    fn notices(f: &Fixture) -> usize {
+        f.mu.notices.lock().unwrap().len()
+    }
+
+    #[test]
+    fn a_restored_store_with_vault_encrypted_rows_is_reported_once() {
+        let f = Fixture::new("vault-restore");
+        plant_credentials(&f.real_agent().join("agent.db"), true);
+        f.materialize(f.layout(None)).unwrap();
+        assert_eq!(notices(&f), 1);
+        let c = Connection::open(f.mem_agent().join("agent.db")).unwrap();
+        c.execute("insert into auth_credentials(data, salt) values ('more', 'c2FsdA==')", []).unwrap();
+        assert!(flush_checked().unwrap());
+        assert_eq!(notices(&f), 1, "once per mirror");
+    }
+
+    #[test]
+    fn a_plaintext_store_is_not_reported_until_omp_encrypts_a_row() {
+        let f = Fixture::new("vault-flush");
+        plant_credentials(&f.real_agent().join("agent.db"), false);
+        f.materialize(f.layout(None)).unwrap();
+        assert_eq!(notices(&f), 0);
+        let c = Connection::open(f.mem_agent().join("agent.db")).unwrap();
+        c.execute("insert into auth_credentials(data, salt) values ('login', 'c2FsdA==')", []).unwrap();
+        assert!(flush_checked().unwrap());
+        assert_eq!(notices(&f), 1);
     }
 
     #[test]

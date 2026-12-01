@@ -12,6 +12,12 @@ pub fn summary(name: &str, args: &Value) -> String {
         "bash" => first("command"),
         "job_cancel" if args["all"].as_bool() == Some(true) => "all",
         "job_cancel" => first("id"),
+        "job_status" if args["id"].is_null() => "all",
+        "job_status" => first("id"),
+        "job_send" => {
+            let id = first("id");
+            return if args["urgent"].as_bool() == Some(true) { format!("{id} (urgent)") } else { trunc(id, 120) };
+        }
         "wait" => {
             let ids: Vec<&str> = args["ids"].as_array().into_iter().flatten().filter_map(|i| i.as_str()).collect();
             return if ids.is_empty() { "any".into() } else { trunc(&ids.join(", "), 120) };

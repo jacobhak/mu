@@ -132,7 +132,7 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
             settings::open(cx, hosts, launch, apply);
         });
     });
-    let sources = cfg.mu.sessions.sources.clone();
+    let sources = cfg.mu.sessions.effective_sources();
     shell.update(cx, |s, _| s.set_sources(sources));
     let _ = handle.update(cx, |_, window, cx| {
         shell.update(cx, |s, cx| {

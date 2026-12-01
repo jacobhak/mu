@@ -255,12 +255,17 @@ pub fn run() -> i32 {
 
 /// Runs `cmd` and waits up to `limit`; a command still running then is killed. Returns whether it exited in time.
 fn run_with_timeout(cmd: &mut Command, limit: Duration) -> bool {
-    let Ok(mut child) = cmd.spawn() else { return false };
     let deadline = Instant::now() + limit;
+    run_until(cmd, || Instant::now() >= deadline)
+}
+
+/// Runs `cmd` until it exits or `expired` turns true, then kills it. Returns whether it exited first.
+fn run_until(cmd: &mut Command, mut expired: impl FnMut() -> bool) -> bool {
+    let Ok(mut child) = cmd.spawn() else { return false };
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return true,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) if !expired() => thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -608,9 +613,18 @@ mod timeout_tests {
 
     #[test]
     fn a_hung_command_is_killed() {
-        let t = Instant::now();
-        assert!(!run_with_timeout(Command::new("sleep").arg("30"), Duration::from_millis(200)));
-        assert!(t.elapsed() < Duration::from_secs(5));
+        let dir = std::env::temp_dir().join(format!("mu-gw-hung-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("echo $$ > \"$1\"; exec sleep 100000").arg("sh").arg(&pidfile);
+        let pid_of = || fs::read_to_string(&pidfile).ok().and_then(|s| s.trim().parse::<i32>().ok());
+        // The deadline passes once the command has started, so it can never exit by itself.
+        assert!(!run_until(&mut cmd, || pid_of().is_some()));
+        let pid = pid_of().unwrap();
+        // SAFETY: signal 0 only probes; the child was reaped by the kill, so the pid is gone.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the hung command is dead");
+        let _ = fs::remove_dir_all(&dir);
         assert!(run_with_timeout(&mut Command::new("true"), Duration::from_secs(5)));
     }
 }

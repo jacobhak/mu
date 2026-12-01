@@ -8,6 +8,8 @@ mod enter_mode;
 mod glob;
 pub(crate) mod grep;
 mod job_cancel;
+mod job_send;
+mod job_status;
 mod job_wait;
 mod pathnote;
 mod plan;
@@ -221,7 +223,7 @@ impl Tools {
             description.push_str(&list.join("; "));
         }
         let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
-        ToolDef { name: "task".into(), description, schema: task::schema(&names, roles) }
+        ToolDef { name: "task".into(), description, schema: task::schema(&names, roles, async_jobs) }
     }
 
     pub fn yield_def(output: &Value) -> ToolDef {
@@ -231,6 +233,16 @@ impl Tools {
     /// Offered only where background jobs exist (interactive sessions).
     pub fn job_cancel_def() -> ToolDef {
         ToolDef { name: "job_cancel".into(), description: job_cancel::DESCRIPTION.into(), schema: job_cancel::schema() }
+    }
+
+    /// Offered only where background jobs exist (interactive sessions).
+    pub fn job_status_def() -> ToolDef {
+        ToolDef { name: "job_status".into(), description: job_status::DESCRIPTION.into(), schema: job_status::schema() }
+    }
+
+    /// Offered only where background jobs exist (interactive sessions).
+    pub fn job_send_def() -> ToolDef {
+        ToolDef { name: "job_send".into(), description: job_send::DESCRIPTION.into(), schema: job_send::schema() }
     }
 
     /// Offered outside a mode, for the modes the model may ask for (`modes`: name and description).
@@ -485,6 +497,18 @@ pub static BUILTINS: &[Builtin] = &[
         access: Access::Read,
         def: None,
         call: dispatch!("job_cancel", |t, a: job_cancel::Args| t.job_cancel(a)),
+    },
+    Builtin {
+        name: "job_status",
+        access: Access::Read,
+        def: None,
+        call: dispatch!("job_status", |t, a: job_status::Args| t.job_status(a)),
+    },
+    Builtin {
+        name: "job_send",
+        access: Access::Read,
+        def: None,
+        call: dispatch!("job_send", |t, a: job_send::Args| t.job_send(a)),
     },
     Builtin {
         name: "wait",

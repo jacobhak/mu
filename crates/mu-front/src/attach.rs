@@ -10,7 +10,7 @@
 //! another client answers `Busy`: a reconnect then stops retrying and asks whether to take the session
 //! over.
 
-use crate::host::remote::RemoteHost;
+use crate::host::remote::{RemoteHost, Wish};
 use crate::host::{HostInfo, Tunnel, TunnelIn};
 use crate::unlock::{self, Calls, Terminal};
 use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, Command};
@@ -265,6 +265,8 @@ pub enum End {
     /// The UI is done, or the agent ended, or the client left: nothing to reconnect.
     Over,
     Lost,
+    /// The user asked for a new connection: made at once.
+    Redo,
     /// An observer asked to control the session: reconnect as the controller (`take` when it has to take
     /// the session from another), and send `next`, the command that asked.
     Take {
@@ -275,7 +277,7 @@ pub enum End {
 
 /// The commands that act on the session, which an observer may only send after taking control.
 fn takes_control(c: &Command) -> bool {
-    matches!(c, Command::Prompt(_) | Command::Steer(_) | Command::FollowUp(_))
+    matches!(c, Command::Prompt(_) | Command::Steer(_) | Command::Interrupt(_) | Command::FollowUp(_))
 }
 
 const OBSERVING: &str = "another connection controls this session";
@@ -370,6 +372,16 @@ pub async fn session(conn: &mut Conn, w: &mut Wires) -> End {
                     return End::Lost;
                 }
             }
+            wish = w.host.wished() => match wish {
+                Wish::Reconnect => {
+                    let _ = w.events.send(AgentEvent::Notice("dropping the connection; reconnecting now…".into()));
+                    return End::Redo;
+                }
+                Wish::Detach => {
+                    let _ = w.events.send(AgentEvent::Exit);
+                    return End::Over;
+                }
+            },
             _ = conn.child.wait() => {
                 // What the command wrote before it ended is still queued: read it first, as the loop would. An
                 // agent that said it exited (or let go) ended for good, whichever of the two this loop saw first.
@@ -635,76 +647,112 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
     let mut next = Some(first);
     let mut pause = FIRST_PAUSE;
     let mut take = false;
+    // The next attempt is made without the pause before it.
+    let mut now = false;
     // The command an observer typed, sent once it controls the session.
     let mut pending: Option<Command> = None;
     loop {
         let mut conn = match next.take() {
             Some(c) => c,
-            None => loop {
-                if !pause.is_zero() {
-                    let _ = w.events.send(AgentEvent::Notice(format!(
-                        "connection lost; reconnecting in {}s (Ctrl-C quits)",
-                        pause.as_secs()
-                    )));
-                }
-                let sleep = tokio::time::sleep(pause);
-                tokio::pin!(sleep);
+            None => {
+                let mut failure: Option<String> = None;
+                let mut attempts = 0u32;
                 loop {
-                    tokio::select! {
-                        () = &mut sleep => break,
-                        c = w.commands.recv() => match c {
-                            None | Some(Command::Exit) => {
+                    if !now {
+                        let how = "/reconnect retries now, Ctrl-C quits";
+                        let text = match &failure {
+                            None => format!("connection lost; reconnecting in {}s · {how}", pause.as_secs()),
+                            Some(e) => format!(
+                                "reconnecting failed (attempt {attempts}): {e}; trying again in {}s · {how}",
+                                pause.as_secs()
+                            ),
+                        };
+                        let _ = w.events.send(AgentEvent::Notice(text));
+                        let sleep = tokio::time::sleep(pause);
+                        tokio::pin!(sleep);
+                        loop {
+                            tokio::select! {
+                                () = &mut sleep => break,
+                                c = w.commands.recv() => match c {
+                                    None | Some(Command::Exit) => {
+                                        let _ = w.events.send(AgentEvent::Exit);
+                                        return;
+                                    }
+                                    Some(Command::Cancel) => {}
+                                    Some(_) => {
+                                        let _ = w.events.send(AgentEvent::Notice("not connected: waiting to reconnect".into()));
+                                    }
+                                },
+                                wish = w.host.wished() => match wish {
+                                    Wish::Detach => {
+                                        let _ = w.events.send(AgentEvent::Exit);
+                                        return;
+                                    }
+                                    Wish::Reconnect => {
+                                        let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
+                                        pause = FIRST_PAUSE;
+                                        break;
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    now = false;
+                    attempts += 1;
+                    let join = Join { reconnect: true, take, role, attend: true, host_only: false, history };
+                    let result =
+                        match connect_unless_quit(&link, &notices, &who, join, &mut w.commands, &w.events, &w.host)
+                            .await
+                        {
+                            Attempt::Done(r) => *r,
+                            Attempt::Quit => {
                                 let _ = w.events.send(AgentEvent::Exit);
                                 return;
                             }
-                            Some(_) => {
-                                let _ = w.events.send(AgentEvent::Notice("not connected: waiting to reconnect".into()));
+                            Attempt::Again => {
+                                let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
+                                pause = FIRST_PAUSE;
+                                now = true;
+                                continue;
                             }
-                        },
+                        };
+                    match result {
+                        Ok((mut c, _)) => {
+                            match &w.secrets {
+                                Some(secrets) => {
+                                    let mut term = UiTerminal {
+                                        notices: notices.clone(),
+                                        events: w.events.clone(),
+                                        secrets: secrets.clone(),
+                                    };
+                                    settle_state(&mut c, &link, &mut term).await;
+                                }
+                                None => settle_state(&mut c, &link, &mut NoticeTerminal(notices.clone())).await,
+                            }
+                            pause = FIRST_PAUSE;
+                            take = false;
+                            break c;
+                        }
+                        Err(Refused::Busy { host, since }) => {
+                            if !ask_take_over(&w.events, &mut w.commands, &host, since).await {
+                                let _ = w.events.send(AgentEvent::Exit);
+                                return;
+                            }
+                            take = true;
+                            now = true;
+                        }
+                        Err(Refused::Failed(e)) => {
+                            failure = Some(e);
+                            pause = (pause * 2).min(LONGEST_PAUSE);
+                        }
                     }
                 }
-                match connect(
-                    &link,
-                    &notices,
-                    &who,
-                    Join { reconnect: true, take, role, attend: true, host_only: false, history },
-                )
-                .await
-                {
-                    Ok((mut c, _)) => {
-                        match &w.secrets {
-                            Some(secrets) => {
-                                let mut term = UiTerminal {
-                                    notices: notices.clone(),
-                                    events: w.events.clone(),
-                                    secrets: secrets.clone(),
-                                };
-                                settle_state(&mut c, &link, &mut term).await;
-                            }
-                            None => settle_state(&mut c, &link, &mut NoticeTerminal(notices.clone())).await,
-                        }
-                        pause = FIRST_PAUSE;
-                        take = false;
-                        break c;
-                    }
-                    Err(Refused::Busy { host, since }) => {
-                        if !ask_take_over(&w.events, &mut w.commands, &host, since).await {
-                            let _ = w.events.send(AgentEvent::Exit);
-                            return;
-                        }
-                        take = true;
-                        pause = Duration::ZERO;
-                    }
-                    Err(Refused::Failed(e)) => {
-                        let _ = notices.send(e);
-                        pause = (pause * 2).min(LONGEST_PAUSE);
-                    }
-                }
-            },
+            }
         };
         if let Some(c) = pending.take() {
             let _ = conn.out.send(ClientLine::Command(w.adapter.command(c)));
         }
+        w.host.forget_wish();
         w.host.connect(conn.out.clone());
         let end = session(&mut conn, &mut w).await;
         w.host.disconnect();
@@ -716,12 +764,55 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                 return;
             }
             End::Lost => {}
+            End::Redo => {
+                pause = FIRST_PAUSE;
+                now = true;
+            }
             End::Take { take: taking, next } => {
                 role = Role::Control;
                 take = taking;
-                pause = Duration::ZERO;
+                now = true;
                 pending = next;
             }
+        }
+    }
+}
+
+enum Attempt {
+    Done(Box<Result<(Conn, HostInfo), Refused>>),
+    /// The UI asked to exit or to detach meanwhile.
+    Quit,
+    /// The user asked to start over: `/reconnect`.
+    Again,
+}
+
+/// `connect`, given up when the UI asks to exit or to reconnect meanwhile: the attempt's command is
+/// killed with it, so neither Ctrl-C nor `/reconnect` waits out a link that never answers.
+async fn connect_unless_quit(
+    link: &Link,
+    notices: &UnboundedSender<String>,
+    who: &Who,
+    join: Join,
+    commands: &mut UnboundedReceiver<Command>,
+    events: &UnboundedSender<AgentEvent>,
+    host: &RemoteHost,
+) -> Attempt {
+    let attempt = connect(link, notices, who, join);
+    tokio::pin!(attempt);
+    loop {
+        tokio::select! {
+            r = &mut attempt => return Attempt::Done(Box::new(r)),
+            c = commands.recv() => match c {
+                None | Some(Command::Exit) => return Attempt::Quit,
+                Some(Command::Cancel) => {}
+                Some(_) => {
+                    let _ = events.send(AgentEvent::Notice("not connected: waiting to reconnect".into()));
+                }
+            },
+            wish = host.wished() => return match wish {
+                Wish::Reconnect => Attempt::Again,
+                Wish::Detach => Attempt::Quit,
+            },
         }
     }
 }
@@ -1230,16 +1321,24 @@ mod tests {
         local(async {
             let (conn, w, mut rig) = rig();
             drop(rig.lines);
-            let (notices, mut kept) = unbounded_channel();
+            let (notices, _kept) = unbounded_channel();
             let command = "read _l; echo boom >&2; exit 3";
             let driven = tokio::task::spawn_local(drive(Link::new(command.into(), None), who(), conn, w, notices));
 
             assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
-            assert_eq!(notice(&mut rig.events).await, "connection lost; reconnecting in 1s (Ctrl-C quits)");
+            assert_eq!(
+                notice(&mut rig.events).await,
+                "connection lost; reconnecting in 1s · /reconnect retries now, Ctrl-C quits"
+            );
             rig.commands.send(Command::Retry).unwrap();
             assert_eq!(notice(&mut rig.events).await, "not connected: waiting to reconnect");
-            assert_eq!(within(kept.recv()).await, "boom", "the failed attempt's reason is a notice");
-            assert_eq!(notice(&mut rig.events).await, "connection lost; reconnecting in 2s (Ctrl-C quits)");
+            let second = notice(&mut rig.events).await;
+            assert!(
+                second.contains("reconnecting failed (attempt 1):")
+                    && second.contains("boom")
+                    && second.ends_with("; trying again in 2s · /reconnect retries now, Ctrl-C quits"),
+                "{second}"
+            );
 
             rig.commands.send(Command::Exit).unwrap();
             assert!(matches!(within(rig.events.recv()).await, AgentEvent::Exit));

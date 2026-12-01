@@ -383,6 +383,7 @@ impl CustomProvider {
             max_output,
             api: Api::OpenAiCompletions,
             native: true,
+            runtime: mu_base::models::RuntimeKind::Provider,
             wire_id: model.to_string(),
             thinking: ThinkingSpec { mode, efforts },
             images: m.is_some_and(|m| m.images),

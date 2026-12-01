@@ -46,6 +46,16 @@ pub trait Relay {
         ev: &'a mut dyn FnMut(StreamEvent),
     ) -> LocalFuture<'a, Result<Message, ProviderError>>;
 
+    fn stream_with_rate_limit<'a>(
+        &'a self,
+        req: &'a Request<'a>,
+        cancel: &'a CancellationToken,
+        ev: &'a mut dyn FnMut(StreamEvent),
+        _threshold: Duration,
+    ) -> LocalFuture<'a, Result<Message, ProviderError>> {
+        self.stream(req, cancel, ev)
+    }
+
     /// `target` is a model id or a role, as `Providers::complete` takes it.
     fn complete<'a>(
         &'a self,
@@ -70,6 +80,7 @@ pub trait Relay {
 #[serde(rename_all = "camelCase")]
 pub enum ErrorKind {
     Retryable,
+    RateLimit,
     Overflow,
     Fatal,
     Aborted,
@@ -118,6 +129,11 @@ impl From<&ProviderError> for RelayError {
                 msg: msg.clone(),
                 retry_after_ms: retry_after.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             },
+            ProviderError::RateLimit { msg, retry_after } => Self {
+                kind: ErrorKind::RateLimit,
+                msg: msg.clone(),
+                retry_after_ms: retry_after.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            },
             ProviderError::Overflow(m) => Self::new(ErrorKind::Overflow, m.clone()),
             ProviderError::Fatal(m) => Self::new(ErrorKind::Fatal, m.clone()),
             ProviderError::Aborted => Self::new(ErrorKind::Aborted, "aborted"),
@@ -131,6 +147,9 @@ impl From<RelayError> for ProviderError {
         match e.kind {
             ErrorKind::Retryable => {
                 ProviderError::Retryable { msg: e.msg, retry_after: e.retry_after_ms.map(Duration::from_millis) }
+            }
+            ErrorKind::RateLimit => {
+                ProviderError::RateLimit { msg: e.msg, retry_after: e.retry_after_ms.map(Duration::from_millis) }
             }
             ErrorKind::Overflow => ProviderError::Overflow(e.msg),
             ErrorKind::Aborted => ProviderError::Aborted,
@@ -221,6 +240,8 @@ pub struct StreamCall {
     pub messages: Vec<Message>,
     pub max_tokens: Option<u32>,
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_threshold_ms: Option<u64>,
 }
 
 impl StreamCall {
@@ -233,6 +254,7 @@ impl StreamCall {
             messages: req.messages.to_vec(),
             max_tokens: req.max_tokens,
             session_id: req.session_id.map(Into::into),
+            rate_limit_threshold_ms: None,
         }
     }
 
@@ -426,6 +448,8 @@ mod tests {
     fn every_error_kind_round_trips() {
         let errors = [
             ProviderError::Retryable { msg: "slow".into(), retry_after: Some(Duration::from_millis(2500)) },
+            ProviderError::RateLimit { msg: "limited".into(), retry_after: Some(Duration::from_millis(3000)) },
+            ProviderError::RateLimit { msg: "limited without wait".into(), retry_after: None },
             ProviderError::Retryable { msg: "slow".into(), retry_after: None },
             ProviderError::Overflow("too long".into()),
             ProviderError::Fatal("no".into()),

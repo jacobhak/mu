@@ -1224,7 +1224,7 @@ fn group(cx: &Cx<'_>, g: &Group<'_>, here: &Here) -> AnyElement {
         if let JobBlock::Row { state, cost, .. } = j {
             match (state, cost) {
                 (_, CostState::Pending) => reading += 1,
-                (SubagentState::Running, _) => running += 1,
+                (SubagentState::Queued | SubagentState::Running, _) => running += 1,
                 (SubagentState::Done, _) => done += 1,
                 (SubagentState::Failed, _) => failed += 1,
             }
@@ -1268,6 +1268,7 @@ fn sub_row(cx: &Cx<'_>, j: &JobBlock) -> Div {
     let JobBlock::Row { name, state, secs, model, cost, last, result_line, .. } = j else { return div() };
     let (i, fg) = match (state, cost) {
         (_, CostState::Pending) => (Icon::Loader, t.tertiary),
+        (SubagentState::Queued, _) => (Icon::Loader, t.tertiary),
         (SubagentState::Running, _) => (Icon::Loader, t.accent),
         (SubagentState::Done, _) => (Icon::CircleCheck, t.ok),
         (SubagentState::Failed, _) => (Icon::CircleX, t.err),

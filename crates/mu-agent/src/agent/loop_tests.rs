@@ -12,6 +12,248 @@ use mu_session::session::inbox::enqueue;
 use mu_testutil::block_on_local as run;
 
 #[test]
+fn candidate_compatibility_checks_images_and_context() {
+    let mut model = ModelSpec::gateway("a/b", 100, 20);
+    let input = UserInput {
+        text: "hi".into(),
+        images: vec![mu_base::message::Image {
+            data: "AA".into(),
+            mime_type: "image/png".into(),
+            bytes: 0,
+            blob: String::new(),
+        }],
+        command: None,
+    };
+    let messages = vec![Message::user_input(&input)];
+    model.images = false;
+    assert!(turn::failover_compatibility(&model, &messages, 0).unwrap_err().contains("images"));
+    model.images = true;
+    assert!(turn::failover_compatibility(&model, &messages, 100).unwrap_err().contains("context"));
+}
+
+#[test]
+fn invalid_fallback_is_skipped_and_thinking_is_committed_on_success() {
+    run(async {
+        let (mut a, mut rx) = agent(vec![
+            Err(ProviderError::RateLimit { msg: "limited".into(), retry_after: None }),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ]);
+        a.model.chain = Some(ModelChain {
+            models: vec![a.model.model.id.clone(), "invalid".into(), "example/fallback:high".into()],
+            index: 0,
+            threshold_ms: 30_000,
+        });
+        a.turn(Some("go".into())).await;
+        assert_eq!(a.model.model.id, "example/fallback");
+        assert_eq!(a.model.thinking, Thinking::High);
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Failover { attempt: 2, total: 2, .. })));
+    });
+}
+
+#[test]
+fn failed_fallback_does_not_commit_its_thinking_level() {
+    run(async {
+        let (mut a, _rx) = agent(vec![
+            Err(ProviderError::RateLimit { msg: "limited".into(), retry_after: None }),
+            Err(ProviderError::Fatal("failed".into())),
+        ]);
+        a.model.chain = Some(ModelChain {
+            models: vec![a.model.model.id.clone(), "example/fallback:high".into()],
+            index: 0,
+            threshold_ms: 30_000,
+        });
+        a.turn(Some("go".into())).await;
+        assert_eq!(a.model.thinking, Thinking::Off);
+        assert_eq!(a.model.live_thinking.get(), Thinking::Off);
+    });
+}
+
+#[test]
+fn cancelled_failover_never_starts_a_candidate() {
+    run(async {
+        let (mut a, _rx) = agent(vec![]);
+        a.model.chain =
+            Some(ModelChain { models: vec![a.model.model.id.clone(), "a/b".into()], index: 0, threshold_ms: 30_000 });
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(a.stream_failover(&cancel, false).await.0, Err(ProviderError::Aborted)));
+        assert_eq!(a.model.chain.as_ref().unwrap().index, 0);
+    });
+}
+
+#[test]
+fn mode_restore_recovers_the_saved_chain_after_resume() {
+    run(async {
+        let (mut a, _rx) = agent(vec![]);
+        a.model.chain =
+            Some(ModelChain { models: vec![a.model.model.id.clone(), "a/b".into()], index: 0, threshold_ms: 30_000 });
+        a.enter_mode("plan", false).await;
+        let path = a.session.as_ref().unwrap().path.clone();
+        a.end_session().await;
+        a.reset_conversation();
+        assert!(a.load_session(&path).await);
+        a.exit_mode();
+        assert_eq!(a.model.chain.as_ref().unwrap().models[1], "a/b");
+    });
+}
+
+#[test]
+fn chain_uses_the_assigned_role_not_the_requested_unset_role() {
+    let cfg = Configs::from_models_toml(
+        "[sets.main]\ndefault = \"a/primary\"\n[failover.sets.main]\ndefault = [\"a/fallback\"]\ntask = [\"a/wrong\"]\n",
+    );
+    let c = model_chain(&cfg, "@task", "a/primary").unwrap();
+    assert_eq!(c.models, ["a/primary", "a/fallback"]);
+    assert_eq!(c.threshold_ms, 30_000);
+    assert!(model_chain(&cfg, "a/primary", "a/primary").is_none());
+}
+
+#[test]
+fn custom_role_chain_uses_the_resolved_task_policy() {
+    let cfg = Configs::from_models_toml(
+        "[sets.main]\ntask = \"a/primary\"\ndefault = \"a/default\"\n[roles.writer]\nfallback = [\"missing\"]\n[failover.sets.main]\ntask = [\"a/fallback\"]\ndefault = [\"a/wrong\"]\n",
+    );
+    let chain = model_chain(&cfg, "@writer:high", "a/primary").unwrap();
+    assert_eq!(chain.models, ["a/primary", "a/fallback"]);
+    assert_eq!(chain.threshold_ms, 30_000);
+}
+
+#[test]
+fn rate_limit_commits_only_a_successful_fallback() {
+    run(async {
+        let script = vec![
+            Err(ProviderError::RateLimit { msg: "limited".into(), retry_after: None }),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ];
+        let (mut a, mut rx) = agent(script);
+        let original = a.model.model.id.clone();
+        a.model.chain =
+            Some(ModelChain { models: vec![original, "example/fallback".into()], index: 0, threshold_ms: 30_000 });
+        a.turn(Some("go".to_string().into())).await;
+        assert_eq!(a.model.model.id, "example/fallback");
+        assert_eq!(a.model.chain.as_ref().unwrap().index, 1);
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::FailoverEnd { success: true, .. })));
+        let loaded = mu_session::session::format::load(&a.session.as_ref().unwrap().path).unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("example/fallback"));
+        assert_eq!(loaded.model_chain.unwrap()["index"], 1);
+    });
+}
+
+#[test]
+fn unsuccessful_fallback_leaves_the_session_model_unchanged() {
+    run(async {
+        let script = vec![
+            Err(ProviderError::RateLimit { msg: "limited".into(), retry_after: None }),
+            Err(ProviderError::Fatal("failed".into())),
+        ];
+        let (mut a, _rx) = agent(script);
+        let original = a.model.model.id.clone();
+        a.model.chain = Some(ModelChain {
+            models: vec![original.clone(), "example/fallback".into()],
+            index: 0,
+            threshold_ms: 30_000,
+        });
+        a.turn(Some("go".to_string().into())).await;
+        assert_eq!(a.model.model.id, original);
+        assert_eq!(a.model.chain.as_ref().unwrap().index, 0);
+        assert_eq!(a.messages.len(), 1);
+    });
+}
+
+#[test]
+fn fallback_overflow_does_not_compact_or_retry_the_original() {
+    run(async {
+        let (mut a, mut rx) = agent(vec![
+            Err(ProviderError::RateLimit { msg: "limited".into(), retry_after: None }),
+            Err(ProviderError::Overflow("candidate overflow".into())),
+            Ok(assistant(vec![Block::text("unexpected retry")], StopReason::Stop)),
+        ]);
+        let original = a.model.model.id.clone();
+        a.model.chain = Some(ModelChain {
+            models: vec![original.clone(), "example/fallback".into()],
+            index: 0,
+            threshold_ms: 30_000,
+        });
+        a.turn(Some("go".into())).await;
+        let events = drain(&mut rx);
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Compacting)));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::FailoverEnd { success: false, .. })));
+        assert_eq!(a.model.model.id, original);
+        assert_eq!(a.messages.len(), 1);
+        assert_eq!(a.ports.providers.scripted.borrow().len(), 1);
+    });
+}
+
+#[test]
+fn failed_candidate_message_is_not_committed() {
+    run(async {
+        for stop in [StopReason::Error, StopReason::Aborted] {
+            let (mut a, mut rx) = agent(vec![
+                Err(ProviderError::RateLimit { msg: "limited".into(), retry_after: None }),
+                Ok(assistant(vec![Block::text("partial")], stop)),
+            ]);
+            let original = a.model.model.id.clone();
+            a.model.chain = Some(ModelChain {
+                models: vec![original.clone(), "example/fallback:high".into()],
+                index: 0,
+                threshold_ms: 30_000,
+            });
+            assert!(a.stream_failover(&CancellationToken::new(), false).await.0.is_err());
+            assert_eq!(a.model.model.id, original);
+            assert_eq!(a.model.chain.as_ref().unwrap().index, 0);
+            assert_eq!(a.model.live_thinking.get(), Thinking::Off);
+            assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::FailoverEnd { success: false, .. })));
+        }
+    });
+}
+
+#[test]
+fn non_rate_limit_errors_do_not_start_failover() {
+    run(async {
+        for error in [
+            ProviderError::Fatal("fatal".into()),
+            ProviderError::Retryable { msg: "temporary".into(), retry_after: None },
+            ProviderError::Overflow("overflow".into()),
+            ProviderError::Aborted,
+        ] {
+            let (mut a, mut rx) = agent(vec![Err(error)]);
+            let original = a.model.model.id.clone();
+            a.model.chain = Some(ModelChain {
+                models: vec![original.clone(), "example/fallback".into()],
+                index: 0,
+                threshold_ms: 30_000,
+            });
+            assert!(a.stream_failover(&CancellationToken::new(), false).await.0.is_err());
+            assert!(!drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Failover { .. })));
+            assert_eq!(a.model.model.id, original);
+            assert_eq!(a.model.chain.as_ref().unwrap().index, 0);
+        }
+    });
+}
+
+#[test]
+fn rate_limited_candidates_restore_thinking_before_the_next_candidate() {
+    run(async {
+        let (mut a, mut rx) = agent(vec![
+            Err(ProviderError::RateLimit { msg: "first".into(), retry_after: None }),
+            Err(ProviderError::RateLimit { msg: "second".into(), retry_after: None }),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ]);
+        a.model.chain = Some(ModelChain {
+            models: vec![a.model.model.id.clone(), "example/first:high".into(), "example/second".into()],
+            index: 0,
+            threshold_ms: 30_000,
+        });
+        a.turn(Some("go".into())).await;
+        assert_eq!(a.model.model.id, "example/second");
+        assert_eq!(a.model.thinking, Thinking::Off);
+        assert_eq!(a.model.live_thinking.get(), Thinking::Off);
+        assert_eq!(a.model.chain.as_ref().unwrap().index, 2);
+        assert_eq!(drain(&mut rx).iter().filter(|e| matches!(e, AgentEvent::Failover { .. })).count(), 2);
+    });
+}
+
+#[test]
 fn tool_panic_becomes_an_error_result() {
     run(async {
         let script = vec![
@@ -605,11 +847,22 @@ fn wait_is_offered_only_with_jobs() {
 
         let (headless, _rx) = agent(vec![]);
         assert!(!names(&headless).contains(&"wait".to_string()), "no jobs, no wait");
+        for tool in ["job_status", "job_send"] {
+            assert!(!names(&headless).contains(&tool.to_string()), "no jobs, no {tool}");
+        }
         assert!(bash(&headless).contains("The shell persists across calls"), "no jobs keeps the persistent shell");
 
         let (mut interactive, _rx) = agent(vec![]);
         interactive.enable_jobs();
         assert!(names(&interactive).contains(&"wait".to_string()));
+        for tool in ["job_status", "job_send"] {
+            assert!(names(&interactive).contains(&tool.to_string()), "jobs offer {tool}");
+        }
+        let task = interactive.tool_defs().into_iter().find(|d| d.name == "task").unwrap();
+        let item = &task.schema["properties"]["tasks"]["items"]["properties"];
+        assert!(item.get("after").is_some() && item.get("resume").is_some(), "jobs offer after and resume");
+        let task = headless.tool_defs().into_iter().find(|d| d.name == "task").unwrap();
+        assert!(task.schema["properties"]["tasks"]["items"]["properties"].get("after").is_none());
         assert!(bash(&interactive).contains("Each call runs in its own shell"), "jobs describe isolated calls");
         assert!(!bash(&interactive).contains("Never wait for a job in the foreground"));
     });

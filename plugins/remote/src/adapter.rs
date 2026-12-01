@@ -1,6 +1,7 @@
 //! The adapter contract (version 2; 1 still works, without the file and port verbs; `stop` of an agent, `cancel` and
 //! `notify` are optional, exit 64 meaning not supported): `<adapter> <verb> ...` with
-//! `MU_REMOTE_NAME`, `MU_REMOTE_SETTINGS` (JSON), `MU_REMOTE_TRUSTED` (`0`/`1`) and `MU_REMOTE_CONTRACT` in the
+//! `MU_REMOTE_NAME`, `MU_REMOTE_SETTINGS` (JSON), `MU_REMOTE_TRUSTED` (`0`/`1`), `MU_REMOTE_CONTRACT` and
+//! `MU_REMOTE_EXE` (this program; `mu-config` prints mu's config as the active profile sees it) in the
 //! environment (docs/adapters.md is the spec). Replies are
 //! JSON on stdout, errors are stderr lines, and `{"progress":"..."}` stderr lines report progress. `ssh` is built
 //! in (`ssh.rs`); any other adapter is a program.
@@ -289,6 +290,9 @@ impl Adapter {
             .env("MU_REMOTE_SETTINGS", &self.settings)
             .env("MU_REMOTE_TRUSTED", if self.trusted { "1" } else { "0" })
             .env("MU_REMOTE_CONTRACT", CONTRACT.to_string());
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("MU_REMOTE_EXE", exe);
+        }
         cmd
     }
 
@@ -814,15 +818,14 @@ esac
         let e = Adapter::from_config("x", &missing).unwrap().list(None).unwrap_err().to_string();
         assert!(e.contains("cannot run adapter"), "{e}");
         let slow = dir.join("slow");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
+        // `sleep` holds the output pipe: the call returns only once the whole group is killed.
+        std::fs::write(&slow, "#!/bin/sh\nsleep 100000\n").unwrap();
         std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let t = Instant::now();
         let e = Adapter::from_config("x", &remote(&slow, false))
             .unwrap()
             .list(Some(Duration::from_millis(300)))
             .unwrap_err();
         assert!(e.to_string().contains("timed out"), "{e}");
-        assert!(t.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

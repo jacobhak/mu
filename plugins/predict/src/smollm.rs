@@ -4,14 +4,14 @@
 use crate::corpus::Row;
 use crate::settings::Settings;
 use crate::weights::{self, Pinned};
-use pi_predict::{Config, Predictor};
+use omp_predict::{Config, Predictor};
 use std::collections::HashSet;
 use std::path::Path;
 
 /// Prompt text fed at startup, in chars. The crate keeps 1500 to 2500 UTF-16 units of prompts.
 const HISTORY_CHARS: usize = 2500;
 
-/// The crate's persisted recent-prompt file in its state dir (`pi_predict::smollm`, `STATE_FILE`).
+/// The crate's persisted recent-prompt file in its state dir (`omp_predict::smollm`, `STATE_FILE`).
 const MEMORY_FILE: &str = "memory.json";
 
 pub enum Start {
@@ -52,7 +52,7 @@ pub fn open(
     // own gate would hide suggestions below its default for any lower request.
     let cfg =
         Config { state_dir: state_dir.to_owned(), model_dir: Some(model_dir.to_owned()), show_threshold: Some(0.0) };
-    let mut p = pi_predict::smollm::open(&cfg).map_err(|e| format!("{e:#}"))?;
+    let mut p = omp_predict::smollm::open(&cfg).map_err(|e| format!("{e:#}"))?;
     for prompt in history {
         p.observe(prompt);
     }
@@ -117,7 +117,7 @@ fn pin_cpus(_: usize) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_predict::Query;
+    use omp_predict::Query;
     use std::path::PathBuf;
 
     fn row(text: &str) -> Row {

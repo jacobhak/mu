@@ -13,12 +13,16 @@ pub enum RoleEditorAction {
     Pending,
     Close,
     RequestModels,
+    SaveThreshold {
+        threshold: String,
+    },
     /// `meta` is a custom role's `[roles.<name>]` settings; `None` for a role mu uses itself.
     Save {
         set: String,
         role: String,
         value: Option<String>,
         meta: Option<RoleMeta>,
+        chain: Vec<String>,
     },
     Delete {
         set: String,
@@ -35,6 +39,10 @@ enum Screen {
     Fallbacks,
     Description,
     Confirm,
+    Failover,
+    FailoverItem,
+    FailoverModels,
+    Threshold,
 }
 
 /// A row of the edit screen; the rows a role has depend on whether it is a custom one.
@@ -42,6 +50,7 @@ enum Screen {
 enum EditRow {
     Model,
     Thinking,
+    RateLimit,
     Fallbacks,
     Description,
     ClearDescription,
@@ -74,6 +83,13 @@ pub struct RoleEditor {
     choices: Vec<String>,
     request: Option<u64>,
     message: String,
+    failovers: std::collections::BTreeMap<String, Vec<String>>,
+    threshold: String,
+    chain: Vec<String>,
+    threshold_draft: String,
+    chain_item: usize,
+    adding_failover: bool,
+    threshold_save_request: Option<u64>,
 }
 
 impl RoleEditor {
@@ -96,6 +112,13 @@ impl RoleEditor {
             choices: Vec::new(),
             request: None,
             message: String::new(),
+            failovers: Default::default(),
+            threshold: "30s".into(),
+            chain: Vec::new(),
+            threshold_draft: String::new(),
+            chain_item: 0,
+            adding_failover: false,
+            threshold_save_request: None,
         };
         match role {
             Some(name) if selected.is_none() => editor.start_role(name)?,
@@ -103,6 +126,80 @@ impl RoleEditor {
             _ => editor.open_roles(),
         }
         Ok(editor)
+    }
+
+    pub fn set_failover_config(
+        &mut self,
+        failovers: std::collections::BTreeMap<String, Vec<String>>,
+        threshold: String,
+    ) {
+        self.failovers = failovers;
+        self.threshold = if threshold.is_empty() { "30s".into() } else { threshold };
+        if self.screen == Screen::Edit {
+            let name = &self.roles[self.role.expect("role")].name;
+            self.chain = self.failovers.get(name).cloned().unwrap_or_default();
+            self.show_edit();
+        } else if self.screen == Screen::Roles {
+            self.open_roles();
+        }
+    }
+
+    pub fn begin_threshold_save(&mut self, request: u64) {
+        self.threshold_save_request = Some(request);
+    }
+
+    pub fn saved_threshold(&mut self, request: u64, threshold: String) {
+        if self.threshold_save_request != Some(request) {
+            return;
+        }
+        self.threshold_save_request = None;
+        self.threshold = threshold;
+        if self.screen == Screen::Threshold {
+            self.open_roles();
+        }
+    }
+
+    fn open_failover(&mut self) {
+        self.show_failover();
+    }
+
+    fn show_failover(&mut self) {
+        self.screen = Screen::Failover;
+        let mut items: Vec<Item> = self
+            .chain
+            .iter()
+            .enumerate()
+            .map(|(i, model)| Item { label: format!("{} · {model}", i + 1), detail: "Enter to move or remove".into() })
+            .collect();
+        items.push(Item { label: "Add model…".into(), detail: "Append a concrete model".into() });
+        items.push(Item { label: "Done".into(), detail: "Return to the role draft".into() });
+        let role = &self.roles[self.role.expect("role")];
+        let context = format!(
+            "Set {} · @{}\nThe assigned role's policy applies: an unset role uses the policy of the role it resolves to.\nSave the role to write this chain.\n{}",
+            self.set, role.name, self.message
+        );
+        self.select = Select::new("Rate-limit failover", items).context(&context).back_keys(true);
+        self.message.clear();
+    }
+
+    fn show_failover_item(&mut self) {
+        self.screen = Screen::FailoverItem;
+        let items = ["Move up", "Move down", "Remove", "Cancel"]
+            .into_iter()
+            .map(|label| Item { label: label.into(), detail: String::new() })
+            .collect();
+        self.select = Select::new(&self.chain[self.chain_item], items).back_keys(true);
+    }
+
+    fn show_threshold(&mut self) {
+        self.screen = Screen::Threshold;
+        let context = format!("Durations such as 30s or 2m; applies to all roles and sets\n{}", self.message);
+        self.select = Select::new("Global wait threshold", vec![])
+            .context(&context)
+            .free_text("Duration")
+            .edit_text(&self.threshold_draft)
+            .back_keys(true);
+        self.message.clear();
     }
 
     /// Selects `name`, or starts an unsaved role of that name when nothing has it.
@@ -128,6 +225,7 @@ impl RoleEditor {
         self.draft = None;
         self.meta = None;
         self.meta_original = None;
+        self.chain.clear();
         if self.added {
             self.roles.pop();
             self.role = None;
@@ -146,8 +244,15 @@ impl RoleEditor {
 
     fn open_roles(&mut self) {
         self.screen = Screen::Roles;
-        let items = self.roles.iter().map(|r| Item { label: format!("@{}", r.name), detail: r.row() }).collect();
-        let details = self.roles.iter().map(|r| Some(format!("{}\nEnter edits this role.", r.detail()))).collect();
+        let mut items: Vec<Item> =
+            self.roles.iter().map(|r| Item { label: format!("@{}", r.name), detail: r.row() }).collect();
+        items.push(Item {
+            label: "Failover settings…".into(),
+            detail: format!("Global wait threshold: {}", self.threshold),
+        });
+        let mut details: Vec<Option<String>> =
+            self.roles.iter().map(|r| Some(format!("{}\nEnter edits this role.", r.detail()))).collect();
+        details.push(None);
         let mut context = format!("Saved configuration · set {}\n{}", self.set, self.path.display());
         if !self.message.is_empty() {
             context.push_str(&format!("\n{}", self.message));
@@ -167,6 +272,7 @@ impl RoleEditor {
         let role = &self.roles[self.role.expect("edit requires a role")];
         self.meta = role.custom.then(|| role.meta());
         self.meta_original = self.meta.clone();
+        self.chain = self.failovers.get(&role.name).cloned().unwrap_or_default();
         self.message.clear();
         self.show_edit();
     }
@@ -256,6 +362,13 @@ impl RoleEditor {
                     (None, true) => format!("Clear; restore {fallback}"),
                     (None, false) => "Write the role's settings".into(),
                 },
+            },
+        ));
+        rows.push((
+            EditRow::RateLimit,
+            Item {
+                label: "Rate-limit failover…".into(),
+                detail: if self.chain.is_empty() { "No alternatives".into() } else { self.chain.join(" then ") },
             },
         ));
         rows.push((
@@ -379,7 +492,7 @@ impl RoleEditor {
     }
 
     pub fn begin_models(&mut self, request: u64) {
-        self.screen = Screen::Models;
+        self.screen = if self.adding_failover { Screen::FailoverModels } else { Screen::Models };
         self.request = Some(request);
         self.models.clear();
         self.select = Select::new("Choose a model", vec![]).context("Loading models…").back_keys(true);
@@ -390,7 +503,10 @@ impl RoleEditor {
     /// clears the draft, the request no longer matches and nothing changes. `note` replaces the
     /// context line (a `providers.toml` that does not read).
     pub fn models_loaded(&mut self, request: u64, items: Vec<Item>, ids: Vec<String>, note: Option<&str>) -> bool {
-        if self.screen != Screen::Models || self.request != Some(request) || items.len() != ids.len() {
+        if !matches!(self.screen, Screen::Models | Screen::FailoverModels)
+            || self.request != Some(request)
+            || items.len() != ids.len()
+        {
             return false;
         }
         let highlighted = self.select.highlighted().and_then(|i| self.models.get(i)).cloned();
@@ -455,8 +571,19 @@ impl RoleEditor {
             SelectResult::Cancelled | SelectResult::Back => match self.screen {
                 Screen::Roles => return RoleEditorAction::Close,
                 Screen::Edit => self.cancel_edit(),
-                Screen::Models | Screen::Thinking | Screen::Fallbacks | Screen::Description | Screen::Confirm => {
+                Screen::Models
+                | Screen::Thinking
+                | Screen::Fallbacks
+                | Screen::Description
+                | Screen::Confirm
+                | Screen::Failover => {
+                    self.adding_failover = false;
                     self.show_edit()
+                }
+                Screen::Threshold => self.open_roles(),
+                Screen::FailoverModels | Screen::FailoverItem => {
+                    self.adding_failover = false;
+                    self.show_failover()
                 }
             },
             SelectResult::Chosen(indices) => {
@@ -465,6 +592,10 @@ impl RoleEditor {
                     Screen::Roles if i < self.roles.len() => {
                         self.role = Some(i);
                         self.open_edit();
+                    }
+                    Screen::Roles if i == self.roles.len() => {
+                        self.threshold_draft = self.threshold.clone();
+                        self.show_threshold();
                     }
                     Screen::Edit => {
                         let Some(row) = self.rows.get(i).copied() else { return RoleEditorAction::Pending };
@@ -475,6 +606,7 @@ impl RoleEditor {
                                 self.message = "Choose a model first".into();
                                 self.show_edit();
                             }
+                            EditRow::RateLimit => self.open_failover(),
                             EditRow::Fallbacks => self.show_fallbacks(None),
                             EditRow::Description => self.show_description(),
                             EditRow::ClearDescription => {
@@ -495,7 +627,13 @@ impl RoleEditor {
                             }
                             EditRow::Delete => self.show_confirm(),
                             EditRow::Save => {
-                                if self.draft == self.original && self.meta == self.meta_original {
+                                let name = &self.roles[self.role.expect("edit requires a role")].name;
+                                let original_chain = self.failovers.get(name).map(Vec::as_slice).unwrap_or_default();
+                                if !self.added
+                                    && self.draft == self.original
+                                    && self.meta == self.meta_original
+                                    && self.chain == original_chain
+                                {
                                     self.cancel_edit();
                                 } else {
                                     return RoleEditorAction::Save {
@@ -503,11 +641,50 @@ impl RoleEditor {
                                         role: self.roles[self.role.expect("edit requires a role")].name.clone(),
                                         value: self.draft.clone(),
                                         meta: self.meta.clone(),
+                                        chain: self.chain.clone(),
                                     };
                                 }
                             }
                             EditRow::Cancel => self.cancel_edit(),
                         }
+                    }
+                    Screen::Failover if i < self.chain.len() => {
+                        self.chain_item = i;
+                        self.show_failover_item();
+                    }
+                    Screen::Failover if i == self.chain.len() => {
+                        self.adding_failover = true;
+                        return RoleEditorAction::RequestModels;
+                    }
+                    Screen::Failover if i == self.chain.len() + 1 => self.show_edit(),
+                    Screen::FailoverItem => {
+                        match i {
+                            0 if self.chain_item > 0 => {
+                                self.chain.swap(self.chain_item, self.chain_item - 1);
+                                self.chain_item -= 1;
+                            }
+                            1 if self.chain_item + 1 < self.chain.len() => {
+                                self.chain.swap(self.chain_item, self.chain_item + 1);
+                                self.chain_item += 1;
+                            }
+                            2 => {
+                                self.chain.remove(self.chain_item);
+                            }
+                            _ => {}
+                        }
+                        self.show_failover();
+                        let select = std::mem::replace(&mut self.select, Select::new("", vec![]));
+                        self.select = select.preselect(self.chain_item.min(self.chain.len()));
+                    }
+                    Screen::FailoverModels if i < self.models.len() => {
+                        let id = self.models[i].clone();
+                        if self.chain.contains(&id) {
+                            self.message = format!("{id} is already in the chain");
+                        } else {
+                            self.chain.push(id);
+                        }
+                        self.adding_failover = false;
+                        self.show_failover();
                     }
                     Screen::Fallbacks if i < self.choices.len() => {
                         let choice = self.choices[i].clone();
@@ -557,6 +734,15 @@ impl RoleEditor {
                 if let Err(e) = self.start_role(&name) {
                     self.message = e;
                     self.open_roles();
+                }
+            }
+            SelectResult::Text(text) if self.screen == Screen::Threshold => {
+                if mu_base::config::parse_duration(&text).is_some() {
+                    self.threshold_draft = text.trim().into();
+                    return RoleEditorAction::SaveThreshold { threshold: self.threshold_draft.clone() };
+                } else {
+                    self.message = "Invalid duration; use e.g. 30s".into();
+                    self.show_threshold();
                 }
             }
             SelectResult::Text(text) if self.screen == Screen::Description => {
@@ -651,13 +837,141 @@ mod tests {
 
     /// Types `name` into the "New role…" row and submits it.
     fn new_role(e: &mut RoleEditor, name: &str) {
-        down(e, 1);
+        down(e, 2);
         enter(e);
         assert!(e.select().is_editing(), "the free-text row is live");
         for c in name.chars() {
             press(e, KeyCode::Char(c));
         }
         enter(e);
+    }
+
+    #[test]
+    fn failover_reorders_removes_and_cancels_or_saves() {
+        let mut e = editor(Some("a/model"));
+        e.set_failover_config([("task".into(), vec!["b/one".into(), "c/two".into()])].into(), "30s".into());
+        enter(&mut e);
+        e.open_failover();
+        down(&mut e, 1);
+        enter(&mut e);
+        enter(&mut e);
+        assert_eq!(e.chain, ["c/two", "b/one"]);
+        assert_eq!(e.select().highlighted(), Some(0));
+        enter(&mut e);
+        down(&mut e, 2);
+        enter(&mut e);
+        assert_eq!(e.chain, ["b/one"]);
+        down(&mut e, 2);
+        enter(&mut e);
+        assert_eq!(e.screen, Screen::Edit);
+        e.open_failover();
+        assert_eq!(e.chain, ["b/one"]);
+        press(&mut e, KeyCode::Esc);
+        let save = e.rows.iter().position(|row| *row == EditRow::Save).unwrap();
+        down(&mut e, save);
+        assert_eq!(
+            enter(&mut e),
+            RoleEditorAction::Save {
+                set: "main".into(),
+                role: "task".into(),
+                value: Some("a/model".into()),
+                meta: None,
+                chain: vec!["b/one".into()],
+            }
+        );
+        press(&mut e, KeyCode::Esc);
+        enter(&mut e);
+        assert_eq!(e.chain, ["b/one", "c/two"]);
+    }
+
+    #[test]
+    fn failover_threshold_and_role_drafts_are_independent() {
+        let mut e = editor(Some("a/model"));
+        down(&mut e, 1);
+        enter(&mut e);
+        assert_eq!(e.screen, Screen::Threshold);
+        for _ in 0..3 {
+            press(&mut e, KeyCode::Backspace);
+        }
+        for c in "2m".chars() {
+            press(&mut e, KeyCode::Char(c));
+        }
+        assert_eq!(enter(&mut e), RoleEditorAction::SaveThreshold { threshold: "2m".into() });
+        e.begin_threshold_save(1);
+        e.saved_threshold(1, "2m".into());
+        assert_eq!(e.screen, Screen::Roles);
+        assert_eq!(e.threshold, "2m");
+        enter(&mut e);
+        e.draft = Some("a/changed".into());
+        e.chain.push("b/model".into());
+        press(&mut e, KeyCode::Esc);
+        assert_eq!(e.threshold, "2m");
+        enter(&mut e);
+        assert_eq!(e.draft.as_deref(), Some("a/model"));
+        assert!(e.chain.is_empty());
+    }
+
+    #[test]
+    fn role_list_shows_loaded_threshold() {
+        let mut e = editor(None);
+        e.set_failover_config(Default::default(), "2m".into());
+        assert!(texts(&e).iter().any(|line| line.contains("Global wait threshold: 2m")));
+    }
+
+    #[test]
+    fn invalid_threshold_stays_in_settings() {
+        let mut e = editor(None);
+        down(&mut e, 1);
+        enter(&mut e);
+        for _ in 0..3 {
+            press(&mut e, KeyCode::Backspace);
+        }
+        press(&mut e, KeyCode::Char('x'));
+        assert_eq!(enter(&mut e), RoleEditorAction::Pending);
+        assert_eq!(e.screen, Screen::Threshold);
+        assert!(texts(&e).iter().any(|line| line.contains("Invalid duration")));
+        press(&mut e, KeyCode::Esc);
+        assert_eq!(e.threshold, "30s");
+    }
+
+    #[test]
+    fn stale_threshold_save_does_not_modify_another_editor() {
+        let mut e = editor(Some("a/model"));
+        e.begin_threshold_save(2);
+        e.saved_threshold(1, "2m".into());
+        assert_eq!(e.threshold, "30s");
+        e.saved_threshold(2, "10s".into());
+        assert_eq!(e.threshold, "10s");
+    }
+
+    #[test]
+    fn new_role_can_draft_failover_and_cancel_it() {
+        let mut e = editor(None);
+        new_role(&mut e, "writer");
+        let row = e.rows.iter().position(|row| *row == EditRow::RateLimit).unwrap();
+        down(&mut e, row);
+        enter(&mut e);
+        assert_eq!(enter(&mut e), RoleEditorAction::RequestModels);
+        e.begin_models(1);
+        assert!(e.models_loaded(1, vec![item("b/model")], vec!["b/model".into()], None));
+        enter(&mut e);
+        down(&mut e, 2);
+        enter(&mut e);
+        let save = e.rows.iter().position(|row| *row == EditRow::Save).unwrap();
+        down(&mut e, save);
+        assert_eq!(
+            enter(&mut e),
+            RoleEditorAction::Save {
+                set: "main".into(),
+                role: "writer".into(),
+                value: None,
+                meta: Some(RoleMeta::default()),
+                chain: vec!["b/model".into()],
+            }
+        );
+        press(&mut e, KeyCode::Esc);
+        assert_eq!(e.roles.len(), 1);
+        assert!(e.failovers.is_empty());
     }
 
     #[test]
@@ -702,7 +1016,7 @@ mod tests {
         down(&mut e, 3);
         assert_eq!(
             enter(&mut e),
-            RoleEditorAction::Save { set: "main".into(), role: "task".into(), value: None, meta: None }
+            RoleEditorAction::Save { set: "main".into(), role: "task".into(), value: None, meta: None, chain: vec![] }
         );
 
         let mut e = editor(Some("a/model:inherit"));
@@ -772,6 +1086,7 @@ mod tests {
                 role: "writer".into(),
                 value: Some("a/b".into()),
                 meta: Some(RoleMeta::default()),
+                chain: vec![],
             }
         );
     }
@@ -811,6 +1126,7 @@ mod tests {
                 role: "writer".into(),
                 value: None,
                 meta: Some(RoleMeta { fallback: vec!["reviewer".into()], ..RoleMeta::default() }),
+                chain: vec![],
             }
         );
     }

@@ -13,7 +13,7 @@ use crate::launch::{self, AgentRow};
 use crate::views::agents::{Row, state_of};
 use gpui::{Context, EventEmitter, Task};
 use mu_base::config::{MuNotify, NotifyKind};
-use mu_base::events::{AgentEvent, SubagentState};
+use mu_base::events::AgentEvent;
 use mu_base::live::id_of;
 use mu_base::wire::{History, Role};
 use mu_front::bell::{self, WokenBell};
@@ -118,8 +118,8 @@ impl Follower {
                 if jobs.is_empty() {
                     self.jobs_committed.clear();
                 }
-                self.jobs_running = jobs.iter().any(|j| j.state == SubagentState::Running);
-                for j in jobs.iter().filter(|j| j.state != SubagentState::Running) {
+                self.jobs_running = jobs.iter().any(|j| j.state.is_active());
+                for j in jobs.iter().filter(|j| !j.state.is_active()) {
                     if self.jobs_committed.insert(j.name.clone()) {
                         self.gate(NotifyKind::JobDone, &mut notes);
                     }

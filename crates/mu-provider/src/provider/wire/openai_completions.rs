@@ -518,6 +518,12 @@ fn stream_failure(e: &Value) -> ProviderError {
     let msg = e.as_str().or_else(|| e["message"].as_str()).unwrap_or("unknown stream error");
     let kind = format!("{} {}", e["code"].as_str().unwrap_or(""), e["type"].as_str().unwrap_or("")).to_lowercase();
     let status = e["code"].as_u64().or_else(|| e["code"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+    if kind.contains("context_length") || retry::overflows(msg) {
+        return ProviderError::Overflow(msg.into());
+    }
+    if status == 429 || kind.contains("rate_limit") || kind.contains("too_many") {
+        return ProviderError::RateLimit { msg: msg.into(), retry_after: retry::hint(msg) };
+    }
     let retryable =
         u16::try_from(status).is_ok_and(retry::retryable_status) || RETRYABLE.iter().any(|k| kind.contains(k));
     retry::classify(msg.into(), None, retryable, kind.contains("context_length") || retry::overflows(msg))
@@ -1139,9 +1145,18 @@ mod tests {
     }
 
     #[test]
+    fn overflow_takes_precedence_over_rate_limit_wording() {
+        assert!(matches!(
+            stream_failure(&json!({"code":"rate_limit", "message":"maximum context exceeded"})),
+            ProviderError::Overflow(_)
+        ));
+        assert!(matches!(stream_failure(&json!({"code":429, "message":"slow"})), ProviderError::RateLimit { .. }));
+    }
+
+    #[test]
     fn error_chunk_is_retryable_after_partial_text() {
         let (seen, res) = drive(&kimi(), ERROR, 4);
-        assert!(matches!(res, Err(ProviderError::Retryable { .. })), "{res:?}");
+        assert!(matches!(res, Err(ProviderError::RateLimit { .. })), "{res:?}");
         assert_eq!(seen, [Seen::Text("Partial ".into()), Seen::Text("answer".into())]);
     }
 
@@ -1258,7 +1273,7 @@ data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}
     #[test]
     fn stream_failures_are_classed() {
         let class = |e: Value| match stream_failure(&e) {
-            ProviderError::Retryable { .. } => "retry",
+            ProviderError::Retryable { .. } | ProviderError::RateLimit { .. } => "retry",
             ProviderError::Overflow(_) => "overflow",
             ProviderError::Fatal(_) => "fatal",
             ProviderError::Aborted => "aborted",

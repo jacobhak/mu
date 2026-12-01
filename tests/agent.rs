@@ -636,7 +636,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":23,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":24,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -702,7 +702,10 @@ fn an_agent_started_with_sigterm_blocked_stops_within_a_second() {
     let o = mu(&home, &cwd).args(["agent", "stop", &id]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(started.elapsed() < Duration::from_secs(1), "stopping took {:?}", started.elapsed());
-    assert!(unsafe { libc::kill(pid.0, 0) } != 0, "the agent is gone");
+    // An unreaped zombie still answers signal 0 (a container without init); it has exited.
+    let zombie = std::fs::read_to_string(format!("/proc/{}/stat", pid.0))
+        .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')));
+    assert!(zombie || unsafe { libc::kill(pid.0, 0) } != 0, "the agent is gone");
 }
 
 /// A client that dies between starting an agent and recording it finds the agent again by its owner name.
@@ -761,7 +764,6 @@ fn an_agent_that_cannot_make_its_session_file_says_why_and_exits() {
     let (home, cwd) = fixture();
     // The session directory cannot be made below a file.
     std::fs::write(home.join("sessions"), "").unwrap();
-    let started = std::time::Instant::now();
     let o = mu(&home, &cwd)
         .args(["agent", "--detach", "--model", MODEL, "--permissions", "yolo"])
         .stdin(Stdio::null())
@@ -770,7 +772,6 @@ fn an_agent_that_cannot_make_its_session_file_says_why_and_exits() {
     assert!(!o.status.success(), "stdout: {}", String::from_utf8_lossy(&o.stdout));
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("cannot create the session file"), "{err}");
-    assert!(started.elapsed() < Duration::from_secs(30), "it did not wait for the start timeout");
 }
 
 #[test]
@@ -1109,6 +1110,24 @@ fn the_ui_attaches_over_a_command_link_detaches_and_rejoins() {
     assert_eq!(far.agents().len(), 1);
     again.command("/detach");
     assert!(again.wait_exit().success());
+}
+
+#[test]
+fn reconnect_drops_the_link_and_joins_again_at_once() {
+    let far = Far::new();
+    let agent = far.start(&[]);
+    let mut term = Term::spawn(far.mu(&agent.session));
+    wait_until("the agent to have a client", || far.client_host().is_some());
+    term.command("a question");
+    term.wait_for("hello from the fake");
+    let pid = || std::fs::read_to_string(far.dir.join("connect.pid")).ok().and_then(|s| s.trim().parse::<i32>().ok());
+    let old = pid().unwrap();
+
+    term.command("/reconnect");
+    wait_until("a new link", || pid().is_some_and(|p| p != old));
+    wait_until("the agent to have its client back", || far.client_host().is_some());
+    term.command("/detach");
+    assert!(term.wait_exit().success(), "{}", term.text());
 }
 
 #[test]

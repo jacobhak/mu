@@ -171,6 +171,7 @@ pub fn chatgpt_error(
 pub(crate) fn append(e: ProviderError, tail: &str) -> ProviderError {
     match e {
         ProviderError::Retryable { msg, retry_after } => ProviderError::Retryable { msg: msg + tail, retry_after },
+        ProviderError::RateLimit { msg, retry_after } => ProviderError::RateLimit { msg: msg + tail, retry_after },
         ProviderError::Overflow(m) => ProviderError::Overflow(m + tail),
         ProviderError::Fatal(m) => ProviderError::Fatal(m + tail),
         ProviderError::Aborted => ProviderError::Aborted,
@@ -205,7 +206,9 @@ fn retry_after_value(v: &str) -> Option<Duration> {
 /// behaviour stays as it was.
 pub fn honour_should_retry(e: ProviderError, should_retry: Option<bool>) -> ProviderError {
     match (e, should_retry) {
-        (ProviderError::Retryable { msg, .. }, Some(false)) => ProviderError::Fatal(msg),
+        (ProviderError::Retryable { msg, .. } | ProviderError::RateLimit { msg, .. }, Some(false)) => {
+            ProviderError::Fatal(msg)
+        }
         (e, _) => e,
     }
 }
@@ -241,7 +244,11 @@ pub fn classify_http(status: u16, retry_after: Option<Duration>, body: &str, nat
         }
         Some(_) => {}
     }
-    classify(msg, retry_after, retryable_status(status), matches!(status, 400 | 413) && overflows(body))
+    if status == 429 {
+        ProviderError::RateLimit { msg, retry_after }
+    } else {
+        classify(msg, retry_after, retryable_status(status), matches!(status, 400 | 413) && overflows(body))
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +283,16 @@ mod tests {
 
     fn gw(status: u16, body: &str) -> ProviderError {
         classify_http(status, None, body, None)
+    }
+
+    #[test]
+    fn native_rate_limit_honours_do_not_retry_but_gateway_keeps_identity() {
+        assert!(matches!(http_error(429, None, Some(false), "limited", Some("Anthropic")), ProviderError::Fatal(_)));
+        assert!(matches!(http_error(429, None, Some(false), "limited", None), ProviderError::RateLimit { .. }));
+        assert!(matches!(
+            http_error(429, None, Some(true), "limited", Some("Anthropic")),
+            ProviderError::RateLimit { .. }
+        ));
     }
 
     #[test]

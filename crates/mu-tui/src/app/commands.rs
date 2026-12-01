@@ -125,10 +125,11 @@ fn complete_theme(_: &CompleteCtx) -> (Vec<String>, Vec<String>) {
         .unzip()
 }
 
-pub(super) static HANDLERS: [Handler; 40] = [
+pub(super) static HANDLERS: [Handler; 41] = [
     cmd("exit", |a, _| a.quit()),
     cmd("quit", |a, _| a.quit()),
     cmd("detach", |a, _| a.cmd_detach()),
+    cmd("reconnect", |a, _| a.cmd_reconnect()),
     cmd("new", App::cmd_new),
     cmd("resume", |a, _| a.open_session_picker()),
     cmd("cd", App::cmd_cd),

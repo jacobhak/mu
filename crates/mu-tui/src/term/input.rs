@@ -739,13 +739,13 @@ mod tests {
     fn long_paste_in_many_chunks_is_scanned_incrementally() {
         let mut p = Parser::default();
         assert!(p.feed(PASTE_START).is_empty());
-        let t = std::time::Instant::now();
         for _ in 0..2000 {
             assert!(p.feed(&vec![b'x'; 8192]).is_empty());
+            // The next scan starts at the unscanned tail, not at the start of the paste.
+            assert_eq!(p.scan_from, p.buf.len() - (PASTE_END.len() - 1));
         }
         let out = p.feed(b"\x1b[201~");
         assert_eq!(out.len(), 1);
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
     }
 
     #[test]

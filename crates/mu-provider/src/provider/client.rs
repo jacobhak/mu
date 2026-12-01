@@ -281,6 +281,18 @@ impl Providers {
 
     /// Where a request for `m` goes. `refresh` forces a new ChatGPT access token (after a 401).
     async fn route(&self, m: &ModelSpec, refresh: bool) -> Result<Route, ProviderError> {
+        if m.is_claude_code() {
+            return Err(ProviderError::Fatal(format!(
+                "model `{}` uses the Claude Code runtime and cannot be sent through the HTTP provider client",
+                m.id
+            )));
+        }
+        if m.is_antigravity() {
+            return Err(ProviderError::Fatal(format!(
+                "model `{}` uses the Antigravity ACP runtime and cannot be sent through the HTTP provider client",
+                m.id
+            )));
+        }
         if m.native {
             let Some(def) = native_def(&m.provider) else { return self.custom_route(m).await };
             if def.kind == Credential::ChatgptPlan {
@@ -318,6 +330,26 @@ impl Providers {
         cancel: &CancellationToken,
         ev: &mut dyn FnMut(StreamEvent),
     ) -> Result<Message, ProviderError> {
+        self.stream_inner(req, cancel, ev, None).await
+    }
+
+    pub async fn stream_with_rate_limit(
+        &self,
+        req: &Request<'_>,
+        cancel: &CancellationToken,
+        ev: &mut dyn FnMut(StreamEvent),
+        threshold: Duration,
+    ) -> Result<Message, ProviderError> {
+        self.stream_inner(req, cancel, ev, Some(threshold)).await
+    }
+
+    async fn stream_inner(
+        &self,
+        req: &Request<'_>,
+        cancel: &CancellationToken,
+        ev: &mut dyn FnMut(StreamEvent),
+        threshold: Option<Duration>,
+    ) -> Result<Message, ProviderError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(r) = self.scripted.borrow_mut().pop_front() {
             // Streams text blocks as the real provider does, so rendering can be tested.
@@ -331,7 +363,10 @@ impl Providers {
             return r;
         }
         if let Some(relay) = self.relay() {
-            return relay.stream(req, cancel, ev).await;
+            return match threshold {
+                Some(limit) => relay.stream_with_rate_limit(req, cancel, ev, limit).await,
+                None => relay.stream(req, cancel, ev).await,
+            };
         }
         if req.model.is_unselected() {
             return Err(ProviderError::Fatal("no model chosen: pick one with /switch".into()));
@@ -346,7 +381,31 @@ impl Providers {
         let mut attempt = 1;
         let mut rekeyed = false;
         loop {
-            match self.attempt(req, cancel, ev, &mut rekeyed).await {
+            match self.attempt(req, cancel, ev, &mut rekeyed, threshold.is_some()).await {
+                Err(ProviderError::RateLimit { msg, retry_after }) => {
+                    let retry_after = retry_after.or_else(|| retry::hint(&msg));
+                    if let Some(limit) = threshold {
+                        let retry_limit = self.cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req));
+                        if retry_after.is_none_or(|d| d > limit || d > retry_limit) || attempt >= max_attempts {
+                            return Err(ProviderError::RateLimit { msg, retry_after });
+                        }
+                    } else {
+                        let limit = self.cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req));
+                        if let Some(e) = retry::too_long(retry_after, limit) {
+                            return Err(e);
+                        }
+                        if attempt >= max_attempts {
+                            return Err(ProviderError::Retryable { msg, retry_after });
+                        }
+                    }
+                    let delay = retry::backoff(attempt, retry_after);
+                    ev(StreamEvent::Retry { attempt, max_attempts, delay, reason: msg });
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = cancel.cancelled() => return Err(ProviderError::Aborted),
+                    }
+                    attempt += 1;
+                }
                 Err(ProviderError::Retryable { msg, retry_after }) if attempt < max_attempts => {
                     // A relayed error carries its wait in the text; it is held to the same limit as a header.
                     let retry_after = retry_after.or_else(|| retry::hint(&msg));
@@ -375,6 +434,7 @@ impl Providers {
         cancel: &CancellationToken,
         ev: &mut dyn FnMut(StreamEvent),
         rekeyed: &mut bool,
+        failover: bool,
     ) -> Result<Message, ProviderError> {
         let route = tokio::select! {
             r = self.route(req.model, *rekeyed) => r?,
@@ -394,8 +454,14 @@ impl Providers {
         } else {
             self.cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req))
         };
-        let resp = check_status(resp, &route, self.store.path(), rekeyed, limit, cancel).await?;
-        pump_sse(resp, format.decoder(req), &route, cancel, ev).await
+        let resp = check_status(resp, &route, self.store.path(), rekeyed, limit, cancel, failover).await?;
+        let result = pump_sse(resp, format.decoder(req), &route, cancel, ev).await;
+        match result {
+            Err(ProviderError::RateLimit { msg, retry_after }) if !failover => {
+                Err(ProviderError::Retryable { msg, retry_after })
+            }
+            result => result,
+        }
     }
 
     /// The POST for `body`: the wire's URL and headers, then the route's auth.
@@ -451,13 +517,16 @@ async fn check_status(
     rekeyed: &mut bool,
     wait_limit: Duration,
     cancel: &CancellationToken,
+    failover: bool,
 ) -> Result<reqwest::Response, ProviderError> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
     }
     let (retry_after, should_retry) = retry::headers(resp.headers());
-    if let Some(e) = retry::too_long(retry_after, wait_limit) {
+    if !(failover && status.as_u16() == 429)
+        && let Some(e) = retry::too_long(retry_after, wait_limit)
+    {
         return Err(e);
     }
     let request_id = resp.headers().get("x-request-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -466,6 +535,9 @@ async fn check_status(
         _ = cancel.cancelled() => return Err(ProviderError::Aborted),
     };
     let text = mu_base::secrets::redact_keys(&body);
+    if failover && status.as_u16() == 429 && route.def.is_some() && should_retry == Some(false) {
+        return Err(ProviderError::RateLimit { msg: format!("HTTP 429: {text}"), retry_after: None });
+    }
     if let Some(DirectProvider::Builtin(def)) = &route.def
         && def.kind == Credential::ChatgptPlan
     {
@@ -478,6 +550,16 @@ async fn check_status(
             });
         }
         let e = retry::chatgpt_error(status.as_u16(), retry_after, &text, request_id.as_deref());
+        if failover && status.as_u16() == 429 {
+            return Err(retry::honour_should_retry(
+                ProviderError::RateLimit { msg: e.to_string(), retry_after },
+                should_retry,
+            ));
+        }
+        let e = match e {
+            ProviderError::RateLimit { msg, retry_after } => ProviderError::Retryable { msg, retry_after },
+            e => e,
+        };
         return Err(retry::honour_should_retry(e, should_retry));
     }
     if let Some(def) = &route.def
@@ -491,7 +573,14 @@ async fn check_status(
             retry_after: Some(Duration::ZERO),
         });
     }
-    Err(retry::http_error(status.as_u16(), retry_after, should_retry, &text, route.def.as_ref().map(|d| d.label())))
+    let e = retry::http_error(status.as_u16(), retry_after, should_retry, &text, route.def.as_ref().map(|d| d.label()));
+    if !failover && let ProviderError::RateLimit { msg, retry_after } = e {
+        return Err(retry::honour_should_retry(
+            ProviderError::Retryable { msg, retry_after },
+            if route.def.is_some() { should_retry } else { None },
+        ));
+    }
+    Err(e)
 }
 
 /// Feeds the response's bytes to `dec` until it completes the message. Silence for `STREAM_IDLE`
@@ -659,6 +748,100 @@ mod chatgpt_route_tests {
             })
         };
         p.stream(&req, &CancellationToken::new(), &mut ev).await
+    }
+
+    #[test]
+    fn failover_rate_limits_respect_the_per_call_threshold() {
+        block_on(async {
+            for (delay, expected) in [(None, None), (Some("31000"), Some(Duration::from_secs(31)))] {
+                let mut reply = Reply::new(429, "slow down");
+                if let Some(ms) = delay {
+                    reply = reply.header("retry-after-ms", ms);
+                }
+                let (api, seen) = fake_server(vec![reply]).await;
+                let (auth, _) = fake_server(vec![refresh_reply()]).await;
+                let (p, d) = plan(&auth, &api);
+                let (spec, _) = p.resolve("openai-chatgpt/gpt-5.5").unwrap();
+                let msgs = [Message::user("ping")];
+                let req = Request {
+                    model: &spec,
+                    thinking: Rc::new(Cell::new(Thinking::Off)),
+                    system: "",
+                    tools: &[],
+                    messages: &msgs,
+                    max_tokens: None,
+                    session_id: None,
+                };
+                let result = p
+                    .stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30))
+                    .await;
+                assert!(matches!(result, Err(ProviderError::RateLimit { retry_after, .. }) if retry_after == expected));
+                assert_eq!(seen.lock().unwrap().len(), 1);
+                let _ = std::fs::remove_dir_all(d);
+            }
+        });
+    }
+
+    #[test]
+    fn failover_honours_native_do_not_retry_and_short_wait_policy() {
+        block_on(async {
+            for (header, max_wait) in [(Some("false"), None), (None, Some("1s"))] {
+                let mut reply = Reply::new(429, "slow down").header("retry-after-ms", "2000");
+                if let Some(value) = header {
+                    reply = reply.header("x-should-retry", value);
+                }
+                let (api, seen) = fake_server(vec![reply]).await;
+                let (auth, _) = fake_server(vec![refresh_reply()]).await;
+                let (mut p, d) = plan(&auth, &api);
+                if let Some(wait) = max_wait {
+                    Rc::get_mut(&mut p.cfg).unwrap().mu.retry.max_wait = Some(wait.into());
+                }
+                let (spec, _) = p.resolve("openai-chatgpt/gpt-5.5").unwrap();
+                let msgs = [Message::user("ping")];
+                let req = Request {
+                    model: &spec,
+                    thinking: Rc::new(Cell::new(Thinking::Off)),
+                    system: "",
+                    tools: &[],
+                    messages: &msgs,
+                    max_tokens: None,
+                    session_id: None,
+                };
+                let result = p
+                    .stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30))
+                    .await;
+                assert!(matches!(result, Err(ProviderError::RateLimit { .. })), "{result:?}");
+                assert_eq!(seen.lock().unwrap().len(), 1);
+                let _ = std::fs::remove_dir_all(d);
+            }
+        });
+    }
+
+    #[test]
+    fn failover_rate_limit_retries_short_waits() {
+        block_on(async {
+            let (api, seen) = fake_server(vec![Reply::new(429, "slow down").header("retry-after-ms", "0"), ok()]).await;
+            let (auth, _) = fake_server(vec![refresh_reply()]).await;
+            let (p, d) = plan(&auth, &api);
+            let (spec, _) = p.resolve("openai-chatgpt/gpt-5.5").unwrap();
+            let msgs = [Message::user("ping")];
+            let req = Request {
+                model: &spec,
+                thinking: Rc::new(Cell::new(Thinking::Off)),
+                system: "",
+                tools: &[],
+                messages: &msgs,
+                max_tokens: None,
+                session_id: None,
+            };
+            assert!(
+                p.stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30))
+                    .await
+                    .is_ok()
+            );
+            assert_eq!(seen.lock().unwrap().len(), 2);
+            let _ = std::fs::remove_dir_all(d);
+        });
     }
 
     #[test]

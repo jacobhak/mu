@@ -85,9 +85,9 @@ impl Agent {
         self.model.model.provider == chatgpt::PROVIDER_ID
     }
 
-    /// Nothing is asked of the gateway: the model is native or none is chosen yet.
+    /// Nothing is asked of the gateway: the model is native, external runtime, or none is chosen yet.
     fn gateway_idle(&self) -> bool {
-        self.model.model.native || self.model.model.is_unselected()
+        self.model.model.native || self.model.model.is_external_runtime() || self.model.model.is_unselected()
     }
 
     /// A native model's reasoning support is what its spec says; unknown-price catalogue heuristics
@@ -353,11 +353,19 @@ impl Agent {
     pub(crate) fn set_model(&mut self, sel: &str) {
         match self.ports.providers.resolve(sel) {
             Ok((spec, level)) => {
+                self.model.chain = model_chain(&self.ports.providers.cfg, sel, &spec.id);
                 if let Some(s) = self.session.as_mut() {
                     s.model_change(&spec.id);
+                    s.custom("model_chain", json!(self.model.chain));
                 }
                 if self.model.model.provider != spec.provider {
                     self.costs.quota.borrow_mut().provider_changed();
+                }
+                if !spec.is_claude_code() {
+                    self.drop_claude();
+                }
+                if !spec.is_antigravity() {
+                    self.drop_antigravity();
                 }
                 self.model.model = spec;
                 self.sync_model_state();

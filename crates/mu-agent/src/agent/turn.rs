@@ -29,6 +29,23 @@ impl Default for LoopState {
     }
 }
 
+pub(super) fn failover_compatibility(model: &ModelSpec, wire: &[Message], overhead: u64) -> Result<(), &'static str> {
+    if model.is_claude_code() {
+        return Err("claude-code runtime models cannot be used as HTTP provider failovers");
+    }
+    if model.is_antigravity() {
+        return Err("antigravity runtime models cannot be used as HTTP provider failovers");
+    }
+    if !model.images && wire.iter().any(|m| m.image_stats().0 > 0) {
+        return Err("model does not support images");
+    }
+    let tokens = wire.iter().fold(overhead, |total, message| total.saturating_add(message.estimate_tokens(model)));
+    if tokens >= u64::from(model.context_window) {
+        return Err("estimated context exceeds its window");
+    }
+    Ok(())
+}
+
 impl Agent {
     pub fn push(&mut self, m: Message) {
         self.push_as(m, false);
@@ -260,6 +277,12 @@ impl Agent {
 
     /// Runs requests until the pass ends: one per tool round, plus the retry after an overflow.
     async fn run_loop(&mut self, cancel: &CancellationToken) -> Flow {
+        if self.model.model.is_claude_code() {
+            return self.run_claude_loop(cancel).await;
+        }
+        if self.model.model.is_antigravity() {
+            return self.run_antigravity_loop(cancel).await;
+        }
         let mut st = LoopState::default();
         loop {
             if st.compaction == CompactionCheck::Due && self.compaction_due(0) {
@@ -274,7 +297,8 @@ impl Agent {
             if cancel.is_cancelled() {
                 return Flow::Aborted;
             }
-            let due = self.budget.as_mut().map(|b| b.step());
+            let spent = self.costs.cost.total;
+            let due = self.budget.as_mut().map(|b| b.step(spent));
             let notice = match (due, self.budget.as_ref()) {
                 (Some(d), Some(b)) => b.message(d),
                 _ => None,
@@ -287,7 +311,7 @@ impl Agent {
             }
             // Held until the reply ends: a reply that turns out to be a dismissal is never shown.
             let answering_reminder = self.messages.ends_with_reminder();
-            let (reply, dismissed) = self.stream_reply(cancel, answering_reminder).await;
+            let (reply, dismissed) = self.stream_failover(cancel, answering_reminder).await;
             let msg = match reply {
                 Ok(m) => m,
                 Err(ProviderError::Aborted) => return Flow::Aborted,
@@ -359,12 +383,167 @@ impl Agent {
         }
     }
 
+    pub(super) async fn stream_failover(
+        &mut self,
+        cancel: &CancellationToken,
+        answering_reminder: bool,
+    ) -> (Result<Message, ProviderError>, bool) {
+        let chain = self.model.chain.clone();
+        let mut candidate = self.model.model.clone();
+        let mut index = chain.as_ref().map_or(0, |c| c.index);
+        let mut switched = false;
+        let mut override_level: Option<(Thinking, Thinking)> = None;
+        loop {
+            if cancel.is_cancelled() {
+                if let Some((old, level)) = override_level
+                    && self.model.live_thinking.get() == level
+                {
+                    self.model.live_thinking.set(old);
+                }
+                if switched {
+                    self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
+                }
+                return (Err(ProviderError::Aborted), false);
+            }
+            let threshold = chain.as_ref().map(|c| std::time::Duration::from_millis(c.threshold_ms));
+            let result = self.stream_reply(cancel, answering_reminder, &candidate, threshold).await;
+            if cancel.is_cancelled() {
+                if let Some((old, level)) = override_level
+                    && self.model.live_thinking.get() == level
+                {
+                    self.model.live_thinking.set(old);
+                }
+                if switched {
+                    self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
+                }
+                return (Err(ProviderError::Aborted), false);
+            }
+            if switched
+                && let Ok(Message::Assistant { stop_reason, error_message, usage, .. }) = &result.0
+                && matches!(stop_reason, StopReason::Error | StopReason::Aborted)
+            {
+                let mut usage = usage.clone();
+                self.costs.cost.record(&candidate.provider, &candidate.id, &mut usage);
+                self.emit_status();
+                if let Some((old, level)) = override_level.take()
+                    && self.model.live_thinking.get() == level
+                {
+                    self.model.live_thinking.set(old);
+                }
+                self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
+                let error = if *stop_reason == StopReason::Aborted {
+                    ProviderError::Aborted
+                } else {
+                    ProviderError::Fatal(error_message.clone().unwrap_or_else(|| "candidate response failed".into()))
+                };
+                return (Err(error), false);
+            }
+            if result.0.is_ok() && switched {
+                if self.model.model.provider != candidate.provider {
+                    self.costs.quota.borrow_mut().provider_changed();
+                }
+                self.model.model = candidate;
+                if let Some(c) = self.model.chain.as_mut() {
+                    c.index = index;
+                }
+                if let Some(s) = self.session.as_mut() {
+                    let mut data = json!(self.model.chain);
+                    data["committed_model"] = json!(self.model.model.id);
+                    s.custom("model_chain", data);
+                }
+                self.sync_model_state();
+                if let Some((_, level)) = override_level
+                    && self.model.live_thinking.get() == level
+                {
+                    self.set_thinking(level);
+                }
+                self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: true });
+                return result;
+            }
+            if let Some((old, level)) = override_level.take()
+                && self.model.live_thinking.get() == level
+            {
+                self.model.live_thinking.set(old);
+            }
+            if !matches!(result.0, Err(ProviderError::RateLimit { .. })) || chain.is_none() {
+                if switched {
+                    self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
+                    // An overflow from an uncommitted candidate must not compact the original
+                    // model's history and retry the already rate-limited original.
+                    if let Err(ProviderError::Overflow(message)) = &result.0 {
+                        return (Err(ProviderError::Fatal(message.clone())), result.1);
+                    }
+                }
+                return result;
+            }
+            let c = chain.as_ref().expect("rate-limit failover requires a chain");
+            let mut found = None;
+            while index + 1 < c.models.len() {
+                if cancel.is_cancelled() {
+                    if switched {
+                        self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
+                    }
+                    return (Err(ProviderError::Aborted), false);
+                }
+                index += 1;
+                let next = &c.models[index];
+                let resolved = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        if switched {
+                            self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
+                        }
+                        return (Err(ProviderError::Aborted), false);
+                    }
+                    r = self.ports.providers.resolve_relayed(next) => r,
+                };
+                let (spec, level) = match resolved {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.notice(format!("skipping failover {next}: {e}"));
+                        continue;
+                    }
+                };
+                let wire = self.wire_messages();
+                let overhead = self.system_tokens() + mu_base::tool::tool_tokens(&self.tool_defs());
+                if let Err(reason) = failover_compatibility(&spec, &wire, overhead) {
+                    self.notice(format!("skipping failover {next}: {reason}"));
+                    continue;
+                }
+                self.emit(AgentEvent::Failover {
+                    from: candidate.id.clone(),
+                    to: spec.id.clone(),
+                    attempt: index,
+                    total: c.models.len() - 1,
+                });
+                switched = true;
+                if let Some(level) = level {
+                    let old = self.model.live_thinking.replace(level);
+                    override_level = Some((old, level));
+                }
+                found = Some(spec);
+                break;
+            }
+            match found {
+                Some(spec) => candidate = spec,
+                None => {
+                    if switched {
+                        self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
+                    }
+                    self.notice("no compatible failover models remain");
+                    return result;
+                }
+            }
+        }
+    }
+
     /// One streamed request over the current history. A reply that answers the ask reminder is held
     /// back while it streams; `dismissed` says it was a dismissal, so the held events are dropped.
     async fn stream_reply(
         &mut self,
         cancel: &CancellationToken,
         answering_reminder: bool,
+        model: &ModelSpec,
+        threshold: Option<std::time::Duration>,
     ) -> (Result<Message, ProviderError>, bool) {
         let system = self.system();
         let sid = self.session_id();
@@ -372,14 +551,14 @@ impl Agent {
         // Every tool call in the history has its result and vice versa (`to_wire` also repairs).
         debug_assert!(mu_base::message::check_tool_pairs(&wire).is_ok(), "unpaired tool calls in the request");
         let defs = self.tool_defs();
-        self.memo.sent_prefix = Some(self.prefix_key(&defs));
+        self.memo.sent_prefix = if model.id == self.model.model.id { Some(self.prefix_key(&defs)) } else { None };
         let mut held = Vec::new();
         let mut failed = Vec::new();
         // How long each stretch of thinking took, for the reply's thinking blocks.
         let mut thinking = (None::<std::time::Instant>, Vec::<u64>::new());
         let reply = {
             let req = Request {
-                model: &self.model.model,
+                model,
                 thinking: self.model.live_thinking.clone(),
                 system: &system,
                 tools: &defs,
@@ -425,7 +604,10 @@ impl Agent {
                     let _ = tx.send(e);
                 }
             };
-            self.ports.providers.stream(&req, cancel, &mut ev).await
+            match threshold {
+                Some(limit) => self.ports.providers.stream_with_rate_limit(&req, cancel, &mut ev, limit).await,
+                None => self.ports.providers.stream(&req, cancel, &mut ev).await,
+            }
         };
         if let Some(began) = thinking.0 {
             thinking.1.push(began.elapsed().as_secs());
@@ -436,7 +618,7 @@ impl Agent {
         });
         if !failed.is_empty() {
             for mut u in failed {
-                self.costs.cost.record(&self.model.model.provider, &self.model.model.id, &mut u);
+                self.costs.cost.record(&model.provider, &model.id, &mut u);
             }
             self.emit_status();
         }
@@ -451,7 +633,7 @@ impl Agent {
 
     /// Stores an assistant reply and refreshes the status line. Context, cost and quota move with
     /// every response, not just at turn end.
-    fn record_reply(&mut self, msg: Message, stop: StopReason) {
+    pub(super) fn record_reply(&mut self, msg: Message, stop: StopReason) {
         self.push(msg);
         self.request_title();
         self.refresh_model_meta();
@@ -515,6 +697,7 @@ impl Agent {
             let runnable = pass.skip.is_none()
                 && !cancel.is_cancelled()
                 && !self.ports.inbox.borrow().stop
+                && !self.ports.inbox.borrow().urgent
                 && !self.budget.as_ref().is_some_and(|b| b.stopped());
             let together = runnable && self.tools.permissions.runs_concurrently(&self.tools, &name, &args);
             if !together {
@@ -562,6 +745,8 @@ impl Agent {
                 pass.skip = Some(SKIP_ABORTED);
             } else if self.ports.inbox.borrow().stop {
                 pass.skip = Some(SKIP_STOPPED);
+            } else if self.ports.inbox.borrow().urgent {
+                pass.skip = Some(SKIP_STEER);
             }
         }
         if let Some(reason) = pass.skip {
@@ -581,16 +766,20 @@ impl Agent {
         // One interruptible wait for the group: only the latest registered wait hears the user.
         let guard = items.iter().find_map(|p| self.wait_guard(&p.name, &p.args));
         let wait = guard.as_ref().map(|g| g.token());
-        let outs: Vec<ToolOutput> = {
+        let call = self.call_token(cancel);
+        let mut outs: Vec<ToolOutput> = {
             use futures_util::StreamExt;
             let this = &*self;
             futures_util::stream::iter(&items)
-                .map(|p| this.exec_tool(&p.id, &p.name, &p.args, cancel, wait.clone()))
+                .map(|p| this.exec_tool(&p.id, &p.name, &p.args, &call, wait.clone()))
                 .buffered(MAX_CONCURRENT_CALLS)
                 .collect()
                 .await
         };
         drop(guard);
+        for out in &mut outs {
+            Self::mark_interrupted(&call, cancel, out);
+        }
         for (p, out) in items.into_iter().zip(outs) {
             let out = self.end_tool(&p.id, &p.name, p.args, None, out).await;
             self.after_call(p.i, &p.id, &p.name, out, pass);

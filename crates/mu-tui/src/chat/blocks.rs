@@ -303,7 +303,7 @@ mod tests {
     /// A `bash` job that has been running, or ran, for `secs` seconds at `fixed_now`.
     fn bash_job(state: SubagentState, secs: f64) -> SubagentStatus {
         let elapsed = std::time::Duration::from_secs_f64(secs);
-        let running = state == SubagentState::Running;
+        let running = state.is_active();
         let now = fixed_now();
         let started = if running { now - elapsed } else { std::time::SystemTime::UNIX_EPOCH };
         let ended = (!running).then(|| started + elapsed);

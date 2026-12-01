@@ -267,15 +267,21 @@ impl Agent {
         let mut summary = String::new();
         for chunk in &chunks {
             let prompt = summary_prompt(chunk, prev.as_deref(), focus, &extra);
-            summary = match self
-                .ports
-                .providers
-                .complete(&self.model.model.id, SYSTEM_PROMPT, &prompt, SUMMARY_MAX_TOKENS, cancel)
-                .await
-            {
+            let completed = if self.model.model.is_claude_code() {
+                self.complete_via_claude(&self.model.model.wire_id, SYSTEM_PROMPT, &prompt).await
+            } else if self.model.model.is_antigravity() {
+                self.complete_via_antigravity(&self.model.model.wire_id, SYSTEM_PROMPT, &prompt, cancel).await
+            } else {
+                self.ports
+                    .providers
+                    .complete(&self.model.model.id, SYSTEM_PROMPT, &prompt, SUMMARY_MAX_TOKENS, cancel)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            summary = match completed {
                 Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
                 Ok(_) => return Outcome::Failed("empty summary".into()),
-                Err(e) => return Outcome::Failed(e.to_string()),
+                Err(e) => return Outcome::Failed(e),
             };
             prev = Some(summary.clone());
         }
@@ -296,6 +302,16 @@ impl Agent {
         self.compaction.fresh_from = self.messages.len();
         self.compaction.since = 0;
         self.compaction.failed_at = None;
+        if self.model.model.is_claude_code() {
+            // Start a fresh Claude Code epoch seeded with the compaction summary on the next turn.
+            self.drop_claude();
+            self.claude_checkpoint = None;
+        }
+        if self.model.model.is_antigravity() {
+            // Start a fresh Antigravity ACP session seeded with the compaction summary on the next turn.
+            self.drop_antigravity();
+            self.antigravity_checkpoint = None;
+        }
         self.emit(AgentEvent::Compacted { before, after: after_est });
         self.emit_status();
         Outcome::Done
@@ -315,6 +331,69 @@ impl Agent {
         self.title.requested = true;
         let (providers, tx, sid) = (self.ports.providers.clone(), self.title.tx.clone(), self.session_id());
         let cancel = self.title.cancel.clone();
+        if self.model.model.is_claude_code() {
+            let claude_env = self.resolve_claude_env().ok();
+            let cwd = self.cwd.clone();
+            let fallback: String = prompt.lines().next().unwrap_or("").trim().chars().take(60).collect();
+            tokio::task::spawn_local(async move {
+                let title = if let Some((cmd, cfg_dir)) = claude_env {
+                    mu_claude::complete_once(
+                        &cmd,
+                        &cwd,
+                        cfg_dir.as_deref(),
+                        "haiku",
+                        Some(TITLE_SYSTEM),
+                        &prompt,
+                        std::time::Duration::from_secs(20),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|s| extract_title(&s))
+                } else {
+                    None
+                };
+                let chosen = title.or_else(|| (!fallback.is_empty()).then_some(fallback));
+                if !cancel.is_cancelled()
+                    && let Some(t) = chosen
+                {
+                    let _ = tx.send((sid, t));
+                }
+            });
+            return;
+        }
+        if self.model.model.is_antigravity() {
+            let ag_env = self.resolve_antigravity_env().ok();
+            let cwd = self.cwd.clone();
+            let fallback: String = prompt.lines().next().unwrap_or("").trim().chars().take(60).collect();
+            tokio::task::spawn_local(async move {
+                let title = if let Some((cmd, gemini_dir, app_data_dir)) = ag_env {
+                    let mut opts = mu_antigravity::SpawnOpts::new(cmd, cwd);
+                    opts.gemini_dir = gemini_dir;
+                    opts.app_data_dir = app_data_dir;
+                    opts.init_timeout = std::time::Duration::from_secs(20);
+                    opts.request_timeout = std::time::Duration::from_secs(20);
+                    mu_antigravity::complete_once(
+                        opts,
+                        Some("gemini-3.8-flash"),
+                        Some(TITLE_SYSTEM),
+                        &prompt,
+                        cancel.clone(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|(s, _)| extract_title(&s))
+                } else {
+                    None
+                };
+                let chosen = title.or_else(|| (!fallback.is_empty()).then_some(fallback));
+                if !cancel.is_cancelled()
+                    && let Some(t) = chosen
+                {
+                    let _ = tx.send((sid, t));
+                }
+            });
+            return;
+        }
         tokio::task::spawn_local(async move {
             let r = providers.complete("smol", TITLE_SYSTEM, &prompt, 64, &cancel).await;
             if let Some(t) = r.ok().and_then(|s| extract_title(&s)) {

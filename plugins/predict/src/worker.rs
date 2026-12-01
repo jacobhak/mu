@@ -3,7 +3,7 @@
 //! being computed is never interrupted.
 
 use crate::engine::State;
-use pi_predict::Predictor;
+use omp_predict::Predictor;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};

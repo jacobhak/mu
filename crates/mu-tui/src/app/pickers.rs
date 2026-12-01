@@ -39,6 +39,13 @@ fn model_items(rows: Vec<ModelRow>) -> (Vec<Item>, Vec<String>) {
                 ModelKind::Gateway { native: None, context_length } => {
                     context_length.map_or(String::new(), |c| format!("{}k ctx", c / 1000))
                 }
+                ModelKind::Runtime { runtime, detail } => {
+                    if detail.is_empty() {
+                        runtime.clone()
+                    } else {
+                        format!("{runtime} · {detail}")
+                    }
+                }
                 ModelKind::Listed => "models.toml".into(),
             };
             ids.push(m.id.clone());
@@ -215,7 +222,10 @@ impl App {
     pub(super) fn open_model_roles(&mut self, role: Option<String>) {
         self.host_call(models_host::ROLE_TABLE, &(), move |app, r: Result<RoleTable, String>| match r {
             Ok(t) => match RoleEditor::new(t.set, t.path, t.roles, role.as_deref()) {
-                Ok(st) => app.open_overlay(Overlay::ModelRoles { st: Box::new(st) }),
+                Ok(mut st) => {
+                    st.set_failover_config(t.failover, t.wait_threshold);
+                    app.open_overlay(Overlay::ModelRoles { st: Box::new(st) });
+                }
                 Err(e) => app.error(&e),
             },
             Err(e) => app.error(&format!("cannot read the model roles: {e}")),
@@ -432,7 +442,7 @@ impl App {
         self.open_next_dialog();
     }
 
-    fn save_role(&mut self, set: &str, role: &str, value: Option<&str>, meta: Option<&RoleMeta>) {
+    fn save_role(&mut self, set: &str, role: &str, value: Option<&str>, meta: Option<&RoleMeta>, chain: Vec<String>) {
         let (set, role, value) = (set.to_string(), role.to_string(), value.map(String::from));
         let (args_set, args_role, model) = (set.clone(), role.clone(), value.clone());
         let done = move |app: &mut App, saved: Result<(), String>| match saved {
@@ -448,25 +458,32 @@ impl App {
         };
         match meta {
             Some(meta) => {
-                let args = models_host::EditCustomRole { set: args_set, role: args_role, model, meta: meta.clone() };
-                self.host_call(models_host::EDIT_CUSTOM_ROLE, &args, done);
+                let args = models_host::EditCustomRoleWithFailover {
+                    set: args_set,
+                    role: args_role,
+                    model,
+                    meta: meta.clone(),
+                    chain,
+                };
+                self.host_call(models_host::EDIT_CUSTOM_ROLE_WITH_FAILOVER, &args, done);
             }
             None => {
-                let args = models_host::EditRole { set: args_set, role: args_role, model };
-                self.host_call(models_host::EDIT_ROLE, &args, done);
+                let args = models_host::EditRoleWithFailover { set: args_set, role: args_role, model, chain };
+                self.host_call(models_host::EDIT_ROLE_WITH_FAILOVER, &args, done);
             }
         }
     }
 
     fn delete_role(&mut self, set: &str, role: &str) {
-        let args = models_host::EditCustomRole {
+        let args = models_host::EditCustomRoleWithFailover {
             set: set.to_string(),
             role: role.to_string(),
             model: None,
             meta: RoleMeta::default(),
+            chain: Vec::new(),
         };
         let (set, role) = (set.to_string(), role.to_string());
-        self.host_call(models_host::EDIT_CUSTOM_ROLE, &args, move |app, r: Result<(), String>| match r {
+        self.host_call(models_host::EDIT_CUSTOM_ROLE_WITH_FAILOVER, &args, move |app, r: Result<(), String>| match r {
             Ok(()) => {
                 app.reload_role_views();
                 app.notice(&format!("deleted @{role} from set {set}"));
@@ -482,6 +499,7 @@ impl App {
                 Ok(t) => {
                     if let Some(Overlay::ModelRoles { st }) = &mut app.dialogs.shown {
                         st.saved(t.set, t.roles);
+                        st.set_failover_config(t.failover, t.wait_threshold);
                     }
                 }
                 Err(e) => app.error(&format!("cannot read the model roles: {e}")),
@@ -511,12 +529,35 @@ impl App {
             OverlayEvent::McpTrust(false, _) => {}
             OverlayEvent::SetModel(id) => self.send(Command::SetModel(id)),
             OverlayEvent::LoadRoleModels => self.request_role_models(),
-            OverlayEvent::SaveRole { set, role, value, meta } => {
-                self.save_role(&set, &role, value.as_deref(), meta.as_ref())
+            OverlayEvent::SaveThreshold { threshold } => {
+                self.flows.model_request_seq += 1;
+                let request = self.flows.model_request_seq;
+                if let Some(Overlay::ModelRoles { st }) = &mut self.dialogs.shown {
+                    st.begin_threshold_save(request);
+                }
+                let saved_threshold = threshold.clone();
+                self.host_call(
+                    models_host::EDIT_FAILOVER_THRESHOLD,
+                    &threshold,
+                    move |app, result: Result<(), String>| match result {
+                        Ok(()) => {
+                            if let Some(Overlay::ModelRoles { st }) = &mut app.dialogs.shown {
+                                st.saved_threshold(request, saved_threshold);
+                            }
+                            app.notice("saved rate-limit wait threshold");
+                        }
+                        Err(e) => app.error(&format!("could not save rate-limit wait threshold: {e}")),
+                    },
+                );
+            }
+            OverlayEvent::SaveRole { set, role, value, meta, chain } => {
+                self.save_role(&set, &role, value.as_deref(), meta.as_ref(), chain)
             }
             OverlayEvent::DeleteRole { set, role } => self.delete_role(&set, &role),
             OverlayEvent::Login(LoginTarget::ChatGpt) => self.chatgpt_row(),
             OverlayEvent::Login(LoginTarget::Gateway(id)) => self.start_gateway_login(id),
+            OverlayEvent::Login(LoginTarget::ClaudeCode) => self.claude_code_login(),
+            OverlayEvent::Login(LoginTarget::Antigravity) => self.antigravity_login(),
             OverlayEvent::Login(LoginTarget::CustomProvider(None)) => self.start_custom_wizard(),
             OverlayEvent::Login(LoginTarget::CustomProvider(Some(id))) => self.start_custom_edit(&id),
             OverlayEvent::Login(LoginTarget::ApiKey(id)) => {

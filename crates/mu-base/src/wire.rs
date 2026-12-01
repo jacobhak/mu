@@ -43,8 +43,9 @@ use tokio::sync::{mpsc, oneshot};
 /// it wants: `None` for a client that only follows what the agent is doing (it is sent the agent's state and the
 /// events that change it, no prose, no tool output and no stored conversation), `Recent(bytes)` for the previous
 /// turn and up to that many bytes of the stored conversation before the turn in progress, with `Earlier` saying
-/// where the rest is; 23: `history_page`, the host call that reads stored history by page.
-pub const WIRE: u32 = 23;
+/// where the rest is; 23: `history_page`, the host call that reads stored history by page; 24: `SubagentState::Queued`,
+/// `Command::Interrupt`, and failover events).
+pub const WIRE: u32 = 24;
 
 /// How much of the conversation a connection is sent: the catch-up and the live events.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,7 +342,7 @@ fn map_inputs(inputs: &mut [UserInput], f: fn(&mut UserInput)) {
 }
 
 fn command_inputs(c: &mut Command, carry: &Carry) {
-    if let Command::Prompt(i) | Command::Steer(i) | Command::FollowUp(i) = c {
+    if let Command::Prompt(i) | Command::Steer(i) | Command::Interrupt(i) | Command::FollowUp(i) = c {
         (carry.input)(i);
     }
 }

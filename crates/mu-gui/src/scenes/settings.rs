@@ -129,6 +129,8 @@ fn facts() -> Facts {
             role("scout", Some("anthropic/haiku-5:off")),
             role("review", Some("anthropic/opus-5:high")),
         ],
+        failover: Default::default(),
+        wait_threshold: String::new(),
     };
     let sets = SetTable {
         sets: vec![

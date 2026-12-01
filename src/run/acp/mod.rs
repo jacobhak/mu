@@ -762,6 +762,30 @@ impl Server {
                     mu_base::events::retry_notice(attempt, max_attempts, delay, &reason),
                 )
             }
+            AgentEvent::Failover { from, to, attempt, total } => {
+                if std::mem::take(&mut s.streamed) {
+                    update(
+                        sid,
+                        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n\n— rate-limited attempt abandoned; the reply starts over below —\n\n"}}),
+                    );
+                }
+                s.stream.clear();
+                notice(
+                    notices,
+                    s.prompt.is_some(),
+                    sid,
+                    "warning",
+                    format!("Rate limit: {from}. Trying failover {attempt}/{total}: {to}"),
+                );
+            }
+            AgentEvent::FailoverEnd { model, success } => {
+                let msg = if success {
+                    format!("Switched session model to {model}")
+                } else {
+                    format!("Failover stopped; session model remains {model}")
+                };
+                notice(notices, s.prompt.is_some(), sid, "info", msg);
+            }
             AgentEvent::Compacted { before, after } => {
                 notice(notices, s.prompt.is_some(), sid, "info", format!("compacted {before}→{after} tokens"))
             }
@@ -869,6 +893,7 @@ async fn open_session(
     let (spec, level) = pick_model(&cfgs, &providers, model.clone(), thinking)?;
     let run = agent::RunConfig {
         pin_model: model.is_some() && resume.is_some(),
+        model_selector: crate::cli::select::selector_provenance(&cfgs, model.as_deref()),
         pin_thinking: thinking.is_some() && resume.is_some(),
         permission_mode: permissions,
         task_launch: crate::run::task_launch(None, &cfgs),

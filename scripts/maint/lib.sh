@@ -44,17 +44,11 @@ ghw() {
   gh "$@"
 }
 
-# Every git push / tag / install goes through here: pushw <git-dir> <git args...>
+# Every git push goes through here: pushw <git-dir> <git args...>
 pushw() {
   local dir="$1"; shift
   if dry; then dry_log "git -C $dir $*"; return 0; fi
   git -C "$dir" "$@"
-}
-
-# Runs a command that publishes something (e.g. install.sh) unless dry.
-publishw() {
-  if dry; then dry_log "$*"; return 0; fi
-  "$@"
 }
 
 # issue_upsert <label> <title> <bodyfile>

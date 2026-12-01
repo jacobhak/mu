@@ -20,6 +20,20 @@ pub struct ModelConfig {
     /// Keyed by the full `provider/model` id.
     pub models: BTreeMap<String, ModelLimits>,
     pub compaction: ModelCompaction,
+    pub failover: FailoverConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct FailoverConfig {
+    pub wait_threshold: String,
+    pub sets: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self { wait_threshold: "30s".into(), sets: BTreeMap::new() }
+    }
 }
 
 /// What `[roles.<name>]` says about a custom role beyond its models.
@@ -81,6 +95,14 @@ impl ModelConfig {
     }
 }
 
+pub fn concrete_selector(selector: &str) -> bool {
+    if selector.chars().any(char::is_whitespace) || selector.starts_with('@') {
+        return false;
+    }
+    let (base, _) = crate::models::split_level(selector);
+    base.split_once('/').is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty())
+}
+
 /// A letter, then letters, digits, `-` or `_`.
 pub fn valid_set_name(name: &str) -> bool {
     let mut c = name.chars();
@@ -109,7 +131,23 @@ pub fn parse(text: &str) -> (ModelConfig, Vec<String>) {
         roles: section(&table, "roles", &mut warn),
         models: section(&table, "models", &mut warn),
         compaction: section(&table, "compaction", &mut warn),
+        failover: section(&table, "failover", &mut warn),
     };
+    if crate::config::parse_duration(&cfg.failover.wait_threshold).is_none() {
+        warn.push("models.toml: invalid failover.wait_threshold; using 30s".into());
+        cfg.failover.wait_threshold = "30s".into();
+    }
+    for (set, roles) in &mut cfg.failover.sets {
+        for (role, chain) in roles {
+            chain.retain(|selector| {
+                let valid = concrete_selector(selector);
+                if !valid {
+                    warn.push(format!("models.toml: ignoring invalid failover selector `{selector}` for {set}.{role}"));
+                }
+                valid
+            });
+        }
+    }
     let builtins: Vec<String> = cfg.roles.keys().filter(|n| crate::roles::is_builtin(n)).cloned().collect();
     for name in builtins {
         cfg.roles.remove(&name);
@@ -157,6 +195,113 @@ fn sets_mut(doc: &mut DocumentMut) -> Result<&mut dyn TableLike, String> {
         })
         .as_table_like_mut()
         .ok_or_else(|| not_a_table("sets"))
+}
+
+pub(crate) fn write_failover_chain(text: &str, set: &str, role: &str, chain: &[String]) -> Result<String, String> {
+    let mut doc = parse_doc(text)?;
+    let failover = doc
+        .as_table_mut()
+        .entry("failover")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| not_a_table("failover"))?;
+    let sets = failover
+        .entry("sets")
+        .or_insert_with(|| Item::Table(implicit()))
+        .as_table_like_mut()
+        .ok_or_else(|| not_a_table("failover.sets"))?;
+    let roles = sets
+        .entry(set)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| not_a_table(&format!("failover.sets.{set}")))?;
+    if chain.is_empty() {
+        roles.remove(role);
+    } else {
+        roles.insert(role, value(chain.iter().map(String::as_str).collect::<Array>()));
+    }
+    Ok(doc.to_string())
+}
+
+pub(crate) fn write_failover_threshold(text: &str, threshold: &str) -> Result<String, String> {
+    let mut doc = parse_doc(text)?;
+    let failover = doc
+        .as_table_mut()
+        .entry("failover")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| not_a_table("failover"))?;
+    failover.insert("wait_threshold", value(threshold));
+    Ok(doc.to_string())
+}
+
+pub(crate) fn write_failover(
+    text: &str,
+    set: &str,
+    role: &str,
+    chain: &[String],
+    threshold: &str,
+) -> Result<String, String> {
+    let text = write_failover_chain(text, set, role, chain)?;
+    write_failover_threshold(&text, threshold)
+}
+
+#[cfg(test)]
+mod failover_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_round_trip() {
+        let original = "# retained\n[sets.main]\ndefault = 'a/model'\n";
+        let (cfg, warnings) = parse(original);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.failover.wait_threshold, "30s");
+        let out =
+            write_failover(original, "main", "default", &["b/model:high".into(), "c/model".into()], "10s").unwrap();
+        assert!(out.contains("# retained"));
+        let (cfg, warnings) = parse(&out);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.failover.sets["main"]["default"], ["b/model:high", "c/model"]);
+        assert_eq!(cfg.failover.wait_threshold, "10s");
+        let out = write_failover(&out, "main", "default", &[], "30s").unwrap();
+        assert!(!parse(&out).0.failover.sets["main"].contains_key("default"));
+    }
+
+    #[test]
+    fn set_operations_preserve_failover_and_render_round_trips() {
+        let text = "[sets.main]\ndefault = 'a/model'\n[failover]\nwait_threshold = '10s'\n\
+                    [failover.sets.main]\ndefault = ['b/model']\n";
+        let copied = copy_set_failover(text, Some("main"), "copy").unwrap();
+        assert_eq!(parse(&copied).0.failover.sets["copy"]["default"], ["b/model"]);
+        let copied = write_set(&copied, "copy", &BTreeMap::new()).unwrap();
+        let renamed = rename_set(&copied, "copy", "renamed", false).unwrap();
+        let cfg = parse(&renamed).0;
+        assert_eq!(cfg.failover.sets["renamed"]["default"], ["b/model"]);
+        assert!(!cfg.failover.sets.contains_key("copy"));
+        assert_eq!(parse(&render(&cfg)).0.failover, cfg.failover);
+        let removed = remove_set(&renamed, "renamed").unwrap();
+        assert!(!parse(&removed).0.failover.sets.contains_key("renamed"));
+        assert!(copy_set_failover(text, Some("main"), "main").is_err());
+        assert!(rename_set(text, "main", "orphan", false).is_ok());
+        let orphan = format!("{text}\n[failover.sets.orphan]\ndefault = ['c/model']\n");
+        assert!(copy_set_failover(&orphan, Some("main"), "orphan").is_err());
+        assert!(rename_set(&orphan, "main", "orphan", false).is_err());
+    }
+
+    #[test]
+    fn selectors_require_a_concrete_model() {
+        for invalid in ["@default", "provider/", "provider/:high", "provider/model name", "/model"] {
+            assert!(!concrete_selector(invalid), "{invalid}");
+        }
+        assert!(concrete_selector("provider/path/model:high"));
+    }
+
+    #[test]
+    fn invalid_threshold_defaults_and_warns() {
+        let (cfg, warnings) = parse("[failover]\nwait_threshold = 'bad'\n");
+        assert_eq!(cfg.failover.wait_threshold, "30s");
+        assert_eq!(warnings.len(), 1);
+    }
 }
 
 /// Sets `sets.<set>.<role> = value`, creating what is missing.
@@ -278,9 +423,32 @@ pub(crate) fn write_set(text: &str, name: &str, roles: &BTreeMap<String, String>
     Ok(doc.to_string())
 }
 
+fn failover_sets_mut(doc: &mut DocumentMut) -> Result<Option<&mut dyn TableLike>, String> {
+    let Some(failover) = doc.get_mut("failover") else { return Ok(None) };
+    let failover = failover.as_table_like_mut().ok_or_else(|| not_a_table("failover"))?;
+    let Some(sets) = failover.get_mut("sets") else { return Ok(None) };
+    Ok(Some(sets.as_table_like_mut().ok_or_else(|| not_a_table("failover.sets"))?))
+}
+
+pub(crate) fn copy_set_failover(text: &str, from: Option<&str>, name: &str) -> Result<String, String> {
+    let mut doc = parse_doc(text)?;
+    if let Some(sets) = failover_sets_mut(&mut doc)? {
+        if sets.contains_key(name) {
+            return Err(format!("failover settings for model set `{name}` already exist; fix them by hand"));
+        }
+        if let Some(item) = from.and_then(|source| sets.get(source)).cloned() {
+            sets.insert(name, item);
+        }
+    }
+    Ok(doc.to_string())
+}
+
 pub(crate) fn remove_set(text: &str, name: &str) -> Result<String, String> {
     let mut doc = parse_doc(text)?;
     sets_mut(&mut doc)?.remove(name).ok_or_else(|| format!("no model set `{name}`"))?;
+    if let Some(sets) = failover_sets_mut(&mut doc)? {
+        sets.remove(name);
+    }
     Ok(doc.to_string())
 }
 
@@ -293,6 +461,14 @@ pub fn rename_set(text: &str, old: &str, new: &str, make_active: bool) -> Result
     }
     let item = sets.remove(old).ok_or_else(|| format!("no model set `{old}`"))?;
     sets.insert(new, item);
+    if let Some(sets) = failover_sets_mut(&mut doc)? {
+        if sets.contains_key(new) {
+            return Err(format!("failover settings for model set `{new}` already exist; fix them by hand"));
+        }
+        if let Some(item) = sets.remove(old) {
+            sets.insert(new, item);
+        }
+    }
     if make_active {
         doc.insert("set", value(new));
     }
@@ -368,6 +544,22 @@ pub fn render(cfg: &ModelConfig) -> String {
         let mut c = implicit();
         c.insert("thresholds", Item::Table(th));
         doc.insert("compaction", Item::Table(c));
+    }
+    if cfg.failover != FailoverConfig::default() {
+        let mut failover = Table::new();
+        failover.insert("wait_threshold", value(cfg.failover.wait_threshold.as_str()));
+        if !cfg.failover.sets.is_empty() {
+            let mut sets = implicit();
+            for (name, roles) in &cfg.failover.sets {
+                let mut table = Table::new();
+                for (role, chain) in roles {
+                    table.insert(role, value(chain.iter().map(String::as_str).collect::<Array>()));
+                }
+                sets.insert(name, Item::Table(table));
+            }
+            failover.insert("sets", Item::Table(sets));
+        }
+        doc.insert("failover", Item::Table(failover));
     }
     doc.to_string()
 }

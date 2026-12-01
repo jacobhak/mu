@@ -61,6 +61,11 @@ fn permanent(kind: &str, msg: &str) -> bool {
 
 /// Maps an in-stream error event to a retry class by its error type name.
 pub fn stream_error(kind: &str, msg: &str) -> ProviderError {
+    if kind == "rate_limit_error"
+        || (matches!(kind, "api_error" | "upstream_error") && (msg.starts_with("429 ") || msg.starts_with("HTTP 429")))
+    {
+        return ProviderError::RateLimit { msg: msg.into(), retry_after: retry::hint(msg) };
+    }
     let retryable = !permanent(kind, msg)
         && matches!(kind, "overloaded_error" | "rate_limit_error" | "api_error" | "upstream_error");
     retry::classify(msg.into(), None, retryable, false)

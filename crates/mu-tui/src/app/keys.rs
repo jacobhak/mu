@@ -326,6 +326,12 @@ impl App {
         if chatgpt::is_chatgpt(provider) {
             return self.start_chatgpt();
         }
+        if provider == mu_base::models::CLAUDE_CODE_PROVIDER {
+            return self.claude_code_login();
+        }
+        if provider == mu_base::models::ANTIGRAVITY_PROVIDER {
+            return self.antigravity_login();
+        }
         if provider == "custom" {
             return self.start_custom_wizard();
         }
@@ -356,6 +362,71 @@ impl App {
         self.with_api_key_rows(move |app, rows| {
             app.dialogs.shown =
                 Some(Overlay::Login { pick: Picker::from_rows(rows, |items| Select::new("Log in", items)) });
+        });
+    }
+
+    /// `/login claude-code` or the `Claude Code` row: probes readiness on the agent host.
+    pub(super) fn claude_code_login(&mut self) {
+        self.notice("Checking Claude Code CLI readiness…");
+        self.host_call(host::models::CLAUDE_PROBE, &(), move |app, r: Result<mu_claude::Readiness, String>| match r {
+            Ok(mu_claude::Readiness::Ready { path, version, config_dir, auth_method, models }) => {
+                let cfg_note = config_dir.map(|d| format!(" · config {}", d.display())).unwrap_or_default();
+                app.notice(&format!(
+                    "Claude Code ready ({version} at {}, auth: {auth_method}{cfg_note}, {} models). Pick a `claude-code/…` model in /switch.",
+                    path.display(),
+                    models.len()
+                ));
+            }
+            Ok(mu_claude::Readiness::NotInstalled { command }) => {
+                app.error(&format!(
+                    "Claude Code CLI `{command}` not found. Install Claude Code or set `[claude] command` in config.toml."
+                ));
+            }
+            Ok(mu_claude::Readiness::UnsupportedVersion { path, version, minimum }) => {
+                app.error(&format!(
+                    "Claude Code at {} is {version}; upgrade to >= {minimum}.",
+                    path.display()
+                ));
+            }
+            Ok(mu_claude::Readiness::NotAuthenticated { path, version, config_dir, detail }) => {
+                let cfg_note = config_dir.map(|d| format!(" (config {})", d.display())).unwrap_or_default();
+                app.error(&format!("Claude Code {version} at {}{cfg_note}: {detail}", path.display()));
+            }
+            Ok(mu_claude::Readiness::Error { path, message }) => {
+                let where_ = path.map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                app.error(&format!("Claude Code probe failed{where_}: {message}"));
+            }
+            Err(e) => app.error(&e),
+        });
+    }
+
+    /// `/login antigravity` or the `Antigravity` row: probes ACP readiness on the agent host.
+    pub(super) fn antigravity_login(&mut self) {
+        self.notice("Checking Antigravity ACP readiness…");
+        self.host_call(host::models::ANTIGRAVITY_PROBE, &(), move |app, r: Result<mu_antigravity::Readiness, String>| {
+            match r {
+                Ok(mu_antigravity::Readiness::Ready { path, version, tier, models }) => {
+                    let tier_note = tier.map(|t| format!(" · {}", t.name)).unwrap_or_default();
+                    app.notice(&format!(
+                        "Antigravity ready ({version} at {}{tier_note}, {} models). Pick an `antigravity/…` model in /switch.",
+                        path.display(),
+                        models.len()
+                    ));
+                }
+                Ok(mu_antigravity::Readiness::NotInstalled { command }) => {
+                    app.error(&format!(
+                        "Antigravity CLI `{command}` not found. Install Antigravity or set `[antigravity] command` in config.toml."
+                    ));
+                }
+                Ok(mu_antigravity::Readiness::NotAuthenticated { path, version, detail }) => {
+                    app.error(&format!("Antigravity {version} at {}: {detail}", path.display()));
+                }
+                Ok(mu_antigravity::Readiness::Error { path, message }) => {
+                    let where_ = path.map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                    app.error(&format!("Antigravity probe failed{where_}: {message}"));
+                }
+                Err(e) => app.error(&e),
+            }
         });
     }
 
@@ -540,6 +611,10 @@ impl App {
                 };
                 rows.push((edit, LoginTarget::CustomProvider(Some(c.id.clone()))));
             }
+            let claude_row = Item { label: "Claude Code".into(), detail: "local Claude Code CLI runtime".into() };
+            rows.push((claude_row, LoginTarget::ClaudeCode));
+            let antigravity_row = Item { label: "Antigravity".into(), detail: "local Antigravity ACP runtime".into() };
+            rows.push((antigravity_row, LoginTarget::Antigravity));
             let add =
                 Item { label: "+ Add a custom endpoint…".into(), detail: "guided: address, key, models".into() };
             rows.push((add, LoginTarget::CustomProvider(None)));
@@ -1575,8 +1650,23 @@ pub(super) mod tests {
             role: "default".into(),
             value: Some("a/new:low".into()),
             meta: None,
+            chain: vec!["backup/model".into()],
         });
         assert_eq!(cfg.role("default").as_deref(), Some("a/new:low"));
+        assert_eq!(cfg.failover_chain("main", "default"), vec!["backup/model"]);
+        app.on_overlay_event(OverlayEvent::SaveThreshold { threshold: "2m".into() });
+        assert_eq!(cfg.failover_wait_threshold_text(), "2m");
+        assert_eq!(cfg.failover_chain("main", "default"), vec!["backup/model"]);
+        app.on_overlay_event(OverlayEvent::SaveRole {
+            set: "main".into(),
+            role: "default".into(),
+            value: Some("a/invalid".into()),
+            meta: None,
+            chain: vec!["@smol".into()],
+        });
+        assert_eq!(cfg.role("default").as_deref(), Some("a/new:low"));
+        assert_eq!(cfg.failover_chain("main", "default"), vec!["backup/model"]);
+        assert_eq!(cfg.failover_wait_threshold_text(), "2m");
         assert!(std::fs::read_to_string(&path).unwrap().contains("default = \"a/new:low\""));
         assert_eq!(app.agent.status.model_id, "");
         assert!(commands.try_recv().is_err(), "role saves do not send commands to the session");
@@ -1606,9 +1696,11 @@ pub(super) mod tests {
             role: "writer".into(),
             value: Some("w/n".into()),
             meta: Some(meta.clone()),
+            chain: vec!["backup/model".into()],
         });
         assert_eq!(cfg.role("writer").as_deref(), Some("w/n"));
         assert_eq!(cfg.role_meta("writer"), Some(meta));
+        assert_eq!(cfg.failover_chain("main", "writer"), vec!["backup/model"]);
         let disk = std::fs::read_to_string(&path).unwrap();
         assert!(disk.contains("[roles.writer]") && disk.contains("delegate = true"), "{disk}");
 
@@ -1616,6 +1708,7 @@ pub(super) mod tests {
         let disk = std::fs::read_to_string(&path).unwrap();
         assert!(!disk.contains("writer") && !disk.contains("[roles"), "{disk}");
         assert_eq!((cfg.role("writer"), cfg.role_meta("writer")), (None, None));
+        assert!(cfg.failover_chain("main", "writer").is_empty());
         assert!(commands.try_recv().is_err(), "role edits never reach the session");
         std::fs::remove_file(path).unwrap();
     }
@@ -1775,6 +1868,7 @@ pub(super) mod tests {
                 role: "default".into(),
                 value: Some("a/new:low".into()),
                 meta: None,
+                chain: vec![],
             });
             assert!(!transcript_text(&app).contains("saved @default"), "nothing is said before the answer");
             pump_all(&mut app, &mut ui).await;

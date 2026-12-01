@@ -347,6 +347,7 @@ pub fn job(b: &JobBlock, cx: &LayoutCx) -> Vec<Line> {
 pub fn job_row(b: &JobBlock, cx: &LayoutCx, with_last: bool) -> Line {
     let JobBlock::Row { name, state, kind, secs, model, tools, cost, last, .. } = b else { return Line::new() };
     let (mark, role) = match state {
+        SubagentState::Queued => ('·', Role::Muted),
         SubagentState::Running => (cx.spin, Role::Accent),
         SubagentState::Done => ('✓', Role::Ok),
         SubagentState::Failed => ('✗', Role::Err),

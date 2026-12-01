@@ -9,7 +9,9 @@ use mu_provider::pi_import;
 use mu_tools::mcp::config::{self, Kind, McpServer};
 use std::rc::Rc;
 
-pub use mu_front::host::startup::{DETACH, ImportOffer, STARTUP, Startup, UntrustedFile, UntrustedServer, omp};
+pub use mu_front::host::startup::{
+    DETACH, ImportOffer, RECONNECT, STARTUP, Startup, UntrustedFile, UntrustedServer, omp,
+};
 
 /// A server as its file writes it (an untrusted entry is shown unexpanded): a command with its arguments, or a url.
 fn as_written(s: &McpServer) -> String {
@@ -22,6 +24,7 @@ fn as_written(s: &McpServer) -> String {
 pub(super) fn register(r: &mut Registry) {
     r.add(STARTUP, startup);
     r.add(DETACH, |_, _| Answer::Ready(Err("not attached: /detach applies to a client of `mu agent`".into())));
+    r.add(RECONNECT, |_, _| Answer::Ready(Err("not attached: /reconnect applies to a client of `mu agent`".into())));
 }
 
 fn startup(l: &Rc<Local>, args: serde_json::Value) -> Answer {

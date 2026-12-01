@@ -1,12 +1,17 @@
+mod antigravity;
 mod budget;
+mod claude;
 mod compaction;
 mod cwd;
 #[cfg(test)]
 mod cwd_tests;
 mod history;
+mod mcp_http_loopback;
 mod state;
 pub use state::RunConfig;
-use state::{CompactionFlow, Costs, Mailbox, Memo, ModelState, PlanFlow, Ports, SharedInbox, TitleState, new_inbox};
+use state::{
+    CompactionFlow, Costs, Mailbox, Memo, ModelChain, ModelState, PlanFlow, Ports, SharedInbox, TitleState, new_inbox,
+};
 use std::cell::Cell;
 mod inbox;
 use inbox::{inbox_cmd, promote_queued, report_dropped, steer_now};
@@ -82,6 +87,14 @@ pub struct Agent {
     turn_msgs: Vec<Value>,
     /// A subagent's soft request budget; `None` on every other run.
     budget: Option<budget::Budget>,
+    /// Warm local Claude Code CLI subprocess, when driving a `claude-code/...` model.
+    claude: Option<claude::ClaudeRuntime>,
+    /// Latest `claude_runtime_v1` checkpoint on the active chain for exact `--resume`.
+    claude_checkpoint: Option<claude::ClaudeCheckpoint>,
+    /// Warm local Antigravity ACP subprocess, when driving an `antigravity/...` model.
+    antigravity: Option<antigravity::AntigravityRuntime>,
+    /// Latest `antigravity_runtime_v1` checkpoint on the active chain for `session/resume`.
+    antigravity_checkpoint: Option<antigravity::AntigravityCheckpoint>,
     /// Test seam: the executable `/review` runs as its child instead of this mu.
     #[cfg(test)]
     review_child: Option<PathBuf>,
@@ -90,6 +103,7 @@ pub struct Agent {
 pub struct ModeState {
     name: String,
     prev_model: Option<String>,
+    prev_chain: Option<ModelChain>,
     prev_thinking: Thinking,
     /// The model entered the mode itself (`enter_mode`), so it may carry on after a park.
     by_model: bool,
@@ -249,6 +263,15 @@ async fn drive<F: std::future::Future<Output = ()>>(fut: F, q: &mut Queue) {
                     let _ = q.events.send(AgentEvent::ThinkingLevel(t));
                     q.backlog.push_back(Command::SetThinking(t));
                 }
+                Some(Command::Interrupt(i)) => {
+                    if let Some(j) = &q.jobs {
+                        j.interrupt_wait();
+                    }
+                    steer_now(Command::Steer(i), &q.inbox, &q.events);
+                    let mut ib = q.inbox.borrow_mut();
+                    ib.urgent = true;
+                    ib.tool_cancel.cancel();
+                }
                 Some(c @ (Command::Prompt(_) | Command::Steer(_) | Command::FollowUp(_)))
                     if q.jobs.as_ref().is_some_and(|j| j.interrupt_wait()) =>
                 {
@@ -268,6 +291,23 @@ async fn drive<F: std::future::Future<Output = ()>>(fut: F, q: &mut Queue) {
     report_dropped(&q.inbox, &q.events);
 }
 
+fn model_chain(cfg: &mu_base::config::Configs, selector: &str, primary: &str) -> Option<ModelChain> {
+    let role = mu_base::models::split_level(selector.strip_prefix('@')?).0;
+    let assigned = mu_base::models::task_role_chain(&role, cfg).into_iter().find(|r| cfg.role(r).is_some())?;
+    let set = cfg.active_set()?;
+    let mut models = vec![primary.to_string()];
+    for selector in cfg.failover_chain(&set, &assigned) {
+        if !models.contains(&selector) {
+            models.push(selector);
+        }
+    }
+    (models.len() > 1).then(|| ModelChain {
+        models,
+        index: 0,
+        threshold_ms: cfg.failover_wait_threshold().as_millis().min(u64::MAX as u128) as u64,
+    })
+}
+
 impl Agent {
     pub fn new(i: AgentInit) -> Self {
         let mut tools = Tools::new(i.cwd.clone(), i.plugins.clone());
@@ -284,9 +324,16 @@ impl Agent {
         tools.permissions = permissions;
         tools.launch = i.run.task_launch.clone();
         tools.mirror = i.run.mirror_session;
-        let budget = (i.run.subagent && i.run.request_budget > 0)
-            .then(|| budget::Budget::new(i.run.request_budget, i.run.budget_notice));
+        let budget = (i.run.subagent && (i.run.request_budget > 0 || i.run.cost_cap > 0.0))
+            .then(|| budget::Budget::new(i.run.request_budget, i.run.budget_notice, i.run.cost_cap));
         let (title_tx, title_rx) = unbounded_channel();
+        let chain = if let Some((fallbacks, threshold_ms)) = &i.run.relayed_model_chain {
+            let mut models = vec![i.model.id.clone()];
+            models.extend(fallbacks.iter().filter(|s| *s != &i.model.id).cloned());
+            (models.len() > 1).then_some(ModelChain { models, index: 0, threshold_ms: *threshold_ms })
+        } else {
+            i.run.model_selector.as_deref().and_then(|s| model_chain(&i.providers.cfg, s, &i.model.id))
+        };
         Self {
             tools,
             cwd: i.cwd.clone(),
@@ -306,6 +353,7 @@ impl Agent {
                 thinking: i.thinking,
                 live_thinking: Rc::new(Cell::new(i.thinking)),
                 pricing_checked: false,
+                chain,
             },
             title: TitleState {
                 text: None,
@@ -337,6 +385,10 @@ impl Agent {
             user_turn: 0,
             turn_msgs: Vec::new(),
             budget,
+            claude: None,
+            claude_checkpoint: None,
+            antigravity: None,
+            antigravity_checkpoint: None,
             #[cfg(test)]
             review_child: None,
         }
@@ -493,7 +545,7 @@ impl Agent {
     /// Runs one command. `false` ends the run loop.
     async fn command(&mut self, cmd: Command, q: &mut Queue) -> bool {
         let cmd = match cmd {
-            Command::Steer(i) | Command::FollowUp(i) => {
+            Command::Steer(i) | Command::Interrupt(i) | Command::FollowUp(i) => {
                 // Only a running turn takes queued input; an idle one goes back to the composer.
                 self.emit(AgentEvent::QueuedDropped(vec![i]));
                 return true;
@@ -504,7 +556,12 @@ impl Agent {
             },
         };
         match cmd {
-            Command::Steer(_) | Command::FollowUp(_) | Command::PopQueue | Command::Cancel | Command::Stop => {
+            Command::Steer(_)
+            | Command::Interrupt(_)
+            | Command::FollowUp(_)
+            | Command::PopQueue
+            | Command::Cancel
+            | Command::Stop => {
                 unreachable!("queue and stop commands are handled above")
             }
             Command::Prompt(t) => drive(self.turn(Some(t)), q).await,

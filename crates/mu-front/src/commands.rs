@@ -33,10 +33,11 @@ impl Command {
     }
 }
 
-pub static COMMANDS: [Command; 40] = [
+pub static COMMANDS: [Command; 41] = [
     cmd("exit", "Exit mu"),
     cmd("quit", "Exit mu"),
     cmd("detach", "Leave the agent running and close this client").busy_ok(),
+    cmd("reconnect", "Connect to the agent again now, without waiting out the pause").busy_ok(),
     cmd("new", "Start a new session"),
     cmd("resume", "Resume a session from this directory"),
     cmd("cd", "Change the working directory [dir]; shows it without one").paths(),
@@ -135,6 +136,7 @@ mod tests {
             busy,
             [
                 "detach",
+                "reconnect",
                 "thinking",
                 "permissions",
                 "compact",

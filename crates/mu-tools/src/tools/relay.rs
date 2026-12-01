@@ -6,7 +6,7 @@ use super::web_gate::HEADLESS;
 use crate::permissions::{Permissions, Verdict};
 use crate::plugin::host::PluginHost;
 use mu_base::message::Message;
-use mu_base::models::{role_chain_for, split_level};
+use mu_base::models::{split_level, task_role_chain};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_provider::auth::web::{WebStatus, status};
 use mu_provider::model::cost::CostLedger;
@@ -35,6 +35,10 @@ pub const MAX_BLOB_BYTES: usize = 20 * 1024 * 1024;
 pub struct RelayAllow {
     pub ids: Vec<String>,
     pub roles: Vec<String>,
+    #[serde(default)]
+    pub failover: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub failover_threshold_ms: u64,
 }
 
 impl RelayAllow {
@@ -49,14 +53,27 @@ impl RelayAllow {
                 roles.push(r.to_string());
             }
         };
-        role_chain_for(role, cfg).iter().chain(&role_chain_for("smol", cfg)).for_each(|r| add(r));
+        task_role_chain(role, cfg).iter().chain(&task_role_chain("smol", cfg)).for_each(|r| add(r));
         for e in extra {
             match e.strip_prefix('@') {
-                Some(r) => role_chain_for(&split_level(r).0, cfg).iter().for_each(|r| add(r)),
+                Some(r) => task_role_chain(&split_level(r).0, cfg).iter().for_each(|r| add(r)),
                 None => selectors.push(split_level(e).0),
             }
         }
         selectors.extend(roles.iter().filter(|r| cfg.role(r).is_some()).map(|r| format!("@{r}")));
+        let mut failover = HashMap::new();
+        if let Some(set) = cfg.active_set() {
+            for role in &roles {
+                let assigned = task_role_chain(role, cfg).into_iter().find(|r| cfg.role(r).is_some());
+                if let Some(assigned) = assigned {
+                    let chain = cfg.failover_chain(&set, &assigned);
+                    selectors.extend(chain.iter().cloned());
+                    if !chain.is_empty() {
+                        failover.insert(role.clone(), chain);
+                    }
+                }
+            }
+        }
         let mut ids: Vec<String> = Vec::new();
         for s in selectors {
             if let Ok((spec, _)) = p.resolve(&s)
@@ -65,7 +82,12 @@ impl RelayAllow {
                 ids.push(spec.id);
             }
         }
-        Self { ids, roles }
+        Self {
+            ids,
+            roles,
+            failover,
+            failover_threshold_ms: cfg.failover_wait_threshold().as_millis().min(u64::MAX as u128) as u64,
+        }
     }
 
     fn model(&self, id: &str) -> bool {
@@ -177,13 +199,19 @@ impl Drop for RelayRun {
 
 impl RelayServer {
     /// Starts serving one child, which may call the models of `allow`; its spend is recorded under
-    /// `job`, and each answer line goes to `out`.
-    pub fn start(&self, out: UnboundedSender<String>, job: &str, allow: RelayAllow) -> RelayRun {
+    /// `job`, and each answer line goes to `out`. `task_cap`, a cap the task itself asked for, can
+    /// only lower the configured one.
+    pub fn start(&self, out: UnboundedSender<String>, job: &str, allow: RelayAllow, task_cap: Option<f64>) -> RelayRun {
+        let cap = match task_cap {
+            Some(c) if self.max_cost > 0.0 => self.max_cost.min(c),
+            Some(c) => c,
+            None => self.max_cost,
+        };
         let meter = Meter {
             allow,
             job: job.to_string(),
             spent: Cell::new(0.0),
-            cap: self.max_cost,
+            cap,
             capped: Cell::new(false),
             ledger: self.plugins.relay_spend(),
         };
@@ -390,7 +418,11 @@ impl RelayServer {
             }
             emit(e);
         };
-        match p.stream(&req, cancel, &mut ev).await {
+        let result = match call.rate_limit_threshold_ms {
+            Some(ms) => p.stream_with_rate_limit(&req, cancel, &mut ev, std::time::Duration::from_millis(ms)).await,
+            None => p.stream(&req, cancel, &mut ev).await,
+        };
+        match result {
             Ok(mut m) => {
                 if let Message::Assistant { usage, .. } = &mut m {
                     CostLedger::price(&provider, &model, usage);
@@ -504,6 +536,7 @@ mod tests {
         RelayAllow {
             ids: vec!["anthropic/m".into(), "anthropic/claude-haiku-5-5".into()],
             roles: vec!["smol".into(), "ghost".into()],
+            ..Default::default()
         }
     }
 
@@ -526,7 +559,7 @@ mod tests {
             max_cost,
             cwd: std::env::temp_dir(),
         };
-        let run = server.start(tx, JOB, allow());
+        let run = server.start(tx, JOB, allow(), None);
         Rig { run, rx, providers, plugins, permissions, server }
     }
 
@@ -731,6 +764,40 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
         assert!(a.roles.contains(&"task".to_string()) && a.roles.contains(&"smol".to_string()));
         let b = RelayAllow::for_task(&p, "task", &["anthropic/x:high".into(), "@plan".into()]);
         assert!(b.ids.contains(&"anthropic/x".to_string()) && b.ids.contains(&"anthropic/p".to_string()), "{b:?}");
+    }
+
+    #[test]
+    fn task_allowlist_includes_role_failovers() {
+        mu_testutil::home();
+        let cfg = Configs::from_models_toml(
+            "[sets.main]\ndefault = \"anthropic/d\"\n[failover.sets.main]\ndefault = [\"anthropic/f:high\"]\n",
+        );
+        let plugins = PluginHost::new(vec![], vec![], tokio::sync::mpsc::unbounded_channel().0, Default::default());
+        let p = Providers::for_tests(
+            Rc::new(cfg),
+            mu_provider::provider::endpoint::GatewaySource::new(plugins.gateway_start()),
+        );
+        let allow = RelayAllow::for_task(&p, "task", &[]);
+        assert!(allow.ids.contains(&"anthropic/f".to_string()));
+        assert_eq!(allow.failover.get("task"), Some(&vec!["anthropic/f:high".to_string()]));
+        assert_eq!(allow.failover.get("smol"), allow.failover.get("task"));
+    }
+
+    #[test]
+    fn custom_task_allowlist_uses_the_resolved_task_policy() {
+        mu_testutil::home();
+        let cfg = Configs::from_models_toml(
+            "[sets.main]\ntask = \"anthropic/t\"\ndefault = \"anthropic/d\"\n[roles.writer]\nfallback = [\"missing\"]\n[failover.sets.main]\ntask = [\"anthropic/f:high\"]\ndefault = [\"anthropic/wrong\"]\n",
+        );
+        let plugins = PluginHost::new(vec![], vec![], tokio::sync::mpsc::unbounded_channel().0, Default::default());
+        let p = Providers::for_tests(
+            Rc::new(cfg),
+            mu_provider::provider::endpoint::GatewaySource::new(plugins.gateway_start()),
+        );
+        let allow = RelayAllow::for_task(&p, "writer", &[]);
+        assert_eq!(allow.failover.get("writer"), Some(&vec!["anthropic/f:high".to_string()]));
+        assert!(allow.ids.contains(&"anthropic/t".to_string()));
+        assert!(allow.ids.contains(&"anthropic/f".to_string()));
     }
 
     #[test]

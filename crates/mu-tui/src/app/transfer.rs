@@ -40,6 +40,20 @@ pub(super) async fn run_helper(
     limit: u64,
     timeout: Duration,
 ) -> Result<Vec<u8>, Failure> {
+    run_helper_until(helper, verb, args, stdin, limit, tokio::time::sleep(timeout), timeout.as_secs()).await
+}
+
+/// `run_helper` with the deadline as a future: the group is killed when `expired` completes first.
+/// `secs` is only what the failure reports.
+async fn run_helper_until(
+    helper: &str,
+    verb: &str,
+    args: &[String],
+    stdin: Option<Vec<u8>>,
+    limit: u64,
+    expired: impl std::future::Future<Output = ()>,
+    secs: u64,
+) -> Result<Vec<u8>, Failure> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(format!("{helper} \"$@\"")).arg("mu-attach-helper").arg(verb).args(args);
@@ -111,11 +125,11 @@ pub(super) async fn run_helper(
         };
         (status, data, text)
     };
-    let (status, data, text) = match tokio::time::timeout(timeout, run).await {
-        Ok(r) => r,
-        Err(_) => {
+    let (status, data, text) = tokio::select! {
+        r = run => r,
+        () = expired => {
             kill_group(pgid, libc::SIGKILL);
-            return Err(Failure::Other(format!("the helper did not finish in {} s", timeout.as_secs())));
+            return Err(Failure::Other(format!("the helper did not finish in {secs} s")));
         }
     };
     let Some(data) = data else {
@@ -436,8 +450,10 @@ mod tests {
         );
         let r = run(&h, "read", &["/x"], None, 1000, 20_000);
         assert!(matches!(r, Err(Failure::Other(ref e)) if e.contains("more than 1000 bytes")), "{r:?}");
-        let pid: i32 = std::fs::read_to_string(pid).unwrap().trim().parse().unwrap();
-        mu_testutil::block_on(mu_testutil::wait_until("the helper to die", || !mu_testutil::pid_running(pid)));
+        mu_testutil::block_on(async {
+            let pid = mu_testutil::pid_in(&pid).await;
+            mu_testutil::wait_gone(pid).await;
+        });
     }
 
     #[test]
@@ -445,21 +461,31 @@ mod tests {
         let dir = mu_testutil::tmp();
         let pid = dir.path().join("pid");
         let h = script(dir.path(), &format!("echo $$ > '{}'; sleep 30", pid.display()));
-        let r = run(&h, "read", &["/x"], None, 1000, 300);
+        // The deadline passes once the helper has recorded its pid, not after a fixed time.
+        let started = pid.clone();
+        let r = mu_testutil::block_on(async {
+            let expired = async {
+                mu_testutil::pid_in(&started).await;
+            };
+            run_helper_until(&h, "read", &["/x".to_string()], None, 1000, expired, 0).await
+        });
         assert!(matches!(r, Err(Failure::Other(ref e)) if e.contains("did not finish")), "{r:?}");
-        // On a loaded machine the helper can be killed before its first command ran: nothing is left.
-        let Ok(pid) = std::fs::read_to_string(pid) else { return };
-        let pid: i32 = pid.trim().parse().unwrap();
-        mu_testutil::block_on(mu_testutil::wait_until("the helper to die", || !mu_testutil::pid_running(pid)));
+        mu_testutil::block_on(async {
+            let pid = mu_testutil::pid_in(&pid).await;
+            mu_testutil::wait_gone(pid).await;
+        });
     }
 
     #[test]
     fn a_leftover_child_holding_the_output_does_not_hang_the_call() {
         let dir = mu_testutil::tmp();
-        let h = script(dir.path(), "sleep 30 &\necho ok");
-        let started = std::time::Instant::now();
+        let pid = dir.path().join("pid");
+        let h = script(dir.path(), &format!("sleep 100000 &\necho $! > '{}'\necho ok", pid.display()));
         assert_eq!(run(&h, "forward", &["1"], None, 100, 20_000).unwrap(), b"ok\n");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        mu_testutil::block_on(async {
+            let pid = mu_testutil::pid_in(&pid).await;
+            mu_testutil::wait_gone(pid).await;
+        });
     }
 
     #[test]

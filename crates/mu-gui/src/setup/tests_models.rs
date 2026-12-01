@@ -18,7 +18,14 @@ fn view(name: &str, value: Option<&str>, custom: bool) -> RoleView {
 }
 
 fn table(roles: Vec<RoleView>) -> Value {
-    serde_json::to_value(RoleTable { set: "main".into(), path: "/m/models.toml".into(), roles }).unwrap()
+    serde_json::to_value(RoleTable {
+        set: "main".into(),
+        path: "/m/models.toml".into(),
+        roles,
+        failover: Default::default(),
+        wait_threshold: String::new(),
+    })
+    .unwrap()
 }
 
 fn open(s: &mut Setup, roles: Vec<RoleView>) {

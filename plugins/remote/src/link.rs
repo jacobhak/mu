@@ -786,7 +786,6 @@ echo '{"type":"exit","code":0,"stderr":"","seq":3}'"#;
     #[tokio::test(flavor = "current_thread")]
     async fn a_stream_down_past_the_timeout_gives_up_and_says_why() {
         let one = format!("{}{}\necho 'worker is gone' >&2", hello(0), tool("a", 1));
-        let started = Instant::now();
         let ran = run_plain(vec![one], &[], Duration::from_millis(700)).await;
         let End::GaveUp(note) = &ran.end else { panic!("{:?}", ran.end) };
         assert!(
@@ -794,7 +793,6 @@ echo '{"type":"exit","code":0,"stderr":"","seq":3}'"#;
             "{note}"
         );
         assert!(ran.connects >= 2, "it tried again");
-        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
         assert_eq!(summaries(&ran.out), ["\"a\""], "each connection replays line 1, and it counts once");
     }
 

@@ -17,7 +17,7 @@ use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::{
     ActionChoice, AgentEvent, Answer, AskQuestion, PlanMeta, QueueState, ReviewRequest, RewindPoint, StatusSnapshot,
 };
-use mu_base::events::{JobKind, SubagentState, SubagentStatus};
+use mu_base::events::{JobKind, SubagentStatus};
 use mu_base::message::UserInput;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::todo::Phase;
@@ -195,6 +195,7 @@ pub struct AgentView {
     pub job_focus: Option<String>,
     pub todo: Vec<Phase>,
     pub status: StatusSnapshot,
+    pub failover_candidate: Option<String>,
     /// Bash commands run, for `/copy`.
     pub bash_cmds: Vec<String>,
     /// Files the tools touched or replies mentioned, newest first, for `/open`.
@@ -287,6 +288,7 @@ impl AgentView {
             job_focus: None,
             todo: Vec::new(),
             status: StatusSnapshot::default(),
+            failover_candidate: None,
             bash_cmds: Vec::new(),
             recent_files: Default::default(),
             reply_text: String::new(),
@@ -331,7 +333,7 @@ impl AgentView {
             || self.compacting
             || self.stream.thinking_active()
             || !self.open_calls.is_empty()
-            || self.jobs.iter().any(|j| j.state == SubagentState::Running)
+            || self.jobs.iter().any(|j| j.state.is_active())
     }
 
     /// Recomputes the arguments of streaming calls that got new bytes; at most once per frame,
@@ -873,6 +875,27 @@ impl AgentView {
                 self.push_block(Block::Retry { attempt, max: max_attempts, reason, delay, until });
                 self.retry_wait = until.map(|u| (u, attempt, max_attempts));
             }
+            AgentEvent::Failover { from, to, attempt, total } => {
+                self.stream.end_turn();
+                self.drain();
+                self.reply_text.clear();
+                self.refresh_call_args();
+                self.remove_open_calls(true);
+                self.retry_wait = None;
+                self.notice(&format!(
+                    "Rate limit: {from}. Partial response abandoned; trying failover {attempt}/{total}: {to}"
+                ));
+                self.failover_candidate = Some(to);
+            }
+            AgentEvent::FailoverEnd { model, success } => {
+                self.failover_candidate = None;
+                let msg = if success {
+                    format!("Switched session model to {model}")
+                } else {
+                    format!("Failover stopped; session model remains {model}")
+                };
+                self.notice(&msg);
+            }
             AgentEvent::Notice(s) => self.notice(&s),
             AgentEvent::Answered { approval, summary, host, answer } => {
                 self.push_block(Block::Answered { approval, summary, host, answer });
@@ -908,7 +931,7 @@ impl AgentView {
                 if v.is_empty() {
                     self.jobs_committed.clear();
                 }
-                for r in v.iter().filter(|r| r.state != SubagentState::Running) {
+                for r in v.iter().filter(|r| !r.state.is_active()) {
                     if self.jobs_committed.insert(r.name.clone()) {
                         self.notify(&mut fx, NotifyKind::JobDone);
                         // Its file is final now, and the periodic read may not have seen the end of it:
@@ -985,9 +1008,10 @@ impl AgentView {
                 self.compacting = false;
                 self.drop_compaction();
                 self.retry_wait = None;
+                self.failover_candidate = None;
                 self.running = false;
                 self.turn_started = None;
-                let jobs_running = self.jobs.iter().any(|j| j.state == SubagentState::Running);
+                let jobs_running = self.jobs.iter().any(|j| j.state.is_active());
                 if let Some(kind) = self.bell.on_turn_end(aborted, jobs_running) {
                     self.notify(&mut fx, bell::finished_as(kind, &self.notify_cfg));
                 }
@@ -1013,7 +1037,7 @@ impl AgentView {
     }
 
     pub fn running_names(&self) -> Vec<String> {
-        self.jobs.iter().filter(|j| j.state == SubagentState::Running).map(|j| j.name.clone()).collect()
+        self.jobs.iter().filter(|j| j.state.is_active()).map(|j| j.name.clone()).collect()
     }
 
     /// Moves the inline marker over the running jobs by `by` places; past either end it is off.
@@ -1106,6 +1130,7 @@ mod tests {
     use crate::layout::LayoutCx;
     use crate::style::line_text;
     use crate::text::highlight::Syntax;
+    use mu_base::events::SubagentState;
     use mu_base::events::{JobKind, StatusSnapshot};
     use mu_base::tool::ToolMeta;
     use std::sync::LazyLock;

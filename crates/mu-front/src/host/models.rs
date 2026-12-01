@@ -12,8 +12,14 @@ pub const ROLE_TABLE: &str = "role_table";
 pub const PLAN_TIERS: &str = "plan_tiers";
 pub const REFRESH_SOURCES: &str = "refresh_sources";
 pub const REFRESH_SOURCE: &str = "refresh_source";
+pub const CLAUDE_PROBE: &str = "claude_probe";
+pub const ANTIGRAVITY_PROBE: &str = "antigravity_probe";
 pub const EDIT_ROLE: &str = "edit_role";
 pub const EDIT_CUSTOM_ROLE: &str = "edit_custom_role";
+pub const EDIT_FAILOVER: &str = "edit_failover";
+pub const EDIT_ROLE_WITH_FAILOVER: &str = "edit_role_with_failover";
+pub const EDIT_CUSTOM_ROLE_WITH_FAILOVER: &str = "edit_custom_role_with_failover";
+pub const EDIT_FAILOVER_THRESHOLD: &str = "edit_failover_threshold";
 pub const SET_TABLE: &str = "set_table";
 pub const SWITCH_SET: &str = "switch_set";
 pub const NEW_SET: &str = "new_set";
@@ -37,6 +43,8 @@ pub enum ModelKind {
     Direct { provider: String, key: Option<KeyState> },
     /// The gateway's; `native` names the provider when its models run on the user's own key or plan.
     Gateway { native: Option<String>, context_length: Option<u32> },
+    /// A local CLI runtime's model (e.g. Claude Code).
+    Runtime { runtime: String, detail: String },
     /// Only named in `models.toml`.
     Listed,
 }
@@ -62,6 +70,18 @@ pub struct RoleTable {
     pub set: String,
     pub path: PathBuf,
     pub roles: Vec<RoleView>,
+    #[serde(default)]
+    pub failover: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub wait_threshold: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditFailover {
+    pub set: String,
+    pub role: String,
+    pub chain: Vec<String>,
+    pub threshold: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,6 +97,23 @@ pub struct EditCustomRole {
     pub role: String,
     pub model: Option<String>,
     pub meta: RoleMeta,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditRoleWithFailover {
+    pub set: String,
+    pub role: String,
+    pub model: Option<String>,
+    pub chain: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditCustomRoleWithFailover {
+    pub set: String,
+    pub role: String,
+    pub model: Option<String>,
+    pub meta: RoleMeta,
+    pub chain: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,7 +183,13 @@ mod tests {
         let back = round(&rows);
         assert_eq!((back.roles, back.rows, back.error), (rows.roles, rows.rows, rows.error));
 
-        let table = RoleTable { set: "main".into(), path: "/m.toml".into(), roles: vec![roles::unsaved("x")] };
+        let table = RoleTable {
+            set: "main".into(),
+            path: "/m.toml".into(),
+            roles: vec![roles::unsaved("x")],
+            failover: Default::default(),
+            wait_threshold: String::new(),
+        };
         let back = round(&table);
         assert_eq!((back.set, back.path, back.roles), (table.set, table.path, table.roles));
 

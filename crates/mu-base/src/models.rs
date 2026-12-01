@@ -223,6 +223,25 @@ pub struct AnthropicQuirks {
     pub supports_context_management: Option<bool>,
 }
 
+/// Provider prefix reserved for the Claude Code CLI runtime (`claude-code/<alias-or-id>`).
+pub const CLAUDE_CODE_PROVIDER: &str = "claude-code";
+
+/// Provider prefix reserved for the Antigravity ACP runtime (`antigravity/<model>`).
+pub const ANTIGRAVITY_PROVIDER: &str = "antigravity";
+
+/// Which execution runtime drives a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeKind {
+    /// mu's built-in HTTP provider loop (direct API, custom endpoint, or gateway).
+    #[default]
+    Provider,
+    /// Local Claude Code CLI subprocess (`claude -p` stream-json + in-process SDK MCP).
+    ClaudeCode,
+    /// Local Antigravity CLI ACP subprocess (`antigravity acp` + in-process loopback HTTP MCP).
+    Antigravity,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModelSpec {
     /// `provider/model`
@@ -233,6 +252,9 @@ pub struct ModelSpec {
     pub api: Api,
     /// Routed to the provider's own API with the user's key rather than through the gateway.
     pub native: bool,
+    /// Which runtime executes this model (`Provider` by default for older wire/session records).
+    #[serde(default)]
+    pub runtime: RuntimeKind,
     /// The id without the `provider/` prefix, which a native request sends; the gateway takes `id`.
     pub wire_id: String,
     pub thinking: ThinkingSpec,
@@ -251,6 +273,57 @@ impl ModelSpec {
         self.id.is_empty()
     }
 
+    pub fn is_claude_code(&self) -> bool {
+        self.runtime == RuntimeKind::ClaudeCode
+    }
+
+    pub fn is_antigravity(&self) -> bool {
+        self.runtime == RuntimeKind::Antigravity
+    }
+
+    pub fn is_external_runtime(&self) -> bool {
+        self.runtime != RuntimeKind::Provider
+    }
+
+    /// A model driven by the local Claude Code CLI (`claude-code/<alias-or-id>`).
+    pub fn claude_code(wire_id: &str) -> Self {
+        Self {
+            id: format!("{CLAUDE_CODE_PROVIDER}/{wire_id}"),
+            provider: CLAUDE_CODE_PROVIDER.into(),
+            context_window: DEFAULT_WINDOW,
+            max_output: DEFAULT_MAX_OUT,
+            api: Api::AnthropicMessages,
+            native: false,
+            runtime: RuntimeKind::ClaudeCode,
+            wire_id: wire_id.into(),
+            thinking: ThinkingSpec::default(),
+            images: true,
+            compat: None,
+            anthropic: AnthropicQuirks::default(),
+        }
+    }
+
+    /// A model driven by the local Antigravity CLI over ACP (`antigravity/<model>`).
+    pub fn antigravity(wire_id: &str) -> Self {
+        Self {
+            id: format!("{ANTIGRAVITY_PROVIDER}/{wire_id}"),
+            provider: ANTIGRAVITY_PROVIDER.into(),
+            context_window: DEFAULT_WINDOW,
+            max_output: DEFAULT_MAX_OUT,
+            api: Api::AnthropicMessages,
+            native: false,
+            runtime: RuntimeKind::Antigravity,
+            wire_id: wire_id.into(),
+            thinking: ThinkingSpec {
+                mode: ThinkingMode::Effort,
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            },
+            images: true,
+            compat: None,
+            anthropic: AnthropicQuirks::default(),
+        }
+    }
+
     /// A gateway-routed Anthropic Messages model.
     pub fn gateway(id: &str, context_window: u32, max_output: u32) -> Self {
         let (provider, wire_id) = id.split_once('/').unwrap_or(("", id));
@@ -261,6 +334,7 @@ impl ModelSpec {
             max_output,
             api: Api::AnthropicMessages,
             native: false,
+            runtime: RuntimeKind::Provider,
             wire_id: wire_id.into(),
             thinking: ThinkingSpec::default(),
             images: true,
@@ -324,6 +398,15 @@ pub fn role_chain_for(role: &str, cfg: &Configs) -> Vec<String> {
     chain
 }
 
+/// Role assignment chain for a task, including the implicit task fallback for custom roles.
+pub fn task_role_chain(role: &str, cfg: &Configs) -> Vec<String> {
+    if crate::roles::is_builtin(role) {
+        role_chain(role)
+    } else {
+        crate::roles::custom_chain(role, &cfg.role_meta(role).unwrap_or_default().fallback)
+    }
+}
+
 /// First configured role in the chain, as a selector string (`@role`).
 pub fn role_selector(role: &str, cfg: &Configs) -> Option<String> {
     role_chain_for(role, cfg).into_iter().find(|r| cfg.role(r).is_some()).map(|r| format!("@{r}"))
@@ -351,6 +434,24 @@ pub fn resolve(
         bail!("model must be provider/model or @role, got `{base}`");
     };
     let lim = cfg.model_limits(&base);
+    if provider == CLAUDE_CODE_PROVIDER {
+        if model.is_empty() {
+            bail!("claude-code model selector cannot be empty");
+        }
+        let mut spec = ModelSpec::claude_code(model);
+        spec.context_window = lim.and_then(|l| l.context_window).unwrap_or(DEFAULT_WINDOW);
+        spec.max_output = lim.and_then(|l| l.max_tokens).unwrap_or(DEFAULT_MAX_OUT);
+        return Ok((spec, level));
+    }
+    if provider == ANTIGRAVITY_PROVIDER {
+        if model.is_empty() {
+            bail!("antigravity model selector cannot be empty");
+        }
+        let mut spec = ModelSpec::antigravity(model);
+        spec.context_window = lim.and_then(|l| l.context_window).unwrap_or(DEFAULT_WINDOW);
+        spec.max_output = lim.and_then(|l| l.max_tokens).unwrap_or(DEFAULT_MAX_OUT);
+        return Ok((spec, level));
+    }
     let gw = gateway_models.and_then(|g| g.iter().find(|m| m.id == base));
     let mut spec = match native_spec(provider, model) {
         Some(s) => s,

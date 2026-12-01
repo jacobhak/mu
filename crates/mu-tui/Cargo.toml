@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 mu-common.workspace = true
 mu-base.workspace = true
+mu-antigravity.workspace = true
+mu-claude.workspace = true
 mu-front = { workspace = true, features = ["syntax"] }
 mu-provider.workspace = true
 mu-session.workspace = true

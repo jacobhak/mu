@@ -1,6 +1,6 @@
 # Config
 
-`~/.mu/config.toml` is optional, and so is every key in it. Under a [profile](usage.md#profile-home) (`--profile`, `MU_PROFILE`) `~/.mu/profiles/<name>/config.toml` is merged over it: a table is merged key by key, any other value (an array included) replaces the shared one, and what mu saves itself (`/theme`, an "everywhere" permission grant) is written to the profile's file. A file that does not parse is skipped with a warning naming it. The values below are the defaults. Model roles, per-model limits and compaction thresholds live in [`models.toml`](model-roles.md#models-toml), not here; a `[compaction]` table left in `config.toml` is no longer read and warns at startup.
+`~/.mu/config.toml` is optional, and so is every key in it. Under a [profile](usage.md#profile-home) (`--profile`, `MU_PROFILE`) `~/.mu/profiles/<name>/config.toml` is merged over it: a table is merged key by key, any other value (an array included) replaces the shared one, and what mu saves itself (`/theme`, an "everywhere" permission grant) is written to the profile's file. A file that does not parse is skipped with a warning naming it. The values below are the defaults. Model roles, [rate-limit failover](model-roles.md#rate-limit-failover), per-model limits and compaction thresholds live in [`models.toml`](model-roles.md#models-toml), not here; a `[compaction]` table left in `config.toml` is no longer read and warns at startup.
 
 ```toml
 [theme]
@@ -76,6 +76,17 @@ lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"
 # [gateway]
 # plugin = "gateway-pi"  # the installed plugin that serves as the gateway; unset, the first loaded plugin with `provider = "gateway"`. A name that is not loaded, or has no `provider = "gateway"`, is an error; MU_GATEWAY_URL and MU_GATEWAY_TOKEN still bypass it
 
+# [claude]               # local Claude Code CLI runtime (`claude-code/<alias-or-id>` models, requires claude >= 2.1.332)
+# enabled = true         # false hides claude-code/* models and disables probing/spawning
+# command = "claude"     # executable path or program name on PATH (relative paths with separators resolve against mu's config dir)
+# config_dir = "~/.claude"  # optional CLAUDE_CONFIG_DIR override; unset inherits the environment or CLI default
+
+# [antigravity]          # local Antigravity CLI ACP runtime (`antigravity/<model>` models)
+# enabled = true         # false hides antigravity/* models and disables probing/spawning
+# command = "antigravity" # executable path or program name on PATH (unset searches `antigravity` then `agy`)
+# gemini_dir = "~/.gemini" # optional --gemini-dir override
+# app_data_dir = "antigravity-acp" # optional --app-data-dir relative directory name (must not be absolute)
+
 [task]                # a subagent's soft request budget: cross it and it is told to wrap up, at 1.5x it is stopped and asked for what it has, and five requests later the run ends; 0 turns the guard off
 soft_request_budget = 200  # a scout is capped at 100 however high this is
 budget_notice = true       # the wrap-up notice at the budget
@@ -91,7 +102,7 @@ max_cost = 5.0             # most a launched worker may spend (USD) on the model
 # state_key_command = "cat /run/secrets/state-key"  # the same, printed by a command run under sh -c
 
 # [sessions]             # the Sessions tab, beside this machine's (see remote-contracts.md#d-session-sources-contract-2)
-# sources = [["mu-remote", "rows"]]  # commands that print other machines' agents as JSON lines: id, cwd, started, title, client, waiting, host, hint, attach, helper, state_key
+# sources = [["mu-remote", "rows"]]  # commands that print other machines' agents as JSON lines: id, cwd, started, title, client, waiting, host, hint, attach, helper, state_key. Unset, it is `mu-remote rows` when a mu-remote sits beside mu or on the PATH; any list, `[]` included, replaces that
 
 [cwd]
 restore = true        # /new goes back to the directory mu started in after /cd or the model's set_cwd, and quitting records it as the session's last directory (so `--resume` from there starts where the run began); false leaves both where they were
@@ -112,4 +123,4 @@ project_cap = 4000    # characters in a repository's memory.md
 
 With `[task] launcher` and `[task] launch` set, a `task` subagent of a listed kind (`task`, `scout`, a custom agent's name) runs through the launcher, a command that stands in for `mu --headless` (usually it runs the subagent on another machine). Kinds not listed and `/review` run here, and so do a launched subagent's own subagents. Before each launch mu commits the working tree, untracked files included, as `refs/mu/task/<id>` (deleted when the run ends) and hands the launcher that commit with its full history as a git bundle. What the launcher's worker changed comes back as a bundle that mu imports as `refs/mu/result/<id>`; the task's result then ends with a line saying whether it was applied. The launcher's environment and the files involved are the launcher contract, in [remote-contracts.md](remote-contracts.md#a-launcher-contract-2). `refs/mu/result/*` older than 14 days are deleted before each launch.
 
-A launched worker has no credentials: its model calls and web searches go through this session. It may call only its task's model, that model's fallback roles and `@smol` (for titles); any other model is refused, and a worker's own subagents get no more than that. Calls the worker makes after it has sent its `result` are refused and any still running are cancelled, and at most eight run at once. The cost of its calls counts in this session's `--max-cost` and, past `[task] max_cost`, further calls fail with `task spend cap reached` and the task's result says so; one-off calls such as a title are not priced, so they do not count. A worker's web search goes through the same permission check as yours, as a network call: in `ask` mode it asks first, and the hosts it returns are noted for the worker only, so a `fetch` of one of them from this session still asks. The task carries mu's version: a worker of another version refuses the task with one line, which the task shows as its error. A line from the worker longer than 64 MiB and an image over 20 MB are dropped; a worker's session lines must be session entries, the first of them a header naming this session as its parent, and `cost` lines are dropped.
+A launched worker has no credentials: its model calls and web searches go through this session. It may call only its task's model, that model's fallback roles and `@smol` (for titles); any other model is refused, and a worker's own subagents get no more than that. Calls the worker makes after it has sent its `result` are refused and any still running are cancelled, and at most eight run at once. The cost of its calls counts in this session's `--max-cost` and, past `[task] max_cost` (which a task's own `maxCost` can only lower, for that task), further calls fail with `task spend cap reached` and the task's result says so; one-off calls such as a title are not priced, so they do not count. A worker's web search goes through the same permission check as yours, as a network call: in `ask` mode it asks first, and the hosts it returns are noted for the worker only, so a `fetch` of one of them from this session still asks. The task carries mu's version: a worker of another version refuses the task with one line, which the task shows as its error. A line from the worker longer than 64 MiB and an image over 20 MB are dropped; a worker's session lines must be session entries, the first of them a header naming this session as its parent, and `cost` lines are dropped.

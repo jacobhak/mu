@@ -1,7 +1,7 @@
 use super::Tools;
 use encoding_rs::{CoderResult, Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use mu_base::tool::{FileMeta, ToolMeta, ToolOutput};
-use omp_edit::{path_policy::canonical_key, store::MAX_SNAPSHOT_FILE_BYTES, text};
+use omp_edit::{Location, path_policy::canonical_key, store::MAX_SNAPSHOT_FILE_BYTES, text};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -407,7 +407,7 @@ impl Tools {
         // Borrowed all the way unless the file has CRLFs: no copy of a large file just to read it.
         let norm = text::normalize_to_lf(text::strip_bom(&decoded_src).1);
         let total = line_count(&norm);
-        let key = canonical_key(&abs);
+        let key = Location::Disk(canonical_key(&abs));
         let (head_line, tag) = match decoded {
             Some(name) => (format!("[{disp}] (decoded from {name}; read-only view, edit anchors not available)"), None),
             None => {

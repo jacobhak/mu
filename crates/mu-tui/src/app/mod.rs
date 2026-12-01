@@ -570,7 +570,11 @@ impl App {
         env.jobs = status::JobCounts::of(&self.agent.jobs);
         env.subagent_cost = self.agent.subagent_cost;
         env.levels = self.screen.status_levels;
-        let status_lines = status::render(&self.agent.status, &env, w);
+        let mut status = self.agent.status.clone();
+        if let Some(candidate) = &self.agent.failover_candidate {
+            status.model_name = format!("{candidate} · trying failover");
+        }
+        let status_lines = status::render(&status, &env, w);
         let pty_open = self.agent.pty.is_some();
         let (lines, cur) = match &mut self.dialogs.shown {
             _ if pty_open => (vec![styled("  keys go to the command · Esc kills it".to_string(), |_| dim())], (0, 0)),

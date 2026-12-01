@@ -8,6 +8,10 @@ use mu_tools::context;
 const NO_MODEL: &str =
     "no model chosen: pass --model provider/model, or set the `default` role (with /model, or in models.toml)";
 
+pub(crate) fn selector_provenance(cfgs: &config::Configs, sel: Option<&str>) -> Option<String> {
+    sel.map(str::to_string).or_else(|| cfgs.role("default").map(|_| "@default".into()))
+}
+
 /// The model and level a new agent asked for: `sel` (command line or headless role) beats the
 /// `default` role. `None` when neither names one: mu never picks a model itself.
 fn chosen(cfgs: &config::Configs, sel: Option<String>) -> (Option<String>, Option<models::Thinking>) {
@@ -124,6 +128,15 @@ mod tests {
         let (spec, level) = pick_model_or_none(&cfgs, &providers, None, None).unwrap();
         assert!(spec.is_unselected());
         assert_eq!(level, models::Thinking::Medium);
+    }
+
+    #[test]
+    fn selector_provenance_preserves_explicit_selection_and_default_role() {
+        let cfg = config::Configs::from_models_toml("[sets.main]\ndefault = \"a/d\"\n");
+        assert_eq!(selector_provenance(&cfg, None).as_deref(), Some("@default"));
+        assert_eq!(selector_provenance(&cfg, Some("a/b")).as_deref(), Some("a/b"));
+        assert_eq!(selector_provenance(&cfg, Some("@task")).as_deref(), Some("@task"));
+        assert_eq!(selector_provenance(&config::Configs::default(), None), None);
     }
 
     #[test]

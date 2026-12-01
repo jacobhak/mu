@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: run.sh nightly|digest
-# nightly: baseline check (S0), omp and pi bump (S1/S2/S2r), publish. digest: weekly parity digest (S3).
+# nightly: baseline check (S0), omp and pi bump (S1/S2/S2r). digest: weekly parity digest (S3).
 set -Eeuo pipefail
 MODE="${1:?usage: run.sh nightly|digest}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -72,7 +72,7 @@ pr_update() {
 }
 
 nightly() {
-  local result=uptodate published=no checked_sha pinned latest wt rc pi_pinned pi_latest
+  local result=uptodate checked_sha pinned latest wt rc pi_pinned pi_latest
 
   # --- Baseline (S0)
   worktree main origin/main
@@ -112,7 +112,7 @@ P
       { echo "fixer could not make main green"; echo; cat "$fout" 2>/dev/null || true; } > "$RUN/s0-comment.md"
       issue_upsert maint:s0 "S0: main is broken" "$RUN/s0-comment.md"
     fi
-    log "maint: result=$result published=$published spend=\$$(run_spend)"
+    log "maint: result=$result spend=\$$(run_spend)"
     return 0
   fi
   log "baseline green"
@@ -148,16 +148,14 @@ P
       fi
     fi
   fi
-  # Run in a background subshell so its failure (ERR trap, set -e) is reported but must not stop
-  # the publish below: a broken bump must never block the nightly build of main.
+  # Report bump failures without losing the run's result log.
   if [ "$go" = 1 ]; then
     rc=0; ( bump_flow "$pinned" "$latest" "$branch" "$pr" "$had" "$pi_pinned" "$pi_latest" "$pi_had" ) & wait $! || rc=$?
     [ -f "$RUN/result" ] && result="$(cat "$RUN/result")"
-    if [ "$rc" != 0 ]; then result=bump-error; log "bump flow failed (exit $rc); publishing main anyway"; fi
+    if [ "$rc" != 0 ]; then result=bump-error; log "bump flow failed (exit $rc)"; fi
   fi
 
-  publish
-  log "maint: result=$result published=$published spend=\$$(run_spend)"
+  log "maint: result=$result spend=\$$(run_spend)"
 }
 
 # ci_wait <branch>: waits for the branch's `check` job (the macos job gates nothing). Exit 0 when it passed,
@@ -356,32 +354,6 @@ P
       ghw pr comment "$num" -R "$REPO" --body "Not auto-merged: $why. The local checks were green."
     fi
   fi
-}
-
-publish() {
-  local sha sha7 last tag wt="$MAINT/wt/main"
-  git -C "$CLONE" fetch -q origin
-  sha="$(git -C "$CLONE" rev-parse origin/main)"
-  sha7="${sha:0:7}"
-  last="$(gh release list -R "$REPO" -L 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)"
-  if [ -n "$last" ] && [[ "$last" == *-"$sha7" ]]; then
-    log "release $last already covers ${sha7}"
-    return 0
-  fi
-  if [ "$sha" != "$checked_sha" ]; then
-    worktree main origin/main
-    mkdir -p "$RUN/publish"
-    if ! "$here/check.sh" "$wt" "$RUN/publish" 9>&- > "$RUN/publish/check.out" 2>&1; then
-      log "origin/main ${sha7} is red; not publishing"
-      return 0
-    fi
-    checked_sha="$sha"
-  fi
-  tag="mu-$(date +%Y%m%d)-$sha7"
-  pushw "$CLONE" tag "$tag" origin/main
-  pushw "$CLONE" push origin "$tag"
-  published="$tag"
-  publishw "$wt/scripts/install.sh" --from-source "$wt" --skip-if-dev
 }
 
 digest() {
