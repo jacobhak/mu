@@ -285,7 +285,9 @@ impl App {
         match effect {
             Effect::Notify(_) => self.ring(),
             Effect::Restarted => {
-                let _ = self.screen.renderer.clear_all();
+                if !self.screen.child_busy {
+                    let _ = self.screen.renderer.clear_all();
+                }
             }
             // The terminal draws no pictures, so it never asks for the bytes of one.
             Effect::ImageBytes { .. } => {}

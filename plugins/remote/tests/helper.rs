@@ -4,13 +4,12 @@
 
 mod common;
 
-use common::tmp;
+use common::{TempDir, tmp};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 struct Far {
-    dir: PathBuf,
+    dir: TempDir,
 }
 
 impl Far {

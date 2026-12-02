@@ -36,6 +36,8 @@ mu-remote check devbox   # what fails, if something does
 
 The first attach prints `first contact with agent ID on devbox: its key is SHA256:…, now pinned`. Compare it with `mu-remote key` run on the remote some other way.
 
+The `ssh` adapter runs main agents only — it cannot run workers for `[task] launcher`. To run task subagents on a remote, use a `pod` or `local` remote (see below), or leave `[task] launcher` unset to run subagents locally.
+
 ## Quick start: pods
 
 ```sh
@@ -71,7 +73,7 @@ The image comes from `plugins/remote/Dockerfile`, built from mu's repository roo
 | `mu-remote connect NAME ID` | the encrypted stream to agent ID, for `mu --attach` |
 | `mu-remote bridge ID` | on the remote: the far end of `connect` |
 | `mu-remote key` | this machine's bridge key fingerprint |
-| `mu-remote launch NAME` | mu's `[task] launcher` |
+| `mu-remote launch NAME [--check]` | mu's `[task] launcher` (`--check` validates config, adapter and trust locally without starting a worker) |
 | `mu-remote worker run \| bundle \| stop` | the remote end of a launched task (run by adapters) |
 | `mu-remote list`, `check NAME [--full [--agent ID]]` | the remotes; what fails on one (`--full` runs a synthetic worker, and with an agent the file and port verbs, through its adapter) |
 | `mu-remote rows [NAME]` | agents as JSON lines, for `[sessions] sources` (mu's default when `mu-remote` is installed) |

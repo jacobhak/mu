@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Agent, Pid, Term, agent_list, home_with_key, mu_bin, pid_of, serve, sse, tmp, wait_until};
+use common::{Agent, Pid, TempDir, Term, agent_list, home_with_key, mu_bin, pid_of, serve, sse, tmp, wait_until};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -89,11 +89,11 @@ fn event_is(v: &Value, name: &str) -> bool {
 /// reaches by running `mu-remote bridge` with the remote's homes. Every call is logged.
 struct Far {
     mu: PathBuf,
-    client: PathBuf,
-    remote: PathBuf,
-    remote_state: PathBuf,
-    cwd: PathBuf,
-    dir: PathBuf,
+    client: TempDir,
+    remote: TempDir,
+    remote_state: TempDir,
+    cwd: TempDir,
+    dir: TempDir,
 }
 
 impl Far {
@@ -438,6 +438,7 @@ fn rows_list_the_agents_of_a_trusted_remote_with_host_hint_and_attach() {
 struct Identity {
     private: PathBuf,
     public: String,
+    _dir: TempDir,
 }
 
 fn identity(seed: u8, passphrase: Option<&str>) -> Identity {
@@ -448,10 +449,11 @@ fn identity(seed: u8, passphrase: Option<&str>) -> Identity {
         Some(p) => key.encrypt(&mut rand_core::OsRng, p).unwrap(),
         None => key,
     };
-    let private = tmp().join("id_ed25519");
+    let dir = tmp();
+    let private = dir.join("id_ed25519");
     std::fs::write(&private, stored.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes()).unwrap();
     std::fs::write(format!("{}.pub", private.display()), format!("{public} test@laptop\n")).unwrap();
-    Identity { private, public }
+    Identity { private, public, _dir: dir }
 }
 
 /// The client's `[remote.far] state_key`: the key it unlocks with.

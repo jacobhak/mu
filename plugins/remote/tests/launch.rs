@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{MODEL, home_with_key, mu, repo, sh, tmp};
+use common::{MODEL, TempDir, home_with_key, mu, repo, sh, tmp};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -99,7 +99,7 @@ fn relay_model(child_says: &str) -> (String, Seen) {
 }
 
 /// A parent home pointed at `relay_model`, a git cwd and the requests the server saw.
-fn fixture() -> (PathBuf, PathBuf, Seen) {
+fn fixture() -> (TempDir, TempDir, Seen) {
     let (base, seen) = relay_model("relayed child result");
     let home = home_with_key(&base);
     std::fs::write(home.join("models.toml"), format!("[sets.main]\ndefault = \"{MODEL}\"\n")).unwrap();
@@ -134,22 +134,10 @@ struct Behaviour {
 /// A remote that runs its workers on this machine, with a bare home, through an adapter script of the
 /// contract that uses `mu-remote worker …` and `mu-remote bridge`. Everything the adapter receives is logged.
 struct Remote {
-    bare: PathBuf,
-    log: PathBuf,
+    bare: TempDir,
+    log: TempDir,
     /// `mu-remote`'s config file with `[remote.fake]`.
     config: PathBuf,
-}
-
-impl Drop for Remote {
-    fn drop(&mut self) {
-        for e in std::fs::read_dir(self.bare.join("state/workers")).into_iter().flatten().flatten() {
-            let state = std::fs::read_to_string(e.path().join("state.json")).unwrap_or_default();
-            if let Some(pid) = serde_json::from_str::<Value>(&state).ok().and_then(|v| v["pid"].as_i64()) {
-                // SAFETY: a plain signal to a process this test started.
-                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-            }
-        }
-    }
 }
 
 impl Remote {
@@ -324,7 +312,7 @@ fn a_worker_on_an_untrusted_remote_is_sent_no_secret() {
     const SECRET: &str = "sk-test-key";
     let mu_bin = need_mu!();
     let (home, cwd, seen) = fixture();
-    let remote = fake_remote(&home, &mu_bin, Behaviour { repos: vec![cwd.clone()], ..Default::default() });
+    let remote = fake_remote(&home, &mu_bin, Behaviour { repos: vec![cwd.to_path_buf()], ..Default::default() });
     let mut c = parent(&home, &cwd, &remote);
     c.env("SEEDED_API_KEY", SECRET).env("SEEDED_SERVICE_TOKEN", SECRET);
     let o = run_parent(&mut c);
@@ -368,7 +356,7 @@ fn an_untrusted_remote_refuses_an_unlisted_repository_and_a_config_with_credenti
     assert!(remote.received().is_empty(), "the adapter was never run");
 
     let (home, cwd, seen) = fixture();
-    let remote = fake_remote(&home, &mu_bin, Behaviour { repos: vec![cwd.clone()], ..Default::default() });
+    let remote = fake_remote(&home, &mu_bin, Behaviour { repos: vec![cwd.to_path_buf()], ..Default::default() });
     let agents = home.join(".omp/agent/agents");
     std::fs::create_dir_all(&agents).unwrap();
     std::fs::write(agents.join(".env"), "TOKEN=1\n").unwrap();
@@ -455,4 +443,56 @@ fn terminating_the_launcher_stops_the_worker_writes_a_result_and_exits() {
     let alive = unsafe { libc::kill(pid, 0) } == 0
         && !std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default().contains(") Z");
     assert!(!alive, "the worker process ended");
+}
+
+/// A `[task] launcher` pointing at a missing or ssh-only remote warns at startup, before any subagent runs.
+#[test]
+fn a_bad_task_launcher_warns_at_startup() {
+    let _mu_bin = need_mu!();
+    let (home, cwd, _seen) = fixture();
+    let remote_cfg = home.join("mu-remote.toml");
+    std::fs::write(&remote_cfg, "[remote.devbox]\nadapter = \"ssh\"\nhost = \"devbox\"\ntrusted = true\n").unwrap();
+
+    // 1. Unknown remote `workers` when only `devbox` (ssh) is configured.
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[task]\nlaunch = [\"scout\"]\nlauncher = [{MU_REMOTE:?}, \"launch\", \"workers\"]\n"),
+    )
+    .unwrap();
+    let o = mu(&home, &cwd)
+        .args(["-p", "hi", "--model", MODEL, "--permissions", "yolo"])
+        .env("MU_REMOTE_CONFIG", &remote_cfg)
+        .env("MU_REMOTE_HOME", home.join("launcher-state"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("warning: [task] launcher:")
+            && err.contains("unknown remote `workers`")
+            && err.contains("devbox (ssh)")
+            && err.contains("ssh cannot run workers"),
+        "expected startup warning on stderr, got: {err}"
+    );
+
+    // 2. Pointing the launcher at the ssh remote `devbox` directly also warns at startup.
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[task]\nlaunch = [\"scout\"]\nlauncher = [{MU_REMOTE:?}, \"launch\", \"devbox\"]\n"),
+    )
+    .unwrap();
+    let o = mu(&home, &cwd)
+        .args(["-p", "hi", "--model", MODEL, "--permissions", "yolo"])
+        .env("MU_REMOTE_CONFIG", &remote_cfg)
+        .env("MU_REMOTE_HOME", home.join("launcher-state"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("warning: [task] launcher:")
+            && err.contains("remote `devbox` uses the ssh adapter, which cannot run workers")
+            && err.contains("pod or local"),
+        "expected startup warning on stderr, got: {err}"
+    );
 }

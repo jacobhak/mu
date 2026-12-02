@@ -64,7 +64,12 @@ enum Cmd {
     /// Print the fingerprint of this machine's bridge key, to compare with the one `connect` pins.
     Key,
     /// A `[task] launcher`: runs the task of the environment (`MU_TASK_*`) as a worker on remote NAME.
-    Launch { name: String },
+    Launch {
+        name: String,
+        /// Check that remote NAME is configured and can run workers, without starting one.
+        #[arg(long)]
+        check: bool,
+    },
     /// The worker's end on the remote (run by an adapter).
     Worker {
         #[command(subcommand)]
@@ -159,7 +164,13 @@ fn dispatch() -> Result<i32> {
         Some(Cmd::Connect { name, id }) => connect::connect(&name, &id),
         Some(Cmd::Bridge { id }) => connect::bridge(&id),
         Some(Cmd::Key) => connect::key(),
-        Some(Cmd::Launch { name }) => launch::run(&name),
+        Some(Cmd::Launch { name, check }) => {
+            if check {
+                launch::check(&name)
+            } else {
+                launch::run(&name)
+            }
+        }
         Some(Cmd::Worker { cmd }) => match cmd {
             WorkerCmd::Run { launch, dir, detach, detached } => worker::run(&launch, &dir, detach, detached),
             WorkerCmd::Bundle { id } => worker::bundle(&id),

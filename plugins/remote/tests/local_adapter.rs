@@ -116,3 +116,27 @@ fn the_local_adapter_stops_cancels_and_messages_an_agent() {
     assert!(out.contains("stopped"), "{out}");
     assert!(!listed(&id), "the agent is still listed after stop");
 }
+
+#[test]
+fn dropping_a_test_home_kills_detached_agents_and_removes_the_dir() {
+    let home = common::home_with_key(&common::serve(vec![common::sse(common::ANSWER)]));
+    let cwd = common::tmp();
+    let o = common::mu(&home, &cwd)
+        .args(["agent", "--detach", "--model", common::MODEL, "--permissions", "yolo"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let started: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = started["id"].as_str().unwrap().to_string();
+    let rec: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("run").join(format!("{id}.json"))).unwrap()).unwrap();
+    let pid = rec["pid"].as_i64().unwrap() as i32;
+    assert!(common::pid_running(pid), "detached agent {pid} should be running");
+
+    // Dropping the test home without any manual Pid guard must reap the detached agent and remove the dir.
+    let home_path = home.to_path_buf();
+    drop(home);
+    assert!(!common::pid_running(pid), "detached agent {pid} survived test home drop");
+    assert!(!home_path.exists(), "test home {} was not removed", home_path.display());
+}

@@ -775,6 +775,29 @@ fn an_agent_that_cannot_make_its_session_file_says_why_and_exits() {
 }
 
 #[test]
+fn dropping_a_test_home_kills_detached_agents_and_removes_the_dir() {
+    let (home, cwd) = fixture();
+    let o = mu(&home, &cwd)
+        .args(["agent", "--detach", "--model", MODEL, "--permissions", "yolo"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let printed: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = printed["id"].as_str().unwrap().to_string();
+    let rec: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("run").join(format!("{id}.json"))).unwrap()).unwrap();
+    let pid = rec["pid"].as_i64().unwrap() as i32;
+    assert!(mu_testutil::pid_running(pid), "detached agent {pid} should be running");
+
+    // Dropping the test home without any manual Pid guard must reap the detached agent and remove the dir.
+    let home_path = home.to_path_buf();
+    drop(home);
+    assert!(!mu_testutil::pid_running(pid), "detached agent {pid} survived test home drop");
+    assert!(!home_path.exists(), "test home {} was not removed", home_path.display());
+}
+
+#[test]
 fn the_listing_says_who_is_attached_and_whether_a_request_waits() {
     let (home, cwd) = fixture();
     let agent = Agent::start(&home, &cwd, &[]);
@@ -1029,6 +1052,11 @@ impl Term {
 
 impl Drop for Term {
     fn drop(&mut self) {
+        let pgid = self.child.id() as i32;
+        if pgid > 1 {
+            // SAFETY: Term::spawn called setsid(), so pgid is this child's own process group.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

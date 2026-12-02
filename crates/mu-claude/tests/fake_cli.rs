@@ -9,6 +9,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+// A concurrent fork can inherit a script's writer until exec, making that script fail with ETXTBSY.
+static SCRIPTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("mu-claude-test-{name}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
@@ -26,6 +29,7 @@ fn write_fake_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 #[tokio::test]
 async fn probe_handles_missing_old_unauth_and_ready() {
+    let _scripts = SCRIPTS.lock().await;
     let dir = temp_dir("probe");
 
     // Missing binary.
@@ -35,7 +39,7 @@ async fn probe_handles_missing_old_unauth_and_ready() {
     // Old version.
     let old = write_fake_script(&dir, "claude-old", "#!/bin/sh\necho '2.1.100 (Claude Code)'\n");
     let res = probe_readiness(Some(old.to_str().expect("utf8")), &dir, None, false).await;
-    assert!(matches!(res, Readiness::UnsupportedVersion { .. }));
+    assert!(matches!(res, Readiness::UnsupportedVersion { .. }), "expected UnsupportedVersion, got {res:?}");
 
     // Unauthenticated.
     let unauth = write_fake_script(
@@ -80,6 +84,7 @@ done
 
 #[tokio::test]
 async fn client_handles_host_requests_streaming_cancel_and_eof() {
+    let _scripts = SCRIPTS.lock().await;
     let dir = temp_dir("client");
     let fake = write_fake_script(
         &dir,
@@ -190,6 +195,7 @@ done
 
 #[tokio::test]
 async fn complete_once_collects_text() {
+    let _scripts = SCRIPTS.lock().await;
     let dir = temp_dir("oneshot");
     let fake = write_fake_script(
         &dir,
@@ -220,6 +226,7 @@ done
 
 #[tokio::test]
 async fn oversize_line_is_skipped_without_failing_stream() {
+    let _scripts = SCRIPTS.lock().await;
     let dir = temp_dir("oversize");
     let fake = write_fake_script(
         &dir,
