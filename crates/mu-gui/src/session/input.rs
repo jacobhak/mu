@@ -104,7 +104,7 @@ impl SessionView {
         cx.propagate();
         match (run.ctx, run.name) {
             ("chat", "abort") => {
-                if self.agent.running {
+                if !self.jump_to_end() && self.agent.running {
                     self.send(Command::Cancel);
                 }
             }

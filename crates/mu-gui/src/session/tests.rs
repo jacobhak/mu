@@ -493,6 +493,25 @@ fn a_streaming_reply_in_a_long_session_costs_a_few_units_a_frame(cx: &mut TestAp
     view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "waiting on the model: a clock, once a second"));
 }
 
+/// Esc while the reader is scrolled up from the end (the "new output" pill on show) goes back to the end; the turn
+/// runs on, and only an Esc at the end stops it.
+#[gpui::test]
+fn esc_away_from_the_end_jumps_to_it_instead_of_stopping_the_turn(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::TurnStart);
+    vcx.run_until_parked();
+    view.update(vcx, |v, _| {
+        v.list.pause_following_tail();
+        v.transcript.new_output = true;
+    });
+    vcx.simulate_keystrokes("escape");
+    view.read_with(vcx, |v, _| {
+        assert!(v.list.is_following_tail() && !v.transcript.new_output, "back at the end");
+        assert!(v.agent.running, "the turn runs on");
+    });
+    view.update(vcx, |v, _| assert!(!v.jump_to_end(), "at the end, Esc is the turn's"));
+}
+
 /// Every tile's composer reads the app's prompt history and adds to it: what the file held is there for the first
 /// Up, and what a tile submits is in the store, for the others.
 #[gpui::test]

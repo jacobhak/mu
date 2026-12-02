@@ -15,6 +15,7 @@ pub fn roles(set: &str, path: &str, rows: Vec<Row>, host: Option<String>) -> Pan
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Edit"), ("Esc", "Close")],
     })
 }
@@ -27,6 +28,7 @@ pub fn model(role: &str, rows: Vec<Row>, selected: usize, note: &str, host: Opti
         rows,
         selected,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Back")],
     })
 }
@@ -38,6 +40,7 @@ pub fn thinking(role: &str, rows: Vec<Row>, selected: usize, host: Option<String
         rows,
         selected,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Back")],
     })
 }
@@ -49,6 +52,7 @@ pub fn fallbacks(role: &str, note: &str, rows: Vec<Row>, selected: usize, host: 
         rows,
         selected,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Add or remove"), ("Esc", "Back")],
     })
 }
@@ -60,6 +64,7 @@ pub fn sets(rows: Vec<Row>, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Make active"), ("Esc", "Close")],
     })
 }

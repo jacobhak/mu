@@ -4,9 +4,8 @@
 
 use super::*;
 use crate::host::chatgpt::{self as host, Done, Notice, Url};
-use crate::host::keys::ChatgptLabel;
 use crate::keymap::{self, KeymapExt as _};
-use crate::widgets::overlay::{KeyOption, LoginTarget};
+use crate::widgets::overlay::KeyOption;
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
 use crossterm::event::KeyEvent;
@@ -16,16 +15,6 @@ use mu_provider::auth::chatgpt::{LABEL, PROVIDER_ID};
 /// `openai-chatgpt`, or its `chatgpt` alias.
 pub(super) fn is_chatgpt(id: &str) -> bool {
     matches!(id, PROVIDER_ID | "chatgpt")
-}
-
-/// The `/login` row for the ChatGPT sign-in and its status.
-pub(super) fn login_item(account: Option<&ChatgptLabel>) -> (Item, LoginTarget) {
-    let detail = match account {
-        Some(a) if a.plan_usage => format!("signed in as {} · chat on your plan", a.label),
-        Some(a) if a.signed_in => "signed in · plan usage not enabled".into(),
-        _ => "not signed in".into(),
-    };
-    (Item { label: "Continue with ChatGPT".into(), detail }, LoginTarget::ChatGpt)
 }
 
 /// The ChatGPT menu for a saved account: sign in (again), sign out when signed in, forget the
@@ -331,27 +320,6 @@ mod tests {
             tokens,
             added: "2026-01-01T00:00:00Z".into(),
         }
-    }
-
-    fn label(signed_in: bool, plan: bool) -> ChatgptLabel {
-        ChatgptLabel {
-            signed_in,
-            plan_usage: signed_in && plan,
-            label: "me@example.com".into(),
-            added: "2026-01-01T00:00:00Z".into(),
-        }
-    }
-
-    #[test]
-    fn the_login_row_shows_each_status() {
-        let detail = |a: Option<ChatgptLabel>| login_item(a.as_ref()).0.detail;
-        assert_eq!(detail(None), "not signed in");
-        assert_eq!(detail(Some(label(false, false))), "not signed in");
-        assert_eq!(detail(Some(label(true, true))), "signed in as me@example.com · chat on your plan");
-        assert_eq!(detail(Some(label(true, false))), "signed in · plan usage not enabled");
-        let (item, target) = login_item(None);
-        assert_eq!(item.label, "Continue with ChatGPT");
-        assert_eq!(target, LoginTarget::ChatGpt);
     }
 
     #[test]

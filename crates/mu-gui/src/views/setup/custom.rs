@@ -28,6 +28,7 @@ pub fn list(title: &str, context: &str, rows: Vec<Row>, selected: usize, back: b
         rows,
         selected,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", if back { "Back" } else { "Cancel" })],
     })
 }
@@ -61,6 +62,7 @@ pub fn listing_failed(title: &str, url: &str, rows: Vec<Row>, host: Option<Strin
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Back")],
     })
 }

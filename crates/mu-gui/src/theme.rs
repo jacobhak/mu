@@ -9,12 +9,29 @@ pub type Rgb = (u8, u8, u8);
 /// The system UI font and a system monospace, so nothing is bundled.
 #[cfg(target_os = "macos")]
 pub const SANS: &str = ".SystemUIFont";
-#[cfg(target_os = "macos")]
-pub const MONO: &str = "SF Mono";
 #[cfg(not(target_os = "macos"))]
 pub const SANS: &str = "sans-serif";
+
+/// The monospace families, most wanted first. `SF Mono` is a family only where Apple's developer font is installed
+/// (the system's own copy is a hidden `.SF NS Mono` no name reaches), and Core Text answers a name it lacks with
+/// Helvetica rather than an error, so the family is chosen from what the machine lists. The last is always there.
+#[cfg(target_os = "macos")]
+const MONO_FAMILIES: &[&str] = &["SF Mono", "Menlo"];
 #[cfg(not(target_os = "macos"))]
-pub const MONO: &str = "monospace";
+const MONO_FAMILIES: &[&str] = &["monospace"];
+
+static MONO_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// The monospace family `resolve_mono` chose; before it runs (the tests), the one every machine has.
+pub fn mono() -> &'static str {
+    MONO_FAMILY.get().copied().unwrap_or(MONO_FAMILIES[MONO_FAMILIES.len() - 1])
+}
+
+/// Chooses the monospace family from the fonts installed, once, before any text is laid out.
+pub fn resolve_mono(installed: &[String]) {
+    let family = MONO_FAMILIES.iter().copied().find(|f| installed.iter().any(|n| n == f));
+    let _ = MONO_FAMILY.set(family.unwrap_or(MONO_FAMILIES[MONO_FAMILIES.len() - 1]));
+}
 
 /// A text style: size and line height in points, and its weight.
 #[derive(Clone, Copy, Debug)]

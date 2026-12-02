@@ -18,8 +18,28 @@ use crate::keys::Key;
 pub struct Bind {
     pub ctx: &'static str,
     pub name: &'static str,
-    /// Chord syntax: `ctrl+t`, `alt+enter`, `shift+tab`, `f5`, `up`, `?` (see docs/keys.md).
+    /// Chord syntax: `ctrl+t`, `alt+enter`, `shift+tab`, `f5`, `up`, `?` (see docs/keys.md). A default that starts
+    /// `macos:` or `linux:` is bound on that platform alone: a chord one platform leaves free can type a character
+    /// on the other (Option+digit types `@` or `[` on many macOS layouts).
     pub keys: &'static [&'static str],
+}
+
+/// The platform a default chord's prefix names, and the chord without it.
+fn platform_of(default: &str) -> (Option<&'static str>, &str) {
+    for os in ["macos", "linux"] {
+        if let Some(rest) = default.strip_prefix(os).and_then(|r| r.strip_prefix(':')) {
+            return (Some(os), rest);
+        }
+    }
+    (None, default)
+}
+
+/// The default chords bound on this platform, in their order.
+fn this_platform(b: &Bind) -> impl Iterator<Item = &'static str> {
+    b.keys.iter().filter_map(|k| match platform_of(k) {
+        (Some(os), rest) => (os == std::env::consts::OS).then_some(rest),
+        (None, k) => Some(k),
+    })
 }
 
 /// Declares a context's binds as statics, plus `ALL` listing them. Syntax:
@@ -132,7 +152,7 @@ impl Keymap {
 }
 
 fn default_seqs(b: &Bind) -> Vec<Seq> {
-    b.keys.iter().filter_map(|s| Seq::parse(s).ok()).collect()
+    this_platform(b).filter_map(|s| Seq::parse(s).ok()).collect()
 }
 
 fn build(cfg: &MuKeys) -> (Keymap, Vec<String>) {
@@ -235,7 +255,8 @@ mod tests {
         for b in all() {
             assert!(seen.insert((b.ctx, b.name)), "{}.{} is declared twice", b.ctx, b.name);
             for k in b.keys {
-                Seq::parse(k).unwrap_or_else(|e| panic!("{}.{} default {k:?}: {e}", b.ctx, b.name));
+                let (_, chord) = platform_of(k);
+                Seq::parse(chord).unwrap_or_else(|e| panic!("{}.{} default {k:?}: {e}", b.ctx, b.name));
             }
         }
     }
@@ -315,6 +336,18 @@ mod tests {
                 assert!(!composer.contains(&first), "{}.{}: {} is the composer's", b.ctx, b.name, s.label());
             }
         }
+    }
+
+    #[test]
+    fn a_platform_default_is_bound_on_its_platform_alone() {
+        let km = Keymap::defaults();
+        let ctrl_1 = Key::new(KeyCode::Char('1'), Mods::CTRL);
+        let alt_1 = Key::new(KeyCode::Char('1'), Mods::ALT);
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(km.hit(&WINDOW_TAB_1, &ctrl_1), mac);
+        assert_eq!(km.hit(&WINDOW_TAB_1, &alt_1), !mac, "Option+digit types a character on macOS");
+        assert_eq!(platform_of("linux:alt+1"), (Some("linux"), "alt+1"));
+        assert_eq!(platform_of("ctrl+x t 1"), (None, "ctrl+x t 1"));
     }
 
     #[test]

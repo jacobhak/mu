@@ -3,21 +3,9 @@
 //! ChatGPT sign-in's screen. The program runs on the agent's host, so this works against a remote agent.
 
 use super::*;
-use crate::host::gateway_login::{GatewayStep, LoginRow};
+use crate::host::gateway_login::GatewayStep;
 use crate::keymap::{self, KeymapExt as _};
-use crate::widgets::overlay::LoginTarget;
-use crate::widgets::select::Item;
 use crossterm::event::KeyEvent;
-
-/// The `/login` rows for the gateway's sign-ins.
-pub(super) fn login_items(rows: Vec<LoginRow>) -> Vec<(Item, LoginTarget)> {
-    rows.into_iter()
-        .map(|r| {
-            let item = Item { label: r.label, detail: "signs in here, through the gateway".into() };
-            (item, LoginTarget::Gateway(r.id))
-        })
-        .collect()
-}
 
 impl App {
     /// Whether a gateway sign-in waits for an answer; the composer is locked to it meanwhile.
@@ -70,6 +58,7 @@ mod tests {
     use crate::host::gateway_login as host;
     use crate::host::models::REFRESH_SOURCE;
     use crate::host::{Answer, Host, HostInfo, Pushed};
+    use crate::widgets::overlay::LoginTarget;
     use crossterm::event::{KeyCode, KeyModifiers};
     use serde_json::{Value, json};
     use std::cell::RefCell;

@@ -697,6 +697,30 @@ impl Composer {
     }
 }
 
+/// `text` without its `[Image #n]` markers, for a UI that shows the images themselves. A marker between two spaces
+/// leaves one, and the blank lines a marker leaves behind close up.
+pub fn without_image_markers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for r in image_marker_spans(text) {
+        out.push_str(&text[at..r.start]);
+        at = r.end;
+        if out.ends_with(' ') && text[at..].starts_with(' ') {
+            at += 1;
+        }
+    }
+    out.push_str(&text[at..]);
+    let mut tidy = String::with_capacity(out.len());
+    let mut newlines = 0;
+    for c in out.trim().chars() {
+        newlines = if c == '\n' { newlines + 1 } else { 0 };
+        if newlines <= 2 {
+            tidy.push(c);
+        }
+    }
+    tidy
+}
+
 /// Byte ranges of every `[Image #n]` marker in `text`.
 fn image_marker_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
@@ -807,6 +831,14 @@ mod tests {
         assert_eq!(c.text(&f), "[Image #1]\n\nsee [Image #2] and [Image #3]");
         let input = c.take_for_submit(&mut f);
         assert_eq!(input.images, vec![png(), other.clone(), other]);
+    }
+
+    #[test]
+    fn markers_come_out_and_leave_tidy_text() {
+        assert_eq!(without_image_markers("[Image #1]\n\nsee [Image #2] and [Image #3]"), "see and");
+        assert_eq!(without_image_markers("a\n\n[Image #1]\n\nb"), "a\n\nb");
+        assert_eq!(without_image_markers("[Image #1]"), "");
+        assert_eq!(without_image_markers("keep [Image #x] and [Image 2]"), "keep [Image #x] and [Image 2]");
     }
 
     #[test]

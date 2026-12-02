@@ -26,24 +26,8 @@ use mu_front::ask::AskState;
 use mu_front::dialogs::Said;
 use mu_front::dialogs::{Dialog, Pending};
 
-/// One entry of the `/login` picker.
-#[derive(Clone, Debug, PartialEq)]
-pub enum LoginTarget {
-    /// A key target (a chat provider or a search service), by id (`KeyTarget::find`).
-    ApiKey(String),
-    /// Sign in with ChatGPT (or the sign-in menu when already signed in).
-    ChatGpt,
-    /// The custom-endpoint panel: a new endpoint, or the existing one with this id to edit.
-    CustomProvider(Option<String>),
-    /// A sign-in through the gateway plugin, for this provider id (`None`: the plugin's own picker).
-    Gateway(Option<String>),
-    /// Local Claude Code CLI runtime readiness check.
-    ClaudeCode,
-    /// Local Antigravity CLI ACP runtime readiness check.
-    Antigravity,
-}
-
 pub use mu_front::flow::key::KeyOption;
+pub use mu_front::host::keys::LoginTarget;
 
 /// A row of the `/mcp` server list.
 #[derive(Clone, Debug, PartialEq)]

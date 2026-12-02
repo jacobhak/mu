@@ -3,7 +3,9 @@
 use crate::setup::Start;
 use crate::views::memory::MemoryFile;
 use crate::views::settings::Pane;
-use mu_base::config::{Configs, DisplayFold, MuDisplay, MuNotify, MuStatus, NotifyKind};
+use mu_base::config::{
+    AgentScope, Configs, DisplayFold, JumpCount, MuDisplay, MuGui, MuNotify, MuStatus, NotifyKind, Word,
+};
 use mu_front::host::keys::KeyFacts;
 use mu_front::host::mcp::McpServers;
 use mu_front::host::models::{RoleTable, SetTable};
@@ -22,6 +24,8 @@ pub struct Prefs {
     pub hide_thinking: bool,
     /// The switch `[display] smooth_streaming` has in effect (omp's setting when unset).
     pub smooth: bool,
+    /// `[gui]`: the agent list and its number keys.
+    pub gui: MuGui,
 }
 
 impl Prefs {
@@ -33,6 +37,15 @@ impl Prefs {
             theme: cfg.mu.theme.source.clone(),
             hide_thinking: cfg.hide_thinking_block(),
             smooth: cfg.smooth_streaming(),
+            gui: cfg.mu.gui,
+        }
+    }
+
+    /// A choice's word as config.toml has it now.
+    pub fn word(&self, c: Choice) -> &'static str {
+        match c {
+            Choice::AgentList => self.gui.agent_list.word(),
+            Choice::JumpCounts => self.gui.jump_counts.word(),
         }
     }
 
@@ -49,6 +62,50 @@ impl Prefs {
             Switch::Fold => self.folded(),
             Switch::Notify(kind) => self.notify.wants(kind),
             Switch::StatusWrap => self.status.wrap,
+            Switch::NumberHints => self.gui.number_hints,
+        }
+    }
+}
+
+/// A setting of a few words, which a click steps through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// `[gui] agent_list`.
+    AgentList,
+    /// `[gui] jump_counts`.
+    JumpCounts,
+}
+
+impl Choice {
+    pub fn key(self) -> &'static str {
+        match self {
+            Choice::AgentList => "agent_list",
+            Choice::JumpCounts => "jump_counts",
+        }
+    }
+
+    /// The word after `now`, wrapping.
+    pub fn next(self, now: &str) -> &'static str {
+        fn after<T: Word>(now: &str) -> &'static str {
+            let at = T::WORDS.iter().position(|(w, _)| *w == now).map_or(0, |i| i + 1);
+            T::WORDS[at % T::WORDS.len()].0
+        }
+        match self {
+            Choice::AgentList => after::<AgentScope>(now),
+            Choice::JumpCounts => after::<JumpCount>(now),
+        }
+    }
+
+    /// How a word reads in the pane.
+    pub fn label(word: &str) -> &'static str {
+        match word {
+            "all" => "All agents",
+            "live" => "Running and idle",
+            "tab" => "In this tab",
+            "project" => "In this project",
+            "shown" => "Rows shown",
+            "on_screen" => "Rows on screen",
+            _ => "",
         }
     }
 }
@@ -82,6 +139,7 @@ pub enum Switch {
     Fold,
     Notify(NotifyKind),
     StatusWrap,
+    NumberHints,
 }
 
 /// A number edited in place.
@@ -94,6 +152,7 @@ pub enum Field {
     WarnTokens,
     ErrPercent,
     ErrTokens,
+    ProjectRows,
 }
 
 impl Field {
@@ -107,6 +166,7 @@ impl Field {
             Field::ErrPercent => p.status.err_percent.to_string(),
             Field::WarnTokens => p.status.warn_tokens.to_string(),
             Field::ErrTokens => p.status.err_tokens.to_string(),
+            Field::ProjectRows => p.gui.project_rows.to_string(),
         }
     }
 }
@@ -142,6 +202,8 @@ pub enum Msg {
     NextHost,
     Toggle(Switch),
     Begin(Field),
+    /// Steps a choice to its next word and saves it.
+    Cycle(Choice),
     /// Applies a theme and saves it (`[theme] source`).
     Theme(&'static str),
     /// Focuses the keys search.

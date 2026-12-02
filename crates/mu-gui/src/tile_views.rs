@@ -29,6 +29,7 @@ use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, PromptButton, PromptLevel, Render,
     Subscription, Task, WeakEntity, Window, div,
 };
+use mu_base::config::JumpCount;
 use mu_base::events::Command;
 use mu_front::block::{Block, BlockId};
 use mu_front::child::ChildThen;
@@ -90,6 +91,8 @@ pub struct TileView {
     /// The agent list: its selection and fields, and the rows the shell gave it.
     agents: agents::State,
     listing: Listing,
+    /// The rows the agent number keys reach, drawn with their numbers while the keys' modifier is held.
+    numbers: Vec<String>,
     /// A key's action changed the list's mode (`/`, `n`, `S`): GPUI runs the action before the key-down handler, so
     /// the same key must not then be typed into the field or cancel the confirmation it opened.
     mode_key: bool,
@@ -167,6 +170,7 @@ impl TileView {
             memory_started: false,
             agents: agents::State::default(),
             listing: Listing::default(),
+            numbers: Vec::new(),
             mode_key: false,
             line: None,
             _line_sub: None,
@@ -234,6 +238,33 @@ impl TileView {
                 self.focus.focus(window, cx);
             }
             _ => {}
+        }
+    }
+
+    /// The rows the agent number keys count, in their order: those the list draws (with its search), or only those
+    /// its last frame had on screen. A list not drawn yet counts every row it would draw.
+    pub fn jump_rows(&self, count: JumpCount) -> Vec<String> {
+        let q = match &self.agents.mode {
+            agents::Mode::Find(q) => q.as_str(),
+            _ => "",
+        };
+        let shown: Vec<String> = self.listing.shown(q).into_iter().map(|r| r.key.clone()).collect();
+        if count == JumpCount::Shown {
+            return shown;
+        }
+        let children = agents::row_children(&self.listing, &self.agents, self.wide);
+        let id = if self.wide { agents::WIDE_SCROLL } else { agents::NARROW_SCROLL };
+        match crate::views::in_view(id, &children) {
+            Some(seen) => shown.into_iter().zip(children).filter(|(_, c)| seen.contains(c)).map(|(k, _)| k).collect(),
+            None => shown,
+        }
+    }
+
+    /// Draws `numbers` beside their rows (the agent keys' modifier is held), or no numbers.
+    pub fn set_numbers(&mut self, numbers: Vec<String>, cx: &mut Context<Self>) {
+        if self.numbers != numbers {
+            self.numbers = numbers;
+            cx.notify();
         }
     }
 
@@ -947,6 +978,11 @@ impl Render for TileView {
                 let pick: agents::Pick = Rc::new(move |at, _, cx: &mut App| {
                     let _ = weak.update(cx, |this, cx| this.pick_agent(at, cx));
                 });
+                let weak: WeakEntity<Self> = cx.weak_entity();
+                let on_head: agents::OnHead = Rc::new(move |head, _, cx: &mut App| {
+                    let _ = weak.update(cx, |_, cx| cx.emit(TileEvent::Agents(AgentOutcome::Head(head))));
+                });
+                let extras = agents::Extras { head: Some(&on_head), numbers: &self.numbers };
                 div()
                     .size_full()
                     .min_h_0()
@@ -954,7 +990,15 @@ impl Render for TileView {
                     .key_context(ctx)
                     .on_action(cx.listener(|this, run: &Run, window, cx| this.on_agents_run(run, window, cx)))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_agents_key(ev, cx)))
-                    .child(agents::view(&c, self.wide, &self.listing, &self.agents, Some(&pick), self.line.as_ref()))
+                    .child(agents::view(
+                        &c,
+                        self.wide,
+                        &self.listing,
+                        &self.agents,
+                        Some(&pick),
+                        self.line.as_ref(),
+                        &extras,
+                    ))
                     .into_any_element()
             }
             // The shell draws the session tiles.

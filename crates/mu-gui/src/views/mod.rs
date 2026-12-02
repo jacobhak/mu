@@ -4,12 +4,13 @@
 //!
 //! The helpers here are the only way views set type, icons, boxes, rows, buttons and key hints, so every view looks
 //! the same. Sizes come from `theme::ty` and `theme::metrics`, colours from `Theme`'s roles; views add no others.
-use crate::theme::{MONO, SANS, TextStyle, Theme, metrics, ty};
+use crate::theme::{SANS, TextStyle, Theme, metrics, mono as mono_family, ty};
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Div, Global, Hsla, RenderOnce, ScrollHandle, Stateful, Svg,
-    Transformation, Window, div, percentage, px, svg,
+    Animation, AnimationExt, AnyElement, App, Bounds, Div, Global, Hsla, RenderOnce, ScrollHandle, Stateful,
+    StyledText, Svg, Transformation, Window, canvas, div, fill, percentage, px, size, svg,
 };
+use mu_front::editor::Editor;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -98,7 +99,7 @@ pub fn small(t: &Theme) -> Div {
 /// Code, paths, commands, diffs: the fixed-pitch font in the Code style, in `text`.
 pub fn mono(t: &Theme) -> Div {
     div()
-        .font_family(MONO)
+        .font_family(mono_family())
         .text_size(px(ty::CODE.size))
         .line_height(px(ty::CODE.line))
         .font_weight(ty::CODE.weight)
@@ -302,6 +303,26 @@ pub fn scroll_list(id: &'static str, selected: Option<usize>) -> Stateful<Div> {
     div().id(id).flex().flex_col().overflow_y_scroll().track_scroll(&handle)
 }
 
+/// Which of `children` (indices among the list `id`'s children) its last frame drew at least partly in view, in
+/// their order. `None` when the list has not been drawn.
+pub fn in_view(id: &'static str, children: &[usize]) -> Option<Vec<usize>> {
+    let handle = SCROLLS.with(|s| s.borrow().get(id).map(|(h, _)| h.clone()))?;
+    let view = handle.bounds();
+    if view.size.height <= px(0.0) {
+        return None;
+    }
+    let shown = children
+        .iter()
+        .copied()
+        .filter(|&i| {
+            handle
+                .bounds_for_item(i)
+                .is_some_and(|b| b.bottom() > view.top() && b.top() < view.bottom() && b.size.height > px(0.0))
+        })
+        .collect();
+    Some(shown)
+}
+
 /// Digits of one width (`tnum`), for a number that changes in place (a running timer), so its neighbours stay put.
 pub fn tabular<T: Styled>(el: T) -> T {
     el.font_features(gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)])))
@@ -445,6 +466,48 @@ pub fn text_field(t: &Theme, value: &str, placeholder: &str, focused: bool, mask
         .border_1()
         .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })
         .child(inner)
+}
+
+/// A text field for prose answers (a dialog's free text or note): it wraps and grows with its text instead of
+/// truncating, and while it takes the keys its caret sits at byte `caret` of `value` (placed from the text's layout,
+/// so it follows the wrapping).
+pub fn text_area(t: &Theme, value: &str, caret: usize, placeholder: &str, focused: bool) -> Div {
+    if value.is_empty() {
+        return text_field(t, value, placeholder, focused, false);
+    }
+    let styled = StyledText::new(value.to_string());
+    let layout = styled.layout().clone();
+    let at = caret.min(value.len());
+    let color = t.accent;
+    let bar = canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            if let Some(p) = layout.position_for_index(at) {
+                window.paint_quad(fill(Bounds::new(p, size(px(metrics::DIVIDER), layout.line_height())), color));
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+    let pad = ((metrics::CONTROL_H - ty::PROSE.line) / 2.0).max(0.0);
+    div()
+        .flex()
+        .min_w_0()
+        .min_h(px(metrics::CONTROL_H))
+        .px(px(metrics::GRID))
+        .py(px(pad))
+        .rounded(px(metrics::RADIUS))
+        .bg(t.fill)
+        .border_1()
+        .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })
+        .child(prose(t).relative().flex_1().min_w_0().child(styled).children(focused.then_some(bar)))
+}
+
+/// The byte in `ed.text()` where its cursor is: the place `text_area` draws the caret.
+pub fn caret_byte(ed: &Editor) -> usize {
+    let before: usize = ed.lines.iter().take(ed.row).map(|l| l.len() + 1).sum();
+    let line = ed.lines.get(ed.row).map_or("", String::as_str);
+    before + line.char_indices().nth(ed.col).map_or(line.len(), |(i, _)| i)
 }
 
 /// A checkbox at AppKit's regular size, drawn with Lucide's square icons; checked takes the accent.
@@ -710,4 +773,21 @@ pub fn mac_keys(keys: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_caret_byte_counts_bytes_across_lines_and_wide_chars() {
+        let mut ed = Editor::from_text("åäö\nhej");
+        assert_eq!(caret_byte(&ed), "åäö\nhej".len(), "from_text leaves the cursor at the end");
+        ed.row = 0;
+        ed.col = 2;
+        assert_eq!(caret_byte(&ed), "åä".len());
+        ed.row = 1;
+        ed.col = 1;
+        assert_eq!(caret_byte(&ed), "åäö\nh".len());
+    }
 }

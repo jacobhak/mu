@@ -81,6 +81,7 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
         fold,
         notify: cfg.mu.notify,
         draft: DraftSettings::from_config(&cfg),
+        gui: cfg.mu.gui,
     };
 
     let bounds = Bounds::centered(None, size(px(1500.), px(900.)), cx);

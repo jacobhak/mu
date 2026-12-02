@@ -17,6 +17,7 @@ pub fn scenes() -> Vec<Scene> {
     vec![
         scene("agents, as a tile", W, true, tile),
         scene("agents, in a bar", NARROW, false, bar),
+        scene("agents, in a bar, folded and cut, numbers held", NARROW, true, bar_shaped),
         scene("agents, find", W, false, find),
         scene("agents, a message under a row", W, false, message),
         scene("agents, terminate asks first", W, false, terminate),
@@ -85,7 +86,7 @@ pub(super) fn listing() -> Listing {
 }
 
 fn draw(t: &Theme, wide: bool, st: &State) -> AnyElement {
-    agents::view(&ctx(t), wide, &listing(), st, None, None)
+    agents::view(&ctx(t), wide, &listing(), st, None, None, &agents::Extras::default())
 }
 
 fn tile(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
@@ -94,6 +95,18 @@ fn tile(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 
 fn bar(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     draw(t, false, &State { at: 2, ..State::default() })
+}
+
+/// The bar as `[gui]` shapes it: `brewery` folded, `mu` cut at three rows with "Show more", and the number keys'
+/// modifier held, so the rows they reach show their numbers.
+fn bar_shaped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let mut l = listing();
+    l.shape.folded.insert("~/code/private/brewery".into());
+    l.shape.project_rows = 3;
+    let numbers: Vec<String> = l.shown("").into_iter().map(|r| r.key.clone()).take(9).collect();
+    let noop: agents::OnHead = std::rc::Rc::new(|_, _, _| {});
+    let extras = agents::Extras { head: Some(&noop), numbers: &numbers };
+    agents::view(&ctx(t), false, &l, &State::default(), None, None, &extras)
 }
 
 fn find(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
@@ -110,5 +123,5 @@ fn terminate(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 fn empty(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    agents::view(&ctx(t), true, &Listing::default(), &State::default(), None, None)
+    agents::view(&ctx(t), true, &Listing::default(), &State::default(), None, None, &agents::Extras::default())
 }

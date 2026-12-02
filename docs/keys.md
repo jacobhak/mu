@@ -159,7 +159,7 @@ The desktop app's transcript cursor reads these too (the terminal's reply picker
 
 ## window (the desktop app's tabs, tiles, bars and palettes)
 
-The terminal never reads these. The frequent actions sit on the platform's modifier (`cmd` on macOS, `ctrl+shift` on Linux; both are listed, and a keyboard only sends its own). The rest follow the leader key `ctrl+x`, as in Emacs.
+The terminal never reads these. The frequent actions sit on the platform's modifier (`cmd` on macOS, `ctrl+shift` on Linux; both are listed, and a keyboard only sends its own). The rest follow the leader key `ctrl+x`, as in Emacs. A default written `macos:` or `linux:` is bound on that platform only.
 
 | Action | Default | |
 |---|---|---|
@@ -169,7 +169,8 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `new_tab`, `close_tab` | `cmd+t`, `ctrl+shift+t`, `ctrl+x t 2` / `ctrl+x t 0` | |
 | `next_tab`, `prev_tab` | `cmd+shift+]`, `ctrl+pagedown`, `ctrl+x t o` / `cmd+shift+[`, `ctrl+pageup`, `ctrl+x t O` | |
 | `rename_tab` | `ctrl+x t r` | |
-| `tab_1`, `tab_2`, `tab_3`, `tab_4`, `tab_5`, `tab_6`, `tab_7`, `tab_8`, `tab_9` | `cmd+N`, `ctrl+shift+N`, `ctrl+x t N` | Go to tab N (`tab_2` has no `ctrl+x t 2`: that opens a tab). |
+| `tab_1`, `tab_2`, `tab_3`, `tab_4`, `tab_5`, `tab_6`, `tab_7`, `tab_8`, `tab_9` | `macos:ctrl+N`, `linux:alt+N`, `ctrl+x t N` | Go to tab N (`tab_2` has no `ctrl+x t 2`: that opens a tab). Option+digit is left to typing on macOS. |
+| `agent_1`, `agent_2`, `agent_3`, `agent_4`, `agent_5`, `agent_6`, `agent_7`, `agent_8`, `agent_9` | `cmd+N`, `ctrl+shift+N` | Go to the Nth agent of the agent list in the left bar: the rows it draws (folded projects and rows behind "Show more" are not counted), or only those on screen with `[gui] jump_counts = "on_screen"`. Holding the modifier shows the numbers. |
 | `split` | `cmd+n`, `ctrl+shift+n`, `ctrl+x enter` | Split the tile in the spiral order. |
 | `split_right`, `split_down` | `cmd+shift+\`, `ctrl+x 3` / `cmd+shift+-`, `ctrl+x 2` | |
 | `close_tile` | `cmd+w`, `ctrl+shift+w`, `ctrl+x 0` | |

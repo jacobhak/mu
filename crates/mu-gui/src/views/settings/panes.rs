@@ -3,7 +3,7 @@
 //! toggles on a click, a number becomes a field on a click, a theme applies on a click. A pane that stores data on a
 //! host starts with the host picker, and its rows are the host's data.
 use super::{Ask, Model, Pane, press};
-use crate::settings::model::{At, BASH_TAIL, DIFF_CUT, Field, Loaded, Msg, Row, Switch, TEXT_CUT};
+use crate::settings::model::{At, BASH_TAIL, Choice, DIFF_CUT, Field, Loaded, Msg, Row, Switch, TEXT_CUT};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::{
     Icon, ViewCtx, button, card, form_group, icon, meta, popup_button, row, row_fg, scroll_list, separator, shortcut,
@@ -105,6 +105,12 @@ pub fn actions(m: &Model) -> Vec<Msg> {
             for name in &m.themes {
                 out.push(Msg::Theme(name));
             }
+            out.extend([
+                Msg::Cycle(Choice::AgentList),
+                Msg::Begin(Field::ProjectRows),
+                Msg::Cycle(Choice::JumpCounts),
+                Msg::Toggle(Switch::NumberHints),
+            ]);
         }
         Pane::Transcript => {
             out.extend([
@@ -614,7 +620,38 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
             )
         })
         .collect();
-    column().child(titled_group(t, "Theme", group(t, rows)))
+    let p = m.prefs;
+    let per_project = if p.gui.project_rows == 0 { "All".to_string() } else { p.gui.project_rows.to_string() };
+    let hints = if cfg!(target_os = "macos") {
+        "Show numbers while ⌘ is held"
+    } else {
+        "Show numbers while Ctrl+Shift is held"
+    };
+    column().child(titled_group(t, "Theme", group(t, rows))).child(titled_group(
+        t,
+        "Agent List",
+        group(
+            t,
+            vec![
+                choice(t, ask, m, "Agents listed", Choice::AgentList, cur.next_selected()),
+                number(t, ask, m, "Agents per project", Field::ProjectRows, per_project, cur.next_selected()),
+                choice(t, ask, m, "Number keys count", Choice::JumpCounts, cur.next_selected()),
+                switch_row(ask, t, m, hints, p.gui.number_hints, Switch::NumberHints, cur.next_selected()),
+            ],
+        ),
+    ))
+}
+
+/// A setting of a few words: its word as a pop-up button; a click steps to the next and saves it.
+fn choice(t: &Theme, ask: &Ask, m: &Model, label: &'static str, c: Choice, on: bool) -> Div {
+    let word = Choice::label(m.prefs.word(c));
+    focus_row(
+        t,
+        on,
+        row_of(t, label, popup_button(t, word))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, press(ask, Msg::Cycle(c))),
+    )
 }
 
 fn transcript(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {

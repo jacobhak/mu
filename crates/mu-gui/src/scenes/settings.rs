@@ -77,6 +77,7 @@ fn prefs() -> Prefs {
         theme: "tokyo-night".into(),
         hide_thinking: true,
         smooth: true,
+        gui: mu_base::config::MuGui::default(),
     }
 }
 

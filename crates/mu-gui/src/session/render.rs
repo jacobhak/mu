@@ -140,11 +140,7 @@ impl Render for SessionView {
             let weak: WeakEntity<Self> = cx.weak_entity();
             let jump: transcript::PillClick = Rc::new(move |_, cx| {
                 let _ = weak.update(cx, |s, cx| {
-                    s.list.set_follow_mode(FollowMode::Tail);
-                    if let Some(last) = s.unit_keys.len().checked_sub(1) {
-                        s.list.scroll_to_reveal_item(last);
-                    }
-                    s.transcript.new_output = false;
+                    s.jump_to_end();
                     cx.notify();
                 });
             });

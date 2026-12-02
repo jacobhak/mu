@@ -18,7 +18,7 @@ use crate::setup::{self, Act, Delete, Setup};
 use crate::theme::{Theme, metrics, ty};
 use crate::tile_views::{TileEvent, TileView};
 use crate::tiling::{Axis, Bar, BarMode, Dir, Focus, Node, Rect, Side, Tab, TileId};
-use crate::views::agents::{Listing, Outcome as AgentOutcome};
+use crate::views::agents::{Listing, Outcome as AgentOutcome, Shape as AgentShape};
 use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
 use crate::views::line::{Line, LineEvent};
 use crate::views::{Icon, ViewCtx, dim, icon, separator, small, text_field, ui};
@@ -28,7 +28,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
     Pixels, Point, PromptButton, PromptLevel, Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
-use mu_base::config::{Configs, MuNotify, NotifyKind};
+use mu_base::config::{AgentScope, Configs, MuGui, MuNotify, NotifyKind};
 use mu_base::events::Command;
 use mu_base::wire::Role;
 use mu_common::paths;
@@ -145,6 +145,8 @@ pub struct AgentOptions {
     pub notify: MuNotify,
     /// What a draft tile shows in its chips and starts its agent with.
     pub draft: DraftSettings,
+    /// `[gui]`: the agent list's scope and limit, and what the agent number keys count.
+    pub gui: MuGui,
 }
 
 /// The width of a lone session tile as a share of the window's (the content fills the tile).
@@ -230,6 +232,8 @@ pub struct Shell {
     roster: Roster,
     /// Rows a scene shows in place of the roster's.
     fixed_rows: Option<Listing>,
+    /// The agent list's folded projects and opened "Show more" rows (its `project_rows` is `[gui]`'s).
+    agent_shape: AgentShape,
     watch: Entity<Watch>,
     _watch: Subscription,
     /// The connections to the hosts' processes (`mu host --stdio`), by host name; started on first use.
@@ -319,6 +323,7 @@ impl Shell {
             unread: BTreeSet::new(),
             roster: Roster::default(),
             fixed_rows: None,
+            agent_shape: AgentShape::default(),
             watch,
             _watch,
             hosts: BTreeMap::new(),
@@ -365,6 +370,7 @@ impl Shell {
             fold: Fold::Folded,
             notify: MuNotify::default(),
             draft: DraftSettings::default(),
+            gui: MuGui::default(),
         };
         let watch = cx.new(|_| Watch::new(opts.notify));
         let _watch = cx.subscribe(&watch, |this, _, ev: &WatchEvent, cx| this.on_watch(ev, cx));
@@ -390,6 +396,7 @@ impl Shell {
             unread: BTreeSet::new(),
             roster: Roster::default(),
             fixed_rows: None,
+            agent_shape: AgentShape::default(),
             watch,
             _watch,
             hosts: BTreeMap::new(),
@@ -1157,6 +1164,10 @@ impl Shell {
             "save_layout" => self.save_layout_picker(window, cx),
             "switch_layout" => self.switch_layout_picker(window, cx),
             "agent_palette" => self.agent_palette(window, cx),
+            n if n.starts_with("agent_") => match n.strip_prefix("agent_").and_then(|i| i.parse::<usize>().ok()) {
+                Some(i) => self.jump_to_agent(i.saturating_sub(1), window, cx),
+                None => return false,
+            },
             "full_palette" => self.full_palette(window, cx),
             "next_request" => self.next_request(window, cx),
             n => match n.strip_prefix("tab_").and_then(|i| i.parse::<usize>().ok()) {

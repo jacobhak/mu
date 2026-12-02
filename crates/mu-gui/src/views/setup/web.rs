@@ -32,6 +32,7 @@ pub fn picker(rows: Vec<Row>, selected: usize, lead: Option<&str>, host: Option<
         rows,
         selected,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", esc)],
     })
 }
@@ -51,6 +52,7 @@ pub fn approve(host: Option<String>) -> Panel {
         rows: vec![row("Approve", "", false), row("Back", "", false), row("Cancel", "", false)],
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Cancel")],
     })
 }

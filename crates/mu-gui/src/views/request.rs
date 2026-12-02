@@ -6,7 +6,7 @@
 
 use super::dock;
 use super::{Icon, ViewCtx, card, checkbox, dock_frame, icon, markdown, meta, mono, popover, row, row_fg};
-use super::{shortcut, small, text, text_field, ui};
+use super::{caret_byte, shortcut, small, text, text_area, text_field, ui};
 use crate::theme::{Theme, metrics, ty};
 use dock::{ApproveStep, ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use gpui::prelude::*;
@@ -15,6 +15,7 @@ use mu_base::events::{AskOption, PreviewKind};
 use mu_front::approve::ApproveState;
 use mu_front::ask::AskState;
 use mu_front::dialogs::Dialogs;
+use mu_front::editor::Editor;
 use mu_front::keymap::Keymap;
 use mu_front::review::{Focus, Review};
 use mu_front::select::{Mode, Row};
@@ -206,9 +207,9 @@ fn preview_card(c: &ViewCtx, p: &str, kind: Option<PreviewKind>) -> Div {
         .child(mono(t).flex().flex_col().children(lines))
 }
 
-/// A text field under the rows, for a note (Tab) or a note on an action.
-fn note_field(c: &ViewCtx, note: &str, editing: bool) -> Div {
-    text_field(c.t, note, "Note", c.focused && editing, false)
+/// A text field under the rows, for a note (Tab) or a note on an action, its caret at byte `caret`.
+fn note_field(c: &ViewCtx, note: &str, caret: usize, editing: bool) -> Div {
+    text_area(c.t, note, caret, "Note", c.focused && editing)
 }
 
 /// A row of a picker in the dock: its label, a detail (code or small), and its key glyph trailing.
@@ -228,16 +229,17 @@ fn choice_row(c: &ViewCtx, body: &str, selected: bool, label: &str, detail: &str
 }
 
 /// The free row: a text field while it is highlighted, with its caret once Return opens it for typing.
-fn free_row(c: &ViewCtx, label: &str, typed: &str, selected: bool, editing: bool) -> Div {
+fn free_row(c: &ViewCtx, label: &str, ed: &Editor, selected: bool, editing: bool) -> Div {
     let t = c.t;
+    let typed = ed.text();
     if selected {
-        return div().py(px(metrics::GRID)).child(text_field(t, typed, label, c.focused && editing, false));
+        return div().py(px(metrics::GRID)).child(text_area(t, &typed, caret_byte(ed), label, c.focused && editing));
     }
     let r = row(t, false, false).py(px(metrics::GRID));
     if typed.is_empty() {
         r.child(ui(t).text_color(t.tertiary).child(label.to_string()))
     } else {
-        r.child(ui(t).child(typed.to_string()))
+        r.child(ui(t).min_w_0().child(typed))
     }
 }
 
@@ -306,7 +308,7 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
     }
     let mut at = q.options.len();
     if let Some(label) = sel.free.as_deref() {
-        let free = free_row(c, label, &sel.text.text(), cur == Some(Row::Free), sel.mode == Mode::Text);
+        let free = free_row(c, label, &sel.text, cur == Some(Row::Free), sel.mode == Mode::Text);
         rows = rows.child(pressable(free, ("dock-row", at), Press::Row(at), click));
         at += 1;
     }
@@ -325,7 +327,7 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
 
     let note = sel.note.text();
     let note_on = sel.mode == Mode::Note;
-    let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, note_on));
+    let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on));
     let leading: &[&str] = if pos.is_some_and(|(k, _)| k > 1) { &["Back"] } else { &[] };
     div().flex().flex_col().gap(px(metrics::STACK)).child(head).child(body).children(note).child(footer(
         c,
@@ -410,7 +412,7 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue, click: Option<&Click>) 
             .flex_col()
             .gap(px(metrics::STACK))
             .child(top_line(c, queue, text(t, ty::HEADLINE).child(sel.title.clone())))
-            .child(text_field(t, &sel.text.text(), "pattern", c.focused, false))
+            .child(text_area(t, &sel.text.text(), caret_byte(&sel.text), "pattern", c.focused))
             .child(footer(c, &["Back"], Some("Next"), click));
     }
     let cur = sel.highlighted();
@@ -440,7 +442,7 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue, click: Option<&Click>) 
     }));
     let note = sel.note.text();
     let note_on = sel.mode == Mode::Note;
-    let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, note_on));
+    let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on));
     let primary = cur.and_then(|i| items.get(i)).map(|it| it.label.as_str());
     let leading: &[&str] = if step == ApproveStep::Scope { &["Back"] } else { &[] };
     div()
@@ -501,7 +503,7 @@ fn review(
     let primary = rv.actions.get(rv.sel).map(|a| a.label.as_str());
     let leading: &[&str] = if r.in_tile { &[] } else { &["Open in Tile"] };
     body.child(actions)
-        .children(rv.editing.then(|| note_field(c, &rv.text, true)))
+        .children(rv.editing.then(|| note_field(c, &rv.text, rv.text.len(), true)))
         .children(rv.slider().then(|| model_control(t, rv)))
         .child(footer(c, leading, primary, click))
 }

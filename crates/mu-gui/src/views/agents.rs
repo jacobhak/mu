@@ -10,6 +10,7 @@ use super::{
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Entity, Window, div, px};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -46,18 +47,47 @@ pub struct Group {
     pub recent: Vec<Row>,
 }
 
-/// The list as it is shown: "Needs You" first, then the projects by name.
+/// The list as it is shown: "Needs You" first, then the projects by name, drawn in `shape`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
     pub needs: Vec<Row>,
     pub groups: Vec<Group>,
+    pub shape: Shape,
 }
 
-/// A part of the list that has a heading: "Needs You", or a project.
-struct Section<'a> {
-    head: &'a str,
-    folder: bool,
-    rows: Vec<&'a Row>,
+/// How the list draws beyond its rows: the projects folded away, those whose "Show more" is open, and how many
+/// agents a project lists before that row (0: all of them). A search shows every row it holds, folded or not.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shape {
+    pub folded: BTreeSet<String>,
+    pub more: BTreeSet<String>,
+    pub project_rows: usize,
+}
+
+/// One line of the list, in the order it is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item<'a> {
+    /// "Needs You", "Recent", or a project's heading, which folds; `count` is how many rows a folded one holds.
+    Head {
+        text: &'a str,
+        project: bool,
+        folded: bool,
+        count: usize,
+    },
+    Row(&'a Row),
+    /// The row under a project cut at `Shape::project_rows`: `hidden` more to show, or 0 once they are (it then
+    /// shows fewer).
+    More {
+        project: &'a str,
+        hidden: usize,
+    },
+}
+
+/// A click on a project's heading or on its "Show more" row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Head {
+    Fold(String),
+    More(String),
 }
 
 impl Listing {
@@ -83,37 +113,95 @@ impl Listing {
             g.rows.sort_by_key(|r| std::cmp::Reverse(r.started));
             g.recent.sort_by_key(|r| std::cmp::Reverse(r.started));
         }
-        Listing { needs, groups }
+        Listing { needs, groups, shape: Shape::default() }
     }
 
     pub fn is_empty(&self) -> bool {
         self.needs.is_empty() && self.groups.is_empty()
     }
 
-    /// The rows the list shows, in order, of those that `query` holds.
+    /// The rows the list draws, in order, of those that `query` holds: what the selection, Enter and the agent number
+    /// keys count.
     pub fn shown(&self, query: &str) -> Vec<&Row> {
-        self.sections(query).into_iter().flat_map(|s| s.rows).collect()
+        self.items(query)
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Row(r) => Some(r),
+                _ => None,
+            })
+            .collect()
     }
 
-    fn sections(&self, query: &str) -> Vec<Section<'_>> {
+    /// The lines the list draws for `query`.
+    pub fn items(&self, query: &str) -> Vec<Item<'_>> {
+        let searching = !query.is_empty();
         let mut out = Vec::new();
         let needs = held(&self.needs, query);
         if !needs.is_empty() {
-            out.push(Section { head: "Needs You", folder: false, rows: needs });
+            out.push(Item::Head { text: "Needs You", project: false, folded: false, count: needs.len() });
+            out.extend(needs.into_iter().map(Item::Row));
         }
         for g in &self.groups {
             let rows = held(&g.rows, query);
             let recent = held(&g.recent, query);
+            let total = rows.len() + recent.len();
             // A project with only ended sessions still has its heading.
-            if !rows.is_empty() || !recent.is_empty() {
-                out.push(Section { head: &g.name, folder: true, rows });
+            if total == 0 {
+                continue;
             }
-            if !recent.is_empty() {
-                out.push(Section { head: "Recent", folder: false, rows: recent });
+            let folded = !searching && self.shape.folded.contains(&g.name);
+            out.push(Item::Head { text: &g.name, project: true, folded, count: total });
+            if folded {
+                continue;
+            }
+            let cut = self.shape.project_rows;
+            let open = searching || self.shape.more.contains(&g.name);
+            let limit = if cut == 0 || open { total } else { cut.min(total) };
+            let live = rows.len().min(limit);
+            let ended = (limit - live).min(recent.len());
+            out.extend(rows[..live].iter().copied().map(Item::Row));
+            if ended > 0 {
+                out.push(Item::Head { text: "Recent", project: false, folded: false, count: ended });
+                out.extend(recent[..ended].iter().copied().map(Item::Row));
+            }
+            if !searching && cut > 0 && total > cut {
+                out.push(Item::More { project: &g.name, hidden: total - limit });
             }
         }
         out
     }
+}
+
+/// What the list's scrolling column holds, in order: each item, and under the row a message or a confirmation is
+/// for, its field or question.
+enum Child<'a> {
+    Item(Item<'a>),
+    Under(&'a Row),
+}
+
+fn children<'a>(listing: &'a Listing, st: &State) -> Vec<Child<'a>> {
+    let mut out = Vec::new();
+    for item in listing.items(query(&st.mode)) {
+        out.push(Child::Item(item));
+        if let Item::Row(r) = item
+            && matches!(&st.mode, Mode::Message { key, .. } | Mode::Confirm(key) if *key == r.key)
+        {
+            out.push(Child::Under(r));
+        }
+    }
+    out
+}
+
+/// Each shown row's place among the scrolling column's children (`wide`: after the table's header row), for what
+/// the column has scrolled into view.
+pub fn row_children(listing: &Listing, st: &State, wide: bool) -> Vec<usize> {
+    let skip = usize::from(wide);
+    children(listing, st)
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, Child::Item(Item::Row(_))))
+        .map(|(i, _)| i + skip)
+        .collect()
 }
 
 /// The rows of `v` that `query` holds, in their order.
@@ -175,6 +263,8 @@ pub enum Outcome {
     Terminate(String),
     /// Enter in the message field: the text goes to the agent (sending it asks to take control).
     Message { key: String, text: String },
+    /// A click on a project's heading (it folds) or on its "Show more" row.
+    Head(Head),
 }
 
 /// The key of the selected row among `shown`, clamped to the list.
@@ -285,6 +375,21 @@ fn pickable(row: Div, at: usize, pick: Option<&Pick>) -> AnyElement {
         .into_any_element()
 }
 
+/// What the list draws besides its rows: what a click on a heading or a "Show more" row does, and the rows the
+/// agent number keys reach now, in their order (each drawn with its number).
+#[derive(Default)]
+pub struct Extras<'a> {
+    pub head: Option<&'a OnHead>,
+    pub numbers: &'a [String],
+}
+
+/// What a click on a project's heading or its "Show more" row calls.
+pub type OnHead = Rc<dyn Fn(Head, &mut Window, &mut App)>;
+
+/// The scrolling column's id, by layout: `in_view` reads what each has on screen.
+pub const NARROW_SCROLL: &str = "agents-scroll";
+pub const WIDE_SCROLL: &str = "agents-table-scroll";
+
 pub fn view(
     c: &ViewCtx,
     wide: bool,
@@ -292,12 +397,13 @@ pub fn view(
     st: &State,
     pick: Option<&Pick>,
     line: Option<&Entity<Line>>,
+    extras: &Extras,
 ) -> AnyElement {
     if listing.is_empty() {
         // An empty list shows nothing, not even its find field (the owner's empty-state rule).
         return dim(c, div().size_full()).into_any_element();
     }
-    if wide { wide_view(c, listing, st, pick, line) } else { narrow_view(c, listing, st, pick, line) }
+    if wide { wide_view(c, listing, st, pick, line, extras) } else { narrow_view(c, listing, st, pick, line, extras) }
 }
 
 fn div_col() -> Div {
@@ -321,6 +427,40 @@ fn group_label(t: &Theme, folder: bool, text: &str) -> Div {
         .pb(px(metrics::GRID))
         .when(folder, |d| d.child(icon(Icon::Folder, ty::SUBHEADLINE, t.secondary)))
         .child(text.to_string())
+}
+
+/// A heading: a project's folds on a click (its chevron says which way, and a folded one counts its rows).
+fn heading(t: &Theme, item: Item, at: usize, on_head: Option<&OnHead>) -> AnyElement {
+    let Item::Head { text, project, folded, count } = item else { return div().into_any_element() };
+    if !project {
+        return group_label(t, false, text).into_any_element();
+    }
+    let chevron = if folded { Icon::ChevronRight } else { Icon::ChevronDown };
+    let label = group_label(t, true, text)
+        .child(div().flex_1())
+        .when(folded, |d| d.child(small(t).text_color(t.tertiary).child(count.to_string())))
+        .child(icon(chevron, ty::SUBHEADLINE, t.tertiary));
+    clickable(label, ("agent-head", at), Head::Fold(text.to_string()), on_head)
+}
+
+/// The row under a project cut at its limit: how many more it holds, or that they show.
+fn more_row(t: &Theme, project: &str, hidden: usize, at: usize, on_head: Option<&OnHead>) -> AnyElement {
+    let text = if hidden > 0 { format!("Show {hidden} more") } else { "Show fewer".to_string() };
+    let row = small(t).flex().flex_none().items_center().px(px(metrics::GRID)).py(px(metrics::GRID)).child(text);
+    clickable(row, ("agent-more", at), Head::More(project.to_string()), on_head)
+}
+
+fn clickable(d: Div, id: (&'static str, usize), head: Head, on_head: Option<&OnHead>) -> AnyElement {
+    let Some(f) = on_head else { return d.into_any_element() };
+    let f = f.clone();
+    d.id(id).cursor_pointer().on_click(move |_, window, cx| f(head.clone(), window, cx)).into_any_element()
+}
+
+/// The number the agent keys reach a row by, drawn at its end while their modifier is held.
+fn number(c: &ViewCtx, numbers: &[String], r: &Row, selected: bool) -> Option<Div> {
+    let n = numbers.iter().position(|k| *k == r.key)?;
+    let fg = row_fg(c.t, selected, c.focused, c.t.secondary);
+    Some(shortcut(c.t, &(n + 1).to_string()).flex_none().text_color(fg))
 }
 
 /// The field of the mode that has one: the live one when the view has made it, else (a scene) a drawn one.
@@ -374,35 +514,57 @@ fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
 
 // ---------------------------------------------------------------- narrow
 
+/// The scrolling column's children: the headings, the rows (each drawn by `row`), the "Show more" rows and the
+/// fields under a row. Returns them with the index of the selected row's child.
+fn body(
+    c: &ViewCtx,
+    listing: &Listing,
+    st: &State,
+    line: Option<&Entity<Line>>,
+    extras: &Extras,
+    row: impl Fn(&Row, bool) -> Div,
+    pick: Option<&Pick>,
+) -> (Vec<AnyElement>, Option<usize>) {
+    let t = c.t;
+    let mut out: Vec<AnyElement> = Vec::new();
+    let mut shown = None;
+    let mut at = 0;
+    for (i, child) in children(listing, st).into_iter().enumerate() {
+        let el = match child {
+            Child::Item(h @ Item::Head { .. }) => heading(t, h, i, extras.head),
+            Child::Item(Item::More { project, hidden }) => more_row(t, project, hidden, i, extras.head),
+            Child::Item(Item::Row(r)) => {
+                let sel = at == st.at;
+                if sel {
+                    shown = Some(out.len());
+                }
+                at += 1;
+                pickable(row(r, sel).children(number(c, extras.numbers, r, sel)), at - 1, pick)
+            }
+            Child::Under(r) => {
+                under(c, st, r, line).map_or_else(|| div().into_any_element(), IntoElement::into_any_element)
+            }
+        };
+        out.push(el);
+    }
+    (out, shown)
+}
+
 fn narrow_view(
     c: &ViewCtx,
     listing: &Listing,
     st: &State,
     pick: Option<&Pick>,
     line: Option<&Entity<Line>>,
+    extras: &Extras,
 ) -> AnyElement {
     let t = c.t;
-    let q = query(&st.mode);
-    let mut body: Vec<AnyElement> = Vec::new();
-    let mut shown = None;
-    let mut at = 0;
-    for s in listing.sections(q) {
-        body.push(group_label(t, s.folder, s.head).into_any_element());
-        for r in s.rows {
-            let sel = at == st.at;
-            if sel {
-                shown = Some(body.len());
-            }
-            body.push(pickable(narrow_row(c, r, sel), at, pick));
-            body.extend(under(c, st, r, line).map(IntoElement::into_any_element));
-            at += 1;
-        }
-    }
+    let (rows, shown) = body(c, listing, st, line, extras, |r, sel| narrow_row(c, r, sel), pick);
     let find = find_field(t, st, line);
     let root = div_col()
         .size_full()
         .child(div_col().flex_none().p(px(metrics::PAD)).child(find))
-        .child(scroll_rows("agents-scroll", shown).px(px(metrics::PAD)).pb(px(metrics::PAD)).children(body));
+        .child(scroll_rows(NARROW_SCROLL, shown).px(px(metrics::PAD)).pb(px(metrics::PAD)).children(rows));
     dim(c, root).into_any_element()
 }
 
@@ -490,9 +652,9 @@ fn wide_view(
     st: &State,
     pick: Option<&Pick>,
     line: Option<&Entity<Line>>,
+    extras: &Extras,
 ) -> AnyElement {
     let t = c.t;
-    let q = query(&st.mode);
     let count = listing.needs.len() + listing.groups.iter().map(|g| g.rows.len()).sum::<usize>();
     let w = widths(listing);
     let top = div()
@@ -503,22 +665,13 @@ fn wide_view(
         .child(div().flex_1().min_w_0().child(find_field(t, st, line)))
         .child(small(t).flex_none().child(format!("{count} agents")));
 
-    let mut body: Vec<AnyElement> = vec![header_row(t, w).into_any_element()];
-    let mut shown = None;
-    let mut at = 0;
-    for s in listing.sections(q) {
-        body.push(group_label(t, s.folder, s.head).into_any_element());
-        for r in s.rows {
-            let sel = at == st.at;
-            if sel {
-                shown = Some(body.len());
-            }
-            body.push(pickable(table_row(c, r, w, sel), at, pick));
-            body.extend(under(c, st, r, line).map(IntoElement::into_any_element));
-            at += 1;
-        }
-    }
-    let body = scroll_rows("agents-table-scroll", shown).px(px(metrics::PAD)).pb(px(metrics::PAD)).children(body);
+    let (rows, shown) = body(c, listing, st, line, extras, |r, sel| table_row(c, r, w, sel), pick);
+    // The header row is the column's first child.
+    let body = scroll_rows(WIDE_SCROLL, shown.map(|s| s + 1))
+        .px(px(metrics::PAD))
+        .pb(px(metrics::PAD))
+        .child(header_row(t, w))
+        .children(rows);
     let footer = div()
         .flex_none()
         .flex()
@@ -648,7 +801,14 @@ mod tests {
             past("only", "/b", 3),
         ]);
         assert_eq!(keys(&l.shown("")), ["live", "new", "old", "only"], "a project's live agents, then its recent");
-        let heads: Vec<(&str, bool)> = l.sections("").iter().map(|s| (s.head, s.folder)).collect();
+        let heads: Vec<(&str, bool)> = l
+            .items("")
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Head { text, project, .. } => Some((text, project)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(heads, [("/a", true), ("Recent", false), ("/b", true), ("Recent", false)], "{heads:?}");
         let mut st = State { at: 1, ..State::default() };
         assert_eq!(on_action(&mut st, &l, "jobs", "open"), Some(Outcome::Open("new".into())), "Enter resumes it");
@@ -656,6 +816,57 @@ mod tests {
             assert_eq!(on_action(&mut st, &l, "jobs", key), None, "{key}");
             assert_eq!(st.mode, Mode::Plain, "an ended session has no agent to {key}");
         }
+    }
+
+    #[test]
+    fn a_folded_project_keeps_its_heading_and_its_rows_count_for_nothing() {
+        let mut l = sample();
+        l.shape.folded.insert("/a".into());
+        assert_eq!(keys(&l.shown("")), ["w", "e", "d", "a"], "/a's own rows are hidden");
+        let heads: Vec<_> = l
+            .items("")
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Head { text, folded, count, .. } => Some((text, folded, count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heads, [("Needs You", false, 2), ("/a", true, 1), ("/b", false, 2)]);
+        assert_eq!(keys(&l.shown("title c")), ["c"], "a search finds a folded project's rows");
+    }
+
+    #[test]
+    fn a_project_lists_its_first_rows_then_show_more_and_its_ended_sessions_count_too() {
+        let past = |key: &str, started: i64| {
+            let mut r = row(key, "/a", AgentState::Idle, started);
+            r.recent = true;
+            r
+        };
+        let mut l = Listing::of(vec![
+            row("x", "/a", AgentState::Idle, 30),
+            row("y", "/a", AgentState::Idle, 20),
+            past("p", 10),
+            past("q", 5),
+        ]);
+        l.shape.project_rows = 3;
+        assert_eq!(keys(&l.shown("")), ["x", "y", "p"]);
+        assert_eq!(l.items("").last(), Some(&Item::More { project: "/a", hidden: 1 }));
+        l.shape.more.insert("/a".into());
+        assert_eq!(keys(&l.shown("")), ["x", "y", "p", "q"]);
+        assert_eq!(l.items("").last(), Some(&Item::More { project: "/a", hidden: 0 }), "it then shows fewer");
+        l.shape.project_rows = 4;
+        assert!(!l.items("").iter().any(|i| matches!(i, Item::More { .. })), "no cut, no row");
+    }
+
+    #[test]
+    fn a_rows_place_among_the_columns_children_counts_headings_and_the_field_under_a_row() {
+        let l = sample();
+        // Needs You, w, e, /a, c, /b, d, a
+        let mut st = State::default();
+        assert_eq!(row_children(&l, &st, false), [1, 2, 4, 6, 7]);
+        assert_eq!(row_children(&l, &st, true), [2, 3, 5, 7, 8], "after the table's header row");
+        st.mode = Mode::Message { key: "w".into(), text: String::new() };
+        assert_eq!(row_children(&l, &st, false), [1, 3, 5, 7, 8], "w's message field is a child of its own");
     }
 
     #[test]

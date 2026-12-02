@@ -32,6 +32,102 @@ pub struct MuConfig {
     pub notify: MuNotify,
     pub claude: MuClaude,
     pub antigravity: MuAntigravity,
+    pub gui: MuGui,
+}
+
+/// `[gui]`: the desktop app's agent list in the left bar, and what the agent number keys (`agent_N`) reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MuGui {
+    /// Which agents the list shows.
+    #[serde(deserialize_with = "lenient")]
+    pub agent_list: AgentScope,
+    /// The agents a project lists before its "Show more" row; 0 lists them all.
+    pub project_rows: usize,
+    /// Which rows `agent_N` counts.
+    #[serde(deserialize_with = "lenient")]
+    pub jump_counts: JumpCount,
+    /// The numbers beside the agents while the number keys' modifier is held.
+    pub number_hints: bool,
+}
+
+impl Default for MuGui {
+    fn default() -> Self {
+        Self { agent_list: AgentScope::All, project_rows: 5, jump_counts: JumpCount::Shown, number_hints: true }
+    }
+}
+
+/// `[gui] agent_list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentScope {
+    /// Every agent, and each project's ended sessions.
+    #[default]
+    All,
+    /// The agents that run, wait or idle; no ended sessions.
+    Live,
+    /// The agents the tiles of the tab on show hold.
+    Tab,
+    /// The agents in the focused session's project.
+    Project,
+}
+
+/// `[gui] jump_counts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JumpCount {
+    /// The rows the list draws: a folded project's and those behind "Show more" are not counted.
+    #[default]
+    Shown,
+    /// The rows on screen now, as the list is scrolled.
+    OnScreen,
+}
+
+/// A setting's word in `config.toml`, and back.
+pub trait Word: Sized + Copy + Default + PartialEq + 'static {
+    const WORDS: &'static [(&'static str, Self)];
+
+    fn word(self) -> &'static str {
+        Self::WORDS.iter().find(|(_, v)| *v == self).map_or("", |(w, _)| w)
+    }
+}
+
+impl Word for AgentScope {
+    const WORDS: &'static [(&'static str, Self)] =
+        &[("all", Self::All), ("live", Self::Live), ("tab", Self::Tab), ("project", Self::Project)];
+}
+
+impl Word for JumpCount {
+    const WORDS: &'static [(&'static str, Self)] = &[("shown", Self::Shown), ("on_screen", Self::OnScreen)];
+}
+
+#[cfg(test)]
+mod gui_tests {
+    use super::*;
+
+    #[test]
+    fn the_gui_table_reads_its_words_and_a_bad_one_keeps_the_default() {
+        let read = |s: &str| toml::from_str::<MuConfig>(s).expect("parses").gui;
+        assert_eq!(read(""), MuGui::default());
+        let g = read(
+            "[gui]\nagent_list = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false",
+        );
+        assert_eq!(
+            g,
+            MuGui {
+                agent_list: AgentScope::Project,
+                project_rows: 0,
+                jump_counts: JumpCount::OnScreen,
+                number_hints: false
+            }
+        );
+        assert_eq!(read("[gui]\nagent_list = \"everything\"").agent_list, AgentScope::All);
+        assert_eq!(AgentScope::Live.word(), "live");
+    }
+}
+
+/// A word of `T::WORDS`; anything else reads as the default rather than failing the file.
+fn lenient<'de, D: serde::Deserializer<'de>, T: Word>(d: D) -> Result<T, D::Error> {
+    let s = Option::<String>::deserialize(d)?;
+    Ok(s.and_then(|s| T::WORDS.iter().find(|(w, _)| *w == s).map(|(_, v)| *v)).unwrap_or_default())
 }
 
 /// `[claude]`: local Claude Code CLI runtime (`claude-code/<alias-or-id>` models).

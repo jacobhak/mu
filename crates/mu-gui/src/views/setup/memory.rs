@@ -16,6 +16,7 @@ pub fn picker(rows: Vec<Row>, review: &str, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↑↓", "Move"), ("↩", "Open"), ("Esc", "Close")],
     })
 }
@@ -32,6 +33,7 @@ pub fn history(rows: Vec<Row>, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↑↓", "Move"), ("↩", "Show diff"), ("r", "Revert"), ("Esc", "Close")],
     })
 }

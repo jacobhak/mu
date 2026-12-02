@@ -217,6 +217,10 @@ impl Settings {
             Msg::Begin(field) => {
                 self.editing = Some(Editing { field, draft: field.draft(&self.prefs), error: None });
             }
+            Msg::Cycle(c) => {
+                let word = c.next(self.prefs.word(c));
+                self.persist(cx, false, None, move |path| config::write_choice(path, c, word));
+            }
             Msg::Theme(name) => self.persist(cx, false, None, move |path| config::write_theme(path, name)),
             Msg::Search => self.searching = true,
             Msg::Open(row) => self.open_row(row, None, cx),

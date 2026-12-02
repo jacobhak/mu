@@ -647,13 +647,14 @@ impl AgentView {
     }
 
     /// Ctrl+T: show or hide thinking. Showing it commits what is already stable, and every
-    /// finished thinking block follows (expanded when shown, a marker when hidden).
+    /// thinking block follows: a finished one is expanded when shown and a marker when hidden, and
+    /// the chunks of one shown as it streamed fold with it (a UI that redraws hides them by it).
     pub fn set_thinking_default(&mut self, show: bool) {
         self.stream.set_show_thinking(show);
         self.drain();
         let fold = Fold::from(show);
         for i in 0..self.entries.len() {
-            if matches!(self.entries[i].block, Block::Thinking { secs: Some(_), .. }) {
+            if matches!(self.entries[i].block, Block::Thinking { .. }) {
                 self.refold(i, fold);
             }
         }

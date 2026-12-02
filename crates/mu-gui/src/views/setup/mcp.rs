@@ -11,6 +11,7 @@ pub fn servers(rows: Vec<Row>, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Close")],
     })
 }
@@ -22,6 +23,7 @@ pub fn actions(title: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Back")],
     })
 }
@@ -43,6 +45,7 @@ pub fn pick(title: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Back")],
     })
 }

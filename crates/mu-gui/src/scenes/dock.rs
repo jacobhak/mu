@@ -370,7 +370,11 @@ fn question_note(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         question("Wire bump", "Keep it?", None, vec![opt("Yes", None, None)]),
     ];
     let mut codes = vec![KeyCode::Tab];
-    codes.extend(typed("keeps the socket"));
+    // Long enough to wrap; the caret is moved back into the text to show it sits at the cursor.
+    codes.extend(typed(
+        "Keep the socket open for the Mac app, and let a second client join as an Observer until it asks for control",
+    ));
+    codes.extend([KeyCode::Left; 12]);
     let a = ask_keys(AskState::new(qs, tx), &codes);
     frame(t, &shown(Dock::Ask(Box::new(a))), true, false)
 }

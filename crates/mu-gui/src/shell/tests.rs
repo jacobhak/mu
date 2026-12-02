@@ -25,6 +25,7 @@ fn options() -> AgentOptions {
         fold: Fold::Folded,
         notify: MuNotify::default(),
         draft: DraftSettings::default(),
+        gui: mu_base::config::MuGui::default(),
     }
 }
 
@@ -440,6 +441,107 @@ fn opening_a_listed_agent_focuses_the_tile_that_shows_it_in_whichever_tab(cx: &m
         assert_eq!(tab.focused_view(), Some(&ViewKind::Session(a)));
         assert_eq!(s.tabs.iter().filter(|t| t.views().any(|v| *v == ViewKind::Session(a))).count(), 1);
     });
+}
+
+fn list_row(key: &str, project: &str, recent: bool) -> crate::views::agents::Row {
+    crate::views::agents::Row {
+        key: key.into(),
+        title: format!("title {key}"),
+        host: "here".into(),
+        attached: "—".into(),
+        ran: "1m".into(),
+        cost: String::new(),
+        state: crate::views::AgentState::Idle,
+        project: project.into(),
+        started: 0,
+        waiting_since: None,
+        recent,
+    }
+}
+
+/// `[gui] agent_list`: every row, the live ones, the active tab's, or the focused session's project's.
+#[gpui::test]
+fn the_agent_lists_scope_keeps_the_rows_it_names(cx: &mut TestAppContext) {
+    use mu_base::config::AgentScope;
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
+    let b = session_tab(&shell, vcx);
+    session_of(&shell, vcx, b).update(vcx, |v, _| v.set_agent_id("agent-b".into()));
+    let home = "/home/me";
+    let here =
+        shell.read_with(vcx, |s, cx| crate::watch::project(&s.sessions[&b].read(cx).cwd().display().to_string(), home));
+    let rows = || {
+        vec![list_row("agent-a", "/elsewhere", false), list_row("agent-b", &here, false), list_row("old", &here, true)]
+    };
+    let keys = |shell: &Entity<Shell>, vcx: &mut VisualTestContext, scope| {
+        shell.update(vcx, |s, cx| {
+            s.opts.gui.agent_list = scope;
+            s.in_scope(rows(), home, cx).into_iter().map(|r| r.key).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(keys(&shell, vcx, AgentScope::All), ["agent-a", "agent-b", "old"]);
+    assert_eq!(keys(&shell, vcx, AgentScope::Live), ["agent-a", "agent-b"], "no ended sessions");
+    assert_eq!(keys(&shell, vcx, AgentScope::Tab), ["agent-b"], "b's tab is the active one");
+    assert_eq!(keys(&shell, vcx, AgentScope::Project), ["agent-b", "old"], "b's project");
+}
+
+/// A click on a project's heading folds it and another unfolds it; "Show more" opens and closes the same way; and
+/// the list's limit is `[gui] project_rows`.
+#[gpui::test]
+fn a_heading_click_folds_its_project_and_the_shape_reaches_the_list(cx: &mut TestAppContext) {
+    use crate::views::agents::Head;
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.opts.gui.project_rows = 2;
+        s.agents_action(AgentOutcome::Head(Head::Fold("/p".into())), window, cx);
+        s.agents_action(AgentOutcome::Head(Head::More("/q".into())), window, cx);
+        let shape = s.listing(cx).shape;
+        assert!(shape.folded.contains("/p") && shape.more.contains("/q"));
+        assert_eq!(shape.project_rows, 2);
+        s.agents_action(AgentOutcome::Head(Head::Fold("/p".into())), window, cx);
+        assert!(!s.agent_shape.folded.contains("/p"), "a second click unfolds it");
+    });
+}
+
+/// `agent_N` opens the Nth row the list draws: a folded project's rows are not counted.
+#[gpui::test]
+fn an_agent_number_key_opens_the_nth_row_the_list_draws(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
+    let b = session_tab(&shell, vcx);
+    session_of(&shell, vcx, b).update(vcx, |v, _| v.set_agent_id("agent-b".into()));
+    shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
+    let set = |shell: &Entity<Shell>, vcx: &mut VisualTestContext, folded: &[&str]| {
+        shell.update(vcx, |s, cx| {
+            let mut l = Listing::of(vec![
+                list_row("hidden", "/a", false),
+                list_row("agent-a", "/b", false),
+                list_row("agent-b", "/c", false),
+            ]);
+            l.shape.folded = folded.iter().map(|p| p.to_string()).collect();
+            let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
+            list.update(cx, |v, cx| v.set_listing(l, cx));
+        })
+    };
+    let focused = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, _| s.tabs[s.active].focused_view().cloned())
+    };
+    set(&shell, vcx, &[]);
+    assert!(shell.update_in(vcx, |s, window, cx| s.window_action("agent_2", window, cx)));
+    assert_eq!(focused(&shell, vcx), Some(ViewKind::Session(a)), "row 2 of hidden, agent-a, agent-b");
+    set(&shell, vcx, &["/a"]);
+    shell.update_in(vcx, |s, window, cx| s.window_action("agent_2", window, cx));
+    assert_eq!(focused(&shell, vcx), Some(ViewKind::Session(b)), "with /a folded, row 2 is agent-b");
+    set(&shell, vcx, &["/a"]);
+    let numbers = shell.update(vcx, |s, cx| {
+        s.number_hints(true, cx);
+        let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).unwrap().view.clone();
+        list.read(cx).jump_rows(mu_base::config::JumpCount::Shown)
+    });
+    assert_eq!(numbers, ["agent-a", "agent-b"], "what the numbers are drawn beside");
 }
 
 #[test]

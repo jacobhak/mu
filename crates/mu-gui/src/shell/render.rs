@@ -515,6 +515,11 @@ impl Render for Shell {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            .on_modifiers_changed(cx.listener(|this, ev: &gpui::ModifiersChangedEvent, _, cx| {
+                let held = crate::keys::mods_of(&ev.modifiers);
+                let numbering = crate::keys::holds_modifiers_of(&this.km, &mu_front::keymap::WINDOW_AGENT_1, held);
+                this.number_hints(numbering, cx);
+            }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if ev.dragging() {
                     this.drag_to(ev.position, cx);

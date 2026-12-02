@@ -14,6 +14,7 @@ pub fn import(blocks: Vec<Vec<String>>, rows: Vec<Row>, host: Option<String>) ->
         rows,
         selected: 0,
         blocks,
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Not now")],
     })
 }
@@ -25,6 +26,7 @@ pub fn trust(blocks: Vec<Vec<String>>, rows: Vec<Row>, host: Option<String>) -> 
         rows,
         selected: 0,
         blocks,
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Not now")],
     })
 }

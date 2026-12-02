@@ -193,6 +193,11 @@ impl Setup {
         }
     }
 
+    /// The commits and a diff take letters as keys (`r`), so their list is not filtered by typing.
+    pub(super) fn memory_keys(&self) -> bool {
+        matches!(self.pick, Some(Pick::Memory(Screen::History(_) | Screen::Diff(_))))
+    }
+
     /// `r` on the commits or in a diff reverts the commit shown or highlighted.
     pub(super) fn memory_key(&mut self, c: &str) -> Vec<Act> {
         if c != "r" {

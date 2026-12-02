@@ -3,54 +3,18 @@
 //! picker. The rows are built from the host's key facts; the flow's screens (`mu_front::flow::key`) map to the
 //! screens here.
 use super::{Buttons, Common, Field, List, Panel, Row, Status, Tone};
-use mu_base::custom::KeyState;
 use mu_front::host::gateway_login::LoginRow;
-use mu_front::host::keys::{KeyFacts, KeyRow, TargetKind};
+use mu_front::host::keys::{KeyFacts, LoginTarget, login_items};
 
-/// A row of the login picker, and what choosing it opens.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Target {
-    /// "Continue with ChatGPT": the account's menu when signed in, else the sign-in.
-    ChatGpt,
-    /// A provider's or search service's key (`KEY_TARGET` resolves it).
-    ApiKey(String),
-    /// A custom endpoint, to edit (its id).
-    EditCustom(String),
-    /// "+ Add a custom endpoint…".
-    NewCustom,
-    /// A gateway plugin's sign-in (`None`: its program asks which provider).
-    Gateway(Option<String>),
-}
+pub use mu_front::host::keys::key_state_word as state_word;
 
-/// The gateway's sign-in rows, which go after the ChatGPT row as in the TUI's `/login`.
-pub fn with_gateway(mut rows: Vec<(Row, Target)>, gateway: Vec<LoginRow>) -> Vec<(Row, Target)> {
-    let at = rows.len().min(1);
-    let extra = gateway
-        .into_iter()
-        .map(|g| (row(&g.label, "signs in here, through the gateway", false), Target::Gateway(g.id)));
-    rows.splice(at..at, extra);
-    rows
-}
-
-/// The login picker's rows, ChatGPT first, as `api_key_items` and `chatgpt::login_item` build them in the TUI.
-pub fn rows(facts: &KeyFacts) -> Vec<(Row, Target)> {
-    let mut out = vec![(row("Continue with ChatGPT", &chatgpt_detail(facts), false), Target::ChatGpt)];
-    for r in &facts.rows {
-        out.push((row(&api_label(r), &key_detail(r), false), Target::ApiKey(r.id.clone())));
-    }
-    for c in &facts.customs {
-        let label =
-            if c.keyless { format!("Custom endpoint: {}", c.label) } else { format!("API key: {} (custom)", c.label) };
-        out.push((row(&label, state_word(c.state), false), Target::ApiKey(c.id.clone())));
-        let edit = format!("Edit custom endpoint: {}", c.label);
-        out.push((row(&edit, "address, key, models, reasoning", false), Target::EditCustom(c.id.clone())));
-    }
-    out.push((row("+ Add a custom endpoint…", "guided: address, key, models", false), Target::NewCustom));
-    out
+/// The login picker's rows and what each opens, as the TUI's `/login` lists them.
+pub fn rows(facts: &KeyFacts, gateway: Vec<LoginRow>) -> Vec<(Row, LoginTarget)> {
+    login_items(facts, gateway).into_iter().map(|i| (row(&i.label, &i.detail, false), i.target)).collect()
 }
 
 /// The picker as a panel: the key facts' error above the rows when the file did not read.
-pub fn picker(rows: Vec<(Row, Target)>, selected: usize, error: Option<&str>, host: Option<String>) -> Panel {
+pub fn picker(rows: Vec<(Row, LoginTarget)>, selected: usize, error: Option<&str>, host: Option<String>) -> Panel {
     Panel::List(List {
         common: Common {
             title: "Log in".into(),
@@ -61,6 +25,7 @@ pub fn picker(rows: Vec<(Row, Target)>, selected: usize, error: Option<&str>, ho
         rows: rows.into_iter().map(|(r, _)| r).collect(),
         selected,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Close")],
     })
 }
@@ -72,6 +37,7 @@ pub fn menu(title: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Back")],
     })
 }
@@ -87,6 +53,7 @@ pub fn choose(label: &str, key_url: &str, rows: Vec<Row>, host: Option<String>) 
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Back")],
     })
 }
@@ -150,6 +117,7 @@ pub fn no_answer(label: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Cancel")],
     })
 }
@@ -166,6 +134,7 @@ pub fn chat_use(label: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Cancel")],
     })
 }
@@ -190,52 +159,14 @@ pub fn row(label: &str, detail: &str, check: bool) -> Row {
     Row { label: label.into(), detail: detail.into(), check }
 }
 
-fn api_label(r: &KeyRow) -> String {
-    match r.kind {
-        TargetKind::Search => format!("API key: {} (web search)", r.label),
-        _ => format!("API key: {}", r.label),
-    }
-}
-
-fn key_detail(r: &KeyRow) -> String {
-    let mut detail = if r.stored {
-        "key saved".to_string()
-    } else if r.env_set {
-        format!("${} is set", r.env_hint)
-    } else {
-        "not set".to_string()
-    };
-    if r.kind == TargetKind::Provider && r.stored {
-        detail.push_str(if r.routes_chat { " · chat" } else { " · not for chat" });
-    }
-    detail
-}
-
-fn chatgpt_detail(facts: &KeyFacts) -> String {
-    match facts.chatgpt.as_ref() {
-        Some(a) if a.plan_usage => format!("signed in as {} · chat on your plan", a.label),
-        Some(a) if a.signed_in => "signed in · plan usage not enabled".into(),
-        _ => "not signed in".into(),
-    }
-}
-
-/// The word a custom endpoint's key state shows (`labels::key_state_word` in the TUI).
-pub fn state_word(state: KeyState) -> &'static str {
-    match state {
-        KeyState::NotNeeded => "no auth",
-        KeyState::Saved => "key",
-        KeyState::Disabled => "key not for chat",
-        KeyState::Missing => "key missing",
-    }
-}
-
 /// The sample screens the scenes draw, in the sketch's states.
 pub mod sample {
     use super::*;
+    use mu_front::host::keys::{KeyRow, TargetKind};
 
     pub const KEY_URL: &str = "https://console.anthropic.com/settings/keys";
 
-    pub fn login_rows() -> Vec<(Row, Target)> {
+    pub fn login_rows() -> Vec<(Row, LoginTarget)> {
         let facts = KeyFacts {
             rows: vec![
                 KeyRow {
@@ -270,7 +201,7 @@ pub mod sample {
             customs: Vec::new(),
             error: None,
         };
-        rows(&facts)
+        rows(&facts, Vec::new())
     }
 
     pub fn picker_panel() -> Panel {

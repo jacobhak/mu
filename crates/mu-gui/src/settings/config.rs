@@ -2,7 +2,7 @@
 //! comments and unknown keys stay. The validators are the bounds the loader enforces (`check_status`), and a cut-off
 //! needs at least one line.
 use super::keys::Change;
-use super::model::{Field, Switch};
+use super::model::{Choice, Field, Switch};
 use mu_base::config::{Edit, MuNotify, NotifyKind, Setting, edit_config};
 use std::path::Path;
 
@@ -18,6 +18,7 @@ pub fn write_field(path: &Path, field: Field, text: &str) -> Result<(), String> 
         Field::ErrPercent => ("status", "err_percent", Setting::Float(percent(text)?)),
         Field::WarnTokens => ("status", "warn_tokens", Setting::Int(tokens(text)?)),
         Field::ErrTokens => ("status", "err_tokens", Setting::Int(tokens(text)?)),
+        Field::ProjectRows => ("gui", "project_rows", Setting::Int(rows(text)?)),
     };
     write(path, &[Edit { table: &[table], key, value: Some(value) }])
 }
@@ -42,6 +43,7 @@ pub fn write_switch(path: &Path, sw: Switch, on: bool) -> Result<(), String> {
             value: Some(Setting::Str(if on { "folded" } else { "expanded" })),
         }],
         Switch::StatusWrap => vec![Edit { table: &["status"], key: "wrap", value: Some(Setting::Bool(on)) }],
+        Switch::NumberHints => vec![Edit { table: &["gui"], key: "number_hints", value: Some(Setting::Bool(on)) }],
         Switch::Notify(kind) => notify_edits(path, kind, on)?,
     };
     write(path, &edits)
@@ -86,6 +88,11 @@ fn all_notify_edits(n: MuNotify, kind: NotifyKind, on: bool) -> Vec<Edit<'static
     .collect()
 }
 
+/// Sets a choice's word (`[gui] agent_list`, `[gui] jump_counts`).
+pub fn write_choice(path: &Path, c: Choice, word: &'static str) -> Result<(), String> {
+    write(path, &[Edit { table: &["gui"], key: c.key(), value: Some(Setting::Str(word)) }])
+}
+
 /// Sets `[theme] source`, which the app reads at its next start.
 pub fn write_theme(path: &Path, name: &str) -> Result<(), String> {
     write(path, &[Edit { table: &["theme"], key: "source", value: Some(Setting::Str(name)) }])
@@ -104,6 +111,15 @@ pub fn lines(text: &str) -> Result<i64, String> {
         Ok(n) if n >= 1 => Ok(n),
         Ok(_) => Err("Enter at least 1 line.".into()),
         Err(_) => Err(format!("\"{text}\" is not a whole number of lines.")),
+    }
+}
+
+/// A count of rows: a whole number, 0 for all of them.
+pub fn rows(text: &str) -> Result<i64, String> {
+    match text.parse::<i64>() {
+        Ok(n) if n >= 0 => Ok(n),
+        Ok(_) => Err("Enter 0 (all of them) or more.".into()),
+        Err(_) => Err(format!("\"{text}\" is not a whole number of rows.")),
     }
 }
 
@@ -158,6 +174,24 @@ mod tests {
         assert_eq!(cfg.display.smooth_streaming, Some(false));
         assert_eq!(cfg.display.fold, Some(mu_base::config::DisplayFold::Expanded));
         assert_eq!(cfg.display.bash_tail, Some(20));
+        done(&path);
+    }
+
+    #[test]
+    fn the_agent_lists_settings_write_gui_keys_and_a_choice_steps_through_its_words() {
+        use super::super::model::Choice;
+        use mu_base::config::{AgentScope, JumpCount};
+        let path = file("gui", "");
+        write_choice(&path, Choice::AgentList, Choice::AgentList.next("all")).unwrap();
+        write_choice(&path, Choice::JumpCounts, Choice::JumpCounts.next("shown")).unwrap();
+        write_field(&path, Field::ProjectRows, "0").unwrap();
+        write_switch(&path, Switch::NumberHints, false).unwrap();
+        let (_, cfg) = read(&path);
+        assert_eq!(cfg.gui.agent_list, AgentScope::Live);
+        assert_eq!(cfg.gui.jump_counts, JumpCount::OnScreen);
+        assert_eq!((cfg.gui.project_rows, cfg.gui.number_hints), (0, false));
+        assert_eq!(Choice::AgentList.next("project"), "all", "the last word wraps to the first");
+        assert!(write_field(&path, Field::ProjectRows, "-1").unwrap_err().contains("0"));
         done(&path);
     }
 

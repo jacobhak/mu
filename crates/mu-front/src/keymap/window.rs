@@ -18,15 +18,29 @@ binds! {
     WINDOW_NEXT_TAB = "window", "next_tab", ["cmd+shift+]", "ctrl+pagedown", "ctrl+x t o"];
     WINDOW_PREV_TAB = "window", "prev_tab", ["cmd+shift+[", "ctrl+pageup", "ctrl+x t O"];
     WINDOW_RENAME_TAB = "window", "rename_tab", ["ctrl+x t r"];
-    WINDOW_TAB_1 = "window", "tab_1", ["cmd+1", "ctrl+shift+1", "ctrl+x t 1"];
-    WINDOW_TAB_2 = "window", "tab_2", ["cmd+2", "ctrl+shift+2"];
-    WINDOW_TAB_3 = "window", "tab_3", ["cmd+3", "ctrl+shift+3", "ctrl+x t 3"];
-    WINDOW_TAB_4 = "window", "tab_4", ["cmd+4", "ctrl+shift+4", "ctrl+x t 4"];
-    WINDOW_TAB_5 = "window", "tab_5", ["cmd+5", "ctrl+shift+5", "ctrl+x t 5"];
-    WINDOW_TAB_6 = "window", "tab_6", ["cmd+6", "ctrl+shift+6", "ctrl+x t 6"];
-    WINDOW_TAB_7 = "window", "tab_7", ["cmd+7", "ctrl+shift+7", "ctrl+x t 7"];
-    WINDOW_TAB_8 = "window", "tab_8", ["cmd+8", "ctrl+shift+8", "ctrl+x t 8"];
-    WINDOW_TAB_9 = "window", "tab_9", ["cmd+9", "ctrl+shift+9", "ctrl+x t 9"];
+    /// Tab N: Ctrl+N on macOS, Alt+N on Linux (as terminals and browsers there). The platform's modifier goes to the
+    /// agent list (`agent_N`).
+    WINDOW_TAB_1 = "window", "tab_1", ["macos:ctrl+1", "linux:alt+1", "ctrl+x t 1"];
+    WINDOW_TAB_2 = "window", "tab_2", ["macos:ctrl+2", "linux:alt+2"];
+    WINDOW_TAB_3 = "window", "tab_3", ["macos:ctrl+3", "linux:alt+3", "ctrl+x t 3"];
+    WINDOW_TAB_4 = "window", "tab_4", ["macos:ctrl+4", "linux:alt+4", "ctrl+x t 4"];
+    WINDOW_TAB_5 = "window", "tab_5", ["macos:ctrl+5", "linux:alt+5", "ctrl+x t 5"];
+    WINDOW_TAB_6 = "window", "tab_6", ["macos:ctrl+6", "linux:alt+6", "ctrl+x t 6"];
+    WINDOW_TAB_7 = "window", "tab_7", ["macos:ctrl+7", "linux:alt+7", "ctrl+x t 7"];
+    WINDOW_TAB_8 = "window", "tab_8", ["macos:ctrl+8", "linux:alt+8", "ctrl+x t 8"];
+    WINDOW_TAB_9 = "window", "tab_9", ["macos:ctrl+9", "linux:alt+9", "ctrl+x t 9"];
+
+    // The agent list.
+    /// The Nth agent the left bar's agent list shows (`[gui] jump_counts` says which count).
+    WINDOW_AGENT_1 = "window", "agent_1", ["cmd+1", "ctrl+shift+1"];
+    WINDOW_AGENT_2 = "window", "agent_2", ["cmd+2", "ctrl+shift+2"];
+    WINDOW_AGENT_3 = "window", "agent_3", ["cmd+3", "ctrl+shift+3"];
+    WINDOW_AGENT_4 = "window", "agent_4", ["cmd+4", "ctrl+shift+4"];
+    WINDOW_AGENT_5 = "window", "agent_5", ["cmd+5", "ctrl+shift+5"];
+    WINDOW_AGENT_6 = "window", "agent_6", ["cmd+6", "ctrl+shift+6"];
+    WINDOW_AGENT_7 = "window", "agent_7", ["cmd+7", "ctrl+shift+7"];
+    WINDOW_AGENT_8 = "window", "agent_8", ["cmd+8", "ctrl+shift+8"];
+    WINDOW_AGENT_9 = "window", "agent_9", ["cmd+9", "ctrl+shift+9"];
 
     // Tiles.
     /// Split in the spiral order.

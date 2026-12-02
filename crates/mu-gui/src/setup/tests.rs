@@ -127,6 +127,60 @@ fn the_gateways_sign_ins_are_rows_after_chatgpt() {
 }
 
 #[test]
+fn the_local_runtimes_are_listed_and_their_row_says_how_ready_they_are() {
+    let mut s = driver();
+    open_login_with_gateway(&mut s);
+    let rows = picker_rows(&s);
+    let at = |label: &str| rows.iter().position(|r| r == label).unwrap_or_else(|| panic!("no {label} row: {rows:?}"));
+    assert_eq!(at("Antigravity"), at("Claude Code") + 1);
+    assert_eq!(rows.last().map(String::as_str), Some("+ Add a custom endpoint…"));
+
+    let acts = s.choose(Some(at("Claude Code")));
+    assert!(acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains("Checking Claude Code"))), "{acts:?}");
+    assert_eq!(only_call(&acts).1, mu_front::host::models::CLAUDE_PROBE);
+    assert!(matches!(s.panel(), Some(Panel::Loading(_))), "the panel waits while the probe runs");
+    let missing = mu_claude::Readiness::NotInstalled { command: "claude".into() };
+    let acts = answer(&mut s, &acts, serde_json::to_value(missing).unwrap());
+    assert!(acts.iter().any(|a| matches!(a, Act::Fail(t) if t.contains("`claude` not found"))), "{acts:?}");
+    assert!(s.panel().is_none(), "then closes");
+}
+
+#[test]
+fn typing_narrows_the_login_list_and_esc_clears_it_before_closing() {
+    let mut s = driver();
+    open_login_with_gateway(&mut s);
+    let shown = |s: &Setup| match s.panel() {
+        Some(Panel::List(l)) => l.shown().into_iter().map(|i| l.rows[i].label.clone()).collect::<Vec<_>>(),
+        other => panic!("not a list: {other:?}"),
+    };
+    for c in ["O", "p", "e", "n", "A", "I"] {
+        s.type_text(Some(c));
+    }
+    assert_eq!(shown(&s), ["API key: OpenAI"], "matched ignoring case");
+    // Enter chooses the row the filter holds, not the one highlighted before.
+    let acts = s.choose(None);
+    assert_eq!(only_call(&acts).1, TARGET);
+    assert_eq!(only_call(&acts).2, json!("openai"));
+
+    let mut s = driver();
+    open_login_with_gateway(&mut s);
+    s.type_text(Some("zzz"));
+    assert!(shown(&s).is_empty());
+    assert!(s.choose(None).is_empty(), "nothing to choose");
+    s.type_text(None);
+    s.type_text(None);
+    s.type_text(None);
+    assert_eq!(shown(&s).len(), picker_rows(&s).len(), "Backspace takes the filter back");
+    s.type_text(Some("omp"));
+    s.step(1);
+    assert_eq!(s.panel().and_then(|p| if let Panel::List(l) = p { Some(l.selected) } else { None }), Some(2));
+    assert!(s.cancel().is_empty() && s.panel().is_some(), "Esc clears the filter first");
+    assert_eq!(shown(&s).len(), picker_rows(&s).len());
+    s.cancel();
+    assert!(s.panel().is_none(), "then closes");
+}
+
+#[test]
 fn a_gateway_sign_in_opens_its_link_asks_its_prompts_masked_and_ends_released() {
     let mut s = driver();
     let acts = gateway_start(&mut s, 1);

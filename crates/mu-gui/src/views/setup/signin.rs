@@ -107,6 +107,7 @@ pub fn another_provider(rows: Vec<Row>, host: Option<String>) -> Panel {
         rows,
         selected: 0,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↩", "Choose"), ("Esc", "Back")],
     })
 }
@@ -157,6 +158,7 @@ pub mod sample {
             rows,
             selected: 0,
             blocks: Vec::new(),
+            filter: String::new(),
             hints: vec![("↩", "Choose"), ("Esc", "Back")],
         })
     }

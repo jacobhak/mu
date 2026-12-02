@@ -114,7 +114,43 @@ pub struct List {
     pub selected: usize,
     /// Code blocks above the rows (the offers' "Found in omp" lines).
     pub blocks: Vec<Vec<String>>,
+    /// What was typed to narrow the rows; `selected` stays a place in `rows`, on one the filter holds.
+    pub filter: String,
     pub hints: Vec<(&'static str, &'static str)>,
+}
+
+impl List {
+    /// The places in `rows` of the rows the filter holds, as the TUI's picker matches: the label and detail hold the
+    /// typed text, ignoring case.
+    pub fn shown(&self) -> Vec<usize> {
+        let q = self.filter.to_lowercase();
+        let holds = |r: &Row| q.is_empty() || format!("{} {}", r.label, r.detail).to_lowercase().contains(&q);
+        self.rows.iter().enumerate().filter(|(_, r)| holds(r)).map(|(i, _)| i).collect()
+    }
+
+    /// Moves the selection `delta` rows through the shown ones: one row wraps at the ends, a longer move (a page,
+    /// Home, End) stops there. Onto the first shown row when it is on none.
+    pub fn step(&mut self, delta: isize) {
+        let shown = self.shown();
+        let n = shown.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let at = match shown.iter().position(|&i| i == self.selected) {
+            Some(at) if delta.abs() <= 1 => (at as isize + delta).rem_euclid(n),
+            Some(at) => (at as isize + delta).clamp(0, n - 1),
+            None => 0,
+        };
+        self.selected = shown[at as usize];
+    }
+
+    /// The filter changed: the selection moves to the first row it holds.
+    pub fn set_filter(&mut self, filter: String) {
+        self.filter = filter;
+        if let Some(&first) = self.shown().first() {
+            self.selected = first;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -267,11 +303,20 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
             for block in &l.blocks {
                 b = b.child(code(t, &block.iter().map(String::as_str).collect::<Vec<_>>()));
             }
-            let rows = l.rows.iter().enumerate().map(|(i, r)| {
+            let shown = l.shown();
+            if !l.filter.is_empty() {
+                b = b.child(field(t, "Filter", &l.filter, "", true, false));
+            }
+            let rows = shown.iter().map(|&i| {
+                let r = &l.rows[i];
                 let row = choice(t, i == l.selected, r.check, &r.label, &r.detail);
                 pressable(row, Hit::Row(i), click)
             });
-            b = b.child(scroll_list("setup-list", Some(l.selected)).min_h_0().max_h(px(LIST_H)).children(rows));
+            let at = shown.iter().position(|&i| i == l.selected);
+            b = b.child(scroll_list("setup-list", at).min_h_0().max_h(px(LIST_H)).children(rows));
+            if shown.is_empty() {
+                b = b.child(note(t, "No row holds what was typed."));
+            }
             if !l.hints.is_empty() {
                 b = b.child(hints(t, &l.hints));
             }

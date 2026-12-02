@@ -1,6 +1,7 @@
 //! The agent list: the poll of `mu agent list` and the session sources, the rows it shows, the observers behind them,
 //! and what its rows ask of the window (open, take over, message, stop). Opening a row makes or finds a session.
 use super::*;
+use crate::views::agents::{Head, Row as ListRow};
 
 impl Shell {
     /// The session sources `[sessions] sources` names: each poll reads their rows. Call it before `start_polling`.
@@ -110,7 +111,65 @@ impl Shell {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let home = paths::home().display().to_string();
         let facts = |id: &str| observers.status(id).unwrap_or_default();
-        Listing::of(watch::rows(&self.roster, facts, &shown, &home, now))
+        let rows = self.in_scope(watch::rows(&self.roster, facts, &shown, &home, now), &home, cx);
+        let mut listing = Listing::of(rows);
+        listing.shape = AgentShape { project_rows: self.opts.gui.project_rows, ..self.agent_shape.clone() };
+        listing
+    }
+
+    /// The rows `[gui] agent_list` keeps: every one, the live ones, those the active tab's tiles show, or those of
+    /// the focused session's project (every one while no session has been focused).
+    pub(super) fn in_scope(&self, rows: Vec<ListRow>, home: &str, cx: &App) -> Vec<ListRow> {
+        match self.opts.gui.agent_list {
+            AgentScope::All => rows,
+            AgentScope::Live => rows.into_iter().filter(|r| !r.recent).collect(),
+            AgentScope::Tab => {
+                let keys: Vec<String> = self
+                    .tab()
+                    .sessions()
+                    .into_iter()
+                    .filter_map(|k| {
+                        let opened = self.opened.get(&k).cloned();
+                        opened.or_else(|| self.sessions.get(&k)?.read(cx).agent_id().map(str::to_string))
+                    })
+                    .collect();
+                rows.into_iter().filter(|r| keys.contains(&r.key)).collect()
+            }
+            AgentScope::Project => {
+                let cwd = self.tab().last_session.and_then(|k| self.sessions.get(&k)).map(|v| v.read(cx).cwd());
+                let Some(cwd) = cwd else { return rows };
+                let project = watch::project(&cwd.display().to_string(), home);
+                rows.into_iter().filter(|r| r.project == project).collect()
+            }
+        }
+    }
+
+    /// The rows the agent number keys reach, in their order: as the agent list counts them, or, with no list made
+    /// yet, every row it would draw.
+    pub(super) fn jump_rows(&self, cx: &App) -> Vec<String> {
+        match self.views.iter().find(|h| h.kind == ViewKind::Agents) {
+            Some(h) => h.view.read(cx).jump_rows(self.opts.gui.jump_counts),
+            None => self.listing(cx).shown("").into_iter().map(|r| r.key.clone()).collect(),
+        }
+    }
+
+    /// `agent_N`: the agent list's `n`th row (from 0) opens, where a tile shows it or in the focused tile.
+    pub(super) fn jump_to_agent(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.jump_rows(cx).get(n).cloned() {
+            self.open_agent(&key, false, None, window, cx);
+        }
+    }
+
+    /// The agent number keys' modifier went down or up: the list numbers its rows while it is held.
+    pub(super) fn number_hints(&mut self, held: bool, cx: &mut Context<Self>) {
+        let numbers = if held && self.opts.gui.number_hints {
+            self.jump_rows(cx).into_iter().take(9).collect()
+        } else {
+            Vec::new()
+        };
+        for h in self.views.iter().filter(|h| h.kind == ViewKind::Agents) {
+            h.view.update(cx, |v, cx| v.set_numbers(numbers.clone(), cx));
+        }
     }
 
     /// The agent list shows `rows`, whatever the roster says (the scenes).
@@ -314,6 +373,15 @@ impl Shell {
     pub(super) fn agents_action(&mut self, outcome: AgentOutcome, window: &mut Window, cx: &mut Context<Self>) {
         match outcome {
             AgentOutcome::Close => self.close_focused(),
+            AgentOutcome::Head(head) => {
+                let (set, project) = match head {
+                    Head::Fold(p) => (&mut self.agent_shape.folded, p),
+                    Head::More(p) => (&mut self.agent_shape.more, p),
+                };
+                if !set.remove(&project) {
+                    set.insert(project);
+                }
+            }
             AgentOutcome::Open(key) => self.open_agent(&key, false, None, window, cx),
             AgentOutcome::Take(key) => {
                 // Taking an agent another connection controls ends that connection's control: asked first.

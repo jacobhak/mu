@@ -18,12 +18,20 @@ fn cfg(entries: &[(&str, &str, &[&str])]) -> MuKeys {
     cfg
 }
 
+/// Every platform's defaults, a platform's own with its prefix, so the table is the same wherever it is checked.
 #[test]
 fn the_default_table() {
-    let km = Keymap::defaults();
     let mut out = String::new();
     for b in all() {
-        let keys: Vec<String> = km.seqs(b).iter().map(Seq::label).collect();
+        let keys: Vec<String> = b
+            .keys
+            .iter()
+            .map(|k| {
+                let (os, chord) = platform_of(k);
+                let label = Seq::parse(chord).map(|s| s.label()).unwrap_or_else(|e| e);
+                os.map_or(label.clone(), |os| format!("{os}:{label}"))
+            })
+            .collect();
         out.push_str(&format!("{}.{}: {}\n", b.ctx, b.name, keys.join(", ")));
     }
     golden::check("keys-defaults.txt", &out);
@@ -34,7 +42,7 @@ fn every_default_chord_matches_its_key() {
     let km = Keymap::defaults();
     for b in all() {
         let seqs = km.seqs(b);
-        assert_eq!(seqs.len(), b.keys.len(), "{}.{}: every default parses", b.ctx, b.name);
+        assert_eq!(seqs.len(), this_platform(b).count(), "{}.{}: every default parses", b.ctx, b.name);
         for s in seqs {
             match s.single() {
                 Some(c) => assert!(km.hit(b, &c.key()), "{}.{} misses {}", b.ctx, b.name, c.label()),

@@ -6,7 +6,7 @@
 use super::*;
 use crate::chat::composer::Action;
 use crate::host::gateway_login::LoginRow;
-use crate::host::keys::{KeyFacts, KeyInfo, KeyRow, LogoutList, TargetKind};
+use crate::host::keys::{KeyFacts, KeyInfo, LogoutList, TargetKind};
 use crate::keymap::{self, KeymapExt as _};
 use crate::term::clipboard;
 use crate::term::input::key_of;
@@ -22,35 +22,6 @@ use mu_provider::auth::chatgpt::PROVIDER_ID;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KeyThen {
     WebWizard,
-}
-
-/// The status of a provider's key in `/login`.
-fn key_status(stored: bool, env_set: bool, env_name: &str) -> String {
-    if stored {
-        "key saved".into()
-    } else if env_set {
-        format!("${env_name} is set")
-    } else {
-        "not set".into()
-    }
-}
-
-/// The API-key rows of `/login` as the host listed them (the chat providers, then the search services),
-/// with the target each opens.
-fn api_key_items(rows: &[KeyRow]) -> Vec<(Item, LoginTarget)> {
-    rows.iter()
-        .map(|r| {
-            let mut detail = key_status(r.stored, r.env_set, &r.env_hint);
-            let label = match r.kind {
-                TargetKind::Search => format!("API key: {} (web search)", r.label),
-                _ => format!("API key: {}", r.label),
-            };
-            if r.kind == TargetKind::Provider && r.stored {
-                detail.push_str(if r.routes_chat { " · chat" } else { " · not for chat" });
-            }
-            (Item { label, detail }, LoginTarget::ApiKey(r.id.clone()))
-        })
-        .collect()
 }
 
 /// How long a listing of agents offered for completion is reused before the next `/agents ` or `/remote ` asks again.
@@ -368,66 +339,25 @@ impl App {
     /// `/login claude-code` or the `Claude Code` row: probes readiness on the agent host.
     pub(super) fn claude_code_login(&mut self) {
         self.notice("Checking Claude Code CLI readiness…");
-        self.host_call(host::models::CLAUDE_PROBE, &(), move |app, r: Result<mu_claude::Readiness, String>| match r {
-            Ok(mu_claude::Readiness::Ready { path, version, config_dir, auth_method, models }) => {
-                let cfg_note = config_dir.map(|d| format!(" · config {}", d.display())).unwrap_or_default();
-                app.notice(&format!(
-                    "Claude Code ready ({version} at {}, auth: {auth_method}{cfg_note}, {} models). Pick a `claude-code/…` model in /switch.",
-                    path.display(),
-                    models.len()
-                ));
+        self.host_call(host::models::CLAUDE_PROBE, &(), move |app, r: Result<mu_claude::Readiness, String>| {
+            match r.and_then(|ready| ready.report()) {
+                Ok(note) => app.notice(&note),
+                Err(e) => app.error(&e),
             }
-            Ok(mu_claude::Readiness::NotInstalled { command }) => {
-                app.error(&format!(
-                    "Claude Code CLI `{command}` not found. Install Claude Code or set `[claude] command` in config.toml."
-                ));
-            }
-            Ok(mu_claude::Readiness::UnsupportedVersion { path, version, minimum }) => {
-                app.error(&format!(
-                    "Claude Code at {} is {version}; upgrade to >= {minimum}.",
-                    path.display()
-                ));
-            }
-            Ok(mu_claude::Readiness::NotAuthenticated { path, version, config_dir, detail }) => {
-                let cfg_note = config_dir.map(|d| format!(" (config {})", d.display())).unwrap_or_default();
-                app.error(&format!("Claude Code {version} at {}{cfg_note}: {detail}", path.display()));
-            }
-            Ok(mu_claude::Readiness::Error { path, message }) => {
-                let where_ = path.map(|p| format!(" ({})", p.display())).unwrap_or_default();
-                app.error(&format!("Claude Code probe failed{where_}: {message}"));
-            }
-            Err(e) => app.error(&e),
         });
     }
 
     /// `/login antigravity` or the `Antigravity` row: probes ACP readiness on the agent host.
     pub(super) fn antigravity_login(&mut self) {
         self.notice("Checking Antigravity ACP readiness…");
-        self.host_call(host::models::ANTIGRAVITY_PROBE, &(), move |app, r: Result<mu_antigravity::Readiness, String>| {
-            match r {
-                Ok(mu_antigravity::Readiness::Ready { path, version, tier, models }) => {
-                    let tier_note = tier.map(|t| format!(" · {}", t.name)).unwrap_or_default();
-                    app.notice(&format!(
-                        "Antigravity ready ({version} at {}{tier_note}, {} models). Pick an `antigravity/…` model in /switch.",
-                        path.display(),
-                        models.len()
-                    ));
-                }
-                Ok(mu_antigravity::Readiness::NotInstalled { command }) => {
-                    app.error(&format!(
-                        "Antigravity CLI `{command}` not found. Install Antigravity or set `[antigravity] command` in config.toml."
-                    ));
-                }
-                Ok(mu_antigravity::Readiness::NotAuthenticated { path, version, detail }) => {
-                    app.error(&format!("Antigravity {version} at {}: {detail}", path.display()));
-                }
-                Ok(mu_antigravity::Readiness::Error { path, message }) => {
-                    let where_ = path.map(|p| format!(" ({})", p.display())).unwrap_or_default();
-                    app.error(&format!("Antigravity probe failed{where_}: {message}"));
-                }
+        self.host_call(
+            host::models::ANTIGRAVITY_PROBE,
+            &(),
+            move |app, r: Result<mu_antigravity::Readiness, String>| match r.and_then(|ready| ready.report()) {
+                Ok(note) => app.notice(&note),
                 Err(e) => app.error(&e),
-            }
-        });
+            },
+        );
     }
 
     /// Keys the masked or command input takes before the composer. True when the key was handled.
@@ -593,34 +523,11 @@ impl App {
             if let Some(e) = &facts.error {
                 app.error(e);
             }
-            let mut rows = api_key_items(&facts.rows);
-            rows.insert(0, chatgpt::login_item(facts.chatgpt.as_ref()));
-            for c in &facts.customs {
-                let label = if c.keyless {
-                    format!("Custom endpoint: {}", c.label)
-                } else {
-                    format!("API key: {} (custom)", c.label)
-                };
-                rows.push((
-                    Item { label, detail: crate::labels::key_state_word(c.state).into() },
-                    LoginTarget::ApiKey(c.id.clone()),
-                ));
-                let edit = Item {
-                    label: format!("Edit custom endpoint: {}", c.label),
-                    detail: "address, key, models, reasoning".into(),
-                };
-                rows.push((edit, LoginTarget::CustomProvider(Some(c.id.clone()))));
-            }
-            let claude_row = Item { label: "Claude Code".into(), detail: "local Claude Code CLI runtime".into() };
-            rows.push((claude_row, LoginTarget::ClaudeCode));
-            let antigravity_row = Item { label: "Antigravity".into(), detail: "local Antigravity ACP runtime".into() };
-            rows.push((antigravity_row, LoginTarget::Antigravity));
-            let add =
-                Item { label: "+ Add a custom endpoint…".into(), detail: "guided: address, key, models".into() };
-            rows.push((add, LoginTarget::CustomProvider(None)));
             app.host_call(host::gateway_login::GATEWAY_LOGINS, &(), move |app, gw: Result<Vec<LoginRow>, String>| {
-                let gw = super::gateway_login::login_items(gw.unwrap_or_default());
-                rows.splice(1..1, gw);
+                let rows = mu_front::host::keys::login_items(&facts, gw.unwrap_or_default())
+                    .into_iter()
+                    .map(|i| (Item { label: i.label, detail: i.detail }, i.target))
+                    .collect();
                 then(app, rows);
             });
         });
@@ -768,37 +675,6 @@ pub(super) mod tests {
 
     pub(in crate::app) fn transcript_text(app: &App) -> String {
         app.agent.tr.pending.iter().map(line_text).collect::<Vec<_>>().join("\n")
-    }
-
-    #[test]
-    fn login_rows_show_each_status() {
-        let rows = |stored: &[&str], env_set: &[&str], routes_chat: bool| {
-            let row = |id: &str, label: &str, kind, env_hint: &str| KeyRow {
-                id: id.into(),
-                label: label.into(),
-                kind,
-                env_hint: env_hint.into(),
-                stored: stored.contains(&id),
-                env_set: env_set.contains(&env_hint),
-                routes_chat: routes_chat && stored.contains(&id),
-            };
-            vec![
-                row("anthropic", "Anthropic", TargetKind::Provider, "ANTHROPIC_API_KEY"),
-                row("openai", "OpenAI", TargetKind::Provider, "OPENAI_API_KEY"),
-                row("baseten", "Baseten", TargetKind::Provider, "BASETEN_API_KEY"),
-                row("parallel", "Parallel", TargetKind::Search, "PARALLEL_API_KEY"),
-                row("exa", "Exa", TargetKind::Search, "EXA_API_KEY"),
-            ]
-        };
-        let (items, targets): (Vec<_>, Vec<_>) =
-            api_key_items(&rows(&["anthropic", "exa"], &["OPENAI_API_KEY"], false)).into_iter().unzip();
-        let details: Vec<&str> = items.iter().map(|i| i.detail.as_str()).collect();
-        assert_eq!(details, ["key saved · not for chat", "$OPENAI_API_KEY is set", "not set", "not set", "key saved"]);
-        assert_eq!(targets[2], LoginTarget::ApiKey("baseten".into()));
-        assert_eq!(targets[4], LoginTarget::ApiKey("exa".into()));
-        assert_eq!(items[3].label, "API key: Parallel (web search)");
-        let rows = api_key_items(&rows(&["openai"], &[], true));
-        assert_eq!(rows[1].0.detail, "key saved · chat");
     }
 
     #[test]

@@ -46,6 +46,7 @@ impl Shell {
         for s in self.sessions.values() {
             s.update(cx, |s, cx| s.set_keymap(km.clone(), cx));
         }
+        self.opts.gui = cfg.mu.gui;
         self.after_change(window, cx);
     }
 
@@ -310,6 +311,7 @@ impl Shell {
             "choose" | "submit" => self.setup.choose(None),
             "move_up" | "prev" | "back" => self.setup.step(-1),
             "move_down" | "next" | "note" => self.setup.step(1),
+            "toggle" if self.setup.filtering() => self.setup.type_text(Some(" ")),
             "toggle" if !self.setup.has_field() => self.setup.choose(None),
             "context_up" => self.setup.step(-5),
             "context_down" => self.setup.step(5),
@@ -332,15 +334,14 @@ impl Shell {
         let m = &ks.modifiers;
         let paste = (ks.key == "v" && (m.platform || m.control)) || (ks.key == "insert" && m.shift);
         let acts = if !self.setup.has_field() {
+            // Typed text narrows a list, as the TUI's picker does; the arrows move.
             let plain = !m.control && !m.alt && !m.platform && !m.shift;
-            if plain && ks.key == "j" {
-                self.setup.step(1)
-            } else if plain && ks.key == "k" {
-                self.setup.step(-1)
-            } else if plain && ks.key == "home" {
+            if plain && ks.key == "home" {
                 self.setup.step(-10_000)
             } else if plain && ks.key == "end" {
                 self.setup.step(10_000)
+            } else if plain && ks.key == "backspace" {
+                self.setup.type_text(None)
             } else if paste || ks.key == "backspace" || m.control {
                 return;
             } else if let Some(text) = typed(ks) {

@@ -66,6 +66,7 @@ fn main() {
     let pre = app::Preload::read();
     gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
+        theme::resolve_mono(&cx.text_system().all_font_names());
         app::start(cx, pre);
     });
 }

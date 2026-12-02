@@ -70,6 +70,12 @@ attention = true      # a running turn asks you something or needs an approval o
 # job_tail = 8                # the last lines of a bash job's output under its row in the jobs list
 # diff_cut = 40               # the rows of a diff
 
+# [gui]                       # the desktop app's agent list (left bar) and its number keys
+# agent_list = "all"          # "all" (default), "live" (no ended sessions), "tab" (the agents the tab's tiles show) or "project" (the focused session's project)
+# project_rows = 5            # agents a project lists before its "Show more" row; 0 lists them all
+# jump_counts = "shown"       # what Cmd+1…9 (Ctrl+Shift+1…9 on Linux) counts: "shown", the rows the list draws, or "on_screen", only those scrolled into view
+# number_hints = true         # show each agent's number while that modifier is held
+
 [mcp]
 lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"
 

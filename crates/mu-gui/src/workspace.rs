@@ -34,6 +34,17 @@ pub struct Workspace {
     /// Where each agent's session lives: a dead agent is started again on its file, in its directory.
     #[serde(default)]
     pub sessions: BTreeMap<String, SavedSession>,
+    /// The agent list's projects folded away, and those whose "Show more" is open.
+    #[serde(default)]
+    pub agents: SavedAgents,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedAgents {
+    #[serde(default)]
+    pub folded: Vec<String>,
+    #[serde(default)]
+    pub more: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,6 +156,7 @@ mod tests {
                 zoom: Some(0),
             }],
             sessions: BTreeMap::from([("a1".into(), SavedSession { file: "/s/a1.jsonl".into(), cwd: "/w".into() })]),
+            agents: SavedAgents { folded: vec!["~/a".into()], more: vec!["~/b".into()] },
         };
         let text = serde_json::to_string(&ws).unwrap();
         assert_eq!(serde_json::from_str::<Workspace>(&text).unwrap(), ws);

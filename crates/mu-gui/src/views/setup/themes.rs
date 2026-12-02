@@ -10,6 +10,7 @@ pub fn picker(rows: Vec<Row>, selected: usize) -> Panel {
         rows,
         selected,
         blocks: Vec::new(),
+        filter: String::new(),
         hints: vec![("↑↓", "Preview"), ("↩", "Apply and save"), ("Esc", "Cancel")],
     })
 }

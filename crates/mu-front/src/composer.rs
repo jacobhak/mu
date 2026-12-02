@@ -6,7 +6,7 @@ use mu_base::message::UserInput;
 pub mod history;
 pub mod route;
 mod state;
-pub use state::{Composer, Draft, Field};
+pub use state::{Composer, Draft, Field, without_image_markers};
 
 use crate::editor::Editor;
 use crate::keymap::{self as k, Keymap};

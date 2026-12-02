@@ -2,7 +2,7 @@
 //! start. A session comes back by its agent when that still runs, else by an agent started on its session file.
 use super::*;
 use crate::tiling::Focus;
-use crate::workspace::{self, Mode, SavedBar, SavedFocus, SavedSession, SavedTab, WindowState, Workspace};
+use crate::workspace::{self, Mode, SavedAgents, SavedBar, SavedFocus, SavedSession, SavedTab, WindowState, Workspace};
 use gpui::WindowBounds;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -68,7 +68,11 @@ impl Shell {
             w: f32::from(b.size.width),
             h: f32::from(b.size.height),
         };
-        Workspace { active: self.active, window: Some(window), tabs, sessions: files.into_inner() }
+        let agents = SavedAgents {
+            folded: self.agent_shape.folded.iter().cloned().collect(),
+            more: self.agent_shape.more.iter().cloned().collect(),
+        };
+        Workspace { active: self.active, window: Some(window), tabs, sessions: files.into_inner(), agents }
     }
 
     /// Queues the workspace for writing when it differs from the last one. One write runs at a time, so the file is
@@ -186,6 +190,8 @@ impl Shell {
         }
         self.active = saved.active.min(tabs.len() - 1);
         self.tabs = tabs;
+        self.agent_shape.folded = saved.agents.folded.iter().cloned().collect();
+        self.agent_shape.more = saved.agents.more.iter().cloned().collect();
         self.after_change(window, cx);
         true
     }

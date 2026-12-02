@@ -3,7 +3,7 @@
 //! out (a call on the session's bridge, a line in its transcript, the browser, the composer's bullets); host replies
 //! and pushed values come back through `reply` and `pushed`. Typed text is kept here, zeroized, and leaves only in
 //! the argument of the call that sends it.
-use crate::views::setup::login::{self, Target};
+use crate::views::setup::login;
 use crate::views::setup::{Common, Hit, Panel, Row, Status, Tone, custom, mcp, offers, signin, web};
 use mu_base::chatgpt::PROVIDER_ID;
 use mu_common::secret::Secret;
@@ -12,9 +12,9 @@ use mu_front::flow::key::{KeyOption, Offer as KeyOfferStep};
 use mu_front::flow::{Effect, FlowSlot, Screen, Tag, chatgpt, key};
 use mu_front::host::chatgpt as chatgpt_host;
 use mu_front::host::gateway_login::{GATEWAY_LOGINS, GATEWAY_STEP, GatewayStep, LoginRow};
-use mu_front::host::keys::{KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo};
+use mu_front::host::keys::{KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo, LoginTarget};
 use mu_front::host::mcp::MCP_TRUST;
-use mu_front::host::models::{IMPORT_MODELS, Imported};
+use mu_front::host::models::{ANTIGRAVITY_PROBE, CLAUDE_PROBE, IMPORT_MODELS, Imported};
 use mu_front::host::startup::{self, ImportOffer, Startup, UntrustedFile};
 use mu_front::host::web::{WEB_STATE, WebState};
 use mu_front::host::{Pushed, decode};
@@ -33,8 +33,6 @@ mod models_panel;
 /// The step of the driver's own calls (`Tag::unowned(OWN)`), told apart from the flows' by their `note`, which holds
 /// the sequence number the call was made under.
 const OWN: u32 = 900;
-
-type Rows = Vec<(Row, Target)>;
 
 /// What a command starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +135,7 @@ impl std::fmt::Debug for Act {
 /// The rows of a picker on show, and what choosing one does.
 #[derive(Clone, Debug, PartialEq)]
 enum Pick {
-    Login(Vec<Target>),
+    Login(Vec<LoginTarget>),
     /// The ChatGPT account's menu, one option per row.
     ChatGpt(Vec<KeyOption>),
     /// A key's menu or question, for the provider `provider`.
@@ -220,8 +218,10 @@ struct Typed {
 enum Pending {
     /// The login picker's rows.
     Login,
-    /// The gateway's sign-ins, which the picker's rows wait for (the key facts' rows are in `held`).
+    /// The gateway's sign-ins, which the picker's rows wait for (the key facts are in `held`).
     Gateways,
+    /// A local runtime's readiness (Claude Code, Antigravity), said once it is known.
+    Probe(LoginTarget),
     /// An import of `source`'s setup.
     Import(String),
     /// Trusting the offered project files.
@@ -274,8 +274,8 @@ pub struct Setup {
     /// The line the last notice or error said, under the panel's title.
     status: Option<Status>,
     chatgpt_signed_in: bool,
-    /// The login picker's rows and the facts' error, while the gateway's sign-ins are read.
-    held: Option<(Rows, Option<String>)>,
+    /// The key facts the login picker is built from, while the gateway's sign-ins are read.
+    held: Option<KeyFacts>,
     /// The sign-in's prompt hides what is typed.
     masked: bool,
     /// The directory the session works in (the wizard reads its project files from it).
@@ -437,6 +437,8 @@ impl Setup {
             return Vec::new();
         }
         let selected = match &self.screen {
+            // A filter that holds no row leaves nothing to choose.
+            Some(Panel::List(l)) if row.is_none() && !l.shown().contains(&l.selected) => return Vec::new(),
             Some(Panel::List(l)) => l.selected,
             Some(Panel::Form(f)) => f.selected,
             // A diff's or facts screen's primary button is its only choice.
@@ -476,25 +478,35 @@ impl Setup {
                 None => Vec::new(),
             },
             Pick::Login(targets) => match targets.get(i).cloned() {
-                Some(Target::ChatGpt) if self.chatgpt_signed_in => {
+                Some(LoginTarget::ChatGpt) if self.chatgpt_signed_in => {
                     let rows = signin::account_rows(true);
                     let (menu, options): (Vec<Row>, Vec<KeyOption>) = rows.into_iter().unzip();
                     self.pick = Some(Pick::ChatGpt(options));
                     self.screen = Some(login::menu("ChatGPT sign-in", menu, self.host.clone()));
                     Vec::new()
                 }
-                Some(Target::ChatGpt) => self.begin_chatgpt(),
-                Some(Target::Gateway(provider)) => self.begin_gateway(provider),
-                Some(Target::ApiKey(id)) => self.target_call(id, Then::Open),
-                Some(Target::EditCustom(id)) => {
+                Some(LoginTarget::ChatGpt) => self.begin_chatgpt(),
+                Some(LoginTarget::Gateway(provider)) => self.begin_gateway(provider),
+                Some(LoginTarget::ApiKey(id)) => self.target_call(id, Then::Open),
+                Some(LoginTarget::CustomProvider(Some(id))) => {
                     let seq = self.next();
                     let fx = self.slot.start_custom_edit(seq, &id);
                     self.apply(fx)
                 }
-                Some(Target::NewCustom) => {
+                Some(LoginTarget::CustomProvider(None)) => {
                     let seq = self.next();
                     let fx = self.slot.start_custom(seq);
                     self.apply(fx)
+                }
+                Some(t @ (LoginTarget::ClaudeCode | LoginTarget::Antigravity)) => {
+                    self.pick = None;
+                    let (name, what) = match t {
+                        LoginTarget::ClaudeCode => (CLAUDE_PROBE, "Claude Code CLI"),
+                        _ => (ANTIGRAVITY_PROBE, "Antigravity ACP"),
+                    };
+                    let mut acts = vec![Act::Say(format!("Checking {what} readiness…"))];
+                    acts.extend(self.ask(Pending::Probe(t), name, Value::Null));
+                    acts
                 }
                 None => Vec::new(),
             },
@@ -554,9 +566,17 @@ impl Setup {
         }
     }
 
-    /// Esc: the typed line is given up, the picker closes, or the wait is cancelled, as the flow says.
+    /// Esc: a list's filter is cleared, else the typed line is given up, the picker closes, or the wait is cancelled,
+    /// as the flow says.
     pub fn cancel(&mut self) -> Vec<Act> {
         if self.asking.is_some() {
+            return Vec::new();
+        }
+        if self.typed.is_none()
+            && let Some(Panel::List(l)) = &mut self.screen
+            && !l.filter.is_empty()
+        {
+            l.filter.clear();
             return Vec::new();
         }
         if self.slot.mcp_login().is_some() {
@@ -643,7 +663,10 @@ impl Setup {
     /// Moves the highlight of the picker on show (wrapping), or does nothing when no picker shows.
     pub fn step(&mut self, delta: isize) -> Vec<Act> {
         let (n, selected) = match &mut self.screen {
-            Some(Panel::List(l)) => (l.rows.len(), &mut l.selected),
+            Some(Panel::List(l)) => {
+                l.step(delta);
+                return self.theme_preview();
+            }
             Some(Panel::Form(f)) => (f.stops(), &mut f.selected),
             _ => return Vec::new(),
         };
@@ -653,10 +676,23 @@ impl Setup {
         self.theme_preview()
     }
 
-    /// A typed character, or a Backspace (`None`), in the field on show; with no field, the memory history's keys.
+    /// A typed character, or a Backspace (`None`), in the field on show; with no field, the memory history's keys, or
+    /// the list's filter.
     pub fn type_text(&mut self, text: Option<&str>) -> Vec<Act> {
         let Some(t) = self.typed.as_mut() else {
-            return text.map_or_else(Vec::new, |c| self.memory_key(c));
+            if self.memory_keys() {
+                return text.map_or_else(Vec::new, |c| self.memory_key(c));
+            }
+            let Some(Panel::List(l)) = &mut self.screen else { return Vec::new() };
+            let mut filter = l.filter.clone();
+            match text {
+                Some(s) => filter.push_str(s),
+                None => {
+                    filter.pop();
+                }
+            }
+            l.set_filter(filter);
+            return self.theme_preview();
         };
         match text {
             Some(s) => t.value.push_str(s),
@@ -670,6 +706,11 @@ impl Setup {
     /// A field takes typed text.
     pub fn has_field(&self) -> bool {
         self.typed.is_some()
+    }
+
+    /// The list on show has a filter typed: Space is part of it rather than a choice.
+    pub fn filtering(&self) -> bool {
+        self.typed.is_none() && matches!(&self.screen, Some(Panel::List(l)) if !l.filter.is_empty())
     }
 
     /// Deletes a word or the whole line of the secret field on show.
@@ -924,7 +965,7 @@ impl Setup {
             Pending::Login => match decode::<KeyFacts>(r) {
                 Ok(facts) => {
                     self.chatgpt_signed_in = facts.chatgpt.as_ref().is_some_and(|c| c.signed_in);
-                    self.held = Some((login::rows(&facts), facts.error));
+                    self.held = Some(facts);
                     let seq = self.next();
                     self.pending = Some((seq, Pending::Gateways));
                     vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), GATEWAY_LOGINS, Value::Null)]
@@ -932,7 +973,8 @@ impl Setup {
                 Err(e) => self.fail(format!("could not read the keys: {e}")),
             },
             Pending::Gateways => {
-                let Some((rows, error)) = self.held.take() else { return Vec::new() };
+                let Some(facts) = self.held.take() else { return Vec::new() };
+                let error = facts.error.clone();
                 // The keys still list when the gateway's sign-ins cannot be read; the picker says so.
                 let (gateway, error) = match decode::<Vec<LoginRow>>(r) {
                     Ok(g) => (g, error),
@@ -941,7 +983,7 @@ impl Setup {
                         (Vec::new(), Some(error.map_or(why.clone(), |first| format!("{first}\n{why}"))))
                     }
                 };
-                let rows = login::with_gateway(rows, gateway);
+                let rows = login::rows(&facts, gateway);
                 let targets = rows.iter().map(|(_, t)| t.clone()).collect();
                 let p = login::picker(rows, 0, error.as_deref(), self.host.clone());
                 self.show(p, Pick::Login(targets));
@@ -989,6 +1031,16 @@ impl Setup {
                 Ok(_) => vec![Act::Say("trusted the project's MCP servers".into()), Act::RefreshTools],
                 Err(e) => self.fail(e),
             },
+            Pending::Probe(target) => {
+                let report = match target {
+                    LoginTarget::ClaudeCode => decode::<mu_claude::Readiness>(r).and_then(|r| r.report()),
+                    _ => decode::<mu_antigravity::Readiness>(r).and_then(|r| r.report()),
+                };
+                match report {
+                    Ok(text) => vec![Act::Say(text)],
+                    Err(e) => self.fail(e),
+                }
+            }
             Pending::Target(then) => match decode::<Option<KeyInfo>>(r) {
                 Ok(Some(target)) => match then {
                     Then::Open => self.open_key(target),

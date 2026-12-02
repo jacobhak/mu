@@ -41,6 +41,15 @@ pub const WINDOW_ACTIONS: &[&str] = &[
     "tab_7",
     "tab_8",
     "tab_9",
+    "agent_1",
+    "agent_2",
+    "agent_3",
+    "agent_4",
+    "agent_5",
+    "agent_6",
+    "agent_7",
+    "agent_8",
+    "agent_9",
     "split",
     "split_right",
     "split_down",
@@ -84,15 +93,26 @@ pub fn handled(ctx: &str, name: &str) -> bool {
     }
 }
 
-/// A key as mu-front reads it, from what GPUI reports. `None` for a key mu has no name for.
-pub fn key_of(ks: &Keystroke) -> Option<Key> {
-    let m = &ks.modifiers;
+/// The modifiers GPUI reports, as mu-front names them.
+pub fn mods_of(m: &gpui::Modifiers) -> Mods {
     let mut mods = Mods::NONE;
     for (on, flag) in [(m.control, Mods::CTRL), (m.alt, Mods::ALT), (m.shift, Mods::SHIFT), (m.platform, Mods::SUPER)] {
         if on {
             mods |= flag;
         }
     }
+    mods
+}
+
+/// Whether `held` is exactly the modifiers of one of `bind`'s chords: the moment to show what its keys reach.
+pub fn holds_modifiers_of(km: &Keymap, bind: &Bind, held: Mods) -> bool {
+    held != Mods::NONE && km.chords(bind).iter().any(|c| c.key().mods == held)
+}
+
+/// A key as mu-front reads it, from what GPUI reports. `None` for a key mu has no name for.
+pub fn key_of(ks: &Keystroke) -> Option<Key> {
+    let m = &ks.modifiers;
+    let mods = mods_of(m);
     let held = m.control || m.alt || m.platform;
     let code = match ks.key.as_str() {
         "enter" => KeyCode::Enter,
@@ -119,15 +139,23 @@ pub fn key_of(ks: &Keystroke) -> Option<Key> {
                 (Some(c), None) => c,
                 _ => return None,
             };
-            // Shift+/ is `?`: with nothing else held, the character typed is the key.
+            // With no command modifier held, the key is the character it types: Shift+a is `A`, Shift+/ is `?`.
+            // GPUI reports no `key_char` for some keystrokes, so a shifted letter is capitalised here as well.
             let typed = ks.key_char.as_deref().and_then(|t| {
                 let mut cs = t.chars();
                 match (cs.next(), cs.next()) {
-                    (Some(c), None) if m.shift && !held && !c.is_alphabetic() => Some(c),
+                    (Some(c), None) if !held && !c.is_control() => Some(c),
                     _ => None,
                 }
             });
-            KeyCode::Char(typed.unwrap_or(c))
+            let shifted = || {
+                let mut up = c.to_uppercase();
+                match (m.shift && !held, up.next(), up.next()) {
+                    (true, Some(u), None) => u,
+                    _ => c,
+                }
+            };
+            KeyCode::Char(typed.unwrap_or_else(shifted))
         }
     };
     Some(Key::new(code, mods))
@@ -276,6 +304,45 @@ mod tests {
         assert_eq!(k("space"), Key::plain(KeyCode::Char(' ')));
         let odd = Keystroke { modifiers: Modifiers::none(), key: "f99".into(), key_char: None };
         assert!(key_of(&odd).is_none(), "no such function key");
+    }
+
+    #[test]
+    fn the_number_keys_go_to_the_agent_list_and_the_tabs_move_aside() {
+        let planned = plan(&Keymap::defaults());
+        let has = |name: &str, keys: &str| {
+            planned.iter().any(|p| p.ctx == "window" && p.name == name && p.keystrokes == keys)
+        };
+        if cfg!(target_os = "macos") {
+            assert!(has("agent_1", "cmd-1") && has("tab_1", "ctrl-1"));
+            assert!(!planned.iter().any(|p| p.keystrokes == "alt-1"), "Option+1 types a character on macOS");
+        } else {
+            assert!(has("agent_1", "ctrl-shift-1") && has("tab_1", "alt-1"));
+        }
+        let held = |m: Mods| holds_modifiers_of(&Keymap::defaults(), &mu_front::keymap::WINDOW_AGENT_1, m);
+        assert!(held(Mods::SUPER) && held(Mods::CTRL | Mods::SHIFT), "both platforms' modifiers show the numbers");
+        assert!(!held(Mods::NONE) && !held(Mods::CTRL));
+    }
+
+    #[test]
+    fn shift_with_a_letter_is_its_capital() {
+        // The dock's fields read `Key`s, not GPUI's text input: Shift+a must type `A`, with or without `key_char`.
+        let mut ks = parsed("shift-a");
+        ks.key_char = None;
+        assert_eq!(key_of(&ks), Some(Key::new(KeyCode::Char('A'), Mods::SHIFT)));
+        ks.key_char = Some("A".into());
+        assert_eq!(key_of(&ks), Some(Key::new(KeyCode::Char('A'), Mods::SHIFT)));
+        // A binding of Shift+a still matches it.
+        assert_eq!(Chord::of_key(&key_of(&ks).expect("a key")), Chord::parse("A").expect("a chord"));
+        // Caps Lock: the typed capital, no Shift.
+        let caps = Keystroke { modifiers: Modifiers::none(), key: "a".into(), key_char: Some("A".into()) };
+        assert_eq!(key_of(&caps), Some(Key::plain(KeyCode::Char('A'))));
+        // With Ctrl held the letter stays the key.
+        let ctrl = Keystroke {
+            modifiers: Modifiers { control: true, shift: true, ..Modifiers::none() },
+            key: "a".into(),
+            key_char: None,
+        };
+        assert_eq!(key_of(&ctrl), Some(Key::new(KeyCode::Char('a'), Mods::CTRL | Mods::SHIFT)));
     }
 
     #[test]

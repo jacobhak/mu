@@ -10,6 +10,7 @@ mod retry;
 
 pub use edit::{Edit, Setting, edit_config};
 
+pub use mu::{AgentScope, JumpCount, MuGui, Word};
 pub use mu::{
     Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
     NotifyKind,
@@ -345,6 +346,7 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
         cwd: parse(section("cwd"), "cwd", warn),
         claude: parse(section("claude"), "claude", warn),
         antigravity: parse(section("antigravity"), "antigravity", warn),
+        gui: parse(section("gui"), "gui", warn),
     }
 }
 

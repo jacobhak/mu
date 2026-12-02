@@ -157,15 +157,24 @@ window.close_tab: Ctrl+X t 0
 window.next_tab: Shift+Super+], Ctrl+PageDown, Ctrl+X t o
 window.prev_tab: Shift+Super+[, Ctrl+PageUp, Ctrl+X t O
 window.rename_tab: Ctrl+X t r
-window.tab_1: Super+1, Ctrl+Shift+1, Ctrl+X t 1
-window.tab_2: Super+2, Ctrl+Shift+2
-window.tab_3: Super+3, Ctrl+Shift+3, Ctrl+X t 3
-window.tab_4: Super+4, Ctrl+Shift+4, Ctrl+X t 4
-window.tab_5: Super+5, Ctrl+Shift+5, Ctrl+X t 5
-window.tab_6: Super+6, Ctrl+Shift+6, Ctrl+X t 6
-window.tab_7: Super+7, Ctrl+Shift+7, Ctrl+X t 7
-window.tab_8: Super+8, Ctrl+Shift+8, Ctrl+X t 8
-window.tab_9: Super+9, Ctrl+Shift+9, Ctrl+X t 9
+window.tab_1: macos:Ctrl+1, linux:Alt+1, Ctrl+X t 1
+window.tab_2: macos:Ctrl+2, linux:Alt+2
+window.tab_3: macos:Ctrl+3, linux:Alt+3, Ctrl+X t 3
+window.tab_4: macos:Ctrl+4, linux:Alt+4, Ctrl+X t 4
+window.tab_5: macos:Ctrl+5, linux:Alt+5, Ctrl+X t 5
+window.tab_6: macos:Ctrl+6, linux:Alt+6, Ctrl+X t 6
+window.tab_7: macos:Ctrl+7, linux:Alt+7, Ctrl+X t 7
+window.tab_8: macos:Ctrl+8, linux:Alt+8, Ctrl+X t 8
+window.tab_9: macos:Ctrl+9, linux:Alt+9, Ctrl+X t 9
+window.agent_1: Super+1, Ctrl+Shift+1
+window.agent_2: Super+2, Ctrl+Shift+2
+window.agent_3: Super+3, Ctrl+Shift+3
+window.agent_4: Super+4, Ctrl+Shift+4
+window.agent_5: Super+5, Ctrl+Shift+5
+window.agent_6: Super+6, Ctrl+Shift+6
+window.agent_7: Super+7, Ctrl+Shift+7
+window.agent_8: Super+8, Ctrl+Shift+8
+window.agent_9: Super+9, Ctrl+Shift+9
 window.split: Super+n, Ctrl+Shift+N, Ctrl+X Enter
 window.split_right: Shift+Super+\, Ctrl+X 3
 window.split_down: Shift+Super+-, Ctrl+X 2

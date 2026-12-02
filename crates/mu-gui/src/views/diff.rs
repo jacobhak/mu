@@ -2,7 +2,7 @@
 //! part of a line. The rows come from `mu_front::text::diffview`, so the counts and the cut-off are the terminal's.
 use super::{card, memo, mono, separator, small, ui};
 use super::{markdown, roles};
-use crate::theme::{MONO, Theme, metrics};
+use crate::theme::{Theme, metrics, mono as mono_family};
 use gpui::prelude::*;
 use gpui::{AnyElement, Hsla, StyledText, TextRun, div, font, px};
 use mu_front::layout::LayoutCx;
@@ -127,13 +127,18 @@ fn row_el(t: &Theme, r: &Row) -> AnyElement {
                 Kind::Context => None,
             };
             let span = if *kind == Kind::Del { t.del_span } else { t.add_span };
+            let gutter_fg = match kind {
+                Kind::Add if gutter.starts_with('+') => t.ok,
+                Kind::Del => t.err,
+                _ => t.tertiary,
+            };
             mono(t)
                 .flex()
                 .flex_none()
                 .w_full()
                 .whitespace_nowrap()
                 .when_some(band, |d, c| d.bg(c))
-                .child(div().flex_none().px(px(metrics::GRID)).text_color(t.tertiary).child(gutter.clone()))
+                .child(div().flex_none().px(px(metrics::GRID)).text_color(gutter_fg).child(gutter.clone()))
                 .child(div().flex_1().min_w_0().truncate().child(code_text(t, code, span)))
                 .into_any_element()
         }
@@ -151,8 +156,8 @@ fn code_text(t: &Theme, code: &[Piece], span: Hsla) -> StyledText {
         .filter(|p| !p.text.is_empty())
         .map(|p| TextRun {
             len: p.text.len(),
-            font: font(MONO),
-            color: hue(t, p.role),
+            font: font(mono_family()),
+            color: if p.changed { t.text } else { hue(t, p.role) },
             background_color: p.changed.then_some(span),
             underline: None,
             strikethrough: None,
@@ -161,15 +166,10 @@ fn code_text(t: &Theme, code: &[Piece], span: Hsla) -> StyledText {
     StyledText::new(s).with_runs(runs)
 }
 
-/// A piece's colour: its syntax hue; the diff's own colour is its band, so the rest is the text colour.
+/// A piece's colour, as the terminal draws it: a context row's syntax hue, an added or removed row's green or red,
+/// and the text colour for a piece with no role.
 fn hue(t: &Theme, role: Option<Role>) -> Hsla {
-    match role {
-        None
-        | Some(
-            Role::Added | Role::Removed | Role::AddedSpan | Role::RemovedSpan | Role::Faint | Role::Muted | Role::Line,
-        ) => t.text,
-        Some(r) => roles::color(t, r),
-    }
+    role.map_or(t.text, |r| roles::color(t, r))
 }
 
 #[cfg(test)]

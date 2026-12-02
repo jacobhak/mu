@@ -899,6 +899,19 @@ impl SessionView {
         self.agent.set_thinking_default(show);
     }
 
+    /// Scrolls to the end and follows it again (the "new output" pill). False when the view already follows the end.
+    pub(crate) fn jump_to_end(&mut self) -> bool {
+        if self.list.is_following_tail() && !self.transcript.new_output {
+            return false;
+        }
+        self.list.set_follow_mode(FollowMode::Tail);
+        if let Some(last) = self.unit_keys.len().checked_sub(1) {
+            self.list.scroll_to_reveal_item(last);
+        }
+        self.transcript.new_output = false;
+        true
+    }
+
     fn toggle_expanded(&mut self) {
         let f = Fold::from(!self.agent.default_fold.expanded());
         self.agent.set_default_fold(f);
@@ -909,8 +922,9 @@ impl SessionView {
     fn on_composer(&mut self, ev: &ComposerEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             ComposerEvent::Submitted(route) => self.submit(route.clone(), window, cx),
+            // Esc scrolled up from the end goes back to it; at the end it stops the turn.
             ComposerEvent::Abort => {
-                if self.agent.running {
+                if !self.jump_to_end() && self.agent.running {
                     self.send(Command::Cancel);
                 }
             }
