@@ -3,7 +3,8 @@ on:
   push:
     tags: ['mu-*']
   schedule:
-    - cron: '0 4 * * *'
+    # Not on the hour: GitHub drops scheduled runs at :00 under load, and none had fired.
+    - cron: '17 4 * * *'
   # Dry run: builds and tests both platforms without publishing a release.
   workflow_dispatch:
 # Builds only read the repository; the release job below adds what publishing needs.
