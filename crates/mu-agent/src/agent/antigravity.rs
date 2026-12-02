@@ -394,6 +394,10 @@ impl Agent {
                 match rt.handle.session_set_config_option(&rt.session_id, "model", &desired_model).await {
                     Ok(opts) => {
                         if !opts.is_empty() {
+                            rt.thought_level = opts
+                                .iter()
+                                .find(|c| c.id == "thought_level" || c.category.as_deref() == Some("thought_level"))
+                                .map(|c| c.current_value.clone());
                             rt.config_options = opts;
                         }
                         rt.model = desired_model;
