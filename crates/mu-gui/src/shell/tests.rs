@@ -235,6 +235,53 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
     assert_eq!(mode(&shell, vcx), Find::Plain, "Esc leaves Find, and the filter is gone");
 }
 
+/// Moving the focus from a tile to the left bar takes the keys and the focus ring away from the tile: the list has
+/// them, and the tile's composer neither has the keyboard nor draws as focused.
+#[gpui::test]
+fn focusing_the_left_bar_leaves_the_tile_unfocused(cx: &mut TestAppContext) {
+    for keys in ["alt-cmd-left", "ctrl-shift-h", "ctrl-x left", "ctrl-x shift-o"] {
+        let (shell, _seen, vcx) = app_window(cx);
+        let key = session_tab(&shell, vcx);
+        shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
+        shell.update_in(vcx, |s, window, cx| s.focus_view(Focus::Tile(0), window, cx));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let view = session_of(&shell, vcx, key);
+        assert!(vcx.update(|w, cx| view.read(cx).composer_focused(w, cx)), "{keys}: the composer starts with the keys");
+
+        vcx.simulate_keystrokes(keys);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Bar(Side::Left), "{keys}");
+        let list =
+            shell.read_with(vcx, |s, _| s.views.iter().find(|h| h.kind == ViewKind::Agents).unwrap().view.clone());
+        let list_focused = vcx.update(|w, cx| list.read(cx).focus.contains_focused(w, cx));
+        assert!(list_focused, "{keys}: the list has the keys");
+        assert!(!vcx.update(|w, cx| view.read(cx).composer_focused(w, cx)), "{keys}: the composer gave them up");
+        assert!(!view.read_with(vcx, |v, _| v.tile_focused()), "{keys}: the tile does not draw as focused");
+        vcx.simulate_input("zz");
+        assert_eq!(view.read_with(vcx, |v, cx| v.composer_text(cx)), "", "{keys}: typing does not reach the tile");
+    }
+}
+
+/// A click into a tile's composer while the bar has the focus moves the focus to that tile: the bar stops drawing
+/// as focused and the keys go to the composer.
+#[gpui::test]
+fn clicking_a_tiles_composer_takes_the_focus_from_the_bar(cx: &mut TestAppContext) {
+    let (shell, _seen, vcx) = app_window(cx);
+    let key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
+    shell.update_in(vcx, |s, window, cx| s.focus_view(Focus::Bar(Side::Left), window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let field = vcx.debug_bounds("composer-field").expect("the composer's field");
+    vcx.simulate_click(field.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Tile(0));
+    let view = session_of(&shell, vcx, key);
+    assert!(view.read_with(vcx, |v, _| v.tile_focused()));
+    assert!(vcx.update(|w, cx| view.read(cx).composer_focused(w, cx)));
+}
+
 /// Ctrl+V pastes the clipboard's text into the composer; an image on the clipboard is not text, and one that is not
 /// a picture is said so in the transcript.
 #[gpui::test]

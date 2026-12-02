@@ -982,6 +982,7 @@ fn field(view: &ComposerView, t: &Theme) -> Div {
         .w_full()
         .when(view.grown, |d| d.flex_1().min_h_0())
         .when(view.receded, |d| d.text_color(t.tertiary))
+        .debug_selector(|| "composer-field".into())
         .child(element)
 }
 

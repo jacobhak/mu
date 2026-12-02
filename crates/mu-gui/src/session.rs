@@ -466,6 +466,11 @@ impl SessionView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn tile_focused(&self) -> bool {
+        self.tile_focus
+    }
+
     /// A request waits in the tile: the tile needs the user.
     pub fn needs_you(&self) -> bool {
         self.request_docked()
