@@ -140,6 +140,8 @@ pub struct ComposerView {
     chip: Option<Chip>,
     /// The highlighted row of the open chip's picker: the keys move it, Enter chooses it.
     chip_at: usize,
+    /// The typed filter query while `Chip::Model` is open.
+    chip_query: String,
     /// What each chip shows now (model id, thinking level, mode), which its picker opens on.
     current: [String; 3],
     _subs: [Subscription; 2],
@@ -194,6 +196,7 @@ impl ComposerView {
             editing: None,
             chip: None,
             chip_at: 0,
+            chip_query: String::new(),
             current: Default::default(),
             _subs: [change, keys],
         }
@@ -294,6 +297,7 @@ impl ComposerView {
     /// The chip whose picker is open. The picker opens on the chip's current value.
     pub fn open_chip(&mut self, chip: Option<Chip>, cx: &mut Context<Self>) {
         self.chip = chip;
+        self.chip_query.clear();
         self.chip_at =
             chip.map_or(0, |c| self.list(c).iter().position(|m| *m == self.current[c as usize]).unwrap_or(0));
         cx.notify();
@@ -308,14 +312,24 @@ impl ComposerView {
         }
     }
 
+    /// The visible values of a chip's picker, narrowed by `chip_query` for `Chip::Model`.
+    fn filtered_list(&self, which: Chip) -> Vec<String> {
+        let query = if which == Chip::Model { self.chip_query.as_str() } else { "" };
+        chip_items_filtered(&self.choices, which, &self.current[which as usize], query, 0)
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    }
+
     /// A key for the open picker: Up and Down (Ctrl+P and Ctrl+N) move the highlight, wrapping; Home and End go to the
-    /// ends; Enter chooses; Esc closes. True when the key was the picker's.
-    fn chip_key(&mut self, key: &Key, cx: &mut Context<Self>) -> bool {
+    /// ends; Enter chooses; Esc clears a filter first, then closes. Typing narrows `Chip::Model`.
+    fn chip_key(&mut self, key: &Key, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let Some(which) = self.chip else { return false };
-        let n = self.list(which).len();
+        let items = self.filtered_list(which);
+        let n = items.len();
         let plain = key.mods == Mods::NONE;
         let ctrl = key.mods == Mods::CTRL;
-        let at = self.chip_at;
+        let at = self.chip_at.min(n.saturating_sub(1));
         let to = match key.code {
             KeyCode::Up if plain => (at + n.saturating_sub(1)) % n.max(1),
             KeyCode::Char('p') if ctrl => (at + n.saturating_sub(1)) % n.max(1),
@@ -348,18 +362,50 @@ impl ComposerView {
             KeyCode::Home if plain => 0,
             KeyCode::End if plain => n.saturating_sub(1),
             KeyCode::Enter if plain => {
-                if let Some(value) = self.list(which).get(at).cloned() {
+                if let Some(value) = items.get(at).cloned() {
                     self.choose(which, value, cx);
-                } else {
+                } else if which != Chip::Model || self.chip_query.is_empty() {
                     self.open_chip(None, cx);
                 }
                 return true;
             }
             KeyCode::Esc if plain => {
-                self.open_chip(None, cx);
+                if which == Chip::Model && !self.chip_query.is_empty() {
+                    self.chip_query.clear();
+                    self.chip_at = self
+                        .list(Chip::Model)
+                        .iter()
+                        .position(|m| *m == self.current[Chip::Model as usize])
+                        .unwrap_or(0);
+                    cx.notify();
+                } else {
+                    self.open_chip(None, cx);
+                }
                 return true;
             }
-            _ => return false,
+            KeyCode::Backspace if plain && which == Chip::Model => {
+                if self.chip_query.pop().is_some() {
+                    self.chip_at = 0;
+                    cx.notify();
+                }
+                return true;
+            }
+            _ => {
+                if which == Chip::Model
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                    && let Some(text) = ks.key_char.as_deref()
+                    && !text.is_empty()
+                    && !text.chars().any(char::is_control)
+                {
+                    self.chip_query.push_str(text);
+                    self.chip_at = 0;
+                    cx.notify();
+                    return true;
+                }
+                return false;
+            }
         };
         self.chip_at = to;
         cx.notify();
@@ -390,6 +436,7 @@ impl ComposerView {
     /// A row of a picker was clicked: the choice goes to the session, and the picker closes.
     fn choose(&mut self, which: Chip, value: String, cx: &mut Context<Self>) {
         self.chip = None;
+        self.chip_query.clear();
         cx.emit(ComposerEvent::Chose(which, value));
         cx.notify();
     }
@@ -503,7 +550,7 @@ impl ComposerView {
         if window.pending_input_keystrokes().is_some() {
             return false;
         }
-        if self.receded || self.editing.is_some() || self.composer.masked() || !takes_key(&key) {
+        if self.receded || self.editing.is_some() || self.composer.masked() {
             return false;
         }
         if !self.input.focused(window, cx) {
@@ -512,8 +559,11 @@ impl ComposerView {
         if self.input.composing(window, cx) {
             return false;
         }
-        if self.chip_key(&key, cx) {
+        if self.chip_key(&key, ks, cx) {
             return true;
+        }
+        if !takes_key(&key) {
+            return false;
         }
         // Alt+Shift+M opens the permission mode chip picker (Alt+M is model, Shift+Tab is thinking).
         if matches!(key.code, KeyCode::Char('m' | 'M')) && key.mods == (Mods::ALT | Mods::SHIFT) {
@@ -634,21 +684,42 @@ pub struct PickItem {
 
 /// The rows of a chip's picker. The model list is `/switch`'s (roles first, with a hairline after them). `at` is the
 /// row the keys are on.
+#[cfg(test)]
 pub fn chip_items(choices: &Choices, which: Chip, current: &str, at: usize) -> Vec<PickItem> {
+    chip_items_filtered(choices, which, current, "", at)
+}
+
+/// The rows of a chip's picker, narrowed by whitespace-separated case-insensitive terms in `query` for `Chip::Model`.
+pub fn chip_items_filtered(choices: &Choices, which: Chip, current: &str, query: &str, at: usize) -> Vec<PickItem> {
     let list = match which {
         Chip::Model => &choices.models,
         Chip::Thinking => &choices.thinking,
         Chip::Mode => &choices.modes,
     };
-    list.iter()
-        .enumerate()
-        .map(|(i, m)| PickItem {
-            label: m.clone(),
-            on: m == current,
-            selected: i == at,
-            separator: which == Chip::Model && i > 0 && i == choices.roles,
-        })
-        .collect()
+    let terms: Vec<String> =
+        if which == Chip::Model { query.split_whitespace().map(str::to_lowercase).collect() } else { Vec::new() };
+    let mut out = Vec::new();
+    let mut saw_role = false;
+    let mut separated = false;
+    for (i, m) in list.iter().enumerate() {
+        if !terms.is_empty() {
+            let lower = m.to_lowercase();
+            if !terms.iter().all(|term| lower.contains(term.as_str())) {
+                continue;
+            }
+        }
+        let is_role = which == Chip::Model && i < choices.roles;
+        let separator = which == Chip::Model && !is_role && saw_role && !separated;
+        if is_role {
+            saw_role = true;
+        }
+        if separator {
+            separated = true;
+        }
+        let shown_idx = out.len();
+        out.push(PickItem { label: m.clone(), on: m == current, selected: shown_idx == at, separator });
+    }
+    out
 }
 
 /// A turn's time as the session bar shows it: seconds, then minutes and seconds.
@@ -996,20 +1067,22 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
     // Deferred: it paints after everything else in the window, so no later sibling (a tile divider, the next
     // tile's border) draws over it.
     div().relative().flex_none().child(button).when(open, |d| {
+        let query = if which == Chip::Model { view.chip_query.as_str() } else { "" };
+        let items = chip_items_filtered(&view.choices, which, &current, query, view.chip_at);
         d.child(deferred(
             div()
                 .absolute()
                 .bottom_full()
                 .left_0()
                 .pb(px(metrics::GRID))
-                .child(picker(t, &chip_items(&view.choices, which, &current, view.chip_at), which, weak).occlude()),
+                .child(picker(t, &items, query, which, weak).occlude()),
         ))
     })
 }
 
 /// A chip's picker: a popover of rows, the checkmark on the current value and the highlight on the row the keys are
 /// on. A click on a row chooses it, as Enter does. A long list scrolls to keep the highlight in view.
-fn picker(t: &Theme, items: &[PickItem], which: Chip, weak: WeakEntity<ComposerView>) -> Div {
+fn picker(t: &Theme, items: &[PickItem], query: &str, which: Chip, weak: WeakEntity<ComposerView>) -> Div {
     let close = weak.clone();
     let selected =
         items.iter().position(|m| m.selected).map(|i| i + items[..=i].iter().filter(|m| m.separator).count());
@@ -1038,7 +1111,30 @@ fn picker(t: &Theme, items: &[PickItem], which: Chip, weak: WeakEntity<ComposerV
         .on_mouse_down_out(move |_, _, cx| {
             let _ = close.update(cx, |this, cx| this.open_chip(None, cx));
         })
-        .child(scroll_list("chip-picker", selected).max_h(px(metrics::ROW_H * PICKER_ROWS)).children(rows))
+        .when(which == Chip::Model, |d| {
+            let text = if query.is_empty() { "Type to filter…".to_string() } else { query.to_string() };
+            let colour = if query.is_empty() { t.tertiary } else { t.label };
+            d.child(
+                div()
+                    .px(px(metrics::PAD))
+                    .py(px(metrics::GRID))
+                    .border_b_1()
+                    .border_color(t.separator)
+                    .child(small(t).text_color(colour).child(text)),
+            )
+        })
+        .child(if items.is_empty() && !query.is_empty() {
+            div()
+                .px(px(metrics::PAD))
+                .py(px(metrics::PAD))
+                .child(small(t).text_color(t.tertiary).child("No matching models"))
+                .into_any_element()
+        } else {
+            scroll_list("chip-picker", selected)
+                .max_h(px(metrics::ROW_H * PICKER_ROWS))
+                .children(rows)
+                .into_any_element()
+        })
 }
 
 /// The `/` menu: a popover over the whole composer block, so it sits above the queue rows. Commands are `/name`;
@@ -1154,6 +1250,31 @@ mod tests {
         );
         assert!(chip_items(&c, Chip::Thinking, "high", 0)[1].on);
         assert!(!chip_items(&c, Chip::Mode, "ask", 0)[0].separator);
+    }
+
+    #[test]
+    fn the_model_chip_picker_filters_case_insensitively_by_terms() {
+        let c = Choices {
+            models: vec![
+                "@smol".into(),
+                "@fast".into(),
+                "antigravity/gemini-4-neon".into(),
+                "anthropic/claude-opus-5-5".into(),
+            ],
+            roles: 2,
+            thinking: vec!["low".into(), "high".into()],
+            modes: vec!["ask".into()],
+        };
+        let items = chip_items_filtered(&c, Chip::Model, "antigravity/gemini-4-neon", "ANTI neon", 0);
+        assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["antigravity/gemini-4-neon"]);
+        assert!(items[0].on && items[0].selected && !items[0].separator);
+
+        let mixed = chip_items_filtered(&c, Chip::Model, "", "a", 1);
+        assert_eq!(
+            mixed.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["@fast", "antigravity/gemini-4-neon", "anthropic/claude-opus-5-5"]
+        );
+        assert_eq!(mixed.iter().map(|i| i.separator).collect::<Vec<_>>(), [false, true, false]);
     }
 
     #[test]
