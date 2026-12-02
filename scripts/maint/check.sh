@@ -62,9 +62,13 @@ cmd_contract() {
 }
 # The smoke stage drives a live model and flakes: it gets one retry, and a pass on the retry is recorded as such.
 cmd_smoke() {
-  scripts/smoke.sh "$CARGO_TARGET_DIR/release/mu" && return 0
+  if scripts/smoke.sh "$CARGO_TARGET_DIR/release/mu" \
+    && scripts/smoke-runtimes.sh "$CARGO_TARGET_DIR/release/mu"; then
+    return 0
+  fi
   touch "$out/smoke.retried"
-  scripts/smoke.sh "$CARGO_TARGET_DIR/release/mu"
+  scripts/smoke.sh "$CARGO_TARGET_DIR/release/mu" \
+    && scripts/smoke-runtimes.sh "$CARGO_TARGET_DIR/release/mu"
 }
 
 rm -f "$out"/*.retried
