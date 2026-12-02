@@ -160,19 +160,24 @@ fn map_thought_level(thinking: Thinking, config_options: &[ConfigOption]) -> Opt
 
 /// Extract the `mu` tool name if a `session/request_permission` targets our loopback MCP server.
 fn extract_mu_mcp_tool_name(req: &PermissionRequest) -> Option<&str> {
-    let title = req.title.trim();
-    // ACP versions format our loopback MCP server's tool titles as `mcp_mu_<tool>`,
-    // `mu/<tool>`, `mu:<tool>`, `mcp(mu/<tool>)`, or `mcp "mu/<tool>"`.
-    let rest = title
-        .strip_prefix(MCP_TOOL_PREFIX)
-        .or_else(|| title.strip_prefix("mu/"))
-        .or_else(|| title.strip_prefix("mu:"))
-        .or_else(|| title.strip_prefix("mcp(mu/"))
-        .or_else(|| title.strip_prefix("mcp(mu:"))
-        .or_else(|| title.strip_prefix("mcp \"mu/"))
-        .or_else(|| title.strip_prefix("mcp \"mu:"))?;
-    let name = rest.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | ',')).next()?;
-    (!name.is_empty()).then_some(name)
+    fn parse(raw: &str) -> Option<&str> {
+        let s = raw.trim();
+        let rest = s
+            .strip_prefix(MCP_TOOL_PREFIX)
+            .or_else(|| s.strip_prefix("Run ").and_then(|r| r.strip_prefix(MCP_TOOL_PREFIX)))
+            .or_else(|| s.strip_prefix("mu/"))
+            .or_else(|| s.strip_prefix("mu:"))
+            .or_else(|| s.strip_prefix("mcp(mu/"))
+            .or_else(|| s.strip_prefix("mcp(mu:"))
+            .or_else(|| s.strip_prefix("mcp \"mu/"))
+            .or_else(|| s.strip_prefix("mcp \"mu:"))?;
+        let name = rest.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | ',')).next()?;
+        (!name.is_empty()).then_some(name)
+    }
+    if let Some(name) = req.name.as_deref() {
+        return parse(name);
+    }
+    parse(&req.title)
 }
 
 impl Agent {
@@ -788,10 +793,11 @@ mod tests {
 
     #[test]
     fn extracts_mu_mcp_tool_names_only() {
-        let mk = |title: &str| PermissionRequest {
+        let mk = |name: Option<&str>, title: &str| PermissionRequest {
             rpc_id: json!(1),
             session_id: "s".into(),
             tool_call_id: "tc".into(),
+            name: name.map(String::from),
             title: title.into(),
             kind: Some("other".into()),
             raw_input: None,
@@ -800,17 +806,20 @@ mod tests {
                 PermissionOption { option_id: "r".into(), name: "Reject".into(), kind: "reject_once".into() },
             ],
         };
-        assert_eq!(extract_mu_mcp_tool_name(&mk("mcp_mu_read")), Some("read"));
-        assert_eq!(extract_mu_mcp_tool_name(&mk("mcp_mu_bash")), Some("bash"));
-        assert_eq!(extract_mu_mcp_tool_name(&mk("mu/bash")), Some("bash"));
-        assert_eq!(extract_mu_mcp_tool_name(&mk("mu/grep")), Some("grep"));
-        assert_eq!(extract_mu_mcp_tool_name(&mk("mu:read")), Some("read"));
-        assert_eq!(extract_mu_mcp_tool_name(&mk("mcp(mu/bash)")), Some("bash"));
-        assert_eq!(extract_mu_mcp_tool_name(&mk("mcp \"mu/grep\"")), Some("grep"));
-        assert_eq!(extract_mu_mcp_tool_name(&mk("run_command")), None);
-        assert_eq!(extract_mu_mcp_tool_name(&mk("run_command: cat mu/bash")), None);
-        assert_eq!(extract_mu_mcp_tool_name(&mk("other/bash")), None);
-        assert_eq!(extract_mu_mcp_tool_name(&mk("write_file")), None);
+        assert_eq!(extract_mu_mcp_tool_name(&mk(Some("mcp_mu_read"), "Run mcp_mu_read")), Some("read"));
+        assert_eq!(extract_mu_mcp_tool_name(&mk(Some("run_command"), "Run mcp_mu_read")), None);
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "Run mcp_mu_read")), Some("read"));
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "mcp_mu_read")), Some("read"));
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "mcp_mu_bash")), Some("bash"));
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "mu/bash")), Some("bash"));
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "mu/grep")), Some("grep"));
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "mu:read")), Some("read"));
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "mcp(mu/bash)")), Some("bash"));
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "mcp \"mu/grep\"")), Some("grep"));
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "run_command")), None);
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "run_command: cat mu/bash")), None);
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "other/bash")), None);
+        assert_eq!(extract_mu_mcp_tool_name(&mk(None, "write_file")), None);
     }
 
     #[test]

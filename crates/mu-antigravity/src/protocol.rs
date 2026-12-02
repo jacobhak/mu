@@ -435,6 +435,7 @@ pub struct PermissionRequest {
     pub rpc_id: Value,
     pub session_id: String,
     pub tool_call_id: String,
+    pub name: Option<String>,
     pub title: String,
     pub kind: Option<String>,
     pub raw_input: Option<Value>,
@@ -458,6 +459,7 @@ pub fn parse_permission_request(rpc_id: Value, params: &Value) -> PermissionRequ
     let session_id = params.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
     let tc = params.get("toolCall").unwrap_or(&Value::Null);
     let tool_call_id = tc.get("toolCallId").and_then(Value::as_str).unwrap_or_default().to_string();
+    let name = tc.get("name").and_then(Value::as_str).map(String::from);
     let title = tc.get("title").and_then(Value::as_str).unwrap_or_default().to_string();
     let kind = tc.get("kind").and_then(Value::as_str).map(String::from);
     let raw_input = tc.get("rawInput").cloned();
@@ -476,7 +478,7 @@ pub fn parse_permission_request(rpc_id: Value, params: &Value) -> PermissionRequ
         })
         .unwrap_or_default();
 
-    PermissionRequest { rpc_id, session_id, tool_call_id, title, kind, raw_input, options }
+    PermissionRequest { rpc_id, session_id, tool_call_id, name, title, kind, raw_input, options }
 }
 
 /// Reply payload for `session/request_permission`.
