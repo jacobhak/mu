@@ -18,7 +18,8 @@ pub fn schema() -> Value {
         "title":{"type":"string"},
         "series":{"type":"array","maxItems":MAX_SERIES,"items":{"type":"object","properties":{
             "name":{"type":"string"},
-            "points":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,
+            "points":{"type":"array","items":{"type":"array","items":{"anyOf":[{"type":"number"},{"type":"string"}]},
+                "minItems":2,"maxItems":2,
                 "description":"[x, y]; for kind time x is unix seconds or an ISO 8601 date or timestamp string"}}},
             "required":["points"]}},
         "bars":{"type":"array","maxItems":MAX_BARS,"items":{"type":"object","properties":{
@@ -43,5 +44,24 @@ mod tests {
     fn the_summary_is_what_the_model_sees() {
         let o = run(serde_json::from_value(json!({"kind":"spark","values":[1,2,3]})).unwrap());
         assert!(!o.is_error && o.text.contains("3 values, 1..3"), "{}", o.text);
+    }
+
+    #[test]
+    fn every_array_in_schema_declares_items() {
+        fn check(v: &Value, path: &str) {
+            if let Some(obj) = v.as_object() {
+                if obj.get("type").and_then(Value::as_str) == Some("array") {
+                    assert!(obj.contains_key("items"), "array schema at {path} is missing `items`");
+                }
+                for (k, child) in obj {
+                    check(child, &format!("{path}.{k}"));
+                }
+            } else if let Some(arr) = v.as_array() {
+                for (i, child) in arr.iter().enumerate() {
+                    check(child, &format!("{path}[{i}]"));
+                }
+            }
+        }
+        check(&schema(), "$");
     }
 }

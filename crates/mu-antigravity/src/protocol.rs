@@ -192,23 +192,41 @@ pub fn parse_config_options(v: &Value) -> Vec<ConfigOption> {
 /// Parse a `session/new` or `session/resume` RPC `result` object.
 pub fn parse_session_new_result(v: &Value) -> SessionNewResult {
     let session_id = v.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
-    let current_model_id = v.pointer("/models/currentModelId").and_then(Value::as_str).map(String::from);
-    let available_models = v
-        .pointer("/models/availableModels")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| {
-                    let id = m.get("modelId").and_then(Value::as_str)?.to_string();
-                    let name = m.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
-                    let description = m.get("description").and_then(Value::as_str).map(String::from);
-                    Some(ModelInfo { id, name, description })
-                })
+    let config_options = v.get("configOptions").map(parse_config_options).unwrap_or_default();
+
+    // Prefer `configOptions[id == "model"]` over the legacy `/models/availableModels` list:
+    // Antigravity flattens effort variants (`gemini-4-neon-high`, `gemini-4-neon-low`, ...) into
+    // `availableModels`, whereas `configOptions` separates base model IDs from `thought_level`.
+    let model_opt = config_options.iter().find(|c| c.id == "model" || c.category.as_deref() == Some("model"));
+    let current_model_id = model_opt
+        .map(|c| c.current_value.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| v.pointer("/models/currentModelId").and_then(Value::as_str).map(String::from));
+    let available_models = model_opt
+        .filter(|c| !c.options.is_empty())
+        .map(|c| {
+            c.options
+                .iter()
+                .map(|o| ModelInfo { id: o.value.clone(), name: o.name.clone(), description: o.description.clone() })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            v.pointer("/models/availableModels")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| {
+                            let id = m.get("modelId").and_then(Value::as_str)?.to_string();
+                            let name = m.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
+                            let description = m.get("description").and_then(Value::as_str).map(String::from);
+                            Some(ModelInfo { id, name, description })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
 
-    let config_options = v.get("configOptions").map(parse_config_options).unwrap_or_default();
     let tier = v.pointer("/_meta/antigravity/tier").and_then(|t| {
         let name = t.get("name").and_then(Value::as_str)?.to_string();
         let id = t.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -554,6 +572,44 @@ mod tests {
         assert_eq!(res.available_models.len(), 1);
         assert_eq!(res.config_options.len(), 1);
         assert_eq!(res.tier.as_ref().map(|t| t.name.as_str()), Some("Google AI Pro"));
+    }
+
+    #[test]
+    fn prefers_config_option_models_over_flattened_available_models() {
+        let v = json!({
+            "sessionId": "sess-2",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "name": "Thought Level",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [{ "value": "low", "name": "Low" }, { "value": "high", "name": "High" }]
+                }
+            ]
+        });
+        let res = parse_session_new_result(&v);
+        assert_eq!(res.current_model_id.as_deref(), Some("gemini-4-neon"));
+        let ids: Vec<&str> = res.available_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gemini-4-neon", "claude-opus-5-5"]);
+        assert_eq!(res.available_models[0].name, "Gemini 4 Neon");
     }
 
     #[test]
