@@ -203,10 +203,11 @@ impl Render for SessionView {
         let close: quicklook::Close = Rc::new(move |_, cx: &mut App| {
             let _ = weak.update(cx, |s, cx| {
                 s.pointer.quick = None;
+                s.pointer.quick_draft = None;
                 cx.notify();
             });
         });
-        let quick = self.quick_image().map(|(n, img)| quicklook::view(&c, &img, n, &close));
+        let quick = self.quick_image(cx).map(|(n, img)| quicklook::view(&c, &img, n, &close));
         let context_menu = self.pointer.menu.as_ref().map(|m| context::view(c.t, &self.menu_items(), m.at, &pick));
         div()
             .track_focus(&self.focus)

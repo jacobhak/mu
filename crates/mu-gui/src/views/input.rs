@@ -141,6 +141,13 @@ pub struct TextField<'a, 'b> {
     pub unhandled: bool,
 }
 
+impl TextField<'_, '_> {
+    /// The caret is at the very start of the text with nothing selected.
+    pub fn at_start(&self) -> bool {
+        self.state.selected_range().is_empty() && self.state.cursor() == 0
+    }
+}
+
 impl Field for TextField<'_, '_> {
     fn text(&self) -> String {
         self.state.value().to_string()

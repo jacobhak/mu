@@ -301,7 +301,7 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
   - ↑/↓ walk the prompt history from the first or last line, and Ctrl+G edits the prompt in `$EDITOR`;
   - Shift+Enter, Alt+Enter, Ctrl+Enter and Ctrl+J insert a newline;
   - the editor keys are emacs-style.
-- **Attaching an image:** Ctrl+V pastes one from the clipboard, a pasted image path attaches it, and `/image <path>` does the same.
+- **Attaching an image:** Ctrl+V pastes one from the clipboard, a pasted image path attaches it, and `/image <path>` does the same. Each one is an `[Image #n]` marker in the text.
 - **Other keys:**
   - Shift+Tab cycles the thinking level, and Alt+M opens the model roles editor (`/model`), not the session model picker, which is `/switch` (`crates/mu-tui/src/app/keys.rs:316`, `crates/mu-tui/src/app/slash.rs:74-88`);
   - Ctrl+T shows or hides thinking, and Ctrl+O expands tool output;
@@ -315,8 +315,10 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
 │┃  ↳ steer: also check that the macOS job is green                    │
 │┃  ↳ after turn: then open a PR                       shift+↑ edit    │
 │┃──────────────────────────────────────────────────────────────────── │
+│┃  ┌────┐ ┌────┐                                                     │
+│┃  │ ▨  │ │ ▨ ×│                                                     │
+│┃  └────┘ └────┘                                                     │
 │┃  run the attach tests again▌ on both platforms and push            │
-│┃  [image 1 · screenshot.png 212 KB]                                  │
 │┃                                                                     │
 │┃  opus-5 · high · ask · gui-design    ctx 41%   $3.10   ⠋ 1m 12s  ■ │
 ```
@@ -332,7 +334,7 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
 ```
 
 - **Ghost text is dimmed after the cursor** (`on both platforms and push` above).
-- **An attached image shows as a chip** with its name and size.
+- **An attached image is a thumbnail tile above the text** (the text holds no `[Image #n]` marker, as the TUI's does). The tile shows a × on hover that takes the picture off the message, and a click opens the picture in the Quick Look panel. Backspace at the very start of the field takes the last one off. Sending delivers the pictures in the order they were attached.
 - **The `/` menu opens above the composer,** with the TUI's entries and keys.
 - **The session bar under the composer** shows the TUI status line's segments: model, thinking level, permission mode, branch, context share, cost, and the turn's spinner and timer.
   - No segment opens a picker in the TUI: the model is changed with `/switch`, thinking is cycled with Shift+Tab, and the permission mode is set with `/permissions <mode>` (`crates/mu-tui/src/chat/composer.rs:579-580`, `crates/mu-tui/src/app/slash.rs:160-176`). In the app, the model, thinking and mode chips open pickers (section 7a). The TUI does not get them: this is only a different way to show the text-based choices it already has, `/switch`, `/thinking` and `/permissions`. A chip's picker is anchored to the chip, as a macOS pop-up button (the owner's decision).

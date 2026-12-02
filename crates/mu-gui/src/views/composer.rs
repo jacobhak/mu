@@ -7,14 +7,15 @@
 pub mod input;
 
 use self::input::{Input, TextField};
+use super::transcript::picture_file;
 use super::{Icon, ViewCtx, icon, popover, prose, row, row_fg, scroll_list, separator, shortcut, small, tabular, ui};
 use crate::history::Store;
 use crate::keys;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, Hsla, Keystroke, Subscription, WeakEntity, Window,
-    deferred, div, px,
+    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, Hsla, Keystroke, ObjectFit, SharedString, Subscription,
+    WeakEntity, Window, deferred, div, px,
 };
 use gpui_component::input::InputEvent;
 #[cfg(test)]
@@ -22,6 +23,7 @@ use mu_base::events::Command;
 use mu_base::events::QueueState;
 use mu_base::message::{Image, UserInput};
 use mu_front::agent_view::AgentView;
+use mu_front::block::ImageRef;
 #[cfg(test)]
 use mu_front::composer::route::Delivery;
 use mu_front::composer::route::{self, Route, RouteCx};
@@ -88,6 +90,8 @@ pub enum ComposerEvent {
     Submitted(Route),
     /// Esc aborts the turn.
     Abort,
+    /// An attached picture's tile was clicked: the session shows it (by index into `ComposerView::images`).
+    Preview(usize),
     /// Shift+Tab cycles the thinking level.
     CycleThinking,
     /// Shift+Up takes back the last queued message.
@@ -158,6 +162,8 @@ impl ComposerView {
     pub fn new(km: Rc<Keymap>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = Input::new(window, cx);
         input::sync_theme(t, cx);
+        let mut composer = Composer::with_history(Vec::new(), None);
+        composer.hold_images();
         let change = cx.subscribe_in(input.state(), window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.on_engine_change(window, cx);
@@ -174,7 +180,7 @@ impl ComposerView {
         let placeholder = placeholder(None, None, false, false);
         input.set_placeholder(&placeholder, window, cx);
         Self {
-            composer: Composer::with_history(Vec::new(), None),
+            composer,
             store: Store::of(cx),
             seen: u64::MAX,
             input,
@@ -425,9 +431,21 @@ impl ComposerView {
         self.placeholder = text;
     }
 
-    /// Attaches an image: its marker goes into the text at the cursor, and the image goes with the next submit.
+    /// Attaches an image: the text is left alone, and the image goes with the next submit.
     pub fn attach_image(&mut self, img: Image, window: &mut Window, cx: &mut Context<Self>) {
         self.edit(window, cx, |c, _, f| c.attach_image(img, f));
+    }
+
+    /// The attached images, in the order they are sent.
+    pub fn images(&self) -> &[Image] {
+        self.composer.held_images()
+    }
+
+    /// Takes the attached image at `index` off the next submit.
+    pub fn remove_image(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.composer.remove_held_image(index) {
+            cx.notify();
+        }
     }
 
     /// The field's text, as the engine holds it.
@@ -513,6 +531,15 @@ impl ComposerView {
             return false;
         }
         if self.chip_key(&key, cx) {
+            return true;
+        }
+        // Backspace at the very start of the field takes the last attached picture back, as chat apps do.
+        if key == Key::plain(KeyCode::Backspace)
+            && !self.composer.held_images().is_empty()
+            && self.input.with_field(window, cx, |f| f.at_start())
+        {
+            let last = self.composer.held_images().len() - 1;
+            self.remove_image(last, cx);
             return true;
         }
         // Alt+Shift+M opens the permission mode chip picker (Alt+M is model, Shift+Tab is thinking).
@@ -841,6 +868,7 @@ fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
         None if view.grown => div().id("composer-field").flex_1().min_h_0().child(field(view, t)).into_any_element(),
         None => field(view, t).into_any_element(),
     };
+    let images = view.composer.held_images();
     div()
         .flex()
         .flex_col()
@@ -852,8 +880,75 @@ fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
         .p(px(metrics::PAD))
         .gap(px(metrics::STACK))
         .when(view.grown, |d| d.flex_1().min_h_0())
+        .children((!images.is_empty()).then(|| attachments(t, view)))
         .child(content)
         .child(session_bar(c, view, agent))
+}
+
+/// The attached pictures as a row of tiles above the field. A click opens one (`ComposerEvent::Preview`); the ×
+/// on its corner, shown while the pointer is over it, takes it off the next submit.
+fn attachments(t: &Theme, view: &ComposerView) -> Div {
+    let tile = |n: usize, img: &Image| {
+        let group: SharedString = format!("attachment-{n}").into();
+        let r = ImageRef::of(img);
+        let frame = div()
+            .flex_none()
+            .size(px(metrics::THUMB))
+            .rounded(px(metrics::RADIUS))
+            .overflow_hidden()
+            .bg(t.fill)
+            .flex()
+            .items_center()
+            .justify_center();
+        let frame = match picture_file(&r) {
+            Some(file) => frame.child(gpui::img(file).size_full().object_fit(ObjectFit::Cover)),
+            None => frame.child(icon(Icon::Image, ty::TITLE2, t.tertiary)),
+        };
+        let open = view.weak.clone();
+        let drop = view.weak.clone();
+        let close = div()
+            .id(("attachment-remove", n))
+            .absolute()
+            .top(px(3.0))
+            .right(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(metrics::CONTROL_H_SM))
+            .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.border)
+            .cursor_pointer()
+            .invisible()
+            .group_hover(group.clone(), |d| d.visible())
+            .debug_selector(move || format!("attachment-remove-{n}"))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = drop.update(cx, |this, cx| {
+                    this.remove_image(n, cx);
+                    this.input.focus(window, cx);
+                });
+            })
+            .child(icon(Icon::X, ty::SUBHEADLINE, t.label));
+        div()
+            .id(("attachment", n))
+            .group(group)
+            .relative()
+            .flex_none()
+            .cursor_pointer()
+            .debug_selector(move || format!("attachment-{n}"))
+            .on_click(move |_, _, cx| {
+                let _ = open.update(cx, |_, cx| cx.emit(ComposerEvent::Preview(n)));
+            })
+            .child(frame)
+            .child(close)
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(metrics::GRID))
+        .children(view.composer.held_images().iter().enumerate().map(|(n, img)| tile(n, img)))
 }
 
 /// The typed text, drawn by the engine. A paste token is an inline token with its marker as the label. A secret is

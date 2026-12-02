@@ -934,6 +934,11 @@ impl SessionView {
             }
             ComposerEvent::Key(action) => self.composer_key(action, window, cx),
             ComposerEvent::Error(e) => self.error(e),
+            ComposerEvent::Preview(n) => {
+                self.pointer.quick = None;
+                self.pointer.quick_draft = Some(*n);
+                cx.notify();
+            }
             ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
         }
         self.settle(window, cx);
@@ -1135,6 +1140,12 @@ impl SessionView {
     #[cfg(test)]
     pub(crate) fn composer_text(&self, cx: &App) -> String {
         self.composer.read(cx).text(cx)
+    }
+
+    /// How many pictures the composer has attached.
+    #[cfg(test)]
+    pub(crate) fn composer_images(&self, cx: &App) -> usize {
+        self.composer.read(cx).images().len()
     }
 
     /// The docked question's note or free-text row takes the keystrokes.

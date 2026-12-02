@@ -22,7 +22,8 @@ struct Spec {
     text: &'static str,
     /// A paste, as the engine's paste handler gives it to the composer.
     paste: Option<&'static str>,
-    image: bool,
+    /// How many pictures are attached.
+    images: usize,
     receded: bool,
     observed_by: Option<&'static str>,
     attaching: Option<&'static str>,
@@ -48,6 +49,14 @@ pub fn scenes() -> Vec<Scene> {
             height: 220.0,
             light: false,
             build: paste,
+        },
+        Scene {
+            area: "Composer",
+            name: "attached pictures",
+            width: 480.0,
+            height: 220.0,
+            light: true,
+            build: pictures,
         },
         Scene { area: "Composer", name: "queue", width: 480.0, height: 200.0, light: true, build: queue },
         Scene {
@@ -94,7 +103,11 @@ fn slash_menu(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
 
 fn paste(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
     let pasted = "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = a + b;\n    println!(\"{c}\");\n    for i in 0..c {\n        println!(\"{i}\");\n    }\n    assert_eq!(c, 3);\n    drop(a);\n    drop(b);\n    done();\n}";
-    show(t, w, cx, Spec { text: "review this and ", paste: Some(pasted), image: true, ..Spec::default() })
+    show(t, w, cx, Spec { text: "review this and ", paste: Some(pasted), images: 1, ..Spec::default() })
+}
+
+fn pictures(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { text: "why does the second one render blurry?", images: 2, ..Spec::default() })
 }
 
 fn queue(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
@@ -153,8 +166,8 @@ fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement 
         if let Some(pasted) = spec.paste {
             v.paste(pasted, window, cx);
         }
-        if spec.image {
-            v.attach_image(image(), window, cx);
+        for n in 0..spec.images {
+            v.attach_image(image(n), window, cx);
         }
         if spec.grown {
             v.toggle_grow(cx);
@@ -218,6 +231,15 @@ fn commands(spec: &Spec) -> Vec<Entry> {
         .collect()
 }
 
-fn image() -> Image {
-    Image { data: "QUJD".into(), mime_type: "image/png".into(), ..Default::default() }
+/// A picture (a diagonal gradient, a different one for each `n`) in the blob store, as a paste leaves it.
+fn image(n: usize) -> Image {
+    let hue = [(40u32, 120u32, 220u32), (230, 120, 60), (60, 180, 110)][n % 3];
+    let pic = image::RgbaImage::from_fn(160, 120, |x, y| {
+        let k = (x + y) * 255 / 280;
+        let mix = |c: u32| (c * (255 - k) / 255 + 235 * k / 255) as u8;
+        image::Rgba([mix(hue.0), mix(hue.1), mix(hue.2), 255])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    pic.write_to(&mut png, image::ImageFormat::Png).expect("encode a picture");
+    mu_base::image::from_bytes(png.into_inner()).expect("a picture")
 }
