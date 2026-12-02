@@ -4,7 +4,8 @@ use super::*;
 use crate::views::setup::{Control, Panel};
 use mu_base::roles::{self, RoleView};
 use mu_front::host::models::{
-    EDIT_CUSTOM_ROLE, EDIT_ROLE, MODEL_ROWS, NEW_SET, ROLE_TABLE, RoleTable, SET_TABLE, SWITCH_SET,
+    EDIT_CUSTOM_ROLE, EDIT_ROLE, MODEL_ROWS, NEW_SET, REFRESH_SOURCE, REFRESH_SOURCES, ROLE_TABLE, RoleTable,
+    SET_TABLE, SWITCH_SET,
 };
 use serde_json::json;
 use std::path::Path;
@@ -115,7 +116,8 @@ fn choosing_a_model_keeps_the_thinking_suffix_and_save_writes_it() {
     s.choose(Some(0));
     let acts = s.choose(Some(0));
     assert_eq!(only_call(&acts).1, MODEL_ROWS);
-    assert!(answer(&mut s, &acts, model_rows()).is_empty());
+    let refresh = answer(&mut s, &acts, model_rows());
+    assert_eq!(only_call(&refresh).1, REFRESH_SOURCES);
     let rows = list(&s);
     assert_eq!(rows[0], ("anthropic/opus".to_string(), "key".to_string()));
     assert_eq!(rows[1], ("gw/x".to_string(), "128k ctx".to_string()));
@@ -135,6 +137,48 @@ fn choosing_a_model_keeps_the_thinking_suffix_and_save_writes_it() {
     let acts = answer(&mut s, &acts, table(vec![view("default", Some("gw/x:high"), false)]));
     assert!(say(&acts, "saved @default in set main") && acts.iter().any(|a| matches!(a, Act::RefreshCommands)));
     assert!(matches!(s.panel(), Some(Panel::List(_))), "back on the roles");
+}
+
+#[test]
+fn model_picker_refreshes_sources_and_adds_discovered_runtime_models() {
+    let mut s = driver();
+    open(&mut s, vec![view("default", Some("anthropic/opus"), false)]);
+    s.choose(Some(0));
+    let acts = s.choose(Some(0));
+    let refresh = answer(&mut s, &acts, model_rows());
+    assert_eq!(only_call(&refresh).1, REFRESH_SOURCES);
+
+    let sources = answer(&mut s, &refresh, json!(["antigravity"]));
+    assert_eq!(only_call(&sources).1, REFRESH_SOURCE);
+    assert_eq!(only_call(&sources).2, json!("antigravity"));
+
+    let reload = answer(&mut s, &sources, Value::Null);
+    assert_eq!(only_call(&reload).1, MODEL_ROWS);
+
+    let updated = serde_json::to_value(mu_front::host::models::ModelRows {
+        roles: Vec::new(),
+        rows: vec![
+            mu_front::host::models::ModelRow {
+                id: "anthropic/opus".into(),
+                kind: mu_front::host::models::ModelKind::Direct {
+                    provider: "anthropic".into(),
+                    key: Some(mu_base::custom::KeyState::Saved),
+                },
+            },
+            mu_front::host::models::ModelRow {
+                id: "antigravity/gemini-4".into(),
+                kind: mu_front::host::models::ModelKind::Runtime {
+                    runtime: "Antigravity".into(),
+                    detail: "Gemini 4".into(),
+                },
+            },
+        ],
+        error: None,
+    })
+    .unwrap();
+    assert!(answer(&mut s, &reload, updated).is_empty());
+    let rows = list(&s);
+    assert!(rows.iter().any(|(id, detail)| id == "antigravity/gemini-4" && detail == "Antigravity · Gemini 4"));
 }
 
 #[test]

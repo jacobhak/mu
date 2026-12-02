@@ -45,7 +45,7 @@ use mu_front::composer::route::{Delivery, Route};
 use mu_front::dialogs::Dialogs;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
-use mu_front::host::models::{MODEL_ROWS, ModelRows};
+use mu_front::host::models::{MODEL_ROWS, ModelRows, REFRESH_SOURCE, REFRESH_SOURCES};
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::sessions::SESSION_COST;
 use mu_front::host::{HostInfo, Pushed};
@@ -332,6 +332,7 @@ impl SessionView {
         self.host = host;
         self.draft = Some(Draft { settings });
         self.refresh_commands(window, cx);
+        self.refresh_model_sources(window, cx);
         self.settle(window, cx);
     }
 

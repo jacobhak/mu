@@ -33,6 +33,10 @@ mod models_panel;
 /// The step of the driver's own calls (`Tag::unowned(OWN)`), told apart from the flows' by their `note`, which holds
 /// the sequence number the call was made under.
 const OWN: u32 = 900;
+/// Background model-source refreshes while `/model`'s model picker is open; `note` holds `models_refresh`.
+const REFRESH_SOURCES_STEP: u32 = 901;
+const REFRESH_SOURCE_STEP: u32 = 902;
+const REFRESH_ROWS_STEP: u32 = 903;
 
 /// What a command starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +294,8 @@ pub struct Setup {
     asking: Option<Ask>,
     /// The label of the row to choose in the first picker (`start_at`).
     aim: Option<String>,
+    /// Generation counter for background `/model` source refreshes; stale replies are dropped.
+    models_refresh: u64,
 }
 
 impl Setup {
@@ -314,6 +320,7 @@ impl Setup {
             mode: None,
             asking: None,
             aim: None,
+            models_refresh: 0,
         }
     }
 
@@ -367,6 +374,8 @@ impl Setup {
     pub fn reply(&mut self, tag: Tag, r: Result<Value, String>) -> Vec<Act> {
         let mut acts = if tag.flow == 0 && tag.step == OWN {
             self.own_reply(&tag.note, r)
+        } else if tag.flow == 0 && matches!(tag.step, REFRESH_SOURCES_STEP | REFRESH_SOURCE_STEP | REFRESH_ROWS_STEP) {
+            self.models_refresh_reply(tag.step, &tag.note, r)
         } else {
             let fx = self.slot.reply(tag, r);
             self.apply(fx)
@@ -1037,7 +1046,7 @@ impl Setup {
                     _ => decode::<mu_antigravity::Readiness>(r).and_then(|r| r.report()),
                 };
                 match report {
-                    Ok(text) => vec![Act::Say(text)],
+                    Ok(text) => vec![Act::Say(text), Act::RefreshCommands],
                     Err(e) => self.fail(e),
                 }
             }

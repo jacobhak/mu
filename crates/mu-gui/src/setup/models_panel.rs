@@ -1,16 +1,20 @@
 //! `/model` (the roles editor) and `/modelset`, as the TUI does them: its host calls, its drafts and its lines. A role is
 //! edited as a draft (its model, thinking level and, for a custom role, fallbacks, description and delegation) that is
 //! written only by Save.
-use super::{Act, Ask, Input, Pending, Pick, Setup, Typed, login, mcp};
+use super::{
+    Act, Ask, Input, Pending, Pick, REFRESH_ROWS_STEP, REFRESH_SOURCE_STEP, REFRESH_SOURCES_STEP, Setup, Typed, login,
+    mcp,
+};
 use crate::views::setup::{Control, FormRow, Group, Panel, Status, Tone, models};
 use mu_base::chatgpt::{LABEL, PROVIDER_ID};
 use mu_base::model_config::{RoleMeta, valid_set_name};
 use mu_base::models::{Thinking, split_level};
 use mu_base::roles::{self, RoleView};
+use mu_front::flow::Tag;
 use mu_front::host::decode;
 use mu_front::host::models::{
-    EDIT_CUSTOM_ROLE, EDIT_ROLE, EditCustomRole, EditRole, MODEL_ROWS, ModelKind, ModelRows, NEW_SET, ROLE_TABLE,
-    RoleTable, SET_TABLE, SWITCH_SET, SetTable, Switched,
+    EDIT_CUSTOM_ROLE, EDIT_ROLE, EditCustomRole, EditRole, MODEL_ROWS, ModelKind, ModelRows, NEW_SET, REFRESH_SOURCE,
+    REFRESH_SOURCES, ROLE_TABLE, RoleTable, SET_TABLE, SWITCH_SET, SetTable, Switched,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -126,7 +130,13 @@ impl Setup {
                 Err(e) => self.fail(format!("cannot read the model roles: {e}")),
             },
             Call::Rows => match decode::<ModelRows>(r) {
-                Ok(rows) => self.show_models(rows),
+                Ok(rows) => {
+                    if self.show_models(rows) {
+                        self.start_models_refresh()
+                    } else {
+                        Vec::new()
+                    }
+                }
                 Err(e) => self.fail(format!("cannot list models: {e}")),
             },
             Call::Saved { role, set, cleared } => match decode::<()>(r) {
@@ -324,8 +334,42 @@ impl Setup {
         );
     }
 
-    fn show_models(&mut self, rows: ModelRows) -> Vec<Act> {
-        let Some((r, e)) = self.roles.as_ref().and_then(|r| r.edit.as_ref().map(|e| (r, e))) else { return Vec::new() };
+    fn start_models_refresh(&mut self) -> Vec<Act> {
+        self.models_refresh += 1;
+        let tag = Tag::unowned(REFRESH_SOURCES_STEP).noted(&self.models_refresh.to_string());
+        vec![self.call(tag, REFRESH_SOURCES, Value::Null)]
+    }
+
+    pub(super) fn models_refresh_reply(&mut self, step: u32, note: &str, r: Result<Value, String>) -> Vec<Act> {
+        if note != self.models_refresh.to_string() || !matches!(self.pick, Some(Pick::Models(Screen::Models(_)))) {
+            return Vec::new();
+        }
+        let token = self.models_refresh.to_string();
+        match step {
+            REFRESH_SOURCES_STEP => decode::<Vec<String>>(r)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|source| self.call(Tag::unowned(REFRESH_SOURCE_STEP).noted(&token), REFRESH_SOURCE, json!(source)))
+                .collect(),
+            REFRESH_SOURCE_STEP => {
+                vec![self.call(Tag::unowned(REFRESH_ROWS_STEP).noted(&token), MODEL_ROWS, Value::Null)]
+            }
+            REFRESH_ROWS_STEP => {
+                if let Ok(rows) = decode::<ModelRows>(r) {
+                    self.show_models(rows);
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn show_models(&mut self, rows: ModelRows) -> bool {
+        let Some((r, e)) = self.roles.as_ref().and_then(|r| r.edit.as_ref().map(|e| (r, e))) else { return false };
+        let highlighted = match (&self.pick, &self.screen) {
+            (Some(Pick::Models(Screen::Models(prev))), Some(Panel::List(l))) => prev.get(l.selected).cloned(),
+            _ => None,
+        };
         let current = e.draft.as_deref().map(|v| split_level(v).0).filter(|m| !m.is_empty());
         let (mut ids, mut shown) = (Vec::new(), Vec::new());
         for m in rows.rows {
@@ -353,7 +397,11 @@ impl Setup {
             shown.push(row(c, "Current configured model", true));
             ids.push(c.clone());
         }
-        let at = current.and_then(|c| ids.iter().position(|m| *m == c)).unwrap_or(0);
+        let at = highlighted
+            .as_deref()
+            .and_then(|h| ids.iter().position(|m| m == h))
+            .or_else(|| current.as_deref().and_then(|c| ids.iter().position(|m| m == c)))
+            .unwrap_or(0);
         let note = rows.error.unwrap_or_else(|| {
             if ids.is_empty() {
                 "No models available; use /login to configure a provider".into()
@@ -363,7 +411,7 @@ impl Setup {
         });
         let name = format!("@{}", r.roles[e.at].name);
         self.show(models::model(&name, shown, at, &note, None), Pick::Models(Screen::Models(ids)));
-        Vec::new()
+        true
     }
 
     /// A row of the screen on show chosen. `shown` is the panel it was chosen on, which stays under an alert.

@@ -30,6 +30,7 @@ impl SessionView {
         self.cwd = info.cwd;
         self.conn = Some(ConnState::Attaching { host: self.host_name.clone(), messages: None });
         self.refresh_commands(window, cx);
+        self.refresh_model_sources(window, cx);
         cx.emit(SessionEvent::Connected);
     }
 
@@ -42,7 +43,10 @@ impl SessionView {
             let _ = this.update(cx, |this, cx| {
                 // The model chip lists what `/switch` does; a read that fails leaves it with nothing to open.
                 if let Ok(rows) = rows.and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string())) {
-                    this.composer.update(cx, |c, _| c.set_models(&rows));
+                    this.composer.update(cx, |c, cx| {
+                        c.set_models(&rows);
+                        cx.notify();
+                    });
                 }
             });
         })
@@ -65,6 +69,39 @@ impl SessionView {
                     Err(e) => this.error(&format!("cannot read the completion list: {e}")),
                 }
             });
+        })
+        .detach();
+    }
+
+    /// Refreshes remote and local runtime model sources (gateway, Claude Code, Antigravity, custom endpoints) on the
+    /// host, rebuilding the model chip's list as each source finishes.
+    pub fn refresh_model_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let sources = host.call(REFRESH_SOURCES, serde_json::Value::Null).await;
+            let Ok(sources) = sources.and_then(|v| serde_json::from_value::<Vec<String>>(v).map_err(|e| e.to_string()))
+            else {
+                return;
+            };
+            for source in sources {
+                let host = host.clone();
+                let this = this.clone();
+                cx.spawn(async move |cx| {
+                    let _ = host.call(REFRESH_SOURCE, serde_json::json!(source)).await;
+                    let rows = host.call(MODEL_ROWS, serde_json::Value::Null).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Ok(rows) =
+                            rows.and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string()))
+                        {
+                            this.composer.update(cx, |c, cx| {
+                                c.set_models(&rows);
+                                cx.notify();
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
         })
         .detach();
     }

@@ -143,6 +143,19 @@ fn the_local_runtimes_are_listed_and_their_row_says_how_ready_they_are() {
     let acts = answer(&mut s, &acts, serde_json::to_value(missing).unwrap());
     assert!(acts.iter().any(|a| matches!(a, Act::Fail(t) if t.contains("`claude` not found"))), "{acts:?}");
     assert!(s.panel().is_none(), "then closes");
+
+    open_login_with_gateway(&mut s);
+    let acts = s.choose(Some(at("Antigravity")));
+    assert_eq!(only_call(&acts).1, mu_front::host::models::ANTIGRAVITY_PROBE);
+    let ready = mu_antigravity::Readiness::Ready {
+        path: "/opt/homebrew/bin/agy".into(),
+        version: "1.0.0".into(),
+        tier: None,
+        models: vec![],
+    };
+    let acts = answer(&mut s, &acts, serde_json::to_value(ready).unwrap());
+    assert!(acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains("Antigravity ready"))), "{acts:?}");
+    assert!(acts.iter().any(|a| matches!(a, Act::RefreshCommands)), "refreshes model chip after probe: {acts:?}");
 }
 
 #[test]
