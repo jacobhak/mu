@@ -13,8 +13,8 @@ use crate::keys;
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, Hsla, Keystroke, Subscription, WeakEntity, Window,
-    deferred, div, px,
+    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Hsla, Keystroke, Subscription, WeakEntity,
+    Window, deferred, div, px,
 };
 use gpui_component::input::InputEvent;
 #[cfg(test)]
@@ -142,6 +142,8 @@ pub struct ComposerView {
     chip_at: usize,
     /// The typed filter query while `Chip::Model` is open.
     chip_query: String,
+    /// Focus handle for the open chip picker so macOS text input does not leak into `input`.
+    chip_focus: FocusHandle,
     /// What each chip shows now (model id, thinking level, mode), which its picker opens on.
     current: [String; 3],
     _subs: [Subscription; 2],
@@ -197,6 +199,7 @@ impl ComposerView {
             chip: None,
             chip_at: 0,
             chip_query: String::new(),
+            chip_focus: cx.focus_handle(),
             current: Default::default(),
             _subs: [change, keys],
         }
@@ -323,7 +326,7 @@ impl ComposerView {
 
     /// A key for the open picker: Up and Down (Ctrl+P and Ctrl+N) move the highlight, wrapping; Home and End go to the
     /// ends; Enter chooses; Esc clears a filter first, then closes. Typing narrows `Chip::Model`.
-    fn chip_key(&mut self, key: &Key, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+    fn chip_key(&mut self, key: &Key, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(which) = self.chip else { return false };
         let items = self.filtered_list(which);
         let n = items.len();
@@ -363,9 +366,9 @@ impl ComposerView {
             KeyCode::End if plain => n.saturating_sub(1),
             KeyCode::Enter if plain => {
                 if let Some(value) = items.get(at).cloned() {
-                    self.choose(which, value, cx);
+                    self.choose(which, value, window, cx);
                 } else if which != Chip::Model || self.chip_query.is_empty() {
-                    self.open_chip(None, cx);
+                    self.close_chip(window, cx);
                 }
                 return true;
             }
@@ -379,7 +382,7 @@ impl ComposerView {
                         .unwrap_or(0);
                     cx.notify();
                 } else {
-                    self.open_chip(None, cx);
+                    self.close_chip(window, cx);
                 }
                 return true;
             }
@@ -412,8 +415,14 @@ impl ComposerView {
         true
     }
 
+    /// Closes the open chip picker and restores focus to the composer field.
+    fn close_chip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_chip(None, cx);
+        self.input.focus(window, cx);
+    }
+
     /// A click on a chip, or its key: its picker opens, or closes when it is the one open. A chip with nothing to
-    /// pick from does nothing. An open picker takes its keys through the field, so the field takes the focus.
+    /// pick from does nothing. An open picker takes its own focus so typed filter text never enters the composer.
     pub fn toggle_chip(&mut self, which: Chip, window: &mut Window, cx: &mut Context<Self>) {
         if self.receded {
             return;
@@ -429,14 +438,17 @@ impl ComposerView {
         let open = self.chip != Some(which);
         self.open_chip(open.then_some(which), cx);
         if open {
+            window.focus(&self.chip_focus, cx);
+        } else {
             self.input.focus(window, cx);
         }
     }
 
     /// A row of a picker was clicked: the choice goes to the session, and the picker closes.
-    fn choose(&mut self, which: Chip, value: String, cx: &mut Context<Self>) {
+    fn choose(&mut self, which: Chip, value: String, window: &mut Window, cx: &mut Context<Self>) {
         self.chip = None;
         self.chip_query.clear();
+        self.input.focus(window, cx);
         cx.emit(ComposerEvent::Chose(which, value));
         cx.notify();
     }
@@ -553,14 +565,17 @@ impl ComposerView {
         if self.receded || self.editing.is_some() || self.composer.masked() {
             return false;
         }
+        if self.chip.is_some()
+            && (self.chip_focus.is_focused(window) || self.input.focused(window, cx))
+            && self.chip_key(&key, ks, window, cx)
+        {
+            return true;
+        }
         if !self.input.focused(window, cx) {
             return false;
         }
         if self.input.composing(window, cx) {
             return false;
-        }
-        if self.chip_key(&key, ks, cx) {
-            return true;
         }
         if !takes_key(&key) {
             return false;
@@ -1075,14 +1090,21 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
                 .bottom_full()
                 .left_0()
                 .pb(px(metrics::GRID))
-                .child(picker(t, &items, query, which, weak).occlude()),
+                .child(picker(t, &items, query, which, &view.chip_focus, weak).occlude()),
         ))
     })
 }
 
 /// A chip's picker: a popover of rows, the checkmark on the current value and the highlight on the row the keys are
 /// on. A click on a row chooses it, as Enter does. A long list scrolls to keep the highlight in view.
-fn picker(t: &Theme, items: &[PickItem], query: &str, which: Chip, weak: WeakEntity<ComposerView>) -> Div {
+fn picker(
+    t: &Theme,
+    items: &[PickItem],
+    query: &str,
+    which: Chip,
+    focus: &FocusHandle,
+    weak: WeakEntity<ComposerView>,
+) -> Div {
     let close = weak.clone();
     let selected =
         items.iter().position(|m| m.selected).map(|i| i + items[..=i].iter().filter(|m| m.separator).count());
@@ -1093,8 +1115,8 @@ fn picker(t: &Theme, items: &[PickItem], query: &str, which: Chip, weak: WeakEnt
         let r = row(t, m.selected, true)
             .id(("chip-choice", i))
             .cursor_pointer()
-            .on_click(move |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| this.choose(which, label.clone(), cx));
+            .on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| this.choose(which, label.clone(), window, cx));
             })
             .debug_selector(move || format!("chip-choice-{i}"))
             .child(
@@ -1107,9 +1129,10 @@ fn picker(t: &Theme, items: &[PickItem], query: &str, which: Chip, weak: WeakEnt
         sep.into_iter().chain(std::iter::once(r.into_any_element()))
     });
     popover(t)
+        .track_focus(focus)
         .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
-        .on_mouse_down_out(move |_, _, cx| {
-            let _ = close.update(cx, |this, cx| this.open_chip(None, cx));
+        .on_mouse_down_out(move |_, window, cx| {
+            let _ = close.update(cx, |this, cx| this.close_chip(window, cx));
         })
         .when(which == Chip::Model, |d| {
             let text = if query.is_empty() { "Type to filter…".to_string() } else { query.to_string() };
