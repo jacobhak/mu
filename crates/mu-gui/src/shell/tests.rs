@@ -500,6 +500,9 @@ fn a_heading_click_folds_its_project_and_the_shape_reaches_the_list(cx: &mut Tes
         let shape = s.listing(cx).shape;
         assert!(shape.folded.contains("/p") && shape.more.contains("/q"));
         assert_eq!(shape.project_rows, 2);
+        assert!(!shape.group, "the list is flat unless [gui] agent_group says projects");
+        s.opts.gui.agent_group = mu_base::config::AgentGroup::Project;
+        assert!(s.listing(cx).shape.group);
         s.agents_action(AgentOutcome::Head(Head::Fold("/p".into())), window, cx);
         assert!(!s.agent_shape.folded.contains("/p"), "a second click unfolds it");
     });
@@ -516,11 +519,17 @@ fn an_agent_number_key_opens_the_nth_row_the_list_draws(cx: &mut TestAppContext)
     shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
     let set = |shell: &Entity<Shell>, vcx: &mut VisualTestContext, folded: &[&str]| {
         shell.update(vcx, |s, cx| {
+            let newest_first = |key, project, started| {
+                let mut r = list_row(key, project, false);
+                r.started = started;
+                r
+            };
             let mut l = Listing::of(vec![
-                list_row("hidden", "/a", false),
-                list_row("agent-a", "/b", false),
-                list_row("agent-b", "/c", false),
+                newest_first("hidden", "/a", 3),
+                newest_first("agent-a", "/b", 2),
+                newest_first("agent-b", "/c", 1),
             ]);
+            l.shape.group = true;
             l.shape.folded = folded.iter().map(|p| p.to_string()).collect();
             let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
             list.update(cx, |v, cx| v.set_listing(l, cx));

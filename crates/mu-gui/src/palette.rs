@@ -409,7 +409,7 @@ fn agent_state(row: &AgentRow) -> AgentState {
 }
 
 fn agent_label(row: &AgentRow) -> String {
-    crate::watch::session_title(row.title.as_deref(), &row.cwd).unwrap_or_else(|| row.id.clone())
+    crate::watch::session_title(row.title.as_deref(), "").unwrap_or_else(|| crate::watch::NEW_SESSION.into())
 }
 
 /// The key a row shows for a bind's sequences. On macOS the first one held with Cmd, on Linux the first one
@@ -891,12 +891,10 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_without_a_title_is_named_by_its_directory_then_its_id() {
+    fn an_agent_without_a_title_is_a_new_session() {
         let mut row = agent("abc", "", 0, false);
         row.title = None;
-        assert_eq!(agent_label(&row), "mu");
-        row.cwd = String::new();
-        assert_eq!(agent_label(&row), "abc");
+        assert_eq!(agent_label(&row), "New session");
     }
 
     #[test]

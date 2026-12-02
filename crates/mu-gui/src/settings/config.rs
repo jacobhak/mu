@@ -88,7 +88,7 @@ fn all_notify_edits(n: MuNotify, kind: NotifyKind, on: bool) -> Vec<Edit<'static
     .collect()
 }
 
-/// Sets a choice's word (`[gui] agent_list`, `[gui] jump_counts`).
+/// Sets a choice's word (`[gui] agent_list`, `agent_group`, `jump_counts`).
 pub fn write_choice(path: &Path, c: Choice, word: &'static str) -> Result<(), String> {
     write(path, &[Edit { table: &["gui"], key: c.key(), value: Some(Setting::Str(word)) }])
 }
@@ -180,14 +180,16 @@ mod tests {
     #[test]
     fn the_agent_lists_settings_write_gui_keys_and_a_choice_steps_through_its_words() {
         use super::super::model::Choice;
-        use mu_base::config::{AgentScope, JumpCount};
+        use mu_base::config::{AgentGroup, AgentScope, JumpCount};
         let path = file("gui", "");
         write_choice(&path, Choice::AgentList, Choice::AgentList.next("all")).unwrap();
+        write_choice(&path, Choice::AgentGroup, Choice::AgentGroup.next("none")).unwrap();
         write_choice(&path, Choice::JumpCounts, Choice::JumpCounts.next("shown")).unwrap();
         write_field(&path, Field::ProjectRows, "0").unwrap();
         write_switch(&path, Switch::NumberHints, false).unwrap();
         let (_, cfg) = read(&path);
         assert_eq!(cfg.gui.agent_list, AgentScope::Live);
+        assert_eq!(cfg.gui.agent_group, AgentGroup::Project);
         assert_eq!(cfg.gui.jump_counts, JumpCount::OnScreen);
         assert_eq!((cfg.gui.project_rows, cfg.gui.number_hints), (0, false));
         assert_eq!(Choice::AgentList.next("project"), "all", "the last word wraps to the first");

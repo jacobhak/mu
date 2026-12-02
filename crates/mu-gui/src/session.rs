@@ -1279,10 +1279,14 @@ impl SessionView {
 
     pub fn title(&self) -> String {
         if self.draft.is_some() {
-            return "New session".into();
+            return crate::watch::NEW_SESSION.into();
         }
-        crate::watch::session_title(self.agent.status.title.as_deref(), &self.cwd.to_string_lossy())
-            .unwrap_or_else(|| "Untitled".into())
+        let prompt = self.agent.entries().iter().find_map(|e| match &e.block {
+            Block::UserPrompt { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        crate::watch::session_title(self.agent.status.title.as_deref(), prompt.unwrap_or_default())
+            .unwrap_or_else(|| crate::watch::NEW_SESSION.into())
     }
 
     fn key_mode(&self) -> &'static str {

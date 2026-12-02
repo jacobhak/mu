@@ -297,49 +297,41 @@ pub struct Roster {
     pub actions: HashMap<(String, String), Actions>,
     /// Why the last poll failed, if it did; the list keeps the rows it had.
     pub note: Option<String>,
-    /// The newest session files of every project, newest first: what "Recent" lists once the live agents are left
-    /// out.
+    /// The newest session files of every project, newest first: the ended sessions the list shows, and when its
+    /// live agents last wrote.
     pub recent: Vec<SessionInfo>,
 }
 
-/// How far back a session still counts as recent, in seconds.
-const RECENT_SECS: i64 = 7 * 86_400;
-/// How many ended sessions one project lists.
-const RECENT_PER_PROJECT: usize = 5;
 /// How many session files one scan reads.
 pub const RECENT_SCAN: usize = 100;
 
 /// The key of a recent row: its session file, which `launch::resume_agent` resumes.
 pub const RECENT_KEY: &str = "recent:";
 
-/// The ended sessions of the last days, as list rows: those with no live agent, with something said in them, at most
-/// `RECENT_PER_PROJECT` of a project (the newest).
+fn unix(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The ended sessions, as list rows: those with no live agent and something said in them.
 fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
     let live: HashSet<&str> = roster.local.iter().map(|a| a.id.as_str()).collect();
-    let mut per_project: HashMap<String, usize> = HashMap::new();
     let mut out = Vec::new();
     for s in &roster.recent {
-        let modified = s.modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let modified = unix(s.modified);
         let cwd = s.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let title = s.title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&s.first_prompt);
-        if live.contains(id_of(&s.path).as_str()) || title.trim().is_empty() || now - modified > RECENT_SECS {
+        let Some(title) = session_title(s.title.as_deref(), &s.first_prompt) else { continue };
+        if live.contains(id_of(&s.path).as_str()) {
             continue;
         }
-        let project = project(&cwd, home);
-        let n = per_project.entry(project.clone()).or_default();
-        if *n >= RECENT_PER_PROJECT {
-            continue;
-        }
-        *n += 1;
         out.push(Row {
             key: format!("{RECENT_KEY}{}", s.path.display()),
-            title: title.trim().to_string(),
+            title,
             host: "here".into(),
             attached: "—".into(),
             ran: age(now - modified),
             cost: String::new(),
             state: state_of(false, false, None),
-            project,
+            project: project(&cwd, home),
             started: modified,
             waiting_since: None,
             recent: true,
@@ -370,8 +362,9 @@ pub fn row_key(r: &LiveRow) -> String {
 }
 
 /// The list's rows: this machine's agents from `roster.local`, with the facts of their tile or their observer
-/// (`facts` gives an observer's, by id), then the remote rows. `home` shortens a project's path to `~`; `now` is
-/// unix seconds, for the ages.
+/// (`facts` gives an observer's, by id), then the remote rows and the ended sessions. A row's `started` is its last
+/// activity: the session file's last write, or when the agent started if that is later or unknown. `home` shortens
+/// a project's path to `~`; `now` is unix seconds, for the ages.
 pub fn rows(
     roster: &Roster,
     facts: impl Fn(&str) -> AgentStatus,
@@ -379,22 +372,25 @@ pub fn rows(
     home: &str,
     now: i64,
 ) -> Vec<Row> {
+    let files: HashMap<String, &SessionInfo> = roster.recent.iter().map(|s| (id_of(&s.path), s)).collect();
     let local = roster.local.iter().map(|a| {
         let tile = shown.get(&a.id).copied();
         let facts = facts(&a.id);
+        let file = files.get(&a.id);
         let running = a.running || facts.running || tile.is_some_and(|t| t.running);
         let waiting = a.waiting || a.locked || facts.waiting_since.is_some() || tile.is_some_and(|t| t.waiting);
+        let active = a.started.max(file.map_or(0, |s| unix(s.modified)));
+        let title = a.title.as_deref().or(facts.title.as_deref()).or(file.and_then(|s| s.title.as_deref()));
         Row {
             key: a.id.clone(),
-            title: session_title(a.title.as_deref().or(facts.title.as_deref()), &a.cwd)
-                .unwrap_or_else(|| "Untitled".into()),
+            title: session_title(title, file.map_or("", |s| &s.first_prompt)).unwrap_or_else(|| NEW_SESSION.into()),
             host: "here".into(),
             attached: a.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
-            ran: age(now - a.started),
+            ran: age(now - active),
             cost: money(tile.map_or(facts.cost, |t| t.cost)),
             state: state_of(waiting, running, None),
             project: project(&a.cwd, home),
-            started: a.started,
+            started: active,
             waiting_since: tile.and_then(|t| t.waiting_since).or(facts.waiting_since),
             recent: false,
         }
@@ -402,17 +398,18 @@ pub fn rows(
     let remote = roster.remote.iter().map(|r| {
         let host = r.host_label().to_string();
         let started = r.live.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
+        let active = started.max(r.modified.map_or(0, unix));
         let cwd = r.live.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         Row {
             key: row_key(r),
-            title: session_title(r.title.as_deref(), &cwd).unwrap_or_else(|| "Untitled".into()),
+            title: session_title(r.title.as_deref(), "").unwrap_or_else(|| NEW_SESSION.into()),
             attached: r.live.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
-            ran: if started > 0 { age(now - started) } else { String::new() },
+            ran: if active > 0 { age(now - active) } else { String::new() },
             cost: String::new(),
             state: state_of(r.live.waiting || r.live.locked, false, None),
             project: project(&cwd, home),
             host,
-            started,
+            started: active,
             waiting_since: None,
             recent: false,
         }
@@ -435,14 +432,44 @@ fn money(cost: f64) -> String {
     if cost > 0.0 { format!("${cost:.2}") } else { String::new() }
 }
 
-/// The one name a session has everywhere (tab, header, agent list, palette, notifications): its title, else the name
-/// of its working directory, else nothing (callers say "Untitled" or fall back to the id).
-pub fn session_title(title: Option<&str>, cwd: &str) -> Option<String> {
-    title
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-        .or_else(|| std::path::Path::new(cwd).file_name().map(|n| n.to_string_lossy().into_owned()))
+/// What a session with no title and nothing said is called.
+pub const NEW_SESSION: &str = "New session";
+
+/// The one name a session has everywhere (tab, header, agent list, palette, notifications): its title, else its
+/// first prompt as one plain line, else nothing (callers say `NEW_SESSION` or fall back to the id).
+pub fn session_title(title: Option<&str>, first_prompt: &str) -> Option<String> {
+    title.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| {
+        let line = plain_line(first_prompt);
+        (!line.is_empty()).then_some(line)
+    })
+}
+
+/// `text` as one line without its markdown scaffolding: heading, quote and list markers at the start of a line,
+/// emphasis and code marks, and runs of whitespace.
+pub fn plain_line(text: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut rest = line.trim_start();
+        loop {
+            let next = rest
+                .trim_start_matches('#')
+                .strip_prefix(' ')
+                .filter(|_| rest.starts_with('#'))
+                .or_else(|| rest.strip_prefix("> ").or_else(|| rest.strip_prefix('>')))
+                .or_else(|| ['-', '*', '+'].iter().find_map(|m| rest.strip_prefix(*m)?.strip_prefix(' ')))
+                .or_else(|| {
+                    let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                    (digits.len() < rest.len()).then(|| digits.strip_prefix(". ")).flatten()
+                });
+            match next {
+                Some(n) => rest = n.trim_start(),
+                None => break,
+            }
+        }
+        words.extend(rest.split_whitespace().map(|w| w.replace(['*', '`'], "").trim_matches('_').to_string()));
+    }
+    words.retain(|w| !w.is_empty());
+    words.join(" ")
 }
 
 /// A working directory as the list groups it: `~` for the home directory, `~/code/x` under it.
@@ -595,12 +622,46 @@ mod tests {
         let a = got.iter().find(|r| r.key == "a").unwrap();
         assert_eq!((a.state, a.cost.as_str(), a.ran.as_str()), (AgentState::Running, "$0.20", "4m"));
         let b = got.iter().find(|r| r.key == "b").unwrap();
-        assert_eq!((b.state, b.cost.as_str(), b.title.as_str()), (AgentState::NeedsYou, "$1.50", "mu"));
+        assert_eq!((b.state, b.cost.as_str(), b.title.as_str()), (AgentState::NeedsYou, "$1.50", NEW_SESSION));
         assert_eq!(b.project, "~/code/mu");
     }
 
     #[test]
-    fn recent_rows_leave_out_live_agents_empty_and_old_sessions_and_cap_each_project() {
+    fn a_title_falls_back_to_the_first_prompt_as_one_plain_line_and_then_to_nothing() {
+        assert_eq!(session_title(Some(" Deploy "), "ignored").as_deref(), Some("Deploy"));
+        assert_eq!(
+            session_title(None, "# Goal\n\nRead-only audit of **the** `brewery`\n- first\n> quoted").as_deref(),
+            Some("Goal Read-only audit of the brewery first quoted")
+        );
+        assert_eq!(session_title(Some("  "), "1. Fix it\n   now").as_deref(), Some("Fix it now"));
+        assert_eq!(session_title(None, "## > - _keep_ #tag").as_deref(), Some("keep #tag"));
+        assert_eq!(session_title(None, "  \n # \n"), None);
+        assert_eq!(session_title(None, ""), None, "the working directory no longer names a session");
+    }
+
+    #[test]
+    fn a_live_agent_is_sorted_by_its_session_files_last_write_and_named_from_its_first_prompt() {
+        let info = |name: &str, prompt: &str, at: u64| SessionInfo {
+            path: format!("/s/2026-01-01T00-00-00-000Z_{name}.jsonl").into(),
+            title: None,
+            first_prompt: prompt.into(),
+            modified: std::time::UNIX_EPOCH + Duration::from_secs(at),
+            cwd: Some("/home/me/code/mu".into()),
+        };
+        let roster = Roster {
+            local: vec![local("busy", None, false, true), local("quiet", Some("Quiet"), false, false)],
+            recent: vec![info("busy", "# Fix the build", 5_000)],
+            ..Roster::default()
+        };
+        let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", 5_060);
+        let busy = got.iter().find(|r| r.key == "busy").unwrap();
+        assert_eq!((busy.started, busy.ran.as_str(), busy.title.as_str()), (5_000, "1m", "Fix the build"));
+        let quiet = got.iter().find(|r| r.key == "quiet").unwrap();
+        assert_eq!(quiet.started, 1_000, "no session file seen: the start time");
+    }
+
+    #[test]
+    fn ended_rows_leave_out_live_agents_and_empty_sessions_and_have_no_window_or_cap() {
         let day = 86_400;
         let now = 100 * day;
         let info = |name: &str, title: Option<&str>, prompt: &str, age_secs: i64, cwd: &str| SessionInfo {
@@ -613,11 +674,11 @@ mod tests {
         let mut recent = vec![
             info("live", Some("Running now"), "p", 60, "/home/me/code/mu"),
             info("titled", Some("Attach fix"), "p", 2 * day, "/home/me/code/mu"),
-            info("prompt", None, "Why is it slow", 3 * day, "/home/me/code/mu"),
+            info("prompt", None, "# Why is it slow", 3 * day, "/home/me/code/mu"),
             info("empty", None, "", 60, "/home/me/code/mu"),
             info("old", Some("Ancient"), "p", 30 * day, "/home/me/code/mu"),
         ];
-        for n in 0..RECENT_PER_PROJECT {
+        for n in 0..20 {
             recent.push(info(&format!("fill{n}"), Some("fill"), "p", 4 * day + n as i64, "/home/me/code/mu"));
         }
         recent.push(info("elsewhere", Some("Other"), "p", 5 * day, "/srv/x"));
@@ -627,9 +688,10 @@ mod tests {
         let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", now);
         let ended: Vec<&Row> = got.iter().filter(|r| r.recent).collect();
         let titles: Vec<&str> = ended.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles[..2], ["Attach fix", "Why is it slow"], "newest first, a first prompt names an untitled one");
-        assert_eq!(ended.iter().filter(|r| r.project == "~/code/mu").count(), RECENT_PER_PROJECT);
-        assert!(titles.contains(&"Other") && !titles.contains(&"Ancient") && !titles.contains(&"Running now"));
+        assert_eq!(titles[..2], ["Attach fix", "Why is it slow"], "a first prompt names an untitled one");
+        assert_eq!(ended.iter().filter(|r| r.project == "~/code/mu").count(), 23, "no cap per project");
+        assert!(titles.contains(&"Other") && titles.contains(&"Ancient"), "no window");
+        assert!(!titles.contains(&"Running now"), "a live agent is not listed twice");
         assert_eq!((ended[0].ran.as_str(), ended[0].state), ("2d", AgentState::Idle));
         assert!(ended[0].key.starts_with(RECENT_KEY) && ended[0].key.ends_with("_titled.jsonl"), "{}", ended[0].key);
     }

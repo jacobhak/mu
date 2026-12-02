@@ -42,7 +42,10 @@ pub struct MuGui {
     /// Which agents the list shows.
     #[serde(deserialize_with = "lenient")]
     pub agent_list: AgentScope,
-    /// The agents a project lists before its "Show more" row; 0 lists them all.
+    /// Whether the list is one flat list of sessions or grouped under project folders.
+    #[serde(deserialize_with = "lenient")]
+    pub agent_group: AgentGroup,
+    /// With `agent_group = "project"`: the agents a project lists before its "Show more" row; 0 lists them all.
     pub project_rows: usize,
     /// Which rows `agent_N` counts.
     #[serde(deserialize_with = "lenient")]
@@ -53,14 +56,30 @@ pub struct MuGui {
 
 impl Default for MuGui {
     fn default() -> Self {
-        Self { agent_list: AgentScope::All, project_rows: 5, jump_counts: JumpCount::Shown, number_hints: true }
+        Self {
+            agent_list: AgentScope::All,
+            agent_group: AgentGroup::None,
+            project_rows: 5,
+            jump_counts: JumpCount::Shown,
+            number_hints: true,
+        }
     }
+}
+
+/// `[gui] agent_group`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentGroup {
+    /// One list of sessions, newest activity first.
+    #[default]
+    None,
+    /// Folders, one per project, with the sessions under them.
+    Project,
 }
 
 /// `[gui] agent_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentScope {
-    /// Every agent, and each project's ended sessions.
+    /// Every agent, and the ended sessions.
     #[default]
     All,
     /// The agents that run, wait or idle; no ended sessions.
@@ -95,6 +114,10 @@ impl Word for AgentScope {
         &[("all", Self::All), ("live", Self::Live), ("tab", Self::Tab), ("project", Self::Project)];
 }
 
+impl Word for AgentGroup {
+    const WORDS: &'static [(&'static str, Self)] = &[("none", Self::None), ("project", Self::Project)];
+}
+
 impl Word for JumpCount {
     const WORDS: &'static [(&'static str, Self)] = &[("shown", Self::Shown), ("on_screen", Self::OnScreen)];
 }
@@ -108,18 +131,20 @@ mod gui_tests {
         let read = |s: &str| toml::from_str::<MuConfig>(s).expect("parses").gui;
         assert_eq!(read(""), MuGui::default());
         let g = read(
-            "[gui]\nagent_list = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false",
+            "[gui]\nagent_list = \"project\"\nagent_group = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false",
         );
         assert_eq!(
             g,
             MuGui {
                 agent_list: AgentScope::Project,
+                agent_group: AgentGroup::Project,
                 project_rows: 0,
                 jump_counts: JumpCount::OnScreen,
                 number_hints: false
             }
         );
         assert_eq!(read("[gui]\nagent_list = \"everything\"").agent_list, AgentScope::All);
+        assert_eq!(read("[gui]\nagent_group = \"folders\"").agent_group, AgentGroup::None);
         assert_eq!(AgentScope::Live.word(), "live");
     }
 }

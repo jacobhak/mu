@@ -1,20 +1,20 @@
-//! The agent list (wireframes 5a): the agents this app can open, local and on other machines, grouped by project
-//! under a pinned "Needs You" group. In a bar it is a list, as a tile a table. The keys are the TUI's `jobs`
-//! context, and its text fields (find, message) read `jobs_input`. `on_action` and `on_enter` turn keys into an
-//! `Outcome` for the shell, which owns the connections; the list itself holds only the selection and the field.
+//! The agent list (wireframes 5a): the sessions this app can open, local and on other machines, live and ended, as
+//! one list of cards, newest activity first; `[gui] agent_group = "project"` puts them under project folders. In a
+//! bar it is a list, as a tile a table. The keys are the TUI's `jobs` context, and its text fields (find, message)
+//! read `jobs_input`. `on_action` and `on_enter` turn keys into an `Outcome` for the shell, which owns the
+//! connections; the list itself holds only the selection and the field.
 use super::line::Line;
 use super::{
-    Icon, ViewCtx, dim, icon, meta, row, row_fg, row_state_icon, scroll_list, separator, shortcut, small, text_field,
-    ui,
+    Icon, ViewCtx, dim, icon, row, scroll_list, separator, shortcut, small, state_icon, tabular, text_field, ui,
 };
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Entity, Window, div, px};
-use std::collections::BTreeSet;
+use gpui::{AnyElement, App, Div, Entity, Hsla, Window, div, px};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Instant;
 
-/// One row: an agent the app can open, local or on another machine.
+/// One row: a session the app can open, live (local or on another machine) or ended.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     /// What the outcomes name the row by: the agent's id, or `host/id` for a row of another machine.
@@ -23,42 +23,36 @@ pub struct Row {
     pub host: String,
     /// Who is attached (the host of the connection that controls the agent), or `—`.
     pub attached: String,
-    /// How long the agent has run, as the list prints it (`4m`, `2h`, `1d`).
+    /// How long ago the session was last active, as the list prints it (`4m`, `2h`, `1d`).
     pub ran: String,
     /// The agent's spend (`$0.41`), or empty when it is not known.
     pub cost: String,
     pub state: super::AgentState,
-    /// The project the row is grouped under: its working directory.
+    /// The project the row belongs to: its working directory.
     pub project: String,
-    /// Unix seconds when the agent started; a group lists its newest first.
+    /// Unix seconds of the session's last activity; the list is newest first.
     pub started: i64,
-    /// When a request began to wait on the user: the oldest one leads "Needs You".
+    /// When a request began to wait on the user.
     pub waiting_since: Option<Instant>,
-    /// A session that ended, listed under its project's "Recent": `key` names its file, `started` is when it was
-    /// last written and `ran` how long ago. Opening it resumes it in a new agent.
+    /// A session that ended: `key` names its file. Opening it resumes it in a new agent.
     pub recent: bool,
 }
 
-/// A project's rows, by name, and under them the sessions that ended lately.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Group {
-    pub name: String,
-    pub rows: Vec<Row>,
-    pub recent: Vec<Row>,
-}
-
-/// The list as it is shown: "Needs You" first, then the projects by name, drawn in `shape`.
+/// The list as it is shown: every row, newest activity first, drawn in `shape`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
-    pub needs: Vec<Row>,
-    pub groups: Vec<Group>,
+    pub rows: Vec<Row>,
     pub shape: Shape,
+    /// Each project's folder name, by project.
+    labels: BTreeMap<String, String>,
 }
 
-/// How the list draws beyond its rows: the projects folded away, those whose "Show more" is open, and how many
-/// agents a project lists before that row (0: all of them). A search shows every row it holds, folded or not.
+/// How the list draws beyond its rows: whether the projects are folders, those folded away, those whose "Show more"
+/// is open, and how many rows a folder lists before that row (0: all of them). A search shows every row it holds,
+/// folded or not.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shape {
+    pub group: bool,
     pub folded: BTreeSet<String>,
     pub more: BTreeSet<String>,
     pub project_rows: usize,
@@ -67,15 +61,15 @@ pub struct Shape {
 /// One line of the list, in the order it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Item<'a> {
-    /// "Needs You", "Recent", or a project's heading, which folds; `count` is how many rows a folded one holds.
+    /// A project's folder, which folds; `count` is how many rows a folded one holds.
     Head {
-        text: &'a str,
-        project: bool,
+        project: &'a str,
+        label: &'a str,
         folded: bool,
         count: usize,
     },
     Row(&'a Row),
-    /// The row under a project cut at `Shape::project_rows`: `hidden` more to show, or 0 once they are (it then
+    /// The row under a folder cut at `Shape::project_rows`: `hidden` more to show, or 0 once they are (it then
     /// shows fewer).
     More {
         project: &'a str,
@@ -90,34 +84,51 @@ pub enum Head {
     More(String),
 }
 
+/// Each project's folder name: the last component of its path, with as many parents as it takes to tell projects
+/// of the same name apart (`private/mu`, `work/mu`).
+fn folder_labels(rows: &[Row]) -> BTreeMap<String, String> {
+    let projects: BTreeSet<&str> = rows.iter().map(|r| r.project.as_str()).collect();
+    let parts = |p: &str| p.split('/').filter(|s| !s.is_empty()).count();
+    let tail = |p: &str, n: usize| {
+        let v: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+        let label = v[v.len().saturating_sub(n)..].join("/");
+        if label.is_empty() { p.to_string() } else { label }
+    };
+    let mut depth: BTreeMap<&str, usize> = projects.iter().map(|p| (*p, 1)).collect();
+    loop {
+        let mut named: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for p in &projects {
+            named.entry(tail(p, depth[p])).or_default().push(p);
+        }
+        let mut grew = false;
+        for p in named.values().filter(|v| v.len() > 1).flatten() {
+            if depth[p] < parts(p) {
+                *depth.entry(p).or_default() += 1;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    projects.iter().map(|p| (p.to_string(), tail(p, depth[p]))).collect()
+}
+
 impl Listing {
-    /// Splits and orders `rows`: a waiting agent is in "Needs You" (the one waiting longest first), the rest by
-    /// project, and each project's agents newest first, then its ended sessions (newest first) as "Recent".
-    pub fn of(rows: Vec<Row>) -> Listing {
-        let (mut needs, rest): (Vec<Row>, Vec<Row>) =
-            rows.into_iter().partition(|r| r.state == super::AgentState::NeedsYou);
-        needs.sort_by_key(|r| (r.waiting_since.is_none(), r.waiting_since, std::cmp::Reverse(r.started)));
-        let mut groups: Vec<Group> = Vec::new();
-        for r in rest {
-            let g = match groups.iter().position(|g| g.name == r.project) {
-                Some(i) => &mut groups[i],
-                None => {
-                    groups.push(Group { name: r.project.clone(), ..Group::default() });
-                    groups.last_mut().expect("just pushed")
-                }
-            };
-            if r.recent { g.recent.push(r) } else { g.rows.push(r) }
-        }
-        groups.sort_by(|a, b| a.name.cmp(&b.name));
-        for g in &mut groups {
-            g.rows.sort_by_key(|r| std::cmp::Reverse(r.started));
-            g.recent.sort_by_key(|r| std::cmp::Reverse(r.started));
-        }
-        Listing { needs, groups, shape: Shape::default() }
+    /// Orders `rows`: the newest activity first, ties by key so a poll does not shuffle them.
+    pub fn of(mut rows: Vec<Row>) -> Listing {
+        rows.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| a.key.cmp(&b.key)));
+        let labels = folder_labels(&rows);
+        Listing { rows, shape: Shape::default(), labels }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.needs.is_empty() && self.groups.is_empty()
+        self.rows.is_empty()
+    }
+
+    /// A project's folder name.
+    pub fn label<'a>(&'a self, project: &'a str) -> &'a str {
+        self.labels.get(project).map_or(project, String::as_str)
     }
 
     /// The rows the list draws, in order, of those that `query` holds: what the selection, Enter and the agent number
@@ -134,38 +145,32 @@ impl Listing {
 
     /// The lines the list draws for `query`.
     pub fn items(&self, query: &str) -> Vec<Item<'_>> {
-        let searching = !query.is_empty();
-        let mut out = Vec::new();
-        let needs = held(&self.needs, query);
-        if !needs.is_empty() {
-            out.push(Item::Head { text: "Needs You", project: false, folded: false, count: needs.len() });
-            out.extend(needs.into_iter().map(Item::Row));
+        let rows = held(&self.rows, query);
+        if !self.shape.group {
+            return rows.into_iter().map(Item::Row).collect();
         }
-        for g in &self.groups {
-            let rows = held(&g.rows, query);
-            let recent = held(&g.recent, query);
-            let total = rows.len() + recent.len();
-            // A project with only ended sessions still has its heading.
-            if total == 0 {
-                continue;
+        let searching = !query.is_empty();
+        let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
+        for r in rows {
+            match groups.iter_mut().find(|(p, _)| *p == r.project) {
+                Some((_, v)) => v.push(r),
+                None => groups.push((&r.project, vec![r])),
             }
-            let folded = !searching && self.shape.folded.contains(&g.name);
-            out.push(Item::Head { text: &g.name, project: true, folded, count: total });
+        }
+        let mut out = Vec::new();
+        for (project, rows) in groups {
+            let total = rows.len();
+            let folded = !searching && self.shape.folded.contains(project);
+            out.push(Item::Head { project, label: self.label(project), folded, count: total });
             if folded {
                 continue;
             }
             let cut = self.shape.project_rows;
-            let open = searching || self.shape.more.contains(&g.name);
+            let open = searching || self.shape.more.contains(project);
             let limit = if cut == 0 || open { total } else { cut.min(total) };
-            let live = rows.len().min(limit);
-            let ended = (limit - live).min(recent.len());
-            out.extend(rows[..live].iter().copied().map(Item::Row));
-            if ended > 0 {
-                out.push(Item::Head { text: "Recent", project: false, folded: false, count: ended });
-                out.extend(recent[..ended].iter().copied().map(Item::Row));
-            }
+            out.extend(rows[..limit].iter().copied().map(Item::Row));
             if !searching && cut > 0 && total > cut {
-                out.push(Item::More { project: &g.name, hidden: total - limit });
+                out.push(Item::More { project, hidden: total - limit });
             }
         }
         out
@@ -364,12 +369,14 @@ const PAGE: usize = 10;
 /// What a click on a row calls: the row's place among the rows shown.
 pub type Pick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
-/// A row that a click picks (`pick`); a list drawn with none (a scene) is not clickable.
-fn pickable(row: Div, at: usize, pick: Option<&Pick>) -> AnyElement {
+/// A row that a click picks (`pick`); a list drawn with none (a scene) is not clickable. `hover` is the fill under
+/// the pointer.
+fn pickable(row: Div, at: usize, pick: Option<&Pick>, hover: Option<Hsla>) -> AnyElement {
     let Some(pick) = pick else { return row.into_any_element() };
     let pick = pick.clone();
     row.id(("agent-row", at))
         .cursor_pointer()
+        .when_some(hover, |d, c| d.hover(move |d| d.bg(c)))
         .on_click(move |_, window, cx| pick(at, window, cx))
         .debug_selector(move || format!("agent-row-{at}"))
         .into_any_element()
@@ -415,38 +422,32 @@ fn scroll_rows(id: &'static str, selected: Option<usize>) -> gpui::Stateful<Div>
     scroll_list(id, selected).flex_1().min_h_0()
 }
 
-fn group_label(t: &Theme, folder: bool, text: &str) -> Div {
-    small(t)
+/// A project's folder line: the folder icon and name, then (while folded) its row count and the chevron. Folders
+/// after the first are spaced from the group above.
+fn heading(t: &Theme, item: Item, at: usize, first: bool, on_head: Option<&OnHead>) -> AnyElement {
+    let Item::Head { project, label, folded, count } = item else { return div().into_any_element() };
+    let chevron = if folded { Icon::ChevronRight } else { Icon::ChevronDown };
+    let line = small(t)
         .flex()
         .flex_none()
         .items_center()
         .gap(px(metrics::GRID))
         .font_weight(ty::SUBHEADLINE.emphasized)
-        .px(px(metrics::GRID))
-        .pt(px(metrics::STACK))
+        .px(px(metrics::STACK))
+        .pt(px(if first { metrics::GRID } else { metrics::PARA_GAP }))
         .pb(px(metrics::GRID))
-        .when(folder, |d| d.child(icon(Icon::Folder, ty::SUBHEADLINE, t.secondary)))
-        .child(text.to_string())
-}
-
-/// A heading: a project's folds on a click (its chevron says which way, and a folded one counts its rows).
-fn heading(t: &Theme, item: Item, at: usize, on_head: Option<&OnHead>) -> AnyElement {
-    let Item::Head { text, project, folded, count } = item else { return div().into_any_element() };
-    if !project {
-        return group_label(t, false, text).into_any_element();
-    }
-    let chevron = if folded { Icon::ChevronRight } else { Icon::ChevronDown };
-    let label = group_label(t, true, text)
+        .child(icon(Icon::Folder, ty::SUBHEADLINE, t.secondary))
+        .child(div().min_w_0().truncate().child(label.to_string()))
         .child(div().flex_1())
         .when(folded, |d| d.child(small(t).text_color(t.tertiary).child(count.to_string())))
         .child(icon(chevron, ty::SUBHEADLINE, t.tertiary));
-    clickable(label, ("agent-head", at), Head::Fold(text.to_string()), on_head)
+    clickable(line, ("agent-head", at), Head::Fold(project.to_string()), on_head)
 }
 
 /// The row under a project cut at its limit: how many more it holds, or that they show.
 fn more_row(t: &Theme, project: &str, hidden: usize, at: usize, on_head: Option<&OnHead>) -> AnyElement {
     let text = if hidden > 0 { format!("Show {hidden} more") } else { "Show fewer".to_string() };
-    let row = small(t).flex().flex_none().items_center().px(px(metrics::GRID)).py(px(metrics::GRID)).child(text);
+    let row = small(t).flex().flex_none().items_center().px(px(metrics::STACK)).py(px(metrics::GRID)).child(text);
     clickable(row, ("agent-more", at), Head::More(project.to_string()), on_head)
 }
 
@@ -457,10 +458,9 @@ fn clickable(d: Div, id: (&'static str, usize), head: Head, on_head: Option<&OnH
 }
 
 /// The number the agent keys reach a row by, drawn at its end while their modifier is held.
-fn number(c: &ViewCtx, numbers: &[String], r: &Row, selected: bool) -> Option<Div> {
+fn number(c: &ViewCtx, numbers: &[String], r: &Row) -> Option<Div> {
     let n = numbers.iter().position(|k| *k == r.key)?;
-    let fg = row_fg(c.t, selected, c.focused, c.t.secondary);
-    Some(shortcut(c.t, &(n + 1).to_string()).flex_none().text_color(fg))
+    Some(shortcut(c.t, &(n + 1).to_string()).flex_none().text_color(c.t.secondary))
 }
 
 /// The field of the mode that has one: the live one when the view has made it, else (a scene) a drawn one.
@@ -512,17 +512,27 @@ fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
     div().flex().items_center().gap(px(metrics::GRID)).child(key).child(small(t).child(what.to_string()))
 }
 
+/// A row's fill: subtle, so its text keeps its colours. The selection reads the same with or without focus.
+fn fill_of(t: &Theme, selected: bool) -> Option<Hsla> {
+    selected.then_some(t.fill)
+}
+
+/// What the pointer over an unselected row paints.
+fn hover_of(t: &Theme, selected: bool) -> Option<Hsla> {
+    (!selected).then_some(t.fill_faint)
+}
+
 // ---------------------------------------------------------------- narrow
 
-/// The scrolling column's children: the headings, the rows (each drawn by `row`), the "Show more" rows and the
-/// fields under a row. Returns them with the index of the selected row's child.
+/// The scrolling column's children: the headings, the rows (each drawn by `row`, with its number if it has one), the
+/// "Show more" rows and the fields under a row. Returns them with the index of the selected row's child.
 fn body(
     c: &ViewCtx,
     listing: &Listing,
     st: &State,
     line: Option<&Entity<Line>>,
     extras: &Extras,
-    row: impl Fn(&Row, bool) -> Div,
+    row: impl Fn(&Row, bool, Option<Div>) -> Div,
     pick: Option<&Pick>,
 ) -> (Vec<AnyElement>, Option<usize>) {
     let t = c.t;
@@ -531,7 +541,7 @@ fn body(
     let mut at = 0;
     for (i, child) in children(listing, st).into_iter().enumerate() {
         let el = match child {
-            Child::Item(h @ Item::Head { .. }) => heading(t, h, i, extras.head),
+            Child::Item(h @ Item::Head { .. }) => heading(t, h, i, out.is_empty(), extras.head),
             Child::Item(Item::More { project, hidden }) => more_row(t, project, hidden, i, extras.head),
             Child::Item(Item::Row(r)) => {
                 let sel = at == st.at;
@@ -539,7 +549,7 @@ fn body(
                     shown = Some(out.len());
                 }
                 at += 1;
-                pickable(row(r, sel).children(number(c, extras.numbers, r, sel)), at - 1, pick)
+                pickable(row(r, sel, number(c, extras.numbers, r)), at - 1, pick, hover_of(t, sel))
             }
             Child::Under(r) => {
                 under(c, st, r, line).map_or_else(|| div().into_any_element(), IntoElement::into_any_element)
@@ -559,7 +569,7 @@ fn narrow_view(
     extras: &Extras,
 ) -> AnyElement {
     let t = c.t;
-    let (rows, shown) = body(c, listing, st, line, extras, |r, sel| narrow_row(c, r, sel), pick);
+    let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n| narrow_row(c, listing, r, sel, n), pick);
     let find = find_field(t, st, line);
     let root = div_col()
         .size_full()
@@ -568,74 +578,90 @@ fn narrow_view(
     dim(c, root).into_any_element()
 }
 
-/// A row in the bar: the state icon and title, then a meta line (host, age, cost).
-fn narrow_row(c: &ViewCtx, r: &Row, selected: bool) -> Div {
+/// A row in the bar, a card of two lines: the project's folder name and, at the end, the row's status; then the
+/// title. Under its folder, one line: the title, then the status.
+fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: Option<Div>) -> Div {
     let t = c.t;
-    let (sel, foc) = (selected, c.focused);
-    // An ended session is muted and has no state: it is not running anywhere.
-    let shade = if r.recent { t.secondary } else { t.label };
-    let title = ui(t).truncate().text_color(row_fg(t, sel, foc, shade)).child(r.title.clone());
-    // Age and cost never truncate; the host gives way.
-    let detail = meta(t).flex().min_w_0().text_color(row_fg(t, sel, foc, t.secondary)).map(|d| {
-        if r.recent {
-            d.child(div().min_w_0().truncate().child(format!("ended {} ago", r.ran)))
-        } else {
-            d.child(div().min_w_0().truncate().child(r.host.clone()))
-                .child(div().flex_none().whitespace_nowrap().child(facts(&r.ran, &r.cost)))
-        }
-    });
-    row(t, sel, foc)
-        .items_start()
+    let host = (r.host != "here").then(|| small(t).flex_none().text_color(t.tertiary).child(r.host.clone()));
+    let card = row(t, false, c.focused)
+        .px(px(metrics::STACK))
         .py(px(metrics::GRID))
-        .child(lead(t, r, sel, foc))
-        .child(div_col().flex_1().min_w_0().child(title).child(detail))
+        .when_some(fill_of(t, selected), |d, f| d.bg(f));
+    // Under its folder a row needs no project line: title and status share one line.
+    if listing.shape.group {
+        return card
+            .gap(px(metrics::GRID))
+            .child(ui(t).flex_1().min_w_0().truncate().child(r.title.clone()))
+            .children(host)
+            .child(status(t, r))
+            .children(number);
+    }
+    let top = small(t)
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .min_w_0()
+        .text_color(t.secondary)
+        .child(icon(Icon::Folder, ty::SUBHEADLINE, t.tertiary))
+        .child(div().min_w_0().truncate().child(listing.label(&r.project).to_string()))
+        .children(host.map(|h| h.flex_shrink(1.).min_w_0().truncate()))
+        .child(div().flex_1())
+        .child(status(t, r))
+        .children(number);
+    card.flex_col().items_stretch().gap(px(0.)).child(top).child(ui(t).truncate().child(r.title.clone()))
 }
 
-/// A row's leading mark: its state icon, or the same room left empty for an ended session.
-fn lead(t: &Theme, r: &Row, sel: bool, foc: bool) -> AnyElement {
-    if r.recent {
-        div().flex_none().size(px(ty::BODY.line)).into_any_element()
-    } else {
-        row_state_icon(t, r.state, ty::BODY, sel, foc).into_any_element()
+/// The end of a card's first line: a running agent works, one that needs the user says so, the rest give their age
+/// and spend.
+fn status(t: &Theme, r: &Row) -> Div {
+    use super::AgentState::*;
+    let slot = small(t).flex().flex_none().items_center().gap(px(metrics::GRID)).whitespace_nowrap();
+    match r.state {
+        Running => slot.text_color(t.accent).child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent)).child("Working"),
+        NeedsYou => slot.text_color(t.warn).child("Needs you"),
+        _ => tabular(slot.text_color(t.secondary).child(facts(&r.ran, &r.cost))),
     }
 }
 
-/// `· 4m · $0.41`, the parts that are known.
+/// `4m · $0.41`, the parts that are known.
 fn facts(ran: &str, cost: &str) -> String {
-    [ran, cost].iter().filter(|s| !s.is_empty()).map(|s| format!(" · {s}")).collect()
+    [ran, cost].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ")
 }
 
 // ---------------------------------------------------------------- wide
 
-/// Each column's width: its widest cell (or header) in characters, at the small style's size.
+/// Each column's width: its widest cell (or header) in characters, at the small style's size. The project column
+/// is there while the list is not grouped.
 #[derive(Clone, Copy)]
 struct Widths {
+    project: Option<f32>,
     host: f32,
     attached: f32,
     ran: f32,
     cost: f32,
 }
 
-const HEADERS: [&str; 4] = ["Host", "Attached", "Ran", "Cost"];
+const HEADERS: [&str; 5] = ["Project", "Host", "Attached", "Active", "Cost"];
 
 fn widths(listing: &Listing) -> Widths {
-    let mut n = [0usize; 4];
+    let mut n = [0usize; 5];
     for (w, h) in n.iter_mut().zip(HEADERS) {
         *w = h.chars().count();
     }
-    let all = listing.needs.iter().chain(listing.groups.iter().flat_map(|g| g.rows.iter()));
-    for r in all {
-        let cells = [r.host.chars().count(), r.attached.chars().count(), r.ran.chars().count(), r.cost.chars().count()];
+    for r in &listing.rows {
+        let cells = [
+            listing.label(&r.project).chars().count(),
+            r.host.chars().count(),
+            r.attached.chars().count(),
+            r.ran.chars().count(),
+            r.cost.chars().count(),
+        ];
         for (w, k) in n.iter_mut().zip(cells) {
             *w = (*w).max(k);
         }
     }
-    // An ended session says when it ended in the host's cell.
-    for r in listing.groups.iter().flat_map(|g| g.recent.iter()) {
-        n[0] = n[0].max(format!("ended {} ago", r.ran).chars().count());
-    }
     let em = |i: usize| n[i] as f32 * ty::SUBHEADLINE.size;
-    Widths { host: em(0), attached: em(1), ran: em(2), cost: em(3) }
+    Widths { project: (!listing.shape.group).then(|| em(0)), host: em(1), attached: em(2), ran: em(3), cost: em(4) }
 }
 
 /// The find field: the live one while `/` is on, else the drawn empty one.
@@ -655,7 +681,6 @@ fn wide_view(
     extras: &Extras,
 ) -> AnyElement {
     let t = c.t;
-    let count = listing.needs.len() + listing.groups.iter().map(|g| g.rows.len()).sum::<usize>();
     let w = widths(listing);
     let top = div()
         .flex()
@@ -663,9 +688,9 @@ fn wide_view(
         .gap(px(metrics::STACK))
         .p(px(metrics::PAD))
         .child(div().flex_1().min_w_0().child(find_field(t, st, line)))
-        .child(small(t).flex_none().child(format!("{count} agents")));
+        .child(small(t).flex_none().child(format!("{} agents", listing.rows.len())));
 
-    let (rows, shown) = body(c, listing, st, line, extras, |r, sel| table_row(c, r, w, sel), pick);
+    let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n| table_row(c, listing, r, w, sel, n), pick);
     // The header row is the column's first child.
     let body = scroll_rows(WIDE_SCROLL, shown.map(|s| s + 1))
         .px(px(metrics::PAD))
@@ -698,31 +723,36 @@ fn header_row(t: &Theme, w: Widths) -> Div {
         .min_h(px(metrics::ROW_H))
         .px(px(metrics::GRID))
         .child(title_cell().child(div().w(px(ty::BODY.line)).flex_none()).child(small(t).truncate().child("Title")))
+        .children(w.project.map(|p| cell(small(t), p).child("Project")))
         .child(cell(small(t), w.host).child("Host"))
         .child(cell(small(t), w.attached).child("Attached"))
-        .child(cell(small(t), w.ran).text_right().child("Ran"))
+        .child(cell(small(t), w.ran).text_right().child("Active"))
         .child(cell(small(t), w.cost).text_right().child("Cost"))
 }
 
-fn table_row(c: &ViewCtx, r: &Row, w: Widths, selected: bool) -> Div {
+fn table_row(c: &ViewCtx, listing: &Listing, r: &Row, w: Widths, selected: bool, number: Option<Div>) -> Div {
     let t = c.t;
-    let (sel, foc) = (selected, c.focused);
-    let muted = row_fg(t, sel, foc, t.secondary);
-    let label = row_fg(t, sel, foc, if r.recent { t.secondary } else { t.label });
-    // An ended session: when it ended, in the host's cell, and nothing else.
-    let host = if r.recent { format!("ended {} ago", r.ran) } else { r.host.clone() };
-    let (attached, ran) = if r.recent { (String::new(), String::new()) } else { (r.attached.clone(), r.ran.clone()) };
-    row(t, sel, foc)
+    let muted = t.secondary;
+    row(t, false, c.focused)
         .gap(px(metrics::COLUMN))
-        .child(
-            title_cell()
-                .child(lead(t, r, sel, foc))
-                .child(ui(t).min_w_0().truncate().text_color(label).child(r.title.clone())),
-        )
-        .child(cell(small(t).text_color(muted), w.host).child(host))
-        .child(cell(small(t).text_color(muted), w.attached).child(attached))
-        .child(cell(small(t).text_color(muted), w.ran).text_right().child(ran))
+        .when_some(fill_of(t, selected), |d, f| d.bg(f))
+        .child(title_cell().child(lead(t, r)).child(ui(t).min_w_0().truncate().child(r.title.clone())))
+        .children(w.project.map(|p| cell(small(t).text_color(muted), p).child(listing.label(&r.project).to_string())))
+        .child(cell(small(t).text_color(muted), w.host).child(r.host.clone()))
+        .child(cell(small(t).text_color(muted), w.attached).child(r.attached.clone()))
+        .child(cell(small(t).text_color(muted), w.ran).text_right().child(r.ran.clone()))
         .child(cell(small(t).text_color(muted), w.cost).text_right().child(r.cost.clone()))
+        .children(number)
+}
+
+/// A table row's leading mark: the state icon of a running agent or one that needs the user, else the same room
+/// left empty, so every row's title lines up.
+fn lead(t: &Theme, r: &Row) -> AnyElement {
+    use super::AgentState::*;
+    match r.state {
+        Running | NeedsYou => state_icon(t, r.state, ty::BODY).into_any_element(),
+        _ => div().flex_none().size(px(ty::BODY.line)).into_any_element(),
+    }
 }
 
 /// The first column: the state icon, then the title, which takes the rest of the width.
@@ -771,6 +801,12 @@ mod tests {
         ])
     }
 
+    fn grouped() -> Listing {
+        let mut l = sample();
+        l.shape.group = true;
+        l
+    }
+
     #[test]
     fn a_state_comes_from_waiting_running_and_how_an_agent_exited() {
         assert_eq!(state_of(true, true, None), AgentState::NeedsYou, "a request outranks a running turn");
@@ -781,37 +817,21 @@ mod tests {
     }
 
     #[test]
-    fn needs_you_leads_the_longest_wait_first_then_projects_by_name_newest_first() {
+    fn the_list_is_one_flat_list_newest_activity_first_with_no_headings() {
         let l = sample();
-        assert_eq!(keys(&l.shown("")), ["w", "e", "c", "d", "a"]);
-        assert_eq!(l.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["/a", "/b"]);
+        assert_eq!(keys(&l.shown("")), ["d", "a", "c", "e", "w"], "a waiting agent is not pinned");
+        assert!(l.items("").iter().all(|i| matches!(i, Item::Row(_))), "no headings, no More row");
     }
 
     #[test]
-    fn ended_sessions_are_a_recent_group_under_their_project_that_only_opens() {
-        let past = |key: &str, project: &str, started: i64| {
-            let mut r = row(key, project, AgentState::Idle, started);
-            r.recent = true;
-            r
-        };
-        let l = Listing::of(vec![
-            row("live", "/a", AgentState::Idle, 10),
-            past("old", "/a", 1),
-            past("new", "/a", 5),
-            past("only", "/b", 3),
-        ]);
-        assert_eq!(keys(&l.shown("")), ["live", "new", "old", "only"], "a project's live agents, then its recent");
-        let heads: Vec<(&str, bool)> = l
-            .items("")
-            .into_iter()
-            .filter_map(|i| match i {
-                Item::Head { text, project, .. } => Some((text, project)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(heads, [("/a", true), ("Recent", false), ("/b", true), ("Recent", false)], "{heads:?}");
+    fn an_ended_session_is_a_row_like_any_other_that_only_opens() {
+        let mut ended = row("old", "/a", AgentState::Idle, 15);
+        ended.recent = true;
+        let l =
+            Listing::of(vec![row("live", "/a", AgentState::Idle, 10), ended, row("newer", "/b", AgentState::Idle, 20)]);
+        assert_eq!(keys(&l.shown("")), ["newer", "old", "live"], "live and ended sort together");
         let mut st = State { at: 1, ..State::default() };
-        assert_eq!(on_action(&mut st, &l, "jobs", "open"), Some(Outcome::Open("new".into())), "Enter resumes it");
+        assert_eq!(on_action(&mut st, &l, "jobs", "open"), Some(Outcome::Open("old".into())), "Enter resumes it");
         for key in ["take", "stop", "terminate", "message"] {
             assert_eq!(on_action(&mut st, &l, "jobs", key), None, "{key}");
             assert_eq!(st.mode, Mode::Plain, "an ended session has no agent to {key}");
@@ -819,36 +839,70 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_project_keeps_its_heading_and_its_rows_count_for_nothing() {
-        let mut l = sample();
+    fn equal_activity_keeps_a_stable_order_by_key() {
+        let l = Listing::of(vec![row("b", "/p", AgentState::Idle, 5), row("a", "/p", AgentState::Idle, 5)]);
+        assert_eq!(keys(&l.shown("")), ["a", "b"]);
+    }
+
+    #[test]
+    fn folder_names_are_the_last_component_and_gain_parents_only_to_tell_projects_apart() {
+        let l = Listing::of(vec![
+            row("1", "~/code/private/mu", AgentState::Idle, 4),
+            row("2", "~/code/work/mu", AgentState::Idle, 3),
+            row("3", "~/code/private/brewery", AgentState::Idle, 2),
+            row("4", "~", AgentState::Idle, 1),
+            row("5", "/srv/mu", AgentState::Idle, 0),
+        ]);
+        assert_eq!(l.label("~/code/private/mu"), "private/mu");
+        assert_eq!(l.label("~/code/work/mu"), "work/mu");
+        assert_eq!(l.label("/srv/mu"), "srv/mu");
+        assert_eq!(l.label("~/code/private/brewery"), "brewery");
+        assert_eq!(l.label("~"), "~");
+    }
+
+    #[test]
+    fn grouped_rows_sit_under_their_folders_ordered_by_their_newest_row() {
+        let l = grouped();
+        let heads: Vec<(&str, usize)> = l
+            .items("")
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Head { project, count, .. } => Some((project, count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heads, [("/b", 3), ("/a", 2)], "{heads:?}");
+        assert_eq!(keys(&l.shown("")), ["d", "a", "w", "c", "e"]);
+    }
+
+    #[test]
+    fn a_folded_folder_keeps_its_heading_and_its_rows_count_for_nothing() {
+        let mut l = grouped();
         l.shape.folded.insert("/a".into());
-        assert_eq!(keys(&l.shown("")), ["w", "e", "d", "a"], "/a's own rows are hidden");
+        assert_eq!(keys(&l.shown("")), ["d", "a", "w"], "/a's own rows are hidden");
         let heads: Vec<_> = l
             .items("")
             .into_iter()
             .filter_map(|i| match i {
-                Item::Head { text, folded, count, .. } => Some((text, folded, count)),
+                Item::Head { project, folded, count, .. } => Some((project, folded, count)),
                 _ => None,
             })
             .collect();
-        assert_eq!(heads, [("Needs You", false, 2), ("/a", true, 1), ("/b", false, 2)]);
+        assert_eq!(heads, [("/b", false, 3), ("/a", true, 2)]);
         assert_eq!(keys(&l.shown("title c")), ["c"], "a search finds a folded project's rows");
     }
 
     #[test]
-    fn a_project_lists_its_first_rows_then_show_more_and_its_ended_sessions_count_too() {
-        let past = |key: &str, started: i64| {
-            let mut r = row(key, "/a", AgentState::Idle, started);
-            r.recent = true;
-            r
-        };
+    fn a_folder_lists_its_first_rows_then_show_more_when_grouped_only() {
         let mut l = Listing::of(vec![
             row("x", "/a", AgentState::Idle, 30),
             row("y", "/a", AgentState::Idle, 20),
-            past("p", 10),
-            past("q", 5),
+            row("p", "/a", AgentState::Idle, 10),
+            row("q", "/a", AgentState::Idle, 5),
         ]);
         l.shape.project_rows = 3;
+        assert_eq!(keys(&l.shown("")), ["x", "y", "p", "q"], "a flat list is not cut");
+        l.shape.group = true;
         assert_eq!(keys(&l.shown("")), ["x", "y", "p"]);
         assert_eq!(l.items("").last(), Some(&Item::More { project: "/a", hidden: 1 }));
         l.shape.more.insert("/a".into());
@@ -860,20 +914,21 @@ mod tests {
 
     #[test]
     fn a_rows_place_among_the_columns_children_counts_headings_and_the_field_under_a_row() {
-        let l = sample();
-        // Needs You, w, e, /a, c, /b, d, a
+        let l = grouped();
+        // /b, d, a, w, /a, c, e
         let mut st = State::default();
-        assert_eq!(row_children(&l, &st, false), [1, 2, 4, 6, 7]);
-        assert_eq!(row_children(&l, &st, true), [2, 3, 5, 7, 8], "after the table's header row");
-        st.mode = Mode::Message { key: "w".into(), text: String::new() };
-        assert_eq!(row_children(&l, &st, false), [1, 3, 5, 7, 8], "w's message field is a child of its own");
+        assert_eq!(row_children(&l, &st, false), [1, 2, 3, 5, 6]);
+        assert_eq!(row_children(&l, &st, true), [2, 3, 4, 6, 7], "after the table's header row");
+        st.mode = Mode::Message { key: "d".into(), text: String::new() };
+        assert_eq!(row_children(&l, &st, false), [1, 3, 4, 6, 7], "d's message field is a child of its own");
+        assert_eq!(row_children(&sample(), &State::default(), false), [0, 1, 2, 3, 4], "flat: no headings");
     }
 
     #[test]
     fn find_holds_a_row_by_its_title_host_or_project_ignoring_case() {
         let l = sample();
         assert_eq!(keys(&l.shown("TITLE D")), ["d"]);
-        assert_eq!(keys(&l.shown("/a")), ["e", "c"]);
+        assert_eq!(keys(&l.shown("/a")), ["c", "e"]);
         assert!(l.shown("nothing here").is_empty());
     }
 
@@ -884,10 +939,10 @@ mod tests {
         assert_eq!(on_action(&mut st, &l, "jobs", "down"), None);
         assert_eq!(on_action(&mut st, &l, "jobs", "bottom"), None);
         assert_eq!(st.at, 4);
-        assert_eq!(on_action(&mut st, &l, "jobs", "open"), Some(Outcome::Open("a".into())));
+        assert_eq!(on_action(&mut st, &l, "jobs", "open"), Some(Outcome::Open("w".into())));
         assert_eq!(on_action(&mut st, &l, "jobs", "up"), None);
-        assert_eq!(on_action(&mut st, &l, "jobs", "take"), Some(Outcome::Take("d".into())));
-        assert_eq!(on_action(&mut st, &l, "jobs", "stop"), Some(Outcome::Cancel("d".into())));
+        assert_eq!(on_action(&mut st, &l, "jobs", "take"), Some(Outcome::Take("e".into())));
+        assert_eq!(on_action(&mut st, &l, "jobs", "stop"), Some(Outcome::Cancel("e".into())));
         assert_eq!(on_action(&mut st, &l, "jobs", "close"), Some(Outcome::Close));
         assert_eq!(on_action(&mut st, &l, "window", "down"), None, "other contexts are not the list's");
     }
@@ -899,7 +954,7 @@ mod tests {
         on_action(&mut st, &l, "jobs", "find");
         set_text(&mut st, "/a");
         assert_eq!(st.mode, Mode::Find("/a".into()));
-        assert_eq!(on_enter(&mut st, &l), Some(Outcome::Open("e".into())), "Enter opens the first shown row");
+        assert_eq!(on_enter(&mut st, &l), Some(Outcome::Open("c".into())), "Enter opens the first shown row");
         set_text(&mut st, "/");
         assert_eq!(st.mode, Mode::Find("/".into()));
         on_action(&mut st, &l, "jobs_input", "cancel");
@@ -912,11 +967,11 @@ mod tests {
         let mut st = State::default();
         on_action(&mut st, &l, "jobs", "down");
         on_action(&mut st, &l, "jobs", "message");
-        assert_eq!(st.mode, Mode::Message { key: "e".into(), text: String::new() });
+        assert_eq!(st.mode, Mode::Message { key: "a".into(), text: String::new() });
         assert_eq!(on_enter(&mut st, &l), None, "nothing typed sends nothing");
         on_action(&mut st, &l, "jobs", "message");
         set_text(&mut st, "retry this");
-        assert_eq!(on_enter(&mut st, &l), Some(Outcome::Message { key: "e".into(), text: "retry this".into() }));
+        assert_eq!(on_enter(&mut st, &l), Some(Outcome::Message { key: "a".into(), text: "retry this".into() }));
         assert_eq!(st.mode, Mode::Plain);
     }
 
@@ -925,11 +980,18 @@ mod tests {
         let l = sample();
         let mut st = State::default();
         assert_eq!(on_action(&mut st, &l, "jobs", "terminate"), None);
-        assert_eq!(st.mode, Mode::Confirm("w".into()));
-        assert_eq!(on_action(&mut st, &l, "jobs_confirm", "confirm"), Some(Outcome::Terminate("w".into())));
+        assert_eq!(st.mode, Mode::Confirm("d".into()));
+        assert_eq!(on_action(&mut st, &l, "jobs_confirm", "confirm"), Some(Outcome::Terminate("d".into())));
         on_action(&mut st, &l, "jobs", "terminate");
         cancel_confirm(&mut st);
         assert_eq!(st.mode, Mode::Plain, "any other key cancels");
+    }
+
+    #[test]
+    fn a_cards_status_is_working_needs_you_or_its_age_and_spend() {
+        assert_eq!(facts("2d", "$0.41"), "2d · $0.41");
+        assert_eq!(facts("2d", ""), "2d", "no spend, no separator");
+        assert_eq!(facts("", ""), "");
     }
 
     #[test]
