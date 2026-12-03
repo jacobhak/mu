@@ -54,6 +54,7 @@ pub const WINDOW_ACTIONS: &[&str] = &[
     "split_right",
     "split_down",
     "close_tile",
+    "stop_agent",
     "focus_next",
     "focus_prev",
     "focus_left",

@@ -25,17 +25,17 @@ impl Shell {
     }
 
     /// Sets the sidebar's scope filter (`All` / `Live` / `Tab` / `Project`).
-    pub(super) fn set_agent_scope(&mut self, scope: AgentScope) {
+    pub(crate) fn set_agent_scope(&mut self, scope: AgentScope) {
         self.opts.gui.agent_list = scope;
     }
 
-    /// Cycles the sidebar's scope filter (`All` → `Live` → `Tab` → `Project` → `All`).
+    /// Cycles the sidebar's scope filter (`Tab` → `Live` → `Project` → `All` → `Tab`).
     pub(super) fn cycle_agent_scope(&mut self) {
         self.opts.gui.agent_list = match self.opts.gui.agent_list {
-            AgentScope::All => AgentScope::Live,
-            AgentScope::Live => AgentScope::Tab,
-            AgentScope::Tab => AgentScope::Project,
+            AgentScope::Tab => AgentScope::Live,
+            AgentScope::Live => AgentScope::Project,
             AgentScope::Project => AgentScope::All,
+            AgentScope::All => AgentScope::Tab,
         };
     }
 
@@ -197,7 +197,7 @@ impl Shell {
             AgentScope::All => rows,
             AgentScope::Live => rows.into_iter().filter(|r| !r.recent).collect(),
             AgentScope::Tab => {
-                let keys: Vec<String> = self
+                let mut keys: Vec<String> = self
                     .tab()
                     .sessions()
                     .into_iter()
@@ -213,6 +213,9 @@ impl Shell {
                         })
                     })
                     .collect();
+                for &k in &self.parked_drafts {
+                    keys.push(format!("{}{}", watch::DRAFT_KEY, k.0));
+                }
                 rows.into_iter().filter(|r| keys.contains(&r.key)).collect()
             }
             AgentScope::Project => {

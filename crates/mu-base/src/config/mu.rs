@@ -57,7 +57,7 @@ pub struct MuGui {
 impl Default for MuGui {
     fn default() -> Self {
         Self {
-            agent_list: AgentScope::All,
+            agent_list: AgentScope::Tab,
             agent_group: AgentGroup::State,
             project_rows: 5,
             jump_counts: JumpCount::Shown,
@@ -82,11 +82,11 @@ pub enum AgentGroup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentScope {
     /// Every agent, and the ended sessions.
-    #[default]
     All,
     /// The agents that run, wait or idle; no ended sessions.
     Live,
     /// The agents the tiles of the tab on show hold.
+    #[default]
     Tab,
     /// The agents in the focused session's project.
     Project,
@@ -146,7 +146,7 @@ mod gui_tests {
                 number_hints: false
             }
         );
-        assert_eq!(read("[gui]\nagent_list = \"everything\"").agent_list, AgentScope::All);
+        assert_eq!(read("[gui]\nagent_list = \"everything\"").agent_list, AgentScope::Tab);
         assert_eq!(read("[gui]\nagent_group = \"folders\"").agent_group, AgentGroup::State);
         assert_eq!(AgentScope::Live.word(), "live");
     }

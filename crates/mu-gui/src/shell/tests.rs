@@ -773,12 +773,12 @@ fn sidebar_filter_and_grouping_controls_update_the_listing(cx: &mut TestAppConte
     let (shell, vcx) = setup(cx);
     session_tab(&shell, vcx);
     shell.update_in(vcx, |s, window, cx| {
-        assert_eq!(s.listing(cx).shape.scope, AgentScope::All);
+        assert_eq!(s.listing(cx).shape.scope, AgentScope::Tab);
         assert_eq!(s.listing(cx).shape.group, AgentGroup::State);
         s.agents_action(AgentOutcome::Head(Head::Scope(AgentScope::Live)), window, cx);
         assert_eq!(s.listing(cx).shape.scope, AgentScope::Live);
         s.window_action("cycle_agent_scope", window, cx);
-        assert_eq!(s.listing(cx).shape.scope, AgentScope::Tab);
+        assert_eq!(s.listing(cx).shape.scope, AgentScope::Project);
         s.agents_action(AgentOutcome::CycleGroup, window, cx);
         assert_eq!(s.listing(cx).shape.group, AgentGroup::Project);
         s.window_action("cycle_agent_group", window, cx);

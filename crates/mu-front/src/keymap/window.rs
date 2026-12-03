@@ -48,6 +48,8 @@ binds! {
     WINDOW_SPLIT_RIGHT = "window", "split_right", ["cmd+shift+\\", "ctrl+x 3"];
     WINDOW_SPLIT_DOWN = "window", "split_down", ["cmd+shift+-", "ctrl+x 2"];
     WINDOW_CLOSE_TILE = "window", "close_tile", ["cmd+w", "ctrl+shift+w", "ctrl+x 0"];
+    /// Stop the focused tile's agent (asks first; its conversation stays on disk).
+    WINDOW_STOP_AGENT = "window", "stop_agent", ["cmd+shift+w", "ctrl+x S"];
     /// The next tile, wrapping; bars are reached by direction.
     WINDOW_FOCUS_NEXT = "window", "focus_next", ["ctrl+x o"];
     WINDOW_FOCUS_PREV = "window", "focus_prev", ["ctrl+x O"];

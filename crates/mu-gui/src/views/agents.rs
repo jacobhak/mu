@@ -163,7 +163,10 @@ impl Listing {
         let rows = held(&self.rows, query);
         let searching = !query.is_empty();
         match self.shape.group {
-            AgentGroup::None => rows.into_iter().map(Item::Row).collect(),
+            AgentGroup::None => {
+                let (recent, live): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.recent);
+                live.into_iter().chain(recent).map(Item::Row).collect()
+            }
             AgentGroup::State => {
                 let mut needs_you = Vec::new();
                 let mut working = Vec::new();
@@ -208,8 +211,9 @@ impl Listing {
                 out
             }
             AgentGroup::Project => {
+                let (recent, live): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.recent);
                 let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
-                for r in rows {
+                for r in live {
                     match groups.iter_mut().find(|(p, _)| *p == r.project) {
                         Some((_, v)) => v.push(r),
                         None => groups.push((&r.project, vec![r])),
@@ -235,6 +239,21 @@ impl Listing {
                     out.extend(rows[..limit].iter().copied().map(Item::Row));
                     if !searching && cut > 0 && total > cut {
                         out.push(Item::More { group: project, hidden: total - limit });
+                    }
+                }
+                if !recent.is_empty() {
+                    let key = "state:recent";
+                    let total = recent.len();
+                    let folded = !searching && self.shape.folded.contains(key);
+                    out.push(Item::Head { key, label: "Recent", kind: HeadKind::Recent, folded, count: total });
+                    if !folded {
+                        let cut = self.shape.project_rows;
+                        let open = searching || self.shape.more.contains(key);
+                        let limit = if cut == 0 || open { total } else { cut.min(total) };
+                        out.extend(recent[..limit].iter().copied().map(Item::Row));
+                        if !searching && cut > 0 && total > cut {
+                            out.push(Item::More { group: key, hidden: total - limit });
+                        }
                     }
                 }
                 out
@@ -390,7 +409,7 @@ pub fn on_action(st: &mut State, listing: &Listing, ctx: &str, name: &str) -> Op
             }
         }
         ("jobs", "find") => st.mode = Mode::Find(String::new()),
-        ("jobs", "cycle_scope") => return Some(Outcome::CycleScope),
+        ("jobs", "switch_tab") | ("jobs", "cycle_scope") => return Some(Outcome::CycleScope),
         ("jobs", "cycle_group") => return Some(Outcome::CycleGroup),
         ("jobs_input", "cancel") => st.mode = Mode::Plain,
         ("jobs_confirm", "confirm") => {
@@ -486,10 +505,10 @@ pub fn view(
     if wide { wide_view(c, listing, st, pick, line, extras) } else { narrow_view(c, listing, st, pick, line, extras) }
 }
 
-/// The scope filter pills (`All`, `Live`, `Tab`, `Proj`) and grouping toggle (`State` / `Project` / `Flat`).
+/// The scope filter pills (`Tab`, `Live`, `Proj`, `All`) and grouping toggle (`State` / `Proj` / `Flat`).
 fn filter_bar(t: &Theme, shape: &Shape, on_head: Option<&OnHead>) -> Div {
     let scopes =
-        [(AgentScope::All, "All"), (AgentScope::Live, "Live"), (AgentScope::Tab, "Tab"), (AgentScope::Project, "Proj")];
+        [(AgentScope::Tab, "Tab"), (AgentScope::Live, "Live"), (AgentScope::Project, "Proj"), (AgentScope::All, "All")];
     let mut pills = div().flex().items_center().gap(px(2.));
     for (i, (scope, label)) in scopes.into_iter().enumerate() {
         let active = shape.scope == scope;
@@ -550,6 +569,7 @@ fn heading(t: &Theme, item: Item, at: usize, first: bool, on_head: Option<&OnHea
         HeadKind::Recent => (Icon::Clock, t.tertiary, t.tertiary),
     };
     let show_count = folded || kind != HeadKind::Project;
+    let is_recent = kind == HeadKind::Recent;
     let line = small(t)
         .flex()
         .flex_none()
@@ -558,7 +578,8 @@ fn heading(t: &Theme, item: Item, at: usize, first: bool, on_head: Option<&OnHea
         .font_weight(ty::SUBHEADLINE.emphasized)
         .text_color(label_color)
         .px(px(metrics::STACK))
-        .pt(px(if first { metrics::GRID } else { metrics::PARA_GAP }))
+        .when(is_recent && !first, |d| d.mt_auto().border_t_1().border_color(t.separator).pt(px(metrics::PARA_GAP)))
+        .when(!is_recent || first, |d| d.pt(px(if first { metrics::GRID } else { metrics::PARA_GAP })))
         .pb(px(metrics::GRID))
         .child(icon(lead_icon, ty::SUBHEADLINE, icon_color))
         .child(div().min_w_0().truncate().child(label.to_string()))
@@ -864,7 +885,7 @@ fn wide_view(
         .child(key_hint(t, "S", "Terminate"))
         .child(key_hint(t, "t", "Take"))
         .child(key_hint(t, "/", "Find"))
-        .child(key_hint(t, "f", "Filter"))
+        .child(key_hint(t, "Tab", "Filter"))
         .child(key_hint(t, "v", "Group"));
     dim(c, div_col().size_full().child(top).child(body).child(separator(t)).child(footer)).into_any_element()
 }
@@ -1017,8 +1038,8 @@ mod tests {
         let mut l =
             Listing::of(vec![row("live", "/a", AgentState::Idle, 10), ended, row("newer", "/b", AgentState::Idle, 20)]);
         l.shape.group = AgentGroup::None;
-        assert_eq!(keys(&l.shown("")), ["newer", "old", "live"], "live and ended sort together when flat");
-        let mut st = State { at: 1, ..State::default() };
+        assert_eq!(keys(&l.shown("")), ["newer", "live", "old"], "ended sessions sit at the bottom");
+        let mut st = State { at: 2, ..State::default() };
         assert_eq!(on_action(&mut st, &l, "jobs", "open"), Some(Outcome::Open("old".into())), "Enter resumes it");
         for key in ["take", "stop", "terminate", "message"] {
             assert_eq!(on_action(&mut st, &l, "jobs", key), None, "{key}");
@@ -1134,6 +1155,7 @@ mod tests {
         assert_eq!(on_action(&mut st, &l, "jobs", "stop"), Some(Outcome::Cancel("e".into())));
         assert_eq!(on_action(&mut st, &l, "jobs", "close"), Some(Outcome::Close));
         assert_eq!(on_action(&mut st, &l, "jobs", "cycle_scope"), Some(Outcome::CycleScope));
+        assert_eq!(on_action(&mut st, &l, "jobs", "switch_tab"), Some(Outcome::CycleScope));
         assert_eq!(on_action(&mut st, &l, "jobs", "cycle_group"), Some(Outcome::CycleGroup));
         assert_eq!(on_action(&mut st, &l, "window", "down"), None, "other contexts are not the list's");
     }

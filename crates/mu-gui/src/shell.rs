@@ -1208,6 +1208,11 @@ impl Shell {
             "split_right" => self.split(Some(Axis::Row), window, cx),
             "split_down" => self.split(Some(Axis::Col), window, cx),
             "close_tile" => self.close_focused(),
+            "stop_agent" => {
+                if let Some(key) = self.focused_session() {
+                    self.stop_session_agent(key, window, cx);
+                }
+            }
             "focus_next" => self.tab_mut().focus_cycle(true),
             "focus_prev" => self.tab_mut().focus_cycle(false),
             "focus_left" => self.tab_mut().focus_dir(Dir::Left),

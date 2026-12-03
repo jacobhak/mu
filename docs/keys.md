@@ -85,7 +85,7 @@ The list, on both of its tabs (Jobs and Sessions), is context `jobs`:
 | `top`, `bottom` | `home`, `g` / `end`, `G` | |
 | `page_down`, `page_up` | `pagedown` / `pageup` | |
 | `open` | `enter` | Jobs: open the transcript. Sessions: peek at the session. |
-| `switch_tab` | `tab`, `shift+tab` | Between Jobs and Sessions. |
+| `switch_tab` | `tab`, `shift+tab` | TUI: between Jobs and Sessions. Desktop sidebar: cycle the filter (`Tab`, `Live`, `Project`, `All`). |
 | `kill` | `x` | Jobs: cancel the selected running job. |
 | `kill_all` | `X` | Jobs: cancel every running job (asks first). |
 | `diff`, `apply` | `d` / `a` | Jobs: show or apply a finished job's result. |
@@ -176,6 +176,7 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `split` | `cmd+n`, `ctrl+shift+n`, `ctrl+x enter` | Split the tile in the spiral order. |
 | `split_right`, `split_down` | `cmd+shift+\`, `ctrl+x 3` / `cmd+shift+-`, `ctrl+x 2` | |
 | `close_tile` | `cmd+w`, `ctrl+shift+w`, `ctrl+x 0` | |
+| `stop_agent` | `cmd+shift+w`, `ctrl+x S` | Stop the focused tile's agent (asks first; its conversation stays on disk). |
 | `focus_next`, `focus_prev` | `ctrl+x o` / `ctrl+x O` | The next or previous tile, wrapping. |
 | `focus_left`, `focus_down` | `cmd+alt+left`, `ctrl+shift+h`, `ctrl+x left` / `cmd+alt+down`, `ctrl+shift+j`, `ctrl+x down` | |
 | `focus_up`, `focus_right` | `cmd+alt+up`, `ctrl+shift+up`, `ctrl+x up` / `cmd+alt+right`, `ctrl+shift+l`, `ctrl+x right` | `ctrl+shift+k` is the full palette. |

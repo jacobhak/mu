@@ -181,6 +181,7 @@ window.split: Super+n, Ctrl+Shift+N, Ctrl+X Enter
 window.split_right: Shift+Super+\, Ctrl+X 3
 window.split_down: Shift+Super+-, Ctrl+X 2
 window.close_tile: Super+w, Ctrl+Shift+W, Ctrl+X 0
+window.stop_agent: Super+Shift+W, Ctrl+X S
 window.focus_next: Ctrl+X o
 window.focus_prev: Ctrl+X O
 window.focus_left: Alt+Super+Left, Ctrl+Shift+H, Ctrl+X Left

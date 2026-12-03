@@ -158,6 +158,7 @@ pub const MENUS: &[Menu] = &[
         title: "Session",
         items: &[
             i("Stop Turn", k("chat", "abort")),
+            i("Stop Agent…", k("window", "stop_agent")),
             i("Quote from Transcript", k("chat", "reply")),
             s("Cycle Thinking Level", k("chat", "cycle_thinking")),
             s("Jump to Next Request", k("window", "next_request")),
