@@ -122,7 +122,7 @@ review.edit: Ctrl+G
 review.note: n
 review.toggle_focus: Tab, Shift+Tab
 review.page_up: PageUp
-review.page_down: PageDown
+review.page_down: PageDown, Space
 review.top: Home
 review.bottom: End
 review.scroll_up: Up, k

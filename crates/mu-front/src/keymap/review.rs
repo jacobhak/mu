@@ -13,7 +13,7 @@ binds! {
     REVIEW_NOTE = "review", "note", ["n"];
     REVIEW_TOGGLE_FOCUS = "review", "toggle_focus", ["tab", "shift+tab"];
     REVIEW_PAGE_UP = "review", "page_up", ["pageup"];
-    REVIEW_PAGE_DOWN = "review", "page_down", ["pagedown"];
+    REVIEW_PAGE_DOWN = "review", "page_down", ["pagedown", "space"];
     REVIEW_TOP = "review", "top", ["home"];
     REVIEW_BOTTOM = "review", "bottom", ["end"];
     /// Document focused.

@@ -228,6 +228,10 @@ fn a_long_plan_in_the_dock_scrolls(cx: &mut TestAppContext) {
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     let at = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
     assert!(at < 0.0, "Page Down moved the document");
+    key(vcx, &view, Key::plain(KeyCode::Char(' ')));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let spaced = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+    assert!(spaced < at, "Space pages down, as Page Down does");
     key(vcx, &view, Key::plain(KeyCode::Home));
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     let top = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
@@ -251,6 +255,56 @@ fn a_long_plan_in_the_dock_scrolls(cx: &mut TestAppContext) {
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     key(vcx, &view, Key::plain(KeyCode::Down));
     assert_eq!(focus(vcx), mu_front::review::Focus::Actions, "Down at the end of the document moves to the actions");
+}
+
+/// Refining a plan: the action that wants a note opens the field, the typed text goes with Enter, and the
+/// decision reaches the agent's reply handle whatever the document's scroll state or the focus was.
+#[gpui::test]
+fn refining_a_plan_sends_the_note_on_the_reply_handle(cx: &mut TestAppContext) {
+    use mu_base::events::{ActionInput, ActionSpec, ReviewRequest};
+    use mu_front::keys::KeyCode;
+    let (view, vcx) = setup(cx);
+    let content = (1..=200).map(|i| format!("{i}. step {i}\n")).collect::<String>();
+    let action = |id: &str, label: &str, input| ActionSpec {
+        id: id.into(),
+        label: label.into(),
+        disabled: false,
+        input,
+        keeps_context: false,
+        approves: false,
+    };
+    let request = ReviewRequest {
+        header: "Plan review".into(),
+        title: "Long".into(),
+        uri: None,
+        file: None,
+        content,
+        note: None,
+        actions: vec![
+            action("execute", "Approve and execute", ActionInput::None),
+            action("park", "Park plan", ActionInput::None),
+            action("refine", "Refine plan", ActionInput::Required),
+        ],
+        default: 0,
+        models: false,
+        cancel_turn: false,
+        cancel_notice: String::new(),
+    };
+    let (reply, mut answer) = oneshot::channel();
+    event(vcx, &view, AgentEvent::Review { request, reply });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key(vcx, &view, Key::plain(KeyCode::PageDown));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key(vcx, &view, Key::plain(KeyCode::Char('3')));
+    assert!(view.read_with(vcx, |v, _| v.request_docked()), "the note is asked for first");
+    for c in "tighter".chars() {
+        key(vcx, &view, Key::plain(KeyCode::Char(c)));
+    }
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    let choice = answer.try_recv().expect("the decision reached the reply handle");
+    assert_eq!((choice.id.as_str(), choice.text.as_deref()), ("refine", Some("tighter")));
+    assert!(view.read_with(vcx, |v, _| !v.request_docked()), "answered: the dock closes");
 }
 
 #[gpui::test]

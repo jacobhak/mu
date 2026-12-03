@@ -246,7 +246,7 @@ The document review (context `review`). Typing feedback uses the `editor` keys (
 | `edit` | `ctrl+g` | Open the document in the editor (when it is a file). |
 | `note` | `n` | On an action that takes an optional note: type it. |
 | `toggle_focus` | `tab`, `shift+tab` | Move between the document and the actions. |
-| `page_up`, `page_down` | `pageup` / `pagedown` | |
+| `page_up`, `page_down` | `pageup` / `pagedown`, `space` | |
 | `top`, `bottom` | `home` / `end` | |
 | `scroll_up`, `scroll_down` | `up`, `k` / `down`, `j` | Document focused; scrolling down past the end moves to the actions. |
 | `doc_top`, `doc_bottom` | `g` / `G` | Document focused. |
