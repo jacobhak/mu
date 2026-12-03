@@ -736,28 +736,22 @@ fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
         None if text.is_empty() => div(),
         None => md_div(t, &end_quotes(&text), false, false),
     };
-    let inner = div()
+    let bubble = div()
         .flex()
         .flex_col()
-        .flex_1()
         .min_w_0()
+        .max_w(gpui::relative(0.82))
+        .overflow_hidden()
         .gap(px(metrics::STACK))
-        .px(px(metrics::PAD))
-        .py(px(10.0))
+        .px(px(14.0))
+        .py(px(9.0))
+        .rounded(px(14.0))
+        .bg(t.fill)
+        .border_1()
+        .border_color(t.border)
         .child(body)
         .children((!images.is_empty()).then(|| thumbs(cx, id, images, 0.0)));
-    div()
-        .flex()
-        .flex_row()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .rounded(px(metrics::CARD_RADIUS))
-        .bg(t.accent_soft)
-        .border_1()
-        .border_color(t.accent_border)
-        .child(div().flex_none().w(px(3.0)).bg(t.accent))
-        .child(inner)
+    div().flex().flex_row().justify_end().w_full().min_w_0().child(bubble)
 }
 
 thread_local! {

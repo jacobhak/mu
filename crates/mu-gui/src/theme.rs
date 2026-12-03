@@ -316,9 +316,6 @@ pub struct Theme {
     pub well: Hsla,
     /// Subtle hairline border for cards and wells.
     pub border: Hsla,
-    /// Subtle tinted surface and border for user prompt turns.
-    pub accent_soft: Hsla,
-    pub accent_border: Hsla,
     /// Inline code pill background in prose.
     pub code_bg: Hsla,
     /// Subtle success badge fill (e.g. completed todo count).
@@ -386,8 +383,6 @@ impl Theme {
             surface: h(if dark { over(bg, ink, 0.045) } else { over(bg, (255, 255, 255), 0.72) }),
             well: h(if dark { pal.get("dark_background") } else { over(bg, ink, 0.04) }),
             border: alpha(ink, if dark { 0.10 } else { 0.11 }),
-            accent_soft: alpha(accent, if dark { 0.11 } else { 0.08 }),
-            accent_border: alpha(accent, if dark { 0.34 } else { 0.32 }),
             code_bg: alpha(ink, if dark { 0.075 } else { 0.06 }),
             ok_soft: alpha(green, if dark { 0.12 } else { 0.10 }),
             raised: h(if dark { pal.get("lighter_background") } else { bg }),
