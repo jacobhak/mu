@@ -130,24 +130,24 @@ impl Shell {
         let t = &self.theme;
         let Some(kind) = tab.kind(id) else { return div().into_any_element() };
         let focused = tab.focus == Focus::Tile(id);
-        // A lone tile (the only one shown, zoomed or not) is capped, and the chrome shows either side of it.
+        // A lone session tile is capped in width, centered on the tile's own background with no side gutters.
         let lone = rects.len() == 1;
         let max = if lone && matches!(kind, ViewKind::Session(_)) { vw * MAX_TILE_SHARE } else { f32::MAX };
         let multi = rects.len() > 1 || tab.left_on || tab.right_on;
-        let pane = panel()
+        let pane = panel().h_full().w_full().max_w(px(max)).child(self.render_tile(kind, focused));
+        div()
             .id(("tile", id))
-            .h_full()
-            .w_full()
-            .max_w(px(max))
+            .size_full()
+            .flex()
+            .justify_center()
             .bg(if focused { t.window } else { t.sunk })
             .when(multi, |d| d.border_t_2().border_color(if focused { t.accent } else { gpui::transparent_black() }))
-            .when(lone && max < f32::MAX, |d| d.border_x_1().border_color(t.separator))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| this.focus_view(Focus::Tile(id), window, cx)),
             )
-            .child(self.render_tile(kind, focused));
-        div().size_full().flex().justify_center().child(pane).into_any_element()
+            .child(pane)
+            .into_any_element()
     }
 
     /// A bar holds one view, or several stacked or tabbed. The view that takes the keys is the bar's selected one.
@@ -502,7 +502,7 @@ impl Render for Shell {
             .border_y_1()
             .border_color(t.separator)
             .when_some(self.render_bar(tab, Side::Left, cx), |d, b| d.child(b).child(divider(&t, Axis::Row)))
-            .child(div().flex_1().min_w_0().h_full().child(main))
+            .child(div().flex_1().min_w_0().h_full().bg(t.window).child(main))
             .when_some(self.render_bar(tab, Side::Right, cx), |d, b| d.child(divider(&t, Axis::Row)).child(b));
 
         div()
