@@ -240,6 +240,12 @@ pub struct Shell {
     hosts: BTreeMap<String, HostConn>,
     /// The sessions the list opened, by the row they were opened on (a remote row has no agent id here).
     opened: BTreeMap<SessionKey, String>,
+    /// Draft sessions displaced from a tile when switching to another session: kept alive so neither the draft nor
+    /// its composer text is lost, and listed in the sidebar until explicitly closed or promoted to a live agent.
+    parked_drafts: BTreeSet<SessionKey>,
+    /// Unsent composer text saved when a live session is detached from all tiles, keyed by its row key, and restored
+    /// when the session is opened again.
+    composer_drafts: HashMap<String, String>,
     /// The notifications of the observers name a session by key, and an agent with no tile has none: one is made
     /// for each such agent, the first time it notifies.
     watch_keys: BTreeMap<String, SessionKey>,
@@ -330,6 +336,8 @@ impl Shell {
             _watch,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
+            parked_drafts: BTreeSet::new(),
+            composer_drafts: HashMap::new(),
             watch_keys: BTreeMap::new(),
             sources: Vec::new(),
             polling: false,
@@ -404,6 +412,8 @@ impl Shell {
             _watch,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
+            parked_drafts: BTreeSet::new(),
+            composer_drafts: HashMap::new(),
             watch_keys: BTreeMap::new(),
             sources: Vec::new(),
             polling: false,
@@ -544,14 +554,15 @@ impl Shell {
         }
         let key = self.new_session(window, cx);
         let mu = launch::mu_binary();
-        self.attach(key, id, false, &mu, window, cx);
+        self.attach(key, id.clone(), false, &mu, window, cx);
+        self.restore_composer_draft(key, &id, window, cx);
         key
     }
 
     /// The agent `id` in the focused tile (a row of the palette or the agent list).
     pub fn show_agent(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.attach_agent(id, window, cx);
-        self.put_focused(ViewKind::Session(key));
+        self.put_focused(ViewKind::Session(key), cx);
         self.after_change(window, cx);
     }
 
@@ -677,7 +688,7 @@ impl Shell {
     /// What the tile views and the sessions are told after anything changed: the dropped entities go, the new ones
     /// are made, and each view learns whether it has the focus.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.release();
+        self.release(cx);
         self.ensure_views(window, cx);
         let visible = self.visible_sessions();
         self.unread.retain(|k| !visible.contains(k));
@@ -699,11 +710,54 @@ impl Shell {
         self.persist_workspace(window, cx);
     }
 
-    /// The sessions no tab shows are dropped, which detaches them, except the floating panel's session.
-    fn release(&mut self) {
+    /// Parks a draft session that was replaced in a tile by another view so neither the draft nor its composer text
+    /// is lost when switching sessions.
+    pub(super) fn park_displaced_draft(&mut self, old: Option<ViewKind>, new: &ViewKind, cx: &App) {
+        if let Some(ViewKind::Session(k)) = old
+            && ViewKind::Session(k) != *new
+            && self.sessions.get(&k).is_some_and(|v| v.read(cx).is_draft())
+        {
+            self.parked_drafts.insert(k);
+        }
+    }
+
+    /// Restores any unsent composer text that was saved when `row_key` was previously detached.
+    pub(super) fn restore_composer_draft(
+        &mut self,
+        session: SessionKey,
+        row_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(text) = self.composer_drafts.remove(row_key)
+            && let Some(view) = self.sessions.get(&session).cloned()
+        {
+            view.update(cx, |v, cx| v.draft(&text, window, cx));
+        }
+    }
+
+    /// The sessions no tab shows are dropped, which detaches them, except the floating panel's session and parked
+    /// draft sessions. Unsent composer text on a detached live session is saved and restored if opened again.
+    fn release(&mut self, cx: &App) {
+        self.parked_drafts.retain(|k| self.sessions.get(k).is_some_and(|v| v.read(cx).is_draft()));
         let mut live: BTreeSet<SessionKey> =
             self.tabs.iter().flat_map(|t| t.views()).filter_map(ViewKind::session).collect();
         live.extend(self.float);
+        live.extend(self.parked_drafts.iter().copied());
+        for (k, view) in &self.sessions {
+            if !live.contains(k) {
+                let s = view.read(cx);
+                let text = s.composer_text(cx);
+                let row_key = self.opened.get(k).cloned().or_else(|| s.agent_id().map(str::to_string));
+                if let Some(rk) = row_key {
+                    if text.is_empty() {
+                        self.composer_drafts.remove(&rk);
+                    } else {
+                        self.composer_drafts.insert(rk, text);
+                    }
+                }
+            }
+        }
         if self.setup_key.is_some_and(|k| !live.contains(&k)) {
             self.setup_key = None;
             self.setup = Setup::new(self.km.clone());
@@ -750,7 +804,8 @@ impl Shell {
             let is_focused = focused.as_ref() == Some(&h.kind);
             let session = h.kind.session().and_then(|k| self.sessions.get(&k).cloned());
             let wide = tiles.contains(&h.kind);
-            let dimmed = focused.is_some() && !is_focused;
+            // Only unfocused split tiles dim; sidebars stay full brightness so they remain readable and never flash.
+            let dimmed = wide && focused.is_some() && !is_focused;
             h.view.update(cx, |v, cx| v.sync(session, is_focused, dimmed, wide, window, cx));
         }
     }
@@ -859,7 +914,7 @@ impl Shell {
             SessionEvent::StopAgent => self.stop_session_agent(key, window, cx),
             SessionEvent::Reattach => self.reattach(key, window, cx),
             SessionEvent::OpenView(name) => {
-                self.open_view(name, Some(key));
+                self.open_view(name, Some(key), cx);
                 self.after_change(window, cx);
             }
             SessionEvent::HostFileWritten(path) => {
@@ -972,7 +1027,7 @@ impl Shell {
     fn attach_command(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.new_session(window, cx);
         self.attach_link(key, None, Link::new(command, None), Role::Observe, window, cx);
-        self.put_focused(ViewKind::Session(key));
+        self.put_focused(ViewKind::Session(key), cx);
         self.after_change(window, cx);
     }
 
@@ -1078,31 +1133,36 @@ impl Shell {
     }
 
     /// Puts `kind` in the focused tile, or in the focused bar's selected view. `false` when neither has the focus.
-    fn put_focused(&mut self, kind: ViewKind) -> bool {
-        let tab = self.tab_mut();
-        match tab.focus {
-            Focus::Tile(i) if tab.tiles.contains_key(&i) => {
-                tab.tiles.insert(i, kind);
-                let f = tab.focus;
-                tab.set_focus(f);
-                true
-            }
-            Focus::Bar(side) => {
-                let bar = match side {
-                    Side::Left => tab.left.as_mut(),
-                    Side::Right => tab.right.as_mut(),
-                };
-                match bar {
-                    Some(bar) if !bar.views.is_empty() => {
-                        let sel = bar.selected.min(bar.views.len() - 1);
-                        bar.views[sel] = kind;
-                        true
-                    }
-                    _ => false,
+    pub(super) fn put_focused(&mut self, kind: ViewKind, cx: &App) -> bool {
+        let old = {
+            let tab = self.tab_mut();
+            match tab.focus {
+                Focus::Tile(i) if tab.tiles.contains_key(&i) => {
+                    let prev = tab.tiles.insert(i, kind.clone());
+                    let f = tab.focus;
+                    tab.set_focus(f);
+                    Some(prev)
                 }
+                Focus::Bar(side) => {
+                    let bar = match side {
+                        Side::Left => tab.left.as_mut(),
+                        Side::Right => tab.right.as_mut(),
+                    };
+                    match bar {
+                        Some(bar) if !bar.views.is_empty() => {
+                            let sel = bar.selected.min(bar.views.len() - 1);
+                            let prev = std::mem::replace(&mut bar.views[sel], kind.clone());
+                            Some(Some(prev))
+                        }
+                        _ => None,
+                    }
+                }
+                Focus::Tile(_) => None,
             }
-            Focus::Tile(_) => false,
-        }
+        };
+        let Some(prev) = old else { return false };
+        self.park_displaced_draft(prev, &kind, cx);
+        true
     }
 
     /// The tab's name, or else the project: the directory its first session works in (`~` for the home directory).
@@ -1128,7 +1188,10 @@ impl Shell {
             "new_tab" => self.new_tab(window, cx),
             "close_tab" => {
                 if self.tabs.len() > 1 {
-                    self.tabs.remove(self.active);
+                    let removed = self.tabs.remove(self.active);
+                    for s in removed.sessions() {
+                        self.parked_drafts.remove(&s);
+                    }
                     self.active = self.active.min(self.tabs.len() - 1);
                 }
             }
@@ -1163,6 +1226,9 @@ impl Shell {
             "zoom_window" => window.zoom_window(),
             "toggle_left_bar" => self.toggle_bar(Side::Left),
             "toggle_right_bar" => self.toggle_bar(Side::Right),
+            "focus_left_bar" => self.focus_left_bar(),
+            "cycle_agent_scope" => self.cycle_agent_scope(),
+            "cycle_agent_group" => self.cycle_agent_group(),
             "open_view" => self.open_view_picker(window, cx),
             "pin_view" => self.pin_view(),
             "save_layout" => self.save_layout_picker(window, cx),
@@ -1269,13 +1335,19 @@ impl Shell {
         match self.tab().focus {
             Focus::Bar(side) => self.toggle_bar(side),
             Focus::Tile(_) => {
+                let closing = self.tab().focused_view().and_then(ViewKind::session);
                 if let Err(why) = self.tab_mut().close_tile() {
                     if self.tabs.len() > 1 {
-                        self.tabs.remove(self.active);
+                        let removed = self.tabs.remove(self.active);
+                        for s in removed.sessions() {
+                            self.parked_drafts.remove(&s);
+                        }
                         self.active = self.active.min(self.tabs.len() - 1);
                     } else {
                         self.note = Some(why.into());
                     }
+                } else if let Some(k) = closing {
+                    self.parked_drafts.remove(&k);
                 }
             }
         }
@@ -1301,7 +1373,7 @@ impl Shell {
     }
 
     /// Puts the named view in the focused tile. It shows the session the picker named, else the last one focused.
-    fn open_view(&mut self, name: &str, target: Option<SessionKey>) {
+    fn open_view(&mut self, name: &str, target: Option<SessionKey>, cx: &App) {
         let Some(session) = target.or(self.tab().last_session) else {
             self.note = Some("no session to show".into());
             return;
@@ -1315,7 +1387,7 @@ impl Shell {
             "files" => ViewKind::Files { session, pinned: false },
             _ => return,
         };
-        if !self.put_focused(kind) {
+        if !self.put_focused(kind, cx) {
             self.note = Some("no tile is focused to show the view in".into());
         }
     }
@@ -1386,6 +1458,8 @@ impl Shell {
         self.waiting.clear();
         self.unread.clear();
         self.opened.clear();
+        self.parked_drafts.clear();
+        self.composer_drafts.clear();
         self.starting.clear();
         self.views.clear();
         self.hosts.clear();

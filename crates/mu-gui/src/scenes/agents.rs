@@ -111,7 +111,7 @@ fn bar(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 
 fn bar_grouped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let mut l = listing();
-    l.shape.group = true;
+    l.shape.group = mu_base::config::AgentGroup::Project;
     agents::view(&ctx(t), false, &l, &State { at: 1, ..State::default() }, None, None, &agents::Extras::default())
 }
 
@@ -119,7 +119,7 @@ fn bar_grouped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 /// keys' modifier held, so the rows they reach show their numbers.
 fn bar_shaped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let mut l = listing();
-    l.shape.group = true;
+    l.shape.group = mu_base::config::AgentGroup::Project;
     l.shape.folded.insert("~/code/private/brewery".into());
     l.shape.project_rows = 3;
     let numbers: Vec<String> = l.shown("").into_iter().map(|r| r.key.clone()).take(9).collect();

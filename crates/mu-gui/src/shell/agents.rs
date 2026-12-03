@@ -15,6 +15,39 @@ impl Shell {
         self.after_change(window, cx);
     }
 
+    /// Opens the left sidebar if hidden (with the agent list when empty) and moves keyboard focus directly to it.
+    pub(super) fn focus_left_bar(&mut self) {
+        let tab = self.tab_mut();
+        if !tab.left_on {
+            tab.toggle_bar(Side::Left, ViewKind::Agents);
+        }
+        tab.set_focus(Focus::Bar(Side::Left));
+    }
+
+    /// Sets the sidebar's scope filter (`All` / `Live` / `Tab` / `Project`).
+    pub(super) fn set_agent_scope(&mut self, scope: AgentScope) {
+        self.opts.gui.agent_list = scope;
+    }
+
+    /// Cycles the sidebar's scope filter (`All` → `Live` → `Tab` → `Project` → `All`).
+    pub(super) fn cycle_agent_scope(&mut self) {
+        self.opts.gui.agent_list = match self.opts.gui.agent_list {
+            AgentScope::All => AgentScope::Live,
+            AgentScope::Live => AgentScope::Tab,
+            AgentScope::Tab => AgentScope::Project,
+            AgentScope::Project => AgentScope::All,
+        };
+    }
+
+    /// Cycles the sidebar's grouping (`State` → `Project` → `None` → `State`).
+    pub(super) fn cycle_agent_group(&mut self) {
+        self.opts.gui.agent_group = match self.opts.gui.agent_group {
+            AgentGroup::State => AgentGroup::Project,
+            AgentGroup::Project => AgentGroup::None,
+            AgentGroup::None => AgentGroup::State,
+        };
+    }
+
     /// Starts the list's polls: `mu agent list` and the session sources, every `POLL` and on each activation of the
     /// window. A poll runs off the UI thread, and none starts while another runs.
     pub fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -121,10 +154,36 @@ impl Shell {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let home = paths::home().display().to_string();
         let facts = |id: &str| observers.status(id).unwrap_or_default();
-        let rows = self.in_scope(watch::rows(&self.roster, facts, &shown, &home, now), &home, cx);
+        let mut all_rows = watch::rows(&self.roster, facts, &shown, &home, now);
+        // Include parked draft sessions (displaced when switching sessions) so switching away from a draft never loses it.
+        for &key in &self.parked_drafts {
+            let Some(view) = self.sessions.get(&key) else { continue };
+            let s = view.read(cx);
+            if !s.is_draft() {
+                continue;
+            }
+            let text = s.composer_text(cx);
+            let title = watch::session_title(None, &text).unwrap_or_else(|| watch::NEW_SESSION.into());
+            let project = watch::project(&s.cwd().display().to_string(), &home);
+            all_rows.push(ListRow {
+                key: format!("{}{}", watch::DRAFT_KEY, key.0),
+                title,
+                host: "here".into(),
+                attached: "here".into(),
+                ran: "draft".into(),
+                cost: String::new(),
+                state: crate::views::AgentState::Idle,
+                project,
+                started: now,
+                waiting_since: None,
+                recent: false,
+            });
+        }
+        let rows = self.in_scope(all_rows, &home, cx);
         let mut listing = Listing::of(rows);
         listing.shape = AgentShape {
-            group: self.opts.gui.agent_group == AgentGroup::Project,
+            scope: self.opts.gui.agent_list,
+            group: self.opts.gui.agent_group,
             project_rows: self.opts.gui.project_rows,
             ..self.agent_shape.clone()
         };
@@ -144,7 +203,14 @@ impl Shell {
                     .into_iter()
                     .filter_map(|k| {
                         let opened = self.opened.get(&k).cloned();
-                        opened.or_else(|| self.sessions.get(&k)?.read(cx).agent_id().map(str::to_string))
+                        opened.or_else(|| {
+                            let s = self.sessions.get(&k)?.read(cx);
+                            if s.is_draft() {
+                                Some(format!("{}{}", watch::DRAFT_KEY, k.0))
+                            } else {
+                                s.agent_id().map(str::to_string)
+                            }
+                        })
                     })
                     .collect();
                 rows.into_iter().filter(|r| keys.contains(&r.key)).collect()
@@ -261,12 +327,16 @@ impl Shell {
         {
             view.update(cx, |v, cx| v.draft(&text, window, cx));
         }
-        self.show_session(session);
+        self.show_session(session, cx);
         self.after_change(window, cx);
     }
 
-    /// The session that shows the row `key`: one the list opened, or one attached to that agent.
+    /// The session that shows the row `key`: a draft by its key, one the list opened, or one attached to that agent.
     pub(super) fn session_of_row(&self, key: &str, cx: &App) -> Option<SessionKey> {
+        if let Some(id) = key.strip_prefix(watch::DRAFT_KEY).and_then(|s| s.parse::<u64>().ok()) {
+            let k = SessionKey(id);
+            return self.sessions.contains_key(&k).then_some(k);
+        }
         self.sessions
             .iter()
             .find(|(k, v)| self.opened.get(k).map(String::as_str) == Some(key) || v.read(cx).agent_id() == Some(key))
@@ -304,6 +374,7 @@ impl Shell {
         let session = self.new_session(window, cx);
         self.opened.insert(session, key.to_string());
         self.attach_link(session, id, link, role, window, cx);
+        self.restore_composer_draft(session, key, window, cx);
         Some(session)
     }
 
@@ -345,7 +416,7 @@ impl Shell {
 
     /// Shows the session `key`: the tile that holds it, in whichever tab, takes the focus and its tab comes forward;
     /// a bar of the active tab that holds it takes the focus; otherwise it goes in a tile.
-    pub(super) fn show_session(&mut self, key: SessionKey) {
+    pub(super) fn show_session(&mut self, key: SessionKey, cx: &App) {
         let kind = ViewKind::Session(key);
         let found = self
             .tabs
@@ -363,23 +434,27 @@ impl Shell {
         } else if tab.right.as_ref().is_some_and(|b| b.views.contains(&kind)) {
             tab.set_focus(Focus::Bar(Side::Right));
         } else {
-            self.put_in_tile(kind);
+            self.put_in_tile(kind, cx);
         }
     }
 
     /// Puts `kind` in the focused tile, or in the tab's first tile when a bar has the focus. `false` when the tab
     /// has no tile.
-    pub(super) fn put_in_tile(&mut self, kind: ViewKind) -> bool {
-        let tab = self.tab_mut();
-        let id = match tab.focus {
-            Focus::Tile(i) if tab.tiles.contains_key(&i) => i,
-            _ => match tab.tiles.keys().next() {
-                Some(i) => *i,
-                None => return false,
-            },
+    pub(super) fn put_in_tile(&mut self, kind: ViewKind, cx: &App) -> bool {
+        let prev = {
+            let tab = self.tab_mut();
+            let id = match tab.focus {
+                Focus::Tile(i) if tab.tiles.contains_key(&i) => i,
+                _ => match tab.tiles.keys().next() {
+                    Some(i) => *i,
+                    None => return false,
+                },
+            };
+            let prev = tab.tiles.insert(id, kind.clone());
+            tab.set_focus(Focus::Tile(id));
+            prev
         };
-        tab.tiles.insert(id, kind);
-        tab.set_focus(Focus::Tile(id));
+        self.park_displaced_draft(prev, &kind, cx);
         true
     }
 
@@ -387,15 +462,22 @@ impl Shell {
     pub(super) fn agents_action(&mut self, outcome: AgentOutcome, window: &mut Window, cx: &mut Context<Self>) {
         match outcome {
             AgentOutcome::Close => self.close_focused(),
-            AgentOutcome::Head(head) => {
-                let (set, project) = match head {
-                    Head::Fold(p) => (&mut self.agent_shape.folded, p),
-                    Head::More(p) => (&mut self.agent_shape.more, p),
-                };
-                if !set.remove(&project) {
-                    set.insert(project);
+            AgentOutcome::Head(head) => match head {
+                Head::Fold(group) => {
+                    if !self.agent_shape.folded.remove(&group) {
+                        self.agent_shape.folded.insert(group);
+                    }
                 }
-            }
+                Head::More(group) => {
+                    if !self.agent_shape.more.remove(&group) {
+                        self.agent_shape.more.insert(group);
+                    }
+                }
+                Head::Scope(scope) => self.set_agent_scope(scope),
+                Head::CycleGroup => self.cycle_agent_group(),
+            },
+            AgentOutcome::CycleScope => self.cycle_agent_scope(),
+            AgentOutcome::CycleGroup => self.cycle_agent_group(),
             AgentOutcome::Open(key) => self.open_agent(&key, false, None, window, cx),
             AgentOutcome::Take(key) => {
                 // Taking an agent another connection controls ends that connection's control: asked first.
@@ -431,7 +513,13 @@ impl Shell {
                     self.agent_command(&key, true, cx);
                 }
             }
-            AgentOutcome::Terminate(key) => self.agent_command(&key, false, cx),
+            AgentOutcome::Terminate(key) => {
+                if let Some(id) = key.strip_prefix(watch::DRAFT_KEY).and_then(|s| s.parse::<u64>().ok()) {
+                    self.parked_drafts.remove(&SessionKey(id));
+                } else {
+                    self.agent_command(&key, false, cx);
+                }
+            }
         }
         self.after_change(window, cx);
     }

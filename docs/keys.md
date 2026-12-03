@@ -94,6 +94,8 @@ The list, on both of its tabs (Jobs and Sessions), is context `jobs`:
 | `terminate` | `S` | Sessions: terminate the session (asks first), or on another machine's agent through its session source. |
 | `take` | `t` | Sessions: take the session over. |
 | `find` | `/` | Sessions: filter the list by a typed text. The desktop app's agent list reads it; the TUI does not yet. |
+| `cycle_scope` | `f` | Sessions: cycle the sidebar filter (`All`, `Live`, `Tab`, `Project`). |
+| `cycle_group` | `v` | Sessions: cycle the sidebar grouping (`State`, `Project`, `Flat`). |
 | `open_port` | `o` | Jobs: forward the job's listening ports and open the first in the browser. |
 
 A transcript opened from either tab is context `jobs_view`:
@@ -183,6 +185,8 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `zoom` | `ctrl+x 1` | Zoom the tile, or zoom back. |
 | `zoom_window` | `cmd+ctrl+m`, `ctrl+shift+m`, `ctrl+x z` | Maximize the window, or restore it. A double click on the tab bar does the same. |
 | `toggle_left_bar`, `toggle_right_bar` | `cmd+b`, `ctrl+shift+b`, `ctrl+x [` / `ctrl+x ]` | |
+| `focus_left_bar` | `cmd+0`, `ctrl+shift+0`, `ctrl+x s` | Open (if hidden) and focus the left sidebar directly. |
+| `cycle_agent_scope`, `cycle_agent_group` | `ctrl+x f` / `ctrl+x g` | Cycle the sidebar filter or grouping from anywhere in the window. |
 | `open_view` | `ctrl+x v` | Open a view (agent list, review, jobs, plan, files) in the tile. |
 | `pin_view` | `ctrl+x p` | Pin the view to its session, or unpin it. |
 | `save_layout`, `switch_layout` | `ctrl+x r w` / `ctrl+x r j` | |

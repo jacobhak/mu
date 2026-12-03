@@ -183,7 +183,7 @@ mod tests {
         use mu_base::config::{AgentGroup, AgentScope, JumpCount};
         let path = file("gui", "");
         write_choice(&path, Choice::AgentList, Choice::AgentList.next("all")).unwrap();
-        write_choice(&path, Choice::AgentGroup, Choice::AgentGroup.next("none")).unwrap();
+        write_choice(&path, Choice::AgentGroup, Choice::AgentGroup.next("state")).unwrap();
         write_choice(&path, Choice::JumpCounts, Choice::JumpCounts.next("shown")).unwrap();
         write_field(&path, Field::ProjectRows, "0").unwrap();
         write_switch(&path, Switch::NumberHints, false).unwrap();

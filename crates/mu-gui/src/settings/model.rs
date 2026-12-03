@@ -104,8 +104,9 @@ impl Choice {
     /// How a word reads in the pane.
     pub fn label(self, word: &str) -> &'static str {
         match (self, word) {
-            (Choice::AgentGroup, "none") => "None",
+            (Choice::AgentGroup, "state") => "By state",
             (Choice::AgentGroup, "project") => "By project",
+            (Choice::AgentGroup, "none") => "Flat",
             (_, "all") => "All agents",
             (_, "live") => "Running and idle",
             (_, "tab") => "In this tab",

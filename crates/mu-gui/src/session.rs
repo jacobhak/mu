@@ -1143,7 +1143,6 @@ impl SessionView {
     }
 
     /// What the composer holds.
-    #[cfg(test)]
     pub(crate) fn composer_text(&self, cx: &App) -> String {
         self.composer.read(cx).text(cx)
     }

@@ -57,6 +57,8 @@ jobs.stop: s
 jobs.terminate: S
 jobs.take: t
 jobs.find: /
+jobs.cycle_scope: f
+jobs.cycle_group: v
 jobs.open_port: o
 jobs_view.close: Esc, q
 jobs_view.down: Down, j, Ctrl+N
@@ -197,6 +199,9 @@ window.zoom: Ctrl+X 1
 window.zoom_window: Ctrl+Super+M, Ctrl+Shift+M, Ctrl+X z
 window.toggle_left_bar: Super+b, Ctrl+Shift+B, Ctrl+X [
 window.toggle_right_bar: Ctrl+X ]
+window.focus_left_bar: Super+0, Ctrl+Shift+0, Ctrl+X s
+window.cycle_agent_scope: Ctrl+X f
+window.cycle_agent_group: Ctrl+X g
 window.open_view: Ctrl+X v
 window.pin_view: Ctrl+X p
 window.save_layout: Ctrl+X r w

@@ -58,7 +58,7 @@ impl Default for MuGui {
     fn default() -> Self {
         Self {
             agent_list: AgentScope::All,
-            agent_group: AgentGroup::None,
+            agent_group: AgentGroup::State,
             project_rows: 5,
             jump_counts: JumpCount::Shown,
             number_hints: true,
@@ -69,11 +69,13 @@ impl Default for MuGui {
 /// `[gui] agent_group`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentGroup {
-    /// One list of sessions, newest activity first.
+    /// Sections by session state: Needs you, Working, Idle, Recent.
     #[default]
-    None,
+    State,
     /// Folders, one per project, with the sessions under them.
     Project,
+    /// One list of sessions, newest activity first.
+    None,
 }
 
 /// `[gui] agent_list`.
@@ -115,7 +117,8 @@ impl Word for AgentScope {
 }
 
 impl Word for AgentGroup {
-    const WORDS: &'static [(&'static str, Self)] = &[("none", Self::None), ("project", Self::Project)];
+    const WORDS: &'static [(&'static str, Self)] =
+        &[("state", Self::State), ("project", Self::Project), ("none", Self::None)];
 }
 
 impl Word for JumpCount {
@@ -144,7 +147,7 @@ mod gui_tests {
             }
         );
         assert_eq!(read("[gui]\nagent_list = \"everything\"").agent_list, AgentScope::All);
-        assert_eq!(read("[gui]\nagent_group = \"folders\"").agent_group, AgentGroup::None);
+        assert_eq!(read("[gui]\nagent_group = \"folders\"").agent_group, AgentGroup::State);
         assert_eq!(AgentScope::Live.word(), "live");
     }
 }

@@ -547,9 +547,9 @@ fn a_heading_click_folds_its_project_and_the_shape_reaches_the_list(cx: &mut Tes
         let shape = s.listing(cx).shape;
         assert!(shape.folded.contains("/p") && shape.more.contains("/q"));
         assert_eq!(shape.project_rows, 2);
-        assert!(!shape.group, "the list is flat unless [gui] agent_group says projects");
+        assert_eq!(shape.group, mu_base::config::AgentGroup::State, "the list defaults to state sections");
         s.opts.gui.agent_group = mu_base::config::AgentGroup::Project;
-        assert!(s.listing(cx).shape.group);
+        assert_eq!(s.listing(cx).shape.group, mu_base::config::AgentGroup::Project);
         s.agents_action(AgentOutcome::Head(Head::Fold("/p".into())), window, cx);
         assert!(!s.agent_shape.folded.contains("/p"), "a second click unfolds it");
     });
@@ -576,7 +576,7 @@ fn an_agent_number_key_opens_the_nth_row_the_list_draws(cx: &mut TestAppContext)
                 newest_first("agent-a", "/b", 2),
                 newest_first("agent-b", "/c", 1),
             ]);
-            l.shape.group = true;
+            l.shape.group = mu_base::config::AgentGroup::Project;
             l.shape.folded = folded.iter().map(|p| p.to_string()).collect();
             let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
             list.update(cx, |v, cx| v.set_listing(l, cx));
@@ -661,6 +661,7 @@ fn settings_written_to_the_config_apply_to_the_window_now(cx: &mut TestAppContex
     let mut cfg = mu_base::config::Configs::default();
     let other = crate::theme::palette_names().into_iter().find(|n| *n != Theme::build(0).name).expect("two themes");
     cfg.mu.theme.source = other.to_string();
+    cfg.mu.theme.source_explicit = true;
     let mut table = std::collections::BTreeMap::new();
     table.insert("rename_tab".to_string(), mu_base::config::KeySpec::One("ctrl+shift+y".into()));
     cfg.mu.keys.0.insert("window".into(), table);
@@ -675,4 +676,114 @@ fn settings_written_to_the_config_apply_to_the_window_now(cx: &mut TestAppContex
     shell.update_in(vcx, |s, _, _| s.tabs[s.active].renaming = false);
     vcx.simulate_keystrokes("ctrl-x t r");
     assert!(!renaming(&shell, vcx), "the keys it replaced do nothing");
+}
+
+#[gpui::test]
+fn switching_from_a_draft_tile_parks_it_and_preserves_its_composer_text(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    // Create a tab with a draft session and type unsent text in its composer.
+    let draft_key = shell.update_in(vcx, |s, window, cx| {
+        let k = s.new_session(window, cx);
+        let settings = s.opts.draft.clone();
+        s.sessions[&k].update(cx, |v, cx| {
+            v.make_draft(settings, None, window, cx);
+            v.draft("work in progress", window, cx);
+        });
+        s.tabs.push(Tab::new(ViewKind::Session(k)));
+        s.active = s.tabs.len() - 1;
+        s.after_change(window, cx);
+        k
+    });
+    // Create another session in a second tab and switch the first tab's tile to it via put_in_tile.
+    let other_key = shell.update_in(vcx, |s, window, cx| {
+        let other = s.new_session(window, cx);
+        s.sessions[&other].update(cx, |v, _| v.set_agent_id("agent-other".into()));
+        s.put_in_tile(ViewKind::Session(other), cx);
+        s.after_change(window, cx);
+        other
+    });
+    // The draft was parked, kept in sessions, and listed in the sidebar with its composer text as title.
+    let draft_row = format!("{}{}", crate::watch::DRAFT_KEY, draft_key.0);
+    shell.read_with(vcx, |s, cx| {
+        assert!(s.sessions.contains_key(&draft_key), "displaced draft must not be dropped");
+        assert!(s.parked_drafts.contains(&draft_key));
+        assert_eq!(s.sessions[&draft_key].read(cx).composer_text(cx), "work in progress");
+        assert_eq!(s.tabs[s.active].focused_view(), Some(&ViewKind::Session(other_key)));
+        let rows = s.listing(cx).rows;
+        let found = rows.iter().find(|r| r.key == draft_row).expect("draft appears in sidebar");
+        assert_eq!(found.title, "work in progress");
+    });
+    // Opening the draft row from the sidebar restores the exact draft session and its composer text.
+    shell.update_in(vcx, |s, window, cx| s.open_agent(&draft_row, false, None, window, cx));
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(s.tabs[s.active].focused_view(), Some(&ViewKind::Session(draft_key)));
+        assert_eq!(s.sessions[&draft_key].read(cx).composer_text(cx), "work in progress");
+    });
+}
+
+#[gpui::test]
+fn switching_from_a_live_session_saves_unsent_composer_text(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
+    session_of(&shell, vcx, a).update_in(vcx, |v, window, cx| v.draft("half-typed prompt", window, cx));
+    // Replacing the tile with another session detaches `a` and saves its unsent composer text.
+    shell.update_in(vcx, |s, window, cx| {
+        let b = s.new_session(window, cx);
+        s.sessions[&b].update(cx, |v, _| v.set_agent_id("agent-b".into()));
+        s.put_in_tile(ViewKind::Session(b), cx);
+        s.after_change(window, cx);
+    });
+    shell.read_with(vcx, |s, _| {
+        assert!(!s.sessions.contains_key(&a), "live session detached when no tile shows it");
+        assert_eq!(s.composer_drafts.get("agent-a").map(String::as_str), Some("half-typed prompt"));
+    });
+    // Restoring it on a newly attached session puts the text back in its composer.
+    shell.update_in(vcx, |s, window, cx| {
+        let reopened = s.new_session(window, cx);
+        s.restore_composer_draft(reopened, "agent-a", window, cx);
+        assert_eq!(s.sessions[&reopened].read(cx).composer_text(cx), "half-typed prompt");
+        assert!(!s.composer_drafts.contains_key("agent-a"));
+    });
+}
+
+#[gpui::test]
+fn focus_left_bar_opens_and_focuses_the_sidebar_and_bars_do_not_dim(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    assert!(!shell.read_with(vcx, |s, _| s.tabs[s.active].left_on));
+    shell.update_in(vcx, |s, window, cx| s.window_action("focus_left_bar", window, cx));
+    shell.read_with(vcx, |s, _| {
+        assert!(s.tabs[s.active].left_on, "focus_left_bar opens the left bar if hidden");
+        assert_eq!(s.tabs[s.active].focus, Focus::Bar(Side::Left));
+    });
+    // Focusing back to the tile must not dim the sidebar.
+    shell.update_in(vcx, |s, window, cx| s.window_action("focus_right", window, cx));
+    shell.read_with(vcx, |s, cx| {
+        assert!(matches!(s.tabs[s.active].focus, Focus::Tile(_)));
+        let list = s.agent_list().expect("agent list view");
+        assert!(!list.read(cx).is_dimmed(), "sidebars are never dimmed");
+    });
+}
+
+#[gpui::test]
+fn sidebar_filter_and_grouping_controls_update_the_listing(cx: &mut TestAppContext) {
+    use crate::views::agents::Head;
+    use mu_base::config::{AgentGroup, AgentScope};
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        assert_eq!(s.listing(cx).shape.scope, AgentScope::All);
+        assert_eq!(s.listing(cx).shape.group, AgentGroup::State);
+        s.agents_action(AgentOutcome::Head(Head::Scope(AgentScope::Live)), window, cx);
+        assert_eq!(s.listing(cx).shape.scope, AgentScope::Live);
+        s.window_action("cycle_agent_scope", window, cx);
+        assert_eq!(s.listing(cx).shape.scope, AgentScope::Tab);
+        s.agents_action(AgentOutcome::CycleGroup, window, cx);
+        assert_eq!(s.listing(cx).shape.group, AgentGroup::Project);
+        s.window_action("cycle_agent_group", window, cx);
+        assert_eq!(s.listing(cx).shape.group, AgentGroup::None);
+        s.agents_action(AgentOutcome::Head(Head::CycleGroup), window, cx);
+        assert_eq!(s.listing(cx).shape.group, AgentGroup::State);
+    });
 }

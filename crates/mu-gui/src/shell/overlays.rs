@@ -205,7 +205,7 @@ impl Shell {
             }
             Outcome::SwitchProfile(target) => self.switch_profile(target, window, cx),
             Outcome::OpenView(name) => {
-                self.open_view(name, target);
+                self.open_view(name, target, cx);
                 self.after_change(window, cx);
             }
             Outcome::Picked(kind, value) => {
@@ -241,7 +241,7 @@ impl Shell {
     pub(super) fn open_float_in_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.float.take() else { return };
         self.float_saw_request = false;
-        if !self.put_focused(ViewKind::Session(key)) {
+        if !self.put_focused(ViewKind::Session(key), cx) {
             self.note = Some("no tile is focused to open the session in".into());
         }
         self.after_change(window, cx);

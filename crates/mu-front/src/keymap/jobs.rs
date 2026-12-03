@@ -22,6 +22,10 @@ binds! {
     JOBS_TAKE = "jobs", "take", ["t"];
     /// Filter the list by a typed text (the desktop app's agent list; the TUI does not read it yet).
     JOBS_FIND = "jobs", "find", ["/"];
+    /// Cycle the agent list scope filter (All / Live / Tab / Project).
+    JOBS_CYCLE_SCOPE = "jobs", "cycle_scope", ["f"];
+    /// Cycle the agent list grouping (State / Project / Flat).
+    JOBS_CYCLE_GROUP = "jobs", "cycle_group", ["v"];
     /// Forward the job's listening ports here and open the first in the browser.
     JOBS_OPEN_PORT = "jobs", "open_port", ["o"];
 

@@ -215,7 +215,7 @@ impl Shell {
                 .flex_none()
                 .border_t_2()
                 .border_color(if bar_focused { t.accent } else { gpui::transparent_black() })
-                .bg(if bar_focused { t.window } else { t.sunk })
+                .bg(t.sunk)
                 .child(body)
                 .into_any_element(),
         )

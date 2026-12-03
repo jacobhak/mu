@@ -137,6 +137,12 @@ impl TileView {
         self.focus.is_focused(window)
     }
 
+    /// Whether the view is currently dimmed (the tests).
+    #[cfg(test)]
+    pub(crate) fn is_dimmed(&self) -> bool {
+        self.dimmed
+    }
+
     /// The app's theme changed (`/theme`): the view draws with it from the next frame.
     pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
         if let Some(line) = &self.line {

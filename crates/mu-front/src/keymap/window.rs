@@ -72,6 +72,12 @@ binds! {
     // Bars.
     WINDOW_TOGGLE_LEFT_BAR = "window", "toggle_left_bar", ["cmd+b", "ctrl+shift+b", "ctrl+x ["];
     WINDOW_TOGGLE_RIGHT_BAR = "window", "toggle_right_bar", ["ctrl+x ]"];
+    /// Open (if hidden) and focus the left sidebar directly.
+    WINDOW_FOCUS_LEFT_BAR = "window", "focus_left_bar", ["cmd+0", "ctrl+shift+0", "ctrl+x s"];
+    /// Cycle the agent list scope filter (All / Live / Tab / Project).
+    WINDOW_CYCLE_AGENT_SCOPE = "window", "cycle_agent_scope", ["ctrl+x f"];
+    /// Cycle the agent list grouping (State / Project / Flat).
+    WINDOW_CYCLE_AGENT_GROUP = "window", "cycle_agent_group", ["ctrl+x g"];
 
     // Views and layouts.
     /// Open a view (agent list, review, jobs, plan, files) in the focused tile.

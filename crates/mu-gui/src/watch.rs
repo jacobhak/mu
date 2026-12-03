@@ -314,6 +314,9 @@ pub const RECENT_SCAN: usize = 100;
 /// The key of a recent row: its session file, which `launch::resume_agent` resumes.
 pub const RECENT_KEY: &str = "recent:";
 
+/// The key of an unsent draft session row: its `SessionKey` id.
+pub const DRAFT_KEY: &str = "draft:";
+
 fn unix(t: std::time::SystemTime) -> i64 {
     t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }

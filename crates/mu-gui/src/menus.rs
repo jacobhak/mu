@@ -144,6 +144,7 @@ pub const MENUS: &[Menu] = &[
             i("Agent Palette", k("window", "agent_palette")),
             i("Command Palette", k("window", "full_palette")),
             s("Toggle Left Bar", k("window", "toggle_left_bar")),
+            i("Focus Left Sidebar", k("window", "focus_left_bar")),
             i("Toggle Right Bar", k("window", "toggle_right_bar")),
             s("Open View…", k("window", "open_view")),
             i("Pin View to Session", k("window", "pin_view")),
