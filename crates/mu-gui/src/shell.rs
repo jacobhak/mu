@@ -28,7 +28,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
     Pixels, Point, PromptButton, PromptLevel, Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
-use mu_base::config::{AgentGroup, AgentScope, Configs, MuGui, MuNotify, NotifyKind};
+use mu_base::config::{AgentGroup, AgentScope, Configs, DisplayFold, MuGui, MuNotify, NotifyKind};
 use mu_base::events::Command;
 use mu_base::wire::Role;
 use mu_common::paths;
@@ -278,6 +278,8 @@ pub struct Shell {
     _setup_line_sub: Option<Subscription>,
     /// The tab's previous name while renaming it, so Esc restores it.
     rename_before: Option<Option<String>>,
+    /// Incremented on every profile switch so stale background polls/writes/loads are ignored.
+    profile_generation: u64,
 }
 
 /// A split being resized: its place in the tile tree, its direction, and its bounds as the last frame drew them.
@@ -349,6 +351,7 @@ impl Shell {
             setup_line: None,
             _setup_line_sub: None,
             rename_before: None,
+            profile_generation: 0,
         }
     }
 
@@ -422,6 +425,7 @@ impl Shell {
             setup_line: None,
             _setup_line_sub: None,
             rename_before: None,
+            profile_generation: 0,
         };
         s.after_change(window, cx);
         s
@@ -1163,6 +1167,7 @@ impl Shell {
             "pin_view" => self.pin_view(),
             "save_layout" => self.save_layout_picker(window, cx),
             "switch_layout" => self.switch_layout_picker(window, cx),
+            "switch_profile" => self.switch_profile_picker(window, cx),
             "agent_palette" => self.agent_palette(window, cx),
             n if n.starts_with("agent_") => match n.strip_prefix("agent_").and_then(|i| i.parse::<usize>().ok()) {
                 Some(i) => self.jump_to_agent(i.saturating_sub(1), window, cx),
@@ -1338,6 +1343,129 @@ impl Shell {
         let tab = self.tabs.get(self.active)?;
         let agent_of = |k: SessionKey| self.sessions.get(&k).and_then(|v| v.read(cx).agent_id().map(str::to_string));
         layouts::snapshot(&tab.root, &tab.tiles, &agent_of)
+    }
+
+    /// Switches this window in place to `target` (`None` = default profile): saves the current profile's workspace,
+    /// closes Settings, detaches sessions/hosts/watchers (leaving agents running), switches `mu_common::paths`'s
+    /// active profile, and loads the new profile's config, layouts, history, and workspace.
+    pub fn switch_profile(&mut self, target: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let target = target.filter(|s| !s.is_empty());
+        if let Some(ref name) = target
+            && !paths::valid_profile_name(name)
+        {
+            self.note = Some(format!("invalid profile name: {name}"));
+            cx.notify();
+            return;
+        }
+        let label = target.as_deref().unwrap_or("default").to_string();
+        if target == paths::safe_profile() {
+            self.note = Some(format!("already on profile {label}"));
+            cx.notify();
+            return;
+        }
+
+        self.profile_generation += 1;
+        let generation = self.profile_generation;
+        let old_ws = (self.persist && !self.tabs.is_empty())
+            .then(|| (crate::workspace::path(), self.workspace_snapshot(window, cx)));
+        let was_persisting = self.persist;
+        self.persist = false;
+        crate::settings::close(cx);
+
+        self.palette = None;
+        self.float = None;
+        self.float_saw_request = false;
+        self.setup_key = None;
+        self.setup_line = None;
+        self._setup_line_sub = None;
+        self.web_reply = None;
+        self.offered.clear();
+        self.offers.clear();
+        self.sessions.clear();
+        self.session_subs.clear();
+        self.waiting.clear();
+        self.unread.clear();
+        self.opened.clear();
+        self.starting.clear();
+        self.views.clear();
+        self.hosts.clear();
+        self.roster = Roster::default();
+        self.watch_keys.clear();
+        self.recent_at = None;
+        self.agent_shape = AgentShape::default();
+        self.polling = false;
+        self.ws_last = None;
+        self.ws_want = None;
+        self.ws_writing = false;
+        self.watch.update(cx, |w, _| w.clear(self.opts.notify));
+        self.tabs = vec![Tab::new(ViewKind::Agents)];
+        self.active = 0;
+        self.note = Some(format!("switching to profile {label}…"));
+        cx.notify();
+
+        paths::set_profile(target.clone());
+        let mu = launch::mu_binary();
+        let create_dir = target.is_some();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = guard::spawn(cx.background_executor(), move || {
+                if let Some((old_path, old_ws)) = old_ws {
+                    let _ = old_ws.save_to(&old_path);
+                }
+                if create_dir {
+                    let _ = std::fs::create_dir_all(paths::profile_home());
+                }
+                let cfg = Configs::load();
+                let layouts = Layouts::load();
+                let workspace = crate::workspace::Workspace::load().map(|w| (w, launch::list_agents(&mu)));
+                let _ = launch::adopt_orphans(&mu, &Started::path());
+                (cfg, layouts, workspace)
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.profile_generation != generation {
+                    return;
+                }
+                let (cfg, layouts, workspace) = loaded;
+                crate::history::Store::install(cx, paths::profile_home().join("history.jsonl"));
+                this.layouts = layouts;
+                this.sources = cfg.mu.sessions.effective_sources();
+                let fold = match cfg.mu.display.fold {
+                    Some(DisplayFold::Expanded) => Fold::Expanded,
+                    _ => Fold::Folded,
+                };
+                this.opts = AgentOptions {
+                    show_thinking: !cfg.gui_hides_thinking(),
+                    smooth: cfg.smooth_streaming(),
+                    fold,
+                    notify: cfg.mu.notify,
+                    draft: DraftSettings::from_config(&cfg),
+                    gui: cfg.mu.gui,
+                };
+                this.watch.update(cx, |w, _| w.clear(cfg.mu.notify));
+                this.apply_config(&cfg, window, cx);
+                let restored = match &workspace {
+                    Some((saved, Ok(live))) => this.restore_workspace(saved, live, window, cx),
+                    Some((_, Err(why))) => {
+                        eprintln!(
+                            "mu: the window's last layout was not restored, as the agents cannot be listed: {why}"
+                        );
+                        false
+                    }
+                    None => false,
+                };
+                if !restored {
+                    this.tabs.clear();
+                    this.new_tab(window, cx);
+                    this.show_agent_list(window, cx);
+                }
+                this.persist = was_persisting;
+                this.note = Some(format!("switched to profile {label}"));
+                this.poll(window, cx);
+                this.focus_default(window, cx);
+                this.after_change(window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Saves the active tab's arrangement under `name`, replacing a layout of that name. The file is written in the

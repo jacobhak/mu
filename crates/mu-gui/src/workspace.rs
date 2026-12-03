@@ -121,15 +121,14 @@ impl Workspace {
         serde_json::from_str::<Workspace>(&text).ok().filter(|w| !w.tabs.is_empty())
     }
 
-    /// Writes the file; the caller runs it off the UI thread.
-    pub fn save(&self) -> std::io::Result<()> {
+    /// Writes the file to `path`; the caller runs it off the UI thread.
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         crate::guard::blocking("writing the workspace file");
-        let path = path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        mu_common::fs::write_atomic(&path, &text)
+        mu_common::fs::write_atomic(path, &text)
     }
 }
 

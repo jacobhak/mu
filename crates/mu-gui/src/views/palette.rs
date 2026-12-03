@@ -171,6 +171,9 @@ fn narrowed_head(p: &Palette, kind: Kind) -> (String, &'static [(&'static str, &
         Kind::Views => ("Open a view in the tile".into(), &[("RET", "Open"), ("Esc", "Close")]),
         Kind::SwitchLayout => ("Switch to a layout".into(), &[("RET", "Switch"), ("Esc", "Close")]),
         Kind::SaveLayout => ("Name the layout".into(), &[("RET", "Save"), ("Esc", "Cancel")]),
+        Kind::Profile => {
+            ("Switch or create profile".into(), &[("Up Down", "Move"), ("RET", "Switch"), ("Esc", "Close")])
+        }
     }
 }
 
@@ -186,6 +189,7 @@ fn picker_icon(item: &Item) -> Option<Icon> {
             _ => Icon::Folder,
         }),
         Item::Layout { .. } => Some(Icon::LayoutGrid),
+        Item::Profile { .. } => Some(Icon::UserRound),
         Item::Pick { tag: Tag::Reply, .. } => Some(Icon::Bot),
         Item::Pick { tag: Tag::Code, .. } => Some(Icon::FileText),
         Item::Pick { tag: Tag::Command, .. } => Some(Icon::Terminal),

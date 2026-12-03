@@ -43,6 +43,7 @@ pub enum Kind {
     Views,
     SwitchLayout,
     SaveLayout,
+    Profile,
 }
 
 /// What a copyable row holds, which picks its icon.
@@ -77,6 +78,11 @@ pub enum Item {
         name: String,
         detail: String,
     },
+    /// A profile (`None` is the default profile).
+    Profile {
+        name: Option<String>,
+        active: bool,
+    },
     /// A view for the focused tile, by the name the shell opens it under (`VIEWS`).
     View {
         name: &'static str,
@@ -106,6 +112,7 @@ pub enum Outcome {
     AttachAgent(String),
     SwitchLayout(String),
     SaveLayout(String),
+    SwitchProfile(Option<String>),
     OpenView(&'static str),
     Picked(Kind, String),
 }
@@ -199,6 +206,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("pin_view", "Tile: pin the view to its session"),
     ("save_layout", "Layout: save"),
     ("switch_layout", "Layout: switch"),
+    ("switch_profile", "Profile: switch"),
     ("settings", "Settings…"),
     ("quit", "Quit mu"),
     // Chat actions.
@@ -238,7 +246,7 @@ impl Section {
             Item::Slash { .. } => Section::Commands,
             Item::Agent { .. } => Section::Agents,
             Item::Layout { .. } => Section::Layouts,
-            Item::View { .. } | Item::Pick { .. } => Section::Views,
+            Item::Profile { .. } | Item::View { .. } | Item::Pick { .. } => Section::Views,
         }
     }
 }
@@ -264,6 +272,7 @@ impl Palette {
             order.sort_by_key(|&i| Section::of(&self.items[i]));
         }
         let layouts_titled = matches!(self.mode, Mode::Narrow(Kind::SwitchLayout | Kind::SaveLayout));
+        let profiles_titled = self.mode == Mode::Narrow(Kind::Profile);
         let mut last: Option<Section> = None;
         let mut rows = Vec::with_capacity(order.len());
         for (n, i) in order.into_iter().enumerate() {
@@ -277,6 +286,8 @@ impl Palette {
                 }
             } else if layouts_titled && n == 0 {
                 section = Some("Layouts");
+            } else if profiles_titled && n == 0 {
+                section = Some("Profiles");
             }
             let (label, detail) = texts[i].clone();
             let (keys, state) = match item {
@@ -358,6 +369,17 @@ impl Palette {
                 return Some(Outcome::SaveLayout(name.to_string()));
             }
         }
+        if self.mode == Mode::Narrow(Kind::Profile) {
+            if let Some(Item::Profile { name, .. }) = self.highlighted() {
+                return Some(Outcome::SwitchProfile(name.clone()));
+            }
+            let name = self.query.trim();
+            if !name.is_empty() {
+                let target = if name == "default" { None } else { Some(name.to_string()) };
+                return Some(Outcome::SwitchProfile(target));
+            }
+            return None;
+        }
         let item = self.highlighted()?;
         Some(match item {
             Item::Action { ctx, name, .. } => Outcome::RunAction { ctx, name },
@@ -369,6 +391,7 @@ impl Palette {
                 Outcome::SaveLayout(name.clone())
             }
             Item::Layout { name, .. } => Outcome::SwitchLayout(name.clone()),
+            Item::Profile { name, .. } => Outcome::SwitchProfile(name.clone()),
             Item::View { name } => Outcome::OpenView(name),
             Item::Pick { kind, value, .. } => Outcome::Picked(*kind, value.clone()),
         })
@@ -386,6 +409,11 @@ impl Palette {
             }
             Item::Layout { name, detail } => {
                 (if full { format!("Layout: {name}") } else { name.clone() }, detail.clone())
+            }
+            Item::Profile { name, active } => {
+                let label = name.as_deref().unwrap_or("default").to_string();
+                let detail = if *active { "active".to_string() } else { String::new() };
+                (label, detail)
             }
             Item::View { name } => {
                 let (_, label, detail) = view_row(name);
@@ -517,6 +545,26 @@ pub fn agents(rows: &[AgentRow]) -> Vec<Item> {
 /// Named layouts: name and what it holds.
 pub fn layouts(list: &[(String, String)]) -> Vec<Item> {
     list.iter().map(|(name, detail)| Item::Layout { name: name.clone(), detail: detail.clone() }).collect()
+}
+
+/// Profiles: the default profile, then every named profile (sorted), including `current` even if its directory does
+/// not exist on disk yet.
+pub fn profiles(names: &[String], current: Option<&str>) -> Vec<Item> {
+    let mut all: Vec<String> = names.to_vec();
+    if let Some(cur) = current
+        && !all.iter().any(|n| n == cur)
+    {
+        all.push(cur.to_string());
+    }
+    all.sort();
+    all.dedup();
+    let mut out = Vec::with_capacity(all.len() + 1);
+    out.push(Item::Profile { name: None, active: current.is_none() });
+    for name in all {
+        let active = current == Some(name.as_str());
+        out.push(Item::Profile { name: Some(name), active });
+    }
+    out
 }
 
 pub fn views() -> Vec<Item> {
@@ -979,6 +1027,30 @@ mod tests {
         p.on_action("palette", "next");
         p.on_action("palette", "next");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::OpenView("jobs")));
+    }
+
+    #[test]
+    fn the_profile_picker_lists_default_and_named_profiles_and_allows_creating_a_new_one() {
+        let items = profiles(&["work".into(), "alpha".into()], Some("ephemeral"));
+        let mut p = Palette::new(Mode::Narrow(Kind::Profile), items, MAC);
+        assert_eq!(labels(&p), ["default", "alpha", "ephemeral", "work"]);
+        let rows = p.rows();
+        assert_eq!(rows[0].section, Some("Profiles"));
+        assert_eq!(rows[2].detail, "active");
+        assert_eq!(rows[0].detail, "");
+
+        // Selecting an existing profile returns it.
+        p.on_action("palette", "next");
+        assert_eq!(p.on_action("palette", "run"), Some(Outcome::SwitchProfile(Some("alpha".into()))));
+
+        // Typing a brand-new profile name creates/switches to it.
+        p.set_query("staging");
+        assert!(p.rows().is_empty());
+        assert_eq!(p.on_action("palette", "run"), Some(Outcome::SwitchProfile(Some("staging".into()))));
+
+        // Selecting default switches to None.
+        p.set_query("default");
+        assert_eq!(p.on_action("palette", "run"), Some(Outcome::SwitchProfile(None)));
     }
 
     #[test]

@@ -76,6 +76,7 @@ pub const WINDOW_ACTIONS: &[&str] = &[
     "pin_view",
     "save_layout",
     "switch_layout",
+    "switch_profile",
     "settings",
     "quit",
 ];

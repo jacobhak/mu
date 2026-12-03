@@ -69,9 +69,31 @@ pub fn unmask(command: &mut Command) {
     unsafe { command.pre_exec(mu_base::process::clear_signal_mask) };
 }
 
+/// Applies the runtime profile override (if any) to a spawned `mu` child process so it matches the GUI's active
+/// profile without mutating this process's own environment.
+fn apply_profile_env(command: &mut Command) {
+    let Some(profile) = mu_common::paths::profile_override() else { return };
+    for k in mu_common::paths::PROFILE_VARS {
+        command.env_remove(k);
+    }
+    if let Some(p) = profile {
+        command.env("MU_PROFILE", p);
+    }
+}
+
+/// Shell env prefix for a `Link` command when the GUI has overridden the profile at runtime.
+fn profile_link_prefix() -> String {
+    match mu_common::paths::profile_override() {
+        None => String::new(),
+        Some(Some(p)) => format!("MU_PROFILE={} ", shell_quote(&p)),
+        Some(None) => "MU_PROFILE= OMP_PROFILE= PI_PROFILE= ".to_string(),
+    }
+}
+
 fn run(mu: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
     crate::guard::blocking("running mu");
     let mut command = command(mu);
+    apply_profile_env(&mut command);
     command.args(args).stdin(Stdio::null());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
@@ -186,8 +208,9 @@ pub fn stop_agent(mu: &Path, id: &str) -> Result<(), String> {
 /// running carries on after the app is gone.
 pub fn stop_agent_spawned(mu: &Path, id: &str) -> Result<std::process::Child, String> {
     crate::guard::blocking("starting mu agent stop");
-    command(mu)
-        .args(["agent", "stop", id])
+    let mut cmd = command(mu);
+    apply_profile_env(&mut cmd);
+    cmd.args(["agent", "stop", id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
@@ -228,12 +251,15 @@ pub fn adopt_orphans(mu: &Path, started: &Path) -> Result<Vec<String>, String> {
 
 /// The link to this machine's host process: `mu host --stdio`, a raw pipe to it.
 pub fn host_link(mu: &Path) -> Link {
-    Link::new(format!("{} host --stdio", shell_quote(&mu.to_string_lossy())), None)
+    Link::new(format!("{}{} host --stdio", profile_link_prefix(), shell_quote(&mu.to_string_lossy())), None)
 }
 
 /// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.
 pub fn link_to(mu: &Path, id: &str) -> Link {
-    Link::new(format!("{} attach --stdio {}", shell_quote(&mu.to_string_lossy()), shell_quote(id)), None)
+    Link::new(
+        format!("{}{} attach --stdio {}", profile_link_prefix(), shell_quote(&mu.to_string_lossy()), shell_quote(id)),
+        None,
+    )
 }
 
 fn shell_quote(s: &str) -> String {

@@ -1,4 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+/// Process-local profile override set when the GUI switches profiles in place (avoids `std::env::set_var` UB).
+/// `None` means read from the environment (`PROFILE_VARS`); `Some(p)` means `p` is the active profile.
+static PROFILE_OVERRIDE: RwLock<Option<Option<String>>> = RwLock::new(None);
 
 /// The roots mu derives its paths from. Production reads them from the environment (`Home::from_env`);
 /// code that takes a `Home` is tested with `Home::at`, without touching process-wide variables.
@@ -83,6 +88,20 @@ impl Home {
     pub fn expand_tilde(&self, p: &str) -> Option<PathBuf> {
         if self.home.as_os_str().is_empty() { None } else { expand_tilde(p, &self.home) }
     }
+
+    /// The named profiles under `$MU_HOME/profiles/`, sorted alphabetically.
+    pub fn list_profiles(&self) -> Vec<String> {
+        let dir = self.mu_home.join("profiles");
+        let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| valid_profile_name(n))
+            .collect();
+        names.sort();
+        names
+    }
 }
 
 pub fn home() -> PathBuf {
@@ -100,9 +119,34 @@ pub fn expand_tilde(p: &str, home: &Path) -> Option<PathBuf> {
 /// The environment variables that name the profile, in order: mu's own, then omp's and pi's.
 pub const PROFILE_VARS: [&str; 3] = ["MU_PROFILE", "OMP_PROFILE", "PI_PROFILE"];
 
-/// The active profile name (`MU_PROFILE`, else `OMP_PROFILE`, else `PI_PROFILE`; an empty one is unset), if any.
+/// Sets the active profile for this process without mutating environment variables.
+pub fn set_profile(profile: Option<String>) {
+    let profile = profile.filter(|s| !s.is_empty());
+    *PROFILE_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = Some(profile);
+}
+
+/// Clears any runtime profile override so `profile()` reads from the environment again.
+pub fn clear_profile_override() {
+    *PROFILE_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The runtime profile override, if one has been set via `set_profile`.
+pub fn profile_override() -> Option<Option<String>> {
+    PROFILE_OVERRIDE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The active profile name (runtime override if set, else `MU_PROFILE`, else `OMP_PROFILE`, else `PI_PROFILE`;
+/// an empty one is unset), if any.
 pub fn profile() -> Option<String> {
+    if let Some(overridden) = profile_override() {
+        return overridden;
+    }
     PROFILE_VARS.iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
+}
+
+/// The named profiles under `$MU_HOME/profiles/`, sorted alphabetically.
+pub fn list_profiles() -> Vec<String> {
+    Home::from_env().list_profiles()
 }
 
 /// `name` is safe to use as one path component: no separators, not `.` or `..`.
@@ -286,5 +330,39 @@ mod tests {
         assert_eq!(moved.profile_home(), PathBuf::from("/state"));
         assert_eq!(Home::at("").expand_tilde("~/x"), None, "an empty home leaves the path alone");
         assert_eq!(home.expand_tilde("~/x"), Some(PathBuf::from("/home/u/x")));
+    }
+
+    #[test]
+    fn list_profiles_returns_sorted_profile_directories_only() {
+        let base = std::env::temp_dir().join(format!("mu-paths-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let profiles_dir = base.join("profiles");
+        std::fs::create_dir_all(profiles_dir.join("work")).unwrap();
+        std::fs::create_dir_all(profiles_dir.join("alpha")).unwrap();
+        std::fs::write(profiles_dir.join("not-a-dir"), b"hi").unwrap();
+        let home = Home::at(&base).with_mu_home(&base);
+        assert_eq!(home.list_profiles(), ["alpha", "work"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn profile_override_controls_active_profile_and_can_be_cleared() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                clear_profile_override();
+            }
+        }
+        let _reset = Reset;
+        set_profile(Some("work".into()));
+        assert_eq!(profile().as_deref(), Some("work"));
+        assert_eq!(profile_override(), Some(Some("work".into())));
+        set_profile(None);
+        assert_eq!(profile(), None);
+        assert_eq!(profile_override(), Some(None));
+        set_profile(Some(String::new()));
+        assert_eq!(profile(), None);
+        clear_profile_override();
+        assert_eq!(profile_override(), None);
     }
 }

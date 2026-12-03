@@ -112,6 +112,7 @@ pub const MENUS: &[Menu] = &[
         title: "mu",
         items: &[
             i("Settings…", k("window", "settings")),
+            i("Switch Profile…", k("window", "switch_profile")),
             s("Hide mu", Target::System(System::Hide)),
             i("Hide Others", Target::System(System::HideOthers)),
             i("Show All", Target::System(System::ShowAll)),

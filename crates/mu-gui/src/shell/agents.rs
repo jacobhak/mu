@@ -37,11 +37,12 @@ impl Shell {
     }
 
     /// Starts a poll, unless one runs. Its result comes back to `polled`.
-    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.polling {
             return;
         }
         self.polling = true;
+        let generation = self.profile_generation;
         let mu = launch::mu_binary();
         let sources = self.sources.clone();
         let scan = self.recent_at.is_none_or(|t| t.elapsed() >= RECENT_EVERY);
@@ -50,14 +51,23 @@ impl Shell {
         }
         cx.spawn_in(window, async move |this, cx| {
             let polled = guard::spawn(cx.background_executor(), move || fetch(&mu, &sources, scan)).await;
-            let _ = this.update_in(cx, |this, window, cx| this.polled(polled, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| this.polled(generation, polled, window, cx));
         })
         .detach();
     }
 
     /// A poll's result: the rows are replaced (a failed `mu agent list` keeps the last ones), and the observers
     /// follow the listed agents that no tile shows.
-    fn polled(&mut self, (local, remote, recent): Polled, window: &mut Window, cx: &mut Context<Self>) {
+    fn polled(
+        &mut self,
+        generation: u64,
+        (local, remote, recent): Polled,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.profile_generation {
+            return;
+        }
         self.polling = false;
         if let Some(recent) = recent {
             self.roster.recent = recent;

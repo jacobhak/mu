@@ -172,6 +172,12 @@ impl Watch {
         Self { watched: BTreeMap::new(), notify }
     }
 
+    /// Drops every follower (e.g. when switching profiles) and updates the notification switches.
+    pub fn clear(&mut self, notify: MuNotify) {
+        self.watched.clear();
+        self.notify = notify;
+    }
+
     /// The status of the followed agent `id`, if one is followed.
     pub fn status(&self, id: &str) -> Option<AgentStatus> {
         self.watched.get(id).map(|w| w.status.clone())

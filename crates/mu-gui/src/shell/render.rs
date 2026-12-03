@@ -316,7 +316,7 @@ impl Shell {
     }
 
     /// The status bar covers the whole app: the profile, how many sessions run or need you, and the last message.
-    fn render_status_bar(&self, window: &Window, cx: &App) -> AnyElement {
+    fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
         let running = self.sessions.values().filter(|v| v.read(cx).running()).count();
         let need = self.sessions.values().filter(|v| v.read(cx).needs_you()).count();
@@ -334,11 +334,31 @@ impl Shell {
             .map(|v| usage_facts(v.read(cx).agent()))
             .unwrap_or_default();
         let item = || div().flex().items_center().gap(px(metrics::GRID));
+        let profile_button = div()
+            .id("profile-selector")
+            .flex()
+            .items_center()
+            .gap(px(metrics::GRID / 2.0))
+            .px(px(metrics::GRID))
+            .py(px(2.0))
+            .rounded(px(metrics::RADIUS))
+            .text_color(t.label)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.fill))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.switch_profile_picker(window, cx);
+                }),
+            )
+            .child(profile)
+            .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary));
         let left = div()
             .flex()
             .items_center()
             .gap(px(metrics::PAD))
-            .child(item().text_color(t.label).child(profile))
+            .child(profile_button)
             // Like the TUI's footer, a count that is zero is left out.
             .when(running > 0, |d| {
                 d.child(item().child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent)).child(format!("{running} running")))

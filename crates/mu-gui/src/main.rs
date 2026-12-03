@@ -62,6 +62,16 @@ fn main() {
         eprintln!("shots: build with `--features shots`");
         std::process::exit(2);
     }
+    // `--profile <name>` / `--profile=<name>`: start under that profile.
+    if let Some(name) = parse_profile_arg(std::env::args().skip(1)) {
+        match name {
+            Ok(p) => mu_common::paths::set_profile(Some(p)),
+            Err(why) => {
+                eprintln!("mu-gui: {why}");
+                std::process::exit(2);
+            }
+        }
+    }
     // What the app reads from disk is read here, before the window exists: the UI thread reads nothing after.
     let pre = app::Preload::read();
     gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
@@ -69,4 +79,40 @@ fn main() {
         theme::resolve_mono(&cx.text_system().all_font_names());
         app::start(cx, pre);
     });
+}
+
+fn parse_profile_arg(mut args: impl Iterator<Item = String>) -> Option<Result<String, String>> {
+    while let Some(arg) = args.next() {
+        let value = if arg == "--profile" {
+            match args.next() {
+                Some(v) => v,
+                None => return Some(Err("--profile requires a profile name".into())),
+            }
+        } else if let Some(v) = arg.strip_prefix("--profile=") {
+            v.to_string()
+        } else {
+            continue;
+        };
+        if !mu_common::paths::valid_profile_name(&value) {
+            return Some(Err(format!("invalid profile name: {value:?}")));
+        }
+        return Some(Ok(value));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_profile_arg_accepts_separate_and_equals_forms_and_rejects_invalid_names() {
+        let parse = |args: &[&str]| parse_profile_arg(args.iter().map(|s| s.to_string()));
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--profile", "work"]), Some(Ok("work".into())));
+        assert_eq!(parse(&["--profile=personal"]), Some(Ok("personal".into())));
+        assert!(parse(&["--profile"]).unwrap().is_err());
+        assert!(parse(&["--profile", "../bad"]).unwrap().is_err());
+        assert!(parse(&["--profile="]).unwrap().is_err());
+    }
 }

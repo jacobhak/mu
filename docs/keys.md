@@ -186,6 +186,7 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `open_view` | `ctrl+x v` | Open a view (agent list, review, jobs, plan, files) in the tile. |
 | `pin_view` | `ctrl+x p` | Pin the view to its session, or unpin it. |
 | `save_layout`, `switch_layout` | `ctrl+x r w` / `ctrl+x r j` | |
+| `switch_profile` | `ctrl+x P` | Switch to another profile (or create one). |
 | `settings` | `cmd+,`, `ctrl+shift+,` | Open the Settings window (or bring it to the front). |
 | `quit` | `cmd+q`, `ctrl+x ctrl+c` | End the app, after the alert when agents are busy. |
 

@@ -542,6 +542,13 @@ impl Render for Settings {
     }
 }
 
+/// Closes the Settings window if it is open (e.g. when switching profiles).
+pub fn close(cx: &mut App) {
+    if let Some(handle) = cx.try_global::<Open>().map(|o| o.0) {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
 /// Opens the window on the pane it last showed, or brings the open one forward. `hosts` are the open sessions' hosts.
 pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, apply: Apply) {
     // An open window is brought forward and reads the config and the hosts' data again.

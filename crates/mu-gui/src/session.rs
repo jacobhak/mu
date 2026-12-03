@@ -868,7 +868,7 @@ impl SessionView {
                 self.notice("copied");
             }
             Kind::Open => self.open_file(value, window, cx),
-            Kind::Views | Kind::SwitchLayout | Kind::SaveLayout => {}
+            Kind::Views | Kind::SwitchLayout | Kind::SaveLayout | Kind::Profile => {}
         }
     }
 

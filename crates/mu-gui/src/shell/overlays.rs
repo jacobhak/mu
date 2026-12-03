@@ -62,6 +62,29 @@ impl Shell {
         );
     }
 
+    /// `C-x P` or clicking the status bar's profile: the profiles, narrowed, to switch to one (or type a new name).
+    pub(super) fn switch_profile_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = paths::safe_profile();
+        let initial = palette::profiles(&[], current.as_deref());
+        let generation = self.open_palette(Mode::Narrow(Kind::Profile), initial, None, window, cx);
+        cx.spawn(async move |this, cx| {
+            let names = guard::spawn(cx.background_executor(), paths::list_profiles).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(p) = this.palette.as_mut().filter(|p| p.generation == generation) {
+                    p.model.items = palette::profiles(&names, paths::safe_profile().as_deref());
+                    let count = p.model.rows().len();
+                    if count == 0 {
+                        p.model.selected = 0;
+                    } else if p.model.selected >= count {
+                        p.model.selected = count - 1;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Opens the palette over the window with `items`, its picks acting on `target`. Returns the opening's generation.
     pub(super) fn open_palette(
         &mut self,
@@ -180,6 +203,7 @@ impl Shell {
                     self.note = Some(why);
                 }
             }
+            Outcome::SwitchProfile(target) => self.switch_profile(target, window, cx),
             Outcome::OpenView(name) => {
                 self.open_view(name, target);
                 self.after_change(window, cx);

@@ -80,6 +80,8 @@ binds! {
     WINDOW_PIN_VIEW = "window", "pin_view", ["ctrl+x p"];
     WINDOW_SAVE_LAYOUT = "window", "save_layout", ["ctrl+x r w"];
     WINDOW_SWITCH_LAYOUT = "window", "switch_layout", ["ctrl+x r j"];
+    /// Switch to another profile (or create one).
+    WINDOW_SWITCH_PROFILE = "window", "switch_profile", ["ctrl+x P"];
 
     /// Opens the Settings window (the App menu's Settings item).
     WINDOW_SETTINGS = "window", "settings", ["cmd+,", "ctrl+shift+,"];

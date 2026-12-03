@@ -104,10 +104,15 @@ impl Shell {
             return;
         }
         let Some(workspace) = self.ws_want.take() else { return };
+        let path = workspace::path();
+        let generation = self.profile_generation;
         self.ws_writing = true;
         cx.spawn(async move |this, cx| {
-            let saved = guard::spawn(cx.background_executor(), move || workspace.save()).await;
+            let saved = guard::spawn(cx.background_executor(), move || workspace.save_to(&path)).await;
             let _ = this.update(cx, |this, cx| {
+                if this.profile_generation != generation {
+                    return;
+                }
                 this.ws_writing = false;
                 if let Err(e) = saved {
                     this.note = Some(format!("cannot save the window's layout: {e}"));
