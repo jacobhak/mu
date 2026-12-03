@@ -46,8 +46,9 @@ expect "$(select_release "$first")" 'build=false'
 expect "$(select_release "$sha")" "$(printf 'build=true\ntag=%s' "$tag")"
 # A tag without a release is a failed attempt, not a published release.
 printf '[[]]\n' > "$tmp/releases.json"
-git tag "$tag" "$sha"
-git push -q origin "$tag"
+"$here/release-nightly.sh" tag "$sha"
+expect "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" "$sha"
+"$here/release-nightly.sh" tag "$sha"
 expect "$(select_release "$sha")" "$(printf 'build=true\ntag=%s' "$tag")"
 # An old-format draft is reused even on a later date.
 release "$old" true

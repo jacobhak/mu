@@ -43,26 +43,32 @@ case "$1" in
     fi
     printf 'build=true\ntag=%s\n' "$tag"
     ;;
+  tag)
+    sha="$2"
+    selection=$("$0" select "$sha")
+    if [ "$selection" = 'build=false' ]; then exit 0; fi
+    tag=${selection##*$'\n'"tag="}
+    if git show-ref --verify --quiet "refs/tags/$tag"; then
+      echo "Tag $tag already exists. If its release workflow failed, rerun it."
+      exit 0
+    fi
+    git tag "$tag" "$sha"
+    git push origin "refs/tags/$tag"
+    ;;
   publish)
     sha="$2"
     tag="$3"
-    remote=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")
-    if [ -z "$remote" ]; then
-      git tag "$tag" "$sha"
-      git push origin "refs/tags/$tag"
-    else
-      git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
-    fi
+    git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
     [ "$(git rev-parse "refs/tags/$tag^{}")" = "$sha" ] || { echo "Tag $tag does not point to the tested commit" >&2; exit 1; }
     data=$(releases)
     state=$(jq -r --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | first | if . == null then "missing" elif .draft then "draft" else "published" end' <<< "$data")
     if [ "$state" = published ]; then exit 0; fi
     if [ "$state" = missing ]; then
-      gh release create "$tag" --draft --title "$tag" \
+      gh release create "$tag" --verify-tag --draft --title "$tag" \
         --notes "oh-my-pi crates $(git show "$sha:upstream.toml" | sed -n 's/^omp = "\(.*\)"/\1/p')"
     fi
     gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS --clobber
     gh release edit "$tag" --draft=false
     ;;
-  *) echo "usage: $0 select SHA | publish SHA TAG" >&2; exit 2 ;;
+  *) echo "usage: $0 select SHA | tag SHA | publish SHA TAG" >&2; exit 2 ;;
 esac
