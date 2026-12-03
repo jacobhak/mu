@@ -11,9 +11,9 @@ use image::{GenericImage as _, Rgba, RgbaImage};
 use std::path::Path;
 use std::sync::Arc;
 
-/// catppuccin, and catppuccin-latte for the light check (`theme::PALETTES`).
+/// noir, and catppuccin-latte for the light check (`theme::PALETTES`).
 const DARK: usize = 0;
-const LIGHT: usize = 2;
+const LIGHT: usize = 3;
 /// A sheet wraps its items at this width and holds at most `MAX_PIXELS`.
 const SHEET_W: u32 = 1700;
 const MAX_PIXELS: u64 = 6_000_000;

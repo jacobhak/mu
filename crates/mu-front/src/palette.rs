@@ -30,6 +30,7 @@ pub const PALETTES: &[(&str, &str)] = &[
     ("lupine", include_str!("palettes/lupine.toml")),
     ("matte-black", include_str!("palettes/matte-black.toml")),
     ("miasma", include_str!("palettes/miasma.toml")),
+    ("noir", include_str!("palettes/noir.toml")),
     ("nord", include_str!("palettes/nord.toml")),
     ("retro-82", include_str!("palettes/retro-82.toml")),
     ("ristretto", include_str!("palettes/ristretto.toml")),

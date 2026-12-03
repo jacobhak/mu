@@ -142,40 +142,41 @@ fn the_theme_picker_lists_the_bundled_themes_marks_the_current_one_and_names_no_
     let mut s = driver();
     theme(&mut s, "tokyo-night");
     let rows = labels(&s);
-    assert_eq!(rows[0], ("catppuccin".to_string(), "dark · bundled".to_string()));
-    assert_eq!(rows[1], ("tokyo-night".to_string(), "dark · bundled · current".to_string()));
-    assert_eq!(rows[2].1, "light · bundled");
+    assert_eq!(rows[0], ("noir".to_string(), "dark · bundled".to_string()));
+    assert_eq!(rows[1], ("catppuccin".to_string(), "dark · bundled".to_string()));
+    assert_eq!(rows[2], ("tokyo-night".to_string(), "dark · bundled · current".to_string()));
+    assert_eq!(rows[3].1, "light · bundled");
     let Some(Panel::List(l)) = s.panel() else { panic!() };
-    assert_eq!((l.selected, l.common.host.clone(), l.rows[1].check), (1, None, true), "it opens on the current one");
+    assert_eq!((l.selected, l.common.host.clone(), l.rows[2].check), (2, None, true), "it opens on the current one");
     assert!(!s.scrim(), "the preview behind it must be true");
 }
 
 #[test]
 fn moving_the_highlight_previews_the_theme_under_it() {
     let mut s = driver();
-    theme(&mut s, "catppuccin");
-    assert_eq!(themes(&s.step(1)), ["tokyo-night"]);
-    assert_eq!(themes(&s.step(-1)), ["catppuccin"]);
+    theme(&mut s, "noir");
+    assert_eq!(themes(&s.step(1)), ["catppuccin"]);
+    assert_eq!(themes(&s.step(-1)), ["noir"]);
     assert_eq!(themes(&s.step(-1)), ["flexoki-light"], "up from the first wraps");
 }
 
 #[test]
 fn enter_keeps_the_highlighted_theme_and_saves_it() {
     let mut s = driver();
-    theme(&mut s, "catppuccin");
+    theme(&mut s, "noir");
     s.step(1);
     let acts = s.choose(None);
-    assert!(matches!(acts.as_slice(), [Act::Theme("tokyo-night"), Act::SaveTheme("tokyo-night")]), "{acts:?}");
+    assert!(matches!(acts.as_slice(), [Act::Theme("catppuccin"), Act::SaveTheme("catppuccin")]), "{acts:?}");
     assert!(!s.open() && s.scrim());
 }
 
 #[test]
 fn esc_puts_the_theme_the_window_had_back_and_saves_nothing() {
     let mut s = driver();
-    theme(&mut s, "catppuccin");
+    theme(&mut s, "noir");
     s.step(2);
     let acts = s.cancel();
-    assert!(matches!(acts.as_slice(), [Act::Theme("catppuccin")]), "{acts:?}");
+    assert!(matches!(acts.as_slice(), [Act::Theme("noir")]), "{acts:?}");
     assert!(!s.open());
     assert!(s.cancel().is_empty(), "a second Esc has nothing to restore");
 }

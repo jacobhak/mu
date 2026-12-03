@@ -37,7 +37,7 @@ impl Shell {
 
     /// Settings wrote the config: the window takes its theme and its keys now, as `/theme` does, not at the next start.
     pub fn apply_config(&mut self, cfg: &Configs, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_theme(&cfg.mu.theme.source, window, cx);
+        self.apply_theme(cfg.gui_theme_source(), window, cx);
         // The warnings (an unknown action, a clash) are Settings' own to show: its Keys pane lists them.
         let _ = crate::keys::install(cx, &cfg.mu.keys);
         let km = Rc::new(Keymap::build(&cfg.mu.keys).0);

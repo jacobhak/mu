@@ -34,7 +34,7 @@ impl Prefs {
             display: cfg.mu.display,
             notify: cfg.mu.notify,
             status: cfg.mu.status,
-            theme: cfg.mu.theme.source.clone(),
+            theme: cfg.gui_theme_source().to_string(),
             hide_thinking: cfg.gui_hides_thinking(),
             smooth: cfg.smooth_streaming(),
             gui: cfg.mu.gui,

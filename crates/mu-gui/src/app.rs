@@ -70,7 +70,7 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
     warnings.extend(keys::install(cx, &cfg.mu.keys));
     menus::set_menus(cx);
     let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
-    let t = Theme::build(palette_index(&cfg.mu.theme.source));
+    let t = Theme::build(palette_index(cfg.gui_theme_source()));
     let fold = match cfg.mu.display.fold {
         Some(DisplayFold::Expanded) => Fold::Expanded,
         _ => Fold::Folded,

@@ -87,7 +87,7 @@ impl Settings {
         let local = mu_common::host::name();
         let host = hosts.iter().position(|(name, _, _)| *name == local).unwrap_or(0);
         let mut s = Self {
-            theme: Theme::build(palette_index(&cfg.mu.theme.source)),
+            theme: Theme::build(palette_index(cfg.gui_theme_source())),
             pane,
             hosts,
             host,

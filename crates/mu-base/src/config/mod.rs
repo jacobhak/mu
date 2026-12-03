@@ -554,6 +554,11 @@ impl Configs {
         self.mu.display.hide_thinking_block.unwrap_or(true)
     }
 
+    /// `[theme] source` for the desktop app: `noir` unless `[theme] source` (or `MU_THEME`) was set explicitly.
+    pub fn gui_theme_source(&self) -> &str {
+        if self.mu.theme.source_explicit { &self.mu.theme.source } else { "noir" }
+    }
+
     /// Whether streamed text is revealed at a steady pace: `[display] smooth_streaming`, else omp's
     /// `display.smoothStreaming`.
     pub fn smooth_streaming(&self) -> bool {
@@ -696,6 +701,7 @@ impl Configs {
         // `--theme` (via MU_THEME) overrides `[theme] source` for this run.
         if let Some(t) = std::env::var("MU_THEME").ok().filter(|t| !t.is_empty()) {
             mu.theme.source = t;
+            mu.theme.source_explicit = true;
         }
         let omp = load_omp(&mut warnings);
         let path = models_path();
@@ -1170,6 +1176,20 @@ mod tests {
         assert!(!cfg.gui_hides_thinking());
         cfg.mu = toml::from_str("[display]\nhide_thinking_block = true\n").unwrap();
         assert!(cfg.gui_hides_thinking());
+    }
+
+    #[test]
+    fn the_desktop_app_defaults_to_noir_unless_theme_source_is_set() {
+        let mut cfg = Configs::default();
+        assert_eq!(cfg.mu.theme.source, "tokyo-night");
+        assert_eq!(cfg.gui_theme_source(), "noir");
+        cfg.mu = toml::from_str("[theme]\ncards = \"outline\"\n").unwrap();
+        assert_eq!(cfg.mu.theme.source, "tokyo-night");
+        assert_eq!(cfg.gui_theme_source(), "noir");
+        cfg.mu = toml::from_str("[theme]\nsource = \"tokyo-night\"\n").unwrap();
+        assert_eq!(cfg.gui_theme_source(), "tokyo-night");
+        cfg.mu = toml::from_str("[theme]\nsource = \"catppuccin\"\n").unwrap();
+        assert_eq!(cfg.gui_theme_source(), "catppuccin");
     }
 
     #[test]

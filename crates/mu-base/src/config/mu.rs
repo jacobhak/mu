@@ -597,11 +597,12 @@ fn lenient_fold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Display
 }
 
 /// `[theme]`: palette source, accent and card style.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone)]
 pub struct MuTheme {
     /// Bundled or ~/.mu/themes name | "terminal" | "omarchy" | path to a colors.toml. Default "tokyo-night".
     pub source: String,
+    /// Whether `[theme] source` (or `MU_THEME`) was set explicitly rather than defaulted.
+    pub source_explicit: bool,
     /// Palette key (e.g. "blue", "magenta", "accent") or "#rrggbb".
     pub accent: Option<String>,
     pub cards: Cards,
@@ -609,7 +610,23 @@ pub struct MuTheme {
 
 impl Default for MuTheme {
     fn default() -> Self {
-        Self { source: "tokyo-night".into(), accent: None, cards: Cards::Filled }
+        Self { source: "tokyo-night".into(), source_explicit: false, accent: None, cards: Cards::Filled }
+    }
+}
+
+impl<'de> Deserialize<'de> for MuTheme {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Raw {
+            source: Option<String>,
+            accent: Option<String>,
+            cards: Cards,
+        }
+        let raw = Raw::deserialize(d)?;
+        let source_explicit = raw.source.is_some();
+        let source = raw.source.unwrap_or_else(|| "tokyo-night".into());
+        Ok(Self { source, source_explicit, accent: raw.accent, cards: raw.cards })
     }
 }
 

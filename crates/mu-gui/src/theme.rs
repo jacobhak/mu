@@ -125,6 +125,7 @@ pub mod metrics {
 }
 
 const PALETTES: &[(&str, &str)] = &[
+    ("noir", include_str!("../../mu-front/src/palettes/noir.toml")),
     ("catppuccin", include_str!("../../mu-front/src/palettes/catppuccin.toml")),
     ("tokyo-night", include_str!("../../mu-front/src/palettes/tokyo-night.toml")),
     ("catppuccin-latte", include_str!("../../mu-front/src/palettes/catppuccin-latte.toml")),
@@ -357,8 +358,14 @@ impl Theme {
             selection_unfocused: alpha(ink, s.unemphasized),
             focus_ring: h(over(bg, accent, 0.55)),
             text_selection: {
-                let hue = hsla(accent).h;
-                if dark { gpui::hsla(hue, 0.38, 0.40, 1.0) } else { gpui::hsla(hue, 1.0, 0.85, 1.0) }
+                let a = hsla(accent);
+                if a.s < 0.05 {
+                    if dark { gpui::hsla(0.0, 0.0, 0.28, 1.0) } else { gpui::hsla(0.0, 0.0, 0.82, 1.0) }
+                } else if dark {
+                    gpui::hsla(a.h, 0.38, 0.40, 1.0)
+                } else {
+                    gpui::hsla(a.h, 1.0, 0.85, 1.0)
+                }
             },
             text_selection_unfocused: alpha(ink, s.unemphasized),
             accent: h(accent),
@@ -398,5 +405,19 @@ impl Theme {
             spread_radius: px(0.),
             inset: false,
         }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noir_is_default_dark_neutral_with_semantic_colors() {
+        let t = Theme::build(0);
+        assert_eq!(t.name, "noir");
+        assert!(t.dark);
+        assert_eq!(t.text_selection.s, 0.0, "neutral accent must keep text selection achromatic");
+        assert!(t.ok.s > 0.3 && t.err.s > 0.3 && t.warn.s > 0.3, "semantic colors stay saturated");
     }
 }

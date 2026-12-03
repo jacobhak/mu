@@ -325,7 +325,8 @@ fn models_edit() -> Panel {
 
 fn themes_rows() -> Vec<Row> {
     vec![
-        row("catppuccin", "dark · bundled · current", true),
+        row("noir", "dark · bundled · current", true),
+        row("catppuccin", "dark · bundled", false),
         row("tokyo-night", "dark · bundled", false),
         row("catppuccin-latte", "light · bundled", false),
         row("flexoki-light", "light · bundled", false),
