@@ -151,6 +151,13 @@ impl SessionView {
                     return true;
                 }
                 if !r.review.editing {
+                    // The review's own scroll model counts rows, which this view does not have: it learns only
+                    // whether the document is at its end, which is when Down hands the keys to the actions.
+                    let at_end =
+                        f32::from(self.dock_scroll.offset().y) <= 0.5 - f32::from(self.dock_scroll.max_offset().y);
+                    r.review.body_h = 1;
+                    r.review.body_len = if at_end { 1 } else { 2 };
+                    r.review.scroll = 0;
                     if self.km.hit(&keymap::REVIEW_PAGE_UP, &key) {
                         self.scroll_dock(220.0);
                     } else if self.km.hit(&keymap::REVIEW_PAGE_DOWN, &key) {

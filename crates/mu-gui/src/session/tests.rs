@@ -187,6 +187,72 @@ fn a_question_docks_and_a_number_picks_its_option(cx: &mut TestAppContext) {
     assert!(answered.is_some(), "an answer, not a decline");
 }
 
+/// A plan longer than the window scrolls inside the dock's card: the dock keeps to the room the transcript leaves
+/// instead of growing past the window, and the wheel and the page keys move the document.
+#[gpui::test]
+fn a_long_plan_in_the_dock_scrolls(cx: &mut TestAppContext) {
+    use mu_base::events::{ActionInput, ActionSpec, ReviewRequest};
+    use mu_front::keys::KeyCode;
+    let (view, vcx) = setup(cx);
+    let content = (1..=300).map(|i| format!("{i}. step number {i}\n")).collect::<String>();
+    let action = |id: &str, label: &str| ActionSpec {
+        id: id.into(),
+        label: label.into(),
+        disabled: false,
+        input: ActionInput::None,
+        keeps_context: false,
+        approves: false,
+    };
+    let request = ReviewRequest {
+        header: "Plan review".into(),
+        title: "Long".into(),
+        uri: None,
+        file: None,
+        content,
+        note: None,
+        actions: vec![action("execute", "Approve and execute"), action("park", "Park plan")],
+        default: 0,
+        models: false,
+        cancel_turn: false,
+        cancel_notice: String::new(),
+    };
+    let (reply, _answer) = oneshot::channel();
+    event(vcx, &view, AgentEvent::Review { request, reply });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let window = vcx.update(|window, _| window.viewport_size().height);
+    let field = vcx.debug_bounds("composer-field").expect("the composer is drawn");
+    assert!(field.bottom() <= window, "the dock does not push the composer out of the window");
+    let max = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.max_offset().y));
+    assert!(max > 0.0, "the document is taller than its card, so it scrolls");
+    key(vcx, &view, Key::plain(KeyCode::PageDown));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let at = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+    assert!(at < 0.0, "Page Down moved the document");
+    key(vcx, &view, Key::plain(KeyCode::Home));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let top = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+    assert_eq!(top, 0.0, "Home goes to the top");
+    key(vcx, &view, Key::plain(KeyCode::Tab));
+    for code in [KeyCode::Down, KeyCode::Char('j')] {
+        let before = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+        key(vcx, &view, Key::plain(code));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let after = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+        assert!(after < before, "{code:?} scrolls the document once it has the keys");
+    }
+    let focus = |vcx: &mut VisualTestContext| {
+        view.read_with(vcx, |v, _| match &v.dialogs.shown {
+            Some(Dock::Review(r)) => r.review.focus,
+            _ => panic!("the plan is docked"),
+        })
+    };
+    assert_eq!(focus(vcx), mu_front::review::Focus::Body, "scrolling keeps the document's keys");
+    key(vcx, &view, Key::plain(KeyCode::End));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key(vcx, &view, Key::plain(KeyCode::Down));
+    assert_eq!(focus(vcx), mu_front::review::Focus::Actions, "Down at the end of the document moves to the actions");
+}
+
 #[gpui::test]
 fn a_passphrase_is_typed_into_the_dock_and_sent(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);

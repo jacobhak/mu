@@ -188,6 +188,7 @@ impl Render for SessionView {
                     .flex()
                     .flex_col()
                     .flex_shrink(1.0)
+                    .min_h_0()
                     .w_full()
                     .max_w(px(metrics::PROSE_MAX_W + 2.0 * metrics::PAD))
                     .mx_auto()
