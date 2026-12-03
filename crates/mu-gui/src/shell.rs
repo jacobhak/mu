@@ -149,8 +149,6 @@ pub struct AgentOptions {
     pub gui: MuGui,
 }
 
-/// The width of a lone session tile as a share of the window's (the content fills the tile).
-const MAX_TILE_SHARE: f32 = 0.6;
 /// The keys that resize a tile step by this share of the tab.
 const STEP: f32 = 0.05;
 const HOST_OS: gpui::OperatingSystem =

@@ -40,12 +40,11 @@ impl Shell {
         node: &Node,
         path: &mut Vec<bool>,
         tab: &Tab,
-        vw: f32,
         rects: &[(TileId, Rect)],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            Node::Leaf(id) => self.render_leaf(*id, tab, vw, rects, cx),
+            Node::Leaf(id) => self.render_leaf(*id, tab, rects, cx),
             Node::Split { axis, ratio, a, b } => {
                 let mut part = |n: &Node, side: bool, grow: f32, cx: &mut Context<Self>| {
                     let c = div().flex_basis(px(0.)).flex_grow(grow).flex_shrink(1.0).min_w_0().min_h_0();
@@ -54,7 +53,7 @@ impl Shell {
                         Axis::Col => c.w_full(),
                     };
                     path.push(side);
-                    let child = self.render_node(n, path, tab, vw, rects, cx);
+                    let child = self.render_node(n, path, tab, rects, cx);
                     path.pop();
                     c.child(child)
                 };
@@ -119,34 +118,21 @@ impl Shell {
         }
     }
 
-    fn render_leaf(
-        &self,
-        id: TileId,
-        tab: &Tab,
-        vw: f32,
-        rects: &[(TileId, Rect)],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_leaf(&self, id: TileId, tab: &Tab, rects: &[(TileId, Rect)], cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
         let Some(kind) = tab.kind(id) else { return div().into_any_element() };
         let focused = tab.focus == Focus::Tile(id);
-        // A lone session tile is capped in width, centered on the tile's own background with no side gutters.
-        let lone = rects.len() == 1;
-        let max = if lone && matches!(kind, ViewKind::Session(_)) { vw * MAX_TILE_SHARE } else { f32::MAX };
         let multi = rects.len() > 1 || tab.left_on || tab.right_on;
-        let pane = panel().h_full().w_full().max_w(px(max)).child(self.render_tile(kind, focused));
-        div()
+        panel()
             .id(("tile", id))
             .size_full()
-            .flex()
-            .justify_center()
             .bg(if focused { t.window } else { t.sunk })
             .when(multi, |d| d.border_t_2().border_color(if focused { t.accent } else { gpui::transparent_black() }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| this.focus_view(Focus::Tile(id), window, cx)),
             )
-            .child(pane)
+            .child(self.render_tile(kind, focused))
             .into_any_element()
     }
 
@@ -488,11 +474,10 @@ impl Render for Shell {
         let Some(tab) = self.tabs.get(self.active) else {
             return div().size_full().bg(t.chrome).into_any_element();
         };
-        let vw: f32 = window.viewport_size().width.into();
         let rects = tab.rects();
         let main = match tab.zoom {
-            Some(z) => self.render_leaf(z, tab, vw, &rects, cx),
-            None => self.render_node(&tab.root, &mut Vec::new(), tab, vw, &rects, cx),
+            Some(z) => self.render_leaf(z, tab, &rects, cx),
+            None => self.render_node(&tab.root, &mut Vec::new(), tab, &rects, cx),
         };
         let body = div()
             .flex()

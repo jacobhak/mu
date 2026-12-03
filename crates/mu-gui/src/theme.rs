@@ -47,21 +47,21 @@ const fn style(size: f32, line: f32, weight: FontWeight, emphasized: FontWeight)
     TextStyle { size, line, weight, emphasized }
 }
 
-/// Text styles: editorial 14/22 prose for reading, compact UI chrome for bars and lists, and crisp 12.5/19 code.
+/// Text styles: airy 14.5/24 prose for reading, legible UI chrome for bars and lists, and balanced 13/21 code.
 pub mod ty {
     use super::{TextStyle, style};
     use gpui::FontWeight as W;
-    pub const TITLE2: TextStyle = style(18., 24., W::NORMAL, W::BOLD);
-    pub const TITLE3: TextStyle = style(15.5, 22., W::NORMAL, W::SEMIBOLD);
-    pub const HEADLINE: TextStyle = style(14., 20., W::SEMIBOLD, W::BOLD);
+    pub const TITLE2: TextStyle = style(18., 25., W::NORMAL, W::BOLD);
+    pub const TITLE3: TextStyle = style(16., 23., W::NORMAL, W::SEMIBOLD);
+    pub const HEADLINE: TextStyle = style(14.5, 21., W::SEMIBOLD, W::BOLD);
     /// Long-form reading prose (transcript replies, user prompts, documents).
-    pub const PROSE: TextStyle = style(14., 22., W::NORMAL, W::SEMIBOLD);
+    pub const PROSE: TextStyle = style(14.5, 24., W::NORMAL, W::SEMIBOLD);
     /// Interface text (sidebars, menus, buttons, tabs, rows).
-    pub const BODY: TextStyle = style(13., 18., W::NORMAL, W::SEMIBOLD);
-    pub const CALLOUT: TextStyle = style(12.5, 18., W::NORMAL, W::SEMIBOLD);
-    pub const SUBHEADLINE: TextStyle = style(11.5, 16., W::NORMAL, W::SEMIBOLD);
+    pub const BODY: TextStyle = style(13.5, 19., W::NORMAL, W::SEMIBOLD);
+    pub const CALLOUT: TextStyle = style(13., 19., W::NORMAL, W::SEMIBOLD);
+    pub const SUBHEADLINE: TextStyle = style(12., 17., W::NORMAL, W::SEMIBOLD);
     /// Monospace for commands, code blocks, diffs, and inline technical tokens.
-    pub const CODE: TextStyle = style(12.5, 19., W::NORMAL, W::BOLD);
+    pub const CODE: TextStyle = style(13., 21., W::NORMAL, W::BOLD);
 }
 
 /// Spacing, heights and radii.
@@ -71,9 +71,9 @@ pub mod metrics {
     /// Between siblings in a row or a column.
     pub const STACK: f32 = 8.0;
     /// Between paragraphs and blocks inside markdown prose.
-    pub const PARA_GAP: f32 = 12.0;
+    pub const PARA_GAP: f32 = 14.0;
     /// Vertical breathing room before a new user turn in the transcript.
-    pub const TURN_GAP: f32 = 24.0;
+    pub const TURN_GAP: f32 = 28.0;
     /// Maximum reading width of the transcript and composer column.
     pub const PROSE_MAX_W: f32 = 780.0;
     /// Intercell spacing between table columns.
@@ -81,18 +81,18 @@ pub mod metrics {
     /// Outline indentation per level.
     pub const INDENT: f32 = 12.0;
     /// Padding around an element with a bezel: inside cards, the dock, the composer and overlays.
-    pub const PAD: f32 = 12.0;
+    pub const PAD: f32 = 14.0;
     /// Padding around an element without one.
     pub const PAD_WIDE: f32 = 24.0;
     /// Source-list and table row height.
-    pub const ROW_H: f32 = 26.0;
+    pub const ROW_H: f32 = 28.0;
     /// Regular and small control heights.
-    pub const CONTROL_H: f32 = 26.0;
-    pub const CONTROL_H_SM: f32 = 20.0;
+    pub const CONTROL_H: f32 = 28.0;
+    pub const CONTROL_H_SM: f32 = 22.0;
     /// Control, row, and chip corner radius.
     pub const RADIUS: f32 = 6.0;
     /// Card and container corner radius.
-    pub const CARD_RADIUS: f32 = 8.0;
+    pub const CARD_RADIUS: f32 = 10.0;
     /// The window's title bar height on this macOS, measured; the tab bar sits in it, after the window controls.
     pub const TITLE_BAR_H: f32 = 32.0;
     /// Where the window controls end, measured, so the tabs start after them.
@@ -234,9 +234,9 @@ const LIGHT: Steps = Steps {
 };
 
 const DARK: Steps = Steps {
-    label: 0.847,
-    secondary: 0.549,
-    tertiary: 0.247,
+    label: 0.900,
+    secondary: 0.640,
+    tertiary: 0.450,
     separator: 0.120,
     fill: 0.098,
     fill_faint: 0.027,
@@ -370,9 +370,9 @@ impl Theme {
             warn: h(pal.get("yellow")),
             err: h(red),
             add_line: alpha(green, s.fill),
-            add_span: alpha(green, s.tertiary),
+            add_span: alpha(green, 0.25),
             del_line: alpha(red, s.fill),
-            del_span: alpha(red, s.tertiary),
+            del_span: alpha(red, 0.25),
             syn_keyword: h(pal.get("magenta")),
             syn_string: h(green),
             syn_number: h(pal.get("orange")),

@@ -9,10 +9,10 @@ dark_background = "#080808"
 darker_background = "#050505"
 lighter_background = "#141414"
 
-foreground = "#e5e5e5"
+foreground = "#d4d4d8"
 dark_foreground = "#737373"
-light_foreground = "#d4d4d4"
-bright_foreground = "#f0f0f0"
+light_foreground = "#d4d4d8"
+bright_foreground = "#e4e4e7"
 
 red = "#f87171"
 yellow = "#fbbf24"
