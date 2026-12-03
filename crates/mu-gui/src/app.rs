@@ -76,7 +76,7 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
         _ => Fold::Folded,
     };
     let opts = AgentOptions {
-        show_thinking: !cfg.hide_thinking_block(),
+        show_thinking: !cfg.gui_hides_thinking(),
         smooth: cfg.smooth_streaming(),
         fold,
         notify: cfg.mu.notify,

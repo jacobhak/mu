@@ -20,7 +20,7 @@ pub struct Prefs {
     pub status: MuStatus,
     /// `[theme] source`.
     pub theme: String,
-    /// The switch `[display] hide_thinking_block` has in effect (omp's setting when unset).
+    /// The switch `[display] hide_thinking_block` has in effect (on when unset).
     pub hide_thinking: bool,
     /// The switch `[display] smooth_streaming` has in effect (omp's setting when unset).
     pub smooth: bool,
@@ -35,7 +35,7 @@ impl Prefs {
             notify: cfg.mu.notify,
             status: cfg.mu.status,
             theme: cfg.mu.theme.source.clone(),
-            hide_thinking: cfg.hide_thinking_block(),
+            hide_thinking: cfg.gui_hides_thinking(),
             smooth: cfg.smooth_streaming(),
             gui: cfg.mu.gui,
         }
