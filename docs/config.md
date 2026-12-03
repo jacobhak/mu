@@ -59,7 +59,7 @@ attention = true      # a running turn asks you something or needs an approval o
 # locked = false        # an agent's state is sealed and needs unlocking (no UI sends this notice yet)
 
 # [display]
-# hide_thinking_block = false  # hide the model's thinking blocks; unset follows omp's `hideThinkingBlock`. `mu models import --from pi` sets it from pi's setting
+# hide_thinking_block = false  # hide the model's thinking blocks; unset follows omp's `hideThinkingBlock` in the terminal, and folds thinking to its marker in the desktop app. `mu models import --from pi` sets it from pi's setting
 # hyperlinks = true           # write URLs in replies as OSC 8 links your terminal opens on click (see remote.md#open-upload-and-ports for tmux)
 # smooth_streaming = true     # reveal streamed text at a steady pace; unset follows omp's `display.smoothStreaming`
 # fold = "folded"             # "folded" (default) or "expanded": where tool cards, thinking and job rows start; Ctrl+O still toggles them all
@@ -71,8 +71,9 @@ attention = true      # a running turn asks you something or needs an approval o
 # diff_cut = 40               # the rows of a diff
 
 # [gui]                       # the desktop app's agent list (left bar) and its number keys
+# agent_group = "none"        # "none" (default): one list of sessions, newest activity first; "project": folders by project, with "Show more" after project_rows
 # agent_list = "all"          # "all" (default), "live" (no ended sessions), "tab" (the agents the tab's tiles show) or "project" (the focused session's project)
-# project_rows = 5            # agents a project lists before its "Show more" row; 0 lists them all
+# project_rows = 5            # with agent_group = "project": agents a folder lists before its "Show more" row; 0 lists them all
 # jump_counts = "shown"       # what Cmd+1…9 (Ctrl+Shift+1…9 on Linux) counts: "shown", the rows the list draws, or "on_screen", only those scrolled into view
 # number_hints = true         # show each agent's number while that modifier is held
 

@@ -4,7 +4,7 @@ use crate::setup::Start;
 use crate::views::memory::MemoryFile;
 use crate::views::settings::Pane;
 use mu_base::config::{
-    AgentScope, Configs, DisplayFold, JumpCount, MuDisplay, MuGui, MuNotify, MuStatus, NotifyKind, Word,
+    AgentGroup, AgentScope, Configs, DisplayFold, JumpCount, MuDisplay, MuGui, MuNotify, MuStatus, NotifyKind, Word,
 };
 use mu_front::host::keys::KeyFacts;
 use mu_front::host::mcp::McpServers;
@@ -20,7 +20,7 @@ pub struct Prefs {
     pub status: MuStatus,
     /// `[theme] source`.
     pub theme: String,
-    /// The switch `[display] hide_thinking_block` has in effect (omp's setting when unset).
+    /// The switch `[display] hide_thinking_block` has in effect (on when unset).
     pub hide_thinking: bool,
     /// The switch `[display] smooth_streaming` has in effect (omp's setting when unset).
     pub smooth: bool,
@@ -35,7 +35,7 @@ impl Prefs {
             notify: cfg.mu.notify,
             status: cfg.mu.status,
             theme: cfg.mu.theme.source.clone(),
-            hide_thinking: cfg.hide_thinking_block(),
+            hide_thinking: cfg.gui_hides_thinking(),
             smooth: cfg.smooth_streaming(),
             gui: cfg.mu.gui,
         }
@@ -45,6 +45,7 @@ impl Prefs {
     pub fn word(&self, c: Choice) -> &'static str {
         match c {
             Choice::AgentList => self.gui.agent_list.word(),
+            Choice::AgentGroup => self.gui.agent_group.word(),
             Choice::JumpCounts => self.gui.jump_counts.word(),
         }
     }
@@ -72,6 +73,8 @@ impl Prefs {
 pub enum Choice {
     /// `[gui] agent_list`.
     AgentList,
+    /// `[gui] agent_group`.
+    AgentGroup,
     /// `[gui] jump_counts`.
     JumpCounts,
 }
@@ -80,6 +83,7 @@ impl Choice {
     pub fn key(self) -> &'static str {
         match self {
             Choice::AgentList => "agent_list",
+            Choice::AgentGroup => "agent_group",
             Choice::JumpCounts => "jump_counts",
         }
     }
@@ -92,19 +96,22 @@ impl Choice {
         }
         match self {
             Choice::AgentList => after::<AgentScope>(now),
+            Choice::AgentGroup => after::<AgentGroup>(now),
             Choice::JumpCounts => after::<JumpCount>(now),
         }
     }
 
     /// How a word reads in the pane.
-    pub fn label(word: &str) -> &'static str {
-        match word {
-            "all" => "All agents",
-            "live" => "Running and idle",
-            "tab" => "In this tab",
-            "project" => "In this project",
-            "shown" => "Rows shown",
-            "on_screen" => "Rows on screen",
+    pub fn label(self, word: &str) -> &'static str {
+        match (self, word) {
+            (Choice::AgentGroup, "none") => "None",
+            (Choice::AgentGroup, "project") => "By project",
+            (_, "all") => "All agents",
+            (_, "live") => "Running and idle",
+            (_, "tab") => "In this tab",
+            (_, "project") => "In this project",
+            (_, "shown") => "Rows shown",
+            (_, "on_screen") => "Rows on screen",
             _ => "",
         }
     }

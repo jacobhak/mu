@@ -301,7 +301,7 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
   - ↑/↓ walk the prompt history from the first or last line, and Ctrl+G edits the prompt in `$EDITOR`;
   - Shift+Enter, Alt+Enter, Ctrl+Enter and Ctrl+J insert a newline;
   - the editor keys are emacs-style.
-- **Attaching an image:** Ctrl+V pastes one from the clipboard, a pasted image path attaches it, and `/image <path>` does the same.
+- **Attaching an image:** Ctrl+V pastes one from the clipboard, a pasted image path attaches it, and `/image <path>` does the same. Each one is an `[Image #n]` marker in the text.
 - **Other keys:**
   - Shift+Tab cycles the thinking level, and Alt+M opens the model roles editor (`/model`), not the session model picker, which is `/switch` (`crates/mu-tui/src/app/keys.rs:316`, `crates/mu-tui/src/app/slash.rs:74-88`);
   - Ctrl+T shows or hides thinking, and Ctrl+O expands tool output;
@@ -315,8 +315,10 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
 │┃  ↳ steer: also check that the macOS job is green                    │
 │┃  ↳ after turn: then open a PR                       shift+↑ edit    │
 │┃──────────────────────────────────────────────────────────────────── │
+│┃  ┌────┐ ┌────┐                                                     │
+│┃  │ ▨  │ │ ▨ ×│                                                     │
+│┃  └────┘ └────┘                                                     │
 │┃  run the attach tests again▌ on both platforms and push            │
-│┃  [image 1 · screenshot.png 212 KB]                                  │
 │┃                                                                     │
 │┃  opus-5 · high · ask · gui-design    ctx 41%   $3.10   ⠋ 1m 12s  ■ │
 ```
@@ -332,7 +334,7 @@ The TUI's composer (contexts `chat` and `editor` in `docs/keys.md`, `crates/mu-t
 ```
 
 - **Ghost text is dimmed after the cursor** (`on both platforms and push` above).
-- **An attached image shows as a chip** with its name and size.
+- **An attached image is a thumbnail tile above the text** (the text holds no `[Image #n]` marker, as the TUI's does). The tile shows a × on hover that takes the picture off the message, and a click opens the picture in the Quick Look panel. Backspace at the very start of the field takes the last one off. Sending delivers the pictures in the order they were attached.
 - **The `/` menu opens above the composer,** with the TUI's entries and keys.
 - **The session bar under the composer** shows the TUI status line's segments: model, thinking level, permission mode, branch, context share, cost, and the turn's spinner and timer.
   - No segment opens a picker in the TUI: the model is changed with `/switch`, thinking is cycled with Shift+Tab, and the permission mode is set with `/permissions <mode>` (`crates/mu-tui/src/chat/composer.rs:579-580`, `crates/mu-tui/src/app/slash.rs:160-176`). In the app, the model, thinking and mode chips open pickers (section 7a). The TUI does not get them: this is only a different way to show the text-based choices it already has, `/switch`, `/thinking` and `/permissions`. A chip's picker is anchored to the chip, as a macOS pop-up button (the owner's decision).
@@ -360,65 +362,67 @@ What a Sessions row has in the TUI:
 - for rows from `[sessions] sources`: the host, who is attached, and whether it waits for you;
 - subagents, listed under the session that spawned them.
 
-Narrow, in a bar:
+Following T3 Code's default sidebar, the list is one flat list of cards, newest activity first. Each card is two lines: the project's folder name and a status slot, then the title. Narrow, in a bar:
 
 ```
 ┌─────────────────────────────┐
 │ ⌕ Find…                     │
 │                             │
-│ NEEDS YOU                   │
-│ ⚑ Deploy pod adapter        │
-│   agent · test-cluster · 4m │
-│ ⚑ Fix flaky attach test     │
-│   agent · devbox · 12m      │
-│                             │
-│ ~/code/private/mu           │
-│ ● Desktop app design   ◂    │
-│   tui · here · gui-design   │
-│   2h               $3.10    │
-│   └ ● ReviewDiff  subagent  │
-│ ○ Bump omp to 0.46          │
-│   agent · here · maint/omp  │
-│   3h               $0.20    │
-│ ✓ Release notes             │
-│   print · here · 1d  $0.08  │
-│   RECENT                    │
-│   Attach reconnect fix  2d  │
-│   Pod adapter test      4d  │
-│                             │
-│ ~/code/private/brewery      │
-│ ○ Formula audit             │
-│   agent · build-pod-3 · 2d  │
+│ ▭ private/mu      ◌ Working │
+│ Desktop app design          │
+│ ▭ mu devbox      Needs you  │
+│ Fix flaky attach test       │
+│ ▭ pod-adapter    Needs you  │
+│ Deploy pod adapter          │
+│ ▭ private/mu    3h · $0.20  │
+│ Bump omp to 0.46            │
+│ ▭ work/mu       5h · $1.84  │
+│ Review the billing export   │
+│ ▭ brewery               2d  │
+│ Read-only audit of the bre… │
+│ ▭ private/mu            3d  │
+│ Attach reconnect fix        │
 └─────────────────────────────┘
 ```
 
-Wide, as a tile: the same rows as a table, with the TUI's columns:
+With `[gui] agent_group = "project"` the cards sit under folder lines and leave the project name out:
+
+```
+┌─────────────────────────────┐
+│ ▭ private/mu              ⌄ │
+│                   ◌ Working │
+│ Desktop app design          │
+│ devbox          Needs you   │
+│ Fix flaky attach test       │
+│                  3h · $0.20 │
+│ Bump omp to 0.46            │
+│ ▭ brewery              1  › │
+└─────────────────────────────┘
+```
+
+Wide, as a tile: the same rows as a table (a Project column unless grouped):
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────────────┐
-│ ⌕ Find…                                                  group: project ▾         12 agents │
+│ ⌕ Find…                                                                         12 agents │
 ├──────────────────────────────────────────────────────────────────────────────────────────────┤
-│    STATE  TITLE / FIRST PROMPT       KIND      HOST          BRANCH      ATTACHED   RAN   COST  │
-│ NEEDS YOU                                                                                      │
-│ ▸  ⚑      Deploy pod adapter         agent     test-cluster  pod-adapter —          4m   $0.41  │
-│    ⚑      Fix flaky attach test      agent     devbox        fix/attach  laptop     12m  $1.20  │
-│ ~/code/private/mu                                                                              │
-│    ●      Desktop app design         tui       here          gui-design  —          2h   $3.10  │
-│      └ ●  ReviewDiff                 subagent  here          gui-design  —          1m   $0.22  │
-│    ○      Bump omp to 0.46           agent     here          maint/omp   —          3h   $0.20  │
-│    RECENT                                                                                      │
-│           Attach reconnect fix       ended 2d ago                                     $0.84  │
+│    TITLE                    PROJECT      HOST          ATTACHED     ACTIVE   COST            │
+│ ◌  Desktop app design       private/mu   here          —            2m       $3.10           │
+│ ⚑  Fix flaky attach test    private/mu   devbox        laptop       12m      $1.20           │
+│    Bump omp to 0.46         private/mu   here          —            3h       $0.20           │
+│    Attach reconnect fix     private/mu   here          —            3d                       │
 ├──────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter open · n message · s stop · S terminate · t take · / find                              │
 └──────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Rows are grouped by project** (the working directory's repository), with a pinned "Needs you" group. A subagent stays under its parent.
-- **The state icon** comes from what the row already says (waiting, a turn running, idle, finished, failed):
-  - `⚑` needs you, `●` running, `○` idle, `✓` finished and unseen, `✗` failed.
-  - "Unseen" is new state, kept by the app: a turn that ended while no tile showed the session.
-- **The branch** is a new field. Each agent publishes its working directory's branch in its owner record, and a session source's rows may carry it. The TUI's Sessions tab shows it too.
-- **Recent sessions.** Under each project, a muted "Recent" group lists sessions that ended in the last few days. Opening one resumes it, as `/resume` does, and `/resume` keeps its picker for anything older.
+- **One flat list, newest activity first.** No "Needs you" group and no "Recent" group: live agents and ended sessions are the same card, ordered by last activity (an ended session's file write; a live agent's session-file write, else its start). Ties keep a fixed order, so a poll does not shuffle rows. The ended sessions are the newest 100 session files; there is no age window and no per-project cap.
+- **The card's first line** is the project's folder name in muted small text (it truncates first; two projects of the same name show their parent too: `private/mu`, `work/mu`), then, for a remote row, its host, then at the end the status: a spinner and "Working" while a turn runs, "Needs you" in the warning colour while a request waits, else age and cost (`2d · $0.41`, no cost when unknown). Nothing leads the card, so live and ended cards align. Ended cards are not greyed.
+- **The title** is the session's title, else its first prompt with markdown stripped and whitespace collapsed to one line, else "New session". It is one name everywhere (tab, header, palette, notifications).
+- **The selection** is a subtle rounded fill, not the accent block; the pointer over a row paints a fainter one.
+- **Grouping is optional** (`[gui] agent_group`, default `none`). Folder lines are one line: folder icon, folder name, the row count only while folded, a chevron. A folder after the first is spaced from the group above. Folding and `project_rows`'s "Show more" apply to this mode only.
+- **The branch** is a new field. Each agent publishes its working directory's branch in its owner record, and a session source's rows may carry it. The TUI's Sessions tab shows it too. Not built.
+- **Subagents** stay under their parent. Not built.
 - **The TUI's keys:** `n` sends a message, `s` stops the turn, `S` terminates after `y`, `t` takes a `-p` run over. Search with `/` is new.
 - **Enter opens the session in the focused tile, as an observer,** local or remote alike. Typing a prompt asks to take control, as decided for observers. In the TUI, Enter on a local row only peeks at its transcript. Once observers exist, the TUI's Enter opens a session the same way.
 - **A jump from a request** (section 3d) opens the session in a floating panel instead.

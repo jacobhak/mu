@@ -108,6 +108,7 @@ pub struct Draft {
     kill: String,
     pastes: Vec<Paste>,
     images: Vec<(String, Image)>,
+    held: Vec<Image>,
 }
 
 pub struct Composer {
@@ -123,6 +124,9 @@ pub struct Composer {
     pastes: Vec<Paste>,
     /// `(marker, image)` for each `[Image #n]` marker inserted.
     images: Vec<(String, Image)>,
+    /// Images held beside the text, with no marker in it (see `hold_images`).
+    held: Vec<Image>,
+    detached: bool,
     paste_count: usize,
     image_count: usize,
     cwd: String,
@@ -157,6 +161,8 @@ impl Composer {
             browse: None,
             pastes: vec![],
             images: vec![],
+            held: vec![],
+            detached: false,
             paste_count: 0,
             image_count: 0,
             cwd: String::new(),
@@ -243,6 +249,26 @@ impl Composer {
 
     pub fn is_empty(&self, f: &impl Field) -> bool {
         f.cursor().blank
+    }
+
+    /// A front end that shows attached images itself asks for them to be held beside the text rather than as
+    /// `[Image #n]` markers in it.
+    pub fn hold_images(&mut self) {
+        self.detached = true;
+    }
+
+    /// The images held beside the text, in attach order.
+    pub fn held_images(&self) -> &[Image] {
+        &self.held
+    }
+
+    /// Drops the held image at `index`; false when there is none.
+    pub fn remove_held_image(&mut self, index: usize) -> bool {
+        if index >= self.held.len() {
+            return false;
+        }
+        self.held.remove(index);
+        true
     }
 
     pub fn on_key(&mut self, key: &Key, running: bool, commands: &[Entry], f: &mut impl Field, km: &Keymap) -> Action {
@@ -481,7 +507,9 @@ impl Composer {
             let imgs = paths.iter().map(|p| image::load(p)).collect::<Result<Vec<_>, _>>()?;
             for img in imgs {
                 self.attach_image(img, f);
-                f.insert(" ");
+                if !self.detached {
+                    f.insert(" ");
+                }
             }
             return Ok(());
         }
@@ -541,14 +569,21 @@ impl Composer {
             .filter_map(|(m, img)| text.find(&m).map(|at| (at, img)))
             .collect();
         found.sort_by_key(|(at, _)| *at);
+        let mut images: Vec<Image> = found.into_iter().map(|(_, img)| img).collect();
+        images.append(&mut self.held);
         self.push_history(&text);
         self.clear(f);
-        UserInput { text, images: found.into_iter().map(|(_, img)| img).collect(), command: None }
+        UserInput { text, images, command: None }
     }
 
-    /// Inserts an `[Image #n]` marker at the cursor and keeps the image for submission.
+    /// Keeps the image for submission: held beside the text when `hold_images` was asked for, else as an
+    /// `[Image #n]` marker inserted at the cursor.
     pub fn attach_image(&mut self, img: Image, f: &mut impl Field) {
         self.browse = None;
+        if self.detached {
+            self.held.push(img);
+            return;
+        }
         self.image_count += 1;
         let marker = format!("[Image #{}]", self.image_count);
         f.insert(&marker);
@@ -565,6 +600,16 @@ impl Composer {
         let mut text = self.text(f);
         let mut attached = Vec::new();
         for item in items {
+            if self.detached {
+                let t = without_image_markers(&item.text);
+                self.held.extend(item.images);
+                if text.trim().is_empty() {
+                    text = t;
+                } else if !t.trim().is_empty() {
+                    text = format!("{text}\n\n{t}");
+                }
+                continue;
+            }
             let mut t = String::new();
             let mut at = 0;
             let mut images = item.images.into_iter();
@@ -595,12 +640,13 @@ impl Composer {
         f.set("");
         self.pastes.clear();
         self.images.clear();
+        self.held.clear();
         self.browse = None;
         self.image_count = 0;
     }
 
     fn submit(&mut self, queue: bool, f: &mut impl Field) -> Action {
-        if self.locked() || self.is_empty(f) {
+        if self.locked() || (self.is_empty(f) && self.held.is_empty()) {
             return Action::None;
         }
         let text = self.take_for_submit(f);
@@ -661,6 +707,7 @@ impl Composer {
                     kill: f.kill(),
                     pastes: std::mem::take(&mut self.pastes),
                     images: std::mem::take(&mut self.images),
+                    held: std::mem::take(&mut self.held),
                 };
                 self.browse = Some((self.history.len() - 1, draft));
             }
@@ -685,6 +732,7 @@ impl Composer {
             f.set_kill(&draft.kill);
             self.pastes = draft.pastes;
             self.images = draft.images;
+            self.held = draft.held;
         }
     }
 
@@ -831,6 +879,79 @@ mod tests {
         assert_eq!(c.text(&f), "[Image #1]\n\nsee [Image #2] and [Image #3]");
         let input = c.take_for_submit(&mut f);
         assert_eq!(input.images, vec![png(), other.clone(), other]);
+    }
+
+    fn other_png() -> Image {
+        Image { data: "REVG".into(), ..png() }
+    }
+
+    #[test]
+    fn held_images_leave_the_text_alone_and_go_out_in_attach_order() {
+        let (mut c, mut f) = (Composer::new(None), Editor::default());
+        c.hold_images();
+        c.set_text("look", &mut f);
+        c.attach_image(png(), &mut f);
+        c.attach_image(other_png(), &mut f);
+        assert_eq!(c.text(&f), "look");
+        assert_eq!(c.held_images(), [png(), other_png()]);
+        let input = c.take_for_submit(&mut f);
+        assert_eq!(input.text, "look");
+        assert_eq!(input.images, vec![png(), other_png()]);
+        assert!(c.held_images().is_empty(), "submitting clears them");
+    }
+
+    #[test]
+    fn a_held_image_can_be_removed_by_index() {
+        let (mut c, mut f) = (Composer::new(None), Editor::default());
+        c.hold_images();
+        c.attach_image(png(), &mut f);
+        c.attach_image(other_png(), &mut f);
+        assert!(c.remove_held_image(0));
+        assert!(!c.remove_held_image(1));
+        assert_eq!(c.take_for_submit(&mut f).images, vec![other_png()]);
+    }
+
+    #[test]
+    fn held_images_alone_can_be_submitted() {
+        let (mut c, mut f) = (Composer::new(None), Editor::default());
+        c.hold_images();
+        c.attach_image(png(), &mut f);
+        let km = Keymap::defaults();
+        match c.on_key(&Key::plain(KeyCode::Enter), false, &[], &mut f, &km) {
+            Action::Submit(input) => assert_eq!(input.images, vec![png()]),
+            _ => panic!("expected a submit"),
+        }
+    }
+
+    #[test]
+    fn held_images_survive_browsing_history() {
+        let km = Keymap::defaults();
+        let (mut c, mut f) = (Composer::new(None), Editor::default());
+        c.hold_images();
+        c.push_history("older");
+        c.set_text("draft", &mut f);
+        c.attach_image(png(), &mut f);
+        c.on_key(&Key::plain(KeyCode::Up), false, &[], &mut f, &km);
+        assert_eq!(c.text(&f), "older");
+        assert!(c.held_images().is_empty());
+        c.on_key(&Key::plain(KeyCode::Down), false, &[], &mut f, &km);
+        assert_eq!(c.text(&f), "draft");
+        assert_eq!(c.held_images(), [png()]);
+    }
+
+    #[test]
+    fn restore_holds_the_images_and_strips_their_markers() {
+        let (mut c, mut f) = (Composer::new(None), Editor::default());
+        c.hold_images();
+        c.attach_image(png(), &mut f);
+        let queued = UserInput {
+            text: "see [Image #1] and [Image #2]".into(),
+            images: vec![other_png(), other_png()],
+            command: None,
+        };
+        c.restore(vec![queued], &mut f).unwrap();
+        assert_eq!(c.text(&f), "see and");
+        assert_eq!(c.held_images(), [png(), other_png(), other_png()]);
     }
 
     #[test]

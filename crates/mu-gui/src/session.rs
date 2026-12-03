@@ -467,6 +467,11 @@ impl SessionView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn tile_focused(&self) -> bool {
+        self.tile_focus
+    }
+
     /// A request waits in the tile: the tile needs the user.
     pub fn needs_you(&self) -> bool {
         self.request_docked()
@@ -935,6 +940,11 @@ impl SessionView {
             }
             ComposerEvent::Key(action) => self.composer_key(action, window, cx),
             ComposerEvent::Error(e) => self.error(e),
+            ComposerEvent::Preview(n) => {
+                self.pointer.quick = None;
+                self.pointer.quick_draft = Some(*n);
+                cx.notify();
+            }
             ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
         }
         self.settle(window, cx);
@@ -1138,6 +1148,12 @@ impl SessionView {
         self.composer.read(cx).text(cx)
     }
 
+    /// How many pictures the composer has attached.
+    #[cfg(test)]
+    pub(crate) fn composer_images(&self, cx: &App) -> usize {
+        self.composer.read(cx).images().len()
+    }
+
     /// The docked question's note or free-text row takes the keystrokes.
     #[cfg(test)]
     pub(crate) fn dock_is_typing(&self) -> bool {
@@ -1280,10 +1296,14 @@ impl SessionView {
 
     pub fn title(&self) -> String {
         if self.draft.is_some() {
-            return "New session".into();
+            return crate::watch::NEW_SESSION.into();
         }
-        crate::watch::session_title(self.agent.status.title.as_deref(), &self.cwd.to_string_lossy())
-            .unwrap_or_else(|| "Untitled".into())
+        let prompt = self.agent.entries().iter().find_map(|e| match &e.block {
+            Block::UserPrompt { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        crate::watch::session_title(self.agent.status.title.as_deref(), prompt.unwrap_or_default())
+            .unwrap_or_else(|| crate::watch::NEW_SESSION.into())
     }
 
     fn key_mode(&self) -> &'static str {

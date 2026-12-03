@@ -717,7 +717,7 @@ fn answered(cx: &Cx<'_>, what: &str, host: &str, answer: &str) -> AnyElement {
 
 fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
     let t = cx.t;
-    // The thumbnails stand for the images: the composer's `[Image #n]` markers are the terminal's way of showing them.
+    // The thumbnails stand for the images: markers from a terminal session's prompts are dropped.
     let text = if images.is_empty() { text.to_string() } else { without_image_markers(text) };
     let body = match skill_call(&text) {
         Some(call) => {

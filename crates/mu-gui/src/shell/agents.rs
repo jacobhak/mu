@@ -113,7 +113,11 @@ impl Shell {
         let facts = |id: &str| observers.status(id).unwrap_or_default();
         let rows = self.in_scope(watch::rows(&self.roster, facts, &shown, &home, now), &home, cx);
         let mut listing = Listing::of(rows);
-        listing.shape = AgentShape { project_rows: self.opts.gui.project_rows, ..self.agent_shape.clone() };
+        listing.shape = AgentShape {
+            group: self.opts.gui.agent_group == AgentGroup::Project,
+            project_rows: self.opts.gui.project_rows,
+            ..self.agent_shape.clone()
+        };
         listing
     }
 
@@ -210,10 +214,10 @@ impl Shell {
                     .local
                     .iter()
                     .find(|r| &r.id == agent)
-                    .and_then(|r| crate::watch::session_title(r.title.as_deref(), &r.cwd));
+                    .and_then(|r| crate::watch::session_title(r.title.as_deref(), ""));
                 let event = Event {
                     kind: *kind,
-                    title: title.unwrap_or_else(|| "Untitled".into()),
+                    title: title.unwrap_or_else(|| crate::watch::NEW_SESSION.into()),
                     host: "here".into(),
                     detail: String::new(),
                 };

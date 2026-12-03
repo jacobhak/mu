@@ -1,6 +1,6 @@
-//! Scenes of the agent list (`mu-gui --shots`): the list as a tile and in a bar, with a row in each state, the
-//! find field, a message under a row, a terminate asking first, and the empty list. The rows go through
-//! `Listing::of`, as the app's do, so the grouping and the order are the ones the app shows.
+//! Scenes of the agent list (`mu-gui --shots`): the list as a tile and in a bar, flat and under project folders,
+//! with a row in each state, the find field, a message under a row, a terminate asking first, and the empty list.
+//! The rows go through `Listing::of`, as the app's do, so the order is the one the app shows.
 use super::{Build, Scene};
 use crate::theme::Theme;
 use crate::views::AgentState;
@@ -17,7 +17,9 @@ pub fn scenes() -> Vec<Scene> {
     vec![
         scene("agents, as a tile", W, true, tile),
         scene("agents, in a bar", NARROW, false, bar),
-        scene("agents, in a bar, folded and cut, numbers held", NARROW, true, bar_shaped),
+        scene("agents, in a bar, light", NARROW, true, bar),
+        scene("agents, in a bar, grouped", NARROW, false, bar_grouped),
+        scene("agents, in a bar, grouped, folded and cut, numbers held", NARROW, true, bar_shaped),
         scene("agents, find", W, false, find),
         scene("agents, a message under a row", W, false, message),
         scene("agents, terminate asks first", W, false, terminate),
@@ -33,56 +35,66 @@ fn ctx(t: &Theme) -> ViewCtx<'_> {
     ViewCtx { t, focused: true, dimmed: false }
 }
 
-fn row(key: &str, title: &str, host: &str, attached: &str, ran: &str, cost: &str, state: AgentState) -> Row {
+#[allow(clippy::too_many_arguments)]
+fn row(
+    key: &str,
+    title: &str,
+    project: &str,
+    host: &str,
+    ran: &str,
+    cost: &str,
+    state: AgentState,
+    started: i64,
+) -> Row {
     Row {
         key: key.into(),
         title: title.into(),
         host: host.into(),
-        attached: attached.into(),
+        attached: "—".into(),
         ran: ran.into(),
         cost: cost.into(),
         state,
-        project: String::new(),
-        started: 0,
+        project: project.into(),
+        started,
         waiting_since: None,
         recent: false,
     }
 }
 
-/// The rows of the sketch's list: two waiting (one of another machine), a running, an idle and a finished agent
-/// under this project, and one idle agent under another.
+/// The rows of the sketch's list: a running agent, two that wait (one on another machine), idle ones in three
+/// projects (two named `mu`), and ended sessions, all in one list.
 pub(super) fn listing() -> Listing {
     let waited = |secs: u64| Instant::now().checked_sub(Duration::from_secs(secs));
-    let mut deploy = row("pod", "Deploy pod adapter", "test-cluster", "—", "4m", "", AgentState::NeedsYou);
-    deploy.project = "~/code/private/pod-adapter".into();
-    deploy.started = 900;
-    deploy.waiting_since = waited(240);
-    let mut flaky = row("flaky", "Fix flaky attach test", "devbox", "laptop", "12m", "$1.20", AgentState::NeedsYou);
-    flaky.project = "~/code/private/mu".into();
-    flaky.started = 720;
+    use AgentState::{Idle, NeedsYou, Running};
+    let mu = "~/code/private/mu";
+    let design = row("design", "Desktop app design", mu, "here", "2m", "$3.10", Running, 9_900);
+    let mut flaky = row("flaky", "Fix flaky attach test", mu, "devbox", "12m", "$1.20", NeedsYou, 9_300);
     flaky.waiting_since = waited(60);
-    let mut design = row("design", "Desktop app design", "here", "—", "2h", "$3.10", AgentState::Running);
-    design.project = "~/code/private/mu".into();
-    design.started = 9_000;
-    let mut omp = row("omp", "Bump omp to 0.46", "here", "—", "3h", "$0.20", AgentState::Idle);
-    omp.project = "~/code/private/mu".into();
-    omp.started = 4_000;
-    let mut notes = row("notes", "Release notes", "here", "—", "1d", "$0.08", AgentState::Finished);
-    notes.project = "~/code/private/mu".into();
-    notes.started = 1_000;
-    let mut audit = row("audit", "Formula audit", "build-pod-3", "—", "2d", "", AgentState::Idle);
-    audit.project = "~/code/private/brewery".into();
-    audit.started = 500;
-    let past = |key: &str, title: &str, ago: &str, started: i64| {
-        let mut r = row(key, title, "here", "—", ago, "", AgentState::Idle);
-        r.project = "~/code/private/mu".into();
-        r.started = started;
+    let mut deploy =
+        row("pod", "Deploy pod adapter", "~/code/private/pod-adapter", "test-cluster", "1h", "", NeedsYou, 8_000);
+    deploy.waiting_since = waited(240);
+    let omp = row("omp", "Bump omp to 0.46", mu, "here", "3h", "$0.20", Idle, 6_000);
+    let billing = row("billing", "Review the billing export", "~/code/work/mu", "here", "5h", "$1.84", Idle, 5_000);
+    let notes = row("notes", "Release notes", mu, "here", "1d", "$0.08", Idle, 4_000);
+    let audit = row(
+        "audit",
+        "Read-only audit of the brewery formula pipeline and its unit conversions",
+        "~/code/private/brewery",
+        "here",
+        "2d",
+        "",
+        Idle,
+        3_000,
+    );
+    let past = |key: &str, title: &str, project: &str, ago: &str, started: i64| {
+        let mut r = row(key, title, project, "here", ago, "", Idle, started);
         r.recent = true;
         r
     };
-    let reconnect = past("recent:a", "Attach reconnect fix", "2d", 600);
-    let pod = past("recent:b", "Pod adapter test", "4d", 300);
-    Listing::of(vec![deploy, flaky, design, omp, notes, audit, reconnect, pod])
+    let reconnect = past("recent:a", "Attach reconnect fix", mu, "3d", 2_000);
+    let pod = past("recent:b", "Pod adapter test", "~/code/private/pod-adapter", "4d", 1_500);
+    let slow = past("recent:c", "Why is the transcript slow", mu, "9d", 500);
+    Listing::of(vec![design, flaky, deploy, omp, billing, notes, audit, reconnect, pod, slow])
 }
 
 fn draw(t: &Theme, wide: bool, st: &State) -> AnyElement {
@@ -94,13 +106,20 @@ fn tile(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 fn bar(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    draw(t, false, &State { at: 2, ..State::default() })
+    draw(t, false, &State { at: 3, ..State::default() })
 }
 
-/// The bar as `[gui]` shapes it: `brewery` folded, `mu` cut at three rows with "Show more", and the number keys'
-/// modifier held, so the rows they reach show their numbers.
+fn bar_grouped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let mut l = listing();
+    l.shape.group = true;
+    agents::view(&ctx(t), false, &l, &State { at: 1, ..State::default() }, None, None, &agents::Extras::default())
+}
+
+/// The grouped bar as `[gui]` shapes it: `brewery` folded, `mu` cut at three rows with "Show more", and the number
+/// keys' modifier held, so the rows they reach show their numbers.
 fn bar_shaped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let mut l = listing();
+    l.shape.group = true;
     l.shape.folded.insert("~/code/private/brewery".into());
     l.shape.project_rows = 3;
     let numbers: Vec<String> = l.shown("").into_iter().map(|r| r.key.clone()).take(9).collect();
@@ -114,7 +133,7 @@ fn find(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 fn message(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    let st = State { at: 3, mode: Mode::Message { key: "design".into(), text: "run the attach tests again".into() } };
+    let st = State { at: 0, mode: Mode::Message { key: "design".into(), text: "run the attach tests again".into() } };
     draw(t, true, &st)
 }
 

@@ -10,7 +10,7 @@ mod retry;
 
 pub use edit::{Edit, Setting, edit_config};
 
-pub use mu::{AgentScope, JumpCount, MuGui, Word};
+pub use mu::{AgentGroup, AgentScope, JumpCount, MuGui, Word};
 pub use mu::{
     Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
     NotifyKind,
@@ -546,6 +546,12 @@ impl Configs {
     /// `config.toml`, else omp's `hideThinkingBlock`.
     pub fn hide_thinking_block(&self) -> bool {
         self.mu.display.hide_thinking_block.unwrap_or(self.omp.hide_thinking_block)
+    }
+
+    /// `hide_thinking_block` for the desktop app: thinking is folded to its marker unless `[display]
+    /// hide_thinking_block = false` says to show it (omp's setting is the terminal's).
+    pub fn gui_hides_thinking(&self) -> bool {
+        self.mu.display.hide_thinking_block.unwrap_or(true)
     }
 
     /// Whether streamed text is revealed at a steady pace: `[display] smooth_streaming`, else omp's
@@ -1154,6 +1160,16 @@ mod tests {
         assert!(!cfg.hide_thinking_block());
         cfg.mu = toml::from_str("[display]\n").unwrap();
         assert!(cfg.hide_thinking_block());
+    }
+
+    #[test]
+    fn the_desktop_app_folds_thinking_unless_told_to_show_it() {
+        let mut cfg = Configs::default();
+        assert!(cfg.gui_hides_thinking());
+        cfg.mu = toml::from_str("[display]\nhide_thinking_block = false\n").unwrap();
+        assert!(!cfg.gui_hides_thinking());
+        cfg.mu = toml::from_str("[display]\nhide_thinking_block = true\n").unwrap();
+        assert!(cfg.gui_hides_thinking());
     }
 
     #[test]

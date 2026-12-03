@@ -28,7 +28,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
     Pixels, Point, PromptButton, PromptLevel, Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
-use mu_base::config::{AgentScope, Configs, MuGui, MuNotify, NotifyKind};
+use mu_base::config::{AgentGroup, AgentScope, Configs, MuGui, MuNotify, NotifyKind};
 use mu_base::events::Command;
 use mu_base::wire::Role;
 use mu_common::paths;

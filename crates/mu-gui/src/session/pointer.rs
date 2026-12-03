@@ -7,7 +7,7 @@ use crate::cursor::text_of;
 use crate::views::context::{Item, Press};
 use crate::views::output::Output;
 use crate::views::transcript::Touch;
-use gpui::{ClipboardItem, Context, Pixels, Point, Window};
+use gpui::{App, ClipboardItem, Context, Pixels, Point, Window};
 use mu_front::block::{Block, BlockId, ImageRef};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -22,6 +22,8 @@ pub(super) struct Pointer {
     pub(super) menu: Option<Menu>,
     /// The thumbnail open in the Quick Look panel: the entry and the image's index.
     pub(super) quick: Option<(BlockId, usize)>,
+    /// The picture attached in the composer open in the panel: its index among the attachments.
+    pub(super) quick_draft: Option<usize>,
 }
 
 /// A context menu: where it opened and the block it is about.
@@ -32,7 +34,7 @@ pub(super) struct Menu {
 
 impl Pointer {
     pub(super) fn is_active(&self) -> bool {
-        self.anchor.is_some() || self.menu.is_some() || self.quick.is_some()
+        self.anchor.is_some() || self.menu.is_some() || self.quick.is_some() || self.quick_draft.is_some()
     }
 }
 
@@ -52,6 +54,7 @@ impl SessionView {
             }
             Touch::Image(id, index) => {
                 self.pointer.quick = Some((id, index));
+                self.pointer.quick_draft = None;
                 if let Some(f) = self.agent.want_image(id, index) {
                     self.apply(f, window, cx);
                 }
@@ -101,7 +104,10 @@ impl SessionView {
     }
 
     /// The image the Quick Look panel shows.
-    pub(super) fn quick_image(&self) -> Option<(usize, ImageRef)> {
+    pub(super) fn quick_image(&self, cx: &App) -> Option<(usize, ImageRef)> {
+        if let Some(n) = self.pointer.quick_draft {
+            return self.composer.read(cx).images().get(n).map(|i| (n + 1, ImageRef::of(i)));
+        }
         let (id, index) = self.pointer.quick?;
         let images = match &self.agent.entry(id)?.block {
             Block::UserPrompt { images, .. } | Block::Result { images, .. } => images,
@@ -112,7 +118,7 @@ impl SessionView {
 
     /// Esc: the picture closes, or the selection and the menu let go.
     pub(super) fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if self.pointer.quick.take().is_some() {
+        if self.pointer.quick_draft.take().is_some() | self.pointer.quick.take().is_some() {
             cx.notify();
         } else {
             self.clear_pointer(cx);
@@ -124,9 +130,10 @@ impl SessionView {
         if self.pointer.anchor.is_none() && self.pointer.menu.is_none() {
             return;
         }
-        let quick = self.pointer.quick;
+        let (quick, draft) = (self.pointer.quick, self.pointer.quick_draft);
         self.pointer = Default::default();
         self.pointer.quick = quick;
+        self.pointer.quick_draft = draft;
         self.sync_selection();
         cx.notify();
     }

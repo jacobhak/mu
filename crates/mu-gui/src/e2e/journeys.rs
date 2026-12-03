@@ -256,10 +256,14 @@ fn a_pasted_picture_is_sent_shown_as_a_thumbnail_and_opens_like_quick_look(cx: &
     let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, PNG.to_vec());
     app.vcx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(png)] });
     app.press("secondary-v");
-    app.wait_for("the picture in the composer", |app| {
-        app.vcx.read_entity(&view, |v, cx| v.composer_text(cx).contains("[Image #1]"))
-    });
+    app.wait_for("the picture in the composer", |app| app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 1));
+    app.wait_for("its tile", |app| app.bounds("attachment-0").is_some());
+    app.vcx.read_entity(&view, |v, cx| assert_eq!(v.composer_text(cx), "", "the text holds no marker"));
     send(&mut app, "look");
+    app.wait_for("the picture to go with the message", |app| {
+        app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 0)
+    });
+    assert!(app.bounds("attachment-0").is_none(), "sending empties the strip");
     // The prompt's local entry is replaced by the agent's own as it starts: the picture is opened once it has.
     app.wait_for("the reply", |app| {
         app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
@@ -282,9 +286,29 @@ fn the_image_command_attaches_a_file_by_path(cx: &mut TestAppContext) {
     let mut app = App::launch(cx);
     let view = app.session();
     send(&mut app, "/image pic.png");
-    app.wait_for("the picture in the composer", |app| {
-        app.vcx.read_entity(&view, |v, cx| v.composer_text(cx).contains("[Image #1]"))
-    });
+    app.wait_for("the picture in the composer", |app| app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 1));
+    app.vcx.read_entity(&view, |v, cx| assert_eq!(v.composer_text(cx), "", "the text holds no marker"));
+    app.wait_for("its tile", |app| app.bounds("attachment-0").is_some());
+
+    // a click on the tile opens the picture in the Quick Look panel
+    app.click("attachment-0");
+    app.wait_for("the panel", |app| app.bounds("quicklook").is_some());
+    app.press("escape");
+    app.wait_for("the panel to close", |app| app.bounds("quicklook").is_none());
+
+    // the × shows while the pointer is over the tile, and takes the picture off
+    let at = app.bounds("attachment-0").unwrap().center();
+    app.vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    app.wait_for("the remove button", |app| app.bounds("attachment-remove-0").is_some());
+    app.click("attachment-remove-0");
+    app.wait_for("the picture to be removed", |app| app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 0));
+    assert!(app.bounds("attachment-0").is_none());
+
+    // Backspace in an empty field takes the last picture back
+    send(&mut app, "/image pic.png");
+    app.wait_for("the picture again", |app| app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 1));
+    app.press("backspace");
+    app.wait_for("Backspace to remove it", |app| app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 0));
 }
 
 #[gpui::test]

@@ -107,6 +107,7 @@ pub fn actions(m: &Model) -> Vec<Msg> {
             }
             out.extend([
                 Msg::Cycle(Choice::AgentList),
+                Msg::Cycle(Choice::AgentGroup),
                 Msg::Begin(Field::ProjectRows),
                 Msg::Cycle(Choice::JumpCounts),
                 Msg::Toggle(Switch::NumberHints),
@@ -634,7 +635,8 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
             t,
             vec![
                 choice(t, ask, m, "Agents listed", Choice::AgentList, cur.next_selected()),
-                number(t, ask, m, "Agents per project", Field::ProjectRows, per_project, cur.next_selected()),
+                choice(t, ask, m, "Group agents", Choice::AgentGroup, cur.next_selected()),
+                number(t, ask, m, "Agents per project (grouped)", Field::ProjectRows, per_project, cur.next_selected()),
                 choice(t, ask, m, "Number keys count", Choice::JumpCounts, cur.next_selected()),
                 switch_row(ask, t, m, hints, p.gui.number_hints, Switch::NumberHints, cur.next_selected()),
             ],
@@ -644,7 +646,7 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
 
 /// A setting of a few words: its word as a pop-up button; a click steps to the next and saves it.
 fn choice(t: &Theme, ask: &Ask, m: &Model, label: &'static str, c: Choice, on: bool) -> Div {
-    let word = Choice::label(m.prefs.word(c));
+    let word = c.label(m.prefs.word(c));
     focus_row(
         t,
         on,
