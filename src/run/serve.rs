@@ -653,11 +653,7 @@ impl Server {
             ClientLine::Command(c) => {
                 // Any connection may answer a request, and the first answer is the one taken. The other
                 // commands are the controller's.
-                let answers = matches!(
-                    c,
-                    WireCommand::Answer { .. } | WireCommand::Approval { .. } | WireCommand::WebSetupDone { .. }
-                );
-                if !answers && role != Role::Control {
+                if !c.answers_a_request() && role != Role::Control {
                     return;
                 }
                 let (command, answered) = self.catchup.command_from(c, &host);

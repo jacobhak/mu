@@ -98,6 +98,14 @@ pub enum WireCommand {
     },
 }
 
+impl WireCommand {
+    /// Whether this is the answer to a request, which any connection may give (the first one stands); every other
+    /// command is the controller's.
+    pub fn answers_a_request(&self) -> bool {
+        matches!(self, Self::Answer { .. } | Self::Approval { .. } | Self::Decided { .. } | Self::WebSetupDone { .. })
+    }
+}
+
 /// Agent to front end.
 #[derive(Serialize, Deserialize)]
 pub enum WireEvent {
@@ -775,6 +783,29 @@ mod tests {
 
     fn json_of<T: Serialize>(v: &T) -> serde_json::Value {
         serde_json::to_value(v).unwrap()
+    }
+
+    /// An observer answers any kind of request the agent has parked, a plan review included: its other commands
+    /// are the controller's, and a dropped dialog is not an answer.
+    #[test]
+    fn every_answer_to_a_request_may_come_from_any_connection() {
+        use crate::events::ActionChoice;
+        let answers = [
+            WireCommand::Answer { id: 1, answers: None },
+            WireCommand::Approval { id: 1, decision: ApprovalDecision::Unavailable },
+            WireCommand::WebSetupDone { id: 1, ready: true },
+            WireCommand::Decided {
+                id: 1,
+                choice: ActionChoice { id: "refine".into(), text: Some("t".into()), model: None },
+            },
+        ];
+        assert!(answers.iter().all(WireCommand::answers_a_request));
+        let others = [
+            WireCommand::Command(Command::Prompt("x".into())),
+            WireCommand::PtySize { id: 1, cols: 80, rows: 24 },
+            WireCommand::Dropped { id: 1 },
+        ];
+        assert!(others.iter().all(|c| !c.answers_a_request()));
     }
 
     #[test]
