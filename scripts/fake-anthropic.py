@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Loopback fake of the Anthropic Messages API for the memory measurements.
 
-usage: fake-anthropic.py PORT_FILE HOLD_SECONDS LOG_FILE
+usage: fake-anthropic.py PORT_FILE HOLD_SECONDS LOG_FILE [STREAM_SECONDS]
 
 Writes its port to PORT_FILE. GET /v1/models lists one model. POST /v1/messages streams one text
-delta, then holds the stream open for HOLD_SECONDS before finishing it. One log line per request.
+delta, then (with STREAM_SECONDS > 0) a ~12-word text delta every 50 ms for that long, then holds the
+stream open for HOLD_SECONDS before finishing it. One log line per request.
 """
 import http.server, json, sys, time
 
 PORT_FILE, HOLD, LOG = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+STREAM = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+WORDS = "the quick brown fox jumps over the lazy dog while streaming steady text "
 
 
 def log(line):
@@ -52,6 +55,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                           "content_block": {"type": "text", "text": ""}}))
         chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 0,
                                           "delta": {"type": "text_delta", "text": "pong"}}))
+        end = time.monotonic() + STREAM
+        while time.monotonic() < end:
+            time.sleep(0.05)
+            chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                              "delta": {"type": "text_delta", "text": WORDS}}))
         time.sleep(HOLD)
         chunk(sse("content_block_stop", {"type": "content_block_stop", "index": 0}))
         chunk(sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
