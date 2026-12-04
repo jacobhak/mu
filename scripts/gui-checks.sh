@@ -13,6 +13,8 @@ cargo clippy -p mu-gui --all-targets --locked -- -D warnings
 # The scenes of `mu-gui --shots` (headless review renders) are only built with this feature.
 cargo clippy -p mu-gui --all-targets --features shots --locked -- -D warnings
 cargo test -p mu-gui --locked
+# The frame-time budgets (crates/mu-gui/src/session/tests.rs) are asserted in a release build only.
+cargo test -p mu-gui --release --locked perf_budget
 
 # Every scene renders: none panics, none stays unsettled for 20 s (the watchdog), none draws a single colour. The
 # PNGs are left in $MU_SHOTS_DIR for the job to upload.

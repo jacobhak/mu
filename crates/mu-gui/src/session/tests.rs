@@ -654,23 +654,96 @@ fn a_streaming_reply_in_a_long_session_costs_a_few_units_a_frame(cx: &mut TestAp
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     BUILT.with(|n| n.set(0));
     let mut most = 0;
-    let mut times = Vec::new();
     for i in 0..100 {
         event(vcx, &view, AgentEvent::Text(format!("word{i} ")));
-        let t = std::time::Instant::now();
         vcx.update(|window, cx| window.draw(cx).clear(cx));
-        times.push(t.elapsed());
         most = most.max(BUILT.with(|n| n.replace(0)));
     }
     // The test window is 1920 x 1080: about 85 one-line units are in view.
     assert!(most < 120, "a frame of a streaming reply built {most} units");
-    times.sort();
-    eprintln!("frame time while streaming into 2,000 units, debug build: p50 {:?}, p95 {:?}", times[50], times[95]);
     // Nothing changed: the next frame reuses everything, so it builds only what is in view, and sets nothing going.
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     let idle = BUILT.with(|n| n.replace(0));
     assert!(idle < 120, "an idle frame built {idle} units");
     view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "waiting on the model: a clock, once a second"));
+}
+
+/// The time of one window draw, in a release build, with a 400-turn (about 2,000-unit) transcript and a turn
+/// streaming into it. Streaming: a draw per `FRAME` while text is revealed, so the CPU share is `p95 × 30/s` and
+/// `p95 < 8 ms` keeps it under 30 %. Idle (a clock only, once a second): `p95 × 1/s` under 2 % needs `p95 < 20 ms`.
+#[gpui::test]
+#[cfg_attr(debug_assertions, ignore = "perf budget: release builds only")]
+fn perf_budget_in_a_long_session(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    const STREAMING: Duration = Duration::from_millis(8);
+    const IDLE: Duration = Duration::from_millis(20);
+    fn percentiles(mut times: Vec<Duration>) -> (Duration, Duration) {
+        times.sort();
+        (times[times.len() / 2], times[times.len() * 95 / 100])
+    }
+    let paragraph = "A paragraph of **markdown** with a [link](https://example.com) and `inline code`:\n\n\
+                     - the first item, with `code` in it\n\
+                     - the second item, a little longer than the first\n\
+                     - the third item\n\n\
+                     ```rust\nfn main() {\n    let n = 1;\n    println!(\"{n}\");\n}\n```";
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        SessionView::new(AgentView::new(true, true), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    });
+    event(vcx, &view, AgentEvent::Replay(true));
+    for i in 0..400 {
+        event(vcx, &view, AgentEvent::TurnStart);
+        event(vcx, &view, AgentEvent::Text(format!("{paragraph} {i}")));
+        event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    event(vcx, &view, AgentEvent::Replay(false));
+    event(vcx, &view, AgentEvent::TurnStart);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let start = Instant::now();
+    let mut now = start;
+    let mut streaming = Vec::new();
+    for i in 0..100 {
+        event(vcx, &view, AgentEvent::Text(format!("word{i} ")));
+        now += FRAME;
+        view.update(vcx, |v, cx| {
+            v.agent.tick(now);
+            cx.notify();
+        });
+        let t = Instant::now();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        streaming.push(t.elapsed());
+    }
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Reveal, "text is still unrevealed"));
+    let (p50, p95) = percentiles(streaming);
+    assert!(p95 < STREAMING, "streaming draw: p50 {p50:?}, p95 {p95:?}, budget p95 < {STREAMING:?}");
+    eprintln!("streaming draw: p50 {p50:?}, p95 {p95:?}");
+
+    for _ in 0..10_000 {
+        if !view.read_with(vcx, |v, _| v.agent.revealing()) {
+            break;
+        }
+        now += FRAME;
+        view.update(vcx, |v, cx| {
+            v.agent.tick(now);
+            cx.notify();
+        });
+    }
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(vcx, |v, _| {
+        assert!(!v.agent.revealing(), "the reveal completes");
+        assert_eq!(v.pace(), Pace::Clock, "waiting on the model: a clock, once a second");
+    });
+    let mut idle = Vec::new();
+    for _ in 0..100 {
+        let t = Instant::now();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        idle.push(t.elapsed());
+    }
+    let (p50, p95) = percentiles(idle);
+    assert!(p95 < IDLE, "idle draw: p50 {p50:?}, p95 {p95:?}, budget p95 < {IDLE:?}");
+    eprintln!("idle draw: p50 {p50:?}, p95 {p95:?}");
 }
 
 /// Esc while the reader is scrolled up from the end (the "new output" pill on show) goes back to the end; the turn
