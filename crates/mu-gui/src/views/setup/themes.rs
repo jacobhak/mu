@@ -1,4 +1,4 @@
-//! The theme picker (gui-wireframes 7c, "Theme"). It opens with no scrim, so the preview behind it is true: the
+//! The theme picker. It opens with no scrim, so the preview behind it is true: the
 //! highlighted row is applied live to the window behind the panel. Client-only: no host is named in its header.
 use super::{Common, List, Panel, Row};
 

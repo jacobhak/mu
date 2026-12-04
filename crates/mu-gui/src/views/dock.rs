@@ -49,7 +49,7 @@ impl ReviewDock {
     }
 }
 
-/// The passphrase as the unlock flow asks it. `text` is what is typed: never echoed, never masked (wireframes 7b).
+/// The passphrase as the unlock flow asks it. `text` is what is typed: never echoed, never masked.
 pub struct SecretState {
     pub ask: SecretAsk,
     pub text: String,

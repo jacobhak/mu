@@ -1,4 +1,4 @@
-//! A subagent's own transcript in a tile beside the session (gui-wireframes 5b, "Enter opens a job"): its title and host
+//! A subagent's own transcript in a tile beside the session (Enter opens a job): its title and host
 //! in the header, its blocks below. Read-only, so it has no composer. Its conversation is an `AgentView` fed the stored
 //! messages: the tail of its session file, which the host reads by page (`history_page`), so a long subagent session
 //! is never held whole.

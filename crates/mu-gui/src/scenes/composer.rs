@@ -93,7 +93,7 @@ fn typed(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
 }
 
 fn grown(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
-    let text = "Rewrite section 5 of the wireframes with these changes:\n- lead each agent row with its client id\n- show the take-over card under the selected row\n- keep the jobs footer to the keys the TUI has\n\nThen check the narrow form in a bar and the wide table in a tile.";
+    let text = "Rewrite section 5 of the plan with these changes:\n- lead each agent row with its client id\n- show the take-over card under the selected row\n- keep the jobs footer to the keys the TUI has\n\nThen check the narrow form in a bar and the wide table in a tile.";
     show(t, w, cx, Spec { text, grown: true, ..Spec::default() })
 }
 

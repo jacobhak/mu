@@ -1,4 +1,4 @@
-//! The Keys pane's model (gui-wireframes 7f): every bind of the app's contexts with the binding it has now, its default,
+//! The Keys pane's model: every bind of the app's contexts with the binding it has now, its default,
 //! and whether the config overrides it. A search narrows the rows. Recording a chord makes a change to one
 //! `[keys.<context>]` entry; reset removes it. The window writes the change and reads the table again.
 use crate::keys::{CONTEXTS, key_of};

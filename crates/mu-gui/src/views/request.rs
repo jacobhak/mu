@@ -77,7 +77,7 @@ pub fn dock_with(
         Dock::Secret(s) => secret(c, s, queue, click),
         Dock::Connection(s) => connection(c, s, click),
     };
-    // A request's keys, under its body (gui-wireframes 3a); a connection's are its buttons.
+    // A request's keys, under its body; a connection's are its buttons.
     let keys = match shown {
         Dock::Connection(_) => None,
         _ => hint_line(c.t, &hints(d, km)),
@@ -97,7 +97,7 @@ pub fn hints(d: &Dialogs<Dock>, km: &Keymap) -> Vec<(String, String)> {
     d.shown.as_ref().map(|s| dock::hints(s, km)).unwrap_or_default()
 }
 
-/// The dock in a floating panel (wireframe 3d): the session's transcript above it, the request docked at its bottom.
+/// The dock in a floating panel: the session's transcript above it, the request docked at its bottom.
 pub fn in_panel(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, transcript: impl IntoElement) -> Option<AnyElement> {
     let dock = dock(c, d, km, None)?;
     Some(
@@ -317,7 +317,7 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
             row(t, cur == Some(Row::Skip), c.focused).py(px(metrics::GRID)).child(ui(t).child(label.to_string()));
         rows = rows.child(pressable(skip, ("dock-row", at), Press::Row(at), click));
     }
-    // The highlighted option's preview sits beside the list (wireframe 3b).
+    // The highlighted option's preview sits beside the list.
     let preview = match cur {
         Some(Row::Item(i)) => q.options.get(i).and_then(|o| o.preview.as_deref().map(|p| (p, o.kind))),
         _ => None,
@@ -555,7 +555,7 @@ fn secret(c: &ViewCtx, s: &SecretState, queue: Queue, click: Option<&Click>) -> 
             ));
         }
     }
-    // No echo and no mask: the field shows its caret alone (wireframes 7c).
+    // No echo and no mask: the field shows its caret alone.
     let focused = c.focused && s.status != SecretStatus::Refused;
     body.child(meta(t).child(s.ask.prompt.clone()))
         .child(

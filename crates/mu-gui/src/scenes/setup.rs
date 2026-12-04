@@ -1,5 +1,5 @@
-//! Scenes of the setup flows (`mu-gui --shots`): each sketched state of gui-wireframes 7c as the floating panel draws
-//! it over the window (`views::setup`), with the sketch's sample data. The Theme picker opens with no scrim, so its
+//! Scenes of the setup flows (`mu-gui --shots`): each state of the setup flows as the floating panel draws
+//! it over the window (`views::setup`), with sample data. The Theme picker opens with no scrim, so its
 //! preview is true; the memory editor is a tile's content.
 use super::{Build, Scene};
 use crate::theme::Theme;

@@ -1,6 +1,5 @@
 //! The composer's text engine: the seam. This is the only file that knows which widget edits the prompt. It is
-//! gpui-component's `Textarea` on `TextareaState` (gui-implementation-plan, Phase 3 step 5). The fallback the plan
-//! names is our own multi-line field over GPUI's `EntityInputHandler`: to replace the engine, change this file and
+//! gpui-component's `Textarea` on `TextareaState`. The fallback is our own multi-line field over GPUI's `EntityInputHandler`: to replace the engine, change this file and
 //! keep `Input`'s methods and `TextField`'s `Field` impl; the composer does not change.
 
 use crate::theme::Theme;

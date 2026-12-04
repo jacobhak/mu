@@ -1,4 +1,4 @@
-//! The Settings window (gui-wireframes 7f): a second window, opened by Cmd+, (Ctrl+Shift+, on Linux) or the App
+//! The Settings window: a second window, opened by Cmd+, (Ctrl+Shift+, on Linux) or the App
 //! menu's Settings item, for settings that belong to no session. It reads the client's `config.toml` and the
 //! selected host's data, and writes the config one key group at a time. The panes are drawn by `views/settings`.
 pub mod config;

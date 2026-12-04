@@ -1,6 +1,6 @@
-//! The state key (gui-wireframes 7c, "State key: unlock and setup"): the passphrase panel, a wrong passphrase's retry,
+//! The state key (unlock and setup): the passphrase panel, a wrong passphrase's retry,
 //! the host's refusal, and the set-up offer for an agent with no state key yet. The passphrase is not echoed, and no
-//! masked field is drawn: only a pasted key is masked (7b). The dock holds the unlock in the app today (Phase 3); this
+//! masked field is drawn: only a pasted key is masked. The dock holds the unlock in the app today (Phase 3); this
 //! panel is not driven yet.
 use super::{Buttons, Common, Facts, Field, Panel, Status, Tone};
 

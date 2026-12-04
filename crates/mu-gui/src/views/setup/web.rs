@@ -1,4 +1,4 @@
-//! Web search setup (gui-wireframes 7c, "Web search setup"): the seven backends in fixed order, the approval of a
+//! Web search setup: the seven backends in fixed order, the approval of a
 //! keyless one, and the done state. Opened by `/web`, or as the agent's request, in the same panel.
 use super::login::row;
 use super::{Buttons, Common, Facts, List, Panel, Row, Status, Tone};

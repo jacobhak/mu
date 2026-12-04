@@ -372,7 +372,7 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The palette over the window, under the title bar on a scrim (the sketch's `Place::Top`). Its keys are its own
+    /// The palette over the window, under the title bar on a scrim. Its keys are its own
     /// context's, and typed text goes to its query.
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
@@ -408,7 +408,7 @@ impl Shell {
         )
     }
 
-    /// The setup panel over the window (gui-wireframes 7a): the flow's screen, with the keys its context takes.
+    /// The setup panel over the window: the flow's screen, with the keys its context takes.
     fn render_setup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let panel = self.setup.panel()?;
         let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };

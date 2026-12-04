@@ -1,5 +1,4 @@
-//! The sign-in screen shared by ChatGPT, MCP OAuth and gateway sign-in (gui-wireframes 7c, decisions "Setup and
-//! settings"): the link and its instructions, waiting, the paste fallback, the risk warning, done, nothing stored,
+//! The sign-in screen shared by ChatGPT, MCP OAuth and gateway sign-in: the link and its instructions, waiting, the paste fallback, the risk warning, done, nothing stored,
 //! the error; the ChatGPT account menu and the gateway's "Another provider" picker.
 use super::login::row;
 use super::{Buttons, Common, Field, Link, List, Panel, Row, Status, Tone};

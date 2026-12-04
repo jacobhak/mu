@@ -1,4 +1,4 @@
-//! The review view: the branch's diff by file (gui-wireframes 1a). It follows the focused session, or is pinned to one
+//! The review view: the branch's diff by file. It follows the focused session, or is pinned to one
 //! (the header then names it and shows a pin). A file row folds its diff; an expanded diff is drawn by `diff::view`,
 //! which carries the file's own header.
 use super::plan::{Scope, heading};

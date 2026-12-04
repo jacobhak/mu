@@ -1,4 +1,4 @@
-//! Log in and log out (gui-wireframes 7c, "Log in: API keys"): the login picker's rows, a stored key's menu, the key
+//! Log in and log out: the login picker's rows, a stored key's menu, the key
 //! flow's steps (where to get a key, paste masked, `$VAR` or a command, checking, no answer, chat use), the removal
 //! picker. The rows are built from the host's key facts; the flow's screens (`mu_front::flow::key`) map to the
 //! screens here.

@@ -1,4 +1,4 @@
-//! A live bash call's terminal as a card (wireframes A14): the bash card's head, the command, how long it has run
+//! A live bash call's terminal as a card: the bash card's head, the command, how long it has run
 //! and, while the card takes the keys, the Esc hint; under a hairline, the screen's rows with the caret on the
 //! cursor's row. Keys are a later slice's; this only draws.
 use super::{Icon, ViewCtx, icon, meta, mono, separator, shortcut, small};

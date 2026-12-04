@@ -1,4 +1,4 @@
-//! MCP servers (gui-wireframes 7c, "MCP servers"): the server list and a server's actions (the removal is confirmed in
+//! MCP servers: the server list and a server's actions (the removal is confirmed in
 //! the platform's alert), the add wizard's steps (a picker, a line of text, the summary before the confirmation) and
 //! import, and the OAuth sign-in's link. Env, header and token answers are shown as typed; the summary masks the
 //! literal values.
@@ -51,7 +51,7 @@ pub fn pick(title: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
 }
 
 /// A wizard's line of text: its prompt is the field's label, and an empty answer takes `default`, shown as the
-/// placeholder. Env, header and token lines are shown as typed (gui-wireframes 7b).
+/// placeholder. Env, header and token lines are shown as typed.
 pub fn text(title: &str, prompt: &str, typed: &str, default: &str, host: Option<String>) -> Panel {
     Panel::Field(Field {
         common: Common { title: title.into(), host, status: None, notes: Vec::new() },

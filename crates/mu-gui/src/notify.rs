@@ -1,4 +1,4 @@
-//! OS notifications (gui.md, Notifications): one per `[notify]` event the user is not looking at, titled with the
+//! OS notifications: one per `[notify]` event the user is not looking at, titled with the
 //! session, subtitled with its host, and saying what happened. A click sends the session back to the shell, which
 //! focuses it. The OS sits behind `Poster`, so the rules and the wording are tested without it.
 

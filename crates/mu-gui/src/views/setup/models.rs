@@ -1,4 +1,4 @@
-//! Models (gui-wireframes 7c, "Model roles, session model and model sets"): the roles editor's picker, a role's
+//! Models (model roles, session model and model sets): the roles editor's picker, a role's
 //! grouped form (model, thinking, fallbacks, description, delegate, clear, delete), the model listing for a role, and
 //! the model sets. The import offer is a startup offer (`offers.rs`).
 use super::{Buttons, Common, Form, Group, List, Panel, Row, Status};

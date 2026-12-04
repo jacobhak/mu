@@ -1,4 +1,4 @@
-//! The memory editor tile (gui-wireframes 7c "Memory", 7d): one memory file open in the app, edited in the text engine
+//! The memory editor tile: one memory file open in the app, edited in the text engine
 //! (`composer::input`), saved to the host with `write_file`, and opened in an external program by an action. The file
 //! is read and written through the host's files (`plans`), and the usage line comes from the memory plugin.
 use super::composer::input::Input;

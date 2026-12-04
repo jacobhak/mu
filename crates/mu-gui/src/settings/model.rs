@@ -1,4 +1,4 @@
-//! The Settings window's data (gui-wireframes 7f): the values the panes show, the host data they read, the edit in
+//! The Settings window's data: the values the panes show, the host data they read, the edit in
 //! progress and what a click asks for. Plain data, so the scenes build it from fixtures.
 use crate::setup::Start;
 use crate::views::memory::MemoryFile;

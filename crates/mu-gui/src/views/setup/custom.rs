@@ -1,4 +1,4 @@
-//! The custom endpoint panel (gui-wireframes 7c, "Custom endpoint panel"): the panel's screens are a list (the form's
+//! The custom endpoint panel: the panel's screens are a list (the form's
 //! rows, the auth choice, the listing, limits, costs) or one field's text, which the flow's `View` says. The key step
 //! is masked. Forms are grouped in the sketch; the flow sends rows, so they draw as list rows here.
 use super::{Buttons, Common, Control, Field, Form, FormRow, Group, List, Panel, Row, Status, Tone};

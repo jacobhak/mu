@@ -1,4 +1,4 @@
-//! Memory (gui-wireframes 7c, "Memory"): the picker of entry files, notes and History; a commit's diff with revert;
+//! Memory: the picker of entry files, notes and History; a commit's diff with revert;
 //! the editor view that opens in a tile beside a session (header like the review view's); and the waiting state of
 //! an external editor. The picker, History and the commit's diff are panels (the driver builds them); the editor is
 //! the tile's content (`views/memory.rs`, with the same drawing for the scene), and the external editor's wait is

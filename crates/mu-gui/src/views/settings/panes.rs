@@ -1,4 +1,4 @@
-//! The Settings panes' contents (gui-wireframes 7f). Each pane is grouped forms (the owner: forms are grouped forms). A
+//! The Settings panes' contents. Each pane is grouped forms (the owner: forms are grouped forms). A
 //! row that opens a setup flow shows a chevron; a row that is a value or a switch is edited in place: a switch
 //! toggles on a click, a number becomes a field on a click, a theme applies on a click. A pane that stores data on a
 //! host starts with the host picker, and its rows are the host's data.

@@ -442,7 +442,7 @@ pub fn button(t: &Theme, label: &'static str, primary: bool) -> Div {
 
 /// The HIG's rounded text field: `fill` at control height with the control radius. While it takes the keys its
 /// border is the focus ring and a caret follows the text; the border is always drawn so focus never moves it. A
-/// masked field shows one bullet per character (only a pasted key is masked: gui-wireframes 7b).
+/// masked field shows one bullet per character (only a pasted key is masked).
 pub fn text_field(t: &Theme, value: &str, placeholder: &str, focused: bool, masked: bool) -> Div {
     let shown = if masked { "•".repeat(value.chars().count()) } else { value.to_string() };
     let caret = || div().flex_none().w(px(metrics::DIVIDER)).h(px(ty::BODY.line)).bg(t.accent);

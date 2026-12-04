@@ -1,4 +1,4 @@
-//! Startup offers (gui-wireframes 7c, "Startup offers"): importing omp's or pi's setup, and trusting a project's MCP
+//! Startup offers: importing omp's or pi's setup, and trusting a project's MCP
 //! servers. Each shows once per app start, per host that reports it.
 use super::{Common, List, Panel, Row};
 

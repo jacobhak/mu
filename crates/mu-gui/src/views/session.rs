@@ -1,4 +1,4 @@
-//! A session tile's own pieces: the header (title, host, and the `⋯` menu) as the sketch's `session.rs` draws it. The
+//! A session tile's own pieces: the header (title, host, and the `⋯` menu). The
 //! tile's body is assembled in `session.rs`, where the entities are.
 
 use super::{Icon, ViewCtx, icon, popover, row, separator, text};

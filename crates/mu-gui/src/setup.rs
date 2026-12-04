@@ -1,4 +1,4 @@
-//! The setup flows in the app (gui-wireframes 7a-7c): one driver over mu-front's `FlowSlot`, the panel's screens and
+//! The setup flows in the app: one driver over mu-front's `FlowSlot`, the panel's screens and
 //! the keys the panel takes. The driver calls no host and draws nothing. It returns `Act`s, which the shell carries
 //! out (a call on the session's bridge, a line in its transcript, the browser, the composer's bullets); host replies
 //! and pushed values come back through `reply` and `pushed`. Typed text is kept here, zeroized, and leaves only in

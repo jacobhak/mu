@@ -1,4 +1,4 @@
-//! The floating request panel (gui-wireframes 3d): a session that is not in view, opened over the layout at its
+//! The floating request panel: a session that is not in view, opened over the layout at its
 //! waiting request, with its transcript and its request docked at the foot. Also the marks that show a request waits
 //! (`⚑` on a tab and a tile), and the dock while a program the window runs holds the keys (`Editing in …`).
 use super::{Glyph, Icon, ViewCtx, button, dock_frame, icon, separator, shortcut, small, text, ui};

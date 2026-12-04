@@ -1,4 +1,4 @@
-//! The agent list (wireframes 5a): the sessions this app can open, local and on other machines, live and ended, as
+//! The agent list: the sessions this app can open, local and on other machines, live and ended, as
 //! one list of cards, newest activity first; `[gui] agent_group = "project"` puts them under project folders. In a
 //! bar it is a list, as a tile a table. The keys are the TUI's `jobs` context, and its text fields (find, message)
 //! read `jobs_input`. `on_action` and `on_enter` turn keys into an `Outcome` for the shell, which owns the

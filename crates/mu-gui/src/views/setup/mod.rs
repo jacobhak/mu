@@ -1,6 +1,6 @@
-//! The setup flows (gui-wireframes section 7). Every flow draws in the floating setup panel (7a), whose header names
+//! The setup flows. Every flow draws in the floating setup panel, whose header names
 //! the host the flow acts on. The driver (`setup.rs`) turns a flow's state into a `Panel`; this module draws it with
-//! the helpers the sketch's setup views use. The modules are one area of 7c each: they hold the screens' fixed
+//! the shared view helpers. The modules are one area each: they hold the screens' fixed
 //! content (the scenes pick it) and the mapping from a flow's data to the panel's rows, fields and notes.
 use super::line::Line;
 use super::{

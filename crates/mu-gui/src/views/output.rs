@@ -1,4 +1,4 @@
-//! A tool's full output in a tile of its own (gui-wireframes 2c, "what only the app has"): the call's header, then every
+//! A tool's full output in a tile of its own: the call's header, then every
 //! line of its output, uncut, scrolling. The transcript cuts a long output to its head; this shows all of it.
 use super::{ViewCtx, dim, mono, separator, text};
 use crate::theme::{metrics, ty};

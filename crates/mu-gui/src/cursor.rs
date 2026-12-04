@@ -1,4 +1,4 @@
-//! The transcript cursor (Ctrl+R; gui-wireframes 2c): the reply picker's keys over every block of the transcript,
+//! The transcript cursor (Ctrl+R): the reply picker's keys over every block of the transcript,
 //! not only the model's replies. A count (`3j`), up and down by block, `[`/`]` between replies, the ends, marks,
 //! copying and quoting. Pure: the session feeds it keys and carries out what it answers.
 

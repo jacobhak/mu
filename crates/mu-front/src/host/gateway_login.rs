@@ -47,7 +47,7 @@ pub enum GatewayStep {
     Done(Result<(), String>),
 }
 
-/// Reads the program's output into steps (the prompt table of the wireframes' gateway sign-in).
+/// Reads the program's output into steps (the gateway sign-in's prompt table).
 /// A line the table does not match is a notice, so a change in the program degrades the screen only.
 #[derive(Default)]
 pub struct Recognizer {

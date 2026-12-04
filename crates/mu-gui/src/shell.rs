@@ -263,7 +263,7 @@ pub struct Shell {
     ws_want: Option<crate::workspace::Workspace>,
     ws_writing: bool,
     activation: Option<Subscription>,
-    /// The setup flows (gui-wireframes 7c), and the panel's focus, which takes the keys while it is open.
+    /// The setup flows, and the panel's focus, which takes the keys while it is open.
     setup: Setup,
     setup_focus: FocusHandle,
     /// The session whose host the setup flow calls; its tile shows the flow's notices.

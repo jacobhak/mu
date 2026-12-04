@@ -1,4 +1,4 @@
-//! A document open in a tile of its own (gui-wireframes 3c): the review's document, read here as real markdown, with the
+//! A document open in a tile of its own: the review's document, read here as real markdown, with the
 //! session it belongs to in its header, as the review view has. Deciding stays in the session's dock, which keeps the
 //! actions.
 use super::plan::{Scope, heading};
