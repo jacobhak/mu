@@ -129,12 +129,22 @@ struct Draft {
     typing: Option<String>,
 }
 
+/// The commands that give a remote agent the settings its draft showed.
+fn settings_commands(start: &AgentStart) -> Vec<Command> {
+    let thinking = start.thinking.as_deref().and_then(Thinking::parse).map(Command::SetThinking);
+    let mode = start.permissions.as_deref().and_then(PermissionMode::parse).map(Command::SetPermissionMode);
+    thinking.into_iter().chain(mode).collect()
+}
+
 /// The first message of a draft, from the send until the agent echoes it.
 struct First {
     input: UserInput,
     /// The block that shows it meanwhile.
     shown: Option<BlockId>,
     sent: bool,
+    /// What a remote agent is set to before the message reaches it: its thinking and permission mode, which the
+    /// remote's start command has no flags for.
+    before: Vec<Command>,
 }
 
 /// What a session asks of the window: a list for the palette, or a native attach.
@@ -143,6 +153,7 @@ pub enum SessionEvent {
     StartAgent {
         start: AgentStart,
         cwd: PathBuf,
+        host: DraftHost,
     },
     /// A narrowed list for the palette (`/resume`, `/plans`, `/rewind`, `/copy`, `/open`).
     Picker {
@@ -360,11 +371,15 @@ impl SessionView {
     /// The first message of a draft: it shows at once, and an agent starts for it.
     fn start_from_draft(&mut self, input: UserInput, cx: &mut Context<Self>) {
         let Some(draft) = &self.draft else { return };
-        let start = draft.settings.start.clone();
+        let (start, host, cwd) = (draft.settings.start.clone(), draft.host.clone(), draft.dir.clone());
+        let (on, before) = match &host {
+            DraftHost::Local => (self.host_name.clone(), Vec::new()),
+            DraftHost::Remote(name) => (name.clone(), settings_commands(&start)),
+        };
         let shown = self.show_sending(&input);
-        self.first = Some(First { input, shown: Some(shown), sent: false });
-        self.conn = Some(ConnState::Starting { host: self.host_name.clone() });
-        cx.emit(SessionEvent::StartAgent { start, cwd: self.cwd.clone() });
+        self.first = Some(First { input, shown: Some(shown), sent: false, before });
+        self.conn = Some(ConnState::Starting { host: on });
+        cx.emit(SessionEvent::StartAgent { start, cwd, host });
     }
 
     /// The prompt as the transcript shows it while the agent has not echoed it.
@@ -412,7 +427,11 @@ impl SessionView {
         if let Some(id) = first.shown {
             self.agent.drop_local(id);
         }
-        self.conn = Some(ConnState::StartFailed { host: self.host_name.clone(), why });
+        let host = match self.draft.as_ref().map(|d| &d.host) {
+            Some(DraftHost::Remote(name)) => name.clone(),
+            _ => self.host_name.clone(),
+        };
+        self.conn = Some(ConnState::StartFailed { host, why });
         self.failed_first = Some(first.input.clone());
         self.restore(vec![first.input], window, cx);
         self.settle(window, cx);
@@ -437,6 +456,10 @@ impl SessionView {
             first.shown = Some(shown);
         }
         self.agent.running = true;
+        let before = self.first.as_mut().map(|f| std::mem::take(&mut f.before)).unwrap_or_default();
+        for c in before {
+            self.send(c);
+        }
         self.send(Command::Prompt(input));
     }
 
@@ -906,6 +929,12 @@ impl SessionView {
 
     pub fn host(&self) -> Option<HostProxy> {
         self.host.clone()
+    }
+
+    /// Names the machine the agent runs on, for a tile that attaches to one elsewhere: the header and the
+    /// connection's lines say it.
+    pub fn set_host_name(&mut self, name: String) {
+        self.host_name = name;
     }
 
     pub fn host_name(&self) -> &str {

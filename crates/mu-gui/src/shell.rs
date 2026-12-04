@@ -13,6 +13,7 @@ use crate::launch::{self, AgentRow, Started};
 use crate::layouts::{self, LayoutNode, Layouts};
 use crate::notify::{self, Event, Notifier, Seen};
 use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
+use crate::places::DraftHost;
 use crate::session::{DraftSettings, SessionEvent, SessionView};
 use crate::setup::{self, Act, Delete, Setup};
 use crate::theme::{Theme, metrics, ty};
@@ -23,6 +24,7 @@ use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
 use crate::views::line::{Line, LineEvent};
 use crate::views::{Icon, ViewCtx, dim, icon, separator, small, text_field, ui};
 use crate::watch::{self, Roster, Watch, WatchEvent};
+use crate::workspace::{SavedAttach, SavedSession};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -36,7 +38,9 @@ use mu_front::agent_view::{AgentView, Retention};
 use mu_front::attach::Link;
 use mu_front::block::{BlockId, Fold};
 use mu_front::flow::Tag;
-use mu_front::host::sessions::{ACTION_WAIT, LiveRow, Remote, remote_rows, run_action};
+use mu_front::host::sessions::{
+    ACTION_WAIT, Actions, LiveRow, NewAgentArgs, Remote, remote_rows, run_action, start_on_remote,
+};
 use mu_front::host::startup::{self, ImportOffer, Startup};
 use mu_front::host::{Pushed, decode};
 use mu_front::keymap::Keymap;
@@ -238,6 +242,9 @@ pub struct Shell {
     hosts: BTreeMap<String, HostConn>,
     /// The sessions the list opened, by the row they were opened on (a remote row has no agent id here).
     opened: BTreeMap<SessionKey, String>,
+    /// How to open again the tiles that show an agent of a remote: what the workspace saves of them, which a later
+    /// poll that no longer lists the row cannot take away.
+    remote_tiles: BTreeMap<SessionKey, SavedSession>,
     /// Draft sessions displaced from a tile when switching to another session: kept alive so neither the draft nor
     /// its composer text is lost, and listed in the sidebar until explicitly closed or promoted to a live agent.
     parked_drafts: BTreeSet<SessionKey>,
@@ -334,6 +341,7 @@ impl Shell {
             _watch,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
+            remote_tiles: BTreeMap::new(),
             parked_drafts: BTreeSet::new(),
             composer_drafts: HashMap::new(),
             watch_keys: BTreeMap::new(),
@@ -410,6 +418,7 @@ impl Shell {
             _watch,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
+            remote_tiles: BTreeMap::new(),
             parked_drafts: BTreeSet::new(),
             composer_drafts: HashMap::new(),
             watch_keys: BTreeMap::new(),
@@ -522,9 +531,13 @@ impl Shell {
         key: SessionKey,
         start: launch::AgentStart,
         cwd: PathBuf,
+        host: DraftHost,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let DraftHost::Remote(name) = host {
+            return self.start_remote_draft(key, name, start, cwd, window, cx);
+        }
         let mu = launch::mu_binary();
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
@@ -541,6 +554,72 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// A draft's first message on remote `name`: the source's `new` command starts an agent in `dir` there, off the
+    /// UI thread, and the tile attaches to the row it prints. The agent is not recorded as one the app started, so
+    /// quitting never stops it.
+    fn start_remote_draft(
+        &mut self,
+        key: SessionKey,
+        name: String,
+        start: launch::AgentStart,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let argv = self.roster.targets.get(&name).cloned();
+        let mut args = vec!["--dir".to_string(), dir.display().to_string()];
+        // The model is the host's own default unless the draft's chip was changed from this machine's.
+        if let Some(model) = start.model.filter(|m| Some(m) != self.opts.draft.start.model.as_ref()) {
+            args.extend(["--model".to_string(), model]);
+        }
+        let home = mu_common::paths::home();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = guard::spawn(cx.background_executor(), move || {
+                start_on_remote_blocking(argv, NewAgentArgs { remote: name, args }, &home)
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let attached = started.and_then(|(row, actions)| this.attach_started(key, row, actions, window, cx));
+                if let Err(why) = attached
+                    && let Some(view) = this.sessions.get(&key).cloned()
+                {
+                    view.update(cx, |v, cx| v.start_failed_draft(why, window, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The tile of a draft attaches to the agent a remote just started: its actions are kept, the list shows it at
+    /// once, and the tile controls it.
+    fn attach_started(
+        &mut self,
+        key: SessionKey,
+        row: LiveRow,
+        actions: Actions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let link = remote_link(&row)?;
+        let row_key = watch::row_key(&row);
+        let saved = saved_remote(&row);
+        self.roster.actions.insert(watch::remote_key(&row), actions);
+        let host = row.host_label().to_string();
+        if !self.roster.remote.iter().any(|r| watch::row_key(r) == row_key) {
+            self.roster.remote.push(row);
+        }
+        if let Some(view) = self.sessions.get(&key) {
+            view.update(cx, |v, _| v.set_host_name(host));
+        }
+        self.opened.insert(key, row_key);
+        if let Some(saved) = saved {
+            self.remote_tiles.insert(key, saved);
+        }
+        self.attach_link(key, None, link, Role::Control, window, cx);
+        self.push_listing(cx);
+        Ok(())
     }
 
     /// The agent `id` in a session tile, attaching one first unless a session already has it. The caller puts the key
@@ -765,6 +844,7 @@ impl Shell {
         self.session_subs.retain(|k, _| live.contains(k));
         self.waiting.retain(|k, _| live.contains(k));
         self.opened.retain(|k, _| live.contains(k));
+        self.remote_tiles.retain(|k, _| live.contains(k));
         self.unread.retain(|k| live.contains(k));
         if self.float.is_some_and(|k| !live.contains(&k)) {
             self.float = None;
@@ -894,7 +974,9 @@ impl Shell {
     /// What a session asks of the window: a list for the palette, or a native attach.
     fn on_session_event(&mut self, key: SessionKey, ev: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            SessionEvent::StartAgent { start, cwd } => self.start_draft(key, start.clone(), cwd.clone(), window, cx),
+            SessionEvent::StartAgent { start, cwd, host } => {
+                self.start_draft(key, start.clone(), cwd.clone(), host.clone(), window, cx)
+            }
             SessionEvent::Picker { kind, items } => {
                 self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
             }
@@ -1461,6 +1543,7 @@ impl Shell {
         self.waiting.clear();
         self.unread.clear();
         self.opened.clear();
+        self.remote_tiles.clear();
         self.parked_drafts.clear();
         self.composer_drafts.clear();
         self.starting.clear();
@@ -1666,6 +1749,16 @@ fn start_recorded(
     Ok((id, mu))
 }
 
+/// `start_on_remote` run to its end on a runtime of its own (on a background thread).
+fn start_on_remote_blocking(
+    argv: Option<Vec<String>>,
+    args: NewAgentArgs,
+    cwd: &Path,
+) -> Result<(LiveRow, Actions), String> {
+    let rt = mu_base::runtime::current_thread_runtime().map_err(|e| e.to_string())?;
+    rt.block_on(start_on_remote(argv, args, cwd))
+}
+
 /// A row action's command, run to its end on a runtime of its own (on a background thread).
 fn run_blocking(argv: &[String]) -> Result<String, String> {
     match mu_base::runtime::current_thread_runtime() {
@@ -1677,12 +1770,31 @@ fn run_blocking(argv: &[String]) -> Result<String, String> {
 /// The link that opens a row of another machine: its attach command, with its helper in `MU_ATTACH_HELPER` as
 /// `mu --attach` takes it, and the row's state key.
 fn remote_link(row: &LiveRow) -> Result<Link, String> {
-    let line = row.attach.clone().ok_or_else(|| format!("{} offers no way to open it here", watch::row_key(row)))?;
-    let line = match &row.helper {
-        Some(helper) => format!("MU_ATTACH_HELPER={} {line}", mu_common::text::sh_quote(helper)),
-        None => line,
+    let line = row.attach.as_deref().ok_or_else(|| format!("{} offers no way to open it here", watch::row_key(row)))?;
+    Ok(attach_link_of(line, row.helper.as_deref(), row.state_key.as_deref()))
+}
+
+/// The link of an attach command, its helper and its state key.
+fn attach_link_of(command: &str, helper: Option<&str>, state_key: Option<&str>) -> Link {
+    let line = match helper {
+        Some(helper) => format!("MU_ATTACH_HELPER={} {command}", mu_common::text::sh_quote(helper)),
+        None => command.to_string(),
     };
-    Ok(Link::new(line, row.state_key.as_ref().map(PathBuf::from)))
+    Link::new(line, state_key.map(PathBuf::from))
+}
+
+/// What the workspace keeps of a tile that shows `row`: how to attach to it again. `None` when the row has no attach.
+fn saved_remote(row: &LiveRow) -> Option<SavedSession> {
+    Some(SavedSession {
+        file: row.live.path.clone(),
+        cwd: row.live.cwd.clone().unwrap_or_default(),
+        attach: Some(SavedAttach {
+            command: row.attach.clone()?,
+            helper: row.helper.clone(),
+            state_key: row.state_key.clone(),
+            host: Some(row.host_label().to_string()),
+        }),
+    })
 }
 
 /// The session a setup flow starts on, from the host's sessions `(key, running)`: the focused one when it is idle,

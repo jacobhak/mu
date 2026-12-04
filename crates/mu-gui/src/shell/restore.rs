@@ -20,10 +20,16 @@ impl Shell {
     pub(super) fn workspace_snapshot(&self, window: &Window, cx: &App) -> Workspace {
         let files = RefCell::new(BTreeMap::new());
         let agent_of = |k: SessionKey| -> Option<String> {
+            // A tile on a remote's agent is named by its list row, and saved with how to attach to it again.
+            if let (Some(saved), Some(id)) = (self.remote_tiles.get(&k), self.opened.get(&k)) {
+                files.borrow_mut().insert(id.clone(), saved.clone());
+                return Some(id.clone());
+            }
             let v = self.sessions.get(&k)?.read(cx);
             let id = v.agent_id()?.to_string();
             let file = v.agent().status.session_path.clone()?;
-            files.borrow_mut().insert(id.clone(), SavedSession { file: file.into(), cwd: v.cwd().to_path_buf() });
+            let cwd = v.cwd().to_path_buf();
+            files.borrow_mut().insert(id.clone(), SavedSession { file: file.into(), cwd, attach: None });
             Some(id)
         };
         let tabs = self
@@ -124,6 +130,29 @@ impl Shell {
         .detach();
     }
 
+    /// A tile on an agent of a remote, attached again from what the workspace saved of it, as an observer and
+    /// without waiting for a poll. An agent that is gone shows the attach's failure in the tile.
+    fn reattach_remote(
+        &mut self,
+        id: &str,
+        saved: &SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SessionKey {
+        let key = self.new_session(window, cx);
+        let Some(a) = &saved.attach else { return key };
+        if let Some(host) = a.host.clone()
+            && let Some(view) = self.sessions.get(&key)
+        {
+            view.update(cx, |v, _| v.set_host_name(host));
+        }
+        self.opened.insert(key, id.to_string());
+        self.remote_tiles.insert(key, saved.clone());
+        let link = attach_link_of(&a.command, a.helper.as_deref(), a.state_key.as_deref());
+        self.attach_link(key, None, link, Role::Observe, window, cx);
+        key
+    }
+
     /// Builds the saved tabs: each session attaches to its agent when `live` lists it, else an agent is started on its
     /// session file. `false` (and nothing changed) when no tab came out of it.
     pub fn restore_workspace(
@@ -143,6 +172,7 @@ impl Shell {
                         return *k;
                     }
                     let key = match (live.contains(id), saved.sessions.get(id)) {
+                        (_, Some(s)) if s.attach.is_some() => self.reattach_remote(id, s, window, cx),
                         (true, _) => self.attach_agent(id.to_string(), window, cx),
                         (false, Some(s)) => self.resume_in_new_session(s.file.clone(), Some(s.cwd.clone()), window, cx),
                         (false, None) => {

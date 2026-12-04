@@ -361,9 +361,13 @@ impl Shell {
         let role = if take { Role::Control } else { Role::Observe };
         let local = self.roster.local.iter().find(|r| r.id == key).map(|r| r.id.clone());
         let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key);
+        let mut machine = None;
+        let mut saved = None;
         let (link, id) = if let Some(id) = local {
             (launch::link_to(&launch::mu_binary(), &id), Some(id))
         } else if let Some(row) = remote {
+            machine = Some(row.host_label().to_string());
+            saved = saved_remote(row);
             match remote_link(row) {
                 Ok(link) => (link, None),
                 Err(why) => {
@@ -376,7 +380,13 @@ impl Shell {
             return None;
         };
         let session = self.new_session(window, cx);
+        if let (Some(name), Some(view)) = (machine, self.sessions.get(&session)) {
+            view.update(cx, |v, _| v.set_host_name(name));
+        }
         self.opened.insert(session, key.to_string());
+        if let Some(saved) = saved {
+            self.remote_tiles.insert(session, saved);
+        }
         self.attach_link(session, id, link, role, window, cx);
         self.restore_composer_draft(session, key, window, cx);
         Some(session)

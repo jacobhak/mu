@@ -51,6 +51,22 @@ pub struct SavedAgents {
 pub struct SavedSession {
     pub file: PathBuf,
     pub cwd: PathBuf,
+    /// How to open an agent on another machine again; `file` is then the row's path, which is not read.
+    #[serde(default)]
+    pub attach: Option<SavedAttach>,
+}
+
+/// What `mu --attach` is started with for an agent of a remote, as its list row gave it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedAttach {
+    pub command: String,
+    #[serde(default)]
+    pub helper: Option<String>,
+    #[serde(default)]
+    pub state_key: Option<String>,
+    /// The remote's name, which the tile's header shows.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,10 +170,32 @@ mod tests {
                 focus: Some(SavedFocus::Tile { n: 1 }),
                 zoom: Some(0),
             }],
-            sessions: BTreeMap::from([("a1".into(), SavedSession { file: "/s/a1.jsonl".into(), cwd: "/w".into() })]),
+            sessions: BTreeMap::from([
+                ("a1".into(), SavedSession { file: "/s/a1.jsonl".into(), cwd: "/w".into(), attach: None }),
+                (
+                    "dev-vm/r1".into(),
+                    SavedSession {
+                        file: "/r/r1.jsonl".into(),
+                        cwd: "/srv/w".into(),
+                        attach: Some(SavedAttach {
+                            command: "mu-remote attach dev-vm r1".into(),
+                            helper: Some("mu-remote helper".into()),
+                            state_key: Some("/k/r1".into()),
+                            host: Some("dev-vm".into()),
+                        }),
+                    },
+                ),
+            ]),
             agents: SavedAgents { folded: vec!["~/a".into()], more: vec!["~/b".into()] },
         };
         let text = serde_json::to_string(&ws).unwrap();
         assert_eq!(serde_json::from_str::<Workspace>(&text).unwrap(), ws);
+    }
+
+    #[test]
+    fn a_workspace_saved_before_remote_tiles_still_loads() {
+        let old = r#"{"sessions":{"a1":{"file":"/s/a1.jsonl","cwd":"/w"}},"tabs":[{"root":null}]}"#;
+        let ws = serde_json::from_str::<Workspace>(old).unwrap();
+        assert_eq!(ws.sessions["a1"].attach, None);
     }
 }
