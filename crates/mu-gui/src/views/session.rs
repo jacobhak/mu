@@ -7,7 +7,7 @@ use gpui::prelude::*;
 use gpui::{App, Div, Window, deferred, div, px};
 use std::rc::Rc;
 
-/// What the `⋯` menu holds (the owner's decision, gui-decisions.md): Rename…, Fork, Detach and Close Tile,
+/// What the `⋯` menu holds (the owner's decision): Rename…, Fork, Detach and Close Tile,
 /// Stop Agent….
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {

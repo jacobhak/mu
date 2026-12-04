@@ -1,4 +1,4 @@
-//! The Settings window's frame (gui-wireframes 7f; the owner's decisions in gui-decisions.md): a HIG toolbar of
+//! The Settings window's frame: a HIG toolbar of
 //! icon-and-label panes over the pane's form. The window's title is the pane's name. A pane that stores data on a
 //! host shows the host picker at its top. The pane contents are in `panes.rs`.
 pub mod panes;

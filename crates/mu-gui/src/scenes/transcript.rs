@@ -500,7 +500,7 @@ fn every_kind(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
             AgentEvent::Woken { jobs: false, notify: true },
             AgentEvent::Answered {
                 approval: true,
-                summary: "Approve: write docs/design/gui.md".into(),
+                summary: "Approve: write docs/desktop-app.md".into(),
                 host: "laptop".into(),
                 answer: "yes".into(),
             },

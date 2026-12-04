@@ -1,5 +1,5 @@
 //! Binds for the desktop app's window: tabs, tiles, bars, views, layouts and the palettes. Two
-//! tiers (docs/design/gui-wireframes.md 6b): the frequent actions on the platform's modifier (Cmd
+//! tiers: the frequent actions on the platform's modifier (Cmd
 //! on macOS, Ctrl+Shift on Linux, both listed, since a keyboard only sends its own), and the rest
 //! after the leader key `ctrl+x`. The terminal never sees these chords.
 

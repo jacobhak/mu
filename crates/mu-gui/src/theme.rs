@@ -1,6 +1,6 @@
 //! A mu palette resolved to the roles the views use. The palette gives the hues and the backgrounds; how those are
 //! layered, how text steps down, and every size follow Apple's Human Interface Guidelines and the values AppKit
-//! reports on macOS (see docs/design/gui-sketch-audit.md, "Derived from Apple").
+//! reports on macOS.
 use gpui::{BoxShadow, FontWeight, Hsla, point, px, rgb};
 use std::collections::HashMap;
 

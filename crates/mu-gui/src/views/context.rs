@@ -1,4 +1,4 @@
-//! The transcript's context menu (the owner's decision, gui-decisions.md: copy is the menu and Cmd+C, with no copy
+//! The transcript's context menu (the owner's decision: copy is the menu and Cmd+C, with no copy
 //! button): Copy, Copy Block, Quote in Reply and Open Block in Tile, at the point of the right click.
 
 use super::{popover, row, text};

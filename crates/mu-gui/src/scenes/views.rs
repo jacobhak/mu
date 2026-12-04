@@ -86,7 +86,7 @@ fn branch() -> Branch {
         minus: 13,
         files: vec![
             FileDiff { path: "src/run/serve.rs".into(), plus: 4, minus: 1, diff: DIFF.into(), expanded: true },
-            FileDiff { path: "docs/design/gui.md".into(), plus: 180, minus: 0, diff: String::new(), expanded: false },
+            FileDiff { path: "docs/desktop-app.md".into(), plus: 180, minus: 0, diff: String::new(), expanded: false },
             FileDiff { path: "docs/README.md".into(), plus: 1, minus: 1, diff: String::new(), expanded: false },
         ],
     }
@@ -138,7 +138,7 @@ fn files(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         recent: vec![
             "crates/mu-front/src/host/results.rs".into(),
             "crates/mu-gui/src/views/jobs.rs".into(),
-            "docs/design/gui-implementation-plan.md".into(),
+            "docs/desktop-app.md".into(),
         ],
         outline,
     };

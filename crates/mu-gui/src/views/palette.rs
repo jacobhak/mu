@@ -1,6 +1,6 @@
 //! The palette: the agent palette, the full palette, and the palettes narrowed to one list (`/resume`, `/plans`,
-//! `/rewind`, `/copy`, `/open`, the view and layout pickers). Drawn as the sketch draws them
-//! (`sketch/gui/src/views/palette.rs`); the scrim and the placement are the shell's. The model is `crate::palette`.
+//! `/rewind`, `/copy`, `/open`, the view and layout pickers). The scrim and the placement are the shell's. The model
+//! is `crate::palette`.
 use super::line::Line;
 use super::{
     Icon, ViewCtx, icon, meta, prose, row, row_fg, row_state_icon, scroll_list, separator, shortcut, small, ui,

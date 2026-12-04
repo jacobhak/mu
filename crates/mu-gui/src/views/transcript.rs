@@ -1,5 +1,5 @@
 //! The transcript: every entry of an `AgentView`, and the open text and thinking still streaming, drawn as blocks
-//! (gui-wireframes 2, gui-blocks.md). The column is anchored to the bottom, so a short transcript sits beside the
+//! The column is anchored to the bottom, so a short transcript sits beside the
 //! composer and a long one shows its live end. A foldable block folds on its own: its leading slot shows a chevron
 //! in place of its icon while the pointer or the cursor rests on it, and a click on its head calls the `Toggle` the
 //! caller passes in; `toggle` does the folding on the view.

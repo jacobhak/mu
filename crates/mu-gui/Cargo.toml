@@ -3,7 +3,7 @@ name = "mu-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "mu's desktop app (docs/design/gui.md)."
+description = "mu's desktop app (DESIGN.md, Desktop app)."
 
 [[bin]]
 name = "mu-gui"

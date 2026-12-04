@@ -23,7 +23,7 @@ const KEEP_ROWS: u32 = 32;
 const SHEET_BG: Rgba<u8> = Rgba([128, 128, 128, 255]);
 
 /// Scenes that draw one colour on purpose: the empty agent list shows nothing, not even its find field (the owner's
-/// empty-state rule in gui-decisions.md).
+/// empty-state rule).
 const BLANK_BY_DESIGN: &[&str] = &["agents, empty"];
 
 /// The scene being drawn, for the watchdog's message.

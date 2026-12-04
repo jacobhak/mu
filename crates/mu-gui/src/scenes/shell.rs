@@ -1,5 +1,5 @@
-//! Scenes of the window shell (`mu-gui --shots`, area "Shell"): the workspace of `docs/design/gui-wireframes.md`
-//! section 1. Each is the real `Shell` over real session tiles fed the events the agent would send; the other views
+//! Scenes of the window shell (`mu-gui --shots`, area "Shell"): the workspace. Each is the real `Shell` over real
+//! session tiles fed the events the agent would send; the other views
 //! are the tile chrome's placeholders until they are integrated.
 
 use super::{Scene, fixtures};

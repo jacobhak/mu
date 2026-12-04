@@ -1,4 +1,4 @@
-//! The open picture (gui-decisions.md): it looks like Quick Look, a title bar with the close button and the name and
+//! The open picture: it looks like Quick Look, a title bar with the close button and the name and
 //! size, then the picture edge to edge, the panel wrapping the picture.
 
 use super::transcript::picture_file;

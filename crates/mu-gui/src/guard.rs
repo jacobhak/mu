@@ -1,4 +1,4 @@
-//! Debug-build guards for what must not happen on the UI thread (docs/design/gui-remediation-plan.md, Phases 4 and 5):
+//! Debug-build guards for what must not happen on the UI thread:
 //! a frame's render sends nothing to a host, and the UI thread blocks on no file and no program. The calls that
 //! would are made through the helpers of this crate, which ask here first; a violation panics in a debug build and in
 //! the tests, so the test that draws a window finds it, and costs nothing in a release build.
