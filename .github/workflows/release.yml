@@ -23,7 +23,7 @@ jobs:
       MU_REQUIRE_SHELLCHECK: 1
       MU_REQUIRE_JQ: 1
     steps:
-      - run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential git pkg-config python3 shellcheck libatomic1 jq
+      - run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential git pkg-config python3 shellcheck libatomic1 jq libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev
       # Ubuntu 22.04's apt nodejs is 12.x; ci-checks.sh needs `node --test` (18+).
       - run: |
           curl -sSfO https://nodejs.org/dist/v26.13.1/node-v26.13.1-linux-x64.tar.gz
@@ -43,10 +43,13 @@ jobs:
       - run: cargo build --release --workspace --locked
       - run: scripts/build-mcp-http.sh build
       - run: scripts/package.sh linux-x64
+      - run: scripts/package-gui.sh
       - uses: actions/upload-artifact@v4
         with:
           name: mu-linux-x64
-          path: dist/mu-linux-x64.tar.gz
+          path: |
+            dist/mu-linux-x64.tar.gz
+            dist/mu-gui-linux-x64.tar.gz
           # Only the release job reads it; the published copy is the release asset.
           retention-days: 1
   build:
@@ -66,10 +69,13 @@ jobs:
       - run: cargo build --release --workspace --locked
       - run: scripts/build-mcp-http.sh build
       - run: scripts/package.sh ${{ matrix.plat }}
+      - run: scripts/package-gui.sh
       - uses: actions/upload-artifact@v4
         with:
           name: mu-${{ matrix.plat }}
-          path: dist/mu-${{ matrix.plat }}.tar.gz
+          path: |
+            dist/mu-${{ matrix.plat }}.tar.gz
+            dist/mu-gui-${{ matrix.plat }}.tar.gz
           retention-days: 1
   release:
     needs: [build, build-linux]
