@@ -22,30 +22,30 @@ use tokio::sync::{mpsc, oneshot};
 /// 5: the plan dialog became a generic document review; 6: the `read_bytes` and `write_bytes` host
 /// calls, and listening `ports` on a job; 7: session rows carry `helper`, `state_key` and `actions`;
 /// the `remote_action` host call; 8: the `new_agent` host call, and `targets` in the live sessions;
-/// 9: a key travels as a write-only `KeyChoice` in the arguments of `check_key`, `save_key` and the
-/// custom-endpoint probe and save; 10: `custom_get` answers an `EndpointDef` and a `KeyStatus`, and
-/// `custom_save` takes an `EndpointDef`; 11: `key_rows` answers the rows of the key list, and a
-/// `key_target` carries the notices shown after a key is saved; 12: `ToolCallStart` and `ToolStart`
-/// say whether the agent runs a built-in tool of that name; 13: `ToolMeta` records a read's lines and
-/// image, a search's count, a review's verdict and an ask's answers; 14: `UserPrompt` carries its
+/// 9: `SubagentState::Queued` and `Command::Interrupt`; 10: failover events;
+/// 11: a key travels as a write-only `KeyChoice` in the arguments of `check_key`, `save_key` and the
+/// custom-endpoint probe and save; 12: `custom_get` answers an `EndpointDef` and a `KeyStatus`, and
+/// `custom_save` takes an `EndpointDef`; 13: `key_rows` answers the rows of the key list, and a
+/// `key_target` carries the notices shown after a key is saved; 14: `ToolCallStart` and `ToolStart`
+/// say whether the agent runs a built-in tool of that name; 15: `ToolMeta` records a read's lines and
+/// image, a search's count, a review's verdict and an ask's answers; 16: `UserPrompt` carries its
 /// images and command, `ToolEnd` its images, an older image comes as metadata only, and the
-/// `image_bytes` host call; 15: `Answered`, the agent's word that request `id` was answered, and by
-/// whom; 16: `Woken` says what woke the turn; 17: a job's status carries the `call` that started it
-/// and a subagent's `result_line`; 18: `Thought` says how long replayed thinking took; 19: a hello says
+/// `image_bytes` host call; 17: `Answered`, the agent's word that request `id` was answered, and by
+/// whom; 18: `Woken` says what woke the turn; 19: a job's status carries the `call` that started it
+/// and a subagent's `result_line`; 20: `Thought` says how long replayed thinking took; 21: a hello says
 /// its `role` (`Control` or `Observe`) and whether it `attend`s, `Demoted` says a connection lost
-/// control to another, and `Role` tells a connection which it is); 20: a gateway sign-in runs on the agent's
+/// control to another, and `Role` tells a connection which it is); 22: a gateway sign-in runs on the agent's
 /// host and its steps are pushed (`GATEWAY_LOGIN` answers at once, `GATEWAY_LOGIN_INPUT` and
 /// `GATEWAY_LOGIN_CANCEL` answer its prompts, `gateway_login_step` carries a step), `CHATGPT_START` and
 /// `MCP_LOGIN_START` answer the id the host minted for the sign-in, and `MCP_SERVERS` lists found servers
-/// as rows that `MCP_ADD` names by index (`NewEntry::Found`), so their tokens stay on the host; 21: a hello
+/// as rows that `MCP_ADD` names by index (`NewEntry::Found`), so their tokens stay on the host; 23: a hello
 /// may say `host_only`, a connection to a host process (`mu host --stdio`) that answers host calls and pushes
-/// the values they produce, with no session, no catch-up and no events; 22: a hello may say how much `history`
+/// the values they produce, with no session, no catch-up and no events; 24: a hello may say how much `history`
 /// it wants: `None` for a client that only follows what the agent is doing (it is sent the agent's state and the
 /// events that change it, no prose, no tool output and no stored conversation), `Recent(bytes)` for the previous
 /// turn and up to that many bytes of the stored conversation before the turn in progress, with `Earlier` saying
-/// where the rest is; 23: `history_page`, the host call that reads stored history by page; 24: `SubagentState::Queued`,
-/// `Command::Interrupt`, and failover events).
-pub const WIRE: u32 = 24;
+/// where the rest is; 25: `history_page`, the host call that reads stored history by page).
+pub const WIRE: u32 = 25;
 
 /// How much of the conversation a connection is sent: the catch-up and the live events.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
