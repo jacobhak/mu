@@ -984,6 +984,14 @@ impl SessionView {
         })
     }
 
+    /// A draft's host and folder, as the pop-ups set them (the tests).
+    #[cfg(test)]
+    pub(crate) fn set_place(&mut self, host: DraftHost, dir: PathBuf) {
+        if let Some(d) = &mut self.draft {
+            (d.host, d.dir) = (host, dir);
+        }
+    }
+
     /// The draft shows its host and folder as a scene sets them: no keys, no poll.
     #[cfg(feature = "shots")]
     pub(crate) fn scene_place(

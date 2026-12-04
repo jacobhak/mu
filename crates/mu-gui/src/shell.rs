@@ -1171,6 +1171,14 @@ impl Shell {
         self.sessions.values().cloned().collect()
     }
 
+    /// The remotes that can start an agent, as the last poll found them (the tests).
+    #[cfg(test)]
+    pub(crate) fn remote_targets(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.roster.targets.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
     fn cancel_rename(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.renaming

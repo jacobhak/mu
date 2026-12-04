@@ -583,3 +583,89 @@ fn the_window_comes_back_as_it_was_left(cx: &mut TestAppContext) {
     assert_eq!(agents[0].id, first, "an agent id is its session's: the same session came back");
     assert!(!app.vcx.read_entity(&view, |v, _| v.is_draft()), "the tile is the session, not a draft");
 }
+
+fn remote_env() -> Env {
+    Env::with_remote("[permissions]\nmode = \"ask\"\n", model())
+}
+
+/// Puts the first tile's draft on the remote `host`, in `dir`, once a poll has found that the remote starts agents.
+fn draft_on(app: &mut App, host: &str, dir: &std::path::Path) {
+    app.wait_for("the remote to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == host))
+    });
+    let view = app.session();
+    let place = crate::places::DraftHost::Remote(host.to_string());
+    view.update(&mut app.vcx, |v, _| v.set_place(place, dir.to_path_buf()));
+}
+
+/// A remote agent's request is answered from its tile, and the agent started where the draft said, not recorded as
+/// one the app must stop.
+#[gpui::test]
+fn a_remote_agents_request_is_answered_from_its_tile(cx: &mut TestAppContext) {
+    let env = remote_env();
+    let mut app = App::launch(cx);
+    // The reference `local` adapter takes the folder as a name: the agent runs in `agents/<last component>` under
+    // its own state directory (docs/adapters.md, "start --dir"). Other adapters, ssh's among them, `cd` to the path.
+    let dir = env.home.join("remote-state/local/agents/sub");
+    draft_on(&mut app, "here", &env.work.path().join("sub"));
+    let view = app.session();
+    send(&mut app, "run it");
+    app.wait_for("the approval", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "approve"));
+    app.press("y enter");
+    app.wait_for("the result", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("the terminal said it"))
+    });
+    assert!(dir.join("made-by-the-test").exists(), "the approved call ran in the agent's folder on the remote");
+    assert_eq!(app.vcx.read_entity(&view, |v, _| v.host_name().to_string()), "here", "the header names the remote");
+    let agents = env.agents();
+    assert_eq!(agents.len(), 1, "one agent runs: {agents:?}");
+    assert_eq!(std::path::Path::new(&agents[0].cwd), dir, "the draft's folder reached the adapter");
+    assert!(env.started().ids().is_empty(), "an agent a remote started is not the app's to stop on quit");
+}
+
+/// A tile on a remote's agent comes back after a restart, attached, with its conversation.
+#[gpui::test]
+fn a_remote_tile_is_restored_after_a_restart(cx: &mut TestAppContext) {
+    let env = remote_env();
+    let mut app = App::launch(cx);
+    draft_on(&mut app, "here", env.work.path());
+    let view = app.session();
+    send(&mut app, "hi");
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = env.agents().remove(0).id;
+    app.wait_for("the workspace to be saved", |_| {
+        std::fs::read_to_string(crate::workspace::path()).is_ok_and(|t| t.contains("here/") && t.contains("attach"))
+    });
+    // Closing the window leaves the remote's agent running: it is not the app's.
+    app.window.update(&mut app.vcx, |_, window, _| window.remove_window()).expect("the window closes");
+    assert_eq!(env.agents().len(), 1, "the remote agent outlives the window");
+
+    let mut app = App::launch(cx);
+    let view = app.session();
+    app.wait_for("the conversation to come back", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    assert!(!app.vcx.read_entity(&view, |v, _| v.is_draft()), "the tile is the agent, not a draft");
+    assert_eq!(app.vcx.read_entity(&view, |v, _| v.host_name().to_string()), "here");
+    assert_eq!(env.agents().len(), 1, "no second agent was started: {:?}", env.agents());
+    assert_eq!(env.agents()[0].id, id);
+}
+
+/// A remote whose start command fails gives the message back and says why.
+#[gpui::test]
+fn a_remote_start_that_fails_puts_the_prompt_back(cx: &mut TestAppContext) {
+    let env = remote_env();
+    let mut app = App::launch(cx);
+    draft_on(&mut app, "broken", env.work.path());
+    let view = app.session();
+    send(&mut app, "first words");
+    app.wait_for("the failure", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "connection"));
+    app.vcx.read_entity(&view, |v, cx| {
+        assert_eq!(v.composer_text(cx), "first words", "the message is back in the composer");
+        assert!(v.is_draft(), "the tile is still a draft");
+        assert!(v.dock_line().contains("broken: no route to host"), "{}", v.dock_line());
+    });
+    assert!(env.agents().is_empty());
+}

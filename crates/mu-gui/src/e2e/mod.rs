@@ -115,8 +115,19 @@ pub struct Env {
     cwd: PathBuf,
 }
 
-const VARS: [&str; 8] =
-    ["MU_HOME", "MU_TEST_HOME", "HOME", "MU_BIN", "MU_PROFILE", "OMP_PROFILE", "PI_PROFILE", "PATH"];
+const VARS: [&str; 11] = [
+    "MU_HOME",
+    "MU_TEST_HOME",
+    "HOME",
+    "MU_BIN",
+    "MU_PROFILE",
+    "OMP_PROFILE",
+    "PI_PROFILE",
+    "PATH",
+    "MU_REMOTE_CONFIG",
+    "MU_REMOTE_HOME",
+    "MU_REMOTE_MU",
+];
 
 impl Env {
     /// `config` is the text of `config.toml`; `say` answers the fake model.
@@ -147,6 +158,45 @@ impl Env {
             }
         }
         Self { _turn: turn, home, work, mu, saved, cwd }
+    }
+
+    /// `new`, plus a remote named `here` (mu-remote's `local` adapter: its agents are real `mu` agents on this
+    /// machine) and one named `broken` (its start command exits 1 with a message), both listed through
+    /// `[sessions] sources`, as the app finds remotes.
+    pub fn with_remote(config: &str, say: Say) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let env = Self::new(config, say);
+        let remote = remote_bin();
+        let script = |name: &str, body: String| {
+            let path = env.home.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+            path
+        };
+        let fails = script("broken-new", "echo 'broken: no route to host' >&2\nexit 1".into());
+        let source = script(
+            "broken-source",
+            format!("echo '{}'", json!({"remote": "broken", "new": [fails.display().to_string()]})),
+        );
+        let sources = [vec![remote.display().to_string(), "rows".to_string()], vec![source.display().to_string()]];
+        let mut text = std::fs::read_to_string(env.home.join("config.toml")).expect("config.toml");
+        text.push_str(&format!("\n[sessions]\nsources = {}\n", json!(sources)));
+        std::fs::write(env.home.join("config.toml"), text).expect("config.toml");
+        let remote_config = env.home.join("remote.toml");
+        std::fs::write(&remote_config, "[remote.here]\nadapter = \"local\"\ntrusted = true\n").expect("remote.toml");
+        let dirs = [env.mu.parent(), remote.parent()].into_iter().flatten().map(|d| d.display().to_string());
+        let path = dirs.chain(["/usr/bin".into(), "/bin".into(), "/usr/sbin".into(), "/sbin".into()]);
+        // SAFETY: see `new`.
+        unsafe {
+            std::env::set_var("PATH", path.collect::<Vec<_>>().join(":"));
+            std::env::set_var("MU_REMOTE_CONFIG", &remote_config);
+            std::env::set_var("MU_REMOTE_HOME", env.home.join("remote-state"));
+            std::env::set_var("MU_REMOTE_MU", &env.mu);
+        }
+        let installed = std::process::Command::new(&remote).args(["install-adapter", "local"]).output();
+        let installed = installed.expect("mu-remote install-adapter");
+        assert!(installed.status.success(), "{}", String::from_utf8_lossy(&installed.stderr));
+        env
     }
 
     /// From now on the app's `mu agent --detach` fails with `why` on stderr; everything else runs the real `mu`.
@@ -251,6 +301,20 @@ fn mu_bin() -> PathBuf {
     let built = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mu");
     assert!(built.is_file(), "build mu first (`cargo build -p mu`) or set MU_BIN: {} is missing", built.display());
     built.canonicalize().expect("mu's path")
+}
+
+/// The `mu-remote` the checks run: `MU_REMOTE_BIN`, else the workspace's debug build.
+fn remote_bin() -> PathBuf {
+    if let Some(p) = std::env::var_os("MU_REMOTE_BIN").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    let built = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mu-remote");
+    assert!(
+        built.is_file(),
+        "build mu-remote first (`cargo build -p mu-remote`) or set MU_REMOTE_BIN: {} is missing",
+        built.display()
+    );
+    built.canonicalize().expect("mu-remote's path")
 }
 
 /// The running app: its window, its shell, and the context to drive it.
