@@ -2,10 +2,13 @@
 //! its session bar, mid-turn with a streamed reply, an approval waiting in the dock, and the connection lost. Each
 //! is a real `SessionView` fed the events the agent would send; its timers are off, so the scene settles.
 use super::{Scene, fixtures};
-use crate::session::SessionView;
-use crate::theme::Theme;
+use crate::places::{DraftHost, Places};
+use crate::session::{DraftSettings, SessionView};
+use crate::theme::{Theme, metrics, ty};
+use crate::views::session::{self as tile, Open};
+use crate::views::{Icon, ViewCtx, button, dock_frame, icon, separator, text_field, ui};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div};
+use gpui::{AnyElement, App, Window, div, px};
 use mu_base::events::{AgentEvent, GitInfo, StatusSnapshot};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, PermissionMode};
 use mu_front::keymap::Keymap;
@@ -25,7 +28,137 @@ pub fn scenes() -> Vec<Scene> {
             light: false,
             build: connection_lost,
         },
+        Scene {
+            area: "Session",
+            name: "Drafts: remote host",
+            width: 960.0,
+            height: 420.0,
+            light: false,
+            build: draft_host,
+        },
+        Scene {
+            area: "Session",
+            name: "Drafts: other folder",
+            width: 960.0,
+            height: 420.0,
+            light: false,
+            build: draft_other_folder,
+        },
+        Scene {
+            area: "Session",
+            name: "Remote: a row just opened",
+            width: 3.0 * TILE_W + 4.0 * metrics::PAD,
+            height: 300.0 + 2.0 * metrics::PAD,
+            light: false,
+            build: remote_opening,
+        },
     ]
+}
+
+const TILE_W: f32 = 400.0;
+
+/// What a click on a remote agent's row shows while the tile attaches: today's (an unfocused, faded tile whose only
+/// sign is its composer's placeholder, and the local machine's name in the header), then A, a focused tile with the
+/// connection's own dock, and B, a focused tile with a spinner in the header and nothing else.
+fn remote_opening(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let tile_of = |label: &'static str, focused: bool, host: &'static str, spinner: bool, dock: bool| {
+        let c = ViewCtx { t, focused, dimmed: !focused };
+        let header = tile::header(&c, "New session", host, &tile::Menu::default(), None)
+            .when(spinner, |h| h.child(icon(Icon::Loader, ty::BODY, t.accent)));
+        let dock = dock.then(|| {
+            dock_frame(t, false)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(metrics::GRID))
+                        .child(icon(Icon::Loader, ty::BODY, t.accent))
+                        .child(ui(t).child("Attaching to dev-vm")),
+                )
+                .child(div().flex().justify_end().child(button(t, "Cancel", false)))
+        });
+        let placeholder = format!("Message mu — attaching to {host}…");
+        div()
+            .flex()
+            .flex_col()
+            .w(px(TILE_W))
+            .child(ui(t).px(px(metrics::PAD)).pb(px(metrics::GRID)).child(label))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(t.window)
+                    .border_1()
+                    .border_color(if focused { t.focus_ring } else { t.border })
+                    .rounded(px(metrics::RADIUS))
+                    .child(crate::views::dim(&c, header))
+                    .child(separator(t))
+                    .child(div().flex_1())
+                    .children(dock)
+                    .child(crate::views::dim(
+                        &c,
+                        div().p(px(metrics::PAD)).child(text_field(t, "", &placeholder, false, false)),
+                    )),
+            )
+    };
+    div()
+        .size_full()
+        .flex()
+        .gap(px(metrics::PAD))
+        .p(px(metrics::PAD))
+        .child(tile_of("Today", false, "Mac.home", false, false))
+        .child(tile_of("A: focused, with the connection dock", true, "dev-vm", false, true))
+        .child(tile_of("B: focused, a spinner in the header", true, "dev-vm", true, false))
+        .into_any_element()
+}
+
+/// What the draft's pop-ups list: this machine's recent folders, and `dev-vm`'s and `gpu-box`'s agents'.
+fn places() -> Places {
+    let p = |s: &str| std::path::PathBuf::from(s);
+    Places::stamped(
+        vec!["gpu-box".into(), "dev-vm".into()],
+        vec![(40, p("/Users/jacob/code/private/mu-gui")), (30, p("/Users/jacob/code/private/mu"))],
+        vec![
+            ("dev-vm".into(), 90, p("/home/jacob/code/private/mu-gui")),
+            ("dev-vm".into(), 80, p("/home/jacob/code/private/mu")),
+            ("dev-vm".into(), 70, p("/home/jacob/code/private/brewery")),
+            ("gpu-box".into(), 1, p("/srv/train")),
+        ],
+    )
+}
+
+/// A tile with no agent, its host and folder as `host`, `dir`, with `open` hanging under its button.
+fn draft(
+    t: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+    host: DraftHost,
+    dir: &str,
+    open: Open,
+    typing: Option<&str>,
+) -> AnyElement {
+    let agent = fixtures::view(Vec::new());
+    let view = cx.new(|cx| SessionView::new(agent, Rc::new(Keymap::defaults()), t.clone(), window, cx));
+    let typing = typing.map(str::to_string);
+    view.update(cx, |v, cx| {
+        v.still = true;
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.scene_place(host, dir.into(), places(), Some(open), typing, cx);
+    });
+    div().size_full().child(view).into_any_element()
+}
+
+/// The host pop-up: this machine, then the remotes by name.
+fn draft_host(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    draft(t, window, cx, DraftHost::Local, "/Users/jacob/code/private/mu-gui", Open::Host, None)
+}
+
+/// A draft on `dev-vm`, and the path being typed under its folder button.
+fn draft_other_folder(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let (host, dir) = (DraftHost::Remote("dev-vm".into()), "/home/jacob/code/private/mu-gui");
+    draft(t, window, cx, host, dir, Open::Folder, Some("~/code/private/mu-g"))
 }
 
 /// The status line's facts: a model, the git counts, some context used, a cost.

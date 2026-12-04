@@ -123,7 +123,11 @@ impl Render for SessionView {
             let _ = weak.update(cx, |s, cx| s.menu_press(press, window, cx));
         });
         self.menu.has_agent = self.draft.is_none() && self.agent_id.is_some();
-        let header = dim(&c, tile::header(&c, &title, &self.host_name, &self.menu, Some(&menu_pick)));
+        let header = match self.place() {
+            // A draft's folder and host are its pop-up buttons, where the title and the host sit once it has a session.
+            Some(place) => dim(&c, tile::draft_header(&c, &place, &self.menu, Some(&menu_pick))),
+            None => dim(&c, tile::header(&c, &title, &self.host_name, &self.menu, Some(&menu_pick))),
+        };
         // The history is drawn once it is all read, not as each message arrives. The units are a virtual list: the
         // list builds those in view, anchored at the bottom, and keeps following the end until the reader scrolls.
         // The padding is the column's; under the last unit it leaves room for the pill.

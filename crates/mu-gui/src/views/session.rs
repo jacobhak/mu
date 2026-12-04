@@ -1,12 +1,11 @@
-//! A session tile's own pieces: the header (title, host, and the `⋯` menu). The
-//! tile's body is assembled in `session.rs`, where the entities are.
+//! A session tile's own pieces: the header (title, host, and the `⋯` menu), and a draft's header with its host
+//! and folder pop-ups. The tile's body is assembled in `session.rs`, where the entities are.
 
 use super::composer::PickItem;
-use super::line::Line;
-use super::{Icon, ViewCtx, icon, popover, row, row_fg, separator, text};
+use super::{Icon, ViewCtx, icon, popover, row, row_fg, separator, text, text_field};
 use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{App, Div, Entity, FocusHandle, Stateful, Window, deferred, div, px};
+use gpui::{App, Div, Window, deferred, div, px};
 use std::rc::Rc;
 
 /// What the `⋯` menu holds (the owner's decision): Rename…, Fork, Detach and Close Tile,
@@ -73,6 +72,102 @@ pub fn header(c: &ViewCtx, title: &str, host: &str, menu: &Menu, pick: Option<&P
         Some(pick) => with_menu(c, row_, menu, pick),
         None => row_,
     }
+}
+
+/// Which of a draft's two pop-ups hangs under its button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Open {
+    Host,
+    Folder,
+}
+
+/// What a draft's header shows: its folder and host, the open pop-up's rows, or the path being typed.
+#[derive(Clone, Debug, Default)]
+pub struct Place {
+    pub folder: String,
+    pub host: String,
+    pub open: Option<Open>,
+    /// The rows of the open pop-up.
+    pub items: Vec<PickItem>,
+    /// The text of the one-line folder field, which hangs under the folder button in place of its rows.
+    pub typing: Option<String>,
+}
+
+/// A draft's header: its folder (emphasized, where the title sits once it has a session) and its host as pop-up
+/// buttons, then the `⋯`. A pop-up hangs under its button.
+pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>) -> Div {
+    let t = c.t;
+    let folder_open = place.open == Some(Open::Folder);
+    let mut row_ = header_row(t)
+        .child(place_button(t, Icon::Folder, &place.folder, true, folder_open))
+        .child(div().flex_1())
+        .child(place_button(t, Icon::Server, &place.host, false, place.open == Some(Open::Host)));
+    row_ = match pick {
+        Some(pick) => with_menu(c, row_, menu, pick),
+        None => row_,
+    };
+    if let Some(open) = place.open {
+        let hang = div().absolute().top_full().pt(px(metrics::GRID));
+        let body = match (open, &place.typing) {
+            (Open::Folder, Some(text)) => hang.left(px(metrics::PAD)).child(deferred(folder_field(t, text))),
+            (Open::Folder, None) => hang.left(px(metrics::PAD)).child(deferred(items_menu(t, &place.items))),
+            (Open::Host, _) => hang.right(px(metrics::PAD)).child(deferred(items_menu(t, &place.items))),
+        };
+        row_ = row_.child(body);
+    }
+    row_
+}
+
+/// A pop-up button (HIG pop-up buttons): icon, value, chevron on `fill`. `emphasized` for the folder, which stands
+/// where the title does.
+fn place_button(t: &Theme, i: Icon, value: &str, emphasized: bool, open: bool) -> Div {
+    div()
+        .flex()
+        .flex_shrink(1.0)
+        .min_w_0()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::CONTROL_H_SM))
+        .px(px(metrics::GRID))
+        .rounded(px(metrics::RADIUS))
+        .bg(if open { t.border } else { t.fill })
+        .child(icon(i, ty::BODY, t.secondary))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(emphasized, |d| d.font_weight(ty::BODY.emphasized))
+                .when(!emphasized, |d| d.text_color(t.secondary))
+                .child(value.to_string()),
+        )
+        .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary))
+}
+
+/// A pop-up's rows: the checkmark on the current value, a hairline above a row that asks for one.
+fn items_menu(t: &Theme, items: &[PickItem]) -> Div {
+    popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).max_w(px(metrics::LEFT_BAR_W * 2.0)).children(
+        items.iter().flat_map(|m| {
+            let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+            let r = row(t, m.selected, true)
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(ty::BODY.line))
+                        .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, row_fg(t, m.selected, true, t.label)))),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(m.label.clone()));
+            sep.into_iter().chain(std::iter::once(r.into_any_element()))
+        }),
+    )
+}
+
+/// "Other Folder…": a path typed on the draft's host, under the folder button.
+fn folder_field(t: &Theme, typed: &str) -> Div {
+    popover(t)
+        .w(px(metrics::LEFT_BAR_W * 1.5))
+        .gap(px(metrics::GRID))
+        .child(div().px(px(metrics::GRID)).child(super::small(t).child("Folder on this host · Return to start there")))
+        .child(text_field(t, typed, "/path/to/folder", true, false))
 }
 
 fn header_row(t: &Theme) -> Div {

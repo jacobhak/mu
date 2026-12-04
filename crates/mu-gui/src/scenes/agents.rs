@@ -2,11 +2,13 @@
 //! with a row in each state, the find field, a message under a row, a terminate asking first, and the empty list.
 //! The rows go through `Listing::of`, as the app's do, so the order is the one the app shows.
 use super::{Build, Scene};
-use crate::theme::Theme;
+use crate::theme::{Theme, metrics, ty};
 use crate::views::AgentState;
 use crate::views::ViewCtx;
 use crate::views::agents::{self, Listing, Mode, Row, State};
-use gpui::{AnyElement, App, Window};
+use crate::views::{Icon, icon, row as list_row, small, ui};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Div, Window, div, px};
 use std::time::{Duration, Instant};
 
 const W: f32 = 760.0;
@@ -24,7 +26,121 @@ pub fn scenes() -> Vec<Scene> {
         scene("agents, a message under a row", W, false, message),
         scene("agents, terminate asks first", W, false, terminate),
         scene("agents, empty", W, false, empty),
+        Scene {
+            area: "Agents",
+            name: "Agents: a new remote agent",
+            width: 3.0 * NARROW + 4.0 * metrics::PAD,
+            height: 260.0,
+            light: false,
+            build: new_remote,
+        },
     ]
+}
+
+/// What a row of a bar says of an agent started on a remote that has had no message: today's card, and two ways to
+/// say it. A keeps the host whole and puts the state in the status slot; B puts the host in a pill and the state
+/// where the title would be.
+fn new_remote(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let project = "~/code/private/mu-gui";
+    let mut fresh = row("new", "New session", project, "dev-vm", "2m", "", AgentState::Idle, 9_500);
+    fresh.attached = "—".into();
+    let others = [
+        row("omp", "Bump omp to 0.46", "~/code/private/mu", "here", "3h", "$0.20", AgentState::Idle, 6_000),
+        row("flaky", "Fix flaky attach test", "~/code/private/mu", "dev-vm", "12m", "$1.20", AgentState::Idle, 9_300),
+    ];
+    let today = agents::view(
+        &ctx(t),
+        false,
+        &Listing::of(vec![fresh, others[1].clone(), others[0].clone()]),
+        &State { at: 0, ..State::default() },
+        None,
+        None,
+        &agents::Extras::default(),
+    );
+    let titled = |label: &'static str, body: AnyElement| {
+        div()
+            .flex()
+            .flex_col()
+            .w(px(NARROW))
+            .gap(px(metrics::GRID))
+            .child(small(t).px(px(metrics::PAD)).child(label))
+            .child(div().flex_1().min_h_0().child(body))
+    };
+    let option = |pill: bool, fresh_title: &'static str, fresh_status: AnyElement| {
+        let fresh_row = card(t, "mu-gui", "dev-vm", pill, fresh_status, fresh_title, true);
+        div()
+            .flex()
+            .flex_col()
+            .p(px(metrics::PAD))
+            .child(fresh_row)
+            .child(card(t, "mu", "dev-vm", pill, facts(t, "12m · $1.20"), "Fix flaky attach test", false))
+            .child(card(t, "mu", "here", pill, facts(t, "3h · $0.20"), "Bump omp to 0.46", false))
+            .into_any_element()
+    };
+    let ready = small(t)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .whitespace_nowrap()
+        .child(icon(Icon::CircleDashed, ty::SUBHEADLINE, t.tertiary))
+        .child("Ready")
+        .into_any_element();
+    div()
+        .size_full()
+        .flex()
+        .gap(px(metrics::PAD))
+        .p(px(metrics::PAD))
+        .child(titled("Today", today))
+        .child(titled("A: state in the status slot", option(false, "New session", ready)))
+        .child(titled(
+            "B: host pill, state in the title",
+            option(true, "Waiting for the first message", facts(t, "2m")),
+        ))
+        .into_any_element()
+}
+
+fn facts(t: &Theme, text: &'static str) -> AnyElement {
+    small(t).flex_none().whitespace_nowrap().text_color(t.secondary).child(text).into_any_element()
+}
+
+/// A bar's card as the sketch draws it: the folder, the host (a pill in B, never cut), the status; then the title.
+/// `fresh` titles are drawn in the quiet colour a placeholder has.
+fn card(
+    t: &Theme,
+    project: &'static str,
+    host: &'static str,
+    pill: bool,
+    status: AnyElement,
+    title: &'static str,
+    fresh: bool,
+) -> Div {
+    let host_label = if pill {
+        small(t).flex_none().px(px(metrics::GRID)).rounded(px(metrics::RADIUS)).bg(t.fill).child(host)
+    } else {
+        small(t).flex_none().text_color(t.tertiary).child(host)
+    };
+    let (leading, trailing) = if pill { (Some(host_label), None) } else { (None, Some(host_label)) };
+    let top = small(t)
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .min_w_0()
+        .children(leading)
+        .child(icon(Icon::Folder, ty::SUBHEADLINE, t.tertiary))
+        .child(div().min_w_0().truncate().child(project))
+        .children(trailing)
+        .child(div().flex_1())
+        .child(status);
+    let title = ui(t).truncate().when(fresh && pill, |d| d.text_color(t.tertiary)).child(title);
+    list_row(t, false, true)
+        .px(px(metrics::STACK))
+        .py(px(metrics::GRID))
+        .flex_col()
+        .items_stretch()
+        .gap(px(0.))
+        .child(top)
+        .child(title)
 }
 
 fn scene(name: &'static str, width: f32, light: bool, build: Build) -> Scene {

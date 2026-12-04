@@ -14,6 +14,7 @@ use crate::keys::{self, Run};
 use crate::launch::AgentStart;
 use crate::notify;
 use crate::palette::{self, Item, Kind};
+use crate::places::{DraftHost, Places};
 use crate::setup;
 use crate::theme::{Theme, metrics, ty};
 use crate::views::composer::{Chip, Choices, ComposerEvent, ComposerView, render_composer};
@@ -118,6 +119,14 @@ impl DraftSettings {
 /// A tile with no agent: what it will start with. It has no session and no bridge until the first message.
 struct Draft {
     settings: DraftSettings,
+    /// The machine the agent will start on, and the folder on it.
+    host: DraftHost,
+    dir: PathBuf,
+    /// What the host and folder pop-ups offer: the last poll's remotes and recent folders.
+    places: Places,
+    /// The pop-up open under its button, and the path typed in "Other Folder…".
+    open: Option<tile::Open>,
+    typing: Option<String>,
 }
 
 /// The first message of a draft, from the send until the agent echoes it.
@@ -330,7 +339,14 @@ impl SessionView {
         status.permissions = settings.permissions;
         self.conn = None;
         self.host = host;
-        self.draft = Some(Draft { settings });
+        self.draft = Some(Draft {
+            settings,
+            host: DraftHost::Local,
+            dir: self.cwd.clone(),
+            places: Places::default(),
+            open: None,
+            typing: None,
+        });
         self.refresh_commands(window, cx);
         self.refresh_model_sources(window, cx);
         self.settle(window, cx);
@@ -896,8 +912,69 @@ impl SessionView {
         &self.host_name
     }
 
+    /// What a draft's header shows and its open pop-up offers.
+    fn place(&self) -> Option<tile::Place> {
+        use crate::views::composer::PickItem;
+        let d = self.draft.as_ref()?;
+        let home = mu_common::paths::home();
+        let (home, host) = match &d.host {
+            DraftHost::Local => (Some(home.as_path()), self.host_name.clone()),
+            DraftHost::Remote(name) => (None, name.clone()),
+        };
+        let item = |label: String, on: bool| PickItem { label, on, selected: on, separator: false };
+        let items = match d.open {
+            Some(tile::Open::Host) => d
+                .places
+                .hosts()
+                .into_iter()
+                .map(|h| match &h {
+                    DraftHost::Local => item(self.host_name.clone(), h == d.host),
+                    DraftHost::Remote(name) => item(name.clone(), h == d.host),
+                })
+                .collect(),
+            Some(tile::Open::Folder) => {
+                let dirs = d.places.folders(&d.host, &d.dir);
+                let names = crate::places::folder_names(&dirs, home);
+                let last = match d.host {
+                    DraftHost::Local => "Choose Folder…",
+                    DraftHost::Remote(_) => "Other Folder…",
+                };
+                let mut rows: Vec<PickItem> =
+                    dirs.iter().zip(names).map(|(dir, name)| item(name, *dir == d.dir)).collect();
+                rows.push(PickItem { separator: true, ..item(last.into(), false) });
+                rows
+            }
+            None => Vec::new(),
+        };
+        Some(tile::Place {
+            folder: crate::places::folder_name(&d.dir, home),
+            host,
+            open: d.open,
+            items,
+            typing: d.typing.clone(),
+        })
+    }
+
+    /// The draft shows its host and folder as a scene sets them: no keys, no poll.
+    #[cfg(feature = "shots")]
+    pub(crate) fn scene_place(
+        &mut self,
+        host: DraftHost,
+        dir: PathBuf,
+        places: Places,
+        open: Option<tile::Open>,
+        typing: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(d) = &mut self.draft {
+            (d.host, d.dir, d.places, d.open, d.typing) = (host, dir, places, open, typing);
+        }
+        cx.notify();
+    }
+
+    /// The folder the tile works in: a draft's chosen one, else where its agent runs.
     pub fn cwd(&self) -> &std::path::Path {
-        &self.cwd
+        self.draft.as_ref().map_or(&self.cwd, |d| &d.dir)
     }
 
     fn toggle_thinking(&mut self) {
