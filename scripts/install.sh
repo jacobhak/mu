@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Installs mu (binaries, plugins) under $MU_HOME (default ~/.mu).
 # Usage: install.sh [--tag <tag>] [--from-source <dir>] [--skip-if-dev] [--with-omp] [--with-pi] [--gui]
-#   --gui       also install the desktop app, from a source build (--from-source): /Applications/mu.app on macOS,
-#               $MU_HOME/bin/mu-gui plus a mu-gui.desktop entry on Linux. The app's own `mu` is the one it starts agents with.
+#   --gui       also install the desktop app: /Applications/mu.app on macOS, $MU_HOME/bin/mu-gui plus a mu-gui.desktop
+#               entry on Linux. The app's own `mu` is the one it starts agents with. Once installed, every later run
+#               (so `mu update`) keeps it current.
 #   --with-omp  also install the pinned omp CLI (about 300 MB) as $MU_HOME/bin/omp, which the gateway plugin runs for
 #               providers that have no API key in mu. An omp already installed there is kept up to date without it.
 #   --with-pi   also install the pinned pi CLI (about 130 MB) as $MU_HOME/bin/pi, which the gateway-pi plugin runs
@@ -21,14 +22,20 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-if [ "$gui" = 1 ] && [ -z "$src" ]; then
-  echo "install.sh: --gui needs --from-source <dir> (releases do not carry the desktop app yet)" >&2
-  exit 2
-fi
 
 link=1
 [ -n "${MU_HOME:-}" ] && link=0
 home="${MU_HOME:-$HOME/.mu}"
+
+# The desktop app: asked for, or kept current once present.
+want_gui=$gui
+if [ "$want_gui" = 0 ]; then
+  if [ "$(uname -s)" = Darwin ]; then
+    [ ! -d /Applications/mu.app ] || want_gui=1
+  else
+    [ ! -e "$home/bin/mu-gui" ] || want_gui=1
+  fi
+fi
 
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64) plat=linux-x64 ;;
@@ -81,6 +88,7 @@ build_offloaded() {
   sha="$(git -C "$src" rev-parse --short=12 HEAD 2>/dev/null)" || return 1
   [ "$dirty" = 0 ] || sha="$sha-dirty"
   for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory mu-remote; do fetch+=(--fetch "target/release/$b"); done
+  [ "$want_gui" = 0 ] || fetch+=(--fetch target/release/mu-gui)
   echo "install: building on an offload node ($arch)"
   # The job's checkout is a snapshot commit, so build.rs gets the sha from MU_BUILD_SHA. Two jobs, as
   # scripts/maint/check.sh: x86_64 nodes peak near their 6 GiB limit at four.
@@ -92,6 +100,35 @@ build_offloaded() {
   return 1
 }
 
+# Refuses (exit 1) a file in $tmp that does not match the release's SHA256SUMS or whose attestation does not verify.
+verify_asset() {
+  local f="$1" want got n
+  # Refuse to unpack anything that does not match the published checksum.
+  want="$(awk -v f="$f" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS" 2>/dev/null | head -1)"
+  if command -v sha256sum >/dev/null; then got="$(sha256sum "$tmp/$f" | awk '{print $1}')"
+  else got="$(shasum -a 256 "$tmp/$f" | awk '{print $1}')"; fi
+  if [ -z "$want" ] || [ "$want" != "$got" ]; then
+    echo "install.sh: $f does not match SHA256SUMS (or the release has none); not installing" >&2
+    exit 1
+  fi
+  # The checksum comes from the same release as the tarball, so it catches a bad download and not a
+  # replaced release. A build attestation, signed by the release workflow, catches that too; it exists
+  # only where the repo supports them, so a tarball without one is checked by its checksum alone.
+  if has_gh; then
+    n="$(gh api "repos/$REPO/attestations/sha256:$got" -q '.attestations | length' 2>/dev/null || true)"
+    if [ "${n:-0}" -gt 0 ] 2>/dev/null; then
+      if ! gh attestation verify "$tmp/$f" -R "$REPO" >/dev/null 2>&1; then
+        echo "install.sh: the attestation for $f does not verify; not installing" >&2
+        exit 1
+      fi
+      echo "install: build attestation verified"
+    else
+      echo "install: no build attestation for this release; checked its checksum only" >&2
+    fi
+  fi
+}
+
+gui_asset=0
 if [ -n "$src" ]; then
   if build_offloaded; then
     reldir="$src/target/release"
@@ -113,28 +150,17 @@ else
     echo "install.sh: could not download $url (a private fork needs an authenticated gh)" >&2
     exit 1
   fi
-  # Refuse to unpack anything that does not match the published checksum.
-  want="$(awk -v f="mu-$plat.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS" 2>/dev/null | head -1)"
-  if command -v sha256sum >/dev/null; then got="$(sha256sum "$tmp/mu-$plat.tar.gz" | awk '{print $1}')"
-  else got="$(shasum -a 256 "$tmp/mu-$plat.tar.gz" | awk '{print $1}')"; fi
-  if [ -z "$want" ] || [ "$want" != "$got" ]; then
-    echo "install.sh: mu-$plat.tar.gz does not match SHA256SUMS (or the release has none); not installing" >&2
-    exit 1
-  fi
-  # The checksum comes from the same release as the tarball, so it catches a bad download and not a
-  # replaced release. A build attestation, signed by the release workflow, catches that too; it exists
-  # only where the repo supports them, so a tarball without one is checked by its checksum alone.
-  if has_gh; then
-    n="$(gh api "repos/$REPO/attestations/sha256:$got" -q '.attestations | length' 2>/dev/null || true)"
-    if [ "${n:-0}" -gt 0 ] 2>/dev/null; then
-      if ! gh attestation verify "$tmp/mu-$plat.tar.gz" -R "$REPO" >/dev/null 2>&1; then
-        echo "install.sh: the attestation for mu-$plat.tar.gz does not verify; not installing" >&2
-        exit 1
-      fi
-      echo "install: build attestation verified"
+  verify_asset "mu-$plat.tar.gz"
+  if [ "$want_gui" = 1 ]; then
+    if curl -fsSL -o "$tmp/mu-gui-$plat.tar.gz" "${url%/*}/mu-gui-$plat.tar.gz" 2>/dev/null; then gui_asset=1
+    elif has_gh && gh release download ${tag:+"$tag"} -R "$REPO" -p "mu-gui-$plat.tar.gz" -D "$tmp" --clobber >/dev/null 2>&1; then gui_asset=1
+    elif [ "$gui" = 1 ]; then
+      echo "install.sh: this release has no desktop app (mu-gui-$plat.tar.gz)" >&2
+      exit 1
     else
-      echo "install: no build attestation for this release; checked its checksum only" >&2
+      echo "install: this release has no desktop app; keeping the installed one"
     fi
+    [ "$gui_asset" = 0 ] || verify_asset "mu-gui-$plat.tar.gz"
   fi
   tar -C "$tmp" -xzf "$tmp/mu-$plat.tar.gz"
 fi
@@ -226,21 +252,26 @@ if [ "$link" = 1 ]; then
 fi
 
 # 5. Desktop app
-if [ "$gui" = 1 ]; then
-  (cd "$src" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$src/target}" scripts/package-gui.sh >/dev/null)
+if [ "$want_gui" = 1 ] && { [ -n "$src" ] || [ "$gui_asset" = 1 ]; }; then
+  guitar="$tmp/mu-gui-$plat.tar.gz"
+  if [ -n "$src" ]; then
+    (cd "$src" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$src/target}" scripts/package-gui.sh >/dev/null)
+    guitar="$src/dist/mu-gui-$plat.tar.gz"
+  fi
+  mkdir -p "$tmp/gui"
+  tar -C "$tmp/gui" -xzf "$guitar"
   case "$(uname -s)" in
     Darwin)
       rm -rf /Applications/mu.app.new
-      cp -R "$src/dist/mu.app" /Applications/mu.app.new
+      cp -R "$tmp/gui/mu.app" /Applications/mu.app.new
       rm -rf /Applications/mu.app
       mv /Applications/mu.app.new /Applications/mu.app
       echo "installed /Applications/mu.app" ;;
     *)
-      tar -C "$tmp" -xzf "$src/dist/mu-gui-linux-x64.tar.gz"
-      cp "$tmp/mu-gui/mu-gui" "$home/bin/.mu-gui.new"
+      cp "$tmp/gui/mu-gui/mu-gui" "$home/bin/.mu-gui.new"
       mv -f "$home/bin/.mu-gui.new" "$home/bin/mu-gui"
       mkdir -p "$HOME/.local/share/applications"
-      sed "s|^Exec=.*|Exec=$home/bin/mu-gui|" "$tmp/mu-gui/mu-gui.desktop" > "$HOME/.local/share/applications/mu-gui.desktop"
+      sed "s|^Exec=.*|Exec=$home/bin/mu-gui|" "$tmp/gui/mu-gui/mu-gui.desktop" > "$HOME/.local/share/applications/mu-gui.desktop"
       echo "installed $home/bin/mu-gui" ;;
   esac
 fi
