@@ -4,7 +4,7 @@
 
 use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
-use mu_front::host::sessions::{ACTION_WAIT, Actions, NEW_WAIT, SourceRow, remote_rows, run_action};
+use mu_front::host::sessions::{ACTION_WAIT, Actions, remote_rows, run_action, start_on_remote};
 use mu_session::session::control;
 use mu_session::session::inbox;
 use mu_session::session::list;
@@ -247,14 +247,7 @@ fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let dir = l.cwd();
         let l = l.clone();
         async move {
-            let Some(mut argv) = argv else {
-                return Err(format!("{} does not offer to start agents; the list may be out of date", a.remote));
-            };
-            argv.extend(a.args);
-            let line = run_action(&argv, None, Some(&dir), NEW_WAIT).await?;
-            let row = serde_json::from_str::<SourceRow>(&line)
-                .map_err(|_| format!("{} printed no agent row: {line}", argv[0]))?;
-            let (row, actions) = row.row(&a.remote);
+            let (row, actions) = start_on_remote(argv, a, &dir).await?;
             if let Some(host) = row.host.clone() {
                 let id = row.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 l.sessions.actions.borrow_mut().insert((host, id), actions);

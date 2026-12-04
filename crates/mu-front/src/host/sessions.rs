@@ -423,6 +423,24 @@ pub async fn run_action(
     }
 }
 
+/// Starts an agent on remote `a.remote` with the source's `new` command `argv` (run in `cwd`, with `a.args`
+/// appended). The first line it prints is a source row for the new agent: the row comes back with the
+/// commands for acting on it.
+pub async fn start_on_remote(
+    argv: Option<Vec<String>>,
+    a: NewAgentArgs,
+    cwd: &Path,
+) -> Result<(LiveRow, Actions), String> {
+    let Some(mut argv) = argv else {
+        return Err(format!("{} does not offer to start agents; the list may be out of date", a.remote));
+    };
+    argv.extend(a.args);
+    let line = run_action(&argv, None, Some(cwd), NEW_WAIT).await?;
+    let row =
+        serde_json::from_str::<SourceRow>(&line).map_err(|_| format!("{} printed no agent row: {line}", argv[0]))?;
+    Ok(row.row(&a.remote))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,13 +533,25 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         let argv: Vec<String> =
             ["/bin/sh", &s.display().to_string(), "new", "far", "--model", "p/m"].map(String::from).into();
-        let line = run_action(&argv, None, Some(&work), NEW_WAIT).await.unwrap();
-        let (row, actions) = serde_json::from_str::<SourceRow>(&line).unwrap().row("far");
+        let args = NewAgentArgs { remote: "far".into(), args: Vec::new() };
+        let (row, actions) = start_on_remote(Some(argv), args, &work).await.unwrap();
         assert_eq!((row.host.as_deref(), row.attach.as_deref()), (Some("far"), Some("'x' 'n1'")));
         assert_eq!(actions.names(), ["stop"]);
         assert_eq!(std::fs::read_to_string(d.join("args")).unwrap(), "new far --model p/m\n");
         let cwd = std::fs::canonicalize(&work).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("cwd")).unwrap().trim(), cwd.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn starting_on_a_remote_without_a_target_or_a_row_says_why() {
+        let dir = mu_testutil::tmp();
+        let args = NewAgentArgs { remote: "far".into(), args: Vec::new() };
+        let err = start_on_remote(None, args.clone(), dir.path()).await.unwrap_err();
+        assert_eq!(err, "far does not offer to start agents; the list may be out of date");
+        let s = script(dir.path(), "echo not a row");
+        let argv = vec!["/bin/sh".to_string(), s.display().to_string()];
+        let err = start_on_remote(Some(argv.clone()), args, dir.path()).await.unwrap_err();
+        assert_eq!(err, "/bin/sh printed no agent row: not a row");
     }
 
     #[tokio::test]
