@@ -465,7 +465,7 @@ fn folds(b: &Block, lim: &Limits) -> bool {
         Block::Result { blocks, .. } => blocks.iter().any(|b| tool_folds(b, lim)),
         Block::Tool(tl) => tool_folds(tl, lim),
         Block::Thinking { md, secs } => secs.is_some() && !md.src.trim().is_empty(),
-        Block::Job(JobBlock::BashResult { output, .. }) => !output.is_empty(),
+        Block::Job(JobBlock::BashResult { .. }) => true,
         Block::UserPrompt { .. }
         | Block::Prose { .. }
         | Block::Notice { .. }
@@ -485,7 +485,7 @@ fn folds(b: &Block, lim: &Limits) -> bool {
 
 fn tool_folds(b: &ToolBlock, lim: &Limits) -> bool {
     match b {
-        ToolBlock::Bash { output, .. } => !output.is_empty(),
+        ToolBlock::Bash { .. } => true,
         ToolBlock::Diff { diff, .. } => diff.lines().count() > lim.diff_cut,
         ToolBlock::Text { text, .. } => text.lines().count() > lim.text_cut,
         ToolBlock::Error { text } => text.lines().count() > 1,
@@ -899,7 +899,7 @@ fn tool_block(
         }
         ToolBlock::Bash { command, output, tone, facts: fs, timeout } => {
             let status = bash_status(cx, tone_icon(t, *tone), &with_timeout(fs, *timeout));
-            bash_card(cx, here, foldable.then_some(e), command, status, bash_body(e, output))
+            bash_card(cx, here, foldable.then_some(e), command, status, expanded, bash_body(e, output))
         }
         ToolBlock::BashBackground { .. }
         | ToolBlock::Plan { .. }
@@ -964,7 +964,7 @@ fn streaming(cx: &Cx<'_>, here: &Here, name: &str, args: &Value) -> AnyElement {
     let t = cx.t;
     if name == "bash" {
         let status = status_icon(t, Icon::Loader, t.accent);
-        return bash_card(cx, here, None, command_of(args), status, None);
+        return bash_card(cx, here, None, command_of(args), status, true, None);
     }
     let slot = lead(t, here, None, verb_icon(name), t.tertiary);
     let head = head_row(t, slot, capitalize(name), Some(summary(name, args, None)), &["…".to_string()]);
@@ -1013,7 +1013,7 @@ fn running(cx: &Cx<'_>, here: &Here, name: &str, args: &Value, tail: &[String], 
     let t = cx.t;
     if name == "bash" {
         let status = running_status(t, elapsed);
-        return bash_card(cx, here, None, command_of(args), status, (!tail.is_empty()).then_some(tail));
+        return bash_card(cx, here, None, command_of(args), status, true, (!tail.is_empty()).then_some(tail));
     }
     let slot = lead(t, here, None, Icon::Loader, t.accent);
     head_row(t, slot, capitalize(name), Some(summary(name, args, None)), &[]).into_any_element()
@@ -1195,7 +1195,7 @@ fn bash_job(
     facts: &[Fact],
 ) -> AnyElement {
     let status = bash_status(cx, tone_icon(cx.t, tone), facts);
-    bash_card(cx, here, (!output.is_empty()).then_some(e), command, status, bash_body(e, output))
+    bash_card(cx, here, Some(e), command, status, e.fold.expanded(), bash_body(e, output))
 }
 
 /// The output of a bash card: shown under its hairline when the entry is expanded.
@@ -1203,19 +1203,18 @@ fn bash_body<'a>(e: &Entry, output: &'a [String]) -> Option<&'a [String]> {
     (e.fold.expanded() && !output.is_empty()).then_some(output)
 }
 
-/// A bash card: a compact single-line header (icon, command summary, status), a recessed code well for multi-line
-/// commands, and output under a hairline when `body` is given. A head that folds its entry (`fold_of`) is clickable.
+/// A bash card with a compact header, an expanded command well, and optional output.
 fn bash_card(
     cx: &Cx<'_>,
     here: &Here,
     fold_of: Option<&Entry>,
     command: &str,
     status: Div,
+    show_command: bool,
     body: Option<&[String]>,
 ) -> AnyElement {
     let t = cx.t;
     let trimmed = command.trim_end();
-    let multiline = trimmed.contains('\n');
     let summary = trimmed.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     let slot = lead(t, here, fold_of.map(|e| e.fold), Icon::Terminal, t.tertiary);
     let head = div()
@@ -1232,14 +1231,22 @@ fn bash_card(
         None => head.into_any_element(),
     };
     let mut out = card(t).w_full().min_w_0().overflow_hidden().child(head);
-    if multiline {
-        let cmd_lines =
-            mono(t).flex().flex_col().text_color(t.text).children(trimmed.lines().map(|l| {
-                div().flex_none().truncate().child(if l.is_empty() { " ".to_string() } else { l.to_string() })
-            }));
-        out = out
-            .child(separator(t))
-            .child(div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(cmd_lines));
+    if show_command && !command.is_empty() {
+        let cmd_lines = mono(t).flex().flex_col().min_w_0().text_color(t.text).children(
+            command
+                .split('\n')
+                .map(|l| div().w_full().min_w_0().child(if l.is_empty() { " ".to_string() } else { l.to_string() })),
+        );
+        out = out.child(separator(t)).child(
+            div()
+                .w_full()
+                .min_w_0()
+                .bg(t.well)
+                .px(px(metrics::PAD))
+                .py(px(10.0))
+                .debug_selector(|| "bash-command".to_string())
+                .child(cmd_lines),
+        );
     }
     if let Some(lines) = body {
         out = out
@@ -1609,7 +1616,7 @@ mod tests {
     fn a_block_folds_only_when_its_expanded_form_shows_more() {
         let lim = Limits::default();
         assert!(folds(&Block::Tool(bash_lines(1)), &lim));
-        assert!(!folds(&Block::Tool(bash_lines(0)), &lim));
+        assert!(folds(&Block::Tool(bash_lines(0)), &lim));
         let lines = |n: usize| (0..n).map(|i| format!("{i}")).collect::<Vec<_>>().join("\n");
         let text = |n| Block::Tool(ToolBlock::Text { text: lines(n), heading: false });
         assert!(!folds(&text(lim.text_cut), &lim));

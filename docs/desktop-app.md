@@ -73,6 +73,8 @@ The composer is the same editor as the terminal's (the `editor` and `chat` keys 
 
 ### In a transcript
 
+- **Bash commands.** A running command is shown in full above its live output. Expand a finished bash card to see its complete command and output; long command lines wrap.
+
 - **Selecting and copying.** Dragging in the transcript selects whole blocks (tinted), and the platform's copy key (Cmd+C) copies their text. Whole blocks, not characters, so that what is copied does not depend on which part of a block is loaded. With nothing selected, Cmd+C is the composer's. There is no copy button.
 - **The context menu** (right click on a block): Copy (the selection), Copy Block, Quote in Reply (the block goes into the composer as a quote) and Open Block in Tile (a command's whole output, a file, a diff beside the session). With the transcript cursor on (the `reply` keys), `y` copies, Enter quotes and `o` opens a block in a tile.
 - **Images.** Cmd+V (Ctrl+V) with a picture on the clipboard attaches it, a file dropped on a tile attaches it, and `/image PATH` or `/upload` (the OS file chooser when bare) attach files. An attached picture is a thumbnail tile above the composer's text (the text holds no marker): a click opens it large, the × that shows on hover takes it off the message, and Backspace at the very start of the field takes the last one off. Sent, it is a thumbnail in the transcript; clicking a thumbnail opens it large (Esc closes). For an agent on another machine `/upload` and a dropped file are written to the session's `local://uploads/` through the host, and the `local://` name goes into the composer. Pictures are fetched when they are first drawn.

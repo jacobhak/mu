@@ -124,6 +124,34 @@ fn esc_while_attaching_lets_go_of_the_session(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn bash_command_well_wraps_and_can_be_opened_without_output(cx: &mut TestAppContext) {
+    use mu_base::tool::{BashMeta, ToolMeta, ToolOutput};
+    let (view, vcx) = setup(cx);
+    let command = format!("echo {}", "word ".repeat(100));
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolStart { id: "b".into(), name: "bash".into(), args: json!({"command": command}), builtin: true },
+    );
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let running = vcx.debug_bounds("bash-command").expect("running command is visible");
+    assert!(f32::from(running.size.height) > 40.0, "long command wraps: {running:?}");
+    let mut output = ToolOutput::ok("");
+    output.meta = Some(ToolMeta::Bash(BashMeta::default()));
+    event(vcx, &view, AgentEvent::ToolEnd { id: "b".into(), name: "bash".into(), output });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("bash-command").is_none(), "finished command starts folded");
+    view.update_in(vcx, |v, window, cx| {
+        let id = v.agent.entries()[0].id;
+        transcript::toggle(&mut v.agent, id);
+        v.settle(window, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let expanded = vcx.debug_bounds("bash-command").expect("command can be expanded without output");
+    assert_eq!(expanded.size.height, running.size.height);
+}
+
+#[gpui::test]
 fn events_become_transcript_entries(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     event(vcx, &view, AgentEvent::Notice("hello".into()));
