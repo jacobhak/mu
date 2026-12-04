@@ -258,6 +258,22 @@ Non-goal: running pi or omp TypeScript extensions.
 `mu-bench` (`crates/mu-bench`) runs scripted sessions against a fake model and reports private memory after
 each turn, split by region, and compares other harnesses; `check` is its pass/fail gate (`crates/mu-bench/README.md`).
 
+## Desktop app
+
+- A separate binary, `mu-gui` (GPUI with gpui-component): a `.app` on macOS, a binary and a `.desktop` file on Linux. `mu` stays free of the GUI stack. Builds are ad-hoc signed until a Developer ID exists.
+- Both UIs are first-class. Where the TUI has an interaction, the app does the same thing, drawn natively. Parity comes from shared code in `mu-front`, which depends only on `mu-base` and `mu-common`.
+- Shared model, laid out by each UI: width-free semantic blocks, prose parsed once into a tree, tool calls typed per tool, styles as theme roles, one reveal pacer, one keymap with the same defaults.
+- Every session is an ordinary `mu agent`, attached over the wire like a remote one. A renderer crash takes no agent down; the app and its agents are the same release.
+- A new tile creates no session until its first message, and starting one is asynchronous. A host process (`mu host --stdio`, one per host) answers host calls for tiles without a session; the TUI shares that code, not the process.
+- Agents no tile shows are followed by slim observers: status only, no transcript.
+- The app never holds a whole transcript. The limits are constants in `crates/mu-front/src/limits.rs`, not settings.
+- Nothing slow on the UI thread. Every connection runs on one I/O thread, and the frame loop runs only while something on screen moves.
+- An agent has several connections: one controls, the others observe. Any may answer a request and the first answer wins. Only when no connection attends does the agent run `notify_command`.
+- Quit stops only the agents the app started, asking first when one is busy.
+- Keyboard-first: everything is reachable without the mouse, and everything is in a menu.
+- Look: Apple's HIG is the visual reference and the TUI the reference for behaviour only. Surfaces are layered, so a box never shares its container's background. Confirmations are HIG alerts, forms are grouped forms, and empty states show nothing.
+- Visual decisions are the owner's; the app as it draws today is the decided look.
+
 ## Technology
 
 | Need | Choice | Reason |
