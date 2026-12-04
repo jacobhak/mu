@@ -16,14 +16,13 @@ pub(super) fn register(r: &mut Registry) {
 }
 
 fn read(a: &PageArgs) -> Result<Page, String> {
-    let loaded = mu_session::session::format::load(&a.session).map_err(|e| format!("cannot read the session: {e}"))?;
-    let (mut events, earlier) = mu_base::message::history_page(
-        &loaded.messages,
-        &loaded.entry_ids,
+    let (mut events, earlier) = mu_session::session::format::history_page(
+        &a.session,
         a.upto.as_deref(),
         a.budget.min(PAGE_MAX),
         mu_base::wire::events_size,
-    );
+    )
+    .map_err(|e| format!("cannot read the session: {e}"))?;
     // Images go as metadata: a client that shows one asks for its bytes (`image_bytes`).
     events.iter_mut().for_each(mu_base::wire::without_image_data);
     Ok(Page { events, earlier })
