@@ -45,7 +45,7 @@ use mu_front::composer::route::{Delivery, Route};
 use mu_front::dialogs::Dialogs;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
-use mu_front::host::models::{MODEL_ROWS, ModelRows, REFRESH_SOURCE, REFRESH_SOURCES};
+use mu_front::host::models::{MODEL_ROWS, ModelRows, PLAN_TIERS, REFRESH_SOURCE, REFRESH_SOURCES, Tier, plan_tiers};
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::sessions::SESSION_COST;
 use mu_front::host::{HostInfo, Pushed};
@@ -736,7 +736,7 @@ impl SessionView {
             ("login" | "logout" | "web" | "mcp" | "model", _)
                 if self.agent.running && self.host_name != mu_common::host::name() =>
             {
-                self.notice("busy — Esc to abort first")
+                self.notice(mu_front::commands::BUSY)
             }
             // A subcommand that needs a server, typed without one, picks it from the list.
             ("mcp", _)
@@ -787,7 +787,7 @@ impl SessionView {
             _ if mu_front::commands::find(name).is_some() => {
                 self.notice(&format!("/{name} is not available in the desktop app"))
             }
-            _ if self.agent.running => self.notice("busy — Esc to abort first"),
+            _ if self.agent.running => self.notice(mu_front::commands::BUSY),
             _ => self.expand_slash(name, arg, line, cx),
         }
     }
@@ -990,6 +990,16 @@ impl SessionView {
             }
             return self.composer.update(cx, |c, cx| c.sync(&self.agent, false, None, None, window, cx));
         }
+        // A chip is the command it stands for (`/switch`, `/thinking`, `/permissions`) and is refused when that
+        // command is, as the terminal does: the agent would otherwise queue the switch behind the turn unseen.
+        let name = match chip {
+            Chip::Model => "switch",
+            Chip::Thinking => "thinking",
+            Chip::Mode => "permissions",
+        };
+        if let Some(why) = mu_front::commands::busy_refusal(name, self.agent.running) {
+            return self.notice(why);
+        }
         let command = match chip {
             Chip::Model => Some(Command::SetModel(value.to_string())),
             Chip::Thinking => Thinking::parse(value).map(Command::SetThinking),
@@ -1016,7 +1026,7 @@ impl SessionView {
             }
             Route::Bash { cmd, include } => {
                 if self.agent.running {
-                    self.notice("busy — Esc to abort first");
+                    self.notice(mu_front::commands::BUSY);
                 } else if !cmd.is_empty() {
                     self.agent.running = true;
                     self.send(Command::Bash { cmd, include });

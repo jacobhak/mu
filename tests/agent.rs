@@ -1864,3 +1864,28 @@ fn a_follower_that_does_not_attend_does_not_keep_an_idle_agent_alive() {
     slim.until(caught_up);
     assert!(agent.wait_exit().success(), "the idle agent ends although a follower is connected");
 }
+
+#[test]
+fn a_model_switch_takes_effect_idle_and_after_a_running_turn() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut c = Client::connect(&agent.socket);
+    c.hello();
+    c.until(caught_up);
+    let status_model = |seen: &[Value]| {
+        seen.iter().rev().find_map(|v| v["event"]["Event"]["Status"]["model_id"].as_str().map(String::from))
+    };
+    c.command(AgentCommand::SetModel("anthropic/claude-opus-5-5".into()));
+    let seen = c.until(|v| v["event"]["Event"]["Status"]["model_id"] == "anthropic/claude-opus-5-5");
+    assert_eq!(status_model(&seen).as_deref(), Some("anthropic/claude-opus-5-5"), "{seen:?}");
+
+    c.command(AgentCommand::Prompt("go".into()));
+    c.until(|v| v["event"].get("Approve").is_some());
+    c.command(AgentCommand::SetModel(MODEL.into()));
+    c.send(&ClientLine::Command(allow()));
+    let seen = c.until(|v| event_is(v, "TurnEnd"));
+    assert!(!seen.is_empty());
+    let seen = c.until(|v| v["event"]["Event"]["Status"]["model_id"] == MODEL);
+    assert_eq!(status_model(&seen).as_deref(), Some(MODEL), "{seen:?}");
+}

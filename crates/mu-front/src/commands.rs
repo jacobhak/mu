@@ -99,6 +99,15 @@ pub const MCP_SUBCOMMANDS: [(&str, &str); 13] = [
     ("help", "Show the syntax"),
 ];
 
+/// What a front end says when a command that needs an idle session is given during a turn.
+pub const BUSY: &str = "busy — Esc to abort first";
+
+/// The refusal for running `/name` while a turn is in progress: a built-in that may not run then, or any command
+/// that is not a built-in (a skill, a user command). `None` when it may run.
+pub fn busy_refusal(name: &str, running: bool) -> Option<&'static str> {
+    (running && !find(name).is_some_and(|c| c.busy_ok)).then_some(BUSY)
+}
+
 pub fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name)
 }

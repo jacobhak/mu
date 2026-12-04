@@ -300,12 +300,7 @@ impl App {
                     self.host.hand_out(file);
                 }
                 self.set_aside_approval();
-                let context = self
-                    .agent
-                    .status
-                    .context_tokens
-                    .filter(|_| self.agent.status.context_window > 0)
-                    .map(|t| (t, self.agent.status.context_window as u64));
+                let context = self.agent.review_context();
                 self.with_plan_tiers(move |app, tiers| {
                     let review = crate::panels::doc_review::DocReview::new(request, context, tiers);
                     app.open_overlay(Overlay::Review { review: Box::new(review), reply: Some(reply) });

@@ -257,6 +257,66 @@ fn a_long_plan_in_the_dock_scrolls(cx: &mut TestAppContext) {
     assert_eq!(focus(vcx), mu_front::review::Focus::Actions, "Down at the end of the document moves to the actions");
 }
 
+/// A model picked from its chip during a turn is refused, as `/switch` is in the terminal; thinking is not.
+#[gpui::test]
+fn the_model_chip_is_refused_during_a_turn_as_the_slash_command_is(cx: &mut TestAppContext) {
+    use crate::views::composer::Chip;
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.agent.running = true;
+        v.chose(Chip::Model, "anthropic/other", window, cx);
+        v.chose(Chip::Thinking, "low", window, cx);
+    });
+    let said = view.read_with(vcx, |v, _| notices(v));
+    assert!(said.iter().any(|n| n == mu_front::commands::BUSY), "the model switch is refused: {said:?}");
+    assert_eq!(
+        said.iter().filter(|n| n.contains("not connected")).count(),
+        1,
+        "only thinking got as far as sending (this tile has no agent): {said:?}"
+    );
+}
+
+/// "Approve and execute" continues on the role the model control names: the review is docked with the host's
+/// plan tiers, and Left picks the role before the current one.
+#[gpui::test]
+fn approving_a_plan_continues_on_the_role_the_tier_control_names(cx: &mut TestAppContext) {
+    use mu_base::events::{ActionInput, ActionSpec, ReviewRequest};
+    use mu_front::host::models::Tier;
+    use mu_front::keys::KeyCode;
+    let (view, vcx) = setup(cx);
+    let request = ReviewRequest {
+        header: "Plan review".into(),
+        title: "T".into(),
+        uri: None,
+        file: None,
+        content: "a plan".into(),
+        note: None,
+        actions: vec![ActionSpec {
+            id: "execute".into(),
+            label: "Approve and execute".into(),
+            disabled: false,
+            input: ActionInput::None,
+            keeps_context: false,
+            approves: true,
+        }],
+        default: 0,
+        models: true,
+        cancel_turn: false,
+        cancel_notice: String::new(),
+    };
+    let tiers = vec![
+        Tier { role: "smol".into(), detail: "fast".into(), model: Some("@smol".into()) },
+        Tier { role: "default".into(), detail: "the session's".into(), model: None },
+    ];
+    let (reply, mut answer) = oneshot::channel();
+    view.update(vcx, |v, cx| v.open_review(request, reply, None, tiers, cx));
+    assert!(view.read_with(vcx, |v, _| matches!(&v.dialogs.shown, Some(Dock::Review(r)) if r.review.slider())));
+    key(vcx, &view, Key::plain(KeyCode::Left));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    let choice = answer.try_recv().expect("the decision reached the reply handle");
+    assert_eq!((choice.id.as_str(), choice.model.as_deref()), ("execute", Some("@smol")));
+}
+
 /// Refining a plan: the action that wants a note opens the field, the typed text goes with Enter, and the
 /// decision reaches the agent's reply handle whatever the document's scroll state or the focus was.
 #[gpui::test]

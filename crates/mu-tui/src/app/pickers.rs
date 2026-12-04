@@ -422,12 +422,12 @@ impl App {
     /// Roles from `cycle_order` that can be switched to when implementing an approved plan; the
     /// plan review opens with them (none when the host cannot say).
     pub(super) fn with_plan_tiers(&mut self, then: impl FnOnce(&mut App, Vec<Tier>) + 'static) {
-        self.host_call(models_host::PLAN_TIERS, &(), move |app, r: Result<Vec<Tier>, String>| match r {
-            Ok(tiers) => then(app, tiers),
-            Err(e) => {
-                app.error(&format!("cannot list the plan tiers: {e}"));
-                then(app, Vec::new());
+        self.host_call(models_host::PLAN_TIERS, &(), move |app, r: Result<Vec<Tier>, String>| {
+            let (tiers, why) = mu_front::host::models::plan_tiers(r);
+            if let Some(why) = why {
+                app.error(&why);
             }
+            then(app, tiers);
         });
     }
 

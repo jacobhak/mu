@@ -24,6 +24,20 @@ impl SessionView {
         }
     }
 
+    /// Docks a plan or report review with the roles it may continue with.
+    pub(super) fn open_review(
+        &mut self,
+        request: mu_base::events::ReviewRequest,
+        reply: tokio::sync::oneshot::Sender<mu_base::events::ActionChoice>,
+        context: Option<(u64, u64)>,
+        tiers: Vec<Tier>,
+        cx: &mut Context<Self>,
+    ) {
+        let review = Review::new(request, context, tiers);
+        self.dialogs.open(Dock::Review(Box::new(ReviewDock::new(review, reply, false))));
+        cx.notify();
+    }
+
     fn connected(&mut self, info: HostInfo, window: &mut Window, cx: &mut Context<Self>) {
         self.agent.set_home(Some(info.home.display().to_string()));
         self.composer.update(cx, |c, _| c.set_cwd(&info.cwd));
@@ -227,14 +241,22 @@ impl SessionView {
             Effect::Approve { request, reply } => self.dialogs.start_approve(request, reply),
             Effect::Review { request, reply } => {
                 self.dialogs.set_aside_approval();
-                let context = self
-                    .agent
-                    .status
-                    .context_tokens
-                    .filter(|_| self.agent.status.context_window > 0)
-                    .map(|t| (t, self.agent.status.context_window as u64));
-                let review = Review::new(request, context, Vec::new());
-                self.dialogs.open(Dock::Review(Box::new(ReviewDock::new(review, reply, false))));
+                let context = self.agent.review_context();
+                // The roles an approval can continue with come from the host, as in the terminal.
+                let Some(host) = self.host.clone() else {
+                    return self.open_review(request, reply, context, Vec::new(), cx);
+                };
+                cx.spawn_in(window, async move |this, cx| {
+                    let answer = crate::views::plan::call::<_, Vec<Tier>>(&host, PLAN_TIERS, &()).await;
+                    let _ = this.update(cx, |this, cx| {
+                        let (tiers, why) = plan_tiers(answer);
+                        if let Some(why) = why {
+                            this.error(&why);
+                        }
+                        this.open_review(request, reply, context, tiers, cx);
+                    });
+                })
+                .detach();
             }
             Effect::WebSetup { reply } => cx.emit(SessionEvent::WebSetup(Rc::new(RefCell::new(Some(reply))))),
             Effect::PlanList(list) => {

@@ -36,6 +36,15 @@ pub struct Tier {
     pub model: Option<String>,
 }
 
+/// The roles a plan review opens with, from the host's answer to `PLAN_TIERS`: a host that cannot say leaves the
+/// review without a model choice (an approval then stays on the current model), and the message says why.
+pub fn plan_tiers(answer: Result<Vec<Tier>, String>) -> (Vec<Tier>, Option<String>) {
+    match answer {
+        Ok(tiers) => (tiers, None),
+        Err(e) => (Vec::new(), Some(format!("cannot list the plan tiers: {e}"))),
+    }
+}
+
 /// Where a listed model comes from, with what the picker says beside it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ModelKind {
@@ -205,6 +214,12 @@ mod tests {
             SetTable { sets: vec![SetRow { name: "main".into(), default: None, active: true }], import_offer: true };
         let back = round(&set);
         assert_eq!((back.sets, back.import_offer), (set.sets, true));
+
+        let tier = |role: &str| Tier { role: role.into(), detail: String::new(), model: None };
+        let (tiers, why) = plan_tiers(Ok(vec![tier("smol"), tier("default")]));
+        assert_eq!((tiers.len(), why), (2, None));
+        let (tiers, why) = plan_tiers(Err("gone".into()));
+        assert_eq!((tiers.len(), why.as_deref()), (0, Some("cannot list the plan tiers: gone")));
 
         let sw = Switched { mode_model: Some("@plan".into()), default: Some("a/b".into()) };
         assert_eq!(round(&sw), sw);

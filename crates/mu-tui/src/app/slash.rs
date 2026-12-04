@@ -117,14 +117,11 @@ impl App {
 
     fn slash(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(char::is_whitespace).map_or((cmd, ""), |(n, a)| (n, a.trim()));
-        if let Some(b) = commands::find(name) {
-            if self.agent.running && !b.meta.busy_ok {
-                return self.notice("busy — Esc to abort first");
-            }
-            return (b.handler.run)(self, arg);
+        if let Some(why) = mu_front::commands::busy_refusal(name, self.agent.running) {
+            return self.notice(why);
         }
-        if self.agent.running {
-            return self.notice("busy — Esc to abort first");
+        if let Some(b) = commands::find(name) {
+            return (b.handler.run)(self, arg);
         }
         let (shown, name, arg) = (cmd.to_string(), name.to_string(), arg.to_string());
         self.host_call(

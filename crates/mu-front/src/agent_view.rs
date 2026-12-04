@@ -242,6 +242,14 @@ impl AgentView {
         self
     }
 
+    /// How full the context is, as `(used, window)`, for a review to say what keeping it would cost.
+    pub fn review_context(&self) -> Option<(u64, u64)> {
+        self.status
+            .context_tokens
+            .filter(|_| self.status.context_window > 0)
+            .map(|t| (t, self.status.context_window as u64))
+    }
+
     /// The home directory once the host has said it (a view is shown before its host answers).
     pub fn set_home(&mut self, home: Option<String>) {
         self.home = home;

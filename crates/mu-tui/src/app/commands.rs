@@ -6,7 +6,7 @@ use super::*;
 use mu_base::config::Configs;
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
-use mu_front::commands::{COMMANDS, Command as Meta, MCP_SUBCOMMANDS};
+use mu_front::commands::{COMMANDS, MCP_SUBCOMMANDS};
 use mu_provider::auth::chatgpt::PROVIDER_ID;
 use mu_provider::provider::providers;
 use mu_tools::context::Context;
@@ -38,9 +38,8 @@ impl Handler {
     }
 }
 
-/// A built-in command: its metadata and its handler.
+/// A built-in command's handler.
 pub(super) struct Builtin {
-    pub meta: &'static Meta,
     pub handler: &'static Handler,
 }
 
@@ -170,8 +169,8 @@ pub(super) static HANDLERS: [Handler; 41] = [
 ];
 
 pub(super) fn find(name: &str) -> Option<Builtin> {
-    let meta = mu_front::commands::find(name)?;
-    Some(Builtin { meta, handler: HANDLERS.iter().find(|h| h.name == name)? })
+    mu_front::commands::find(name)?;
+    Some(Builtin { handler: HANDLERS.iter().find(|h| h.name == name)? })
 }
 
 pub(crate) use mu_front::commands::is_builtin;
