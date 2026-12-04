@@ -301,6 +301,8 @@ pub struct Roster {
     pub remote: Vec<LiveRow>,
     /// The commands of the remote rows, by (host, id): what the list's actions run.
     pub actions: HashMap<(String, String), Actions>,
+    /// The command that starts an agent on each remote, by remote name: what a draft on that host runs.
+    pub targets: HashMap<String, Vec<String>>,
     /// Why the last poll failed, if it did; the list keeps the rows it had.
     pub note: Option<String>,
     /// The newest session files of every project, newest first: the ended sessions the list shows, and when its

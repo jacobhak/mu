@@ -114,6 +114,7 @@ impl Shell {
         }
         self.roster.remote = remote.rows;
         self.roster.actions = remote.actions;
+        self.roster.targets = remote.targets;
         let tiled = self.tiled_agents(cx);
         let listed: Vec<(String, bool)> = self
             .roster
