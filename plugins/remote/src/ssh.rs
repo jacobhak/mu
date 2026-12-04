@@ -102,13 +102,22 @@ pub fn write(path: &str) -> String {
     format!("umask 077; mkdir -p -- \"$(dirname -- {q})\" && [ ! -e {q} ] && cat > {q}")
 }
 
+/// `path` quoted for the remote shell, with a leading `~` left for it to expand.
+fn quote_path(path: &str) -> String {
+    match path.strip_prefix('~') {
+        Some("") => "~".to_string(),
+        Some(rest) if rest.starts_with('/') => format!("~/{}", quote(rest.trim_start_matches('/'))),
+        _ => quote(path),
+    }
+}
+
 fn start_agent(a: &StartAgent) -> Result<String> {
     if a.bundle.is_some() {
         bail!("the ssh adapter cannot take a repository bundle");
     }
     let mut cmd = String::new();
     if let Some(dir) = &a.dir {
-        cmd.push_str(&format!("cd {} && ", quote(dir)));
+        cmd.push_str(&format!("cd {} && ", quote_path(dir)));
     }
     cmd.push_str("mu agent --detach");
     if let Some(m) = &a.model {
@@ -186,8 +195,19 @@ mod tests {
         );
         let c = StartAgent { continue_latest: true, ..Default::default() };
         assert_eq!(start(&Start::Agent(c)).unwrap(), "mu agent --detach -c");
+        let d = StartAgent { dir: Some("/w/x y".into()), ..Default::default() };
+        assert_eq!(start(&Start::Agent(d)).unwrap(), "cd '/w/x y' && mu agent --detach");
         let w = Start::Worker { launch: "l".into(), bundle: "/b".into(), dir: "/d".into() };
         assert!(start(&w).unwrap_err().to_string().contains("cannot run workers"));
+    }
+
+    #[test]
+    fn a_home_relative_folder_is_expanded_by_the_remote_shell() {
+        assert_eq!(quote_path("~"), "~");
+        assert_eq!(quote_path("~/my repo"), "~/'my repo'");
+        assert_eq!(quote_path("~/"), "~/''");
+        assert_eq!(quote_path("~bob/x"), "'~bob/x'");
+        assert_eq!(quote_path("/w/~"), "'/w/~'");
     }
 
     #[test]
