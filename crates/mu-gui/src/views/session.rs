@@ -1,10 +1,12 @@
 //! A session tile's own pieces: the header (title, host, and the `⋯` menu). The
 //! tile's body is assembled in `session.rs`, where the entities are.
 
-use super::{Icon, ViewCtx, icon, popover, row, separator, text};
-use crate::theme::{metrics, ty};
+use super::composer::PickItem;
+use super::line::Line;
+use super::{Icon, ViewCtx, icon, popover, row, row_fg, separator, text};
+use crate::theme::{Theme, metrics, ty};
 use gpui::prelude::*;
-use gpui::{App, Div, Window, deferred, div, px};
+use gpui::{App, Div, Entity, FocusHandle, Stateful, Window, deferred, div, px};
 use std::rc::Rc;
 
 /// What the `⋯` menu holds (the owner's decision): Rename…, Fork, Detach and Close Tile,
@@ -64,7 +66,17 @@ pub type Pick = Rc<dyn Fn(Press, &mut Window, &mut App)>;
 /// A header drawn with no `pick` (a scene) has no `⋯`.
 pub fn header(c: &ViewCtx, title: &str, host: &str, menu: &Menu, pick: Option<&Pick>) -> Div {
     let t = c.t;
-    let mut row_ = text(t, ty::BODY)
+    let row_ = header_row(t)
+        .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(title.to_string()))
+        .child(div().flex_none().text_color(t.secondary).child(host.to_string()));
+    match pick {
+        Some(pick) => with_menu(c, row_, menu, pick),
+        None => row_,
+    }
+}
+
+fn header_row(t: &Theme) -> Div {
+    text(t, ty::BODY)
         .relative()
         .flex()
         .flex_none()
@@ -72,9 +84,11 @@ pub fn header(c: &ViewCtx, title: &str, host: &str, menu: &Menu, pick: Option<&P
         .gap(px(metrics::GRID))
         .h(px(metrics::ROW_H + 4.0))
         .px(px(metrics::PAD))
-        .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(title.to_string()))
-        .child(div().flex_none().text_color(t.secondary).child(host.to_string()));
-    let Some(pick) = pick else { return row_ };
+}
+
+/// `row_` with the `⋯` button at its end, and the menu under it while it is open.
+fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
+    let t = c.t;
     let toggle = pick.clone();
     row_ = row_.child(
         div()

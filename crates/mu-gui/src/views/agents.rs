@@ -653,7 +653,7 @@ fn under(c: &ViewCtx, st: &State, r: &Row, line: Option<&Entity<Line>>) -> Optio
 
 /// A key and what it does: a named key as the menus draw it, a letter as it is typed (`s` stays lower case, `S`
 /// upper), then its name in small print.
-fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
+pub(super) fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
     let key = match keys.chars().count() {
         1 => small(t).flex_none().child(keys.to_string()),
         _ => shortcut(t, keys),

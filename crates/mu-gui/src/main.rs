@@ -22,6 +22,7 @@ mod layouts;
 mod menus;
 mod notify;
 mod palette;
+mod places;
 mod quit;
 #[cfg(feature = "shots")]
 mod scenes;
