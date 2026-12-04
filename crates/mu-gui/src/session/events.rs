@@ -164,6 +164,7 @@ impl SessionView {
             self.fit_pty_to_window(window);
         }
         let streams = !matches!(e, AgentEvent::Status(_));
+        let call_delta = matches!(e, AgentEvent::ToolCallDelta { .. });
         let caught_up = matches!(e, AgentEvent::Replay(false));
         if matches!(e, AgentEvent::UserPrompt { .. }) {
             self.first_echoed();
@@ -174,6 +175,9 @@ impl SessionView {
         // The turn's start is cleared by its end, so a finished turn's run time is read before the event.
         let started = self.agent.turn_started;
         let fx = self.agent.on_event(e);
+        if call_delta {
+            self.agent.refresh_call_args();
+        }
         self.emit_notices(&fx, started, cx);
         match notice.as_deref() {
             Some(text) => {

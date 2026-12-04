@@ -152,6 +152,22 @@ fn bash_command_well_wraps_and_can_be_opened_without_output(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn streamed_bash_arguments_update_the_card_before_tool_start(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::ToolCallStart { id: "b".into(), name: "bash".into(), builtin: true });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let first = view.read_with(vcx, |v, _| v.unit_keys.clone());
+    event(vcx, &view, AgentEvent::ToolCallDelta { id: "b".into(), json: "{\"command\":\"echo first\\nsecond".into() });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(vcx, |v, _| {
+        assert_ne!(v.unit_keys, first, "changed arguments remeasure the list unit");
+        let (_, call) = v.agent.open_calls()[0];
+        assert_eq!(call.args["command"], "echo first\nsecond");
+    });
+    assert!(vcx.debug_bounds("bash-command").is_some(), "streamed command is drawn before the tool starts");
+}
+
+#[gpui::test]
 fn events_become_transcript_entries(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     event(vcx, &view, AgentEvent::Notice("hello".into()));
