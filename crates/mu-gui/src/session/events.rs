@@ -51,20 +51,7 @@ impl SessionView {
     /// The `/` menu's entries, from the host: again when the directory changes (its paths complete from it).
     pub fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.host.clone() else { return };
-        let models = host.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let rows = models.call(MODEL_ROWS, serde_json::Value::Null).await;
-            let _ = this.update(cx, |this, cx| {
-                // The model chip lists what `/switch` does; a read that fails leaves it with nothing to open.
-                if let Ok(rows) = rows.and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string())) {
-                    this.composer.update(cx, |c, cx| {
-                        c.set_models(&rows);
-                        cx.notify();
-                    });
-                }
-            });
-        })
-        .detach();
+        self.load_models(false, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(COMPLETIONS, serde_json::Value::Null).await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -82,6 +69,37 @@ impl SessionView {
                     }
                     Err(e) => this.error(&format!("cannot read the completion list: {e}")),
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the model chip's list from the host. A read that fails leaves the chip with nothing to open, so
+    /// `open` (the chip was asked for) says why, and opens the picker once the list is there.
+    pub fn load_models(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let rows = host
+                .call(MODEL_ROWS, serde_json::Value::Null)
+                .await
+                .and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string()));
+            let _ = this.update_in(cx, |this, window, cx| match rows {
+                Ok(rows) => {
+                    let listed = this.composer.update(cx, |c, cx| {
+                        c.set_models(&rows);
+                        let listed = !c.choices.models.is_empty();
+                        if open && listed {
+                            c.toggle_chip(Chip::Model, window, cx);
+                        }
+                        cx.notify();
+                        listed
+                    });
+                    if open && !listed {
+                        this.notice("no models available; use /login to configure a provider");
+                    }
+                }
+                Err(e) if open => this.error(&format!("cannot list models: {e}")),
+                Err(_) => {}
             });
         })
         .detach();

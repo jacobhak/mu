@@ -782,6 +782,59 @@ fn a_chip_opens_its_picker_and_a_choice_changes_the_drafts_settings(cx: &mut Tes
     assert!(vcx.debug_bounds("chip-choice-0").is_none(), "the picker closes once a row is chosen");
 }
 
+/// A model list that failed to load is read again when the chip is opened, and the picker opens once the list is
+/// there; a read that fails again says why.
+#[gpui::test]
+fn the_model_chip_reads_a_list_that_failed_to_load_when_it_is_opened(cx: &mut TestAppContext) {
+    use crate::bridge::{HostProxy, SessionIn};
+    use crate::views::composer::Chip;
+    use mu_front::host::models::{MODEL_ROWS, ModelKind, ModelRow, ModelRows};
+    let (view, vcx) = setup(cx);
+    let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), Some(HostProxy::new(tx)), window, cx);
+    });
+    // Answers every pending call: `models` to the model list, an error to the rest. Returns how many lists were asked.
+    let answer = |vcx: &mut VisualTestContext, calls: &mut UnboundedReceiver<SessionIn>, models: Reply| {
+        vcx.run_until_parked();
+        let mut asked = 0;
+        while let Ok(SessionIn::HostCall { name, reply, .. }) = calls.try_recv() {
+            if name == MODEL_ROWS {
+                asked += 1;
+                let _ = reply.send(models.clone());
+            } else {
+                let _ = reply.send(Err("not answered".into()));
+            }
+        }
+        vcx.run_until_parked();
+        asked
+    };
+    let lost = || Err::<serde_json::Value, String>("the connection to the agent was lost".into());
+    assert_eq!(answer(vcx, &mut calls, lost()), 1, "read at start");
+    let open = |vcx: &mut VisualTestContext| {
+        view.update_in(vcx, |v, window, cx| v.composer.update(cx, |c, cx| c.toggle_chip(Chip::Model, window, cx)));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+
+    open(vcx);
+    assert_eq!(answer(vcx, &mut calls, lost()), 1, "read again on open");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("chip-choice-0").is_none(), "nothing to pick from yet");
+    view.read_with(vcx, |v, _| {
+        assert!(notices(v).iter().any(|n| n.contains("cannot list models")), "the failed read is reported");
+    });
+
+    open(vcx);
+    let rows = ModelRows {
+        roles: Vec::new(),
+        rows: vec![ModelRow { id: "anthropic/claude-opus-5-5".into(), kind: ModelKind::Listed }],
+        error: None,
+    };
+    assert_eq!(answer(vcx, &mut calls, Ok(serde_json::to_value(&rows).unwrap())), 1);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("chip-choice-0").is_some(), "the picker opens with the list");
+}
+
 /// The agent's todo list is drawn over the tile, not in the transcript, and its header folds it.
 #[gpui::test]
 fn the_todo_list_is_an_overlay_that_folds(cx: &mut TestAppContext) {

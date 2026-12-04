@@ -102,6 +102,8 @@ pub enum ComposerEvent {
     Error(String),
     /// A value picked from a chip's picker: the model, thinking level or permission mode to change to.
     Chose(Chip, String),
+    /// The model chip was opened with no list: the session reads it again and opens the picker.
+    ModelsWanted,
 }
 
 /// The command a submitted route sends. `None` for the routes the app runs itself (commands, the wizard, no model).
@@ -439,6 +441,9 @@ impl ComposerView {
             Chip::Mode => self.choices.modes.is_empty(),
         };
         if none {
+            if which == Chip::Model {
+                cx.emit(ComposerEvent::ModelsWanted);
+            }
             return;
         }
         let open = self.chip != Some(which);

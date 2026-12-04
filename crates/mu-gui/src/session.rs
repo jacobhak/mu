@@ -946,6 +946,7 @@ impl SessionView {
                 cx.notify();
             }
             ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
+            ComposerEvent::ModelsWanted => self.load_models(true, window, cx),
         }
         self.settle(window, cx);
     }
