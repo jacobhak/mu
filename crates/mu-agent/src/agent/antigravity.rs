@@ -29,6 +29,16 @@ pub(super) const ANTIGRAVITY_CHECKPOINT_TYPE: &str = "antigravity_runtime_v1";
 const MCP_SERVER_NAME: &str = "mu";
 const MCP_TOOL_PREFIX: &str = "mcp_mu_";
 const HANDOFF_MAX_CHARS: usize = 24_000;
+/// One user or assistant message in a handoff is cut to this, so one long message cannot take the whole budget.
+const HANDOFF_MSG_CHARS: usize = 4_000;
+
+/// `s` cut to `max` characters, with a mark when it was cut.
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…[cut]", &s[..end]),
+        None => s.to_string(),
+    }
+}
 
 /// Persisted via `SessionFile::custom("antigravity_runtime_v1", ...)` at settled turn boundaries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,30 +286,44 @@ impl Agent {
             return None;
         }
         let mut out = String::from("<prior-conversation>\n");
-        for m in self.messages.iter().take(count) {
+        if let Some(c) = &self.compaction.state {
+            out.push_str("Summary of the earliest part:\n");
+            out.push_str(c.summary.trim());
+            out.push('\n');
+        }
+        // Newest first, so what fits is the end of the conversation, which is what the next prompt continues.
+        let prior = &self.messages.to_vec()[..count];
+        let mut kept: Vec<String> = Vec::new();
+        let mut used = out.len();
+        let mut omitted = false;
+        for m in prior.iter().rev() {
             let line = match m {
-                Message::User { content, .. } => format!("User: {}\n", text_of(content)),
+                Message::User { content, .. } => format!("User: {}\n", clip(&text_of(content), HANDOFF_MSG_CHARS)),
                 Message::Assistant { content, .. } => {
                     let t = text_of(content);
                     if t.is_empty() {
                         continue;
                     }
-                    format!("Assistant: {t}\n")
+                    format!("Assistant: {}\n", clip(&t, HANDOFF_MSG_CHARS))
                 }
                 Message::ToolResult { tool_name, content, is_error, .. } => {
                     let status = if *is_error { "error" } else { "ok" };
-                    let t: String = text_of(content).chars().take(400).collect();
-                    format!("Tool({tool_name}, {status}): {t}\n")
+                    format!("Tool({tool_name}, {status}): {}\n", clip(&text_of(content), 400))
                 }
             };
-            if out.len() + line.len() > HANDOFF_MAX_CHARS {
-                out.push_str("...(earlier messages truncated)...\n");
+            if used + line.len() > HANDOFF_MAX_CHARS {
+                omitted = true;
                 break;
             }
-            out.push_str(&line);
+            used += line.len();
+            kept.push(line);
         }
+        if omitted {
+            out.push_str("...(earlier messages omitted)...\n");
+        }
+        out.extend(kept.iter().rev().map(String::as_str));
         out.push_str("</prior-conversation>");
-        Some(out)
+        Some(secrets::redact(&out, &self.cwd).text)
     }
 
     /// Ensure a live `AntigravityRuntime` is running and synchronized with model/thinking/tools.
@@ -854,6 +878,35 @@ mod tests {
         assert_eq!(extract_mu_mcp_tool_name(&mk(None, "run_command: cat mu/bash")), None);
         assert_eq!(extract_mu_mcp_tool_name(&mk(None, "other/bash")), None);
         assert_eq!(extract_mu_mcp_tool_name(&mk(None, "write_file")), None);
+    }
+
+    #[test]
+    fn a_handoff_keeps_the_newest_messages_and_a_huge_old_one_does_not_empty_it() {
+        let (mut a, _rx) = agent_with(vec![], Configs::default());
+        let huge = "plan ".repeat(20_000);
+        a.messages.push(Message::user(&huge), None, false);
+        for n in 0..60 {
+            a.messages.push(Message::user(&format!("question {n}")), None, false);
+            let text = format!("answer {n} {}", "x".repeat(900));
+            a.messages.push(crate::testing::assistant(vec![Block::text(text)], StopReason::Stop), None, false);
+        }
+        a.messages.push(Message::user("continue"), None, false);
+
+        let handoff = a.build_antigravity_handoff().expect("a handoff");
+        assert!(handoff.len() <= HANDOFF_MAX_CHARS + 200, "bounded: {}", handoff.len());
+        assert!(handoff.contains("answer 59"), "the newest reply is there");
+        assert!(handoff.contains("earlier messages omitted"), "the cut is marked");
+        assert!(!handoff.contains("plan plan"), "the huge first message is out, not the whole handoff");
+        assert!(!handoff.contains("answer 0 "), "the oldest replies were dropped, not the newest");
+        let (old, new) = (handoff.find("question 40"), handoff.find("question 59"));
+        assert!(old.is_some() && new.is_some() && old < new, "kept messages stay in order");
+    }
+
+    #[test]
+    fn a_long_message_in_a_handoff_is_cut_and_a_short_one_is_not() {
+        assert_eq!(clip("abc", 3), "abc");
+        assert_eq!(clip("abcd", 3), "abc…[cut]");
+        assert_eq!(clip("ééé", 2), "éé…[cut]");
     }
 
     #[test]
