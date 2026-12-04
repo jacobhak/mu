@@ -141,6 +141,17 @@ pub fn resume_agent(mu: &Path, cwd: &Path, session: &Path) -> Result<String, Str
     detach_agent(mu, cwd, vec!["--resume".into(), session.display().to_string()])
 }
 
+/// The id of the listed agent that holds the session file `session`: a second agent cannot open it, so a caller
+/// attaches to this one. `None` when none does, or when the agents cannot be listed (the start then says why).
+pub fn session_holder(mu: &Path, session: &Path) -> Option<String> {
+    holder_in(&list_agents(mu).ok()?, session)
+}
+
+fn holder_in(rows: &[AgentRow], session: &Path) -> Option<String> {
+    let id = mu_base::live::id_of(session);
+    rows.iter().find(|r| r.id == id).map(|r| r.id.clone())
+}
+
 fn detach_agent(mu: &Path, cwd: &Path, extra: Vec<String>) -> Result<String, String> {
     let owner = format!("gui:{}", std::process::id());
     let mut args: Vec<String> = ["agent", "--detach", "--owner", &owner].map(String::from).to_vec();
@@ -420,6 +431,18 @@ mod tests {
         assert!(args.trim().ends_with("--resume /s/one.jsonl"), "{args}");
         let seen = std::fs::read_to_string(dir.path().join("cwd")).unwrap();
         assert_eq!(Path::new(seen.trim()).canonicalize().unwrap(), work.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn the_agent_that_holds_a_session_file_is_the_listed_one_with_its_id() {
+        let dir = mu_testutil::tmp();
+        let rows = "{\"id\":\"abc-1\",\"cwd\":\"/w\",\"started\":5,\"clients\":[],\"running\":true,\"waiting\":false,\"locked\":false}";
+        let mu = fake_mu(dir.path(), &format!("[ \"$2\" = list ] && printf '%s\\n' '{rows}'"));
+        let file = |id: &str| PathBuf::from(format!("/s/2026-12-04T00-00-00-000Z_{id}.jsonl"));
+        assert_eq!(session_holder(&mu, &file("abc-1")), Some("abc-1".to_string()));
+        assert_eq!(session_holder(&mu, &file("other")), None);
+        let broken = fake_mu(dir.path(), "echo not-json");
+        assert_eq!(session_holder(&broken, &file("abc-1")), None, "an unlistable roster leaves the start to say why");
     }
 
     #[test]

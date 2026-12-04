@@ -405,7 +405,12 @@ impl Shell {
         let mu = launch::mu_binary();
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
-                start_recorded(mu, |mu| launch::resume_agent(mu, &cwd, &path))
+                // An agent that already holds the file (one an earlier app run left, or one the roster had not
+                // listed yet) is attached to, not recorded: it is not this start's to stop on quit.
+                match launch::session_holder(&mu, &path) {
+                    Some(id) => Ok((id, mu)),
+                    None => start_recorded(mu, |mu| launch::resume_agent(mu, &cwd, &path)),
+                }
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| match started {
