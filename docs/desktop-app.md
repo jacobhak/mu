@@ -4,20 +4,20 @@
 
 ## Install
 
-There is no release download of the app yet: build it from a source checkout.
+Releases carry the app (`mu-gui-<platform>.tar.gz`, checked against `SHA256SUMS` like `mu`'s).
 
 ```sh
-scripts/install.sh --from-source <dir> --gui
+scripts/install.sh --gui
 ```
 
-installs `mu` as usual, then packages and installs the app:
+installs `mu` as usual from the latest release, then the app; `--from-source <dir> --gui` builds both from a checkout instead. Once the app is installed, every later run of `install.sh` (so `mu update`) keeps it current. The app goes to:
 
 - **macOS:** `/Applications/mu.app`. The bundle holds `mu-gui` and its own `mu` (`Contents/MacOS/`), bundle id `dev.mu.app`.
 - **Linux (x86_64):** `$MU_HOME/bin/mu-gui` (beside the installed `mu`) and `~/.local/share/applications/mu-gui.desktop`.
 
 `scripts/package-gui.sh` alone packages an existing `target/release` build of `mu-gui` and `mu` (`cargo build --release -p mu-gui -p mu` first): `dist/mu.app` and `dist/mu-gui-darwin-arm64.tar.gz` on macOS, `dist/mu-gui-linux-x64.tar.gz` on Linux. An icon is used when `assets/mu.icns` (macOS) or `assets/mu.png` (Linux) exists; the repository has none yet.
 
-The bundle is signed ad hoc (`codesign -s -`): it carries no Developer ID and is not notarised. Gatekeeper may ask you to approve it on first launch. Building on Linux needs the system libraries GPUI links against (see `.github/runner/Dockerfile`).
+The bundle is signed ad hoc (`codesign -s -`): it carries no Developer ID and is not notarised. Gatekeeper may ask you to approve it on first launch. Building on Linux needs the system libraries GPUI links against (see `.github/runner/Dockerfile`). Running the app on Linux needs `libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers libwayland-client0 libfontconfig1 libxcb1`.
 
 The app starts agents with the `mu` next to `mu-gui`, and with `mu` on `PATH` when there is none.
 
@@ -141,7 +141,7 @@ The app reaches a remote agent as any attach client does: through a row from a `
 
 ## Not built yet
 
-- Release downloads of the app; a signed or notarised bundle; an icon.
+- A signed or notarised bundle; an icon.
 - Ghost text (the prediction after the cursor) is not in the app: its text engine draws nothing after the cursor, and the owner chose to leave it to the terminal.
 - Slash commands the app does not run (`/switch`, `/jobs` as a command, and the other built-ins outside the lists above) are not offered and say "not available in the desktop app" when typed. Skills and user commands are expanded by the host and run.
 - Selection inside a block (characters or words): the transcript selects whole blocks.
