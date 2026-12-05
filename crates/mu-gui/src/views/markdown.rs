@@ -1,7 +1,7 @@
 //! A markdown document as elements: the model's replies, thinking, a prompt, a document. Reads `Markdown.doc`'s
 //! events (`mu_front::text::doc`) and lays them out natively, so text reflows with the tile's width.
 use super::{Icon, card, icon, memo, meta, mono, prose, roles, separator, small, text};
-use crate::theme::{SANS, Theme, metrics, mono as mono_family, ty};
+use crate::theme::{Theme, metrics, mono as mono_family, sans, ty};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Div, ElementId, FontWeight, Hsla, InteractiveText, StrikethroughStyle, StyledText, TextRun,
@@ -548,7 +548,7 @@ impl<'a> Cur<'a> {
 fn run(t: &Theme, look: Look, sty: Sty, len: usize) -> TextRun {
     let linked = sty.link || sty.url != 0;
     let color = if linked { t.accent } else { look.color };
-    let mut f = font(if sty.code { mono_family() } else { SANS });
+    let mut f = font(if sty.code { mono_family() } else { sans() });
     f.weight = if sty.bold { look.bold } else { look.weight };
     if sty.italic || look.italic {
         f = f.italic();

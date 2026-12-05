@@ -6,31 +6,44 @@ use std::collections::HashMap;
 
 pub type Rgb = (u8, u8, u8);
 
-/// The system UI font and a system monospace, so nothing is bundled.
+/// The sans and monospace families, most wanted first; nothing is bundled. On macOS the system UI font is a name
+/// no list shows, so it is the only entry. `SF Mono` is a family only where Apple's developer font is installed (the
+/// system's own copy is a hidden `.SF NS Mono` no name reaches), and Core Text answers a name it lacks with
+/// Helvetica rather than an error, so a family is chosen from what the machine lists. On Linux the generic names
+/// (`sans-serif`, `monospace`) are not families to GPUI's text system, which draws no text for a name it lacks, so
+/// the families are common installed ones. The last of each is the one used when none is listed.
 #[cfg(target_os = "macos")]
-pub const SANS: &str = ".SystemUIFont";
+const SANS_FAMILIES: &[&str] = &[".SystemUIFont"];
 #[cfg(not(target_os = "macos"))]
-pub const SANS: &str = "sans-serif";
-
-/// The monospace families, most wanted first. `SF Mono` is a family only where Apple's developer font is installed
-/// (the system's own copy is a hidden `.SF NS Mono` no name reaches), and Core Text answers a name it lacks with
-/// Helvetica rather than an error, so the family is chosen from what the machine lists. The last is always there.
+const SANS_FAMILIES: &[&str] =
+    &["Inter", "Noto Sans", "Cantarell", "Ubuntu", "Open Sans", "Liberation Sans", "DejaVu Sans", "sans-serif"];
 #[cfg(target_os = "macos")]
 const MONO_FAMILIES: &[&str] = &["SF Mono", "Menlo"];
 #[cfg(not(target_os = "macos"))]
-const MONO_FAMILIES: &[&str] = &["monospace"];
+const MONO_FAMILIES: &[&str] =
+    &["JetBrains Mono", "Noto Sans Mono", "Ubuntu Mono", "Liberation Mono", "DejaVu Sans Mono", "monospace"];
 
+static SANS_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 static MONO_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-/// The monospace family `resolve_mono` chose; before it runs (the tests), the one every machine has.
+/// The sans family `resolve_fonts` chose; before it runs (the tests), the last one.
+pub fn sans() -> &'static str {
+    SANS_FAMILY.get().copied().unwrap_or(SANS_FAMILIES[SANS_FAMILIES.len() - 1])
+}
+
+/// The monospace family `resolve_fonts` chose; before it runs (the tests), the last one.
 pub fn mono() -> &'static str {
     MONO_FAMILY.get().copied().unwrap_or(MONO_FAMILIES[MONO_FAMILIES.len() - 1])
 }
 
-/// Chooses the monospace family from the fonts installed, once, before any text is laid out.
-pub fn resolve_mono(installed: &[String]) {
-    let family = MONO_FAMILIES.iter().copied().find(|f| installed.iter().any(|n| n == f));
-    let _ = MONO_FAMILY.set(family.unwrap_or(MONO_FAMILIES[MONO_FAMILIES.len() - 1]));
+fn choose(families: &'static [&'static str], installed: &[String]) -> &'static str {
+    families.iter().copied().find(|f| installed.iter().any(|n| n == f)).unwrap_or(families[families.len() - 1])
+}
+
+/// Chooses the sans and monospace families from the fonts installed, once, before any text is laid out.
+pub fn resolve_fonts(installed: &[String]) {
+    let _ = SANS_FAMILY.set(choose(SANS_FAMILIES, installed));
+    let _ = MONO_FAMILY.set(choose(MONO_FAMILIES, installed));
 }
 
 /// A text style: size and line height in points, and its weight.
@@ -406,6 +419,14 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_font_family_is_the_first_wanted_one_that_is_listed_else_the_last() {
+        const FAMILIES: &[&str] = &["A", "B", "C"];
+        assert_eq!(choose(FAMILIES, &["C".into(), "B".into()]), "B");
+        assert_eq!(choose(FAMILIES, &["Z".into()]), "C");
+        assert_eq!(choose(FAMILIES, &[]), "C");
+    }
 
     #[test]
     fn noir_is_default_dark_neutral_with_semantic_colors() {

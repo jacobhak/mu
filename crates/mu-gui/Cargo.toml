@@ -44,6 +44,11 @@ shots = ["dep:anyhow", "dep:image", "gpui/test-support", "gpui_platform/test-sup
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["runtime_shaders", "font-kit"] }
 
+# Linux needs a windowing backend and, with it, the text system: gpui_platform's defaults have neither, and
+# without them the build opens no window and draws no text (the shots included).
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland", "x11"] }
+
 [dev-dependencies]
 mu-testutil.workspace = true
 # The session tile's tests run in GPUI's test context, which needs its test support (the `shots` feature has it too).

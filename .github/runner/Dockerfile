@@ -14,11 +14,12 @@ FROM ghcr.io/actions/actions-runner:latest
 USER root
 # No -sys crate for mu itself links OpenSSL or needs cmake, so cc, ld and
 # pkg-config are the whole native toolchain. The desktop app's GPUI stack (crates/mu-gui, checked by
-# scripts/gui-checks.sh) links these: fontconfig, Wayland, xkbcommon, Vulkan and the XCB libraries.
+# scripts/gui-checks.sh) links these: fontconfig, Wayland, xkbcommon, Vulkan and the XCB libraries; its scene
+# renders need a Vulkan driver (mesa's lavapipe is the software one) and a font, or no text is drawn.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config gh shellcheck jq nodejs \
        libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libx11-xcb-dev \
-       libxcb1-dev libxcb-xkb-dev \
+       libxcb1-dev libxcb-xkb-dev mesa-vulkan-drivers fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 # cargo-deny has no apt package: the release binary, checked against its published digest.

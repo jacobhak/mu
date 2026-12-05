@@ -53,7 +53,7 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
     std::fs::create_dir_all(out)?;
     watchdog();
     let text = gpui_platform::current_platform(true).text_system();
-    crate::theme::resolve_mono(&text.all_font_names());
+    crate::theme::resolve_fonts(&text.all_font_names());
     let mut cx = HeadlessAppContext::with_platform(
         text,
         Arc::new(crate::assets::Assets),

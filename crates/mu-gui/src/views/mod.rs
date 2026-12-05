@@ -4,11 +4,11 @@
 //!
 //! The helpers here are the only way views set type, icons, boxes, rows, buttons and key hints, so every view looks
 //! the same. Sizes come from `theme::ty` and `theme::metrics`, colours from `Theme`'s roles; views add no others.
-use crate::theme::{SANS, TextStyle, Theme, metrics, mono as mono_family, ty};
+use crate::theme::{TextStyle, Theme, metrics, mono as mono_family, sans, ty};
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Div, Global, Hsla, RenderOnce, ScrollHandle, Stateful,
-    StyledText, Svg, Transformation, Window, canvas, div, fill, percentage, px, size, svg,
+    AnyElement, App, Bounds, Div, Global, Hsla, RenderOnce, ScrollHandle, Stateful, StyledText, Svg,
+    TimedTransformation, Transformation, Window, canvas, div, fill, px, size, svg,
 };
 use mu_front::editor::Editor;
 use std::rc::Rc;
@@ -73,7 +73,7 @@ pub enum AgentState {
 
 /// Text in the system UI font, in a HIG text style, in `label`.
 pub fn text(t: &Theme, s: TextStyle) -> Div {
-    div().font_family(SANS).text_size(px(s.size)).line_height(px(s.line)).font_weight(s.weight).text_color(t.label)
+    div().font_family(sans()).text_size(px(s.size)).line_height(px(s.line)).font_weight(s.weight).text_color(t.label)
 }
 
 /// Interface text: Body in `label`.
@@ -333,7 +333,12 @@ pub struct StillGlyphs;
 
 impl Global for StillGlyphs {}
 
-/// An icon. The loader turns, once a second, while the window draws.
+/// Frames a second the loader is presented at. Uncapped it follows the display (up to 120 Hz); measured in the
+/// real window, 30 halves the CPU of a tile waiting on the model, and a lower rate saves little more.
+const SPIN_FPS: f32 = 30.0;
+
+/// An icon. The loader turns once a second, moved by the window's compositor on the scene it already has: a spin
+/// that re-rendered the view every frame (`with_animation`) redrew the whole window at the display's rate.
 #[derive(IntoElement)]
 pub struct Glyph {
     svg: Svg,
@@ -351,9 +356,10 @@ impl RenderOnce for Glyph {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         if self.spin && !cx.has_global::<StillGlyphs>() {
             self.svg
-                .with_animation("spin", Animation::new(Duration::from_secs(1)).repeat(), |svg, delta| {
-                    svg.with_transformation(Transformation::rotate(percentage(delta)))
-                })
+                .with_timed_transformation(
+                    TimedTransformation::rotation(Duration::from_secs(1), Transformation::default())
+                        .with_max_fps(SPIN_FPS),
+                )
                 .into_any_element()
         } else {
             self.svg.into_any_element()
