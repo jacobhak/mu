@@ -318,7 +318,7 @@ impl Agent {
 
     /// The prompt cache as of the last reply, with what changed since the last request. `None` when
     /// no reply has reported a cache hit.
-    fn cache_status(&self) -> Option<CacheStatus> {
+    pub(super) fn cache_status(&self) -> Option<CacheStatus> {
         let (usage, at_ms) = self.messages.iter().rev().find_map(|m| match m {
             Message::Assistant { usage, timestamp, .. } if usage.cache_read + usage.cache_write > 0 => {
                 Some((usage, *timestamp))

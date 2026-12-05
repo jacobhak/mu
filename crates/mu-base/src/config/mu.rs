@@ -33,6 +33,7 @@ pub struct MuConfig {
     pub claude: MuClaude,
     pub antigravity: MuAntigravity,
     pub gui: MuGui,
+    pub autocompact: MuAutocompact,
 }
 
 /// `[gui]`: the desktop app's agent list in the left bar, and what the agent number keys (`agent_N`) reach.
@@ -156,6 +157,43 @@ mod gui_tests {
 fn lenient<'de, D: serde::Deserializer<'de>, T: Word>(d: D) -> Result<T, D::Error> {
     let s = Option::<String>::deserialize(d)?;
     Ok(s.and_then(|s| T::WORDS.iter().find(|(w, _)| *w == s).map(|(_, v)| *v)).unwrap_or_default())
+}
+
+/// `[autocompact]`: compact an idle session shortly before its provider prompt cache expires, so the
+/// next request re-sends a summary instead of the whole context at the uncached price. Off unless
+/// `before_cache_expiry` is set (`"90s"`, `"1m"`: how long before the cache's expiry to compact; it
+/// must be shorter than the cache TTL). Only a context of more than `min_tokens` is compacted.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MuAutocompact {
+    pub before_cache_expiry: Option<String>,
+    pub min_tokens: u64,
+}
+
+impl Default for MuAutocompact {
+    fn default() -> Self {
+        Self { before_cache_expiry: None, min_tokens: 200_000 }
+    }
+}
+
+impl MuAutocompact {
+    /// How long before the cache expires to compact; `None` when off or not a valid duration.
+    pub fn lead(&self) -> Option<std::time::Duration> {
+        let lead = super::parse_duration(self.before_cache_expiry.as_deref()?)?;
+        (lead < std::time::Duration::from_millis(crate::events::CACHE_TTL_MS as u64)).then_some(lead)
+    }
+}
+
+pub(super) fn check_autocompact(a: &MuAutocompact, warn: &mut Vec<String>) {
+    if let Some(v) = &a.before_cache_expiry
+        && a.lead().is_none()
+    {
+        warn.push(format!(
+            "config.toml: [autocompact] before_cache_expiry {v:?} is not a duration such as 90s or 1m shorter than \
+             the {} minute cache lifetime; automatic compaction before cache expiry is off",
+            crate::events::CACHE_TTL_MS / 60_000
+        ));
+    }
 }
 
 /// `[claude]`: local Claude Code CLI runtime (`claude-code/<alias-or-id>` models).

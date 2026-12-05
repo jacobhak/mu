@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn gateway_stall_timeout_after_empty_deltas_is_retried() {
-        // omp's gateway no longer counts empty content deltas as upstream progress; a stall now ends
+        // omp's gateway does not count empty content deltas as upstream progress, so a stall ends
         // as an in-stream api_error that must be retried, not a hang or a fatal turn error.
         let ev = [
             json!({"type":"message_start","message":{"id":"m1"}}),
