@@ -17,9 +17,22 @@ pub struct Run {
     pub name: &'static str,
 }
 
-/// The keymap contexts the app binds. The others (`wizard`, `terminal`, ...) are the terminal's.
-pub const CONTEXTS: [&str; 11] =
-    ["app", "chat", "editor", "jobs", "jobs_input", "jobs_confirm", "reply", "review", "select", "window", "palette"];
+/// The keymap contexts the app reads. The others are the terminal's: `wizard`, `terminal`, and `app` and
+/// `jobs_confirm` (Ctrl-C and the kill-all answer, which the app has the alert for).
+pub const CONTEXTS: [&str; 9] =
+    ["chat", "editor", "jobs", "jobs_input", "reply", "review", "select", "window", "palette"];
+
+/// The contexts some element sets with `key_context`: GPUI routes their keys as a `Run`. The rest of `CONTEXTS` is
+/// read straight off the keystroke (`editor` by the composer's engine, `review` by the dock).
+pub const ROUTED: [&str; 7] = ["chat", "jobs", "jobs_input", "reply", "select", "window", "palette"];
+
+/// Whether the app acts on `b`: its context is read, and it is not a chat bind that only plain letters reach (they
+/// are typed into the composer, never bound: the TUI's `k` and `x` on a marked job). A bind with no key left is the
+/// user's own choice and stays.
+pub fn live(km: &Keymap, b: &Bind) -> bool {
+    let seqs = km.seqs(b);
+    CONTEXTS.contains(&b.ctx) && (b.ctx != "chat" || seqs.is_empty() || seqs.iter().any(|s| !types_text(b.ctx, s)))
+}
 
 /// The `window` actions the app carries out: the shell's `window_action`, and the app's own (`app.rs`: quit,
 /// settings, closing the last tile). A test runs each through the shell.
@@ -136,6 +149,7 @@ pub fn key_of(ks: &Keystroke) -> Option<Key> {
         "right" => KeyCode::Right,
         "space" => KeyCode::Char(' '),
         f if f.len() > 1 && f.starts_with('f') && f[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            // gate: allow(swallowed-error) a function key out of range is no key: the chord does not parse (None)
             KeyCode::F(f[1..].parse().ok().filter(|n| (1..=24).contains(n))?)
         }
         other => {
@@ -164,6 +178,231 @@ pub fn key_of(ks: &Keystroke) -> Option<Key> {
         }
     };
     Some(Key::new(code, mods))
+}
+
+/// The primitive keys of text fields and lists, which no keymap action names: every view reads them through here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prim {
+    Submit,
+    Cancel,
+    Backspace,
+    Delete,
+    Tab,
+    Space,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+impl Prim {
+    fn code(self) -> KeyCode {
+        match self {
+            Prim::Submit => KeyCode::Enter,
+            Prim::Cancel => KeyCode::Esc,
+            Prim::Backspace => KeyCode::Backspace,
+            Prim::Delete => KeyCode::Delete,
+            Prim::Tab => KeyCode::Tab,
+            Prim::Space => KeyCode::Char(' '),
+            Prim::Up => KeyCode::Up,
+            Prim::Down => KeyCode::Down,
+            Prim::Left => KeyCode::Left,
+            Prim::Right => KeyCode::Right,
+            Prim::Home => KeyCode::Home,
+            Prim::End => KeyCode::End,
+            Prim::PageUp => KeyCode::PageUp,
+            Prim::PageDown => KeyCode::PageDown,
+        }
+    }
+
+    /// The key itself, as a press of it is fed to a handler.
+    pub fn key(self) -> Key {
+        Key::plain(self.code())
+    }
+}
+
+/// Whether `key` is `p` with no modifier held.
+pub fn is(key: &Key, p: Prim) -> bool {
+    is_with(key, p, Mods::NONE)
+}
+
+/// Whether `key` is `p` with exactly the modifiers `mods` held.
+pub fn is_with(key: &Key, p: Prim, mods: Mods) -> bool {
+    key.code == p.code() && key.mods == mods
+}
+
+/// Whether `key` is `p`, whatever modifiers are held.
+pub fn is_any(key: &Key, p: Prim) -> bool {
+    key.code == p.code()
+}
+
+/// Whether a keystroke is `p` with no modifier held.
+pub fn stroke_is(ks: &Keystroke, p: Prim) -> bool {
+    key_of(ks).is_some_and(|k| is(&k, p))
+}
+
+/// The character `key` types: a printable one with no command modifier held.
+pub fn typed(key: &Key) -> Option<char> {
+    match key.code {
+        KeyCode::Char(c) if !c.is_control() && !key.mods.intersects(Mods::CTRL | Mods::ALT | Mods::SUPER) => Some(c),
+        _ => None,
+    }
+}
+
+/// The key of a typed character.
+pub fn char_key(c: char) -> Key {
+    Key::plain(KeyCode::Char(c))
+}
+
+/// Whether `key` is a character key (with any modifiers).
+pub fn is_char(key: &Key) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+}
+
+/// The digit of a plain `0`-`9`.
+pub fn digit(key: &Key) -> Option<u32> {
+    match key.code {
+        KeyCode::Char(c) if key.mods == Mods::NONE => c.to_digit(10),
+        _ => None,
+    }
+}
+
+/// The digit of a `0`-`9` with any modifiers: the key of a numbered window action.
+pub fn digit_any(key: &Key) -> Option<u32> {
+    match key.code {
+        KeyCode::Char(c) => c.to_digit(10),
+        _ => None,
+    }
+}
+
+/// The key a picker takes for its row `i` (the numbers 1-9).
+pub fn pick(i: usize) -> Option<Key> {
+    let c = char::from_digit(i as u32 + 1, 10).filter(|_| i < 9)?;
+    Some(Key::plain(KeyCode::Char(c)))
+}
+
+/// The key a yes-or-no picker takes for its answer.
+pub fn answer(yes: bool) -> Key {
+    Key::plain(KeyCode::Char(if yes { 'y' } else { 'n' }))
+}
+
+/// What a hint shows for a key (`RET`, `Esc`, `y`), in the names `ux::copy::keys` draws for the platform.
+pub fn hint(key: &Key) -> String {
+    mac_chord(&Chord::of_key(key))
+}
+
+/// What a hint shows for the picker key of row `i`.
+pub fn pick_hint(i: usize) -> String {
+    // gate: allow(swallowed-error) a row with no picker key shows no hint
+    pick(i).map(|k| hint(&k)).unwrap_or_default()
+}
+
+/// A text edit the fields share beyond typing and Backspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Text {
+    Paste,
+    KillLine,
+    KillWord,
+}
+
+pub fn text_edit(key: &Key) -> Option<Text> {
+    let held = key.mods;
+    let ctrl_only = held == Mods::CTRL;
+    match key.code {
+        KeyCode::Char('v' | 'V') if held.intersects(Mods::SUPER | Mods::CTRL) => Some(Text::Paste),
+        KeyCode::Insert if held == Mods::SHIFT => Some(Text::Paste),
+        KeyCode::Backspace if held.intersects(Mods::SUPER | Mods::CTRL) => Some(Text::KillLine),
+        KeyCode::Char('u') if ctrl_only => Some(Text::KillLine),
+        KeyCode::Backspace if held.contains(Mods::ALT) => Some(Text::KillWord),
+        KeyCode::Char('w') if ctrl_only => Some(Text::KillWord),
+        _ => None,
+    }
+}
+
+/// A motion every list and scrolling view shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    HalfUp,
+    HalfDown,
+    Top,
+    Bottom,
+}
+
+/// The motion a key stands for: the arrows, Ctrl+P and Ctrl+N, the page keys and the ends. With `letters` (a view
+/// with no text field) the vi keys as well: `h j k l`, `g` and `G`, Ctrl+U and Ctrl+D.
+pub fn motion(key: &Key, letters: bool) -> Option<Move> {
+    let ctrl = key.mods == Mods::CTRL;
+    let plain = key.mods == Mods::NONE;
+    let shifted = key.mods == Mods::NONE || key.mods == Mods::SHIFT;
+    Some(match key.code {
+        KeyCode::Up if plain => Move::Up,
+        KeyCode::Char('p') if ctrl => Move::Up,
+        KeyCode::Char('k') if letters && plain => Move::Up,
+        KeyCode::Down if plain => Move::Down,
+        KeyCode::Char('n') if ctrl => Move::Down,
+        KeyCode::Char('j') if letters && plain => Move::Down,
+        KeyCode::Left if plain => Move::Left,
+        KeyCode::Char('h') if letters && plain => Move::Left,
+        KeyCode::Right if plain => Move::Right,
+        KeyCode::Char('l') if letters && plain => Move::Right,
+        KeyCode::PageUp if plain => Move::PageUp,
+        KeyCode::PageDown if plain => Move::PageDown,
+        KeyCode::Char('u') if letters && ctrl => Move::HalfUp,
+        KeyCode::Char('d') if letters && ctrl => Move::HalfDown,
+        KeyCode::Home if plain => Move::Top,
+        KeyCode::Char('g') if letters && plain => Move::Top,
+        KeyCode::End if plain => Move::Bottom,
+        KeyCode::Char('G') if letters && shifted => Move::Bottom,
+        _ => return None,
+    })
+}
+
+/// A chord in the Emacs-style names `ux::copy::keys` draws for the platform (`s-p` is Cmd+P).
+pub fn mac_chord(c: &Chord) -> String {
+    let Key { code, mods } = c.key();
+    let shift = mods.contains(Mods::SHIFT) || code == KeyCode::BackTab;
+    let mut out = String::new();
+    for (on, prefix) in [
+        (mods.contains(Mods::CTRL), "C-"),
+        (mods.contains(Mods::ALT), "M-"),
+        (shift, "S-"),
+        (mods.contains(Mods::SUPER), "s-"),
+    ] {
+        if on {
+            out.push_str(prefix);
+        }
+    }
+    let name = match code {
+        KeyCode::Char(' ') => "Space".to_string(),
+        KeyCode::Char(ch) => ch.to_string(),
+        KeyCode::Enter => "RET".into(),
+        KeyCode::Esc => "Esc".into(),
+        KeyCode::Tab | KeyCode::BackTab => "Tab".into(),
+        KeyCode::Backspace => "Backspace".into(),
+        KeyCode::Delete => "Delete".into(),
+        KeyCode::Insert => "Insert".into(),
+        KeyCode::Home => "Home".into(),
+        KeyCode::End => "End".into(),
+        KeyCode::PageUp => "PageUp".into(),
+        KeyCode::PageDown => "PageDown".into(),
+        KeyCode::Up => "Up".into(),
+        KeyCode::Down => "Down".into(),
+        KeyCode::Left => "Left".into(),
+        KeyCode::Right => "Right".into(),
+        KeyCode::F(n) => format!("F{n}"),
+    };
+    out.push_str(&name);
+    out
 }
 
 /// One chord in GPUI's binding syntax (`ctrl-shift-h`, `cmd-p`, `escape`).
@@ -231,7 +470,7 @@ pub struct Planned {
 /// `[keys]` overrides).
 pub fn plan(km: &Keymap) -> Vec<Planned> {
     keymap::all()
-        .filter(|b: &&Bind| CONTEXTS.contains(&b.ctx))
+        .filter(|b: &&Bind| ROUTED.contains(&b.ctx))
         .flat_map(|b| {
             km.seqs(b).into_iter().filter(move |s| !types_text(b.ctx, s)).map(move |s| Planned {
                 ctx: b.ctx,
@@ -251,27 +490,50 @@ fn types_text(ctx: &str, s: &Seq) -> bool {
         && !(mods.contains(Mods::CTRL) || mods.contains(Mods::ALT) || mods.contains(Mods::SUPER))
 }
 
+/// The keymap's warnings with each `context.action` id named as the Keys pane names it (`toggle thinking`).
+pub fn plain_warnings(warnings: Vec<String>) -> Vec<String> {
+    let mut ids: Vec<(String, String)> =
+        keymap::all().map(|b| (format!("{}.{}", b.ctx, b.name), b.name.replace('_', " "))).collect();
+    ids.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
+    warnings.into_iter().map(|w| ids.iter().fold(w, |w, (id, label)| w.replace(id.as_str(), label))).collect()
+}
+
 /// Binds the keymap's keys in GPUI. Returns the warnings of the config's `[keys]` (an unknown action,
 /// a chord that does not parse, a clash), to show at start-up.
 ///
 /// Called again when Settings changes a key: GPUI has no way to unbind one, so a keystroke the earlier call bound
 /// that the new plan no longer has is bound to `NoAction` first (the new bindings come after it and win).
 pub fn install(cx: &mut App, cfg: &MuKeys) -> Vec<String> {
-    let (km, mut warnings) = Keymap::build(cfg);
+    let (km, warnings) = Keymap::build(cfg);
+    let mut warnings = plain_warnings(warnings);
     let mut bindings = Vec::new();
     let planned = plan(&km);
+    // gate: allow(swallowed-error) no earlier install: nothing to unbind
     let before = cx.try_global::<Installed>().map(|i| i.0.clone()).unwrap_or_default();
     for old in &before {
         if !planned.iter().any(|p| p.ctx == old.0 && p.keystrokes == old.1) {
-            let predicate = KeyBindingContextPredicate::parse(old.0).ok().map(Rc::new);
-            if let Ok(b) = KeyBinding::load(&old.1, Box::new(gpui::NoAction {}), predicate, false, None, cx) {
-                bindings.push(b);
+            let predicate = match KeyBindingContextPredicate::parse(old.0) {
+                Ok(p) => Some(Rc::new(p)),
+                Err(e) => {
+                    warnings.push(format!("{}: `{}` could not be unbound: {e}", old.0, old.1));
+                    continue;
+                }
+            };
+            match KeyBinding::load(&old.1, Box::new(gpui::NoAction {}), predicate, false, None, cx) {
+                Ok(b) => bindings.push(b),
+                Err(e) => warnings.push(format!("{}: `{}` could not be unbound: {e}", old.0, old.1)),
             }
         }
     }
     cx.set_global(Installed(planned.iter().map(|p| (p.ctx, p.keystrokes.clone())).collect()));
     for p in planned {
-        let predicate = KeyBindingContextPredicate::parse(p.ctx).ok().map(Rc::new);
+        let predicate = match KeyBindingContextPredicate::parse(p.ctx) {
+            Ok(p) => Some(Rc::new(p)),
+            Err(e) => {
+                warnings.push(format!("{}.{}: the context is not valid: {e}", p.ctx, p.name));
+                continue;
+            }
+        };
         let action = Box::new(Run { ctx: p.ctx, name: p.name });
         match KeyBinding::load(&p.keystrokes, action, predicate, false, None, cx) {
             Ok(b) => bindings.push(b),
@@ -326,6 +588,58 @@ mod tests {
         let held = |m: Mods| holds_modifiers_of(&Keymap::defaults(), &mu_front::keymap::WINDOW_AGENT_1, m);
         assert!(held(Mods::SUPER) && held(Mods::CTRL | Mods::SHIFT), "both platforms' modifiers show the numbers");
         assert!(!held(Mods::NONE) && !held(Mods::CTRL));
+    }
+
+    #[test]
+    fn the_shared_vocabulary_reads_the_keys_views_take() {
+        let k = |s: &str| key_of(&parsed(s)).expect("a key");
+        assert!(is(&k("enter"), Prim::Submit) && !is(&k("shift-enter"), Prim::Submit));
+        assert!(is_any(&k("shift-enter"), Prim::Submit) && is_with(&k("ctrl-tab"), Prim::Tab, Mods::CTRL));
+        assert_eq!((typed(&k("a")), typed(&k("shift-a")), typed(&k("ctrl-a"))), (Some('a'), Some('A'), None));
+        assert_eq!((digit(&k("7")), digit(&k("cmd-7")), digit_any(&k("cmd-7"))), (Some(7), None, Some(7)));
+        assert_eq!(text_edit(&k("cmd-v")), Some(Text::Paste));
+        assert_eq!(text_edit(&k("shift-insert")), Some(Text::Paste));
+        assert_eq!(
+            (text_edit(&k("ctrl-u")), text_edit(&k("cmd-backspace"))),
+            (Some(Text::KillLine), Some(Text::KillLine))
+        );
+        assert_eq!(
+            (text_edit(&k("alt-backspace")), text_edit(&k("ctrl-w"))),
+            (Some(Text::KillWord), Some(Text::KillWord))
+        );
+        assert_eq!(text_edit(&k("backspace")), None);
+    }
+
+    #[test]
+    fn motions_take_the_vi_keys_only_where_no_text_is_typed() {
+        let k = |s: &str| key_of(&parsed(s)).expect("a key");
+        assert_eq!((motion(&k("k"), true), motion(&k("k"), false)), (Some(Move::Up), None));
+        assert_eq!((motion(&k("ctrl-n"), false), motion(&k("down"), false)), (Some(Move::Down), Some(Move::Down)));
+        assert_eq!((motion(&k("shift-g"), true), motion(&k("g"), true)), (Some(Move::Bottom), Some(Move::Top)));
+        assert_eq!((motion(&k("ctrl-d"), true), motion(&k("ctrl-d"), false)), (Some(Move::HalfDown), None));
+    }
+
+    #[test]
+    fn the_hints_name_the_keys_the_pickers_take() {
+        assert_eq!(
+            (hint(&answer(true)), hint(&answer(false)), pick_hint(0), pick_hint(9)),
+            ("y".into(), "n".into(), "1".into(), String::new())
+        );
+        assert_eq!((hint(&Prim::Submit.key()), hint(&Prim::Cancel.key())), ("RET".to_string(), "Esc".to_string()));
+    }
+
+    #[test]
+    fn the_apps_own_binds_match_the_keys_they_name() {
+        let km = Keymap::defaults();
+        let k = |s: &str| key_of(&parsed(s)).expect("a key");
+        assert!(km.hit(&mu_front::keymap::MODE_PICKER, &k("alt-shift-m")));
+        assert!(km.hit(&mu_front::keymap::TOGGLE_GROW, &k("ctrl-shift-g")));
+        assert!(km.hit(&mu_front::keymap::REPLY_QUICK_LOOK, &k("i")));
+        assert!(km.hit(&mu_front::keymap::REVIEW_OPEN_IN_TILE, &k("o")));
+        assert!(
+            km.hit(&mu_front::keymap::FLOAT_OPEN_IN_TILE, &k("o")) && km.hit(&mu_front::keymap::VIEW_CLOSE, &k("q"))
+        );
+        assert!(km.hit(&mu_front::keymap::MEMORY_SAVE, &k("ctrl-s")));
     }
 
     #[test]
@@ -405,7 +719,7 @@ mod tests {
     fn only_the_apps_contexts_are_bound_and_a_rebinding_replaces_the_defaults() {
         let km = Keymap::defaults();
         let planned = plan(&km);
-        assert!(planned.iter().all(|p| CONTEXTS.contains(&p.ctx)));
+        assert!(planned.iter().all(|p| ROUTED.contains(&p.ctx)));
         assert!(planned.iter().any(|p| p.ctx == "window" && p.name == "focus_next" && p.keystrokes == "ctrl-x o"));
         assert!(!planned.iter().any(|p| p.ctx == "wizard" || p.ctx == "terminal"));
         let km = Keymap::with_overrides(&[("window", "focus_next", &["f6"])]);
@@ -460,7 +774,7 @@ mod pressed {
         text.lines()
             .filter_map(|l| l.split_once(": ").map(|(id, _)| id))
             .filter_map(|id| id.split_once('.'))
-            .filter(|(ctx, _)| CONTEXTS.contains(ctx))
+            .filter(|(ctx, _)| ROUTED.contains(ctx))
             .map(|(c, n)| (c.to_string(), n.to_string()))
             .collect()
     }
@@ -481,7 +795,7 @@ mod pressed {
         // the golden and the plan agree: a bind of the golden is planned, or is a plain letter that is typed
         for (ctx, name) in golden() {
             let any = planned.iter().any(|p| p.ctx == ctx && p.name == name);
-            let typed_only = matches!(ctx.as_str(), "chat" | "editor") && name == "job_mark_cancel";
+            let typed_only = ctx == "chat" && name == "job_mark_cancel";
             assert!(any || typed_only, "{ctx}.{name} is in the golden but nothing binds it");
         }
         let mut pressed = 0;

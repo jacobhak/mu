@@ -1,8 +1,10 @@
 //! Web search setup: the seven backends in fixed order, the approval of a
 //! keyless one, and the done state. Opened by `/web`, or as the agent's request, in the same panel.
-use super::login::row;
-use super::{Buttons, Common, Facts, List, Panel, Row, Status, Tone};
+#[cfg(feature = "shots")]
+use super::{Buttons, Facts, login::row};
+use super::{Common, List, Panel, Row, Status, Tone};
 
+#[cfg(feature = "shots")]
 pub const BACKENDS: [(&str, &str); 7] = [
     ("Parallel (no key)", "approve next"),
     ("Parallel (API key)", "add a key next"),
@@ -38,6 +40,7 @@ pub fn picker(rows: Vec<Row>, selected: usize, lead: Option<&str>, host: Option<
 }
 
 /// Parallel's keyless endpoint, approved before it is used.
+#[cfg(feature = "shots")]
 pub fn approve(host: Option<String>) -> Panel {
     Panel::List(List {
         common: Common {
@@ -58,6 +61,7 @@ pub fn approve(host: Option<String>) -> Panel {
 }
 
 /// Done: the backend is written on the host.
+#[cfg(feature = "shots")]
 pub fn done(line: &str, host: Option<String>) -> Panel {
     Panel::Facts(Facts {
         common: Common {
@@ -73,6 +77,7 @@ pub fn done(line: &str, host: Option<String>) -> Panel {
 }
 
 /// The sample screens the scenes draw.
+#[cfg(feature = "shots")]
 pub mod sample {
     use super::*;
 

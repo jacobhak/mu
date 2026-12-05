@@ -70,7 +70,10 @@ fn notify_edits(path: &Path, kind: NotifyKind, on: bool) -> Result<Vec<Edit<'sta
     if table.contains_key("notify") {
         return Ok(vec![Edit { table: &["notify"], key: notify_key(kind), value: Some(Setting::Bool(on)) }]);
     }
-    let bell = table.get("bell").and_then(|b| b.clone().try_into().ok()).unwrap_or_default();
+    let bell = match table.get("bell") {
+        Some(b) => b.clone().try_into().map_err(|e| format!("{}: [bell] is not readable: {e}", path.display()))?,
+        None => Default::default(),
+    };
     Ok(all_notify_edits(MuNotify::from_bell(bell), kind, on))
 }
 
@@ -107,38 +110,26 @@ pub fn write_keys(path: &Path, c: &Change) -> Result<(), String> {
 
 /// A cut-off in lines: a whole number, at least 1.
 pub fn lines(text: &str) -> Result<i64, String> {
-    match text.parse::<i64>() {
-        Ok(n) if n >= 1 => Ok(n),
-        Ok(_) => Err("Enter at least 1 line.".into()),
-        Err(_) => Err(format!("\"{text}\" is not a whole number of lines.")),
-    }
+    let Ok(n) = text.parse::<i64>() else { return Err(format!("\"{text}\" is not a whole number of lines.")) };
+    if n >= 1 { Ok(n) } else { Err("Enter at least 1 line.".into()) }
 }
 
 /// A count of rows: a whole number, 0 for all of them.
 pub fn rows(text: &str) -> Result<i64, String> {
-    match text.parse::<i64>() {
-        Ok(n) if n >= 0 => Ok(n),
-        Ok(_) => Err("Enter 0 (all of them) or more.".into()),
-        Err(_) => Err(format!("\"{text}\" is not a whole number of rows.")),
-    }
+    let Ok(n) = text.parse::<i64>() else { return Err(format!("\"{text}\" is not a whole number of rows.")) };
+    if n >= 0 { Ok(n) } else { Err("Enter 0 (all of them) or more.".into()) }
 }
 
 /// A level as a percentage of the context window: above 0 and up to 100.
 pub fn percent(text: &str) -> Result<f64, String> {
-    match text.parse::<f64>() {
-        Ok(p) if p.is_finite() && p > 0.0 && p <= 100.0 => Ok(p),
-        Ok(_) => Err("Enter a percentage above 0 and up to 100.".into()),
-        Err(_) => Err(format!("\"{text}\" is not a percentage.")),
-    }
+    let Ok(p) = text.parse::<f64>() else { return Err(format!("\"{text}\" is not a percentage.")) };
+    if p.is_finite() && p > 0.0 && p <= 100.0 { Ok(p) } else { Err("Enter a percentage above 0 and up to 100.".into()) }
 }
 
 /// A level as a token count: a whole number, at least 1.
 pub fn tokens(text: &str) -> Result<i64, String> {
-    match text.parse::<i64>() {
-        Ok(n) if n >= 1 => Ok(n),
-        Ok(_) => Err("Enter at least 1 token.".into()),
-        Err(_) => Err(format!("\"{text}\" is not a whole number of tokens.")),
-    }
+    let Ok(n) = text.parse::<i64>() else { return Err(format!("\"{text}\" is not a whole number of tokens.")) };
+    if n >= 1 { Ok(n) } else { Err("Enter at least 1 token.".into()) }
 }
 
 #[cfg(test)]
@@ -194,6 +185,24 @@ mod tests {
         assert_eq!((cfg.gui.project_rows, cfg.gui.number_hints), (0, false));
         assert_eq!(Choice::AgentList.next("project"), "all", "the last word wraps to the first");
         assert!(write_field(&path, Field::ProjectRows, "-1").unwrap_err().contains("0"));
+        done(&path);
+    }
+
+    #[test]
+    fn every_scope_and_group_the_list_can_be_in_reads_back_as_written() {
+        use super::super::model::Choice;
+        use mu_base::config::{AgentGroup, AgentScope, Word};
+        let path = file("shape", "");
+        for (word, scope) in AgentScope::WORDS {
+            write_choice(&path, Choice::AgentList, scope.word()).unwrap();
+            assert_eq!((read(&path).1.gui.agent_list, scope.word()), (*scope, *word));
+        }
+        for (word, group) in AgentGroup::WORDS {
+            write_choice(&path, Choice::AgentGroup, group.word()).unwrap();
+            let (_, cfg) = read(&path);
+            assert_eq!((cfg.gui.agent_group, group.word()), (*group, *word));
+            assert_eq!(cfg.gui.agent_list, AgentScope::Project, "the scope written last is untouched");
+        }
         done(&path);
     }
 

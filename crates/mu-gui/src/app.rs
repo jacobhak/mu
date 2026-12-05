@@ -13,6 +13,7 @@ use crate::session::DraftSettings;
 use crate::settings;
 use crate::shell::{AgentOptions, Shell};
 use crate::theme::{self, Theme};
+use crate::ux;
 use crate::workspace::{Mode, WindowState, Workspace};
 use gpui::{
     App, AppContext, Bounds, PromptButton, PromptLevel, TitlebarOptions, Window, WindowBounds, WindowHandle,
@@ -33,13 +34,18 @@ pub struct Preload {
     /// The window as it was left, and the agents running now (what its sessions attach to): read together, as a
     /// session whose agent is not listed is started again on its file.
     workspace: Option<(Workspace, Result<Vec<AgentRow>, String>)>,
+    /// Why the saved window could not be read, for the start-up alert.
+    workspace_error: Option<String>,
 }
 
 impl Preload {
     pub fn read() -> Self {
         launch::init();
-        let workspace = Workspace::load().map(|w| (w, launch::list_agents(&launch::mu_binary())));
-        Self { cfg: Configs::load(), layouts: Layouts::load(), workspace }
+        let (workspace, workspace_error) = match Workspace::load() {
+            Ok(w) => (w.map(|w| (w, launch::list_agents(&launch::mu_binary()))), None),
+            Err(why) => (None, Some(why)),
+        };
+        Self { cfg: Configs::load(), layouts: Layouts::load(), workspace, workspace_error }
     }
 }
 
@@ -64,11 +70,12 @@ const MIN_SHOWN: f32 = 120.0;
 /// first message), and the start-up warnings. Returns the window and its shell (the end-to-end tests drive them).
 pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> {
     crate::guard::mark_ui_thread();
-    let Preload { cfg, layouts, workspace } = pre;
+    let Preload { cfg, layouts, workspace, workspace_error } = pre;
     crate::history::Store::install(cx, mu_common::paths::profile_home().join("history.jsonl"));
     let mut warnings = cfg.warnings.clone();
     warnings.extend(keys::install(cx, &cfg.mu.keys));
-    menus::set_menus(cx);
+    warnings.extend(workspace_error);
+    menus::set_menus(cx, menus::Marks::default());
     let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
     let t = Theme::build(palette_index(cfg.gui_theme_source()));
     let fold = match cfg.mu.display.fold {
@@ -94,6 +101,11 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
         window_bounds: Some(window_bounds),
         // The title bar is transparent, so the tab bar sits in it, as the sketch's does.
         titlebar: Some(TitlebarOptions { title: Some("mu".into()), appears_transparent: true, ..Default::default() }),
+        // Both side bars and a transcript column the width of the palette.
+        window_min_size: Some(size(
+            px(theme::metrics::LEFT_BAR_W + theme::metrics::PALETTE_W),
+            px(theme::metrics::FLOAT_H),
+        )),
         ..Default::default()
     };
     let mut shell_view = None;
@@ -106,6 +118,7 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
         cx.new(|cx| Root::new(shell, window, cx))
     });
     let (Ok(handle), Some(shell)) = (handle, shell_view) else {
+        // gate: allow(swallowed-error) no window exists to show it in, and the app quits
         eprintln!("mu-gui: cannot open the window");
         cx.quit();
         return None;
@@ -118,6 +131,7 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
         cx.defer(move |cx: &mut App| {
             let hosts = handle
                 .update(cx, |_, window, cx| settings_shell.update(cx, |s, cx| s.settings_hosts(window, cx)))
+                // gate: allow(swallowed-error) a closed main window has no hosts to list: Settings opens with none
                 .unwrap_or_default();
             let (shell, main) = (settings_shell.clone(), handle);
             let launch: settings::model::Launch = Rc::new(move |host, start, item, cx| {
@@ -128,21 +142,21 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
             });
             let (shell, main) = (settings_shell.clone(), handle);
             let apply: settings::model::Apply = Rc::new(move |cfg, cx| {
-                let _ = main.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.apply_config(cfg, window, cx)));
+                ux::gone::window(&main, cx, |_, window, cx| shell.update(cx, |s, cx| s.apply_config(cfg, window, cx)));
             });
             settings::open(cx, hosts, launch, apply);
         });
     });
     let sources = cfg.mu.sessions.effective_sources();
     shell.update(cx, |s, _| s.set_sources(sources));
-    let _ = handle.update(cx, |_, window, cx| {
+    if let Some((_, Err(why))) = &workspace {
+        warnings.push(format!("The window's last layout was not restored, as the agents cannot be listed: {why}"));
+    }
+    ux::gone::window(&handle, cx, |_, window, cx| {
         shell.update(cx, |s, cx| {
             let restored = match &workspace {
                 Some((saved, Ok(live))) => s.restore_workspace(saved, live, window, cx),
-                Some((_, Err(why))) => {
-                    eprintln!("mu: the window's last layout was not restored, as the agents cannot be listed: {why}");
-                    false
-                }
+                Some((_, Err(_))) => false,
                 None => false,
             };
             if !restored {
@@ -168,10 +182,8 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
 /// The agents an earlier app instance started and died before recording are adopted, so quitting stops them.
 fn adopt_orphans(cx: &mut App) {
     let (mu, path) = (launch::mu_binary(), Started::path());
-    guard::spawn(cx.background_executor(), move || match launch::adopt_orphans(&mu, &path) {
-        Ok(ids) if !ids.is_empty() => eprintln!("mu: adopted {} agent(s) of an earlier run", ids.len()),
-        Ok(_) => {}
-        Err(why) => eprintln!("mu: cannot look for agents of an earlier run: {why}"),
+    guard::spawn(cx.background_executor(), move || {
+        ux::best_effort(launch::adopt_orphans(&mu, &path));
     })
     .detach();
 }
@@ -204,7 +216,7 @@ fn palette_index(source: &str) -> usize {
 /// The start-up warnings, as one native alert over the window.
 fn alert(handle: WindowHandle<Root>, lines: &[String], cx: &mut App) {
     let detail = lines.join("\n");
-    let _ = handle.update(cx, |_, window, cx| {
+    ux::gone::window(&handle, cx, |_, window, cx| {
         let answer = window.prompt(
             PromptLevel::Warning,
             "mu found problems in its settings",
@@ -214,6 +226,7 @@ fn alert(handle: WindowHandle<Root>, lines: &[String], cx: &mut App) {
         );
         cx.spawn(async move |_, _| {
             // OK is the only button: the answer says nothing (a closed window answers with an error).
+            // gate: allow(swallowed-error) OK is the only button
             let _ = answer.await;
         })
         .detach();
@@ -307,12 +320,14 @@ fn stop_and_quit(cx: &mut App, mu: PathBuf, path: PathBuf, wait: Duration, plan:
     let stopping = guard::spawn(cx.background_executor(), move || {
         for id in &forget {
             // Best effort: an id left in the file names an agent that is stopped, which quitting finds nothing to stop.
-            let _ = Started::remove(&path, id);
+            // gate: allow(destructive-without-confirmed) forgets ids of agents that are already gone; no agent is touched
+            ux::best_effort(Started::remove(&path, id));
         }
         quit::stop_all(&mu, &path, &stop, wait)
     });
     cx.spawn(async move |cx| {
         for failure in stopping.await {
+            // gate: allow(swallowed-error) the app is quitting: no window is left to show it in
             eprintln!("mu: {failure}");
         }
         cx.update(|cx| done(cx))

@@ -8,8 +8,9 @@ use super::{
 };
 use crate::bridge::HostProxy;
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::{self, Confirmed, Refusal, copy, press};
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Hsla, div, px};
+use gpui::{AnyElement, Div, ElementId, Hsla, SharedString, Stateful, div, px};
 use mu_base::events::{JobChanges, JobKind, SubagentState, SubagentStatus};
 use mu_front::agent_view::AgentView;
 use mu_front::host::results::{self, Applied, ResultArgs};
@@ -57,7 +58,8 @@ impl Job {
             kind: status.kind,
             state: status.state.clone(),
             tools: status.tools,
-            elapsed: elapsed(secs),
+            elapsed: copy::duration(std::time::Duration::from_secs(secs)),
+            // gate: allow(swallowed-error) a job without a cost shows none: an empty string
             cost: cost.map(|c| format!("${c:.2}")).unwrap_or_default(),
             ports: status.ports.clone(),
             last: status.last.clone(),
@@ -65,6 +67,7 @@ impl Job {
             note: status.note.clone().filter(|n| !n.is_empty()),
             cwd: status.cwd.clone(),
             changes: status.changes.clone(),
+            // gate: allow(swallowed-error) a job without output shows none: an empty list
             output: output.map(|o| o.lines().map(str::to_string).collect()).unwrap_or_default(),
             has_session: status.session.is_some(),
         }
@@ -93,15 +96,6 @@ pub fn rows(v: &AgentView, now: SystemTime) -> Vec<Job> {
             Job::of(j, cost, v.job_out.get(&j.name).map(String::as_str), now)
         })
         .collect()
-}
-
-/// `s`, `m:ss`-free and human: `12s`, `3m 40s`, `1h 02m`.
-fn elapsed(secs: u64) -> String {
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
-        _ => format!("{}h {:02}m", secs / 3600, secs / 60 % 60),
-    }
 }
 
 /// Which part of the selected job the card below the table shows.
@@ -165,44 +159,75 @@ pub enum Outcome {
     OpenPorts { job: String, ports: Vec<u16> },
 }
 
-/// The keys of the `jobs` context, by the action names `keymap/jobs.rs` gives them. `None` for any other action.
-pub fn on_action(s: &mut State, jobs: &[Job], ctx: &str, name: &str) -> Option<Outcome> {
+/// What a key of the `jobs` context did: it asks the session for `Some(Outcome)`, changes the view alone (`None`), or
+/// is refused with the reason.
+pub type Reply = ux::Outcome<Option<Outcome>>;
+
+/// The keys of the `jobs` context, by the action names `keymap/jobs.rs` gives them. Any other action changes nothing.
+pub fn on_action(s: &mut State, jobs: &[Job], ctx: &str, name: &str) -> Reply {
     if ctx != "jobs" {
-        return None;
+        return Ok(None);
     }
     let last = jobs.len().saturating_sub(1);
     let selected = jobs.get(s.at);
+    let pick = || selected.ok_or_else(|| Refusal::new("No job is selected."));
+    let ask = |o: Outcome| Ok(Some(o));
     match name {
-        "close" => return Some(Outcome::Close),
+        "close" => return ask(Outcome::Close),
         "down" => s.select((s.at + 1).min(last)),
         "up" => s.select(s.at.saturating_sub(1)),
         "top" => s.select(0),
         "bottom" => s.select(last),
         "page_down" => s.select((s.at + PAGE).min(last)),
         "page_up" => s.select(s.at.saturating_sub(PAGE)),
-        "open" => return selected.map(|_| Outcome::Open(s.at)),
-        "kill" => return selected.filter(|j| j.running()).map(|j| Outcome::Kill(j.name.clone())),
+        "open" => {
+            pick()?;
+            return ask(Outcome::Open(s.at));
+        }
+        "kill" => {
+            let j = pick()?;
+            if !j.running() {
+                return Err(Refusal::new(format!("{} is not running.", j.name)));
+            }
+            return ask(Outcome::Kill(j.name.clone()));
+        }
         "kill_all" => {
             let running = running_count(jobs);
-            return (running > 0).then_some(Outcome::KillAll { running });
+            if running == 0 {
+                return Err(Refusal::new("No job is running."));
+            }
+            return ask(Outcome::KillAll { running });
         }
         "diff" => {
-            let j = selected?;
-            return j.result().map(|result| Outcome::Diff { job: j.name.clone(), result });
+            let j = pick()?;
+            let Some(result) = j.result() else {
+                return Err(Refusal::new(format!("{} left no result to show.", j.name)));
+            };
+            return ask(Outcome::Diff { job: j.name.clone(), result });
         }
         "apply" => {
-            let j = selected?;
-            let applied = j.changes.as_ref().is_none_or(|c| c.applied);
-            return j.result().filter(|_| !applied).map(|result| Outcome::Apply { job: j.name.clone(), result });
+            let j = pick()?;
+            let Some(result) = j.result() else {
+                return Err(Refusal::new(format!("{} left no result to apply.", j.name)));
+            };
+            if j.changes.as_ref().is_none_or(|c| c.applied) {
+                return Err(Refusal::new(format!("The result of {} is applied already.", j.name)));
+            }
+            return ask(Outcome::Apply { job: j.name.clone(), result });
         }
         "open_port" => {
-            return selected
-                .filter(|j| j.running() && !j.ports.is_empty())
-                .map(|j| Outcome::OpenPorts { job: j.name.clone(), ports: j.ports.clone() });
+            let j = pick()?;
+            if !j.running() {
+                return Err(Refusal::new(format!("{} is not running.", j.name)));
+            }
+            if j.ports.is_empty() {
+                return Err(Refusal::new(format!("{} listens on no port.", j.name)));
+            }
+            return ask(Outcome::OpenPorts { job: j.name.clone(), ports: j.ports.clone() });
         }
         _ => {}
     }
-    None
+    Ok(None)
 }
 
 fn running_count(jobs: &[Job]) -> usize {
@@ -215,10 +240,11 @@ pub async fn load_diff(host: &HostProxy, result: &ResultArgs) -> Result<String, 
 }
 
 /// Applies a finished job's result with a three-way merge, on the host.
-pub async fn apply(host: &HostProxy, result: &ResultArgs) -> Result<Applied, String> {
+pub async fn apply(host: &HostProxy, result: &ResultArgs, _: Confirmed) -> Result<Applied, String> {
     call(host, results::RESULT_APPLY, result).await
 }
 
+#[cfg(feature = "shots")]
 pub fn view(c: &ViewCtx, wide: bool, jobs: &[Job], st: &State) -> AnyElement {
     view_with(c, wide, jobs, st, None)
 }
@@ -242,8 +268,9 @@ fn port_list(ports: &[u16]) -> String {
     ports.iter().map(|p| format!(":{p}")).collect::<Vec<_>>().join(" ")
 }
 
-fn cell(d: Div, w: f32) -> Div {
-    d.w(px(w)).flex_none().truncate()
+fn cell(id: impl Into<ElementId>, d: Div, w: f32, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text: SharedString = text.into();
+    press::truncated(id, d.w(px(w)).flex_none().child(text.clone()), text)
 }
 
 fn name_cell() -> Div {
@@ -301,7 +328,7 @@ fn wide_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::Scroll
     let w = widths(jobs);
     let rows = scroll_list("jobs-table", Some(st.at))
         .max_h(px(metrics::ROW_H * TABLE_ROWS))
-        .children(jobs.iter().enumerate().map(|(i, j)| job_row(c, j, w, i == st.at)));
+        .children(jobs.iter().enumerate().map(|(i, j)| job_row(c, j, w, i, i == st.at)));
     let table =
         div().flex().flex_col().flex_none().px(px(metrics::PAD)).pb(px(metrics::PAD)).child(head_row(t, w)).child(rows);
 
@@ -322,7 +349,7 @@ fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::Scro
         .min_h_0()
         .px(px(metrics::PAD))
         .pb(px(metrics::GRID))
-        .children(jobs.iter().enumerate().map(|(i, j)| narrow_row(c, j, i == st.at)));
+        .children(jobs.iter().enumerate().map(|(i, j)| narrow_row(c, j, i, i == st.at)));
     let mut root = div()
         .flex()
         .flex_col()
@@ -335,7 +362,11 @@ fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::Scro
                 .gap(px(metrics::STACK))
                 .p(px(metrics::PAD))
                 .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Jobs"))
-                .child(small(t).truncate().child(format!("{running} running · {finished} finished"))),
+                .child(press::truncated(
+                    "jobs-count",
+                    small(t).child(format!("{running} running · {finished} finished")),
+                    format!("{running} running · {finished} finished"),
+                )),
         )
         .child(list);
     if let Some(j) = jobs.get(st.at) {
@@ -353,17 +384,21 @@ fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::Scro
 }
 
 /// A job in the bar: its state icon and name, then a meta line (agent, elapsed, cost).
-fn narrow_row(c: &ViewCtx, j: &Job, selected: bool) -> Div {
+fn narrow_row(c: &ViewCtx, j: &Job, at: usize, selected: bool) -> Div {
     let t = c.t;
     let (i, color) = job_icon(t, &j.state);
     let (sel, foc) = (selected, c.focused);
-    let title = ui(t).truncate().text_color(row_fg(t, sel, foc, t.label)).child(j.name.clone());
+    let title = press::truncated(
+        press::item_id("job-title", at),
+        ui(t).text_color(row_fg(t, sel, foc, t.label)).child(j.name.clone()),
+        j.name.clone(),
+    );
     let facts: Vec<&str> = [j.elapsed.as_str(), j.cost.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
     let detail = meta(t)
         .flex()
         .min_w_0()
         .text_color(row_fg(t, sel, foc, t.secondary))
-        .child(div().min_w_0().truncate().child(j.agent.clone()))
+        .child(press::truncated(press::item_id("job-agent", at), div().child(j.agent.clone()), j.agent.clone()))
         .child(
             div().flex_none().whitespace_nowrap().child(facts.iter().map(|f| format!(" · {f}")).collect::<String>()),
         );
@@ -407,33 +442,38 @@ fn head_row(t: &Theme, w: Widths) -> Div {
         .gap(px(metrics::COLUMN))
         .min_h(px(metrics::ROW_H))
         .px(px(metrics::GRID))
-        .child(name_cell().child(div().w(px(ty::BODY.line)).flex_none()).child(small(t).truncate().child("Name")))
-        .child(cell(small(t), w.agent).child("Agent"))
-        .child(cell(small(t), w.tools).text_right().child("Tools"))
-        .child(cell(small(t), w.elapsed).text_right().child("Elapsed"))
-        .child(cell(small(t), w.cost).text_right().child("Cost"))
-        .child(cell(small(t), w.ports).child("Ports"))
-        .child(small(t).flex_1().min_w_0().truncate().child("Last activity"))
+        .child(name_cell().child(div().w(px(ty::BODY.line)).flex_none()).child(press::truncated(
+            "head-name",
+            small(t).child("Name"),
+            "Name",
+        )))
+        .child(cell("head-agent", small(t), w.agent, "Agent"))
+        .child(cell("head-tools", small(t), w.tools, "Tools").text_right())
+        .child(cell("head-elapsed", small(t), w.elapsed, "Elapsed").text_right())
+        .child(cell("head-cost", small(t), w.cost, "Cost").text_right())
+        .child(cell("head-ports", small(t), w.ports, "Ports"))
+        .child(press::truncated("head-last", small(t).flex_1().child("Last activity"), "Last activity"))
 }
 
-fn job_row(c: &ViewCtx, j: &Job, w: Widths, selected: bool) -> Div {
+fn job_row(c: &ViewCtx, j: &Job, w: Widths, at: usize, selected: bool) -> Div {
     let t = c.t;
     let (i, color) = job_icon(t, &j.state);
     let label = row_fg(t, selected, c.focused, t.label);
     let muted = row_fg(t, selected, c.focused, t.secondary);
+    let id = |col: &'static str| press::child_id(press::item_id("job", at), col);
     row(t, selected, c.focused)
         .gap(px(metrics::COLUMN))
-        .child(
-            name_cell()
-                .child(icon(i, ty::BODY, row_fg(t, selected, c.focused, color)))
-                .child(ui(t).min_w_0().truncate().text_color(label).child(j.name.clone())),
-        )
-        .child(cell(small(t).text_color(muted), w.agent).child(j.agent.clone()))
-        .child(cell(small(t).text_color(muted), w.tools).text_right().child(j.tools.to_string()))
-        .child(cell(small(t).text_color(muted), w.elapsed).text_right().child(j.elapsed.clone()))
-        .child(cell(small(t).text_color(muted), w.cost).text_right().child(j.cost.clone()))
-        .child(cell(small(t).text_color(muted), w.ports).child(port_list(&j.ports)))
-        .child(small(t).flex_1().min_w_0().truncate().text_color(muted).child(j.last.clone()))
+        .child(name_cell().child(icon(i, ty::BODY, row_fg(t, selected, c.focused, color))).child(press::truncated(
+            id("name"),
+            ui(t).text_color(label).child(j.name.clone()),
+            j.name.clone(),
+        )))
+        .child(cell(id("agent"), small(t).text_color(muted), w.agent, j.agent.clone()))
+        .child(cell(id("tools"), small(t).text_color(muted), w.tools, j.tools.to_string()).text_right())
+        .child(cell(id("elapsed"), small(t).text_color(muted), w.elapsed, j.elapsed.clone()).text_right())
+        .child(cell(id("cost"), small(t).text_color(muted), w.cost, j.cost.clone()).text_right())
+        .child(cell(id("ports"), small(t).text_color(muted), w.ports, port_list(&j.ports)))
+        .child(press::truncated(id("last"), small(t).flex_1().text_color(muted).child(j.last.clone()), j.last.clone()))
 }
 
 /// The selected job: its name with the state icon, label and value pairs, then its card: the result's diff, the
@@ -461,14 +501,14 @@ fn details(c: &ViewCtx, j: &Job, st: &State, scroll: Option<&gpui::ScrollHandle>
     }
     let label_w = pairs.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0) as f32 * ty::SUBHEADLINE.size;
     let mut rows = div().flex().flex_col().gap(px(metrics::GRID));
-    for (label, value) in pairs {
+    for (i, (label, value)) in pairs.into_iter().enumerate() {
         rows = rows.child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(metrics::GRID))
-                .child(cell(small(t), label_w).text_right().child(label))
-                .child(ui(t).flex_1().min_w_0().truncate().child(value)),
+                .child(cell(press::item_id("job-label", i), small(t), label_w, label).text_right())
+                .child(press::truncated(press::item_id("job-value", i), ui(t).flex_1().child(value.clone()), value)),
         );
     }
 
@@ -568,43 +608,72 @@ mod tests {
         Job { kind: JobKind::Bash, ports: vec![5173], ..job(name, SubagentState::Running) }
     }
 
-    fn act(s: &mut State, jobs: &[Job], name: &str) -> Option<Outcome> {
+    fn act(s: &mut State, jobs: &[Job], name: &str) -> Reply {
         on_action(s, jobs, "jobs", name)
+    }
+
+    fn why(r: Reply) -> String {
+        r.expect_err("the key is refused").to_string()
     }
 
     #[test]
     fn selection_moves_and_stops_at_the_ends_and_a_move_drops_the_mode() {
         let jobs = [job("a", SubagentState::Done), job("b", SubagentState::Running), job("c", SubagentState::Done)];
         let mut s = State { mode: Mode::Diff, diff: Some("d".into()), ..State::default() };
-        act(&mut s, &jobs, "down");
+        assert_eq!(act(&mut s, &jobs, "down"), Ok(None));
         assert_eq!((s.at, s.mode, s.diff.clone()), (1, Mode::Plain, None));
-        act(&mut s, &jobs, "bottom");
-        act(&mut s, &jobs, "down");
+        assert_eq!(act(&mut s, &jobs, "bottom"), Ok(None));
+        assert_eq!(act(&mut s, &jobs, "down"), Ok(None));
         assert_eq!(s.at, 2);
-        act(&mut s, &jobs, "top");
-        act(&mut s, &jobs, "up");
+        assert_eq!(act(&mut s, &jobs, "top"), Ok(None));
+        assert_eq!(act(&mut s, &jobs, "up"), Ok(None));
         assert_eq!(s.at, 0);
-        assert_eq!(act(&mut s, &jobs, "page_down"), None);
+        assert_eq!(act(&mut s, &jobs, "page_down"), Ok(None));
         assert_eq!(s.at, 2);
+    }
+
+    /// A key that is not a cursor move (which at an end of the list stays put, as every list's does) asks the
+    /// session for something or says why it cannot, wherever the selection is.
+    #[test]
+    fn a_job_key_that_cannot_apply_says_why() {
+        let mut applied = job("worker", SubagentState::Done);
+        applied.changes = Some(JobChanges { r#ref: "r".into(), base: "b".into(), applied: true });
+        let lists: [(&str, Vec<Job>); 4] = [
+            ("an empty list", vec![]),
+            ("a finished job with no result", vec![job("plain", SubagentState::Done)]),
+            ("an applied result", vec![applied]),
+            ("a running job with no port", vec![job("quiet", SubagentState::Running)]),
+        ];
+        for (what, jobs) in lists {
+            for name in ["open", "kill", "kill_all", "diff", "apply", "open_port"] {
+                let mut s = State::default();
+                let before = s.clone();
+                let reply = act(&mut s, &jobs, name);
+                assert!(
+                    matches!(reply, Ok(Some(_)) | Err(_)) || s != before,
+                    "{name} on {what} did nothing and said nothing"
+                );
+            }
+        }
     }
 
     #[test]
     fn keys_of_other_contexts_and_actions_are_not_taken() {
         let mut s = State::default();
-        assert_eq!(on_action(&mut s, &[], "chat", "down"), None);
-        assert_eq!(act(&mut s, &[], "frobnicate"), None);
-        assert_eq!(act(&mut s, &[], "open"), None, "nothing to open in an empty list");
+        assert_eq!(on_action(&mut s, &[], "chat", "down"), Ok(None));
+        assert_eq!(act(&mut s, &[], "frobnicate"), Ok(None));
+        assert_eq!(why(act(&mut s, &[], "open")), "No job is selected.", "nothing to open in an empty list");
     }
 
     #[test]
     fn kill_is_for_a_running_job_and_kill_all_counts_them_for_the_alert() {
         let jobs = [job("done", SubagentState::Done), ported("dev")];
         let mut s = State::default();
-        assert_eq!(act(&mut s, &jobs, "kill"), None);
+        assert_eq!(why(act(&mut s, &jobs, "kill")), "done is not running.");
         s.at = 1;
-        assert_eq!(act(&mut s, &jobs, "kill"), Some(Outcome::Kill("dev".into())));
-        assert_eq!(act(&mut s, &jobs, "kill_all"), Some(Outcome::KillAll { running: 1 }));
-        assert_eq!(act(&mut s, &[job("x", SubagentState::Done)], "kill_all"), None);
+        assert_eq!(act(&mut s, &jobs, "kill"), Ok(Some(Outcome::Kill("dev".into()))));
+        assert_eq!(act(&mut s, &jobs, "kill_all"), Ok(Some(Outcome::KillAll { running: 1 })));
+        assert_eq!(why(act(&mut s, &[job("x", SubagentState::Done)], "kill_all")), "No job is running.");
     }
 
     #[test]
@@ -615,13 +684,17 @@ mod tests {
         let jobs = [done.clone(), job("plain", SubagentState::Done)];
         let mut s = State::default();
         let want = ResultArgs { cwd: PathBuf::from("/repo"), r#ref: "r1".into(), base: "b0".into() };
-        assert_eq!(act(&mut s, &jobs, "diff"), Some(Outcome::Diff { job: "worker".into(), result: want.clone() }));
-        assert_eq!(act(&mut s, &jobs, "apply"), Some(Outcome::Apply { job: "worker".into(), result: want }));
+        assert_eq!(act(&mut s, &jobs, "diff"), Ok(Some(Outcome::Diff { job: "worker".into(), result: want.clone() })));
+        assert_eq!(act(&mut s, &jobs, "apply"), Ok(Some(Outcome::Apply { job: "worker".into(), result: want })));
         s.at = 1;
-        assert_eq!(act(&mut s, &jobs, "diff"), None);
-        assert_eq!(act(&mut s, &jobs, "apply"), None);
+        assert_eq!(why(act(&mut s, &jobs, "diff")), "plain left no result to show.");
+        assert_eq!(why(act(&mut s, &jobs, "apply")), "plain left no result to apply.");
         done.changes = Some(JobChanges { applied: true, ..changes });
-        assert_eq!(act(&mut act_state(0), &[done], "apply"), None, "an applied result is not applied again");
+        assert_eq!(
+            why(act(&mut act_state(0), &[done], "apply")),
+            "The result of worker is applied already.",
+            "an applied result is not applied again"
+        );
     }
 
     fn act_state(at: usize) -> State {
@@ -632,9 +705,14 @@ mod tests {
     fn ports_are_forwarded_for_a_running_job_that_listens() {
         let jobs = [job("sub", SubagentState::Running), ported("dev"), job("bash", SubagentState::Done)];
         let mut s = State { at: 1, ..State::default() };
-        assert_eq!(act(&mut s, &jobs, "open_port"), Some(Outcome::OpenPorts { job: "dev".into(), ports: vec![5173] }));
+        assert_eq!(
+            act(&mut s, &jobs, "open_port"),
+            Ok(Some(Outcome::OpenPorts { job: "dev".into(), ports: vec![5173] }))
+        );
         s.at = 0;
-        assert_eq!(act(&mut s, &jobs, "open_port"), None);
+        assert_eq!(why(act(&mut s, &jobs, "open_port")), "sub listens on no port.");
+        s.at = 2;
+        assert_eq!(why(act(&mut s, &jobs, "open_port")), "bash is not running.");
     }
 
     #[test]
@@ -644,13 +722,6 @@ mod tests {
         assert_eq!((s.mode, s.diff.as_deref()), (Mode::Diff, Some("+ a\n- b")));
         s.forwarded();
         assert_eq!(s.mode, Mode::Forwarded);
-    }
-
-    #[test]
-    fn elapsed_reads_seconds_minutes_and_hours() {
-        assert_eq!(elapsed(12), "12s");
-        assert_eq!(elapsed(220), "3m 40s");
-        assert_eq!(elapsed(3780), "1h 03m");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! cursor's row. Keys are a later slice's; this only draws.
 use super::{Icon, ViewCtx, icon, meta, mono, separator, shortcut, small};
 use crate::theme::{metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Pixels, Window, canvas, div, px};
 use std::rc::Rc;
@@ -34,7 +35,7 @@ pub fn card(
         .px(px(metrics::PAD))
         .py(px(8.0))
         .child(icon(Icon::Terminal, ty::BODY, t.tertiary))
-        .child(mono(t).flex_1().min_w_0().truncate().child(command.to_string()))
+        .child(press::truncated("pty-command", mono(t).flex_1().child(command.to_string()), command.to_string()))
         .child(status);
     if c.focused {
         head = head.child(shortcut(t, "Esc")).child(small(t).child("Kill and leave"));

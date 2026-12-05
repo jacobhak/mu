@@ -4,6 +4,7 @@
 use super::composer::PickItem;
 use super::{Icon, ViewCtx, icon, popover, row, row_fg, separator, text, text_field};
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{App, Div, Window, deferred, div, px};
 use std::rc::Rc;
@@ -70,7 +71,11 @@ pub type Pick = Rc<dyn Fn(Press, &mut Window, &mut App)>;
 pub fn header(c: &ViewCtx, title: &str, host: &str, menu: &Menu, pick: Option<&Pick>) -> Div {
     let t = c.t;
     let row_ = header_row(t)
-        .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(title.to_string()))
+        .child(press::truncated(
+            "session-title",
+            div().flex_1().font_weight(ty::BODY.emphasized).child(title.to_string()),
+            title.to_string(),
+        ))
         .child(div().flex_none().text_color(t.secondary).child(host.to_string()));
     match pick {
         Some(pick) => with_menu(c, row_, menu, pick),
@@ -107,13 +112,17 @@ pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>
             Open::Folder => "place-folder",
             Open::Host => "place-host",
         };
-        place_button(t, i, value, emphasized, open).id(id).when_some(pick, move |d, pick| {
-            let press = pick.clone();
-            d.cursor_pointer()
-                .hover(|d| d.bg(t.border))
-                .on_click(move |_, window, cx| press(Press::Place(which), window, cx))
+        let el = place_button(t, i, value, emphasized, open);
+        match pick {
+            Some(pick) => {
+                let choose = pick.clone();
+                press::pressable_fill(id, el, Some(t.border), move |_, window, cx| {
+                    choose(Press::Place(which), window, cx)
+                })
                 .debug_selector(move || id.to_string())
-        })
+            }
+            None => el.id(id),
+        }
     };
     let mut row_ = header_row(t)
         .child(button(Open::Folder, Icon::Folder, &place.folder, true, folder_open))
@@ -166,14 +175,14 @@ fn place_button(t: &Theme, i: Icon, value: &str, emphasized: bool, open: bool) -
         .rounded(px(metrics::RADIUS))
         .bg(if open { t.border } else { t.fill })
         .child(icon(i, ty::BODY, t.secondary))
-        .child(
+        .child(press::truncated(
+            if emphasized { "place-folder" } else { "place-host" },
             div()
-                .min_w_0()
-                .truncate()
                 .when(emphasized, |d| d.font_weight(ty::BODY.emphasized))
                 .when(!emphasized, |d| d.text_color(t.secondary))
                 .child(value.to_string()),
-        )
+            value.to_string(),
+        ))
         .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary))
 }
 
@@ -201,22 +210,28 @@ fn items_menu(t: &Theme, items: &[PickItem], pick: Option<&Pick>) -> Div {
     popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).max_w(px(metrics::LEFT_BAR_W * 2.0)).children(
         items.iter().enumerate().flat_map(|(n, m)| {
             let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
-            let r = row(t, m.selected, true)
-                .id(row_id(n))
-                .when_some(pick, |d, pick| {
-                    let choose = pick.clone();
-                    d.cursor_pointer()
-                        .hover(|d| d.bg(t.fill))
-                        .on_click(move |_, window, cx| choose(Press::Row(n), window, cx))
-                        .debug_selector(move || row_id(n).to_string())
-                })
+            let body = row(t, m.selected, true)
                 .child(
                     div()
                         .flex_none()
                         .size(px(ty::BODY.line))
                         .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, row_fg(t, m.selected, true, t.label)))),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(m.label.clone()));
+                .child(press::truncated(
+                    press::item_id("pick-label", n),
+                    div().flex_1().child(m.label.clone()),
+                    m.label.clone(),
+                ));
+            let r = match pick {
+                Some(pick) => {
+                    let choose = pick.clone();
+                    press::pressable_fill(row_id(n), body, Some(t.fill), move |_, window, cx| {
+                        choose(Press::Row(n), window, cx)
+                    })
+                    .debug_selector(move || row_id(n).to_string())
+                }
+                None => body.id(row_id(n)),
+            };
             sep.into_iter().chain(std::iter::once(r.into_any_element()))
         }),
     )
@@ -228,7 +243,7 @@ fn folder_field(t: &Theme, typed: &str) -> Div {
         .w(px(metrics::LEFT_BAR_W * 1.5))
         .gap(px(metrics::GRID))
         .child(div().px(px(metrics::GRID)).child(super::small(t).child("Folder on this host · Return to start there")))
-        .child(text_field(t, typed, "/path/to/folder", true, false))
+        .child(text_field(t, typed, "/path/to/folder", true))
 }
 
 fn header_row(t: &Theme) -> Div {
@@ -246,22 +261,24 @@ fn header_row(t: &Theme) -> Div {
 fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
     let t = c.t;
     let toggle = pick.clone();
-    row_ = row_.child(
-        div()
-            .id("tile-menu")
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(metrics::CONTROL_H_SM))
-            .rounded(px(metrics::RADIUS))
-            .cursor_pointer()
-            .when(menu.open, |d| d.bg(t.fill))
-            .hover(|d| d.bg(t.fill))
-            .on_click(move |_, window, cx| toggle(Press::Toggle, window, cx))
-            .debug_selector(|| "tile-menu".to_string())
-            .child(icon(Icon::Ellipsis, ty::BODY, t.secondary)),
-    );
+    row_ = row_.child(press::tip(
+        press::pressable_fill(
+            "tile-menu",
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(metrics::CONTROL_H_SM))
+                .rounded(px(metrics::RADIUS))
+                .when(menu.open, |d| d.bg(t.fill))
+                .debug_selector(|| "tile-menu".to_string())
+                .child(icon(Icon::Ellipsis, ty::BODY, t.secondary)),
+            Some(t.fill),
+            move |_, window, cx| toggle(Press::Toggle, window, cx),
+        ),
+        "Actions",
+    ));
     if menu.open {
         let close = pick.clone();
         row_ = row_.child(
@@ -276,13 +293,15 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                         // Stopping the agent is set apart from the rest by a hairline.
                         let sep = (item == Item::Stop && n > 0)
                             .then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
-                        let r = row(t, false, true)
-                            .id(item.id())
-                            .cursor_pointer()
-                            .hover(|d| d.bg(t.fill))
-                            .on_click(move |_, window, cx| choose(Press::Item(item), window, cx))
-                            .debug_selector(move || item.id().to_string())
-                            .child(div().flex_1().min_w_0().truncate().child(item.label()));
+                        let r =
+                            press::pressable_fill(
+                                item.id(),
+                                row(t, false, true)
+                                    .debug_selector(move || item.id().to_string())
+                                    .child(press::truncated("label", div().flex_1().child(item.label()), item.label())),
+                                Some(t.fill),
+                                move |_, window, cx| choose(Press::Item(item), window, cx),
+                            );
                         sep.into_iter().chain(std::iter::once(r.into_any_element()))
                     })),
             )),

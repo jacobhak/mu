@@ -25,5 +25,9 @@ pub fn scenes() -> Vec<Scene> {
 
 fn empty(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let v = view([AgentEvent::Notice("hello".into())]);
-    div().p(px(12.0)).text_color(t.label).child(format!("{} entries", v.entries().len())).into_any_element()
+    div()
+        .p(px(12.0))
+        .text_color(t.label)
+        .child(crate::ux::copy::count(v.entries().len(), "entry", "entries"))
+        .into_any_element()
 }

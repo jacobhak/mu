@@ -10,13 +10,13 @@ use crate::bridge::{Ended, HostProxy, Session, SessionOut};
 use crate::child::{self, ChildEvent, Editors, Running, Started};
 use crate::cursor::{Cursor, Out as CursorOut};
 use crate::guard;
-use crate::keys::{self, Run};
+use crate::keys::{self, Prim, Run};
 use crate::launch::AgentStart;
-use crate::notify;
 use crate::palette::{self, Item, Kind};
 use crate::places::{DraftHost, Places};
 use crate::setup;
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::{self, Alert, Confirmed, Outcome, Refusal};
 use crate::views::composer::{Chip, Choices, ComposerEvent, ComposerView, render_composer};
 use crate::views::context;
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
@@ -39,7 +39,7 @@ use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
 use mu_front::agent_view::{AgentView, Effect};
 use mu_front::ask::AskState;
-use mu_front::block::{Block, BlockId, Fold, NoticeTone};
+use mu_front::block::{Block, BlockId, CallState, Fold, NoticeTone};
 use mu_front::child::{ChildThen, Effect as ChildEffect, HostEdit, RunChild, child_done, reply as child_reply};
 use mu_front::composer::Action;
 use mu_front::composer::route::{Delivery, Route};
@@ -51,7 +51,7 @@ use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::sessions::SESSION_COST;
 use mu_front::host::{HostInfo, Pushed};
 use mu_front::keymap::{self, Keymap};
-use mu_front::keys::{Key, KeyCode, Mods};
+use mu_front::keys::Key;
 use mu_front::review::{Review, ReviewResult};
 use serde_json::json;
 use std::cell::RefCell;
@@ -160,6 +160,8 @@ pub enum SessionEvent {
         cwd: PathBuf,
         host: DraftHost,
     },
+    /// The draft gave up waiting for its agent: whatever the start makes is not attached.
+    CancelStart,
     /// A narrowed list for the palette (`/resume`, `/plans`, `/rewind`, `/copy`, `/open`).
     Picker {
         kind: Kind,
@@ -326,7 +328,7 @@ impl SessionView {
         {
             let weak: WeakEntity<Self> = cx.weak_entity();
             this.transcript.pointer = Some(Rc::new(move |touch, window, cx: &mut App| {
-                let _ = weak.update(cx, |s, cx| s.touch(touch, window, cx));
+                ux::gone::update(&weak, cx, |s, cx| s.touch(touch, window, cx));
             }));
         }
         // Earlier history is read when the reader scrolls near the top, not by a frame.
@@ -334,7 +336,7 @@ impl SessionView {
         this.list.set_scroll_handler(move |_, window, cx| {
             let weak = weak.clone();
             window.defer(cx, move |_, cx| {
-                let _ = weak.update(cx, |this, cx| this.page_if_needed(cx));
+                ux::gone::update(&weak, cx, |this, cx| this.page_if_needed(cx));
             });
         });
         this.settle(window, cx);
@@ -512,7 +514,7 @@ impl SessionView {
         });
         cx.spawn_in(window, async move |this, cx| match chosen.await {
             Ok(Ok(Some(paths))) => {
-                let _ = this.update(cx, |this, cx| {
+                ux::gone::update(&this, cx, |this, cx| {
                     if let (Some(dir), Some(d)) = (paths.into_iter().next(), this.draft.as_mut())
                         && d.host == DraftHost::Local
                     {
@@ -522,13 +524,19 @@ impl SessionView {
                 });
             }
             Ok(Err(e)) => {
-                let _ = this.update(cx, |this, cx| {
-                    this.error(&format!("cannot open the folder chooser: {e}"));
+                ux::gone::update(&this, cx, |this, cx| {
+                    this.error(&format!("Cannot open the folder chooser: {e}"));
                     cx.notify();
                 });
             }
-            // Cancelled, or the chooser went away.
-            Ok(Ok(None)) | Err(_) => {}
+            Err(e) => {
+                ux::gone::update(&this, cx, |this, cx| {
+                    this.error(&format!("The folder chooser closed without an answer: {e}"));
+                    cx.notify();
+                });
+            }
+            // Cancelled: the draft keeps its folder.
+            Ok(Ok(None)) => {}
         })
         .detach();
     }
@@ -538,27 +546,26 @@ impl SessionView {
     pub(super) fn place_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(text) = self.draft.as_ref().and_then(|d| d.typing.as_ref()) else { return false };
         let mut text = text.clone();
-        match key.code {
-            KeyCode::Esc => {
+        if keys::is(&key, Prim::Cancel) {
+            self.close_place(window, cx);
+            return true;
+        } else if keys::is(&key, Prim::Submit) {
+            let typed = text.trim();
+            if !typed.is_empty()
+                && let Some(d) = &mut self.draft
+            {
+                d.dir = PathBuf::from(typed);
                 self.close_place(window, cx);
-                return true;
             }
-            KeyCode::Enter => {
-                let typed = text.trim();
-                if !typed.is_empty()
-                    && let Some(d) = &mut self.draft
-                {
-                    d.dir = PathBuf::from(typed);
-                    self.close_place(window, cx);
-                }
-                return true;
-            }
-            KeyCode::Backspace => {
-                text.pop();
-            }
-            KeyCode::Char('u') if key.mods == Mods::CTRL => text.clear(),
-            KeyCode::Char(c) if !key.mods.intersects(Mods::CTRL | Mods::ALT | Mods::SUPER) => text.push(c),
-            _ => return true,
+            return true;
+        } else if keys::text_edit(&key) == Some(keys::Text::KillLine) {
+            text.clear();
+        } else if keys::is_any(&key, Prim::Backspace) {
+            text.pop();
+        } else if let Some(c) = keys::typed(&key) {
+            text.push(c);
+        } else {
+            return true;
         }
         if let Some(d) = &mut self.draft {
             d.typing = Some(text);
@@ -572,7 +579,7 @@ impl SessionView {
         let Some(d) = self.draft.as_mut() else { return false };
         let Some(typed) = d.typing.as_mut() else { return false };
         if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-            typed.push_str(text.lines().next().unwrap_or_default().trim());
+            typed.push_str(text.lines().next().map_or("", str::trim));
             cx.notify();
         }
         true
@@ -592,6 +599,19 @@ impl SessionView {
         }
         d.places = places;
         cx.notify();
+    }
+
+    /// A draft's `Cancel` while its agent starts: the message is back in the composer, the tile is a draft again, and
+    /// the window drops what the start makes.
+    fn cancel_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conn = None;
+        let Some(first) = self.first.take() else { return };
+        if let Some(id) = first.shown {
+            self.agent.drop_local(id);
+        }
+        self.restore(vec![first.input], window, cx);
+        self.notice("Start cancelled: the message is back in the composer");
+        cx.emit(SessionEvent::CancelStart);
     }
 
     /// The agent did not start: the message is back in the composer, and the dock says why.
@@ -620,7 +640,7 @@ impl SessionView {
 
     /// The history is read: a draft's first message goes to its new agent, and shows again (a replay empties what
     /// the client added) until the agent's own echo replaces it.
-    fn send_first(&mut self) {
+    fn send_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(first) = self.first.as_mut().filter(|f| !f.sent) else { return };
         first.sent = true;
         let input = first.input.clone();
@@ -628,12 +648,17 @@ impl SessionView {
         if let Some(first) = self.first.as_mut() {
             first.shown = Some(shown);
         }
-        self.agent.running = true;
+        // gate: allow(swallowed-error) no first message pending means no commands were held back
         let before = self.first.as_mut().map(|f| std::mem::take(&mut f.before)).unwrap_or_default();
         for c in before {
             self.send(c);
         }
-        self.send(Command::Prompt(input));
+        if self.send(Command::Prompt(input.clone())) {
+            self.agent.running = true;
+        } else {
+            self.first_echoed();
+            self.restore(vec![input], window, cx);
+        }
     }
 
     /// The agent echoed the first message: the stand-in goes.
@@ -694,6 +719,11 @@ impl SessionView {
         self.agent.running
     }
 
+    /// A background job is active.
+    pub fn jobs_active(&self) -> bool {
+        self.agent.jobs.iter().any(|j| j.state.is_active())
+    }
+
     /// The view is catching up on what the agent sent while it was away: nothing notifies.
     pub fn catching_up(&self) -> bool {
         self.agent.catching_up
@@ -716,6 +746,7 @@ impl SessionView {
                 while batch.len() < BATCH {
                     match output.try_recv() {
                         Ok(more) => batch.push(more),
+                        // gate: allow(swallowed-error) nothing more is queued (or the agent's channel closed): the batch ends
                         Err(_) => break,
                     }
                 }
@@ -761,7 +792,7 @@ impl SessionView {
         let file = guard::spawn(cx.background_executor(), move || child::private_file(&text));
         cx.spawn_in(window, async move |this, cx| {
             let file = file.await;
-            let _ = this.update_in(cx, |this, window, cx| match file {
+            ux::gone::update_in(&this, cx, |this, window, cx| match file {
                 Ok(path) => {
                     let run = RunChild {
                         argv: vec![path.clone().into_os_string()],
@@ -771,7 +802,7 @@ impl SessionView {
                     };
                     this.run_program(run, window, cx);
                 }
-                Err(e) => this.error(&format!("cannot create temp file: {e}")),
+                Err(e) => this.error(&format!("Cannot create temp file: {e}")),
             });
         })
         .detach();
@@ -788,7 +819,7 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = self.host.clone() else { return self.notice("not connected: the file cannot be read") };
+        let Some(host) = self.host.clone() else { return self.notice("Not connected: the file cannot be read") };
         let args = ReadFile { path: host_path.clone(), missing_ok };
         cx.spawn_in(window, async move |this, cx| {
             let read: Result<String, String> = crate::views::plan::call(&host, READ_FILE, &args).await;
@@ -800,8 +831,8 @@ impl SessionView {
                 }
                 Err(e) => Err(e),
             };
-            let _ = this.update_in(cx, |this, window, cx| match made {
-                Err(e) => this.error(&format!("cannot read {what}: {e}")),
+            ux::gone::update_in(&this, cx, |this, window, cx| match made {
+                Err(e) => this.error(&format!("Cannot read {what}: {e}")),
                 Ok((before, Ok(tmp))) => {
                     let run = RunChild {
                         argv: vec![tmp.clone().into_os_string()],
@@ -811,7 +842,7 @@ impl SessionView {
                     };
                     this.run_program(run, window, cx);
                 }
-                Ok((_, Err(e))) => this.error(&format!("cannot create temp file: {e}")),
+                Ok((_, Err(e))) => this.error(&format!("Cannot create temp file: {e}")),
             });
         })
         .detach();
@@ -821,16 +852,19 @@ impl SessionView {
     /// on this tile, or the default app (Done ends the wait). `mu --attach` is a native session, not a program.
     fn run_program(&mut self, run: RunChild, window: &mut Window, cx: &mut Context<Self>) {
         if self.child.is_some() {
-            return self.notice("another program already has the window");
+            return self.notice("Another program already has the window");
         }
         if matches!(run.then, ChildThen::Attach) {
-            let command = run.argv.get(2).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(command) = run.argv.get(2).map(|c| c.to_string_lossy().into_owned()) else {
+                self.error("Cannot attach: the command has no attach line.");
+                return cx.notify();
+            };
             return cx.emit(SessionEvent::Attach(command));
         }
         let size = self.size(window);
         match child::run(run, &self.editors, size) {
             // A session taken over is a native tile: the agent list takes it (`t`) and attaches the tile.
-            Started::Native(_) => cx.emit(SessionEvent::OpenView("agents")),
+            Started::Native => cx.emit(SessionEvent::OpenView("agents")),
             Started::Failed(fx) => self.child_effects(fx, window, cx),
             Started::Running(mut running) => {
                 let mut events = std::mem::replace(&mut running.events, unbounded_channel().1);
@@ -863,7 +897,7 @@ impl SessionView {
                     let done = guard::spawn(cx.background_executor(), move || child_done(running.then, status));
                     cx.spawn_in(window, async move |this, cx| {
                         let fx = done.await;
-                        let _ = this.update_in(cx, |this, window, cx| {
+                        ux::gone::update_in(&this, cx, |this, window, cx| {
                             this.child_effects(fx, window, cx);
                             this.settle(window, cx);
                         });
@@ -896,7 +930,7 @@ impl SessionView {
                     cx.spawn_in(window, async move |this, cx| {
                         let reply = host.call(name, args).await;
                         let ok = reply.is_ok();
-                        let _ = this.update_in(cx, |this, window, cx| {
+                        ux::gone::update_in(&this, cx, |this, window, cx| {
                             this.child_effects(child_reply(next, reply), window, cx);
                             if let Some(path) = written.filter(|_| ok) {
                                 cx.emit(SessionEvent::HostFileWritten(path));
@@ -973,7 +1007,7 @@ impl SessionView {
             }
             ("open", false) => self.open_file(arg, window, cx),
             ("remote", _) => cx.emit(SessionEvent::Remote(arg.to_string())),
-            ("rename", true) => self.notice("usage: /rename <name>"),
+            ("rename", true) => self.notice("Usage: /rename <name>"),
             ("rename", false) => {
                 self.send(Command::Rename(arg.to_string()));
             }
@@ -1008,24 +1042,25 @@ impl SessionView {
     /// A command that is not a built-in (a skill, a user command): the host expands it to the prompt it stands for,
     /// or to a mode.
     fn expand_slash(&mut self, name: &str, arg: &str, line: &str, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else { return self.notice("not connected: the command cannot be expanded") };
+        let Some(host) = self.host.clone() else { return self.notice("Not connected: the command cannot be expanded") };
         let (name, shown, args) =
             (name.to_string(), format!("/{}", line.trim().trim_start_matches('/')), json!((name, arg)));
         cx.spawn(async move |this, cx| {
             let reply = host.call(EXPAND, args).await;
-            let _ = this.update(cx, |this, cx| {
+            ux::gone::update(&this, cx, |this, cx| {
                 match reply.and_then(|v| serde_json::from_value::<Expanded>(v).map_err(|e| e.to_string())) {
                     Ok(Expanded::Prompt(text)) => {
-                        this.agent.running = true;
-                        this.send(Command::Prompt(UserInput { text, images: Vec::new(), command: Some(shown) }));
+                        if this.send(Command::Prompt(UserInput { text, images: Vec::new(), command: Some(shown) })) {
+                            this.agent.running = true;
+                        }
                     }
                     Ok(Expanded::Mode { name, prompt }) => {
                         this.send(Command::Mode { name, prompt });
                     }
                     Ok(Expanded::UnknownSkill) => {
-                        this.error(&format!("unknown skill {}", name.trim_start_matches("skill:")))
+                        this.error(&format!("Unknown skill {}", name.trim_start_matches("skill:")))
                     }
-                    Ok(Expanded::UnknownCommand) => this.error(&format!("unknown command /{name}")),
+                    Ok(Expanded::UnknownCommand) => this.error(&format!("Unknown command /{name}")),
                     Err(e) => this.error(&e),
                 }
                 cx.notify();
@@ -1045,10 +1080,10 @@ impl SessionView {
 
     /// `/resume`: this directory's sessions, from the host.
     fn load_resume(&mut self, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else { return self.notice("not connected: there is no list to show") };
+        let Some(host) = self.host.clone() else { return self.notice("Not connected: there is no list to show") };
         cx.spawn(async move |this, cx| {
             let items = palette::load_sessions(&host).await;
-            let _ = this.update(cx, |this, cx| match items {
+            ux::gone::update(&this, cx, |this, cx| match items {
                 Ok(items) => this.list(Kind::Resume, items, "no sessions to resume here", cx),
                 Err(e) => this.error(&e),
             });
@@ -1071,6 +1106,7 @@ impl SessionView {
                 self.command(Command::Resume(PathBuf::from(value)));
             }
             Kind::Rewind => {
+                // gate: allow(destructive-without-confirmed) the user typed /rewind and picked the point from the list
                 self.command(Command::Rewind(value.to_string()));
             }
             Kind::Plans => {
@@ -1078,7 +1114,7 @@ impl SessionView {
             }
             Kind::Copy => {
                 cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
-                self.notice("copied");
+                self.notice("Copied");
             }
             Kind::Open => self.open_file(value, window, cx),
             Kind::Views | Kind::SwitchLayout | Kind::SaveLayout | Kind::Profile => {}
@@ -1242,11 +1278,7 @@ impl SessionView {
         match ev {
             ComposerEvent::Submitted(route) => self.submit(route.clone(), window, cx),
             // Esc scrolled up from the end goes back to it; at the end it stops the turn.
-            ComposerEvent::Abort => {
-                if self.close_place(window, cx).is_none() && !self.jump_to_end() && self.agent.running {
-                    self.send(Command::Cancel);
-                }
-            }
+            ComposerEvent::Abort => self.abort(window, cx),
             ComposerEvent::CycleThinking => self.cycle_thinking(window, cx),
             ComposerEvent::PopQueue => {
                 self.send(Command::PopQueue);
@@ -1332,35 +1364,37 @@ impl SessionView {
             Route::Wizard(_) | Route::Nothing => {}
             Route::Send { input, .. } if self.draft.is_some() => self.start_from_draft(input, cx),
             Route::Bash { .. } if self.draft.is_some() => {
-                self.notice("this tile has no agent yet: send a message to start one");
+                self.notice("This tile has no agent yet: send a message to start one");
             }
             Route::NoModel(input) => {
-                self.notice("no model is chosen for this session yet");
+                self.notice("No model is chosen for this session");
                 self.restore(vec![input], window, cx);
             }
             Route::Bash { cmd, include } => {
                 if self.agent.running {
                     self.notice(mu_front::commands::BUSY);
-                } else if !cmd.is_empty() {
+                } else if !cmd.is_empty() && self.send(Command::Bash { cmd, include }) {
                     self.agent.running = true;
-                    self.send(Command::Bash { cmd, include });
                 }
             }
             Route::Slash(cmd) => self.slash(&cmd, window, cx),
-            Route::Send { input, delivery, .. } => self.deliver(input, delivery),
+            Route::Send { input, delivery, .. } => self.deliver(input, delivery, window, cx),
         }
     }
 
-    fn deliver(&mut self, input: UserInput, how: Delivery) {
+    /// A message that was not sent goes back to the composer, with the notice `send` posted.
+    fn deliver(&mut self, input: UserInput, how: Delivery, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = matches!(how, Delivery::Prompt);
         let cmd = match how {
-            Delivery::Prompt => {
-                self.agent.running = true;
-                Command::Prompt(input)
-            }
-            Delivery::Steer => Command::Steer(input),
-            Delivery::FollowUp => Command::FollowUp(input),
+            Delivery::Prompt => Command::Prompt(input.clone()),
+            Delivery::Steer => Command::Steer(input.clone()),
+            Delivery::FollowUp => Command::FollowUp(input.clone()),
         };
-        self.send(cmd);
+        if !self.send(cmd) {
+            self.restore(vec![input], window, cx);
+        } else if prompt {
+            self.agent.running = true;
+        }
     }
 
     fn composer_key(&mut self, action: &Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -1387,17 +1421,63 @@ impl SessionView {
         }
     }
 
-    /// Sends a command to the agent. `false` when the bridge has ended: the tile says so.
-    fn send(&mut self, c: Command) -> bool {
-        let sent = !self.ended && self.session.as_ref().is_some_and(|s| s.send(c));
-        if !sent {
-            if self.draft.is_some() {
-                self.notice("this tile has no agent yet: send a message to start one");
-            } else {
-                self.notice("not connected: the message was not sent");
+    /// Sends a command to the agent, or says why it cannot: no agent yet, or the bridge has ended.
+    fn try_send(&mut self, c: Command) -> Outcome {
+        if self.draft.is_some() {
+            return Err(Refusal::new("This tile has no agent yet: send a message to start one"));
+        }
+        if !self.ended && self.session.as_ref().is_some_and(|s| s.send(c)) {
+            Ok(())
+        } else {
+            Err(Refusal::failed("Not connected: the message was not sent"))
+        }
+    }
+
+    /// Esc: from a scrolled-up view back to the end; at the end it stops the turn, and a running bash command only
+    /// once a native alert says so.
+    pub(super) fn abort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_place(window, cx).is_some() || self.jump_to_end() || !self.agent.running {
+            return;
+        }
+        let command = self
+            .agent
+            .open_calls()
+            .into_iter()
+            .find(|(_, c)| c.name == "bash" && c.state == CallState::Running)
+            .map(|(_, c)| c.args["command"].as_str().unwrap_or("").to_string());
+        match command {
+            None => {
+                // gate: allow(destructive-without-confirmed) the user's own Esc with no command running; the turn stays resumable
+                self.send(Command::Cancel);
+            }
+            Some(command) => {
+                let first = command.lines().next().unwrap_or("");
+                let detail = format!("`{first}` stops where it is. Its output so far stays in the card.");
+                let alert = Alert::new("Stop the running command?", detail, "Stop Command").cancel("Keep Running");
+                crate::ux::confirm(window, cx, alert, |this, yes, _, _| this.stop_turn(yes));
             }
         }
-        sent
+    }
+
+    /// Cancels the turn, which kills the command it runs.
+    fn stop_turn(&mut self, _: Confirmed) {
+        self.send(Command::Cancel);
+    }
+
+    /// `try_send`, with the refusal shown in the transcript. `false` when nothing was sent.
+    fn send(&mut self, c: Command) -> bool {
+        match self.try_send(c) {
+            Ok(()) => true,
+            Err(refusal) => {
+                let note = refusal.note();
+                if note.is_error() {
+                    self.error(&note.text)
+                } else {
+                    self.notice(&note.text)
+                }
+                false
+            }
+        }
     }
 
     // ------------------------------------------------------------------ the notices and the state the tile shows
@@ -1425,7 +1505,7 @@ impl SessionView {
     #[cfg(test)]
     pub(crate) fn dock_line(&self) -> String {
         match &self.dialogs.shown {
-            Some(Dock::Connection(c)) => c.line(),
+            Some(Dock::Connection(c)) => c.line().to_string(),
             _ => String::new(),
         }
     }
@@ -1497,14 +1577,15 @@ impl SessionView {
         matches!(&self.dialogs.shown, Some(d) if !matches!(d, Dock::Connection(_)))
     }
 
-    /// The composer takes the keys unless a request, connection dock, overlay, cursor or terminal has them.
+    /// The composer takes the keys unless a request, a connection's dock (attaching leaves it the keys: a message can
+    /// be typed meanwhile, and Esc still reaches the dock), overlay, cursor or terminal has them.
     pub fn wants_composer(&self) -> bool {
         !self.request_docked()
-            && !matches!(self.dialogs.shown, Some(Dock::Connection(_)))
+            && !matches!(&self.dialogs.shown, Some(Dock::Connection(c)) if !matches!(c, ConnState::Attaching { .. }))
             && self.cursor.is_none()
             && self.agent.pty.is_none()
             && self.child.is_none()
-            && !self.pointer.is_active()
+            && !self.pointer.takes_keys()
             && !self.menu.open
             && !self.draft.as_ref().is_some_and(|d| d.typing.is_some())
     }
@@ -1582,7 +1663,7 @@ impl SessionView {
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 let Ok(Some(every)) = this.read_with(cx, |this, _| this.pace().every()) else {
-                    let _ = this.update(cx, |this, _| this.animating = false);
+                    ux::gone::update(&this, cx, |this, _| this.animating = false);
                     break;
                 };
                 cx.background_executor().timer(every).await;
@@ -1637,6 +1718,7 @@ impl SessionView {
             Block::UserPrompt { text, .. } => Some(text.as_str()),
             _ => None,
         });
+        // gate: allow(swallowed-error) no prompt yet: the title falls back to the status title or the placeholder
         crate::watch::session_title(self.agent.status.title.as_deref(), prompt.unwrap_or_default())
     }
 
@@ -1663,9 +1745,11 @@ impl SessionView {
     }
 }
 
-/// The seconds of a reconnect notice: `connection lost; reconnecting in 2s (Ctrl-C quits)`.
+/// The seconds of a reconnect notice (`attach::RECONNECT_NOTICE`, the seconds, `s`): mu-front sends the notice as
+/// text only.
 fn retry_secs(text: &str) -> Option<u64> {
-    text.strip_prefix("connection lost; reconnecting in ")?.split('s').next()?.parse().ok()
+    // gate: allow(swallowed-error) text that is no countdown is None: it is not a reconnect notice
+    text.strip_prefix(mu_front::attach::RECONNECT_NOTICE)?.split('s').next()?.parse().ok()
 }
 
 /// What a request effect asks, as the notification says it: the question, the approval's `<tool>: <summary>`.

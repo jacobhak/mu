@@ -1,8 +1,10 @@
 //! What the agent and the bridge send, applied to the session: the bridge's messages, the agent's events through the
 //! reducer, and what the reducer leaves for the window (requests, images, the working directory, lists).
 use super::*;
+use crate::ux::secret::Secret;
 
 impl SessionView {
+    #[cfg(any(test, feature = "shots"))]
     pub fn on_out(&mut self, out: SessionOut, window: &mut Window, cx: &mut Context<Self>) {
         self.take_out(out, window, cx);
         self.settle(window, cx);
@@ -15,7 +17,7 @@ impl SessionView {
             SessionOut::Connected(info) => self.connected(info, window, cx),
             SessionOut::Event(e) => self.on_event(e, window, cx),
             SessionOut::Secret(ask) => {
-                let state = SecretState { ask, text: String::new(), status: SecretStatus::First };
+                let state = SecretState { ask, text: Secret::default(), status: SecretStatus::First };
                 self.dialogs.open(Dock::Secret(Box::new(state)));
             }
             SessionOut::Notice(text) => self.notice(&text),
@@ -54,7 +56,7 @@ impl SessionView {
         self.load_models(false, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(COMPLETIONS, serde_json::Value::Null).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            ux::gone::update_in(&this, cx, |this, window, cx| {
                 match reply.and_then(|v| serde_json::from_value::<Completions>(v).map_err(|e| e.to_string())) {
                     Ok(c) => {
                         if let Some(e) = c.error {
@@ -67,7 +69,7 @@ impl SessionView {
                             composer.set_commands(entries, window, cx);
                         });
                     }
-                    Err(e) => this.error(&format!("cannot read the completion list: {e}")),
+                    Err(e) => this.error(&format!("Cannot read the completion list: {e}")),
                 }
             });
         })
@@ -83,7 +85,7 @@ impl SessionView {
                 .call(MODEL_ROWS, serde_json::Value::Null)
                 .await
                 .and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string()));
-            let _ = this.update_in(cx, |this, window, cx| match rows {
+            ux::gone::update_in(&this, cx, |this, window, cx| match rows {
                 Ok(rows) => {
                     let listed = this.composer.update(cx, |c, cx| {
                         c.set_models(&rows);
@@ -95,10 +97,11 @@ impl SessionView {
                         listed
                     });
                     if open && !listed {
-                        this.notice("no models available; use /login to configure a provider");
+                        this.notice("No models available; use /login to configure a provider");
                     }
                 }
-                Err(e) if open => this.error(&format!("cannot list models: {e}")),
+                Err(e) if open => this.error(&format!("Cannot list models: {e}")),
+                // gate: allow(swallowed-error) the list is read in the background: only a user's open of the chip reports it
                 Err(_) => {}
             });
         })
@@ -111,25 +114,35 @@ impl SessionView {
         let Some(host) = self.host.clone() else { return };
         cx.spawn_in(window, async move |this, cx| {
             let sources = host.call(REFRESH_SOURCES, serde_json::Value::Null).await;
-            let Ok(sources) = sources.and_then(|v| serde_json::from_value::<Vec<String>>(v).map_err(|e| e.to_string()))
-            else {
-                return;
+            let sources = sources.and_then(|v| serde_json::from_value::<Vec<String>>(v).map_err(|e| e.to_string()));
+            let sources = match sources {
+                Ok(sources) => sources,
+                Err(e) => {
+                    ux::gone::update(&this, cx, |this, cx| {
+                        this.error(&format!("Cannot refresh the model sources: {e}"));
+                        cx.notify();
+                    });
+                    return;
+                }
             };
             for source in sources {
                 let host = host.clone();
                 let this = this.clone();
                 cx.spawn(async move |cx| {
-                    let _ = host.call(REFRESH_SOURCE, serde_json::json!(source)).await;
+                    let refreshed = host.call(REFRESH_SOURCE, serde_json::json!(source)).await;
                     let rows = host.call(MODEL_ROWS, serde_json::Value::Null).await;
-                    let _ = this.update(cx, |this, cx| {
-                        if let Ok(rows) =
-                            rows.and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string()))
-                        {
-                            this.composer.update(cx, |c, cx| {
+                    ux::gone::update(&this, cx, |this, cx| {
+                        if let Err(e) = refreshed {
+                            this.error(&format!("Cannot refresh the model source {source}: {e}"));
+                        }
+                        match rows.and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string())) {
+                            Ok(rows) => this.composer.update(cx, |c, cx| {
                                 c.set_models(&rows);
                                 cx.notify();
-                            });
+                            }),
+                            Err(e) => this.error(&format!("Cannot list models: {e}")),
                         }
+                        cx.notify();
                     });
                 })
                 .detach();
@@ -185,7 +198,16 @@ impl SessionView {
                     self.conn = Some(ConnState::Reconnecting { host, secs });
                 }
             }
-            None if !matches!(self.conn, Some(ConnState::Exited { .. } | ConnState::Detached { .. })) => {
+            None if !matches!(
+                self.conn,
+                Some(
+                    ConnState::Exited { .. }
+                        | ConnState::Detached { .. }
+                        | ConnState::Starting { .. }
+                        | ConnState::StartFailed { .. }
+                )
+            ) =>
+            {
                 self.conn = self.agent.catching_up.then_some(ConnState::Attaching { host, messages: None });
             }
             None => {}
@@ -194,7 +216,7 @@ impl SessionView {
             self.apply(f, window, cx);
         }
         if caught_up {
-            self.send_first();
+            self.send_first(window, cx);
         }
         if streams && !self.list.is_following_tail() {
             self.transcript.new_output = true;
@@ -206,8 +228,11 @@ impl SessionView {
         for f in fx {
             let Effect::Notify(kind) = f else { continue };
             let detail = match kind {
+                // gate: allow(swallowed-error) a notification without a detail line shows none: an empty string
                 NotifyKind::Request => fx.iter().find_map(request_text).unwrap_or_default(),
-                NotifyKind::TurnEnd => started.map(|t| notify::elapsed(t.elapsed())).unwrap_or_default(),
+                // gate: allow(swallowed-error) a notification without a detail line shows none: an empty string
+                NotifyKind::TurnEnd => started.map(|t| crate::ux::copy::duration(t.elapsed())).unwrap_or_default(),
+                // gate: allow(swallowed-error) a notification without a detail line shows none: an empty string
                 NotifyKind::TurnFailed => self.last_error().unwrap_or_default(),
                 NotifyKind::JobDone | NotifyKind::Locked => String::new(),
             };
@@ -231,16 +256,25 @@ impl SessionView {
             Effect::Restarted => self.cursor = None,
             Effect::ImageBytes { block, index, blob } => {
                 let Some(host) = self.host.clone() else { return };
-                let args = serde_json::to_value(ImageBytes { blob }).unwrap_or_default();
+                let args = match serde_json::to_value(ImageBytes { blob }) {
+                    Ok(args) => args,
+                    Err(e) => return self.error(&format!("Cannot ask for the image: {e}")),
+                };
                 cx.spawn_in(window, async move |this, cx| {
                     let image = match host.call(IMAGE_BYTES, args).await {
                         Ok(v) => serde_json::from_value::<ImageReply>(v)
-                            .ok()
-                            .map(|r| Image { data: r.data_b64, ..Default::default() }),
-                        Err(_) => None,
+                            .map(|r| Image { data: r.data_b64, ..Default::default() })
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e),
                     };
-                    let _ = this.update(cx, |this, cx| {
-                        this.agent.local_image(block, index, image);
+                    ux::gone::update(&this, cx, |this, cx| {
+                        match image {
+                            Ok(image) => this.agent.local_image(block, index, Some(image)),
+                            Err(e) => {
+                                this.error(&format!("Cannot load the image: {e}"));
+                                this.agent.local_image(block, index, None);
+                            }
+                        }
                         cx.notify();
                     });
                 })
@@ -254,7 +288,7 @@ impl SessionView {
             Effect::Ask { questions, reply } => {
                 if questions.is_empty() {
                     // The agent gave up waiting (its receiver is gone) when this fails.
-                    let _ = reply.send(Some(vec![]));
+                    ux::gone::reply(reply.send(Some(vec![])));
                     return;
                 }
                 self.dialogs.set_aside_approval();
@@ -270,7 +304,7 @@ impl SessionView {
                 };
                 cx.spawn_in(window, async move |this, cx| {
                     let answer = crate::views::plan::call::<_, Vec<Tier>>(&host, PLAN_TIERS, &()).await;
-                    let _ = this.update(cx, |this, cx| {
+                    ux::gone::update(&this, cx, |this, cx| {
                         let (tiers, why) = plan_tiers(answer);
                         if let Some(why) = why {
                             this.error(&why);
@@ -296,8 +330,9 @@ impl SessionView {
                         let args = json!(path);
                         cx.spawn_in(window, async move |this, cx| {
                             let cost =
+                                // gate: allow(swallowed-error) a cost that cannot be read shows as none, as for a subagent without one
                                 host.call(SESSION_COST, args).await.ok().and_then(|v| serde_json::from_value(v).ok());
-                            let _ = this.update(cx, |this, cx| {
+                            ux::gone::update(&this, cx, |this, cx| {
                                 this.agent.subagent_cost(&name, cost);
                                 cx.notify();
                             });
@@ -310,7 +345,7 @@ impl SessionView {
             Effect::TurnEnded { aborted } => self.agent.turn_aborted = aborted,
             Effect::Restore { queued } => {
                 if !self.agent.turn_aborted {
-                    self.notice("queued messages were not sent; they are back in the composer");
+                    self.notice("Queued messages were not sent; they are back in the composer");
                 }
                 self.restore(queued, window, cx);
             }

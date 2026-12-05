@@ -277,10 +277,11 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        // First: a panic below must not leave the process in `work`, which is deleted, for the next test.
+        let _ = std::env::set_current_dir(&self.cwd);
         for row in self.agents() {
             let _ = crate::guard::background(|| launch::stop_agent(&self.mu, &row.id));
         }
-        let _ = std::env::set_current_dir(&self.cwd);
         // SAFETY: see `new`.
         unsafe {
             for (k, v) in &self.saved {
@@ -319,7 +320,6 @@ fn remote_bin() -> PathBuf {
 
 /// The running app: its window, its shell, and the context to drive it.
 pub struct App {
-    #[allow(dead_code)] // the window's own handle, for the journeys that need it
     pub window: WindowHandle<Root>,
     pub shell: Entity<Shell>,
     pub vcx: VisualTestContext,

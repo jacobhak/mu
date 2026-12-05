@@ -7,8 +7,9 @@ use super::{
 };
 use crate::palette::{Item, Kind, Mode, Palette, Row, Tag};
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Entity, Hsla, div, px};
+use gpui::{AnyElement, Div, Entity, Hsla, Stateful, div, px};
 
 use metrics::PALETTE_W;
 
@@ -26,7 +27,7 @@ pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>) -> AnyElement
     let t = c.t;
     match p.mode {
         Mode::Agent => {
-            let rows = p.rows().iter().enumerate().map(|(i, r)| agent_row(t, p, r, i == p.selected)).collect();
+            let rows = p.rows().iter().enumerate().map(|(i, r)| agent_row(t, p, r, i, i == p.selected)).collect();
             shell(t)
                 .child(query_row(t, &p.query, "Find agent…", line))
                 .child(separator(t))
@@ -43,7 +44,7 @@ pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>) -> AnyElement
                 if i == p.selected {
                     at = Some(rows.len());
                 }
-                rows.push(full_row(t, p, r, i == p.selected));
+                rows.push(full_row(t, p, r, i, i == p.selected));
             }
             shell(t)
                 .child(query_row(t, &p.query, "", line))
@@ -102,14 +103,11 @@ pub fn picker(
             row(t, on, true)
                 .when_some(r.icon, |d, i| d.child(icon(i, ty::BODY, row_fg(t, on, true, t.tertiary))))
                 .child(div().flex_none().child(r.label.clone()))
-                .child(
-                    meta(t)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(row_fg(t, on, true, t.secondary))
-                        .child(r.detail.clone()),
-                )
+                .child(press::truncated(
+                    press::item_id("picker-detail", i),
+                    meta(t).flex_1().text_color(row_fg(t, on, true, t.secondary)).child(r.detail.clone()),
+                    r.detail.clone(),
+                ))
                 .when(!r.key.is_empty(), |d| d.child(shortcut(t, &r.key).text_color(row_fg(t, on, true, t.secondary))))
                 .into_any_element(),
         );
@@ -199,7 +197,7 @@ fn picker_icon(item: &Item) -> Option<Icon> {
 
 // ---------------------------------------------------------------- rows
 
-fn agent_row(t: &Theme, p: &Palette, r: &Row, selected: bool) -> AnyElement {
+fn agent_row(t: &Theme, p: &Palette, r: &Row, at: usize, selected: bool) -> AnyElement {
     let lead = match r.state {
         Some(s) => row_state_icon(t, s, ty::BODY, selected, true),
         None => icon(Icon::Clock, ty::BODY, row_fg(t, selected, true, t.tertiary)),
@@ -207,26 +205,30 @@ fn agent_row(t: &Theme, p: &Palette, r: &Row, selected: bool) -> AnyElement {
     row(t, selected, true)
         .child(lead)
         .child(div().flex_none().child(r.label.clone()))
-        .child(detail(t, &r.detail, selected))
+        .child(detail(t, &r.detail, at, selected))
         .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)))
         .into_any_element()
 }
 
-fn full_row(t: &Theme, p: &Palette, r: &Row, selected: bool) -> AnyElement {
+fn full_row(t: &Theme, p: &Palette, r: &Row, at: usize, selected: bool) -> AnyElement {
     row(t, selected, true)
         .when_some(r.state, |d, s| d.child(row_state_icon(t, s, ty::BODY, selected, true)))
         .child(div().flex_none().child(r.label.clone()))
-        .child(detail(t, &r.detail, selected))
+        .child(detail(t, &r.detail, at, selected))
         .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)))
         .into_any_element()
 }
 
 /// The row's detail in secondary, which the accent selection takes over.
-fn detail(t: &Theme, text: &str, selected: bool) -> Div {
-    meta(t).flex_1().min_w_0().truncate().text_color(row_fg(t, selected, true, t.secondary)).child(text.to_string())
+fn detail(t: &Theme, text: &str, at: usize, selected: bool) -> Stateful<Div> {
+    press::truncated(
+        press::item_id("row-detail", at),
+        meta(t).flex_1().text_color(row_fg(t, selected, true, t.secondary)).child(text.to_string()),
+        text.to_string(),
+    )
 }
 
-/// A row's binding: macOS glyphs on macOS, the words Linux menus use elsewhere (`views::mac_keys` would respell
+/// A row's binding: macOS glyphs on macOS, the words Linux menus use elsewhere (`ux::copy::keys` would respell
 /// `Ctrl+X b` there).
 fn keys(t: &Theme, mac: bool, keys: &str, selected: bool) -> Div {
     let color: Hsla = row_fg(t, selected, true, t.secondary);

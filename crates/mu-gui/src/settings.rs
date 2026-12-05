@@ -9,8 +9,11 @@ mod tests;
 
 use crate::bridge::HostProxy;
 use crate::guard;
-use crate::keys::Run;
+use crate::keys::{self as kb, Move, Prim, Run};
 use crate::theme::{self, Theme};
+use crate::ux;
+use crate::ux::Note as UxNote;
+use crate::ux::Sentence;
 use crate::views::ViewCtx;
 use crate::views::memory;
 use crate::views::plan::call;
@@ -29,6 +32,7 @@ use mu_front::host::mcp::{MCP_SERVERS, McpServers};
 use mu_front::host::models::{ROLE_TABLE, RoleTable, SET_TABLE, SetTable};
 use mu_front::host::startup::{self, Startup};
 use mu_front::host::web::{WEB_STATE, WebState};
+use mu_front::keys::Mods;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -37,6 +41,17 @@ use std::rc::Rc;
 struct LastPane(Pane);
 
 impl Global for LastPane {}
+
+/// Counts the setup flows' changes to a host (a key, a server, a role, memory): the open window reads its facts again.
+struct HostChanged(u64);
+
+impl Global for HostChanged {}
+
+/// A setup flow in the main window changed what a host holds.
+pub fn host_changed(cx: &mut App) {
+    let n = cx.try_global::<HostChanged>().map_or(0, |c| c.0);
+    cx.set_global(HostChanged(n + 1));
+}
 
 /// The open window, so that Cmd+, brings it forward instead of opening a second one.
 struct Open(WindowHandle<Settings>);
@@ -106,6 +121,7 @@ impl Settings {
             pane_scroll: gpui::ScrollHandle::new(),
         };
         s.read_host(cx);
+        cx.observe_global::<HostChanged>(|s, cx| s.read_host(cx)).detach();
         s
     }
 
@@ -128,7 +144,7 @@ impl Settings {
         let path_read = guard::spawn(cx.background_executor(), Configs::load);
         cx.spawn(async move |this, cx| {
             let cfg = path_read.await;
-            let _ = this.update(cx, |s, cx| {
+            ux::gone::update(&this, cx, |s, cx| {
                 s.prefs = Prefs::of(&cfg);
                 s.keys.apply(&cfg.mu.keys);
                 s.read_host(cx);
@@ -179,9 +195,10 @@ impl Settings {
         let generation = self.generation;
         let task = cx.spawn(async move |this, cx| {
             let answer = read.await;
-            let _ = this.update(cx, |s, cx| {
+            ux::gone::update(&this, cx, |s, cx| {
                 if s.generation == generation {
                     put(&mut s.facts, Some(answer));
+                    s.clamp_pane_at();
                     cx.notify();
                 }
             });
@@ -193,7 +210,36 @@ impl Settings {
         paths::config_path()
     }
 
-    fn on_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
+    /// The window's title follows the pane, and the key focus stays on the window.
+    fn sync_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
+        window.set_window_title(self.pane.title());
+    }
+
+    /// A number is being typed and differs from what is saved.
+    fn dirty_edit(&self) -> bool {
+        self.editing.as_ref().is_some_and(|e| e.draft != e.field.draft(&self.prefs))
+    }
+
+    /// The keyboard highlight stays on a row the pane has: the rows change with the host's facts.
+    fn clamp_pane_at(&mut self) {
+        if self.pane != Pane::Keys {
+            let rows = self.pane_actions().len();
+            self.pane_at = self.pane_at.min(rows.saturating_sub(1));
+        }
+    }
+
+    fn on_msg(&mut self, msg: Msg, window: &mut Window, cx: &mut Context<Self>) {
+        // A click elsewhere does not drop a typed number: it is saved with Enter or given up with Esc.
+        if self.dirty_edit() && !matches!(&msg, Msg::Begin(f) if self.editing.as_ref().is_some_and(|e| e.field == *f)) {
+            self.note = Some(Note {
+                at: None,
+                note: UxNote::info("Press Enter to save the number you typed, or Esc to discard it."),
+            });
+            return cx.notify();
+        }
         match msg {
             Msg::Pane(p) => {
                 self.pane = p;
@@ -207,6 +253,7 @@ impl Settings {
             Msg::NextHost => {
                 if !self.hosts.is_empty() {
                     self.host = (self.host + 1) % self.hosts.len();
+                    self.pane_at = 0;
                     self.read_host(cx);
                 }
             }
@@ -215,7 +262,9 @@ impl Settings {
                 self.persist(cx, false, Some(At::Switch(sw)), move |path| config::write_switch(path, sw, on));
             }
             Msg::Begin(field) => {
-                self.editing = Some(Editing { field, draft: field.draft(&self.prefs), error: None });
+                if self.editing.as_ref().is_none_or(|e| e.field != field) {
+                    self.editing = Some(Editing { field, draft: field.draft(&self.prefs), error: None });
+                }
             }
             Msg::Cycle(c) => {
                 let word = c.next(self.prefs.word(c));
@@ -226,14 +275,29 @@ impl Settings {
             Msg::Open(row) => self.open_row(row, None, cx),
             Msg::OpenAt(row, item) => self.open_row(row, Some(item), cx),
             Msg::Record(row) => {
-                self.keys.select(row);
-                self.keys.start_recording();
-            }
-            Msg::Reset => {
-                if let Some(c) = self.keys.reset() {
-                    self.persist(cx, false, None, move |path| config::write_keys(path, &c));
+                if self.keys.selected() == Some(row) {
+                    self.keys.start_recording();
+                } else {
+                    self.keys.select(row);
                 }
             }
+            Msg::Reset => match self.keys.resettable() {
+                Ok(row) => {
+                    let (ctx, name) = (row.ctx, row.name);
+                    let alert = crate::ux::Alert::new(
+                        format!("Reset {} to its default?", name.replace('_', " ")),
+                        format!("Removes its binding from config.toml; {} applies again.", row.default),
+                        "Reset Binding",
+                    );
+                    crate::ux::confirm(window, cx, alert, move |this, yes, _, cx| {
+                        if let Some(c) = this.keys.reset(ctx, name, yes) {
+                            this.persist(cx, false, None, move |path| config::write_keys(path, &c));
+                            cx.notify();
+                        }
+                    });
+                }
+                Err(why) => self.note = Some(Note { at: None, note: why.into() }),
+            },
         }
         cx.notify();
     }
@@ -243,7 +307,7 @@ impl Settings {
         let launch = self.launch.clone();
         let at = At::Open(row, item.clone());
         let refused = model::open_row(|h, s, item| launch(h, s, item, cx), host.as_deref(), row, item).err();
-        self.note = refused.map(|text| Note { at: Some(at), text });
+        self.note = refused.map(|text| Note { at: Some(at), note: UxNote::error(Sentence::new(&text)) });
     }
 
     /// Writes the config in the background, and reads it again, so the panes show what was written. A refusal is the
@@ -258,18 +322,18 @@ impl Settings {
         let path = self.path();
         cx.spawn(async move |this, cx| {
             let done = guard::spawn(cx.background_executor(), move || write(&path).map(|()| Configs::load())).await;
-            let _ = this.update(cx, |this, cx| {
+            ux::gone::update(&this, cx, |this, cx| {
                 match done {
                     Ok(cfg) => {
                         (this.apply)(&cfg, cx);
                         this.prefs = Prefs::of(&cfg);
                         this.keys.apply(&cfg.mu.keys);
                         this.editing = None;
-                        this.note = Some(Note { at, text: "Saved to config.toml.".into() });
+                        this.note = Some(Note { at, note: UxNote::info("Saved to config.toml.") });
                     }
                     Err(why) => match this.editing.as_mut().filter(|_| field) {
                         Some(e) => e.error = Some(why),
-                        None => this.note = Some(Note { at, text: why }),
+                        None => this.note = Some(Note { at, note: UxNote::error(Sentence::new(&why)) }),
                     },
                 }
                 cx.notify();
@@ -314,12 +378,12 @@ impl Settings {
         let m = &ks.modifiers;
         let typed = ks.key_char.clone().filter(|_| !m.control && !m.platform);
         if self.pane == Pane::Keys && self.keys.recording() {
-            if ks.key == "escape" {
+            if kb::stroke_is(ks, Prim::Cancel) {
                 self.keys.cancel_recording();
             } else {
                 match self.keys.record(ks) {
                     Ok(c) => self.persist(cx, false, None, move |path| config::write_keys(path, &c)),
-                    Err(why) => self.note = Some(Note { at: None, text: why }),
+                    Err(why) => self.note = Some(Note { at: None, note: UxNote::error(why) }),
                 }
             }
             return cx.notify();
@@ -327,183 +391,158 @@ impl Settings {
         if self.editing.is_some() {
             return self.edit_key(ks, typed.as_deref(), cx);
         }
+        let Some(key) = kb::key_of(ks) else { return };
         // Pane switching: Ctrl+Tab / Ctrl+Shift+Tab, or Cmd/Alt + 1..0.
-        if ks.key == "tab" && m.control && !m.alt && !m.platform {
+        let tab = |mods| kb::is_with(&key, Prim::Tab, mods);
+        if tab(Mods::CTRL) || tab(Mods::CTRL | Mods::SHIFT) {
             let pos = Pane::ALL.iter().position(|&p| p == self.pane).unwrap_or(0);
-            let next =
-                if m.shift { (pos + Pane::ALL.len() - 1) % Pane::ALL.len() } else { (pos + 1) % Pane::ALL.len() };
-            return self.on_msg(Msg::Pane(Pane::ALL[next]), cx);
-        }
-        if (m.platform || m.alt) && !m.control && !m.shift {
-            let idx = match ks.key.as_str() {
-                "1" => Some(0),
-                "2" => Some(1),
-                "3" => Some(2),
-                "4" => Some(3),
-                "5" => Some(4),
-                "6" => Some(5),
-                "7" => Some(6),
-                "8" => Some(7),
-                "9" => Some(8),
-                "0" => Some(9),
-                _ => None,
+            let next = if key.mods.contains(Mods::SHIFT) {
+                (pos + Pane::ALL.len() - 1) % Pane::ALL.len()
+            } else {
+                (pos + 1) % Pane::ALL.len()
             };
-            if let Some(i) = idx {
-                return self.on_msg(Msg::Pane(Pane::ALL[i]), cx);
-            }
+            return self.on_msg(Msg::Pane(Pane::ALL[next]), window, cx);
         }
+        if key.mods.intersects(Mods::SUPER | Mods::ALT)
+            && !key.mods.intersects(Mods::CTRL | Mods::SHIFT)
+            && let Some(d) = kb::digit_any(&key)
+            && let Some(pane) = Pane::ALL.get((d as usize + 9) % 10)
+        {
+            return self.on_msg(Msg::Pane(*pane), window, cx);
+        }
+        let motion = kb::motion(&key, self.pane != Pane::Keys && !self.searching);
         if self.pane != Pane::Keys {
-            let plain = !m.control && !m.alt && !m.platform && !m.shift;
-            let ctrl = m.control && !m.alt && !m.platform && !m.shift;
             let actions = self.pane_actions();
             let len = actions.len();
-            match ks.key.as_str() {
-                "escape" if plain => {
-                    window.remove_window();
-                    return;
-                }
-                "left" | "h" if plain => {
-                    let pos = Pane::ALL.iter().position(|&p| p == self.pane).unwrap_or(0);
-                    let prev = (pos + Pane::ALL.len() - 1) % Pane::ALL.len();
-                    return self.on_msg(Msg::Pane(Pane::ALL[prev]), cx);
-                }
-                "right" | "l" if plain => {
-                    let pos = Pane::ALL.iter().position(|&p| p == self.pane).unwrap_or(0);
-                    let next = (pos + 1) % Pane::ALL.len();
-                    return self.on_msg(Msg::Pane(Pane::ALL[next]), cx);
-                }
-                "up" | "k" if plain => {
+            let step = |pos: usize, by: isize| (pos + Pane::ALL.len()).wrapping_add_signed(by) % Pane::ALL.len();
+            let pos = Pane::ALL.iter().position(|&p| p == self.pane).unwrap_or(0);
+            if kb::is(&key, Prim::Cancel) {
+                window.remove_window();
+                return;
+            }
+            match motion {
+                Some(Move::Left) => return self.on_msg(Msg::Pane(Pane::ALL[step(pos, -1)]), window, cx),
+                Some(Move::Right) => return self.on_msg(Msg::Pane(Pane::ALL[step(pos, 1)]), window, cx),
+                Some(Move::Up) => {
                     self.pane_at = self.pane_at.saturating_sub(1);
                     self.scroll_pane(40.0);
                 }
-                "p" if ctrl => {
-                    self.pane_at = self.pane_at.saturating_sub(1);
-                    self.scroll_pane(40.0);
-                }
-                "down" | "j" if plain => {
+                Some(Move::Down) => {
                     if len > 0 {
                         self.pane_at = (self.pane_at + 1).min(len - 1);
                     }
                     self.scroll_pane(-40.0);
                 }
-                "n" if ctrl => {
-                    if len > 0 {
-                        self.pane_at = (self.pane_at + 1).min(len - 1);
-                    }
-                    self.scroll_pane(-40.0);
-                }
-                "pageup" if plain => self.scroll_pane(200.0),
-                "pagedown" if plain => self.scroll_pane(-200.0),
-                "u" if ctrl => self.scroll_pane(200.0),
-                "d" if ctrl => self.scroll_pane(-200.0),
-                "home" if plain => {
+                Some(Move::PageUp | Move::HalfUp) => self.scroll_pane(200.0),
+                Some(Move::PageDown | Move::HalfDown) => self.scroll_pane(-200.0),
+                Some(Move::Top) => {
                     self.pane_at = 0;
                     self.scroll_pane(1e6);
                 }
-                "end" if plain => {
+                Some(Move::Bottom) => {
                     self.pane_at = len.saturating_sub(1);
                     self.scroll_pane(-1e6);
                 }
-                "enter" | "space" if plain => {
+                None if kb::is(&key, Prim::Submit) || kb::is(&key, Prim::Space) => {
                     if let Some(msg) = actions.get(self.pane_at).cloned() {
-                        return self.on_msg(msg, cx);
+                        return self.on_msg(msg, window, cx);
                     }
                 }
-                _ => return,
+                None => return,
             }
             return cx.notify();
         }
+        let jump = |mv: Option<Move>| match mv {
+            Some(Move::Up) => Some(-1),
+            Some(Move::Down) => Some(1),
+            Some(Move::PageUp) => Some(-10),
+            Some(Move::PageDown) => Some(10),
+            Some(Move::Top) => Some(-1000),
+            Some(Move::Bottom) => Some(1000),
+            _ => None,
+        };
         if self.searching {
-            match ks.key.as_str() {
-                "escape" => {
-                    self.searching = false;
-                    self.keys.set_query("");
-                }
-                "backspace" => self.keys.backspace(),
-                "up" => self.keys.move_by(-1),
-                "down" => self.keys.move_by(1),
-                "pageup" => self.keys.move_by(-10),
-                "pagedown" => self.keys.move_by(10),
-                "home" => self.keys.move_by(-1000),
-                "end" => self.keys.move_by(1000),
-                "enter" => self.keys.start_recording(),
-                _ => {
-                    if let Some(t) = &typed {
-                        self.keys.type_text(t);
-                    }
-                }
+            if kb::is(&key, Prim::Cancel) {
+                self.searching = false;
+                self.keys.set_query("");
+            } else if kb::is(&key, Prim::Backspace) {
+                self.keys.backspace();
+            } else if let Some(by) = jump(motion) {
+                self.keys.move_by(by);
+            } else if kb::is(&key, Prim::Submit) {
+                self.keys.start_recording();
+            } else if motion.is_none()
+                && let Some(t) = &typed
+            {
+                self.keys.type_text(t);
             }
-        } else {
-            match ks.key.as_str() {
-                "escape" => {
-                    window.remove_window();
-                    return;
-                }
-                "up" => self.keys.move_by(-1),
-                "down" => self.keys.move_by(1),
-                "pageup" => self.keys.move_by(-10),
-                "pagedown" => self.keys.move_by(10),
-                "home" => self.keys.move_by(-1000),
-                "end" => self.keys.move_by(1000),
-                "enter" => self.keys.start_recording(),
-                "backspace" | "delete" => return self.on_msg(Msg::Reset, cx),
-                _ => {
-                    if let Some(t) = &typed {
-                        self.searching = true;
-                        self.keys.type_text(t);
-                    }
-                }
-            }
+        } else if kb::is(&key, Prim::Cancel) {
+            window.remove_window();
+            return;
+        } else if let Some(by) = jump(motion) {
+            self.keys.move_by(by);
+        } else if kb::is(&key, Prim::Submit) {
+            self.keys.start_recording();
+        } else if kb::is(&key, Prim::Backspace) || kb::is(&key, Prim::Delete) {
+            return self.on_msg(Msg::Reset, window, cx);
+        } else if let Some(t) = &typed {
+            self.searching = true;
+            self.keys.type_text(t);
         }
         cx.notify();
     }
 
     fn edit_key(&mut self, ks: &gpui::Keystroke, typed: Option<&str>, cx: &mut Context<Self>) {
-        let m = &ks.modifiers;
-        let paste = (ks.key == "v" && (m.platform || m.control)) || (ks.key == "insert" && m.shift);
-        if paste {
-            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
-                && let Some(e) = self.editing.as_mut()
-            {
-                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                e.draft.push_str(&clean);
+        let Some(key) = kb::key_of(ks) else { return };
+        match kb::text_edit(&key) {
+            Some(kb::Text::Paste) => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    && let Some(e) = self.editing.as_mut()
+                {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    e.draft.push_str(&clean);
+                }
+                return cx.notify();
             }
-            return cx.notify();
-        }
-        if ks.key == "u" && m.control && !m.alt && !m.platform {
-            if let Some(e) = self.editing.as_mut() {
-                e.draft.clear();
-            }
-            return cx.notify();
-        }
-        match ks.key.as_str() {
-            "enter" => return self.commit(cx),
-            "escape" => self.editing = None,
-            "backspace" => {
+            Some(kb::Text::KillLine) => {
                 if let Some(e) = self.editing.as_mut() {
-                    e.draft.pop();
+                    e.draft.clear();
                 }
+                return cx.notify();
             }
-            _ => {
-                if let (Some(e), Some(t)) = (self.editing.as_mut(), typed) {
-                    e.draft.push_str(t);
+            Some(kb::Text::KillWord) => {
+                if let Some(e) = self.editing.as_mut() {
+                    let kept = e.draft.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
+                    e.draft.truncate(kept);
                 }
+                return cx.notify();
             }
+            None => {}
+        }
+        if kb::is(&key, Prim::Submit) {
+            return self.commit(cx);
+        } else if kb::is(&key, Prim::Cancel) {
+            self.editing = None;
+        } else if kb::is(&key, Prim::Backspace) {
+            if let Some(e) = self.editing.as_mut() {
+                e.draft.pop();
+            }
+        } else if let (Some(e), Some(t)) = (self.editing.as_mut(), typed) {
+            e.draft.push_str(t);
         }
         cx.notify();
     }
 }
 
 impl Render for Settings {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focus.is_focused(window) {
-            window.focus(&self.focus, cx);
-        }
-        window.set_window_title(self.pane.title());
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
         let weak = cx.entity().downgrade();
-        let ask: Ask = Rc::new(move |msg, _window, cx| {
-            let _ = weak.update(cx, |s, cx| s.on_msg(msg, cx));
+        let ask: Ask = Rc::new(move |msg, window, cx| {
+            ux::gone::update(&weak, cx, |s, cx| {
+                s.on_msg(msg, window, cx);
+                s.sync_window(window, cx);
+            });
         });
         let model = Model {
             pane: self.pane,
@@ -524,7 +563,10 @@ impl Render for Settings {
         div()
             .key_context("window settings")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|s, ev: &KeyDownEvent, window, cx| s.on_key(ev, window, cx)))
+            .on_key_down(cx.listener(|s, ev: &KeyDownEvent, window, cx| {
+                s.on_key(ev, window, cx);
+                s.sync_window(window, cx);
+            }))
             // Close (Cmd+W) closes this window; the app's own Quit goes on to the app.
             .on_action(cx.listener(|_, run: &Run, window, cx| {
                 if run.ctx == "window" && run.name == "close_tile" {
@@ -545,7 +587,7 @@ impl Render for Settings {
 /// Closes the Settings window if it is open (e.g. when switching profiles).
 pub fn close(cx: &mut App) {
     if let Some(handle) = cx.try_global::<Open>().map(|o| o.0) {
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        ux::gone::window(&handle, cx, |_, window, _| window.remove_window());
     }
 }
 
@@ -571,6 +613,11 @@ pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Laun
     .detach();
 }
 
+/// A pane's form is `PALETTE_W` wide; the height keeps fifteen rows.
+fn min_size() -> gpui::Size<gpui::Pixels> {
+    size(px(crate::theme::metrics::PALETTE_W), px(crate::theme::metrics::ROW_H * 15.0))
+}
+
 /// The window, opened on `cfg`.
 fn open_with(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, apply: Apply, cfg: Configs) {
     let pane = cx.try_global::<LastPane>().map_or(Pane::Accounts, |p| p.0);
@@ -579,6 +626,7 @@ fn open_with(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Lau
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some(pane.title().into()), ..Default::default() }),
+            window_min_size: Some(min_size()),
             ..Default::default()
         },
         move |window, cx| {
@@ -588,9 +636,9 @@ fn open_with(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Lau
             view
         },
     );
-    match opened {
-        Ok(handle) => cx.set_global(Open(handle)),
-        Err(why) => eprintln!("mu: cannot open the settings window: {why}"),
+    // gate: allow(swallowed-error) the window system refused any window; the main window, opened the same way, quits on that
+    if let Ok(handle) = opened {
+        cx.set_global(Open(handle));
     }
 }
 

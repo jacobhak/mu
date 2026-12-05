@@ -1,21 +1,20 @@
 //! The keyboard and the clicks that stand for keys: the keys the composer did not take (the dock's, the transcript
 //! cursor's, the terminal's), the bound actions, and a click in the dock, which presses the key the same control has.
 use super::*;
+use crate::keys::Prim;
 
 impl SessionView {
     /// Keys the composer did not take: overlays, docks, external editors, cursor, and terminals, in priority order.
     pub(super) fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = keys::key_of(&ev.keystroke) else { return };
-        let ks = &ev.keystroke;
-        let is_paste = (ks.key == "v" && (ks.modifiers.platform || ks.modifiers.control))
-            || (ks.key == "insert" && ks.modifiers.shift);
-        let handled = if self.menu.open && key == Key::plain(KeyCode::Esc) {
+        let is_paste = keys::text_edit(&key) == Some(keys::Text::Paste);
+        let handled = if self.menu.open && keys::is(&key, Prim::Cancel) {
             self.menu.open = false;
             true
         } else if (is_paste && self.paste_into_place(cx)) || self.place_key(key, window, cx) {
             true
         } else if self.pointer.is_active() {
-            if key == Key::plain(KeyCode::Esc) {
+            if keys::is(&key, Prim::Cancel) {
                 self.dismiss(cx);
                 true
             } else {
@@ -24,16 +23,17 @@ impl SessionView {
             }
         } else if self.request_docked() {
             if is_paste { self.paste_into_dock(cx) } else { self.dock_key(key, window, cx) }
-        } else if matches!(self.dialogs.shown, Some(Dock::Connection(_))) {
+        } else if matches!(&self.dialogs.shown, Some(Dock::Connection(c)) if !matches!(c, ConnState::Attaching { .. }))
+        {
             self.connection_key(key, window, cx)
         } else if let Some(c) = self.child.as_ref() {
             if let Some(t) = c.terminal.as_ref() {
                 t.key(key, &self.km);
                 true
-            } else if key == Key::plain(KeyCode::Enter) {
+            } else if keys::is(&key, Prim::Submit) {
                 self.child_stop(false);
                 true
-            } else if key == Key::plain(KeyCode::Esc) {
+            } else if keys::is(&key, Prim::Cancel) {
                 self.child_stop(true);
                 true
             } else {
@@ -44,10 +44,8 @@ impl SessionView {
         } else if let Some(p) = self.agent.pty.as_ref() {
             p.key(key, &self.km);
             true
-        } else if key == Key::plain(KeyCode::Esc) && self.attaching_host().is_some() {
-            // Gives up attaching: the bridge ends when its session is dropped, and the tile shows it detached.
-            self.session = None;
-            true
+        } else if matches!(self.dialogs.shown, Some(Dock::Connection(_))) {
+            self.connection_key(key, window, cx)
         } else {
             false
         };
@@ -80,16 +78,14 @@ impl SessionView {
     fn connection_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(Dock::Connection(state)) = &self.dialogs.shown else { return false };
         let state = state.clone();
-        match key {
-            k if k == Key::plain(KeyCode::Enter) => {
-                self.connection_press(&state, Press::Primary, window, cx);
-                true
-            }
-            k if k == Key::plain(KeyCode::Esc) => {
-                self.connection_press(&state, Press::Cancel, window, cx);
-                true
-            }
-            _ => false,
+        if keys::is(&key, Prim::Submit) {
+            self.connection_press(&state, Press::Primary, window, cx);
+            true
+        } else if keys::is(&key, Prim::Cancel) {
+            self.connection_press(&state, Press::Cancel, window, cx);
+            true
+        } else {
+            false
         }
     }
 
@@ -105,11 +101,7 @@ impl SessionView {
         // An action stops at its first listener unless it propagates: the window's actions reach the shell from here.
         cx.propagate();
         match (run.ctx, run.name) {
-            ("chat", "abort") => {
-                if !self.jump_to_end() && self.agent.running {
-                    self.send(Command::Cancel);
-                }
-            }
+            ("chat", "abort") => self.abort(window, cx),
             ("chat", "cycle_thinking") => {
                 self.cycle_thinking(window, cx);
             }
@@ -133,9 +125,9 @@ impl SessionView {
         let Some(shown) = self.dialogs.shown.take() else { return false };
         match shown {
             Dock::Ask(a) => {
-                if key == Key::plain(KeyCode::PageUp) {
+                if keys::is(&key, Prim::PageUp) {
                     self.scroll_dock(180.0);
-                } else if key == Key::plain(KeyCode::PageDown) {
+                } else if keys::is(&key, Prim::PageDown) {
                     self.scroll_dock(-180.0);
                 }
                 let (rest, _said) = (*a).key(key, &self.km);
@@ -146,7 +138,7 @@ impl SessionView {
                 self.dialogs.shown = rest.map(|r| Dock::Approve(Box::new(r)));
             }
             Dock::Review(mut r) => {
-                if !r.review.editing && key == Key::plain(KeyCode::Char('o')) {
+                if !r.review.editing && self.km.hit(&keymap::REVIEW_OPEN_IN_TILE, &key) {
                     r.in_tile = true;
                     self.dialogs.shown = Some(Dock::Review(r));
                     cx.emit(SessionEvent::OpenView("plan"));
@@ -193,11 +185,12 @@ impl SessionView {
                         self.dialogs.shown = Some(Dock::Review(r));
                         match file {
                             Some(file) => self.edit_host_file(file, false, "plan", ChildThen::DocEdit, window, cx),
-                            None => self.notice("this document is not a file, so there is nothing to edit"),
+                            None => self.notice("This document is not a file, so there is nothing to edit"),
                         }
                     }
                     ReviewResult::Cancelled => {
                         if r.review.cancel_turn {
+                            // gate: allow(destructive-without-confirmed) the user cancelled the plan review that holds this turn
                             self.send(Command::Cancel);
                         }
                         let notice = std::mem::take(&mut r.review.cancel_notice);
@@ -208,36 +201,31 @@ impl SessionView {
                     ReviewResult::Decided(choice) => {
                         if let Some(tx) = r.reply.take() {
                             // The agent gave up waiting (its receiver is gone) when this fails.
-                            let _ = tx.send(choice);
+                            ux::gone::reply(tx.send(choice));
                         }
                     }
                 }
             }
-            Dock::Secret(mut s) => match key.code {
-                KeyCode::Enter => {
+            Dock::Secret(mut s) => {
+                if keys::is(&key, Prim::Submit) {
                     let SecretState { ask, text, .. } = *s;
                     // The agent gave up waiting (its receiver is gone) when this fails.
-                    let _ = ask.reply.send(Some(Zeroizing::new(text)));
-                }
-                KeyCode::Esc => {
+                    ux::gone::reply(ask.reply.send(Some(Zeroizing::new(text.expose_for_send().to_string()))));
+                } else if keys::is(&key, Prim::Cancel) {
                     let SecretState { ask, .. } = *s;
                     // The agent gave up waiting (its receiver is gone) when this fails.
-                    let _ = ask.reply.send(None);
-                }
-                KeyCode::Backspace => {
-                    s.text.pop();
+                    ux::gone::reply(ask.reply.send(None));
+                } else {
+                    if keys::is(&key, Prim::Backspace) {
+                        s.text.pop();
+                    } else if keys::text_edit(&key) == Some(keys::Text::KillLine) {
+                        s.text.clear();
+                    } else if let Some(c) = keys::typed(&key) {
+                        s.text.push_str(c.encode_utf8(&mut [0; 4]));
+                    }
                     self.dialogs.shown = Some(Dock::Secret(s));
                 }
-                KeyCode::Char('u') if key.mods == Mods::CTRL => {
-                    s.text.clear();
-                    self.dialogs.shown = Some(Dock::Secret(s));
-                }
-                KeyCode::Char(c) if !key.mods.intersects(Mods::CTRL | Mods::ALT | Mods::SUPER) => {
-                    s.text.push(c);
-                    self.dialogs.shown = Some(Dock::Secret(s));
-                }
-                _ => self.dialogs.shown = Some(Dock::Secret(s)),
-            },
+            }
             Dock::Connection(c) => {
                 self.dialogs.shown = Some(Dock::Connection(c));
                 return false;
@@ -263,10 +251,10 @@ impl SessionView {
         let keys: Vec<Key> = match press {
             Press::Primary if select => bind(&keymap::SELECT_CHOOSE).into_iter().collect(),
             Press::Primary if review => bind(&keymap::REVIEW_CONFIRM).into_iter().collect(),
-            Press::Primary => vec![Key::plain(KeyCode::Enter)],
+            Press::Primary => vec![Prim::Submit.key()],
             Press::Cancel if select => bind(&keymap::SELECT_CANCEL).into_iter().collect(),
             Press::Cancel if review => bind(&keymap::REVIEW_CANCEL).into_iter().collect(),
-            Press::Cancel => vec![Key::plain(KeyCode::Esc)],
+            Press::Cancel => vec![Prim::Cancel.key()],
             Press::Other(label) if label == "Back" => bind(&keymap::SELECT_BACK).into_iter().collect(),
             Press::Other(label) if label == "Open in Tile" => {
                 if let Some(Dock::Review(r)) = self.dialogs.shown.as_mut() {
@@ -287,27 +275,26 @@ impl SessionView {
     /// The keys a click on row `i` of the docked request presses: its number (a confirm's `y` or `n`, a multiple
     /// choice's Space after moving to it), or a move to the row and Return for the free-text and skip rows.
     fn row_keys(&mut self, i: usize) -> Vec<Key> {
-        let digit =
-            |i: usize| char::from_digit(i as u32 + 1, 10).filter(|_| i < 9).map(|c| Key::plain(KeyCode::Char(c)));
+        let digit = keys::pick;
         match self.dialogs.shown.as_mut() {
             Some(Dock::Ask(a)) => {
                 let q = a.question();
                 let (items, multi, confirm) = (q.options.len(), q.multi, q.confirm);
                 if i >= items {
                     a.select_mut().sel = i;
-                    return vec![Key::plain(KeyCode::Enter)];
+                    return vec![Prim::Submit.key()];
                 }
                 if multi {
                     a.select_mut().select_row(i);
-                    vec![Key::plain(KeyCode::Char(' '))]
+                    vec![Prim::Space.key()]
                 } else if confirm {
-                    vec![Key::plain(KeyCode::Char(if i == 0 { 'y' } else { 'n' }))]
+                    vec![keys::answer(i == 0)]
                 } else {
                     match digit(i) {
                         Some(k) => vec![k],
                         None => {
                             a.select_mut().select_row(i);
-                            vec![Key::plain(KeyCode::Enter)]
+                            vec![Prim::Submit.key()]
                         }
                     }
                 }
@@ -332,21 +319,14 @@ impl SessionView {
                 self.session = None;
                 self.conn = Some(ConnState::Detached { host: self.host_name.clone() });
                 self.ended = true;
+                self.agent.catching_up = false;
             }
+            (ConnState::Starting { .. }, Press::Cancel) => self.cancel_start(window, cx),
             (_, Press::Cancel | Press::Other(_)) if state.buttons().0.contains(&"Close Tile") => {
                 cx.emit(SessionEvent::CloseTile);
             }
-            (
-                ConnState::Detached { .. } | ConnState::Controlled { .. } | ConnState::Busy { .. } | ConnState::Locked,
-                Press::Primary,
-            ) => {
+            (ConnState::Detached { .. }, Press::Primary) => {
                 cx.emit(SessionEvent::Reattach);
-            }
-            (ConnState::Controlled { .. }, Press::Cancel) => {
-                self.conn = None;
-            }
-            (ConnState::Locked, Press::Cancel) => {
-                cx.emit(SessionEvent::CloseTile);
             }
             (ConnState::StartFailed { .. }, Press::Primary) => self.start_again(window, cx),
             _ => {}

@@ -8,6 +8,8 @@ use super::{
     text, ui,
 };
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::Sentence;
+use crate::ux::secret::Entry;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Entity, Hsla, Window, div, px};
 use std::rc::Rc;
@@ -19,6 +21,7 @@ pub mod memory;
 pub mod models;
 pub mod offers;
 pub mod signin;
+#[cfg(feature = "shots")]
 pub mod state;
 pub mod themes;
 pub mod web;
@@ -48,9 +51,7 @@ fn pressable(el: Div, hit: Hit, click: Option<&Click>) -> AnyElement {
         Hit::Leading(i) => ("setup-leading", i),
         Hit::Primary => ("setup-primary", 0),
     };
-    el.id(id)
-        .cursor_pointer()
-        .on_click(move |_, window, cx| click(hit, window, cx))
+    crate::ux::press::pressable_fill(id, el, None, move |_, window, cx| click(hit, window, cx))
         .debug_selector(move || name.clone())
         .into_any_element()
 }
@@ -67,6 +68,7 @@ pub enum Panel {
     /// A sign-in link to open, the wait, and the paste field as the fallback.
     Link(Link),
     /// Facts in a grouped form, then buttons.
+    #[cfg(feature = "shots")]
     Facts(Facts),
     /// A grouped form whose rows are edited, then buttons.
     Form(Form),
@@ -87,7 +89,7 @@ pub struct Common {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub tone: Tone,
-    pub line: String,
+    pub line: Sentence,
 }
 
 /// A status line's icon and colour: a wait, a warning, an error, a success, or plain information.
@@ -96,6 +98,7 @@ pub enum Tone {
     Working,
     Warn,
     Err,
+    #[cfg(feature = "shots")]
     Ok,
     Info,
 }
@@ -163,10 +166,9 @@ pub struct Buttons {
 pub struct Field {
     pub common: Common,
     pub label: String,
-    /// The typed text, shown as bullets when `masked`.
-    pub value: String,
+    /// The typed text: a hidden entry is drawn as bullets.
+    pub value: Entry,
     pub placeholder: String,
-    pub masked: bool,
     pub buttons: Buttons,
 }
 
@@ -175,11 +177,12 @@ pub struct Link {
     pub common: Common,
     pub url: String,
     /// What the panel waits for, under the link.
-    pub waiting: String,
+    pub waiting: Sentence,
     /// The redirect URL typed so far, as the fallback.
     pub paste: String,
 }
 
+#[cfg(feature = "shots")]
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Facts {
     pub common: Common,
@@ -254,7 +257,11 @@ pub fn panel(c: &ViewCtx, common: &Common, body: Div) -> AnyElement {
         .gap(px(metrics::GRID))
         .px(px(metrics::PAD))
         .py(px(metrics::GRID))
-        .child(text(t, ty::HEADLINE).flex_1().min_w_0().truncate().child(common.title.clone()))
+        .child(crate::ux::press::truncated(
+            "panel-title",
+            text(t, ty::HEADLINE).flex_1().child(common.title.clone()),
+            common.title.clone(),
+        ))
         .children(common.host.as_ref().map(|h| {
             small(t)
                 .flex_none()
@@ -295,8 +302,10 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
     match p {
         Panel::Loading(common) => {
             let mut shown = common.clone();
-            shown.status.get_or_insert(Status { tone: Tone::Working, line: "working…".into() });
-            panel(c, common, head_of(t, &shown))
+            shown.status.get_or_insert(Status { tone: Tone::Working, line: "Working…".into() });
+            let b =
+                head_of(t, &shown).child(buttons(t, &["Cancel"], None, click)).child(hints(t, &[("Esc", "Cancel")]));
+            panel(c, common, b)
         }
         Panel::List(l) => {
             let mut b = head_of(t, &l.common);
@@ -305,7 +314,7 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
             }
             let shown = l.shown();
             if !l.filter.is_empty() {
-                b = b.child(field(t, "Filter", &l.filter, "", true, false));
+                b = b.child(field(t, "Filter", &l.filter, "", true));
             }
             let rows = shown.iter().map(|&i| {
                 let r = &l.rows[i];
@@ -324,8 +333,8 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
         }
         Panel::Field(f) => {
             let shown = match line {
-                Some(line) if !f.masked => live_field(t, &f.label, line),
-                _ => field(t, &f.label, &f.value, &f.placeholder, true, f.masked),
+                Some(line) if !f.value.is_hidden() => live_field(t, &f.label, line),
+                _ => entry_field(t, &f.label, &f.value, &f.placeholder, true),
             };
             let b = head_of(t, &f.common).child(shown).child(buttons(t, &f.buttons.leading, f.buttons.primary, click));
             panel(c, &f.common, b)
@@ -341,11 +350,12 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                 ))
                 .child(match line {
                     Some(line) => live_field(t, "Redirect URL", line),
-                    None => field(t, "Redirect URL", &l.paste, "Paste the redirect URL", true, false),
+                    None => field(t, "Redirect URL", &l.paste, "Paste the redirect URL", true),
                 })
                 .child(buttons(t, &["Cancel"], Some("Continue"), click));
             panel(c, &l.common, b)
         }
+        #[cfg(feature = "shots")]
         Panel::Facts(f) => {
             let rows = f.rows.iter().map(|&(k, ref v)| form_row(t, k, value(t, v, false))).collect();
             let mut b = head_of(t, &f.common);
@@ -402,7 +412,7 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                     .max_h(px(metrics::ROW_H * 10.0))
                     .overflow_y_scroll()
                     .py(px(metrics::PAD))
-                    .child(super::diff::view(t, &d.name, "md", &d.diff, true)),
+                    .child(super::diff::view(t, "setup-diff".into(), &d.name, "md", &d.diff, true)),
             );
             let mut leading = d.buttons.leading.clone();
             for label in &mut leading {
@@ -423,6 +433,7 @@ fn head_of(t: &Theme, common: &Common) -> Div {
             Tone::Working => (Icon::Loader, t.accent),
             Tone::Warn => (Icon::TriangleAlert, t.warn),
             Tone::Err => (Icon::CircleX, t.err),
+            #[cfg(feature = "shots")]
             Tone::Ok => (Icon::CircleCheck, t.ok),
             Tone::Info => (Icon::Info, t.accent),
         };
@@ -441,7 +452,7 @@ pub fn buttons(t: &Theme, leading: &[&'static str], primary: Option<&'static str
         .flex_none()
         .justify_end()
         .gap(px(metrics::STACK))
-        .children(leading.iter().enumerate().map(|(i, l)| pressable(button(t, l, false), Hit::Leading(i), click)))
+        .children(leading.iter().enumerate().map(|(i, l)| pressable(button(t, *l, false), Hit::Leading(i), click)))
         .children(primary.map(|p| pressable(button(t, p, true), Hit::Primary, click)))
 }
 
@@ -481,7 +492,7 @@ fn focused_buttons(t: &Theme, b: &Buttons, focus: Option<usize>, click: Option<&
         .gap(px(metrics::STACK))
         .children(b.leading.iter().enumerate().map(|(i, l)| {
             let on = focus == Some(i);
-            pressable(button(t, l, false).when(on, lit), Hit::Leading(i), click)
+            pressable(button(t, *l, false).when(on, lit), Hit::Leading(i), click)
         }))
         .children(
             b.primary.map(|p| pressable(button(t, p, focus.is_none_or(|f| f == b.leading.len())), Hit::Primary, click)),
@@ -513,30 +524,31 @@ pub fn choice(t: &Theme, selected: bool, check: bool, label: &str, detail: &str)
                 .when(check, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
         )
         .child(div().flex_none().child(label.to_string()))
-        .child(
-            meta(t)
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(fg(t.secondary))
-                .when(!detail.is_empty(), |d| d.child(detail.to_string())),
-        )
+        .child(crate::ux::press::truncated(
+            crate::ux::press::child_id("choice-detail", label.to_string()),
+            meta(t).flex_1().text_color(fg(t.secondary)).when(!detail.is_empty(), |d| d.child(detail.to_string())),
+            detail.to_string(),
+        ))
 }
 
 /// A grouped form's group (see `views::form_group`), from rows of `form_row`.
+#[cfg(feature = "shots")]
 pub fn group(t: &Theme, rows: Vec<Div>) -> Div {
     form_group(t, rows.into_iter().map(|r| r.into_any_element()).collect())
 }
 
 /// A labelled text field: the label in small type above the field.
-pub fn field(t: &Theme, label: &str, value: &str, placeholder: &str, focused: bool, masked: bool) -> Div {
-    div().flex().flex_col().gap(px(metrics::GRID)).child(small(t).child(label.to_string())).child(super::text_field(
-        t,
-        value,
-        placeholder,
-        focused,
-        masked,
-    ))
+pub fn field(t: &Theme, label: &str, value: &str, placeholder: &str, focused: bool) -> Div {
+    labelled(t, label, super::text_field(t, value, placeholder, focused))
+}
+
+/// A labelled field for a typed `Entry`: a hidden one draws bullets.
+pub fn entry_field(t: &Theme, label: &str, value: &Entry, placeholder: &str, focused: bool) -> Div {
+    labelled(t, label, super::entry_field(t, value, placeholder, focused))
+}
+
+fn labelled(t: &Theme, label: &str, input: Div) -> Div {
+    div().flex().flex_col().gap(px(metrics::GRID)).child(small(t).child(label.to_string())).child(input)
 }
 
 /// A labelled field whose text the live `line` edits (a scene, or a secret, which the panel keeps itself, draws it).
@@ -545,6 +557,7 @@ fn live_field(t: &Theme, label: &str, line: &Entity<Line>) -> Div {
 }
 
 /// A form row's trailing value: text in `secondary`, then the chevron of a row that opens something.
+#[cfg(feature = "shots")]
 pub fn value(t: &Theme, v: &str, chevron: bool) -> Div {
     div()
         .flex()
@@ -555,7 +568,7 @@ pub fn value(t: &Theme, v: &str, chevron: bool) -> Div {
 }
 
 /// A status line: an icon in `color`, then one line of interface text.
-pub fn status(t: &Theme, i: Icon, color: Hsla, line: &str) -> Div {
+pub fn status(t: &Theme, i: Icon, color: Hsla, line: &Sentence) -> Div {
     div()
         .flex()
         .items_center()
@@ -571,20 +584,24 @@ pub fn note(t: &Theme, line: &str) -> Div {
 
 /// A URL the user can open: a link icon and the address in mono, in the accent (it is an interaction).
 pub fn link(t: &Theme, url: &str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(metrics::GRID))
-        .child(icon(Icon::Link, ty::BODY, t.accent))
-        .child(super::mono(t).flex_1().min_w_0().truncate().text_color(t.accent).child(url.to_string()))
+    div().flex().items_center().gap(px(metrics::GRID)).child(icon(Icon::Link, ty::BODY, t.accent)).child(
+        crate::ux::press::truncated(
+            "link-url",
+            super::mono(t).flex_1().text_color(t.accent).child(url.to_string()),
+            url.to_string(),
+        ),
+    )
 }
 
 /// A mono block in a card: a path, a command, a public key.
 pub fn code(t: &Theme, lines: &[&str]) -> Div {
-    super::card(t)
-        .p(px(metrics::PAD))
-        .gap(px(metrics::GRID))
-        .children(lines.iter().map(|l| super::mono(t).min_w_0().truncate().child(l.to_string())))
+    super::card(t).p(px(metrics::PAD)).gap(px(metrics::GRID)).children(lines.iter().enumerate().map(|(i, l)| {
+        crate::ux::press::truncated(
+            crate::ux::press::item_id("code-line", i),
+            super::mono(t).child(l.to_string()),
+            l.to_string(),
+        )
+    }))
 }
 
 /// A group under the panel's section title (small, emphasized).

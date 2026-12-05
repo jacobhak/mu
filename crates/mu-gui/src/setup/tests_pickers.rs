@@ -47,12 +47,37 @@ fn logout_with_nothing_stored_says_so_and_closes() {
     assert!(!s.open());
 }
 
+/// The alert `acts` asks, answered yes: what it was confirmed to do.
+fn yes(s: &mut Setup, acts: &[Act], ok: &str) -> Vec<Act> {
+    assert!(matches!(acts, [Act::Confirm { ok: o, .. }] if *o == ok), "{acts:?}");
+    s.confirmed(Some(Confirmed::yes()))
+}
+
 #[test]
-fn the_sign_in_row_signs_out_at_once() {
+fn the_sign_in_row_signs_out_once_the_alert_says_so() {
     let mut s = driver();
     logout(&mut s, json!([{"id": "openai-chatgpt", "label": "ChatGPT"}]));
     let acts = s.choose(Some(0));
+    let [Act::Confirm { title, .. }] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!(title, "Sign out of ChatGPT?");
+    assert!(s.confirmed(None).is_empty());
+
+    let mut s = driver();
+    logout(&mut s, json!([{"id": "openai-chatgpt", "label": "ChatGPT"}]));
+    let acts = s.choose(Some(0));
+    let acts = yes(&mut s, &acts, "Sign Out");
     assert_eq!(only_call(&acts).1, CHATGPT_SIGN_OUT);
+}
+
+#[test]
+fn a_declined_key_removal_calls_nothing() {
+    let mut s = driver();
+    logout(&mut s, json!([{"id": "openai", "label": "OpenAI"}]));
+    let acts = s.choose(Some(0));
+    let acts = answer(&mut s, &acts, openai());
+    let [Act::Confirm { title, .. }] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!(title, "Remove the OpenAI key?");
+    assert!(s.confirmed(None).is_empty());
 }
 
 #[test]
@@ -63,10 +88,11 @@ fn a_key_row_looks_the_key_up_and_removes_it_then_says_what_it_was() {
     let (_, name, args) = only_call(&acts);
     assert_eq!((name, args), (KEY_TARGET, json!("openai")));
     let acts = answer(&mut s, &acts, openai());
+    let acts = yes(&mut s, &acts, "Remove Key");
     let (_, name, args) = only_call(&acts);
     assert_eq!((name, args), (REMOVE_KEY, json!("openai")));
     let acts = answer(&mut s, &acts, json!(true));
-    assert!(say(&acts, "removed the OpenAI key"), "{acts:?}");
+    assert!(say(&acts, "Removed the OpenAI key"), "{acts:?}");
     assert!(!s.open());
 }
 
@@ -78,6 +104,7 @@ fn a_key_that_routed_chat_sends_the_models_back_to_the_gateway() {
     let mut target = openai();
     target["stored_chat"] = json!(true);
     let acts = answer(&mut s, &acts, target);
+    let acts = yes(&mut s, &acts, "Remove Key");
     let acts = answer(&mut s, &acts, json!(true));
     assert!(
         say(&acts, "go through the gateway again") && acts.iter().any(|a| matches!(a, Act::RefreshModel)),
@@ -91,15 +118,19 @@ fn a_key_that_is_gone_or_a_keyless_endpoint_changes_nothing() {
     logout(&mut s, json!([{"id": "openai", "label": "OpenAI"}]));
     let acts = s.choose(Some(0));
     let acts = answer(&mut s, &acts, openai());
+    let acts = yes(&mut s, &acts, "Remove Key");
     let acts = answer(&mut s, &acts, json!(false));
-    assert!(say(&acts, "no OpenAI key is stored"));
+    assert!(say(&acts, "No OpenAI key is stored"));
 
     logout(&mut s, json!([{"id": "openai", "label": "OpenAI"}]));
     let acts = s.choose(Some(0));
     let mut target = openai();
     target["keyless"] = json!(true);
     let acts = answer(&mut s, &acts, target);
-    assert!(say(&acts, "takes no key") && calls(&acts).is_empty(), "{acts:?}");
+    assert!(
+        acts.iter().any(|a| matches!(a, Act::Fail(t) if t.contains("takes no key"))) && calls(&acts).is_empty(),
+        "{acts:?}"
+    );
 }
 
 #[test]
@@ -108,7 +139,7 @@ fn a_key_the_host_does_not_know_is_refused() {
     logout(&mut s, json!([{"id": "nope", "label": "Nope"}]));
     let acts = s.choose(Some(0));
     let acts = answer(&mut s, &acts, Value::Null);
-    assert!(acts.iter().any(|a| matches!(a, Act::Fail(t) if t.contains("no API key support for `nope`"))), "{acts:?}");
+    assert!(acts.iter().any(|a| matches!(a, Act::Fail(t) if t.contains("No API key support for `nope`"))), "{acts:?}");
 }
 
 #[test]

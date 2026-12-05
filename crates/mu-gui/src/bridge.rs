@@ -17,6 +17,8 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
+use crate::ux;
+
 /// What the app sends to the session's thread.
 pub enum SessionIn {
     Command(Command),
@@ -124,8 +126,7 @@ async fn run(
     out: UnboundedSender<SessionOut>,
 ) {
     let ended = serve(link, role, history, &mut input, &out).await;
-    // The app's end is gone when it closed the session: there is no one left to tell.
-    let _ = out.send(SessionOut::Ended(ended));
+    ux::gone::send(out.send(SessionOut::Ended(ended)));
 }
 
 async fn serve(
@@ -159,13 +160,11 @@ async fn serve(
                 },
                 message = input.recv() => match message {
                     None => return Ended::Over,
-                    // `open` owns the commands' receiver until it returns; a send fails only when it has failed.
                     Some(SessionIn::Command(c)) => {
-                        let _ = cmd_tx.send(c);
+                        ux::gone::send(cmd_tx.send(c));
                     }
-                    // The caller that asked has given up waiting when its receiver is gone.
                     Some(SessionIn::HostCall { reply, .. }) => {
-                        let _ = reply.send(Err("not connected to the agent yet".into()));
+                        ux::gone::reply(reply.send(Err("not connected to the agent yet".into())));
                     }
                 },
                 Some(e) = ev_rx.recv() => {
@@ -211,17 +210,15 @@ async fn serve(
             message = input.recv() => match message {
                 None => break,
                 Some(SessionIn::Command(c)) => {
-                    // The driver has ended when this fails; its events end the loop next.
-                    let _ = cmd_tx.send(c);
+                    ux::gone::send(cmd_tx.send(c));
                 }
                 Some(SessionIn::HostCall { name, args, reply }) => match host.call(&name, args) {
-                    // The caller that asked has given up waiting when its receiver is gone.
                     Answer::Ready(r) => {
-                        let _ = reply.send(r);
+                        ux::gone::reply(reply.send(r));
                     }
                     Answer::Pending(answer) => {
                         tokio::task::spawn_local(async move {
-                            let _ = reply.send(answer.await);
+                            ux::gone::reply(reply.send(answer.await));
                         });
                     }
                 },
@@ -254,19 +251,20 @@ async fn serve(
     // The app closing the session ends the driver by closing its commands; its last events are kept (and dropped
     // with the rest when the app's end is gone: the sends below then fail, which is why they are not checked).
     drop(cmd_tx);
-    // The driver's own end carries nothing the app needs: what it had to say came through the channels.
+    // gate: allow(swallowed-error) the driver's own end carries nothing the app needs: what it had to say came through the channels
     let _ = driver.await;
     while let Ok(e) = ev_rx.try_recv() {
-        let _ = out.send(SessionOut::Event(e));
+        ux::gone::send(out.send(SessionOut::Event(e)));
     }
+    // gate: allow(swallowed-error) an empty or ended stream is the end of the drain
     while let Some(p) = pushed.as_mut().and_then(|rx| rx.try_recv().ok()) {
-        let _ = out.send(SessionOut::Pushed(p));
+        ux::gone::send(out.send(SessionOut::Pushed(p)));
     }
     while let Ok(s) = secrets_rx.try_recv() {
-        let _ = out.send(SessionOut::Secret(s));
+        ux::gone::send(out.send(SessionOut::Secret(s)));
     }
     while let Ok(n) = notices.try_recv() {
-        let _ = out.send(SessionOut::Notice(n));
+        ux::gone::send(out.send(SessionOut::Notice(n)));
     }
     Ended::Over
 }

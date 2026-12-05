@@ -226,6 +226,19 @@ pub struct Layouts {
     map: BTreeMap<String, LayoutNode>,
 }
 
+/// The saved layouts: none when there is no file, an error when it cannot be read or parsed (saving over it would
+/// lose what it holds).
+fn read_map(path: &Path) -> io::Result<BTreeMap<String, LayoutNode>> {
+    // gate: allow(ui-thread-io) both callers assert guard::blocking before calling this
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str::<File>(&text)
+            .map(|f| f.layouts)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
 impl Layouts {
     /// Reads the layouts file: before the window exists, or off the UI thread.
     pub fn load() -> Self {
@@ -233,17 +246,15 @@ impl Layouts {
     }
 
     /// No layouts, with the default file as where they would be saved: a scene's.
+    #[cfg(any(test, feature = "shots"))]
     pub fn empty() -> Self {
         Self { path: path(), map: BTreeMap::new() }
     }
 
     pub fn load_from(path: &Path) -> Self {
         crate::guard::blocking("reading the layouts file");
-        let map = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| toml::from_str::<File>(&t).ok())
-            .map(|f| f.layouts)
-            .unwrap_or_default();
+        // An unreadable file lists no layouts here; saving reads it again and refuses with the reason.
+        let map = read_map(path).unwrap_or_else(|_| BTreeMap::new());
         Self { path: path.to_path_buf(), map }
     }
 
@@ -267,7 +278,7 @@ impl Layouts {
     /// the caller runs it off the UI thread, on a copy of the layouts.
     pub fn saved(&self, name: &str, tree: LayoutNode) -> io::Result<Layouts> {
         crate::guard::blocking("writing the layouts file");
-        let mut file = File { layouts: Self::load_from(&self.path).map };
+        let mut file = File { layouts: read_map(&self.path)? };
         file.layouts.insert(name.to_string(), tree);
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(dir) = self.path.parent() {
@@ -330,6 +341,18 @@ mod tests {
         let unreadable = dir.path().join("bad.toml");
         std::fs::write(&unreadable, "not = [toml").unwrap();
         assert!(Layouts::load_from(&unreadable).names().is_empty(), "an unreadable file holds no layouts");
+    }
+
+    #[test]
+    fn saving_over_an_unreadable_file_is_refused_and_leaves_it_alone() {
+        let dir = mu_testutil::tmp();
+        let path = dir.path().join("layouts.toml");
+        std::fs::write(&path, "not = [toml").unwrap();
+        let Err(err) = Layouts::load_from(&path).saved("work", LayoutNode::Agents) else {
+            panic!("saved over a bad file")
+        };
+        assert!(err.to_string().contains("layouts.toml"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not = [toml");
     }
 
     #[test]

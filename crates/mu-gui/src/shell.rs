@@ -8,9 +8,10 @@
 use crate::bridge::{HostProxy, Session};
 use crate::guard;
 use crate::hosts::{HostConn, HostOut};
-use crate::keys::Run;
+use crate::keys::{self, Prim, Run};
 use crate::launch::{self, AgentRow, Started};
 use crate::layouts::{self, LayoutNode, Layouts};
+use crate::menus;
 use crate::notify::{self, Event, Notifier, Seen};
 use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
 use crate::places::DraftHost;
@@ -19,6 +20,7 @@ use crate::setup::{self, Act, Delete, Setup};
 use crate::theme::{Theme, metrics, ty};
 use crate::tile_views::{TileEvent, TileView};
 use crate::tiling::{Axis, Bar, BarMode, Dir, Focus, Node, Rect, Side, Tab, TileId};
+use crate::ux::{self, Refusal, Sentence};
 use crate::views::agents::{Listing, Outcome as AgentOutcome, Shape as AgentShape};
 use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
 use crate::views::line::{Line, LineEvent};
@@ -27,8 +29,8 @@ use crate::watch::{self, Roster, Watch, WatchEvent};
 use crate::workspace::{SavedAttach, SavedSession};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    Pixels, Point, PromptButton, PromptLevel, Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseDownEvent, Pixels, Point,
+    Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
 use mu_base::config::{AgentGroup, AgentScope, Configs, DisplayFold, MuGui, MuNotify, NotifyKind};
 use mu_base::events::Command;
@@ -43,7 +45,7 @@ use mu_front::host::sessions::{
 };
 use mu_front::host::startup::{self, ImportOffer, Startup};
 use mu_front::host::{Pushed, decode};
-use mu_front::keymap::Keymap;
+use mu_front::keymap::{self, Keymap};
 use mu_session::session::list::{SessionInfo, list_recent};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -218,7 +220,9 @@ pub struct Shell {
     next_key: u64,
     focus: FocusHandle,
     /// A message for the status bar, until the next action.
-    note: Option<String>,
+    note: Option<Sentence>,
+    /// The check marks the menu bar shows now.
+    menu_marks: menus::Marks,
     palette: Option<Overlay>,
     palette_generation: u64,
     /// The session the floating panel shows.
@@ -327,6 +331,7 @@ impl Shell {
             next_key: 0,
             focus: cx.focus_handle(),
             note: None,
+            menu_marks: menus::Marks::default(),
             palette: None,
             palette_generation: 0,
             float: None,
@@ -371,6 +376,7 @@ impl Shell {
 
     /// The shell the scenes draw: `tabs` over `sessions` (the views the session tiles show), with the focus the tabs
     /// set.
+    #[cfg(feature = "shots")]
     pub(crate) fn scene(
         km: Rc<Keymap>,
         theme: Theme,
@@ -404,6 +410,7 @@ impl Shell {
             next_key,
             focus: cx.focus_handle(),
             note: None,
+            menu_marks: menus::Marks::default(),
             palette: None,
             palette_generation: 0,
             float: None,
@@ -500,7 +507,7 @@ impl Shell {
             }
             Err(e) => {
                 // A proxy whose thread is gone answers every call with an error, which the caller shows.
-                self.note = Some(format!("cannot start the host process: {e}"));
+                self.note = Some(format!("Cannot start the host: {e}").into());
                 HostProxy::new(unbounded_channel().0)
             }
         }
@@ -517,14 +524,13 @@ impl Shell {
                 self.run_setup(acts, window, cx);
             }
             HostOut::Lost { why, retry } => {
-                self.note = Some(format!(
-                    "the host process of {name} is not reachable ({why}); trying again in {} s",
-                    retry.as_secs()
-                ));
+                self.note = Some(
+                    format!("The host {name} is not reachable ({why}); trying again in {} s", retry.as_secs()).into(),
+                );
                 cx.notify();
             }
             HostOut::Notice(text) => {
-                self.note = Some(format!("{name}: {text}"));
+                self.note = Some(format!("{name}: {}", Sentence::new(&text)).into());
                 cx.notify();
             }
             HostOut::Connected(_) => cx.notify(),
@@ -533,9 +539,11 @@ impl Shell {
 
     /// A draft's first message: starts an agent in the background and attaches the tile to it. A failure puts the
     /// message back in the composer and says why in the dock.
+    #[allow(clippy::too_many_arguments)]
     fn start_draft(
         &mut self,
         key: SessionKey,
+        stamp: Instant,
         start: launch::AgentStart,
         cwd: PathBuf,
         host: DraftHost,
@@ -543,7 +551,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if let DraftHost::Remote(name) = host {
-            return self.start_remote_draft(key, name, start, cwd, window, cx);
+            return self.start_remote_draft(key, stamp, name, start, cwd, window, cx);
         }
         let mu = launch::mu_binary();
         cx.spawn_in(window, async move |this, cx| {
@@ -551,11 +559,21 @@ impl Shell {
                 start_recorded(mu, |mu| launch::start_agent(mu, &cwd, &start))
             })
             .await;
-            let _ = this.update_in(cx, |this, window, cx| match started {
-                Ok((id, mu)) => this.attach(key, id, true, &mu, window, cx),
-                Err(why) => {
-                    if let Some(view) = this.sessions.get(&key).cloned() {
-                        view.update(cx, |v, cx| v.start_failed_draft(why, window, cx));
+            ux::gone::update_in(&this, cx, |this, window, cx| {
+                // A start the tile gave up on (`Cancel`) is not attached: its agent is stopped.
+                if this.starting.get(&key) != Some(&stamp) {
+                    // gate: allow(swallowed-error) the user cancelled this start: its failure has no tile to show in
+                    let Ok((id, mu)) = started else { return };
+                    this.stop_unattached(mu, id, cx);
+                    return;
+                }
+                this.starting.remove(&key);
+                match started {
+                    Ok((id, mu)) => this.attach(key, id, true, &mu, window, cx),
+                    Err(why) => {
+                        if let Some(view) = this.sessions.get(&key).cloned() {
+                            view.update(cx, |v, cx| v.start_failed_draft(why, window, cx));
+                        }
                     }
                 }
             });
@@ -566,9 +584,11 @@ impl Shell {
     /// A draft's first message on remote `name`: the source's `new` command starts an agent in `dir` there, off the
     /// UI thread, and the tile attaches to the row it prints. The agent is not recorded as one the app started, so
     /// quitting never stops it.
+    #[allow(clippy::too_many_arguments)]
     fn start_remote_draft(
         &mut self,
         key: SessionKey,
+        stamp: Instant,
         name: String,
         start: launch::AgentStart,
         dir: PathBuf,
@@ -587,7 +607,11 @@ impl Shell {
                 start_on_remote_blocking(argv, NewAgentArgs { remote: name, args }, &home)
             })
             .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            ux::gone::update_in(&this, cx, |this, window, cx| {
+                if this.starting.get(&key) != Some(&stamp) {
+                    return;
+                }
+                this.starting.remove(&key);
                 let attached = started.and_then(|(row, actions)| this.attach_started(key, row, actions, window, cx));
                 if let Err(why) = attached
                     && let Some(view) = this.sessions.get(&key).cloned()
@@ -682,17 +706,22 @@ impl Shell {
         let link = launch::link_to(mu, &id);
         let role = if started { Role::Control } else { Role::Observe };
         if !self.attach_link(key, Some(id.clone()), link, role, window, cx) && started {
-            // No tile will ever show this agent: it is stopped and forgotten, not left running.
-            let mu = mu.to_path_buf();
-            guard::spawn(cx.background_executor(), move || {
-                if launch::stop_agent(&mu, &id).is_ok() {
-                    // Best effort: an id left in the file names an agent that is stopped, which quitting finds
-                    // nothing to stop.
-                    let _ = Started::remove(&Started::path(), &id);
-                }
-            })
-            .detach();
+            self.stop_unattached(mu.to_path_buf(), id, cx);
         }
+    }
+
+    /// No tile will ever show this agent: it is stopped and forgotten, not left running.
+    fn stop_unattached(&mut self, mu: PathBuf, id: String, cx: &mut Context<Self>) {
+        guard::spawn(cx.background_executor(), move || {
+            // gate: allow(destructive-without-confirmed) cleans up an agent this app just started that no tile shows
+            if launch::stop_agent(&mu, &id).is_ok() {
+                // Best effort: an id left in the file names an agent that is stopped, which quitting finds
+                // nothing to stop.
+                // gate: allow(destructive-without-confirmed) forgets an agent this app just stopped itself
+                ux::best_effort(Started::remove(&Started::path(), &id));
+            }
+        })
+        .detach();
     }
 
     /// Starts the session's thread on `link`, in `role`. `id` is the agent's id, when the link names one.
@@ -791,7 +820,23 @@ impl Shell {
         self.sync_views(window, cx);
         self.push_listing(cx);
         self.focus_now(window, cx);
+        self.sync_menus(cx);
         self.persist_workspace(window, cx);
+    }
+
+    /// The menu bar's check marks follow the active tab's sidebars and the shown session's display switches.
+    fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let shown = self.shown_session().or(tab.last_session).and_then(|k| self.sessions.get(&k));
+        let (thinking, expanded) = shown.map_or((false, false), |v| {
+            let agent = v.read(cx).agent();
+            (agent.thinking_default(), agent.default_fold.expanded())
+        });
+        let marks = menus::Marks { left_bar: tab.left_on, right_bar: tab.right_on, thinking, expanded };
+        if marks != self.menu_marks {
+            self.menu_marks = marks;
+            menus::set_menus(cx, marks);
+        }
     }
 
     /// Parks a draft session that was replaced in a tile by another view so neither the draft nor its composer text
@@ -868,8 +913,8 @@ impl Shell {
             if self.views.iter().any(|h| h.kind == kind) {
                 continue;
             }
-            let t = self.theme.clone();
-            let view = cx.new(|cx| TileView::new(kind.clone(), t, cx));
+            let (t, km) = (self.theme.clone(), self.km.clone());
+            let view = cx.new(|cx| TileView::new(kind.clone(), t, km, cx));
             let sub = cx
                 .subscribe_in(&view, window, |this, _, ev: &TileEvent, window, cx| this.on_tile_event(ev, window, cx));
             self.views.push(Held { kind, view, _sub: sub });
@@ -982,7 +1027,12 @@ impl Shell {
     fn on_session_event(&mut self, key: SessionKey, ev: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             SessionEvent::StartAgent { start, cwd, host } => {
-                self.start_draft(key, start.clone(), cwd.clone(), host.clone(), window, cx)
+                let stamp = Instant::now();
+                self.starting.insert(key, stamp);
+                self.start_draft(key, stamp, start.clone(), cwd.clone(), host.clone(), window, cx)
+            }
+            SessionEvent::CancelStart => {
+                self.starting.remove(&key);
             }
             SessionEvent::Picker { kind, items } => {
                 self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
@@ -998,7 +1048,10 @@ impl Shell {
             }
             SessionEvent::Connected => self.connected_session(key, window, cx),
             SessionEvent::CloseTile => self.close_session_tile(key, window, cx),
-            SessionEvent::StopAgent => self.stop_session_agent(key, window, cx),
+            SessionEvent::StopAgent => {
+                let done = self.stop_session_agent(key, window, cx);
+                self.refused(done);
+            }
             SessionEvent::Remote(arg) => self.remote_command(key, arg, window, cx),
             SessionEvent::Reattach => self.reattach(key, window, cx),
             SessionEvent::OpenView(name) => {
@@ -1226,12 +1279,13 @@ impl Shell {
         self.after_change(window, cx);
     }
 
-    fn split(&mut self, axis: Option<Axis>, window: &mut Window, cx: &mut Context<Self>) {
+    fn split(&mut self, axis: Option<Axis>, window: &mut Window, cx: &mut Context<Self>) -> ux::Outcome {
         if self.tab().focused_tile().is_none() {
-            return;
+            return Err(Refusal::new("A sidebar has the focus: move to a tile to split it."));
         }
         let key = self.new_draft(window, cx);
         self.tab_mut().split(axis, ViewKind::Session(key));
+        Ok(())
     }
 
     /// Puts `kind` in the focused tile, or in the focused bar's selected view. `false` when neither has the focus.
@@ -1282,79 +1336,227 @@ impl Shell {
     /// The window's actions. Keys the focused session takes itself never reach here. False when `name` is not an
     /// action of the shell's (Quit and Settings are the app's, `app.rs`).
     fn window_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.try_window_action(name, window, cx) {
+            None => false,
+            Some(done) => {
+                if let Err(why) = done {
+                    self.note = Some(why.to_string().into());
+                    cx.notify();
+                }
+                true
+            }
+        }
+    }
+
+    /// A menu item that runs a slash command (`Rename Session…`, `Fork Session`) in the focused session.
+    fn menu_slash(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.focused_session().and_then(|k| self.sessions.get(&k)).cloned() {
+            Some(view) => view.update(cx, |v, cx| v.send_slash(text, window, cx)),
+            None => {
+                self.note = Some("Focus a session first: the command runs in it.".into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// `None` when `name` is no action of the shell's; else what the action did: a change, or why it did nothing.
+    fn try_window_action(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<ux::Outcome> {
         if self.tabs.is_empty() {
-            return false;
+            return None;
         }
         self.note = None;
-        match name {
-            "new_tab" => self.new_tab(window, cx),
-            "close_tab" => {
-                if self.tabs.len() > 1 {
-                    let removed = self.tabs.remove(self.active);
-                    for s in removed.sessions() {
-                        self.parked_drafts.remove(&s);
-                    }
-                    self.active = self.active.min(self.tabs.len() - 1);
-                }
+        let done = match name {
+            "new_tab" => {
+                self.new_tab(window, cx);
+                Ok(())
             }
-            "next_tab" => self.go_tab((self.active + 1) % self.tabs.len()),
-            "prev_tab" => self.go_tab((self.active + self.tabs.len() - 1) % self.tabs.len()),
+            "close_tab" => self.close_tab(),
+            "next_tab" => self.go_tab_by(1),
+            "prev_tab" => self.go_tab_by(self.tabs.len() - 1),
             "rename_tab" => {
                 let title = self.tab_title(self.active, cx);
                 self.rename_before = Some(self.tab().name.clone());
                 let tab = self.tab_mut();
                 tab.name = Some(title);
                 tab.renaming = true;
+                Ok(())
             }
             "split" => self.split(None, window, cx),
             "split_right" => self.split(Some(Axis::Row), window, cx),
             "split_down" => self.split(Some(Axis::Col), window, cx),
-            "close_tile" => self.close_focused(),
-            "stop_agent" => {
-                if let Some(key) = self.focused_session() {
-                    self.stop_session_agent(key, window, cx);
+            "close_tile" => match self.tab().focus {
+                Focus::Bar(_) => {
+                    Err(Refusal::new("A sidebar has the focus, not a tile. Toggle the sidebar to hide it."))
+                }
+                Focus::Tile(_) => self.close_focused(),
+            },
+            "stop_agent" => match self.focused_session() {
+                Some(key) => self.stop_session_agent(key, window, cx),
+                None => Err(Refusal::new("The focused tile is not a session: there is no agent to stop.")),
+            },
+            "focus_next" => self.cycle_focus(true),
+            "focus_prev" => self.cycle_focus(false),
+            "focus_left" => self.move_focus(Dir::Left),
+            "focus_right" => self.move_focus(Dir::Right),
+            "focus_up" => self.move_focus(Dir::Up),
+            "focus_down" => self.move_focus(Dir::Down),
+            "swap_left" => self.swap_tile(Dir::Left),
+            "swap_right" => self.swap_tile(Dir::Right),
+            "swap_up" => self.swap_tile(Dir::Up),
+            "swap_down" => self.swap_tile(Dir::Down),
+            "taller" => self.resize_tile(Axis::Col, STEP),
+            "shorter" => self.resize_tile(Axis::Col, -STEP),
+            "wider" => self.resize_tile(Axis::Row, STEP),
+            "narrower" => self.resize_tile(Axis::Row, -STEP),
+            "zoom" => {
+                let tab = self.tab_mut();
+                if tab.zoom.is_none() && tab.focused_tile().is_none() {
+                    Err(Refusal::new("A sidebar has the focus: only a tile zooms."))
+                } else {
+                    tab.toggle_zoom();
+                    Ok(())
                 }
             }
-            "focus_next" => self.tab_mut().focus_cycle(true),
-            "focus_prev" => self.tab_mut().focus_cycle(false),
-            "focus_left" => self.tab_mut().focus_dir(Dir::Left),
-            "focus_right" => self.tab_mut().focus_dir(Dir::Right),
-            "focus_up" => self.tab_mut().focus_dir(Dir::Up),
-            "focus_down" => self.tab_mut().focus_dir(Dir::Down),
-            "swap_left" => self.tab_mut().swap(Dir::Left),
-            "swap_right" => self.tab_mut().swap(Dir::Right),
-            "swap_up" => self.tab_mut().swap(Dir::Up),
-            "swap_down" => self.tab_mut().swap(Dir::Down),
-            "taller" => self.tab_mut().resize(Axis::Col, STEP),
-            "shorter" => self.tab_mut().resize(Axis::Col, -STEP),
-            "wider" => self.tab_mut().resize(Axis::Row, STEP),
-            "narrower" => self.tab_mut().resize(Axis::Row, -STEP),
-            "zoom" => self.tab_mut().toggle_zoom(),
-            "zoom_window" => window.zoom_window(),
-            "toggle_left_bar" => self.toggle_bar(Side::Left),
-            "toggle_right_bar" => self.toggle_bar(Side::Right),
+            "zoom_window" => {
+                window.zoom_window();
+                Ok(())
+            }
+            "toggle_left_bar" => {
+                self.toggle_bar(Side::Left);
+                Ok(())
+            }
+            "toggle_right_bar" => {
+                self.toggle_bar(Side::Right);
+                Ok(())
+            }
             "focus_left_bar" => self.focus_left_bar(),
-            "cycle_agent_scope" => self.cycle_agent_scope(),
-            "cycle_agent_group" => self.cycle_agent_group(),
-            "open_view" => self.open_view_picker(window, cx),
+            "cycle_agent_scope" => {
+                self.cycle_agent_scope(cx);
+                Ok(())
+            }
+            "cycle_agent_group" => {
+                self.cycle_agent_group(cx);
+                Ok(())
+            }
+            "open_view" => {
+                self.open_view_picker(window, cx);
+                Ok(())
+            }
             "pin_view" => self.pin_view(),
-            "save_layout" => self.save_layout_picker(window, cx),
-            "switch_layout" => self.switch_layout_picker(window, cx),
-            "switch_profile" => self.switch_profile_picker(window, cx),
-            "agent_palette" => self.agent_palette(window, cx),
-            n if n.starts_with("agent_") => match n.strip_prefix("agent_").and_then(|i| i.parse::<usize>().ok()) {
-                Some(i) => self.jump_to_agent(i.saturating_sub(1), window, cx),
-                None => return false,
-            },
-            "full_palette" => self.full_palette(window, cx),
+            "save_layout" => {
+                self.save_layout_picker(window, cx);
+                Ok(())
+            }
+            "switch_layout" => {
+                self.switch_layout_picker(window, cx);
+                Ok(())
+            }
+            "switch_profile" => {
+                self.switch_profile_picker(window, cx);
+                Ok(())
+            }
+            "agent_palette" => {
+                self.agent_palette(window, cx);
+                Ok(())
+            }
+            n if n.starts_with("agent_") => {
+                // gate: allow(swallowed-error) a name that is no number is not an action of this shell (None)
+                let i = n.strip_prefix("agent_").and_then(|i| i.parse::<usize>().ok())?;
+                self.jump_to_agent(i.saturating_sub(1), window, cx)
+            }
+            "full_palette" => {
+                self.full_palette(window, cx);
+                Ok(())
+            }
             "next_request" => self.next_request(window, cx),
-            n => match n.strip_prefix("tab_").and_then(|i| i.parse::<usize>().ok()) {
-                Some(i) => self.go_tab(i.saturating_sub(1)),
-                None => return false,
-            },
-        }
+            n => {
+                // gate: allow(swallowed-error) a name that is no number is not an action of this shell (None)
+                let i = n.strip_prefix("tab_").and_then(|i| i.parse::<usize>().ok())?;
+                self.go_tab_to(i.saturating_sub(1))
+            }
+        };
         self.after_change(window, cx);
-        true
+        Some(done)
+    }
+
+    fn close_tab(&mut self) -> ux::Outcome {
+        if self.tabs.len() < 2 {
+            return Err(Refusal::new("This is the only tab: it stays. Close the tile, or quit."));
+        }
+        let removed = self.tabs.remove(self.active);
+        for s in removed.sessions() {
+            self.parked_drafts.remove(&s);
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    /// The tab `by` places on, wrapping (`by` of `len - 1` is the one before).
+    fn go_tab_by(&mut self, by: usize) -> ux::Outcome {
+        if self.tabs.len() < 2 {
+            return Err(Refusal::new("There is only one tab."));
+        }
+        self.active = (self.active + by) % self.tabs.len();
+        Ok(())
+    }
+
+    /// Tab number `n + 1`.
+    fn go_tab_to(&mut self, n: usize) -> ux::Outcome {
+        if n >= self.tabs.len() {
+            return Err(Refusal::new(format!("There is no tab {}.", n + 1)));
+        }
+        if n == self.active {
+            return Err(Refusal::new(format!("Tab {} is already shown.", n + 1)));
+        }
+        self.active = n;
+        Ok(())
+    }
+
+    fn cycle_focus(&mut self, forward: bool) -> ux::Outcome {
+        let tab = self.tab_mut();
+        let before = tab.focus;
+        tab.focus_cycle(forward);
+        if tab.focus == before {
+            return Err(Refusal::new("There is only one tile."));
+        }
+        Ok(())
+    }
+
+    fn move_focus(&mut self, dir: Dir) -> ux::Outcome {
+        let tab = self.tab_mut();
+        let mark = |t: &Tab| (t.focus, t.left.as_ref().map(|b| b.selected), t.right.as_ref().map(|b| b.selected));
+        let before = mark(tab);
+        tab.focus_dir(dir);
+        if mark(tab) == before {
+            return Err(Refusal::new(format!("Nothing to focus {}.", Self::way(dir))));
+        }
+        Ok(())
+    }
+
+    fn swap_tile(&mut self, dir: Dir) -> ux::Outcome {
+        let tab = self.tab_mut();
+        if tab.focused_tile().is_none() {
+            return Err(Refusal::new("A sidebar has the focus: only a tile swaps."));
+        }
+        let before = tab.focus;
+        tab.swap(dir);
+        if tab.focus == before {
+            return Err(Refusal::new(format!("No tile {} to swap with.", Self::way(dir))));
+        }
+        Ok(())
+    }
+
+    fn resize_tile(&mut self, axis: Axis, delta: f32) -> ux::Outcome {
+        let tab = self.tab_mut();
+        if tab.focused_tile().is_none() {
+            return Err(Refusal::new("A sidebar has the focus: only a tile resizes."));
+        }
+        let before = tab.root.clone();
+        tab.resize(axis, delta);
+        if tab.root == before {
+            return Err(Refusal::new("This edge cannot move that way."));
+        }
+        Ok(())
     }
 
     /// The hosts the Settings window lists: this machine first, through its host process (started now if it was not),
@@ -1425,7 +1627,8 @@ impl Shell {
         let tile = self.tab().tiles.iter().find(|(_, k)| **k == ViewKind::Session(key)).map(|(id, _)| *id);
         if let Some(id) = tile {
             self.tab_mut().set_focus(Focus::Tile(id));
-            self.close_focused();
+            let done = self.close_focused();
+            self.refused(done);
             self.after_change(window, cx);
         }
     }
@@ -1437,10 +1640,20 @@ impl Shell {
         self.attach_link(key, Some(id), link, Role::Control, window, cx);
     }
 
+    /// Shows why an action did nothing, in the status bar.
+    pub(super) fn refused(&mut self, done: ux::Outcome) {
+        if let Err(why) = done {
+            self.note = Some(why.to_string().into());
+        }
+    }
+
     /// Closes the focused tile (a bar is hidden instead). The last tile stays.
-    fn close_focused(&mut self) {
+    fn close_focused(&mut self) -> ux::Outcome {
         match self.tab().focus {
-            Focus::Bar(side) => self.toggle_bar(side),
+            Focus::Bar(side) => {
+                self.toggle_bar(side);
+                Ok(())
+            }
             Focus::Tile(_) => {
                 let closing = self.tab().focused_view().and_then(ViewKind::session);
                 if let Err(why) = self.tab_mut().close_tile() {
@@ -1450,11 +1663,15 @@ impl Shell {
                             self.parked_drafts.remove(&s);
                         }
                         self.active = self.active.min(self.tabs.len() - 1);
+                        Ok(())
                     } else {
-                        self.note = Some(why.into());
+                        Err(Refusal::new(why))
                     }
-                } else if let Some(k) = closing {
-                    self.parked_drafts.remove(&k);
+                } else {
+                    if let Some(k) = closing {
+                        self.parked_drafts.remove(&k);
+                    }
+                    Ok(())
                 }
             }
         }
@@ -1468,7 +1685,10 @@ impl Shell {
     /// A tile view's request: a close, or a view beside it.
     fn on_tile_event(&mut self, ev: &TileEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            TileEvent::Close => self.close_focused(),
+            TileEvent::Close => {
+                let done = self.close_focused();
+                self.refused(done);
+            }
             TileEvent::Agents(outcome) => self.agents_action(outcome.clone(), window, cx),
             TileEvent::Beside(kind) => {
                 if self.tab_mut().split(Some(Axis::Row), kind.clone()).is_none() {
@@ -1500,9 +1720,17 @@ impl Shell {
     }
 
     /// Pins the focused review, plan or files view to its session, or unpins it.
-    fn pin_view(&mut self) {
-        if let Err(why) = self.tab_mut().pin() {
-            self.note = Some(why.into());
+    fn pin_view(&mut self) -> ux::Outcome {
+        self.tab_mut().pin().map_err(Refusal::new)
+    }
+
+    /// A direction, in a sentence.
+    fn way(dir: Dir) -> &'static str {
+        match dir {
+            Dir::Left => "left",
+            Dir::Right => "right",
+            Dir::Up => "up",
+            Dir::Down => "down",
         }
     }
 
@@ -1532,13 +1760,13 @@ impl Shell {
         if let Some(ref name) = target
             && !paths::valid_profile_name(name)
         {
-            self.note = Some(format!("invalid profile name: {name}"));
+            self.note = Some(format!("invalid profile name: {name}").into());
             cx.notify();
             return;
         }
         let label = target.as_deref().unwrap_or("default").to_string();
         if target == paths::safe_profile() {
-            self.note = Some(format!("already on profile {label}"));
+            self.note = Some(format!("already on profile {label}").into());
             cx.notify();
             return;
         }
@@ -1582,7 +1810,7 @@ impl Shell {
         self.watch.update(cx, |w, _| w.clear(self.opts.notify));
         self.tabs = vec![Tab::new(ViewKind::Agents)];
         self.active = 0;
-        self.note = Some(format!("switching to profile {label}…"));
+        self.note = Some(format!("switching to profile {label}…").into());
         cx.notify();
 
         paths::set_profile(target.clone());
@@ -1590,24 +1818,35 @@ impl Shell {
         let create_dir = target.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let loaded = guard::spawn(cx.background_executor(), move || {
-                if let Some((old_path, old_ws)) = old_ws {
-                    let _ = old_ws.save_to(&old_path);
+                let mut problems = Vec::new();
+                if let Some((old_path, old_ws)) = old_ws
+                    && let Err(e) = old_ws.save_to(&old_path)
+                {
+                    problems.push(format!("the window's layout could not be saved: {e}"));
                 }
-                if create_dir {
-                    let _ = std::fs::create_dir_all(paths::profile_home());
+                if create_dir && let Err(e) = std::fs::create_dir_all(paths::profile_home()) {
+                    problems.push(format!("the profile's folder could not be created: {e}"));
                 }
                 let cfg = Configs::load();
                 let layouts = Layouts::load();
-                let workspace = crate::workspace::Workspace::load().map(|w| (w, launch::list_agents(&mu)));
-                let _ = launch::adopt_orphans(&mu, &Started::path());
-                (cfg, layouts, workspace)
+                let workspace = match crate::workspace::Workspace::load() {
+                    Ok(w) => w.map(|w| (w, launch::list_agents(&mu))),
+                    Err(why) => {
+                        problems.push(why);
+                        None
+                    }
+                };
+                if let Err(e) = launch::adopt_orphans(&mu, &Started::path()) {
+                    problems.push(format!("agents of an earlier run could not be looked for: {e}"));
+                }
+                (cfg, layouts, workspace, problems)
             })
             .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            ux::gone::update_in(&this, cx, |this, window, cx| {
                 if this.profile_generation != generation {
                     return;
                 }
-                let (cfg, layouts, workspace) = loaded;
+                let (cfg, layouts, workspace, mut problems) = loaded;
                 crate::history::Store::install(cx, paths::profile_home().join("history.jsonl"));
                 this.layouts = layouts;
                 this.sources = cfg.mu.sessions.effective_sources();
@@ -1628,9 +1867,9 @@ impl Shell {
                 let restored = match &workspace {
                     Some((saved, Ok(live))) => this.restore_workspace(saved, live, window, cx),
                     Some((_, Err(why))) => {
-                        eprintln!(
-                            "mu: the window's last layout was not restored, as the agents cannot be listed: {why}"
-                        );
+                        problems.push(format!(
+                            "the window's last layout was not restored, as the agents cannot be listed: {why}"
+                        ));
                         false
                     }
                     None => false,
@@ -1641,7 +1880,13 @@ impl Shell {
                     this.show_agent_list(window, cx);
                 }
                 this.persist = was_persisting;
-                this.note = Some(format!("switched to profile {label}"));
+                this.note = Some(
+                    match problems.is_empty() {
+                        true => format!("switched to profile {label}"),
+                        false => format!("switched to profile {label}, but {}", problems.join("; ")),
+                    }
+                    .into(),
+                );
                 this.poll(window, cx);
                 this.focus_default(window, cx);
                 this.after_change(window, cx);
@@ -1658,13 +1903,13 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let named = name.clone();
             let saved = guard::spawn(cx.background_executor(), move || layouts.saved(&named, node)).await;
-            let _ = this.update(cx, |this, cx| {
+            ux::gone::update(&this, cx, |this, cx| {
                 match saved {
                     Ok(layouts) => {
                         this.layouts = layouts;
-                        this.note = Some(format!("saved the layout {name}"));
+                        this.note = Some(format!("saved the layout {name}").into());
                     }
-                    Err(e) => this.note = Some(format!("cannot save the layout {name}: {e}")),
+                    Err(e) => this.note = Some(format!("cannot save the layout {name}: {e}").into()),
                 }
                 cx.notify();
             });
@@ -1690,17 +1935,19 @@ impl Shell {
     /// Keys on the window: Escape closes the floating panel (a request it holds takes Escape first, in the dock), `o`
     /// promotes it into a tile, and a tab name being typed takes the keys (Enter keeps, Escape reverts).
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(key) = self.float
+        let ks = &ev.keystroke;
+        let Some(pressed) = keys::key_of(ks) else { return };
+        if let Some(float) = self.float
             && self.palette.is_none()
             && !self.setup.open()
         {
-            let ks = &ev.keystroke;
-            if ks.key == "escape" {
+            if self.km.hit(&keymap::FLOAT_CLOSE, &pressed) {
                 cx.stop_propagation();
                 return self.close_float(window, cx);
             }
-            let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
-            if plain && ks.key == "o" && self.sessions.get(&key).is_none_or(|v| !v.read(cx).wants_composer()) {
+            if self.km.hit(&keymap::FLOAT_OPEN_IN_TILE, &pressed)
+                && self.sessions.get(&float).is_none_or(|v| !v.read(cx).wants_composer())
+            {
                 cx.stop_propagation();
                 return self.open_float_in_tile(window, cx);
             }
@@ -1708,20 +1955,19 @@ impl Shell {
         if self.tabs.get(self.active).is_none_or(|t| !t.renaming) {
             return;
         }
-        let ks = &ev.keystroke;
-        match (ks.key.as_str(), typed(ks)) {
-            ("enter", _) => {
-                self.tab_mut().renaming = false;
-                self.rename_before = None;
+        if self.km.hit(&keymap::RENAME_KEEP, &pressed) {
+            self.tab_mut().renaming = false;
+            self.rename_before = None;
+        } else if self.km.hit(&keymap::RENAME_CANCEL, &pressed) {
+            self.cancel_rename();
+        } else if keys::is(&pressed, Prim::Backspace) {
+            if let Some(name) = self.tab_mut().name.as_mut() {
+                name.pop();
             }
-            ("escape", _) => self.cancel_rename(),
-            ("backspace", _) => {
-                if let Some(name) = self.tab_mut().name.as_mut() {
-                    name.pop();
-                }
-            }
-            (_, Some(c)) => self.tab_mut().name.get_or_insert_with(String::new).push_str(c),
-            _ => return,
+        } else if let Some(c) = typed(ks) {
+            self.tab_mut().name.get_or_insert_with(String::new).push_str(c);
+        } else {
+            return;
         }
         cx.stop_propagation();
         self.after_change(window, cx);
@@ -1765,8 +2011,13 @@ fn start_recorded(
     if let Err(e) = Started::add(&file, &id) {
         // Best effort: the start is reported as failed either way, and a stop that fails leaves what `mu agent list`
         // shows as an orphan.
-        let _ = launch::stop_agent(&mu, &id);
-        return Err(format!("cannot record the agent in {}: {e}", file.display()));
+        // gate: allow(destructive-without-confirmed) undoes the start of an agent this app just made and could not record
+        return Err(match launch::stop_agent(&mu, &id) {
+            Ok(_) => format!("cannot record the agent in {}: {e}", file.display()),
+            Err(stop) => {
+                format!("cannot record the agent in {}: {e}; it could not be stopped either: {stop}", file.display())
+            }
+        });
     }
     Ok((id, mu))
 }
@@ -1814,6 +2065,7 @@ fn attach_link_of(command: &str, helper: Option<&str>, state_key: Option<&str>) 
 fn saved_remote(row: &LiveRow) -> Option<SavedSession> {
     Some(SavedSession {
         file: row.live.path.clone(),
+        // gate: allow(swallowed-error) a row without a cwd saves an empty one, as its tile shows none
         cwd: row.live.cwd.clone().unwrap_or_default(),
         attach: Some(SavedAttach {
             command: row.attach.clone()?,

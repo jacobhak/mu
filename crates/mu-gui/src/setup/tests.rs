@@ -206,7 +206,8 @@ fn a_gateway_sign_in_opens_its_link_asks_its_prompts_masked_and_ends_released() 
         s.type_text(Some(c));
     }
     let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
-    assert!(f.masked && f.label == "API key:" && f.common.notes[0].contains("https://auth.example/a"));
+    assert_eq!(f.value.shown(), "••", "a secret prompt's typed text is drawn as bullets");
+    assert!(f.value.is_hidden() && f.label == "API key:" && f.common.notes[0].contains("https://auth.example/a"));
     let acts = s.choose(None);
     let (tag, name, args) = only_call(&acts);
     assert_eq!(name, GATEWAY_LOGIN_INPUT);
@@ -271,14 +272,14 @@ fn a_pasted_key_is_masked_and_leaves_only_in_its_check() {
     let acts = s.choose(Some(0));
     assert!(acts.iter().any(|a| matches!(a, Act::Mask(true))), "{acts:?}");
     let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
-    assert!(f.masked && f.value.is_empty());
+    assert!(f.value.is_hidden() && f.value.is_empty());
 
     for c in "sk-test-123".chars() {
         s.type_text(Some(&c.to_string()));
     }
     s.type_text(None);
     let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
-    assert_eq!(f.value, "sk-test-12", "backspace removes the last character");
+    assert_eq!(f.value.shown(), "•".repeat("sk-test-12".len()), "backspace removes the last character");
 
     let acts = s.choose(None);
     let (_, name, args) = only_call(&acts);
@@ -304,7 +305,7 @@ fn a_secret_field_deletes_by_word_and_by_line_and_a_plain_field_is_the_live_edit
     s.type_text(Some("one two three"));
     s.delete(Delete::Word);
     let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
-    assert_eq!(f.value, "one two ");
+    assert_eq!(f.value.shown(), "•".repeat("one two ".len()));
     s.delete(Delete::Line);
     let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
     assert!(f.value.is_empty());
@@ -424,8 +425,31 @@ fn mcp_add_reads_the_servers_then_the_wizard_asks_its_lines() {
     let custom = l.rows.iter().position(|r| r.label.starts_with("Custom command")).unwrap();
     assert!(s.choose(Some(custom)).is_empty(), "a wizard's pick asks the host nothing");
     let Some(Panel::Field(f)) = s.panel() else { panic!("the command line is a text step") };
-    assert!(!f.masked, "wizard lines are shown as typed");
+    assert!(!f.value.is_hidden(), "wizard lines are shown as typed");
     assert_eq!(f.buttons.primary, Some("Next"));
+}
+
+#[test]
+fn mcp_environment_values_are_masked_while_typed_and_unmasked_after() {
+    let mut s = driver();
+    let acts = s.start(Start::McpAdd, Some("laptop".into()), Path::new("/w"));
+    let acts = answer(&mut s, &acts, json!({ "servers": [], "warnings": [], "found": [] }));
+    answer(&mut s, &acts, json!([]));
+    let custom = picker_rows(&s).iter().position(|r| r.starts_with("Custom command")).unwrap();
+    s.choose(Some(custom));
+    s.type_text(Some("npx srv"));
+    let acts = s.choose(None);
+    assert!(acts.iter().any(|a| matches!(a, Act::Mask(true))), "{acts:?}");
+    let Some(Panel::Field(f)) = s.panel() else { panic!("the environment line") };
+    assert!(f.label.starts_with("Environment") && f.value.is_hidden());
+    s.type_text(Some("GITHUB_TOKEN=ghp_9xQ4Lr"));
+    let Some(Panel::Field(f)) = s.panel() else { panic!("the environment line") };
+    assert_eq!(f.value.shown(), "•".repeat("GITHUB_TOKEN=ghp_9xQ4Lr".len()), "the value is drawn as bullets");
+    assert!(!format!("{f:?}").contains("ghp_"), "Debug shows no secret");
+    let acts = s.choose(None);
+    assert!(acts.iter().any(|a| matches!(a, Act::Mask(false))), "{acts:?}");
+    let save_to = picker_rows(&s);
+    assert!(save_to.iter().any(|r| r.starts_with("User")), "{save_to:?}");
 }
 
 #[test]
@@ -449,10 +473,101 @@ fn a_gateway_that_cannot_list_its_sign_ins_is_said_not_swallowed() {
     s.reply(tag, Err("the gateway is not running".into()));
     match s.panel() {
         Some(Panel::List(l)) => {
-            let said = l.common.status.map(|st| st.line).unwrap_or_default();
+            let said = l.common.status.map(|st| st.line.to_string()).unwrap_or_default();
             assert!(said.contains("gateway") && said.contains("is not running"), "{said:?}");
             assert!(!l.rows.is_empty(), "the keys still list");
         }
         other => panic!("not a list: {other:?}"),
+    }
+}
+
+#[test]
+fn a_push_the_app_cannot_read_is_a_failure_not_silence() {
+    let mut s = driver();
+    for name in [chatgpt_host::URL, chatgpt_host::NOTICE, chatgpt_host::DONE, GATEWAY_STEP, "mcp_login_url"] {
+        let acts = s.pushed(Pushed { name: name.into(), data: json!("garbled") });
+        assert!(
+            acts.iter().any(|a| matches!(a, Act::Fail(t) if t.contains("Unreadable") || t.contains("unreadable"))),
+            "{name}: {acts:?}"
+        );
+    }
+}
+
+fn esc_hint(s: &Setup) -> String {
+    match s.panel() {
+        Some(Panel::List(l)) => l.hints.iter().find(|(k, _)| *k == "Esc").map(|(_, what)| what.to_string()).unwrap(),
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
+/// Each screen's Esc does what its footer names: "Back" goes one step back, "Close" ends the flow.
+#[test]
+fn esc_does_what_the_screens_hint_names() {
+    let mut s = driver();
+    open_login(&mut s);
+    assert_eq!(esc_hint(&s), "Close");
+    assert!(s.cancel().is_empty() && !s.open());
+
+    let mut s = driver();
+    open_login(&mut s);
+    s.chatgpt_signed_in = true;
+    s.choose(Some(0));
+    assert_eq!(esc_hint(&s), "Back");
+    let acts = s.cancel();
+    assert_eq!(only_call(&acts).1, KEY_ROWS, "back is the login picker, read again");
+    assert!(s.open() && matches!(s.panel(), Some(Panel::Loading(_))));
+    let acts = answer(&mut s, &acts, serde_json::to_value(facts()).unwrap());
+    answer(&mut s, &acts, json!([]));
+    assert_eq!(esc_hint(&s), "Close");
+
+    let mut s = driver();
+    s.show(
+        login::logout(vec![login::row("Anthropic", "remove this key", false)], None),
+        Pick::Logout(vec!["a".into()]),
+    );
+    assert_eq!(esc_hint(&s), "Close");
+    s.cancel();
+    assert!(!s.open());
+}
+
+/// A wait has its Cancel on screen and in Esc; either leaves, and what answers late is dropped.
+#[test]
+fn a_wait_is_left_by_esc_and_by_its_button() {
+    use crate::views::setup::Hit;
+    for by_button in [false, true] {
+        let mut s = driver();
+        let acts = s.start(Start::Login, Some("laptop".into()), Path::new("/w"));
+        let (tag, _, _) = only_call(&acts);
+        assert!(matches!(s.panel(), Some(Panel::Loading(_))));
+        if by_button {
+            s.press(Hit::Leading(0))
+        } else {
+            s.cancel()
+        };
+        assert!(!s.open(), "by_button={by_button}");
+        assert!(s.reply(tag, Ok(serde_json::to_value(facts()).unwrap())).is_empty());
+        assert!(!s.open(), "a late answer opens nothing");
+    }
+}
+
+#[test]
+fn esc_while_a_key_is_checked_ends_the_flow_and_the_late_verdict_is_dropped() {
+    for by_button in [false, true] {
+        let mut s = driver();
+        open_login(&mut s);
+        let row = picker_rows(&s).iter().position(|r| r == "API key: OpenAI").unwrap();
+        let (tag, _, _) = only_call(&s.choose(Some(row)));
+        s.reply(tag, Ok(openai()));
+        s.choose(Some(0));
+        s.type_text(Some("sk-test"));
+        let (tag, name, _) = only_call(&s.choose(None));
+        assert_eq!(name, CHECK_KEY);
+        assert!(matches!(s.panel(), Some(Panel::Loading(_))), "checking");
+        let acts = if by_button { s.press(crate::views::setup::Hit::Leading(0)) } else { s.cancel() };
+        assert!(calls(&acts).is_empty());
+        assert!(acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains("no key was saved"))), "{acts:?}");
+        assert!(!s.open(), "the panel does not come back");
+        let late = s.reply(tag, Ok(json!({"Valid": null})));
+        assert!(calls(&late).is_empty() && !s.open(), "{late:?}");
     }
 }

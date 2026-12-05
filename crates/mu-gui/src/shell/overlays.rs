@@ -23,9 +23,10 @@ impl Shell {
         if let Some(host) = host {
             cx.spawn(async move |this, cx| {
                 let commands = palette::load_commands(&host).await;
-                let _ = this.update(cx, |this, cx| {
-                    if let Ok(items) = commands {
-                        this.extend_palette(generation, items);
+                ux::gone::update(&this, cx, |this, cx| {
+                    match commands {
+                        Ok(items) => this.extend_palette(generation, items),
+                        Err(e) => this.note = Some(format!("cannot list the session's commands: {e}").into()),
                     }
                     cx.notify();
                 });
@@ -69,7 +70,7 @@ impl Shell {
         let generation = self.open_palette(Mode::Narrow(Kind::Profile), initial, None, window, cx);
         cx.spawn(async move |this, cx| {
             let names = guard::spawn(cx.background_executor(), paths::list_profiles).await;
-            let _ = this.update(cx, |this, cx| {
+            ux::gone::update(&this, cx, |this, cx| {
                 if let Some(p) = this.palette.as_mut().filter(|p| p.generation == generation) {
                     p.model.items = palette::profiles(&names, paths::safe_profile().as_deref());
                     let count = p.model.rows().len();
@@ -129,6 +130,7 @@ impl Shell {
 
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
+        self.note = None;
         self.after_change(window, cx);
     }
 
@@ -138,10 +140,10 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let rows = guard::spawn(cx.background_executor(), move || launch::list_agents(&mu)).await;
             let items = rows.map(|rows| palette::agents(&rows));
-            let _ = this.update(cx, |this, cx| {
+            ux::gone::update(&this, cx, |this, cx| {
                 match items {
                     Ok(items) => this.extend_palette(generation, items),
-                    Err(e) => this.note = Some(e),
+                    Err(e) => this.note = Some(e.into()),
                 }
                 cx.notify();
             });
@@ -195,12 +197,12 @@ impl Shell {
             Outcome::AttachAgent(id) => self.show_agent(id, window, cx),
             Outcome::SwitchLayout(name) => {
                 if let Err(why) = self.apply_layout(&name, window, cx) {
-                    self.note = Some(why);
+                    self.note = Some(why.into());
                 }
             }
             Outcome::SaveLayout(name) => {
                 if let Err(why) = self.save_layout(&name, cx) {
-                    self.note = Some(why);
+                    self.note = Some(why.into());
                 }
             }
             Outcome::SwitchProfile(target) => self.switch_profile(target, window, cx),
@@ -218,7 +220,7 @@ impl Shell {
 
     /// The jump to the request that has waited longest, in the floating panel. Pressed again, it goes to the next one
     /// (another session, when one waits).
-    pub(super) fn next_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn next_request(&mut self, window: &mut Window, cx: &mut Context<Self>) -> ux::Outcome {
         let waiting: Vec<WaitingRef<SessionKey>> = self
             .waiting
             .iter()
@@ -229,12 +231,12 @@ impl Shell {
             waiting.iter().copied().filter(|w| Some(w.session) != self.float).collect();
         let pick = if others.is_empty() { &waiting } else { &others };
         let Some(i) = floating::oldest_waiting(pick) else {
-            self.note = Some("no request is waiting on you".into());
-            return;
+            return Err(Refusal::new("No request is waiting on you."));
         };
         self.float = Some(pick[i].session);
         self.float_saw_request = true;
         self.after_change(window, cx);
+        Ok(())
     }
 
     /// The floating panel's Open in Tile: its session takes the focused tile.

@@ -8,6 +8,10 @@ binds! {
     TOGGLE_THINKING = "chat", "toggle_thinking", ["ctrl+t"];
     TOGGLE_EXPANDED = "chat", "toggle_expanded", ["ctrl+o"];
     MODEL_PICKER = "chat", "model_picker", ["alt+m"];
+    /// The desktop app's composer: pick the permission mode.
+    MODE_PICKER = "chat", "mode_picker", ["alt+shift+m"];
+    /// The desktop app's composer: grow or shrink the field.
+    TOGGLE_GROW = "chat", "toggle_grow", ["ctrl+shift+g"];
     EDIT_EXTERNAL = "chat", "edit_external", ["ctrl+g"];
     REPLY = "chat", "reply", ["ctrl+r"];
     JOBS = "chat", "jobs", ["alt+j"];

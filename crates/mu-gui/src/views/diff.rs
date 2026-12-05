@@ -3,8 +3,9 @@
 use super::{card, memo, mono, separator, small, ui};
 use super::{markdown, roles};
 use crate::theme::{Theme, metrics, mono as mono_family};
+use crate::ux::press;
 use gpui::prelude::*;
-use gpui::{AnyElement, Hsla, StyledText, TextRun, div, font, px};
+use gpui::{AnyElement, ElementId, Hsla, StyledText, TextRun, div, font, px};
 use mu_front::layout::LayoutCx;
 use mu_front::style::{Attrs, Role, Span};
 use mu_front::text::diffview;
@@ -32,13 +33,13 @@ struct Piece {
 }
 
 /// The lines of an edit's diff. `expanded`: every row, else the head the terminal shows, then "N more lines".
-pub fn view(t: &Theme, path: &str, lang: &str, diff: &str, expanded: bool) -> AnyElement {
+pub fn view(t: &Theme, key: ElementId, path: &str, lang: &str, diff: &str, expanded: bool) -> AnyElement {
     let parsed =
         DIFFS.with(|m| m.get(memo::key(&[&lang, &diff, &expanded]), diff.len(), || parse_rows(diff, lang, expanded)));
     let (rows, adds, dels) = (&parsed.0, parsed.1, parsed.2);
     let mut body = mono(t).flex().flex_col().w_full().min_w_0();
-    for r in rows {
-        body = body.child(row_el(t, r));
+    for (i, r) in rows.iter().enumerate() {
+        body = body.child(row_el(t, &key, r, i));
     }
     let header = ui(t)
         .flex()
@@ -46,7 +47,11 @@ pub fn view(t: &Theme, path: &str, lang: &str, diff: &str, expanded: bool) -> An
         .gap(px(metrics::GRID))
         .px(px(metrics::PAD))
         .py(px(8.0))
-        .child(mono(t).flex_1().min_w_0().truncate().child(path.to_string()))
+        .child(press::truncated(
+            press::child_id(key.clone(), "path"),
+            mono(t).flex_1().child(path.to_string()),
+            path.to_string(),
+        ))
         .child(ui(t).flex_none().text_color(t.ok).child(format!("+{adds}")))
         .child(ui(t).flex_none().text_color(t.err).child(format!("−{dels}")));
     let mut out = card(t).w_full().min_w_0().overflow_hidden().child(header);
@@ -89,6 +94,7 @@ fn row(spans: &[Span]) -> Row {
                 Kind::Del => '−',
                 Kind::Context => ' ',
             };
+            // gate: allow(swallowed-error) a gutter of one character has no number to show: an empty string
             let number = gutter.text.get(1..).unwrap_or_default();
             Row::Code { kind, gutter: format!("{sign}{number}"), code: pieces(code) }
         }
@@ -112,7 +118,7 @@ fn is_number(s: &str) -> bool {
     !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn row_el(t: &Theme, r: &Row) -> AnyElement {
+fn row_el(t: &Theme, key: &ElementId, r: &Row, at: usize) -> AnyElement {
     match r {
         Row::Note(s) if s.starts_with('…') => {
             small(t).text_color(t.tertiary).px(px(metrics::PAD)).child(s.clone()).into_any_element()
@@ -139,7 +145,11 @@ fn row_el(t: &Theme, r: &Row) -> AnyElement {
                 .whitespace_nowrap()
                 .when_some(band, |d, c| d.bg(c))
                 .child(div().flex_none().px(px(metrics::GRID)).text_color(gutter_fg).child(gutter.clone()))
-                .child(div().flex_1().min_w_0().truncate().child(code_text(t, code, span)))
+                .child(press::truncated(
+                    press::child_id(key.clone(), format!("code{at}")),
+                    div().flex_1().child(code_text(t, code, span)),
+                    code.iter().map(|p| p.text.as_str()).collect::<String>(),
+                ))
                 .into_any_element()
         }
     }

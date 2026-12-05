@@ -1,7 +1,9 @@
 //! The sign-in screen shared by ChatGPT, MCP OAuth and gateway sign-in: the link and its instructions, waiting, the paste fallback, the risk warning, done, nothing stored,
 //! the error; the ChatGPT account menu and the gateway's "Another provider" picker.
 use super::login::row;
-use super::{Buttons, Common, Field, Link, List, Panel, Row, Status, Tone};
+#[cfg(feature = "shots")]
+use super::{Buttons, Field, List, Status, Tone};
+use super::{Common, Link, Panel, Row};
 use mu_front::flow::key::KeyOption;
 
 /// The ChatGPT sign-in waits for the browser: the link, and the paste field as the fallback.
@@ -15,6 +17,7 @@ pub fn link(title: &str, url: &str, paste: &str, host: Option<String>) -> Panel 
 }
 
 /// A sign-in that is not one mu supports directly: the provider's own prompt, typed as `yes`.
+#[cfg(feature = "shots")]
 pub fn risk(title: &str, typed: &str, host: Option<String>) -> Panel {
     Panel::Field(Field {
         common: Common {
@@ -24,20 +27,20 @@ pub fn risk(title: &str, typed: &str, host: Option<String>) -> Panel {
             notes: vec!["Continuing runs the provider's own sign-in on this host, with its access.".into()],
         },
         label: "Type \"yes\" to accept the risk and continue".into(),
-        value: typed.into(),
+        value: crate::ux::secret::Entry::plain(typed),
         placeholder: "yes".into(),
-        masked: false,
         buttons: Buttons { leading: vec!["Cancel"], primary: Some("Continue") },
     })
 }
 
 /// Signed in: the account, and where usage is managed.
+#[cfg(feature = "shots")]
 pub fn done(title: &str, account: &str, host: Option<String>) -> Panel {
     Panel::Facts(super::Facts {
         common: Common {
             title: title.into(),
             host,
-            status: Some(Status { tone: Tone::Ok, line: format!("signed in as {account}") }),
+            status: Some(Status { tone: Tone::Ok, line: format!("Signed in as {account}").into() }),
             notes: vec!["ChatGPT models now run on your ChatGPT plan. Manage usage in your ChatGPT settings.".into()],
         },
         blocks: Vec::new(),
@@ -47,12 +50,16 @@ pub fn done(title: &str, account: &str, host: Option<String>) -> Panel {
 }
 
 /// The gateway's program ended without storing anything.
+#[cfg(feature = "shots")]
 pub fn nothing_stored(title: &str, provider: &str, host: Option<String>) -> Panel {
     Panel::Facts(super::Facts {
         common: Common {
             title: title.into(),
             host,
-            status: Some(Status { tone: Tone::Warn, line: format!("No credentials were stored for {provider}.") }),
+            status: Some(Status {
+                tone: Tone::Warn,
+                line: format!("No credentials were stored for {provider}.").into(),
+            }),
             notes: vec!["Nothing was saved on this host.".into()],
         },
         blocks: Vec::new(),
@@ -62,6 +69,7 @@ pub fn nothing_stored(title: &str, provider: &str, host: Option<String>) -> Pane
 }
 
 /// The sign-in failed; the flow can start again.
+#[cfg(feature = "shots")]
 pub fn error(title: &str, why: &str, host: Option<String>) -> Panel {
     Panel::Facts(super::Facts {
         common: Common {
@@ -95,6 +103,7 @@ pub fn account_rows(signed_in: bool) -> Vec<(Row, KeyOption)> {
 }
 
 /// "Another provider": the gateway's providers, as a native picker of them.
+#[cfg(feature = "shots")]
 pub fn another_provider(rows: Vec<Row>, host: Option<String>) -> Panel {
     Panel::List(List {
         common: Common {
@@ -112,6 +121,7 @@ pub fn another_provider(rows: Vec<Row>, host: Option<String>) -> Panel {
 }
 
 /// The sample screens the scenes draw.
+#[cfg(feature = "shots")]
 pub mod sample {
     use super::*;
 
@@ -122,7 +132,12 @@ pub mod sample {
     }
 
     pub fn mcp_link() -> Panel {
-        let mut p = link("Log in to mcp:linear", "https://mcp.linear.app/authorize?client_id=mu&state=4Kp9", "", None);
+        let mut p = link(
+            &crate::views::setup::mcp::login_title("linear"),
+            "https://mcp.linear.app/authorize?client_id=mu&state=4Kp9",
+            "",
+            None,
+        );
         if let Panel::Link(l) = &mut p {
             l.waiting = "waiting for the browser to finish signing in…".into();
         }

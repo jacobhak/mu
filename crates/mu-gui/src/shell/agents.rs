@@ -1,7 +1,18 @@
 //! The agent list: the poll of `mu agent list` and the session sources, the rows it shows, the observers behind them,
 //! and what its rows ask of the window (open, take over, message, stop). Opening a row makes or finds a session.
 use super::*;
+use crate::settings::config;
+use crate::settings::model::Choice;
+use crate::ux::Confirmed;
 use crate::views::agents::{Head, Row as ListRow};
+use gpui::Task;
+use mu_base::config::Word;
+
+/// What a row key names.
+enum AgentTarget {
+    Local(String),
+    Remote((String, String)),
+}
 
 impl Shell {
     /// The session sources `[sessions] sources` names: each poll reads their rows. Call it before `start_polling`.
@@ -16,36 +27,62 @@ impl Shell {
     }
 
     /// Opens the left sidebar if hidden (with the agent list when empty) and moves keyboard focus directly to it.
-    pub(super) fn focus_left_bar(&mut self) {
+    pub(super) fn focus_left_bar(&mut self) -> ux::Outcome {
         let tab = self.tab_mut();
+        if tab.left_on && tab.focus == Focus::Bar(Side::Left) {
+            return Err(Refusal::new("The left sidebar has the focus already."));
+        }
         if !tab.left_on {
             tab.toggle_bar(Side::Left, ViewKind::Agents);
         }
         tab.set_focus(Focus::Bar(Side::Left));
+        Ok(())
     }
 
     /// Sets the sidebar's scope filter (`All` / `Live` / `Tab` / `Project`).
-    pub(crate) fn set_agent_scope(&mut self, scope: AgentScope) {
+    pub(crate) fn set_agent_scope(&mut self, scope: AgentScope, cx: &mut Context<Self>) {
         self.opts.gui.agent_list = scope;
+        self.save_choice(Choice::AgentList, scope.word(), cx);
     }
 
     /// Cycles the sidebar's scope filter (`Tab` → `Live` → `Project` → `All` → `Tab`).
-    pub(super) fn cycle_agent_scope(&mut self) {
-        self.opts.gui.agent_list = match self.opts.gui.agent_list {
+    pub(super) fn cycle_agent_scope(&mut self, cx: &mut Context<Self>) {
+        let next = match self.opts.gui.agent_list {
             AgentScope::Tab => AgentScope::Live,
             AgentScope::Live => AgentScope::Project,
             AgentScope::Project => AgentScope::All,
             AgentScope::All => AgentScope::Tab,
         };
+        self.set_agent_scope(next, cx);
     }
 
     /// Cycles the sidebar's grouping (`State` → `Project` → `None` → `State`).
-    pub(super) fn cycle_agent_group(&mut self) {
-        self.opts.gui.agent_group = match self.opts.gui.agent_group {
+    pub(super) fn cycle_agent_group(&mut self, cx: &mut Context<Self>) {
+        let next = match self.opts.gui.agent_group {
             AgentGroup::State => AgentGroup::Project,
             AgentGroup::Project => AgentGroup::None,
             AgentGroup::None => AgentGroup::State,
         };
+        self.opts.gui.agent_group = next;
+        self.save_choice(Choice::AgentGroup, next.word(), cx);
+    }
+
+    /// Writes the list's scope or grouping to `[gui]`, so it is the same at the next start. A write that fails says so.
+    fn save_choice(&mut self, c: Choice, word: &'static str, cx: &mut Context<Self>) {
+        if !self.persist {
+            return;
+        }
+        let path = paths::config_path();
+        let saved = guard::spawn(cx.background_executor(), move || config::write_choice(&path, c, word));
+        cx.spawn(async move |this, cx| {
+            if let Err(why) = saved.await {
+                ux::gone::update(&this, cx, |this, cx| {
+                    this.note = Some(format!("The agent list setting was not saved: {why}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Starts the list's polls: `mu agent list` and the session sources, every `POLL` and on each activation of the
@@ -84,7 +121,7 @@ impl Shell {
         }
         cx.spawn_in(window, async move |this, cx| {
             let polled = guard::spawn(cx.background_executor(), move || fetch(&mu, &sources, scan)).await;
-            let _ = this.update_in(cx, |this, window, cx| this.polled(generation, polled, window, cx));
+            ux::gone::update_in(&this, cx, |this, window, cx| this.polled(generation, polled, window, cx));
         })
         .detach();
     }
@@ -151,7 +188,7 @@ impl Shell {
         for (key, view) in &self.sessions {
             let s = view.read(cx);
             let tile = watch::Shown {
-                running: s.running(),
+                running: s.running() || s.jobs_active(),
                 waiting: s.needs_you(),
                 waiting_since: self.waiting.get(key).copied(),
                 cost: s.agent().status.cost,
@@ -169,6 +206,7 @@ impl Shell {
         let observers = self.watch.read(cx);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let home = paths::home().display().to_string();
+        // gate: allow(swallowed-error) an agent not observed yet has the blank status
         let facts = |id: &str| observers.status(id).unwrap_or_default();
         let mut all_rows = watch::rows(&self.roster, facts, &shown, &home, now);
         // Include parked draft sessions (displaced when switching sessions) so switching away from a draft never loses it.
@@ -254,10 +292,12 @@ impl Shell {
     }
 
     /// `agent_N`: the agent list's `n`th row (from 0) opens, where a tile shows it or in the focused tile.
-    pub(super) fn jump_to_agent(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(key) = self.jump_rows(cx).get(n).cloned() {
-            self.open_agent(&key, false, None, window, cx);
-        }
+    pub(super) fn jump_to_agent(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) -> ux::Outcome {
+        let Some(key) = self.jump_rows(cx).get(n).cloned() else {
+            return Err(Refusal::new(format!("The agent list has no agent {}.", n + 1)));
+        };
+        self.open_agent(&key, false, None, window, cx);
+        Ok(())
     }
 
     /// The agent number keys' modifier went down or up: the list numbers its rows while it is held.
@@ -353,6 +393,7 @@ impl Shell {
 
     /// The session that shows the row `key`: a draft by its key, one the list opened, or one attached to that agent.
     pub(super) fn session_of_row(&self, key: &str, cx: &App) -> Option<SessionKey> {
+        // gate: allow(swallowed-error) a key that is not a draft's number is another row's: it is looked up below
         if let Some(id) = key.strip_prefix(watch::DRAFT_KEY).and_then(|s| s.parse::<u64>().ok()) {
             let k = SessionKey(id);
             return self.sessions.contains_key(&k).then_some(k);
@@ -387,12 +428,12 @@ impl Shell {
             match remote_link(row) {
                 Ok(link) => (link, None),
                 Err(why) => {
-                    self.note = Some(why);
+                    self.note = Some(why.into());
                     return None;
                 }
             }
         } else {
-            self.note = Some(format!("{key} is not listed any more"));
+            self.note = Some(format!("{key} is not listed any more").into());
             return None;
         };
         let session = self.new_session(window, cx);
@@ -426,12 +467,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SessionKey {
-        let cwd = cwd.filter(|c| c.is_dir()).unwrap_or_else(paths::home);
         let session = self.new_session(window, cx);
         self.starting.insert(session, Instant::now());
         let mu = launch::mu_binary();
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
+                let cwd = cwd.filter(|c| guard::is_dir(c)).unwrap_or_else(paths::home);
                 // An agent that already holds the file (one an earlier app run left, or one the roster had not
                 // listed yet) is attached to, not recorded: it is not this start's to stop on quit.
                 match launch::session_holder(&mu, &path) {
@@ -440,7 +481,7 @@ impl Shell {
                 }
             })
             .await;
-            let _ = this.update_in(cx, |this, window, cx| match started {
+            ux::gone::update_in(&this, cx, |this, window, cx| match started {
                 Ok((id, mu)) => this.attach(session, id, true, &mu, window, cx),
                 Err(why) => this.failed(session, why, window, cx),
             });
@@ -496,7 +537,10 @@ impl Shell {
     /// What the list asks of the window: a row opens, is taken over or gets a message, or its turn stops or it ends.
     pub(super) fn agents_action(&mut self, outcome: AgentOutcome, window: &mut Window, cx: &mut Context<Self>) {
         match outcome {
-            AgentOutcome::Close => self.close_focused(),
+            AgentOutcome::Close => {
+                let done = self.close_focused();
+                self.refused(done);
+            }
             AgentOutcome::Head(head) => match head {
                 Head::Fold(group) => {
                     if !self.agent_shape.folded.remove(&group) {
@@ -508,11 +552,11 @@ impl Shell {
                         self.agent_shape.more.insert(group);
                     }
                 }
-                Head::Scope(scope) => self.set_agent_scope(scope),
-                Head::CycleGroup => self.cycle_agent_group(),
+                Head::Scope(scope) => self.set_agent_scope(scope, cx),
+                Head::CycleGroup => self.cycle_agent_group(cx),
             },
-            AgentOutcome::CycleScope => self.cycle_agent_scope(),
-            AgentOutcome::CycleGroup => self.cycle_agent_group(),
+            AgentOutcome::CycleScope => self.cycle_agent_scope(cx),
+            AgentOutcome::CycleGroup => self.cycle_agent_group(cx),
             AgentOutcome::Open(key) => self.open_agent(&key, false, None, window, cx),
             AgentOutcome::Take(key) => {
                 // Taking an agent another connection controls ends that connection's control: asked first.
@@ -526,7 +570,7 @@ impl Shell {
                             "Take over this agent?",
                             &detail,
                             "Take Over",
-                            move |this, window, cx| {
+                            move |this, _, window, cx| {
                                 this.open_agent(&key, true, None, window, cx);
                                 this.after_change(window, cx);
                             },
@@ -541,19 +585,37 @@ impl Shell {
                 let running = self.roster.local.iter().find(|r| r.id == key).is_some_and(|r| r.running);
                 if running {
                     let detail = "The agent's turn stops where it is. The agent stays.";
-                    self.confirm(window, cx, "Stop this turn?", detail, "Stop Turn", move |this, _, cx| {
-                        this.agent_command(&key, true, cx)
+                    self.confirm(window, cx, "Stop this turn?", detail, "Stop Turn", move |this, _, _, cx| {
+                        let done = this.cancel_turn_of(&key, cx);
+                        this.refused(done);
+                        cx.notify();
                     });
                 } else {
-                    self.agent_command(&key, true, cx);
+                    let done = self.cancel_turn_of(&key, cx);
+                    self.refused(done);
                 }
             }
             AgentOutcome::Terminate(key) => {
-                if let Some(id) = key.strip_prefix(watch::DRAFT_KEY).and_then(|s| s.parse::<u64>().ok()) {
-                    self.parked_drafts.remove(&SessionKey(id));
+                let is_draft = key.starts_with(watch::DRAFT_KEY);
+                let (title, detail, ok) = if is_draft {
+                    ("Discard this draft?", "The unsent text is lost.", "Discard Draft")
                 } else {
-                    self.agent_command(&key, false, cx);
-                }
+                    (
+                        "Stop this agent?",
+                        "The agent exits, and its work stops. Its conversation stays on disk.",
+                        "Stop Agent",
+                    )
+                };
+                self.confirm(window, cx, title, detail, ok, move |this, yes, _, cx| {
+                    // gate: allow(swallowed-error) a key that is not a draft's number is an agent's: it is stopped below
+                    if let Some(id) = key.strip_prefix(watch::DRAFT_KEY).and_then(|s| s.parse::<u64>().ok()) {
+                        this.parked_drafts.remove(&SessionKey(id));
+                    } else {
+                        let done = this.stop_agent_of(&key, yes, cx);
+                        this.refused(done);
+                        cx.notify();
+                    }
+                });
             }
         }
         self.after_change(window, cx);
@@ -567,37 +629,37 @@ impl Shell {
         title: &str,
         detail: &str,
         ok: &str,
-        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, Confirmed, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let answers = [PromptButton::ok(ok), PromptButton::cancel("Cancel")];
-        let answer = window.prompt(PromptLevel::Warning, title, Some(detail), &answers, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            if matches!(answer.await, Ok(0)) {
-                let _ = this.update_in(cx, |this, window, cx| then(this, window, cx));
-            }
-        })
-        .detach();
+        crate::ux::confirm(window, cx, crate::ux::Alert::new(title, detail, ok), then);
     }
 
     /// The tile menu's `Stop Agent…`: the agent of the session `key` exits once the alert says so.
-    pub(super) fn stop_session_agent(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn stop_session_agent(
+        &mut self,
+        key: SessionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ux::Outcome {
         let Some((id, title)) = self.sessions.get(&key).and_then(|v| {
             let v = v.read(cx);
             v.agent_id().map(|id| (id.to_string(), v.title()))
         }) else {
-            return;
+            return Err(Refusal::new("This session has no agent to stop."));
         };
         let detail = format!("{title} exits, and its work stops. Its conversation stays on disk.");
-        self.confirm(window, cx, "Stop this agent?", &detail, "Stop Agent", move |this, _, cx| {
-            this.agent_command(&id, false, cx)
+        self.confirm(window, cx, "Stop this agent?", &detail, "Stop Agent", move |this, yes, _, cx| {
+            let done = this.stop_agent_of(&id, yes, cx);
+            this.refused(done);
+            cx.notify();
         });
+        Ok(())
     }
 
-    /// `s` (`cancel`: the turn stops) or `S` (the agent exits), for a local agent, or the row's own action on another
-    /// machine. A failure is shown in the status bar.
-    fn agent_command(&mut self, key: &str, cancel: bool, cx: &mut Context<Self>) {
+    /// The agent `key` names: this machine's, by id (an agent no row lists yet, one a tile just started, is still
+    /// this machine's), or a row of another machine, by its remote name.
+    fn agent_target(&self, key: &str) -> ux::Outcome<AgentTarget> {
         let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key).map(watch::remote_key);
-        // An agent no row lists yet (one a tile just started) is still this machine's, by its id.
         let local = self
             .roster
             .local
@@ -605,25 +667,28 @@ impl Shell {
             .find(|r| r.id == key)
             .map(|r| r.id.clone())
             .or_else(|| remote.is_none().then(|| key.to_string()));
-        let job = if let Some(id) = local {
-            let mu = launch::mu_binary();
-            guard::spawn(cx.background_executor(), move || {
-                if cancel { launch::cancel_agent(&mu, &id) } else { launch::stop_agent(&mu, &id) }
-            })
-        } else if let Some(name) = remote {
-            let action = if cancel { "cancel" } else { "stop" };
-            let Some(argv) = self.roster.actions.get(&name).and_then(|a| a.argv(action).cloned()) else {
-                self.note = Some(format!("this row offers no {action}; the list may be out of date"));
-                return;
-            };
-            guard::spawn(cx.background_executor(), move || run_blocking(&argv).map(drop))
-        } else {
-            return;
-        };
+        match (local, remote) {
+            (Some(id), _) => Ok(AgentTarget::Local(id)),
+            (None, Some(name)) => Ok(AgentTarget::Remote(name)),
+            (None, None) => Err(Refusal::new("That agent is not listed any more.")),
+        }
+    }
+
+    /// The command a remote row offers for `action`.
+    fn remote_action(&self, name: &(String, String), action: &str) -> ux::Outcome<Vec<String>> {
+        self.roster
+            .actions
+            .get(name)
+            .and_then(|a| a.argv(action).cloned())
+            .ok_or_else(|| Refusal::failed(format!("This row offers no {action}; the list may be out of date.")))
+    }
+
+    /// Runs `job` in the background and shows its failure in the status bar.
+    fn report_job(&mut self, job: Task<Result<(), String>>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             if let Err(why) = job.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.note = Some(why);
+                ux::gone::update(&this, cx, |this, cx| {
+                    this.note = Some(why.into());
                     cx.notify();
                 });
             }
@@ -635,17 +700,33 @@ impl Shell {
     /// the agents of the remotes, listed, started, opened and acted on by id. What it has to say goes to that tile.
     pub(super) fn remote_command(&mut self, key: SessionKey, arg: &str, window: &mut Window, cx: &mut Context<Self>) {
         const USAGE: &str =
-            "usage: /remote [new <remote> [folder] | stop <id> | cancel <id> | attach <id> | notify <id> <text>]";
+            "Usage: /remote [new <remote> [folder] | stop <id> | cancel <id> | attach <id> | notify <id> <text>]";
         let arg = arg.trim();
         let (verb, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(v, r)| (v, r.trim()));
         match verb {
             "" | "list" => {
-                self.focus_left_bar();
+                let done = self.focus_left_bar();
+                self.refused(done);
                 self.after_change(window, cx);
             }
             "new" => self.remote_new(key, rest, window, cx),
             "stop" | "cancel" => match self.remote_row(rest) {
-                Ok(row) => self.agent_command(&row, verb == "cancel", cx),
+                Ok(row) if verb == "cancel" => {
+                    let detail = "The agent's turn stops where it is. The agent stays.";
+                    self.confirm(window, cx, "Stop this turn?", detail, "Stop Turn", move |this, _, _, cx| {
+                        let done = this.cancel_turn_of(&row, cx);
+                        this.refused(done);
+                        cx.notify();
+                    });
+                }
+                Ok(row) => {
+                    let detail = "The agent exits, and its work stops. Its conversation stays on disk.";
+                    self.confirm(window, cx, "Stop this agent?", detail, "Stop Agent", move |this, yes, _, cx| {
+                        let done = this.stop_agent_of(&row, yes, cx);
+                        this.refused(done);
+                        cx.notify();
+                    });
+                }
                 Err(e) => self.tell(key, &e, cx),
             },
             "attach" => match self.remote_row(rest) {
@@ -655,7 +736,7 @@ impl Shell {
             "notify" => {
                 let (id, text) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(i, t)| (i, t.trim()));
                 if text.is_empty() {
-                    return self.tell(key, "usage: /remote notify <id> <text>", cx);
+                    return self.tell(key, "Usage: /remote notify <id> <text>", cx);
                 }
                 match self.remote_row(id) {
                     Ok(row) => self.notify_remote(key, &row, text.to_string(), cx),
@@ -678,9 +759,9 @@ impl Shell {
 
     /// The list key of the remote agent `id` names: its id as the source gave it, that with its remote in front
     /// (`dev-vm/abc`), or the start of either when only one agent has it.
-    fn remote_row(&self, id: &str) -> Result<String, String> {
-        if id.is_empty() {
-            return Err("name an agent: its id, or `remote/id`".into());
+    fn remote_row(&self, typed: &str) -> Result<String, String> {
+        if typed.is_empty() {
+            return Err("Name an agent: its id, or `remote/id`".into());
         }
         let keys = |matches: &dyn Fn(&str) -> bool| -> Vec<String> {
             self.roster
@@ -690,14 +771,14 @@ impl Shell {
                 .map(watch::row_key)
                 .collect()
         };
-        let mut hits = keys(&|s| s == id);
+        let mut hits = keys(&|s| s == typed);
         if hits.is_empty() {
-            hits = keys(&|s| s.starts_with(id));
+            hits = keys(&|s| s.starts_with(typed));
         }
         match hits.as_slice() {
             [one] => Ok(one.clone()),
-            [] => Err(format!("no agent on a remote matches {id}")),
-            _ => Err(format!("{id} matches more than one agent: write its remote and id, `remote/id`")),
+            [] => Err(format!("No agent on a remote matches {typed}.")),
+            _ => Err(format!("More than one agent matches {typed}: write its remote and id, `remote/id`.")),
         }
     }
 
@@ -706,13 +787,13 @@ impl Shell {
     fn remote_new(&mut self, key: SessionKey, rest: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut words = rest.split_whitespace();
         let (Some(name), folder, None) = (words.next(), words.next(), words.next()) else {
-            return self.tell(key, "usage: /remote new <remote> [folder]", cx);
+            return self.tell(key, "Usage: /remote new <remote> [folder]", cx);
         };
         if !self.roster.targets.contains_key(name) {
             let mut known: Vec<&str> = self.roster.targets.keys().map(String::as_str).collect();
             known.sort_unstable();
             let known = if known.is_empty() { "none can start agents".to_string() } else { known.join(", ") };
-            return self.tell(key, &format!("no remote named {name} starts agents here ({known})"), cx);
+            return self.tell(key, &format!("No remote named {name} can start an agent here ({known})."), cx);
         }
         let draft = self.new_draft_tab(window, cx);
         if let Some(view) = self.sessions.get(&draft) {
@@ -727,7 +808,7 @@ impl Shell {
             return;
         };
         let Some(argv) = self.roster.actions.get(&name).and_then(|a| a.argv("notify").cloned()) else {
-            return self.tell(key, &format!("{} offers no notify for its agents", name.0), cx);
+            return self.tell(key, &format!("{} offers no notify for its agents.", name.0), cx);
         };
         let job = guard::spawn(cx.background_executor(), move || run_blocking_with(&argv, Some(text)));
         cx.spawn(async move |this, cx| {
@@ -735,8 +816,43 @@ impl Shell {
                 Ok(line) => line,
                 Err(why) => why,
             };
-            let _ = this.update(cx, |this, cx| this.tell(key, &said, cx));
+            ux::gone::update(&this, cx, |this, cx| this.tell(key, &said, cx));
         })
         .detach();
+    }
+
+    /// `S`: the agent exits, for a local agent, or the row's own stop on another machine.
+    fn stop_agent_of(&mut self, key: &str, _: Confirmed, cx: &mut Context<Self>) -> ux::Outcome {
+        let job = match self.agent_target(key)? {
+            AgentTarget::Local(id) => {
+                let mu = launch::mu_binary();
+                guard::spawn(cx.background_executor(), move || launch::stop_agent(&mu, &id))
+            }
+            AgentTarget::Remote(name) => {
+                let argv = self.remote_action(&name, "stop")?;
+                guard::spawn(cx.background_executor(), move || run_blocking(&argv).map(drop))
+            }
+        };
+        self.report_job(job, cx);
+        Ok(())
+    }
+
+    /// `s`: the turn stops, for a local agent, or the row's own cancel on another machine. Asked first only when a
+    /// turn runs (`AgentOutcome::Cancel`).
+    fn cancel_turn_of(&mut self, key: &str, cx: &mut Context<Self>) -> ux::Outcome {
+        let job = match self.agent_target(key)? {
+            AgentTarget::Local(id) => {
+                let mu = launch::mu_binary();
+                // gate: allow(destructive-without-confirmed) the callers ask when a turn runs; an idle agent has no turn to lose
+                guard::spawn(cx.background_executor(), move || launch::cancel_agent(&mu, &id))
+            }
+            AgentTarget::Remote(name) => {
+                let argv = self.remote_action(&name, "cancel")?;
+                // gate: allow(destructive-without-confirmed) the callers ask when a turn runs; an idle agent has no turn to lose
+                guard::spawn(cx.background_executor(), move || run_blocking(&argv).map(drop))
+            }
+        };
+        self.report_job(job, cx);
+        Ok(())
     }
 }

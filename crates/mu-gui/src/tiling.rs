@@ -400,16 +400,10 @@ impl Tab {
         }
     }
 
-    /// Emacs's `other-window`: cycles across visible bars and tiles in order, wrapping.
+    /// Emacs's `other-window`: cycles through the tiles in order, wrapping; never the bars. From a bar it goes to
+    /// the first tile (last, backwards).
     pub fn focus_cycle(&mut self, forward: bool) {
-        let mut order: Vec<Focus> = Vec::new();
-        if self.left_on && self.left.as_ref().is_some_and(|b| !b.views.is_empty()) {
-            order.push(Focus::Bar(Side::Left));
-        }
-        order.extend(self.rects().into_iter().map(|(i, _)| Focus::Tile(i)));
-        if self.right_on && self.right.as_ref().is_some_and(|b| !b.views.is_empty()) {
-            order.push(Focus::Bar(Side::Right));
-        }
+        let order: Vec<Focus> = self.rects().into_iter().map(|(i, _)| Focus::Tile(i)).collect();
         if order.is_empty() {
             return;
         }
@@ -625,6 +619,34 @@ mod tests {
         assert_eq!(t.focused_tile(), Some(0));
         t.focus_cycle(false);
         assert_eq!(t.focused_tile(), Some(1));
+    }
+
+    #[test]
+    fn focus_cycle_visits_only_tiles_with_both_bars_on() {
+        let mut t = Tab::new(s(0));
+        t.split(Some(Axis::Row), s(1));
+        t.split(Some(Axis::Col), s(2));
+        t.toggle_bar(Side::Left, ViewKind::Agents);
+        t.toggle_bar(Side::Right, ViewKind::Agents);
+        for forward in [true, false] {
+            t.set_focus(Focus::Tile(0));
+            let mut seen = Vec::new();
+            for _ in 0..6 {
+                t.focus_cycle(forward);
+                assert!(t.focused_tile().is_some(), "forward={forward}: the cycle stays on tiles");
+                seen.push(t.focused_tile().unwrap());
+            }
+            let mut tiles = seen.clone();
+            tiles.sort_unstable();
+            tiles.dedup();
+            assert_eq!(tiles.len(), 3, "forward={forward}: every tile is visited: {seen:?}");
+        }
+        t.set_focus(Focus::Bar(Side::Right));
+        t.focus_cycle(true);
+        assert_eq!(t.focused_tile(), Some(0), "from a bar, forward goes to the first tile");
+        t.set_focus(Focus::Bar(Side::Left));
+        t.focus_cycle(false);
+        assert_eq!(t.focused_tile(), t.leaves().last().copied(), "from a bar, backward goes to the last tile");
     }
 
     #[test]

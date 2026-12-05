@@ -1,0 +1,211 @@
+//! The wording and formats every surface shares: key hints, durations, and the one word for each thing the user sees.
+//! A label, a menu item, a palette entry and the docs name a thing with the same `term`.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::time::Duration;
+
+/// Notes that begin in lowercase on purpose: a command, a file or a unit.
+pub const LOWERCASE_OK: &[&str] = &["mu ", "mu-", "mu:", "config.toml", "http"];
+
+/// `text` as a sentence: its first letter in upper case, unless it starts with a `LOWERCASE_OK` prefix or a word
+/// that is code (a path, a command with an option or a `name.ext`).
+pub fn sentence(text: &str) -> Cow<'_, str> {
+    let Some(first) = text.chars().next() else { return Cow::Borrowed(text) };
+    let word = text.split_whitespace().next().unwrap_or("");
+    let code = word.contains(['/', '.', '_', '`', '~', '=', '@']) && !word.ends_with(['.', ',', ':', ';']);
+    if !first.is_lowercase() || code || LOWERCASE_OK.iter().any(|p| text.starts_with(p)) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(first.to_uppercase().chain(text.chars().skip(1)).collect())
+}
+
+/// Text shown to the user as a line: a note, a status, a notice, an error. Only `sentence` makes one (the field is
+/// private), so a renderer that takes a `Sentence` cannot be handed the lowercase text the shared crates send
+/// (`connection lost; reconnecting in 3s`, `retrying in 11s (overloaded)`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sentence(String);
+
+impl Sentence {
+    pub fn new(text: &str) -> Self {
+        Self(sentence(text).into_owned())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Sentence {
+    fn from(text: &str) -> Self {
+        Self::new(text)
+    }
+}
+
+impl From<String> for Sentence {
+    fn from(text: String) -> Self {
+        match sentence(&text) {
+            Cow::Borrowed(_) => Self(text),
+            Cow::Owned(s) => Self(s),
+        }
+    }
+}
+
+impl From<&String> for Sentence {
+    fn from(text: &String) -> Self {
+        Self::new(text)
+    }
+}
+
+impl fmt::Display for Sentence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<Sentence> for String {
+    fn from(s: Sentence) -> Self {
+        s.0
+    }
+}
+
+/// One word per concept. The menu, the palette, the tooltips and `docs/desktop-app.md` use these, never a synonym.
+pub mod term {
+    /// The command list opened from the keyboard.
+    pub const PALETTE: &str = "Command Palette";
+    /// The list of agents and sessions to attach to.
+    pub const AGENT_PALETTE: &str = "Agent Palette";
+    /// A tool server an agent can use; named by its own name, never `mcp:name`.
+    pub const MCP_SERVER: &str = "MCP server";
+    /// The model a role such as `default` picks when none is chosen.
+    pub const DEFAULT_MODEL: &str = "default model";
+}
+
+/// A tool server by its name: `MCP server linear`.
+pub fn mcp_server(name: &str) -> String {
+    format!("{} {name}", term::MCP_SERVER)
+}
+
+/// A model role by its name: `@review`.
+pub fn role(name: &str) -> String {
+    format!("@{name}")
+}
+
+/// A chord in Emacs-style names (`C-x 3`, `M-x`, `S-Up`, `Enter`) for this platform: macOS glyphs on macOS, words
+/// (`Ctrl+`, `Alt+`, `Enter`) elsewhere.
+pub fn keys(keys: &str) -> String {
+    keys_for(cfg!(target_os = "macos"), keys)
+}
+
+/// `keys` for macOS (`mac`) or for the other platforms. Modifiers read in Control, Option, Shift, Command order on
+/// macOS (HIG keyboards#Custom-keyboard-shortcuts).
+pub fn keys_for(mac: bool, keys: &str) -> String {
+    keys.split(' ').map(|chord| chord_for(mac, chord)).collect::<Vec<_>>().join(" ")
+}
+
+fn chord_for(mac: bool, chord: &str) -> String {
+    let mut mods = String::new();
+    let mut rest = chord;
+    loop {
+        let (glyph, word, tail) = if let Some(r) = rest.strip_prefix("C-") {
+            ('⌃', "Ctrl+", r)
+        } else if let Some(r) = rest.strip_prefix("M-") {
+            ('⌥', "Alt+", r)
+        } else if let Some(r) = rest.strip_prefix("S-") {
+            ('⇧', "Shift+", r)
+        } else if let Some(r) = rest.strip_prefix("s-") {
+            ('⌘', "Super+", r)
+        } else {
+            break;
+        };
+        if mac {
+            mods.push(glyph);
+        } else {
+            mods.push_str(word);
+        }
+        rest = tail;
+    }
+    let named = |mac_glyph: &str, plain: &str| if mac { mac_glyph.to_string() } else { plain.to_string() };
+    let key = match rest {
+        "RET" | "Enter" | "enter" => named("↩", "Enter"),
+        "Esc" | "esc" => named("⎋", "Esc"),
+        "Tab" | "tab" => named("⇥", "Tab"),
+        "Up" | "up" => "↑".to_string(),
+        "Down" | "down" => "↓".to_string(),
+        "Left" | "left" => "←".to_string(),
+        "Right" | "right" => "→".to_string(),
+        k if k.chars().count() == 1 && (mac || !mods.is_empty()) => k.to_uppercase(),
+        k => k.to_string(),
+    };
+    format!("{mods}{key}")
+}
+
+/// A count with its noun in the right number: `1 line`, `2 lines`.
+pub fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A time span: `38s`, `4m 12s`, `1h 2m`.
+pub fn duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_use_glyphs_on_macos_and_words_elsewhere() {
+        assert_eq!(keys_for(true, "C-x 3"), "⌃X 3");
+        assert_eq!(keys_for(false, "C-x 3"), "Ctrl+X 3");
+        assert_eq!(keys_for(true, "M-S-Up"), "⌥⇧↑");
+        assert_eq!(keys_for(false, "Enter"), "Enter");
+        assert_eq!(keys_for(true, "Enter"), "↩");
+        assert_eq!(keys_for(false, "Esc"), "Esc");
+        assert!(!keys_for(false, "C-M-S-s-RET Esc Tab").chars().any(|c| "⌃⌥⇧⌘↩⎋⇥".contains(c)));
+    }
+
+    #[test]
+    fn shared_text_reads_as_a_sentence() {
+        for (from, to) in [
+            ("connection lost; reconnecting in 3s", "Connection lost; reconnecting in 3s"),
+            ("retrying in 11s (overloaded)", "Retrying in 11s (overloaded)"),
+            ("élan", "Élan"),
+            ("Already a sentence", "Already a sentence"),
+            ("mu: not found", "mu: not found"),
+            ("/model takes a name", "/model takes a name"),
+            ("config.toml is invalid", "config.toml is invalid"),
+            ("src/main.rs failed", "src/main.rs failed"),
+            ("~/.mu is missing", "~/.mu is missing"),
+            ("", ""),
+        ] {
+            assert_eq!(sentence(from), to);
+            assert_eq!(Sentence::new(from).as_str(), to);
+            assert_eq!(Sentence::from(from.to_string()).as_str(), to);
+        }
+    }
+
+    #[test]
+    fn a_server_is_named_by_its_name() {
+        assert_eq!(mcp_server("linear"), "MCP server linear");
+    }
+
+    #[test]
+    fn a_count_agrees_with_its_noun() {
+        assert_eq!(count(0, "line", "lines"), "0 lines");
+        assert_eq!(count(1, "line", "lines"), "1 line");
+        assert_eq!(count(2, "line", "lines"), "2 lines");
+    }
+
+    #[test]
+    fn durations_read_seconds_minutes_hours() {
+        assert_eq!(duration(Duration::from_secs(38)), "38s");
+        assert_eq!(duration(Duration::from_secs(252)), "4m 12s");
+        assert_eq!(duration(Duration::from_secs(3720)), "1h 2m");
+    }
+}

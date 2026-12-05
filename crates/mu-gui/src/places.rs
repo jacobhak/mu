@@ -122,6 +122,7 @@ pub fn folder_names(dirs: &[PathBuf], home: Option<&Path>) -> Vec<String> {
             if names.iter().filter(|n| *n == name).count() < 2 {
                 return name.clone();
             }
+            // gate: allow(swallowed-error) a folder outside home is shown by its full path (the None arm)
             match home.and_then(|h| dir.strip_prefix(h).ok()) {
                 Some(rest) => Path::new("~").join(rest).display().to_string(),
                 None => dir.display().to_string(),

@@ -1,6 +1,7 @@
 //! `/memory`: the memory plugin's files, notes, history, a commit's diff and its revert, with the plugin calls the TUI
 //! makes (`plugin_request`). A file opens in the app's memory editor (a tile, which saves through the host's files).
-use super::{Act, Pending, Pick, Setup, login};
+use super::{Act, Ask, Pending, Pick, Setup, login};
+use crate::ux::Confirmed;
 use crate::views::setup::{Row, memory};
 use mu_front::host::memory::{PLUGIN_REQUEST, PluginRequest};
 use serde_json::{Value, json};
@@ -36,6 +37,7 @@ pub(super) enum Call {
 }
 
 fn text(v: &Value, key: &str) -> String {
+    // gate: allow(swallowed-error) a field the plugin left out is shown blank
     v[key].as_str().unwrap_or_default().to_string()
 }
 
@@ -70,7 +72,7 @@ impl Setup {
 
     /// The memory plugin's failure, said as the TUI says it.
     fn memory_failed(&mut self, e: String) -> Vec<Act> {
-        vec![Act::Say(format!("memory: {e}"))]
+        vec![Act::Fail(format!("memory: {e}"))]
     }
 
     pub(super) fn memory_reply(&mut self, call: Call, r: Result<Value, String>) -> Vec<Act> {
@@ -117,6 +119,7 @@ impl Setup {
             targets.push(Target::File(text(n, "path").into()));
         }
         let detail = if v["history"].as_bool().unwrap_or(false) {
+            // gate: allow(plural-count) LOG_LIMIT is a constant above one
             format!("last {LOG_LIMIT} commits")
         } else {
             "no commits yet".into()
@@ -136,6 +139,7 @@ impl Setup {
         for c in v["commits"].as_array().into_iter().flatten() {
             let sha = text(c, "sha");
             let message = text(c, "message");
+            // gate: allow(swallowed-error) a commit without a message shows an empty subject
             let first = message.lines().next().unwrap_or_default();
             let files: Vec<&str> = c["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let detail = format!("{} · {}", text(c, "time"), trunc(&files.join(", "), 60));
@@ -151,14 +155,17 @@ impl Setup {
 
     /// `git show --format=%s%n%aI%n --stat --patch`: the subject, the date, the stat, then the patch.
     fn show_commit(&mut self, sha: &str, shown: &str) {
+        // gate: allow(swallowed-error) a commit without a subject, stat or file name shows those blank
         let subject = shown.lines().next().unwrap_or_default();
         let stat = shown
             .lines()
             .find(|l| l.contains(" changed"))
             .map(|l| l.trim().replace("(+)", "").replace("(-)", ""))
+            // gate: allow(swallowed-error) a commit without a stat line shows it blank
             .unwrap_or_default();
         let at = shown.lines().position(|l| l.starts_with("--- ")).unwrap_or(0);
         let diff: String = shown.lines().skip(at).map(|l| format!("{l}\n")).collect();
+        // gate: allow(swallowed-error) a commit without a file header shows the name blank
         let name = shown.lines().find_map(|l| l.strip_prefix("+++ b/")).map(str::to_string).unwrap_or_default();
         let title = format!("{} {}", short(sha), subject);
         self.show(memory::commit(&title, &stat, &name, &diff, None), Pick::Memory(Screen::Diff(sha.into())));
@@ -211,8 +218,16 @@ impl Setup {
             _ => None,
         };
         match sha {
-            Some(sha) => self.plugin(Call::Revert(sha.clone()), "memory/revert", json!({ "sha": sha })),
+            Some(sha) => {
+                let title = format!("Revert commit {}?", short(&sha));
+                let detail = "A new commit undoes it. The memory files change.".to_string();
+                self.ask_alert(Ask::RevertMemory(sha), title, detail, "Revert")
+            }
             None => Vec::new(),
         }
+    }
+
+    pub(super) fn memory_revert(&mut self, sha: String, _: Confirmed) -> Vec<Act> {
+        self.plugin(Call::Revert(sha.clone()), "memory/revert", json!({ "sha": sha }))
     }
 }

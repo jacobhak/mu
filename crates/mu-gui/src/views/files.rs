@@ -4,6 +4,7 @@
 use super::plan::{Scope, heading};
 use super::{Icon, ViewCtx, dim, icon, mono, row, separator, small, ui};
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, ScrollHandle, div, px};
 use mu_front::agent_view::AgentView;
@@ -28,6 +29,7 @@ impl Files {
     }
 }
 
+#[cfg(feature = "shots")]
 pub fn view(c: &ViewCtx, scope: &Scope, files: &Files) -> AnyElement {
     view_with(c, scope, files, None)
 }
@@ -71,9 +73,11 @@ fn group_label(t: &Theme, text: &'static str) -> Div {
 
 /// A touched or mentioned file: its icon and its path in mono.
 fn recent_row(t: &Theme, path: &str) -> Div {
-    row(t, false, false)
-        .child(icon(Icon::File, ty::BODY, t.secondary))
-        .child(mono(t).flex_1().min_w_0().truncate().child(path.to_string()))
+    row(t, false, false).child(icon(Icon::File, ty::BODY, t.secondary)).child(press::truncated(
+        "recent-path",
+        mono(t).flex_1().child(path.to_string()),
+        path.to_string(),
+    ))
 }
 
 /// One outline line, indented by its depth.
@@ -82,5 +86,5 @@ fn outline_row(t: &Theme, o: &Outline) -> Div {
     row(t, false, false)
         .pl(px(metrics::GRID + metrics::INDENT * o.depth as f32))
         .child(icon(i, ty::BODY, t.secondary))
-        .child(ui(t).flex_1().min_w_0().truncate().child(o.name.clone()))
+        .child(press::truncated("outline-name", ui(t).flex_1().child(o.name.clone()), o.name.clone()))
 }

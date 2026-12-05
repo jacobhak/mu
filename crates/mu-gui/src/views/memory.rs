@@ -6,6 +6,7 @@ use super::plan::call;
 use super::{ViewCtx, button, card, dim, meta, separator, ui};
 use crate::bridge::HostProxy;
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Window, div, px};
 use mu_front::host::memory::{PLUGIN_REQUEST, PluginRequest};
@@ -48,10 +49,13 @@ pub struct MemoryFile {
 impl Doc {
     /// The editor's heading for `path`, with its usage from `files` when the plugin listed it.
     pub fn of(path: &Path, files: &[MemoryFile]) -> Doc {
+        // gate: allow(swallowed-error) a path without a name or parent shows none: an empty string
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // gate: allow(swallowed-error) a path without a name or parent shows none: an empty string
         let dir = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-        let usage =
-            files.iter().find(|f| f.path == path).map(|f| format!(" · {}/{}", f.size, f.cap)).unwrap_or_default();
+        let usage = files.iter().find(|f| f.path == path).map(|f| format!(" · {}/{}", f.size, f.cap));
+        // gate: allow(swallowed-error) a file the plugin did not list shows no usage: an empty string
+        let usage = usage.unwrap_or_default();
         Doc { name, place: format!("{dir}{usage}") }
     }
 }
@@ -64,7 +68,7 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
         .gap(px(metrics::GRID))
         .min_w_0()
         .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Memory"))
-        .child(ui(t).min_w_0().truncate().child(doc.name.clone()));
+        .child(press::truncated("memory-name", ui(t).child(doc.name.clone()), doc.name.clone()));
     let header = div()
         .flex()
         .flex_col()
@@ -87,22 +91,20 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
         .gap(px(metrics::STACK))
         .px(px(metrics::PAD))
         .pb(px(metrics::PAD))
-        .child(
-            button(t, "Open in External Editor", false)
-                .id("memory-external")
-                .gap(px(metrics::GRID))
-                .cursor_pointer()
-                .child(super::shortcut(t, "C-g"))
-                .on_click(move |_, w, cx| external(Outcome::OpenExternal, w, cx)),
-        )
-        .child(
+        .child(press::pressable_fill(
+            "memory-external",
+            button(t, "Open in External Editor", false).gap(px(metrics::GRID)).child(super::shortcut(t, "C-g")),
+            None,
+            move |_, w, cx| external(Outcome::OpenExternal, w, cx),
+        ))
+        .child(press::pressable_fill(
+            "memory-save",
             button(t, "Save", true)
-                .id("memory-save")
                 .gap(px(metrics::GRID))
-                .cursor_pointer()
-                .child(super::shortcut(t, save_key).text_color(t.on_selection))
-                .on_click(move |_, w, cx| save(Outcome::Save, w, cx)),
-        );
+                .child(super::shortcut(t, save_key).text_color(t.on_selection)),
+            None,
+            move |_, w, cx| save(Outcome::Save, w, cx),
+        ));
     let root = div().flex().flex_col().size_full().child(header).child(separator(t)).child(page).child(footer);
     dim(c, root).into_any_element()
 }

@@ -15,7 +15,9 @@ use mu_front::select::{Hint, HintKey, Select};
 use mu_front::text::markdown::Markdown;
 use tokio::sync::oneshot;
 
-use crate::views::mac_keys;
+use crate::ux::Sentence;
+use crate::ux::copy::keys as chord;
+use crate::ux::secret::Secret;
 
 /// What the dock holds. Asks, approvals, reviews and passphrases hold a reply the agent waits for; a connection
 /// state holds none.
@@ -49,20 +51,16 @@ impl ReviewDock {
     }
 }
 
-/// The passphrase as the unlock flow asks it. `text` is what is typed: never echoed, never masked.
+/// The passphrase as the unlock flow asks it. `text` is what is typed: never drawn.
 pub struct SecretState {
     pub ask: SecretAsk,
-    pub text: String,
+    pub text: Secret,
     pub status: SecretStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecretStatus {
     First,
-    /// The last passphrase was wrong; `tries_left` more are allowed.
-    Wrong {
-        tries_left: u8,
-    },
     /// The host refused more passphrases after too many wrong keys.
     Refused,
 }
@@ -86,17 +84,6 @@ pub enum ConnState {
     Detached {
         host: String,
     },
-    /// Another client has the session, since `since` (a local time, as `attach::since_text` gives it).
-    Busy {
-        host: String,
-        since: String,
-    },
-    /// The agent's state is sealed: unlock it or leave it so.
-    Locked,
-    /// Another connection controls the session: a prompt typed here waits until this one takes control.
-    Controlled {
-        host: String,
-    },
     /// A draft tile's first message was sent: an agent is being started on `host`.
     Starting {
         host: String,
@@ -110,21 +97,19 @@ pub enum ConnState {
 
 impl ConnState {
     /// The line in the dock's place.
-    pub fn line(&self) -> String {
-        match self {
+    pub fn line(&self) -> Sentence {
+        let line = match self {
             ConnState::Attaching { host, messages: Some(n) } => {
-                format!("Attaching to {host} and catching up on {n} messages")
+                format!("Attaching to {host} and catching up on {}", crate::ux::copy::count(*n, "message", "messages"))
             }
             ConnState::Attaching { host, messages: None } => format!("Attaching to {host}"),
             ConnState::Reconnecting { host, secs } => format!("Connection to {host} lost · reconnecting in {secs}s"),
             ConnState::Exited { host } => format!("The agent on {host} exited"),
             ConnState::Detached { host } => format!("Detached · the agent on {host} keeps running"),
-            ConnState::Busy { host, since } => format!("{host} has this session since {since}"),
-            ConnState::Locked => "The agent's state is locked".into(),
-            ConnState::Controlled { host } => format!("{host} controls this session"),
             ConnState::Starting { host } => format!("Starting an agent on {host}…"),
             ConnState::StartFailed { host, why } => format!("The agent did not start on {host}: {why}"),
-        }
+        };
+        line.into()
     }
 
     /// The leading buttons, then the primary one (Return), if any.
@@ -134,10 +119,7 @@ impl ConnState {
             ConnState::Reconnecting { .. } => (&["Cancel"], None),
             ConnState::Exited { .. } => (&["Close Tile"], None),
             ConnState::Detached { .. } => (&["Close Tile"], Some("Attach")),
-            ConnState::Busy { .. } => (&["Close Tile"], Some("Take Control")),
-            ConnState::Locked => (&["Leave Locked"], Some("Unlock…")),
-            ConnState::Controlled { .. } => (&["Cancel"], Some("Take Control")),
-            ConnState::Starting { .. } => (&[], None),
+            ConnState::Starting { .. } => (&["Cancel"], None),
             ConnState::StartFailed { .. } => (&["Close Tile"], Some("Try Again")),
         }
     }
@@ -207,6 +189,7 @@ pub fn typing(d: &Dock) -> bool {
 pub fn ask_place(a: &AskState) -> Option<(usize, usize)> {
     let (pos, _) = a.select().title.split_once(" · ")?;
     let (k, n) = pos.split_once('/')?;
+    // gate: allow(swallowed-error) a title that is no `k/n` position has none (None), which the dock does not show
     Some((k.parse().ok()?, n.parse().ok()?))
 }
 
@@ -270,6 +253,7 @@ pub fn hints(d: &Dock, km: &Keymap) -> Vec<(String, String)> {
 }
 
 fn select_hints(sel: &Select, km: &Keymap) -> Vec<(String, String)> {
+    // gate: allow(swallowed-error) a select without a hint has no key hints: an empty list
     sel.hint.as_ref().map(|h| resolve(h, km)).unwrap_or_default()
 }
 
@@ -280,7 +264,7 @@ fn resolve(h: &Hint, km: &Keymap) -> Vec<(String, String)> {
                 HintKey::Text(t) => t.clone(),
                 HintKey::Action(b) => km.label(b),
             };
-            (mac_keys(&keys), label.clone())
+            (chord(&keys), label.clone())
         })
         .collect()
 }
@@ -289,10 +273,10 @@ fn resolve(h: &Hint, km: &Keymap) -> Vec<(String, String)> {
 fn button_hints(leading: &[&str], primary: Option<&str>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(p) = primary {
-        out.push((mac_keys("Enter"), p.to_string()));
+        out.push((chord("Enter"), p.to_string()));
     }
     if let Some(l) = leading.first() {
-        out.push((mac_keys("Esc"), l.to_string()));
+        out.push((chord("Esc"), l.to_string()));
     }
     out
 }
@@ -345,14 +329,14 @@ mod tests {
     #[test]
     fn connection_lines_and_buttons() {
         let reconnecting = ConnState::Reconnecting { host: "test-cluster".into(), secs: 4 };
-        assert_eq!(reconnecting.line(), "Connection to test-cluster lost · reconnecting in 4s");
+        assert_eq!(reconnecting.line().as_str(), "Connection to test-cluster lost · reconnecting in 4s");
         assert_eq!(reconnecting.buttons(), (&["Cancel"][..], None), "there is nothing to reconnect now with");
         let attaching = |messages| ConnState::Attaching { host: "devbox".into(), messages };
-        assert_eq!(attaching(Some(214)).line(), "Attaching to devbox and catching up on 214 messages");
-        assert_eq!(attaching(None).line(), "Attaching to devbox");
-        let busy = ConnState::Busy { host: "laptop".into(), since: "14:02".into() };
-        assert_eq!(busy.line(), "laptop has this session since 14:02");
-        assert_eq!(busy.buttons(), (&["Close Tile"][..], Some("Take Control")));
+        assert_eq!(attaching(Some(214)).line().as_str(), "Attaching to devbox and catching up on 214 messages");
+        assert_eq!(attaching(None).line().as_str(), "Attaching to devbox");
+        let detached = ConnState::Detached { host: "laptop".into() };
+        assert_eq!(detached.line().as_str(), "Detached · the agent on laptop keeps running");
+        assert_eq!(detached.buttons(), (&["Close Tile"][..], Some("Attach")));
     }
 
     #[test]
@@ -412,7 +396,7 @@ mod tests {
         assert!(!typing(&ask));
         let ask_hints = hints(&ask, &km);
         assert!(ask_hints.contains(&("↑↓".into(), "move".into())), "{ask_hints:?}");
-        assert!(ask_hints.contains(&("⎋".into(), "cancel".into())), "{ask_hints:?}");
+        assert!(ask_hints.contains(&(crate::ux::copy::keys("Esc"), "cancel".into())), "{ask_hints:?}");
         let (tx, _rx) = oneshot::channel();
         let typed = AskState::new(vec![question("a?")], tx);
         let (typed, _) = typed.key(Key::plain(KeyCode::Tab), &km);
@@ -424,6 +408,6 @@ mod tests {
     fn connection_hints_read_its_buttons() {
         let d = Dock::Connection(ConnState::Reconnecting { host: "h".into(), secs: 1 });
         let km = Keymap::defaults();
-        assert_eq!(hints(&d, &km), [("⎋".to_string(), "Cancel".to_string())]);
+        assert_eq!(hints(&d, &km), [(crate::ux::copy::keys("Esc"), "Cancel".to_string())]);
     }
 }

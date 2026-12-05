@@ -10,6 +10,10 @@ fn say(acts: &[Act], text: &str) -> bool {
     acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains(text)))
 }
 
+fn failed(acts: &[Act], text: &str) -> bool {
+    acts.iter().any(|a| matches!(a, Act::Fail(t) if t.contains(text)))
+}
+
 fn files() -> Value {
     json!({
         "history": true, "review": true, "queue": 2,
@@ -93,7 +97,7 @@ fn a_failed_read_says_why_and_a_late_one_after_esc_opens_nothing() {
     let acts = s.start(Start::Memory, Some("laptop".into()), Path::new("/w"));
     let (tag, _, _) = only_call(&acts);
     let acts = s.reply(tag, Err("no plugin memory".into()));
-    assert!(say(&acts, "memory: no plugin memory"), "{acts:?}");
+    assert!(failed(&acts, "memory: no plugin memory"), "{acts:?}");
     assert!(!s.open());
 
     let acts = s.start(Start::Memory, Some("laptop".into()), Path::new("/w"));
@@ -150,12 +154,30 @@ fn a_commit_shows_its_stat_and_diff_and_done_goes_back_to_the_commits() {
     assert_eq!(plugin(&acts, "memory/log"), json!({"limit": 50}), "Done is the commits again");
 }
 
+/// `r`, then the alert's yes.
+fn revert(s: &mut Setup) -> Vec<Act> {
+    let acts = s.type_text(Some("r"));
+    assert!(matches!(acts.as_slice(), [Act::Confirm { ok: "Revert", .. }]), "{acts:?}");
+    s.confirmed(Some(Confirmed::yes()))
+}
+
+#[test]
+fn a_revert_the_alert_declines_calls_nothing() {
+    let mut s = driver();
+    history(&mut s);
+    let acts = s.type_text(Some("r"));
+    let [Act::Confirm { title, .. }] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!(title, "Revert commit 0123456?");
+    assert!(s.confirmed(None).is_empty());
+    assert!(s.open(), "the history stays");
+}
+
 #[test]
 fn r_reverts_the_highlighted_commit_then_reads_the_log_again() {
     let mut s = driver();
     history(&mut s);
     s.step(1);
-    let acts = s.type_text(Some("r"));
+    let acts = revert(&mut s);
     assert_eq!(plugin(&acts, "memory/revert"), json!({"sha": "fedcba9876543210"}));
     let acts = answer(&mut s, &acts, json!({"ok": true}));
     assert!(say(&acts, "reverted commit fedcba9"), "{acts:?}");
@@ -167,10 +189,10 @@ fn a_revert_that_conflicts_says_so_and_other_keys_do_nothing() {
     let mut s = driver();
     history(&mut s);
     assert!(s.type_text(Some("x")).is_empty());
-    let acts = s.type_text(Some("r"));
+    let acts = revert(&mut s);
     let (tag, _, _) = only_call(&acts);
     let acts = s.reply(tag, Err("cannot revert 0123456: conflict".into()));
-    assert!(say(&acts, "memory: could not revert 0123456: cannot revert 0123456: conflict"), "{acts:?}");
+    assert!(failed(&acts, "memory: could not revert 0123456: cannot revert 0123456: conflict"), "{acts:?}");
     assert!(calls(&acts).is_empty());
 }
 
@@ -180,7 +202,7 @@ fn r_in_a_diff_reverts_that_commit_and_esc_goes_back_a_screen_at_a_time() {
     history(&mut s);
     let acts = s.choose(Some(0));
     answer(&mut s, &acts, json!({"text": SHOWN}));
-    let acts = s.type_text(Some("r"));
+    let acts = revert(&mut s);
     assert_eq!(plugin(&acts, "memory/revert"), json!({"sha": "0123456789abcdef"}));
 
     let mut s = driver();

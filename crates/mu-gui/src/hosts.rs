@@ -9,6 +9,7 @@
 
 use crate::bridge::{HostProxy, SessionIn};
 use crate::launch;
+use crate::ux;
 use mu_base::wire::{AgentLine, Role};
 use mu_front::attach::{Join, Link, Who, connect};
 use mu_front::host::remote::RemoteHost;
@@ -60,6 +61,13 @@ impl HostConn {
         Ok((conn, output))
     }
 
+    /// A connection nothing answers: every call fails at once, on the caller's thread.
+    #[cfg(test)]
+    pub fn closed() -> Self {
+        let (input, _) = unbounded_channel();
+        Self { proxy: HostProxy::new(input.clone()), state: HostState::Connecting, info: None, _input: input }
+    }
+
     /// This machine's host process.
     pub fn local(mu: &std::path::Path) -> std::io::Result<(Self, UnboundedReceiver<HostOut>)> {
         Self::start(launch::host_link(mu))
@@ -85,9 +93,13 @@ async fn run(link: Link, mut input: UnboundedReceiver<SessionIn>, out: Unbounded
 /// Answers a call while the host is not there.
 fn refuse(message: SessionIn, why: &str) {
     if let SessionIn::HostCall { reply, .. } = message {
-        // The caller that asked has given up waiting when its receiver is gone.
-        let _ = reply.send(Err(why.to_string()));
+        ux::gone::reply(reply.send(Err(why.to_string())));
     }
+}
+
+/// Tells the host the client is leaving.
+fn detach(out: &UnboundedSender<mu_base::wire::ClientLine>) {
+    ux::gone::send(out.send(mu_base::wire::ClientLine::Detach));
 }
 
 async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &UnboundedSender<HostOut>) {
@@ -115,38 +127,36 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
                 let mut pushed = host.pushed();
                 // A send to `out` failing means the app dropped its end: the process ends with its connection.
                 if out.send(HostOut::Connected(info)).is_err() {
-                    let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
+                    detach(&conn.out);
                     return;
                 }
                 let ended = loop {
                     tokio::select! {
                         message = input.recv() => match message {
-                            // The app dropped its end: the process ends with its connection. Detach is best effort,
-                            // the connection may be gone already.
+                            // The app dropped its end: the process ends with its connection.
                             None => {
-                                let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
+                                detach(&conn.out);
                                 return;
                             }
                             Some(SessionIn::Command(_)) => {}
                             Some(SessionIn::HostCall { name, args, reply }) => match host.call(&name, args) {
-                                // The caller that asked has given up waiting when its receiver is gone.
                                 Answer::Ready(r) => {
-                                    let _ = reply.send(r);
+                                    ux::gone::reply(reply.send(r));
                                 }
                                 Answer::Pending(answer) => {
                                     tokio::task::spawn_local(async move {
-                                        let _ = reply.send(answer.await);
+                                        ux::gone::reply(reply.send(answer.await));
                                     });
                                 }
                             },
                         },
                         line = conn.recv() => match line {
-                            None => break "the host process ended".to_string(),
+                            None => break "the host ended".to_string(),
                             Some(AgentLine::HostReply { id, result }) => host.reply(id, result),
                             Some(AgentLine::Pushed { name, data }) => host.push(name, data),
                             Some(AgentLine::Error(e)) => {
                                 if out.send(HostOut::Notice(e)).is_err() {
-                                    let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
+                                    detach(&conn.out);
                                     return;
                                 }
                             }
@@ -154,13 +164,13 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
                         },
                         Some(p) = recv(&mut pushed) => {
                             if out.send(HostOut::Pushed(p)).is_err() {
-                                let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
+                                detach(&conn.out);
                                 return;
                             }
                         }
                         Some(n) = notices.recv() => {
                             if out.send(HostOut::Notice(n)).is_err() {
-                                let _ = conn.out.send(mu_base::wire::ClientLine::Detach);
+                                detach(&conn.out);
                                 return;
                             }
                         }
@@ -168,18 +178,18 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
                 };
                 host.disconnect();
                 // What was pushed last is kept when the app is still there; when it is gone the loop above ended.
+                // gate: allow(swallowed-error) an empty or ended stream is the end of the drain
                 while let Some(p) = pushed.as_mut().and_then(|r| r.try_recv().ok()) {
-                    let _ = out.send(HostOut::Pushed(p));
+                    ux::gone::send(out.send(HostOut::Pushed(p)));
                 }
                 ended
             }
             Err(refused) => match refused {
                 mu_front::attach::Refused::Failed(why) => why,
-                mu_front::attach::Refused::Busy { host, .. } => format!("the host process is busy with {host}"),
+                mu_front::attach::Refused::Busy { host, .. } => format!("the host is busy with {host}"),
             },
         };
-        // The loop below ends at the next call when the app's end is gone.
-        let _ = out.send(HostOut::Lost { why: why.clone(), retry: wait });
+        ux::gone::send(out.send(HostOut::Lost { why: why.clone(), retry: wait }));
         let sleep = tokio::time::sleep(wait);
         tokio::pin!(sleep);
         loop {

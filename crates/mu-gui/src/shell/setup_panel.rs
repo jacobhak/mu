@@ -2,6 +2,7 @@
 //! rows), the driver's acts (host calls, lines in the transcript, the browser, the theme), the startup offers, and
 //! the config Settings wrote. The panel is drawn in `render.rs`.
 use super::*;
+use mu_front::keys::Mods;
 
 impl Shell {
     /// `/login`, `/web` or `/mcp add` typed or picked in a session: its flow opens in the floating panel, and the
@@ -39,12 +40,16 @@ impl Shell {
     pub fn apply_config(&mut self, cfg: &Configs, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_theme(cfg.gui_theme_source(), window, cx);
         // The warnings (an unknown action, a clash) are Settings' own to show: its Keys pane lists them.
+        // gate: allow(swallowed-error) the Keys pane lists these warnings
         let _ = crate::keys::install(cx, &cfg.mu.keys);
         let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
         self.km = km.clone();
         self.setup.keys_are(km.clone());
         for s in self.sessions.values() {
             s.update(cx, |s, cx| s.set_keymap(km.clone(), cx));
+        }
+        for h in &self.views {
+            h.view.update(cx, |v, _| v.set_keymap(km.clone()));
         }
         self.opts.gui = cfg.mu.gui;
         self.after_change(window, cx);
@@ -117,6 +122,12 @@ impl Shell {
     }
 
     fn run_setup_acts(&mut self, acts: Vec<Act>, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = acts.iter().any(|a| {
+            matches!(a, Act::Say(_) | Act::RefreshModel | Act::RefreshTools | Act::RefreshCommands | Act::SetModel(_))
+        });
+        if changed {
+            crate::settings::host_changed(cx);
+        }
         for act in acts {
             let view = self.setup_view();
             match act {
@@ -135,7 +146,7 @@ impl Shell {
                     if !setup::open_link(&url, cx)
                         && let Some(v) = view
                     {
-                        v.update(cx, |s, _| s.say(&refused));
+                        v.update(cx, |s, _| s.error(&refused));
                     }
                 }
                 Act::Mask(on) => {
@@ -184,17 +195,16 @@ impl Shell {
                     if let Some(v) = view {
                         let saved = mu_base::config::save_theme_source(name);
                         v.update(cx, |s, _| match saved {
-                            Ok(()) => s.say(&format!("theme {name}, saved to config.toml")),
-                            Err(e) => s.error(&format!("theme {name} is on for this session, but not saved: {e}")),
+                            Ok(()) => s.say(&format!("Theme {name}, saved to config.toml")),
+                            Err(e) => s.error(&format!("Theme {name} is on for this session, but not saved: {e}")),
                         });
                     }
                 }
                 Act::Confirm { title, detail, ok } => {
-                    let buttons = [PromptButton::ok(ok), PromptButton::cancel("Cancel")];
-                    let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &buttons, cx);
+                    let answer = crate::ux::ask(window, cx, crate::ux::Alert::new(title, detail, ok));
                     cx.spawn_in(window, async move |this, cx| {
-                        let yes = matches!(answer.await, Ok(0));
-                        let _ = this.update_in(cx, |s, window, cx| {
+                        let yes = answer.await;
+                        ux::gone::update_in(&this, cx, |s, window, cx| {
                             let acts = s.setup.confirmed(yes);
                             s.run_setup(acts, window, cx);
                         });
@@ -215,8 +225,7 @@ impl Shell {
     /// The web search setup an agent's call waits on ended: the call is answered.
     pub(super) fn web_done(&mut self, ready: bool) {
         if let Some(reply) = self.web_reply.take() {
-            // The agent's call has gone (its turn was aborted) when this fails.
-            let _ = reply.send(ready);
+            ux::gone::reply(reply.send(ready));
         }
     }
 
@@ -233,9 +242,12 @@ impl Shell {
         }
         cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(startup::STARTUP, serde_json::Value::Null).await;
-            let _ = this.update_in(cx, |s, window, cx| {
-                if let Ok(start) = decode::<Startup>(reply) {
-                    s.queue_offers(key, name, start, window, cx);
+            ux::gone::update_in(&this, cx, |s, window, cx| match decode::<Startup>(reply) {
+                Ok(start) => s.queue_offers(key, name, start, window, cx),
+                Err(e) => {
+                    if let Some(v) = s.sessions.get(&key) {
+                        v.update(cx, |v, _| v.error(&format!("Could not read the startup offers: {e}")));
+                    }
                 }
             });
         })
@@ -288,7 +300,7 @@ impl Shell {
         };
         cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(name, args).await;
-            let _ = this.update_in(cx, |s, window, cx| {
+            ux::gone::update_in(&this, cx, |s, window, cx| {
                 let acts = s.setup.reply(tag, reply);
                 s.run_setup(acts, window, cx);
             });
@@ -331,18 +343,18 @@ impl Shell {
             return;
         }
         let ks = &ev.keystroke;
-        let m = &ks.modifiers;
-        let paste = (ks.key == "v" && (m.platform || m.control)) || (ks.key == "insert" && m.shift);
+        let Some(key) = keys::key_of(ks) else { return };
+        let edit = keys::text_edit(&key);
+        let paste = edit == Some(keys::Text::Paste);
         let acts = if !self.setup.has_field() {
             // Typed text narrows a list, as the TUI's picker does; the arrows move.
-            let plain = !m.control && !m.alt && !m.platform && !m.shift;
-            if plain && ks.key == "home" {
+            if keys::is(&key, Prim::Home) {
                 self.setup.step(-10_000)
-            } else if plain && ks.key == "end" {
+            } else if keys::is(&key, Prim::End) {
                 self.setup.step(10_000)
-            } else if plain && ks.key == "backspace" {
+            } else if keys::is(&key, Prim::Backspace) {
                 self.setup.type_text(None)
-            } else if paste || ks.key == "backspace" || m.control {
+            } else if paste || keys::is_any(&key, Prim::Backspace) || key.mods.contains(Mods::CTRL) {
                 return;
             } else if let Some(text) = typed(ks) {
                 self.setup.type_text(Some(text))
@@ -351,14 +363,15 @@ impl Shell {
             }
         } else if paste {
             // A secret is one line: what a paste brings of line breaks and control characters is dropped.
+            // gate: allow(swallowed-error) an empty or non-text clipboard pastes nothing
             let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
             let text: String = text.chars().filter(|c| !c.is_control()).collect();
             self.setup.type_text(Some(&text))
-        } else if ks.key == "backspace" && (m.platform || m.control) || ks.key == "u" && m.control {
+        } else if edit == Some(keys::Text::KillLine) {
             self.setup.delete(Delete::Line)
-        } else if ks.key == "backspace" && m.alt || ks.key == "w" && m.control {
+        } else if edit == Some(keys::Text::KillWord) {
             self.setup.delete(Delete::Word)
-        } else if ks.key == "backspace" {
+        } else if keys::is_any(&key, Prim::Backspace) {
             self.setup.type_text(None)
         } else if let Some(text) = typed(ks) {
             self.setup.type_text(Some(text))

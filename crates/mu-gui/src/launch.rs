@@ -28,8 +28,9 @@ fn find_mu_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("MU_BIN").filter(|p| !p.is_empty()) {
         return PathBuf::from(path);
     }
+    // gate: allow(swallowed-error) with no path to this executable the search falls back to `mu` on PATH
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("mu")));
-    beside.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("mu"))
+    beside.filter(|p| crate::guard::is_file(p)).unwrap_or_else(|| PathBuf::from("mu"))
 }
 
 /// Where a new agent works: the app's directory, or `$HOME` when that is the root a Dock launch has. Looked up once
@@ -57,6 +58,7 @@ pub fn init() {
 /// A command whose child starts with no blocked signals. GPUI's executor threads on macOS block SIGTERM, and
 /// a child that inherits that mask cannot be stopped. Every `Command` the app runs is made here.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    // gate: allow(ui-thread-io) only builds the command; running it is the caller's, off the UI thread
     let mut command = Command::new(program);
     unmask(&mut command);
     command
@@ -144,6 +146,7 @@ pub fn resume_agent(mu: &Path, cwd: &Path, session: &Path) -> Result<String, Str
 /// The id of the listed agent that holds the session file `session`: a second agent cannot open it, so a caller
 /// attaches to this one. `None` when none does, or when the agents cannot be listed (the start then says why).
 pub fn session_holder(mu: &Path, session: &Path) -> Option<String> {
+    // gate: allow(swallowed-error) when the agents cannot be listed, the start that follows fails with the reason
     holder_in(&list_agents(mu).ok()?, session)
 }
 
@@ -162,6 +165,7 @@ fn detach_agent(mu: &Path, cwd: &Path, extra: Vec<String>) -> Result<String, Str
     struct Printed {
         id: String,
     }
+    // gate: allow(swallowed-error) no output reads as an empty line, which the parse below reports as an error
     let line = out.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
     serde_json::from_str::<Printed>(line)
         .map(|p| p.id)
@@ -238,6 +242,7 @@ pub fn cancel_agent(mu: &Path, id: &str) -> Result<(), String> {
 pub fn orphans(rows: &[AgentRow], me: u32) -> Vec<String> {
     rows.iter()
         .filter(|r| {
+            // gate: allow(swallowed-error) an owner that names no pid is not a dead app's
             let pid = r.owner.as_deref().and_then(|o| o.strip_prefix("gui:")).and_then(|p| p.parse::<u32>().ok());
             pid.is_some_and(|pid| pid != me && !pid_alive(pid))
         })
@@ -254,8 +259,8 @@ fn pid_alive(pid: u32) -> bool {
 /// Adopts the orphans among the listed agents into `started` and returns their ids. Blocks: run it off the UI thread.
 pub fn adopt_orphans(mu: &Path, started: &Path) -> Result<Vec<String>, String> {
     let ids = orphans(&list_agents(mu)?, std::process::id());
-    for id in &ids {
-        Started::add(started, id).map_err(|e| format!("cannot record {id} in {}: {e}", started.display()))?;
+    for agent in &ids {
+        Started::add(started, agent).map_err(|e| format!("cannot record {agent} in {}: {e}", started.display()))?;
     }
     Ok(ids)
 }
@@ -299,6 +304,7 @@ impl Started {
     /// The file's ids; none when it is missing. A file that does not parse is read for whatever ids it holds.
     pub fn load(path: &Path) -> Self {
         crate::guard::blocking("reading started.json");
+        // gate: allow(swallowed-error) read-only: the writes in `update` read the file themselves and fail on an unreadable one
         let text = std::fs::read_to_string(path).unwrap_or_default();
         Self::parse(&text).0
     }
@@ -309,6 +315,7 @@ impl Started {
         if text.trim().is_empty() {
             return (Self::default(), true);
         }
+        // gate: allow(swallowed-error) text that is not the file's format is recovered below, and the flag tells the caller
         if let Ok(started) = serde_json::from_str::<Self>(text) {
             return (started, true);
         }
@@ -349,7 +356,7 @@ impl Started {
             std::fs::write(path.with_file_name("started.json.corrupt"), &text)?;
         }
         change(&mut now.ids);
-        let text = serde_json::to_string(&now).unwrap_or_default();
+        let text = serde_json::to_string(&now).map_err(std::io::Error::other)?;
         mu_common::fs::write_atomic(path, text.as_bytes())
     }
 

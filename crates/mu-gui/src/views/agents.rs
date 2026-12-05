@@ -5,11 +5,12 @@
 //! connections; the list itself holds only the selection and the field.
 use super::line::Line;
 use super::{
-    Icon, ViewCtx, dim, icon, row, scroll_list, separator, shortcut, small, state_icon, tabular, text_field, ui,
+    Icon, ViewCtx, dim, icon, row, row_fg, scroll_list, separator, shortcut, small, state_icon, tabular, text_field, ui,
 };
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::{self, Refusal, press};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Entity, Hsla, MouseButton, Window, div, px};
+use gpui::{AnyElement, App, Div, Entity, Hsla, SharedString, Stateful, Window, div, px};
 use mu_base::config::{AgentGroup, AgentScope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -272,8 +273,7 @@ impl Listing {
     }
 }
 
-/// What the list's scrolling column holds, in order: each item, and under the row a message or a confirmation is
-/// for, its field or question.
+/// What the list's scrolling column holds, in order: each item, and under the row a message is for, its field.
 enum Child<'a> {
     Item(Item<'a>),
     Under(&'a Row),
@@ -284,7 +284,7 @@ fn children<'a>(listing: &'a Listing, st: &State) -> Vec<Child<'a>> {
     for item in listing.items(query(&st.mode)) {
         out.push(Child::Item(item));
         if let Item::Row(r) = item
-            && matches!(&st.mode, Mode::Message { key, .. } | Mode::Confirm(key) if *key == r.key)
+            && matches!(&st.mode, Mode::Message { key, .. } if *key == r.key)
         {
             out.push(Child::Under(r));
         }
@@ -344,8 +344,6 @@ pub enum Mode {
     Find(String),
     /// `n`: a message for the row `key`, sent with Enter.
     Message { key: String, text: String },
-    /// `S`: terminate the row `key` once `y` says so.
-    Confirm(String),
 }
 
 /// What a key asks the shell to do. The list changes nothing on its own.
@@ -359,7 +357,7 @@ pub enum Outcome {
     Take(String),
     /// `s`: the agent's turn stops.
     Cancel(String),
-    /// `S` and `y`: the agent is terminated.
+    /// `S`: the agent is terminated, once the shell's alert is confirmed.
     Terminate(String),
     /// Enter in the message field: the text goes to the agent (sending it asks to take control).
     Message { key: String, text: String },
@@ -371,16 +369,27 @@ pub enum Outcome {
     CycleGroup,
 }
 
+/// What a key of the list did: it asks the shell for `Some(Outcome)`, changes the list alone (`None`), or is refused
+/// with the reason.
+pub type Reply = ux::Outcome<Option<Outcome>>;
+
 /// The key of the selected row among `shown`, clamped to the list.
-fn selected(st: &mut State, shown: &[&Row]) -> Option<String> {
+fn selected(st: &mut State, shown: &[&Row], query: &str) -> ux::Outcome<String> {
     st.at = st.at.min(shown.len().saturating_sub(1));
-    shown.get(st.at).map(|r| r.key.clone())
+    match shown.get(st.at) {
+        Some(r) => Ok(r.key.clone()),
+        None if query.is_empty() => Err(Refusal::new("No agent is listed.")),
+        None => Err(Refusal::new("No agent matches the filter.")),
+    }
 }
 
-/// `selected`, for a key that acts on a running agent: an ended session has none to act on.
-fn selected_live(st: &mut State, shown: &[&Row]) -> Option<String> {
-    st.at = st.at.min(shown.len().saturating_sub(1));
-    shown.get(st.at).filter(|r| !r.recent).map(|r| r.key.clone())
+/// `selected`, for a key that acts on a running agent (`what`: "take over"): an ended session has none to act on.
+fn selected_live(st: &mut State, shown: &[&Row], query: &str, what: &str) -> ux::Outcome<String> {
+    let key = selected(st, shown, query)?;
+    match shown.get(st.at) {
+        Some(r) if r.recent => Err(Refusal::new(format!("An ended session has no agent to {what}: Enter resumes it."))),
+        _ => Ok(key),
+    }
 }
 
 /// The query a mode filters by; empty when it does not.
@@ -391,56 +400,53 @@ fn query(mode: &Mode) -> &str {
     }
 }
 
-/// The keys of the `jobs` context (the list), `jobs_input` (its fields) and `jobs_confirm`, by the action names
-/// `keymap/jobs.rs` gives them. `None` for any other action, or one that asks nothing of the shell.
-pub fn on_action(st: &mut State, listing: &Listing, ctx: &str, name: &str) -> Option<Outcome> {
+/// The keys of the `jobs` context (the list) and `jobs_input` (its fields), by the action names `keymap/jobs.rs`
+/// gives them. Any other action changes nothing.
+pub fn on_action(st: &mut State, listing: &Listing, ctx: &str, name: &str) -> Reply {
     let q = query(&st.mode).to_string();
     let shown = listing.shown(&q);
     let last = shown.len().saturating_sub(1);
+    let ask = |o: Outcome| Ok(Some(o));
     match (ctx, name) {
-        ("jobs", "close") => return Some(Outcome::Close),
+        ("jobs", "close") => return ask(Outcome::Close),
         ("jobs", "down") => st.at = (st.at + 1).min(last),
         ("jobs", "up") => st.at = st.at.saturating_sub(1),
         ("jobs", "top") => st.at = 0,
         ("jobs", "bottom") => st.at = last,
         ("jobs", "page_down") => st.at = (st.at + PAGE).min(last),
         ("jobs", "page_up") => st.at = st.at.saturating_sub(PAGE),
-        ("jobs", "open") => return selected(st, &shown).map(Outcome::Open),
-        ("jobs", "take") => return selected_live(st, &shown).map(Outcome::Take),
-        ("jobs", "stop") => return selected_live(st, &shown).map(Outcome::Cancel),
-        ("jobs", "terminate") => {
-            if let Some(key) = selected_live(st, &shown) {
-                st.mode = Mode::Confirm(key);
-            }
-        }
+        ("jobs", "open") => return ask(Outcome::Open(selected(st, &shown, &q)?)),
+        ("jobs", "take") => return ask(Outcome::Take(selected_live(st, &shown, &q, "take over")?)),
+        ("jobs", "stop") => return ask(Outcome::Cancel(selected_live(st, &shown, &q, "stop")?)),
+        ("jobs", "terminate") => return ask(Outcome::Terminate(selected_live(st, &shown, &q, "end")?)),
         ("jobs", "message") => {
-            if let Some(key) = selected_live(st, &shown) {
-                st.mode = Mode::Message { key, text: String::new() };
-            }
+            let key = selected_live(st, &shown, &q, "message")?;
+            st.mode = Mode::Message { key, text: String::new() };
         }
         ("jobs", "find") => st.mode = Mode::Find(String::new()),
-        ("jobs", "switch_tab") | ("jobs", "cycle_scope") => return Some(Outcome::CycleScope),
-        ("jobs", "cycle_group") => return Some(Outcome::CycleGroup),
+        ("jobs", "switch_tab") | ("jobs", "cycle_scope") => return ask(Outcome::CycleScope),
+        ("jobs", "cycle_group") => return ask(Outcome::CycleGroup),
         ("jobs_input", "cancel") => st.mode = Mode::Plain,
-        ("jobs_confirm", "confirm") => {
-            if let Mode::Confirm(key) = std::mem::take(&mut st.mode) {
-                return Some(Outcome::Terminate(key));
-            }
-        }
         _ => {}
     }
-    None
+    Ok(None)
 }
 
-/// Enter: a message is sent, else the selected row opens. A confirmation takes any key but `y` as a no.
-pub fn on_enter(st: &mut State, listing: &Listing) -> Option<Outcome> {
+/// Enter: a message is sent, else the selected row opens.
+pub fn on_enter(st: &mut State, listing: &Listing) -> Reply {
     match std::mem::take(&mut st.mode) {
-        Mode::Message { key, text } => (!text.trim().is_empty()).then_some(Outcome::Message { key, text }),
-        Mode::Confirm(_) => None,
+        Mode::Message { key, text } => {
+            if text.trim().is_empty() {
+                st.mode = Mode::Message { key, text };
+                return Err(Refusal::new("Type a message first, or press Esc to cancel."));
+            }
+            Ok(Some(Outcome::Message { key, text }))
+        }
         mode @ (Mode::Plain | Mode::Find(_)) => {
             st.mode = mode;
             let q = query(&st.mode).to_string();
-            selected(st, &listing.shown(&q)).map(Outcome::Open)
+            let key = selected(st, &listing.shown(&q), &q)?;
+            Ok(Some(Outcome::Open(key)))
         }
     }
 }
@@ -453,14 +459,7 @@ pub fn set_text(st: &mut State, s: &str) {
             st.at = 0;
         }
         Mode::Message { text, .. } => *text = s.to_string(),
-        Mode::Plain | Mode::Confirm(_) => {}
-    }
-}
-
-/// Esc, or any key that is not `y` while a confirmation waits: back to the list.
-pub fn cancel_confirm(st: &mut State) {
-    if let Mode::Confirm(_) = st.mode {
-        st.mode = Mode::Plain;
+        Mode::Plain => {}
     }
 }
 
@@ -475,11 +474,7 @@ pub type Pick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 fn pickable(row: Div, at: usize, pick: Option<&Pick>, hover: Option<Hsla>) -> AnyElement {
     let Some(pick) = pick else { return row.into_any_element() };
     let pick = pick.clone();
-    row.id(("agent-row", at))
-        .cursor_pointer()
-        .when_some(hover, |d, c| d.hover(move |d| d.bg(c)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| pick(at, window, cx))
+    press::swallow_down(press::pressable_fill(("agent-row", at), row, hover, move |_, window, cx| pick(at, window, cx)))
         .debug_selector(move || format!("agent-row-{at}"))
         .into_any_element()
 }
@@ -528,9 +523,10 @@ fn filter_bar(t: &Theme, shape: &Shape, on_head: Option<&OnHead>) -> Div {
             .py(px(2.))
             .rounded(px(metrics::RADIUS))
             .when(active, |d| d.bg(t.fill).text_color(t.label).font_weight(ty::SUBHEADLINE.emphasized))
-            .when(!active, |d| d.text_color(t.secondary).hover(|d| d.bg(t.fill_faint)))
+            .when(!active, |d| d.text_color(t.secondary))
             .child(label);
-        pills = pills.child(clickable(pill, ("agent-scope", i), Head::Scope(scope), on_head));
+        let hover = (!active).then_some(t.fill_faint);
+        pills = pills.child(clickable(pill, ("agent-scope", i), hover, Head::Scope(scope), on_head));
     }
     let (g_icon, g_label) = match shape.group {
         AgentGroup::State => (Icon::ListTodo, "State"),
@@ -546,12 +542,12 @@ fn filter_bar(t: &Theme, shape: &Shape, on_head: Option<&OnHead>) -> Div {
         .py(px(2.))
         .rounded(px(metrics::RADIUS))
         .text_color(t.secondary)
-        .hover(|d| d.bg(t.fill_faint))
         .child(icon(g_icon, ty::SUBHEADLINE, t.tertiary))
         .child(g_label);
     div().flex().flex_none().items_center().gap(px(metrics::GRID)).child(pills).child(div().flex_1()).child(clickable(
         group_btn,
         ("agent-group", 0),
+        Some(t.fill_faint),
         Head::CycleGroup,
         on_head,
     ))
@@ -592,41 +588,45 @@ fn heading(t: &Theme, item: Item, at: usize, first: bool, on_head: Option<&OnHea
         .when(!is_recent || first, |d| d.pt(px(if first { metrics::GRID } else { metrics::PARA_GAP })))
         .pb(px(metrics::GRID))
         .child(icon(lead_icon, ty::SUBHEADLINE, icon_color))
-        .child(div().min_w_0().truncate().child(label.to_string()))
+        .child(press::truncated(("agent-head-label", at), div().child(label.to_string()), label.to_string()))
         .child(div().flex_1())
         .when(show_count, |d| d.child(small(t).text_color(t.tertiary).child(count.to_string())))
         .child(icon(chevron, ty::SUBHEADLINE, t.tertiary));
-    clickable(line, ("agent-head", at), Head::Fold(key.to_string()), on_head)
+    clickable(line, ("agent-head", at), None, Head::Fold(key.to_string()), on_head)
 }
 
 /// The row under a group cut at its limit: how many more it holds, or that they show.
 fn more_row(t: &Theme, group: &str, hidden: usize, at: usize, on_head: Option<&OnHead>) -> AnyElement {
     let text = if hidden > 0 { format!("Show {hidden} more") } else { "Show fewer".to_string() };
     let row = small(t).flex().flex_none().items_center().px(px(metrics::STACK)).py(px(metrics::GRID)).child(text);
-    clickable(row, ("agent-more", at), Head::More(group.to_string()), on_head)
+    clickable(row, ("agent-more", at), None, Head::More(group.to_string()), on_head)
 }
 
-fn clickable(d: Div, id: (&'static str, usize), head: Head, on_head: Option<&OnHead>) -> AnyElement {
+fn clickable(
+    d: Div,
+    id: (&'static str, usize),
+    hover: Option<Hsla>,
+    head: Head,
+    on_head: Option<&OnHead>,
+) -> AnyElement {
     let Some(f) = on_head else { return d.into_any_element() };
     let f = f.clone();
-    d.id(id)
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| f(head.clone(), window, cx))
+    press::swallow_down(press::pressable_fill(id, d, hover, move |_, window, cx| f(head.clone(), window, cx)))
         .into_any_element()
 }
 
 /// The number the agent keys reach a row by, drawn at its end while their modifier is held.
-fn number(c: &ViewCtx, numbers: &[String], r: &Row) -> Option<Div> {
+fn number(c: &ViewCtx, numbers: &[String], r: &Row, selected: bool) -> Option<Div> {
     let n = numbers.iter().position(|k| *k == r.key)?;
-    Some(shortcut(c.t, &(n + 1).to_string()).flex_none().text_color(c.t.secondary))
+    let fg = row_fg(c.t, selected, c.focused, c.t.secondary);
+    Some(shortcut(c.t, &(n + 1).to_string()).flex_none().text_color(fg))
 }
 
 /// The field of the mode that has one: the live one when the view has made it, else (a scene) a drawn one.
 fn field(t: &Theme, line: Option<&Entity<Line>>, text: &str, placeholder: &str) -> AnyElement {
     match line {
         Some(line) => line.clone().into_any_element(),
-        None => text_field(t, text, placeholder, true, false).into_any_element(),
+        None => text_field(t, text, placeholder, true).into_any_element(),
     }
 }
 
@@ -650,13 +650,6 @@ fn under(c: &ViewCtx, st: &State, r: &Row, line: Option<&Entity<Line>>) -> Optio
                         .child(key_hint(t, "Esc", "Cancel")),
                 ),
         ),
-        Mode::Confirm(key) if *key == r.key => Some(
-            div()
-                .flex_none()
-                .px(px(metrics::GRID))
-                .pb(px(metrics::GRID))
-                .child(small(t).child(format!("Terminate {}? y confirms; any other key cancels.", r.title))),
-        ),
         _ => None,
     }
 }
@@ -671,9 +664,9 @@ pub(super) fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
     div().flex().items_center().gap(px(metrics::GRID)).child(key).child(small(t).child(what.to_string()))
 }
 
-/// A row's fill: subtle, so its text keeps its colours. The selection reads the same with or without focus.
-fn fill_of(t: &Theme, selected: bool) -> Option<Hsla> {
-    selected.then_some(t.fill)
+/// The row of `Listing::shown` that is selected: `State::at`, held to the list as the keys hold it.
+fn selected_at(st: &State, rows: usize) -> usize {
+    st.at.min(rows.saturating_sub(1))
 }
 
 /// What the pointer over an unselected row paints.
@@ -698,17 +691,18 @@ fn body(
     let mut out: Vec<AnyElement> = Vec::new();
     let mut shown = None;
     let mut at = 0;
+    let current = selected_at(st, listing.shown(query(&st.mode)).len());
     for (i, child) in children(listing, st).into_iter().enumerate() {
         let el = match child {
             Child::Item(h @ Item::Head { .. }) => heading(t, h, i, out.is_empty(), extras.head),
             Child::Item(Item::More { group, hidden }) => more_row(t, group, hidden, i, extras.head),
             Child::Item(Item::Row(r)) => {
-                let sel = at == st.at;
+                let sel = at == current;
                 if sel {
                     shown = Some(out.len());
                 }
                 at += 1;
-                pickable(row(r, sel, number(c, extras.numbers, r)), at - 1, pick, hover_of(t, sel))
+                pickable(row(r, sel, number(c, extras.numbers, r, sel)), at - 1, pick, hover_of(t, sel))
             }
             Child::Under(r) => {
                 under(c, st, r, line).map_or_else(|| div().into_any_element(), IntoElement::into_any_element)
@@ -754,21 +748,30 @@ fn narrow_view(
 /// title. Under its project folder, one line: the title, then the status.
 fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: Option<Div>) -> Div {
     let t = c.t;
+    let fg = |normal| row_fg(t, selected, c.focused, normal);
+    let on = selected && c.focused;
     // The host is a pill that is never cut, so where an agent runs is read at a glance, whatever its title is.
-    let pill =
-        || small(t).flex_none().px(px(metrics::GRID)).rounded(px(metrics::RADIUS)).bg(t.fill).child(r.host.clone());
-    let title = || ui(t).truncate().when(r.fresh, |d| d.text_color(t.tertiary)).child(shown_title(r).to_string());
-    let card = row(t, false, c.focused)
-        .px(px(metrics::STACK))
-        .py(px(metrics::GRID))
-        .when_some(fill_of(t, selected), |d, f| d.bg(f));
+    let pill = || {
+        small(t)
+            .flex_none()
+            .px(px(metrics::GRID))
+            .rounded(px(metrics::RADIUS))
+            .text_color(fg(t.secondary))
+            .when(!on, |d| d.bg(t.fill))
+            .child(r.host.clone())
+    };
+    let title = |id: &'static str| {
+        let ink = if r.fresh { fg(t.tertiary) } else { fg(t.label) };
+        press::truncated(id, ui(t).text_color(ink).child(shown_title(r).to_string()), shown_title(r).to_string())
+    };
+    let card = row(t, selected, c.focused).px(px(metrics::STACK)).py(px(metrics::GRID));
     // Under its project folder a row needs no project line: title and status share one line.
     if listing.shape.group == AgentGroup::Project {
         return card
             .gap(px(metrics::GRID))
-            .child(title().flex_1().min_w_0())
+            .child(title("narrow-title").flex_1())
             .child(pill())
-            .child(status(t, r))
+            .child(status(t, r, on))
             .children(number);
     }
     let top = small(t)
@@ -776,25 +779,32 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
         .items_center()
         .gap(px(metrics::GRID))
         .min_w_0()
-        .text_color(t.secondary)
+        .text_color(row_fg(t, selected, c.focused, t.secondary))
         .child(pill())
-        .child(icon(Icon::Folder, ty::SUBHEADLINE, t.tertiary))
-        .child(div().min_w_0().truncate().child(listing.label(&r.project).to_string()))
+        .child(icon(Icon::Folder, ty::SUBHEADLINE, row_fg(t, selected, c.focused, t.tertiary)))
+        .child(press::truncated(
+            "narrow-project",
+            div().child(listing.label(&r.project).to_string()),
+            listing.label(&r.project).to_string(),
+        ))
         .child(div().flex_1())
-        .child(status(t, r))
+        .child(status(t, r, on))
         .children(number);
-    card.flex_col().items_stretch().gap(px(0.)).child(top).child(title())
+    card.flex_col().items_stretch().gap(px(0.)).child(top).child(title("narrow-title"))
 }
 
 /// The end of a card's first line: a running agent works, one that needs the user says so, the rest give their age
 /// and spend.
-fn status(t: &Theme, r: &Row) -> Div {
+fn status(t: &Theme, r: &Row, on_selection: bool) -> Div {
     use super::AgentState::*;
     let slot = small(t).flex().flex_none().items_center().gap(px(metrics::GRID)).whitespace_nowrap();
+    let ink = |c: Hsla| if on_selection { t.on_selection } else { c };
     match r.state {
-        Running => slot.text_color(t.accent).child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent)).child("Working"),
-        NeedsYou => slot.text_color(t.warn).child("Needs you"),
-        _ => tabular(slot.text_color(t.secondary).child(facts(&r.ran, &r.cost))),
+        Running => {
+            slot.text_color(ink(t.accent)).child(icon(Icon::Loader, ty::SUBHEADLINE, ink(t.accent))).child("Working")
+        }
+        NeedsYou => slot.text_color(ink(t.warn)).child("Needs you"),
+        _ => tabular(slot.text_color(ink(t.secondary)).child(facts(&r.ran, &r.cost))),
     }
 }
 
@@ -849,7 +859,7 @@ fn widths(listing: &Listing) -> Widths {
 fn find_field(t: &Theme, st: &State, line: Option<&Entity<Line>>) -> AnyElement {
     match &st.mode {
         Mode::Find(q) => field(t, line, q, "Find"),
-        _ => text_field(t, "", "Find", false, false).into_any_element(),
+        _ => text_field(t, "", "Find", false).into_any_element(),
     }
 }
 
@@ -873,7 +883,7 @@ fn wide_view(
                 .items_center()
                 .gap(px(metrics::STACK))
                 .child(div().flex_1().min_w_0().child(find_field(t, st, line)))
-                .child(small(t).flex_none().child(format!("{} agents", listing.rows.len()))),
+                .child(small(t).flex_none().child(crate::ux::copy::count(listing.rows.len(), "agent", "agents"))),
         )
         .child(filter_bar(t, &listing.shape, extras.head));
 
@@ -911,28 +921,39 @@ fn header_row(t: &Theme, w: Widths) -> Div {
         .gap(px(metrics::COLUMN))
         .min_h(px(metrics::ROW_H))
         .px(px(metrics::GRID))
-        .child(title_cell().child(div().w(px(ty::BODY.line)).flex_none()).child(small(t).truncate().child("Title")))
-        .children(w.project.map(|p| cell(small(t), p).child("Project")))
-        .child(cell(small(t), w.host).child("Host"))
-        .child(cell(small(t), w.attached).child("Attached"))
-        .child(cell(small(t), w.ran).text_right().child("Active"))
-        .child(cell(small(t), w.cost).text_right().child("Cost"))
+        .child(title_cell().child(div().w(px(ty::BODY.line)).flex_none()).child(press::truncated(
+            "head-title",
+            small(t).child("Title"),
+            "Title",
+        )))
+        .children(w.project.map(|p| cell("project", small(t), p, "Project")))
+        .child(cell("host", small(t), w.host, "Host"))
+        .child(cell("attached", small(t), w.attached, "Attached"))
+        .child(cell("ran", small(t), w.ran, "Active").text_right())
+        .child(cell("cost", small(t), w.cost, "Cost").text_right())
 }
 
 fn table_row(c: &ViewCtx, listing: &Listing, r: &Row, w: Widths, selected: bool, number: Option<Div>) -> Div {
     let t = c.t;
-    let muted = t.secondary;
-    row(t, false, c.focused)
+    let muted = row_fg(t, selected, c.focused, t.secondary);
+    row(t, selected, c.focused)
         .gap(px(metrics::COLUMN))
-        .when_some(fill_of(t, selected), |d, f| d.bg(f))
-        .child(title_cell().child(lead(t, r)).child(
-            ui(t).min_w_0().truncate().when(r.fresh, |d| d.text_color(t.tertiary)).child(shown_title(r).to_string()),
-        ))
-        .children(w.project.map(|p| cell(small(t).text_color(muted), p).child(listing.label(&r.project).to_string())))
-        .child(cell(small(t).text_color(muted), w.host).child(r.host.clone()))
-        .child(cell(small(t).text_color(muted), w.attached).child(r.attached.clone()))
-        .child(cell(small(t).text_color(muted), w.ran).text_right().child(r.ran.clone()))
-        .child(cell(small(t).text_color(muted), w.cost).text_right().child(r.cost.clone()))
+        .child(
+            title_cell().child(lead(t, r)).child(press::truncated(
+                "row-title",
+                ui(t)
+                    .text_color(row_fg(t, selected, c.focused, if r.fresh { t.tertiary } else { t.label }))
+                    .child(shown_title(r).to_string()),
+                shown_title(r).to_string(),
+            )),
+        )
+        .children(
+            w.project.map(|p| cell("project", small(t).text_color(muted), p, listing.label(&r.project).to_string())),
+        )
+        .child(cell("host", small(t).text_color(muted), w.host, r.host.clone()))
+        .child(cell("attached", small(t).text_color(muted), w.attached, r.attached.clone()))
+        .child(cell("ran", small(t).text_color(muted), w.ran, r.ran.clone()).text_right())
+        .child(cell("cost", small(t).text_color(muted), w.cost, r.cost.clone()).text_right())
         .children(number)
 }
 
@@ -951,8 +972,9 @@ fn title_cell() -> Div {
     div().flex().items_center().gap(px(metrics::GRID)).flex_1().min_w_0()
 }
 
-fn cell(d: Div, w: f32) -> Div {
-    d.w(px(w)).flex_none().truncate()
+fn cell(id: &'static str, d: Div, w: f32, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text: SharedString = text.into();
+    press::truncated(id, d.w(px(w)).flex_none().child(text.clone()), text)
 }
 
 #[cfg(test)]
@@ -981,6 +1003,64 @@ mod tests {
         rows.iter().map(|r| r.key.clone()).collect()
     }
 
+    /// What the key asks of the shell; a refusal asks nothing.
+    fn on_action(st: &mut State, l: &Listing, ctx: &str, name: &str) -> Option<Outcome> {
+        super::on_action(st, l, ctx, name).unwrap_or(None)
+    }
+
+    fn on_enter(st: &mut State, l: &Listing) -> Option<Outcome> {
+        super::on_enter(st, l).unwrap_or(None)
+    }
+
+    fn why(r: Reply) -> String {
+        r.expect_err("the key is refused").to_string()
+    }
+
+    /// A key that is not a cursor move (which at an end of the list stays put, as every list's does) changes the
+    /// list, asks the shell for something, or says why it cannot.
+    #[test]
+    fn an_agent_list_key_that_cannot_apply_says_why() {
+        let mut ended = row("old", "/a", AgentState::Idle, 1);
+        ended.recent = true;
+        let lists = [("an empty list", Listing::of(Vec::new())), ("an ended session", Listing::of(vec![ended]))];
+        for (what, l) in lists {
+            for name in ["close", "open", "take", "stop", "terminate", "message", "find", "cycle_scope", "cycle_group"]
+            {
+                let mut st = State::default();
+                let before = st.clone();
+                let reply = super::on_action(&mut st, &l, "jobs", name);
+                assert!(
+                    matches!(reply, Ok(Some(_)) | Err(_)) || st != before,
+                    "{name} on {what} did nothing and said nothing"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_that_cannot_apply_says_why() {
+        let mut ended = row("old", "/a", AgentState::Idle, 1);
+        ended.recent = true;
+        let l = Listing::of(vec![ended]);
+        let mut st = State::default();
+        for (key, what) in [("take", "take over"), ("stop", "stop"), ("terminate", "end"), ("message", "message")] {
+            assert_eq!(
+                why(super::on_action(&mut st, &l, "jobs", key)),
+                format!("An ended session has no agent to {what}: Enter resumes it.")
+            );
+        }
+        let empty = Listing::of(Vec::new());
+        for key in ["open", "take", "stop", "terminate", "message"] {
+            assert_eq!(why(super::on_action(&mut st, &empty, "jobs", key)), "No agent is listed.", "{key}");
+        }
+        assert_eq!(why(super::on_enter(&mut st, &empty)), "No agent is listed.");
+        st.mode = Mode::Find("zzz".into());
+        assert_eq!(why(super::on_enter(&mut st, &l)), "No agent matches the filter.");
+        st.mode = Mode::Message { key: "a".into(), text: "  ".into() };
+        assert_eq!(why(super::on_enter(&mut st, &l)), "Type a message first, or press Esc to cancel.");
+        assert!(matches!(st.mode, Mode::Message { .. }), "the field stays for the message");
+    }
+
     fn sample() -> Listing {
         let mut waiting = row("w", "/b", AgentState::NeedsYou, 1);
         waiting.waiting_since = Some(Instant::now());
@@ -1003,6 +1083,20 @@ mod tests {
         let mut l = sample();
         l.shape.group = AgentGroup::Project;
         l
+    }
+
+    #[test]
+    fn a_truncated_title_carries_its_full_text() {
+        let long = "a title far longer than the column the list gives it, which the row cuts short";
+        let mut r = row("a", "/b", AgentState::Idle, 1);
+        r.title = long.into();
+        let l = Listing::of(vec![r.clone()]);
+        let t = crate::theme::Theme::build(0);
+        let c = ViewCtx { t: &t, focused: true, dimmed: false };
+        let wide = crate::ux::press::tests::tips_of(|| drop(table_row(&c, &l, &r, widths(&l), false, None)));
+        assert!(wide.iter().any(|s| s == long), "table row: {wide:?}");
+        let narrow = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &r, false, None)));
+        assert!(narrow.iter().any(|s| s == long), "narrow row: {narrow:?}");
     }
 
     #[test]
@@ -1159,6 +1253,12 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_past_the_end_of_a_shrunk_list_still_marks_the_last_row() {
+        assert_eq!(selected_at(&State { at: 9, ..State::default() }, 3), 2);
+        assert_eq!(selected_at(&State::default(), 0), 0);
+    }
+
+    #[test]
     fn the_selection_moves_within_the_shown_rows_and_opens_the_one_it_is_on() {
         let l = flat();
         let mut st = State::default();
@@ -1205,15 +1305,11 @@ mod tests {
     }
 
     #[test]
-    fn terminate_asks_first_and_only_y_terminates() {
+    fn terminate_hands_the_selected_row_to_the_shell_and_changes_no_mode() {
         let l = flat();
         let mut st = State::default();
-        assert_eq!(on_action(&mut st, &l, "jobs", "terminate"), None);
-        assert_eq!(st.mode, Mode::Confirm("d".into()));
-        assert_eq!(on_action(&mut st, &l, "jobs_confirm", "confirm"), Some(Outcome::Terminate("d".into())));
-        on_action(&mut st, &l, "jobs", "terminate");
-        cancel_confirm(&mut st);
-        assert_eq!(st.mode, Mode::Plain, "any other key cancels");
+        assert_eq!(on_action(&mut st, &l, "jobs", "terminate"), Some(Outcome::Terminate("d".into())));
+        assert_eq!(st.mode, Mode::Plain);
     }
 
     #[test]

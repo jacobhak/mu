@@ -1,10 +1,6 @@
 //! mu's desktop app: one window, and the tiles in it (DESIGN.md, Desktop app). The views draw mu-front's state; the
 //! session tile (`session.rs`) is the one the first window opens, attached to an agent the app starts.
 
-// Views the scenes draw (`--features shots`) before the app wires them are the one kind of dead code left: the
-// shots build has no dead code, the app build allows what only scenes reach.
-#![cfg_attr(not(feature = "shots"), allow(dead_code))]
-
 mod app;
 mod assets;
 mod bridge;
@@ -12,6 +8,8 @@ mod child;
 mod cursor;
 #[cfg(test)]
 mod e2e;
+#[cfg(test)]
+mod gates;
 mod guard;
 mod history;
 mod hosts;
@@ -24,6 +22,8 @@ mod notify;
 mod palette;
 mod places;
 mod quit;
+#[cfg(test)]
+mod reach;
 #[cfg(feature = "shots")]
 mod scenes;
 mod session;
@@ -35,6 +35,7 @@ mod shots;
 mod theme;
 mod tile_views;
 mod tiling;
+mod ux;
 mod views;
 mod watch;
 mod workspace;
