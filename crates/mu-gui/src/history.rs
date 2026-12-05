@@ -55,6 +55,7 @@ impl Store {
             let prompts = read.await;
             cx.update(|cx| {
                 store.fill(prompts);
+                // gate: allow(whole-window-redraw) once, when the history file has been read, so every composer sees it
                 cx.refresh_windows();
             });
         })

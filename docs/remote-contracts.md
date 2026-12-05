@@ -104,7 +104,7 @@ A line mu cannot read is dropped (and quoted as the error text when no result co
 | Field | Type | |
 |---|---|---|
 | `id` | string | required |
-| `cwd`, `started`, `title`, `client` (`{host, since}`), `waiting`, `locked` | | as in `mu agent list --json` |
+| `cwd`, `started`, `title`, `client` (`{host, since}`), `waiting`, `locked`, `running` | | as in `mu agent list --json`; a row without `running` reads as idle, so a source that knows whether a turn runs says so |
 | `host` | string | the machine, shown in a column; the source's name when absent |
 | `hint` | string | how to open the row, shown in the tab's status line when there is no `attach` |
 | `attach` | array of strings, or string | what opens it: `Enter` hands the terminal to `mu --attach` with it, and comes back to the tab |

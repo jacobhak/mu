@@ -20,6 +20,7 @@ mod layouts;
 mod menus;
 mod notify;
 mod palette;
+mod pane;
 mod places;
 mod quit;
 #[cfg(test)]

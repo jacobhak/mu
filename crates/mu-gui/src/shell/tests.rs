@@ -815,6 +815,29 @@ fn visibly_focused(s: &Shell, cx: &App) -> bool {
     }
 }
 
+/// The shell notifies for many reasons (a poll, a tab, a menu) and the window draws its tiles again each time: a
+/// tile's transcript is replayed, not built, unless the tile itself changed.
+#[gpui::test]
+fn a_shell_redraw_does_not_build_a_tiles_transcript_again(cx: &mut TestAppContext) {
+    use crate::pane;
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    let tile = session_of(&shell, vcx, key);
+    for i in 0..30 {
+        tile.update_in(vcx, |v, window, cx| {
+            v.on_out(SessionOut::Event(AgentEvent::Notice(format!("note {i}"))), window, cx)
+        });
+    }
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let built = pane::draws("transcript");
+    assert!(built > 0, "the first frame builds it");
+    for _ in 0..5 {
+        shell.update(vcx, |_, cx| cx.notify());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert_eq!(pane::draws("transcript"), built, "a redraw of the shell built the transcript again");
+}
+
 /// The agent poll comes every 2 s: one that finds the rows it found before leaves the window alone, since a redraw
 /// of a long transcript each time is most of an idle window's CPU.
 #[gpui::test]

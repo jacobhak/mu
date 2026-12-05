@@ -1237,6 +1237,32 @@ fn perf_budget_in_a_long_session(cx: &mut TestAppContext) {
     eprintln!("idle draw: p50 {p50:?}, p95 {p95:?}");
 }
 
+/// The transcript costs milliseconds to build and the window draws for many reasons that do not touch it. While it
+/// has not changed it is replayed, not built: a focused composer's caret blinks, and the window draws for each.
+#[gpui::test]
+fn the_transcript_is_not_built_again_while_only_the_caret_blinks(cx: &mut TestAppContext) {
+    use crate::pane;
+    let (view, vcx) = setup(cx);
+    for i in 0..30 {
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    view.update_in(vcx, |v, window, cx| {
+        v.composer.update(cx, |c, cx| c.focus(window, cx));
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let built = pane::draws("transcript");
+    assert!(built > 0, "the first frame builds it");
+    for _ in 0..20 {
+        vcx.executor().advance_clock(Duration::from_millis(500));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert_eq!(pane::draws("transcript"), built, "ten seconds of blinking built the transcript again");
+    event(vcx, &view, AgentEvent::Notice("a new note".into()));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(pane::draws("transcript") > built, "a change to it builds it");
+}
+
 /// Esc while the reader is scrolled up from the end (the "new output" pill on show) goes back to the end; the turn
 /// runs on, and only an Esc at the end stops it.
 #[gpui::test]

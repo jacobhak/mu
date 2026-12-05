@@ -495,6 +495,25 @@ const WINDOW_MIN_SIZE: Rule = Rule {
     },
 };
 
+const WHOLE_WINDOW_REDRAW: Rule = Rule {
+    name: "whole-window-redraw",
+    intent: "nothing draws the whole window again at a frame rate: `with_animation` re-renders its view on every \
+             display frame and `window.refresh()` ignores every cached region (`pane.rs`); a spinner turns on the \
+             compositor (`Glyph`), and a region that changes is notified, not refreshed",
+    reason_names: &[],
+    scan: |src| {
+        hits_of(
+            src,
+            &[
+                ("with_animation(", false),
+                ("with_animation_id(", false),
+                ("window.refresh()", false),
+                ("refresh_windows()", false),
+            ],
+        )
+    },
+};
+
 const SECRET_BULLETS: Rule = Rule {
     name: "secret-bullets",
     intent: "a secret is drawn through `ux::secret` (bullets only): no `•` literal and no `masked: bool` parameter \
@@ -528,6 +547,7 @@ const RULE_NAMES: &[&str] = &[
     "shared-text",
     "truncate-needs-full-text",
     "window-min-size",
+    "whole-window-redraw",
     "destructive-without-confirmed",
     "secret-bullets",
 ];
@@ -575,6 +595,7 @@ gate! {
     shared_text => SHARED_TEXT_RULE,
     truncate_needs_full_text => TRUNCATE_NEEDS_FULL_TEXT,
     window_min_size => WINDOW_MIN_SIZE,
+    whole_window_redraw => WHOLE_WINDOW_REDRAW,
     secret_bullets => SECRET_BULLETS,
     allow_syntax => ALLOW_SYNTAX,
 }
@@ -804,6 +825,7 @@ fn every_rule_is_named_for_allows() {
         &SHARED_TEXT_RULE,
         &TRUNCATE_NEEDS_FULL_TEXT,
         &WINDOW_MIN_SIZE,
+        &WHOLE_WINDOW_REDRAW,
         &DESTRUCTIVE_WITHOUT_CONFIRMED,
         &SECRET_BULLETS,
     ] {
@@ -841,6 +863,7 @@ fn the_rules_catch_what_they_name() {
          fn text_field(shown: &str, masked: bool) { d.child(\"•••\"); k(t.expose_for_send()); }\n\
          fn c(_: Confirmed) { s.send(Command::Cancel); }\n\
          fn d() { s.send(Command::Cancel); s.send(Command::CancelledLater); std::fs::remove_dir_all(p); call(\"memory/revert\"); }\n\
+         fn e() { el.with_animation(\"x\", a, f); window.refresh(); }\n\
          // Command::Stop in a comment\n\
          const E: Command = Command::Stop;\n",
     );
@@ -848,6 +871,7 @@ fn the_rules_catch_what_they_name() {
     assert_eq!(lines(SWALLOWED_ERROR.scan), [1, 1, 1]);
     assert_eq!(lines(RENDER_PURITY.scan), [2]);
     assert_eq!(lines(WINDOW_MIN_SIZE.scan), [3]);
+    assert_eq!(lines(WHOLE_WINDOW_REDRAW.scan), [7, 7]);
     assert_eq!(lines(LITERAL_COLOUR.scan), [3]);
     assert_eq!(lines(KEY_LITERAL.scan), [3]);
     assert_eq!(lines(RAW_POINTER_HANDLER.scan), [2]);

@@ -13,6 +13,7 @@ use crate::guard;
 use crate::keys::{self, Prim, Run};
 use crate::launch::AgentStart;
 use crate::palette::{self, Item, Kind};
+use crate::pane::Pane;
 use crate::places::{DraftHost, Places};
 use crate::setup;
 use crate::theme::{Theme, metrics, ty};
@@ -29,8 +30,8 @@ use crate::views::{ViewCtx, dim, mono, separator};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode, KeyDownEvent,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, PathPromptOptions, Render, Subscription, Task, WeakEntity,
-    Window, div, list, px,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, PathPromptOptions, Render, StyleRefinement, Subscription,
+    Task, WeakEntity, Window, div, list, px,
 };
 use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, Command};
@@ -241,6 +242,8 @@ pub struct SessionView {
     list: ListState,
     /// What the list holds, by key: a change in them is told to the list (`sync_units`).
     unit_keys: Vec<UnitKey>,
+    /// The transcript as its own cached region: built when this view notifies, not on every frame of the window.
+    transcript_pane: Entity<Pane<SessionView>>,
     /// A page of earlier history is being read (`history.rs`).
     paging: bool,
     /// The tile has the focus, as the last frame saw it.
@@ -311,6 +314,7 @@ impl SessionView {
                 list
             },
             unit_keys: Vec::new(),
+            transcript_pane: Pane::new("transcript", &cx.entity(), Self::draw_transcript, cx),
             paging: false,
             focused: false,
             animating: false,

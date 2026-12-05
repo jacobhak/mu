@@ -265,6 +265,9 @@ pub struct SourceRow {
     waiting: bool,
     #[serde(default)]
     locked: bool,
+    /// A turn runs: the row reads as running, not idle.
+    #[serde(default)]
+    running: bool,
     #[serde(default)]
     host: Option<String>,
     #[serde(default)]
@@ -313,7 +316,7 @@ impl SourceRow {
                 locked: self.locked,
                 client: self.client,
                 clients: Vec::new(),
-                running: false,
+                running: self.running,
             },
             parent: None,
             modified: None,
@@ -457,7 +460,7 @@ mod tests {
     #[test]
     fn a_session_source_line_becomes_a_remote_row_and_a_stray_line_is_skipped() {
         let out = concat!(
-            "{\"id\":\"abc\",\"cwd\":\"/w\",\"started\":1700000000,\"title\":\"t\",\"waiting\":true,",
+            "{\"id\":\"abc\",\"cwd\":\"/w\",\"started\":1700000000,\"title\":\"t\",\"waiting\":true,\"running\":true,",
             "\"client\":{\"host\":\"laptop\",\"since\":5},\"host\":\"far\",\"hint\":\"open with X\",\"attach\":\"x abc\"}\n",
             "not json\n",
             "{\"id\":\"def\"}\n",
@@ -468,6 +471,7 @@ mod tests {
         assert_eq!(first.host.as_deref(), Some("far"));
         assert_eq!((first.hint.as_deref(), first.attach.as_deref()), (Some("open with X"), Some("x abc")));
         assert!(first.live.waiting && first.live.client.as_ref().is_some_and(|c| c.host == "laptop"));
+        assert!(first.live.running && !rows[1].live.running, "a source says whether a turn runs");
         assert_eq!(first.title.as_deref(), Some("t"));
         assert_eq!(rows[1].host.as_deref(), Some("prog"), "a row with no host names the source");
         assert!(rows[1].attach.is_none());

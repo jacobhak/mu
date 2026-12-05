@@ -33,6 +33,19 @@ impl SessionView {
         self.list.scroll_to_reveal_item(i);
     }
 
+    /// The transcript's region: the units are a virtual list, which builds those in view, anchored at the bottom, and
+    /// keeps following the end until the reader scrolls. The padding is the column's; under the last unit it leaves
+    /// room for the pill. Drawn by the transcript's pane, when this view notifies.
+    pub(super) fn draw_transcript(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let below = metrics::PAD + if self.transcript.new_output { metrics::CONTROL_H_SM + metrics::PAD } else { 0.0 };
+        list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_unit(ix, window, cx)))
+            .size_full()
+            .px(px(metrics::PAD))
+            .pt(px(metrics::PAD))
+            .pb(px(below))
+            .into_any_element()
+    }
+
     /// The unit `ix` of the list, for the list to measure and paint.
     fn render_unit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _frame = crate::guard::Render::begin();
@@ -108,8 +121,12 @@ impl Render for SessionView {
         }
         self.sync_units();
         self.sync_marks();
-        self.focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
-        let focused = self.focused;
+        let focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
+        // The transcript is drawn with it, and replays its last frame until this view notifies.
+        if focused != self.focused {
+            self.focused = focused;
+            cx.notify();
+        }
         let mode = self.key_mode();
         let title = self.title();
         let c = ViewCtx { t: &self.t, focused, dimmed: self.dimmed };
@@ -124,17 +141,10 @@ impl Render for SessionView {
             Some(place) => dim(&c, tile::draft_header(&c, &place, &self.menu, Some(&menu_pick))),
             None => dim(&c, tile::header(&c, &title, &self.host_name, &self.menu, Some(&menu_pick))),
         };
-        // The history is drawn once it is all read, not as each message arrives. The units are a virtual list: the
-        // list builds those in view, anchored at the bottom, and keeps following the end until the reader scrolls.
-        // The padding is the column's; under the last unit it leaves room for the pill.
-        let below = metrics::PAD + if self.transcript.new_output { metrics::CONTROL_H_SM + metrics::PAD } else { 0.0 };
-        let units =
-            list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_unit(ix, window, cx)))
-                .flex_1()
-                .min_h_0()
-                .px(px(metrics::PAD))
-                .pt(px(metrics::PAD))
-                .pb(px(below));
+        // The history is drawn once it is all read, not as each message arrives. The transcript is its own cached
+        // region (`draw_transcript`): a frame the window draws for something else (a caret blink, another tile)
+        // replays it.
+        let units = Pane::element(&self.transcript_pane, StyleRefinement::default().flex_1().min_h_0().w_full());
         let mut transcript_area = div().relative().flex().flex_col().flex_1().min_h_0().child(units);
         if self.transcript.new_output {
             let weak: WeakEntity<Self> = cx.weak_entity();

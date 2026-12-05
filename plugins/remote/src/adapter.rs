@@ -103,6 +103,8 @@ pub struct AgentInfo {
     pub client: Option<ClientInfo>,
     pub waiting: bool,
     pub locked: bool,
+    /// A turn runs in the agent (`mu agent list` prints it): the list shows the agent as running.
+    pub running: bool,
     /// `agent` or `worker`; absent means agent.
     pub kind: String,
 }
@@ -592,7 +594,7 @@ case "$1" in
     echo '{{"progress":"starting"}}' >&2
     echo '{{"id":"abc123"}}' ;;
   list)
-    echo '{{"id":"abc123","cwd":"/w","started":100,"title":null,"client":{{"host":"h","since":150}},"waiting":true,"extra":1}}'
+    echo '{{"id":"abc123","cwd":"/w","started":100,"title":null,"client":{{"host":"h","since":150}},"waiting":true,"running":true,"extra":1}}'
     echo '{{"id":"def456"}}' ;;
   connect) cat ;;
   fetch) printf 'BUNDLE' ;;
@@ -656,6 +658,7 @@ esac
                 client: Some(ClientInfo { host: "h".into(), since: 150 }),
                 waiting: true,
                 locked: false,
+                running: true,
                 kind: String::new(),
             }
         );
