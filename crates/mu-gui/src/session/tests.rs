@@ -712,6 +712,27 @@ fn a_streaming_reply_in_a_long_session_costs_a_few_units_a_frame(cx: &mut TestAp
     view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "waiting on the model: a clock, once a second"));
 }
 
+/// A tile attaching to another machine says so, in the dock, with a way to give up; one attaching here shows
+/// nothing, since that takes no time.
+#[gpui::test]
+fn attaching_to_another_machine_shows_the_connection_dock_and_attaching_here_does_not(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| v.settle(window, cx));
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_name()), "none", "attaching to this machine");
+    view.update_in(vcx, |v, window, cx| {
+        v.set_host_name("dev-vm".into());
+        v.conn = Some(ConnState::Attaching { host: "dev-vm".into(), messages: None });
+        v.settle(window, cx);
+    });
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_name()), "connection", "attaching to dev-vm");
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_line()), "Attaching to dev-vm");
+    view.update_in(vcx, |v, window, cx| {
+        v.dock_press(Press::Cancel, window, cx);
+        v.settle(window, cx);
+    });
+    assert!(view.read_with(vcx, |v, _| v.dock_line().contains("Detached")), "Cancel gives up the attach");
+}
+
 fn draft_with_places(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
     let (view, vcx) = setup(cx);
     view.update_in(vcx, |v, window, cx| {

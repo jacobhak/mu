@@ -1504,8 +1504,14 @@ impl SessionView {
         }
         self.dialogs.open_next();
         if self.dialogs.shown.is_none() {
-            self.dialogs.shown =
-                self.conn.clone().filter(|c| !matches!(c, ConnState::Attaching { .. })).map(Dock::Connection);
+            // Attaching to this machine takes no time worth a box; to another one it may, and the box says what is
+            // happening and can give up.
+            let here = mu_common::host::name();
+            self.dialogs.shown = self
+                .conn
+                .clone()
+                .filter(|c| !matches!(c, ConnState::Attaching { host, .. } if *host == here))
+                .map(Dock::Connection);
         }
     }
 

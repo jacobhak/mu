@@ -44,6 +44,7 @@ fn new_remote(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let project = "~/code/private/mu-gui";
     let mut fresh = row("new", "New session", project, "dev-vm", "2m", "", AgentState::Idle, 9_500);
     fresh.attached = "—".into();
+    fresh.fresh = true;
     let others = [
         row("omp", "Bump omp to 0.46", "~/code/private/mu", "here", "3h", "$0.20", AgentState::Idle, 6_000),
         row("flaky", "Fix flaky attach test", "~/code/private/mu", "dev-vm", "12m", "$1.20", AgentState::Idle, 9_300),
@@ -174,6 +175,7 @@ fn row(
         started,
         waiting_since: None,
         recent: false,
+        fresh: false,
     }
 }
 

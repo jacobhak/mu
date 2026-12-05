@@ -37,6 +37,16 @@ pub struct Row {
     pub waiting_since: Option<Instant>,
     /// A session that ended: `key` names its file. Opening it resumes it in a new agent.
     pub recent: bool,
+    /// A live agent that has had no message yet: the list says it is waiting for one, not "New session".
+    pub fresh: bool,
+}
+
+/// What a fresh agent's row says in place of its title.
+pub const WAITING: &str = "Waiting for the first message";
+
+/// The title a card shows: the placeholder for an agent that has had no message.
+fn shown_title(r: &Row) -> &str {
+    if r.fresh { WAITING } else { &r.title }
 }
 
 /// The list as it is shown: every row, newest activity first, drawn in `shape`.
@@ -744,7 +754,10 @@ fn narrow_view(
 /// title. Under its project folder, one line: the title, then the status.
 fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: Option<Div>) -> Div {
     let t = c.t;
-    let host = (r.host != "here").then(|| small(t).flex_none().text_color(t.tertiary).child(r.host.clone()));
+    // The host is a pill that is never cut, so where an agent runs is read at a glance, whatever its title is.
+    let pill =
+        || small(t).flex_none().px(px(metrics::GRID)).rounded(px(metrics::RADIUS)).bg(t.fill).child(r.host.clone());
+    let title = || ui(t).truncate().when(r.fresh, |d| d.text_color(t.tertiary)).child(shown_title(r).to_string());
     let card = row(t, false, c.focused)
         .px(px(metrics::STACK))
         .py(px(metrics::GRID))
@@ -753,8 +766,8 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
     if listing.shape.group == AgentGroup::Project {
         return card
             .gap(px(metrics::GRID))
-            .child(ui(t).flex_1().min_w_0().truncate().child(r.title.clone()))
-            .children(host)
+            .child(title().flex_1().min_w_0())
+            .child(pill())
             .child(status(t, r))
             .children(number);
     }
@@ -764,13 +777,13 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
         .gap(px(metrics::GRID))
         .min_w_0()
         .text_color(t.secondary)
+        .child(pill())
         .child(icon(Icon::Folder, ty::SUBHEADLINE, t.tertiary))
         .child(div().min_w_0().truncate().child(listing.label(&r.project).to_string()))
-        .children(host.map(|h| h.flex_shrink(1.).min_w_0().truncate()))
         .child(div().flex_1())
         .child(status(t, r))
         .children(number);
-    card.flex_col().items_stretch().gap(px(0.)).child(top).child(ui(t).truncate().child(r.title.clone()))
+    card.flex_col().items_stretch().gap(px(0.)).child(top).child(title())
 }
 
 /// The end of a card's first line: a running agent works, one that needs the user says so, the rest give their age
@@ -912,7 +925,9 @@ fn table_row(c: &ViewCtx, listing: &Listing, r: &Row, w: Widths, selected: bool,
     row(t, false, c.focused)
         .gap(px(metrics::COLUMN))
         .when_some(fill_of(t, selected), |d, f| d.bg(f))
-        .child(title_cell().child(lead(t, r)).child(ui(t).min_w_0().truncate().child(r.title.clone())))
+        .child(title_cell().child(lead(t, r)).child(
+            ui(t).min_w_0().truncate().when(r.fresh, |d| d.text_color(t.tertiary)).child(shown_title(r).to_string()),
+        ))
         .children(w.project.map(|p| cell(small(t).text_color(muted), p).child(listing.label(&r.project).to_string())))
         .child(cell(small(t).text_color(muted), w.host).child(r.host.clone()))
         .child(cell(small(t).text_color(muted), w.attached).child(r.attached.clone()))
@@ -958,6 +973,7 @@ mod tests {
             started,
             waiting_since: None,
             recent: false,
+            fresh: false,
         }
     }
 

@@ -197,6 +197,7 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
         started: 0,
         waiting_since: None,
         recent: false,
+        fresh: false,
     };
     shell.update_in(vcx, |s, _, cx| {
         let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
@@ -503,6 +504,7 @@ fn list_row(key: &str, project: &str, recent: bool) -> crate::views::agents::Row
         started: 0,
         waiting_since: None,
         recent,
+        fresh: false,
     }
 }
 

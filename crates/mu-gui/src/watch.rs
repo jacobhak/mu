@@ -346,6 +346,7 @@ fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
             started: modified,
             waiting_since: None,
             recent: true,
+            fresh: false,
         });
     }
     out
@@ -392,9 +393,11 @@ pub fn rows(
         let waiting = a.waiting || a.locked || facts.waiting_since.is_some() || tile.is_some_and(|t| t.waiting);
         let active = a.started.max(file.map_or(0, |s| unix(s.modified)));
         let title = a.title.as_deref().or(facts.title.as_deref()).or(file.and_then(|s| s.title.as_deref()));
+        let named = session_title(title, file.map_or("", |s| &s.first_prompt));
         Row {
             key: a.id.clone(),
-            title: session_title(title, file.map_or("", |s| &s.first_prompt)).unwrap_or_else(|| NEW_SESSION.into()),
+            fresh: named.is_none(),
+            title: named.unwrap_or_else(|| NEW_SESSION.into()),
             host: "here".into(),
             attached: a.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
             ran: age(now - active),
@@ -411,9 +414,11 @@ pub fn rows(
         let started = r.live.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
         let active = started.max(r.modified.map_or(0, unix));
         let cwd = r.live.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let named = session_title(r.title.as_deref(), "");
         Row {
             key: row_key(r),
-            title: session_title(r.title.as_deref(), "").unwrap_or_else(|| NEW_SESSION.into()),
+            fresh: named.is_none(),
+            title: named.unwrap_or_else(|| NEW_SESSION.into()),
             attached: r.live.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
             ran: if active > 0 { age(now - active) } else { String::new() },
             cost: String::new(),
@@ -635,6 +640,7 @@ mod tests {
         let b = got.iter().find(|r| r.key == "b").unwrap();
         assert_eq!((b.state, b.cost.as_str(), b.title.as_str()), (AgentState::NeedsYou, "$1.50", NEW_SESSION));
         assert_eq!(b.project, "~/code/mu");
+        assert!((b.fresh, a.fresh) == (true, false), "only an agent with no title or prompt is fresh");
     }
 
     #[test]
@@ -744,5 +750,12 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].key.as_str(), got[0].host.as_str(), got[0].attached.as_str()), ("far/r1", "far", "laptop"));
         assert_eq!((got[0].state, got[0].title.as_str()), (AgentState::NeedsYou, "Deploy"));
+        assert!(!got[0].fresh, "a named agent is not waiting for a first message");
+
+        let mut fresh = roster.remote[0].clone();
+        fresh.title = None;
+        let roster = Roster { remote: vec![fresh], ..Roster::default() };
+        let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", 0);
+        assert!(got[0].fresh, "an agent with no title and no first prompt has had no message");
     }
 }

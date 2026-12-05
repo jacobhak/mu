@@ -187,6 +187,7 @@ impl Shell {
                 started: now,
                 waiting_since: None,
                 recent: false,
+                fresh: false,
             });
         }
         let rows = self.in_scope(all_rows, &home, cx);
