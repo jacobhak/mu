@@ -2,7 +2,7 @@
 set -euo pipefail
 
 releases() {
-  gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100"
+  gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s .
 }
 
 case "$1" in

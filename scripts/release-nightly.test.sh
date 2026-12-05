@@ -9,6 +9,9 @@ cat > "$tmp/bin/gh" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "$1" = api ]; then
+  [ "$#" -eq 3 ]
+  [ "$2" = --paginate ]
+  [ "$3" = 'repos/test/repo/releases?per_page=100' ]
   cat "$TEST_TMP/releases.json"
 else
   printf '%s\n' "$*" >> "$TEST_TMP/calls"
@@ -39,13 +42,13 @@ tag="mu-20260103-$sha"
 printf 'asset\n' > dist/mu-test.tar.gz
 printf 'checksum\n' > dist/SHA256SUMS
 select_release() { "$here/release-nightly.sh" select "$1"; }
-release() { jq -n --arg tag "$1" --argjson draft "$2" '[[{tag_name:$tag,draft:$draft,created_at:"2026-01-01T00:00:00Z",published_at:(if $draft then null else "2026-01-02T00:00:00Z" end)}]]' > "$tmp/releases.json"; }
+release() { jq -n --arg tag "$1" --argjson draft "$2" '[], [{tag_name:$tag,draft:$draft,created_at:"2026-01-01T00:00:00Z",published_at:(if $draft then null else "2026-01-02T00:00:00Z" end)}]' > "$tmp/releases.json"; }
 expect() { [ "$1" = "$2" ] || { printf 'expected %s, got %s\n' "$2" "$1" >&2; exit 1; }; }
 release "$old" false
 expect "$(select_release "$first")" 'build=false'
 expect "$(select_release "$sha")" "$(printf 'build=true\ntag=%s' "$tag")"
 # A tag without a release is a failed attempt, not a published release.
-printf '[[]]\n' > "$tmp/releases.json"
+printf '[]\n' > "$tmp/releases.json"
 "$here/release-nightly.sh" tag "$sha"
 expect "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" "$sha"
 "$here/release-nightly.sh" tag "$sha"
@@ -54,7 +57,7 @@ expect "$(select_release "$sha")" "$(printf 'build=true\ntag=%s' "$tag")"
 release "$old" true
 expect "$(select_release "$first")" "$(printf 'build=true\ntag=%s' "$old")"
 # Failed upload leaves a draft. A retry uploads again without creating a second release.
-printf '[[]]\n' > "$tmp/releases.json"
+printf '[]\n' > "$tmp/releases.json"
 touch "$tmp/fail-upload"
 if "$here/release-nightly.sh" publish "$sha" "$tag"; then echo 'expected upload failure' >&2; exit 1; fi
 release "$tag" true
