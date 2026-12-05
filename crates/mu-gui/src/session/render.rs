@@ -77,7 +77,7 @@ impl SessionView {
         Rc::new(move |width, window, cx: &mut App| {
             let weak = weak.clone();
             window.defer(cx, move |_, cx| {
-                let _ = weak.update(cx, |this, _| {
+                ux::gone::update(&weak, cx, |this, _| {
                     let height = this.list.viewport_bounds().size.height;
                     this.fit_pty(width, height);
                 });
@@ -88,7 +88,7 @@ impl SessionView {
     fn toggle_fn(cx: &mut Context<Self>) -> Toggle {
         let weak: WeakEntity<Self> = cx.weak_entity();
         Rc::new(move |id, _window, cx: &mut App| {
-            let _ = weak.update(cx, |s, cx| {
+            ux::gone::update(&weak, cx, |s, cx| {
                 transcript::toggle(&mut s.agent, id);
                 cx.notify();
             });
@@ -116,7 +116,7 @@ impl Render for SessionView {
 
         let weak: WeakEntity<Self> = cx.weak_entity();
         let menu_pick: tile::Pick = Rc::new(move |press, window, cx: &mut App| {
-            let _ = weak.update(cx, |s, cx| s.menu_press(press, window, cx));
+            ux::gone::update(&weak, cx, |s, cx| s.menu_press(press, window, cx));
         });
         self.menu.has_agent = self.draft.is_none() && self.agent_id.is_some();
         let header = match self.place() {
@@ -139,7 +139,7 @@ impl Render for SessionView {
         if self.transcript.new_output {
             let weak: WeakEntity<Self> = cx.weak_entity();
             let jump: transcript::PillClick = Rc::new(move |_, cx| {
-                let _ = weak.update(cx, |s, cx| {
+                ux::gone::update(&weak, cx, |s, cx| {
                     s.jump_to_end();
                     cx.notify();
                 });
@@ -148,7 +148,7 @@ impl Render for SessionView {
         }
         let weak: WeakEntity<Self> = cx.weak_entity();
         let fold_todo: transcript::TodoFold = Rc::new(move |_, cx: &mut App| {
-            let _ = weak.update(cx, |s, cx| {
+            ux::gone::update(&weak, cx, |s, cx| {
                 s.todo_open = !s.todo_open;
                 cx.notify();
             });
@@ -160,14 +160,14 @@ impl Render for SessionView {
         // transcript and the dock keep clear of it, in the same frame. The dock is never dimmed.
         let weak: WeakEntity<Self> = cx.weak_entity();
         let act: floating::Act = Rc::new(move |cancel, _window, cx: &mut App| {
-            let _ = weak.update(cx, |s, cx| {
+            ux::gone::update(&weak, cx, |s, cx| {
                 s.child_stop(cancel);
                 cx.notify();
             });
         });
         let weak: WeakEntity<Self> = cx.weak_entity();
         let press: Click = Rc::new(move |press, window, cx: &mut App| {
-            let _ = weak.update(cx, |s, cx| s.dock_press(press, window, cx));
+            ux::gone::update(&weak, cx, |s, cx| s.dock_press(press, window, cx));
         });
         let dock: Option<AnyElement> =
             request::dock_with(&c, &self.dialogs, &self.km, Some(&press), Some(&self.dock_scroll))
@@ -198,11 +198,11 @@ impl Render for SessionView {
 
         let weak: WeakEntity<Self> = cx.weak_entity();
         let pick: context::Pick = Rc::new(move |press, window, cx: &mut App| {
-            let _ = weak.update(cx, |s, cx| s.context_press(press, window, cx));
+            ux::gone::update(&weak, cx, |s, cx| s.context_press(press, window, cx));
         });
         let weak: WeakEntity<Self> = cx.weak_entity();
         let close: quicklook::Close = Rc::new(move |_, cx: &mut App| {
-            let _ = weak.update(cx, |s, cx| {
+            ux::gone::update(&weak, cx, |s, cx| {
                 s.pointer.quick = None;
                 s.pointer.quick_draft = None;
                 cx.notify();
@@ -220,10 +220,13 @@ impl Render for SessionView {
             .min_h_0()
             // Before the children: a press in the transcript starts its selection afresh, and one elsewhere (the
             // composer) lets go of it. An open menu stays for its own click.
-            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 if ev.button == MouseButton::Left && this.pointer.menu.is_none() {
                     this.clear_pointer(cx);
                 }
+                // The press focuses this view's own handle; a selection does not hold the keys, so they go back to
+                // the composer once the press is through.
+                cx.defer_in(window, |this, window, cx| this.sync_focus(window, cx));
             }))
             // Cmd+C copies the pointer's selection; with none, the key is the composer's.
             .capture_action(cx.listener(|this, _: &gpui_component::input::Copy, _, cx| {

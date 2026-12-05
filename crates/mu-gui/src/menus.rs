@@ -7,6 +7,7 @@
 //! test below holds every one to a handler.
 
 use crate::keys::Run;
+use crate::ux::copy::term;
 use gpui::{Action, App, Menu as NativeMenu, MenuItem as NativeItem, OsAction};
 use gpui_component::input;
 
@@ -18,6 +19,37 @@ pub enum Target {
     Text(Text),
     /// An operation of the system's, carried out by the app (`run_system`).
     System(System),
+    /// A slash command of the focused session (`/rename`, `/fork`): the shell sends it, or says there is no session.
+    Slash(&'static str),
+}
+
+/// What a toggle item reflects: the item shows a check mark while it is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    LeftBar,
+    RightBar,
+    Thinking,
+    Expanded,
+}
+
+/// The state the check marks show: the active tab's sidebars and the focused session's display switches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Marks {
+    pub left_bar: bool,
+    pub right_bar: bool,
+    pub thinking: bool,
+    pub expanded: bool,
+}
+
+impl Marks {
+    pub fn on(&self, check: Check) -> bool {
+        match check {
+            Check::LeftBar => self.left_bar,
+            Check::RightBar => self.right_bar,
+            Check::Thinking => self.thinking,
+            Check::Expanded => self.expanded,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +102,7 @@ pub fn run_system(op: System, cx: &mut App) {
         System::ShowAll => cx.unhide_other_apps(),
         System::Minimize | System::Zoom | System::FullScreen => {
             if let Some(window) = cx.active_window() {
+                // gate: allow(swallowed-error) the active window closed under the menu: nothing is left to minimise
                 let _ = window.update(cx, |_, window, _| match op {
                     System::Minimize => window.minimize_window(),
                     System::Zoom => window.zoom_window(),
@@ -86,15 +119,28 @@ pub struct Item {
     pub target: Target,
     /// A hairline above the item.
     pub separator: bool,
+    /// The switch the item toggles, shown as a check mark while on.
+    pub check: Option<Check>,
+}
+
+impl Item {
+    const fn checked(self, check: Check) -> Self {
+        Item { check: Some(check), ..self }
+    }
+
+    /// Whether the item shows a check mark with `marks`.
+    pub fn is_checked(&self, marks: &Marks) -> bool {
+        self.check.is_some_and(|c| marks.on(c))
+    }
 }
 
 const fn i(label: &'static str, target: Target) -> Item {
-    Item { label, target, separator: false }
+    Item { label, target, separator: false, check: None }
 }
 
 /// The same item with a separator above it.
 const fn s(label: &'static str, target: Target) -> Item {
-    Item { label, target, separator: true }
+    Item { label, target, separator: true, check: None }
 }
 
 const fn k(ctx: &'static str, name: &'static str) -> Target {
@@ -141,16 +187,16 @@ pub const MENUS: &[Menu] = &[
     Menu {
         title: "View",
         items: &[
-            i("Agent Palette", k("window", "agent_palette")),
-            i("Command Palette", k("window", "full_palette")),
-            s("Toggle Left Bar", k("window", "toggle_left_bar")),
+            i(term::AGENT_PALETTE, k("window", "agent_palette")),
+            i(term::PALETTE, k("window", "full_palette")),
+            s("Toggle Left Sidebar", k("window", "toggle_left_bar")).checked(Check::LeftBar),
             i("Focus Left Sidebar", k("window", "focus_left_bar")),
-            i("Toggle Right Bar", k("window", "toggle_right_bar")),
+            i("Toggle Right Sidebar", k("window", "toggle_right_bar")).checked(Check::RightBar),
             s("Open View…", k("window", "open_view")),
             i("Pin View to Session", k("window", "pin_view")),
             i("Zoom Tile", k("window", "zoom")),
-            s("Show Thinking", k("chat", "toggle_thinking")),
-            i("Expand Tool Output", k("chat", "toggle_expanded")),
+            s("Show Thinking", k("chat", "toggle_thinking")).checked(Check::Thinking),
+            i("Expand Tool Output", k("chat", "toggle_expanded")).checked(Check::Expanded),
             s("Enter Full Screen", Target::System(System::FullScreen)),
         ],
     },
@@ -159,6 +205,8 @@ pub const MENUS: &[Menu] = &[
         items: &[
             i("Stop Turn", k("chat", "abort")),
             i("Stop Agent…", k("window", "stop_agent")),
+            i("Rename Session…", Target::Slash("rename")),
+            i("Fork Session", Target::Slash("fork")),
             i("Quote from Transcript", k("chat", "reply")),
             s("Cycle Thinking Level", k("chat", "cycle_thinking")),
             s("Jump to Next Request", k("window", "next_request")),
@@ -183,19 +231,30 @@ pub const MENUS: &[Menu] = &[
     },
 ];
 
-/// Sets the macOS menu bar from `MENUS`. Call after `keys::install`: the menu shows the first binding of each
-/// action, and GPUI matches an action against the bindings made so far.
-pub fn set_menus(cx: &mut App) {
-    cx.set_menus(MENUS.iter().map(|m| NativeMenu::new(m.title).items(m.items.iter().flat_map(native_item))));
+/// Sets the macOS menu bar from `MENUS`, with the check marks `marks` says. Call after `keys::install`: the menu
+/// shows the first binding of each action, and GPUI matches an action against the bindings made so far. Call it
+/// again when the marks change.
+pub fn set_menus(cx: &mut App, marks: Marks) {
+    cx.set_menus(
+        MENUS.iter().map(|m| NativeMenu::new(m.title).items(m.items.iter().flat_map(|i| native_item(i, &marks)))),
+    );
 }
 
-fn native_item(item: &Item) -> Vec<NativeItem> {
+/// The slash command a `menu` action named `name` sends, as typed: one that takes an argument ends with a space.
+pub fn slash_text(name: &str) -> Option<String> {
+    let known = MENUS.iter().flat_map(|m| m.items).any(|i| matches!(i.target, Target::Slash(n) if n == name));
+    let cmd = mu_front::commands::find(name).filter(|_| known)?;
+    Some(if cmd.needs_arg { format!("/{name} ") } else { format!("/{name}") })
+}
+
+fn native_item(item: &Item, marks: &Marks) -> Vec<NativeItem> {
     let mut out = vec![];
     if item.separator {
         out.push(NativeItem::Separator);
     }
     let (action, os_action) = action_of(item.target);
-    out.push(NativeItem::Action { name: item.label.into(), action, os_action, checked: false, disabled: false });
+    let checked = item.is_checked(marks);
+    out.push(NativeItem::Action { name: item.label.into(), action, os_action, checked, disabled: false });
     out
 }
 
@@ -212,6 +271,7 @@ fn action_of(target: Target) -> (Box<dyn Action>, Option<OsAction>) {
             Text::SelectAll => (Box::new(input::SelectAll), Some(OsAction::SelectAll)),
         },
         Target::System(op) => (Box::new(Run { ctx: "menu", name: op.name() }), None),
+        Target::Slash(name) => (Box::new(Run { ctx: "menu", name }), None),
     }
 }
 
@@ -243,6 +303,9 @@ mod tests {
                         assert!(keys::handled(ctx, name), "{} / {}: {ctx}.{name} has no handler", m.title, item.label)
                     }
                     Target::System(op) => assert_eq!(System::of(op.name()), Some(op)),
+                    Target::Slash(name) => {
+                        assert!(slash_text(name).is_some(), "{}: /{name} is not a command", item.label)
+                    }
                     Target::Text(_) => {}
                 }
             }

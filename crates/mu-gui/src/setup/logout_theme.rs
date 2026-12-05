@@ -1,6 +1,7 @@
 //! `/logout` and `/theme`: the keys and the sign-in to remove, and the themes to preview, as the TUI does them.
-use super::{Act, Pending, Pick, Setup, Then, login};
+use super::{Act, Ask, Pending, Pick, Setup, Then, login};
 use crate::theme::{self, Theme};
+use crate::ux::Confirmed;
 use crate::views::setup::themes;
 use mu_base::chatgpt::PROVIDER_ID;
 use mu_front::flow::chatgpt;
@@ -57,19 +58,30 @@ impl Setup {
     /// A row is removed at once: the sign-in is signed out, a key is looked up and removed.
     pub(super) fn logout_pick(&mut self, id: String) -> Vec<Act> {
         if id == PROVIDER_ID {
-            return self.apply(chatgpt::sign_out());
+            return self.ask_sign_out();
         }
         self.target_call(id.clone(), Then::Remove(id))
     }
 
-    /// The key `target`, removed unless it takes none.
-    pub(super) fn remove_key(&mut self, target: KeyInfo) -> Vec<Act> {
+    /// The alert for the key `target`, unless it takes none.
+    pub(super) fn ask_remove_key(&mut self, target: KeyInfo) -> Vec<Act> {
         if target.keyless {
-            return vec![Act::Say(format!(
+            return self.fail(format!(
                 "{} takes no key, so there is none to remove; remove its definition with `mu providers rm {}`",
                 target.label, target.id
-            ))];
+            ));
         }
+        let title = format!("Remove the {} key?", target.label);
+        let detail = format!("The stored key is deleted. You enter it again to use {}.", target.label);
+        self.ask_alert(Ask::RemoveKey(target), title, detail, "Remove Key")
+    }
+
+    /// The signed-in ChatGPT account is signed out.
+    pub(super) fn sign_out(&mut self, _: Confirmed) -> Vec<Act> {
+        self.apply(chatgpt::sign_out())
+    }
+
+    pub(super) fn remove_key(&mut self, target: KeyInfo, _: Confirmed) -> Vec<Act> {
         let was_chat = target.kind == TargetKind::Provider && target.stored_chat == Some(true);
         let removing = Removing {
             label: target.label.clone(),
@@ -81,19 +93,19 @@ impl Setup {
     }
 
     pub(super) fn key_removed(&mut self, k: Removing, r: Result<Value, String>) -> Vec<Act> {
-        let Removing { label, id, custom, was_chat } = k;
+        let Removing { label, id: provider, custom, was_chat } = k;
         match decode::<bool>(r) {
             Ok(true) if custom => vec![
-                Act::Say(format!("removed the {label} key; {id}/* models now need a key (/login {id})")),
+                Act::Say(format!("Removed the {label} key; {provider}/* models now need a key (/login {provider})")),
                 Act::RefreshModel,
             ],
             Ok(true) if was_chat => vec![
-                Act::Say(format!("removed the {label} key; {id}/* models go through the gateway again")),
+                Act::Say(format!("Removed the {label} key; {provider}/* models go through the gateway again")),
                 Act::RefreshModel,
             ],
-            Ok(true) => vec![Act::Say(format!("removed the {label} key"))],
-            Ok(false) => vec![Act::Say(format!("no {label} key is stored"))],
-            Err(e) => self.fail(format!("could not remove the {label} key: {e}")),
+            Ok(true) => vec![Act::Say(format!("Removed the {label} key"))],
+            Ok(false) => vec![Act::Say(format!("No {label} key is stored"))],
+            Err(e) => self.fail(format!("Could not remove the {label} key: {e}")),
         }
     }
 

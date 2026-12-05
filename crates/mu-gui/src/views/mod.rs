@@ -5,10 +5,12 @@
 //! The helpers here are the only way views set type, icons, boxes, rows, buttons and key hints, so every view looks
 //! the same. Sizes come from `theme::ty` and `theme::metrics`, colours from `Theme`'s roles; views add no others.
 use crate::theme::{SANS, TextStyle, Theme, metrics, mono as mono_family, ty};
+use crate::ux::press;
+use crate::ux::secret::Entry;
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Div, Global, Hsla, RenderOnce, ScrollHandle, Stateful,
-    StyledText, Svg, Transformation, Window, canvas, div, fill, percentage, px, size, svg,
+    Animation, AnimationExt, AnyElement, App, Bounds, Div, Global, Hsla, RenderOnce, ScrollHandle, SharedString,
+    Stateful, StyledText, Svg, Transformation, Window, canvas, div, fill, percentage, px, size, svg,
 };
 use mu_front::editor::Editor;
 use std::rc::Rc;
@@ -110,7 +112,6 @@ pub fn mono(t: &Theme) -> Div {
 
 /// The Lucide icons bundled in `assets/icons`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // the bundled set, a few not drawn yet
 pub enum Icon {
     Flag,
     Circle,
@@ -144,38 +145,19 @@ pub enum Icon {
     Plus,
     Folder,
     Clock,
-    Eye,
-    Lock,
-    KeyRound,
     Link,
-    Copy,
     ExternalLink,
     WifiOff,
-    RefreshCw,
-    Power,
-    LogOut,
-    LogIn,
-    Trash,
     Square,
     SquareCheck,
     Menu,
-    Settings,
-    Upload,
-    Download,
-    GitFork,
-    History,
-    Undo,
     File,
     FilePlus,
-    ChevronUp,
-    Minus,
     CircleDot,
     Hourglass,
     Server,
     TriangleAlert,
-    ArrowRight,
     LayoutGrid,
-    PanelLeft,
     UserRound,
     Cpu,
     Globe,
@@ -187,11 +169,6 @@ pub enum Icon {
     Bell,
     Keyboard,
     Gauge,
-    SquarePen,
-    Play,
-    Save,
-    TextCursor,
-    AtSign,
 }
 
 impl Icon {
@@ -229,38 +206,19 @@ impl Icon {
             Icon::Plus => "plus",
             Icon::Folder => "folder",
             Icon::Clock => "clock",
-            Icon::Eye => "eye",
-            Icon::Lock => "lock",
-            Icon::KeyRound => "key-round",
             Icon::Link => "link",
-            Icon::Copy => "copy",
             Icon::ExternalLink => "external-link",
             Icon::WifiOff => "wifi-off",
-            Icon::RefreshCw => "refresh-cw",
-            Icon::Power => "power",
-            Icon::LogOut => "log-out",
-            Icon::LogIn => "log-in",
-            Icon::Trash => "trash-2",
             Icon::Square => "square",
             Icon::SquareCheck => "square-check",
             Icon::Menu => "menu",
-            Icon::Settings => "settings",
-            Icon::Upload => "upload",
-            Icon::Download => "download",
-            Icon::GitFork => "git-fork",
-            Icon::History => "history",
-            Icon::Undo => "undo-2",
             Icon::File => "file",
             Icon::FilePlus => "file-plus",
-            Icon::ChevronUp => "chevron-up",
-            Icon::Minus => "minus",
             Icon::CircleDot => "circle-dot",
             Icon::Hourglass => "hourglass",
             Icon::Server => "server",
             Icon::TriangleAlert => "triangle-alert",
-            Icon::ArrowRight => "arrow-right",
             Icon::LayoutGrid => "layout-grid",
-            Icon::PanelLeft => "panel-left",
             Icon::UserRound => "user-round",
             Icon::Cpu => "cpu",
             Icon::Globe => "globe",
@@ -272,11 +230,6 @@ impl Icon {
             Icon::Bell => "bell",
             Icon::Keyboard => "keyboard",
             Icon::Gauge => "gauge",
-            Icon::SquarePen => "square-pen",
-            Icon::Play => "play",
-            Icon::Save => "save",
-            Icon::TextCursor => "text-cursor-input",
-            Icon::AtSign => "at-sign",
         }
     }
 }
@@ -424,7 +377,7 @@ pub fn row_fg(t: &Theme, selected: bool, focused: bool, normal: Hsla) -> Hsla {
 }
 
 /// A push button: regular control height, the control radius. `primary` is the default button (accent, Return).
-pub fn button(t: &Theme, label: &'static str, primary: bool) -> Div {
+pub fn button(t: &Theme, label: impl Into<SharedString>, primary: bool) -> Div {
     ui(t)
         .flex()
         .flex_none()
@@ -435,16 +388,23 @@ pub fn button(t: &Theme, label: &'static str, primary: bool) -> Div {
         .rounded(px(metrics::RADIUS))
         .when(primary, |d| d.bg(t.selection).text_color(t.on_selection))
         .when(!primary, |d| d.bg(t.fill))
-        .child(label)
+        .child(label.into())
 }
 
 // ---------------------------------------------------------------- controls
 
 /// The HIG's rounded text field: `fill` at control height with the control radius. While it takes the keys its
-/// border is the focus ring and a caret follows the text; the border is always drawn so focus never moves it. A
-/// masked field shows one bullet per character (only a pasted key is masked).
-pub fn text_field(t: &Theme, value: &str, placeholder: &str, focused: bool, masked: bool) -> Div {
-    let shown = if masked { "•".repeat(value.chars().count()) } else { value.to_string() };
+/// border is the focus ring and a caret follows the text; the border is always drawn so focus never moves it.
+pub fn text_field(t: &Theme, value: &str, placeholder: &str, focused: bool) -> Div {
+    shell(t, value.to_string(), placeholder, focused)
+}
+
+/// A field for a typed `Entry`: a hidden one shows one bullet per character.
+pub fn entry_field(t: &Theme, value: &Entry, placeholder: &str, focused: bool) -> Div {
+    shell(t, value.shown(), placeholder, focused)
+}
+
+fn shell(t: &Theme, shown: String, placeholder: &str, focused: bool) -> Div {
     let caret = || div().flex_none().w(px(metrics::DIVIDER)).h(px(ty::BODY.line)).bg(t.accent);
     let inner = if shown.is_empty() {
         div()
@@ -453,7 +413,16 @@ pub fn text_field(t: &Theme, value: &str, placeholder: &str, focused: bool, mask
             .children(focused.then(caret))
             .child(ui(t).text_color(t.tertiary).child(placeholder.to_string()))
     } else {
-        div().flex().items_center().min_w_0().child(prose(t).truncate().child(shown)).children(focused.then(caret))
+        div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .child(press::truncated(
+                press::child_id("field-value", placeholder.to_string()),
+                prose(t).child(shown.clone()),
+                shown,
+            ))
+            .children(focused.then(caret))
     };
     div()
         .flex()
@@ -473,7 +442,7 @@ pub fn text_field(t: &Theme, value: &str, placeholder: &str, focused: bool, mask
 /// so it follows the wrapping).
 pub fn text_area(t: &Theme, value: &str, caret: usize, placeholder: &str, focused: bool) -> Div {
     if value.is_empty() {
-        return text_field(t, value, placeholder, focused, false);
+        return text_field(t, value, placeholder, focused);
     }
     let styled = StyledText::new(value.to_string());
     let layout = styled.layout().clone();
@@ -519,7 +488,7 @@ pub fn checkbox(t: &Theme, checked: bool, on_selection: bool) -> Svg {
 
 /// An `NSSwitch` at its regular size: a capsule track (accent when on, `fill` when off) and a round knob.
 pub fn switch(t: &Theme, on: bool) -> Div {
-    let knob = div().flex_none().size(px(metrics::CONTROL_H_SM)).rounded_full().bg(gpui::white()).shadow_sm();
+    let knob = div().flex_none().size(px(metrics::CONTROL_H_SM)).rounded_full().bg(t.switch_knob).shadow_sm();
     div()
         .flex()
         .flex_none()
@@ -549,19 +518,21 @@ pub fn segmented_click(t: &Theme, labels: &[&'static str], selected: usize, on_s
         .bg(t.fill)
         .children(labels.iter().enumerate().map(|(i, l)| {
             let on_select = on_select.clone();
-            small(t)
-                .id(("seg", i))
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .h(px(metrics::CONTROL_H_SM))
-                .px(px(metrics::PAD))
-                .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
-                .when(i == selected, |d| d.bg(t.raised).text_color(t.label).shadow_sm())
-                .cursor_pointer()
-                .on_click(move |_, window, cx| on_select(i, window, cx))
-                .child(*l)
+            press::pressable_fill(
+                press::item_id("seg", i),
+                small(t)
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .h(px(metrics::CONTROL_H_SM))
+                    .px(px(metrics::PAD))
+                    .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+                    .when(i == selected, |d| d.bg(t.raised).text_color(t.label).shadow_sm())
+                    .child(*l),
+                None,
+                move |_, window, cx| on_select(i, window, cx),
+            )
         }))
 }
 
@@ -580,29 +551,6 @@ pub fn popup_button(t: &Theme, value: &str) -> Div {
         .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.secondary))
 }
 
-/// One item of a menu. `checked` draws the checkmark column's mark; `separator` draws a hairline above it. The
-/// tile's `⋯` menu draws with it (Phase 6).
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MenuItem {
-    pub label: &'static str,
-    /// Emacs-style keys, drawn as macOS menus draw them; `""` for none.
-    pub key: &'static str,
-    pub checked: bool,
-    pub selected: bool,
-    pub separator: bool,
-    pub disabled: bool,
-    /// Opens a submenu: a trailing chevron in place of a shortcut (HIG menus).
-    pub submenu: bool,
-}
-
-#[allow(dead_code)]
-impl MenuItem {
-    pub const fn new(label: &'static str, key: &'static str) -> Self {
-        Self { label, key, checked: false, selected: false, separator: false, disabled: false, submenu: false }
-    }
-}
-
 /// An overlay box: `raised`, a hairline border, the overlay shadow, a radius concentric with rows inset by `GRID`.
 pub fn popover(t: &Theme) -> Div {
     div()
@@ -614,26 +562,6 @@ pub fn popover(t: &Theme) -> Div {
         .border_1()
         .border_color(t.border)
         .shadow(t.overlay_shadow())
-}
-
-/// A menu, as the `/` menu's popover: a checkmark column, the label, the shortcut trailing. The caller positions it.
-#[allow(dead_code)]
-pub fn menu(t: &Theme, items: &[MenuItem]) -> Div {
-    popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).children(items.iter().flat_map(|m| {
-        let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
-        let fg = |c| row_fg(t, m.selected, true, c);
-        let r = row(t, m.selected, true)
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(ty::BODY.line))
-                    .when(m.checked, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
-            )
-            .child(div().flex_1().min_w_0().truncate().when(m.disabled, |d| d.text_color(t.tertiary)).child(m.label))
-            .when(!m.key.is_empty(), |d| d.child(shortcut(t, m.key).text_color(fg(t.secondary))))
-            .when(m.submenu, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, fg(t.secondary))));
-        sep.into_iter().chain(std::iter::once(r.into_any_element()))
-    }))
 }
 
 /// A grouped form's group (macOS System Settings): a `card` whose rows are split by inset hairlines.
@@ -691,88 +619,9 @@ pub fn shortcut(t: &Theme, keys: &str) -> Div {
     small(t).flex_none().whitespace_nowrap().child(platform_keys(keys))
 }
 
-/// Formats Emacs-style key names for the current platform (`mac_keys` on macOS, `Ctrl+`/`Alt+`/`Enter`/`Esc` on Linux).
+/// Formats Emacs-style key names for the current platform (`ux::copy::keys`).
 pub fn platform_keys(keys: &str) -> String {
-    if cfg!(target_os = "macos") {
-        return mac_keys(keys);
-    }
-    keys.split(' ')
-        .map(|chord| {
-            let mut mods = String::new();
-            let mut rest = chord;
-            loop {
-                if let Some(r) = rest.strip_prefix("C-") {
-                    mods.push_str("Ctrl+");
-                    rest = r;
-                } else if let Some(r) = rest.strip_prefix("M-") {
-                    mods.push_str("Alt+");
-                    rest = r;
-                } else if let Some(r) = rest.strip_prefix("S-") {
-                    mods.push_str("Shift+");
-                    rest = r;
-                } else if let Some(r) = rest.strip_prefix("s-") {
-                    mods.push_str("Super+");
-                    rest = r;
-                } else {
-                    break;
-                }
-            }
-            let key = match rest {
-                "RET" | "Enter" | "enter" => "Enter".to_string(),
-                "Esc" | "esc" => "Esc".to_string(),
-                "Tab" | "tab" => "Tab".to_string(),
-                "Up" | "up" => "↑".to_string(),
-                "Down" | "down" => "↓".to_string(),
-                "Left" | "left" => "←".to_string(),
-                "Right" | "right" => "→".to_string(),
-                k if k.chars().count() == 1 && !mods.is_empty() => k.to_uppercase(),
-                k => k.to_string(),
-            };
-            format!("{mods}{key}")
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Emacs-style key names (`C-x 3`, `M-x`, `S-Up`) and plain keys (`Enter`, `Esc`) in the macOS glyphs, modifiers
-/// in Control, Option, Shift, Command order (HIG keyboards#Custom-keyboard-shortcuts).
-pub fn mac_keys(keys: &str) -> String {
-    keys.split(' ')
-        .map(|chord| {
-            let mut mods = String::new();
-            let mut rest = chord;
-            loop {
-                if let Some(r) = rest.strip_prefix("C-") {
-                    mods.push('⌃');
-                    rest = r;
-                } else if let Some(r) = rest.strip_prefix("M-") {
-                    mods.push('⌥');
-                    rest = r;
-                } else if let Some(r) = rest.strip_prefix("S-") {
-                    mods.push('⇧');
-                    rest = r;
-                } else if let Some(r) = rest.strip_prefix("s-") {
-                    mods.push('⌘');
-                    rest = r;
-                } else {
-                    break;
-                }
-            }
-            let key = match rest {
-                "RET" | "Enter" | "enter" => "↩".to_string(),
-                "Esc" | "esc" => "⎋".to_string(),
-                "Tab" | "tab" => "⇥".to_string(),
-                "Up" | "up" => "↑".to_string(),
-                "Down" | "down" => "↓".to_string(),
-                "Left" | "left" => "←".to_string(),
-                "Right" | "right" => "→".to_string(),
-                k if k.chars().count() == 1 => k.to_uppercase(),
-                k => k.to_string(),
-            };
-            format!("{mods}{key}")
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    crate::ux::copy::keys(keys)
 }
 
 #[cfg(test)]

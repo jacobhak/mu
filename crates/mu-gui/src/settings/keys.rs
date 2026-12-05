@@ -1,7 +1,8 @@
 //! The Keys pane's model: every bind of the app's contexts with the binding it has now, its default,
 //! and whether the config overrides it. A search narrows the rows. Recording a chord makes a change to one
 //! `[keys.<context>]` entry; reset removes it. The window writes the change and reads the table again.
-use crate::keys::{CONTEXTS, key_of};
+use crate::keys::{key_of, live};
+use crate::ux::{Confirmed, Outcome, Refusal};
 use gpui::Keystroke;
 use mu_base::config::MuKeys;
 use mu_front::keymap::{self, Chord, Keymap};
@@ -51,7 +52,7 @@ impl Table {
         let (km, warnings) = Keymap::build(cfg);
         let defaults = Keymap::defaults();
         self.rows = keymap::all()
-            .filter(|b| CONTEXTS.contains(&b.ctx))
+            .filter(|b| live(&km, b))
             .map(|b| Row {
                 ctx: b.ctx,
                 name: b.name,
@@ -60,7 +61,7 @@ impl Table {
                 overridden: cfg.0.get(b.ctx).is_some_and(|t| t.contains_key(b.name)),
             })
             .collect();
-        self.warnings = warnings;
+        self.warnings = crate::keys::plain_warnings(warnings);
         self.recording = false;
         self.clamp();
     }
@@ -148,9 +149,20 @@ impl Table {
         Ok(Change { ctx: r.ctx, name: r.name, chords: Some(vec![config_chord(&Chord::of_key(&key))]) })
     }
 
-    /// The change that drops the highlighted row's entry, when the config has one.
-    pub fn reset(&self) -> Option<Change> {
-        let r = &self.rows[self.selected()?];
+    /// The highlighted row, when the config has an entry for it to drop.
+    pub fn resettable(&self) -> Outcome<&Row> {
+        let Some(i) = self.selected() else { return Err(Refusal::new("No action is highlighted.")) };
+        let r = &self.rows[i];
+        if r.overridden {
+            Ok(r)
+        } else {
+            Err(Refusal::new(format!("{} already uses its default binding.", r.name.replace('_', " "))))
+        }
+    }
+
+    /// The change that drops `ctx`'s entry for `name`, when the config has one.
+    pub fn reset(&self, ctx: &str, name: &str, _: Confirmed) -> Option<Change> {
+        let r = self.rows.iter().find(|r| r.ctx == ctx && r.name == name)?;
         r.overridden.then_some(Change { ctx: r.ctx, name: r.name, chords: None })
     }
 }
@@ -249,8 +261,10 @@ mod tests {
     #[test]
     fn the_table_lists_every_app_bind_once_with_its_default() {
         let t = Table::new(&MuKeys::default());
-        let binds = keymap::all().filter(|b| CONTEXTS.contains(&b.ctx)).count();
+        let km = Keymap::defaults();
+        let binds = keymap::all().filter(|b| live(&km, b)).count();
         assert_eq!(t.rows().len(), binds);
+        assert!(!t.rows().iter().any(|r| (r.ctx, r.name) == ("chat", "job_mark_cancel") || r.ctx == "app"));
         assert!(t.rows().iter().all(|r| !r.overridden && r.label == r.default));
         assert!(t.warnings.is_empty());
     }
@@ -291,7 +305,7 @@ mod tests {
     fn a_clash_is_a_warning_from_the_keymap_and_the_key_is_still_written() {
         let mut t = Table::new(&cfg(&[("chat", "toggle_thinking", &["ctrl+o"])]));
         assert!(
-            t.warnings.iter().any(|w| w.contains("Ctrl+O") && w.contains("chat.toggle_expanded")),
+            t.warnings.iter().any(|w| w.contains("Ctrl+O") && w.contains("toggle expanded") && !w.contains("chat.")),
             "{:?}",
             t.warnings
         );
@@ -312,12 +326,17 @@ mod tests {
     }
 
     #[test]
-    fn reset_drops_the_override_and_is_none_for_a_default_row() {
+    fn reset_drops_the_override_and_refuses_a_default_row() {
         let mut t = Table::new(&cfg(&[("chat", "toggle_thinking", &["ctrl+f"])]));
         t.select(index(&t, "chat", "toggle_thinking"));
-        assert_eq!(t.reset(), Some(Change { ctx: "chat", name: "toggle_thinking", chords: None }));
+        assert!(t.resettable().is_ok());
+        assert_eq!(
+            t.reset("chat", "toggle_thinking", Confirmed::yes()),
+            Some(Change { ctx: "chat", name: "toggle_thinking", chords: None })
+        );
         t.select(index(&t, "chat", "reply"));
-        assert_eq!(t.reset(), None);
+        assert_eq!(t.resettable().unwrap_err().reason(), "reply already uses its default binding.");
+        assert_eq!(t.reset("chat", "reply", Confirmed::yes()), None);
     }
 
     #[test]

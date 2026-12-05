@@ -70,6 +70,81 @@ fn an_items_row_passes_its_label_on() {
     assert_eq!(seen.into_inner().as_deref(), Some("github"));
 }
 
+/// The window opens at a size no smaller than its minimum.
+#[test]
+fn the_window_opens_no_smaller_than_its_minimum() {
+    let min = super::min_size();
+    assert!(min.width <= gpui::px(super::view::WIDTH) && min.height <= gpui::px(super::view::HEIGHT));
+}
+
+fn settings(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::Settings>, &mut gpui::VisualTestContext) {
+    use std::rc::Rc;
+    cx.update(gpui_component::init);
+    let launch: super::Launch = Rc::new(|_, _, _, _| Ok(()));
+    let apply: super::Apply = Rc::new(|_, _| {});
+    cx.add_window_view(|_, cx| {
+        super::Settings::new(super::Pane::Accounts, Vec::new(), launch, apply, mu_base::config::Configs::default(), cx)
+    })
+}
+
+/// The keyboard highlight is a row the pane has, after every pane change and whenever the rows shrink.
+#[gpui::test]
+fn the_highlight_stays_on_a_row_of_the_pane(cx: &mut gpui::TestAppContext) {
+    use super::model::Msg;
+    let (view, vcx) = settings(cx);
+    for pane in super::Pane::ALL {
+        view.update_in(vcx, |s, window, cx| {
+            s.on_msg(Msg::Pane(pane), window, cx);
+            if pane != super::Pane::Keys {
+                assert!(s.pane_at < s.pane_actions().len(), "{pane:?}: the first row");
+            }
+            s.pane_at = usize::MAX / 2;
+            s.clamp_pane_at();
+            if pane != super::Pane::Keys {
+                let rows = s.pane_actions().len();
+                assert!(s.pane_at < rows.max(1), "{pane:?}: {} of {rows}", s.pane_at);
+            }
+        });
+    }
+}
+
+/// A click on a Keys row selects it; recording needs a second click on the same row.
+#[gpui::test]
+fn a_click_on_a_keys_row_selects_it_and_a_second_one_records(cx: &mut gpui::TestAppContext) {
+    use super::model::Msg;
+    let (view, vcx) = settings(cx);
+    view.update_in(vcx, |s, window, cx| {
+        s.on_msg(Msg::Pane(super::Pane::Keys), window, cx);
+        let row = s.keys.shown()[3];
+        s.on_msg(Msg::Record(row), window, cx);
+        assert_eq!(s.keys.selected(), Some(row));
+        assert!(!s.keys.recording(), "one click only selects");
+        s.on_msg(Msg::Record(row), window, cx);
+        assert!(s.keys.recording(), "the second one on the same row records");
+    });
+}
+
+/// A number typed and not saved is not dropped by a click elsewhere: the click says what to do.
+#[gpui::test]
+fn a_click_elsewhere_keeps_a_typed_number(cx: &mut gpui::TestAppContext) {
+    use super::model::{Field, Msg};
+    let (view, vcx) = settings(cx);
+    view.update_in(vcx, |s, window, cx| {
+        s.on_msg(Msg::Pane(super::Pane::Status), window, cx);
+        s.on_msg(Msg::Begin(Field::WarnPercent), window, cx);
+        s.on_msg(Msg::Begin(Field::WarnPercent), window, cx);
+        assert!(s.editing.is_some(), "the same field again keeps its editor");
+        s.editing.as_mut().unwrap().draft = "42".into();
+        s.on_msg(Msg::Begin(Field::ErrPercent), window, cx);
+        s.on_msg(Msg::Pane(super::Pane::Keys), window, cx);
+        let e = s.editing.as_ref().expect("the editor is still open");
+        assert_eq!((e.field, e.draft.as_str()), (Field::WarnPercent, "42"));
+        assert_eq!(s.pane, super::Pane::Status);
+        let note = s.note.as_ref().expect("and the click is answered");
+        assert!(note.note.text.contains("Enter") && note.note.text.contains("Esc"), "{:?}", note.note);
+    });
+}
+
 /// Cmd+W in the Settings window closes that window, and is not the app's Quit.
 #[gpui::test]
 fn close_closes_the_settings_window_and_not_the_app(cx: &mut gpui::TestAppContext) {
@@ -84,9 +159,11 @@ fn close_closes_the_settings_window_and_not_the_app(cx: &mut gpui::TestAppContex
     });
     let launch: super::Launch = Rc::new(|_, _, _, _| Ok(()));
     let apply: super::Apply = Rc::new(|_, _| {});
-    let (_, vcx) = cx.add_window_view(|_, cx| {
+    let (view, vcx) = cx.add_window_view(|_, cx| {
         Settings::new(Pane::Accounts, Vec::new(), launch, apply, mu_base::config::Configs::default(), cx)
     });
+    // `open_with` focuses the view as the window opens.
+    vcx.update(|window, cx| window.focus(&view.read(cx).focus.clone(), cx));
     assert_eq!(vcx.windows().len(), 1);
     vcx.update(|window, cx| window.dispatch_action(Box::new(Run { ctx: "window", name: "close_tile" }), cx));
     vcx.run_until_parked();

@@ -3,6 +3,7 @@
 //! Appends are written in the background, in order.
 
 use crate::guard;
+use crate::ux;
 use gpui::{App, BackgroundExecutor, Global};
 use mu_front::composer::history::{self, HISTORY_MAX};
 use std::cell::RefCell;
@@ -110,8 +111,9 @@ impl Store {
 /// One row, best effort: history must not get in the way of the prompt. Prompts are private text.
 fn append(path: &Path, row: &serde_json::Value) {
     guard::blocking("appending to the prompt history");
+    // gate: allow(swallowed-error) history is best effort: a failed write must not get in the way of the prompt
     if let Ok(mut file) = mu_common::fs::open_private_append(path) {
-        let _ = writeln!(file, "{row}");
+        ux::best_effort(writeln!(file, "{row}"));
     }
 }
 

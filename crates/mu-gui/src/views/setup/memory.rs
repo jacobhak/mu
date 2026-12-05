@@ -3,10 +3,16 @@
 //! an external editor. The picker, History and the commit's diff are panels (the driver builds them); the editor is
 //! the tile's content (`views/memory.rs`, with the same drawing for the scene), and the external editor's wait is
 //! the program runner's (the dock).
-use super::{Buttons, Common, Diff, List, Panel, Row, body, buttons, panel, status};
+use super::{Buttons, Common, Diff, List, Panel, Row};
+#[cfg(feature = "shots")]
+use super::{body, buttons, panel, status};
+#[cfg(feature = "shots")]
 use crate::theme::{Theme, metrics, ty};
+#[cfg(feature = "shots")]
 use crate::views::{Icon, ViewCtx, card, meta, prose, separator, ui};
+#[cfg(feature = "shots")]
 use gpui::prelude::*;
+#[cfg(feature = "shots")]
 use gpui::{AnyElement, Div, px};
 
 /// `/memory`: the entry files, the notes, and History, with the review state as the line above.
@@ -25,7 +31,7 @@ pub fn picker(rows: Vec<Row>, review: &str, host: Option<String>) -> Panel {
 pub fn history(rows: Vec<Row>, host: Option<String>) -> Panel {
     Panel::List(List {
         common: Common {
-            title: format!("Memory history ({} commits)", rows.len()),
+            title: format!("Memory history ({})", crate::ux::copy::count(rows.len(), "commit", "commits")),
             host,
             status: None,
             notes: Vec::new(),
@@ -50,6 +56,7 @@ pub fn commit(title: &str, stat: &str, name: &str, diff: &str, host: Option<Stri
 }
 
 /// The memory file open in the app. It takes the keys in its tile, so the ring is the tile's.
+#[cfg(feature = "shots")]
 pub fn editor(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     let heading = div_row()
@@ -81,6 +88,7 @@ pub fn editor(c: &ViewCtx) -> AnyElement {
 }
 
 /// The external editor is open on the file: the panel waits until the program quits.
+#[cfg(feature = "shots")]
 pub fn external(c: &ViewCtx) -> AnyElement {
     let t = c.t;
     panel(
@@ -91,7 +99,7 @@ pub fn external(c: &ViewCtx) -> AnyElement {
             status: None,
             notes: vec!["mu reads the file back when TextEdit quits.".into()],
         },
-        body().child(status(t, Icon::Loader, t.accent, "Editing in TextEdit…")).child(buttons(
+        body().child(status(t, Icon::Loader, t.accent, &"Editing in TextEdit…".into())).child(buttons(
             t,
             &["Cancel"],
             None,
@@ -100,15 +108,18 @@ pub fn external(c: &ViewCtx) -> AnyElement {
     )
 }
 
+#[cfg(feature = "shots")]
 fn div_row() -> Div {
     gpui::div().flex().items_center().gap(px(metrics::GRID))
 }
 
+#[cfg(feature = "shots")]
 fn div_col() -> Div {
     gpui::div().flex().flex_col()
 }
 
 /// The text caret after the last line, in the accent.
+#[cfg(feature = "shots")]
 fn div_caret(t: &Theme) -> Div {
     gpui::div().flex_none().w(px(1.)).h(px(ty::BODY.line)).bg(t.accent)
 }

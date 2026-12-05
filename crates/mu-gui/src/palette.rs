@@ -4,6 +4,7 @@
 
 use crate::bridge::HostProxy;
 use crate::launch::AgentRow;
+use crate::ux::copy::term;
 use crate::views::AgentState;
 use mu_base::events::{PlanMeta, RewindPoint};
 use mu_base::text::truncate_text;
@@ -12,8 +13,8 @@ use mu_front::host::complete::Entry as Command;
 use mu_front::host::completion::{COMPLETIONS, Completions};
 use mu_front::host::decode;
 use mu_front::host::sessions::RECENT_SESSIONS;
-use mu_front::keymap::{self, Chord, Keymap, Seq};
-use mu_front::keys::{Key, KeyCode, Mods};
+use mu_front::keymap::{self, Keymap, Seq};
+use mu_front::keys::Mods;
 use mu_front::select::{Item as SelItem, Row as SelRow, Select, clean_paste};
 use mu_front::text::markdown;
 use mu_front::time::ago;
@@ -154,8 +155,8 @@ pub const VIEWS: [(&str, &str, &str); 6] = [
 
 /// The label of each `window` action, as the full palette shows it.
 const ACTION_LABELS: &[(&str, &str)] = &[
-    ("agent_palette", "Agent palette"),
-    ("full_palette", "Full palette"),
+    ("agent_palette", term::AGENT_PALETTE),
+    ("full_palette", term::PALETTE),
     ("next_request", "Next request waiting on you"),
     ("new_tab", "Tab: new"),
     ("close_tab", "Tab: close"),
@@ -180,7 +181,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("agent_7", "Agent list: go to 7"),
     ("agent_8", "Agent list: go to 8"),
     ("agent_9", "Agent list: go to 9"),
-    ("split", "Tile: split (spiral)"),
+    ("split", "Tile: split"),
     ("split_right", "Tile: split right"),
     ("split_down", "Tile: split down"),
     ("close_tile", "Tile: close"),
@@ -200,10 +201,10 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("narrower", "Tile: narrower"),
     ("wider", "Tile: wider"),
     ("zoom", "Tile: zoom"),
-    ("zoom_window", "Window: maximize"),
-    ("toggle_left_bar", "Bar: toggle left"),
-    ("toggle_right_bar", "Bar: toggle right"),
-    ("focus_left_bar", "Bar: focus left sidebar"),
+    ("zoom_window", "Window: zoom"),
+    ("toggle_left_bar", "Sidebar: toggle left"),
+    ("toggle_right_bar", "Sidebar: toggle right"),
+    ("focus_left_bar", "Sidebar: focus left"),
     ("cycle_agent_scope", "Sidebar: cycle filter"),
     ("cycle_agent_group", "Sidebar: cycle grouping"),
     ("open_view", "Tile: open a view"),
@@ -311,6 +312,7 @@ impl Palette {
     }
 
     /// Typed text goes to the query, and the list starts again at its first row.
+    #[cfg(any(test, feature = "shots"))]
     pub fn type_text(&mut self, s: &str) {
         self.query.push_str(&clean_paste(s));
         self.selected = 0;
@@ -449,45 +451,7 @@ fn agent_label(row: &AgentRow) -> String {
 pub fn key_label(seqs: &[Seq], mac: bool) -> String {
     let own = |s: &&Seq| s.chords().first().is_some_and(|c| c.key().mods.contains(Mods::SUPER) == mac);
     let Some(seq) = seqs.iter().find(own).or(seqs.first()) else { return String::new() };
-    if mac { seq.chords().iter().map(mac_chord).collect::<Vec<_>>().join(" ") } else { seq.label() }
-}
-
-/// A chord in the Emacs-style names `views::mac_keys` draws as macOS glyphs (`s-p` is Cmd+P).
-fn mac_chord(c: &Chord) -> String {
-    let Key { code, mods } = c.key();
-    let shift = mods.contains(Mods::SHIFT) || code == KeyCode::BackTab;
-    let mut out = String::new();
-    for (on, prefix) in [
-        (mods.contains(Mods::CTRL), "C-"),
-        (mods.contains(Mods::ALT), "M-"),
-        (shift, "S-"),
-        (mods.contains(Mods::SUPER), "s-"),
-    ] {
-        if on {
-            out.push_str(prefix);
-        }
-    }
-    let name = match code {
-        KeyCode::Char(' ') => "Space".to_string(),
-        KeyCode::Char(ch) => ch.to_string(),
-        KeyCode::Enter => "RET".into(),
-        KeyCode::Esc => "Esc".into(),
-        KeyCode::Tab | KeyCode::BackTab => "Tab".into(),
-        KeyCode::Backspace => "Backspace".into(),
-        KeyCode::Delete => "Delete".into(),
-        KeyCode::Insert => "Insert".into(),
-        KeyCode::Home => "Home".into(),
-        KeyCode::End => "End".into(),
-        KeyCode::PageUp => "PageUp".into(),
-        KeyCode::PageDown => "PageDown".into(),
-        KeyCode::Up => "Up".into(),
-        KeyCode::Down => "Down".into(),
-        KeyCode::Left => "Left".into(),
-        KeyCode::Right => "Right".into(),
-        KeyCode::F(n) => format!("F{n}"),
-    };
-    out.push_str(&name);
-    out
+    if mac { seq.chords().iter().map(crate::keys::mac_chord).collect::<Vec<_>>().join(" ") } else { seq.label() }
 }
 
 fn action_label(name: &str) -> &'static str {
@@ -655,7 +619,7 @@ pub fn copy(replies: &[String], commands: &[String]) -> Vec<Item> {
         kind: Kind::Copy,
         tag,
         label,
-        detail: format!("{} lines", body.lines().count()),
+        detail: crate::ux::copy::count(body.lines().count(), "line", "lines"),
         value: body.to_string(),
     };
     let mut out = Vec::new();
@@ -775,7 +739,7 @@ mod tests {
     #[test]
     fn rows_keep_the_listing_order_within_a_section_and_full_rows_carry_the_kind_prefix() {
         let p = full(vec![action("split_down", ""), action("split_right", ""), action("split", "")]);
-        assert_eq!(labels(&p), ["Tile: split down", "Tile: split right", "Tile: split (spiral)"]);
+        assert_eq!(labels(&p), ["Tile: split down", "Tile: split right", "Tile: split"]);
         let p =
             full(vec![Item::Layout { name: "review".into(), detail: "3 tiles".into() }, Item::View { name: "jobs" }]);
         assert_eq!(labels(&p), ["Layout: review", "View: jobs"]);
@@ -978,7 +942,7 @@ mod tests {
             got.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
             ["Reply: The tests pass.", "Code rust: enum Pushed {}", "Reply: Older reply", "Command: cargo test",]
         );
-        assert_eq!(got[1].detail, "1 lines");
+        assert_eq!(got[1].detail, "1 line");
         let mut p = p;
         p.on_action("palette", "next");
         p.on_action("palette", "next");

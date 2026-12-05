@@ -8,8 +8,10 @@ use super::{
     Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, roles, scroll_list, separator, small, ui,
 };
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::Sentence;
+use crate::ux::press;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Hsla, MouseButton, Pixels, Point, Window, div, px};
+use gpui::{AnyElement, App, Div, ElementId, Hsla, MouseButton, Pixels, Point, Window, div, px};
 use mu_base::chart::Chart;
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
@@ -232,15 +234,13 @@ pub fn render_unit(
         Some(p) => {
             let (down, over, menu) = (p.clone(), p.clone(), p.clone());
             let (a, b, m) = (ids.clone(), ids.clone(), ids);
-            el.on_mouse_down(MouseButton::Left, move |_, window, cx| down(Touch::Down(a.clone()), window, cx))
+            let el = press::surface_down(el, move |_, window, cx| down(Touch::Down(a.clone()), window, cx))
                 .on_mouse_move(move |ev, window, cx| {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         over(Touch::Over(b.clone()), window, cx);
                     }
-                })
-                .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
-                    menu(Touch::Menu(m.clone(), ev.position), window, cx)
-                })
+                });
+            press::secondary_down(el, move |ev, window, cx| menu(Touch::Menu(m.clone(), ev.position), window, cx))
         }
         None => el,
     };
@@ -310,7 +310,7 @@ impl<'a> Unit<'a> {
                 let rows: Vec<&Entry> = rows.iter().filter_map(|(id, _)| v.entry(*id)).collect();
                 let running = running
                     .iter()
-                    .filter_map(|n| v.jobs.iter().find(|j| &j.name == n && j.state == SubagentState::Running))
+                    .filter_map(|n| v.jobs.iter().find(|j| &j.name == n && j.state.is_active()))
                     .map(|j| JobBlock::row(j, now, None))
                     .collect();
                 Some(Unit::Subagents(Group { rows, running }))
@@ -322,7 +322,7 @@ impl<'a> Unit<'a> {
             What::Job(name) => v
                 .jobs
                 .iter()
-                .find(|j| &j.name == name && j.kind == JobKind::Bash && j.state == SubagentState::Running)
+                .find(|j| &j.name == name && j.kind == JobKind::Bash && j.state.is_active())
                 .map(|j| Unit::Job(JobBlock::row(j, now, None))),
             What::Thinking(_) => v.stream.live_thinking().map(Unit::Thinking),
             What::Prose(_) => {
@@ -387,7 +387,7 @@ fn units<'a>(v: &'a AgentView, st: &TranscriptState) -> Vec<Unit<'a>> {
         }
     }
     let now = SystemTime::now();
-    for j in v.jobs.iter().filter(|j| j.state == SubagentState::Running) {
+    for j in v.jobs.iter().filter(|j| j.state.is_active()) {
         let row = JobBlock::row(j, now, None);
         let at = j.call.as_deref().and_then(|c| by_call.get(c).copied());
         match (&j.kind, at) {
@@ -437,7 +437,7 @@ impl Unit<'_> {
         match self {
             Unit::Entry(e) => entry(cx, e, here),
             Unit::Subagents(g) => group(cx, g, here),
-            Unit::Job(row) => sub_grid(cx, &[row]).into_any_element(),
+            Unit::Job(row) => sub_grid(cx, here, &[row]).into_any_element(),
             Unit::Thoughts { rows, shown } => thoughts(cx, rows, *shown, here),
             Unit::Thinking(l) => live_thinking(cx, l),
             Unit::Prose { md, linked, .. } => prose(cx, md, *linked),
@@ -449,6 +449,13 @@ impl Unit<'_> {
 struct Here {
     group: String,
     on: bool,
+}
+
+impl Here {
+    /// An element id inside this unit: units are list items, so ids cannot rely on an ancestor's.
+    fn id(&self, name: impl Into<gpui::SharedString>) -> ElementId {
+        press::child_id(self.group.clone(), name)
+    }
 }
 
 struct Cx<'a> {
@@ -509,6 +516,7 @@ fn tool_folds(b: &ToolBlock, lim: &Limits) -> bool {
 fn one_line(e: &Entry) -> bool {
     match &e.block {
         Block::Thinking { md, secs } => !(!md.src.trim().is_empty() && (secs.is_none() || e.fold.expanded())),
+        // gate: allow(shared-text) measures the text to size the row and draws nothing
         Block::Notice { text, .. } => !text.contains('\n'),
         Block::Retry { .. } | Block::Compaction(_) => true,
         Block::Answered { answer, .. } => !answer.contains('\n'),
@@ -555,14 +563,14 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here) -> AnyElement {
         Block::UserPrompt { text, images, .. } => user(cx, e.id, text, images).into_any_element(),
         Block::Prose { md, linked } => prose(cx, md, *linked),
         Block::Thinking { md, secs } => thinking(cx, e, md, *secs, here),
-        Block::Notice { text, tone } => notice(cx, text, *tone),
+        Block::Notice { text, tone } => notice(cx, Sentence::new(text), *tone),
         Block::Woken { jobs, notify } => woken(cx, *jobs, *notify),
         Block::Retry { attempt, max, reason, delay, until } => retry(cx, *attempt, *max, reason, *delay, *until),
         Block::Compaction(c) => compaction(cx, *c),
         // The agent's list is drawn over the tile (`todo_overlay`), not in the column.
         Block::Todo { .. } => div().into_any_element(),
-        Block::ParkedPlan { id, path } => parked(cx, id, path),
-        Block::Error { text } => error(cx, text),
+        Block::ParkedPlan { path, .. } => parked(cx, path),
+        Block::Error { text } => error(cx, Sentence::new(text)),
         Block::Answered { summary: what, host, answer, .. } => answered(cx, what, host, answer),
         Block::Tool(tl) => results(cx, e, here, foldable, std::slice::from_ref(tl), &[]),
         Block::Call(c) => call(cx, here, c),
@@ -571,16 +579,16 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here) -> AnyElement {
             bash_job(cx, e, here, command, output, *tone, facts)
         }
         Block::Job(JobBlock::Row { .. }) => group(cx, &Group { rows: vec![e], running: Vec::new() }, here),
-        Block::Job(d @ JobBlock::Details { .. }) => details(cx, d),
+        Block::Job(d @ JobBlock::Details { .. }) => details(cx, here, d),
         // The live pty is drawn at its call (`call`); the entry marks where the terminal is in the transcript.
         Block::Terminal { .. } => div().into_any_element(),
     }
 }
 
 /// The text of a retry: the wait left, counted down from `until` while the wait runs.
-fn retry_text(attempt: u32, max: u32, delay: Duration, reason: &str, until: Option<Instant>, now: Instant) -> String {
+fn retry_text(attempt: u32, max: u32, delay: Duration, reason: &str, until: Option<Instant>, now: Instant) -> Sentence {
     let left = until.map_or(delay, |u| u.saturating_duration_since(now));
-    mu_base::events::retry_notice(attempt, max, left, reason)
+    Sentence::new(&mu_base::events::retry_notice(attempt, max, left, reason))
 }
 
 /// A quiet left-railed box for thinking prose so reasoning stays visually distinct from the reply.
@@ -655,11 +663,11 @@ fn thoughts(cx: &Cx<'_>, rows: &[&Entry], shown: bool, here: &Here) -> AnyElemen
         .into_any_element()
 }
 
-fn notice(cx: &Cx<'_>, text: &str, tone: NoticeTone) -> AnyElement {
+fn notice(cx: &Cx<'_>, text: Sentence, tone: NoticeTone) -> AnyElement {
     let t = cx.t;
     let row = match tone {
-        NoticeTone::Info => icon_row(t, Icon::Info, t.tertiary, t.secondary, stacked(text)),
-        NoticeTone::Error => icon_row(t, Icon::CircleAlert, t.err, t.err, stacked(text)),
+        NoticeTone::Info => icon_row(t, Icon::Info, t.tertiary, t.secondary, sentences(text)),
+        NoticeTone::Error => icon_row(t, Icon::CircleAlert, t.err, t.err, sentences(text)),
     };
     row.into_any_element()
 }
@@ -678,33 +686,37 @@ fn woken(cx: &Cx<'_>, jobs: bool, notify: bool) -> AnyElement {
 fn retry(cx: &Cx<'_>, attempt: u32, max: u32, reason: &str, delay: Duration, until: Option<Instant>) -> AnyElement {
     let t = cx.t;
     let text = retry_text(attempt, max, delay, reason, until, Instant::now());
-    icon_row(t, Icon::Retry, t.tertiary, t.secondary, stacked(&text)).into_any_element()
+    icon_row(t, Icon::Retry, t.tertiary, t.secondary, sentences(text)).into_any_element()
 }
 
 fn compaction(cx: &Cx<'_>, c: Compaction) -> AnyElement {
     let t = cx.t;
     let row = match c {
         Compaction::Running => icon_row(t, Icon::Loader, t.accent, t.secondary, "Compacting context…"),
-        Compaction::Done { before, after } => {
-            icon_row(t, Icon::Fold, t.tertiary, t.secondary, format!("compacted {before}→{after} tokens"))
-        }
+        Compaction::Done { before, after } => icon_row(
+            t,
+            Icon::Fold,
+            t.tertiary,
+            t.secondary,
+            sentences(format!("compacted {before}→{}", crate::ux::copy::count(after as usize, "token", "tokens"))),
+        ),
     };
     row.into_any_element()
 }
 
-fn parked(cx: &Cx<'_>, id: &str, path: &std::path::Path) -> AnyElement {
+fn parked(cx: &Cx<'_>, path: &std::path::Path) -> AnyElement {
     let t = cx.t;
-    let text = format!("plan parked: {id} · {}", tilde(&path.display().to_string(), cx.v.home()));
-    icon_row(t, Icon::Plan, t.tertiary, t.secondary, stacked(&text)).into_any_element()
+    let text = format!("Plan parked · {}", tilde(&path.display().to_string(), cx.v.home()));
+    icon_row(t, Icon::Plan, t.tertiary, t.secondary, sentences(&text)).into_any_element()
 }
 
-fn error(cx: &Cx<'_>, text: &str) -> AnyElement {
+fn error(cx: &Cx<'_>, text: Sentence) -> AnyElement {
     let t = cx.t;
     card(t)
         .w_full()
         .min_w_0()
         .p(px(metrics::PAD))
-        .child(icon_row(t, Icon::CircleAlert, t.err, t.err, stacked(text)))
+        .child(icon_row(t, Icon::CircleAlert, t.err, t.err, sentences(text)))
         .into_any_element()
 }
 
@@ -712,7 +724,7 @@ fn answered(cx: &Cx<'_>, what: &str, host: &str, answer: &str) -> AnyElement {
     let t = cx.t;
     let base = format!("answered on {host}: {answer}");
     let text = if what.is_empty() { base } else { format!("{what} · {base}") };
-    icon_row(t, Icon::Check, t.ok, t.secondary, stacked(&text)).into_any_element()
+    icon_row(t, Icon::Check, t.ok, t.secondary, sentences(&text)).into_any_element()
 }
 
 fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
@@ -726,7 +738,11 @@ fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
                 .items_center()
                 .gap(px(metrics::GRID))
                 .child(div().flex_none().font_weight(ty::BODY.emphasized).child(format!("/skill:{}", call.name)))
-                .child(small(t).min_w_0().truncate().child(format!("· {}", tilde(call.path, cx.v.home()))));
+                .child(press::truncated(
+                    press::item_id("skill-path", id.0 as usize),
+                    small(t).child(format!("· {}", tilde(call.path, cx.v.home()))),
+                    format!("· {}", tilde(call.path, cx.v.home())),
+                ));
             let mut body = div().flex().flex_col().gap(px(metrics::GRID)).child(head);
             if !call.args.is_empty() {
                 body = body.child(md_div(t, call.args, false, false));
@@ -816,14 +832,19 @@ fn thumb(cx: &Cx<'_>, id: BlockId, index: usize, img: &ImageRef) -> Div {
             frame.child(icon(Icon::Image, ty::TITLE2, t.tertiary))
         }
     };
-    let row = div().id(("thumb", id.0 * 64 + index as u64)).flex().child(picture);
+    let thumb_id = press::item_id2("thumb", id.0 as usize, index);
+    let row = div().flex().child(picture);
     match cx.st.pointer.clone() {
-        Some(p) => div().flex().child(
-            row.cursor_pointer()
-                .debug_selector(|| "thumbnail".to_string())
-                .on_click(move |_, window, app| p(Touch::Image(id, index), window, app)),
-        ),
-        None => div().flex().child(row),
+        Some(p) => div().flex().child(press::tip(
+            press::pressable_fill(
+                thumb_id,
+                row.debug_selector(|| "thumbnail".to_string()),
+                None,
+                move |_, window, app| p(Touch::Image(id, index), window, app),
+            ),
+            "Open image",
+        )),
+        None => div().flex().child(row.id(thumb_id)),
     }
 }
 
@@ -842,7 +863,6 @@ pub fn pill_click(t: &Theme, on_click: PillClick) -> Div {
 
 fn pill_with(t: &Theme, on_click: Option<PillClick>) -> Div {
     let badge = ui(t)
-        .id("new-output-pill")
         .flex()
         .items_center()
         .gap(px(metrics::GRID))
@@ -851,9 +871,12 @@ fn pill_with(t: &Theme, on_click: Option<PillClick>) -> Div {
         .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
         .bg(t.raised)
         .shadow(t.overlay_shadow())
-        .when_some(on_click, |d, cb| d.cursor_pointer().on_click(move |_, w, cx| cb(w, cx)))
         .child(icon(Icon::ArrowDown, ty::BODY, t.label))
         .child("new output");
+    let badge = match on_click {
+        Some(cb) => press::pressable_fill("new-output-pill", badge, None, move |_, w, cx| cb(w, cx)).into_any_element(),
+        None => badge.id("new-output-pill").into_any_element(),
+    };
     div().absolute().bottom(px(metrics::PAD)).left_0().right_0().flex().justify_center().child(badge)
 }
 
@@ -894,7 +917,8 @@ fn tool_block(
         ToolBlock::Header { name, args, meta: m, failed } => {
             let (i, fg) = if *failed { (Icon::CircleAlert, t.err) } else { (verb_icon(name), t.tertiary) };
             let slot = lead(t, here, foldable.then_some(e.fold), i, fg);
-            let head = head_row(t, slot, capitalize(name), Some(summary(name, args, m.as_ref())), facts);
+            let head =
+                head_row(t, here.id("target"), slot, capitalize(name), Some(summary(name, args, m.as_ref())), facts);
             fold_head(cx, e, foldable, head)
         }
         ToolBlock::Bash { command, output, tone, facts: fs, timeout } => {
@@ -907,13 +931,14 @@ fn tool_block(
         | ToolBlock::Image { .. }
         | ToolBlock::Count { .. } => return None,
         ToolBlock::Diff { path, lang, diff: text, .. } => {
-            let mut col = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(metrics::GRID))
-                .child(diff::view(t, path, lang, text, expanded));
+            let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(metrics::GRID)).child(diff::view(
+                t,
+                here.id("diff"),
+                path,
+                lang,
+                text,
+                expanded,
+            ));
             let rows = text.lines().count();
             if rows > cx.st.limits.diff_cut {
                 let more =
@@ -967,7 +992,8 @@ fn streaming(cx: &Cx<'_>, here: &Here, name: &str, args: &Value) -> AnyElement {
         return bash_card(cx, here, None, command_of(args), status, true, None);
     }
     let slot = lead(t, here, None, verb_icon(name), t.tertiary);
-    let head = head_row(t, slot, capitalize(name), Some(summary(name, args, None)), &["…".to_string()]);
+    let head =
+        head_row(t, here.id("target"), slot, capitalize(name), Some(summary(name, args, None)), &["…".to_string()]);
     let body = match name {
         "write" => args["content"].as_str(),
         "edit" => args["input"].as_str(),
@@ -980,13 +1006,14 @@ fn streaming(cx: &Cx<'_>, here: &Here, name: &str, args: &Value) -> AnyElement {
     if cut > 0 {
         rows = rows.child(small(t).text_color(t.tertiary).child(format!("… {cut} more lines")));
     }
-    for l in &lines[cut..] {
+    for (i, l) in lines[cut..].iter().enumerate() {
         let fg = if name == "edit" { edit_line_color(t, l) } else { t.secondary };
-        rows = rows.child(div().flex_none().truncate().text_color(fg).child(if l.is_empty() {
-            " ".to_string()
-        } else {
-            l.to_string()
-        }));
+        let shown = if l.is_empty() { " ".to_string() } else { l.to_string() };
+        rows = rows.child(press::truncated(
+            here.id(format!("line{i}")),
+            div().flex_none().text_color(fg).child(shown.clone()),
+            shown,
+        ));
     }
     card(t)
         .w_full()
@@ -1016,7 +1043,7 @@ fn running(cx: &Cx<'_>, here: &Here, name: &str, args: &Value, tail: &[String], 
         return bash_card(cx, here, None, command_of(args), status, true, (!tail.is_empty()).then_some(tail));
     }
     let slot = lead(t, here, None, Icon::Loader, t.accent);
-    head_row(t, slot, capitalize(name), Some(summary(name, args, None)), &[]).into_any_element()
+    head_row(t, here.id("target"), slot, capitalize(name), Some(summary(name, args, None)), &[]).into_any_element()
 }
 
 fn pty_card(
@@ -1037,13 +1064,12 @@ fn text_rows(cx: &Cx<'_>, e: &Entry, text: &str, heading: bool, indent: f32) -> 
     let lines: Vec<&str> = text.lines().collect();
     let shown = if e.fold.expanded() { lines.len() } else { lines.len().min(cx.st.limits.text_cut) };
     let mut col = div().pl(px(indent)).flex().flex_col();
-    for l in &lines[..shown] {
-        let row = if heading && l.starts_with("## ") {
-            ui(t).font_weight(ty::BODY.emphasized).child(l.to_string()).into_any_element()
-        } else {
-            meta(t).child(l.to_string()).into_any_element()
-        };
-        col = col.child(row);
+    if heading {
+        col = col.child(md_div(t, &lines[..shown].join("\n"), false, false));
+    } else {
+        for l in &lines[..shown] {
+            col = col.child(meta(t).child(l.to_string()));
+        }
     }
     if shown < lines.len() {
         col = col.child(small(t).text_color(t.tertiary).child(format!("… {} more lines", lines.len() - shown)));
@@ -1073,7 +1099,7 @@ fn chart_text(c: &Chart) -> String {
         Some(title) => title.clone(),
         None => {
             let points = c.values.len() + c.bars.len() + c.series.iter().map(|s| s.points.len()).sum::<usize>();
-            format!("{points} points")
+            crate::ux::copy::count(points, "point", "points")
         }
     }
 }
@@ -1113,28 +1139,30 @@ pub fn todo_overlay(t: &Theme, phases: &[Phase], open: bool, toggle: TodoFold) -
     }
     let count_bg = if done == total { t.ok_soft } else { t.fill };
     let count_fg = if done == total { t.ok } else { t.secondary };
-    let head = ui(t)
-        .id("todo-overlay-head")
-        .flex()
-        .items_center()
-        .gap(px(metrics::GRID))
-        .px(px(metrics::STACK))
-        .h(px(metrics::ROW_H))
-        .cursor_pointer()
-        .on_click(move |_, window, cx| toggle(window, cx))
-        .debug_selector(|| "todo-overlay-head".to_string())
-        .child(icon(Icon::ListTodo, ty::BODY, t.secondary))
-        .child(ui(t).flex_1().font_weight(ty::BODY.emphasized).child("Todo"))
-        .child(
-            small(t)
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded_full()
-                .bg(count_bg)
-                .text_color(count_fg)
-                .child(format!("{done}/{total}")),
-        )
-        .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, ty::SUBHEADLINE, t.tertiary));
+    let head = press::pressable_fill(
+        "todo-overlay-head",
+        ui(t)
+            .flex()
+            .items_center()
+            .gap(px(metrics::GRID))
+            .px(px(metrics::STACK))
+            .h(px(metrics::ROW_H))
+            .debug_selector(|| "todo-overlay-head".to_string()),
+        None,
+        move |_, window, cx| toggle(window, cx),
+    )
+    .child(icon(Icon::ListTodo, ty::BODY, t.secondary))
+    .child(ui(t).flex_1().font_weight(ty::BODY.emphasized).child("Todo"))
+    .child(
+        small(t)
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded_full()
+            .bg(count_bg)
+            .text_color(count_fg)
+            .child(format!("{done}/{total}")),
+    )
+    .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, ty::SUBHEADLINE, t.tertiary));
     let body = open.then(|| {
         scroll_list("todo-overlay", None)
             .max_h(px(metrics::ROW_H * TODO_ROWS))
@@ -1217,15 +1245,24 @@ fn bash_card(
     let trimmed = command.trim_end();
     let summary = trimmed.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     let slot = lead(t, here, fold_of.map(|e| e.fold), Icon::Terminal, t.tertiary);
+    let title = div()
+        .flex()
+        .flex_grow(1.0)
+        .items_center()
+        .min_w_0()
+        .gap(px(metrics::STACK))
+        .debug_selector(|| "bash-title".to_string())
+        .child(slot)
+        .child(press::truncated(here.id("summary"), mono(t).flex_1().child(summary.to_string()), summary.to_string()));
     let head = div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap(px(metrics::STACK))
+        .gap_x(px(metrics::STACK))
         .px(px(metrics::PAD))
         .py(px(8.0))
-        .child(slot)
-        .child(mono(t).flex_1().min_w_0().truncate().child(summary.to_string()))
-        .child(status);
+        .child(title)
+        .child(status.ml_auto());
     let head = match fold_of {
         Some(e) => click(head, ("fold", e.id.0), e.id, cx.toggle),
         None => head.into_any_element(),
@@ -1249,9 +1286,13 @@ fn bash_card(
         );
     }
     if let Some(lines) = body {
-        out = out
-            .child(separator(t))
-            .child(div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(output_lines(t, lines)));
+        out = out.child(separator(t)).child(
+            div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(output_lines(
+                t,
+                here.id("output"),
+                lines,
+            )),
+        );
     }
     out.into_any_element()
 }
@@ -1301,12 +1342,34 @@ fn with_timeout(facts: &[Fact], timeout: Option<f64>) -> Vec<Fact> {
     out
 }
 
-fn output_lines(t: &Theme, lines: &[String]) -> Div {
-    mono(t).flex().flex_col().text_color(t.secondary).children(
-        lines
-            .iter()
-            .map(|l| div().flex_none().truncate().child(if l.is_empty() { " ".to_string() } else { l.clone() })),
-    )
+fn output_lines(t: &Theme, id: ElementId, lines: &[String]) -> Div {
+    mono(t).flex().flex_col().text_color(t.secondary).children(lines.iter().enumerate().map(|(i, l)| {
+        let shown = if l.is_empty() { " ".to_string() } else { l.clone() };
+        press::truncated(press::child_id(id.clone(), i.to_string()), div().flex_none().child(shown.clone()), shown)
+    }))
+}
+
+/// The head's counts: finished first, then only the states some row is in.
+fn tally(jobs: &[&JobBlock]) -> Vec<String> {
+    let (mut done, mut failed, mut running, mut queued, mut reading) = (0, 0, 0, 0, 0);
+    for j in jobs {
+        if let JobBlock::Row { state, cost, .. } = j {
+            match (state, cost) {
+                (_, CostState::Pending) => reading += 1,
+                (SubagentState::Queued, _) => queued += 1,
+                (SubagentState::Running, _) => running += 1,
+                (SubagentState::Done, _) => done += 1,
+                (SubagentState::Failed, _) => failed += 1,
+            }
+        }
+    }
+    let mut parts = vec![format!("{done} done")];
+    for (n, word) in [(failed, "failed"), (running, "running"), (queued, "queued"), (reading, "reading cost")] {
+        if n > 0 {
+            parts.push(format!("{n} {word}"));
+        }
+    }
+    parts
 }
 
 /// A subagent's group: a head that counts the rows, the rows under it when the group is expanded. The head folds
@@ -1322,23 +1385,7 @@ fn group(cx: &Cx<'_>, g: &Group<'_>, here: &Here) -> AnyElement {
         })
         .chain(g.running.iter())
         .collect();
-    let (mut done, mut failed, mut running, mut reading) = (0, 0, 0, 0);
-    for j in &jobs {
-        if let JobBlock::Row { state, cost, .. } = j {
-            match (state, cost) {
-                (_, CostState::Pending) => reading += 1,
-                (SubagentState::Queued | SubagentState::Running, _) => running += 1,
-                (SubagentState::Done, _) => done += 1,
-                (SubagentState::Failed, _) => failed += 1,
-            }
-        }
-    }
-    let mut parts = vec![format!("{done} done")];
-    for (n, word) in [(failed, "failed"), (running, "running"), (reading, "reading cost")] {
-        if n > 0 {
-            parts.push(format!("{n} {word}"));
-        }
-    }
+    let parts = tally(&jobs);
     let first = g.rows.first().copied();
     let fold = first.map(|e| e.fold);
     let slot = lead(t, here, fold, Icon::Bot, t.tertiary);
@@ -1356,18 +1403,18 @@ fn group(cx: &Cx<'_>, g: &Group<'_>, here: &Here) -> AnyElement {
         None => head.into_any_element(),
     };
     let col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID)).child(head);
-    col.when(fold != Some(Fold::Folded), |c| c.child(sub_grid(cx, &jobs))).into_any_element()
+    col.when(fold != Some(Fold::Folded), |c| c.child(sub_grid(cx, here, &jobs))).into_any_element()
 }
 
 /// Subagent and job rows as one grid: state, name, model, run time, cost and the first line of the result (or the last
 /// activity). A bash job has no model and no cost.
-fn sub_grid(cx: &Cx<'_>, jobs: &[&JobBlock]) -> Div {
+fn sub_grid(cx: &Cx<'_>, here: &Here, jobs: &[&JobBlock]) -> Div {
     let model = jobs.iter().any(|j| matches!(j, JobBlock::Row { model: Some(m), .. } if !m.is_empty()));
     let cost = jobs.iter().any(|j| matches!(j, JobBlock::Row { cost: CostState::Known(_) | CostState::Pending, .. }));
     // Each column is as wide as its widest cell, so the rows line up without padding a short one out; a column no
     // row fills is left out.
     let cols = 4 + u16::from(model) + u16::from(cost);
-    let cells = jobs.iter().flat_map(|j| sub_cells(cx, j, model, cost));
+    let cells = jobs.iter().enumerate().flat_map(|(row, j)| sub_cells(cx, here, row, j, model, cost));
     div()
         .grid()
         .grid_cols_max_content(cols)
@@ -1381,7 +1428,7 @@ fn sub_grid(cx: &Cx<'_>, jobs: &[&JobBlock]) -> Div {
 
 /// One row's cells of `sub_grid`: state, name, then model and cost when the grid has those columns, run time, and
 /// the first line of its result (or its last activity).
-fn sub_cells(cx: &Cx<'_>, j: &JobBlock, model_col: bool, cost_col: bool) -> Vec<AnyElement> {
+fn sub_cells(cx: &Cx<'_>, here: &Here, row: usize, j: &JobBlock, model_col: bool, cost_col: bool) -> Vec<AnyElement> {
     let t = cx.t;
     let JobBlock::Row { name, state, secs, model, cost, last, result_line, .. } = j else { return Vec::new() };
     let (i, fg) = match (state, cost) {
@@ -1396,21 +1443,24 @@ fn sub_cells(cx: &Cx<'_>, j: &JobBlock, model_col: bool, cost_col: bool) -> Vec<
         CostState::Pending => "…".to_string(),
         CostState::Unknown => String::new(),
     };
-    let cell = |d: Div, s: String| d.min_w_0().truncate().child(s).into_any_element();
-    let mut cells = vec![icon(i, ty::BODY, fg).into_any_element(), cell(ui(t), name.clone())];
+    let cell = |col: &str, d: Div, s: String| {
+        press::truncated(here.id(format!("sub{row}-{col}")), d.child(s.clone()), s).into_any_element()
+    };
+    let mut cells = vec![icon(i, ty::BODY, fg).into_any_element(), cell("name", ui(t), name.clone())];
     if model_col {
-        cells.push(cell(meta(t), model.clone().unwrap_or_default()));
+        // gate: allow(swallowed-error) a row without a model shows an empty cell
+        cells.push(cell("model", meta(t), model.clone().unwrap_or_default()));
     }
-    cells.push(cell(meta(t), run_time(*secs)));
+    cells.push(cell("time", meta(t), run_time(*secs)));
     if cost_col {
-        cells.push(cell(meta(t), cost_text));
+        cells.push(cell("cost", meta(t), cost_text));
     }
-    cells.push(cell(meta(t), result_line.clone().unwrap_or_else(|| last.clone())));
+    cells.push(cell("last", meta(t), result_line.clone().unwrap_or_else(|| last.clone())));
     cells
 }
 
 /// A job's detail rows under it: its task, agent, run time and directory, the last activity and the output's tail.
-fn details(cx: &Cx<'_>, j: &JobBlock) -> AnyElement {
+fn details(cx: &Cx<'_>, here: &Here, j: &JobBlock) -> AnyElement {
     let t = cx.t;
     let JobBlock::Details { task, agent, secs, cwd, last, output_tail } = j else {
         return div().into_any_element();
@@ -1424,13 +1474,13 @@ fn details(cx: &Cx<'_>, j: &JobBlock) -> AnyElement {
         col = col.child(meta(t).child(format!("last: {l}")));
     }
     if let Some(lines) = output_tail {
-        col = col.child(output_lines(t, lines));
+        col = col.child(output_lines(t, here.id("tail"), lines));
     }
     col.into_any_element()
 }
 
 /// A tool's one-line head: the leading slot, the verb, the target in code, and the facts in tertiary.
-fn head_row(t: &Theme, slot: Div, verb: String, target: Option<String>, facts: &[String]) -> Div {
+fn head_row(t: &Theme, id: ElementId, slot: Div, verb: String, target: Option<String>, facts: &[String]) -> Div {
     let mut row = ui(t)
         .flex()
         .items_center()
@@ -1440,7 +1490,7 @@ fn head_row(t: &Theme, slot: Div, verb: String, target: Option<String>, facts: &
         .child(slot)
         .child(div().flex_none().child(verb));
     if let Some(target) = target {
-        row = row.child(mono(t).min_w_0().truncate().text_color(t.secondary).child(target));
+        row = row.child(press::truncated(id, mono(t).text_color(t.secondary).child(target.clone()), target));
     }
     if !facts.is_empty() {
         row = row.child(div().flex_none().text_color(t.tertiary).child(facts.join(" · ")));
@@ -1453,7 +1503,9 @@ fn facts_of(blocks: &[ToolBlock]) -> Vec<String> {
     blocks
         .iter()
         .filter_map(|b| match b {
-            ToolBlock::Read { lines } | ToolBlock::Plan { lines } => Some(format!("{lines} lines")),
+            ToolBlock::Read { lines } | ToolBlock::Plan { lines } => {
+                Some(crate::ux::copy::count(*lines, "line", "lines"))
+            }
             ToolBlock::Count { what, n } => Some(format!("{n} {}", what.label())),
             ToolBlock::Todo { phases } => {
                 let (done, total) = todo_counts(phases);
@@ -1533,7 +1585,8 @@ fn fold_head(cx: &Cx<'_>, e: &Entry, foldable: bool, head: Div) -> AnyElement {
 /// `el` clickable: a click calls `toggle` with the block's id.
 fn click(el: Div, key: (&'static str, u64), id: BlockId, toggle: &Toggle) -> AnyElement {
     let toggle = toggle.clone();
-    el.id(key).cursor_pointer().on_click(move |_, w, cx| toggle(id, w, cx)).into_any_element()
+    press::pressable_fill(press::item_id(key.0, key.1 as usize), el, None, move |_, w, cx| toggle(id, w, cx))
+        .into_any_element()
 }
 
 /// A row: its leading slot, then its text, both in the row's tone.
@@ -1559,6 +1612,11 @@ fn icon_row(t: &Theme, i: Icon, icon_fg: Hsla, fg: Hsla, text: impl IntoElement)
 /// Text with one row per line of `text`.
 fn stacked(text: &str) -> Div {
     div().flex().flex_col().min_w_0().children(text.lines().map(|l| div().min_w_0().child(l.to_string())))
+}
+
+/// `stacked` for a notice, a status or an error: the text as a sentence, whoever wrote it.
+fn sentences(text: impl Into<Sentence>) -> Div {
+    stacked(text.into().as_str())
 }
 
 #[cfg(test)]
@@ -1694,6 +1752,38 @@ mod tests {
     }
 
     #[test]
+    fn queued_subagents_show_queued_and_turn_running_when_they_start() {
+        let call = Some("t1");
+        let batch = |first: SubagentState, rest: SubagentState| {
+            let mut jobs = vec![job("Foundation", first, call)];
+            jobs.extend(["a", "b", "c", "d"].map(|n| job(n, rest.clone(), call)));
+            AgentEvent::Jobs(jobs)
+        };
+        let st = TranscriptState::default();
+        let counts = |v: &AgentView| -> Vec<String> {
+            let u = units(v, &st);
+            let Some(Unit::Subagents(g)) = u.first() else { panic!("no subagent group") };
+            let rows: Vec<&JobBlock> = g
+                .rows
+                .iter()
+                .filter_map(|e| match &e.block {
+                    Block::Job(j) => Some(j),
+                    _ => None,
+                })
+                .chain(g.running.iter())
+                .collect();
+            tally(&rows)
+        };
+        let mut v = view(vec![batch(SubagentState::Running, SubagentState::Queued)]);
+        assert_eq!(counts(&v), ["0 done", "1 running", "4 queued"]);
+        let keyed = keys(&v, &st)[0].what.clone();
+
+        v.on_event(batch(SubagentState::Done, SubagentState::Running));
+        assert_eq!(counts(&v), ["1 done", "4 running"], "the finished one is a row, the started four run");
+        assert_ne!(keys(&v, &st)[0].what, keyed, "the group is drawn again");
+    }
+
+    #[test]
     fn toggling_a_row_folds_its_whole_call() {
         let mut v = view(vec![AgentEvent::Jobs(vec![
             job("a", SubagentState::Done, Some("t1")),
@@ -1712,7 +1802,9 @@ mod tests {
     fn a_retry_counts_down_from_the_end_of_its_wait() {
         let now = Instant::now();
         let text = retry_text(2, 5, Duration::from_secs(12), "overloaded", Some(now + Duration::from_secs(8)), now);
+        let text = text.as_str();
         assert!(text.contains("8s") && text.contains("overloaded") && text.contains("2/5"), "{text}");
-        assert!(retry_text(2, 5, Duration::from_secs(12), "overloaded", None, now).contains("12s"));
+        assert!(text.starts_with(char::is_uppercase), "{text}");
+        assert!(retry_text(2, 5, Duration::from_secs(12), "overloaded", None, now).as_str().contains("12s"));
     }
 }

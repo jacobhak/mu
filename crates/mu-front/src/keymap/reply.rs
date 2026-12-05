@@ -43,4 +43,6 @@ binds! {
     REPLY_COPY_BLOCK = "reply", "copy_block", ["Y"];
     /// Open the block under the cursor in a tile of its own.
     REPLY_OPEN_IN_TILE = "reply", "open_in_tile", ["o"];
+    /// The desktop app's transcript cursor: open the block's first image in Quick Look.
+    REPLY_QUICK_LOOK = "reply", "quick_look", ["i"];
 }

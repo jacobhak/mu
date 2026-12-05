@@ -3,6 +3,8 @@
 //! preview is true; the memory editor is a tile's content.
 use super::{Build, Scene};
 use crate::theme::Theme;
+use crate::ux::copy::role;
+use crate::ux::secret::Entry;
 use crate::views::ViewCtx;
 use crate::views::floating;
 use crate::views::setup::login;
@@ -11,6 +13,9 @@ use crate::views::setup::{
 };
 use gpui::prelude::*;
 use gpui::{AnyElement, App, div};
+use mu_front::host::mcp::FoundRow;
+use mu_front::mcp::wizard::{Answer, Step, Wizard};
+use std::path::Path;
 
 const AREA: &str = "Setup";
 
@@ -65,37 +70,21 @@ pub fn scenes() -> Vec<Scene> {
         s("setup: MCP source", false, |t, _, _| panel(t, mcp_source())),
         s("setup: MCP presets", false, |t, _, _| panel(t, mcp_presets())),
         s("setup: MCP parameter", false, |t, _, _| {
-            panel(t, mcp_text("Popular servers: filesystem", "Directory the server can read", "~/code/private"))
+            panel(t, mcp_field("Popular servers: filesystem", &[POPULAR, Answer::Pick(0)], "~/code/private"))
         }),
         s("setup: MCP command line", false, |t, _, _| {
-            panel(t, mcp_text("Add an MCP server", "Command line", "npx -y @modelcontextprotocol/server-filesystem ."))
+            panel(t, mcp_field(ADD, &[COMMAND], "npx -y @modelcontextprotocol/server-filesystem ."))
         }),
-        s("setup: MCP URL", false, |t, _, _| {
-            panel(t, mcp_text("Add an MCP server", "Server url", "https://mcp.linear.app/mcp"))
-        }),
+        s("setup: MCP URL", false, |t, _, _| panel(t, mcp_field(ADD, &[URL], "https://mcp.linear.app/mcp"))),
         s("setup: MCP headers", false, |t, _, _| {
-            panel(
-                t,
-                mcp_text(
-                    "Add an MCP server",
-                    "Headers as quoted words (optional)",
-                    "\"Authorization: Bearer ${LINEAR_TOKEN}\"",
-                ),
-            )
+            panel(t, mcp_field(ADD, &[URL, text(LINEAR)], "\"Authorization: Bearer ${LINEAR_TOKEN}\""))
         }),
         s("setup: MCP environment", false, |t, _, _| {
-            panel(
-                t,
-                mcp_text(
-                    "Add an MCP server",
-                    "Environment as K=V K2=V2 (optional; ${VAR} references work)",
-                    "GITHUB_TOKEN=ghp_9xQ4Lr ${GITHUB_HOST}",
-                ),
-            )
+            panel(t, mcp_field(ADD, &[COMMAND, text(GITHUB)], "GITHUB_TOKEN=ghp_9xQ4Lr ${GITHUB_HOST}"))
         }),
-        s("setup: MCP save to", false, |t, _, _| panel(t, mcp_save_to())),
+        s("setup: MCP save to", false, |t, _, _| panel(t, mcp_pick(&[COMMAND, text(GITHUB), text("")]))),
         s("setup: MCP name", false, |t, _, _| {
-            panel(t, mcp_text("Add an MCP server", "Server name (letters, digits, _ and -)", "github"))
+            panel(t, mcp_field(ADD, &[COMMAND, text(GITHUB), text(""), Answer::Pick(0)], "github"))
         }),
         s("setup: MCP summary", false, |t, _, _| panel(t, mcp_summary())),
         s("setup: MCP import", false, |t, _, _| panel(t, mcp_import())),
@@ -247,7 +236,7 @@ fn custom_costs() -> Panel {
 }
 
 fn custom_field() -> Panel {
-    custom::text("Edit custom endpoint: Lab", "Base URL", "https://lab.example.com/v1", false, None)
+    custom::text("Edit custom endpoint: Lab", "Base URL", &Entry::plain("https://lab.example.com/v1"), None)
 }
 
 fn models_roles() -> Panel {
@@ -255,10 +244,10 @@ fn models_roles() -> Panel {
         "main",
         "~/.mu/models.toml",
         vec![
-            row("@default", "opus-5 · high", false),
-            row("@task", "sonnet-5 · medium", false),
-            row("@scout", "haiku-5 · off", false),
-            row("@review", "opus-5 · high · fallback @default", false),
+            row(&role("default"), "opus-5 · high", false),
+            row(&role("task"), "sonnet-5 · medium", false),
+            row(&role("scout"), "haiku-5 · off", false),
+            row(&role("review"), &format!("opus-5 · high · fallback {}", role("default")), false),
             row("New role…", "", false),
         ],
         None,
@@ -267,7 +256,7 @@ fn models_roles() -> Panel {
 
 fn models_model() -> Panel {
     models::model(
-        "@task",
+        &role("task"),
         vec![
             row("sonnet-5", "200k context · reasoning", true),
             row("opus-5", "1M context · reasoning", false),
@@ -282,9 +271,9 @@ fn models_model() -> Panel {
 fn models_sets() -> Panel {
     models::sets(
         vec![
-            row("main", "@default: opus-5 · active", true),
-            row("review", "@default: sonnet-5", false),
-            row("cheap", "@default: haiku-5", false),
+            row("main", &format!("{}: opus-5 · active", role("default")), true),
+            row("review", &format!("{}: sonnet-5", role("default")), false),
+            row("cheap", &format!("{}: haiku-5", role("default")), false),
             row("New set…", "", false),
         ],
         None,
@@ -298,13 +287,13 @@ fn models_edit() -> Panel {
     };
     let popup = |label: &str, text: &str| FormRow { label: label.into(), control: Control::Popup(text.into()) };
     models::edit(
-        "@review",
+        &role("review"),
         vec![
             Group { title: None, rows: vec![popup("Model", "opus-5"), popup("Thinking", "high")] },
             Group {
                 title: Some("Custom role"),
                 rows: vec![
-                    value("Fallbacks", "@default then @scout", true),
+                    value("Fallbacks", &format!("{} then {}", role("default"), role("scout")), true),
                     value("Description", "Reviews a diff before a merge", true),
                     FormRow { label: "Delegate".into(), control: Control::Switch(true) },
                 ],
@@ -312,7 +301,7 @@ fn models_edit() -> Panel {
             Group {
                 title: None,
                 rows: vec![
-                    value("Clear assignment", "Save restores @default", false),
+                    value("Clear assignment", &format!("Save restores {}", role("default")), false),
                     value("Delete role…", "from set main", false),
                 ],
             },
@@ -349,41 +338,57 @@ fn mcp_servers() -> Panel {
 }
 
 fn mcp_source() -> Panel {
-    mcp::pick(
-        "Add an MCP server",
-        vec![
-            row("Discovered on this machine (2)", "Claude Code, Cursor", false),
-            row("Popular servers", "filesystem, github, fetch", false),
-            row("Custom command", "a command line and its environment", false),
-            row("Custom URL", "a url and its headers", false),
-        ],
-        Some("devbox".into()),
-    )
+    mcp_pick(&[])
 }
 
 fn mcp_presets() -> Panel {
-    mcp::pick(
-        "Popular servers",
-        vec![
-            row("filesystem", "files in a directory you choose", false),
-            row("github", "issues, pull requests, repositories", false),
-            row("fetch", "pages from the web", false),
-            row("postgres", "read-only queries", false),
-        ],
-        Some("devbox".into()),
-    )
+    mcp_pick(&[POPULAR])
 }
 
-fn mcp_text(title: &str, prompt: &str, typed: &str) -> Panel {
-    mcp::text(title, prompt, typed, "", Some("devbox".into()))
+const ADD: &str = "Add an MCP server";
+
+/// Answers that walk the wizard to a step: the source (`Pick`), then the text of each step, as `text` makes it.
+const POPULAR: Answer = Answer::Pick(1);
+const COMMAND: Answer = Answer::Pick(2);
+const URL: Answer = Answer::Pick(3);
+const LINEAR: &str = "https://mcp.linear.app/mcp";
+const GITHUB: &str = "npx -y @modelcontextprotocol/server-github";
+
+fn text(typed: &str) -> Answer {
+    Answer::Text(typed.into())
 }
 
-fn mcp_save_to() -> Panel {
-    mcp::pick(
-        "Save to",
-        vec![row("User", "all your projects", false), row("Project", "this directory only (.omp/mcp.json)", false)],
-        Some("devbox".into()),
-    )
+/// The wizard of the app, after `answers`: the prompts and rows the scenes draw are the ones the app draws.
+fn mcp_step(answers: &[Answer]) -> Step {
+    let found = |tool: &str, name: &str, target: &str| FoundRow {
+        tool: tool.into(),
+        name: name.into(),
+        kind: "stdio".into(),
+        target: target.into(),
+        secrets: 0,
+    };
+    let mut wizard = Wizard::new(
+        vec![found("Claude Code", "github", "npx"), found("Cursor", "filesystem", "npx")],
+        Path::new("~/code/private"),
+        |_| false,
+    );
+    for a in answers {
+        wizard.answer(a.clone()).unwrap_or_else(|why| panic!("the sample answer {a:?} was refused: {why}"));
+    }
+    wizard.step()
+}
+
+/// A step that picks, as `setup.rs` shows it.
+fn mcp_pick(answers: &[Answer]) -> Panel {
+    let Step::Pick { title, items } = mcp_step(answers) else { panic!("the sample steps end at a pick") };
+    mcp::pick(&title, items.iter().map(|i| row(&i.label, &i.detail, false)).collect(), Some("devbox".into()))
+}
+
+/// A step that asks for a line, with `typed` in it.
+fn mcp_field(title: &str, answers: &[Answer], typed: &str) -> Panel {
+    let Step::Text { prompt, secret, .. } = mcp_step(answers) else { panic!("the sample steps end at a text") };
+    let typed = if secret { Entry::hidden(typed) } else { Entry::plain(typed) };
+    mcp::text(title, &prompt, &typed, "", Some("devbox".into()))
 }
 
 fn mcp_summary() -> Panel {
@@ -399,15 +404,7 @@ fn mcp_summary() -> Panel {
 }
 
 fn mcp_import() -> Panel {
-    mcp::pick(
-        "Import a server",
-        vec![
-            row("github", "Claude Code · user", false),
-            row("filesystem", "Cursor · project", false),
-            row("postgres", "VS Code · user", false),
-        ],
-        Some("devbox".into()),
-    )
+    mcp_pick(&[Answer::Pick(0)])
 }
 
 fn memory_picker() -> Panel {
@@ -472,8 +469,12 @@ fn memory_external(t: &Theme, cx: &mut App) -> AnyElement {
 fn offers_import() -> Panel {
     offers::import(
         vec![
-            vec!["Found in omp:".into(), "  @default = opus-5 · high".into(), "  @task = sonnet-5 · medium".into()],
-            vec!["Found in pi:".into(), "  @default = opus-5".into()],
+            vec![
+                "Found in omp:".into(),
+                format!("  {} = opus-5 · high", role("default")),
+                format!("  {} = sonnet-5 · medium", role("task")),
+            ],
+            vec!["Found in pi:".into(), format!("  {} = opus-5", role("default"))],
         ],
         vec![
             row("Import from omp", "copy it into models.toml", false),

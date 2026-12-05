@@ -2,6 +2,7 @@
 //! line of its output, uncut, scrolling. The transcript cuts a long output to its head; this shows all of it.
 use super::{ViewCtx, dim, mono, separator, text};
 use crate::theme::{metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, ScrollHandle, div, px};
 use mu_front::block::parts::Fact;
@@ -50,6 +51,7 @@ impl Output {
     }
 }
 
+#[cfg(feature = "shots")]
 pub fn view(c: &ViewCtx, out: &Output) -> AnyElement {
     view_with(c, out, None)
 }
@@ -64,7 +66,7 @@ pub fn view_with(c: &ViewCtx, out: &Output, scroll: Option<&ScrollHandle>) -> An
         .h(px(metrics::ROW_H))
         .px(px(metrics::PAD))
         .child(div().flex_none().font_weight(ty::BODY.emphasized).child(out.verb.clone()))
-        .child(mono(t).flex_1().min_w_0().truncate().child(out.target.clone()))
+        .child(press::truncated("output-target", mono(t).flex_1().child(out.target.clone()), out.target.clone()))
         .child(div().flex_none().text_color(t.tertiary).child(out.facts.clone()));
     let mut lines = mono(t).flex().flex_col().px(px(metrics::PAD)).py(px(metrics::PAD)).text_color(t.secondary);
     for l in &out.lines {

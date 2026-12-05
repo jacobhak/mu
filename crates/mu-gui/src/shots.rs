@@ -1,7 +1,10 @@
 //! `mu-gui --shots <dir>`: the scenes (`scenes::all`) rendered headless (GPUI's offscreen renderer: no window on
 //! screen, no focus taken) into contact sheets, one set per area. Every scene is drawn in the dark palette; scenes
 //! that say so are drawn in the light one too, on a `-light` sheet. A run of identical rows (the empty top of a
-//! bottom-anchored transcript) is cut short.
+//! bottom-anchored transcript) is cut short. What each scene painted is checked too (`check.rs`: contrast, clipping,
+//! overflow): the sheets are written, then the run fails listing every finding.
+mod check;
+
 use crate::scenes::{self, Scene};
 use crate::theme::{Theme, metrics, ty};
 use anyhow::{Context as _, Result};
@@ -54,10 +57,13 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
     watchdog();
     let text = gpui_platform::current_platform(true).text_system();
     crate::theme::resolve_mono(&text.all_font_names());
+    let capture = check::Capture::default();
+    let mut chars = check::chars(text.clone());
+    let mut found = check::Findings::default();
     let mut cx = HeadlessAppContext::with_platform(
         text,
         Arc::new(crate::assets::Assets),
-        gpui_platform::current_headless_renderer,
+        capture.factory(gpui_platform::current_headless_renderer),
     );
     cx.allow_parking();
     cx.update(|cx| cx.set_global(crate::views::StillGlyphs));
@@ -72,9 +78,18 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
             c.clone_from(&caption);
         }
         let area = areas.last_mut().expect("an area");
-        area.dark.push(stack(&[label(&mut cx, &caption)?, shot(&mut cx, scene, DARK)?]));
-        if scene.light {
-            area.light.push(stack(&[label(&mut cx, &caption)?, shot(&mut cx, scene, LIGHT)?]));
+        for (palette, sheet) in [(DARK, true), (LIGHT, false)] {
+            if !sheet && !scene.light {
+                continue;
+            }
+            let head = label(&mut cx, &caption)?;
+            let img = shot(&mut cx, scene, palette)?;
+            let theme = Theme::build(palette);
+            let f = check::check(scene.name, &theme, scene.width, scene.height, &capture.take(), &mut chars);
+            found.failing.extend(f.failing);
+            found.advisory.extend(f.advisory);
+            let item = stack(&[head, img]);
+            if sheet { area.dark.push(item) } else { area.light.push(item) }
         }
     }
 
@@ -96,6 +111,15 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
             }
         }
     }
+    if !found.advisory.is_empty() {
+        eprintln!("shots: {} advisory finding(s), not failing:\n{}", found.advisory.len(), found.advisory.join("\n"));
+    }
+    anyhow::ensure!(
+        found.failing.is_empty(),
+        "{} finding(s) in what the scenes painted:\n{}",
+        found.failing.len(),
+        found.failing.join("\n")
+    );
     Ok(())
 }
 

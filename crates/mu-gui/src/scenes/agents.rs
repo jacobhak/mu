@@ -1,5 +1,5 @@
 //! Scenes of the agent list (`mu-gui --shots`): the list as a tile and in a bar, flat and under project folders,
-//! with a row in each state, the find field, a message under a row, a terminate asking first, and the empty list.
+//! with a row in each state, the find field, a message under a row, and the empty list.
 //! The rows go through `Listing::of`, as the app's do, so the order is the one the app shows.
 use super::{Build, Scene};
 use crate::theme::{Theme, metrics, ty};
@@ -18,13 +18,11 @@ const NARROW: f32 = 330.0;
 pub fn scenes() -> Vec<Scene> {
     vec![
         scene("agents, as a tile", W, true, tile),
-        scene("agents, in a bar", NARROW, false, bar),
-        scene("agents, in a bar, light", NARROW, true, bar),
+        scene("agents, in a bar", NARROW, true, bar),
         scene("agents, in a bar, grouped", NARROW, false, bar_grouped),
         scene("agents, in a bar, grouped, folded and cut, numbers held", NARROW, true, bar_shaped),
         scene("agents, find", W, false, find),
         scene("agents, a message under a row", W, false, message),
-        scene("agents, terminate asks first", W, false, terminate),
         scene("agents, empty", W, false, empty),
         Scene {
             area: "Agents",
@@ -253,10 +251,6 @@ fn find(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 fn message(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let st = State { at: 0, mode: Mode::Message { key: "design".into(), text: "run the attach tests again".into() } };
     draw(t, true, &st)
-}
-
-fn terminate(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    draw(t, true, &State { at: 3, mode: Mode::Confirm("omp".into()) })
 }
 
 fn empty(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {

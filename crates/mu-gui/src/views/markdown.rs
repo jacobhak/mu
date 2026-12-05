@@ -4,8 +4,8 @@ use super::{Icon, card, icon, memo, meta, mono, prose, roles, separator, small, 
 use crate::theme::{SANS, Theme, metrics, mono as mono_family, ty};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Div, ElementId, FontWeight, Hsla, InteractiveText, StrikethroughStyle, StyledText, TextRun,
-    UnderlineStyle, div, font, px,
+    AnyElement, Div, ElementId, FontWeight, Hsla, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, font,
+    px,
 };
 use mu_front::style::{self, Attrs, Span};
 use mu_front::text::doc::{Align, Close, Ev, Open};
@@ -268,7 +268,9 @@ impl<'a> Cur<'a> {
                 Ev::Start(Open::CodeBlock(lang)) => {
                     self.pos += 1;
                     let body = self.code_body();
-                    out.push(code_block(self.t, lang, &body));
+                    self.para += 1;
+                    let id = crate::ux::press::item_id2("md-code", self.key as usize, self.para as usize);
+                    out.push(code_block(self.t, id, lang, &body));
                 }
                 Ev::Start(Open::List(start)) => {
                     self.pos += 1;
@@ -335,6 +337,7 @@ impl<'a> Cur<'a> {
                 }
                 Ev::Start(Open::Image) => stack.push(sty),
                 Ev::End(Close::Emphasis | Close::Strong | Close::Strikethrough | Close::Link | Close::Image) => {
+                    // gate: allow(swallowed-error) a close without its open leaves the plain style
                     sty = stack.pop().unwrap_or_default();
                 }
                 _ => break,
@@ -392,8 +395,8 @@ impl<'a> Cur<'a> {
             return div().min_w_0().child(styled).into_any_element();
         }
         let (ranges, urls): (Vec<_>, Vec<_>) = clicks.into_iter().unzip();
-        let id: ElementId = ("md-text", self.key.wrapping_add(self.para)).into();
-        let clickable = InteractiveText::new(id, styled).on_click(ranges, move |i, _, cx| cx.open_url(&urls[i]));
+        let id = crate::ux::press::item_id2("md-text", self.key as usize, self.para as usize);
+        let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, _, cx| cx.open_url(&urls[i]));
         div().min_w_0().child(clickable).into_any_element()
     }
 
@@ -478,6 +481,7 @@ impl<'a> Cur<'a> {
                 let fg = if done { t.ok } else { t.tertiary };
                 mark.child(icon(i, ty::PROSE, fg))
             }
+            // gate: allow(secret-bullets) a list marker, no secret
             (None, Marker::Bullet) => mark.child("•"),
             (None, Marker::Number(k)) => mark.text_color(t.secondary).child(format!("{k}.")),
         };
@@ -581,11 +585,16 @@ fn quote(t: &Theme, inner: Vec<AnyElement>) -> AnyElement {
 
 /// A code block: a bordered two-part card with a compact language header and a recessed code well, highlighted when
 /// the language is known.
-fn code_block(t: &Theme, lang: &str, body: &str) -> AnyElement {
+fn code_block(t: &Theme, id: ElementId, lang: &str, body: &str) -> AnyElement {
     let lines = highlighted(lang, body);
     let mut code = mono(t).flex().flex_col();
-    for line in lines.iter() {
-        code = code.child(div().flex_none().truncate().child(code_line(t, line)));
+    for (i, line) in lines.iter().enumerate() {
+        let full: String = line.iter().map(|s| s.text.as_str()).collect();
+        code = code.child(crate::ux::press::truncated(
+            crate::ux::press::child_id(id.clone(), i.to_string()),
+            div().flex_none().child(code_line(t, line)),
+            full,
+        ));
     }
     let well = div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(code);
     let mut out = card(t).w_full().min_w_0().overflow_hidden();

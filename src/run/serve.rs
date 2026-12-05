@@ -134,6 +134,9 @@ struct Server {
     /// The profile has a state key, so the agent is locked until something unlocks it.
     sealed: bool,
     locked: bool,
+    /// A turn runs / a background job is active: either reads as `running` in the owner record.
+    turn: bool,
+    jobs: bool,
     deferred_model: Option<String>,
     /// Host calls that wait for an answer, by the connection that made them.
     asking: HashMap<u64, usize>,
@@ -252,6 +255,8 @@ impl Server {
             flagged: false,
             sealed: false,
             locked: false,
+            turn: false,
+            jobs: false,
             deferred_model: None,
             asking: HashMap::new(),
             replies,
@@ -513,9 +518,17 @@ impl Server {
     /// command for a turn or a job that ends while nobody attends.
     fn note(&mut self, ev: &AgentEvent) {
         match ev {
-            AgentEvent::TurnStart => owner::set_attention(|a| a.running = true),
-            AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed => owner::set_attention(|a| a.running = false),
+            AgentEvent::TurnStart => self.turn = true,
+            AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed => self.turn = false,
+            AgentEvent::Jobs(jobs) => self.jobs = jobs.iter().any(|j| j.state.is_active()),
             _ => {}
+        }
+        if matches!(
+            ev,
+            AgentEvent::TurnStart | AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed | AgentEvent::Jobs(_)
+        ) {
+            let running = self.turn || self.jobs;
+            owner::set_attention(|a| a.running = running);
         }
         match ev {
             AgentEvent::TurnEnd { .. } => self.notify_event(NotifyKind::TurnEnd, "turn ended"),

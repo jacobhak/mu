@@ -191,7 +191,7 @@ pub enum At {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub at: Option<At>,
-    pub text: String,
+    pub note: crate::ux::Note,
 }
 
 /// A number being typed. `error` is the validator's message for the last Enter; the edit stays open.
@@ -216,7 +216,7 @@ pub enum Msg {
     Theme(&'static str),
     /// Focuses the keys search.
     Search,
-    /// Highlights a row of the keys table and records a new chord for it.
+    /// Highlights a row of the keys table; on the highlighted row, records a new chord for it.
     Record(usize),
     /// Drops the highlighted row's own binding.
     Reset,

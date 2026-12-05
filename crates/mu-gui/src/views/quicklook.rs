@@ -4,6 +4,7 @@
 use super::transcript::picture_file;
 use super::{Icon, ViewCtx, icon, popover, separator, small, ui};
 use crate::theme::{metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, ObjectFit, Window, div, px, relative};
 use mu_front::block::ImageRef;
@@ -33,22 +34,28 @@ pub fn view(c: &ViewCtx, img: &ImageRef, n: usize, close: &Close) -> AnyElement 
         .gap(px(metrics::GRID))
         .h(px(metrics::ROW_H))
         .px(px(metrics::GRID))
-        .child(
-            div()
-                .id("quicklook-close")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(metrics::CONTROL_H_SM))
-                .rounded(px(metrics::RADIUS))
-                .cursor_pointer()
-                .hover(|d| d.bg(t.fill))
-                .debug_selector(|| "quicklook-close".to_string())
-                .on_click(move |_, window, cx| x(window, cx))
-                .child(icon(Icon::X, ty::BODY, t.secondary)),
-        )
-        .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(format!("Image {n}")))
+        .child(press::tip(
+            press::pressable_fill(
+                "quicklook-close",
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(metrics::CONTROL_H_SM))
+                    .rounded(px(metrics::RADIUS))
+                    .debug_selector(|| "quicklook-close".to_string())
+                    .child(icon(Icon::X, ty::BODY, t.secondary)),
+                Some(t.fill),
+                move |_, window, cx| x(window, cx),
+            ),
+            "Close",
+        ))
+        .child(press::truncated(
+            "quicklook-title",
+            div().flex_1().font_weight(ty::BODY.emphasized).child(format!("Image {n}")),
+            format!("Image {n}"),
+        ))
         .child(div().flex_none().text_color(t.secondary).child(img.label()));
     div()
         .absolute()

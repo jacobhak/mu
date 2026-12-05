@@ -70,7 +70,7 @@ jobs:
       - run: scripts/ci-checks.sh
   gui-linux:
     # The desktop app (crates/mu-gui) on Linux. scripts/ci-checks.sh leaves it out: GPUI needs system libraries
-    # (in the runner image) and takes minutes to build. Nothing gates a merge on this job.
+    # (in the runner image) and takes minutes to build. The feat/gui ruleset requires it, and gui-macos, for a merge.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: arc-mu
     timeout-minutes: 60

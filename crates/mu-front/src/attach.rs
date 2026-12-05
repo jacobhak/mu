@@ -31,6 +31,13 @@ const HELLO_WAIT: Duration = Duration::from_secs(30);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
+/// How the notice of a lost connection starts; the pause in whole seconds follows, then `s`.
+pub const RECONNECT_NOTICE: &str = "connection lost; reconnecting in ";
+
+pub fn reconnect_notice(pause: Duration, how: &str) -> String {
+    format!("{RECONNECT_NOTICE}{}s · {how}", pause.as_secs())
+}
+
 /// Who this client is to an agent: the same across its connections, so a lost one's successor is not
 /// taken for another client. `version` is what it says of itself in the hello.
 pub struct Who {
@@ -301,6 +308,9 @@ async fn next_line(backlog: &mut VecDeque<AgentLine>, lines: &mut UnboundedRecei
     }
 }
 
+/// How long the stream is read for after its command has exited.
+const STREAM_END: Duration = Duration::from_secs(2);
+
 /// Serves one connection until it ends.
 pub async fn session(conn: &mut Conn, w: &mut Wires) -> End {
     let _ = w.events.send(AgentEvent::Replay(true));
@@ -383,9 +393,13 @@ pub async fn session(conn: &mut Conn, w: &mut Wires) -> End {
                 }
             },
             _ = conn.child.wait() => {
-                // What the command wrote before it ended is still queued: read it first, as the loop would. An
-                // agent that said it exited (or let go) ended for good, whichever of the two this loop saw first.
-                while let Ok(line) = conn.lines.try_recv() {
+                // What the command wrote before it ended may still be in the pipe, not yet queued: read to the
+                // end of the stream first, as the loop would. An agent that said it exited (or let go) ended for
+                // good, whichever of the two this loop saw first. A holder of the pipe that outlives the command
+                // bounds the wait.
+                while let Ok(Some(line)) =
+                    tokio::time::timeout(STREAM_END, next_line(&mut conn.backlog, &mut conn.lines)).await
+                {
                     match line {
                         AgentLine::Event(wire) => match w.adapter.incoming(wire) {
                             Incoming::Event(e) => {
@@ -661,7 +675,7 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                     if !now {
                         let how = "/reconnect retries now, Ctrl-C quits";
                         let text = match &failure {
-                            None => format!("connection lost; reconnecting in {}s · {how}", pause.as_secs()),
+                            None => reconnect_notice(pause, how),
                             Some(e) => format!(
                                 "reconnecting failed (attempt {attempts}): {e}; trying again in {}s · {how}",
                                 pause.as_secs()

@@ -1,6 +1,8 @@
 //! `/mcp`: the server list, a server's actions and the OAuth sign-in, as the TUI's `/mcp` does them (its calls, its
 //! lines). The wizard (`/mcp add`, import) is the flow's, started from the list's rows.
 use super::{Act, Ask, Pending, Pick, Setup, login, mcp};
+use crate::ux::Confirmed;
+use crate::ux::copy::mcp_server;
 use mu_front::flow::mcp as flow;
 use mu_front::host::mcp::{
     MCP_NAMES, MCP_RECONNECT, MCP_REMOVE, MCP_SERVERS, MCP_SET_ENABLED, McpServers, Reconnected, ServerRow,
@@ -71,20 +73,26 @@ impl Setup {
                         self.show_actions(name, entry);
                         Vec::new()
                     }
-                    None => self.fail(format!("mcp:{name} is not configured any more")),
+                    None => self.fail(format!("{} is not configured any more", mcp_server(&name))),
                 },
                 Err(e) => self.fail(e),
             },
             Call::Switch { name, on } => {
                 let verb = if on { "enabled" } else { "disabled" };
                 match decode::<bool>(r) {
-                    Ok(true) => self.mcp_apply(format!("{verb} mcp:{name}")),
-                    Ok(false) => vec![Act::Say(format!("mcp:{name} is already {verb}"))],
+                    Ok(true) => {
+                        self.mcp_apply(format!("{} {}", if on { "Enabled" } else { "Disabled" }, mcp_server(&name)))
+                    }
+                    Ok(false) => vec![Act::Say(format!("{} is already {verb}", mcp_server(&name)))],
                     Err(e) => self.fail(e),
                 }
             }
             Call::Names { name, then } => {
-                if !decode::<Vec<String>>(r).unwrap_or_default().contains(&name) {
+                let names = match decode::<Vec<String>>(r) {
+                    Ok(names) => names,
+                    Err(e) => return self.fail(e),
+                };
+                if !names.contains(&name) {
                     return self.fail(match then {
                         Then::Login => format!("no MCP server `{name}` is configured"),
                         Then::Reconnect { .. } => format!("no enabled MCP server `{name}` is loaded; see /mcp"),
@@ -93,7 +101,7 @@ impl Setup {
                 match then {
                     Then::Login => self.start_mcp_login(name),
                     Then::Reconnect { verbose } => {
-                        let mut acts = vec![Act::Say(format!("connecting mcp:{name}…"))];
+                        let mut acts = vec![Act::Say(format!("Connecting {}…", mcp_server(&name)))];
                         acts.extend(self.ask(
                             Pending::Mcp(Call::Reconnect(name.clone())),
                             MCP_RECONNECT,
@@ -105,18 +113,20 @@ impl Setup {
             }
             Call::Reconnect(name) => match decode::<Reconnected>(r) {
                 Ok(Reconnected { tools, changed, ms, listing }) => {
-                    let mut acts = vec![Act::Say(format!("mcp:{name}: connected, {tools} tools ({ms} ms){listing}"))];
+                    let tools = crate::ux::copy::count(tools, "tool", "tools");
+                    let mut acts =
+                        vec![Act::Say(format!("{}: connected, {tools} ({ms} ms){listing}", mcp_server(&name)))];
                     if changed {
                         acts.push(Act::RefreshTools);
                     }
                     acts
                 }
-                Err(e) => self.fail(format!("mcp:{name}: {e}")),
+                Err(e) => self.fail(format!("{}: {e}", mcp_server(&name))),
             },
             Call::Remove(name) => match decode::<Vec<PathBuf>>(r) {
                 Ok(files) => {
                     let at: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-                    self.mcp_apply(format!("removed mcp:{name} from {}", at.join(", ")))
+                    self.mcp_apply(format!("Removed {} from {}", mcp_server(&name), at.join(", ")))
                 }
                 Err(e) => self.fail(e),
             },
@@ -162,7 +172,7 @@ impl Setup {
             add("Disable", "turn it off; keeps the config", Action::Disable);
         }
         add("Remove…", "delete it from the config", Action::Remove);
-        let title = format!("mcp:{name} · {}", entry.state);
+        let title = format!("{name} · {}", entry.state);
         self.show(mcp::actions(&title, rows, None), Pick::McpActions { name, acts });
     }
 
@@ -189,13 +199,13 @@ impl Setup {
             Action::Remove => {
                 let detail = "Deletes the definition and its on/off switches.".to_string();
                 self.asking = Some(Ask::RemoveServer(name.clone()));
-                vec![Act::Confirm { title: format!("Remove mcp:{name}?"), detail, ok: "Remove" }]
+                vec![Act::Confirm { title: format!("Remove {}?", mcp_server(&name)), detail, ok: "Remove" }]
             }
         }
     }
 
     /// The alert's answer for a server removal.
-    pub(super) fn mcp_remove(&mut self, name: String) -> Vec<Act> {
+    pub(super) fn mcp_remove(&mut self, name: String, _: Confirmed) -> Vec<Act> {
         self.ask(Pending::Mcp(Call::Remove(name.clone())), MCP_REMOVE, json!(name))
     }
 
@@ -216,7 +226,8 @@ impl Setup {
         if let Some(f) = self.slot.mcp_login() {
             let waiting = f.name.clone();
             return vec![Act::Say(format!(
-                "a sign-in to mcp:{waiting} is already waiting: paste its redirect URL, or press Esc"
+                "A sign-in to {} is already waiting: paste its redirect URL, or press Esc",
+                mcp_server(&waiting)
             ))];
         }
         self.link = None;
@@ -226,22 +237,23 @@ impl Setup {
     }
 
     /// A value the host pushed for a waiting sign-in: its link, a line it reports, or its end.
-    pub(super) fn mcp_pushed(&mut self, p: Pushed) -> Option<Vec<Act>> {
+    pub(super) fn mcp_pushed(&mut self, p: Pushed) -> Vec<Act> {
+        let unreadable = |what: &str, e: serde_json::Error| format!("Unreadable {what} from the host: {e}");
         let fx = match p.name.as_str() {
-            URL => {
-                let u = serde_json::from_value::<Url>(p.data).ok()?;
-                self.slot.mcp_login_url(u.flow, &u.url, &self.keys)
-            }
-            NOTICE => {
-                let n = serde_json::from_value::<Notice>(p.data).ok()?;
-                self.slot.mcp_login_notice(n.flow, &n.text)
-            }
-            DONE => {
-                let d = serde_json::from_value::<Done>(p.data).ok()?;
-                self.slot.mcp_login_done(d.flow, d.error.map_or(Ok(()), Err))
-            }
-            _ => return None,
+            URL => match serde_json::from_value::<Url>(p.data) {
+                Ok(u) => self.slot.mcp_login_url(u.flow, &u.url, &self.keys),
+                Err(e) => return self.fail(unreadable("sign-in link", e)),
+            },
+            NOTICE => match serde_json::from_value::<Notice>(p.data) {
+                Ok(n) => self.slot.mcp_login_notice(n.flow, &n.text),
+                Err(e) => return self.fail(unreadable("sign-in message", e)),
+            },
+            DONE => match serde_json::from_value::<Done>(p.data) {
+                Ok(d) => self.slot.mcp_login_done(d.flow, d.error.map_or(Ok(()), Err)),
+                Err(e) => return self.fail(unreadable("sign-in result", e)),
+            },
+            _ => return Vec::new(),
         };
-        Some(self.apply(fx))
+        self.apply(fx)
     }
 }

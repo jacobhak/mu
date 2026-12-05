@@ -54,11 +54,7 @@ pub fn scenes() -> Vec<Scene> {
         s("connection, the agent did not start", 120.0, false, start_failed),
         s("connection, exited", 120.0, false, exited),
         s("connection, detached", 120.0, false, detached),
-        s("connection, busy", 120.0, false, busy),
-        s("connection, locked", 120.0, true, locked),
-        s("connection, take control", 120.0, false, take_control),
         s("passphrase, first try", 240.0, false, passphrase_first),
-        s("passphrase, wrong", 260.0, false, passphrase_wrong),
         s("passphrase, refused", 260.0, false, passphrase_refused),
         Scene {
             area: AREA,
@@ -502,31 +498,15 @@ fn detached(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     connection(t, ConnState::Detached { host: "devbox".into() })
 }
 
-fn busy(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    connection(t, ConnState::Busy { host: "laptop".into(), since: "14:02".into() })
-}
-
-fn locked(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    connection(t, ConnState::Locked)
-}
-
-fn take_control(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    connection(t, ConnState::Controlled { host: "laptop".into() })
-}
-
 fn passphrase(t: &Theme, status: SecretStatus) -> AnyElement {
     let (tx, _rx) = oneshot::channel();
     let ask = SecretAsk { prompt: "passphrase for ~/.ssh/id_ed25519:".into(), reply: tx };
-    let secret = SecretState { ask, text: String::new(), status };
+    let secret = SecretState { ask, text: crate::ux::secret::Secret::default(), status };
     frame(t, &shown(Dock::Secret(Box::new(secret))), true, false)
 }
 
 fn passphrase_first(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     passphrase(t, SecretStatus::First)
-}
-
-fn passphrase_wrong(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    passphrase(t, SecretStatus::Wrong { tries_left: 2 })
 }
 
 fn passphrase_refused(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {

@@ -5,6 +5,7 @@
 //! (`let _ = this.update(..)`: the error is the session having closed while the page was read.)
 
 use super::SessionView;
+use crate::ux;
 use gpui::Context;
 use mu_front::block::Block;
 use mu_front::host::history::{HISTORY_PAGE, Page, PageArgs};
@@ -19,6 +20,7 @@ impl SessionView {
         // follows the reader's place. A reader back at the end must release what browsing kept in this call, since
         // nothing calls it again until the next event or page. The list reads the entries, not the changes.
         self.agent.set_browsing(!self.list.is_following_tail());
+        // gate: allow(swallowed-error) the changes themselves are not wanted: taking them is the point
         let _ = self.agent.take_changes();
     }
 
@@ -58,7 +60,7 @@ impl SessionView {
         let args = PageArgs { session: session.into(), upto: Some(upto.clone()), budget: PAGE_BYTES };
         cx.spawn(async move |this, cx| {
             let reply = host.call(HISTORY_PAGE, encode(&args)).await;
-            let _ = this.update(cx, |this, cx| {
+            ux::gone::update(&this, cx, |this, cx| {
                 this.paging = false;
                 match decode::<Page>(reply) {
                     // The view started afresh meanwhile (a replay): the page is not for it.

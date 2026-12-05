@@ -3,6 +3,7 @@
 //! masked field is drawn: only a pasted key is masked. The dock holds the unlock in the app today (Phase 3); this
 //! panel is not driven yet.
 use super::{Buttons, Common, Facts, Field, Panel, Status, Tone};
+use crate::ux::secret::Entry;
 
 /// The passphrase's field: its text is never shown, so `typed` stays empty in every state.
 pub fn passphrase(status: Option<Status>, host: Option<String>) -> Panel {
@@ -14,16 +15,16 @@ pub fn passphrase(status: Option<Status>, host: Option<String>) -> Panel {
             notes: vec!["passphrase for ~/.ssh/id_ed25519:".into()],
         },
         label: "Passphrase".into(),
-        value: String::new(),
+        value: Entry::blank(true),
         placeholder: String::new(),
-        masked: false,
         buttons: Buttons { leading: vec!["Leave Locked"], primary: Some("Unlock") },
     })
 }
 
 /// A wrong passphrase: the tries left (three in all, as the TUI takes them).
 pub fn retry(tries_left: usize, host: Option<String>) -> Panel {
-    passphrase(Some(Status { tone: Tone::Warn, line: format!("wrong passphrase · {tries_left} tries left") }), host)
+    let left = crate::ux::copy::count(tries_left, "try", "tries");
+    passphrase(Some(Status { tone: Tone::Warn, line: format!("Wrong passphrase · {left} left").into() }), host)
 }
 
 /// An agent with no state key: its public key, and whether to encrypt its credentials to it.

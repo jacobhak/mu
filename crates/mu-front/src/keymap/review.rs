@@ -11,6 +11,8 @@ binds! {
     REVIEW_EDIT = "review", "edit", ["ctrl+g"];
     /// On an action that takes an optional note: type it.
     REVIEW_NOTE = "review", "note", ["n"];
+    /// The desktop app's dock: show the document in a tile of its own.
+    REVIEW_OPEN_IN_TILE = "review", "open_in_tile", ["o"];
     REVIEW_TOGGLE_FOCUS = "review", "toggle_focus", ["tab", "shift+tab"];
     REVIEW_PAGE_UP = "review", "page_up", ["pageup"];
     REVIEW_PAGE_DOWN = "review", "page_down", ["pagedown", "space"];

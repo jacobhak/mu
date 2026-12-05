@@ -1,6 +1,7 @@
 //! How the shell draws: the tile tree with its dividers, the bars, the tab bar, the status bar, and the layers over
 //! the window (the palette, the setup panel, the floating panel).
 use super::*;
+use crate::ux::press;
 use crate::views::composer::{usage_facts, usage_row};
 
 impl Shell {
@@ -29,7 +30,11 @@ impl Shell {
             .gap(px(metrics::GRID))
             .h(px(metrics::ROW_H))
             .px(px(metrics::PAD))
-            .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(label));
+            .child(press::truncated(
+                "placeholder-title",
+                div().flex_1().font_weight(ty::BODY.emphasized).child(label),
+                label,
+            ));
         let body =
             div().flex_1().flex().items_center().justify_center().child(small(t).child(format!("{label} is closed")));
         dim(&c, div().flex().flex_col().size_full().child(header).child(separator(t)).child(body)).into_any_element()
@@ -90,8 +95,8 @@ impl Shell {
             Axis::Row => line.absolute().right_0().top_0(),
             Axis::Col => line.absolute().bottom_0().left_0(),
         };
-        h.debug_selector(|| "split-divider".to_string()).child(line).on_mouse_down(
-            MouseButton::Left,
+        press::surface_down(
+            h.debug_selector(|| "split-divider".to_string()).child(line),
             cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                 this.drag = Some(Drag { path: path.clone(), axis, bounds: bounds.clone() });
                 cx.stop_propagation();
@@ -123,17 +128,14 @@ impl Shell {
         let Some(kind) = tab.kind(id) else { return div().into_any_element() };
         let focused = tab.focus == Focus::Tile(id);
         let multi = rects.len() > 1 || tab.left_on || tab.right_on;
-        panel()
-            .id(("tile", id))
-            .size_full()
-            .bg(if focused { t.window } else { t.sunk })
-            .when(multi, |d| d.border_t_2().border_color(if focused { t.accent } else { gpui::transparent_black() }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| this.focus_view(Focus::Tile(id), window, cx)),
-            )
-            .child(self.render_tile(kind, focused))
-            .into_any_element()
+        press::surface_down(
+            panel().id(("tile", id)).size_full().bg(if focused { t.window } else { t.sunk }).when(multi, |d| {
+                d.border_t_2().border_color(if focused { t.accent } else { gpui::transparent_black() })
+            }),
+            cx.listener(move |this, _: &MouseDownEvent, window, cx| this.focus_view(Focus::Tile(id), window, cx)),
+        )
+        .child(self.render_tile(kind, focused))
+        .into_any_element()
     }
 
     /// A bar holds one view, or several stacked or tabbed. The view that takes the keys is the bar's selected one.
@@ -152,15 +154,11 @@ impl Shell {
         };
         let section = |i: usize, kind: &ViewKind, cx: &mut Context<Self>| {
             let focused = bar_focused && i == sel;
-            panel()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| this.bar_select(side, i, window, cx)),
-                )
-                .child(self.render_tile(kind, focused))
+            press::surface_down(
+                panel().flex_1().min_h_0().w_full(),
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| this.bar_select(side, i, window, cx)),
+            )
+            .child(self.render_tile(kind, focused))
         };
         let body = match bar.mode {
             BarMode::Stacked => {
@@ -177,7 +175,7 @@ impl Shell {
                 let labels: Vec<&'static str> = bar.views.iter().map(ViewKind::label).collect();
                 let weak = cx.weak_entity();
                 let on_seg: crate::views::SegSelect = Rc::new(move |i, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.bar_select(side, i, window, cx));
+                    ux::gone::update(&weak, cx, |this, cx| this.bar_select(side, i, window, cx));
                 });
                 div()
                     .flex()
@@ -228,7 +226,7 @@ impl Shell {
     /// The tab bar, in the title bar after the window controls: it drags the window like a title bar does.
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
-        let mut bar = ui(t)
+        let bar = ui(t)
             .flex()
             .flex_none()
             .items_center()
@@ -237,66 +235,63 @@ impl Shell {
             .pr(px(metrics::PAD))
             .gap(px(metrics::GRID))
             .window_control_area(WindowControlArea::Drag)
-            // A double click on the bar, as on a title bar. The tabs and the plus stop their own presses.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, ev: &MouseDownEvent, window, _| {
-                    if ev.click_count == 2 {
-                        // macOS does what the system setting says (zoom, minimize or nothing).
-                        if cfg!(target_os = "macos") {
-                            window.titlebar_double_click();
-                        } else {
-                            window.zoom_window();
-                        }
-                    }
-                }),
-            )
             .text_color(t.secondary);
+        // A double click on the bar, as on a title bar. The tabs and the plus stop their own presses.
+        let mut bar = press::surface_down(
+            bar,
+            cx.listener(|_, ev: &MouseDownEvent, window, _| {
+                if ev.click_count == 2 {
+                    // macOS does what the system setting says (zoom, minimize or nothing).
+                    if cfg!(target_os = "macos") {
+                        window.titlebar_double_click();
+                    } else {
+                        window.zoom_window();
+                    }
+                }
+            }),
+        );
         for (n, tab) in self.tabs.iter().enumerate() {
             let active = n == self.active;
             // A tab being renamed holds its field in place of its title; the field has its own fill.
             let label = if active && tab.renaming {
-                text_field(t, tab.name.as_deref().unwrap_or(""), "", true, false).into_any_element()
+                text_field(t, tab.name.as_deref().unwrap_or(""), "", true).into_any_element()
             } else {
                 self.tab_label(n, cx).into_any_element()
             };
             bar = bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(metrics::CONTROL_H))
-                    .px(px(metrics::STACK))
-                    .rounded(px(metrics::RADIUS))
-                    .when(active && !tab.renaming, |d| d.bg(t.fill).text_color(t.label))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.go_tab(n);
-                            this.after_change(window, cx);
-                        }),
-                    )
-                    .child(label),
-            );
-        }
-        bar = bar.child(
-            div()
-                .id("new-tab")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(metrics::CONTROL_H))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                press::pressable_down(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(metrics::CONTROL_H))
+                        .px(px(metrics::STACK))
+                        .rounded(px(metrics::RADIUS))
+                        .when(active && !tab.renaming, |d| d.bg(t.fill).text_color(t.label)),
+                    None,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        this.new_tab(window, cx)
+                        this.go_tab(n);
+                        this.after_change(window, cx);
                     }),
                 )
-                .child(icon(Icon::Plus, ty::BODY, t.tertiary)),
-        );
+                .child(label),
+            );
+        }
+        bar = bar.child(press::tip(
+            press::pressable_down(
+                div().id("new-tab").flex().items_center().justify_center().size(px(metrics::CONTROL_H)).child(icon(
+                    Icon::Plus,
+                    ty::BODY,
+                    t.tertiary,
+                )),
+                None,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.new_tab(window, cx)
+                }),
+            ),
+            "New Tab",
+        ));
         // On macOS the menus are the platform's. Elsewhere there is no menu button until its menu is built (Phase 6).
         bar.into_any_element()
     }
@@ -310,6 +305,7 @@ impl Shell {
         let pending = window
             .pending_input_keystrokes()
             .map(|k| k.iter().map(|k| k.unparse(HOST_OS)).collect::<Vec<_>>().join(" "))
+            // gate: allow(swallowed-error) no pending keystroke shows nothing: an empty string
             .unwrap_or_default();
         // The account's quota, from the session the focus has (else the tab's last): it is the same for every session
         // of one provider.
@@ -318,28 +314,27 @@ impl Shell {
             .or(self.tab().last_session)
             .and_then(|k| self.sessions.get(&k))
             .map(|v| usage_facts(v.read(cx).agent()))
+            // gate: allow(swallowed-error) no focused session shows no usage: an empty list
             .unwrap_or_default();
         let item = || div().flex().items_center().gap(px(metrics::GRID));
-        let profile_button = div()
-            .id("profile-selector")
-            .flex()
-            .items_center()
-            .gap(px(metrics::GRID / 2.0))
-            .px(px(metrics::GRID))
-            .py(px(2.0))
-            .rounded(px(metrics::RADIUS))
-            .text_color(t.label)
-            .cursor_pointer()
-            .hover(|s| s.bg(t.fill))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.switch_profile_picker(window, cx);
-                }),
-            )
-            .child(profile)
-            .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary));
+        let profile_button = press::pressable_down(
+            div()
+                .id("profile-selector")
+                .flex()
+                .items_center()
+                .gap(px(metrics::GRID / 2.0))
+                .px(px(metrics::GRID))
+                .py(px(2.0))
+                .rounded(px(metrics::RADIUS))
+                .text_color(t.label),
+            Some(t.fill),
+            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.switch_profile_picker(window, cx);
+            }),
+        )
+        .child(profile)
+        .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary));
         let left = div()
             .flex()
             .items_center()
@@ -366,7 +361,7 @@ impl Shell {
             .px(px(metrics::PAD))
             .child(left)
             .when(!pending.is_empty(), |d| d.child(div().text_color(t.accent).child(format!("{pending} …"))))
-            .when_some(self.note.clone(), |d, n| d.child(div().child(n)))
+            .when_some(self.note.clone(), |d, n| d.child(div().child(n.to_string())))
             .child(div().flex_1())
             .when(!usage.is_empty(), |d| d.child(usage_row(t, &usage)))
             .into_any_element()
@@ -379,32 +374,34 @@ impl Shell {
         let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
         let list = crate::views::palette::view(&c, &p.model, Some(&p.line));
         Some(
-            div()
-                .key_context("palette")
-                .track_focus(&p.focus)
-                .absolute()
-                .inset_0()
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
-                .bg(self.theme.scrim)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_palette(window, cx)),
-                )
-                .on_action(cx.listener(|this, run: &Run, window, cx| this.palette_action(run, window, cx)))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    let ks = &ev.keystroke;
-                    let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
-                    if plain && matches!(ks.key.as_str(), "pageup" | "pagedown") {
-                        let name = if ks.key == "pageup" { "context_up" } else { "context_down" };
-                        this.palette_action(&Run { ctx: "select", name }, window, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(list))
-                .into_any_element(),
+            press::surface_down(
+                div()
+                    .key_context("palette")
+                    .track_focus(&p.focus)
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
+                    .bg(self.theme.scrim),
+                cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_palette(window, cx)),
+            )
+            .on_action(cx.listener(|this, run: &Run, window, cx| this.palette_action(run, window, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let Some(key) = crate::keys::key_of(&ev.keystroke) else { return };
+                let bind = if this.km.hit(&mu_front::keymap::SELECT_CONTEXT_UP, &key) {
+                    &mu_front::keymap::SELECT_CONTEXT_UP
+                } else if this.km.hit(&mu_front::keymap::SELECT_CONTEXT_DOWN, &key) {
+                    &mu_front::keymap::SELECT_CONTEXT_DOWN
+                } else {
+                    return;
+                };
+                this.palette_action(&Run { ctx: bind.ctx, name: bind.name }, window, cx);
+                cx.stop_propagation();
+            }))
+            .child(press::swallow_down(div()).child(list))
+            .into_any_element(),
         )
     }
 
@@ -414,29 +411,42 @@ impl Shell {
         let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
         let weak: WeakEntity<Self> = cx.weak_entity();
         let click: crate::views::setup::Click = Rc::new(move |hit, window, cx: &mut App| {
-            let _ = weak.update(cx, |this, cx| {
+            ux::gone::update(&weak, cx, |this, cx| {
                 let acts = this.setup.press(hit);
                 this.run_setup(acts, window, cx);
                 cx.notify();
             });
         });
-        let view = crate::views::setup::view(&c, &panel, Some(&click), self.setup_line.as_ref());
-        Some(
-            div()
-                .key_context("select")
-                .track_focus(&self.setup_focus)
-                .absolute()
-                .inset_0()
-                .on_action(cx.listener(|this, run: &Run, window, cx| this.setup_action(run, window, cx)))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.setup_typed(ev, window, cx)))
-                .child(if self.setup.scrim() {
-                    floating::layer(&self.theme, view)
-                } else {
-                    // The theme picker has no scrim, so the preview behind it is true.
-                    div().absolute().inset_0().flex().justify_center().items_center().child(view)
-                })
-                .into_any_element(),
-        )
+        let dismissable = matches!(panel, crate::views::setup::Panel::List(_) | crate::views::setup::Panel::Loading(_));
+        let view = press::swallow_down(div())
+            .child(crate::views::setup::view(&c, &panel, Some(&click), self.setup_line.as_ref()))
+            .into_any_element();
+        let root = div()
+            .key_context("select")
+            .track_focus(&self.setup_focus)
+            .absolute()
+            .inset_0()
+            .on_action(cx.listener(|this, run: &Run, window, cx| this.setup_action(run, window, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.setup_typed(ev, window, cx)))
+            .child(if self.setup.scrim() {
+                floating::layer(&self.theme, view)
+            } else {
+                // The theme picker has no scrim, so the preview behind it is true.
+                div().absolute().inset_0().flex().justify_center().items_center().child(view)
+            });
+        // A click outside a picker or a wait is its Esc; a typed field keeps what is typed.
+        let root = if dismissable {
+            press::surface_down(
+                root,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    let acts = this.setup.cancel();
+                    this.run_setup(acts, window, cx);
+                }),
+            )
+        } else {
+            root
+        };
+        Some(root.into_any_element())
     }
 
     /// The floating panel over the window: the session with its request docked, its header's Open in Tile and
@@ -451,10 +461,10 @@ impl Shell {
         let weak: WeakEntity<Self> = cx.weak_entity();
         let (open_weak, close_weak) = (weak.clone(), weak);
         let on_open: Press = Rc::new(move |window: &mut Window, cx: &mut App| {
-            let _ = open_weak.update(cx, |this, cx| this.open_float_in_tile(window, cx));
+            ux::gone::update(&open_weak, cx, |this, cx| this.open_float_in_tile(window, cx));
         });
         let on_close: Press = Rc::new(move |window: &mut Window, cx: &mut App| {
-            let _ = close_weak.update(cx, |this, cx| this.close_float(window, cx));
+            ux::gone::update(&close_weak, cx, |this, cx| this.close_float(window, cx));
         });
         let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
         let panel = FloatingPanel {
@@ -490,7 +500,7 @@ impl Render for Shell {
             .child(div().flex_1().min_w_0().h_full().bg(t.window).child(main))
             .when_some(self.render_bar(tab, Side::Right, cx), |d, b| d.child(divider(&t, Axis::Row)).child(b));
 
-        div()
+        let root = div()
             .key_context("window")
             .track_focus(&self.focus)
             .size_full()
@@ -504,12 +514,22 @@ impl Render for Shell {
                 // first listener unless it propagates.
                 let app_owned =
                     matches!(run.name, "quit" | "settings") || (run.name == "close_tile" && this.closes_window());
-                if run.ctx == "window" && !app_owned {
-                    // Modal overlays block background tile/tab mutations (next_request still cycles waiting floats).
-                    let modal = this.palette.is_some()
-                        || this.setup.open()
-                        || (this.float.is_some() && run.name != "next_request");
+                // Modal overlays block background tile/tab mutations (next_request still cycles waiting floats).
+                let modal =
+                    this.palette.is_some() || this.setup.open() || (this.float.is_some() && run.name != "next_request");
+                if run.ctx == "menu"
+                    && let Some(text) = menus::slash_text(run.name)
+                {
                     if modal {
+                        this.note = Some("Close the open panel first (Esc), then try again.".into());
+                        cx.notify();
+                    } else {
+                        this.menu_slash(&text, window, cx);
+                    }
+                } else if run.ctx == "window" && !app_owned {
+                    if modal {
+                        this.note = Some("Close the open panel first (Esc), then try again.".into());
+                        cx.notify();
                         return;
                     }
                     if !this.window_action(run.name, window, cx) {
@@ -529,24 +549,24 @@ impl Render for Shell {
                 if ev.dragging() {
                     this.drag_to(ev.position, cx);
                 }
-            }))
-            // A click on blank space focuses the shell's own handle: the composer takes the keys back. A held
-            // divider lets go.
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if this.drag.take().is_some() {
-                        return;
-                    }
-                    cx.defer_in(window, |this, window, cx| this.focus_default(window, cx))
-                }),
-            )
-            .child(self.render_tab_bar(cx))
-            .child(body)
-            .child(self.render_status_bar(window, cx))
-            .when_some(self.render_float(cx), |d, f| d.child(f))
-            .when_some(self.render_palette(cx), |d, p| d.child(p))
-            .when_some(self.render_setup(cx), |d, p| d.child(p))
-            .into_any_element()
+            }));
+        // A click on blank space focuses the shell's own handle: the composer takes the keys back. A held
+        // divider lets go.
+        press::surface_up(
+            root,
+            cx.listener(|this, _, window, cx| {
+                if this.drag.take().is_some() {
+                    return;
+                }
+                cx.defer_in(window, |this, window, cx| this.focus_default(window, cx))
+            }),
+        )
+        .child(self.render_tab_bar(cx))
+        .child(body)
+        .child(self.render_status_bar(window, cx))
+        .when_some(self.render_float(cx), |d, f| d.child(f))
+        .when_some(self.render_palette(cx), |d, p| d.child(p))
+        .when_some(self.render_setup(cx), |d, p| d.child(p))
+        .into_any_element()
     }
 }

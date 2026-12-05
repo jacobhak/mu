@@ -13,6 +13,7 @@ use mu_base::events::{AgentEvent, GitInfo, StatusSnapshot};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, PermissionMode};
 use mu_front::keymap::Keymap;
 use std::rc::Rc;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub fn scenes() -> Vec<Scene> {
@@ -99,7 +100,7 @@ fn remote_opening(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
                     .children(dock)
                     .child(crate::views::dim(
                         &c,
-                        div().p(px(metrics::PAD)).child(text_field(t, "", &placeholder, false, false)),
+                        div().p(px(metrics::PAD)).child(text_field(t, "", &placeholder, false)),
                     )),
             )
     };
@@ -244,6 +245,7 @@ fn approval(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
 
 fn connection_lost(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
     let mut events = turn();
-    events.push(AgentEvent::Notice("connection lost; reconnecting in 2s (Ctrl-C quits)".into()));
+    let how = "/reconnect retries now, Ctrl-C quits";
+    events.push(AgentEvent::Notice(mu_front::attach::reconnect_notice(Duration::from_secs(2), how)));
     tile(t, window, cx, events)
 }

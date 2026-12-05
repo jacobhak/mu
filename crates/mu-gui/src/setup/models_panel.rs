@@ -5,6 +5,9 @@ use super::{
     Act, Ask, Input, Pending, Pick, REFRESH_ROWS_STEP, REFRESH_SOURCE_STEP, REFRESH_SOURCES_STEP, Setup, Typed, login,
     mcp,
 };
+use crate::ux::Confirmed;
+use crate::ux::copy::{self, term};
+use crate::ux::secret::Entry;
 use crate::views::setup::{Control, FormRow, Group, Panel, Status, Tone, models};
 use mu_base::chatgpt::{LABEL, PROVIDER_ID};
 use mu_base::model_config::{RoleMeta, valid_set_name};
@@ -18,7 +21,6 @@ use mu_front::host::models::{
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use zeroize::Zeroizing;
 
 /// The roles of the active set, and the role being edited.
 pub(super) struct Roles {
@@ -119,7 +121,7 @@ impl Setup {
                     self.show_roles(None);
                     Vec::new()
                 }
-                Err(e) => self.fail(format!("cannot read the model roles: {e}")),
+                Err(e) => self.fail(format!("Cannot read the model roles: {e}")),
             },
             Call::Reload(notice) => match decode::<RoleTable>(r) {
                 Ok(t) => {
@@ -127,7 +129,7 @@ impl Setup {
                     self.show_roles(None);
                     vec![Act::Say(notice), Act::RefreshCommands]
                 }
-                Err(e) => self.fail(format!("cannot read the model roles: {e}")),
+                Err(e) => self.fail(format!("Cannot read the model roles: {e}")),
             },
             Call::Rows => match decode::<ModelRows>(r) {
                 Ok(rows) => {
@@ -137,7 +139,7 @@ impl Setup {
                         Vec::new()
                     }
                 }
-                Err(e) => self.fail(format!("cannot list models: {e}")),
+                Err(e) => self.fail(format!("Cannot list models: {e}")),
             },
             Call::Saved { role, set, cleared } => match decode::<()>(r) {
                 Ok(()) => {
@@ -148,28 +150,34 @@ impl Setup {
                     };
                     self.ask(Pending::Models(Call::Reload(notice)), ROLE_TABLE, Value::Null)
                 }
-                Err(e) => self.fail(format!("could not save @{role}: {e}")),
+                Err(e) => self.fail(format!("Could not save @{role}: {e}")),
             },
             Call::Deleted { role, set } => match decode::<()>(r) {
                 Ok(()) => {
                     let notice = format!("deleted @{role} from set {set}");
                     self.ask(Pending::Models(Call::Reload(notice)), ROLE_TABLE, Value::Null)
                 }
-                Err(e) => self.fail(format!("could not delete @{role}: {e}")),
+                Err(e) => self.fail(format!("Could not delete @{role}: {e}")),
             },
             Call::Sets => match decode::<SetTable>(r) {
                 Ok(t) => {
                     self.show_sets(t);
                     Vec::new()
                 }
-                Err(e) => self.fail(format!("cannot read the model sets: {e}")),
+                Err(e) => self.fail(format!("Cannot read the model sets: {e}")),
             },
             Call::Switch(name) => match decode::<Switched>(r) {
                 Ok(Switched { mode_model: Some(m), .. }) => vec![Act::SetModel(m)],
                 Ok(Switched { default: Some(v), .. }) => {
-                    vec![Act::SetModel("@default".into()), Act::Say(format!("model set {name}: @default = {v}"))]
+                    vec![
+                        Act::SetModel("@default".into()),
+                        Act::Say(format!("Model set {name}: {} = {v}", term::DEFAULT_MODEL)),
+                    ]
                 }
-                Ok(_) => vec![Act::Say(format!("model set {name} has no @default; this session keeps its model"))],
+                Ok(_) => vec![Act::Say(format!(
+                    "Model set {name} has no {}; this session keeps its model",
+                    term::DEFAULT_MODEL
+                ))],
                 Err(e) => self.fail(e),
             },
             Call::NewSet(name) => match decode::<Option<String>>(r) {
@@ -189,11 +197,11 @@ impl Setup {
 
     fn show_roles(&mut self, error: Option<String>) {
         let Some(r) = &self.roles else { return };
-        let mut rows: Vec<_> = r.roles.iter().map(|v| row(&format!("@{}", v.name), &v.row(), false)).collect();
+        let mut rows: Vec<_> = r.roles.iter().map(|v| row(&copy::role(&v.name), &v.row(), false)).collect();
         rows.push(row("New role…", "", false));
         let panel = models::roles(&r.set, &r.path.display().to_string(), rows, None);
         self.show(panel, Pick::Models(Screen::Roles));
-        self.status = error.map(|line| Status { tone: Tone::Err, line });
+        self.status = error.map(|line| Status { tone: Tone::Err, line: line.into() });
     }
 
     /// Opens the role at `at` for editing (a new one when `added`).
@@ -228,6 +236,7 @@ impl Setup {
         let Some(r) = &self.roles else { return };
         let Some(e) = &r.edit else { return };
         let role = &r.roles[e.at];
+        // gate: allow(swallowed-error) no draft yet means no model and no level: the form shows them empty
         let (model, level) = e.draft.as_deref().map(split_level).unwrap_or_default();
         let thinking = level.map_or_else(
             || "No override".to_string(),
@@ -240,7 +249,8 @@ impl Setup {
             },
         );
         let effective = Self::effective_fallback(r, role, e.meta.as_ref());
-        let fallback = effective.as_ref().map_or_else(|| role.unset.clone(), |(r, v)| format!("@{r} ({v})"));
+        let fallback =
+            effective.as_ref().map_or_else(|| role.unset.clone(), |(r, v)| format!("{} ({v})", copy::role(r)));
         let model_detail = if !model.is_empty() {
             model
         } else if effective.is_some() {
@@ -260,7 +270,7 @@ impl Setup {
             let chain = if meta.fallback.is_empty() {
                 "None · nothing is tried before @task's chain".to_string()
             } else {
-                meta.fallback.iter().map(|f| format!("@{f}")).collect::<Vec<_>>().join(" then ")
+                meta.fallback.iter().map(|f| copy::role(f)).collect::<Vec<_>>().join(" then ")
             };
             let description = meta.description.as_deref().and_then(|d| d.lines().next()).unwrap_or("None");
             groups.push(Group {
@@ -287,7 +297,7 @@ impl Setup {
         }
         stops.extend([Stop::Cancel, Stop::Save]);
         let status = message.map(|m| Status { tone: Tone::Warn, line: m.into() });
-        let panel = models::edit(&format!("@{}", role.name), groups, selected, status, None);
+        let panel = models::edit(&copy::role(&role.name), groups, selected, status, None);
         self.show(panel, Pick::Models(Screen::Form(stops)));
     }
 
@@ -305,6 +315,7 @@ impl Setup {
     fn show_fallbacks(&mut self, keep: Option<&str>) {
         let Some((r, e)) = self.roles.as_ref().and_then(|r| r.edit.as_ref().map(|e| (r, e))) else { return };
         let name = r.roles[e.at].name.clone();
+        // gate: allow(swallowed-error) a role without metadata has no fallbacks
         let list = e.meta.as_ref().map(|m| m.fallback.clone()).unwrap_or_default();
         let choices: Vec<String> = r.roles.iter().map(|v| v.name.clone()).filter(|v| *v != name).collect();
         let mut rows: Vec<_> = choices
@@ -314,7 +325,7 @@ impl Setup {
                     Some(i) => format!("Fallback {} · Enter removes it", i + 1),
                     None => "Enter adds it at the end".into(),
                 };
-                row(&format!("@{c}"), &detail, false)
+                row(&copy::role(c), &detail, false)
             })
             .collect();
         rows.push(row("Done", "Back to the role", false));
@@ -329,7 +340,7 @@ impl Setup {
             .or_else(|| list.first().and_then(|f| choices.iter().position(|c| c == f)))
             .unwrap_or(0);
         self.show(
-            models::fallbacks(&format!("@{name}"), &note, rows, at, None),
+            models::fallbacks(&copy::role(&name), &note, rows, at, None),
             Pick::Models(Screen::Fallbacks(choices)),
         );
     }
@@ -346,20 +357,25 @@ impl Setup {
         }
         let token = self.models_refresh.to_string();
         match step {
-            REFRESH_SOURCES_STEP => decode::<Vec<String>>(r)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|source| self.call(Tag::unowned(REFRESH_SOURCE_STEP).noted(&token), REFRESH_SOURCE, json!(source)))
-                .collect(),
+            REFRESH_SOURCES_STEP => match decode::<Vec<String>>(r) {
+                Ok(sources) => sources
+                    .into_iter()
+                    .map(|source| {
+                        self.call(Tag::unowned(REFRESH_SOURCE_STEP).noted(&token), REFRESH_SOURCE, json!(source))
+                    })
+                    .collect(),
+                Err(e) => self.fail(format!("Could not refresh the model list: {e}")),
+            },
             REFRESH_SOURCE_STEP => {
                 vec![self.call(Tag::unowned(REFRESH_ROWS_STEP).noted(&token), MODEL_ROWS, Value::Null)]
             }
-            REFRESH_ROWS_STEP => {
-                if let Ok(rows) = decode::<ModelRows>(r) {
+            REFRESH_ROWS_STEP => match decode::<ModelRows>(r) {
+                Ok(rows) => {
                     self.show_models(rows);
+                    Vec::new()
                 }
-                Vec::new()
-            }
+                Err(e) => self.fail(format!("Could not refresh the model list: {e}")),
+            },
             _ => Vec::new(),
         }
     }
@@ -425,7 +441,7 @@ impl Setup {
                     self.typed = Some(Typed {
                         input: Input::RoleName,
                         label: "Role name".into(),
-                        value: Zeroizing::new(String::new()),
+                        value: Entry::blank(false),
                         note: None,
                     });
                 }
@@ -434,8 +450,12 @@ impl Setup {
             Screen::Form(stops) => self.form_stop(stops.get(i).copied(), i, shown),
             Screen::Models(ids) => {
                 if let (Some(id), Some(e)) = (ids.get(i), self.roles.as_mut().and_then(|r| r.edit.as_mut())) {
-                    let suffix =
-                        e.draft.as_deref().map(|v| v[split_level(v).0.len()..].to_string()).unwrap_or_default();
+                    let suffix = e
+                        .draft
+                        .as_deref()
+                        .map(|v| v[split_level(v).0.len()..].to_string())
+                        // gate: allow(swallowed-error) no draft has no level suffix to keep
+                        .unwrap_or_default();
                     e.draft = Some(format!("{id}{suffix}"));
                 }
                 self.show_edit(0, None);
@@ -479,7 +499,7 @@ impl Setup {
                     self.typed = Some(Typed {
                         input: Input::SetName,
                         label: "Set name".into(),
-                        value: Zeroizing::new(String::new()),
+                        value: Entry::blank(false),
                         note: None,
                     });
                     Vec::new()
@@ -511,11 +531,12 @@ impl Setup {
                     .and_then(|r| r.edit.as_ref())
                     .and_then(|e| e.meta.as_ref())
                     .and_then(|m| m.description.clone())
+                    // gate: allow(swallowed-error) a role with no description starts the field empty
                     .unwrap_or_default();
                 self.typed = Some(Typed {
                     input: Input::RoleDescription,
                     label: "Description".into(),
-                    value: Zeroizing::new(current),
+                    value: Entry::plain(&current),
                     note: None,
                 });
                 Vec::new()
@@ -572,6 +593,7 @@ impl Setup {
         match e.meta.clone() {
             Some(meta) => {
                 let args = serde_json::to_value(EditCustomRole { set, role, model, meta }).unwrap_or(Value::Null);
+                // gate: allow(destructive-without-confirmed) the form's own Save of what the user just edited; deleting a role asks
                 self.ask(call, EDIT_CUSTOM_ROLE, args)
             }
             None => {
@@ -582,7 +604,7 @@ impl Setup {
     }
 
     /// The alert's answer for a role's deletion.
-    pub(super) fn role_delete(&mut self, name: String) -> Vec<Act> {
+    pub(super) fn role_delete(&mut self, name: String, _: Confirmed) -> Vec<Act> {
         let Some(r) = &self.roles else { return Vec::new() };
         let set = r.set.clone();
         let args = EditCustomRole { set: set.clone(), role: name.clone(), model: None, meta: RoleMeta::default() };
@@ -655,7 +677,7 @@ impl Setup {
             .sets
             .iter()
             .map(|s| {
-                let mut detail = format!("@default: {}", s.default.as_deref().unwrap_or("(none)"));
+                let mut detail = format!("Default: {}", s.default.as_deref().unwrap_or("(none)"));
                 if s.active {
                     detail.push_str(" · active");
                 }
@@ -668,13 +690,14 @@ impl Setup {
     }
 
     /// The field a models input shows.
-    pub(super) fn models_field(&self, input: Input, label: &str, value: &str) -> Panel {
+    pub(super) fn models_field(&self, input: Input, label: &str, value: &Entry) -> Panel {
         let title = match input {
             Input::RoleName => "New role".to_string(),
             Input::RoleDescription => self
                 .roles
                 .as_ref()
                 .and_then(|r| r.edit.as_ref().map(|e| format!("Describe @{}", r.roles[e.at].name)))
+                // gate: allow(swallowed-error) with no role being edited the title is blank
                 .unwrap_or_default(),
             _ => "New model set".to_string(),
         };

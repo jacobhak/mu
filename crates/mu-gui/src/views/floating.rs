@@ -3,7 +3,9 @@
 //! (`⚑` on a tab and a tile), and the dock while a program the window runs holds the keys (`Editing in …`).
 use super::{Glyph, Icon, ViewCtx, button, dock_frame, icon, separator, shortcut, small, text, ui};
 use crate::child::Mode;
+use crate::keys::{self, Prim};
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Window, div, px};
 use std::rc::Rc;
@@ -35,7 +37,11 @@ pub fn view(c: &ViewCtx, panel: FloatingPanel) -> AnyElement {
         .gap(px(metrics::GRID))
         .h(px(metrics::ROW_H))
         .px(px(metrics::PAD))
-        .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(title))
+        .child(press::truncated(
+            "float-title",
+            div().flex_1().font_weight(ty::BODY.emphasized).child(title.clone()),
+            title,
+        ))
         .child(div().flex_none().text_color(t.secondary).child(host))
         .child(actions(t, on_open, on_close));
     div()
@@ -76,15 +82,13 @@ fn actions(t: &Theme, on_open: Option<Press>, on_close: Option<Press>) -> Div {
         .child(action(t, "Close", "Esc", on_close))
 }
 
-/// A dialog-style action: a button, then its key. A button with no handler draws without one.
+/// A dialog-style action: a button with its key inside. A button with no handler draws without one.
 fn action(t: &Theme, label: &'static str, keys: &str, on: Option<Press>) -> AnyElement {
-    let b = match on {
-        Some(f) => {
-            button(t, label, false).id(label).cursor_pointer().on_click(move |_, w, cx| f(w, cx)).into_any_element()
-        }
-        None => button(t, label, false).into_any_element(),
-    };
-    div().flex().items_center().gap(px(metrics::GRID)).child(b).child(shortcut(t, keys)).into_any_element()
+    let b = button(t, label, false).gap(px(metrics::GRID)).child(shortcut(t, keys));
+    match on {
+        Some(f) => press::pressable_fill(label, b, None, move |_, w, cx| f(w, cx)).into_any_element(),
+        None => b.into_any_element(),
+    }
 }
 
 /// The `⚑` that marks a request waiting on the user: on a tab, a tile and a session's row.
@@ -93,6 +97,7 @@ pub fn flag(t: &Theme) -> Glyph {
 }
 
 /// A tab's title; while sessions in it need the user, the `⚑` and their count follow it.
+#[cfg(feature = "shots")]
 pub fn tab_title(t: &Theme, title: &str, waiting: usize) -> Div {
     div().flex().items_center().gap(px(metrics::GRID)).child(title.to_string()).when(waiting > 0, |d| {
         d.child(small(t).flex().items_center().text_color(t.warn).child(flag(t)).child(waiting.to_string()))
@@ -105,6 +110,7 @@ pub fn tab_title(t: &Theme, title: &str, waiting: usize) -> Div {
 pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElement {
     let t = c.t;
     let (cancel, done) = (act.clone(), act);
+    let (cancel_key, submit_key) = (keys::hint(&Prim::Cancel.key()), keys::hint(&Prim::Submit.key()));
     let footer = div()
         .flex()
         .flex_none()
@@ -112,28 +118,32 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
         .gap(px(metrics::STACK))
         .when(mode == Mode::Visual, |d| {
             d.child(match cancel {
-                Some(f) => button(t, "Cancel", false)
-                    .id("program-cancel")
-                    .gap(px(metrics::GRID))
-                    .cursor_pointer()
-                    .child(shortcut(t, "Esc"))
-                    .on_click(move |_, w, cx| f(true, w, cx))
-                    .into_any_element(),
-                None => button(t, "Cancel", false).gap(px(metrics::GRID)).child(shortcut(t, "Esc")).into_any_element(),
+                Some(f) => press::pressable_fill(
+                    "program-cancel",
+                    button(t, "Cancel", false).gap(px(metrics::GRID)).child(shortcut(t, &cancel_key)),
+                    None,
+                    move |_, w, cx| f(true, w, cx),
+                )
+                .into_any_element(),
+                None => {
+                    button(t, "Cancel", false).gap(px(metrics::GRID)).child(shortcut(t, &cancel_key)).into_any_element()
+                }
             })
         })
         .when(mode == Mode::Default, |d| {
             d.child(match done {
-                Some(f) => button(t, "Done", c.focused)
-                    .id("program-done")
-                    .gap(px(metrics::GRID))
-                    .cursor_pointer()
-                    .child(shortcut(t, "Enter").when(c.focused, |d| d.text_color(t.on_selection)))
-                    .on_click(move |_, w, cx| f(false, w, cx))
-                    .into_any_element(),
+                Some(f) => press::pressable_fill(
+                    "program-done",
+                    button(t, "Done", c.focused)
+                        .gap(px(metrics::GRID))
+                        .child(shortcut(t, &submit_key).when(c.focused, |d| d.text_color(t.on_selection))),
+                    None,
+                    move |_, w, cx| f(false, w, cx),
+                )
+                .into_any_element(),
                 None => button(t, "Done", c.focused)
                     .gap(px(metrics::GRID))
-                    .child(shortcut(t, "Enter").when(c.focused, |d| d.text_color(t.on_selection)))
+                    .child(shortcut(t, &submit_key).when(c.focused, |d| d.text_color(t.on_selection)))
                     .into_any_element(),
             })
         });
@@ -142,7 +152,7 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
         .items_center()
         .gap(px(metrics::GRID))
         .child(icon(Icon::Loader, ty::BODY, t.accent))
-        .child(ui(t).flex_1().min_w_0().truncate().child(line.to_string()));
+        .child(press::truncated("dock-line", ui(t).flex_1().child(line.to_string()), line.to_string()));
     dock_frame(t, c.focused).child(head).child(footer).into_any_element()
 }
 

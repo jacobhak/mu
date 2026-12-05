@@ -8,7 +8,7 @@ use crate::settings::model::{Editing, Facts, Msg, Prefs};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::{Icon, ViewCtx, icon, separator, small};
 use gpui::prelude::*;
-use gpui::{App, Div, MouseButton, MouseDownEvent, Window, div, px};
+use gpui::{App, Div, MouseDownEvent, Window, div, px};
 use std::rc::Rc;
 
 /// What a click asks the window to do (`settings.rs` runs it).
@@ -121,10 +121,15 @@ pub fn window(c: &ViewCtx, m: &Model, ask: &Ask) -> Div {
     )
 }
 
-/// A click handler that asks the window for `msg`.
+/// A press handler that asks the window for `msg`.
 pub fn press(ask: &Ask, msg: Msg) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     let ask = ask.clone();
     move |_, window, cx| ask(msg.clone(), window, cx)
+}
+
+/// `el` as a control that asks the window for `msg` when pressed.
+pub fn pressed(el: Div, ask: &Ask, msg: Msg) -> Div {
+    crate::ux::press::pressable_down(el, None, press(ask, msg))
 }
 
 /// The toolbar: one pane per item, icon above its label, the selected one on `fill`.
@@ -132,20 +137,27 @@ fn toolbar(t: &Theme, selected: Pane, ask: &Ask) -> Div {
     div().flex().flex_none().items_center().gap(px(metrics::GRID)).px(px(metrics::PAD)).py(px(metrics::GRID)).children(
         Pane::ALL.into_iter().map(|p| {
             let on = p == selected;
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .flex_col()
-                .items_center()
-                .gap(px(metrics::GRID))
-                .py(px(metrics::GRID))
-                .rounded(px(metrics::RADIUS))
-                .when(on, |d| d.bg(t.fill))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, press(ask, Msg::Pane(p)))
-                .child(icon(p.icon(), ty::TITLE2, if on { t.accent } else { t.secondary }))
-                .child(small(t).whitespace_nowrap().text_color(if on { t.label } else { t.secondary }).child(p.title()))
+            pressed(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(metrics::GRID))
+                    .py(px(metrics::GRID))
+                    .rounded(px(metrics::RADIUS))
+                    .when(on, |d| d.bg(t.fill))
+                    .child(icon(p.icon(), ty::TITLE2, if on { t.accent } else { t.secondary }))
+                    .child(
+                        small(t)
+                            .whitespace_nowrap()
+                            .text_color(if on { t.label } else { t.secondary })
+                            .child(p.title()),
+                    ),
+                ask,
+                Msg::Pane(p),
+            )
         }),
     )
 }

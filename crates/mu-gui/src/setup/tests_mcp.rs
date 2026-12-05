@@ -100,7 +100,7 @@ fn a_servers_actions_depend_on_whether_it_is_on_and_needs_a_login() {
     let labels: Vec<String> = rows(&s).into_iter().map(|r| r.0).collect();
     assert_eq!(labels, ["Enable", "Remove…"]);
     let Some(Panel::List(l)) = s.panel() else { panic!() };
-    assert_eq!(l.common.title, "mcp:a · off");
+    assert_eq!(l.common.title, "a · off");
 
     let mut s = driver();
     start(&mut s, vec![server("a", "needs login", true, true)], vec![]);
@@ -127,7 +127,7 @@ fn disabling_switches_the_server_then_brings_the_running_ones_in_line() {
     let (_, name, args) = only_call(&acts);
     assert_eq!((name, args), (MCP_SET_ENABLED, json!(["a", false])));
     let acts = answer(&mut s, &acts, json!(true));
-    assert!(say(&acts, "disabled mcp:a"));
+    assert!(say(&acts, "Disabled MCP server a"));
     let (_, name, _) = only_call(&acts);
     assert_eq!(name, MCP_APPLY);
     let acts = answer(&mut s, &acts, json!({"lines": ["mcp:a off"], "refresh": true}));
@@ -142,7 +142,7 @@ fn enabling_a_server_that_is_on_already_says_so_and_changes_nothing() {
     open_actions(&mut s, server("a", "off", false, false));
     let acts = s.choose(Some(0));
     let acts = answer(&mut s, &acts, json!(false));
-    assert!(say(&acts, "mcp:a is already enabled") && calls(&acts).is_empty(), "{acts:?}");
+    assert!(say(&acts, "MCP server a is already enabled") && calls(&acts).is_empty(), "{acts:?}");
 }
 
 #[test]
@@ -154,11 +154,13 @@ fn test_reconnects_after_checking_the_server_is_loaded_and_says_how_it_went() {
     let (_, name, _) = only_call(&acts);
     assert_eq!(name, MCP_NAMES);
     let acts = answer(&mut s, &acts, json!(["a"]));
-    assert!(say(&acts, "connecting mcp:a"));
+    assert!(say(&acts, "Connecting MCP server a"));
     let (_, name, args) = only_call(&acts);
     assert_eq!((name, args), (MCP_RECONNECT, json!(["a", true])), "Test lists the tools");
     let acts = answer(&mut s, &acts, json!({"tools": 3, "changed": true, "ms": 12, "listing": ""}));
-    assert!(say(&acts, "mcp:a: connected, 3 tools (12 ms)") && acts.iter().any(|a| matches!(a, Act::RefreshTools)));
+    assert!(
+        say(&acts, "MCP server a: connected, 3 tools (12 ms)") && acts.iter().any(|a| matches!(a, Act::RefreshTools))
+    );
 }
 
 #[test]
@@ -179,23 +181,23 @@ fn removing_waits_for_the_alert_and_a_dismissed_alert_leaves_the_actions() {
     open_actions(&mut s, server("a", "ok", true, false));
     let acts = s.choose(Some(3));
     assert!(
-        matches!(acts.as_slice(), [Act::Confirm { title, ok: "Remove", .. }] if title == "Remove mcp:a?"),
+        matches!(acts.as_slice(), [Act::Confirm { title, ok: "Remove", .. }] if title == "Remove MCP server a?"),
         "{acts:?}"
     );
     assert!(s.panel().is_some(), "the actions stay behind the alert");
-    assert!(s.confirmed(false).is_empty());
+    assert!(s.confirmed(None).is_empty());
     let Some(Panel::List(l)) = s.panel() else { panic!("the actions") };
-    assert_eq!(l.common.title, "mcp:a · ok");
+    assert_eq!(l.common.title, "a · ok");
 
     let acts = s.choose(Some(3));
     assert!(matches!(acts.as_slice(), [Act::Confirm { .. }]));
-    let acts = s.confirmed(true);
+    let acts = s.confirmed(Some(Confirmed::yes()));
     let (_, name, args) = only_call(&acts);
     assert_eq!((name, args), (MCP_REMOVE, json!("a")));
     let acts = answer(&mut s, &acts, json!(["/h/.mu/mcp.json"]));
-    assert!(say(&acts, "removed mcp:a from /h/.mu/mcp.json"));
+    assert!(say(&acts, "Removed MCP server a from /h/.mu/mcp.json"));
     assert_eq!(only_call(&acts).1, MCP_APPLY);
-    assert!(s.confirmed(true).is_empty(), "an answer with no alert asked does nothing");
+    assert!(s.confirmed(Some(Confirmed::yes())).is_empty(), "an answer with no alert asked does nothing");
 }
 
 #[test]
@@ -230,8 +232,8 @@ fn an_oauth_sign_in_opens_the_link_takes_the_paste_and_loads_the_tools() {
     let acts = push(&mut s, "mcp_login_url", json!({"flow": 7, "url": "https://auth.example/a"}));
     assert!(acts.iter().any(|a| matches!(a, Act::Open { .. })), "{acts:?}");
     let Some(Panel::Link(l)) = s.panel() else { panic!("the sign-in's link") };
-    assert_eq!((l.common.title.as_str(), l.url.as_str()), ("Log in to mcp:a", "https://auth.example/a"));
-    assert_eq!(l.waiting, "signing in to mcp:a…");
+    assert_eq!((l.common.title.as_str(), l.url.as_str()), ("Log in to MCP server a", "https://auth.example/a"));
+    assert_eq!(l.waiting.as_str(), "Signing in to MCP server a…");
 
     for c in "http://localhost/cb?code=c".chars() {
         s.type_text(Some(&c.to_string()));
@@ -333,7 +335,7 @@ fn a_settings_row_opens_its_server_rather_than_the_list() {
     assert_eq!((name, args), (MCP_SERVERS, json!(false)), "the second row's actions are asked for, not the first's");
     s.reply(tag, Ok(json!({"servers": [server("beta", "ok", true, false)], "warnings": [], "found": []})));
     match s.panel() {
-        Some(Panel::List(l)) => assert!(l.common.title.starts_with("mcp:beta"), "{}", l.common.title),
+        Some(Panel::List(l)) => assert!(l.common.title.starts_with("beta"), "{}", l.common.title),
         other => panic!("not the server's actions: {other:?}"),
     }
 }

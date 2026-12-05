@@ -88,19 +88,21 @@ fn question(q: &str, options: &[&str]) -> AskQuestion {
 }
 
 #[gpui::test]
-fn attaching_shows_no_dock_the_composer_says_so_and_the_replay_is_drawn_once_read(cx: &mut TestAppContext) {
+fn attaching_shows_its_state_with_a_cancel_and_the_replay_is_drawn_once_read(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
+    view.update(vcx, |v, _| v.set_host_name("dev-vm".into()));
     feed(vcx, &view, SessionOut::Connected(connected_info()));
     view.read_with(vcx, |v, _| {
         assert!(v.attaching_host().is_some(), "still attaching");
-        assert!(v.dialogs.shown.is_none(), "no dock for it");
+        assert_eq!(v.dock_name(), "connection");
+        assert_eq!(v.conn.as_ref().map(|c| c.buttons().0), Some(&["Cancel"][..]), "and a way out");
     });
     event(vcx, &view, AgentEvent::Replay(true));
     for i in 0..300 {
         event(vcx, &view, AgentEvent::Notice(format!("old {i}")));
     }
     view.read_with(vcx, |v, _| {
-        assert!(v.agent.catching_up && v.attaching_host().is_some() && v.dialogs.shown.is_none());
+        assert!(v.agent.catching_up && v.attaching_host().is_some() && v.dock_name() == "connection");
     });
     event(vcx, &view, AgentEvent::Replay(false));
     event(vcx, &view, AgentEvent::Notice("live".into()));
@@ -113,14 +115,154 @@ fn attaching_shows_no_dock_the_composer_says_so_and_the_replay_is_drawn_once_rea
 #[gpui::test]
 fn esc_while_attaching_lets_go_of_the_session(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
+    view.update(vcx, |v, _| v.set_host_name("dev-vm".into()));
     // The session's own thread wakes the window's task when it ends: the scheduler must allow a wake from outside.
     vcx.executor().allow_parking();
     // A command that never answers the hello: the session stays attaching.
     let session = Session::start(Link::new("exec sleep 30".into(), None)).unwrap();
-    view.update_in(vcx, |v, window, cx| v.attach(session, window, cx));
+    view.update_in(vcx, |v, window, cx| {
+        v.attach(session, window, cx);
+        v.settle(window, cx);
+    });
     view.read_with(vcx, |v, _| assert!(v.attaching_host().is_some() && v.session.is_some()));
     vcx.simulate_keystrokes("escape");
-    view.read_with(vcx, |v, _| assert!(v.session.is_none(), "Esc gave up attaching"));
+    view.read_with(vcx, |v, _| {
+        assert!(v.session.is_none(), "Esc gave up attaching");
+        assert!(v.attaching_host().is_none(), "no 'attaching' left on screen");
+        assert_eq!(v.dock_line(), format!("Detached · the agent on {} keeps running", v.host_name));
+    });
+}
+
+/// What each pending state turns into for each way out, and what the tile then shows.
+#[gpui::test]
+fn every_pending_state_can_be_left_by_esc_and_by_its_button(cx: &mut TestAppContext) {
+    #[derive(Clone, Copy, Debug)]
+    enum Out {
+        Esc,
+        Button,
+    }
+    let host = |v: &SessionView| v.host_name.clone();
+    for out in [Out::Esc, Out::Button] {
+        for state in ["attaching", "reconnecting", "starting"] {
+            let (view, vcx) = setup(cx);
+            view.update(vcx, |v, _| v.set_host_name("dev-vm".into()));
+            view.update_in(vcx, |v, window, cx| {
+                if state == "starting" {
+                    v.make_draft(DraftSettings::default(), None, window, cx);
+                    v.conn = Some(ConnState::Starting { host: host(v) });
+                    v.first = Some(First {
+                        input: UserInput { text: "hello".into(), images: Vec::new(), command: None },
+                        shown: None,
+                        sent: false,
+                        before: Vec::new(),
+                    });
+                } else if state == "reconnecting" {
+                    v.conn = Some(ConnState::Reconnecting { host: host(v), secs: 3 });
+                } else {
+                    v.conn = Some(ConnState::Attaching { host: host(v), messages: None });
+                }
+                v.settle(window, cx);
+            });
+            view.read_with(vcx, |v, _| assert_eq!(v.dock_name(), "connection", "{state}: the state is shown"));
+            let cancelled = Rc::new(RefCell::new(false));
+            let seen = cancelled.clone();
+            let _sub = vcx.update(|_, cx| {
+                cx.subscribe(&view, move |_, ev: &SessionEvent, _| {
+                    if matches!(ev, SessionEvent::CancelStart) {
+                        *seen.borrow_mut() = true;
+                    }
+                })
+            });
+            match out {
+                Out::Esc => {
+                    view.update_in(vcx, |v, window, cx| v.on_key(&esc(), window, cx));
+                }
+                Out::Button => view.update_in(vcx, |v, window, cx| v.dock_press(Press::Cancel, window, cx)),
+            }
+            view.read_with(vcx, |v, cx| match state {
+                "starting" => {
+                    assert!(v.conn.is_none() && v.is_draft() && v.first.is_none(), "{out:?} {state}: a draft again");
+                    assert_eq!(v.composer_text(cx), "hello", "{out:?}: the message is back");
+                    assert!(notices(v).iter().any(|n| n.starts_with("Start cancelled")), "{out:?}: and it says so");
+                    assert!(*cancelled.borrow(), "{out:?}: the window is told");
+                }
+                _ => {
+                    assert!(v.session.is_none() && v.ended, "{out:?} {state}: let go");
+                    assert_eq!(
+                        v.dock_line(),
+                        format!("Detached · the agent on {} keeps running", v.host_name),
+                        "{out:?} {state}: shown"
+                    );
+                    assert!(v.attaching_host().is_none());
+                }
+            });
+        }
+    }
+}
+
+fn esc() -> KeyDownEvent {
+    KeyDownEvent { keystroke: gpui::Keystroke::parse("escape").unwrap(), is_held: false, prefer_character_input: false }
+}
+
+#[gpui::test]
+fn a_failed_start_survives_unrelated_events(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let failed = ConnState::StartFailed { host: "devbox".into(), why: "no space".into() };
+    view.update_in(vcx, |v, window, cx| {
+        v.conn = Some(failed.clone());
+        v.settle(window, cx);
+    });
+    event(vcx, &view, AgentEvent::Replay(true));
+    event(vcx, &view, AgentEvent::Replay(false));
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.conn, Some(failed));
+        assert_eq!(v.dock_name(), "connection");
+    });
+}
+
+/// A send that fails leaves no turn running and says why; the message comes back where it can.
+#[gpui::test]
+fn a_failed_send_leaves_running_false_with_a_notice(cx: &mut TestAppContext) {
+    use mu_front::composer::route::Delivery;
+    let prompt = Route::Send {
+        input: UserInput { text: "hi".into(), images: Vec::new(), command: None },
+        delivery: Delivery::Prompt,
+        observe: None,
+    };
+    for (name, route) in [("bash", Route::Bash { cmd: "ls".into(), include: false }), ("prompt", prompt)] {
+        let (view, vcx) = setup(cx);
+        view.update_in(vcx, |v, window, cx| {
+            v.ended = true;
+            v.submit(route, window, cx);
+        });
+        view.read_with(vcx, |v, cx| {
+            assert!(!v.agent.running, "{name}: nothing runs");
+            assert!(notices(v).iter().any(|n| n.starts_with("Not connected")), "{name}: the notice");
+            if name == "prompt" {
+                assert_eq!(v.composer_text(cx), "hi", "the message is back in the composer");
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn the_first_message_of_a_start_that_cannot_be_sent_comes_back(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.ended = true;
+        v.first = Some(First {
+            input: UserInput { text: "first".into(), images: Vec::new(), command: None },
+            shown: None,
+            sent: false,
+            before: Vec::new(),
+        });
+        v.send_first(window, cx);
+    });
+    view.read_with(vcx, |v, cx| {
+        assert!(!v.agent.running);
+        assert_eq!(v.composer_text(cx), "first");
+        assert!(v.first.is_none());
+    });
 }
 
 #[gpui::test]
@@ -149,6 +291,21 @@ fn bash_command_well_wraps_and_can_be_opened_without_output(cx: &mut TestAppCont
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     let expanded = vcx.debug_bounds("bash-command").expect("command can be expanded without output");
     assert_eq!(expanded.size.height, running.size.height);
+}
+
+#[gpui::test]
+fn a_failed_bash_row_keeps_its_title_in_a_narrow_tile_and_wraps_its_facts(cx: &mut TestAppContext) {
+    use mu_base::tool::{BashMeta, ToolMeta, ToolOutput};
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(gpui::size(gpui::px(320.0), gpui::px(600.0)));
+    let args = json!({"command": "cargo clippy -p mu -- -D warnings", "timeout": 60});
+    event(vcx, &view, AgentEvent::ToolStart { id: "b".into(), name: "bash".into(), args, builtin: true });
+    let mut output = ToolOutput::err("");
+    output.meta = Some(ToolMeta::Bash(BashMeta { exit_code: Some(101), wall_secs: Some(18.0), ..BashMeta::default() }));
+    event(vcx, &view, AgentEvent::ToolEnd { id: "b".into(), name: "bash".into(), output });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let title = vcx.debug_bounds("bash-title").expect("the row's title is drawn");
+    assert!(f32::from(title.size.width) > 120.0, "the title keeps its room: {title:?}");
 }
 
 #[gpui::test]
@@ -314,7 +471,7 @@ fn the_model_chip_is_refused_during_a_turn_as_the_slash_command_is(cx: &mut Test
     let said = view.read_with(vcx, |v, _| notices(v));
     assert!(said.iter().any(|n| n == mu_front::commands::BUSY), "the model switch is refused: {said:?}");
     assert_eq!(
-        said.iter().filter(|n| n.contains("not connected")).count(),
+        said.iter().filter(|n| n.contains("Not connected")).count(),
         1,
         "only thinking got as far as sending (this tile has no agent): {said:?}"
     );
@@ -510,6 +667,8 @@ fn a_retry_wait_reads_its_seconds_from_the_reconnect_notice() {
     assert_eq!(retry_secs("connection lost; reconnecting in 2s (Ctrl-C quits)"), Some(2));
     assert_eq!(retry_secs("connection lost; reconnecting in 30s (Ctrl-C quits)"), Some(30));
     assert_eq!(retry_secs("not connected: waiting to reconnect"), None);
+    let sent = mu_front::attach::reconnect_notice(Duration::from_secs(7), "/reconnect retries now, Ctrl-C quits");
+    assert_eq!(retry_secs(&sent), Some(7));
 }
 
 // ------------------------------------------------------------------ the script agent, as bridge/tests.rs has it
@@ -1032,6 +1191,11 @@ fn the_composer_reads_and_adds_to_the_apps_prompt_history(cx: &mut TestAppContex
     store.fill(vec!["an earlier prompt".into()]);
     cx.update(|cx| cx.set_global(store.clone()));
     let (view, vcx) = setup(cx);
+    // Attached: Esc is the composer's, not the attach's cancel.
+    view.update_in(vcx, |v, window, cx| {
+        v.conn = None;
+        v.settle(window, cx);
+    });
     vcx.run_until_parked();
     vcx.simulate_keystrokes("up");
     vcx.run_until_parked();
@@ -1153,7 +1317,7 @@ fn the_model_chip_reads_a_list_that_failed_to_load_when_it_is_opened(cx: &mut Te
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(vcx.debug_bounds("chip-choice-0").is_none(), "nothing to pick from yet");
     view.read_with(vcx, |v, _| {
-        assert!(notices(v).iter().any(|n| n.contains("cannot list models")), "the failed read is reported");
+        assert!(notices(v).iter().any(|n| n.contains("Cannot list models")), "the failed read is reported");
     });
 
     open(vcx);

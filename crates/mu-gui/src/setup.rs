@@ -3,13 +3,15 @@
 //! out (a call on the session's bridge, a line in its transcript, the browser, the composer's bullets); host replies
 //! and pushed values come back through `reply` and `pushed`. Typed text is kept here, zeroized, and leaves only in
 //! the argument of the call that sends it.
+use crate::ux::Confirmed;
+use crate::ux::secret::Entry;
 use crate::views::setup::login;
 use crate::views::setup::{Common, Hit, Panel, Row, Status, Tone, custom, mcp, offers, signin, web};
 use mu_base::chatgpt::PROVIDER_ID;
 use mu_common::secret::Secret;
 use mu_front::flow::custom::panel::{Answer as CustomAnswer, Want};
 use mu_front::flow::key::{KeyOption, Offer as KeyOfferStep};
-use mu_front::flow::{Effect, FlowSlot, Screen, Tag, chatgpt, key};
+use mu_front::flow::{Effect, FlowSlot, Screen, Tag, key};
 use mu_front::host::chatgpt as chatgpt_host;
 use mu_front::host::gateway_login::{GATEWAY_LOGINS, GATEWAY_STEP, GatewayStep, LoginRow};
 use mu_front::host::keys::{KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo, LoginTarget};
@@ -23,7 +25,6 @@ use mu_front::open::OpenUrl;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use zeroize::Zeroizing;
 
 mod logout_theme;
 mod mcp_panel;
@@ -112,6 +113,9 @@ pub enum Act {
 pub enum Ask {
     RemoveServer(String),
     DeleteRole(String),
+    RemoveKey(KeyInfo),
+    SignOut,
+    RevertMemory(String),
 }
 
 // Arguments can hold a typed key, so `Debug` names the call and shows none of them.
@@ -213,7 +217,7 @@ enum Input {
 struct Typed {
     input: Input,
     label: String,
-    value: Zeroizing<String>,
+    value: Entry,
     note: Option<String>,
 }
 
@@ -280,7 +284,8 @@ pub struct Setup {
     chatgpt_signed_in: bool,
     /// The key facts the login picker is built from, while the gateway's sign-ins are read.
     held: Option<KeyFacts>,
-    /// The sign-in's prompt hides what is typed.
+    /// The sign-in's prompt hides what is typed: a new prompt's entry is made hidden.
+    // gate: allow(secret-bullets) the flow's request to hide the next entry; it carries no text
     masked: bool,
     /// The directory the session works in (the wizard reads its project files from it).
     cwd: PathBuf,
@@ -346,11 +351,7 @@ impl Setup {
             Start::ModelSets => self.sets_start(),
             Start::Logout => self.logout_list(),
             Start::Theme => self.start_theme(),
-            Start::Login => {
-                let seq = self.next();
-                self.pending = Some((seq, Pending::Login));
-                vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), KEY_ROWS, Value::Null)]
-            }
+            Start::Login => self.login_list(),
             Start::ImportOffer | Start::TrustOffer => {
                 let seq = self.next();
                 self.pending = Some((seq, Pending::Offer(start)));
@@ -368,6 +369,13 @@ impl Setup {
                 self.apply(fx)
             }
         }
+    }
+
+    /// Asks the host for the login picker's rows.
+    fn login_list(&mut self) -> Vec<Act> {
+        let seq = self.next();
+        self.pending = Some((seq, Pending::Login));
+        vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), KEY_ROWS, Value::Null)]
     }
 
     /// The host's answer to a call of the driver's or of a flow.
@@ -410,24 +418,25 @@ impl Setup {
     /// A value the host pushed: a sign-in's link, a line it reports, or its end.
     pub fn pushed(&mut self, p: Pushed) -> Vec<Act> {
         if p.name.starts_with("mcp_login_") {
-            return self.mcp_pushed(p).unwrap_or_default();
+            return self.mcp_pushed(p);
         }
+        let unreadable = |what: &str, e: serde_json::Error| format!("Unreadable {what} from the host: {e}");
         let fx = match p.name.as_str() {
             chatgpt_host::URL => match serde_json::from_value::<chatgpt_host::Url>(p.data) {
                 Ok(u) => self.slot.chatgpt_url(u.flow, &u.url, &self.keys),
-                Err(_) => return Vec::new(),
+                Err(e) => return self.fail(unreadable("sign-in link", e)),
             },
             chatgpt_host::NOTICE => match serde_json::from_value::<chatgpt_host::Notice>(p.data) {
                 Ok(n) => self.slot.chatgpt_notice(n.flow, &n.text),
-                Err(_) => return Vec::new(),
+                Err(e) => return self.fail(unreadable("sign-in message", e)),
             },
             chatgpt_host::DONE => match serde_json::from_value::<chatgpt_host::Done>(p.data) {
                 Ok(d) => self.slot.chatgpt_done(d.flow, d.error.map_or(Ok(()), Err)),
-                Err(_) => return Vec::new(),
+                Err(e) => return self.fail(unreadable("sign-in result", e)),
             },
             GATEWAY_STEP => match serde_json::from_value::<GatewayStep>(p.data) {
                 Ok(step) => self.slot.gateway_step(step, &self.keys),
-                Err(_) => return Vec::new(),
+                Err(e) => return self.fail(unreadable("sign-in step", e)),
             },
             _ => return Vec::new(),
         };
@@ -450,8 +459,8 @@ impl Setup {
             Some(Panel::List(l)) if row.is_none() && !l.shown().contains(&l.selected) => return Vec::new(),
             Some(Panel::List(l)) => l.selected,
             Some(Panel::Form(f)) => f.selected,
-            // A diff's or facts screen's primary button is its only choice.
-            Some(Panel::Diff(_) | Panel::Facts(_)) => 0,
+            // A diff screen's primary button is its only choice.
+            Some(Panel::Diff(_)) => 0,
             _ => return Vec::new(),
         };
         let i = row.unwrap_or(selected);
@@ -521,7 +530,7 @@ impl Setup {
             },
             Pick::ChatGpt(options) => match options.get(i).cloned() {
                 Some(KeyOption::SignIn) => self.begin_chatgpt(),
-                Some(KeyOption::SignOut) => self.apply(chatgpt::sign_out()),
+                Some(KeyOption::SignOut) => self.ask_sign_out(),
                 Some(KeyOption::Forget) => {
                     let fx = self.slot.chatgpt_forget();
                     self.apply(fx)
@@ -661,12 +670,37 @@ impl Setup {
                 let fx = self.slot.key_cancel();
                 self.apply(fx)
             }
-            _ => {
+            // Back from the ChatGPT menu is the login picker again.
+            Some(Pick::ChatGpt(_)) => {
+                self.screen = None;
+                self.login_list()
+            }
+            Some(Pick::Login(_) | Pick::Logout(_) | Pick::McpServers(_) | Pick::Import(_) | Pick::Trust(_)) => {
                 self.screen = None;
                 self.pending = None;
                 Vec::new()
             }
+            None => self.cancel_wait(),
         }
+    }
+
+    /// Esc on a wait with no picker (a host call, a key being checked): the call is forgotten, and the flow that
+    /// waits on it ends, so the panel closes instead of coming back.
+    fn cancel_wait(&mut self) -> Vec<Act> {
+        self.screen = None;
+        self.pending = None;
+        let fx = if self.slot.key().is_some() {
+            self.slot.key_cancel()
+        } else if self.slot.web().is_some() {
+            self.slot.web_pick(None)
+        } else if self.slot.mcp().is_some() {
+            self.slot.mcp_cancel()
+        } else if self.slot.custom().is_some() {
+            self.slot.custom_cancel()
+        } else {
+            return Vec::new();
+        };
+        self.apply(fx)
     }
 
     /// Moves the highlight of the picker on show (wrapping), or does nothing when no picker shows.
@@ -705,9 +739,7 @@ impl Setup {
         };
         match text {
             Some(s) => t.value.push_str(s),
-            None => {
-                t.value.pop();
-            }
+            None => t.value.pop(),
         }
         Vec::new()
     }
@@ -727,15 +759,7 @@ impl Setup {
         if let Some(t) = self.typed.as_mut() {
             match what {
                 Delete::Line => t.value.clear(),
-                Delete::Word => {
-                    let kept = t.value.trim_end().len();
-                    let cut = t.value[..kept]
-                        .char_indices()
-                        .rev()
-                        .find(|(_, c)| c.is_whitespace())
-                        .map_or(0, |(i, c)| i + c.len_utf8());
-                    t.value.truncate(cut);
-                }
+                Delete::Word => t.value.delete_word(),
             }
         }
         Vec::new()
@@ -744,7 +768,7 @@ impl Setup {
     /// The field's text changed in the live field (a field that is not a secret): the flow's typed line is this.
     pub fn set_text(&mut self, text: &str) {
         if let Some(t) = self.typed.as_mut() {
-            t.value = Zeroizing::new(text.to_string());
+            t.value.set(text);
         }
     }
 
@@ -752,7 +776,7 @@ impl Setup {
     /// which the panel keeps itself, zeroized, and for a screen with no field.
     pub fn plain_field(&self) -> Option<(String, String)> {
         match self.panel()? {
-            Panel::Field(f) if !f.masked => Some((f.placeholder, f.value)),
+            Panel::Field(f) => f.value.plain_text().map(|v| (f.placeholder.clone(), v.to_string())),
             Panel::Link(l) => Some(("Paste the redirect URL".into(), l.paste)),
             _ => None,
         }
@@ -788,8 +812,9 @@ impl Setup {
         }
         if self.slot.chatgpt().is_some() {
             let title = self.flow_title();
+            // gate: allow(swallowed-error) the link arrives after the panel opens: it shows blank until then
             let url = self.link.clone().unwrap_or_default();
-            let paste = self.typed.as_ref().map_or_else(String::new, |t| t.value.to_string());
+            let paste = self.typed.as_ref().map_or_else(String::new, |t| t.value.shown());
             let p = signin::link(&title, &url, &paste, None);
             return Some(self.decorate(p));
         }
@@ -797,8 +822,9 @@ impl Setup {
             return Some(self.decorate(self.gateway_panel()));
         }
         if let Some(f) = self.slot.mcp_login() {
+            // gate: allow(swallowed-error) the link arrives after the panel opens: it shows blank until then
             let url = self.link.clone().unwrap_or_default();
-            let paste = self.typed.as_ref().map_or_else(String::new, |t| t.value.to_string());
+            let paste = self.typed.as_ref().map_or_else(String::new, |t| t.value.shown());
             return Some(self.decorate(mcp::login(&f.name, &url, &paste, None)));
         }
         if let Some(t) = &self.typed {
@@ -816,11 +842,11 @@ impl Setup {
             match e {
                 Effect::HostCall { tag, name, args } => acts.push(Act::Call { tag, name, args: args.0 }),
                 Effect::Notice(text) => {
-                    self.status = Some(Status { tone: Tone::Info, line: text.clone() });
+                    self.status = Some(Status { tone: Tone::Info, line: (&text).into() });
                     acts.push(Act::Say(text));
                 }
                 Effect::Error(text) => {
-                    self.status = Some(Status { tone: Tone::Err, line: text.clone() });
+                    self.status = Some(Status { tone: Tone::Err, line: (&text).into() });
                     acts.push(Act::Fail(text));
                 }
                 Effect::Screen(Screen::Close) => {
@@ -869,7 +895,7 @@ impl Setup {
                             self.typed = Some(Typed {
                                 input: Input::CustomText,
                                 label,
-                                value: Zeroizing::new(text),
+                                value: Entry::plain(&text),
                                 note: Some(view.title),
                             });
                         }
@@ -877,7 +903,7 @@ impl Setup {
                             self.typed = Some(Typed {
                                 input: Input::CustomKey,
                                 label: "Key".into(),
-                                value: Zeroizing::new(String::new()),
+                                value: Entry::blank(true),
                                 note: Some(view.title),
                             });
                         }
@@ -888,28 +914,20 @@ impl Setup {
                     self.typed.get_or_insert_with(|| Typed {
                         input: Input::Command,
                         label: "Command".into(),
-                        value: Zeroizing::new(String::new()),
+                        value: Entry::blank(false),
                         note: None,
                     });
                 }
                 Effect::Private | Effect::RestoreDraft(_) => {}
                 Effect::Mask => {
                     self.masked = true;
-                    self.typed = Some(Typed {
-                        input: Input::Key,
-                        label: "Key".into(),
-                        value: Zeroizing::new(String::new()),
-                        note: None,
-                    });
+                    self.typed =
+                        Some(Typed { input: Input::Key, label: "Key".into(), value: Entry::blank(true), note: None });
                     acts.push(Act::Mask(true));
                 }
                 Effect::Prompt(prompt) => {
-                    self.typed = Some(Typed {
-                        input: Input::Text,
-                        label: prompt,
-                        value: Zeroizing::new(String::new()),
-                        note: None,
-                    });
+                    self.typed =
+                        Some(Typed { input: Input::Text, label: prompt, value: Entry::blank(self.masked), note: None });
                 }
                 Effect::OpenUrl { url, refused } => {
                     self.link = Some(url.url.clone());
@@ -930,7 +948,7 @@ impl Setup {
                 Effect::Unmask => {
                     self.masked = false;
                     if let Some(t) = self.typed.as_mut() {
-                        t.value = Zeroizing::new(String::new());
+                        t.value = Entry::blank(false);
                     }
                     acts.push(Act::Mask(false));
                 }
@@ -942,7 +960,7 @@ impl Setup {
                     self.typed = Some(Typed {
                         input: Input::CustomKey,
                         label: "Key".into(),
-                        value: Zeroizing::new(String::new()),
+                        value: Entry::blank(true),
                         note: None,
                     });
                 }
@@ -979,7 +997,7 @@ impl Setup {
                     self.pending = Some((seq, Pending::Gateways));
                     vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), GATEWAY_LOGINS, Value::Null)]
                 }
-                Err(e) => self.fail(format!("could not read the keys: {e}")),
+                Err(e) => self.fail(format!("Could not read the keys: {e}")),
             },
             Pending::Gateways => {
                 let Some(facts) = self.held.take() else { return Vec::new() };
@@ -1004,6 +1022,7 @@ impl Setup {
                     if list.is_empty() {
                         return self.fail("There is nothing to import: no omp or pi setup is found.".into());
                     }
+                    // gate: allow(swallowed-error) no host name is the local host
                     let host = self.host.clone().unwrap_or_default();
                     self.show_offer(host, Offer::Import(list));
                     Vec::new()
@@ -1012,11 +1031,12 @@ impl Setup {
                     if start.untrusted_mcp.is_empty() {
                         return self.fail("Every MCP file of this project is trusted.".into());
                     }
+                    // gate: allow(swallowed-error) no host name is the local host
                     let host = self.host.clone().unwrap_or_default();
                     self.show_offer(host, Offer::Trust(start.untrusted_mcp));
                     Vec::new()
                 }
-                Err(e) => self.fail(format!("could not read the host's offers: {e}")),
+                Err(e) => self.fail(format!("Could not read the host's offers: {e}")),
             },
             Pending::Import(source) => match decode::<Imported>(r) {
                 Ok(done) => {
@@ -1059,11 +1079,11 @@ impl Setup {
                         let fx = self.slot.begin_key(id, target, Some(false), true);
                         self.apply(fx)
                     }
-                    Then::Remove(_) => self.remove_key(target),
+                    Then::Remove(_) => self.ask_remove_key(target),
                 },
                 Ok(None) if matches!(then, Then::Remove(_)) => {
-                    let Then::Remove(id) = then else { return Vec::new() };
-                    self.fail(format!("no API key support for `{id}`"))
+                    let Then::Remove(provider) = then else { return Vec::new() };
+                    self.fail(format!("No API key support for `{provider}`"))
                 }
                 Ok(None) if then == Then::Web => {
                     let fx = self.slot.web_key_done(false);
@@ -1084,13 +1104,13 @@ impl Setup {
                     fx.extend(self.slot.web_show());
                     self.apply(fx)
                 }
-                Err(e) => self.fail(format!("could not read the web search choice: {e}")),
+                Err(e) => self.fail(format!("Could not read the web search choice: {e}")),
             },
         }
     }
 
     fn fail(&mut self, text: String) -> Vec<Act> {
-        self.status = Some(Status { tone: Tone::Err, line: text.clone() });
+        self.status = Some(Status { tone: Tone::Err, line: (&text).into() });
         vec![Act::Fail(text)]
     }
 
@@ -1154,7 +1174,7 @@ impl Setup {
         if provider == PROVIDER_ID {
             return match option {
                 KeyOption::SignIn => self.begin_chatgpt(),
-                KeyOption::SignOut => self.apply(chatgpt::sign_out()),
+                KeyOption::SignOut => self.ask_sign_out(),
                 KeyOption::Forget => {
                     let fx = self.slot.chatgpt_forget();
                     self.apply(fx)
@@ -1177,7 +1197,7 @@ impl Setup {
                 self.apply(fx)
             }
             KeyOption::SignIn => self.begin_chatgpt(),
-            KeyOption::SignOut => self.apply(chatgpt::sign_out()),
+            KeyOption::SignOut => self.ask_sign_out(),
             KeyOption::Forget => {
                 let fx = self.slot.chatgpt_forget();
                 self.apply(fx)
@@ -1193,19 +1213,14 @@ impl Setup {
     fn submit(&mut self) -> Vec<Act> {
         if self.slot.gateway().is_some() {
             let Some(t) = self.typed.take() else { return Vec::new() };
-            let fx = self.slot.gateway_text(t.value.trim());
+            let fx = self.slot.gateway_text(t.value.expose_for_send().trim());
             return self.apply(fx);
         }
         if self.slot.mcp_login().is_some() {
-            let text = self.typed.take().map(|t| t.value).unwrap_or_else(|| Zeroizing::new(String::new()));
+            let text = self.typed.take().map_or_else(String::new, |t| t.value.expose_for_send().trim().to_string());
             // The sign-in keeps the panel: the field is ready for another paste until it ends.
-            self.typed = Some(Typed {
-                input: Input::Text,
-                label: String::new(),
-                value: Zeroizing::new(String::new()),
-                note: None,
-            });
-            let text = text.trim().to_string();
+            self.typed =
+                Some(Typed { input: Input::Text, label: String::new(), value: Entry::blank(false), note: None });
             if text.is_empty() {
                 return Vec::new();
             }
@@ -1213,15 +1228,10 @@ impl Setup {
             return self.apply(fx);
         }
         if self.slot.chatgpt().is_some() {
-            let text = self.typed.take().map(|t| t.value).unwrap_or_else(|| Zeroizing::new(String::new()));
-            let text = text.trim().to_string();
+            let text = self.typed.take().map_or_else(String::new, |t| t.value.expose_for_send().trim().to_string());
             if text.is_empty() {
-                self.typed = Some(Typed {
-                    input: Input::Text,
-                    label: String::new(),
-                    value: Zeroizing::new(String::new()),
-                    note: None,
-                });
+                self.typed =
+                    Some(Typed { input: Input::Text, label: String::new(), value: Entry::blank(false), note: None });
                 return Vec::new();
             }
             let fx = self.slot.chatgpt_paste(text);
@@ -1230,26 +1240,25 @@ impl Setup {
         let Some(t) = self.typed.take() else { return Vec::new() };
         match t.input {
             Input::Key | Input::Command => {
-                let text = t.value;
-                let fx = self.slot.key_text(text.as_str());
+                let fx = self.slot.key_text(t.value.expose_for_send());
                 self.apply(fx)
             }
             Input::Text => {
-                let text = t.value;
-                let fx = self.slot.mcp_line(text.as_str());
+                let fx = self.slot.mcp_line(t.value.expose_for_send());
                 self.apply(fx)
             }
             Input::CustomText => {
-                let text = t.value;
-                let fx = self.slot.custom_answer(CustomAnswer::Text(text.to_string()));
+                let fx = self.slot.custom_answer(CustomAnswer::Text(t.value.expose_for_send().to_string()));
                 self.apply(fx)
             }
             Input::CustomKey => {
-                let key = Secret::new(t.value.to_string());
+                let key = Secret::new(t.value.expose_for_send().to_string());
                 let fx = self.slot.custom_key(&key);
                 self.apply(fx)
             }
-            Input::RoleName | Input::RoleDescription | Input::SetName => self.models_text(t.input, &t.value),
+            Input::RoleName | Input::RoleDescription | Input::SetName => {
+                self.models_text(t.input, t.value.expose_for_send())
+            }
         }
     }
 
@@ -1281,7 +1290,7 @@ impl Setup {
         let Some(t) = &self.typed else {
             return Panel::Loading(Common { title, notes, ..Common::default() });
         };
-        let mut p = custom::text(&title, &t.label, &t.value, self.masked, None);
+        let mut p = custom::text(&title, &t.label, &t.value, None);
         if let Panel::Field(f) = &mut p {
             f.common.notes = notes;
             f.buttons.primary = Some("Continue");
@@ -1308,17 +1317,35 @@ impl Setup {
     }
 
     /// The platform alert's answer. A dismissed alert leaves the panel where it was.
-    pub fn confirmed(&mut self, yes: bool) -> Vec<Act> {
+    pub fn confirmed(&mut self, yes: Option<Confirmed>) -> Vec<Act> {
         let Some(ask) = self.asking.take() else { return Vec::new() };
-        match (ask, yes) {
-            (Ask::RemoveServer(name), true) => {
+        let Some(yes) = yes else { return Vec::new() };
+        match ask {
+            Ask::RemoveServer(name) => {
                 self.screen = None;
                 self.pick = None;
-                self.mcp_remove(name)
+                self.mcp_remove(name, yes)
             }
-            (Ask::DeleteRole(name), true) => self.role_delete(name),
-            _ => Vec::new(),
+            Ask::DeleteRole(name) => self.role_delete(name, yes),
+            Ask::RemoveKey(target) => self.remove_key(target, yes),
+            Ask::SignOut => self.sign_out(yes),
+            Ask::RevertMemory(sha) => self.memory_revert(sha, yes),
         }
+    }
+
+    /// The native alert asks first: `ask` is what runs when the user confirms.
+    fn ask_alert(&mut self, ask: Ask, title: String, detail: String, ok: &'static str) -> Vec<Act> {
+        self.asking = Some(ask);
+        vec![Act::Confirm { title, detail, ok }]
+    }
+
+    pub(super) fn ask_sign_out(&mut self) -> Vec<Act> {
+        self.ask_alert(
+            Ask::SignOut,
+            "Sign out of ChatGPT?".into(),
+            "The tokens are dropped and revoked. You sign in again to use it.".into(),
+            "Sign Out",
+        )
     }
 
     fn next(&mut self) -> u64 {
@@ -1341,7 +1368,7 @@ impl Setup {
             return "Add an MCP server".into();
         }
         if let Some(f) = self.slot.mcp_login() {
-            return format!("Log in to mcp:{}", f.name);
+            return mcp::login_title(&f.name);
         }
         if self.slot.web().is_some() {
             return "Web search".into();
@@ -1355,14 +1382,13 @@ impl Setup {
     /// A typed line's panel: a key is masked, a command shown as typed, a wizard's text and a custom field as they are.
     fn typed_panel(&self, t: &Typed) -> Panel {
         let title = t.note.clone().unwrap_or_else(|| self.flow_title());
-        let value = t.value.to_string();
+        let value = &t.value;
         match t.input {
-            Input::Key => login::paste(&title.replace(" API key", ""), &value, None),
-            Input::Command => login::command(&title.replace(" API key", ""), &value, None),
-            Input::Text => mcp::text("Add an MCP server", &t.label, &value, "", None),
-            Input::CustomText => custom::text(&title, &t.label, &value, false, None),
-            Input::CustomKey => custom::text(&title, &t.label, &value, true, None),
-            Input::RoleName | Input::RoleDescription | Input::SetName => self.models_field(t.input, &t.label, &value),
+            Input::Key => login::paste(&title.replace(" API key", ""), value, None),
+            Input::Command => login::command(&title.replace(" API key", ""), value, None),
+            Input::Text => mcp::text("Add an MCP server", &t.label, value, "", None),
+            Input::CustomText | Input::CustomKey => custom::text(&title, &t.label, value, None),
+            Input::RoleName | Input::RoleDescription | Input::SetName => self.models_field(t.input, &t.label, value),
         }
     }
 
@@ -1373,6 +1399,7 @@ impl Setup {
             Panel::List(l) => (&mut l.common, self.host.clone()),
             Panel::Field(f) => (&mut f.common, self.host.clone()),
             Panel::Link(l) => (&mut l.common, self.host.clone()),
+            #[cfg(feature = "shots")]
             Panel::Facts(f) => (&mut f.common, self.host.clone()),
             Panel::Form(f) => (&mut f.common, self.host.clone()),
             Panel::Diff(f) => (&mut f.common, self.host.clone()),

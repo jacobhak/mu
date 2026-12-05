@@ -1,7 +1,10 @@
 //! The custom endpoint panel: the panel's screens are a list (the form's
 //! rows, the auth choice, the listing, limits, costs) or one field's text, which the flow's `View` says. The key step
 //! is masked. Forms are grouped in the sketch; the flow sends rows, so they draw as list rows here.
-use super::{Buttons, Common, Control, Field, Form, FormRow, Group, List, Panel, Row, Status, Tone};
+use super::{Buttons, Common, Control, Field, Form, FormRow, Group, List, Panel, Row};
+#[cfg(feature = "shots")]
+use super::{Status, Tone};
+use crate::ux::secret::Entry;
 
 /// The endpoint's fields as the sketch's grouped form: a row each (label, value, chevron), then Cancel and Save.
 pub fn form(title: &str, context: &str, fields: Vec<(String, String)>, selected: usize, host: Option<String>) -> Panel {
@@ -33,8 +36,8 @@ pub fn list(title: &str, context: &str, rows: Vec<Row>, selected: usize, back: b
     })
 }
 
-/// One field's text, or the key (`masked`), with Cancel and Done. Esc goes back and writes nothing.
-pub fn text(title: &str, label: &str, typed: &str, masked: bool, host: Option<String>) -> Panel {
+/// One field's text, or the key (a hidden `typed`), with Cancel and Done. Esc goes back and writes nothing.
+pub fn text(title: &str, label: &str, typed: &Entry, host: Option<String>) -> Panel {
     Panel::Field(Field {
         common: Common {
             title: title.into(),
@@ -43,20 +46,20 @@ pub fn text(title: &str, label: &str, typed: &str, masked: bool, host: Option<St
             notes: vec!["Nothing is written until Save.".into()],
         },
         label: label.into(),
-        value: typed.into(),
+        value: typed.clone(),
         placeholder: String::new(),
-        masked,
         buttons: Buttons { leading: vec!["Cancel"], primary: Some("Done") },
     })
 }
 
 /// A listing that failed: the form stays as it was, and says so above the rows.
+#[cfg(feature = "shots")]
 pub fn listing_failed(title: &str, url: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
     Panel::List(List {
         common: Common {
             title: title.into(),
             host,
-            status: Some(Status { tone: Tone::Warn, line: format!("No answer from {url}.") }),
+            status: Some(Status { tone: Tone::Warn, line: format!("No answer from {url}.").into() }),
             notes: Vec::new(),
         },
         rows,

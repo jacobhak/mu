@@ -75,6 +75,7 @@ impl Input {
                 let token = InlineToken::new(c.to_string(), c.to_string()).with_label(label);
                 match content.with_token(at..at + c.len_utf8(), token) {
                     Ok(next) => content = next,
+                    // gate: allow(swallowed-error) the paste stays as its plain characters, unlabelled: the text is the same
                     Err(_) => return,
                 }
             }
@@ -192,8 +193,7 @@ impl Field for TextField<'_, '_> {
     /// removed cleanly without wiping undo history.
     fn key(&mut self, key: &Key, multiline: bool, km: &Keymap) -> Edit {
         if !self.state.selected_range().is_empty()
-            && key.mods == mu_front::keys::Mods::NONE
-            && matches!(key.code, mu_front::keys::KeyCode::Backspace | mu_front::keys::KeyCode::Delete)
+            && (crate::keys::is(key, crate::keys::Prim::Backspace) || crate::keys::is(key, crate::keys::Prim::Delete))
         {
             self.unhandled = true;
             return Edit::Unhandled;

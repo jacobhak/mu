@@ -19,8 +19,9 @@ pub enum Step {
     /// A picker; answer with `Answer::Pick(index)`.
     Pick { title: String, items: Vec<PickItem> },
     /// A line of text. The prompt is shown verbatim (it states any default). An empty answer
-    /// takes the default when there is one; `default: Some("")` means the step is optional.
-    Text { prompt: String, default: Option<String> },
+    /// takes the default when there is one; `default: Some("")` means the step is optional. A `secret`
+    /// line (env values, headers, a token) is never drawn as typed.
+    Text { prompt: String, default: Option<String>, secret: bool },
     /// Finished: add this server.
     Done(Draft),
     /// Finished: the user declined at the confirmation; add nothing.
@@ -130,20 +131,25 @@ impl Wizard {
             },
             Phase::Param(i) => {
                 let p = &self.presets[self.preset].params[i];
-                Step::Text { prompt: p.prompt.clone(), default: p.default.clone() }
+                Step::Text { prompt: p.prompt.clone(), default: p.default.clone(), secret: p.secret }
             }
             Phase::CmdLine => Step::Text {
                 prompt: "Command line, e.g. npx -y @modelcontextprotocol/server-filesystem .".into(),
                 default: None,
+                secret: false,
             },
             Phase::CmdEnv => Step::Text {
                 prompt: "Environment as K=V K2=V2 (optional; ${VAR} references work)".into(),
                 default: Some(String::new()),
+                secret: true,
             },
-            Phase::Url => Step::Text { prompt: "Server url, e.g. https://example.com/mcp".into(), default: None },
+            Phase::Url => {
+                Step::Text { prompt: "Server url, e.g. https://example.com/mcp".into(), default: None, secret: false }
+            }
             Phase::Headers => Step::Text {
                 prompt: "Headers as quoted words, e.g. \"Authorization: Bearer ${TOKEN}\" X-Foo=bar (optional)".into(),
                 default: Some(String::new()),
+                secret: true,
             },
             Phase::Level => Step::Pick {
                 title: "Save to".into(),
@@ -153,8 +159,12 @@ impl Wizard {
                 ],
             },
             Phase::Name => match &self.default_name {
-                Some(d) => Step::Text { prompt: format!("Server name [{d}]"), default: Some(d.clone()) },
-                None => Step::Text { prompt: "Server name (letters, digits, `_` and `-`)".into(), default: None },
+                Some(d) => Step::Text { prompt: format!("Server name [{d}]"), default: Some(d.clone()), secret: false },
+                None => Step::Text {
+                    prompt: "Server name (letters, digits, `_` and `-`)".into(),
+                    default: None,
+                    secret: false,
+                },
             },
             Phase::Confirm => Step::Pick {
                 title: "Add this server?".into(),
@@ -552,7 +562,7 @@ mod tests {
 
     fn prompt(w: &Wizard) -> (String, Option<String>) {
         match w.step() {
-            Step::Text { prompt, default } => (prompt, default),
+            Step::Text { prompt, default, .. } => (prompt, default),
             other => panic!("expected a text step, got {other:?}"),
         }
     }

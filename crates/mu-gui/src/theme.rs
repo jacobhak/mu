@@ -14,11 +14,13 @@ pub const SANS: &str = "sans-serif";
 
 /// The monospace families, most wanted first. `SF Mono` is a family only where Apple's developer font is installed
 /// (the system's own copy is a hidden `.SF NS Mono` no name reaches), and Core Text answers a name it lacks with
-/// Helvetica rather than an error, so the family is chosen from what the machine lists. The last is always there.
+/// Helvetica rather than an error, so the family is chosen from what the machine lists. The last is always there on
+/// macOS. GPUI's Linux text system matches family names exactly (`monospace` names no face), so Linux lists the
+/// families distributions install; the generic name is the last resort.
 #[cfg(target_os = "macos")]
 const MONO_FAMILIES: &[&str] = &["SF Mono", "Menlo"];
 #[cfg(not(target_os = "macos"))]
-const MONO_FAMILIES: &[&str] = &["monospace"];
+const MONO_FAMILIES: &[&str] = &["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "Ubuntu Mono", "monospace"];
 
 static MONO_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -30,6 +32,7 @@ pub fn mono() -> &'static str {
 /// Chooses the monospace family from the fonts installed, once, before any text is laid out.
 pub fn resolve_mono(installed: &[String]) {
     let family = MONO_FAMILIES.iter().copied().find(|f| installed.iter().any(|n| n == f));
+    // gate: allow(swallowed-error) set once: a second call finds the family already chosen
     let _ = MONO_FAMILY.set(family.unwrap_or(MONO_FAMILIES[MONO_FAMILIES.len() - 1]));
 }
 
@@ -145,6 +148,7 @@ fn parse_hex(s: &str) -> Option<Rgb> {
     if h.len() != 6 || !h.is_ascii() {
         return None;
     }
+    // gate: allow(swallowed-error) a value that is not a hex colour is None: the palette file's other lines are skipped
     let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
     Some((p(0)?, p(2)?, p(4)?))
 }
@@ -157,7 +161,7 @@ fn luminance((r, g, b): Rgb) -> f64 {
     0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
 }
 
-fn contrast(a: Rgb, b: Rgb) -> f64 {
+pub(crate) fn contrast(a: Rgb, b: Rgb) -> f64 {
     let (x, y) = (luminance(a), luminance(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
@@ -176,6 +180,24 @@ fn alpha(c: Rgb, a: f32) -> Hsla {
     let mut h = hsla(c);
     h.a = a;
     h
+}
+
+/// Text roles whose ink, at AppKit's alpha, falls short of the contrast the test holds them to: `(palette, role,
+/// lightness, alpha)`. The lightness replaces the ink's; the alpha stays unless one is given (the tertiary step of a
+/// light ink cannot reach 3:1 at its own alpha, so it is opaque).
+const LIGHTNESS: &[(&str, &str, f32, Option<f32>)] = &[
+    ("tokyo-night", "tertiary", 0.863, None),
+    ("catppuccin-latte", "label", 0.343, None),
+    ("catppuccin-latte", "secondary", 0.139, None),
+    ("catppuccin-latte", "tertiary", 0.55, Some(1.0)),
+    ("flexoki-light", "tertiary", 0.52, Some(1.0)),
+];
+
+fn lightened(palette: &str, role: &str, c: Hsla) -> Hsla {
+    match LIGHTNESS.iter().find(|(p, r, ..)| *p == palette && *r == role) {
+        Some(&(_, _, l, a)) => Hsla { l, a: a.unwrap_or(c.a), ..c },
+        None => c,
+    }
 }
 
 impl Palette {
@@ -265,8 +287,7 @@ pub struct Theme {
     // Fills, laid over whatever surface is below.
     /// `systemFill`: a box on a surface (cards, the dock, the composer, chips, code boxes).
     pub fill: Hsla,
-    /// `quaternarySystemFill`: hover. Nothing hovers until Phase 6 wires the controls.
-    #[allow(dead_code)]
+    /// `quaternarySystemFill`: hover.
     pub fill_faint: Hsla,
 
     // Selection and focus.
@@ -283,11 +304,12 @@ pub struct Theme {
     pub text_selection: Hsla,
     /// `unemphasizedSelectedTextBackgroundColor`: marks, and a selection without focus (the same ink step as
     /// `selection_unfocused`, read on macOS 27). Phase 6's pointer selection uses it.
-    #[allow(dead_code)]
     pub text_selection_unfocused: Hsla,
 
     // Hue carries state and interaction only.
     pub accent: Hsla,
+    /// `NSSwitch`'s knob: white on either appearance.
+    pub switch_knob: Hsla,
     pub ok: Hsla,
     pub warn: Hsla,
     pub err: Hsla,
@@ -344,9 +366,9 @@ impl Theme {
             name,
             dark,
             text: h(ink),
-            label: alpha(ink, s.label),
-            secondary: alpha(ink, s.secondary),
-            tertiary: alpha(ink, s.tertiary),
+            label: lightened(name, "label", alpha(ink, s.label)),
+            secondary: lightened(name, "secondary", alpha(ink, s.secondary)),
+            tertiary: lightened(name, "tertiary", alpha(ink, s.tertiary)),
             separator: alpha(ink, s.separator),
             fill: alpha(ink, s.fill),
             fill_faint: alpha(ink, s.fill_faint),
@@ -366,6 +388,7 @@ impl Theme {
             },
             text_selection_unfocused: alpha(ink, s.unemphasized),
             accent: h(accent),
+            switch_knob: gpui::white(),
             ok: h(green),
             warn: h(pal.get("yellow")),
             err: h(red),
@@ -414,5 +437,55 @@ mod tests {
         assert!(t.dark);
         assert_eq!(t.text_selection.s, 0.0, "neutral accent must keep text selection achromatic");
         assert!(t.ok.s > 0.3 && t.err.s > 0.3 && t.warn.s > 0.3, "semantic colors stay saturated");
+    }
+
+    /// `c` over the opaque `under`, as 0..=255 channels.
+    fn flatten(c: Hsla, under: Rgb) -> Rgb {
+        let c = gpui::Rgba::from(c);
+        let m = |top: f32, below: u8| ((top * c.a + (below as f32 / 255.0) * (1.0 - c.a)) * 255.0).round() as u8;
+        (m(c.r, under.0), m(c.g, under.1), m(c.b, under.2))
+    }
+
+    /// WCAG contrast of every text role on every surface it sits on, in every palette: body text (`text`, `label`)
+    /// 4.5:1, secondary, tertiary and disabled text 3:1, `on_selection` on the selection 4.5:1.
+    #[test]
+    fn text_roles_hold_their_contrast_on_the_surfaces_they_sit_on() {
+        let mut low = Vec::new();
+        for i in 0..PALETTES.len() {
+            let t = Theme::build(i);
+            let opaque = |c: Hsla| flatten(c, (0, 0, 0));
+            let base = [
+                ("window", opaque(t.window)),
+                ("chrome", opaque(t.chrome)),
+                ("sunk", opaque(t.sunk)),
+                ("surface", opaque(t.surface)),
+                ("well", opaque(t.well)),
+                ("raised", opaque(t.raised)),
+            ];
+            let mut surfaces: Vec<(String, Rgb)> = base.iter().map(|(n, c)| (n.to_string(), *c)).collect();
+            for (n, fill) in [("fill", t.fill), ("code_bg", t.code_bg), ("fill_faint", t.fill_faint)] {
+                surfaces.push((format!("{n} on window"), flatten(fill, base[0].1)));
+            }
+            let roles = [
+                ("text", t.text, 4.5),
+                ("label", t.label, 4.5),
+                ("secondary", t.secondary, 3.0),
+                ("tertiary", t.tertiary, 3.0),
+            ];
+            for (surface, bg) in &surfaces {
+                for (role, c, min) in roles {
+                    let ratio = contrast(flatten(c, *bg), *bg);
+                    if ratio < min {
+                        low.push(format!("{}: {role} on {surface}: {ratio:.2}:1 < {min}:1", t.name));
+                    }
+                }
+            }
+            let sel = opaque(t.selection);
+            let ratio = contrast(opaque(t.on_selection), sel);
+            if ratio < 4.5 {
+                low.push(format!("{}: on_selection on selection: {ratio:.2}:1 < 4.5:1", t.name));
+            }
+        }
+        assert!(low.is_empty(), "text contrast below the minimum:\n{}", low.join("\n"));
     }
 }

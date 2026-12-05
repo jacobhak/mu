@@ -101,7 +101,7 @@ fn the_agent_list_filters_confirms_and_terminates(cx: &mut TestAppContext) {
     app.wait_for("the tile to attach to its agent", |app| app.vcx.read_entity(&view, |v, _| v.ready()));
     // a second agent, started as the app starts one
     env.start_agent(&launch::AgentStart::default());
-    app.shell.update(&mut app.vcx, |s, _| s.set_agent_scope(mu_base::config::AgentScope::All));
+    app.shell.update(&mut app.vcx, |s, cx| s.set_agent_scope(mu_base::config::AgentScope::All, cx));
     let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list is in the first tab");
     app.wait_for("both agents in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown().len() == 2));
 
@@ -118,14 +118,15 @@ fn the_agent_list_filters_confirms_and_terminates(cx: &mut TestAppContext) {
     app.press("z escape");
     assert_eq!(app.vcx.read_entity(&list, |l, _| l.agents_shown().len()), 2, "Esc leaves Find with the rows back");
 
-    // `S` asks, `y` terminates the selected agent
+    // `S` asks with a native alert; Cancel leaves the agent, Stop Agent terminates the selected one
     let selected = app.vcx.read_entity(&list, |l, _| l.agents_shown()[l.agents_state().at].clone());
     app.press("shift-s");
-    assert!(
-        matches!(app.vcx.read_entity(&list, |l, _| l.agents_state().mode.clone()), crate::views::agents::Mode::Confirm(k) if k == selected),
-        "S asks before it terminates"
-    );
-    app.press("y");
+    app.wait_for("the terminate alert", |app| app.vcx.has_pending_prompt());
+    app.vcx.simulate_prompt_answer("Cancel");
+    assert!(env.agents().iter().any(|a| a.id == selected), "Cancel leaves the agent running");
+    app.press("shift-s");
+    app.wait_for("the terminate alert", |app| app.vcx.has_pending_prompt());
+    app.vcx.simulate_prompt_answer("Stop Agent");
     app.wait_for("the selected agent to be gone", |_| !env.agents().iter().any(|a| a.id == selected));
     assert_eq!(env.agents().len(), 1, "the other agent runs on");
 }
@@ -215,6 +216,17 @@ fn dragging_over_blocks_selects_them_and_cmd_c_copies_them(cx: &mut TestAppConte
     app.vcx.simulate_click(from, gpui::Modifiers::none());
     app.press("secondary-c");
     assert_eq!(app.clipboard().as_deref(), Some("kept"), "a click clears the selection");
+}
+
+#[gpui::test]
+fn typing_after_a_drag_select_reaches_the_composer(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let view = a_short_conversation(&mut app);
+    let (from, to) = (app.bounds("block-prompt").unwrap().center(), app.bounds("block-reply").unwrap().center());
+    app.drag(from, to);
+    app.type_text("abc");
+    app.vcx.read_entity(&view, |v, cx| assert_eq!(v.composer_text(cx), "abc", "the selection did not take the keys"));
 }
 
 #[gpui::test]
@@ -512,7 +524,7 @@ fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppC
         permissions: Some("ask".into()),
     };
     let id = env.start_agent(&start);
-    app.shell.update(&mut app.vcx, |s, _| s.set_agent_scope(mu_base::config::AgentScope::All));
+    app.shell.update(&mut app.vcx, |s, cx| s.set_agent_scope(mu_base::config::AgentScope::All, cx));
     let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list");
     app.wait_for("the agent in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown() == [id.clone()]));
     // idle: the app holds no connection to it, however long the list shows it
@@ -541,7 +553,7 @@ fn a_click_on_an_agent_row_opens_that_agent(cx: &mut TestAppContext) {
     let mut app = App::launch(cx);
     // an agent the app has no tile for
     let id = env.start_agent(&launch::AgentStart::default());
-    app.shell.update(&mut app.vcx, |s, _| s.set_agent_scope(mu_base::config::AgentScope::All));
+    app.shell.update(&mut app.vcx, |s, cx| s.set_agent_scope(mu_base::config::AgentScope::All, cx));
     let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list");
     app.wait_for("the agent in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown() == [id.clone()]));
     app.wait_for("its row to be laid out", |app| app.bounds("agent-row-0").is_some());
@@ -665,10 +677,12 @@ fn the_remote_command_starts_notifies_and_stops_an_agent_on_a_remote(cx: &mut Te
     send(&mut app, "/remote stop nothing-like-this");
     app.wait_for("the refusal", |app| {
         app.vcx
-            .read_entity(&view, |v, _| v.transcript_text().contains("no agent on a remote matches nothing-like-this"))
+            .read_entity(&view, |v, _| v.transcript_text().contains("No agent on a remote matches nothing-like-this"))
     });
     assert_eq!(env.agents().len(), 1, "a stop that names no agent stops none");
     send(&mut app, &format!("/remote stop {id}"));
+    app.wait_for("the stop alert", |app| app.vcx.has_pending_prompt());
+    app.vcx.simulate_prompt_answer("Stop Agent");
     app.wait_for("the agent to stop", |_| env.agents().is_empty());
 }
 

@@ -4,13 +4,14 @@
 //! view a tile holds (`ViewKind`) and carries out what a view asks through `TileEvent`.
 //!
 //! `let _ = this.update(..)` in a task: the error is the view or its window having closed while the load waited, and
-//! then there is nothing left to show it in.
+//! then there is nothing left to show it in. What an action or a load reports goes to `note`, a line in the tile.
 
 use crate::bridge::HostProxy;
-use crate::keys::Run;
+use crate::keys::{self, Prim, Run};
 use crate::session::SessionView;
 use crate::shell::ViewKind;
 use crate::theme::{Theme, ty};
+use crate::ux::{self, Confirmed, Note, note_line};
 use crate::views::agents::{self, Listing, Outcome as AgentOutcome};
 use crate::views::composer::input::Input;
 use crate::views::document::Doc;
@@ -26,8 +27,8 @@ use crate::views::transcript::{Toggle, TranscriptState};
 use crate::views::{ViewCtx, dim, text};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, PromptButton, PromptLevel, Render,
-    Subscription, Task, WeakEntity, Window, div,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Render, Subscription, Task, WeakEntity,
+    Window, div,
 };
 use mu_base::config::JumpCount;
 use mu_base::events::Command;
@@ -36,6 +37,8 @@ use mu_front::child::ChildThen;
 use mu_front::composer::Field;
 use mu_front::host::results::{Applied, ResultArgs};
 use mu_front::host::review::{Changes, DiffArgs, FILES_OUTLINE, OutlineArgs, OutlineLine, REVIEW_DIFF};
+use mu_front::keymap::{self, Keymap};
+use mu_front::keys::Mods;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -64,6 +67,7 @@ pub struct TileView {
     /// The view this entity draws; its session is `kind.session()`.
     kind: ViewKind,
     t: Theme,
+    km: Rc<Keymap>,
     /// The jobs view takes the keys while its tile has the focus.
     pub(crate) focus: FocusHandle,
     /// The session the view reads, as of the last sync.
@@ -88,6 +92,8 @@ pub struct TileView {
     sub_transcript: TranscriptState,
     memory: Option<MemoryState>,
     memory_started: bool,
+    /// What the last action or load of this view reported, drawn under the view.
+    note: Option<Note>,
     /// The agent list: its selection and fields, and the rows the shell gave it.
     agents: agents::State,
     listing: Listing,
@@ -152,11 +158,17 @@ impl TileView {
         cx.notify();
     }
 
+    /// The keymap changed (Settings wrote a key): the view reads its keys from it from now on.
+    pub fn set_keymap(&mut self, km: Rc<Keymap>) {
+        self.km = km;
+    }
+
     /// A view of `kind`, drawn in `t`. The shell's `sync` gives it its session and focus.
-    pub fn new(kind: ViewKind, t: Theme, cx: &mut Context<Self>) -> Self {
+    pub fn new(kind: ViewKind, t: Theme, km: Rc<Keymap>, cx: &mut Context<Self>) -> Self {
         Self {
             kind,
             t,
+            km,
             focus: cx.focus_handle(),
             session: None,
             focused: false,
@@ -174,6 +186,7 @@ impl TileView {
             sub_transcript: TranscriptState::default(),
             memory: None,
             memory_started: false,
+            note: None,
             agents: agents::State::default(),
             listing: Listing::default(),
             numbers: Vec::new(),
@@ -216,6 +229,7 @@ impl TileView {
             agents::Mode::Find(_) => Some("Find".to_string()),
             agents::Mode::Message { key, .. } => {
                 let title = self.listing.shown("").into_iter().find(|r| r.key == *key).map(|r| r.title.clone());
+                // gate: allow(swallowed-error) a row that is gone leaves the title out of the placeholder
                 Some(format!("Message {}…", title.unwrap_or_default()))
             }
             _ => None,
@@ -326,8 +340,11 @@ impl TileView {
         let (Some(path), Some(host)) = (want, self.host(cx)) else { return };
         let task = cx.spawn(async move |this, cx| {
             let doc = plan::load(&host, &path).await;
-            let _ = this.update(cx, |this, cx| {
-                this.plan = doc.ok();
+            ux::gone::update(&this, cx, |this, cx| {
+                match doc {
+                    Ok(doc) => this.plan = Some(doc),
+                    Err(e) => this.tell(Note::error(format!("The plan cannot be read: {e}")), cx),
+                }
                 cx.notify();
             });
         });
@@ -352,8 +369,14 @@ impl TileView {
         let Some(host) = s.host() else { return };
         let task = cx.spawn(async move |this, cx| {
             let events = subagent::load(&host, path).await;
-            let _ = this.update(cx, |this, cx| {
-                this.sub = events.ok().map(|e| Sub::from_events(&title, &host_name, e, true));
+            ux::gone::update(&this, cx, |this, cx| {
+                match events {
+                    Ok(e) => this.sub = Some(Sub::from_events(&title, &host_name, e, true)),
+                    Err(e) => {
+                        this.sub = None;
+                        this.tell(Note::error(format!("The subagent's transcript cannot be read: {e}")), cx);
+                    }
+                }
                 cx.notify();
             });
         });
@@ -374,10 +397,24 @@ impl TileView {
             _ => None,
         };
         let task = cx.spawn_in(window, async move |this, cx| {
-            let files: Vec<MemoryFile> = memory::files(&host, &cwd).await.unwrap_or_default();
-            let Some(path) = asked.or_else(|| files.first().map(|f| f.path.clone())) else { return };
-            let body = memory::load(&host, &path).await.unwrap_or_default();
-            let _ = this.update_in(cx, |this, window, cx| {
+            let loaded = async {
+                let files: Vec<MemoryFile> = memory::files(&host, &cwd).await?;
+                let Some(path) = asked.or_else(|| files.first().map(|f| f.path.clone())) else { return Ok(None) };
+                let body = memory::load(&host, &path).await?;
+                Ok::<_, String>(Some((files, path, body)))
+            }
+            .await;
+            let (files, path, body) = match loaded {
+                Ok(Some(loaded)) => loaded,
+                Ok(None) => return,
+                Err(e) => {
+                    ux::gone::update(&this, cx, |this, cx| {
+                        this.tell(Note::error(format!("The memory file cannot be read: {e}")), cx);
+                    });
+                    return;
+                }
+            };
+            ux::gone::update_in(&this, cx, |this, window, cx| {
                 let mut input = Input::new(window, cx);
                 input.with_field(window, cx, |f| f.set(&body));
                 if this.focused {
@@ -417,14 +454,14 @@ impl TileView {
         let task = cx.spawn(async move |this, cx| {
             if review {
                 let read = crate::views::plan::call::<_, Changes>(&host, REVIEW_DIFF, &DiffArgs { cwd }).await;
-                let _ = this.update(cx, |this, cx| {
+                ux::gone::update(&this, cx, |this, cx| {
                     this.changes = Some(read);
                     cx.notify();
                 });
             } else {
                 let args = OutlineArgs { cwd, depth: 3 };
                 let read = crate::views::plan::call::<_, Vec<OutlineLine>>(&host, FILES_OUTLINE, &args).await;
-                let _ = this.update(cx, |this, cx| {
+                ux::gone::update(&this, cx, |this, cx| {
                     this.outline = Some(read);
                     cx.notify();
                 });
@@ -447,10 +484,15 @@ impl TileView {
         let Some(host) = self.host(cx) else { return };
         let path = m.path.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let Ok(body) = memory::load(&host, &path).await else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if let Some(m) = this.memory.as_mut() {
-                    m.input.with_field(window, cx, |f| f.set(&body));
+            let body = memory::load(&host, &path).await;
+            ux::gone::update_in(&this, cx, |this, window, cx| {
+                match body {
+                    Ok(body) => {
+                        if let Some(m) = this.memory.as_mut() {
+                            m.input.with_field(window, cx, |f| f.set(&body));
+                        }
+                    }
+                    Err(e) => this.tell(Note::error(format!("The memory file cannot be read again: {e}")), cx),
                 }
                 cx.notify();
             });
@@ -460,23 +502,24 @@ impl TileView {
 
     /// The jobs of the session, as the jobs view shows them now.
     fn job_rows(&self, cx: &App) -> Vec<Job> {
+        // gate: allow(swallowed-error) a view with no session has no jobs to list
         self.session.as_ref().map(|s| jobs::rows(s.read(cx).agent(), SystemTime::now())).unwrap_or_default()
     }
 
-    /// Says `line` in the session's transcript.
-    fn say(&self, line: &str, cx: &mut Context<Self>) {
-        if let Some(s) = &self.session {
-            s.update(cx, |s, _| s.say(line));
-        }
+    /// Shows `note` under this view: the answer to what the user did here.
+    fn tell(&mut self, note: Note, cx: &mut Context<Self>) {
+        self.note = Some(note);
+        cx.notify();
     }
 
-    /// Sends `c` to the session's agent.
-    fn command(&self, c: Command, cx: &mut Context<Self>) {
-        if let Some(s) = &self.session {
-            s.update(cx, |s, _| {
-                s.command(c);
-            });
-        }
+    /// Cancels the job `name`, or every running job, on the session's agent.
+    fn kill_jobs(&mut self, name: Option<String>, _: Confirmed, cx: &mut Context<Self>) {
+        let Some(s) = self.session.clone() else {
+            return self.tell(Note::error("This view has no session to send that to."), cx);
+        };
+        s.update(cx, |s, _| {
+            s.command(Command::KillJobs(name));
+        });
     }
 
     /// The scope a document view names: the session it is pinned to, or the session it follows.
@@ -493,11 +536,12 @@ impl TileView {
         }
     }
 
-    /// A key of the agent list's contexts (`jobs`, or `jobs_input` and `jobs_confirm` while a field or a
-    /// confirmation takes them). The window's actions pass through.
+    /// A key of the agent list's contexts (`jobs`, or `jobs_input` while a field takes them). The window's actions
+    /// pass through.
     fn on_agents_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
         cx.propagate();
         let before = self.agents.mode.clone();
+        self.note = None;
         let outcome = agents::on_action(&mut self.agents, &self.listing, run.ctx, run.name);
         self.mode_key = self.agents.mode != before;
         self.agents_outcome(outcome, cx);
@@ -505,42 +549,30 @@ impl TileView {
         cx.notify();
     }
 
-    /// Any key but `y` cancels a confirmation (`y` is the `jobs_confirm` action's, so it is left to it). In Find
-    /// mode, Up/Down/Ctrl+P/Ctrl+N move the selection through the filtered results.
+    /// In Find mode, Up/Down/Ctrl+P/Ctrl+N move the selection through the filtered results.
     fn on_agents_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.mode_key) {
             return;
         }
         if matches!(self.agents.mode, agents::Mode::Find(_)) {
-            let ks = &ev.keystroke;
-            let ctrl = ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
-            let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
-            let dir = match ks.key.as_str() {
-                "down" if plain => Some("down"),
-                "up" if plain => Some("up"),
-                "n" if ctrl => Some("down"),
-                "p" if ctrl => Some("up"),
+            let dir = match keys::key_of(&ev.keystroke).and_then(|k| keys::motion(&k, false)) {
+                Some(keys::Move::Down) => Some("down"),
+                Some(keys::Move::Up) => Some("up"),
                 _ => None,
             };
             if let Some(name) = dir {
-                agents::on_action(&mut self.agents, &self.listing, "jobs", name);
+                if let Err(why) = agents::on_action(&mut self.agents, &self.listing, "jobs", name) {
+                    self.tell(why.into(), cx);
+                }
                 cx.stop_propagation();
                 cx.notify();
             }
-            return;
         }
-        if !matches!(self.agents.mode, agents::Mode::Confirm(_)) || ev.keystroke.key == "y" {
-            return;
-        }
-        agents::cancel_confirm(&mut self.agents);
-        cx.stop_propagation();
-        cx.notify();
     }
 
     /// A click on row `at` of the agent list: it opens (in the focused tile, or in the tile that already shows it).
-    /// A click ends a message or a confirmation that was waiting.
+    /// A click ends a message that was waiting.
     fn pick_agent(&mut self, at: usize, cx: &mut Context<Self>) {
-        agents::cancel_confirm(&mut self.agents);
         if matches!(self.agents.mode, agents::Mode::Message { .. }) {
             self.agents.mode = agents::Mode::Plain;
         }
@@ -550,11 +582,12 @@ impl TileView {
         cx.notify();
     }
 
-    fn agents_outcome(&mut self, outcome: Option<AgentOutcome>, cx: &mut Context<Self>) {
+    fn agents_outcome(&mut self, outcome: agents::Reply, cx: &mut Context<Self>) {
         match outcome {
-            None => {}
-            Some(AgentOutcome::Close) => cx.emit(TileEvent::Close),
-            Some(o) => cx.emit(TileEvent::Agents(o)),
+            Err(why) => self.tell(why.into(), cx),
+            Ok(None) => {}
+            Ok(Some(AgentOutcome::Close)) => cx.emit(TileEvent::Close),
+            Ok(Some(o)) => cx.emit(TileEvent::Agents(o)),
         }
     }
 
@@ -563,8 +596,11 @@ impl TileView {
         // The window's actions pass through to the shell.
         cx.propagate();
         let rows = self.job_rows(cx);
-        if let Some(outcome) = jobs::on_action(&mut self.jobs, &rows, run.ctx, run.name) {
-            self.jobs_outcome(outcome, rows, window, cx);
+        self.note = None;
+        match jobs::on_action(&mut self.jobs, &rows, run.ctx, run.name) {
+            Ok(Some(outcome)) => self.jobs_outcome(outcome, rows, window, cx),
+            Ok(None) => {}
+            Err(why) => self.tell(why.into(), cx),
         }
         cx.notify();
     }
@@ -573,19 +609,23 @@ impl TileView {
         match outcome {
             JobOutcome::Close => cx.emit(TileEvent::Close),
             JobOutcome::Open(i) => {
-                let (Some(job), Some(session)) = (rows.get(i), self.kind.session()) else { return };
+                let (Some(job), Some(session)) = (rows.get(i), self.kind.session()) else {
+                    return self.tell(Note::info("This job is gone from the list."), cx);
+                };
                 if job.has_session {
                     cx.emit(TileEvent::Beside(ViewKind::SubagentTranscript { session, job: job.name.clone() }));
                 } else {
-                    self.say("a bash job's output is in its row below the table", cx);
+                    self.tell(Note::info("A bash job's output is in its row below the table."), cx);
                 }
             }
-            JobOutcome::Kill(name) => self.command(Command::KillJobs(Some(name)), cx),
+            JobOutcome::Kill(name) => self.confirm_kill(name, window, cx),
             JobOutcome::KillAll { running } => self.confirm_kill_all(running, window, cx),
             JobOutcome::Diff { result, .. } => self.load_diff(result, cx),
-            JobOutcome::Apply { result, .. } => self.apply(result, cx),
+            JobOutcome::Apply { job, result } => self.confirm_apply(job, result, window, cx),
             JobOutcome::OpenPorts { ports, .. } => {
-                let Some(lowest) = ports.iter().copied().min() else { return };
+                let Some(lowest) = ports.iter().copied().min() else {
+                    return self.tell(Note::info("This job listens on no port."), cx);
+                };
                 cx.open_url(&format!("http://localhost:{lowest}"));
                 self.jobs.forwarded();
             }
@@ -594,33 +634,46 @@ impl TileView {
 
     /// `X`: cancels every running job once a native alert says so.
     fn confirm_kill_all(&mut self, running: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let answers = [PromptButton::ok("Cancel Jobs"), PromptButton::cancel("Keep Running")];
         let title =
             if running == 1 { "Cancel 1 running job?".to_string() } else { format!("Cancel {running} running jobs?") };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &title,
-            Some("The jobs stop where they are. Their results are kept."),
-            &answers,
-            cx,
+        let alert =
+            crate::ux::Alert::new(title, "The jobs stop where they are. Their results are kept.", "Cancel Jobs")
+                .cancel("Keep Running");
+        crate::ux::confirm(window, cx, alert, |this, yes, _, cx| this.kill_jobs(None, yes, cx));
+    }
+
+    /// `k`: cancels the job once a native alert says so.
+    fn confirm_kill(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let alert = crate::ux::Alert::new(
+            format!("Cancel the job {name}?"),
+            "The job stops where it is. Its result is kept.",
+            "Cancel Job",
+        )
+        .cancel("Keep Running");
+        crate::ux::confirm(window, cx, alert, move |this, yes, _, cx| this.kill_jobs(Some(name), yes, cx));
+    }
+
+    /// `a`: applies the result once a native alert says so.
+    fn confirm_apply(&mut self, job: String, result: ResultArgs, window: &mut Window, cx: &mut Context<Self>) {
+        let alert = crate::ux::Alert::new(
+            format!("Apply the result of {job}?"),
+            "Its changes are merged into the branch on the host with a three-way merge.",
+            "Apply",
         );
-        let task = cx.spawn(async move |this, cx| {
-            if matches!(answer.await, Ok(0)) {
-                let _ = this.update(cx, |this, cx| this.command(Command::KillJobs(None), cx));
-            }
-        });
-        self.tasks.push(task);
+        crate::ux::confirm(window, cx, alert, move |this, yes, _, cx| this.apply(result, yes, cx));
     }
 
     /// `d`: the finished job's diff, read from the host, is what the jobs view shows below its table.
     fn load_diff(&mut self, result: ResultArgs, cx: &mut Context<Self>) {
-        let Some(host) = self.host(cx) else { return };
+        let Some(host) = self.host(cx) else {
+            return self.tell(Note::error("This view has no host to read the diff from."), cx);
+        };
         let task = cx.spawn(async move |this, cx| {
             let diff = jobs::load_diff(&host, &result).await;
-            let _ = this.update(cx, |this, cx| {
+            ux::gone::update(&this, cx, |this, cx| {
                 match diff {
                     Ok(d) => this.jobs.show_diff(d),
-                    Err(e) => this.say(&e, cx),
+                    Err(e) => this.tell(Note::error(format!("The diff cannot be read: {e}")), cx),
                 }
                 cx.notify();
             });
@@ -629,17 +682,25 @@ impl TileView {
     }
 
     /// `a`: the finished job's result is applied to the branch on the host, with a three-way merge.
-    fn apply(&mut self, result: ResultArgs, cx: &mut Context<Self>) {
-        let Some(host) = self.host(cx) else { return };
+    fn apply(&mut self, result: ResultArgs, yes: Confirmed, cx: &mut Context<Self>) {
+        let Some(host) = self.host(cx) else {
+            return self.tell(Note::error("This view has no host to apply the result on."), cx);
+        };
         let task = cx.spawn(async move |this, cx| {
-            let applied: Result<Applied, String> = jobs::apply(&host, &result).await;
-            let _ = this.update(cx, |this, cx| {
-                let line = match applied {
-                    Ok(a) if a.conflicts.is_empty() => format!("applied {} files", a.files),
-                    Ok(a) => format!("applied {} files; conflicts in {}", a.files, a.conflicts.join(", ")),
-                    Err(e) => format!("cannot apply the result: {e}"),
+            let applied: Result<Applied, String> = jobs::apply(&host, &result, yes).await;
+            ux::gone::update(&this, cx, |this, cx| {
+                let note = match applied {
+                    Ok(a) if a.conflicts.is_empty() => {
+                        Note::info(format!("Applied {}.", crate::ux::copy::count(a.files, "file", "files")))
+                    }
+                    Ok(a) => Note::error(format!(
+                        "Applied {}; conflicts in {}.",
+                        crate::ux::copy::count(a.files, "file", "files"),
+                        a.conflicts.join(", ")
+                    )),
+                    Err(e) => Note::error(format!("The result cannot be applied: {e}")),
                 };
-                this.say(&line, cx);
+                this.tell(note, cx);
             });
         });
         self.tasks.push(task);
@@ -649,52 +710,48 @@ impl TileView {
     fn memory_press(&mut self, outcome: MemoryOutcome, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = &self.memory else { return };
         let (text, path) = (m.input.text(cx), m.path.clone());
+        self.note = None;
         match outcome {
             MemoryOutcome::Save => {
-                let Some(host) = self.host(cx) else { return };
+                let Some(host) = self.host(cx) else {
+                    return self.tell(Note::error("This view has no host to save the memory file on."), cx);
+                };
                 let task = cx.spawn(async move |this, cx| {
                     let saved = memory::save(&host, &path, text).await;
-                    let _ = this.update(cx, |this, cx| {
-                        let line = match saved {
-                            Ok(()) => "memory saved".to_string(),
-                            Err(e) => format!("cannot save the memory file: {e}"),
+                    ux::gone::update(&this, cx, |this, cx| {
+                        let note = match saved {
+                            Ok(()) => Note::info("Memory saved."),
+                            Err(e) => Note::error(format!("The memory file cannot be saved: {e}")),
                         };
-                        this.say(&line, cx);
+                        this.tell(note, cx);
                     });
                 });
                 self.tasks.push(task);
             }
-            MemoryOutcome::OpenExternal => {
-                if let Some(s) = self.session.clone() {
-                    s.update(cx, |s, cx| {
-                        s.edit_host_file(path, true, "memory file", ChildThen::MemoryEdit, window, cx)
-                    });
+            MemoryOutcome::OpenExternal => match self.session.clone() {
+                Some(s) => {
+                    s.update(cx, |s, cx| s.edit_host_file(path, true, "memory file", ChildThen::MemoryEdit, window, cx))
                 }
-            }
+                None => self.tell(Note::error("This view has no session to run the editor in."), cx),
+            },
         }
     }
 
     /// Keyboard scrolling helper for `ScrollHandle`-backed views. Returns true if the key was handled.
     fn scroll_handle_key(handle: &gpui::ScrollHandle, ev: &KeyDownEvent) -> bool {
-        let ks = &ev.keystroke;
-        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
-        let ctrl = ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
-        let shift_only = ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+        let Some(mv) = keys::key_of(&ev.keystroke).and_then(|k| keys::motion(&k, true)) else { return false };
         let cur = handle.offset();
         let max_y = f32::from(handle.max_offset().y).max(0.0);
         let step = 48.0_f32;
         let page = 240.0_f32;
-        let next_y: f32 = match ks.key.as_str() {
-            "j" | "down" if plain => f32::from(cur.y) - step,
-            "k" | "up" if plain => f32::from(cur.y) + step,
-            "pagedown" if plain => f32::from(cur.y) - page,
-            "pageup" if plain => f32::from(cur.y) + page,
-            "d" if ctrl => f32::from(cur.y) - page,
-            "u" if ctrl => f32::from(cur.y) + page,
-            "g" | "home" if plain => 0.0,
-            "g" if shift_only => -max_y,
-            "end" if plain => -max_y,
-            _ => return false,
+        let next_y: f32 = match mv {
+            keys::Move::Down => f32::from(cur.y) - step,
+            keys::Move::Up => f32::from(cur.y) + step,
+            keys::Move::PageDown | keys::Move::HalfDown => f32::from(cur.y) - page,
+            keys::Move::PageUp | keys::Move::HalfUp => f32::from(cur.y) + page,
+            keys::Move::Top => 0.0,
+            keys::Move::Bottom => -max_y,
+            keys::Move::Left | keys::Move::Right => return false,
         };
         let clamped = next_y.clamp(-max_y, 0.0);
         handle.set_offset(gpui::point(cur.x, gpui::px(clamped)));
@@ -702,9 +759,8 @@ impl TileView {
     }
 
     fn on_scroll_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
-        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
-        if plain && ks.key == "q" {
+        let key = keys::key_of(&ev.keystroke);
+        if key.as_ref().is_some_and(|k| self.km.hit(&keymap::VIEW_CLOSE, k)) {
             cx.stop_propagation();
             cx.emit(TileEvent::Close);
             return;
@@ -716,34 +772,37 @@ impl TileView {
     }
 
     fn on_review_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
-        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
+        let key = keys::key_of(&ev.keystroke);
+        // gate: allow(swallowed-error) a read that failed has no files to move over: the view shows why
         let len = self.changes.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |c| c.files.len());
-        if plain && ks.key == "q" {
+        if key.as_ref().is_some_and(|k| self.km.hit(&keymap::VIEW_CLOSE, k)) {
             cx.stop_propagation();
             cx.emit(TileEvent::Close);
             return;
         }
-        if len > 0 && plain {
-            match ks.key.as_str() {
-                "j" | "down" => {
+        if len > 0
+            && let Some(key) = &key
+        {
+            match (keys::motion(key, true), keys::is(key, Prim::Submit) || keys::is(key, Prim::Space)) {
+                (Some(keys::Move::Down), _) => {
                     self.review_at = (self.review_at + 1).min(len - 1);
                     self.scroll.scroll_to_item(self.review_at);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
-                "k" | "up" => {
+                (Some(keys::Move::Up), _) => {
                     self.review_at = self.review_at.saturating_sub(1);
                     self.scroll.scroll_to_item(self.review_at);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
-                "enter" | "space" => {
+                (None, true) => {
                     if let Some(path) = self
                         .changes
                         .as_ref()
+                        // gate: allow(swallowed-error) a read that failed has no file to unfold: the view shows why
                         .and_then(|r| r.as_ref().ok())
                         .and_then(|c| c.files.get(self.review_at))
                         .map(|f| f.path.clone())
@@ -763,15 +822,17 @@ impl TileView {
     }
 
     fn on_jobs_detail_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
-        let ctrl = ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift;
-        let shift = ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
-        let delta: Option<f32> = match ks.key.as_str() {
-            "d" if ctrl => Some(-200.0),
-            "u" if ctrl => Some(200.0),
-            "down" if shift => Some(-48.0),
-            "up" if shift => Some(48.0),
-            _ => None,
+        let Some(key) = keys::key_of(&ev.keystroke) else { return };
+        let delta: Option<f32> = if self.km.hit(&keymap::JOBS_VIEW_HALF_DOWN, &key) {
+            Some(-200.0)
+        } else if self.km.hit(&keymap::JOBS_VIEW_HALF_UP, &key) {
+            Some(200.0)
+        } else if keys::is_with(&key, Prim::Down, Mods::SHIFT) {
+            Some(-48.0)
+        } else if keys::is_with(&key, Prim::Up, Mods::SHIFT) {
+            Some(48.0)
+        } else {
+            None
         };
         if let Some(dy) = delta {
             let cur = self.jobs_scroll.offset();
@@ -784,11 +845,9 @@ impl TileView {
     }
 
     fn on_memory_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
-        let save = ks.key == "s"
-            && ((cfg!(target_os = "macos") && ks.modifiers.platform && !ks.modifiers.control)
-                || (ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform));
-        let ext = ks.key == "g" && ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+        let Some(key) = keys::key_of(&ev.keystroke) else { return };
+        let save = self.km.hit(&keymap::MEMORY_SAVE, &key);
+        let ext = self.km.hit(&keymap::EDIT_EXTERNAL, &key);
         if save {
             cx.stop_propagation();
             self.memory_press(MemoryOutcome::Save, window, cx);
@@ -816,6 +875,30 @@ impl TileView {
 
 impl Render for TileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = self.draw(window, cx);
+        match &self.note {
+            Some(note) => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(div().flex_1().min_h_0().child(body))
+                .child(note_line(&self.t, note))
+                .into_any_element(),
+            None => body,
+        }
+    }
+}
+
+/// The key context of the agent list: its fields take their own keys while one is open.
+fn agents_context(mode: &agents::Mode) -> &'static str {
+    match mode {
+        agents::Mode::Plain => "jobs",
+        agents::Mode::Find(_) | agents::Mode::Message { .. } => "jobs_input",
+    }
+}
+
+impl TileView {
+    fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.kind == ViewKind::Agents {
             self.sync_line(window, cx);
         }
@@ -858,7 +941,7 @@ impl Render for TileView {
                         };
                         let weak: WeakEntity<Self> = cx.weak_entity();
                         let toggle: review::Toggle = Rc::new(move |path, _, cx: &mut App| {
-                            let _ = weak.update(cx, |this, cx| this.toggle_file(path, cx));
+                            ux::gone::update(&weak, cx, |this, cx| this.toggle_file(path, cx));
                         });
                         review::view_with(&c, &self.scope(cx), &branch, Some(&toggle), sel, Some(&self.scroll))
                     }
@@ -875,11 +958,10 @@ impl Render for TileView {
             }
             // The plan under review is the current document; without one, the last parked plan.
             ViewKind::Plan { .. } => {
-                let current = session.as_ref().and_then(|s| s.read(cx).plan_under_review()).map(|(title, text)| Doc {
-                    kind: "Plan review".into(),
-                    title,
-                    body: mu_front::text::markdown::Markdown::new(text),
-                });
+                let current = session
+                    .as_ref()
+                    .and_then(|s| s.read(cx).plan_under_review())
+                    .map(|(title, text)| Doc { title, body: mu_front::text::markdown::Markdown::new(text) });
                 div()
                     .size_full()
                     .min_h_0()
@@ -922,7 +1004,7 @@ impl Render for TileView {
                     Some(sub) => {
                         let weak: WeakEntity<Self> = cx.weak_entity();
                         let toggle: Toggle = Rc::new(move |id: BlockId, _, cx: &mut App| {
-                            let _ = weak.update(cx, |this, cx| {
+                            ux::gone::update(&weak, cx, |this, cx| {
                                 if let Some(sub) = &mut this.sub {
                                     crate::views::transcript::toggle(&mut sub.view, id);
                                     cx.notify();
@@ -960,7 +1042,7 @@ impl Render for TileView {
                     Some(m) => {
                         let weak: WeakEntity<Self> = cx.weak_entity();
                         let press: memory::Press = Rc::new(move |outcome, window, cx: &mut App| {
-                            let _ = weak.update(cx, |this, cx| this.memory_press(outcome, window, cx));
+                            ux::gone::update(&weak, cx, |this, cx| this.memory_press(outcome, window, cx));
                         });
                         memory::view(&c, &m.doc, &m.input, &press)
                     }
@@ -975,18 +1057,14 @@ impl Render for TileView {
                     .into_any_element()
             }
             ViewKind::Agents => {
-                let ctx = match self.agents.mode {
-                    agents::Mode::Plain => "jobs",
-                    agents::Mode::Confirm(_) => "jobs_confirm",
-                    agents::Mode::Find(_) | agents::Mode::Message { .. } => "jobs_input",
-                };
+                let ctx = agents_context(&self.agents.mode);
                 let weak: WeakEntity<Self> = cx.weak_entity();
                 let pick: agents::Pick = Rc::new(move |at, _, cx: &mut App| {
-                    let _ = weak.update(cx, |this, cx| this.pick_agent(at, cx));
+                    ux::gone::update(&weak, cx, |this, cx| this.pick_agent(at, cx));
                 });
                 let weak: WeakEntity<Self> = cx.weak_entity();
                 let on_head: agents::OnHead = Rc::new(move |head, _, cx: &mut App| {
-                    let _ = weak.update(cx, |_, cx| cx.emit(TileEvent::Agents(AgentOutcome::Head(head))));
+                    ux::gone::update(&weak, cx, |_, cx| cx.emit(TileEvent::Agents(AgentOutcome::Head(head))));
                 });
                 let extras = agents::Extras { head: Some(&on_head), numbers: &self.numbers };
                 div()
