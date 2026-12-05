@@ -39,6 +39,10 @@ err_percent = 70
 err_tokens = 500000
 # wrap = false        # true: a footer too wide for the terminal flows onto more lines instead of dropping segments from its end
 
+# [autocompact]       # compact an idle session just before its prompt cache expires (the cache lives 5 minutes after the last reply), so the next request sends a summary instead of the whole context uncached. Off unless before_cache_expiry is set
+# before_cache_expiry = "1m"   # how long before the expiry to compact: "90s", "1m"; must be under 5m, else it warns and the feature stays off
+# min_tokens = 200000          # only a context of more than this many tokens is compacted; smaller ones are left to expire
+
 [permissions]
 mode = "yolo"          # ask | edits | yolo (see permissions.md); --permissions overrides it for one run
 readonly_bash = true   # the built-in read-only command set counts as reading; false makes every bash call ask unless a rule allows it

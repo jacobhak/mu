@@ -8,8 +8,8 @@ mod mu;
 mod retry;
 
 pub use mu::{Cards, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuPermissions, MuStatus, MuTheme};
-pub use mu::{MuAgent, StateKey};
-use mu::{MuPredict, check_predict, check_status, load_permissions};
+pub use mu::{MuAgent, MuAutocompact, StateKey};
+use mu::{MuPredict, check_autocompact, check_predict, check_status, load_permissions};
 use retry::check_retry;
 #[cfg(test)]
 use retry::{DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_WAIT, RetryPolicy};
@@ -302,6 +302,8 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
     check_retry(&retry, warn);
     let mut status: MuStatus = parse(section("status"), "status", warn);
     check_status(&mut status, warn);
+    let autocompact: MuAutocompact = parse(section("autocompact"), "autocompact", warn);
+    check_autocompact(&autocompact, warn);
     MuConfig {
         predict,
         ask: parse(section("ask"), "ask", warn),
@@ -323,6 +325,7 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
         cwd: parse(section("cwd"), "cwd", warn),
         claude: parse(section("claude"), "claude", warn),
         antigravity: parse(section("antigravity"), "antigravity", warn),
+        autocompact,
     }
 }
 
@@ -889,6 +892,26 @@ mod tests {
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(!d.wrap);
         assert!(toml::from_str::<MuConfig>("[status]\nwrap = true").unwrap().status.wrap);
+    }
+
+    #[test]
+    fn autocompact_is_off_by_default_and_needs_a_lead_shorter_than_the_cache_ttl() {
+        use std::time::Duration;
+        let d = toml::from_str::<MuConfig>("").unwrap().autocompact;
+        assert_eq!((d.lead(), d.min_tokens), (None, 200_000));
+        let a = toml::from_str::<MuConfig>("[autocompact]\nbefore_cache_expiry = \"1m\"\nmin_tokens = 150000")
+            .unwrap()
+            .autocompact;
+        assert_eq!((a.lead(), a.min_tokens), (Some(Duration::from_secs(60)), 150_000));
+        for bad in ["soon", "5m", "1h"] {
+            let a = MuAutocompact { before_cache_expiry: Some(bad.into()), ..MuAutocompact::default() };
+            let mut w = Vec::new();
+            check_autocompact(&a, &mut w);
+            assert_eq!((a.lead(), w.len()), (None, 1), "{bad}: {w:?}");
+        }
+        let mut w = Vec::new();
+        check_autocompact(&a, &mut w);
+        assert!(w.is_empty());
     }
 
     #[test]

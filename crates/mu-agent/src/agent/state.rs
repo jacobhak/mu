@@ -168,6 +168,8 @@ pub(super) struct CompactionFlow {
     pub(super) since: usize,
     /// Context tokens when the last automatic compaction failed, until a success or a new prompt.
     pub(super) failed_at: Option<u64>,
+    /// The cache (its last reply's timestamp) an idle compaction already ran for.
+    pub(super) idle_done: Option<i64>,
 }
 
 /// `(message count, last timestamp, target model hash)` and the messages' token sum.

@@ -1959,7 +1959,16 @@ async fn long_history(
     script: Vec<Result<Message, ProviderError>>,
     cfg: Configs,
 ) -> (Agent, UnboundedReceiver<AgentEvent>) {
-    let mut s = vec![Ok(assistant(vec![Block::text("hello")], StopReason::Stop))];
+    long_history_cached(Ok(assistant(vec![Block::text("hello")], StopReason::Stop)), script, cfg).await
+}
+
+/// `long_history` with the first turn answered by `first`.
+async fn long_history_cached(
+    first: Result<Message, ProviderError>,
+    script: Vec<Result<Message, ProviderError>>,
+    cfg: Configs,
+) -> (Agent, UnboundedReceiver<AgentEvent>) {
+    let mut s = vec![first];
     s.extend(script);
     let (mut a, mut rx) = agent_with(s, cfg);
     a.turn(Some("hi".to_string().into())).await;
@@ -2043,6 +2052,71 @@ fn overflow_compacts_once_and_the_request_is_retried() {
         assert_eq!(a.messages.len(), 2, "the prompt and the reply survive the cut");
         assert!(a.ports.providers.scripted.borrow().is_empty());
         assert_matches_session(&a);
+    });
+}
+
+/// A reply that read the prompt cache, `age_ms` ago.
+fn cached_reply(text: &str, age_ms: i64) -> Result<Message, ProviderError> {
+    let mut m = assistant(vec![Block::text(text)], StopReason::Stop);
+    if let Message::Assistant { usage, timestamp, .. } = &mut m {
+        usage.cache_read = 1000;
+        *timestamp = mu_base::message::now_ms() - age_ms;
+    }
+    Ok(m)
+}
+
+fn autocompact_cfg(lead: Option<&str>, min_tokens: u64) -> Configs {
+    let mut cfg = Configs::default();
+    cfg.mu.autocompact = mu_base::config::MuAutocompact { before_cache_expiry: lead.map(String::from), min_tokens };
+    cfg
+}
+
+#[test]
+fn an_idle_session_is_compacted_ahead_of_its_cache_expiring_and_only_once() {
+    run(async {
+        let script = vec![summary_reply("SUMMARY")];
+        let (mut a, mut rx) =
+            long_history_cached(cached_reply("hello", 0), script, autocompact_cfg(Some("1m"), 50_000)).await;
+        let (at, wait) = a.idle_compact_due().expect("a big context with a warm cache is due");
+        assert!(wait <= std::time::Duration::from_secs(240), "{wait:?}");
+        a.idle_compact(at).await;
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        assert!(errors(&events).is_empty());
+        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("SUMMARY"));
+        assert!(a.idle_compact_due().is_none(), "the cache it was due for is spent");
+    });
+}
+
+#[test]
+fn a_failed_idle_compaction_is_not_attempted_again_for_the_same_cache() {
+    run(async {
+        let script = vec![Err(ProviderError::Fatal("summariser down".into()))];
+        let (mut a, mut rx) =
+            long_history_cached(cached_reply("hello", 0), script, autocompact_cfg(Some("1m"), 50_000)).await;
+        let (at, _) = a.idle_compact_due().expect("due");
+        a.idle_compact(at).await;
+        assert!(errors(&drain(&mut rx)).iter().any(|m| m.starts_with("compaction failed")));
+        assert!(a.idle_compact_due().is_none());
+    });
+}
+
+#[test]
+fn idle_compaction_waits_for_its_config_a_big_context_and_a_live_cache() {
+    run(async {
+        for (cfg, reply, why) in [
+            (autocompact_cfg(None, 50_000), cached_reply("hello", 0), "off unless before_cache_expiry is set"),
+            (autocompact_cfg(Some("1m"), 500_000), cached_reply("hello", 0), "context under min_tokens"),
+            (autocompact_cfg(Some("1m"), 50_000), cached_reply("hello", 6 * 60_000), "cache already expired"),
+            (
+                autocompact_cfg(Some("1m"), 50_000),
+                Ok(assistant(vec![Block::text("hello")], StopReason::Stop)),
+                "no cache",
+            ),
+        ] {
+            let (a, _rx) = long_history_cached(reply, vec![], cfg).await;
+            assert!(a.idle_compact_due().is_none(), "{why}");
+        }
     });
 }
 

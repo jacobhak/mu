@@ -378,7 +378,7 @@ impl Agent {
                 watch_cwd: Rc::new(std::cell::RefCell::new(i.cwd.clone())),
                 last_status: Rc::default(),
             },
-            compaction: CompactionFlow { state: None, fresh_from: 0, since: 0, failed_at: None },
+            compaction: CompactionFlow { state: None, fresh_from: 0, since: 0, failed_at: None, idle_done: None },
             memo: Memo::default(),
             plugin_ctx: BTreeMap::new(),
             resumed: false,
@@ -523,6 +523,7 @@ impl Agent {
             let cmd = if let Some(c) = q.backlog.pop_front() {
                 c
             } else {
+                let idle = self.idle_compact_due();
                 tokio::select! {
                 c = q.rx.recv() => match c { Some(c) => c, None => break },
                 Some((sid, t)) = title_rx.recv() => {
@@ -531,6 +532,17 @@ impl Agent {
                 }
                 Some(()) = recv_opt(&mut wake_rx) => {
                     drive(self.turn(None), &mut q).await;
+                    continue;
+                }
+                () = async {
+                    match idle {
+                        Some((_, wait)) => tokio::time::sleep(wait).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some((at_ms, _)) = idle {
+                        drive(self.idle_compact(at_ms), &mut q).await;
+                    }
                     continue;
                 }
                 }

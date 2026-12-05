@@ -1,11 +1,12 @@
 use super::Agent;
 use mu_base::config::Threshold;
-use mu_base::events::AgentEvent;
+use mu_base::events::{AgentEvent, CACHE_TTL_MS};
 use mu_base::message::{Block, Message, is_dismissal, text_of};
 use mu_base::models::ModelSpec;
 use mu_session::session::format::CompactionState;
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const SUMMARY_PROMPT: &str = include_str!("../prompts/compaction-summary.md");
@@ -161,6 +162,17 @@ fn extract_title(s: &str) -> Option<String> {
     (!t.is_empty() && !t.eq_ignore_ascii_case("none")).then(|| t.chars().take(100).collect())
 }
 
+/// How long from `now_ms` until `lead` before a cache last written at `at_ms` expires; `None` once it
+/// has expired. Zero when the expiry is already within `lead`.
+pub(crate) fn idle_compact_delay(at_ms: i64, now_ms: i64, lead: Duration) -> Option<Duration> {
+    let expiry = at_ms + CACHE_TTL_MS;
+    if now_ms >= expiry {
+        return None;
+    }
+    let due = expiry.saturating_sub(i64::try_from(lead.as_millis()).unwrap_or(i64::MAX));
+    Some(Duration::from_millis(u64::try_from(due - now_ms).unwrap_or(0)))
+}
+
 pub enum Outcome {
     Done,
     Skipped(&'static str),
@@ -205,6 +217,24 @@ impl Agent {
         }
         let margin = (self.thresholds().1 / 10).max(1_000);
         self.compaction.failed_at.is_none_or(|at| self.context_tokens() >= at + margin)
+    }
+
+    /// When to compact the idle session ahead of its prompt cache expiring (`[autocompact]`): the
+    /// reply the cache dates from, and the wait. `None` when it is off, the context is no bigger than
+    /// `min_tokens`, the cache is gone or already broken, or that cache was already compacted for.
+    pub(super) fn idle_compact_due(&self) -> Option<(i64, Duration)> {
+        let cfg = &self.ports.providers.cfg.mu.autocompact;
+        let lead = cfg.lead()?;
+        let model = &self.model.model;
+        if self.run.subagent || model.is_claude_code() || model.is_antigravity() {
+            return None;
+        }
+        let cache = self.cache_status()?;
+        if cache.changed.is_some() || self.compaction.idle_done == Some(cache.at_ms) {
+            return None;
+        }
+        let delay = idle_compact_delay(cache.at_ms, mu_base::message::now_ms(), lead)?;
+        (self.context_tokens() > cfg.min_tokens).then_some((cache.at_ms, delay))
     }
 
     /// Compacts and reports a failure once, remembering the context size it failed at.
@@ -413,6 +443,24 @@ impl Agent {
         }
         self.emit(AgentEvent::TurnEnd { aborted: cancel.is_cancelled() });
     }
+
+    /// The compaction `idle_compact_due` scheduled, for the cache that dates from `cache_at_ms`. It runs
+    /// once per cache whatever the outcome, so a failure is not retried in a loop.
+    pub(super) async fn idle_compact(&mut self, cache_at_ms: i64) {
+        self.compaction.idle_done = Some(cache_at_ms);
+        let cancel = CancellationToken::new();
+        self.ports.inbox.borrow_mut().cancel = cancel.clone();
+        self.emit_turn_start();
+        self.notice(format!(
+            "prompt cache expires soon: compacting the {}k token context",
+            self.context_tokens() / 1000
+        ));
+        match self.compact(None, &cancel).await {
+            Outcome::Done | Outcome::Skipped(_) => {}
+            Outcome::Failed(e) => self.report_compaction_failure(e, &cancel),
+        }
+        self.emit(AgentEvent::TurnEnd { aborted: cancel.is_cancelled() });
+    }
 }
 
 #[cfg(test)]
@@ -454,6 +502,16 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].starts_with("[User]: aaa") && chunks[0].contains("chars elided"));
         assert!(chunks_within(&[], 1000).is_empty());
+    }
+
+    #[test]
+    fn idle_compaction_lands_the_lead_before_the_cache_expires() {
+        let now = 1_000_000;
+        let lead = Duration::from_secs(60);
+        assert_eq!(idle_compact_delay(now, now, lead), Some(Duration::from_secs(240)));
+        assert_eq!(idle_compact_delay(now - 100_000, now, lead), Some(Duration::from_secs(140)));
+        assert_eq!(idle_compact_delay(now - 250_000, now, lead), Some(Duration::ZERO), "expiry within the lead");
+        assert_eq!(idle_compact_delay(now - CACHE_TTL_MS, now, lead), None, "already expired");
     }
 
     #[test]
