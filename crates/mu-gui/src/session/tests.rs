@@ -733,6 +733,18 @@ fn attaching_to_another_machine_shows_the_connection_dock_and_attaching_here_doe
     assert!(view.read_with(vcx, |v, _| v.dock_line().contains("Detached")), "Cancel gives up the attach");
 }
 
+/// What a draft says (a refused `/remote`, "this tile has no agent yet") is drawn in it, not kept out of sight.
+#[gpui::test]
+fn a_draft_shows_what_it_says(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    assert!(view.read_with(vcx, |v, _| v.unit_keys.is_empty()), "a new draft has nothing to show");
+    view.update_in(vcx, |v, window, cx| {
+        v.say("no agent on a remote matches zzz");
+        v.settle(window, cx);
+    });
+    assert_eq!(view.read_with(vcx, |v, _| v.unit_keys.len()), 1, "the notice is a unit of the draft's transcript");
+}
+
 fn draft_with_places(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
     let (view, vcx) = setup(cx);
     view.update_in(vcx, |v, window, cx| {

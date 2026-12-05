@@ -262,7 +262,10 @@ pub fn adopt_orphans(mu: &Path, started: &Path) -> Result<Vec<String>, String> {
 
 /// The link to this machine's host process: `mu host --stdio`, a raw pipe to it.
 pub fn host_link(mu: &Path) -> Link {
-    Link::new(format!("{}{} host --stdio", profile_link_prefix(), shell_quote(&mu.to_string_lossy())), None)
+    // In the directory a draft starts agents in: a program started from the Dock has `/`, which the host would
+    // scan for nested AGENTS.md files until that times out.
+    let dir = shell_quote(&start_dir().to_string_lossy());
+    Link::new(format!("cd {dir} && {}{} host --stdio", profile_link_prefix(), shell_quote(&mu.to_string_lossy())), None)
 }
 
 /// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.

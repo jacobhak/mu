@@ -6,11 +6,7 @@ impl SessionView {
     /// Tells the list what the transcript's units are now: units that came, went or changed above or below what
     /// the reader sees are spliced in or out, so the reader's place holds (the list keeps it by unit, not by pixel).
     pub(super) fn sync_units(&mut self) {
-        let keys = if self.agent.catching_up || self.draft.is_some() {
-            Vec::new()
-        } else {
-            transcript::keys(&self.agent, &self.transcript)
-        };
+        let keys = if self.agent.catching_up { Vec::new() } else { transcript::keys(&self.agent, &self.transcript) };
         if keys == self.unit_keys {
             return;
         }
