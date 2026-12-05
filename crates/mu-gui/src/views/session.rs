@@ -52,11 +52,15 @@ impl Menu {
 }
 
 /// What a click in the header asks: the `⋯` opens or closes the menu, a click outside it closes it, a row is chosen.
+/// A draft's host and folder buttons open or close their pop-up, a row of it is chosen, a click outside closes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {
     Toggle,
     Close,
     Item(Item),
+    Place(Open),
+    Row(usize),
+    Dismiss,
 }
 
 pub type Pick = Rc<dyn Fn(Press, &mut Window, &mut App)>;
@@ -98,10 +102,23 @@ pub struct Place {
 pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>) -> Div {
     let t = c.t;
     let folder_open = place.open == Some(Open::Folder);
+    let button = |which: Open, i: Icon, value: &str, emphasized: bool, open: bool| {
+        let id = match which {
+            Open::Folder => "place-folder",
+            Open::Host => "place-host",
+        };
+        place_button(t, i, value, emphasized, open).id(id).when_some(pick, move |d, pick| {
+            let press = pick.clone();
+            d.cursor_pointer()
+                .hover(|d| d.bg(t.border))
+                .on_click(move |_, window, cx| press(Press::Place(which), window, cx))
+                .debug_selector(move || id.to_string())
+        })
+    };
     let mut row_ = header_row(t)
-        .child(place_button(t, Icon::Folder, &place.folder, true, folder_open))
+        .child(button(Open::Folder, Icon::Folder, &place.folder, true, folder_open))
         .child(div().flex_1())
-        .child(place_button(t, Icon::Server, &place.host, false, place.open == Some(Open::Host)));
+        .child(button(Open::Host, Icon::Server, &place.host, false, place.open == Some(Open::Host)));
     row_ = match pick {
         Some(pick) => with_menu(c, row_, menu, pick),
         None => row_,
@@ -109,13 +126,30 @@ pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>
     if let Some(open) = place.open {
         let hang = div().absolute().top_full().pt(px(metrics::GRID));
         let body = match (open, &place.typing) {
-            (Open::Folder, Some(text)) => hang.left(px(metrics::PAD)).child(deferred(folder_field(t, text))),
-            (Open::Folder, None) => hang.left(px(metrics::PAD)).child(deferred(items_menu(t, &place.items))),
-            (Open::Host, _) => hang.right(px(metrics::PAD)).child(deferred(items_menu(t, &place.items))),
+            (Open::Folder, Some(text)) => {
+                hang.left(px(metrics::PAD)).child(deferred(dismissing(folder_field(t, text), pick)))
+            }
+            (Open::Folder, None) => {
+                hang.left(px(metrics::PAD)).child(deferred(dismissing(items_menu(t, &place.items, pick), pick)))
+            }
+            (Open::Host, _) => {
+                hang.right(px(metrics::PAD)).child(deferred(dismissing(items_menu(t, &place.items, pick), pick)))
+            }
         };
         row_ = row_.child(body);
     }
     row_
+}
+
+/// `pop` closing when the pointer goes down outside it. It occludes what is under it, as the `⋯` menu does.
+fn dismissing(pop: Div, pick: Option<&Pick>) -> Div {
+    match pick {
+        Some(pick) => {
+            let close = pick.clone();
+            pop.occlude().on_mouse_down_out(move |_, window, cx| close(Press::Dismiss, window, cx))
+        }
+        None => pop,
+    }
 }
 
 /// A pop-up button (HIG pop-up buttons): icon, value, chevron on `fill`. `emphasized` for the folder, which stands
@@ -143,12 +177,39 @@ fn place_button(t: &Theme, i: Icon, value: &str, emphasized: bool, open: bool) -
         .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary))
 }
 
+/// The element id of a draft pop-up's `n`th row, which the end-to-end tests click.
+pub fn row_id(n: usize) -> &'static str {
+    const IDS: [&str; 12] = [
+        "place-row-0",
+        "place-row-1",
+        "place-row-2",
+        "place-row-3",
+        "place-row-4",
+        "place-row-5",
+        "place-row-6",
+        "place-row-7",
+        "place-row-8",
+        "place-row-9",
+        "place-row-10",
+        "place-row-11",
+    ];
+    IDS.get(n).copied().unwrap_or("place-row-more")
+}
+
 /// A pop-up's rows: the checkmark on the current value, a hairline above a row that asks for one.
-fn items_menu(t: &Theme, items: &[PickItem]) -> Div {
+fn items_menu(t: &Theme, items: &[PickItem], pick: Option<&Pick>) -> Div {
     popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).max_w(px(metrics::LEFT_BAR_W * 2.0)).children(
-        items.iter().flat_map(|m| {
+        items.iter().enumerate().flat_map(|(n, m)| {
             let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
             let r = row(t, m.selected, true)
+                .id(row_id(n))
+                .when_some(pick, |d, pick| {
+                    let choose = pick.clone();
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(t.fill))
+                        .on_click(move |_, window, cx| choose(Press::Row(n), window, cx))
+                        .debug_selector(move || row_id(n).to_string())
+                })
                 .child(
                     div()
                         .flex_none()

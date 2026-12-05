@@ -588,14 +588,28 @@ fn remote_env() -> Env {
     Env::with_remote("[permissions]\nmode = \"ask\"\n", model())
 }
 
-/// Puts the first tile's draft on the remote `host`, in `dir`, once a poll has found that the remote starts agents.
+/// Puts the first tile's draft on the remote `host`, in `dir`, the way a person does: the host button, the host's
+/// row, the folder button, "Other Folder…", the path pasted, Return. It waits for a poll to find the remote first.
 fn draft_on(app: &mut App, host: &str, dir: &std::path::Path) {
+    use crate::views::session::row_id;
     app.wait_for("the remote to be listed", |app| {
         app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == host))
     });
     let view = app.session();
-    let place = crate::places::DraftHost::Remote(host.to_string());
-    view.update(&mut app.vcx, |v, _| v.set_place(place, dir.to_path_buf()));
+    app.click("place-host");
+    let rows = app.vcx.read_entity(&view, |v, _| v.place_rows());
+    let at = rows.iter().position(|r| r == host).unwrap_or_else(|| panic!("no row for {host} in {rows:?}"));
+    app.wait_for("the host pop-up", |app| app.bounds(row_id(at)).is_some());
+    app.click(row_id(at));
+    app.click("place-folder");
+    let last = app.vcx.read_entity(&view, |v, _| v.place_rows()).len() - 1;
+    app.wait_for("the folder pop-up", |app| app.bounds(row_id(last)).is_some());
+    app.click(row_id(last));
+    app.vcx.write_to_clipboard(gpui::ClipboardItem::new_string(dir.display().to_string()));
+    app.press("ctrl-v");
+    app.press("enter");
+    let want = (crate::places::DraftHost::Remote(host.to_string()), dir.to_path_buf());
+    assert_eq!(app.vcx.read_entity(&view, |v, _| v.draft_place()), Some(want), "the draft is where it was sent");
 }
 
 /// A remote agent's request is answered from its tile, and the agent started where the draft said, not recorded as

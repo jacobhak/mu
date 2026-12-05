@@ -29,8 +29,8 @@ use crate::views::{ViewCtx, dim, mono, separator};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode, KeyDownEvent,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, Render, Subscription, Task, WeakEntity, Window, div, list,
-    px,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, PathPromptOptions, Render, Subscription, Task, WeakEntity,
+    Window, div, list, px,
 };
 use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, Command};
@@ -122,6 +122,11 @@ struct Draft {
     /// The machine the agent will start on, and the folder on it.
     host: DraftHost,
     dir: PathBuf,
+    /// The folder on this machine, kept while the draft is on a remote so that coming back finds it again.
+    local_dir: PathBuf,
+    /// When a click outside last closed a pop-up, and which: the click on its button that follows is the same
+    /// gesture.
+    place_closed: Option<(Instant, tile::Open)>,
     /// What the host and folder pop-ups offer: the last poll's remotes and recent folders.
     places: Places,
     /// The pop-up open under its button, and the path typed in "Other Folder…".
@@ -354,6 +359,8 @@ impl SessionView {
             settings,
             host: DraftHost::Local,
             dir: self.cwd.clone(),
+            local_dir: self.cwd.clone(),
+            place_closed: None,
             places: Places::default(),
             open: None,
             typing: None,
@@ -401,6 +408,15 @@ impl SessionView {
                     self.menu_closed = Some(Instant::now());
                 }
             }
+            tile::Press::Place(open) => self.toggle_place(open, window, cx),
+            tile::Press::Row(n) => self.pick_place(n, window, cx),
+            tile::Press::Dismiss => {
+                if let Some(open) = self.close_place(window, cx)
+                    && let Some(d) = &mut self.draft
+                {
+                    d.place_closed = Some((Instant::now(), open));
+                }
+            }
             tile::Press::Item(item) => {
                 self.menu.open = false;
                 match item {
@@ -418,6 +434,161 @@ impl SessionView {
                 }
             }
         }
+        cx.notify();
+    }
+
+    /// A draft's host or folder button: its pop-up opens, or closes when it is the one open.
+    fn toggle_place(&mut self, open: tile::Open, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &self.draft else { return };
+        let just_closed =
+            d.place_closed.is_some_and(|(at, was)| was == open && at.elapsed() < Duration::from_millis(250));
+        let was = d.open;
+        self.close_place(window, cx);
+        if was != Some(open)
+            && !just_closed
+            && let Some(d) = &mut self.draft
+        {
+            d.open = Some(open);
+            self.menu.open = false;
+        }
+        cx.notify();
+    }
+
+    /// Closes the open pop-up and the folder field in it, and gives the keys back to the composer. The pop-up that
+    /// was open, if one was.
+    fn close_place(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<tile::Open> {
+        let d = self.draft.as_mut()?;
+        let was = d.open.take();
+        if d.typing.take().is_some() {
+            self.composer.update(cx, |c, cx| c.focus(window, cx));
+        }
+        if was.is_some() {
+            cx.notify();
+        }
+        was
+    }
+
+    /// A row of the open pop-up: a host (the draft moves there, to the folder an agent last ran in on it), a folder,
+    /// or the last row, which asks for one that is not listed.
+    fn pick_place(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.draft else { return };
+        match d.open {
+            Some(tile::Open::Host) => {
+                let Some(host) = d.places.hosts().into_iter().nth(n) else { return };
+                d.dir = d.places.dir_on(&host, &d.local_dir);
+                d.host = host;
+                self.close_place(window, cx);
+            }
+            Some(tile::Open::Folder) => {
+                let dirs = d.places.folders(&d.host, &d.dir);
+                if let Some(dir) = dirs.get(n) {
+                    d.dir = dir.clone();
+                    if d.host == DraftHost::Local {
+                        d.local_dir = d.dir.clone();
+                    }
+                    self.close_place(window, cx);
+                } else if d.host == DraftHost::Local {
+                    self.close_place(window, cx);
+                    self.choose_folder(window, cx);
+                } else {
+                    d.typing = Some(String::new());
+                    self.focus.focus(window, cx);
+                }
+            }
+            None => return,
+        }
+        cx.notify();
+    }
+
+    /// The OS folder chooser for a draft on this machine; what it returns is the draft's folder.
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| match chosen.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = this.update(cx, |this, cx| {
+                    if let (Some(dir), Some(d)) = (paths.into_iter().next(), this.draft.as_mut())
+                        && d.host == DraftHost::Local
+                    {
+                        (d.dir, d.local_dir) = (dir.clone(), dir);
+                        cx.notify();
+                    }
+                });
+            }
+            Ok(Err(e)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error(&format!("cannot open the folder chooser: {e}"));
+                    cx.notify();
+                });
+            }
+            // Cancelled, or the chooser went away.
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    /// A key typed into a draft's folder field: text, Backspace, Return (the draft starts there) or Esc. `false`
+    /// when no field is open, so the key is not this field's.
+    pub(super) fn place_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.draft.as_ref().and_then(|d| d.typing.as_ref()) else { return false };
+        let mut text = text.clone();
+        match key.code {
+            KeyCode::Esc => {
+                self.close_place(window, cx);
+                return true;
+            }
+            KeyCode::Enter => {
+                let typed = text.trim();
+                if !typed.is_empty()
+                    && let Some(d) = &mut self.draft
+                {
+                    d.dir = PathBuf::from(typed);
+                    self.close_place(window, cx);
+                }
+                return true;
+            }
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char('u') if key.mods == Mods::CTRL => text.clear(),
+            KeyCode::Char(c) if !key.mods.intersects(Mods::CTRL | Mods::ALT | Mods::SUPER) => text.push(c),
+            _ => return true,
+        }
+        if let Some(d) = &mut self.draft {
+            d.typing = Some(text);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Pasted text goes into the folder field, if one is open: its first line.
+    pub(super) fn paste_into_place(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self.draft.as_mut() else { return false };
+        let Some(typed) = d.typing.as_mut() else { return false };
+        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            typed.push_str(text.lines().next().unwrap_or_default().trim());
+            cx.notify();
+        }
+        true
+    }
+
+    /// The remotes and recent folders a draft's pop-ups offer, from the last poll. A draft on a remote the poll no
+    /// longer lists goes back to this machine.
+    pub fn set_places(&mut self, places: Places, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.draft else { return };
+        if d.places == places {
+            return;
+        }
+        if let DraftHost::Remote(name) = &d.host
+            && !places.hosts().contains(&DraftHost::Remote(name.clone()))
+        {
+            (d.host, d.dir) = (DraftHost::Local, d.local_dir.clone());
+        }
+        d.places = places;
         cx.notify();
     }
 
@@ -984,10 +1155,24 @@ impl SessionView {
         })
     }
 
+    /// The labels of the open pop-up's rows, and the host and folder the draft will start with (the tests).
+    #[cfg(test)]
+    pub(crate) fn place_rows(&self) -> Vec<String> {
+        self.place().map(|p| p.items.into_iter().map(|i| i.label).collect()).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_place(&self) -> Option<(DraftHost, PathBuf)> {
+        self.draft.as_ref().map(|d| (d.host.clone(), d.dir.clone()))
+    }
+
     /// A draft's host and folder, as the pop-ups set them (the tests).
     #[cfg(test)]
     pub(crate) fn set_place(&mut self, host: DraftHost, dir: PathBuf) {
         if let Some(d) = &mut self.draft {
+            if host == DraftHost::Local {
+                d.local_dir = dir.clone();
+            }
             (d.host, d.dir) = (host, dir);
         }
     }
@@ -1044,7 +1229,7 @@ impl SessionView {
             ComposerEvent::Submitted(route) => self.submit(route.clone(), window, cx),
             // Esc scrolled up from the end goes back to it; at the end it stops the turn.
             ComposerEvent::Abort => {
-                if !self.jump_to_end() && self.agent.running {
+                if self.close_place(window, cx).is_none() && !self.jump_to_end() && self.agent.running {
                     self.send(Command::Cancel);
                 }
             }
@@ -1307,6 +1492,7 @@ impl SessionView {
             && self.child.is_none()
             && !self.pointer.is_active()
             && !self.menu.open
+            && !self.draft.as_ref().is_some_and(|d| d.typing.is_some())
     }
 
     /// The dialogs after anything changed: stale ones close, the next queued one opens, and the connection's state

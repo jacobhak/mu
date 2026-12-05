@@ -465,6 +465,7 @@ impl Shell {
         if let Some(view) = self.sessions.get(&key).cloned() {
             view.update(cx, |v, cx| v.make_draft(settings, Some(host), window, cx));
         }
+        self.feed_places(cx);
         key
     }
 

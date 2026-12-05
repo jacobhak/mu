@@ -115,6 +115,7 @@ impl Shell {
         self.roster.remote = remote.rows;
         self.roster.actions = remote.actions;
         self.roster.targets = remote.targets;
+        self.feed_places(cx);
         let tiled = self.tiled_agents(cx);
         let listed: Vec<(String, bool)> = self
             .roster
@@ -126,6 +127,14 @@ impl Shell {
         let mu = launch::mu_binary();
         self.watch.update(cx, |w, cx| w.sync(&listed, &mu, Instant::now(), cx));
         self.after_change(window, cx);
+    }
+
+    /// The drafts' host and folder pop-ups offer what the last poll lists.
+    pub(super) fn feed_places(&self, cx: &mut Context<Self>) {
+        let places = crate::places::Places::of(&self.roster);
+        for view in self.sessions.values() {
+            view.update(cx, |v, cx| v.set_places(places.clone(), cx));
+        }
     }
 
     /// The agents the session tiles show, by id.

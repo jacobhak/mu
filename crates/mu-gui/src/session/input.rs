@@ -12,6 +12,8 @@ impl SessionView {
         let handled = if self.menu.open && key == Key::plain(KeyCode::Esc) {
             self.menu.open = false;
             true
+        } else if (is_paste && self.paste_into_place(cx)) || self.place_key(key, window, cx) {
+            true
         } else if self.pointer.is_active() {
             if key == Key::plain(KeyCode::Esc) {
                 self.dismiss(cx);

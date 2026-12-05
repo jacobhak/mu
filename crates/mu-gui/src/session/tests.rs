@@ -712,6 +712,131 @@ fn a_streaming_reply_in_a_long_session_costs_a_few_units_a_frame(cx: &mut TestAp
     view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "waiting on the model: a clock, once a second"));
 }
 
+fn draft_with_places(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.set_place(DraftHost::Local, "/work/here".into());
+        let places = Places::stamped(
+            vec!["dev-vm".into(), "gpu-box".into()],
+            vec![(9, "/work/here".into()), (5, "/work/other".into())],
+            vec![("dev-vm".into(), 7, "/srv/app".into())],
+        );
+        v.set_places(places, cx);
+    });
+    (view, vcx)
+}
+
+fn press_place(vcx: &mut VisualTestContext, view: &Entity<SessionView>, press: tile::Press) {
+    view.update_in(vcx, |v, window, cx| v.menu_press(press, window, cx));
+}
+
+fn draft_place(vcx: &mut VisualTestContext, view: &Entity<SessionView>) -> (DraftHost, PathBuf) {
+    view.read_with(vcx, |v, _| v.draft_place()).expect("a draft")
+}
+
+fn remote(name: &str) -> DraftHost {
+    DraftHost::Remote(name.into())
+}
+
+/// A key as the tile's key handler sees it, and whether the draft's folder field took it.
+fn typed(vcx: &mut VisualTestContext, view: &Entity<SessionView>, k: Key) -> bool {
+    view.update_in(vcx, |v, window, cx| {
+        let taken = v.place_key(k, window, cx);
+        v.settle(window, cx);
+        taken
+    })
+}
+
+#[gpui::test]
+fn a_drafts_host_pop_up_moves_it_to_the_remote_and_back(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    let rows = view.read_with(vcx, |v, _| v.place_rows());
+    assert_eq!(rows.len(), 3, "this machine, then the remotes by name: {rows:?}");
+    press_place(vcx, &view, tile::Press::Row(1));
+    assert_eq!(
+        draft_place(vcx, &view),
+        (remote("dev-vm"), "/srv/app".into()),
+        "a remote starts where an agent last ran on it"
+    );
+    assert!(view.read_with(vcx, |v, _| v.place_rows().is_empty()), "choosing closes the pop-up");
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(2));
+    assert_eq!(draft_place(vcx, &view), (remote("gpu-box"), "~".into()), "a remote with no agent starts at home");
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(0));
+    assert_eq!(draft_place(vcx, &view), (DraftHost::Local, "/work/here".into()), "back here, the folder it had");
+}
+
+#[gpui::test]
+fn a_drafts_folder_pop_up_picks_a_listed_folder_and_this_machine_keeps_it(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    let rows = view.read_with(vcx, |v, _| v.place_rows());
+    assert_eq!(rows, ["here", "other", "Choose Folder…"]);
+    press_place(vcx, &view, tile::Press::Row(1));
+    assert_eq!(draft_place(vcx, &view), (DraftHost::Local, "/work/other".into()));
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(1));
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(0));
+    assert_eq!(draft_place(vcx, &view).1, PathBuf::from("/work/other"), "the folder chosen on this machine stays");
+}
+
+#[gpui::test]
+fn another_folder_on_a_remote_is_typed_and_taken_with_return(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(1));
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    let last = view.read_with(vcx, |v, _| v.place_rows()).len() - 1;
+    assert_eq!(view.read_with(vcx, |v, _| v.place_rows()[last].clone()), "Other Folder…");
+    press_place(vcx, &view, tile::Press::Row(last));
+    for c in "/srv/x".chars() {
+        assert!(typed(vcx, &view, Key::plain(KeyCode::Char(c))), "the field takes {c}");
+    }
+    typed(vcx, &view, Key::plain(KeyCode::Backspace));
+    typed(vcx, &view, Key::plain(KeyCode::Char('y')));
+    assert_eq!(draft_place(vcx, &view), (remote("dev-vm"), "/srv/app".into()), "nothing changes until Return");
+    assert!(typed(vcx, &view, Key::plain(KeyCode::Enter)));
+    assert_eq!(draft_place(vcx, &view), (remote("dev-vm"), "/srv/y".into()));
+    assert!(!typed(vcx, &view, Key::plain(KeyCode::Char('z'))), "with the field closed, the keys are not its");
+}
+
+#[gpui::test]
+fn escape_and_a_click_outside_close_a_pop_up_and_the_field_keeps_nothing(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(1));
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    let last = view.read_with(vcx, |v, _| v.place_rows()).len() - 1;
+    press_place(vcx, &view, tile::Press::Row(last));
+    typed(vcx, &view, Key::plain(KeyCode::Char('q')));
+    typed(vcx, &view, Key::plain(KeyCode::Esc));
+    assert_eq!(draft_place(vcx, &view), (remote("dev-vm"), "/srv/app".into()), "Esc drops what was typed");
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    press_place(vcx, &view, tile::Press::Dismiss);
+    assert!(view.read_with(vcx, |v, _| v.place_rows().is_empty()), "a click outside closes it");
+    // The click on the button that follows the same press does not open it again.
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    assert!(view.read_with(vcx, |v, _| v.place_rows().is_empty()));
+    // Another button is a new gesture.
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    press_place(vcx, &view, tile::Press::Dismiss);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    assert_eq!(view.read_with(vcx, |v, _| v.place_rows().len()), 3, "the host pop-up opens");
+}
+
+#[gpui::test]
+fn a_remote_that_leaves_the_poll_takes_its_drafts_back_to_this_machine(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(1));
+    view.update(vcx, |v, cx| v.set_places(Places::stamped(vec!["gpu-box".into()], Vec::new(), Vec::new()), cx));
+    assert_eq!(draft_place(vcx, &view), (DraftHost::Local, "/work/here".into()));
+}
+
 /// A reader who browsed back and returns to the end lets the window shrink at once: the turns browsing kept come
 /// off in the same sync, not at the next event or page that happens to come.
 #[gpui::test]
