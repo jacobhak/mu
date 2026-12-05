@@ -716,6 +716,66 @@ fn a_remote_tile_is_restored_after_a_restart(cx: &mut TestAppContext) {
     assert_eq!(env.agents()[0].id, id);
 }
 
+/// A model that explains each step: it thinks, says what it is about to do and then calls `bash`. The first call
+/// takes two seconds; the answer to the next request is such a message again, then the end.
+fn explaining_model() -> Say {
+    Arc::new(|body: &str| {
+        let results = body.matches("\"type\":\"tool_result\"").count();
+        if is_title_request(body) {
+            text_reply("A title")
+        } else if results == 0 {
+            let call = json!({"command": "sleep 2; echo first"});
+            thought_text_and_tool_reply("start it", "I will start the job.", "t1", "bash", &call)
+        } else if results == 1 {
+            let call = json!({"command": "echo second"});
+            thought_text_and_tool_reply("answer the question", "A loop is running.", "t2", "bash", &call)
+        } else {
+            text_reply("all done")
+        }
+    })
+}
+
+/// What the tile holds, in order: the assistant's prose, the user's prompts and the tool calls and their results.
+fn spoken(view: &Entity<SessionView>, app: &mut App) -> Vec<String> {
+    use mu_front::block::Block;
+    app.vcx.read_entity(view, |v, _| {
+        v.agent()
+            .entries()
+            .iter()
+            .filter_map(|e| match &e.block {
+                Block::Prose { md, .. } => Some(format!("said: {}", md.src)),
+                Block::UserPrompt { text, .. } => Some(format!("asked: {text}")),
+                Block::Call(c) => Some(format!("call: {}", c.name)),
+                Block::Result { .. } | Block::Tool(_) => Some("result".to_string()),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// A model message that thinks, says something and calls a tool keeps what it said, also when a prompt is sent while
+/// the tool runs and is taken in before the next message.
+#[gpui::test]
+fn what_a_reply_says_before_its_tool_call_stays_when_a_prompt_arrives_while_the_call_runs(cx: &mut TestAppContext) {
+    let _env = Env::new("[permissions]\nmode = \"yolo\"\n", explaining_model());
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "start it");
+    app.wait_for("the first call to run", |app| app.vcx.read_entity(&view, |v, _| !v.agent().open_calls().is_empty()));
+    send(&mut app, "what are you running now?");
+    app.wait_for("the end", |app| app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("all done")));
+    let heard = spoken(&view, &mut app);
+    let place = |what: &str| {
+        heard.iter().position(|s| s.contains(what)).unwrap_or_else(|| panic!("{what:?} is not in {heard:?}"))
+    };
+    let (first, asked, second) =
+        (place("I will start the job."), place("what are you running now?"), place("A loop is running."));
+    assert!(first < asked && asked < second, "in the order said: {heard:?}");
+    // What a message says comes before the calls it makes.
+    let first_call = heard.iter().position(|s| s.starts_with("call:") || s == "result").expect("a call");
+    assert!(first < first_call, "the text comes before its call: {heard:?}");
+}
+
 /// A remote whose start command fails gives the message back and says why.
 #[gpui::test]
 fn a_remote_start_that_fails_puts_the_prompt_back(cx: &mut TestAppContext) {

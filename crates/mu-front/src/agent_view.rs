@@ -797,6 +797,7 @@ impl AgentView {
             }
             AgentEvent::ToolCallStart { id, name, builtin } => {
                 self.finish_thinking();
+                self.end_text_block();
                 self.open_call_entry(id.clone(), name, json!({}), CallState::Streaming, builtin);
                 self.streaming.insert(id, StreamingArgs { json: Default::default(), stale: false });
             }
@@ -806,15 +807,11 @@ impl AgentView {
                     s.stale = true;
                 }
             }
-            AgentEvent::BlockEnd => {
-                note_mentioned(&mut self.recent_files, &self.reply_text);
-                self.reply_text.clear();
-                self.stream.end_block();
-                self.drain();
-            }
+            AgentEvent::BlockEnd => self.end_text_block(),
             AgentEvent::ToolStart { id, name, args, builtin } => {
                 self.streaming.remove(&id);
                 self.finish_thinking();
+                self.end_text_block();
                 if name == "bash"
                     && let Some(c) = args["command"].as_str()
                 {
@@ -1042,6 +1039,15 @@ impl AgentView {
 
     fn finish_thinking(&mut self) {
         self.stream.finish_thinking();
+        self.drain();
+    }
+
+    /// The text before this point is complete: a message's blocks come one after another, so what a model says
+    /// before a tool call is committed when the call starts, above the call's entry, not when the message ends.
+    fn end_text_block(&mut self) {
+        note_mentioned(&mut self.recent_files, &self.reply_text);
+        self.reply_text.clear();
+        self.stream.end_block();
         self.drain();
     }
 
@@ -1284,6 +1290,32 @@ mod tests {
         assert!(matches!(v.entries()[0].block, Block::UserPrompt { .. }));
         assert!(matches!(&v.entries()[1].block, Block::Result { .. }));
         assert!(matches!(v.entries()[2].block, Block::Prose { .. }));
+    }
+
+    /// A message that says something and then calls a tool streams the call's start before the message ends: the
+    /// text is above the call's entry, as it was said.
+    #[test]
+    fn what_a_message_says_before_its_tool_call_is_above_the_call() {
+        let mut v = view();
+        v.on_event(AgentEvent::user_prompt("go"));
+        v.on_event(AgentEvent::Text("I will look.".into()));
+        v.on_event(AgentEvent::ToolCallStart { id: "t1".into(), name: "bash".into(), builtin: true });
+        v.on_event(AgentEvent::ToolCallDelta { id: "t1".into(), json: "{\"command\":\"ls\"}".into() });
+        v.on_event(AgentEvent::BlockEnd);
+        v.on_event(start("t1", "bash", json!({"command": "ls"})));
+        v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: output("ok") });
+        let kinds: Vec<&str> = v
+            .entries()
+            .iter()
+            .map(|e| match &e.block {
+                Block::UserPrompt { .. } => "prompt",
+                Block::Prose { .. } => "prose",
+                Block::Result { .. } => "result",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["prompt", "prose", "result"]);
+        assert_eq!(v.replies(), ["I will look."], "and /copy has it once");
     }
 
     #[test]

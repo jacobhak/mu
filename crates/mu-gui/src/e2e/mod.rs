@@ -54,6 +54,54 @@ pub fn tool_reply(id: &str, name: &str, input: &Value) -> String {
     )
 }
 
+/// A model turn that thinks `thought`, says `text` and then calls `name` with `input`: three content blocks in one
+/// message, as a model that explains what it is about to do sends it.
+pub fn thought_text_and_tool_reply(thought: &str, text: &str, id: &str, name: &str, input: &Value) -> String {
+    let events = [
+        ("message_start", json!({"type": "message_start", "message": {"id": "m1"}})),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thought}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}}),
+        ),
+        ("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": text}}),
+        ),
+        ("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 2,
+                   "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 2,
+                   "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+        ),
+        ("content_block_stop", json!({"type": "content_block_stop", "index": 2})),
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+                   "usage": {"input_tokens": 10, "output_tokens": 2}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ];
+    events.iter().map(|(name, data)| format!("event: {name}\ndata: {data}\n\n")).collect()
+}
+
 /// A fake model API on a port of its own, answering each request with `say(body)` as a server-sent stream.
 fn serve(say: Say) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port for the fake model");
