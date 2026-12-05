@@ -34,6 +34,17 @@ const post = (t) => { const e = \$.CGEventCreateMouseEvent(null, t, p, \$.kCGMou
 post(\$.kCGEventMouseMoved); delay(0.1); post(\$.kCGEventLeftMouseDown); delay(0.08); post(\$.kCGEventLeftMouseUp);
 'ok'"
     echo "clicked $sx,$sy" ;;
+  scroll)
+    # LINES lines of the wheel over the middle of the window: positive scrolls up, to earlier content.
+    check
+    read -r wx wy ww wh <<< "$(bounds)"
+    osascript -l JavaScript -e "
+ObjC.import('ApplicationServices');
+const p = {x: $wx + $ww / 2, y: $wy + $wh / 2};
+\$.CGEventPost(\$.kCGHIDEventTap, \$.CGEventCreateMouseEvent(null, \$.kCGEventMouseMoved, p, \$.kCGMouseButtonLeft));
+delay(0.1);
+\$.CGEventPost(\$.kCGHIDEventTap, \$.CGEventCreateScrollWheelEvent(null, \$.kCGScrollEventUnitLine, 1, $2));
+'ok'" ;;
   type)
     check
     osascript -e "tell application \"System Events\" to keystroke \"$2\"" ;;
