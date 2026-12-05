@@ -42,6 +42,10 @@ impl Input {
         self.state.read(cx).focus_handle(cx).focus(window, cx);
     }
 
+    pub fn focus_handle(&self, cx: &App) -> gpui::FocusHandle {
+        self.state.read(cx).focus_handle(cx)
+    }
+
     /// An input method is composing: its keys belong to the method, not the composer.
     pub fn composing(&self, window: &mut Window, cx: &mut App) -> bool {
         self.state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some())

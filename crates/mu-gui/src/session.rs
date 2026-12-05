@@ -282,10 +282,19 @@ impl SessionView {
         let sub = cx.subscribe_in(&composer, window, |this, _, ev: &ComposerEvent, window, cx| {
             this.on_composer(ev, window, cx)
         });
+        // The transcript is drawn with whether the tile has the keyboard (a terminal card's ring), and replays its
+        // last frame until this view notifies: so a move of the focus in or out of the tile or its field notifies.
+        let focus = cx.focus_handle();
+        let field = composer.read(cx).field_focus(cx);
+        let mut subs = vec![sub];
+        for handle in [&focus, &field] {
+            subs.push(cx.on_focus_in(handle, window, |_, _, cx| cx.notify()));
+            subs.push(cx.on_focus_out(handle, window, |_, _, _, cx| cx.notify()));
+        }
         let mut this = Self {
             t,
             km,
-            focus: cx.focus_handle(),
+            focus,
             composer,
             session: None,
             host: None,
@@ -326,7 +335,7 @@ impl SessionView {
             editors: Editors::from_env(),
             child: None,
             dock_scroll: gpui::ScrollHandle::new(),
-            _subs: vec![sub],
+            _subs: subs,
         };
         this.transcript.pty_fit = Some(Self::pty_fit(cx));
         {

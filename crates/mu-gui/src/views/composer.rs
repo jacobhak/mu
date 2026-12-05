@@ -295,6 +295,11 @@ impl ComposerView {
         self.input.focused(window, cx)
     }
 
+    /// The field's focus handle, for a view that redraws when the keyboard moves into or out of it.
+    pub fn field_focus(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+
     /// Ctrl+G: the composer fills its tile, or goes back to its own height.
     pub fn toggle_grow(&mut self, cx: &mut Context<Self>) {
         self.grown = !self.grown;

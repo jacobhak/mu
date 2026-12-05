@@ -39,35 +39,42 @@ pub fn scenes() -> Vec<Scene> {
 /// The session views of one scene, by key, drawn in the palette `t`.
 struct Sessions<'a> {
     t: &'a Theme,
-    map: BTreeMap<SessionKey, Entity<SessionView>>,
+    /// What each session is shown, by key: the views are made with the shell, once.
+    shown: Vec<Vec<AgentEvent>>,
 }
 
 impl<'a> Sessions<'a> {
     fn new(t: &'a Theme) -> Self {
-        Self { t, map: BTreeMap::new() }
+        Self { t, shown: Vec::new() }
     }
 
     /// A session that has been shown `events`, with no timers so the scene settles.
-    fn add(&mut self, events: Vec<AgentEvent>, window: &mut Window, cx: &mut App) -> SessionKey {
-        let key = SessionKey(self.map.len() as u64);
-        let (km, t) = (Rc::new(Keymap::defaults()), self.t.clone());
-        let view = cx.new(|cx| SessionView::new(fixtures::view(Vec::<AgentEvent>::new()), km, t, window, cx));
-        view.update(cx, |v, cx| {
-            v.still = true;
-            for e in events {
-                v.on_out(SessionOut::Event(e), window, cx);
-            }
-        });
-        self.map.insert(key, view);
-        key
+    fn add(&mut self, events: Vec<AgentEvent>, _window: &mut Window, _cx: &mut App) -> SessionKey {
+        self.shown.push(events);
+        SessionKey(self.shown.len() as u64 - 1)
     }
 
-    /// The shell over `tabs`, which the scene opens on.
+    /// The shell over `tabs`, which the scene opens on. Made once: a scene is drawn again until it settles, and a new
+    /// shell with new sessions each time would never settle.
     fn shell(self, tabs: Vec<Tab>, window: &mut Window, cx: &mut App) -> AnyElement {
-        let (km, t) = (Rc::new(Keymap::defaults()), self.t.clone());
-        let map = self.map;
-        let shell = cx.new(|cx| Shell::scene(km, t, map, tabs, window, cx));
-        shell.update(cx, |s, cx| s.scene_rows(super::agents::listing(), cx));
+        let (km, t, shown) = (Rc::new(Keymap::defaults()), self.t.clone(), self.shown);
+        let shell = window.use_keyed_state("scene-shell", cx, move |window, cx| {
+            let mut map: BTreeMap<SessionKey, Entity<SessionView>> = BTreeMap::new();
+            for (i, events) in shown.into_iter().enumerate() {
+                let (km, t) = (km.clone(), t.clone());
+                let view = cx.new(|cx| SessionView::new(fixtures::view(Vec::<AgentEvent>::new()), km, t, window, cx));
+                view.update(cx, |v, cx| {
+                    v.still = true;
+                    for e in events {
+                        v.on_out(SessionOut::Event(e), window, cx);
+                    }
+                });
+                map.insert(SessionKey(i as u64), view);
+            }
+            let mut shell = Shell::scene(km, t, map, tabs, window, cx);
+            shell.scene_rows(super::agents::listing(), cx);
+            shell
+        });
         div().size_full().child(shell).into_any_element()
     }
 }

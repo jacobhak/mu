@@ -140,13 +140,15 @@ fn draft(
     open: Open,
     typing: Option<&str>,
 ) -> AnyElement {
-    let agent = fixtures::view(Vec::new());
-    let view = cx.new(|cx| SessionView::new(agent, Rc::new(Keymap::defaults()), t.clone(), window, cx));
     let typing = typing.map(str::to_string);
-    view.update(cx, |v, cx| {
+    let (t, dir) = (t.clone(), dir.to_string());
+    // Made once: a scene is drawn again until it settles, and a new view each time would never settle.
+    let view = window.use_keyed_state("scene-draft", cx, move |window, cx| {
+        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, window, cx);
         v.still = true;
         v.make_draft(DraftSettings::default(), None, window, cx);
         v.scene_place(host, dir.into(), places(), Some(open), typing, cx);
+        v
     });
     div().size_full().child(view).into_any_element()
 }
@@ -186,13 +188,15 @@ pub(super) fn status() -> StatusSnapshot {
 
 /// A tile shown the `events`, drawn in the palette `t`, with the window's focus and no timers.
 fn tile(t: &Theme, window: &mut Window, cx: &mut App, events: Vec<AgentEvent>) -> AnyElement {
-    let agent = fixtures::view(Vec::new());
-    let view = cx.new(|cx| SessionView::new(agent, Rc::new(Keymap::defaults()), t.clone(), window, cx));
-    view.update(cx, |v, cx| {
+    let t = t.clone();
+    // Made once: a scene is drawn again until it settles, and a new view each time would never settle.
+    let view = window.use_keyed_state("scene-tile", cx, move |window, cx| {
+        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, window, cx);
         v.still = true;
         for e in events {
             v.on_out(crate::bridge::SessionOut::Event(e), window, cx);
         }
+        v
     });
     div().size_full().child(view).into_any_element()
 }

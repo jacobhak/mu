@@ -121,12 +121,8 @@ impl Render for SessionView {
         }
         self.sync_units();
         self.sync_marks();
-        let focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
-        // The transcript is drawn with it, and replays its last frame until this view notifies.
-        if focused != self.focused {
-            self.focused = focused;
-            cx.notify();
-        }
+        self.focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
+        let focused = self.focused;
         let mode = self.key_mode();
         let title = self.title();
         let c = ViewCtx { t: &self.t, focused, dimmed: self.dimmed };
