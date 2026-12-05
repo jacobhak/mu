@@ -9,6 +9,11 @@
 set -eu
 [ "$(uname -s)" = Darwin ] || { echo "measure-gui.sh: macOS only" >&2; exit 2; }
 [ $# -eq 1 ] && [ -d "$1" ] || { echo "usage: $0 path/to/mu.app" >&2; exit 2; }
+[ -n "${MEASURE_GUI_AWAKE:-}" ] || MEASURE_GUI_AWAKE=1 exec caffeinate -d -i -u "$0" "$@"
+if ioreg -n Root -d1 -a | grep -A1 CGSSessionScreenIsLocked | grep -q '<true/>'; then
+  echo "measure-gui.sh: the console session is locked; turn the screen lock off for this user (System Settings > Lock Screen)" >&2
+  exit 2
+fi
 here="$(cd "$(dirname "$0")" && pwd)"
 app="$(cd "$1" && pwd)"
 mu="$app/Contents/MacOS/mu"
