@@ -815,6 +815,61 @@ fn visibly_focused(s: &Shell, cx: &App) -> bool {
     }
 }
 
+/// The agent poll comes every 2 s: one that finds the rows it found before leaves the window alone, since a redraw
+/// of a long transcript each time is most of an idle window's CPU.
+#[gpui::test]
+fn a_poll_that_finds_nothing_new_does_not_redraw_the_window(cx: &mut TestAppContext) {
+    use mu_base::live::LiveSession;
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    let redraws = Rc::new(std::cell::Cell::new(0));
+    let counted = redraws.clone();
+    vcx.update(|_, cx| cx.observe(&shell, move |_, _| counted.set(counted.get() + 1)).detach());
+    // A remote row: a local one would start a real observer, which the test scheduler rejects.
+    let row = |running: bool| LiveRow {
+        live: LiveSession {
+            path: "remote/far/a.jsonl".into(),
+            pid: 0,
+            print_run: false,
+            inbox: false,
+            started: "2026-01-01T00:00:00Z".into(),
+            kind: Some("agent".into()),
+            agent: None,
+            cwd: Some("/w".into()),
+            parent: None,
+            abort: false,
+            waiting: false,
+            locked: false,
+            client: None,
+            clients: Vec::new(),
+            running,
+        },
+        parent: None,
+        modified: None,
+        title: Some("Deploy".into()),
+        host: Some("far".into()),
+        hint: None,
+        attach: None,
+        helper: None,
+        state_key: None,
+        actions: Vec::new(),
+    };
+    let mut poll = |running: bool| {
+        shell.update_in(vcx, |s, window, cx| {
+            s.opts.gui.agent_list = mu_base::config::AgentScope::All;
+            let generation = s.profile_generation;
+            let remote = Remote { rows: vec![row(running)], ..Remote::default() };
+            s.polled(generation, (Ok(Vec::new()), remote, None), window, cx);
+        });
+        vcx.run_until_parked();
+        redraws.get()
+    };
+    assert!(poll(false) > 0, "a new agent is a change");
+    let seen = redraws.get();
+    assert_eq!(poll(false), seen, "the same rows again change nothing");
+    assert!(poll(true) > seen, "an agent that starts running is a change");
+}
+
 #[gpui::test]
 fn every_focus_action_leaves_one_visible_focus(cx: &mut TestAppContext) {
     use crate::launch::AgentRow;

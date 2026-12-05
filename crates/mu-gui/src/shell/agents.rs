@@ -128,7 +128,7 @@ impl Shell {
 
     /// A poll's result: the rows are replaced (a failed `mu agent list` keeps the last ones), and the observers
     /// follow the listed agents that no tile shows.
-    fn polled(
+    pub(super) fn polled(
         &mut self,
         generation: u64,
         (local, remote, recent): Polled,
@@ -139,6 +139,7 @@ impl Shell {
             return;
         }
         self.polling = false;
+        let (before, note) = (self.listing(cx), self.roster.note.clone());
         if let Some(recent) = recent {
             self.roster.recent = recent;
         }
@@ -163,7 +164,11 @@ impl Shell {
             .collect();
         let mu = launch::mu_binary();
         self.watch.update(cx, |w, cx| w.sync(&listed, &mu, Instant::now(), cx));
-        self.after_change(window, cx);
+        // A poll that finds what it found before leaves the window as it is: it comes every 2 s, and a redraw of a
+        // long transcript each time is most of an idle window's CPU.
+        if self.listing(cx) != before || self.roster.note != note {
+            self.after_change(window, cx);
+        }
     }
 
     /// The drafts' host and folder pop-ups offer what the last poll lists.
