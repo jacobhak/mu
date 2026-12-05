@@ -315,7 +315,7 @@ fn an_approved_switch_moves_the_project_so_the_new_directory_is_judged_as_the_pr
         let root = mu_testutil::repo();
         let (mut a, rx) = agent_in(script, Configs::default(), ask(), &root);
         let reqs = turn_answered(&mut a, rx, "go", |_| allow_once()).await;
-        // `ask` mode asks for every write; what moved is the root, so the write is no longer "outside".
+        // `ask` mode asks for every write; the root moved with set_cwd, so the write is not "outside".
         assert_eq!(reqs.len(), 2, "{:?}", reqs.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
         assert!(reqs[0].title.starts_with("set_cwd"), "{}", reqs[0].title);
         assert!(reqs[1].title.starts_with("write"), "{}", reqs[1].title);

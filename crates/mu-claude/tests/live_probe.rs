@@ -1,4 +1,4 @@
-//! Live integration probes against a real authenticated `claude` CLI (Milestone 1).
+//! Live integration probes against a real authenticated `claude` CLI.
 //!
 //! Marked `#[ignore]` so `scripts/ci-checks.sh` stays offline and deterministic.
 //! Run manually on a host with an authenticated `claude` binary, e.g.:
