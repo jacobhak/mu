@@ -624,4 +624,113 @@ impl Shell {
         })
         .detach();
     }
+
+    /// `/remote [new <remote> [folder] | stop | cancel | attach <id> | notify <id> <text>]`, typed in the tile `key`:
+    /// the agents of the remotes, listed, started, opened and acted on by id. What it has to say goes to that tile.
+    pub(super) fn remote_command(&mut self, key: SessionKey, arg: &str, window: &mut Window, cx: &mut Context<Self>) {
+        const USAGE: &str =
+            "usage: /remote [new <remote> [folder] | stop <id> | cancel <id> | attach <id> | notify <id> <text>]";
+        let arg = arg.trim();
+        let (verb, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(v, r)| (v, r.trim()));
+        match verb {
+            "" | "list" => {
+                self.focus_left_bar();
+                self.after_change(window, cx);
+            }
+            "new" => self.remote_new(key, rest, window, cx),
+            "stop" | "cancel" => match self.remote_row(rest) {
+                Ok(row) => self.agent_command(&row, verb == "cancel", cx),
+                Err(e) => self.tell(key, &e, cx),
+            },
+            "attach" => match self.remote_row(rest) {
+                Ok(row) => self.open_agent(&row, false, None, window, cx),
+                Err(e) => self.tell(key, &e, cx),
+            },
+            "notify" => {
+                let (id, text) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(i, t)| (i, t.trim()));
+                if text.is_empty() {
+                    return self.tell(key, "usage: /remote notify <id> <text>", cx);
+                }
+                match self.remote_row(id) {
+                    Ok(row) => self.notify_remote(key, &row, text.to_string(), cx),
+                    Err(e) => self.tell(key, &e, cx),
+                }
+            }
+            _ => self.tell(key, USAGE, cx),
+        }
+    }
+
+    /// Says `text` in the tile `key`, as a notice.
+    fn tell(&self, key: SessionKey, text: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.sessions.get(&key) {
+            view.update(cx, |v, cx| {
+                v.say(text);
+                cx.notify();
+            });
+        }
+    }
+
+    /// The list key of the remote agent `id` names: its id as the source gave it, that with its remote in front
+    /// (`dev-vm/abc`), or the start of either when only one agent has it.
+    fn remote_row(&self, id: &str) -> Result<String, String> {
+        if id.is_empty() {
+            return Err("name an agent: its id, or `remote/id`".into());
+        }
+        let keys = |matches: &dyn Fn(&str) -> bool| -> Vec<String> {
+            self.roster
+                .remote
+                .iter()
+                .filter(|r| matches(&r.agent_id()) || matches(&watch::row_key(r)))
+                .map(watch::row_key)
+                .collect()
+        };
+        let mut hits = keys(&|s| s == id);
+        if hits.is_empty() {
+            hits = keys(&|s| s.starts_with(id));
+        }
+        match hits.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => Err(format!("no agent on a remote matches {id}")),
+            _ => Err(format!("{id} matches more than one agent: write its remote and id, `remote/id`")),
+        }
+    }
+
+    /// `/remote new <remote> [folder]`: a tab with a draft that starts on `remote`, in `folder` or where an agent
+    /// last ran there. The first message starts it.
+    fn remote_new(&mut self, key: SessionKey, rest: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut words = rest.split_whitespace();
+        let (Some(name), folder, None) = (words.next(), words.next(), words.next()) else {
+            return self.tell(key, "usage: /remote new <remote> [folder]", cx);
+        };
+        if !self.roster.targets.contains_key(name) {
+            let mut known: Vec<&str> = self.roster.targets.keys().map(String::as_str).collect();
+            known.sort_unstable();
+            let known = if known.is_empty() { "none can start agents".to_string() } else { known.join(", ") };
+            return self.tell(key, &format!("no remote named {name} starts agents here ({known})"), cx);
+        }
+        let draft = self.new_draft_tab(window, cx);
+        if let Some(view) = self.sessions.get(&draft) {
+            let host = DraftHost::Remote(name.to_string());
+            view.update(cx, |v, cx| v.set_draft_host(host, folder.map(PathBuf::from), cx));
+        }
+    }
+
+    /// `/remote notify`: the source's `notify` command, with the text on its stdin. What it prints is the answer.
+    fn notify_remote(&mut self, key: SessionKey, row: &str, text: String, cx: &mut Context<Self>) {
+        let Some(name) = self.roster.remote.iter().find(|r| watch::row_key(r) == row).map(watch::remote_key) else {
+            return;
+        };
+        let Some(argv) = self.roster.actions.get(&name).and_then(|a| a.argv("notify").cloned()) else {
+            return self.tell(key, &format!("{} offers no notify for its agents", name.0), cx);
+        };
+        let job = guard::spawn(cx.background_executor(), move || run_blocking_with(&argv, Some(text)));
+        cx.spawn(async move |this, cx| {
+            let said = match job.await {
+                Ok(line) => line,
+                Err(why) => why,
+            };
+            let _ = this.update(cx, |this, cx| this.tell(key, &said, cx));
+        })
+        .detach();
+    }
 }

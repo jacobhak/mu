@@ -637,6 +637,41 @@ fn a_remote_agents_request_is_answered_from_its_tile(cx: &mut TestAppContext) {
     assert!(env.started().ids().is_empty(), "an agent a remote started is not the app's to stop on quit");
 }
 
+/// `/remote` from a composer: `new` makes a draft on the remote, `notify` reaches the agent and `stop` ends it.
+#[gpui::test]
+fn the_remote_command_starts_notifies_and_stops_an_agent_on_a_remote(cx: &mut TestAppContext) {
+    let env = remote_env();
+    let mut app = App::launch(cx);
+    app.wait_for("the remote to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == "here"))
+    });
+    let dir = env.work.path().join("sub");
+    send(&mut app, &format!("/remote new here {}", dir.display()));
+    let view = app.newest_session();
+    app.wait_for("a draft on the remote", |app| {
+        let want = (crate::places::DraftHost::Remote("here".into()), dir.clone());
+        app.vcx.read_entity(&view, |v, _| v.draft_place()) == Some(want)
+    });
+    send(&mut app, "hello");
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    app.wait_for("the agent's row", |app| app.shell.read_with(&app.vcx, |s, _| !s.remote_agent_ids().is_empty()));
+    let id = app.shell.read_with(&app.vcx, |s, _| s.remote_agent_ids().remove(0));
+    send(&mut app, &format!("/remote notify {id} look at this"));
+    app.wait_for("the adapter's answer", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("message to"))
+    });
+    send(&mut app, "/remote stop nothing-like-this");
+    app.wait_for("the refusal", |app| {
+        app.vcx
+            .read_entity(&view, |v, _| v.transcript_text().contains("no agent on a remote matches nothing-like-this"))
+    });
+    assert_eq!(env.agents().len(), 1, "a stop that names no agent stops none");
+    send(&mut app, &format!("/remote stop {id}"));
+    app.wait_for("the agent to stop", |_| env.agents().is_empty());
+}
+
 /// A tile on a remote's agent comes back after a restart, attached, with its conversation.
 #[gpui::test]
 fn a_remote_tile_is_restored_after_a_restart(cx: &mut TestAppContext) {

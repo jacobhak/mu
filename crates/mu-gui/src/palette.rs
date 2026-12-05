@@ -514,7 +514,7 @@ pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
 /// not a built-in (a skill, a user command) is the host's to expand, and is offered.
 pub const APP_COMMANDS: &[&str] = &[
     "login", "logout", "web", "mcp", "model", "modelset", "theme", "memory", "resume", "plans", "rewind", "copy",
-    "rename", "fork", "compact", "image", "upload", "open",
+    "rename", "fork", "compact", "image", "upload", "open", "remote",
 ];
 
 /// The entries of the host's completion list that the app runs.

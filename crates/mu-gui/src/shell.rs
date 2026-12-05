@@ -450,10 +450,16 @@ impl Shell {
 
     /// Opens a tab with a new session, started as a new agent.
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_draft_tab(window, cx);
+    }
+
+    /// A tab with a new draft; the draft's key.
+    fn new_draft_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> SessionKey {
         let key = self.new_draft(window, cx);
         self.tabs.push(Tab::new(ViewKind::Session(key)));
         self.active = self.tabs.len() - 1;
         self.after_change(window, cx);
+        key
     }
 
     /// A session with no agent: a draft, which shows its settings and starts an agent at its first message. It needs
@@ -993,6 +999,7 @@ impl Shell {
             SessionEvent::Connected => self.connected_session(key, window, cx),
             SessionEvent::CloseTile => self.close_session_tile(key, window, cx),
             SessionEvent::StopAgent => self.stop_session_agent(key, window, cx),
+            SessionEvent::Remote(arg) => self.remote_command(key, arg, window, cx),
             SessionEvent::Reattach => self.reattach(key, window, cx),
             SessionEvent::OpenView(name) => {
                 self.open_view(name, Some(key), cx);
@@ -1178,6 +1185,12 @@ impl Shell {
         let mut names: Vec<String> = self.roster.targets.keys().cloned().collect();
         names.sort();
         names
+    }
+
+    /// The ids the remotes' agents have in the last poll, as `/remote` takes them (the tests).
+    #[cfg(test)]
+    pub(crate) fn remote_agent_ids(&self) -> Vec<String> {
+        self.roster.remote.iter().map(|r| r.agent_id()).collect()
     }
 
     fn cancel_rename(&mut self) {
@@ -1770,8 +1783,13 @@ fn start_on_remote_blocking(
 
 /// A row action's command, run to its end on a runtime of its own (on a background thread).
 fn run_blocking(argv: &[String]) -> Result<String, String> {
+    run_blocking_with(argv, None)
+}
+
+/// `run_blocking` with `input` on the command's stdin.
+fn run_blocking_with(argv: &[String], input: Option<String>) -> Result<String, String> {
     match mu_base::runtime::current_thread_runtime() {
-        Ok(rt) => rt.block_on(run_action(argv, None, None, ACTION_WAIT)),
+        Ok(rt) => rt.block_on(run_action(argv, input, None, ACTION_WAIT)),
         Err(e) => Err(e.to_string()),
     }
 }

@@ -344,6 +344,11 @@ impl App {
         self.shell.read_with(&self.vcx, |s, _| s.session_views().into_iter().next().expect("a session tile"))
     }
 
+    /// The session tile made last.
+    pub fn newest_session(&mut self) -> Entity<SessionView> {
+        self.shell.read_with(&self.vcx, |s, _| s.session_views().into_iter().last().expect("a session tile"))
+    }
+
     /// Lets the window run until `done` holds, at most `WAIT`; panics saying `what` otherwise.
     pub fn wait_for(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
         let end = Instant::now() + WAIT;

@@ -192,6 +192,8 @@ pub enum SessionEvent {
     OpenBlock(BlockId),
     /// A file of the agent's host was written back after an external edit: views of it read it again.
     HostFileWritten(PathBuf),
+    /// `/remote` and its arguments: the window lists, starts, opens and acts on agents of the remotes.
+    Remote(String),
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -970,6 +972,7 @@ impl SessionView {
                 self.list(Kind::Open, items, "the agent has not touched or mentioned a file yet: /open <path>", cx);
             }
             ("open", false) => self.open_file(arg, window, cx),
+            ("remote", _) => cx.emit(SessionEvent::Remote(arg.to_string())),
             ("rename", true) => self.notice("usage: /rename <name>"),
             ("rename", false) => {
                 self.send(Command::Rename(arg.to_string()));
@@ -1164,6 +1167,17 @@ impl SessionView {
     #[cfg(test)]
     pub(crate) fn draft_place(&self) -> Option<(DraftHost, PathBuf)> {
         self.draft.as_ref().map(|d| (d.host.clone(), d.dir.clone()))
+    }
+
+    /// Puts a draft on `host`, in `dir` or, when none is given, where an agent last ran on it (`/remote new`).
+    pub fn set_draft_host(&mut self, host: DraftHost, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.draft else { return };
+        d.dir = dir.unwrap_or_else(|| d.places.dir_on(&host, &d.local_dir));
+        if host == DraftHost::Local {
+            d.local_dir = d.dir.clone();
+        }
+        d.host = host;
+        cx.notify();
     }
 
     /// A draft's host and folder, as the pop-ups set them (the tests).
