@@ -3,9 +3,11 @@
 //! focuses it. The OS sits behind `Poster`, so the rules and the wording are tested without it.
 
 use crate::shell::SessionKey;
+use crate::ux;
 use mu_base::config::{MuNotify, NotifyKind};
-use std::time::Duration;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::UnboundedSender;
+#[cfg(any(test, feature = "shots"))]
+use tokio::sync::mpsc::unbounded_channel;
 
 /// What happened: the kind, the session's title and host, and the kind's detail (a request's text, a turn's run time,
 /// a failure's first line, a job's name). The detail is empty when there is none.
@@ -70,16 +72,6 @@ pub fn describe(event: &Event) -> Notification {
     Notification { title: title.into(), subtitle: event.host.clone(), body }
 }
 
-/// A run time as the notification shows it: `38s`, `4m 12s`, `1h 2m`.
-pub fn elapsed(d: Duration) -> String {
-    let s = d.as_secs();
-    match s {
-        0..=59 => format!("{s}s"),
-        60..=3599 => format!("{}m {}s", s / 60, s % 60),
-        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
-    }
-}
-
 /// The mark for a session: `Waiting` while a request waits on the user, else `Unread` when it has an event the window
 /// did not show.
 #[cfg(test)]
@@ -113,14 +105,14 @@ impl Poster for Os {
             shown.body(&n.body);
             #[cfg(not(target_os = "macos"))]
             shown.body(&format!("{}\n{}", n.subtitle, n.body)).action("default", "Open");
-            match shown.show() {
+            // gate: allow(swallowed-error) the window's badge shows the same event when the OS notification does not
+            if let Ok(handle) = shown.show() {
                 // macOS delivers the notification inside `wait_for_action`, which returns on the click or the close.
-                Ok(handle) => handle.wait_for_action(|action| {
+                handle.wait_for_action(|action| {
                     if action == "default" {
                         on_click();
                     }
-                }),
-                Err(e) => eprintln!("mu-gui: cannot show a notification: {e}"),
+                });
             }
         });
     }
@@ -134,16 +126,16 @@ fn deliver_as_app() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let bundled = std::env::current_exe().is_ok_and(|e| e.components().any(|c| c.as_os_str() == "mu.app"));
-        let id = if bundled { "dev.mu.app" } else { "com.apple.Finder" };
-        if let Err(e) = notify_rust::set_application(id) {
-            eprintln!("mu-gui: cannot deliver notifications as {id}: {e}");
-        }
+        let app = if bundled { "dev.mu.app" } else { "com.apple.Finder" };
+        ux::best_effort(notify_rust::set_application(app));
     });
 }
 
 /// A poster that shows nothing: the scenes and the tests that build a shell without the OS.
+#[cfg(any(test, feature = "shots"))]
 pub struct Quiet;
 
+#[cfg(any(test, feature = "shots"))]
 impl Poster for Quiet {
     fn post(&self, _: &Notification, _: Box<dyn FnOnce() + Send>) {}
 }
@@ -161,6 +153,7 @@ impl Notifier {
     }
 
     /// A notifier that posts nothing and whose clicks go nowhere.
+    #[cfg(any(test, feature = "shots"))]
     pub fn quiet() -> Self {
         let (clicks, _) = unbounded_channel();
         Self::new(MuNotify::default(), Box::new(Quiet), clicks)
@@ -176,7 +169,7 @@ impl Notifier {
         self.poster.post(
             &describe(event),
             Box::new(move || {
-                let _ = clicks.send(session);
+                ux::gone::send(clicks.send(session));
             }),
         );
         true
@@ -235,15 +228,6 @@ mod tests {
         assert_eq!(body(NotifyKind::JobDone, "lint"), "Job lint finished");
         assert_eq!(body(NotifyKind::JobDone, ""), "A background job finished");
         assert_eq!(body(NotifyKind::Locked, ""), "State locked: unlock to continue");
-    }
-
-    #[test]
-    fn run_times_read_in_the_largest_two_units() {
-        let at = |s| elapsed(Duration::from_secs(s));
-        assert_eq!(at(0), "0s");
-        assert_eq!(at(59), "59s");
-        assert_eq!(at(252), "4m 12s");
-        assert_eq!(at(3725), "1h 2m");
     }
 
     #[test]

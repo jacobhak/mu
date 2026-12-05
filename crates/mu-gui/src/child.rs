@@ -2,6 +2,7 @@
 //! waits (its dock has Cancel); `$EDITOR` and a sign-in run in a pty in a terminal tile; with neither, the default
 //! app opens the file. `Take` and `Attach` are sessions, not programs: the shell opens them through the bridge.
 //! What an exit means is `child_done`'s; the window calls it with the status from `Running::events`.
+use crate::ux;
 use mu_base::events::PtyInput;
 use mu_base::process::terminate_group;
 use mu_base::pty;
@@ -23,6 +24,7 @@ pub struct Editors {
 
 impl Editors {
     pub fn from_env() -> Self {
+        // gate: allow(swallowed-error) an unset or non-text variable is no editor, as for any program that reads it
         Self { visual: some_text(std::env::var("VISUAL").ok()), editor: some_text(std::env::var("EDITOR").ok()) }
     }
 }
@@ -107,7 +109,7 @@ pub enum Mode {
 /// What `run` made of a program.
 pub enum Started {
     /// `Take` and `Attach` are native session tiles, not programs: the agent list and the attach command open them.
-    Native(#[allow(dead_code)] ChildThen),
+    Native,
     /// It did not start: these are `child_done`'s effects for a run that failed.
     Failed(Vec<Effect>),
     Running(Box<Running>),
@@ -139,14 +141,12 @@ pub struct Running {
 impl Running {
     /// Cancel: kills the program (`Visual`, `Terminal`).
     pub fn cancel(&self) {
-        // The program's thread has ended (it exited) when this fails: there is nothing left to kill.
-        let _ = self.input.send(PtyInput::Kill);
+        ux::gone::send(self.input.send(PtyInput::Kill));
     }
 
     /// Done: completes the default app's edit now, whether or not the app has closed.
     pub fn done(&self) {
-        // The app's end is gone when this fails: the program was closed already.
-        let _ = self.done.send(ChildEvent::Exited(Ok(ExitStatus::from_raw(0))));
+        tell(&self.done, ChildEvent::Exited(Ok(ExitStatus::from_raw(0))));
     }
 }
 
@@ -154,7 +154,7 @@ impl Running {
 pub fn run(run: RunChild, editors: &Editors, area: (usize, usize)) -> Started {
     let RunChild { argv, env, cwd, then } = run;
     if matches!(then, ChildThen::Take | ChildThen::Attach) {
-        return Started::Native(then);
+        return Started::Native;
     }
     let Some(plan) = plan(&then, &argv, editors, cfg!(target_os = "macos")) else {
         let why = then.no_program().to_string();
@@ -188,6 +188,11 @@ pub fn run(run: RunChild, editors: &Editors, area: (usize, usize)) -> Started {
     Started::Running(Box::new(Running { mode, line, terminal, events, then, input: input_tx, done }))
 }
 
+/// Sends an event to the app. It fails only when the app's end is gone (the tile was closed), and then nobody wants it.
+fn tell(out: &UnboundedSender<ChildEvent>, event: ChildEvent) {
+    ux::gone::send(out.send(event));
+}
+
 enum Job {
     /// Run with no terminal. `report` sends the exit; without it the exit comes from `Running::done`.
     Command { argv: Vec<OsString>, env: Vec<(String, String)>, cwd: PathBuf, report: bool },
@@ -201,8 +206,7 @@ fn work(job: Job, input: UnboundedReceiver<PtyInput>, out: UnboundedSender<Child
     let rt = match mu_base::runtime::current_thread_runtime() {
         Ok(rt) => rt,
         Err(e) => {
-            // The app's end is gone when this fails: the program was closed before it started.
-            let _ = out.send(ChildEvent::Exited(Err(format!("cannot start the program's runtime: {e}"))));
+            tell(&out, ChildEvent::Exited(Err(format!("cannot start the program's runtime: {e}"))));
             return;
         }
     };
@@ -224,9 +228,10 @@ async fn command(
     out: &UnboundedSender<ChildEvent>,
 ) {
     let Some((program, args)) = argv.split_first() else {
-        let _ = out.send(ChildEvent::Exited(Err("no program to run".into())));
+        tell(out, ChildEvent::Exited(Err("no program to run".into())));
         return;
     };
+    // gate: allow(ui-thread-io) runs on the child's own runtime thread, never the UI thread
     let mut cmd = tokio::process::Command::new(program);
     // The window has no terminal to give the program: its streams go nowhere.
     // Its own group, so Cancel reaches what the shell started too.
@@ -241,13 +246,13 @@ async fn command(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let _ = out.send(ChildEvent::Exited(Err(format!("cannot run {}: {e}", program.to_string_lossy()))));
+            tell(out, ChildEvent::Exited(Err(format!("cannot run {}: {e}", program.to_string_lossy()))));
             return;
         }
     };
     let status = wait_for(&mut child, input).await;
     if report {
-        let _ = out.send(ChildEvent::Exited(status.map_err(|e| e.to_string())));
+        tell(out, ChildEvent::Exited(status.map_err(|e| e.to_string())));
     }
 }
 
@@ -263,10 +268,11 @@ async fn wait_for(
             status = child.wait() => return status,
             message = input.recv(), if open => match message {
                 Some(PtyInput::Kill) => match pgid {
+                    // gate: allow(destructive-without-confirmed) ends the editor or helper the app itself spawned, on the user's cancel
                     Some(pgid) => terminate_group(pgid).await,
                     None => {
-                        // The child has exited already when this fails.
-                        let _ = child.start_kill();
+                        // gate: allow(destructive-without-confirmed) ends the editor or helper the app itself spawned, on the user's cancel
+                        ux::best_effort(child.start_kill());
                     }
                 },
                 Some(_) => {}
@@ -288,7 +294,7 @@ async fn pty_run(
     let pty::Pty { io, mut child } = match pty::spawn(command, &cwd, size.0, size.1, &env) {
         Ok(p) => p,
         Err(e) => {
-            let _ = out.send(ChildEvent::Exited(Err(format!("cannot start the program: {e}"))));
+            tell(out, ChildEvent::Exited(Err(format!("cannot start the program: {e}"))));
             return;
         }
     };
@@ -302,7 +308,7 @@ async fn pty_run(
                 Ok(n) if n > 0 => {
                     let text = decode(&mut carry, &buf[..n]);
                     if !text.is_empty() {
-                        let _ = out.send(ChildEvent::Output(text));
+                        tell(out, ChildEvent::Output(text));
                     }
                 }
                 _ => eof = true,
@@ -311,11 +317,13 @@ async fn pty_run(
                 Ok(n) => {
                     pending.drain(..n);
                 }
+                // gate: allow(swallowed-error) the pty is closed: the child is exiting and its status arrives next
                 Err(_) => pending.clear(),
             },
             message = input.recv(), if open => match message {
                 Some(PtyInput::Bytes(b)) => pending.extend(b),
                 Some(PtyInput::Resize { cols, rows }) => io.resize(cols, rows),
+                // gate: allow(destructive-without-confirmed) ends the editor or helper the app itself spawned, on the user's cancel
                 Some(PtyInput::Kill) => terminate_group(io.pid()).await,
                 None => open = false,
             },
@@ -329,14 +337,14 @@ async fn pty_run(
                 Ok(Ok(n)) if n > 0 => {
                     let text = decode(&mut carry, &buf[..n]);
                     if !text.is_empty() {
-                        let _ = out.send(ChildEvent::Output(text));
+                        tell(out, ChildEvent::Output(text));
                     }
                 }
                 _ => break,
             }
         }
     }
-    let _ = out.send(ChildEvent::Exited(status.map_err(|e| e.to_string())));
+    tell(out, ChildEvent::Exited(status.map_err(|e| e.to_string())));
 }
 
 /// Appends `bytes` to `carry` and returns the text up to the last whole character; an incomplete tail waits in
@@ -344,9 +352,8 @@ async fn pty_run(
 fn decode(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
     carry.extend_from_slice(bytes);
     let cut = match std::str::from_utf8(carry) {
-        Ok(_) => carry.len(),
         Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => carry.len(),
+        _ => carry.len(),
     };
     let tail = carry.split_off(cut);
     let text = String::from_utf8_lossy(carry).into_owned();
@@ -473,7 +480,7 @@ mod tests {
     #[test]
     fn take_and_attach_are_sessions_for_the_shell() {
         let started = run(RunChild::take(Path::new("/mu"), Path::new("/s/a.jsonl")), &Editors::default(), (80, 24));
-        assert!(matches!(started, Started::Native(ChildThen::Take)));
+        assert!(matches!(started, Started::Native));
     }
 
     #[test]

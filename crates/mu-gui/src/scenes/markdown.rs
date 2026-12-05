@@ -85,15 +85,18 @@ fn thinking(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 fn diff_folded(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    div().p(px(metrics::PAD)).child(diff::view(t, SERVE, "rust", EDIT, false)).into_any_element()
+    div().p(px(metrics::PAD)).child(diff::view(t, "scene-diff".into(), SERVE, "rust", EDIT, false)).into_any_element()
 }
 
 fn diff_expanded(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    div().p(px(metrics::PAD)).child(diff::view(t, SERVE, "rust", EDIT, true)).into_any_element()
+    div().p(px(metrics::PAD)).child(diff::view(t, "scene-diff".into(), SERVE, "rust", EDIT, true)).into_any_element()
 }
 
 fn diff_new(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    div().p(px(metrics::PAD)).child(diff::view(t, "src/run/takeover.rs", "rust", NEW_FILE, true)).into_any_element()
+    div()
+        .p(px(metrics::PAD))
+        .child(diff::view(t, "scene-diff".into(), "src/run/takeover.rs", "rust", NEW_FILE, true))
+        .into_any_element()
 }
 
 const SERVE: &str = "src/run/serve.rs";

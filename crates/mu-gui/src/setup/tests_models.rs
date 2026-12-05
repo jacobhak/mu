@@ -289,11 +289,11 @@ fn deleting_a_custom_role_asks_the_alert_and_writes_an_empty_role_when_confirmed
     assert_eq!(title, "Delete @review?");
     assert!(detail.contains("It stays set in cheap"), "{detail}");
     assert!(matches!(s.panel(), Some(Panel::Form(_))), "the form stays behind the alert");
-    assert!(s.confirmed(false).is_empty());
+    assert!(s.confirmed(None).is_empty());
     assert!(matches!(s.panel(), Some(Panel::Form(_))));
 
     s.choose(Some(delete));
-    let acts = s.confirmed(true);
+    let acts = s.confirmed(Some(Confirmed::yes()));
     let (_, name, args) = only_call(&acts);
     assert_eq!(name, EDIT_CUSTOM_ROLE);
     assert_eq!(args["model"], Value::Null);
@@ -315,7 +315,7 @@ fn a_new_role_is_named_in_a_field_and_vanishes_if_the_edit_is_left() {
     }
     s.choose(None);
     let Some(Panel::List(l)) = s.panel() else { panic!("the roles again") };
-    assert!(l.common.status.as_ref().is_some_and(|s| s.line.contains("a letter")), "{:?}", l.common.status);
+    assert!(l.common.status.as_ref().is_some_and(|s| s.line.as_str().contains("a letter")), "{:?}", l.common.status);
 
     s.choose(Some(1));
     for c in "@writer".chars() {
@@ -370,8 +370,8 @@ fn the_sets_are_listed_with_the_active_one_ticked_then_new_set() {
     assert_eq!(
         list(&s),
         [
-            ("main".to_string(), "@default: a/b · active".to_string()),
-            ("cheap".to_string(), "@default: (none)".to_string()),
+            ("main".to_string(), "Default: a/b · active".to_string()),
+            ("cheap".to_string(), "Default: (none)".to_string()),
             ("New set…".to_string(), String::new()),
         ]
     );
@@ -393,12 +393,14 @@ fn a_set_row_switches_to_it_for_the_sessions_mode_and_sets_the_model() {
     sets(&mut s);
     let acts = s.choose(Some(1));
     let acts = answer(&mut s, &acts, json!({"mode_model": null, "default": "a/b"}));
-    assert!(matches!(&acts[0], Act::SetModel(m) if m == "@default") && say(&acts, "model set cheap: @default = a/b"));
+    assert!(
+        matches!(&acts[0], Act::SetModel(m) if m == "@default") && say(&acts, "Model set cheap: default model = a/b")
+    );
 
     sets(&mut s);
     let acts = s.choose(Some(1));
     let acts = answer(&mut s, &acts, json!({"mode_model": null, "default": null}));
-    assert!(say(&acts, "has no @default; this session keeps its model") && calls(&acts).is_empty());
+    assert!(say(&acts, "has no default model; this session keeps its model") && calls(&acts).is_empty());
 }
 
 #[test]

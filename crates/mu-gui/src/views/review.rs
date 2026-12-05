@@ -4,6 +4,7 @@
 use super::plan::{Scope, heading};
 use super::{Icon, ViewCtx, diff, dim, icon, meta, mono, row, separator, small};
 use crate::theme::{metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, ScrollHandle, Window, div, px};
 use std::path::Path;
@@ -29,6 +30,7 @@ pub struct FileDiff {
     pub expanded: bool,
 }
 
+#[cfg(feature = "shots")]
 pub fn view(c: &ViewCtx, scope: &Scope, branch: &Branch, toggle: Option<&Toggle>) -> AnyElement {
     view_with(c, scope, branch, toggle, None, None)
 }
@@ -72,7 +74,7 @@ fn counts(t: &crate::theme::Theme, scope: &str, plus: usize, minus: usize) -> Di
         .flex()
         .items_center()
         .gap(px(metrics::GRID))
-        .child(div().min_w_0().truncate().child(scope.to_string()))
+        .child(press::truncated("review-scope", div().child(scope.to_string()), scope.to_string()))
         .child(div().flex_none().text_color(t.ok).child(format!("+{plus}")))
         .child(div().flex_none().text_color(t.err).child(format!("−{minus}")))
 }
@@ -80,39 +82,35 @@ fn counts(t: &crate::theme::Theme, scope: &str, plus: usize, minus: usize) -> Di
 /// A file row: a disclosure chevron, the path in mono and the counts trailing. Expanded, its diff replaces the row.
 fn file(c: &ViewCtx, f: &FileDiff, n: usize, selected: bool, toggle: Option<&Toggle>) -> Div {
     let t = c.t;
-    let click = |el: gpui::Stateful<Div>| match toggle {
+    let click = |el: Div, hover: Option<gpui::Hsla>| match toggle {
         Some(toggle) => {
             let (toggle, path) = (toggle.clone(), f.path.clone());
-            el.cursor_pointer().on_click(move |_, window, cx| toggle(path.clone(), window, cx))
+            press::pressable_fill(("review-file", n), el, hover, move |_, window, cx| toggle(path.clone(), window, cx))
         }
-        None => el,
+        None => el.id(("review-file", n)),
     };
     if f.expanded {
+        // gate: allow(swallowed-error) a file without an extension has no language: plain text
         let lang = Path::new(&f.path).extension().and_then(|e| e.to_str()).unwrap_or_default();
         return div().flex().flex_col().pb(px(metrics::GRID)).child(click(
             div()
-                .id(("review-file", n))
                 .debug_selector(|| "review-file-open".to_string())
                 .when(selected && c.focused, |d| d.rounded(px(metrics::RADIUS)).border_1().border_color(t.accent))
-                .child(diff::view(t, &f.path, lang, &f.diff, true)),
+                .child(diff::view(t, ("review-diff", n).into(), &f.path, lang, &f.diff, true)),
+            None,
         ));
     }
-    let head = click(
-        row(t, selected, c.focused)
-            .id(("review-file", n))
-            .debug_selector(|| "review-file".to_string())
-            .hover(|d| d.bg(t.fill)),
-    )
-    .child(icon(Icon::ChevronRight, ty::BODY, t.tertiary))
-    .child(mono(t).flex_1().min_w_0().truncate().child(f.path.clone()))
-    .child(
-        small(t)
-            .flex()
-            .items_center()
-            .gap(px(metrics::GRID))
-            .flex_none()
-            .child(div().text_color(t.ok).child(format!("+{}", f.plus)))
-            .child(div().text_color(t.err).child(format!("−{}", f.minus))),
-    );
+    let head = click(row(t, selected, c.focused).debug_selector(|| "review-file".to_string()), Some(t.fill))
+        .child(icon(Icon::ChevronRight, ty::BODY, t.tertiary))
+        .child(press::truncated("review-path", mono(t).flex_1().child(f.path.clone()), f.path.clone()))
+        .child(
+            small(t)
+                .flex()
+                .items_center()
+                .gap(px(metrics::GRID))
+                .flex_none()
+                .child(div().text_color(t.ok).child(format!("+{}", f.plus)))
+                .child(div().text_color(t.err).child(format!("−{}", f.minus))),
+        );
     div().flex().flex_col().child(head)
 }

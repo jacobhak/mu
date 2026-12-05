@@ -10,6 +10,7 @@
 //! `let _ = this.update(..)` in a task: the error is the list having closed while the task waited.
 use crate::bridge::{Session, SessionOut};
 use crate::launch::{self, AgentRow};
+use crate::ux;
 use crate::views::agents::{Row, state_of};
 use gpui::{Context, EventEmitter, Task};
 use mu_base::config::{MuNotify, NotifyKind};
@@ -126,6 +127,7 @@ impl Follower {
                 }
             }
             AgentEvent::Ask { questions, .. } => {
+                // gate: allow(swallowed-error) a request with no question text notifies with a blank summary
                 let summary = questions.first().map(|q| q.question.clone()).unwrap_or_default();
                 self.request(summary, &mut notes);
             }
@@ -222,13 +224,13 @@ impl Watch {
                 match out {
                     SessionOut::Event(e) => notes = follower.event(e),
                     SessionOut::Ended(_) => {
-                        let _ = this.update(cx, |w, cx| w.ended(&agent, cx));
+                        ux::gone::update(&this, cx, |w, cx| w.ended(&agent, cx));
                         return;
                     }
                     _ => {}
                 }
                 let status = follower.status.clone();
-                let _ = this.update(cx, |w, cx| {
+                ux::gone::update(&this, cx, |w, cx| {
                     w.record(&agent, status, cx);
                     for kind in notes {
                         cx.emit(WatchEvent::Notify { agent: agent.clone(), kind });
@@ -329,6 +331,7 @@ fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
     let mut out = Vec::new();
     for s in &roster.recent {
         let modified = unix(s.modified);
+        // gate: allow(swallowed-error) a session with no directory shows it blank
         let cwd = s.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let Some(title) = session_title(s.title.as_deref(), &s.first_prompt) else { continue };
         if live.contains(id_of(&s.path).as_str()) {
@@ -355,6 +358,7 @@ fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
 /// What a tile says of the agent it shows. It is fresher than an observer's facts, so it wins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
+    /// A turn runs or a background job is active.
     pub running: bool,
     pub waiting: bool,
     pub waiting_since: Option<Instant>,
@@ -367,6 +371,7 @@ pub struct Shown {
 
 /// The key a remote row is listed and acted on by: its host and its id.
 pub fn remote_key(r: &LiveRow) -> (String, String) {
+    // gate: allow(swallowed-error) a path with no file name keys as an empty id, which matches no tile
     let id = r.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     (r.host_label().to_string(), id)
 }
@@ -416,12 +421,16 @@ pub fn rows(
     });
     let remote = roster.remote.iter().map(|r| {
         let host = r.host_label().to_string();
+        // A remote agent's tile is known by the row that opened it.
+        let tile = shown.get(&row_key(r));
+        let running = r.live.running || tile.is_some_and(|t| t.running);
+        let waiting = r.live.waiting || r.live.locked || tile.is_some_and(|t| t.waiting);
         let started = r.live.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
         let active = started.max(r.modified.map_or(0, unix));
+        // gate: allow(swallowed-error) an agent with no directory shows it blank
         let cwd = r.live.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         // A source says nothing of whether an untitled agent has had a message, so a row is "waiting for the first
         // message" only when a tile of the app has read its conversation and found it empty.
-        let tile = shown.get(&row_key(r));
         let named = session_title(r.title.as_deref(), "").or_else(|| tile.and_then(|t| t.title.clone()));
         Row {
             key: row_key(r),
@@ -430,7 +439,7 @@ pub fn rows(
             attached: r.live.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
             ran: if active > 0 { age(now - active) } else { String::new() },
             cost: String::new(),
-            state: state_of(r.live.waiting || r.live.locked, false, None),
+            state: state_of(waiting, running, None),
             project: project(&cwd, home),
             host,
             started: active,
@@ -729,10 +738,9 @@ mod tests {
         assert!(ended[0].key.starts_with(RECENT_KEY) && ended[0].key.ends_with("_titled.jsonl"), "{}", ended[0].key);
     }
 
-    #[test]
-    fn a_remote_row_is_listed_by_its_host_and_id_with_its_own_waiting() {
+    fn remote_row(id: &str, running: bool, waiting: bool, locked: bool) -> LiveRow {
         let live = LiveSession {
-            path: "remote/far/r1.jsonl".into(),
+            path: format!("remote/far/{id}.jsonl").into(),
             pid: 0,
             print_run: false,
             inbox: false,
@@ -742,13 +750,13 @@ mod tests {
             cwd: Some("/w".into()),
             parent: None,
             abort: false,
-            waiting: true,
-            locked: false,
+            waiting,
+            locked,
             client: Some(ClientInfo { host: "laptop".into(), since: 1, observer: false }),
             clients: Vec::new(),
-            running: false,
+            running,
         };
-        let r = LiveRow {
+        LiveRow {
             live,
             parent: None,
             modified: None,
@@ -759,7 +767,59 @@ mod tests {
             helper: None,
             state_key: None,
             actions: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_session_is_busy_when_a_turn_runs_or_a_job_is_active_wherever_it_lives_and_is_shown() {
+        use AgentState::{Idle, NeedsYou, Running};
+        // (name, record running, tile running (a turn or active jobs), waiting, locked, state)
+        let cases = [
+            ("turn", true, true, false, false, Running),
+            ("jobs", false, true, false, false, Running),
+            ("waiting", false, false, true, false, NeedsYou),
+            ("locked", false, false, false, true, NeedsYou),
+            ("none", false, false, false, false, Idle),
+        ];
+        for remote in [false, true] {
+            for tiled in [false, true] {
+                for (name, record, tile, waiting, locked, want) in cases {
+                    // A row listed only has what its record says: an agent with active jobs reports `running`.
+                    let record = record || (!tiled && tile);
+                    let mut roster = Roster::default();
+                    if remote {
+                        roster.remote.push(remote_row("x", record, waiting, locked));
+                    } else {
+                        let mut a = local("x", None, waiting, record);
+                        a.locked = locked;
+                        roster.local.push(a);
+                    }
+                    let mut shown = HashMap::new();
+                    if tiled {
+                        // A local tile is keyed by its agent's id, a remote one by the row that opened it.
+                        let key = roster.remote.first().map_or_else(|| "x".to_string(), row_key);
+                        shown.insert(
+                            key,
+                            Shown {
+                                running: tile,
+                                waiting: false,
+                                waiting_since: None,
+                                cost: 0.0,
+                                title: None,
+                                fresh: false,
+                            },
+                        );
+                    }
+                    let got = rows(&roster, |_| AgentStatus::default(), &shown, "/home/me", 0);
+                    assert_eq!(got[0].state, want, "remote={remote} tiled={tiled} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_row_is_listed_by_its_host_and_id_with_its_own_waiting() {
+        let r = remote_row("r1", false, true, false);
         assert_eq!(remote_key(&r), ("far".to_string(), "r1".to_string()));
         let roster = Roster { remote: vec![r], ..Roster::default() };
         let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", 0);

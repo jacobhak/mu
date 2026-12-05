@@ -43,6 +43,8 @@ The defaults below are what mu does without any `[keys]` section.
 | `toggle_thinking` | `ctrl+t` | Show or hide thinking blocks. |
 | `toggle_expanded` | `ctrl+o` | Expand or collapse tool output. |
 | `model_picker` | `alt+m` | |
+| `mode_picker` | `alt+shift+m` | The desktop app's permission mode picker. |
+| `toggle_grow` | `ctrl+shift+g` | The desktop app's composer: grow or shrink the field. |
 | `edit_external` | `ctrl+g` | Edit the line in `$EDITOR`. |
 | `reply` | `ctrl+r` | The reply picker. |
 | `jobs` | `alt+j` | The jobs panel. |
@@ -158,6 +160,7 @@ The desktop app's transcript cursor reads these too (the terminal's reply picker
 | `copy` | `y` | Copy the selection, or the block under the cursor when there is none. |
 | `copy_block` | `Y` | Copy the whole block under the cursor. |
 | `open_in_tile` | `o` | Open the block under the cursor in a tile of its own. |
+| `quick_look` | `i` | Open the block's first image in Quick Look. |
 
 ## window (the desktop app's tabs, tiles, bars and palettes)
 
@@ -177,7 +180,7 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `split_right`, `split_down` | `cmd+shift+\`, `ctrl+x 3` / `cmd+shift+-`, `ctrl+x 2` | |
 | `close_tile` | `cmd+w`, `ctrl+shift+w`, `ctrl+x 0` | |
 | `stop_agent` | `cmd+shift+w`, `ctrl+x S` | Stop the focused tile's agent (asks first; its conversation stays on disk). |
-| `focus_next`, `focus_prev` | `ctrl+x o` / `ctrl+x O` | The next or previous tile, wrapping. |
+| `focus_next`, `focus_prev` | `ctrl+x o` / `ctrl+x O` | The next or previous tile, wrapping; never a sidebar. |
 | `focus_left`, `focus_down` | `cmd+alt+left`, `ctrl+shift+h`, `ctrl+x left` / `cmd+alt+down`, `ctrl+shift+j`, `ctrl+x down` | |
 | `focus_up`, `focus_right` | `cmd+alt+up`, `ctrl+shift+up`, `ctrl+x up` / `cmd+alt+right`, `ctrl+shift+l`, `ctrl+x right` | `ctrl+shift+k` is the full palette. |
 | `swap_left`, `swap_down`, `swap_up`, `swap_right` | `ctrl+x shift+left`, `ctrl+x shift+down`, `ctrl+x shift+up`, `ctrl+x shift+right` | Swap the tile with its neighbour. |
@@ -255,12 +258,26 @@ The document review (context `review`). Typing feedback uses the `editor` keys (
 | `tier_prev`, `tier_next` | `left` / `right` | Actions focused: the model slider. |
 | `slider_prev`, `slider_next` | `h` / `l` | The same, only while the slider shows. |
 | `confirm` | `enter` | Take the selected action. |
+| `open_in_tile` | `o` | The desktop app: show the document in a tile of its own. |
 
 The embedded terminal (context `terminal`); every other key goes to the command.
 
 | Action | Default | |
 |---|---|---|
 | `kill` | `esc` | Kill the command and close the view. |
+
+## The desktop app's panels and views
+
+Contexts the terminal never reads.
+
+| Context | Action | Default | |
+|---|---|---|---|
+| `float` | `close` | `esc` | Close the floating panel. |
+| `float` | `open_in_tile` | `o` | Promote the floating panel into a tile. |
+| `view` | `close` | `q` | Close a review, plan, files or output tile. |
+| `memory` | `save` | `macos:cmd+s`, `ctrl+s` | Save the memory file. |
+| `rename` | `keep` | `enter` | Keep the tab name being typed. |
+| `rename` | `cancel` | `esc` | Revert the tab name. |
 
 ## wizards (login, custom providers, MCP)
 

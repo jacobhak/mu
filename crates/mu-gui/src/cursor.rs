@@ -2,10 +2,11 @@
 //! not only the model's replies. A count (`3j`), up and down by block, `[`/`]` between replies, the ends, marks,
 //! copying and quoting. Pure: the session feeds it keys and carries out what it answers.
 
+use crate::keys;
 use mu_front::agent_view::AgentView;
 use mu_front::block::{Block, BlockId, JobBlock, ToolBlock};
 use mu_front::keymap::{self as k, Keymap};
-use mu_front::keys::{Key, KeyCode, Mods};
+use mu_front::keys::Key;
 
 /// Rows a page moves the cursor by, in blocks.
 const PAGE: usize = 10;
@@ -85,18 +86,11 @@ impl Cursor {
     /// A key the keymap did not turn into an action: a digit is a count, and anything else is looked up in the
     /// `reply` binds (the same names `run` takes).
     pub fn key(&mut self, key: &Key, v: &AgentView, km: &Keymap) -> Out {
-        if key.code == KeyCode::Char('i') && key.mods == Mods::NONE {
-            return match self.here(v) {
-                Some(i) => Out::QuickLook(v.entries()[i].id),
-                None => Out::Nothing,
-            };
-        }
-        if let KeyCode::Char(c @ '0'..='9') = key.code
-            && key.mods == Mods::NONE
-            && (c != '0' || self.count.is_some())
+        if let Some(d) = keys::digit(key)
+            && (d != 0 || self.count.is_some())
         {
             self.goto = false;
-            self.count = Some(self.count.unwrap_or(0) * 10 + c.to_digit(10).unwrap_or(0) as usize);
+            self.count = Some(self.count.unwrap_or(0) * 10 + d as usize);
             return Out::Nothing;
         }
         match k::all().filter(|b| b.ctx == "reply").find(|b| km.hit(b, key)) {
@@ -175,6 +169,12 @@ impl Cursor {
                     None => Out::Nothing,
                 };
             }
+            "quick_look" => {
+                return match self.here(v) {
+                    Some(i) => Out::QuickLook(v.entries()[i].id),
+                    None => Out::Nothing,
+                };
+            }
             _ => {}
         }
         Out::Nothing
@@ -225,6 +225,7 @@ fn bash_text(command: &str, output: &str) -> String {
 mod tests {
     use super::*;
     use mu_front::block::NoticeTone;
+    use mu_front::keys::KeyCode;
 
     fn view(texts: &[&str]) -> AgentView {
         let mut v = AgentView::new(true, false);

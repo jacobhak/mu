@@ -4,6 +4,7 @@
 
 use super::SessionView;
 use crate::guard;
+use crate::ux;
 use base64::Engine as _;
 use gpui::{ClipboardEntry, Context, PathPromptOptions, Window};
 use mu_base::message::Image;
@@ -43,9 +44,9 @@ impl SessionView {
         let stored = guard::spawn(cx.background_executor(), move || mu_base::image::from_bytes(bytes));
         cx.spawn_in(window, async move |this, cx| {
             let stored = stored.await;
-            let _ = this.update_in(cx, |this, window, cx| match stored {
+            ux::gone::update_in(&this, cx, |this, window, cx| match stored {
                 Ok(img) => this.composer.update(cx, |c, cx| c.attach_image(img, window, cx)),
-                Err(e) => this.error(&format!("image: {e}")),
+                Err(e) => this.error(&format!("Image: {e}")),
             });
         })
         .detach();
@@ -76,7 +77,7 @@ impl SessionView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let taken = taken.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            ux::gone::update_in(&this, cx, |this, window, cx| {
                 for t in taken {
                     match t {
                         Taken::Image(img) => this.composer.update(cx, |c, cx| c.attach_image(img, window, cx)),
@@ -85,7 +86,7 @@ impl SessionView {
                             let text = format!("{} ", p.display());
                             this.composer.update(cx, |c, cx| c.paste(&text, window, cx));
                         }
-                        Taken::Failed(e) => this.error(&format!("image: {e}")),
+                        Taken::Failed(e) => this.error(&format!("Image: {e}")),
                     }
                 }
                 cx.notify();
@@ -97,9 +98,9 @@ impl SessionView {
     /// A file of this machine for an agent on another one: it is written to the session's `local://uploads/`, and
     /// its `local://` name goes into the composer.
     fn upload(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else { return self.error("not connected: the file cannot be sent") };
+        let Some(host) = self.host.clone() else { return self.error("Not connected: the file cannot be sent") };
         let Some(local_dir) = self.agent.status.local_dir.clone() else {
-            return self.error("no session directory yet: send a message first");
+            return self.error("No session directory: send a message first");
         };
         let clean: String = file
             .file_name()
@@ -132,14 +133,14 @@ impl SessionView {
                 }
                 Err(e) => Err(e),
             };
-            let _ = this.update_in(cx, |this, window, cx| {
+            ux::gone::update_in(&this, cx, |this, window, cx| {
                 match sent {
                     Ok(()) => {
                         let text = format!("{uri} ");
                         this.composer.update(cx, |c, cx| c.paste(&text, window, cx));
-                        this.notice(&format!("uploaded {}", file.display()));
+                        this.notice(&format!("Uploaded {}", file.display()));
                     }
-                    Err(e) => this.error(&format!("upload: {e}")),
+                    Err(e) => this.error(&format!("Upload: {e}")),
                 }
                 cx.notify();
             });
@@ -158,15 +159,16 @@ impl SessionView {
         cx.spawn_in(window, async move |this, cx| {
             match chosen.await {
                 Ok(Ok(Some(paths))) => {
-                    let _ = this.update_in(cx, |this, window, cx| this.attach_files(paths, window, cx));
+                    ux::gone::update_in(&this, cx, |this, window, cx| this.attach_files(paths, window, cx));
                 }
                 Ok(Err(e)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.error(&format!("cannot open the file chooser: {e}"));
+                    ux::gone::update(&this, cx, |this, cx| {
+                        this.error(&format!("Cannot open the file chooser: {e}"));
                         cx.notify();
                     });
                 }
                 // Cancelled, or the chooser went away.
+                // gate: allow(swallowed-error) a cancel is a choice, and a chooser that went away has no one to tell
                 Ok(Ok(None)) | Err(_) => {}
             }
         })

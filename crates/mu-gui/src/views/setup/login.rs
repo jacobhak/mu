@@ -3,6 +3,7 @@
 //! picker. The rows are built from the host's key facts; the flow's screens (`mu_front::flow::key`) map to the
 //! screens here.
 use super::{Buttons, Common, Field, List, Panel, Row, Status, Tone};
+use crate::ux::secret::Entry;
 use mu_front::host::gateway_login::LoginRow;
 use mu_front::host::keys::{KeyFacts, LoginTarget, login_items};
 
@@ -43,6 +44,7 @@ pub fn menu(title: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
 }
 
 /// Where to get a key, then the ways to give one (the key flow's picker).
+#[cfg(feature = "shots")]
 pub fn choose(label: &str, key_url: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
     let mut notes = Vec::new();
     if !key_url.is_empty() {
@@ -58,8 +60,8 @@ pub fn choose(label: &str, key_url: &str, rows: Vec<Row>, host: Option<String>) 
     })
 }
 
-/// A pasted key: masked, the field takes the keys. The text is the composer's bullets, never the key.
-pub fn paste(label: &str, typed: &str, host: Option<String>) -> Panel {
+/// A pasted key: always drawn as bullets, whatever `typed` is; the field takes the keys.
+pub fn paste(label: &str, typed: &Entry, host: Option<String>) -> Panel {
     Panel::Field(Field {
         common: Common {
             title: format!("{label} API key"),
@@ -68,15 +70,14 @@ pub fn paste(label: &str, typed: &str, host: Option<String>) -> Panel {
             notes: vec![format!("paste the {label} key and press Enter (Esc cancels)")],
         },
         label: "Key".into(),
-        value: typed.into(),
+        value: typed.hide(),
         placeholder: "sk-…".into(),
-        masked: true,
         buttons: Buttons { leading: vec!["Cancel"], primary: Some("Continue") },
     })
 }
 
 /// A command that prints the key: typed as shown, not masked, kept out of history.
-pub fn command(label: &str, typed: &str, host: Option<String>) -> Panel {
+pub fn command(label: &str, typed: &Entry, host: Option<String>) -> Panel {
     Panel::Field(Field {
         common: Common {
             title: format!("{label} API key"),
@@ -85,24 +86,25 @@ pub fn command(label: &str, typed: &str, host: Option<String>) -> Panel {
             notes: vec!["type the command that prints the key and press Enter (Esc cancels)".into()],
         },
         label: "Command".into(),
-        value: typed.into(),
+        value: typed.clone(),
         placeholder: "a command".into(),
-        masked: false,
         buttons: Buttons { leading: vec!["Cancel"], primary: Some("Continue") },
     })
 }
 
 /// The key is being checked with the provider; nothing is saved yet.
+#[cfg(feature = "shots")]
 pub fn checking(label: &str, host: Option<String>) -> Panel {
     Panel::Loading(Common {
         title: format!("{label} API key"),
         host,
-        status: Some(Status { tone: Tone::Working, line: format!("checking the key with {label}…") }),
+        status: Some(Status { tone: Tone::Working, line: format!("Checking the key with {label}…").into() }),
         notes: Vec::new(),
     })
 }
 
 /// The provider did not answer: the key is not confirmed, and the user decides.
+#[cfg(feature = "shots")]
 pub fn no_answer(label: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
     Panel::List(List {
         common: Common {
@@ -110,7 +112,7 @@ pub fn no_answer(label: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
             host,
             status: Some(Status {
                 tone: Tone::Warn,
-                line: format!("no answer from {label}; the key is not confirmed"),
+                line: format!("No answer from {label}; the key is not confirmed").into(),
             }),
             notes: Vec::new(),
         },
@@ -123,6 +125,7 @@ pub fn no_answer(label: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
 }
 
 /// Whether chat models use the key, once a key that works is in hand.
+#[cfg(feature = "shots")]
 pub fn chat_use(label: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
     Panel::List(List {
         common: Common {
@@ -140,18 +143,23 @@ pub fn chat_use(label: &str, rows: Vec<Row>, host: Option<String>) -> Panel {
 }
 
 /// The rows of `chat_use` and of a stored key's menu: "Yes" and "No", the current one marked.
-pub fn chat_rows(id: &str, current: Option<bool>) -> Vec<Row> {
+#[cfg(feature = "shots")]
+pub fn chat_rows(provider: &str, current: Option<bool>) -> Vec<Row> {
     let yes = if current == Some(true) { "current" } else { "billed per token instead of your gateway login" };
     let no = if current == Some(false) { "current" } else { "anthropic/* chat keeps going through the gateway" };
     vec![
-        row(&format!("Yes: {id}/* chat models use this key"), yes, current == Some(true)),
+        row(&format!("Yes: {provider}/* chat models use this key"), yes, current == Some(true)),
         row("No: web search and other chosen uses only", no, current == Some(false)),
     ]
 }
 
 /// `/logout`: the stored keys and the ChatGPT sign-in. A picked row is removed at once.
 pub fn logout(rows: Vec<Row>, host: Option<String>) -> Panel {
-    menu("Remove a key or sign out", rows, host)
+    let mut p = menu("Remove a key or sign out", rows, host);
+    if let Panel::List(l) = &mut p {
+        l.hints = vec![("↩", "Choose"), ("Esc", "Close")];
+    }
+    p
 }
 
 /// A row with its label and detail; `check` draws the checkmark column.
@@ -160,6 +168,7 @@ pub fn row(label: &str, detail: &str, check: bool) -> Row {
 }
 
 /// The sample screens the scenes draw, in the sketch's states.
+#[cfg(feature = "shots")]
 pub mod sample {
     use super::*;
     use mu_front::host::keys::{KeyRow, TargetKind};
@@ -249,11 +258,11 @@ pub mod sample {
     }
 
     pub fn paste_panel() -> Panel {
-        paste("Anthropic", "sk-ant-api03-k7Qp2x", None)
+        paste("Anthropic", &Entry::hidden("sk-ant-api03-k7Qp2x"), None)
     }
 
     pub fn command_panel() -> Panel {
-        command("Anthropic", "op read op://Private/Anthropic/key", None)
+        command("Anthropic", &Entry::plain("op read op://Private/Anthropic/key"), None)
     }
 
     pub fn checking_panel() -> Panel {

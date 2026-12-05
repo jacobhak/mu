@@ -29,13 +29,15 @@ pub struct Flow {
     cwd: PathBuf,
     found: Vec<FoundRow>,
     wizard: Option<Wizard>,
+    /// The composer is masked for the step on show.
+    masked: bool,
     ended: bool,
 }
 
 impl Flow {
     /// `import` starts at the servers other tools have configured.
     pub fn new(id: u64, import: bool, cwd: &Path) -> Self {
-        Self { id, import, cwd: cwd.to_path_buf(), found: Vec::new(), wizard: None, ended: false }
+        Self { id, import, cwd: cwd.to_path_buf(), found: Vec::new(), wizard: None, masked: false, ended: false }
     }
 
     pub fn ended(&self) -> bool {
@@ -104,6 +106,11 @@ impl Flow {
         let mut fx = Vec::new();
         if !notes.is_empty() {
             fx.push(Effect::Notice(notes.join("\n")));
+        }
+        let secret = matches!(step, Step::Text { secret: true, .. });
+        if matches!(step, Step::Pick { .. } | Step::Text { .. }) && secret != self.masked {
+            self.masked = secret;
+            fx.push(if secret { Effect::Mask } else { Effect::Unmask });
         }
         match step {
             Step::Pick { title, items } => fx.push(Effect::Screen(Screen::McpPick { title, items })),
@@ -316,9 +323,14 @@ mod tests {
         // Source: popular, command, url; take the command.
         slot.mcp_pick(Some(1));
         let fx = slot.mcp_line("npx -y srv");
-        assert!(matches!(fx.as_slice(), [Effect::Prompt(p)] if p.starts_with("Environment")), "{fx:?}");
+        assert!(
+            matches!(fx.as_slice(), [Effect::Mask, Effect::Prompt(p)] if p.starts_with("Environment")),
+            "environment values are secret: {fx:?}"
+        );
         let fx = slot.mcp_line("");
-        assert!(matches!(fx.as_slice(), [Effect::Screen(Screen::McpPick { title, .. })] if title == "Save to"));
+        assert!(
+            matches!(fx.as_slice(), [Effect::Unmask, Effect::Screen(Screen::McpPick { title, .. })] if title == "Save to")
+        );
     }
 
     #[test]

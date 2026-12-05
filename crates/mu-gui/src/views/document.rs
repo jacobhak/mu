@@ -1,42 +1,19 @@
 //! A document open in a tile of its own: the review's document, read here as real markdown, with the
 //! session it belongs to in its header, as the review view has. Deciding stays in the session's dock, which keeps the
 //! actions.
-use super::plan::{Scope, heading};
-use super::{ViewCtx, dim, markdown, meta, separator};
+use super::{ViewCtx, markdown};
 use crate::theme::metrics;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, ScrollHandle, Stateful, div, px};
+use gpui::{Div, ScrollHandle, Stateful, div, px};
 use mu_front::text::markdown::Markdown;
 
-/// A document: its kind (the review's header, e.g. "Plan review"), its title and its markdown.
+/// A document: its title and its markdown.
 pub struct Doc {
-    pub kind: String,
     pub title: String,
     pub body: Markdown,
 }
 
-pub fn view(c: &ViewCtx, scope: &Scope, doc: &Doc) -> AnyElement {
-    let t = c.t;
-    let header = div()
-        .flex()
-        .flex_col()
-        .gap(px(metrics::GRID))
-        .p(px(metrics::PAD))
-        .child(heading(t, &doc.kind, scope))
-        .child(meta(t).truncate().child(doc.title.clone()));
-    let root: Div = div().flex().flex_col().size_full().child(header).child(separator(t)).child(body(
-        c,
-        "document-scroll",
-        &doc.body,
-    ));
-    dim(c, root).into_any_element()
-}
-
 /// A document's text, scrolling in the space below the header.
-pub fn body(c: &ViewCtx, id: &'static str, md: &Markdown) -> Stateful<Div> {
-    body_with(c, id, md, None)
-}
-
 pub fn body_with(c: &ViewCtx, id: &'static str, md: &Markdown, scroll: Option<&ScrollHandle>) -> Stateful<Div> {
     div()
         .id(id)

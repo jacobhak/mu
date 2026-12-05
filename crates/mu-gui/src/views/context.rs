@@ -3,6 +3,7 @@
 
 use super::{popover, row, text};
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Pixels, Point, Window, anchored, deferred, div, px};
 use std::rc::Rc;
@@ -55,13 +56,16 @@ pub fn view(t: &Theme, items: &[Item], at: Point<Pixels>, pick: &Pick) -> AnyEle
         .children(items.iter().map(|item| {
             let choose = pick.clone();
             let item = *item;
-            row(t, false, true)
-                .id(item.id())
-                .cursor_pointer()
-                .hover(|d| d.bg(t.fill))
-                .on_click(move |_, window, cx| choose(Press::Item(item), window, cx))
-                .debug_selector(move || item.id().to_string())
-                .child(div().flex_1().min_w_0().truncate().child(item.label()))
+            press::pressable_fill(
+                item.id(),
+                row(t, false, true).debug_selector(move || item.id().to_string()).child(press::truncated(
+                    "label",
+                    div().flex_1().child(item.label()),
+                    item.label(),
+                )),
+                Some(t.fill),
+                move |_, window, cx| choose(Press::Item(item), window, cx),
+            )
         }));
     deferred(anchored().position(at).snap_to_window_with_margin(px(metrics::GRID)).child(text(t, ty::BODY).child(menu)))
         .with_priority(1)

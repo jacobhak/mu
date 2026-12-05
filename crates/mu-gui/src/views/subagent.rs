@@ -7,9 +7,11 @@ use super::transcript::{self, Toggle, TranscriptState};
 use super::{ViewCtx, dim, separator, text};
 use crate::bridge::HostProxy;
 use crate::theme::{metrics, ty};
+use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, div, px};
 use mu_base::events::AgentEvent;
+#[cfg(any(test, feature = "shots"))]
 use mu_base::message::{Message, history_events};
 use mu_front::agent_view::AgentView;
 use mu_front::host::history::{HISTORY_PAGE, Page, PageArgs};
@@ -25,9 +27,11 @@ pub struct Sub {
 
 impl Sub {
     /// The conversation `messages` (a stored session's) as a view, with thinking shown as the tile's default.
+    #[cfg(any(test, feature = "shots"))]
     pub fn from_messages(title: &str, host: &str, messages: &[Message], show_thinking: bool) -> Sub {
         let mut view = AgentView::new(show_thinking, false);
         for e in history_events(messages) {
+            // gate: allow(swallowed-error) replaying a stored history: the effects (notifications, requests) are not wanted
             let _ = view.on_event(e);
         }
         Sub { title: title.into(), host: host.into(), view }
@@ -37,6 +41,7 @@ impl Sub {
     pub fn from_events(title: &str, host: &str, events: Vec<AgentEvent>, show_thinking: bool) -> Sub {
         let mut view = AgentView::new(show_thinking, false);
         for e in events {
+            // gate: allow(swallowed-error) replaying a stored history: the effects (notifications, requests) are not wanted
             let _ = view.on_event(e);
         }
         Sub { title: title.into(), host: host.into(), view }
@@ -52,9 +57,11 @@ pub async fn load(host: &HostProxy, path: PathBuf) -> Result<Vec<AgentEvent>, St
 
 /// The file's name, for a subagent whose session file the caller has only the path of.
 pub fn title_of(path: &Path) -> String {
+    // gate: allow(swallowed-error) a path without a name has no title: an empty string
     path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+#[cfg(feature = "shots")]
 pub fn view(c: &ViewCtx, sub: &Sub, st: &TranscriptState, toggle: &Toggle) -> AnyElement {
     view_with(c, sub, st, toggle, None)
 }
@@ -74,7 +81,11 @@ pub fn view_with(
         .gap(px(metrics::GRID))
         .h(px(metrics::ROW_H))
         .px(px(metrics::PAD))
-        .child(div().flex_1().min_w_0().truncate().font_weight(ty::BODY.emphasized).child(sub.title.clone()))
+        .child(press::truncated(
+            "subagent-title",
+            div().flex_1().font_weight(ty::BODY.emphasized).child(sub.title.clone()),
+            sub.title.clone(),
+        ))
         .child(div().flex_none().text_color(t.secondary).child(sub.host.clone()));
     let root =
         div().flex().flex_col().size_full().min_h_0().child(div().flex_none().child(header)).child(separator(t)).child(

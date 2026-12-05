@@ -3,6 +3,7 @@
 //! view code over the state its own type holds, built from the events and records the agent sends.
 use super::{Build, Scene, fixtures};
 use crate::theme::Theme;
+use crate::theme::metrics;
 use crate::views::composer::input::Input;
 use crate::views::document::{self, Doc};
 use crate::views::files::{Files, Outline};
@@ -14,7 +15,9 @@ use crate::views::review::{self, Branch, FileDiff};
 use crate::views::subagent::{self, Sub};
 use crate::views::transcript::{Toggle, TranscriptState};
 use crate::views::{ViewCtx, files as files_view};
-use gpui::{AnyElement, App, Window};
+use crate::views::{dim, meta, separator};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Window, div, px};
 use mu_base::events::{AgentEvent, JobChanges, JobKind, SubagentState, SubagentStatus};
 use mu_base::message::Message;
 use mu_front::block::parts::Fact;
@@ -104,11 +107,22 @@ fn review_pinned(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 // ---------------------------------------------------------------- document and plan
 
 fn review_doc() -> Doc {
-    Doc { kind: "Plan review".into(), title: "Gateway sign-in".into(), body: Markdown::new(PLAN) }
+    Doc { title: "Gateway sign-in".into(), body: Markdown::new(PLAN) }
 }
 
 fn document(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    document::view(&ctx(t), &Scope::Pinned("Attach reconnect".into()), &review_doc())
+    let c = ctx(t);
+    let doc = review_doc();
+    let scope = Scope::Pinned("Attach reconnect".into());
+    let header = div()
+        .flex()
+        .flex_col()
+        .gap(px(metrics::GRID))
+        .p(px(metrics::PAD))
+        .child(plan::heading(t, "Plan review", &scope))
+        .child(meta(t).truncate().child(doc.title.clone()));
+    let body = document::body_with(&c, "document-scroll", &doc.body, None);
+    dim(&c, div().flex().flex_col().size_full().child(header).child(separator(t)).child(body)).into_any_element()
 }
 
 fn plan_following(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {

@@ -5,9 +5,14 @@
 //! unfocused tile.
 
 use super::dock;
-use super::{Icon, ViewCtx, card, checkbox, dock_frame, icon, markdown, meta, mono, popover, row, row_fg};
+#[cfg(feature = "shots")]
+use super::popover;
+use super::{Icon, ViewCtx, card, checkbox, dock_frame, icon, markdown, meta, mono, row, row_fg};
 use super::{caret_byte, shortcut, small, text, text_area, text_field, ui};
+use crate::keys;
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::Sentence;
+use crate::ux::press;
 use dock::{ApproveStep, ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Window, div, px};
@@ -44,8 +49,9 @@ pub type Click = Rc<dyn Fn(Press, &mut Window, &mut App)>;
 fn pressable(el: Div, id: (&'static str, usize), press: Press, click: Option<&Click>) -> AnyElement {
     let Some(click) = click else { return el.into_any_element() };
     let click = click.clone();
-    let el = el.id(id).cursor_pointer().on_click(move |_, window, cx| click(press.clone(), window, cx));
-    el.debug_selector(move || selector(id)).into_any_element()
+    crate::ux::press::pressable_fill(id, el, None, move |_, window, cx| click(press.clone(), window, cx))
+        .debug_selector(move || selector(id))
+        .into_any_element()
 }
 
 /// The name a test finds a control of the dock by: `dock-row-2`, `dock-primary`, `dock-cancel`, `dock-button-0`.
@@ -57,6 +63,7 @@ fn selector((kind, n): (&'static str, usize)) -> String {
 }
 
 /// The dock above the composer for the session's dialogs; `None` when none is shown.
+#[cfg(feature = "shots")]
 pub fn dock(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, click: Option<&Click>) -> Option<AnyElement> {
     dock_with(c, d, km, click, None)
 }
@@ -94,10 +101,12 @@ fn hint_line(t: &Theme, hints: &[(String, String)]) -> Option<Div> {
 
 /// The key hints of the shown request, for the key layer's footer: `(key glyph, what it does)`.
 pub fn hints(d: &Dialogs<Dock>, km: &Keymap) -> Vec<(String, String)> {
+    // gate: allow(swallowed-error) no request shown has no key hints: an empty list
     d.shown.as_ref().map(|s| dock::hints(s, km)).unwrap_or_default()
 }
 
 /// The dock in a floating panel: the session's transcript above it, the request docked at its bottom.
+#[cfg(feature = "shots")]
 pub fn in_panel(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, transcript: impl IntoElement) -> Option<AnyElement> {
     let dock = dock(c, d, km, None)?;
     Some(
@@ -216,9 +225,11 @@ fn note_field(c: &ViewCtx, note: &str, caret: usize, editing: bool) -> Div {
 fn choice_row(c: &ViewCtx, body: &str, selected: bool, label: &str, detail: &str, key: &str) -> Div {
     let t = c.t;
     let fg = |normal| row_fg(t, selected, c.focused, normal);
-    let mut r = row(t, selected, c.focused)
-        .py(px(metrics::GRID))
-        .child(div().flex_1().min_w_0().truncate().child(label.to_string()));
+    let mut r = row(t, selected, c.focused).py(px(metrics::GRID)).child(press::truncated(
+        press::child_id("choice-label", key.to_string()),
+        div().flex_1().child(label.to_string()),
+        label.to_string(),
+    ));
     // A choice that repeats the command says nothing new.
     if !detail.is_empty() && detail != body {
         let d =
@@ -244,13 +255,13 @@ fn free_row(c: &ViewCtx, label: &str, ed: &Editor, selected: bool, editing: bool
 }
 
 /// The status line of a state: an icon in `color`, then one line.
-fn status_line(t: &Theme, i: Icon, color: gpui::Hsla, line: String) -> Div {
+fn status_line(t: &Theme, i: Icon, color: gpui::Hsla, line: Sentence) -> Div {
     div()
         .flex()
         .items_center()
         .gap(px(metrics::GRID))
         .child(icon(i, ty::BODY, color))
-        .child(ui(t).flex_1().min_w_0().child(line))
+        .child(ui(t).flex_1().min_w_0().child(line.to_string()))
 }
 
 // ---------------------------------------------------------------- questions
@@ -361,8 +372,8 @@ fn option_row(c: &ViewCtx, kind: Kind, i: usize, o: &AskOption, state: OptionSta
     }
     r = r.child(label);
     match kind {
-        Kind::Single => r.child(shortcut(t, &(i + 1).to_string()).text_color(fg(t.secondary))),
-        Kind::Confirm => r.child(shortcut(t, if i == 0 { "y" } else { "n" }).text_color(fg(t.secondary))),
+        Kind::Single => r.child(shortcut(t, &keys::pick_hint(i)).text_color(fg(t.secondary))),
+        Kind::Confirm => r.child(shortcut(t, &keys::hint(&keys::answer(i == 0))).text_color(fg(t.secondary))),
         Kind::Multi => r,
     }
 }
@@ -496,8 +507,12 @@ fn review(
         let fg = |normal| row_fg(t, selected, actions_focused, normal);
         let action = row(t, selected, actions_focused)
             .py(px(metrics::GRID))
-            .child(div().flex_1().min_w_0().truncate().when(a.off, |d| d.text_color(t.tertiary)).child(a.label.clone()))
-            .child(shortcut(t, &(i + 1).to_string()).text_color(fg(t.secondary)));
+            .child(press::truncated(
+                press::item_id("action-label", i),
+                div().flex_1().when(a.off, |d| d.text_color(t.tertiary)).child(a.label.clone()),
+                a.label.clone(),
+            ))
+            .child(shortcut(t, &keys::pick_hint(i)).text_color(fg(t.secondary)));
         pressable(action, ("dock-row", i), Press::Row(i), click)
     }));
     let primary = rv.actions.get(rv.sel).map(|a| a.label.as_str());
@@ -511,6 +526,7 @@ fn review(
 /// The model the actions continue with, as a pop-up button: a fill control at control height with the name and a
 /// chevron.
 fn model_control(t: &Theme, rv: &Review) -> Div {
+    // gate: allow(swallowed-error) a review with no tiers names no model: an empty string
     let name = rv.tiers.get(rv.tier).map(|tier| tier.role.clone()).unwrap_or_default();
     div().flex().items_center().gap(px(metrics::GRID)).child(small(t).child("Continue with")).child(
         div()
@@ -538,14 +554,6 @@ fn secret(c: &ViewCtx, s: &SecretState, queue: Queue, click: Option<&Click>) -> 
     ));
     match s.status {
         SecretStatus::First => {}
-        SecretStatus::Wrong { tries_left } => {
-            body = body.child(status_line(
-                t,
-                Icon::TriangleAlert,
-                t.warn,
-                format!("wrong passphrase · {tries_left} tries left"),
-            ));
-        }
         SecretStatus::Refused => {
             body = body.child(status_line(
                 t,
@@ -564,7 +572,7 @@ fn secret(c: &ViewCtx, s: &SecretState, queue: Queue, click: Option<&Click>) -> 
                 .flex_col()
                 .gap(px(metrics::GRID))
                 .child(small(t).child("Passphrase"))
-                .child(text_field(t, "", "", focused, false)),
+                .child(text_field(t, "", "", focused)),
         )
         .child(buttons(c, &["Leave Locked"], Some("Unlock"), true, click))
 }
@@ -576,23 +584,18 @@ fn connection(c: &ViewCtx, s: &ConnState, click: Option<&Click>) -> Div {
         ConnState::Reconnecting { .. } => (Icon::WifiOff, t.warn),
         ConnState::Exited { .. } | ConnState::StartFailed { .. } => (Icon::CircleX, t.err),
         ConnState::Detached { .. } => (Icon::Unplug, t.secondary),
-        ConnState::Busy { .. } => (Icon::UserRound, t.warn),
-        ConnState::Locked => (Icon::Lock, t.warn),
-        ConnState::Controlled { .. } => (Icon::UserRound, t.accent),
     };
     let (leading, primary) = s.buttons();
+    let line = s.line().to_string();
     let lead = icon(i, ty::BODY, color);
     div()
         .flex()
         .flex_col()
         .gap(px(metrics::STACK))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(metrics::GRID))
-                .child(lead)
-                .child(ui(t).flex_1().min_w_0().truncate().child(s.line())),
-        )
+        .child(div().flex().items_center().gap(px(metrics::GRID)).child(lead).child(press::truncated(
+            "conn-line",
+            ui(t).flex_1().child(line.clone()),
+            line,
+        )))
         .child(buttons(c, leading, primary, true, click))
 }

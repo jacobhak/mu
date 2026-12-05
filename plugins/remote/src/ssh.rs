@@ -223,7 +223,10 @@ mod tests {
     fn argv_never_prompts_and_shares_one_connection() {
         let a = argv("devbox", "mu agent list --json");
         assert_eq!(a[..3], ["-T", "-o", "BatchMode=yes"]);
-        assert_eq!(a[a.len() - 2..], ["devbox", "mu agent list --json"]);
+        // The runner's own profile (MU_PROFILE) goes to the remote too; `the_active_profile_goes_to_the_remote_mu`
+        // covers that line.
+        let remote = under_profile(crate::paths::profile().as_deref(), "mu agent list --json");
+        assert_eq!(a[a.len() - 2..], ["devbox".to_string(), remote]);
         let dir = control_dir().unwrap();
         assert_eq!(
             a[3..a.len() - 2],

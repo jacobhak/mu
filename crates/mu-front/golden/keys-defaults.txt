@@ -6,6 +6,8 @@ chat.cycle_thinking: Shift+Tab
 chat.toggle_thinking: Ctrl+T
 chat.toggle_expanded: Ctrl+O
 chat.model_picker: Alt+m
+chat.mode_picker: Alt+Shift+M
+chat.toggle_grow: Ctrl+Shift+G
 chat.edit_external: Ctrl+G
 chat.reply: Ctrl+R
 chat.jobs: Alt+j
@@ -77,6 +79,12 @@ jobs_input.clear: Ctrl+U
 jobs_input.delete_word_back: Ctrl+W
 jobs_confirm.confirm: y
 wizard.cancel: Esc
+float.close: Esc
+float.open_in_tile: o
+view.close: q
+memory.save: macos:Super+s, Ctrl+S
+rename.keep: Enter
+rename.cancel: Esc
 palette.cancel: Esc, Ctrl+G
 palette.run: Enter
 palette.next: Down, Ctrl+N
@@ -115,11 +123,13 @@ reply.fold: z
 reply.copy: y
 reply.copy_block: Y
 reply.open_in_tile: o
+reply.quick_look: i
 review.cancel: Esc, Ctrl+C
 review.feedback_back: Esc
 review.copy: c
 review.edit: Ctrl+G
 review.note: n
+review.open_in_tile: o
 review.toggle_focus: Tab, Shift+Tab
 review.page_up: PageUp
 review.page_down: PageDown, Space

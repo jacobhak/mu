@@ -44,14 +44,32 @@ pub fn mark_ui_thread() {
     UI.with(|u| u.set(true));
 }
 
-/// The caller reads or writes a file, or starts a program, and waits for it: not on the UI thread.
+/// The caller reads or writes a file, or starts a program, and waits for it: not on the UI thread, and never inside
+/// a render (which is on it, and also in the tests that draw a window).
 #[track_caller]
 pub fn blocking(what: &str) {
+    debug_assert!(
+        RENDERING.with(Cell::get) == 0,
+        "{what} blocks a render: a frame reads no file and starts no program"
+    );
     debug_assert!(
         !UI.with(Cell::get) || BACKGROUND.with(Cell::get) > 0,
         "{what} blocks the UI thread: run it on the background executor (`guard::spawn`)"
     );
-    let _ = what;
+}
+
+/// `path.is_file()`, asked from background work.
+#[track_caller]
+pub fn is_file(path: &std::path::Path) -> bool {
+    blocking("probing a path");
+    path.is_file()
+}
+
+/// `path.is_dir()`, asked from background work.
+#[track_caller]
+pub fn is_dir(path: &std::path::Path) -> bool {
+    blocking("probing a path");
+    path.is_dir()
 }
 
 /// Runs `f`, which blocks, as background work: on a thread of the background executor, or in a test, on the test's.
@@ -96,6 +114,20 @@ mod tests {
     fn blocking_on_the_ui_thread_is_found() {
         mark_ui_thread();
         blocking("a read");
+    }
+
+    #[test]
+    #[should_panic(expected = "blocks a render")]
+    fn blocking_inside_a_render_is_found() {
+        let _frame = Render::begin();
+        blocking("a read");
+    }
+
+    #[test]
+    fn a_path_probe_is_guarded_like_a_read() {
+        mark_ui_thread();
+        assert!(std::panic::catch_unwind(|| is_dir(std::path::Path::new("."))).is_err());
+        assert!(background(|| is_dir(std::path::Path::new("."))));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static FROZEN: AtomicBool = AtomicBool::new(false);
 
 // Quits run in tests, which leave it unfrozen: the freeze is not called there.
-#[cfg_attr(test, allow(dead_code))]
+#[cfg(not(test))]
 pub fn freeze() {
     FROZEN.store(true, Ordering::SeqCst);
 }
@@ -130,11 +130,28 @@ pub fn path() -> PathBuf {
 }
 
 impl Workspace {
-    /// Reads the file: before the window exists, or off the UI thread. A missing or unreadable file holds nothing.
-    pub fn load() -> Option<Workspace> {
+    /// Reads the file: before the window exists, or off the UI thread. A missing file holds nothing. A file that
+    /// cannot be read is moved aside, so that the next save does not overwrite it, and the error says where.
+    pub fn load() -> Result<Option<Workspace>, String> {
         crate::guard::blocking("reading the workspace file");
-        let text = std::fs::read_to_string(path()).ok()?;
-        serde_json::from_str::<Workspace>(&text).ok().filter(|w| !w.tabs.is_empty())
+        let path = path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("The window's last layout could not be read ({}): {e}", path.display())),
+        };
+        match serde_json::from_str::<Workspace>(&text) {
+            Ok(w) => Ok(Some(w).filter(|w| !w.tabs.is_empty())),
+            Err(e) => {
+                let aside = path.with_extension("json.unreadable");
+                // gate: allow(destructive-without-confirmed) keeps the app's own unreadable layout file aside, deleting nothing
+                let kept = match std::fs::rename(&path, &aside) {
+                    Ok(()) => format!("kept as {}", aside.display()),
+                    Err(re) => format!("and it could not be moved aside: {re}"),
+                };
+                Err(format!("The window's last layout could not be read ({e}); {kept}"))
+            }
+        }
     }
 
     /// Writes the file to `path`; the caller runs it off the UI thread.

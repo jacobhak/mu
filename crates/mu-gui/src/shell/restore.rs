@@ -115,13 +115,13 @@ impl Shell {
         self.ws_writing = true;
         cx.spawn(async move |this, cx| {
             let saved = guard::spawn(cx.background_executor(), move || workspace.save_to(&path)).await;
-            let _ = this.update(cx, |this, cx| {
+            ux::gone::update(&this, cx, |this, cx| {
                 if this.profile_generation != generation {
                     return;
                 }
                 this.ws_writing = false;
                 if let Err(e) = saved {
-                    this.note = Some(format!("cannot save the window's layout: {e}"));
+                    this.note = Some(format!("cannot save the window's layout: {e}").into());
                     cx.notify();
                 }
                 this.write_workspace(cx);
@@ -177,7 +177,7 @@ impl Shell {
                         (false, Some(s)) => self.resume_in_new_session(s.file.clone(), Some(s.cwd.clone()), window, cx),
                         (false, None) => {
                             let key = self.new_session(window, cx);
-                            self.failed(key, format!("the session of agent {id} was not saved"), window, cx);
+                            self.failed(key, "The session of this agent was not saved".to_string(), window, cx);
                             key
                         }
                     };

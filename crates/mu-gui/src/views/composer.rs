@@ -10,8 +10,9 @@ use self::input::{Input, TextField};
 use super::transcript::picture_file;
 use super::{Icon, ViewCtx, icon, popover, prose, row, row_fg, scroll_list, separator, shortcut, small, tabular, ui};
 use crate::history::Store;
-use crate::keys;
+use crate::keys::{self, Prim};
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::{self, copy, press};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Hsla, Keystroke, ObjectFit, SharedString,
@@ -30,8 +31,8 @@ use mu_front::composer::route::{self, Route, RouteCx};
 use mu_front::composer::{Action, Composer, Menu, ghost_after};
 use mu_front::host::complete::Entry;
 use mu_front::host::models::ModelRows;
-use mu_front::keymap::Keymap;
-use mu_front::keys::{Key, KeyCode, Mods};
+use mu_front::keymap::{self, Keymap};
+use mu_front::keys::{Key, Mods};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,7 @@ impl Choices {
     /// The choices the host's completion list holds: the arguments of `/switch` (roles, `@name`, first),
     /// `/thinking` and `/permissions`.
     pub fn of(entries: &[Entry]) -> Choices {
+        // gate: allow(swallowed-error) a command the host did not list has no arguments to offer: an empty list
         let args = |name: &str| entries.iter().find(|e| e.name == name).map(|e| e.args.clone()).unwrap_or_default();
         let mut models = args("switch");
         // Roles first, as `/switch` lists them.
@@ -300,6 +302,7 @@ impl ComposerView {
     }
 
     /// An external editor has the prompt: "Editing in <app>…" takes the field's place. `None` gives it back.
+    #[cfg(feature = "shots")]
     pub fn set_editing(&mut self, app: Option<&'static str>, cx: &mut Context<Self>) {
         self.editing = app;
         cx.notify();
@@ -338,85 +341,69 @@ impl ComposerView {
         let Some(which) = self.chip else { return false };
         let items = self.filtered_list(which);
         let n = items.len();
-        let plain = key.mods == Mods::NONE;
-        let ctrl = key.mods == Mods::CTRL;
         let at = self.chip_at.min(n.saturating_sub(1));
-        let to = match key.code {
-            KeyCode::Up if plain => (at + n.saturating_sub(1)) % n.max(1),
-            KeyCode::Char('p') if ctrl => (at + n.saturating_sub(1)) % n.max(1),
-            KeyCode::Down if plain => (at + 1) % n.max(1),
-            KeyCode::Char('n') if ctrl => (at + 1) % n.max(1),
-            KeyCode::Left if plain => {
-                let order = [Chip::Model, Chip::Thinking, Chip::Mode];
-                let pos = order.iter().position(|&c| c == which).unwrap_or(0);
-                for step in 1..=order.len() {
-                    let next = order[(pos + order.len() - step) % order.len()];
-                    if !self.list(next).is_empty() {
-                        self.open_chip(Some(next), cx);
-                        return true;
-                    }
-                }
-                return true;
-            }
-            KeyCode::Right if plain => {
-                let order = [Chip::Model, Chip::Thinking, Chip::Mode];
-                let pos = order.iter().position(|&c| c == which).unwrap_or(0);
-                for step in 1..=order.len() {
-                    let next = order[(pos + step) % order.len()];
-                    if !self.list(next).is_empty() {
-                        self.open_chip(Some(next), cx);
-                        return true;
-                    }
-                }
-                return true;
-            }
-            KeyCode::Home if plain => 0,
-            KeyCode::End if plain => n.saturating_sub(1),
-            KeyCode::Enter if plain => {
-                if let Some(value) = items.get(at).cloned() {
-                    self.choose(which, value, window, cx);
-                } else if which != Chip::Model || self.chip_query.is_empty() {
-                    self.close_chip(window, cx);
-                }
-                return true;
-            }
-            KeyCode::Esc if plain => {
-                if which == Chip::Model && !self.chip_query.is_empty() {
-                    self.chip_query.clear();
-                    self.chip_at = self
-                        .list(Chip::Model)
-                        .iter()
-                        .position(|m| *m == self.current[Chip::Model as usize])
-                        .unwrap_or(0);
-                    cx.notify();
+        let km = self.km.clone();
+        let to = if km.hit(&keymap::SELECT_UP, key) {
+            (at + n.saturating_sub(1)) % n.max(1)
+        } else if km.hit(&keymap::SELECT_DOWN, key) {
+            (at + 1) % n.max(1)
+        } else if keys::is(key, Prim::Left) || keys::is(key, Prim::Right) {
+            let order = [Chip::Model, Chip::Thinking, Chip::Mode];
+            let pos = order.iter().position(|&c| c == which).unwrap_or(0);
+            for step in 1..=order.len() {
+                let next = if keys::is(key, Prim::Left) {
+                    order[(pos + order.len() - step) % order.len()]
                 } else {
-                    self.close_chip(window, cx);
+                    order[(pos + step) % order.len()]
+                };
+                if !self.list(next).is_empty() {
+                    self.open_chip(Some(next), cx);
+                    break;
                 }
+            }
+            return true;
+        } else if keys::is(key, Prim::Home) {
+            0
+        } else if keys::is(key, Prim::End) {
+            n.saturating_sub(1)
+        } else if km.hit(&keymap::SELECT_CHOOSE, key) {
+            if let Some(value) = items.get(at).cloned() {
+                self.choose(which, value, window, cx);
+            } else if which != Chip::Model || self.chip_query.is_empty() {
+                self.close_chip(window, cx);
+            }
+            return true;
+        } else if km.hit(&keymap::SELECT_CANCEL, key) {
+            if which == Chip::Model && !self.chip_query.is_empty() {
+                self.chip_query.clear();
+                self.chip_at =
+                    self.list(Chip::Model).iter().position(|m| *m == self.current[Chip::Model as usize]).unwrap_or(0);
+                cx.notify();
+            } else {
+                self.close_chip(window, cx);
+            }
+            return true;
+        } else if keys::is(key, Prim::Backspace) && which == Chip::Model {
+            if self.chip_query.pop().is_some() {
+                self.chip_at = 0;
+                cx.notify();
+            }
+            return true;
+        } else {
+            if which == Chip::Model
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && let Some(text) = ks.key_char.as_deref()
+                && !text.is_empty()
+                && !text.chars().any(char::is_control)
+            {
+                self.chip_query.push_str(text);
+                self.chip_at = 0;
+                cx.notify();
                 return true;
             }
-            KeyCode::Backspace if plain && which == Chip::Model => {
-                if self.chip_query.pop().is_some() {
-                    self.chip_at = 0;
-                    cx.notify();
-                }
-                return true;
-            }
-            _ => {
-                if which == Chip::Model
-                    && !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.platform
-                    && let Some(text) = ks.key_char.as_deref()
-                    && !text.is_empty()
-                    && !text.chars().any(char::is_control)
-                {
-                    self.chip_query.push_str(text);
-                    self.chip_at = 0;
-                    cx.notify();
-                    return true;
-                }
-                return false;
-            }
+            return false;
         };
         self.chip_at = to;
         cx.notify();
@@ -570,7 +557,7 @@ impl ComposerView {
         self.chip = None;
         self.composer.browse = None;
         self.composer.ghost = match (typed, self.composer.ghost.take()) {
-            (Some(c), Some(g)) => ghost_after(&Key::plain(KeyCode::Char(c)), &g),
+            (Some(c), Some(g)) => ghost_after(&keys::char_key(c), &g),
             _ => None,
         };
         self.edit(window, cx, |c, cmds, f| c.refresh(cmds, f));
@@ -604,7 +591,7 @@ impl ComposerView {
             return false;
         }
         // Backspace at the very start of the field takes the last attached picture back, as chat apps do.
-        if key == Key::plain(KeyCode::Backspace)
+        if keys::is(&key, Prim::Backspace)
             && !self.composer.held_images().is_empty()
             && self.input.with_field(window, cx, |f| f.at_start())
         {
@@ -613,21 +600,21 @@ impl ComposerView {
             return true;
         }
         // Alt+Shift+M opens the permission mode chip picker (Alt+M is model, Shift+Tab is thinking).
-        if matches!(key.code, KeyCode::Char('m' | 'M')) && key.mods == (Mods::ALT | Mods::SHIFT) {
+        if self.km.hit(&keymap::MODE_PICKER, &key) {
             self.toggle_chip(Chip::Mode, window, cx);
             return true;
         }
         // Ctrl+Shift+G grows/shrinks the composer; Ctrl+G stays bound to chat.edit_external.
-        if matches!(key.code, KeyCode::Char('g' | 'G')) && key.mods == (Mods::CTRL | Mods::SHIFT) {
+        if self.km.hit(&keymap::TOGGLE_GROW, &key) {
             self.toggle_grow(cx);
             return true;
         }
         // Let Shift+Up extend text selection in multiline prompts when nothing is queued.
-        if key == Key::new(KeyCode::Up, Mods::SHIFT) && !self.has_queue {
+        if self.km.hit(&keymap::POP_QUEUE, &key) && !self.has_queue {
             return false;
         }
         // Ctrl+V is the image paste, but text on the clipboard is pasted as text, as Cmd+V does.
-        if key == Key::new(KeyCode::Char('v'), Mods::CTRL)
+        if self.km.hit(&keymap::PASTE_IMAGE, &key)
             && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
         {
             self.paste(&text, window, cx);
@@ -639,7 +626,7 @@ impl ComposerView {
             (action, f.unhandled)
         });
         // Esc with nothing to abort is not the composer's: the window may use it (closing a panel, say).
-        let esc_idle = key.code == KeyCode::Esc && action == Action::None;
+        let esc_idle = keys::is_any(&key, Prim::Cancel) && action == Action::None;
         let took = !esc_idle && (!unhandled || action != Action::None);
         self.dispatch(action, cx);
         took
@@ -666,10 +653,7 @@ impl ComposerView {
 /// Whether the composer decides a key. A typed character is the engine's (the input method takes it), and so is a
 /// Command chord (copy, paste, select all): the engine's own bindings handle those, as they do in any text field.
 pub fn takes_key(key: &Key) -> bool {
-    match key.code {
-        KeyCode::Char(_) => key.mods.intersects(Mods::CTRL | Mods::ALT) && !key.mods.contains(Mods::SUPER),
-        _ => true,
-    }
+    !keys::is_char(key) || (key.mods.intersects(Mods::CTRL | Mods::ALT) && !key.mods.contains(Mods::SUPER))
 }
 
 /// The character typed when `new` is `old` with one char added at its end.
@@ -680,6 +664,7 @@ fn typed_char(old: &str, new: &str) -> Option<char> {
 }
 
 /// The field's placeholder: what the composer is for right now.
+// gate: allow(secret-bullets) the flag picks the placeholder's wording; no text passes through it
 pub fn placeholder(observed_by: Option<&str>, attaching: Option<&str>, waiting: bool, masked: bool) -> String {
     if masked {
         "Paste the API key".into()
@@ -769,12 +754,6 @@ pub fn chip_items_filtered(choices: &Choices, which: Chip, current: &str, query:
     out
 }
 
-/// A turn's time as the session bar shows it: seconds, then minutes and seconds.
-pub fn elapsed(d: Duration) -> String {
-    let s = d.as_secs();
-    if s < 60 { format!("{s}s") } else { format!("{}m {}s", s / 60, s % 60) }
-}
-
 /// A context window's size as its label: `1M`, `200k`.
 pub fn window_label(size: u32) -> String {
     if size >= 1_000_000 && size % 1_000_000 == 0 {
@@ -836,6 +815,7 @@ pub fn bar_facts(agent: &AgentView, now: Instant) -> BarFacts {
     let (dirty, staged, untracked, branch) = s
         .git
         .as_ref()
+        // gate: allow(swallowed-error) a detached head has no branch name to show: an empty string
         .map_or((0, 0, 0, String::new()), |g| (g.dirty, g.staged, g.untracked, g.branch.clone().unwrap_or_default()));
     let counts: String = [(dirty, '*'), (staged, '+'), (untracked, '?')]
         .into_iter()
@@ -843,7 +823,10 @@ pub fn bar_facts(agent: &AgentView, now: Instant) -> BarFacts {
         .map(|(n, mark)| format!(" {mark}{n}"))
         .collect();
     BarFacts {
-        timer: agent.running.then(|| agent.turn_started.map(|t| elapsed(now.saturating_duration_since(t)))).flatten(),
+        timer: agent
+            .running
+            .then(|| agent.turn_started.map(|t| copy::duration(now.saturating_duration_since(t))))
+            .flatten(),
         model: if s.model_name.is_empty() { s.model_id.clone() } else { s.model_name.clone() },
         thinking: s.thinking.clone(),
         mode: format!("{:?}", s.permissions).to_lowercase(),
@@ -936,7 +919,7 @@ fn queue_row(t: &Theme, q: &QueueRow) -> Div {
         .items_center()
         .gap(px(metrics::GRID))
         .child(small(t).flex_none().font_weight(ty::SUBHEADLINE.emphasized).child(capitalised(q.kind)))
-        .child(ui(t).flex_1().min_w_0().truncate().child(q.text.clone()));
+        .child(press::truncated("queue-text", ui(t).flex_1().child(q.text.clone()), q.text.clone()));
     if q.newest {
         r = r.child(small(t).flex_none().child("Edit")).child(shortcut(t, "S-Up"));
     }
@@ -945,6 +928,7 @@ fn queue_row(t: &Theme, q: &QueueRow) -> Div {
 
 fn capitalised(s: &str) -> String {
     let mut it = s.chars();
+    // gate: allow(swallowed-error) an empty string has nothing to capitalise
     it.next().map(|f| f.to_uppercase().chain(it).collect()).unwrap_or_default()
 }
 
@@ -998,7 +982,6 @@ fn attachments(t: &Theme, view: &ComposerView) -> Div {
         let open = view.weak.clone();
         let drop = view.weak.clone();
         let close = div()
-            .id(("attachment-remove", n))
             .absolute()
             .top(px(3.0))
             .right(px(3.0))
@@ -1010,30 +993,30 @@ fn attachments(t: &Theme, view: &ComposerView) -> Div {
             .bg(t.raised)
             .border_1()
             .border_color(t.border)
-            .cursor_pointer()
             .invisible()
             .group_hover(group.clone(), |d| d.visible())
             .debug_selector(move || format!("attachment-remove-{n}"))
-            .on_click(move |_, window, cx| {
+            .child(icon(Icon::X, ty::SUBHEADLINE, t.label));
+        let close = press::tip(
+            press::pressable_fill(press::item_id("attachment-remove", n), close, None, move |_, window, cx| {
                 cx.stop_propagation();
-                let _ = drop.update(cx, |this, cx| {
+                ux::gone::update(&drop, cx, |this, cx| {
                     this.remove_image(n, cx);
                     this.input.focus(window, cx);
                 });
-            })
-            .child(icon(Icon::X, ty::SUBHEADLINE, t.label));
-        div()
-            .id(("attachment", n))
-            .group(group)
-            .relative()
-            .flex_none()
-            .cursor_pointer()
-            .debug_selector(move || format!("attachment-{n}"))
-            .on_click(move |_, _, cx| {
-                let _ = open.update(cx, |_, cx| cx.emit(ComposerEvent::Preview(n)));
-            })
-            .child(frame)
-            .child(close)
+            }),
+            "Remove image",
+        );
+        press::pressable_fill(
+            press::item_id("attachment", n),
+            div().group(group).relative().flex_none().debug_selector(move || format!("attachment-{n}")),
+            None,
+            move |_, _, cx| {
+                ux::gone::update(&open, cx, |_, cx| cx.emit(ComposerEvent::Preview(n)));
+            },
+        )
+        .child(frame)
+        .child(close)
     };
     div()
         .flex()
@@ -1047,7 +1030,7 @@ fn attachments(t: &Theme, view: &ComposerView) -> Div {
 fn field(view: &ComposerView, t: &Theme) -> Div {
     if view.composer.masked() {
         let n = view.last_text.chars().count();
-        let shown = if n == 0 { view.placeholder.clone() } else { "•".repeat(n) };
+        let shown = if n == 0 { view.placeholder.clone() } else { crate::ux::secret::bullets(n) };
         let colour = if n == 0 { t.secondary } else { t.text };
         return prose(t).flex().flex_col().min_w_0().w_full().child(div().text_color(colour).child(shown));
     }
@@ -1061,7 +1044,7 @@ fn field(view: &ComposerView, t: &Theme) -> Div {
             let weak = weak.clone();
             // Deferred: the paste comes from inside the engine's own update.
             window.defer(cx, move |window, cx| {
-                let _ = weak.update(cx, |this, cx| this.paste(&text, window, cx));
+                ux::gone::update(&weak, cx, |this, cx| this.paste(&text, window, cx));
             });
             true
         },
@@ -1098,7 +1081,11 @@ fn editing_row(t: &Theme, app: &'static str) -> Div {
         .gap(px(metrics::GRID))
         .min_h(px(metrics::CONTROL_H))
         .child(icon(Icon::Loader, ty::BODY, t.accent))
-        .child(ui(t).flex_1().min_w_0().truncate().text_color(t.secondary).child(format!("Editing in {app}…")))
+        .child(press::truncated(
+            "editing-in",
+            ui(t).flex_1().text_color(t.secondary).child(format!("Editing in {app}…")),
+            format!("Editing in {app}…"),
+        ))
 }
 
 /// The session bar in small text: the turn timer, then the model, thinking and mode chips and the branch with its
@@ -1126,7 +1113,7 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
                 .gap(px(metrics::GRID))
                 .min_w_0()
                 .child(icon(Icon::Branch, ty::SUBHEADLINE, t.secondary))
-                .child(div().min_w_0().truncate().child(f.branch)),
+                .child(press::truncated("branch", div().child(f.branch.clone()), f.branch)),
         );
     let size_label = window_label(f.size);
     let bar = small(t)
@@ -1162,24 +1149,25 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
         Chip::Thinking => "chip-thinking",
         Chip::Mode => "chip-mode",
     };
-    let button = div()
-        .id(name)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(metrics::GRID))
-        .h(px(metrics::CONTROL_H_SM))
-        .px(px(metrics::GRID))
-        .rounded(px(metrics::RADIUS))
-        .cursor_pointer()
-        .when(open, |d| d.bg(t.fill))
-        .hover(|d| d.bg(t.fill))
-        .on_click(move |_, window, cx| {
-            let _ = toggle.update(cx, |this, cx| this.toggle_chip(which, window, cx));
-        })
-        .debug_selector(move || name.to_string())
-        .child(value)
-        .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary));
+    let button = press::pressable_fill(
+        name,
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(metrics::GRID))
+            .h(px(metrics::CONTROL_H_SM))
+            .px(px(metrics::GRID))
+            .rounded(px(metrics::RADIUS))
+            .when(open, |d| d.bg(t.fill))
+            .debug_selector(move || name.to_string())
+            .child(value)
+            .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary)),
+        Some(t.fill),
+        move |_, window, cx| {
+            ux::gone::update(&toggle, cx, |this, cx| this.toggle_chip(which, window, cx));
+        },
+    );
     // Deferred: it paints after everything else in the window, so no later sibling (a tile divider, the next
     // tile's border) draws over it.
     div().relative().flex_none().child(button).when(open, |d| {
@@ -1213,27 +1201,29 @@ fn picker(
         let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
         let fg = |c| row_fg(t, m.selected, true, c);
         let (weak, label) = (weak.clone(), m.label.clone());
-        let r = row(t, m.selected, true)
-            .id(("chip-choice", i))
-            .cursor_pointer()
-            .on_click(move |_, window, cx| {
-                let _ = weak.update(cx, |this, cx| this.choose(which, label.clone(), window, cx));
-            })
-            .debug_selector(move || format!("chip-choice-{i}"))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(ty::BODY.line))
-                    .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(m.label.clone()));
+        let r = press::pressable_fill(
+            press::item_id("chip-choice", i),
+            row(t, m.selected, true)
+                .debug_selector(move || format!("chip-choice-{i}"))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(ty::BODY.line))
+                        .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
+                )
+                .child(press::truncated("chip-label", div().flex_1().child(m.label.clone()), m.label.clone())),
+            None,
+            move |_, window, cx| {
+                ux::gone::update(&weak, cx, |this, cx| this.choose(which, label.clone(), window, cx));
+            },
+        );
         sep.into_iter().chain(std::iter::once(r.into_any_element()))
     });
     popover(t)
         .track_focus(focus)
         .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
         .on_mouse_down_out(move |_, window, cx| {
-            let _ = close.update(cx, |this, cx| this.close_chip(window, cx));
+            ux::gone::update(&close, cx, |this, cx| this.close_chip(window, cx));
         })
         .when(which == Chip::Model, |d| {
             let text = if query.is_empty() { "Type to filter…".to_string() } else { query.to_string() };
@@ -1271,11 +1261,13 @@ fn slash_menu(c: &ViewCtx, m: &Menu) -> Div {
             None => format!("/{item}"),
             Some(cmd) => format!("/{cmd} {item}"),
         };
+        // gate: allow(swallowed-error) an item without a description shows none: an empty string
         let desc = m.descs.get(i).cloned().unwrap_or_default();
-        row(t, on, c.focused)
-            .gap(px(metrics::COLUMN))
-            .child(div().flex_none().child(label))
-            .child(small(t).flex_1().min_w_0().truncate().text_color(row_fg(t, on, c.focused, t.secondary)).child(desc))
+        row(t, on, c.focused).gap(px(metrics::COLUMN)).child(div().flex_none().child(label)).child(press::truncated(
+            "slash-desc",
+            small(t).flex_1().text_color(row_fg(t, on, c.focused, t.secondary)).child(desc.clone()),
+            desc,
+        ))
     });
     div().absolute().bottom_full().left(px(metrics::PAD)).right(px(metrics::PAD)).pb(px(metrics::GRID)).child(deferred(
         div()
@@ -1295,6 +1287,7 @@ mod tests {
     use super::*;
     use mu_base::events::GitInfo;
     use mu_base::permissions::PermissionMode;
+    use mu_front::keys::KeyCode;
 
     fn user(text: &str) -> UserInput {
         UserInput::from(text.to_string())
@@ -1455,8 +1448,6 @@ mod tests {
         assert_eq!(f.timer, None, "no timer while idle");
         assert_eq!(window_label(1_000_000), "1M");
         assert_eq!(window_label(200_000), "200k");
-        assert_eq!(elapsed(Duration::from_secs(72)), "1m 12s");
-        assert_eq!(elapsed(Duration::from_secs(14)), "14s");
     }
 
     #[test]

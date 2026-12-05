@@ -73,28 +73,30 @@ pub fn ask(window: &mut Window, cx: &mut App, busy: usize) -> gpui::Task<Choice>
 pub fn stop_all(mu: &Path, started: &Path, ids: &[String], wait: Duration) -> Vec<String> {
     let mut failed = Vec::new();
     let mut running = Vec::new();
-    for id in ids {
-        match launch::stop_agent_spawned(mu, id) {
-            Ok(child) => running.push((id, child)),
-            Err(e) => failed.push(format!("{id}: {e}")),
+    for agent in ids {
+        // gate: allow(destructive-without-confirmed) runs only after the quit alert's Stop Agents and Quit answer
+        match launch::stop_agent_spawned(mu, agent) {
+            Ok(child) => running.push((agent, child)),
+            Err(e) => failed.push(format!("{agent}: {e}")),
         }
     }
     let deadline = Instant::now() + wait;
     while !running.is_empty() {
-        running.retain_mut(|(id, child)| match child.try_wait() {
+        running.retain_mut(|(agent, child)| match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) if status.success() => {
-                if let Err(e) = Started::remove(started, id) {
-                    failed.push(format!("{id}: cannot update {}: {e}", started.display()));
+                // gate: allow(destructive-without-confirmed) forgets an agent that has just stopped after the quit alert's answer
+                if let Err(e) = Started::remove(started, agent) {
+                    failed.push(format!("{agent}: cannot update {}: {e}", started.display()));
                 }
                 false
             }
             Ok(Some(status)) => {
-                failed.push(format!("{id}: `mu agent stop` failed: {status}"));
+                failed.push(format!("{agent}: `mu agent stop` failed: {status}"));
                 false
             }
             Err(e) => {
-                failed.push(format!("{id}: {e}"));
+                failed.push(format!("{agent}: {e}"));
                 false
             }
         });
@@ -103,9 +105,9 @@ pub fn stop_all(mu: &Path, started: &Path, ids: &[String], wait: Duration) -> Ve
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    for (id, _) in running {
+    for (agent, _) in running {
         failed.push(format!(
-            "{id}: still running after {} ms; it stays listed and the next start stops it",
+            "{agent}: still running after {} ms; it stays listed and the next start stops it",
             wait.as_millis()
         ));
     }

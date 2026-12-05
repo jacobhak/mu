@@ -3,6 +3,7 @@
 
 use super::SessionView;
 use crate::guard;
+use crate::ux;
 use base64::Engine as _;
 use gpui::{Context, Window};
 use mu_front::child::{ChildThen, RunChild};
@@ -71,8 +72,9 @@ impl SessionView {
     /// `/open <path>`, or a row of the list `/open` shows: the path is the agent's machine's, relative to its
     /// working directory.
     pub(super) fn open_file(&mut self, arg: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else { return self.notice("not connected: the file cannot be read") };
+        let Some(host) = self.host.clone() else { return self.notice("Not connected: the file cannot be read") };
         let arg = without_line(arg.trim());
+        // gate: allow(swallowed-error) an unknown home leaves `~` unexpanded: the path then fails to read, and says so
         let home = PathBuf::from(self.agent.home().unwrap_or_default());
         let path = mu_common::paths::expand_tilde(arg, &home).unwrap_or_else(|| self.cwd.join(arg));
         let args = ReadBytes { path: path.clone(), max: STREAM_FILE_MAX };
@@ -92,7 +94,7 @@ impl SessionView {
                 }
                 Err(e) => Err(format!("{}: {e}", path.display())),
             };
-            let _ = this.update_in(cx, |this, window, cx| match made {
+            ux::gone::update_in(&this, cx, |this, window, cx| match made {
                 Ok(copy) => this.show_copy(copy, window, cx),
                 Err(e) => {
                     this.error(&e);
@@ -105,7 +107,7 @@ impl SessionView {
 
     fn show_copy(&mut self, copy: Copy, window: &mut Window, cx: &mut Context<Self>) {
         if copy.text {
-            self.notice("opened a copy; changes are not sent back");
+            self.notice("Opened a copy; changes are not sent back");
             let run = RunChild {
                 argv: vec![copy.file.into_os_string()],
                 env: Vec::new(),
@@ -116,10 +118,10 @@ impl SessionView {
         }
         let ext = copy.file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if NEVER_OPEN.contains(&ext.as_str()) {
-            self.error(&format!("refusing to open a {ext} file; the copy is at {}", copy.file.display()));
+            self.error(&format!("Refusing to open a {ext} file; the copy is at {}", copy.file.display()));
         } else {
             cx.open_with_system(&copy.file);
-            self.notice(&format!("opened {}", copy.file.file_name().and_then(|n| n.to_str()).unwrap_or("the file")));
+            self.notice(&format!("Opened {}", copy.file.file_name().and_then(|n| n.to_str()).unwrap_or("the file")));
         }
         self.opened.push(copy.dir);
         cx.notify();
@@ -128,10 +130,19 @@ impl SessionView {
 
 impl Drop for SessionView {
     fn drop(&mut self) {
-        for dir in &self.opened {
-            // Private copies in a temporary directory: one that stays is the OS's to clean.
-            let _ = std::fs::remove_dir_all(dir);
+        let dirs = std::mem::take(&mut self.opened);
+        if dirs.is_empty() {
+            return;
         }
+        // Private copies in a temporary directory: one that stays is the OS's to clean.
+        std::thread::spawn(move || {
+            guard::background(|| {
+                for dir in dirs {
+                    // gate: allow(destructive-without-confirmed) the app's own temporary copies, made for this view
+                    ux::best_effort(std::fs::remove_dir_all(dir));
+                }
+            })
+        });
     }
 }
 

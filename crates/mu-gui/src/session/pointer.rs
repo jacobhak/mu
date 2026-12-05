@@ -36,6 +36,11 @@ impl Pointer {
     pub(super) fn is_active(&self) -> bool {
         self.anchor.is_some() || self.menu.is_some() || self.quick.is_some() || self.quick_draft.is_some()
     }
+
+    /// Something drawn over the transcript holds the keys. A selection alone does not: typing goes on in the composer.
+    pub(super) fn takes_keys(&self) -> bool {
+        self.menu.is_some() || self.quick.is_some() || self.quick_draft.is_some()
+    }
 }
 
 impl SessionView {

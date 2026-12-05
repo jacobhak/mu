@@ -2,7 +2,7 @@
 //! row that opens a setup flow shows a chevron; a row that is a value or a switch is edited in place: a switch
 //! toggles on a click, a number becomes a field on a click, a theme applies on a click. A pane that stores data on a
 //! host starts with the host picker, and its rows are the host's data.
-use super::{Ask, Model, Pane, press};
+use super::{Ask, Model, Pane, press, pressed};
 use crate::settings::model::{At, BASH_TAIL, Choice, DIFF_CUT, Field, Loaded, Msg, Row, Switch, TEXT_CUT};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::{
@@ -10,7 +10,7 @@ use crate::views::{
     small, switch, text_field, titled_group, ui,
 };
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Hsla, MouseButton, SharedString, div, px};
+use gpui::{AnyElement, Div, Hsla, SharedString, div, px};
 use mu_base::config::NotifyKind;
 use mu_base::custom::KeyState;
 use mu_base::web_search;
@@ -169,9 +169,14 @@ pub fn view(c: &ViewCtx, m: &Model, ask: &Ask) -> AnyElement {
         Some(h) => column().child(h).child(body),
         None => body,
     };
-    let body = body.children(m.note.filter(|n| n.at.is_none()).map(|n| note(t, &n.text)));
+    let body = body.children(m.note.filter(|n| n.at.is_none()).map(|n| crate::ux::note_line(t, &n.note)));
     let body = if m.pane != Pane::Keys {
-        body.child(hints(t, &[("↑↓", "Move"), ("Enter", "Select"), ("C-Tab", "Pane"), ("Esc", "Close")]))
+        let keys: &[(&'static str, &'static str)] = if m.editing.is_some() {
+            &[("Enter", "Save"), ("Esc", "Discard")]
+        } else {
+            &[("↑↓", "Move"), ("Enter", "Select"), ("C-Tab", "Pane"), ("Esc", "Close")]
+        };
+        body.child(hints(t, keys))
     } else {
         body
     };
@@ -223,24 +228,13 @@ fn focus_row(t: &Theme, on: bool, el: Div) -> Div {
 /// A row that opens a flow: its value and a chevron; a click starts the flow.
 fn open(t: &Theme, ask: &Ask, m: &Model, row: Row, label: impl Into<SharedString>, v: &str, on: bool) -> Div {
     let at = At::Open(row, None);
-    noted(
-        t,
-        m,
-        at,
-        focus_row(
-            t,
-            on,
-            row_of(t, label, value(t, v, true))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row))),
-        ),
-    )
+    noted(t, m, at, focus_row(t, on, pressed(row_of(t, label, value(t, v, true)), ask, Msg::Open(row))))
 }
 
 /// `row`, with the note under it when the last click that left a note was on it.
 fn noted(t: &Theme, m: &Model, at: At, row: Div) -> Div {
     match m.note.filter(|n| n.at.as_ref() == Some(&at)) {
-        Some(n) => column().child(row).child(note(t, &n.text)),
+        Some(n) => column().child(row).child(crate::ux::note_line(t, &n.note)),
         None => row,
     }
 }
@@ -258,22 +252,13 @@ fn open_item(
     on: bool,
 ) -> Div {
     let at = At::Open(row, Some(item.clone()));
-    let line = focus_row(
-        t,
-        on,
-        row_of(t, label, value(t, v, true))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, press(ask, Msg::OpenAt(row, item))),
-    );
+    let line = focus_row(t, on, pressed(row_of(t, label, value(t, v, true)), ask, Msg::OpenAt(row, item)));
     noted(t, m, at, line)
 }
 
 /// A push button that starts a flow on a click.
 fn action(t: &Theme, ask: &Ask, row: Row, label: &'static str, primary: bool, on: bool) -> Div {
-    button(t, label, primary)
-        .when(on, |d| d.border_2().border_color(t.accent))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, press(ask, Msg::Open(row)))
+    pressed(button(t, label, primary).when(on, |d| d.border_2().border_color(t.accent)), ask, Msg::Open(row))
 }
 
 /// A row with a value and no chevron: a fact.
@@ -291,13 +276,7 @@ fn switch_row(
     sw: Switch,
     sel: bool,
 ) -> Div {
-    let line = focus_row(
-        t,
-        sel,
-        row_of(t, label, switch(t, on_val))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, press(ask, Msg::Toggle(sw))),
-    );
+    let line = focus_row(t, sel, pressed(row_of(t, label, switch(t, on_val)), ask, Msg::Toggle(sw)));
     noted(t, m, At::Switch(sw), line)
 }
 
@@ -306,15 +285,9 @@ fn switch_row(
 fn number(t: &Theme, ask: &Ask, m: &Model, label: &'static str, field: Field, shown: String, on: bool) -> Div {
     match m.editing.filter(|e| e.field == field) {
         Some(e) => column()
-            .child(row_of(t, label, text_field(t, &e.draft, "", true, false)))
+            .child(row_of(t, label, text_field(t, &e.draft, "", true)))
             .children(e.error.as_deref().map(|why| alert(t, Icon::CircleAlert, t.err, why))),
-        None => focus_row(
-            t,
-            on,
-            row_of(t, label, value(t, &shown, false))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, press(ask, Msg::Begin(field))),
-        ),
+        None => focus_row(t, on, pressed(row_of(t, label, value(t, &shown, false)), ask, Msg::Begin(field))),
     }
 }
 
@@ -380,18 +353,7 @@ fn host_picker(t: &Theme, m: &Model, ask: &Ask, on: bool) -> Div {
         Some(h) => h.clone(),
         None => "none".to_string(),
     };
-    group(
-        t,
-        vec![focus_row(
-            t,
-            on,
-            row_of(
-                t,
-                "Host",
-                popup_button(t, &name).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::NextHost)),
-            ),
-        )],
-    )
+    group(t, vec![focus_row(t, on, row_of(t, "Host", pressed(popup_button(t, &name), ask, Msg::NextHost)))])
 }
 
 fn accounts(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
@@ -615,9 +577,7 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
             focus_row(
                 t,
                 cur.next_selected(),
-                row_of(t, *name, value(t, current, false))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, press(ask, Msg::Theme(name))),
+                pressed(row_of(t, *name, value(t, current, false)), ask, Msg::Theme(name)),
             )
         })
         .collect();
@@ -647,13 +607,7 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
 /// A setting of a few words: its word as a pop-up button; a click steps to the next and saves it.
 fn choice(t: &Theme, ask: &Ask, m: &Model, label: &'static str, c: Choice, on: bool) -> Div {
     let word = c.label(m.prefs.word(c));
-    focus_row(
-        t,
-        on,
-        row_of(t, label, popup_button(t, word))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, press(ask, Msg::Cycle(c))),
-    )
+    focus_row(t, on, pressed(row_of(t, label, popup_button(t, word)), ask, Msg::Cycle(c)))
 }
 
 fn transcript(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
@@ -714,7 +668,7 @@ fn transcript(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
 }
 
 fn lines(n: usize) -> String {
-    format!("{n} lines")
+    crate::ux::copy::count(n, "line", "lines")
 }
 
 fn notifications(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
@@ -772,26 +726,33 @@ fn keys(t: &Theme, m: &Model, ask: &Ask) -> Div {
                     r.overridden.then(|| small(t).text_color(fg(t.tertiary)).child(format!("default {}", r.default))),
                 )
         };
-        table = table.child(
+        table = table.child(pressed(
             row(t, on, true)
                 .py(px(metrics::GRID))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, press(ask, Msg::Record(i)))
-                .child(div().flex_1().min_w_0().truncate().child(r.name.replace('_', " ")))
+                .child(crate::ux::press::truncated(
+                    crate::ux::press::item_id("key-name", i),
+                    div().flex_1().child(r.name.replace('_', " ")),
+                    r.name.replace('_', " "),
+                ))
                 .child(small(t).w(context_w).text_color(fg(t.secondary)).child(r.ctx))
                 .child(div().flex_none().w(binding_w).child(bind)),
-        );
+            ask,
+            Msg::Record(i),
+        ));
     }
-    let search = div().on_mouse_down(MouseButton::Left, press(ask, Msg::Search)).child(text_field(
+    let search = crate::ux::press::surface_down(div(), press(ask, Msg::Search)).child(text_field(
         t,
         k.query(),
         "Search keys",
         m.searching,
-        false,
     ));
-    let reset = div().flex().justify_end().child(
-        button(t, "Reset to Default", false).cursor_pointer().on_mouse_down(MouseButton::Left, press(ask, Msg::Reset)),
-    );
+    let reset = div().flex().justify_end().child(match k.resettable() {
+        Ok(r) => pressed(button(t, format!("Reset {} to Default", r.name.replace('_', " ")), false), ask, Msg::Reset),
+        Err(why) => div().child(crate::ux::press::tip(
+            crate::ux::press::disabled(t, "settings-keys-reset", button(t, "Reset to Default", false)),
+            why.reason().to_string(),
+        )),
+    });
     column()
         .child(search)
         .child(card(t).py(px(metrics::GRID)).gap(px(metrics::GRID)).child(header).child(separator(t)).child(table))
