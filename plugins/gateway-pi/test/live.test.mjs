@@ -51,7 +51,7 @@ describe("gateway-pi against real pi", { skip: !PI && "MU_GATEWAY_PI not set" },
     });
 
   const msg = (over = {}) => ({
-    model: "anthropic/claude-sonnet-4-5",
+    model: "anthropic/claude-haiku-4-5",
     max_tokens: 8000,
     stream: true,
     system: [{ type: "text", text: "be brief" }],
@@ -104,7 +104,7 @@ describe("gateway-pi against real pi", { skip: !PI && "MU_GATEWAY_PI not set" },
 
   it("lists the usable models and reports no quota windows", async () => {
     const models = (await (await call("/v1/models")).json()).data;
-    const m = models.find((x) => x.id === "anthropic/claude-sonnet-4-5");
+    const m = models.find((x) => x.id === "anthropic/claude-haiku-4-5");
     assert.ok(m && m.context_length > 0 && m.max_output_tokens > 0, JSON.stringify(m));
     assert.ok(!models.some((x) => x.id.startsWith("openai/")), "no credentials, so not available");
     const u = await (await call("/v1/usage")).json();
@@ -178,7 +178,7 @@ describe("gateway-pi against real pi", { skip: !PI && "MU_GATEWAY_PI not set" },
   });
 
   it("never lets the upstream total exceed max_tokens, on budget and adaptive models", async () => {
-    for (const [model, effort] of [["claude-sonnet-4-5", "xhigh"], ["claude-sonnet-4-5", "low"], ["claude-opus-4-6", "high"], ["claude-opus-4-7", "max"]]) {
+    for (const [model, effort] of [["claude-haiku-4-5", "xhigh"], ["claude-haiku-4-5", "low"], ["claude-opus-4-6", "high"], ["claude-opus-4-7", "max"]]) {
       up.requests.length = 0;
       const r = await call("/v1/messages", {
         method: "POST",
@@ -201,7 +201,7 @@ describe("gateway-pi against real pi", { skip: !PI && "MU_GATEWAY_PI not set" },
   });
 
   it("rejects unknown models and bad requests with 400", async () => {
-    for (const body of [msg({ model: "anthropic/nope" }), msg({ model: "nope/x" }), msg({ model: "noslash" }), { model: "anthropic/claude-sonnet-4-5" }]) {
+    for (const body of [msg({ model: "anthropic/nope" }), msg({ model: "nope/x" }), msg({ model: "noslash" }), { model: "anthropic/claude-haiku-4-5" }]) {
       const r = await call("/v1/messages", { method: "POST", body });
       assert.equal(r.status, 400, JSON.stringify(body.model));
       assert.equal((await r.json()).error.type, "invalid_request_error");
@@ -273,7 +273,7 @@ describe("gateway-pi against real pi", { skip: !PI && "MU_GATEWAY_PI not set" },
   it("prices mode writes a valid file and exits", async () => {
     const j = JSON.parse(await pricesViaFile());
     assert.ok(j.models.length > 100);
-    const s = j.models.find((m) => m.provider === "anthropic" && m.id === "claude-sonnet-4-5");
+    const s = j.models.find((m) => m.provider === "anthropic" && m.id === "claude-haiku-4-5");
     assert.equal(typeof s.name, "string");
     assert.equal(s.reasoning, true);
     assert.ok(!("pricingStatus" in s));
@@ -314,7 +314,7 @@ describe("gateway-pi keep-alive against real pi", { skip: !PI && "MU_GATEWAY_PI 
       method: "POST",
       headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
       body: JSON.stringify({
-        model: "anthropic/claude-sonnet-4-5",
+        model: "anthropic/claude-haiku-4-5",
         max_tokens: 4000,
         stream: true,
         system: [{ type: "text", text: system }],

@@ -4,7 +4,7 @@ mu is MIT licensed (see `LICENSE`). It includes material from these projects.
 
 ## oh-my-pi
 
-<https://github.com/can1357/oh-my-pi>, release v19.4.1 (commit 4d358eb). mu reimplements much of omp's
+<https://github.com/can1357/oh-my-pi>, release v19.4.3 (commit 95ebe3e). mu reimplements much of omp's
 behaviour in Rust and copies or adapts this material from it:
 
 - `crates/mu-agent/src/prompts/*.md`: compaction, summarisation and plan-mode prompts; `crates/mu-tools/src/prompts/*.md`: `ask` and `todo` prompts
