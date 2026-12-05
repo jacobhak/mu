@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Loopback fake of the Anthropic Messages API for the memory measurements.
 
-usage: fake-anthropic.py PORT_FILE HOLD_SECONDS LOG_FILE [STREAM_SECONDS]
+usage: [FAKE_TOOL=1] fake-anthropic.py PORT_FILE HOLD_SECONDS LOG_FILE [STREAM_SECONDS]
 
 Writes its port to PORT_FILE. GET /v1/models lists one model. POST /v1/messages streams one text
 delta, then (with STREAM_SECONDS > 0) a ~12-word text delta every 50 ms for that long, then holds the
 stream open for HOLD_SECONDS before finishing it. One log line per request.
 """
-import http.server, json, sys, time
+import http.server, json, os, sys, time
 
 PORT_FILE, HOLD, LOG = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 STREAM = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+TOOL = bool(os.environ.get("FAKE_TOOL"))
 WORDS = "the quick brown fox jumps over the lazy dog while streaming steady text "
 
 
@@ -21,6 +22,15 @@ def log(line):
 
 def sse(event, data):
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def answers_a_tool(body):
+    """The request's last message carries a tool result."""
+    try:
+        last = json.loads(body)["messages"][-1]["content"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return False
+    return isinstance(last, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in last)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -53,6 +63,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 8, "output_tokens": 1}}}))
         chunk(sse("content_block_start", {"type": "content_block_start", "index": 0,
                                           "content_block": {"type": "text", "text": ""}}))
+        if TOOL and not answers_a_tool(body):
+            # A reply that says something and then calls bash: what it said comes before the call.
+            chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                              "delta": {"type": "text_delta", "text": "I will run the command first."}}))
+            chunk(sse("content_block_stop", {"type": "content_block_stop", "index": 0}))
+            chunk(sse("content_block_start", {"type": "content_block_start", "index": 1, "content_block": {
+                "type": "tool_use", "id": "toolu_1", "name": "bash", "input": {}}}))
+            chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 1, "delta": {
+                "type": "input_json_delta", "partial_json": json.dumps({"command": "sleep 20; echo hi"})}}))
+            chunk(sse("content_block_stop", {"type": "content_block_stop", "index": 1}))
+            chunk(sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                                        "usage": {"output_tokens": 3}}))
+            chunk(sse("message_stop", {"type": "message_stop"}))
+            self.wfile.write(b"0\r\n\r\n")
+            return
         chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 0,
                                           "delta": {"type": "text_delta", "text": "pong"}}))
         end = time.monotonic() + STREAM
