@@ -15,9 +15,11 @@ impl SessionView {
     /// Takes what the view reports (`take_changes`, which also lets go of what the window no longer holds) and tells
     /// it whether the reader is browsing.
     pub(super) fn sync_history(&mut self) {
-        // Taking is what lets go of what the window no longer holds; the list reads the entries, not the changes.
-        let _ = self.agent.take_changes();
+        // Browsing first: taking is what lets go of what the window no longer holds, and how much it may hold
+        // follows the reader's place. A reader back at the end must release what browsing kept in this call, since
+        // nothing calls it again until the next event or page. The list reads the entries, not the changes.
         self.agent.set_browsing(!self.list.is_following_tail());
+        let _ = self.agent.take_changes();
     }
 
     /// How many units the viewport shows, as the last frame laid them out.

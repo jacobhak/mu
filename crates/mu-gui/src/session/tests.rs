@@ -712,6 +712,63 @@ fn a_streaming_reply_in_a_long_session_costs_a_few_units_a_frame(cx: &mut TestAp
     view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "waiting on the model: a clock, once a second"));
 }
 
+/// A reader who browsed back and returns to the end lets the window shrink at once: the turns browsing kept come
+/// off in the same sync, not at the next event or page that happens to come.
+#[gpui::test]
+fn the_window_lets_go_of_old_turns_as_soon_as_the_reader_is_back_at_the_end(cx: &mut TestAppContext) {
+    const CAP: usize = 16 * 1024;
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        let agent = AgentView::new(true, false).with_retention(mu_front::agent_view::Retention::Window { cap: CAP });
+        SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    });
+    let turn = |vcx: &mut VisualTestContext, i: usize| {
+        event(vcx, &view, AgentEvent::TurnMark { leaf: Some(format!("leaf{i}")) });
+        event(vcx, &view, AgentEvent::TurnStart);
+        let text = format!("q{i} {}", "p".repeat(512));
+        event(vcx, &view, AgentEvent::UserPrompt { text, images: Vec::new(), command: None });
+        event(vcx, &view, AgentEvent::Text("r".repeat(512)));
+        event(vcx, &view, AgentEvent::BlockEnd);
+        event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+    };
+    let draw = |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let scroll = |vcx: &mut VisualTestContext, dy: f32| {
+        let centre = vcx.update(|w, _| w.viewport_size()).center();
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+            ..Default::default()
+        });
+        draw(vcx);
+    };
+    for i in 0..3 {
+        turn(vcx, i);
+    }
+    draw(vcx);
+    // Reading back: the list leaves the end, and the window may grow past its size while the reader is there.
+    for _ in 0..5 {
+        scroll(vcx, 4000.);
+    }
+    assert!(!view.read_with(vcx, |v, _| v.list.is_following_tail()), "scrolled back");
+    for i in 3..40 {
+        turn(vcx, i);
+    }
+    draw(vcx);
+    let held = view.read_with(vcx, |v, _| v.agent.held_bytes());
+    assert!(held > CAP, "browsing holds more than the window's size: {held} of {CAP}");
+    // Back at the end: the one frame that sees it lets the extra turns go.
+    for _ in 0..200 {
+        if view.read_with(vcx, |v, _| v.list.is_following_tail()) {
+            break;
+        }
+        scroll(vcx, -4000.);
+    }
+    assert!(view.read_with(vcx, |v, _| v.list.is_following_tail()), "back at the end");
+    draw(vcx);
+    let (browsing, held) = view.read_with(vcx, |v, _| (v.agent.browsing(), v.agent.held_bytes()));
+    assert!(!browsing && held <= CAP, "back at the end the window holds {held} bytes of {CAP}");
+}
+
 /// The time of one window draw, in a release build, with a 400-turn (about 2,000-unit) transcript and a turn
 /// streaming into it. Streaming: a draw per `FRAME` while text is revealed, so the CPU share is `p95 × 30/s` and
 /// `p95 < 8 ms` keeps it under 30 %. Idle (a clock only, once a second): `p95 × 1/s` under 2 % needs `p95 < 20 ms`.
