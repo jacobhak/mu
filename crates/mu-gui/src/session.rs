@@ -1625,15 +1625,29 @@ impl SessionView {
     // ------------------------------------------------------------------ the frame
 
     pub fn title(&self) -> String {
+        self.named_title().unwrap_or_else(|| crate::watch::NEW_SESSION.into())
+    }
+
+    /// The session's title: the agent's, else its first prompt as a line; `None` while it has neither.
+    pub fn named_title(&self) -> Option<String> {
         if self.draft.is_some() {
-            return crate::watch::NEW_SESSION.into();
+            return None;
         }
         let prompt = self.agent.entries().iter().find_map(|e| match &e.block {
             Block::UserPrompt { text, .. } => Some(text.as_str()),
             _ => None,
         });
         crate::watch::session_title(self.agent.status.title.as_deref(), prompt.unwrap_or_default())
-            .unwrap_or_else(|| crate::watch::NEW_SESSION.into())
+    }
+
+    /// The tile is attached, has read what its agent had, and found no message in it: the agent waits for its first.
+    pub fn awaiting_first_message(&self) -> bool {
+        self.draft.is_none()
+            && self.session.is_some()
+            && !self.ended
+            && self.attaching_host().is_none()
+            && !self.agent.catching_up
+            && self.named_title().is_none()
     }
 
     fn key_mode(&self) -> &'static str {

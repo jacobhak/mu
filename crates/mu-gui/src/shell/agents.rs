@@ -150,13 +150,19 @@ impl Shell {
         let mut shown = HashMap::new();
         for (key, view) in &self.sessions {
             let s = view.read(cx);
+            let tile = watch::Shown {
+                running: s.running(),
+                waiting: s.needs_you(),
+                waiting_since: self.waiting.get(key).copied(),
+                cost: s.agent().status.cost,
+                title: s.named_title(),
+                fresh: s.awaiting_first_message(),
+            };
+            // A remote agent's tile has no agent id of its own: it is known by the row that opened it.
+            if let Some(row) = self.opened.get(key) {
+                shown.insert(row.clone(), tile.clone());
+            }
             if let Some(id) = s.agent_id() {
-                let tile = watch::Shown {
-                    running: s.running(),
-                    waiting: s.needs_you(),
-                    waiting_since: self.waiting.get(key).copied(),
-                    cost: s.agent().status.cost,
-                };
                 shown.insert(id.to_string(), tile);
             }
         }

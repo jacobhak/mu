@@ -353,12 +353,16 @@ fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
 }
 
 /// What a tile says of the agent it shows. It is fresher than an observer's facts, so it wins.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
     pub running: bool,
     pub waiting: bool,
     pub waiting_since: Option<Instant>,
     pub cost: f64,
+    /// The title the tile has for the session (its agent's, else its first prompt), when it has one.
+    pub title: Option<String>,
+    /// The tile has read an empty conversation: the agent has had no message.
+    pub fresh: bool,
 }
 
 /// The key a remote row is listed and acted on by: its host and its id.
@@ -386,17 +390,18 @@ pub fn rows(
 ) -> Vec<Row> {
     let files: HashMap<String, &SessionInfo> = roster.recent.iter().map(|s| (id_of(&s.path), s)).collect();
     let local = roster.local.iter().map(|a| {
-        let tile = shown.get(&a.id).copied();
+        let tile = shown.get(&a.id);
         let facts = facts(&a.id);
         let file = files.get(&a.id);
         let running = a.running || facts.running || tile.is_some_and(|t| t.running);
         let waiting = a.waiting || a.locked || facts.waiting_since.is_some() || tile.is_some_and(|t| t.waiting);
         let active = a.started.max(file.map_or(0, |s| unix(s.modified)));
         let title = a.title.as_deref().or(facts.title.as_deref()).or(file.and_then(|s| s.title.as_deref()));
-        let named = session_title(title, file.map_or("", |s| &s.first_prompt));
+        let named =
+            session_title(title, file.map_or("", |s| &s.first_prompt)).or_else(|| tile.and_then(|t| t.title.clone()));
         Row {
             key: a.id.clone(),
-            fresh: named.is_none(),
+            fresh: named.is_none() && !running && tile.is_none_or(|t| t.fresh),
             title: named.unwrap_or_else(|| NEW_SESSION.into()),
             host: "here".into(),
             attached: a.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
@@ -414,10 +419,13 @@ pub fn rows(
         let started = r.live.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
         let active = started.max(r.modified.map_or(0, unix));
         let cwd = r.live.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let named = session_title(r.title.as_deref(), "");
+        // A source says nothing of whether an untitled agent has had a message, so a row is "waiting for the first
+        // message" only when a tile of the app has read its conversation and found it empty.
+        let tile = shown.get(&row_key(r));
+        let named = session_title(r.title.as_deref(), "").or_else(|| tile.and_then(|t| t.title.clone()));
         Row {
             key: row_key(r),
-            fresh: named.is_none(),
+            fresh: named.is_none() && tile.is_some_and(|t| t.fresh),
             title: named.unwrap_or_else(|| NEW_SESSION.into()),
             attached: r.live.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
             ran: if active > 0 { age(now - active) } else { String::new() },
@@ -633,7 +641,15 @@ mod tests {
             _ => AgentStatus::default(),
         };
         let mut shown = HashMap::new();
-        shown.insert("b".to_string(), Shown { running: false, waiting: true, waiting_since: None, cost: 1.5 });
+        let tile = |title: Option<&str>, fresh| Shown {
+            running: false,
+            waiting: true,
+            waiting_since: None,
+            cost: 1.5,
+            title: title.map(String::from),
+            fresh,
+        };
+        shown.insert("b".to_string(), tile(None, true));
         let got = rows(&roster, observed, &shown, "/home/me", 1_240);
         let a = got.iter().find(|r| r.key == "a").unwrap();
         assert_eq!((a.state, a.cost.as_str(), a.ran.as_str()), (AgentState::Running, "$0.20", "4m"));
@@ -752,10 +768,26 @@ mod tests {
         assert_eq!((got[0].state, got[0].title.as_str()), (AgentState::NeedsYou, "Deploy"));
         assert!(!got[0].fresh, "a named agent is not waiting for a first message");
 
-        let mut fresh = roster.remote[0].clone();
-        fresh.title = None;
-        let roster = Roster { remote: vec![fresh], ..Roster::default() };
-        let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", 0);
-        assert!(got[0].fresh, "an agent with no title and no first prompt has had no message");
+        let mut untitled = roster.remote[0].clone();
+        untitled.title = None;
+        let roster = Roster { remote: vec![untitled], ..Roster::default() };
+        let tile = |title: Option<&str>, fresh| Shown {
+            running: false,
+            waiting: false,
+            waiting_since: None,
+            cost: 0.0,
+            title: title.map(String::from),
+            fresh,
+        };
+        let listed =
+            |shown: HashMap<String, Shown>| rows(&roster, |_| AgentStatus::default(), &shown, "/home/me", 0).remove(0);
+        let row = listed(HashMap::new());
+        assert!(!row.fresh, "a source's untitled row may have a conversation: it is not called fresh");
+        let row = listed(HashMap::from([("far/r1".to_string(), tile(None, true))]));
+        assert!(row.fresh, "a tile that read an empty conversation says the agent waits for its first message");
+        let row = listed(HashMap::from([("far/r1".to_string(), tile(None, false))]));
+        assert!(!row.fresh, "a tile still reading is no evidence");
+        let row = listed(HashMap::from([("far/r1".to_string(), tile(Some("hello there"), false))]));
+        assert_eq!((row.fresh, row.title.as_str()), (false, "hello there"), "the tile's title names the row");
     }
 }
