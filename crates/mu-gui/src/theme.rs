@@ -41,10 +41,8 @@ fn choose(families: &'static [&'static str], installed: &[String]) -> &'static s
 
 /// Chooses the sans and monospace families from the fonts installed, once, before any text is laid out.
 pub fn resolve_fonts(installed: &[String]) {
-    // gate: allow(swallowed-error) set once: a second call finds the family already chosen
-    let _ = SANS_FAMILY.set(choose(SANS_FAMILIES, installed));
-    // gate: allow(swallowed-error) set once: a second call finds the family already chosen
-    let _ = MONO_FAMILY.set(choose(MONO_FAMILIES, installed));
+    SANS_FAMILY.get_or_init(|| choose(SANS_FAMILIES, installed));
+    MONO_FAMILY.get_or_init(|| choose(MONO_FAMILIES, installed));
 }
 
 /// A text style: size and line height in points, and its weight.

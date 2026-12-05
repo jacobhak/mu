@@ -959,6 +959,8 @@ struct Term {
     child: Child,
     writer: std::fs::File,
     out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Set when the reader thread has met the end of the pty: everything the program drew is in `out`.
+    drained: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Term {
@@ -997,14 +999,17 @@ impl Term {
         let mut reader = std::fs::File::from(master);
         let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = out.clone();
+        let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = drained.clone();
         std::thread::spawn(move || {
             use std::io::Read;
             let mut buf = [0u8; 4096];
             while let Ok(n @ 1..) = reader.read(&mut buf) {
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        Term { child, writer, out }
+        Term { child, writer, out, drained }
     }
 
     fn text(&self) -> String {
@@ -1039,9 +1044,18 @@ impl Term {
         self.writer.write_all(bytes.as_bytes()).unwrap();
     }
 
+    /// Waits for the client to end and for what it drew to be read: the reader thread lags the exit, and a test
+    /// that reads `text` straight after saw nothing on a loaded machine. A program that left a process holding
+    /// the pty keeps the reader waiting, so that wait is bounded.
     fn wait_exit(&mut self) -> std::process::ExitStatus {
         for _ in 0..200 {
             if let Some(s) = self.child.try_wait().unwrap() {
+                for _ in 0..100 {
+                    if self.drained.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 return s;
             }
             std::thread::sleep(Duration::from_millis(50));

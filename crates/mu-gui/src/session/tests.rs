@@ -821,6 +821,79 @@ fn text_being_revealed_runs_the_frame_loop_at_the_frame_rate(cx: &mut TestAppCon
     view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Reveal));
 }
 
+/// What a model's message that thinks, says something and then calls a tool streams as, with the reply revealed a
+/// few characters at a time: all of it is in the transcript, text before the call.
+#[gpui::test]
+fn text_a_reply_says_before_its_tool_call_stays_when_the_call_starts(cx: &mut TestAppContext) {
+    a_reply_that_thinks_says_something_and_calls_a_tool(cx, true);
+}
+
+/// The same with thinking folded away, as the app shows it by default ("Thought for 0s"), and with the prompt
+/// that was sent while a tool ran taken in between the tool's result and the reply.
+#[gpui::test]
+fn text_before_a_tool_call_stays_when_thinking_is_hidden(cx: &mut TestAppContext) {
+    a_reply_that_thinks_says_something_and_calls_a_tool(cx, false);
+}
+
+fn a_reply_that_thinks_says_something_and_calls_a_tool(cx: &mut TestAppContext, show_thinking: bool) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        SessionView::new(AgentView::new(show_thinking, true), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    });
+    let said = "One job, bg_372: a loop that runs the failing test twelve times.";
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolStart {
+            id: "b".into(),
+            name: "bash".into(),
+            args: json!({"command": "sleep 60", "async": true}),
+            builtin: true,
+        },
+    );
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolEnd {
+            id: "b".into(),
+            name: "bash".into(),
+            output: mu_base::tool::ToolOutput::ok("started job"),
+        },
+    );
+    event(
+        vcx,
+        &view,
+        AgentEvent::UserPrompt { text: "what are you running now?".into(), images: vec![], command: None },
+    );
+    event(vcx, &view, AgentEvent::Thinking("answer what is running".into()));
+    event(vcx, &view, AgentEvent::Thought { secs: 0 });
+    event(vcx, &view, AgentEvent::Text(said.into()));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    event(vcx, &view, AgentEvent::ToolCallStart { id: "w".into(), name: "wait".into(), builtin: true });
+    event(vcx, &view, AgentEvent::ToolCallDelta { id: "w".into(), json: "{\"ids\":[\"bg_372\"]}".into() });
+    event(vcx, &view, AgentEvent::BlockEnd);
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolStart { id: "w".into(), name: "wait".into(), args: json!({"ids": ["bg_372"]}), builtin: true },
+    );
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(vcx, |v, _| {
+        let prose: Vec<&str> = v
+            .agent
+            .entries()
+            .iter()
+            .filter_map(|e| match &e.block {
+                Block::Prose { md, .. } => Some(md.src.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prose, [said], "the reply's text is in the transcript: {:?}", v.agent.entries().len());
+        assert!(v.unit_keys.len() >= 3, "the list has the thought, the text and the call: {:?}", v.unit_keys);
+    });
+}
+
 /// A transcript of thousands of units builds only those in view, however long it is, and a frame builds the same
 /// few again and again (the list keeps the rest as heights).
 #[gpui::test]
