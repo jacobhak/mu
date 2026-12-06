@@ -1,0 +1,9 @@
+# Replaces the workspace clippy.toml for this crate, so its settings are repeated here.
+allow-unwrap-in-tests = true
+
+# The app switches profile at runtime, which no child sees through the environment: children start through
+# `mu_common::paths::command` / `tokio_command`, which pass the override on.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use mu_common::paths::command, which passes the app's profile to the child" },
+    { path = "tokio::process::Command::new", reason = "use mu_common::paths::tokio_command, which passes the app's profile to the child" },
+]

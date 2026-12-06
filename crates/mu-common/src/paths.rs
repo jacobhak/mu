@@ -135,11 +135,19 @@ pub fn profile_override() -> Option<Option<String>> {
     PROFILE_OVERRIDE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Makes the child of `command` see this process's runtime profile override. It is not an environment variable,
-/// so a child that reads its profile from the environment (`mu`, `mu-remote`) would not have it. Without an
-/// override the child inherits the environment as it is.
-pub fn apply_profile_env(command: &mut std::process::Command) {
-    apply_override(command, profile_override());
+/// A command whose child sees this process's runtime profile override. The override is not an environment variable,
+/// so a child that reads its profile from the environment (`mu`, `mu-remote`) would have none; without an override
+/// the child inherits the environment as it is. The apps that switch profile at runtime (`mu-gui`, and `mu-front`
+/// for it) start every child through this or `tokio_command`: their clippy.toml bans `Command::new`.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    apply_override(&mut command, profile_override());
+    command
+}
+
+/// `command` for tokio.
+pub fn tokio_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    tokio::process::Command::from(command(program))
 }
 
 fn apply_override(command: &mut std::process::Command, overridden: Option<Option<String>>) {
@@ -391,6 +399,12 @@ mod tests {
         set_profile(Some("work".into()));
         assert_eq!(profile().as_deref(), Some("work"));
         assert_eq!(profile_override(), Some(Some("work".into())));
+        let said = command("sh").args(["-c", "printf %s \"$MU_PROFILE\""]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&said.stdout), "work", "a child of `command` sees the override");
+        let has = |c: &tokio::process::Command| {
+            c.as_std().get_envs().any(|(k, v)| k == "MU_PROFILE" && v.is_some_and(|v| v == "work"))
+        };
+        assert!(has(&tokio_command("sh")), "a child of `tokio_command` sees it too");
         set_profile(None);
         assert_eq!(profile(), None);
         assert_eq!(profile_override(), Some(None));

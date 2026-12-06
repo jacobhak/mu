@@ -367,9 +367,8 @@ pub async fn remote_rows(sources: &[Vec<String>]) -> Remote {
     let mut runs = tokio::task::JoinSet::new();
     for argv in sources.iter().filter(|s| !s.is_empty()).cloned() {
         runs.spawn(async move {
-            let mut cmd = tokio::process::Command::new(&argv[0]);
+            let mut cmd = mu_common::paths::tokio_command(&argv[0]);
             cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
-            mu_common::paths::apply_profile_env(cmd.as_std_mut());
             let out = mu_base::process::run_capture(cmd, SOURCE_WAIT).await.unwrap_or_default();
             (source_rows(&argv[0], &out), source_targets(&out))
         });
@@ -399,13 +398,13 @@ pub async fn run_action(
 ) -> Result<String, String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
-    let mut cmd = tokio::process::Command::new(&argv[0]);
+    let mut cmd = mu_common::paths::tokio_command(&argv[0]);
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
-    cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
-    mu_common::paths::apply_profile_env(cmd.as_std_mut());
-    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+    cmd.args(&argv[1..])
+        .env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string())
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)

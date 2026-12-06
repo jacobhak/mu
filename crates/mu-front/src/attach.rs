@@ -103,7 +103,7 @@ impl Link {
     }
 
     fn process(&self) -> Process {
-        let mut p = Process::new("/bin/sh");
+        let mut p = mu_common::paths::tokio_command("/bin/sh");
         p.arg("-c")
             .arg(&self.command)
             .stdin(std::process::Stdio::piped())

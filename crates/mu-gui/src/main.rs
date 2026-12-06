@@ -1,6 +1,9 @@
 //! mu's desktop app: one window, and the tiles in it (DESIGN.md, Desktop app). The views draw mu-front's state; the
 //! session tile (`session.rs`) is the one the first window opens, attached to an agent the app starts.
 
+// The tests start `mu` and helpers with an environment of their own, not the app's profile.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod app;
 mod assets;
 mod bridge;
