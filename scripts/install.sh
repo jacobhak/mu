@@ -26,12 +26,14 @@ done
 link=1
 [ -n "${MU_HOME:-}" ] && link=0
 home="${MU_HOME:-$HOME/.mu}"
+# Where macOS keeps the desktop app; scripts/install.test.sh points it at a temp dir.
+apps="${MU_APPLICATIONS_DIR:-/Applications}"
 
 # The desktop app: asked for, or kept current once present.
 want_gui=$gui
 if [ "$want_gui" = 0 ]; then
   if [ "$(uname -s)" = Darwin ]; then
-    [ ! -d /Applications/mu.app ] || want_gui=1
+    [ ! -d "$apps/mu.app" ] || want_gui=1
   else
     [ ! -e "$home/bin/mu-gui" ] || want_gui=1
   fi
@@ -266,11 +268,11 @@ if [ "$want_gui" = 1 ] && { [ -n "$src" ] || [ "$gui_asset" = 1 ]; }; then
   tar -C "$tmp/gui" -xzf "$guitar"
   case "$(uname -s)" in
     Darwin)
-      rm -rf /Applications/mu.app.new
-      cp -R "$tmp/gui/mu.app" /Applications/mu.app.new
-      rm -rf /Applications/mu.app
-      mv /Applications/mu.app.new /Applications/mu.app
-      echo "installed /Applications/mu.app" ;;
+      rm -rf "$apps/mu.app.new"
+      cp -R "$tmp/gui/mu.app" "$apps/mu.app.new"
+      rm -rf "$apps/mu.app"
+      mv "$apps/mu.app.new" "$apps/mu.app"
+      echo "installed $apps/mu.app" ;;
     *)
       cp "$tmp/gui/mu-gui/mu-gui" "$home/bin/.mu-gui.new"
       mv -f "$home/bin/.mu-gui.new" "$home/bin/mu-gui"
