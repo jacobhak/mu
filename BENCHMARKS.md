@@ -165,6 +165,17 @@ CPU of the real `mu-gui` window, as a percentage of one core, from `scripts/meas
 - **Streaming** spreads from 26 % to 31 % between runs of the same build. It is dominated by laying out the growing paragraph on each reveal frame (about 60 % of the main thread in `Window::draw`); the paragraph here is one 8,000-word block, which is harsher than a real reply.
 - Reproduce: `rsync -a scripts/ mac-gui:gui-drive/scripts/`, then `ssh mac-gui 'cd ~/gui-drive && bash scripts/measure-gui.sh mu.app'` when the Mac's load is under 4 (`.agents/skills/gui-drive/SKILL.md`).
 
+### TUI against main (`mu-bench check`)
+
+The `mu` of this branch (head `d2505ad1`, which includes the desktop app and the merge of `origin/main` `ea76c348`) against the `mu` built from `origin/main`, on dev-vm (2 CPUs, 3.4 GB, quiet: load 1.5), 2026-12-06. Both are release builds made on the same offload node type with `CARGO_BUILD_JOBS=1` (binaries 108.9 MB against 106.6 MB). `mu-bench check --runs 7`, baseline written from main and the branch checked against it; the limit is +20 % and 1 MB of slack. Incidental private kB per row, main → branch:
+
+| scenario | start | turn 1 | turn 2 | turn 3 | turn 4 | verdict |
+|---|---|---|---|---|---|---|
+| `read-heavy` | 3,540 → 3,644 | 4,408 → 4,588 | 4,458 → 4,606 | 5,294 → 5,758 | 5,644 → 5,884 | ok |
+| `streaming` | 3,380 → 3,504 | 3,456 → 3,576 | 3,559 → 3,715 | 3,906 → 4,102 | | ok |
+
+Every row is 2 to 9 % over main and well inside its limit. The desktop app's real-window CPU numbers are in the section above.
+
 ## History
 
 This file previously held an informal comparison from 2026-10-25 (one real-model task, 1 to 5 runs per tool, reasoning effort not pinned, an idle-memory table). It is replaced because its method was not repeatable, and its idle figure for mu (7 MB) did not reproduce: on this machine mu's idle terminal UI measures about 17 MB total. The old text is in the git history.
