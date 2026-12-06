@@ -12,6 +12,7 @@ mod agent;
 mod chatgpt;
 mod child;
 mod commands;
+mod context_trust;
 mod custom_providers;
 #[cfg(test)]
 mod flow_pins;
@@ -374,6 +375,13 @@ pub async fn run(init: AppInit) -> i32 {
             app.open_mcp_trust(startup.untrusted_mcp);
         } else {
             app.notice("this project's MCP servers are off until you trust them: /mcp trust");
+        }
+    }
+    if !startup.refused_imports.is_empty() {
+        if app.dialogs.shown.is_none() && !pick_session {
+            app.open_context_trust(&startup.refused_imports);
+        } else {
+            app.notice("an @-import of a context file was refused: /context trust allows its directory");
         }
     }
     if pick_session {

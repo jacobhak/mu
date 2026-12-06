@@ -103,6 +103,7 @@ pub fn scenes() -> Vec<Scene> {
         }),
         s("setup: import offer", false, |t, _, _| panel(t, offers_import())),
         s("setup: trust offer", false, |t, _, _| panel(t, offers_trust())),
+        s("setup: import trust offer", false, |t, _, _| panel(t, offers_context_trust())),
     ]
 }
 
@@ -480,6 +481,20 @@ fn offers_import() -> Panel {
             row("Import from omp", "copy it into models.toml", false),
             row("Import from pi", "copy what is listed above", false),
             row("Not now", "ask again next start; /modelset import copies it later", false),
+        ],
+        Some("devbox".into()),
+    )
+}
+
+fn offers_context_trust() -> Panel {
+    offers::context_trust(
+        vec![
+            vec!["~/.omp/profiles/private/agent/AGENTS.md".into(), "  @~/code/private/bstack/principles.md".into()],
+            vec!["~/code/private/mu/AGENTS.md".into(), "  @~/notes/style.md".into()],
+        ],
+        vec![
+            row("Trust", "~/code/private/bstack, ~/notes", false),
+            row("Not now", "the imports stay skipped; /context trust allows them later", false),
         ],
         Some("devbox".into()),
     )

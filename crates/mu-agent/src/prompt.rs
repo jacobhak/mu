@@ -639,6 +639,7 @@ mod tests {
     fn system_prompt_includes_agent_block() {
         let ctx = Context {
             warnings: vec![],
+            refused_imports: vec![],
             nested: vec![],
             files: vec![],
             rules: vec![],

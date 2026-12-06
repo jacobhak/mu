@@ -14,6 +14,7 @@
 pub mod chatgpt;
 pub mod complete;
 pub mod completion;
+pub mod context;
 pub mod credential;
 pub mod custom;
 pub mod cwd;

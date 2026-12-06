@@ -1,6 +1,8 @@
 mod at_imports;
 pub mod modes;
+pub mod trust;
 
+pub use at_imports::RefusedImport;
 pub use modes::*;
 
 use std::path::{Path, PathBuf};
@@ -28,6 +30,11 @@ fn dir_instructions(dir: &Path) -> Option<ContextFile> {
 
 /// Project files farthest-first (cwd last), then the user file.
 pub fn load(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<ContextFile> {
+    load_refusing(cwd, home, agent_dir, &mut Vec::new())
+}
+
+/// `load`, also listing the imports refused for lying outside the allowed directories (`trust`).
+pub fn load_refusing(cwd: &Path, home: &Path, agent_dir: &Path, refused: &mut Vec<RefusedImport>) -> Vec<ContextFile> {
     let mut near_first = Vec::new();
     let mut took_omp = false;
     for dir in cwd.ancestors() {
@@ -53,9 +60,11 @@ pub fn load(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<ContextFile> {
     near_first.extend(pi.as_deref().and_then(dir_instructions));
     let mut roots = vec![cwd.to_path_buf(), agent_dir.to_path_buf(), home.join(".omp"), mu_common::paths::mu_home()];
     roots.extend(pi);
+    roots.extend(trust::roots(home));
     for f in &mut near_first {
-        f.content =
-            at_imports::expand(&f.content, &f.path, home, &roots, &mut |w| WARNINGS.with(|x| x.borrow_mut().push(w)));
+        f.content = at_imports::expand(&f.content, &f.path, home, &roots, refused, &mut |w| {
+            WARNINGS.with(|x| x.borrow_mut().push(w))
+        });
     }
     near_first
 }
@@ -545,6 +554,8 @@ impl SlashCommand {
 pub struct Context {
     /// Problems found while loading (bad front matter); shown as notices at startup.
     pub warnings: Vec<String>,
+    /// `@`-imports refused for lying outside the allowed directories; a front end offers to trust their directories.
+    pub refused_imports: Vec<RefusedImport>,
     pub files: Vec<ContextFile>,
     /// cwd-relative paths of AGENTS.md files 1–4 directories below cwd, listed in `<dir-context>`.
     pub nested: Vec<String>,
@@ -570,7 +581,8 @@ impl Context {
             }
         }
         WARNINGS.with(|w| w.borrow_mut().clear());
-        let files = load(cwd, home, agent_dir);
+        let mut refused_imports = Vec::new();
+        let files = load_refusing(cwd, home, agent_dir, &mut refused_imports);
         let nested = nested_agents_md(cwd);
         let skills = discover_skills(cwd, home, agent_dir, claude_user);
         let commands = discover_commands(cwd, home, agent_dir);
@@ -583,7 +595,7 @@ impl Context {
             }
         }
         let warnings = WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()));
-        Self { warnings, files, nested, rules, skills, commands, agents, modes }
+        Self { warnings, refused_imports, files, nested, rules, skills, commands, agents, modes }
     }
 
     /// What a session working in `cwd` loads: at startup and again when it switches directory.
@@ -753,6 +765,50 @@ mod tests {
         let ctx = Context::load_all(&proj, &home, &root.join("agent"), false, &root.join("modes"));
         assert_eq!(ctx.warnings.len(), 1, "{:?}", ctx.warnings);
         assert!(ctx.warnings[0].contains("cannot read @-import"));
+    }
+
+    #[test]
+    fn trusting_the_directory_lets_the_next_load_import_it() {
+        mu_testutil::home();
+        let root = std::env::temp_dir().join(format!("mu-ctx-{}", uuid::Uuid::new_v4()));
+        let (home, proj, shared) = (root.join("home"), root.join("home/p"), root.join("shared"));
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("rules.md"), "SHARED-RULE").unwrap();
+        fs::write(proj.join("AGENTS.md"), format!("@{}\n", shared.join("rules.md").display())).unwrap();
+        let agent = root.join("agent");
+        let mut refused = Vec::new();
+        let files = load_refusing(&proj, &home, &agent, &mut refused);
+        assert!(!files[0].content.contains("SHARED-RULE") && files[0].content.contains("skipped"));
+        let canon = fs::canonicalize(&shared).unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(
+            (refused[0].dir.as_path(), refused[0].importer.as_path()),
+            (canon.as_path(), proj.join("AGENTS.md").as_path())
+        );
+
+        trust::trust(&refused[0].dir, &home).unwrap();
+        let mut refused = Vec::new();
+        let files = load_refusing(&proj, &home, &agent, &mut refused);
+        assert!(files[0].content.contains("SHARED-RULE"), "{}", files[0].content);
+        assert!(refused.is_empty());
+
+        // The grant is the directory's: another project importing from it is served too.
+        let other = home.join("q");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("CLAUDE.md"), format!("@{}\n", shared.join("rules.md").display())).unwrap();
+        assert!(load(&other, &home, &agent)[0].content.contains("SHARED-RULE"));
+
+        assert_eq!(trust::untrust(&shared), Ok(true));
+        assert!(!load(&proj, &home, &agent)[0].content.contains("SHARED-RULE"));
+        // A stored directory that contains home (a hand-edited store) is not honoured.
+        trust::trust(&shared, &home).unwrap();
+        let inner_home = shared.join("home");
+        fs::create_dir_all(&inner_home).unwrap();
+        assert!(trust::roots(&home).contains(&canon));
+        assert!(!trust::roots(&inner_home).contains(&canon));
+        trust::untrust(&shared).unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

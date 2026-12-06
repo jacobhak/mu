@@ -13,6 +13,7 @@ use mu_front::flow::custom::panel::{Answer as CustomAnswer, Want};
 use mu_front::flow::key::{KeyOption, Offer as KeyOfferStep};
 use mu_front::flow::{Effect, FlowSlot, Screen, Tag, key};
 use mu_front::host::chatgpt as chatgpt_host;
+use mu_front::host::context::{CONTEXT_TRUST, RefusedImport, Trusted, dirs_of};
 use mu_front::host::gateway_login::{GATEWAY_LOGINS, GATEWAY_STEP, GatewayStep, LoginRow};
 use mu_front::host::keys::{KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo, LoginTarget};
 use mu_front::host::mcp::MCP_TRUST;
@@ -74,6 +75,8 @@ pub enum Start {
 pub enum Offer {
     Import(Vec<ImportOffer>),
     Trust(Vec<UntrustedFile>),
+    /// Context-file `@`-imports refused until their directory is trusted.
+    ContextTrust(Vec<RefusedImport>),
 }
 
 /// What the shell carries out for the driver.
@@ -92,6 +95,8 @@ pub enum Act {
     RefreshModel,
     /// The agent's tools are listed again.
     RefreshTools,
+    /// The agent reads its context files again.
+    ReloadContext,
     /// The `/` menu's entries are read again.
     RefreshCommands,
     /// The platform's alert asks `title`; the answer comes back through `Setup::confirmed`.
@@ -130,6 +135,7 @@ impl std::fmt::Debug for Act {
             Act::RefreshModel => f.write_str("RefreshModel"),
             Act::RefreshTools => f.write_str("RefreshTools"),
             Act::RefreshCommands => f.write_str("RefreshCommands"),
+            Act::ReloadContext => f.write_str("ReloadContext"),
             Act::Confirm { title, .. } => write!(f, "Confirm({title:?})"),
             Act::OpenMemory(p) => write!(f, "OpenMemory({})", p.display()),
             Act::SetModel(m) => write!(f, "SetModel({m})"),
@@ -175,6 +181,8 @@ enum Pick {
     Import(Vec<String>),
     /// The files a trust offer lists, with their digests, then Not now.
     Trust(Vec<(PathBuf, String)>),
+    /// The directories a context-import offer lists, then Not now.
+    ContextTrust(Vec<PathBuf>),
     /// A custom endpoint's list; Esc is `Back` when the screen has one.
     Custom {
         back: bool,
@@ -234,6 +242,8 @@ enum Pending {
     Import(String),
     /// Trusting the offered project files.
     Trust,
+    /// Trusting the offered import directories.
+    ContextTrust,
     /// A key's target, for the picker's row, a menu's choice or the `/web` setup.
     Target(Then),
     /// The `/web` setup's state.
@@ -563,6 +573,15 @@ impl Setup {
                 }
                 _ => Vec::new(),
             },
+            Pick::ContextTrust(dirs) => match i {
+                0 => {
+                    let seq = self.next();
+                    self.pending = Some((seq, Pending::ContextTrust));
+                    let args = serde_json::to_value(Some(dirs)).unwrap_or(Value::Null);
+                    vec![self.call(Tag::unowned(OWN).noted(&seq.to_string()), CONTEXT_TRUST, args)]
+                }
+                _ => Vec::new(),
+            },
             Pick::Mcp => {
                 let fx = self.slot.mcp_pick(Some(i));
                 self.apply(fx)
@@ -675,7 +694,14 @@ impl Setup {
                 self.screen = None;
                 self.login_list()
             }
-            Some(Pick::Login(_) | Pick::Logout(_) | Pick::McpServers(_) | Pick::Import(_) | Pick::Trust(_)) => {
+            Some(
+                Pick::Login(_)
+                | Pick::Logout(_)
+                | Pick::McpServers(_)
+                | Pick::Import(_)
+                | Pick::Trust(_)
+                | Pick::ContextTrust(_),
+            ) => {
                 self.screen = None;
                 self.pending = None;
                 Vec::new()
@@ -1055,6 +1081,17 @@ impl Setup {
                 }
                 Err(e) => self.fail(e),
             },
+            Pending::ContextTrust => match decode::<Trusted>(r) {
+                Ok(t) => {
+                    let dirs: Vec<String> = t.dirs.iter().map(|d| d.display().to_string()).collect();
+                    vec![
+                        Act::Say(format!("context files may @-import from {}", dirs.join(", "))),
+                        Act::ReloadContext,
+                        Act::RefreshCommands,
+                    ]
+                }
+                Err(e) => self.fail(e),
+            },
             Pending::Trust => match decode::<usize>(r) {
                 Ok(0) => vec![Act::Say("no project MCP servers are waiting for trust".into())],
                 Ok(_) => vec![Act::Say("trusted the project's MCP servers".into()), Act::RefreshTools],
@@ -1136,6 +1173,20 @@ impl Setup {
                 let sources = list.iter().map(|o| o.source.clone()).collect();
                 let panel = offers::import(blocks, rows, self.host.clone());
                 self.show(panel, Pick::Import(sources));
+            }
+            Offer::ContextTrust(refused) => {
+                let blocks = refused
+                    .iter()
+                    .map(|r| vec![r.importer.display().to_string(), format!("  @{}", r.path.display())])
+                    .collect();
+                let dirs = dirs_of(&refused);
+                let shown: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+                let rows = vec![
+                    login::row("Trust", &shown.join(", "), false),
+                    login::row("Not now", "the imports stay skipped; /context trust allows them later", false),
+                ];
+                let panel = offers::context_trust(blocks, rows, self.host.clone());
+                self.show(panel, Pick::ContextTrust(dirs));
             }
             Offer::Trust(files) => {
                 let blocks = files
@@ -1426,6 +1477,8 @@ pub fn open_link(url: &OpenUrl, cx: &mut gpui::App) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_context_trust;
 #[cfg(test)]
 mod tests_mcp;
 #[cfg(test)]

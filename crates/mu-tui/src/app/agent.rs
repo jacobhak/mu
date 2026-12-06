@@ -239,6 +239,9 @@ impl App {
                 if s.untrusted_mcp > 0 && !quiet {
                     app.notice("this directory's MCP servers are off until you trust them: /mcp trust");
                 }
+                if !s.refused_imports.is_empty() && !quiet {
+                    app.notice_refused_imports(&s.refused_imports);
+                }
             }
             Err(e) if !quiet => app.error(&format!("cannot reload the context for the new directory: {e}")),
             Err(_) => {}

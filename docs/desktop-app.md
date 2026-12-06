@@ -131,7 +131,9 @@ These run in a panel over the session and use the same host calls as the termina
 - Removing a stored key, signing out of ChatGPT, removing an MCP server, deleting a role and reverting memory each ask with a native alert first; so do cancelling a job (`k`, `X` for all) and applying its result (`a`) in the jobs view.
 - `/theme`: picks a palette, previewing as the highlight moves; Enter keeps it and writes `[theme] source`.
 
-Not available in the app: subcommands typed after these (`/mcp enable NAME`, `/theme NAME`, `/logout PROVIDER`, `/model @role`), and `/switch`.
+When a context file's `@`-import was refused for lying outside the allowed directories, the app offers at start, once per host and after the other startup offers, **Allow imports from outside the project?** It lists each file and the import refused; **Trust** trusts every directory listed (one button for all of them) and has the agent read its context files again, **Not now** leaves the imports skipped until the next start. Trusting, listing and removing directories at other times is `/context` in the terminal UI (see [usage](usage.md#trusted-import-directories)); the app has no `/context` and no list of trusted directories yet.
+
+Not available in the app: `/context`, subcommands typed after these (`/mcp enable NAME`, `/theme NAME`, `/logout PROVIDER`, `/model @role`), and `/switch`.
 
 ## Settings window
 

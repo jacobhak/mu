@@ -54,6 +54,14 @@ fn dir_candidates(partial: &str, cwd: &Path, home: &Path) -> Vec<String> {
     names.into_iter().map(|n| format!("{head}{n}/")).collect()
 }
 
+/// The context for `cwd`, loaded as the agent loads it.
+pub(super) fn load_context(cwd: &Path, skills_user: bool) -> Context {
+    // `Configs` is not `Sync`; the loader reads only this flag from it.
+    let mut cfg = mu_base::config::Configs::default();
+    cfg.omp.skills.enable_claude_user = skills_user;
+    Context::load_for(cwd, &cfg)
+}
+
 fn set_cwd(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |cwd: PathBuf| {
         let seq = l.set_cwd(cwd.clone());
@@ -61,15 +69,13 @@ fn set_cwd(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let skills_user = l.providers.cfg.omp.skills.enable_claude_user;
         async move {
             let loaded = tokio::task::spawn_blocking(move || {
-                // `Configs` is not `Sync`; the loader reads only this flag from it.
-                let mut cfg = mu_base::config::Configs::default();
-                cfg.omp.skills.enable_claude_user = skills_user;
                 let untrusted = config::untrusted_files(&cwd, &paths::omp_agent_dir()).len();
-                (Context::load_for(&cwd, &cfg), untrusted)
+                (load_context(&cwd, skills_user), untrusted)
             })
             .await
             .map_err(|e| format!("cannot reload the context: {e}"))?;
-            Ok(Switched { applied: l.set_ctx(seq, loaded.0), untrusted_mcp: loaded.1 })
+            let refused_imports = super::context::refused_of(&loaded.0);
+            Ok(Switched { applied: l.set_ctx(seq, loaded.0), untrusted_mcp: loaded.1, refused_imports })
         }
     })
 }
