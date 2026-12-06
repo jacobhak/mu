@@ -79,8 +79,9 @@ jobs:
       - run: scripts/ci-checks.sh
   gui-linux:
     # The desktop app (crates/mu-gui) on Linux. scripts/ci-checks.sh leaves it out: GPUI needs system libraries
-    # (in the runner image) and takes minutes to build. The feat/gui ruleset requires it, and gui-macos, for a merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # (in the runner image) and takes minutes to build. Runs on same-repo PRs only (already gates merges; pushes
+    # to main only need check/check-arm64 to publish offload-base).
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: arc-mu
     timeout-minutes: 60
     env:
@@ -114,8 +115,9 @@ jobs:
           path: target/shots
           if-no-files-found: ignore
   gui-macos:
-    # The desktop app on the self-hosted Mac. Same-repo only, as in `macos`.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # The desktop app on the self-hosted Mac. Same-repo PRs only (avoids re-running on main right after merge;
+    # release.yml still builds and checks macOS before shipping).
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: mu-ci
     timeout-minutes: 60
     steps:
@@ -145,8 +147,8 @@ jobs:
     # enabled, so nothing here gates a merge.
     # A JIT-provisioned runner carries only the labels it was created with, so
     # there is no implicit self-hosted or macOS label to match on.
-    # Same-repo only, as in `check`: a fork PR must not run on the Mac.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Same-repo PRs only: avoids re-running on main right after merge (release.yml checks macOS before shipping).
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: mu-ci
     timeout-minutes: 60
     steps:
