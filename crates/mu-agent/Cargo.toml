@@ -28,6 +28,7 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 mu-testutil.workspace = true
 mu-provider = { workspace = true, features = ["test-support"] }
 mu-tools = { workspace = true, features = ["test-support"] }
