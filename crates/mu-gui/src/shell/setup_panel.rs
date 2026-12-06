@@ -36,6 +36,32 @@ impl Shell {
         self.run_setup(acts, window, cx);
     }
 
+    pub(super) fn start_setup_command(
+        &mut self,
+        key: SessionKey,
+        name: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((host, cwd, mode)) = self.sessions.get(&key).map(|v| {
+            let v = v.read(cx);
+            (v.host_name().to_string(), v.cwd().to_path_buf(), v.agent().status.mode.clone())
+        }) else {
+            self.note = Some("the session this was asked in is closed, so nothing was started".into());
+            cx.notify();
+            return;
+        };
+        if host == mu_common::host::name() {
+            self.local_host(window, cx);
+        }
+        self.setup_key = Some(key);
+        self.setup.theme_is(self.theme.name);
+        self.setup.mode_is(mode);
+        let acts = self.setup.start_command(name, arg, Some(host), &cwd);
+        self.run_setup(acts, window, cx);
+    }
+
     /// Settings wrote the config: the window takes its theme and its keys now, as `/theme` does, not at the next start.
     pub fn apply_config(&mut self, cfg: &Configs, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_theme(cfg.gui_theme_source(), window, cx);

@@ -180,6 +180,13 @@ impl Shell {
         }
     }
 
+    /// A click on row `index` of the open palette: selects and runs it.
+    pub(super) fn palette_pick(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(outcome) = self.palette.as_mut().and_then(|p| p.model.pick(index)) {
+            self.run_outcome(outcome, window, cx);
+        }
+    }
+
     /// What choosing a palette row asks: the palette closes, then the shell carries it out.
     fn run_outcome(&mut self, outcome: Outcome, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.palette.as_ref().and_then(|p| p.target);

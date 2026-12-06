@@ -9,7 +9,11 @@ use crate::palette::{Item, Kind, Mode, Palette, Row, Tag};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::press;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Entity, Hsla, Stateful, div, px};
+use gpui::{AnyElement, App, Div, Entity, Hsla, Stateful, Window, div, px};
+use std::rc::Rc;
+
+/// What a click on a palette row calls with the row's index in `Palette::rows()`.
+pub type Pick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 use metrics::PALETTE_W;
 
@@ -23,11 +27,12 @@ pub fn placeholder(p: &Palette) -> String {
 }
 
 /// The palette as its mode draws it; `line` is the live query field (a scene draws the query as text).
-pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>) -> AnyElement {
+pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>, on_pick: Option<&Pick>) -> AnyElement {
     let t = c.t;
     match p.mode {
         Mode::Agent => {
-            let rows = p.rows().iter().enumerate().map(|(i, r)| agent_row(t, p, r, i, i == p.selected)).collect();
+            let rows =
+                p.rows().iter().enumerate().map(|(i, r)| agent_row(t, p, r, i, i == p.selected, on_pick)).collect();
             shell(t)
                 .child(query_row(t, &p.query, "Find agent…", line))
                 .child(separator(t))
@@ -44,7 +49,7 @@ pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>) -> AnyElement
                 if i == p.selected {
                     at = Some(rows.len());
                 }
-                rows.push(full_row(t, p, r, i, i == p.selected));
+                rows.push(full_row(t, p, r, i, i == p.selected, on_pick));
             }
             shell(t)
                 .child(query_row(t, &p.query, "", line))
@@ -54,7 +59,7 @@ pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>) -> AnyElement
                 .child(footer(t))
                 .into_any_element()
         }
-        Mode::Narrow(kind) => narrowed(t, p, kind, line),
+        Mode::Narrow(kind) => narrowed(t, p, kind, line, on_pick),
     }
 }
 
@@ -74,12 +79,12 @@ pub struct PickerRow {
 /// key hints (`("RET", "Open")`, …).
 pub fn picker(
     t: &Theme,
-    query: &str,
+    p: &Palette,
     placeholder: &str,
     rows: &[PickerRow],
-    selected: usize,
     hints: &[(&'static str, &'static str)],
     line: Option<&Entity<Line>>,
+    on_pick: Option<&Pick>,
 ) -> AnyElement {
     let mut list_rows = Vec::new();
     let mut at = None;
@@ -95,22 +100,20 @@ pub fn picker(
                     .into_any_element(),
             );
         }
-        let on = i == selected;
+        let on = i == p.selected;
         if on {
             at = Some(list_rows.len());
         }
-        list_rows.push(
-            row(t, on, true)
-                .when_some(r.icon, |d, i| d.child(icon(i, ty::BODY, row_fg(t, on, true, t.tertiary))))
-                .child(div().flex_none().child(r.label.clone()))
-                .child(press::truncated(
-                    press::item_id("picker-detail", i),
-                    meta(t).flex_1().text_color(row_fg(t, on, true, t.secondary)).child(r.detail.clone()),
-                    r.detail.clone(),
-                ))
-                .when(!r.key.is_empty(), |d| d.child(shortcut(t, &r.key).text_color(row_fg(t, on, true, t.secondary))))
-                .into_any_element(),
-        );
+        let body = row(t, on, true)
+            .when_some(r.icon, |d, i| d.child(icon(i, ty::BODY, row_fg(t, on, true, t.tertiary))))
+            .child(div().flex_none().child(r.label.clone()))
+            .child(press::truncated(
+                press::item_id("picker-detail", i),
+                meta(t).flex_1().text_color(row_fg(t, on, true, t.secondary)).child(r.detail.clone()),
+                r.detail.clone(),
+            ))
+            .when(!r.key.is_empty(), |d| d.child(shortcut(t, &r.key).text_color(row_fg(t, on, true, t.secondary))));
+        list_rows.push(clickable_row(t, "picker-row", i, on, body, on_pick));
     }
     let mut foot =
         div().flex_none().flex().items_center().gap(px(metrics::STACK)).px(px(metrics::PAD)).py(px(metrics::PAD));
@@ -119,7 +122,7 @@ pub fn picker(
     }
     let empty = list_rows.is_empty();
     shell(t)
-        .child(query_row(t, query, placeholder, line))
+        .child(query_row(t, &p.query, placeholder, line))
         .child(separator(t))
         .when(!empty, |d| d.child(list("palette-list", list_rows, at)).child(separator(t)))
         .child(foot)
@@ -138,7 +141,7 @@ pub fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
 
 // ---------------------------------------------------------------- narrowed palettes
 
-fn narrowed(t: &Theme, p: &Palette, kind: Kind, line: Option<&Entity<Line>>) -> AnyElement {
+fn narrowed(t: &Theme, p: &Palette, kind: Kind, line: Option<&Entity<Line>>, on_pick: Option<&Pick>) -> AnyElement {
     let rows: Vec<PickerRow> = p
         .rows()
         .into_iter()
@@ -151,7 +154,7 @@ fn narrowed(t: &Theme, p: &Palette, kind: Kind, line: Option<&Entity<Line>>) -> 
         })
         .collect();
     let (placeholder, hints) = narrowed_head(p, kind);
-    picker(t, &p.query, &placeholder, &rows, p.selected, hints, line)
+    picker(t, p, &placeholder, &rows, hints, line, on_pick)
 }
 
 /// A narrowed palette's placeholder and its footer's key hints.
@@ -160,6 +163,7 @@ fn narrowed_head(p: &Palette, kind: Kind) -> (String, &'static [(&'static str, &
     match kind {
         Kind::Resume => ("Resume session".into(), &[("Up Down", "Move"), ("RET", "Resume"), ("Esc", "Close")]),
         Kind::Plans => ("Parked plans".into(), &[("Up Down", "Move"), ("RET", "Open"), ("Esc", "Close")]),
+        Kind::Deliver => ("Deliver a parked plan".into(), &[("Up Down", "Move"), ("RET", "Deliver"), ("Esc", "Close")]),
         Kind::Rewind => (
             format!("Rewind to before a prompt (you) or after a reply (agent) ({total}); files stay as they are"),
             &[("Up Down", "Move"), ("RET", "Rewind"), ("Esc", "Close")],
@@ -197,26 +201,45 @@ fn picker_icon(item: &Item) -> Option<Icon> {
 
 // ---------------------------------------------------------------- rows
 
-fn agent_row(t: &Theme, p: &Palette, r: &Row, at: usize, selected: bool) -> AnyElement {
+fn agent_row(t: &Theme, p: &Palette, r: &Row, at: usize, selected: bool, on_pick: Option<&Pick>) -> AnyElement {
     let lead = match r.state {
         Some(s) => row_state_icon(t, s, ty::BODY, selected, true),
         None => icon(Icon::Clock, ty::BODY, row_fg(t, selected, true, t.tertiary)),
     };
-    row(t, selected, true)
+    let body = row(t, selected, true)
         .child(lead)
         .child(div().flex_none().child(r.label.clone()))
         .child(detail(t, &r.detail, at, selected))
-        .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)))
-        .into_any_element()
+        .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)));
+    clickable_row(t, "palette-row", at, selected, body, on_pick)
 }
 
-fn full_row(t: &Theme, p: &Palette, r: &Row, at: usize, selected: bool) -> AnyElement {
-    row(t, selected, true)
+fn full_row(t: &Theme, p: &Palette, r: &Row, at: usize, selected: bool, on_pick: Option<&Pick>) -> AnyElement {
+    let body = row(t, selected, true)
         .when_some(r.state, |d, s| d.child(row_state_icon(t, s, ty::BODY, selected, true)))
         .child(div().flex_none().child(r.label.clone()))
         .child(detail(t, &r.detail, at, selected))
-        .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)))
-        .into_any_element()
+        .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)));
+    clickable_row(t, "palette-row", at, selected, body, on_pick)
+}
+
+fn clickable_row(
+    t: &Theme,
+    id_prefix: &'static str,
+    at: usize,
+    selected: bool,
+    body: Div,
+    on_pick: Option<&Pick>,
+) -> AnyElement {
+    match on_pick {
+        Some(pick) => {
+            let pick = pick.clone();
+            let hover = (!selected).then_some(t.fill);
+            press::pressable_fill(press::item_id(id_prefix, at), body, hover, move |_, window, cx| pick(at, window, cx))
+                .into_any_element()
+        }
+        None => body.into_any_element(),
+    }
 }
 
 /// The row's detail in secondary, which the accent selection takes over.

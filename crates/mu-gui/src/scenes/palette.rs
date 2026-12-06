@@ -137,7 +137,7 @@ fn frame(t: &Theme, p: &Palette) -> AnyElement {
         .flex()
         .justify_center()
         .pt(px(metrics::PAD_WIDE))
-        .child(palette_view::view(&c, p, None))
+        .child(palette_view::view(&c, p, None, None))
         .into_any_element()
 }
 

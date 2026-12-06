@@ -383,6 +383,20 @@ fn a_view_chosen_in_the_palette_takes_the_focused_tile(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn clicking_a_palette_row_runs_its_outcome_and_closes_the_palette(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    act(vcx, "window", "open_view");
+    shell.read_with(vcx, |s, _| assert_eq!(s.palette.as_ref().map(|p| p.model.mode), Some(Mode::Narrow(Kind::Views))));
+    // Row 2 in the views picker is Jobs ("Session", "Agent list", "Jobs", …).
+    shell.update_in(vcx, |s, window, cx| s.palette_pick(2, window, cx));
+    shell.read_with(vcx, |s, _| {
+        assert!(s.palette.is_none(), "clicking a row closes the palette");
+        assert_eq!(s.tab().kind(0), Some(&ViewKind::Jobs { session: key }));
+    });
+}
+
+#[gpui::test]
 fn next_request_opens_the_oldest_request_then_the_next(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     let a = session_tab(&shell, vcx);

@@ -45,7 +45,7 @@ use mu_front::child::{ChildThen, Effect as ChildEffect, HostEdit, RunChild, chil
 use mu_front::composer::Action;
 use mu_front::composer::route::{Delivery, Route};
 use mu_front::dialogs::Dialogs;
-use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
+use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded, PLUGINS, PluginRow, SKILLS, SkillRow};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
 use mu_front::host::models::{MODEL_ROWS, ModelRows, PLAN_TIERS, REFRESH_SOURCE, REFRESH_SOURCES, Tier, plan_tiers};
 use mu_front::host::plans::{READ_FILE, ReadFile};
@@ -56,7 +56,7 @@ use mu_front::keys::Key;
 use mu_front::review::{Review, ReviewResult};
 use serde_json::json;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
@@ -178,6 +178,11 @@ pub enum SessionEvent {
     },
     /// A setup command (`/login`, `/web`, `/mcp add`): the window opens its flow in the floating panel.
     Setup(setup::Start),
+    /// An argument-bearing setup command on this session's host.
+    SetupCommand {
+        name: String,
+        arg: String,
+    },
     /// The agent's web search call needs a backend: the web setup flow opens, and the call is answered when it ends.
     WebSetup(Rc<RefCell<Option<tokio::sync::oneshot::Sender<bool>>>>),
     /// A value the host pushed (a sign-in's link or end): the setup flow it belongs to takes it.
@@ -214,6 +219,8 @@ pub struct SessionView {
     agent_id: Option<String>,
     /// The todo overlay shows its checklist (its header folds it).
     todo_open: bool,
+    /// The next `PlanList` opens the `/deliver` picker rather than `/plans`.
+    pick_deliver: bool,
     /// The tile has no agent yet (a new tab or split), until its first message starts one.
     draft: Option<Draft>,
     first: Option<First>,
@@ -232,6 +239,7 @@ pub struct SessionView {
     ended: bool,
     /// Queued messages the composer could not take back yet (it was in use).
     held_back: Vec<UserInput>,
+    schedule: schedule::Schedule,
     cursor: Option<Cursor>,
     /// The pointer's selection in the transcript, and its context menu.
     pointer: pointer::Pointer,
@@ -301,6 +309,7 @@ impl SessionView {
             host_name: host_name.clone(),
             agent_id: None,
             todo_open: true,
+            pick_deliver: false,
             draft: None,
             first: None,
             failed_first: None,
@@ -312,6 +321,7 @@ impl SessionView {
             conn: Some(ConnState::Attaching { host: host_name, messages: None }),
             ended: false,
             held_back: Vec::new(),
+            schedule: schedule::Schedule::default(),
             cursor: None,
             pointer: pointer::Pointer::default(),
             opened: Vec::new(),
@@ -989,6 +999,9 @@ impl SessionView {
         let mut words = line.trim().trim_start_matches('/').splitn(2, char::is_whitespace);
         let name = words.next().unwrap_or("");
         let arg = words.next().unwrap_or("").trim();
+        if self.slash_arguments(name, arg, cx) {
+            return;
+        }
         match (name, arg.is_empty()) {
             // A flow on another machine's agent runs through the session, which a turn keeps busy; one on this
             // machine runs through the host process, which no turn touches.
@@ -1020,6 +1033,7 @@ impl SessionView {
             }
             ("open", false) => self.open_file(arg, window, cx),
             ("remote", _) => cx.emit(SessionEvent::Remote(arg.to_string())),
+            ("schedule", _) => self.schedule_cmd(arg, window, cx),
             ("rename", true) => self.notice("Usage: /rename <name>"),
             ("rename", false) => {
                 self.send(Command::Rename(arg.to_string()));
@@ -1032,11 +1046,54 @@ impl SessionView {
             }
             ("resume", true) => self.load_resume(cx),
             ("plans", _) => {
+                self.pick_deliver = false;
                 self.command(Command::ListPlans);
+            }
+            ("deliver", _) if self.agent.running => self.notice(mu_front::commands::BUSY),
+            ("deliver", true) => {
+                if self.command(Command::ListPlans) {
+                    self.pick_deliver = true;
+                }
+            }
+            ("deliver", false) => {
+                self.send(Command::Deliver(arg.to_string()));
             }
             ("rewind", _) => {
                 self.command(Command::ListRewind);
             }
+            ("retry", true) if self.agent.running => self.notice(mu_front::commands::BUSY),
+            ("retry", true) => {
+                self.send(Command::Retry);
+            }
+            ("review", _) if self.agent.running => self.notice(mu_front::commands::BUSY),
+            ("review", _) => {
+                if self.send(Command::Review((!arg.is_empty()).then(|| arg.to_string()))) {
+                    self.agent.running = true;
+                }
+            }
+            ("cd", true) => {
+                let dir = self.cwd().display().to_string();
+                self.notice(&dir);
+            }
+            ("cd", false) if self.agent.running => self.notice(mu_front::commands::BUSY),
+            ("cd", false) => {
+                let path = self
+                    .agent
+                    .home()
+                    .and_then(|h| mu_common::paths::expand_tilde(arg, Path::new(h)))
+                    .unwrap_or_else(|| self.cwd.join(arg));
+                self.send(Command::SetCwd(path));
+            }
+            ("refresh", _) => {
+                if !(arg.is_empty() || arg == "status") {
+                    self.error("Usage: /refresh [status]");
+                } else if self.send(Command::RefreshStatus) && self.agent.running {
+                    self.notice("Status refresh queued until the current turn finishes");
+                }
+            }
+            ("session", true) => self.show_session(),
+            ("skills", true) => self.load_skills(cx),
+            ("plugins", true) => self.load_plugins(cx),
             ("copy", true) => {
                 let items = palette::copy(self.agent.replies(), &self.agent.bash_cmds);
                 self.list(Kind::Copy, items, "nothing to copy yet", cx);
@@ -1091,6 +1148,76 @@ impl SessionView {
         }
     }
 
+    /// `/session`: session path, title, `local://` directory and prompt-cache summary.
+    fn show_session(&mut self) {
+        let p = self.agent.status.session_path.as_deref().unwrap_or("No session yet");
+        let t = self.agent.status.title.as_deref().unwrap_or("(untitled)");
+        let mut out = format!("{p}\n{t}");
+        if let Some(d) = &self.agent.status.local_dir {
+            // gate: allow(banned-copy) /session reports the session's local:// directory URI
+            out.push_str(&format!("\nlocal://  {d}"));
+        }
+        if let Some(c) = &self.agent.status.cache {
+            out.push('\n');
+            out.push_str(&mu_front::cache::cache_summary(c, mu_base::message::now_ms()));
+        }
+        self.notice(&out);
+    }
+
+    /// `/skills`: loaded skills from the host.
+    fn load_skills(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else { return self.notice("Not connected: there is no list to show") };
+        cx.spawn(async move |this, cx| {
+            let reply = host.call(SKILLS, json!(())).await;
+            ux::gone::update(&this, cx, |this, cx| {
+                match reply.and_then(|v| serde_json::from_value::<Vec<SkillRow>>(v).map_err(|e| e.to_string())) {
+                    Ok(rows) => {
+                        let lines: Vec<String> = rows
+                            .iter()
+                            .map(|s| {
+                                format!("{}{}: {}", s.name, if s.hidden { " (hidden)" } else { "" }, s.description)
+                            })
+                            .collect();
+                        this.notice(&if lines.is_empty() { "No skills".into() } else { lines.join("\n") });
+                    }
+                    Err(e) => this.error(&e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `/plugins`: loaded plugins from the host.
+    fn load_plugins(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else { return self.notice("Not connected: there is no list to show") };
+        cx.spawn(async move |this, cx| {
+            let reply = host.call(PLUGINS, json!(())).await;
+            ux::gone::update(&this, cx, |this, cx| {
+                match reply.and_then(|v| serde_json::from_value::<Vec<PluginRow>>(v).map_err(|e| e.to_string())) {
+                    Ok(rows) => {
+                        let lines: Vec<String> = rows
+                            .into_iter()
+                            .map(|r| {
+                                let extra = if r.extra.is_empty() { r.extra } else { format!(" · {}", r.extra) };
+                                format!(
+                                    "{} · {} · {}{extra}",
+                                    r.name,
+                                    r.label,
+                                    if r.running { "running" } else { "stopped" }
+                                )
+                            })
+                            .collect();
+                        this.notice(&if lines.is_empty() { "No plugins".into() } else { lines.join("\n") });
+                    }
+                    Err(e) => this.error(&e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// `/resume`: this directory's sessions, from the host.
     fn load_resume(&mut self, cx: &mut Context<Self>) {
         let Some(host) = self.host.clone() else { return self.notice("Not connected: there is no list to show") };
@@ -1124,6 +1251,9 @@ impl SessionView {
             }
             Kind::Plans => {
                 self.command(Command::OpenPlan(value.to_string()));
+            }
+            Kind::Deliver => {
+                self.command(Command::Deliver(value.to_string()));
             }
             Kind::Copy => {
                 cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
@@ -1656,6 +1786,7 @@ impl SessionView {
 
     /// After anything changed: the dialogs, the composer and the focus follow it, and the frames run while needed.
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deliver_scheduled();
         self.settle_dialogs();
         self.sync_history();
         self.sync_units();
@@ -1776,6 +1907,7 @@ fn request_text(f: &Effect) -> Option<String> {
     }
 }
 
+mod commands;
 mod events;
 mod history;
 mod images;
@@ -1783,6 +1915,7 @@ mod input;
 mod open;
 mod pointer;
 mod render;
+mod schedule;
 
 #[cfg(test)]
 mod tests;

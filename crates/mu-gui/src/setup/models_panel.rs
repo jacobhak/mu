@@ -88,6 +88,9 @@ pub(super) enum Call {
     /// The table after a write: shown with `notice`.
     Reload(String),
     Sets,
+    ImportOffers,
+    DeleteSet(String),
+    RenameSet(String, String),
     Switch(String),
     NewSet(String),
 }
@@ -113,13 +116,21 @@ impl Setup {
         self.ask(Pending::Models(Call::Sets), SET_TABLE, Value::Null)
     }
 
+    pub(super) fn set_delete(&mut self, name: String, _: Confirmed) -> Vec<Act> {
+        self.ask(Pending::Models(Call::DeleteSet(name.clone())), mu_front::host::models::DELETE_SET, json!(name))
+    }
+
     pub(super) fn models_reply(&mut self, call: Call, r: Result<Value, String>) -> Vec<Act> {
         match call {
             Call::Table => match decode::<RoleTable>(r) {
                 Ok(t) => {
                     self.roles = Some(Roles { set: t.set, path: t.path, roles: t.roles, edit: None });
-                    self.show_roles(None);
-                    Vec::new()
+                    if let Some(aim) = self.aim.take() {
+                        self.models_text(Input::RoleName, &aim)
+                    } else {
+                        self.show_roles(None);
+                        Vec::new()
+                    }
                 }
                 Err(e) => self.fail(format!("Cannot read the model roles: {e}")),
             },
@@ -165,6 +176,29 @@ impl Setup {
                     Vec::new()
                 }
                 Err(e) => self.fail(format!("Cannot read the model sets: {e}")),
+            },
+            Call::ImportOffers => match decode::<Vec<super::ImportOffer>>(r) {
+                Ok(offers) if offers.is_empty() => {
+                    self.fail("There is nothing to import: no omp or pi setup is found.".into())
+                }
+                Ok(mut offers) if offers.len() == 1 => {
+                    let source = offers.remove(0).source;
+                    self.ask(Pending::Import(source.clone()), super::IMPORT_MODELS, json!(source))
+                }
+                Ok(offers) => {
+                    let host = self.host.as_deref().unwrap_or("").to_string();
+                    self.show_offer(host, super::Offer::Import(offers));
+                    Vec::new()
+                }
+                Err(e) => self.fail(e),
+            },
+            Call::DeleteSet(name) => match decode::<()>(r) {
+                Ok(()) => vec![Act::Say(format!("model set {name} deleted")), Act::RefreshCommands],
+                Err(e) => self.fail(e),
+            },
+            Call::RenameSet(old, new) => match decode::<()>(r) {
+                Ok(()) => vec![Act::Say(format!("model set {old} renamed to {new}")), Act::RefreshCommands],
+                Err(e) => self.fail(e),
             },
             Call::Switch(name) => match decode::<Switched>(r) {
                 Ok(Switched { mode_model: Some(m), .. }) => vec![Act::SetModel(m)],

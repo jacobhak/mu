@@ -35,6 +35,9 @@ pub(super) enum Action {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Call {
     List,
+    TextList,
+    Trust,
+    Untrust,
     Actions(String),
     Switch {
         name: String,
@@ -61,10 +64,56 @@ impl Setup {
         self.ask(Pending::Mcp(Call::List), MCP_SERVERS, Value::Bool(true))
     }
 
+    pub(super) fn mcp_list(&mut self) -> Vec<Act> {
+        self.ask(Pending::Mcp(Call::TextList), MCP_SERVERS, Value::Bool(false))
+    }
+
+    pub(super) fn mcp_trust(&mut self) -> Vec<Act> {
+        self.ask(Pending::Mcp(Call::Trust), mu_front::host::mcp::MCP_TRUST, Value::Null)
+    }
+
+    pub(super) fn mcp_untrust(&mut self, _: Confirmed) -> Vec<Act> {
+        self.ask(Pending::Mcp(Call::Untrust), mu_front::host::mcp::MCP_UNTRUST, Value::Null)
+    }
+
     pub(super) fn mcp_reply(&mut self, call: Call, r: Result<Value, String>) -> Vec<Act> {
         match call {
             Call::List => match decode::<McpServers>(r) {
                 Ok(list) => self.show_servers(list),
+                Err(e) => self.fail(e),
+            },
+            Call::TextList => match decode::<McpServers>(r) {
+                Ok(list) => {
+                    let mut rows: Vec<String> = list
+                        .servers
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{} · {} · {} · {} · {}",
+                                mcp_server(&s.name),
+                                s.kind_label,
+                                s.level,
+                                s.target,
+                                s.state
+                            )
+                        })
+                        .collect();
+                    rows.extend(list.warnings.into_iter().map(|w| format!("warning: {w}")));
+                    vec![Act::Say(if rows.is_empty() {
+                        "No MCP servers configured; /mcp add adds one.".into()
+                    } else {
+                        rows.join("\n")
+                    })]
+                }
+                Err(e) => self.fail(e),
+            },
+            Call::Trust => match decode::<usize>(r) {
+                Ok(0) => vec![Act::Say("no project MCP servers are waiting for trust".into())],
+                Ok(_) => self.mcp_apply("trusted the project's MCP servers".into(), true),
+                Err(e) => self.fail(e),
+            },
+            Call::Untrust => match decode::<()>(r) {
+                Ok(()) => self.mcp_apply("untrusted the project's MCP servers".into(), true),
                 Err(e) => self.fail(e),
             },
             Call::Actions(name) => match decode::<McpServers>(r) {
@@ -80,9 +129,8 @@ impl Setup {
             Call::Switch { name, on } => {
                 let verb = if on { "enabled" } else { "disabled" };
                 match decode::<bool>(r) {
-                    Ok(true) => {
-                        self.mcp_apply(format!("{} {}", if on { "Enabled" } else { "Disabled" }, mcp_server(&name)))
-                    }
+                    Ok(true) => self
+                        .mcp_apply(format!("{} {}", if on { "Enabled" } else { "Disabled" }, mcp_server(&name)), false),
                     Ok(false) => vec![Act::Say(format!("{} is already {verb}", mcp_server(&name)))],
                     Err(e) => self.fail(e),
                 }
@@ -126,7 +174,7 @@ impl Setup {
             Call::Remove(name) => match decode::<Vec<PathBuf>>(r) {
                 Ok(files) => {
                     let at: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-                    self.mcp_apply(format!("Removed {} from {}", mcp_server(&name), at.join(", ")))
+                    self.mcp_apply(format!("Removed {} from {}", mcp_server(&name), at.join(", ")), false)
                 }
                 Err(e) => self.fail(e),
             },
@@ -210,8 +258,8 @@ impl Setup {
     }
 
     /// The config re-read and the running servers brought in line with it, as the TUI's `mcp_apply`.
-    fn mcp_apply(&mut self, headline: String) -> Vec<Act> {
-        let fx = flow::apply(headline, false);
+    pub(super) fn mcp_apply(&mut self, headline: String, warnings: bool) -> Vec<Act> {
+        let fx = flow::apply(headline, warnings);
         self.apply(fx)
     }
 

@@ -12,7 +12,6 @@ use crate::ux::Sentence;
 use crate::ux::press;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, ElementId, Hsla, MouseButton, Pixels, Point, Window, div, px};
-use mu_base::chart::Chart;
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
 use mu_front::agent_view::AgentView;
@@ -35,6 +34,13 @@ use std::time::{Duration, Instant, SystemTime};
 /// What a click on a foldable block's head calls: the caller folds the block with `toggle` and redraws.
 pub type Toggle = Rc<dyn Fn(BlockId, &mut Window, &mut App)>;
 
+/// An active character/word selection inside one transcript block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockTextSelection {
+    pub block: BlockId,
+    pub range: markdown::TextRange,
+}
+
 /// What the pointer does on a unit, by the entries the unit holds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Touch {
@@ -42,6 +48,8 @@ pub enum Touch {
     Down(Vec<BlockId>),
     /// The pointer moved over the unit with the primary button down: the selection reaches here.
     Over(Vec<BlockId>),
+    /// Pointer activity inside one block's markdown text span (character/word selection).
+    Text(BlockId, markdown::TextTouch),
     /// The secondary button went down at the point: the context menu.
     Menu(Vec<BlockId>, Point<Pixels>),
     /// A thumbnail was clicked: the entry's image by index.
@@ -61,6 +69,8 @@ pub struct TranscriptState {
     pub cursor: Option<BlockId>,
     /// The blocks the pointer selected, in the selected-text tint.
     pub selected: Rc<HashSet<BlockId>>,
+    /// Character/word selection inside one block (drawn inline instead of tinting the whole block).
+    pub text_selection: Option<BlockTextSelection>,
     /// The blocks the cursor marked, in the unfocused tint.
     pub marked: Rc<HashSet<BlockId>>,
     /// Where the pointer's touches go; a scene draws none.
@@ -440,7 +450,7 @@ impl Unit<'_> {
             Unit::Job(row) => sub_grid(cx, here, &[row]).into_any_element(),
             Unit::Thoughts { rows, shown } => thoughts(cx, rows, *shown, here),
             Unit::Thinking(l) => live_thinking(cx, l),
-            Unit::Prose { md, linked, .. } => prose(cx, md, *linked),
+            Unit::Prose { md, linked, .. } => prose(cx, None, md, *linked),
         }
     }
 }
@@ -561,7 +571,7 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here) -> AnyElement {
     let foldable = folds(&e.block, &cx.st.limits);
     match &e.block {
         Block::UserPrompt { text, images, .. } => user(cx, e.id, text, images).into_any_element(),
-        Block::Prose { md, linked } => prose(cx, md, *linked),
+        Block::Prose { md, linked } => prose(cx, Some(e.id), md, *linked),
         Block::Thinking { md, secs } => thinking(cx, e, md, *secs, here),
         Block::Notice { text, tone } => notice(cx, Sentence::new(text), *tone),
         Block::Woken { jobs, notify } => woken(cx, *jobs, *notify),
@@ -591,8 +601,15 @@ fn retry_text(attempt: u32, max: u32, delay: Duration, reason: &str, until: Opti
     Sentence::new(&mu_base::events::retry_notice(attempt, max, left, reason))
 }
 
+/// Selection hook for one block's markdown text, when the transcript accepts pointer touches.
+fn text_select(cx: &Cx<'_>, id: BlockId) -> Option<markdown::TextSelect> {
+    let p = cx.st.pointer.clone()?;
+    let range = cx.st.text_selection.filter(|s| s.block == id).map(|s| s.range);
+    Some(markdown::TextSelect { range, on_touch: Rc::new(move |t, window, app| p(Touch::Text(id, t), window, app)) })
+}
+
 /// A quiet left-railed box for thinking prose so reasoning stays visually distinct from the reply.
-fn thinking_rail(t: &Theme, md: &Markdown) -> Div {
+fn thinking_rail(t: &Theme, md: &Markdown, select: Option<markdown::TextSelect>) -> Div {
     div()
         .flex()
         .w_full()
@@ -600,7 +617,12 @@ fn thinking_rail(t: &Theme, md: &Markdown) -> Div {
         .gap(px(metrics::PAD))
         .pl(px(metrics::GRID))
         .child(div().flex_none().w(px(2.0)).rounded(px(1.0)).bg(t.border))
-        .child(div().flex_1().min_w_0().child(markdown::view(t, md, Style { linked: false, muted: true })))
+        .child(div().flex_1().min_w_0().child(markdown::view_selectable(
+            t,
+            md,
+            Style { linked: false, muted: true },
+            select,
+        )))
 }
 
 /// Live thinking: its text while it streams (when thinking is shown), then its time so far. The marker is the last
@@ -610,13 +632,18 @@ fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
     let t = cx.t;
     let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID));
     if let Some(md) = &l.md {
-        col = col.child(thinking_rail(t, md));
+        col = col.child(thinking_rail(t, md, None));
     }
     col.child(icon_row(t, Icon::Brain, t.accent, t.secondary, format!("Thinking… {}s", l.secs))).into_any_element()
 }
 
-fn prose(cx: &Cx<'_>, md: &Markdown, linked: bool) -> AnyElement {
-    div().w_full().min_w_0().child(markdown::view(cx.t, md, Style { linked, muted: false })).into_any_element()
+fn prose(cx: &Cx<'_>, id: Option<BlockId>, md: &Markdown, linked: bool) -> AnyElement {
+    let select = id.and_then(|id| text_select(cx, id));
+    div()
+        .w_full()
+        .min_w_0()
+        .child(markdown::view_selectable(cx.t, md, Style { linked, muted: false }, select))
+        .into_any_element()
 }
 
 fn thinking(cx: &Cx<'_>, e: &Entry, md: &Markdown, secs: Option<u64>, here: &Here) -> AnyElement {
@@ -624,13 +651,17 @@ fn thinking(cx: &Cx<'_>, e: &Entry, md: &Markdown, secs: Option<u64>, here: &Her
     let body = !md.src.trim().is_empty();
     let Some(s) = secs else {
         // A chunk the stream committed while thinking was shown: its text, with no marker.
-        return if body { thinking_rail(t, md).into_any_element() } else { div().into_any_element() };
+        return if body {
+            thinking_rail(t, md, text_select(cx, e.id)).into_any_element()
+        } else {
+            div().into_any_element()
+        };
     };
     let slot = lead(t, here, body.then_some(e.fold), Icon::Brain, t.tertiary);
     let head = row_of(t, slot, t.secondary, format!("Thought for {s}s"));
     let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID)).child(fold_head(cx, e, body, head));
     if body && e.fold.expanded() {
-        col = col.child(thinking_rail(t, md));
+        col = col.child(thinking_rail(t, md, text_select(cx, e.id)));
     }
     col.into_any_element()
 }
@@ -641,7 +672,9 @@ fn thoughts(cx: &Cx<'_>, rows: &[&Entry], shown: bool, here: &Here) -> AnyElemen
     let t = cx.t;
     let rails = || {
         let text = rows.iter().filter_map(|e| match &e.block {
-            Block::Thinking { md, .. } if !md.src.trim().is_empty() => Some(thinking_rail(t, md)),
+            Block::Thinking { md, .. } if !md.src.trim().is_empty() => {
+                Some(thinking_rail(t, md, text_select(cx, e.id)))
+            }
             _ => None,
         });
         div().flex().flex_col().w_full().min_w_0().gap(px(metrics::PARA_GAP)).children(text)
@@ -745,12 +778,12 @@ fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
                 ));
             let mut body = div().flex().flex_col().gap(px(metrics::GRID)).child(head);
             if !call.args.is_empty() {
-                body = body.child(md_div(t, call.args, false, false));
+                body = body.child(md_div_selectable(t, call.args, false, false, text_select(cx, id)));
             }
             body
         }
         None if text.is_empty() => div(),
-        None => md_div(t, &end_quotes(&text), false, false),
+        None => md_div_selectable(t, &end_quotes(&text), false, false, text_select(cx, id)),
     };
     let bubble = div()
         .flex()
@@ -774,10 +807,25 @@ thread_local! {
     static PARSED: memo::Memo<Markdown> = memo::Memo::default();
 }
 
+/// The markdown source rendered for a `Block::UserPrompt`, shared with pointer text-selection extraction.
+pub(crate) fn user_prompt_markdown(text: &str, has_images: bool) -> Option<String> {
+    let cleaned = if has_images { without_image_markers(text) } else { text.to_string() };
+    match skill_call(&cleaned) {
+        Some(call) if !call.args.is_empty() => Some(call.args.to_string()),
+        Some(_) => None,
+        None if cleaned.is_empty() => None,
+        None => Some(end_quotes(&cleaned)),
+    }
+}
+
 /// Markdown source as a block of its own. A prompt or a review is parsed once, not for each frame that draws it.
 fn md_div(t: &Theme, src: &str, muted: bool, linked: bool) -> Div {
+    md_div_selectable(t, src, muted, linked, None)
+}
+
+fn md_div_selectable(t: &Theme, src: &str, muted: bool, linked: bool, select: Option<markdown::TextSelect>) -> Div {
     let md = PARSED.with(|m| m.get(memo::key(&[&src]), src.len(), || Markdown::new(src)));
-    div().min_w_0().child(markdown::view(t, &md, Style { linked, muted }))
+    div().min_w_0().child(markdown::view_selectable(t, &md, Style { linked, muted }, select))
 }
 
 thread_local! {
@@ -953,9 +1001,7 @@ fn tool_block(
             card(t).w_full().min_w_0().p(px(metrics::PAD)).child(md_div(t, md, false, true)).into_any_element()
         }
         ToolBlock::Ask { questions, answers } => ask(cx, questions, answers, indent),
-        ToolBlock::Chart(c) => {
-            card(t).w_full().min_w_0().p(px(metrics::PAD)).child(meta(t).child(chart_text(c))).into_any_element()
-        }
+        ToolBlock::Chart(c) => super::chart::view(t, c),
         ToolBlock::Todo { phases } => {
             card(t).w_full().min_w_0().px(px(metrics::PAD)).py(px(10.0)).child(todo_rows(t, phases)).into_any_element()
         }
@@ -1091,17 +1137,6 @@ fn error_rows(cx: &Cx<'_>, e: &Entry, text: &str, indent: f32) -> AnyElement {
         col = col.child(small(t).text_color(t.tertiary).child(format!("… {} more lines", lines.len() - shown)));
     }
     col.into_any_element()
-}
-
-/// A chart until a chart view exists: its title, or how many points it plots.
-fn chart_text(c: &Chart) -> String {
-    match &c.title {
-        Some(title) => title.clone(),
-        None => {
-            let points = c.values.len() + c.bars.len() + c.series.iter().map(|s| s.points.len()).sum::<usize>();
-            crate::ux::copy::count(points, "point", "points")
-        }
-    }
 }
 
 fn ask(cx: &Cx<'_>, questions: &[AskQ], answers: &[Option<String>], indent: f32) -> AnyElement {

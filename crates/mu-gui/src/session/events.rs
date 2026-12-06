@@ -316,8 +316,9 @@ impl SessionView {
             }
             Effect::WebSetup { reply } => cx.emit(SessionEvent::WebSetup(Rc::new(RefCell::new(Some(reply))))),
             Effect::PlanList(list) => {
-                let items = palette::plans(&list);
-                self.list(Kind::Plans, items, "no parked plans for this repository", cx);
+                let kind = if std::mem::take(&mut self.pick_deliver) { Kind::Deliver } else { Kind::Plans };
+                let items = palette::plans(&list, kind);
+                self.list(kind, items, "no parked plans for this repository", cx);
             }
             Effect::RewindPoints(points) => {
                 let items = palette::rewind(&points);

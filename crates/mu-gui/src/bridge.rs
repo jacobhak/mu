@@ -89,6 +89,14 @@ impl Session {
         Self::start_as(link, Role::Control)
     }
 
+    /// An in-memory session whose sent commands and host calls arrive on the returned receiver.
+    #[cfg(test)]
+    pub(crate) fn channel() -> (Self, UnboundedReceiver<SessionIn>) {
+        let (input, in_rx) = unbounded_channel();
+        let (_out, output) = unbounded_channel();
+        (Self { input, output }, in_rx)
+    }
+
     /// `start` with the role the connection asks for: an agent the app started or took is controlled, one it
     /// only looks at is observed (a command then asks to take control first).
     pub fn start_as(link: Link, role: Role) -> std::io::Result<Self> {

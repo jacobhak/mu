@@ -4,8 +4,8 @@ use super::{Icon, card, icon, memo, meta, mono, prose, roles, separator, small, 
 use crate::theme::{Theme, metrics, mono as mono_family, sans, ty};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Div, ElementId, FontWeight, Hsla, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, font,
-    px,
+    AnyElement, App, Div, ElementId, FontWeight, Hsla, MouseButton, StrikethroughStyle, StyledText, TextLayout,
+    TextRun, UnderlineStyle, Window, div, font, px,
 };
 use mu_front::style::{self, Attrs, Span};
 use mu_front::text::doc::{Align, Close, Ev, Open};
@@ -24,6 +24,166 @@ pub struct Style {
     pub muted: bool,
 }
 
+/// A position inside one block's rendered markdown text: 1-based span id and UTF-8 byte offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPos {
+    pub span: u64,
+    pub offset: usize,
+}
+
+/// A character/word selection inside one markdown block (`start <= end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextRange {
+    pub start: TextPos,
+    pub end: TextPos,
+}
+
+impl TextRange {
+    pub fn ordered(a: TextPos, b: TextPos) -> Self {
+        if a <= b { Self { start: a, end: b } } else { Self { start: b, end: a } }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+
+    /// The byte range selected inside `span` of length `len`, if any.
+    pub fn span_range(&self, span: u64, len: usize) -> Option<Range<usize>> {
+        if self.is_empty() || span < self.start.span || span > self.end.span || len == 0 {
+            return None;
+        }
+        let lo = if span == self.start.span { self.start.offset.min(len) } else { 0 };
+        let hi = if span == self.end.span { self.end.offset.min(len) } else { len };
+        (lo < hi).then_some(lo..hi)
+    }
+}
+
+/// Pointer activity inside one rendered markdown text span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextTouch {
+    Down { span: u64, offset: usize, click_count: usize, word: Range<usize>, len: usize },
+    Over { span: u64, offset: usize, word: Range<usize>, len: usize },
+}
+
+/// Pointer callback for one block's rendered markdown text spans.
+pub type OnTextTouch = Rc<dyn Fn(TextTouch, &mut Window, &mut App)>;
+
+/// Selection state and pointer callback for one block's markdown view.
+pub struct TextSelect {
+    pub range: Option<TextRange>,
+    pub on_touch: OnTextTouch,
+}
+
+/// The word (or punctuation/whitespace run) containing `offset` in `s`.
+pub fn word_range(s: &str, offset: usize) -> Range<usize> {
+    if s.is_empty() {
+        return 0..0;
+    }
+    let at = clamp_char_boundary(s, offset);
+    let idx = if at == s.len() { s.char_indices().next_back().map_or(0, |(i, _)| i) } else { at };
+    let kind = |c: char| -> u8 {
+        if c.is_alphanumeric() || c == '_' {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let target = match s[idx..].chars().next() {
+        Some(c) => kind(c),
+        None => return 0..0,
+    };
+    let mut start = idx;
+    for (i, c) in s[..idx].char_indices().rev() {
+        if kind(c) == target {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx;
+    for (i, c) in s[idx..].char_indices() {
+        if kind(c) == target {
+            end = idx + i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    start..end
+}
+
+fn clamp_char_boundary(s: &str, ix: usize) -> usize {
+    let mut i = ix.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Splits `runs` at `range.start` and `range.end`, applying `bg` over the selected span.
+fn apply_selection_bg(runs: Vec<TextRun>, range: Range<usize>, bg: Hsla) -> Vec<TextRun> {
+    if range.start >= range.end {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut at = 0usize;
+    for r in runs {
+        let end = at + r.len;
+        if end <= range.start || at >= range.end {
+            out.push(r);
+        } else {
+            if at < range.start {
+                out.push(TextRun { len: range.start - at, ..r.clone() });
+            }
+            let mid_start = at.max(range.start);
+            let mid_end = end.min(range.end);
+            if mid_start < mid_end {
+                out.push(TextRun { len: mid_end - mid_start, background_color: Some(bg), ..r.clone() });
+            }
+            if range.end < end {
+                out.push(TextRun { len: end - range.end, ..r });
+            }
+        }
+        at = end;
+    }
+    out
+}
+
+/// Extracts the text covered by `range` from `md` using the exact same span numbering as `view_selectable`.
+pub fn selected_text(md: &Markdown, linked: bool, range: TextRange) -> String {
+    if range.is_empty() {
+        return String::new();
+    }
+    let t = Theme::build(0);
+    let mut cur = Cur {
+        t: &t,
+        ev: &md.doc.0,
+        pos: 0,
+        linked,
+        look: Look::body(&t, false),
+        key: key(&md.src),
+        para: 0,
+        select: None,
+    };
+    let mut spans = Vec::new();
+    while cur.pos < cur.ev.len() {
+        cur.collect_spans(&mut spans);
+        cur.pos += 1;
+    }
+    let mut parts = Vec::new();
+    for (span, text) in spans {
+        if let Some(r) = range.span_range(span, text.len()) {
+            let lo = clamp_char_boundary(&text, r.start);
+            let hi = clamp_char_boundary(&text, r.end);
+            if lo < hi {
+                parts.push(text[lo..hi].to_string());
+            }
+        }
+    }
+    parts.join("\n")
+}
+
 /// The syntax highlighter every view shares: its grammars load on first use.
 pub fn syntax() -> &'static Syntax {
     static SYNTAX: LazyLock<Syntax> = LazyLock::new(Syntax::new);
@@ -35,6 +195,10 @@ const BULLET_CH: f32 = 1.5;
 const NUMBER_CH: f32 = 2.2;
 
 pub fn view(t: &Theme, md: &Markdown, style: Style) -> AnyElement {
+    view_selectable(t, md, style, None)
+}
+
+pub fn view_selectable(t: &Theme, md: &Markdown, style: Style, select: Option<TextSelect>) -> AnyElement {
     let mut cur = Cur {
         t,
         ev: &md.doc.0,
@@ -43,6 +207,7 @@ pub fn view(t: &Theme, md: &Markdown, style: Style) -> AnyElement {
         look: Look::body(t, style.muted),
         key: key(&md.src),
         para: 0,
+        select,
     };
     let mut blocks = Vec::new();
     while cur.pos < cur.ev.len() {
@@ -66,6 +231,8 @@ struct Cur<'a> {
     key: u64,
     /// Texts laid out so far: with `key`, each text's id is its own.
     para: u64,
+    /// Optional character/word selection state and pointer hook for this block.
+    select: Option<TextSelect>,
 }
 
 /// How a run of text looks in its block: its colour, its weight, the weight its bold runs take, and whether it is
@@ -270,7 +437,7 @@ impl<'a> Cur<'a> {
                     let body = self.code_body();
                     self.para += 1;
                     let id = crate::ux::press::item_id2("md-code", self.key as usize, self.para as usize);
-                    out.push(code_block(self.t, id, lang, &body));
+                    out.push(self.code_block(id, lang, &body));
                 }
                 Ev::Start(Open::List(start)) => {
                     self.pos += 1;
@@ -381,23 +548,157 @@ impl<'a> Cur<'a> {
         )
     }
 
-    /// A text as one element: its runs, and its links clickable.
+    /// A text as one element: its runs, its links clickable, and its characters selectable when `select` is set.
     fn text_el(&mut self, p: Inline, look: Look) -> AnyElement {
         if p.text.is_empty() {
             return div().min_w_0().child(StyledText::new(" ")).into_any_element();
         }
         let t = self.t;
-        let runs = p.segs.iter().map(|s| run(t, look, s.sty, s.len)).collect::<Vec<_>>();
-        let clicks = p.clicks();
-        let styled = StyledText::new(p.text).with_runs(runs);
         self.para += 1;
-        if clicks.is_empty() {
-            return div().min_w_0().child(styled).into_any_element();
+        let span = self.para;
+        let mut runs = p.segs.iter().map(|s| run(t, look, s.sty, s.len)).collect::<Vec<_>>();
+        if let Some(r) = self.select.as_ref().and_then(|s| s.range).and_then(|r| r.span_range(span, p.text.len())) {
+            let lo = clamp_char_boundary(&p.text, r.start);
+            let hi = clamp_char_boundary(&p.text, r.end);
+            runs = apply_selection_bg(runs, lo..hi, t.text_selection);
         }
-        let (ranges, urls): (Vec<_>, Vec<_>) = clicks.into_iter().unzip();
-        let id = crate::ux::press::item_id2("md-text", self.key as usize, self.para as usize);
-        let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, _, cx| cx.open_url(&urls[i]));
-        div().min_w_0().child(clickable).into_any_element()
+        let clicks = p.clicks();
+        let raw_text: Rc<str> = Rc::from(p.text.as_str());
+        let styled = StyledText::new(p.text).with_runs(runs);
+        let layout = styled.layout().clone();
+        let wrap = if clicks.is_empty() {
+            div().min_w_0().child(styled)
+        } else {
+            let (ranges, urls): (Vec<_>, Vec<_>) = clicks.into_iter().unzip();
+            let id = crate::ux::press::item_id2("md-text", self.key as usize, span as usize);
+            let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, _, cx| cx.open_url(&urls[i]));
+            div().min_w_0().child(clickable)
+        };
+        attach_text_select(wrap, span, raw_text, layout, self.select.as_ref()).into_any_element()
+    }
+
+    /// Walks the same block/span structure as `blocks` and records `(span, text)` for `selected_text`.
+    fn collect_spans(&mut self, out: &mut Vec<(u64, String)>) {
+        while let Some(e) = self.cur() {
+            let start = self.pos;
+            match e {
+                Ev::End(_) => break,
+                Ev::Start(Open::Paragraph) | Ev::Start(Open::Heading(_)) => {
+                    self.pos += 1;
+                    let p = self.inline();
+                    self.close();
+                    if !p.text.is_empty() {
+                        self.para += 1;
+                        out.push((self.para, p.text));
+                    }
+                }
+                Ev::Start(Open::BlockQuote) | Ev::Start(Open::Container) => {
+                    self.pos += 1;
+                    self.collect_spans(out);
+                    self.close();
+                }
+                Ev::Start(Open::CodeBlock(lang)) => {
+                    self.pos += 1;
+                    let body = self.code_body();
+                    self.para += 1; // matches the code block id increment in `blocks`
+                    let lines = highlighted(lang, &body);
+                    for line in lines.iter() {
+                        let full: String = line.iter().map(|s| s.text.as_str()).collect();
+                        self.para += 1;
+                        out.push((self.para, full));
+                    }
+                }
+                Ev::Start(Open::List(_)) => {
+                    self.pos += 1;
+                    while let Some(ev) = self.cur() {
+                        self.pos += 1;
+                        match ev {
+                            Ev::Start(Open::Item) => {
+                                match (self.cur(), self.peek(1)) {
+                                    (Some(Ev::TaskListMarker(_)), _) => self.pos += 1,
+                                    (Some(Ev::Start(Open::Paragraph)), Some(Ev::TaskListMarker(_))) => {
+                                        self.pos += 2;
+                                        let p = self.inline();
+                                        self.close();
+                                        if !p.text.is_empty() {
+                                            self.para += 1;
+                                            out.push((self.para, p.text));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                self.collect_spans(out);
+                                self.close();
+                            }
+                            Ev::End(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+                Ev::Start(Open::Table(_)) => {
+                    self.pos += 1;
+                    while let Some(ev) = self.cur() {
+                        self.pos += 1;
+                        match ev {
+                            Ev::End(Close::Table) => break,
+                            Ev::Start(Open::TableCell) => {
+                                let p = self.inline();
+                                self.close();
+                                if !p.text.is_empty() {
+                                    self.para += 1;
+                                    out.push((self.para, p.text));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ev::Rule => self.pos += 1,
+                _ => {
+                    let p = self.inline();
+                    if !p.text.is_empty() {
+                        self.para += 1;
+                        out.push((self.para, p.text));
+                    }
+                }
+            }
+            if self.pos == start {
+                self.pos += 1;
+            }
+        }
+    }
+
+    /// A code block: a bordered two-part card with a compact language header and a recessed code well, highlighted when
+    /// the language is known.
+    fn code_block(&mut self, id: ElementId, lang: &str, body: &str) -> AnyElement {
+        let t = self.t;
+        let lines = highlighted(lang, body);
+        let mut code = mono(t).flex().flex_col();
+        for (i, line) in lines.iter().enumerate() {
+            let full: String = line.iter().map(|s| s.text.as_str()).collect();
+            self.para += 1;
+            let span = self.para;
+            let sel_range = self.select.as_ref().and_then(|s| s.range).and_then(|r| r.span_range(span, full.len()));
+            let styled = code_line(t, line, sel_range);
+            let layout = styled.layout().clone();
+            let raw_text: Rc<str> = Rc::from(full.as_str());
+            let row = attach_text_select(div().flex_none().child(styled), span, raw_text, layout, self.select.as_ref());
+            code = code.child(crate::ux::press::truncated(
+                crate::ux::press::child_id(id.clone(), i.to_string()),
+                row,
+                full,
+            ));
+        }
+        let well = div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(code);
+        let mut out = card(t).w_full().min_w_0().overflow_hidden();
+        if !lang.is_empty() {
+            out = out
+                .child(
+                    small(t).text_color(t.tertiary).px(px(metrics::PAD)).py(px(metrics::GRID)).child(lang.to_string()),
+                )
+                .child(separator(t));
+        }
+        out.child(well).into_any_element()
     }
 
     /// The text of a code block, up to its end.
@@ -583,27 +884,32 @@ fn quote(t: &Theme, inner: Vec<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
-/// A code block: a bordered two-part card with a compact language header and a recessed code well, highlighted when
-/// the language is known.
-fn code_block(t: &Theme, id: ElementId, lang: &str, body: &str) -> AnyElement {
-    let lines = highlighted(lang, body);
-    let mut code = mono(t).flex().flex_col();
-    for (i, line) in lines.iter().enumerate() {
-        let full: String = line.iter().map(|s| s.text.as_str()).collect();
-        code = code.child(crate::ux::press::truncated(
-            crate::ux::press::child_id(id.clone(), i.to_string()),
-            div().flex_none().child(code_line(t, line)),
-            full,
-        ));
-    }
-    let well = div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(code);
-    let mut out = card(t).w_full().min_w_0().overflow_hidden();
-    if !lang.is_empty() {
-        out = out
-            .child(small(t).text_color(t.tertiary).px(px(metrics::PAD)).py(px(metrics::GRID)).child(lang.to_string()))
-            .child(separator(t));
-    }
-    out.child(well).into_any_element()
+fn attach_text_select(el: Div, span: u64, text: Rc<str>, layout: TextLayout, select: Option<&TextSelect>) -> Div {
+    let Some(sel) = select else { return el };
+    let on_down = sel.on_touch.clone();
+    let on_move = sel.on_touch.clone();
+    let layout_down = layout.clone();
+    let text_down = text.clone();
+    crate::ux::press::surface_down(el, move |ev, window, cx| {
+        let raw = match layout_down.index_for_position(ev.position) {
+            Ok(i) | Err(i) => i,
+        };
+        let offset = clamp_char_boundary(&text_down, raw);
+        let word = word_range(&text_down, offset);
+        on_down(TextTouch::Down { span, offset, click_count: ev.click_count, word, len: text_down.len() }, window, cx);
+        cx.stop_propagation();
+    })
+    .on_mouse_move(move |ev, window, cx| {
+        if ev.pressed_button == Some(MouseButton::Left) {
+            let raw = match layout.index_for_position(ev.position) {
+                Ok(i) | Err(i) => i,
+            };
+            let offset = clamp_char_boundary(&text, raw);
+            let word = word_range(&text, offset);
+            on_move(TextTouch::Over { span, offset, word, len: text.len() }, window, cx);
+            cx.stop_propagation();
+        }
+    })
 }
 
 thread_local! {
@@ -622,12 +928,12 @@ fn highlighted(lang: &str, body: &str) -> Rc<Vec<Vec<Span>>> {
 }
 
 /// One line of code: its spans in their roles' colours, the text colour where a span has no role.
-fn code_line(t: &Theme, spans: &[Span]) -> StyledText {
+fn code_line(t: &Theme, spans: &[Span], sel: Option<Range<usize>>) -> StyledText {
     let s: String = spans.iter().map(|p| p.text.as_str()).collect();
     if s.is_empty() {
         return StyledText::new(" ");
     }
-    let runs = spans
+    let mut runs: Vec<TextRun> = spans
         .iter()
         .filter(|p| !p.text.is_empty())
         .map(|p| {
@@ -642,6 +948,11 @@ fn code_line(t: &Theme, spans: &[Span]) -> StyledText {
             TextRun { len: p.text.len(), font: f, color, background_color: None, underline: None, strikethrough: None }
         })
         .collect();
+    if let Some(r) = sel {
+        let lo = clamp_char_boundary(&s, r.start);
+        let hi = clamp_char_boundary(&s, r.end);
+        runs = apply_selection_bg(runs, lo..hi, t.text_selection);
+    }
     StyledText::new(s).with_runs(runs)
 }
 
@@ -664,8 +975,35 @@ mod tests {
     fn inline_of(src: &str, linked: bool) -> Inline {
         let md = Markdown::new(src);
         let t = Theme::build(0);
-        let mut cur = Cur { t: &t, ev: &md.doc.0, pos: 1, linked, look: Look::body(&t, false), key: 0, para: 0 };
+        let mut cur =
+            Cur { t: &t, ev: &md.doc.0, pos: 1, linked, look: Look::body(&t, false), key: 0, para: 0, select: None };
         cur.inline()
+    }
+
+    #[test]
+    fn word_range_selects_identifiers_and_punctuation() {
+        let s = "hello world_42, next!";
+        assert_eq!(&s[word_range(s, 1)], "hello");
+        assert_eq!(&s[word_range(s, 8)], "world_42");
+        assert_eq!(&s[word_range(s, 14)], ",");
+        assert_eq!(&s[word_range(s, 5)], " ");
+    }
+
+    #[test]
+    fn selected_text_slices_single_and_multi_paragraph_ranges() {
+        let md = Markdown::new("First paragraph here.\n\nSecond **bold** line.");
+        let one = selected_text(
+            &md,
+            true,
+            TextRange::ordered(TextPos { span: 1, offset: 6 }, TextPos { span: 1, offset: 15 }),
+        );
+        assert_eq!(one, "paragraph");
+        let across = selected_text(
+            &md,
+            true,
+            TextRange::ordered(TextPos { span: 1, offset: 16 }, TextPos { span: 2, offset: 11 }),
+        );
+        assert_eq!(across, "here.\nSecond bold");
     }
 
     fn urls(p: &Inline) -> Vec<String> {

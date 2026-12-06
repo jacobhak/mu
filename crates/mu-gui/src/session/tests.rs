@@ -788,13 +788,280 @@ fn commands_the_app_does_not_run_are_not_offered(cx: &mut TestAppContext) {
     };
     let names = |v: Vec<mu_front::host::complete::Entry>| v.into_iter().map(|e| e.name).collect::<Vec<_>>();
     assert_eq!(
-        names(palette::offered(vec![entry("login"), entry("retry"), entry("skill:deploy"), entry("hotkeys")])),
+        names(palette::offered(vec![entry("login"), entry("skill:deploy"), entry("hotkeys")])),
         ["login", "skill:deploy"]
     );
     let (view, vcx) = setup(cx);
-    view.update_in(vcx, |v, window, cx| v.slash("retry", window, cx));
+    view.update_in(vcx, |v, window, cx| v.slash("hotkeys", window, cx));
     let said = view.read_with(vcx, |v, _| notices(v));
-    assert!(said.iter().any(|t| t == "/retry is not available in the desktop app"), "{said:?}");
+    assert!(said.iter().any(|t| t == "/hotkeys is not available in the desktop app"), "{said:?}");
+}
+
+#[gpui::test]
+fn slash_arguments_reach_setup_and_remote_busy_commands_are_refused(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let seen = commands.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &SessionEvent, _| {
+            if let SessionEvent::SetupCommand { name, arg } = event {
+                seen.borrow_mut().push((name.clone(), arg.clone()));
+            }
+        })
+    });
+    for line in [
+        "/theme  dark",
+        "model provider/model",
+        "modelset work",
+        "login chatgpt",
+        "logout provider",
+        "mcp enable server",
+    ] {
+        view.update_in(vcx, |v, window, cx| v.slash(line, window, cx));
+    }
+    assert_eq!(
+        *commands.borrow(),
+        [
+            ("theme", "dark"),
+            ("model", "provider/model"),
+            ("modelset", "work"),
+            ("login", "chatgpt"),
+            ("logout", "provider"),
+            ("mcp", "enable server")
+        ]
+        .map(|(name, arg)| (name.to_string(), arg.to_string()))
+    );
+    view.update(vcx, |v, _| {
+        v.host_name = "a-remote-host".into();
+        v.agent.running = true;
+    });
+    for line in ["model other", "login provider", "logout provider", "mcp test server"] {
+        view.update_in(vcx, |v, window, cx| v.slash(line, window, cx));
+    }
+    assert_eq!(commands.borrow().len(), 6);
+    view.read_with(vcx, |v, _| {
+        assert_eq!(notices(v).iter().filter(|n| n.as_str() == mu_front::commands::BUSY).count(), 4);
+    });
+    view.update_in(vcx, |v, window, cx| v.slash("copy invalid", window, cx));
+    view.read_with(vcx, |v, _| assert!(notices(v).iter().any(|n| n == "Usage: /copy [code|cmd|link|local]")));
+}
+
+#[gpui::test]
+fn schedule_lists_cancels_and_ignores_cancelled_timers(cx: &mut TestAppContext) {
+    use crate::bridge::SessionIn;
+    let (view, vcx) = setup(cx);
+    let (session, mut rx) = Session::channel();
+    view.update(vcx, |v, _| {
+        v.session = Some(session);
+        v.agent.status.model_id = "provider/model".into();
+    });
+    for line in ["schedule 2s later", "schedule 1s first", "schedule list", "schedule cancel 1", "schedule list"] {
+        view.update_in(vcx, |v, window, cx| v.slash(line, window, cx));
+    }
+    view.read_with(vcx, |v, _| {
+        let said = notices(v);
+        assert!(
+            said.iter()
+                .any(|n| n.contains("1 · in") && n.contains("first") && n.contains("2 · in") && n.contains("later"))
+        );
+        assert!(said.iter().any(|n| n == "Cancelled: first"));
+        assert!(said.iter().any(|n| n.starts_with("1 · in") && n.ends_with("later")));
+    });
+    view.update_in(vcx, |v, window, cx| v.slash("schedule cancel all", window, cx));
+    vcx.run_until_parked();
+    vcx.executor().advance_clock(Duration::from_secs(3));
+    vcx.run_until_parked();
+    view.update_in(vcx, |v, window, cx| v.slash("schedule list", window, cx));
+    view.read_with(vcx, |v, _| assert_eq!(notices(v).last().unwrap(), "No scheduled prompts"));
+    assert!(!matches!(rx.try_recv(), Ok(SessionIn::Command(_))));
+}
+
+#[gpui::test]
+fn scheduled_prompt_waits_for_turn_end_then_is_sent_once(cx: &mut TestAppContext) {
+    use crate::bridge::SessionIn;
+    let (view, vcx) = setup(cx);
+    let (session, mut rx) = Session::channel();
+    view.update(vcx, |v, _| {
+        v.session = Some(session);
+        v.agent.status.model_id = "provider/model".into();
+        v.agent.running = true;
+    });
+    view.update_in(vcx, |v, window, cx| v.slash("schedule 1s follow up", window, cx));
+    vcx.run_until_parked();
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    view.update_in(vcx, |v, window, cx| v.slash("schedule list", window, cx));
+    view.read_with(vcx, |v, _| {
+        assert!(notices(v).iter().any(|n| n.contains("waiting for the turn to end") && n.contains("follow up")));
+    });
+    assert!(rx.try_recv().is_err());
+    event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+    assert!(matches!(rx.try_recv(), Ok(SessionIn::Command(Command::Prompt(input))) if input.text == "follow up"));
+    view.read_with(vcx, |v, _| assert!(v.agent.running));
+    view.update_in(vcx, |v, window, cx| v.slash("schedule list", window, cx));
+    view.read_with(vcx, |v, _| assert_eq!(notices(v).last().unwrap(), "No scheduled prompts"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[gpui::test]
+fn retry_review_deliver_cd_and_refresh_send_their_commands(cx: &mut TestAppContext) {
+    use crate::bridge::SessionIn;
+    use mu_base::events::{PlanMeta, Status};
+
+    let (view, vcx) = setup(cx);
+    let (session, mut rx) = Session::channel();
+    let host = session.host();
+    view.update(vcx, |v, _| {
+        v.session = Some(session);
+        v.host = Some(host);
+        v.cwd = PathBuf::from("/work/repo");
+        v.agent.set_home(Some("/home/me".into()));
+    });
+    let next_cmd = |rx: &mut UnboundedReceiver<SessionIn>| match rx.try_recv() {
+        Ok(SessionIn::Command(c)) => c,
+        _ => panic!("expected command"),
+    };
+
+    view.update_in(vcx, |v, window, cx| v.slash("retry", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::Retry));
+
+    view.update_in(vcx, |v, window, cx| v.slash("review check edge cases", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::Review(Some(f)) if f == "check edge cases"));
+    view.read_with(vcx, |v, _| assert!(v.agent.running, "/review starts a turn"));
+
+    // Non-busy_ok commands are refused while a turn runs; /refresh queues with a notice.
+    for cmd in ["retry", "review", "deliver p1", "cd /tmp"] {
+        let before = view.read_with(vcx, |v, _| notices(v).len());
+        view.update_in(vcx, |v, window, cx| v.slash(cmd, window, cx));
+        let said = view.read_with(vcx, |v, _| notices(v).split_off(before));
+        assert!(said.iter().any(|t| t == mu_front::commands::BUSY), "/{cmd} while busy: {said:?}");
+    }
+    view.update_in(vcx, |v, window, cx| v.slash("refresh", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::RefreshStatus));
+    view.read_with(vcx, |v, _| {
+        assert!(notices(v).iter().any(|t| t.contains("Status refresh queued")));
+    });
+
+    view.update(vcx, |v, _| v.agent.running = false);
+    view.update_in(vcx, |v, window, cx| v.slash("refresh bogus", window, cx));
+    view.read_with(vcx, |v, _| {
+        assert!(
+            v.agent
+                .entries()
+                .iter()
+                .any(|e| matches!(&e.block, Block::Error { text } if text.contains("Usage: /refresh")))
+        );
+    });
+
+    // /cd bare shows cwd; /cd <path> expands ~ against the agent's home or joins cwd.
+    view.update_in(vcx, |v, window, cx| v.slash("cd", window, cx));
+    view.read_with(vcx, |v, _| assert!(notices(v).iter().any(|t| t == "/work/repo")));
+    view.update_in(vcx, |v, window, cx| v.slash("cd sub", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::SetCwd(p) if p == std::path::Path::new("/work/repo/sub")));
+    view.update_in(vcx, |v, window, cx| v.slash("cd ~/other", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::SetCwd(p) if p == std::path::Path::new("/home/me/other")));
+
+    // /deliver <id> sends Deliver directly; bare /deliver lists plans and opens Kind::Deliver.
+    view.update_in(vcx, |v, window, cx| v.slash("deliver plan-7", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::Deliver(id) if id == "plan-7"));
+
+    let picked_kind = Rc::new(RefCell::new(None::<Kind>));
+    let slot = picked_kind.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, e, _| {
+            if let SessionEvent::Picker { kind, .. } = e {
+                *slot.borrow_mut() = Some(*kind);
+            }
+        })
+    });
+    view.update_in(vcx, |v, window, cx| v.slash("deliver", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::ListPlans));
+    event(
+        vcx,
+        &view,
+        AgentEvent::PlanList(vec![PlanMeta {
+            id: "plan-9".into(),
+            title: "Ship charts".into(),
+            status: Status::Pending,
+            repo: PathBuf::from("/work/repo"),
+            base: None,
+            read: vec![],
+            session: None,
+            created: "2026-12-06T00:00:00Z".into(),
+            updated: "2026-12-06T00:00:00Z".into(),
+            hash: "h".into(),
+            approved: None,
+            mode: "plan".into(),
+        }]),
+    );
+    assert_eq!(*picked_kind.borrow(), Some(Kind::Deliver));
+    view.update_in(vcx, |v, window, cx| v.pick(Kind::Deliver, "plan-9", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::Deliver(id) if id == "plan-9"));
+}
+
+#[gpui::test]
+fn session_skills_and_plugins_report_state_in_notices(cx: &mut TestAppContext) {
+    use crate::bridge::{HostProxy, SessionIn};
+    use mu_base::events::CacheStatus;
+    use mu_front::host::completion::{PLUGINS, PluginRow, SKILLS, SkillRow};
+
+    let (view, vcx) = setup(cx);
+    let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    view.update(vcx, |v, _| {
+        v.host = Some(HostProxy::new(tx));
+        v.agent.status.session_path = Some("/tmp/s1.jsonl".into());
+        v.agent.status.title = Some("GUI parity".into());
+        v.agent.status.local_dir = Some("/tmp/local".into());
+        v.agent.status.cache = Some(CacheStatus {
+            input: 100,
+            cache_read: 900,
+            cache_write: 0,
+            at_ms: mu_base::message::now_ms(),
+            changed: None,
+        });
+    });
+
+    view.update_in(vcx, |v, window, cx| v.slash("session", window, cx));
+    view.read_with(vcx, |v, _| {
+        let last = notices(v).pop().expect("session notice");
+        assert!(last.contains("/tmp/s1.jsonl"), "{last}");
+        assert!(last.contains("GUI parity"), "{last}");
+        assert!(last.contains("local://  /tmp/local"), "{last}");
+        assert!(last.contains("Prompt cache: last reply read 90%"), "{last}");
+    });
+
+    view.update_in(vcx, |v, window, cx| v.slash("skills", window, cx));
+    vcx.run_until_parked();
+    match calls.try_recv() {
+        Ok(SessionIn::HostCall { name, reply, .. }) if name == SKILLS => {
+            let rows = vec![SkillRow { name: "wt".into(), hidden: false, description: "Worktree flow".into() }];
+            let _ = reply.send(Ok(serde_json::to_value(&rows).unwrap()));
+        }
+        _ => panic!("expected SKILLS call"),
+    }
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert!(notices(v).iter().any(|t| t == "wt: Worktree flow"), "{:?}", notices(v));
+    });
+
+    view.update_in(vcx, |v, window, cx| v.slash("plugins", window, cx));
+    vcx.run_until_parked();
+    match calls.try_recv() {
+        Ok(SessionIn::HostCall { name, reply, .. }) if name == PLUGINS => {
+            let rows = vec![PluginRow {
+                name: "ghost".into(),
+                label: "Ghost text".into(),
+                running: true,
+                extra: "ready".into(),
+            }];
+            let _ = reply.send(Ok(serde_json::to_value(&rows).unwrap()));
+        }
+        _ => panic!("expected PLUGINS call"),
+    }
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert!(notices(v).iter().any(|t| t == "ghost · Ghost text · running · ready"), "{:?}", notices(v));
+    });
 }
 
 /// The frame loop runs only while something on screen moves: a clock once a second, a reveal at the frame rate, and
@@ -1517,4 +1784,79 @@ fn a_chip_picker_is_chosen_from_with_the_keys(cx: &mut TestAppContext) {
     view.read_with(vcx, |v, _| {
         assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.permissions.as_deref()), None, "Esc chose nothing");
     });
+}
+
+#[gpui::test]
+fn pointer_text_selection_copies_characters_words_and_transitions_across_blocks(cx: &mut TestAppContext) {
+    use crate::views::markdown::{self, TextTouch};
+    use crate::views::transcript::Touch;
+
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::UserPrompt { text: "first prompt here".into(), images: Vec::new(), command: None });
+    event(vcx, &view, AgentEvent::Text("alpha beta gamma".into()));
+    event(vcx, &view, AgentEvent::BlockEnd);
+    let ids: Vec<mu_front::block::BlockId> =
+        view.read_with(vcx, |v, _| v.agent.entries().iter().map(|e| e.id).collect());
+    assert!(ids.len() >= 2, "prompt and prose blocks exist");
+    let (prompt_id, prose_id) = (ids[0], ids[1]);
+    let line = "alpha beta gamma";
+
+    // Character drag inside prose: "beta" (bytes 6..10).
+    view.update_in(vcx, |v, window, cx| {
+        v.touch(
+            Touch::Text(
+                prose_id,
+                TextTouch::Down {
+                    span: 1,
+                    offset: 6,
+                    click_count: 1,
+                    word: markdown::word_range(line, 6),
+                    len: line.len(),
+                },
+            ),
+            window,
+            cx,
+        );
+        v.touch(
+            Touch::Text(
+                prose_id,
+                TextTouch::Over { span: 1, offset: 10, word: markdown::word_range(line, 10), len: line.len() },
+            ),
+            window,
+            cx,
+        );
+        assert!(v.copy_selection(cx), "character selection copies");
+        assert!(v.transcript.selected.is_empty(), "in-block selection does not whole-tint the block");
+        assert!(v.transcript.text_selection.is_some());
+    });
+    assert_eq!(vcx.read_from_clipboard().and_then(|c| c.text()), Some("beta".into()));
+
+    // Double-click word selection: "gamma" (bytes 11..16).
+    view.update_in(vcx, |v, window, cx| {
+        v.touch(
+            Touch::Text(
+                prose_id,
+                TextTouch::Down {
+                    span: 1,
+                    offset: 13,
+                    click_count: 2,
+                    word: markdown::word_range(line, 13),
+                    len: line.len(),
+                },
+            ),
+            window,
+            cx,
+        );
+        assert!(v.copy_selection(cx), "double-click word selection copies");
+    });
+    assert_eq!(vcx.read_from_clipboard().and_then(|c| c.text()), Some("gamma".into()));
+
+    // Dragging across into the prompt block transitions to whole-block selection.
+    view.update_in(vcx, |v, window, cx| {
+        v.touch(Touch::Text(prompt_id, TextTouch::Over { span: 1, offset: 3, word: 0..5, len: 17 }), window, cx);
+        assert!(v.transcript.text_selection.is_none(), "cross-block drag clears in-block selection");
+        assert!(v.transcript.selected.contains(&prompt_id) && v.transcript.selected.contains(&prose_id));
+        assert!(v.copy_selection(cx), "cross-block selection copies both blocks");
+    });
+    assert_eq!(vcx.read_from_clipboard().and_then(|c| c.text()), Some("first prompt here\n\nalpha beta gamma".into()));
 }

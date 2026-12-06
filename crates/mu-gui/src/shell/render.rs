@@ -372,7 +372,10 @@ impl Shell {
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
         let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
-        let list = crate::views::palette::view(&c, &p.model, Some(&p.line));
+        let shell = cx.entity();
+        let pick: crate::views::palette::Pick =
+            Rc::new(move |index, window, app| shell.update(app, |this, cx| this.palette_pick(index, window, cx)));
+        let list = crate::views::palette::view(&c, &p.model, Some(&p.line), Some(&pick));
         Some(
             press::surface_down(
                 div()
