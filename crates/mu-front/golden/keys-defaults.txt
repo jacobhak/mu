@@ -163,7 +163,7 @@ overlay.approval_pattern: e
 overlay.memory_revert: r
 window.agent_palette: Super+p, Ctrl+Shift+P, Ctrl+X b
 window.full_palette: Super+k, Ctrl+Shift+K, Alt+x
-window.next_request: Ctrl+X a
+window.next_request: Shift+Super+Enter, Ctrl+Shift+Enter, Ctrl+X a
 window.new_tab: Super+t, Ctrl+Shift+T, Ctrl+X t 2
 window.close_tab: Ctrl+X t 0
 window.next_tab: Shift+Super+], Ctrl+PageDown, Ctrl+X t o

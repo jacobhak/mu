@@ -10,7 +10,7 @@ binds! {
     /// The palette over everything: actions, slash commands, agents, layouts, views.
     WINDOW_FULL_PALETTE = "window", "full_palette", ["cmd+k", "ctrl+shift+k", "alt+x"];
     /// Jump to the oldest request waiting on you.
-    WINDOW_NEXT_REQUEST = "window", "next_request", ["ctrl+x a"];
+    WINDOW_NEXT_REQUEST = "window", "next_request", ["cmd+shift+enter", "ctrl+shift+enter", "ctrl+x a"];
 
     // Tabs.
     WINDOW_NEW_TAB = "window", "new_tab", ["cmd+t", "ctrl+shift+t", "ctrl+x t 2"];

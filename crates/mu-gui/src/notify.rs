@@ -88,8 +88,8 @@ pub trait Poster {
     fn post(&self, n: &Notification, on_click: Box<dyn FnOnce() + Send>);
 }
 
-/// The OS's notification centre: `notify-rust` (D-Bus on Linux, NSUserNotificationCenter on macOS). Each one waits for
-/// its click on a thread of its own.
+/// The OS's notification centre: `notify-rust` (D-Bus on Linux, `UNUserNotificationCenter` on macOS). Each one waits
+/// for its click on a thread of its own.
 pub struct Os;
 
 impl Poster for Os {
@@ -97,7 +97,7 @@ impl Poster for Os {
         let n = n.clone();
         std::thread::spawn(move || {
             #[cfg(target_os = "macos")]
-            deliver_as_app();
+            request_macos_auth();
             let mut shown = notify_rust::Notification::new();
             shown.appname("mu").summary(&n.title).subtitle(&n.subtitle);
             // Linux has no subtitle: the host leads the body. The "default" action is the click.
@@ -107,7 +107,6 @@ impl Poster for Os {
             shown.body(&format!("{}\n{}", n.subtitle, n.body)).action("default", "Open");
             // gate: allow(swallowed-error) the window's badge shows the same event when the OS notification does not
             if let Ok(handle) = shown.show() {
-                // macOS delivers the notification inside `wait_for_action`, which returns on the click or the close.
                 handle.wait_for_action(|action| {
                     if action == "default" {
                         on_click();
@@ -118,16 +117,12 @@ impl Poster for Os {
     }
 }
 
-/// The app a macOS notification is delivered as, set once. Left to the library it looks the placeholder name
-/// "use_default" up with AppleScript, which opens a "Choose Application" dialog on the first notification. The
-/// bundle's own id when run from `mu.app`, else Finder, which is the library's own fallback.
+/// Requests `UNUserNotificationCenter` authorisation once per process (a no-op outside a signed `.app` bundle).
 #[cfg(target_os = "macos")]
-fn deliver_as_app() {
+fn request_macos_auth() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let bundled = std::env::current_exe().is_ok_and(|e| e.components().any(|c| c.as_os_str() == "mu.app"));
-        let app = if bundled { "dev.mu.app" } else { "com.apple.Finder" };
-        ux::best_effort(notify_rust::set_application(app));
+        ux::best_effort(notify_rust::request_auth_blocking());
     });
 }
 
