@@ -402,6 +402,15 @@ impl SessionView {
         self.draft.is_some()
     }
 
+    /// Whether this draft holds unsent work (typed text, attached images, or a first message starting an agent)
+    /// that would be lost if the tile were dropped.
+    pub(crate) fn has_draft_content(&self, cx: &App) -> bool {
+        self.is_draft()
+            && (!self.composer_text(cx).trim().is_empty()
+                || !self.composer.read(cx).images().is_empty()
+                || self.first.is_some())
+    }
+
     /// The first message of a draft: it shows at once, and an agent starts for it.
     fn start_from_draft(&mut self, input: UserInput, cx: &mut Context<Self>) {
         let Some(draft) = &self.draft else { return };
