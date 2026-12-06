@@ -64,6 +64,14 @@ fn main() {
         eprintln!("shots: build with `--features shots`");
         std::process::exit(2);
     }
+    // Started from the Dock or a launcher, the app has the system's `PATH` and none of the variables the shell's
+    // startup files set (`MU_PROFILE`, where `mu` and `agy` live): the agents it starts would inherit that.
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        for (k, v) in mu_common::login_env::load().unwrap_or_default() {
+            // SAFETY: nothing else runs yet: no window, runtime or worker thread has started.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
     // `--profile <name>` / `--profile=<name>`: start under that profile.
     if let Some(name) = parse_profile_arg(std::env::args().skip(1)) {
         match name {
