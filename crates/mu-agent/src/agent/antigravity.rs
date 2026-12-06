@@ -67,6 +67,10 @@ pub(super) struct AntigravityRuntime {
     gemini_dir: Option<PathBuf>,
     app_data_dir: Option<String>,
     inflight_cancels: HashMap<String, CancellationToken>,
+    /// Latest context occupancy reported by `usage_update`, paired with `messages.len()` at that moment.
+    context_used: Option<(u64, usize)>,
+    /// Latest context window size reported by `usage_update`.
+    context_window: Option<u32>,
 }
 
 impl AntigravityRuntime {
@@ -127,6 +131,50 @@ fn user_message_to_acp_blocks(msg: &Message) -> Vec<ContentBlock> {
         }
         other => vec![ContentBlock::text(format!("{other:?}"))],
     }
+}
+
+fn messages_to_acp_blocks(msgs: &[Message]) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    for msg in msgs {
+        for block in user_message_to_acp_blocks(msg) {
+            match (blocks.last_mut(), block) {
+                (Some(ContentBlock::Text { text: prev }), ContentBlock::Text { text }) => {
+                    if !prev.is_empty() && !text.is_empty() {
+                        prev.push_str("\n\n");
+                    }
+                    prev.push_str(&text);
+                }
+                (_, b) => blocks.push(b),
+            }
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push(ContentBlock::text(String::new()));
+    }
+    blocks
+}
+
+fn prompt_usage_to_mu(u: &mu_antigravity::PromptUsage) -> Usage {
+    // Antigravity ACP normally includes `thoughtTokens` inside `outputTokens` (so
+    // `input + output + cached == total`). Only add `thoughtTokens` when `total_tokens`
+    // confirms it was reported separately, and strip `cached_read_tokens` from `input_tokens`
+    // if `total_tokens` confirms `input_tokens` already included cached reads.
+    let base = u.input_tokens + u.output_tokens + u.cached_read_tokens + u.cached_write_tokens;
+    let output = if u.total_tokens > 0 && base + u.thought_tokens == u.total_tokens {
+        u.output_tokens + u.thought_tokens
+    } else {
+        u.output_tokens
+    };
+    let input = if u.total_tokens > 0
+        && u.cached_read_tokens > 0
+        && u.cached_read_tokens <= u.input_tokens
+        && u.input_tokens + output + u.cached_write_tokens == u.total_tokens
+    {
+        u.input_tokens - u.cached_read_tokens
+    } else {
+        u.input_tokens
+    };
+    Usage { input, output, cache_read: u.cached_read_tokens, cache_write: u.cached_write_tokens, ..Usage::default() }
 }
 
 fn prepend_handoff(mut blocks: Vec<ContentBlock>, handoff: &str) -> Vec<ContentBlock> {
@@ -417,45 +465,78 @@ impl Agent {
                 gemini_dir,
                 app_data_dir,
                 inflight_cancels: HashMap::new(),
+                context_used: None,
+                context_window: None,
             });
             !resumed
         };
 
         // Sync model and thought_level if they differ from the active session settings.
-        if let Some(rt) = self.antigravity.as_mut() {
-            if !desired_model.is_empty() && rt.model != desired_model {
-                match rt.handle.session_set_config_option(&rt.session_id, "model", &desired_model).await {
-                    Ok(opts) => {
-                        if !opts.is_empty() {
-                            rt.thought_level = opts
-                                .iter()
-                                .find(|c| c.id == "thought_level" || c.category.as_deref() == Some("thought_level"))
-                                .map(|c| c.current_value.clone());
-                            rt.config_options = opts;
-                        }
+        if let Some(rt) = self.antigravity.as_mut()
+            && !desired_model.is_empty()
+            && rt.model != desired_model
+        {
+            match rt.handle.session_set_config_option(&rt.session_id, "model", &desired_model).await {
+                Ok(opts) => {
+                    if !opts.is_empty() {
+                        rt.thought_level = opts
+                            .iter()
+                            .find(|c| c.id == "thought_level" || c.category.as_deref() == Some("thought_level"))
+                            .map(|c| c.current_value.clone());
+                        rt.config_options = opts;
+                    }
+                    rt.model = desired_model;
+                    rt.context_used = None;
+                    rt.context_window = None;
+                }
+                Err(_) => {
+                    if rt.handle.session_set_model(&rt.session_id, &desired_model).await.is_ok() {
                         rt.model = desired_model;
-                    }
-                    Err(_) => {
-                        if rt.handle.session_set_model(&rt.session_id, &desired_model).await.is_ok() {
-                            rt.model = desired_model;
-                        }
+                        rt.context_used = None;
+                        rt.context_window = None;
                     }
                 }
-            }
-
-            if let Some(desired_thought) = map_thought_level(self.model.thinking, &rt.config_options)
-                && rt.thought_level.as_deref() != Some(desired_thought.as_str())
-                && let Ok(opts) =
-                    rt.handle.session_set_config_option(&rt.session_id, "thought_level", &desired_thought).await
-            {
-                if !opts.is_empty() {
-                    rt.config_options = opts;
-                }
-                rt.thought_level = Some(desired_thought);
             }
         }
 
+        self.sync_antigravity_thought_level().await;
+
         Ok(fresh_session)
+    }
+
+    async fn sync_antigravity_thought_level(&mut self) {
+        let thinking = self.model.live_thinking.get();
+        if let Some(rt) = self.antigravity.as_mut()
+            && let Some(desired_thought) = map_thought_level(thinking, &rt.config_options)
+            && rt.thought_level.as_deref() != Some(desired_thought.as_str())
+            && let Ok(opts) =
+                rt.handle.session_set_config_option(&rt.session_id, "thought_level", &desired_thought).await
+        {
+            if !opts.is_empty() {
+                rt.config_options = opts;
+            }
+            rt.thought_level = Some(desired_thought);
+        }
+    }
+
+    /// Context occupancy reported by Antigravity's `usage_update`, plus estimates of any messages
+    /// appended after it.
+    pub(super) fn antigravity_context_tokens(&self) -> Option<u64> {
+        if !self.model.model.is_antigravity() {
+            return None;
+        }
+        let (used, at_len) = self.antigravity.as_ref()?.context_used?;
+        let entries = self.messages.entries();
+        if at_len > entries.len() || at_len < self.compaction.fresh_from {
+            return None;
+        }
+        let trailing: u64 = entries[at_len..].iter().map(|e| e.msg.estimate_tokens(&self.model.model)).sum();
+        Some(used.saturating_add(trailing))
+    }
+
+    /// Context window size last reported by Antigravity's `usage_update`.
+    pub(super) fn antigravity_context_window(&self) -> Option<u32> {
+        self.antigravity.as_ref()?.context_window
     }
 
     /// Main turn loop for `RuntimeKind::Antigravity` models.
@@ -481,286 +562,335 @@ impl Agent {
             None => return Flow::Failed,
         };
 
-        let mut prompt_rx = match handle.session_prompt_start(&session_id, &prompt_blocks).await {
-            Ok(rx) => rx,
-            Err(e) => {
-                self.drop_antigravity();
-                self.error(format!("error: failed to send prompt to antigravity acp: {e}"));
-                return Flow::Failed;
-            }
-        };
-
-        let mut streamed_text = String::new();
-        let mut streamed_thinking = String::new();
-        let mut cancel_sent = false;
-
         loop {
-            enum Event {
-                Cancelled,
-                Mcp(Option<McpHttpEvent>),
-                Acp(Option<Inbound>),
-                PromptDone(Result<Result<Value, mu_antigravity::JsonRpcError>, tokio::sync::oneshot::error::RecvError>),
-            }
-
-            let ev = {
-                let Some(rt) = self.antigravity.as_mut() else {
+            let mut prompt_rx = match handle.session_prompt_start(&session_id, &prompt_blocks).await {
+                Ok(rx) => rx,
+                Err(e) => {
+                    self.drop_antigravity();
+                    self.error(format!("error: failed to send prompt to antigravity acp: {e}"));
                     return Flow::Failed;
-                };
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled(), if !cancel_sent => Event::Cancelled,
-                    m = rt.mcp_rx.recv() => Event::Mcp(m),
-                    a = rt.client.recv() => Event::Acp(a),
-                    p = &mut prompt_rx => Event::PromptDone(p),
                 }
             };
 
-            match ev {
-                Event::Cancelled => {
-                    cancel_sent = true;
-                    let _ = handle.session_cancel(&session_id).await;
-                    if let Some(rt) = self.antigravity.as_mut() {
-                        for tok in rt.inflight_cancels.values() {
+            let mut streamed_text = String::new();
+            let mut streamed_thinking = String::new();
+            let mut cancel_sent = false;
+            let mut urgent_sent = false;
+            let mut got_usage_update = false;
+            let mut urgent_tok = self.call_token(cancel);
+
+            let prompt_res = loop {
+                enum Event {
+                    Cancelled,
+                    UrgentInterrupt,
+                    Mcp(Option<McpHttpEvent>),
+                    Acp(Option<Inbound>),
+                    PromptDone(
+                        Result<Result<Value, mu_antigravity::JsonRpcError>, tokio::sync::oneshot::error::RecvError>,
+                    ),
+                }
+
+                let ev = {
+                    let Some(rt) = self.antigravity.as_mut() else {
+                        return Flow::Failed;
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled(), if !cancel_sent => Event::Cancelled,
+                        _ = urgent_tok.cancelled(), if !cancel_sent && !urgent_sent => Event::UrgentInterrupt,
+                        m = rt.mcp_rx.recv() => Event::Mcp(m),
+                        a = rt.client.recv() => Event::Acp(a),
+                        p = &mut prompt_rx => Event::PromptDone(p),
+                    }
+                };
+
+                match ev {
+                    Event::Cancelled => {
+                        cancel_sent = true;
+                        let _ = handle.session_cancel(&session_id).await;
+                        if let Some(rt) = self.antigravity.as_mut() {
+                            for tok in rt.inflight_cancels.values() {
+                                tok.cancel();
+                            }
+                        }
+                    }
+                    Event::UrgentInterrupt => {
+                        urgent_sent = true;
+                        let _ = handle.session_cancel(&session_id).await;
+                        if let Some(rt) = self.antigravity.as_mut() {
+                            for tok in rt.inflight_cancels.values() {
+                                tok.cancel();
+                            }
+                        }
+                    }
+                    Event::Mcp(Some(McpHttpEvent::Call { rpc_id, name, args, reply_tx, cancel: http_cancel })) => {
+                        let tool_use_id = format!("ag-mcp-{}", rpc_key(&rpc_id));
+                        let call_cancel = cancel.child_token();
+                        // Also cancel if HTTP client drops the connection.
+                        let linked_cancel = call_cancel.clone();
+                        let watcher = tokio::spawn(async move {
+                            http_cancel.cancelled().await;
+                            linked_cancel.cancel();
+                        });
+
+                        let rk = rpc_key(&rpc_id);
+                        if let Some(rt) = self.antigravity.as_mut() {
+                            rt.inflight_cancels.insert(rk.clone(), call_cancel.clone());
+                        }
+
+                        // The call is stored before its result, with what the model said up to it, so the history
+                        // stays paired for whichever model answers next.
+                        let mut blocks = Vec::new();
+                        if !streamed_thinking.is_empty() {
+                            blocks.push(Block::Thinking {
+                                thinking: std::mem::take(&mut streamed_thinking),
+                                thinking_signature: None,
+                                secs: None,
+                            });
+                        }
+                        if !streamed_text.is_empty() {
+                            blocks.push(Block::Text { text: std::mem::take(&mut streamed_text) });
+                        }
+                        if !blocks.is_empty() {
+                            self.emit(AgentEvent::BlockEnd);
+                        }
+                        blocks.push(Block::ToolCall {
+                            id: tool_use_id.clone(),
+                            name: name.clone(),
+                            arguments: args.clone(),
+                        });
+                        let call = Message::Assistant {
+                            content: blocks,
+                            api: self.model.model.api.as_str().into(),
+                            provider: self.model.model.provider.clone(),
+                            model: self.model.model.id.clone(),
+                            usage: Usage::default(),
+                            stop_reason: StopReason::ToolUse,
+                            error_message: None,
+                            response_id: None,
+                            timestamp: now_ms(),
+                        };
+                        self.record_reply(call, StopReason::ToolUse);
+
+                        let (args, stop) = self.open_tool(&tool_use_id, &name, args).await;
+                        let out = self.run_opened(&tool_use_id, &name, args, stop, None, &call_cancel).await;
+                        self.push_result(&tool_use_id, &name, &out);
+
+                        watcher.abort();
+                        if let Some(rt) = self.antigravity.as_mut() {
+                            rt.inflight_cancels.remove(&rk);
+                        }
+
+                        let mcp_val = tool_output_to_mcp(&out);
+                        let _ = reply_tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": mcp_val,
+                        }));
+
+                        // `run_opened` replaced `inbox.tool_cancel`; re-arm our urgent listener.
+                        urgent_tok = self.call_token(cancel);
+                        if !cancel_sent && !urgent_sent && self.ports.inbox.borrow().urgent {
+                            urgent_sent = true;
+                            let _ = handle.session_cancel(&session_id).await;
+                        }
+                    }
+                    Event::Mcp(Some(McpHttpEvent::Cancel { request_id })) => {
+                        let rk = rpc_key(&request_id);
+                        if let Some(rt) = self.antigravity.as_mut()
+                            && let Some(tok) = rt.inflight_cancels.remove(&rk)
+                        {
                             tok.cancel();
                         }
                     }
+                    Event::Mcp(None) => {}
+                    Event::Acp(Some(Inbound::Update { update, .. })) => {
+                        if matches!(update, SessionUpdate::UsageUpdate { used, .. } if used > 0) {
+                            got_usage_update = true;
+                        }
+                        self.handle_antigravity_update(update, &mut streamed_text, &mut streamed_thinking);
+                    }
+                    Event::Acp(Some(Inbound::PermissionRequest(req))) => {
+                        let decision = self.decide_antigravity_permission(&req);
+                        let _ = handle.reply_permission(req.rpc_id, decision).await;
+                    }
+                    Event::Acp(Some(Inbound::ServerRequest { rpc_id, method, .. })) => {
+                        let _ = handle.reply_error(rpc_id, -32601, &format!("unsupported method: {method}")).await;
+                    }
+                    Event::Acp(Some(Inbound::Eof { stderr_tail, .. })) => {
+                        self.antigravity = None;
+                        if cancel.is_cancelled() {
+                            return Flow::Aborted;
+                        }
+                        let tail = stderr_tail_str(Some(&stderr_tail), &handle);
+                        let msg = if tail.is_empty() {
+                            "Antigravity ACP exited unexpectedly".to_string()
+                        } else {
+                            format!("Antigravity ACP exited: {}", secrets::redact(&tail, &self.cwd).text)
+                        };
+                        self.error(format!("error: {msg}"));
+                        return Flow::Failed;
+                    }
+                    Event::Acp(None) => {
+                        self.antigravity = None;
+                        if cancel.is_cancelled() {
+                            return Flow::Aborted;
+                        }
+                        let tail = handle.stderr_tail();
+                        let msg = if tail.is_empty() {
+                            "Antigravity ACP exited unexpectedly".to_string()
+                        } else {
+                            format!("Antigravity ACP exited: {}", secrets::redact(&tail, &self.cwd).text)
+                        };
+                        self.error(format!("error: {msg}"));
+                        return Flow::Failed;
+                    }
+                    Event::PromptDone(res) => break res,
                 }
-                Event::Mcp(Some(McpHttpEvent::Call { rpc_id, name, args, reply_tx, cancel: http_cancel })) => {
-                    let tool_use_id = format!("ag-mcp-{}", rpc_key(&rpc_id));
-                    let call_cancel = cancel.child_token();
-                    // Also cancel if HTTP client drops the connection.
-                    let linked_cancel = call_cancel.clone();
-                    let watcher = tokio::spawn(async move {
-                        http_cancel.cancelled().await;
-                        linked_cancel.cancel();
-                    });
+            };
 
-                    let rk = rpc_key(&rpc_id);
-                    if let Some(rt) = self.antigravity.as_mut() {
-                        rt.inflight_cancels.insert(rk.clone(), call_cancel.clone());
+            // Drain any session/update notifications queued before the prompt RPC response.
+            let mut pending_updates = Vec::new();
+            if let Some(rt) = self.antigravity.as_mut() {
+                while let Some(ev) = rt.client.try_recv() {
+                    if let Inbound::Update { update, .. } = ev {
+                        pending_updates.push(update);
                     }
+                }
+            }
+            for u in pending_updates {
+                if matches!(u, SessionUpdate::UsageUpdate { used, .. } if used > 0) {
+                    got_usage_update = true;
+                }
+                self.handle_antigravity_update(u, &mut streamed_text, &mut streamed_thinking);
+            }
 
-                    // The call is stored before its result, with what the model said up to it, so the history
-                    // stays paired for whichever model answers next.
-                    let mut blocks = Vec::new();
-                    if !streamed_thinking.is_empty() {
-                        blocks.push(Block::Thinking {
-                            thinking: std::mem::take(&mut streamed_thinking),
-                            thinking_signature: None,
-                            secs: None,
-                        });
-                    }
-                    if !streamed_text.is_empty() {
-                        blocks.push(Block::Text { text: std::mem::take(&mut streamed_text) });
-                    }
-                    if !blocks.is_empty() {
-                        self.emit(AgentEvent::BlockEnd);
-                    }
-                    blocks.push(Block::ToolCall {
-                        id: tool_use_id.clone(),
-                        name: name.clone(),
-                        arguments: args.clone(),
-                    });
-                    let call = Message::Assistant {
-                        content: blocks,
-                        api: self.model.model.api.as_str().into(),
-                        provider: self.model.model.provider.clone(),
-                        model: self.model.model.wire_id.clone(),
-                        usage: Usage::default(),
-                        stop_reason: StopReason::ToolUse,
-                        error_message: None,
-                        response_id: None,
-                        timestamp: now_ms(),
-                    };
-                    self.record_reply(call, StopReason::ToolUse);
+            if !streamed_text.is_empty() || !streamed_thinking.is_empty() {
+                self.emit(AgentEvent::BlockEnd);
+            }
 
-                    let (args, stop) = self.open_tool(&tool_use_id, &name, args).await;
-                    let out = self.run_opened(&tool_use_id, &name, args, stop, None, &call_cancel).await;
-                    self.push_result(&tool_use_id, &name, &out);
-
-                    watcher.abort();
-                    if let Some(rt) = self.antigravity.as_mut() {
-                        rt.inflight_cancels.remove(&rk);
-                    }
-
-                    let mcp_val = tool_output_to_mcp(&out);
-                    let _ = reply_tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "result": mcp_val,
-                    }));
-                }
-                Event::Mcp(Some(McpHttpEvent::Cancel { request_id })) => {
-                    let rk = rpc_key(&request_id);
-                    if let Some(rt) = self.antigravity.as_mut()
-                        && let Some(tok) = rt.inflight_cancels.remove(&rk)
-                    {
-                        tok.cancel();
-                    }
-                }
-                Event::Mcp(None) => {}
-                Event::Acp(Some(Inbound::Update { update, .. })) => {
-                    self.handle_antigravity_update(update, &mut streamed_text, &mut streamed_thinking);
-                }
-                Event::Acp(Some(Inbound::PermissionRequest(req))) => {
-                    let decision = self.decide_antigravity_permission(&req);
-                    let _ = handle.reply_permission(req.rpc_id, decision).await;
-                }
-                Event::Acp(Some(Inbound::ServerRequest { rpc_id, method, .. })) => {
-                    let _ = handle.reply_error(rpc_id, -32601, &format!("unsupported method: {method}")).await;
-                }
-                Event::Acp(Some(Inbound::Eof { stderr_tail, .. })) => {
-                    self.antigravity = None;
+            let prompt_res = match prompt_res {
+                Ok(Ok(v)) => mu_antigravity::protocol::parse_prompt_result(&v),
+                Ok(Err(rpc_err)) => {
                     if cancel.is_cancelled() {
                         return Flow::Aborted;
                     }
-                    let tail = stderr_tail_str(Some(&stderr_tail), &handle);
-                    let msg = if tail.is_empty() {
-                        "Antigravity ACP exited unexpectedly".to_string()
+                    let msg = if is_auth_error(&rpc_err) {
+                        format!(
+                            "Antigravity authentication required ({}). Run `antigravity` to sign in, then retry.",
+                            rpc_err.message
+                        )
                     } else {
-                        format!("Antigravity ACP exited: {}", secrets::redact(&tail, &self.cwd).text)
+                        format!("Antigravity ACP error: {rpc_err}")
                     };
-                    self.error(format!("error: {msg}"));
+                    self.error(format!("error: {}", secrets::redact(&msg, &self.cwd).text));
                     return Flow::Failed;
                 }
-                Event::Acp(None) => {
+                Err(_) => {
                     self.antigravity = None;
                     if cancel.is_cancelled() {
                         return Flow::Aborted;
                     }
                     let tail = handle.stderr_tail();
                     let msg = if tail.is_empty() {
-                        "Antigravity ACP exited unexpectedly".to_string()
+                        "Antigravity ACP exited during prompt".to_string()
                     } else {
                         format!("Antigravity ACP exited: {}", secrets::redact(&tail, &self.cwd).text)
                     };
                     self.error(format!("error: {msg}"));
                     return Flow::Failed;
                 }
-                Event::PromptDone(res) => {
-                    // Drain any session/update notifications queued before the prompt RPC response.
-                    let mut pending_updates = Vec::new();
-                    if let Some(rt) = self.antigravity.as_mut() {
-                        while let Some(ev) = rt.client.try_recv() {
-                            if let Inbound::Update { update, .. } = ev {
-                                pending_updates.push(update);
-                            }
-                        }
-                    }
-                    for u in pending_updates {
-                        self.handle_antigravity_update(u, &mut streamed_text, &mut streamed_thinking);
-                    }
+            };
 
-                    if !streamed_text.is_empty() || !streamed_thinking.is_empty() {
-                        self.emit(AgentEvent::BlockEnd);
-                    }
-
-                    let prompt_res = match res {
-                        Ok(Ok(v)) => mu_antigravity::protocol::parse_prompt_result(&v),
-                        Ok(Err(rpc_err)) => {
-                            if cancel.is_cancelled() {
-                                return Flow::Aborted;
-                            }
-                            let msg = if is_auth_error(&rpc_err) {
-                                format!(
-                                    "Antigravity authentication required ({}). Run `antigravity` to sign in, then retry.",
-                                    rpc_err.message
-                                )
-                            } else {
-                                format!("Antigravity ACP error: {rpc_err}")
-                            };
-                            self.error(format!("error: {}", secrets::redact(&msg, &self.cwd).text));
-                            return Flow::Failed;
-                        }
-                        Err(_) => {
-                            self.antigravity = None;
-                            if cancel.is_cancelled() {
-                                return Flow::Aborted;
-                            }
-                            let tail = handle.stderr_tail();
-                            let msg = if tail.is_empty() {
-                                "Antigravity ACP exited during prompt".to_string()
-                            } else {
-                                format!("Antigravity ACP exited: {}", secrets::redact(&tail, &self.cwd).text)
-                            };
-                            self.error(format!("error: {msg}"));
-                            return Flow::Failed;
-                        }
-                    };
-
-                    let mut assistant_blocks = Vec::new();
-                    if !streamed_thinking.is_empty() {
-                        assistant_blocks.push(Block::Thinking {
-                            thinking: streamed_thinking,
-                            thinking_signature: None,
-                            secs: None,
-                        });
-                    }
-                    if !streamed_text.is_empty() {
-                        assistant_blocks.push(Block::Text { text: streamed_text });
-                    }
-
-                    let usage = prompt_res
-                        .usage
-                        .map(|u| Usage {
-                            input: u.input_tokens,
-                            output: u.output_tokens + u.thought_tokens,
-                            cache_read: u.cached_read_tokens,
-                            cache_write: u.cached_write_tokens,
-                            ..Usage::default()
-                        })
-                        .unwrap_or_default();
-
-                    let stop = if cancel.is_cancelled() || prompt_res.stop_reason == "cancelled" {
-                        StopReason::Aborted
-                    } else {
-                        StopReason::Stop
-                    };
-
-                    if !assistant_blocks.is_empty() {
-                        let msg = Message::Assistant {
-                            content: assistant_blocks,
-                            api: self.model.model.api.as_str().into(),
-                            provider: self.model.model.provider.clone(),
-                            model: self.model.model.wire_id.clone(),
-                            usage,
-                            stop_reason: stop,
-                            error_message: None,
-                            response_id: None,
-                            timestamp: now_ms(),
-                        };
-                        self.record_reply(msg, stop);
-                    }
-
-                    // Persist resumable checkpoint at settled boundary.
-                    if !cancel.is_cancelled()
-                        && let Some(rt) = self.antigravity.as_ref()
-                    {
-                        let ck = AntigravityCheckpoint {
-                            session_id: rt.session_id.clone(),
-                            last_entry_id: self.messages.last_id().map(String::from),
-                            command: rt.command.display().to_string(),
-                            gemini_dir: rt.gemini_dir.as_ref().map(|p| p.display().to_string()),
-                            app_data_dir: rt.app_data_dir.clone(),
-                            epoch: rt.handle.epoch(),
-                        };
-                        if let Some(s) = self.session.as_mut()
-                            && let Ok(v) = serde_json::to_value(&ck)
-                        {
-                            s.custom(ANTIGRAVITY_CHECKPOINT_TYPE, v);
-                        }
-                        self.antigravity_checkpoint = Some(ck);
-                    }
-
-                    if cancel.is_cancelled() || prompt_res.stop_reason == "cancelled" {
-                        return Flow::Aborted;
-                    }
-                    if self.ports.inbox.borrow().stop {
-                        return Flow::Stopped;
-                    }
-                    return Flow::Done;
-                }
+            let mut assistant_blocks = Vec::new();
+            if !streamed_thinking.is_empty() {
+                assistant_blocks.push(Block::Thinking {
+                    thinking: streamed_thinking,
+                    thinking_signature: None,
+                    secs: None,
+                });
             }
+            if !streamed_text.is_empty() {
+                assistant_blocks.push(Block::Text { text: streamed_text });
+            }
+
+            let mut usage = prompt_res.usage.as_ref().map(prompt_usage_to_mu).unwrap_or_default();
+
+            let stop = if cancel.is_cancelled() || (prompt_res.stop_reason == "cancelled" && !urgent_sent) {
+                StopReason::Aborted
+            } else {
+                StopReason::Stop
+            };
+
+            if !assistant_blocks.is_empty() {
+                // `usage_update` already includes this reply; advance its anchor so `record_reply`'s
+                // status emission does not add this reply's estimate on top of `used`.
+                if got_usage_update
+                    && let Some(rt) = self.antigravity.as_mut()
+                    && let Some((used, _)) = rt.context_used
+                {
+                    rt.context_used = Some((used, self.messages.len() + 1));
+                }
+                let msg = Message::Assistant {
+                    content: assistant_blocks,
+                    api: self.model.model.api.as_str().into(),
+                    provider: self.model.model.provider.clone(),
+                    model: self.model.model.id.clone(),
+                    usage,
+                    stop_reason: stop,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: now_ms(),
+                };
+                self.record_reply(msg, stop);
+            } else if usage.input + usage.output + usage.cache_read + usage.cache_write > 0 {
+                self.costs.cost.record(&self.model.model.provider, &self.model.model.id, &mut usage);
+                self.emit_status();
+            }
+
+            // Persist resumable checkpoint at settled boundary.
+            if !cancel.is_cancelled()
+                && let Some(rt) = self.antigravity.as_ref()
+            {
+                let ck = AntigravityCheckpoint {
+                    session_id: rt.session_id.clone(),
+                    last_entry_id: self.messages.last_id().map(String::from),
+                    command: rt.command.display().to_string(),
+                    gemini_dir: rt.gemini_dir.as_ref().map(|p| p.display().to_string()),
+                    app_data_dir: rt.app_data_dir.clone(),
+                    epoch: rt.handle.epoch(),
+                };
+                if let Some(s) = self.session.as_mut()
+                    && let Ok(v) = serde_json::to_value(&ck)
+                {
+                    s.custom(ANTIGRAVITY_CHECKPOINT_TYPE, v);
+                }
+                self.antigravity_checkpoint = Some(ck);
+            }
+
+            if cancel.is_cancelled() {
+                return Flow::Aborted;
+            }
+            if self.ports.inbox.borrow().stop {
+                return Flow::Stopped;
+            }
+
+            // Deliver any queued steering messages, finished background jobs, or `mu notify` notes
+            // on the same live ACP session — matching `Agent::run_loop`'s `settle_pass`.
+            let before = self.messages.len();
+            let steered = self.take_steer();
+            let delivered = self.take_jobs() | self.take_notify();
+            if steered || delivered {
+                let added = &self.messages.to_vec()[before..];
+                prompt_blocks = messages_to_acp_blocks(added);
+                self.sync_antigravity_thought_level().await;
+                continue;
+            }
+
+            if prompt_res.stop_reason == "cancelled" {
+                return Flow::Aborted;
+            }
+            return Flow::Done;
         }
     }
 
@@ -778,6 +908,29 @@ impl Agent {
             SessionUpdate::AgentThoughtChunk { text } if !text.is_empty() => {
                 streamed_thinking.push_str(&text);
                 self.emit(AgentEvent::Thinking(text));
+            }
+            SessionUpdate::UsageUpdate { used, size } => {
+                let mut changed = false;
+                let msg_len = self.messages.len();
+                let explicit_window =
+                    self.ports.providers.cfg.model_limits(&self.model.model.id).and_then(|l| l.context_window);
+                if let Some(rt) = self.antigravity.as_mut() {
+                    if used > 0 {
+                        rt.context_used = Some((used, msg_len));
+                        changed = true;
+                    }
+                    if size > 0 {
+                        let sz = u32::try_from(size).unwrap_or(u32::MAX);
+                        rt.context_window = Some(sz);
+                        if explicit_window.is_none() && self.model.model.context_window != sz {
+                            self.model.model.context_window = sz;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.emit_status();
+                }
             }
             SessionUpdate::ConfigOptionUpdate { config_options } => {
                 if let Some(rt) = self.antigravity.as_mut() {
@@ -1048,6 +1201,277 @@ done
             assert!(evs.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "from anthropic")), "no reply");
             assert!(matches!(evs.last(), Some(AgentEvent::TurnEnd { aborted: false })), "the turn did not end");
             assert!(a.session.as_ref().is_some_and(|s| s.path == path), "the session is still held");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn prompt_usage_avoids_double_counting_thoughts_and_cached_reads() {
+        // Real `agy acp` wire payload: outputTokens (25) already includes thoughtTokens (23).
+        let u = prompt_usage_to_mu(&mu_antigravity::PromptUsage {
+            input_tokens: 11_142,
+            output_tokens: 25,
+            cached_read_tokens: 0,
+            cached_write_tokens: 0,
+            thought_tokens: 23,
+            total_tokens: 11_167,
+        });
+        assert_eq!((u.input, u.output, u.cache_read), (11_142, 25, 0));
+
+        // Separate thoughtTokens when total_tokens confirms it is additive.
+        let u2 = prompt_usage_to_mu(&mu_antigravity::PromptUsage {
+            input_tokens: 12,
+            output_tokens: 4,
+            cached_read_tokens: 3,
+            cached_write_tokens: 0,
+            thought_tokens: 2,
+            total_tokens: 21,
+        });
+        assert_eq!((u2.input, u2.output, u2.cache_read), (12, 6, 3));
+
+        // Input includes cachedReadTokens when input + output == total.
+        let u3 = prompt_usage_to_mu(&mu_antigravity::PromptUsage {
+            input_tokens: 10_000,
+            output_tokens: 500,
+            cached_read_tokens: 8_000,
+            cached_write_tokens: 0,
+            thought_tokens: 100,
+            total_tokens: 10_500,
+        });
+        assert_eq!((u3.input, u3.output, u3.cache_read), (2_000, 500, 8_000));
+    }
+
+    #[test]
+    fn antigravity_reports_real_context_size_and_api_cost() {
+        run(async {
+            let dir = tmp_dir();
+            let fake_bin = dir.join("fake-agy");
+            let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"},"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ag-ctx-1","configOptions":[{"id":"model","name":"Model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-ctx-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-ctx-1","update":{"sessionUpdate":"usage_update","used":120000,"size":1048576}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":100000,"outputTokens":20000,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":5000,"totalTokens":120000}}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+            std::fs::write(&fake_bin, script).expect("write fake");
+            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+
+            let mut cfg = Configs::default();
+            cfg.mu.antigravity.enabled = true;
+            cfg.mu.antigravity.command = Some(fake_bin.display().to_string());
+
+            let (mut a, mut rx) = agent_with(vec![], cfg);
+            a.cwd = dir.clone();
+            a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
+            a.set_model("antigravity/gemini-4-neon");
+            assert_eq!(a.snapshot().context_window, 1_048_576, "catalog context window before first turn");
+
+            a.turn(Some("hello".into())).await;
+            let _ = drain(&mut rx);
+
+            let snap = a.snapshot();
+            assert_eq!(snap.context_window, 1_048_576);
+            assert_eq!(snap.context_tokens, Some(120_000));
+            // 100k input * $3/M ($0.30) + 20k output * $15/M ($0.30) = $0.60
+            assert!((snap.cost - 0.60).abs() < 1e-6, "expected $0.60, got {}", snap.cost);
+
+            a.shutdown_antigravity().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn antigravity_delivers_queued_steer_messages_without_dropping_them() {
+        run(async {
+            let dir = tmp_dir();
+            let log_file = dir.join("steer.log");
+            let fake_bin = dir.join("fake-agy");
+            let script = format!(
+                r#"#!/bin/sh
+LOG="{log}"
+N=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"x","version":"1"}},"agentCapabilities":{{"sessionCapabilities":{{"close":{{}}}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ag-steer-1","models":{{"currentModelId":"gemini-4-neon"}},"configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      N=$((N + 1))
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ag-steer-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"REPLY_%s"}}}}}}}}\n' "$N"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                log = log_file.display()
+            );
+            std::fs::write(&fake_bin, script).expect("write fake");
+            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+
+            let mut cfg = Configs::default();
+            cfg.mu.antigravity.enabled = true;
+            cfg.mu.antigravity.command = Some(fake_bin.display().to_string());
+
+            let (mut a, mut rx) = agent_with(vec![], cfg);
+            a.cwd = dir.clone();
+            a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
+            a.set_model("antigravity/gemini-4-neon");
+
+            // Queue two steer messages as if the user hit Enter while the turn was running.
+            a.ports.inbox.borrow_mut().steer.push_back("steer one".into());
+            a.ports.inbox.borrow_mut().steer.push_back("steer two".into());
+
+            a.turn(Some("initial prompt".into())).await;
+            inbox::report_dropped(&a.ports.inbox, &a.ports.events);
+            let evs = drain(&mut rx);
+
+            assert!(a.ports.inbox.borrow().steer.is_empty(), "steer queue must be drained");
+            assert!(
+                !evs.iter().any(|e| matches!(e, AgentEvent::QueuedDropped(_))),
+                "queued steer messages must not be dropped back to the composer"
+            );
+            assert!(evs.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "REPLY_1")));
+            assert!(evs.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "REPLY_2")));
+
+            let log = std::fs::read_to_string(&log_file).expect("read log");
+            assert!(log.contains("steer one") && log.contains("steer two"), "both steers must be sent: {log}");
+
+            a.shutdown_antigravity().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn antigravity_urgent_interrupt_cancels_in_flight_prompt_and_sends_steer() {
+        run(async {
+            let dir = tmp_dir();
+            let log_file = dir.join("urgent.log");
+            let fake_bin = dir.join("fake-agy");
+            let script = format!(
+                r#"#!/bin/sh
+LOG="{log}"
+N=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"x","version":"1"}},"agentCapabilities":{{"sessionCapabilities":{{"close":{{}}}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ag-urg-1","models":{{"currentModelId":"gemini-4-neon"}},"configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      N=$((N + 1))
+      if [ "$N" -eq 1 ]; then
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ag-urg-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"PARTIAL"}}}}}}}}\n'
+        while IFS= read -r next; do
+          printf '%s\n' "$next" >> "$LOG"
+          case "$next" in
+            *'"method":"session/cancel"'*)
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$id"
+              break
+              ;;
+          esac
+        done
+      else
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ag-urg-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"URGENT_OK"}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                log = log_file.display()
+            );
+            std::fs::write(&fake_bin, script).expect("write fake");
+            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+
+            let mut cfg = Configs::default();
+            cfg.mu.antigravity.enabled = true;
+            cfg.mu.antigravity.command = Some(fake_bin.display().to_string());
+
+            let (mut a, mut rx) = agent_with(vec![], cfg);
+            a.cwd = dir.clone();
+            a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
+            a.set_model("antigravity/gemini-4-neon");
+
+            let inbox = a.ports.inbox.clone();
+            let observer = tokio::task::spawn_local(async move {
+                let mut seen = Vec::new();
+                let mut triggered = false;
+                while let Some(ev) = rx.recv().await {
+                    let is_partial = matches!(&ev, AgentEvent::Text(t) if t == "PARTIAL");
+                    let is_end = matches!(&ev, AgentEvent::TurnEnd { .. });
+                    seen.push(ev);
+                    if is_partial && !triggered {
+                        triggered = true;
+                        let mut ib = inbox.borrow_mut();
+                        ib.steer.push_back("stop and do this instead".into());
+                        ib.urgent = true;
+                        ib.tool_cancel.cancel();
+                    }
+                    if is_end {
+                        break;
+                    }
+                }
+                (seen, rx)
+            });
+
+            a.turn(Some("long task".into())).await;
+            inbox::report_dropped(&a.ports.inbox, &a.ports.events);
+            let (mut evs, mut rx) = observer.await.expect("observer");
+            evs.extend(drain(&mut rx));
+
+            assert!(evs.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "URGENT_OK")));
+            assert!(matches!(
+                evs.iter().rfind(|e| matches!(e, AgentEvent::TurnEnd { .. })),
+                Some(AgentEvent::TurnEnd { aborted: false })
+            ));
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::QueuedDropped(_))));
+
+            let log = std::fs::read_to_string(&log_file).expect("read log");
+            assert!(log.contains("\"method\":\"session/cancel\""));
+            assert!(log.contains("stop and do this instead"));
+
+            a.shutdown_antigravity().await;
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

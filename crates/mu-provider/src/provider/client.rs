@@ -205,6 +205,9 @@ impl Providers {
         let failure = RefCell::new(None);
         let locked = std::cell::Cell::new(false);
         let direct = |p: &str, m: &str| {
+            if p == models::ANTIGRAVITY_PROVIDER {
+                return crate::model::catalog::antigravity_spec(m);
+            }
             // A locked key store cannot say whether this provider has a key, so it must not fall through to the gateway.
             if native_def(p).is_some() && self.store.is_locked() {
                 locked.set(true);
