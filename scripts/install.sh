@@ -117,11 +117,15 @@ verify_asset() {
   if has_gh; then
     n="$(gh api "repos/$REPO/attestations/sha256:$got" -q '.attestations | length' 2>/dev/null || true)"
     if [ "${n:-0}" -gt 0 ] 2>/dev/null; then
-      if ! gh attestation verify "$tmp/$f" -R "$REPO" >/dev/null 2>&1; then
+      # `gh attestation` arrived in gh 2.49; an older gh cannot verify, which is not a failed verification.
+      if ! gh attestation verify --help >/dev/null 2>&1; then
+        echo "install: gh is too old to verify build attestations (needs 2.49); checked the checksum only" >&2
+      elif ! gh attestation verify "$tmp/$f" -R "$REPO" >/dev/null 2>&1; then
         echo "install.sh: the attestation for $f does not verify; not installing" >&2
         exit 1
+      else
+        echo "install: build attestation verified"
       fi
-      echo "install: build attestation verified"
     else
       echo "install: no build attestation for this release; checked its checksum only" >&2
     fi

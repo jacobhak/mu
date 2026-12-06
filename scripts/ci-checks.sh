@@ -27,6 +27,7 @@ cargo test --workspace --exclude mu-gui --locked
 # The terminal UI's tests again with every command and event sent through the wire form (see mu_base::wire).
 MU_WIRE_LOOPBACK=1 cargo test -p mu-tui -p mu-front --lib --locked
 scripts/build-mcp-http.sh test
+scripts/install.test.sh
 # The release and pod tests are skipped with a note when jq is missing; MU_REQUIRE_JQ=1 makes that a failure.
 if command -v jq > /dev/null 2>&1; then
   scripts/release-nightly.test.sh
