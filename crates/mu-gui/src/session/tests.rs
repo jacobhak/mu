@@ -1646,6 +1646,60 @@ fn a_chip_opens_its_picker_and_a_choice_changes_the_drafts_settings(cx: &mut Tes
     assert!(vcx.debug_bounds("chip-choice-0").is_none(), "the picker closes once a row is chosen");
 }
 
+/// Picking a `@role` from the model chip in a draft resolves to the role's configured model and thinking level at
+/// once, while keeping `@role` as the start setting so the agent gets its failover chain.
+#[gpui::test]
+fn picking_a_model_role_in_a_draft_resolves_immediately(cx: &mut TestAppContext) {
+    use crate::views::composer::Chip;
+    use mu_base::roles::RoleView;
+    use mu_front::host::models::{ModelKind, ModelRow, ModelRows};
+    let (view, vcx) = setup(cx);
+    let role = |name: &str, value: &str| RoleView {
+        name: name.into(),
+        purpose: String::new(),
+        used_by: String::new(),
+        value: Some(value.into()),
+        fallback: None,
+        unset: String::new(),
+        agents: Vec::new(),
+        description: None,
+        fallbacks: Vec::new(),
+        delegate: false,
+        custom: false,
+        other_sets: Vec::new(),
+    };
+    let rows = ModelRows {
+        roles: vec![role("default", "anthropic/claude-opus-4-6:high"), role("smol", "anthropic/claude-haiku-4-5")],
+        rows: vec![
+            ModelRow { id: "anthropic/claude-opus-4-6".into(), kind: ModelKind::Listed },
+            ModelRow { id: "anthropic/claude-haiku-4-5".into(), kind: ModelKind::Listed },
+        ],
+        error: None,
+    };
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.composer.update(cx, |c, _| c.set_models(&rows));
+        v.chose(Chip::Thinking, "low", window, cx);
+        v.chose(Chip::Model, "@default", window, cx);
+    });
+    view.read_with(vcx, |v, _| {
+        let start = &v.draft.as_ref().unwrap().settings.start;
+        assert_eq!(start.model.as_deref(), Some("@default"));
+        assert_eq!(start.thinking, None, "a role with an explicit level clears any prior thinking override");
+        assert_eq!(v.agent.status.model_id, "anthropic/claude-opus-4-6");
+        assert_eq!(v.agent.status.model_name, "anthropic/claude-opus-4-6");
+        assert_eq!(v.agent.status.thinking, "high");
+    });
+    view.update_in(vcx, |v, window, cx| {
+        v.chose(Chip::Model, "@smol", window, cx);
+    });
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.agent.status.model_id, "anthropic/claude-haiku-4-5");
+        assert_eq!(v.agent.status.model_name, "anthropic/claude-haiku-4-5");
+        assert_eq!(v.agent.status.thinking, "high", "a role without a level keeps the current thinking");
+    });
+}
+
 /// A model list that failed to load is read again when the chip is opened, and the picker opens once the list is
 /// there; a read that fails again says why.
 #[gpui::test]
@@ -1719,6 +1773,78 @@ fn the_todo_list_is_an_overlay_that_folds(cx: &mut TestAppContext) {
     let head = vcx.debug_bounds("todo-overlay-head").expect("the overlay is drawn");
     vcx.simulate_click(head.center(), Modifiers::none());
     view.read_with(vcx, |v, _| assert!(!v.todo_open, "a click on the header folds the list"));
+}
+
+/// Each tile's todo overlay owns its scroll state: scrolling a long list works even when another visible tile has a
+/// shorter todo list, and does not scroll the transcript beneath it.
+#[gpui::test]
+fn a_long_todo_list_scrolls_independently_per_tile(cx: &mut TestAppContext) {
+    use mu_base::todo::{Phase, Status, Task};
+    struct Two {
+        short: Entity<SessionView>,
+        long: Entity<SessionView>,
+    }
+    impl Render for Two {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_row()
+                .size_full()
+                .child(div().flex_1().h_full().child(self.short.clone()))
+                .child(div().flex_1().h_full().child(self.long.clone()))
+        }
+    }
+    cx.update(gpui_component::init);
+    let (root, vcx) = cx.add_window_view(|window, cx| {
+        let mk = |window: &mut Window, cx: &mut Context<Two>| {
+            cx.new(|cx| {
+                SessionView::new(AgentView::new(true, false), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+            })
+        };
+        Two { short: mk(window, cx), long: mk(window, cx) }
+    });
+    let (short, long) = root.read_with(vcx, |r, _| (r.short.clone(), r.long.clone()));
+    for i in 0..20 {
+        event(vcx, &long, AgentEvent::TurnStart);
+        event(vcx, &long, AgentEvent::UserPrompt { text: format!("prompt {i}"), images: Vec::new(), command: None });
+        event(vcx, &long, AgentEvent::Text(format!("reply {i}\nline 2\nline 3")));
+        event(vcx, &long, AgentEvent::BlockEnd);
+        event(vcx, &long, AgentEvent::TurnEnd { aborted: false });
+    }
+    let mk_phase = |n: usize| {
+        let tasks = (0..n)
+            .map(|i| Task {
+                content: format!("Task number {i} with enough text to wrap onto two lines in the overlay"),
+                status: Status::Pending,
+                blocker: None,
+            })
+            .collect();
+        vec![Phase { name: "Tasks".into(), tasks }]
+    };
+    event(vcx, &short, AgentEvent::Todo(serde_json::to_value(mk_phase(2)).unwrap()));
+    event(vcx, &long, AgentEvent::Todo(serde_json::to_value(mk_phase(20)).unwrap()));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let max = long.read_with(vcx, |v, _| f32::from(v.todo_scroll.max_offset().y));
+    assert!(max > 0.0, "the long todo list overflows its overlay");
+    let body = vcx.debug_bounds("todo-overlay-body").expect("long todo body is drawn");
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: body.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-120.))),
+        ..Default::default()
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let long_y = long.read_with(vcx, |v, _| f32::from(v.todo_scroll.offset().y));
+    let short_y = short.read_with(vcx, |v, _| f32::from(v.todo_scroll.offset().y));
+    assert!(long_y < 0.0, "scrolling over the long todo overlay moves it, got {long_y}");
+    assert_eq!(short_y, 0.0, "the other tile's todo overlay stays at the top");
+    // Scrolling up over the overlay does not scroll the transcript underneath it.
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: body.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(400.))),
+        ..Default::default()
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(long.read_with(vcx, |v, _| v.list.is_following_tail()), "the overlay occludes the transcript");
 }
 
 /// Opening a chip's picker gives it the keys even when the field did not have them (a click on the chip, with the

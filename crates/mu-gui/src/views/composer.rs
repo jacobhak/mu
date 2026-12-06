@@ -130,6 +130,8 @@ pub struct ComposerView {
     input: Input,
     commands: Vec<Entry>,
     pub(crate) choices: Choices,
+    /// Configured `provider/model[:level]` for each `@role` from the host's model list.
+    role_values: std::collections::HashMap<String, String>,
     km: Rc<Keymap>,
     weak: WeakEntity<Self>,
     /// The engine's text as the composer last saw it: a change to anything else was typed (or composed).
@@ -194,6 +196,7 @@ impl ComposerView {
             input,
             commands: vec![],
             choices: Choices::default(),
+            role_values: std::collections::HashMap::new(),
             km,
             weak,
             last_text: String::new(),
@@ -250,6 +253,13 @@ impl ComposerView {
         let (models, roles) = Choices::models_of(rows);
         self.choices.models = models;
         self.choices.roles = roles;
+        self.role_values =
+            rows.roles.iter().filter_map(|r| r.value.as_ref().map(|v| (format!("@{}", r.name), v.clone()))).collect();
+    }
+
+    /// The configured `provider/model[:level]` for a `@role`, if the host's model list had one.
+    pub fn role_value(&self, role: &str) -> Option<&str> {
+        self.role_values.get(role).map(String::as_str)
     }
 
     /// Records the directory each prompt is written to the history with.

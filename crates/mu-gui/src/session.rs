@@ -272,6 +272,8 @@ pub struct SessionView {
     child: Option<Running>,
     /// Scroll handle for the active request dock's document or context card.
     dock_scroll: gpui::ScrollHandle,
+    /// Scroll handle for this tile's todo overlay.
+    todo_scroll: gpui::ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -345,6 +347,7 @@ impl SessionView {
             editors: Editors::from_env(),
             child: None,
             dock_scroll: gpui::ScrollHandle::new(),
+            todo_scroll: gpui::ScrollHandle::new(),
             _subs: subs,
         };
         this.transcript.pty_fit = Some(Self::pty_fit(cx));
@@ -1471,12 +1474,20 @@ impl SessionView {
     /// agent is told to switch.
     fn chose(&mut self, chip: Chip, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.draft.as_mut() {
+            let resolved =
+                (chip == Chip::Model).then(|| self.composer.read(cx).role_value(value).map(str::to_string)).flatten();
             let (start, status) = (&mut draft.settings.start, &mut self.agent.status);
             match chip {
                 Chip::Model => {
                     start.model = Some(value.to_string());
-                    status.model_id = value.to_string();
-                    status.model_name = value.trim_start_matches('@').to_string();
+                    let spec = resolved.as_deref().unwrap_or(value);
+                    let (id, level) = mu_base::models::split_level(spec);
+                    status.model_id = id.clone();
+                    status.model_name = id.trim_start_matches('@').to_string();
+                    if let Some(level) = level {
+                        start.thinking = None;
+                        status.thinking = level.as_str().to_string();
+                    }
                 }
                 Chip::Thinking => {
                     start.thinking = Some(value.to_string());

@@ -159,8 +159,13 @@ impl Render for SessionView {
                 cx.notify();
             });
         });
-        transcript_area =
-            transcript_area.children(transcript::todo_overlay(c.t, &self.agent.todo, self.todo_open, fold_todo));
+        transcript_area = transcript_area.children(transcript::todo_overlay(
+            c.t,
+            &self.agent.todo,
+            self.todo_open,
+            &self.todo_scroll,
+            fold_todo,
+        ));
         // The composer floats over the bottom of the body. An invisible copy holds its height in the flow (a hidden
         // element is laid out but not painted, so the field's input is registered once, by the visible copy): the
         // transcript and the dock keep clear of it, in the same frame. The dock is never dimmed.
