@@ -527,6 +527,8 @@ impl App {
             OverlayEvent::ModelImport(None) => {}
             OverlayEvent::McpTrust(true, files) => self.trust_mcp_files(files),
             OverlayEvent::McpTrust(false, _) => {}
+            OverlayEvent::ContextTrust(true, dirs) => self.trust_context_dirs(Some(dirs)),
+            OverlayEvent::ContextTrust(false, _) => {}
             OverlayEvent::SetModel(id) => self.send(Command::SetModel(id)),
             OverlayEvent::LoadRoleModels => self.request_role_models(),
             OverlayEvent::SaveThreshold { threshold } => {

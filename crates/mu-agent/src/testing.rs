@@ -76,6 +76,7 @@ pub fn agent_in(
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let ctx = Rc::new(mu_tools::context::Context {
         warnings: vec![],
+        refused_imports: vec![],
         files: vec![],
         nested: vec![],
         rules: vec![],

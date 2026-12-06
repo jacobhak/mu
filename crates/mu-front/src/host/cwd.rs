@@ -10,6 +10,9 @@ pub struct Switched {
     pub applied: bool,
     /// Project MCP files in the new directory that stay off until trusted.
     pub untrusted_mcp: usize,
+    /// Imports the new directory's context files make that are refused until their directory is trusted.
+    #[serde(default)]
+    pub refused_imports: Vec<super::context::RefusedImport>,
 }
 
 /// `partial`: the directory argument of `/cd` typed so far. Answers the directories it can continue to,

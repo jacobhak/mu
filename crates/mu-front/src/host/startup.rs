@@ -35,6 +35,9 @@ pub struct Startup {
     #[serde(default)]
     pub pi_import_offer: Option<ImportOffer>,
     pub untrusted_mcp: Vec<UntrustedFile>,
+    /// `@`-imports of context files that were refused until their directory is trusted.
+    #[serde(default)]
+    pub refused_imports: Vec<super::context::RefusedImport>,
     /// Ghost-text prediction is on.
     pub predict: bool,
 }
