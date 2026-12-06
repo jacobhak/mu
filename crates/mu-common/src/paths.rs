@@ -135,6 +135,23 @@ pub fn profile_override() -> Option<Option<String>> {
     PROFILE_OVERRIDE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Makes the child of `command` see this process's runtime profile override. It is not an environment variable,
+/// so a child that reads its profile from the environment (`mu`, `mu-remote`) would not have it. Without an
+/// override the child inherits the environment as it is.
+pub fn apply_profile_env(command: &mut std::process::Command) {
+    apply_override(command, profile_override());
+}
+
+fn apply_override(command: &mut std::process::Command, overridden: Option<Option<String>>) {
+    let Some(profile) = overridden else { return };
+    for k in PROFILE_VARS {
+        command.env_remove(k);
+    }
+    if let Some(p) = profile {
+        command.env("MU_PROFILE", p);
+    }
+}
+
 /// The active profile name (runtime override if set, else `MU_PROFILE`, else `OMP_PROFILE`, else `PI_PROFILE`;
 /// an empty one is unset), if any.
 pub fn profile() -> Option<String> {
@@ -280,6 +297,23 @@ pub fn encode_cwd(cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_sees_the_profile_the_app_switched_to_and_inherits_the_environment_without_one() {
+        let envs = |over| {
+            let mut c = std::process::Command::new("x");
+            apply_override(&mut c, over);
+            c.get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+                .collect::<Vec<_>>()
+        };
+        assert!(envs(None).is_empty());
+        let set = envs(Some(Some("private".into())));
+        assert!(set.contains(&("MU_PROFILE".into(), Some("private".into()))));
+        assert!(set.contains(&("OMP_PROFILE".into(), None)), "the other profile variables are cleared: {set:?}");
+        let none = envs(Some(None));
+        assert!(none.contains(&("MU_PROFILE".into(), None)), "{none:?}");
+    }
 
     #[test]
     fn tilde_expands_only_at_the_start_as_a_whole_component() {

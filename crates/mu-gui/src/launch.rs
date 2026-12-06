@@ -3,6 +3,7 @@
 //! the command ends (an agent takes a moment to start): run them off the UI thread.
 
 use mu_base::live::ClientInfo;
+use mu_common::paths::apply_profile_env;
 use mu_front::attach::Link;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
@@ -69,18 +70,6 @@ pub fn unmask(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: `clear_signal_mask` makes async-signal-safe calls only.
     unsafe { command.pre_exec(mu_base::process::clear_signal_mask) };
-}
-
-/// Applies the runtime profile override (if any) to a spawned `mu` child process so it matches the GUI's active
-/// profile without mutating this process's own environment.
-fn apply_profile_env(command: &mut Command) {
-    let Some(profile) = mu_common::paths::profile_override() else { return };
-    for k in mu_common::paths::PROFILE_VARS {
-        command.env_remove(k);
-    }
-    if let Some(p) = profile {
-        command.env("MU_PROFILE", p);
-    }
 }
 
 /// Shell env prefix for a `Link` command when the GUI has overridden the profile at runtime.
