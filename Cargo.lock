@@ -1091,7 +1091,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1343,7 +1343,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2934,7 +2934,7 @@ dependencies = [
 [[package]]
 name = "grep-searcher"
 version = "0.1.18"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "bstr",
  "encoding_rs",
@@ -3689,7 +3689,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jaq-core"
 version = "3.1.2"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "typed-arena",
 ]
@@ -3697,7 +3697,7 @@ dependencies = [
 [[package]]
 name = "jaq-json"
 version = "2.0.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "bstr",
  "bytes",
@@ -3715,7 +3715,7 @@ dependencies = [
 [[package]]
 name = "jaq-std"
 version = "3.0.4"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "bstr",
  "jaq-core",
@@ -4962,8 +4962,8 @@ dependencies = [
 
 [[package]]
 name = "omp-ast"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -4998,8 +4998,8 @@ dependencies = [
 
 [[package]]
 name = "omp-builtins"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "ast-grep-config",
  "ast-grep-core",
@@ -5092,16 +5092,16 @@ dependencies = [
 
 [[package]]
 name = "omp-diff"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "xutf",
 ]
 
 [[package]]
 name = "omp-edit"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "async-trait",
  "omp-ast",
@@ -5110,14 +5110,15 @@ dependencies = [
  "parking_lot 0.12.5",
  "serde_json",
  "thiserror 2.0.21",
+ "uuid",
  "xutf",
  "xxhash-rust",
 ]
 
 [[package]]
 name = "omp-iso"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "async-trait",
  "libc",
@@ -5130,8 +5131,8 @@ dependencies = [
 
 [[package]]
 name = "omp-predict"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -5149,8 +5150,8 @@ dependencies = [
 
 [[package]]
 name = "omp-shell"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5187,8 +5188,8 @@ dependencies = [
 
 [[package]]
 name = "omp-vcs"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "futures",
  "gix",
@@ -5205,8 +5206,8 @@ dependencies = [
 
 [[package]]
 name = "omp-vfs"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "async-trait",
  "libc",
@@ -5220,8 +5221,8 @@ dependencies = [
 
 [[package]]
 name = "omp-xfs"
-version = "19.4.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+version = "19.4.5"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "flume",
  "futures",
@@ -6076,7 +6077,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6132,7 +6133,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6291,7 +6292,7 @@ version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43fb82d550b07e6f929a58d7d0935182602f48ddead875f5ee313c41c8f07fe"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "nohash-hasher",
  "num-traits",
  "serde_core",
@@ -6796,7 +6797,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6824,7 +6825,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7166,7 +7167,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-go"
 version = "0.25.0"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.3#95ebe3e61da61c2d6e1bfaee8e95f604db5312f0"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.4.5#0c829830874b67f7e2a7759126e42890ca4d44c3"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -7593,9 +7594,9 @@ dependencies = [
 
 [[package]]
 name = "uuid"
-version = "1.29.0"
+version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a0e2d11620c50695fe12bbbfde96b3477fe606e7284c22d505c12ce51214514"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
@@ -7807,7 +7808,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7982,7 +7983,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
