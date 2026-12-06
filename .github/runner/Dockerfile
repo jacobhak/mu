@@ -18,7 +18,7 @@ USER root
 # scene renders (`mu-gui --shots`) need a Vulkan driver, mesa's software one (lavapipe), as the runner has no GPU,
 # and fonts, which GPUI's Linux text system matches by family name (`DejaVu Sans`, `DejaVu Sans Mono`).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential pkg-config gh shellcheck jq nodejs \
+    && apt-get install -y --no-install-recommends build-essential pkg-config gh shellcheck jq nodejs pigz \
        libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libx11-xcb-dev \
        libxcb1-dev libxcb-xkb-dev mesa-vulkan-drivers fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*

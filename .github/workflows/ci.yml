@@ -5,6 +5,11 @@ on:
   pull_request:
 permissions:
   contents: read
+# Cancel superseded PR runs immediately so stale commits don't hold Linux or Mac runners;
+# never cancel pushes to main (which publish offload-base).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
     # Self-hosted runners must never run a fork's code: a fork PR can rewrite this workflow or
@@ -74,8 +79,9 @@ jobs:
       - run: scripts/ci-checks.sh
   gui-linux:
     # The desktop app (crates/mu-gui) on Linux. scripts/ci-checks.sh leaves it out: GPUI needs system libraries
-    # (in the runner image) and takes minutes to build. The feat/gui ruleset requires it, and gui-macos, for a merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # (in the runner image) and takes minutes to build. Runs on same-repo PRs only (already gates merges; pushes
+    # to main only need check/check-arm64 to publish offload-base).
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: arc-mu
     timeout-minutes: 60
     env:
@@ -90,29 +96,11 @@ jobs:
       - name: check changed paths
         id: paths
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ] || ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          run=$(scripts/ci-gui-paths.sh)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" != "true" ]; then
+            echo "No GUI-relevant files changed; skipping gui-linux."
           fi
-          changed=$(git diff --name-only HEAD^1 HEAD)
-          if [ -z "$changed" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          while IFS= read -r f; do
-            case "$f" in
-              Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|src/*|plugins/remote/*|\
-              crates/mu-gui/*|crates/mu-front/*|crates/mu-base/*|crates/mu-common/*|\
-              crates/mu-session/*|crates/mu-agent/*|crates/mu-antigravity/*|crates/mu-claude/*|\
-              crates/mu-provider/*|crates/mu-tools/*|crates/mu-tui/*|crates/mu-testutil/*|\
-              scripts/gui-checks.sh|.github/workflows/ci.yml|.github/runner/*)
-                echo "run=true" >> "$GITHUB_OUTPUT"
-                exit 0
-                ;;
-            esac
-          done <<< "$changed"
-          echo "No GUI-relevant files changed; skipping gui-linux."
-          echo "run=false" >> "$GITHUB_OUTPUT"
       - if: steps.paths.outputs.run == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy
       - if: steps.paths.outputs.run == 'true'
@@ -127,16 +115,30 @@ jobs:
           path: target/shots
           if-no-files-found: ignore
   gui-macos:
-    # The desktop app on the self-hosted Mac. Same-repo only, as in `macos`.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # The desktop app on the self-hosted Mac. Same-repo PRs only (avoids re-running on main right after merge;
+    # release.yml still builds and checks macOS before shipping).
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: mu-ci
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install && rustup component add rustfmt clippy
-      - run: scripts/gui-checks.sh
+        with:
+          fetch-depth: 2
+      - name: check changed paths
+        id: paths
+        run: |
+          run=$(scripts/ci-gui-paths.sh)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" != "true" ]; then
+            echo "No GUI-relevant files changed; skipping gui-macos."
+          fi
+      - if: steps.paths.outputs.run == 'true'
+        run: rustup toolchain install && rustup component add rustfmt clippy
+      - if: steps.paths.outputs.run == 'true'
+        run: scripts/gui-checks.sh
       # The app bundle builds and its signature holds (a debug build: the release one is the release job's).
-      - run: |
+      - if: steps.paths.outputs.run == 'true'
+        run: |
           cargo build -p mu-gui -p mu --locked
           MU_PACKAGE_PROFILE=debug scripts/package-gui.sh
           codesign -v dist/mu.app
@@ -145,8 +147,8 @@ jobs:
     # enabled, so nothing here gates a merge.
     # A JIT-provisioned runner carries only the labels it was created with, so
     # there is no implicit self-hosted or macOS label to match on.
-    # Same-repo only, as in `check`: a fork PR must not run on the Mac.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Same-repo PRs only: avoids re-running on main right after merge (release.yml checks macOS before shipping).
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: mu-ci
     timeout-minutes: 60
     steps:
