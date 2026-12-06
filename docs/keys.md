@@ -170,7 +170,7 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 |---|---|---|
 | `agent_palette` | `cmd+p`, `ctrl+shift+p`, `ctrl+x b` | The palette narrowed to agents and sessions. |
 | `full_palette` | `cmd+k`, `ctrl+shift+k`, `alt+x` | The palette over actions, slash commands, agents, layouts and views. |
-| `next_request` | `ctrl+x a` | Jump to the oldest request waiting on you. |
+| `next_request` | `cmd+shift+enter`, `ctrl+shift+enter`, `ctrl+x a` | Jump to the oldest request waiting on you. |
 | `new_tab`, `close_tab` | `cmd+t`, `ctrl+shift+t`, `ctrl+x t 2` / `ctrl+x t 0` | |
 | `next_tab`, `prev_tab` | `cmd+shift+]`, `ctrl+pagedown`, `ctrl+x t o` / `cmd+shift+[`, `ctrl+pageup`, `ctrl+x t O` | |
 | `rename_tab` | `ctrl+x t r` | |
