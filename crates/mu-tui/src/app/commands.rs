@@ -6,7 +6,7 @@ use super::*;
 use mu_base::config::Configs;
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
-use mu_front::commands::{COMMANDS, MCP_SUBCOMMANDS};
+use mu_front::commands::{COMMANDS, CONTEXT_SUBCOMMANDS, MCP_SUBCOMMANDS};
 use mu_provider::auth::chatgpt::PROVIDER_ID;
 use mu_provider::provider::providers;
 use mu_tools::context::Context;
@@ -124,7 +124,7 @@ fn complete_theme(_: &CompleteCtx) -> (Vec<String>, Vec<String>) {
         .unzip()
 }
 
-pub(super) static HANDLERS: [Handler; 41] = [
+pub(super) static HANDLERS: [Handler; 42] = [
     cmd("exit", |a, _| a.quit()),
     cmd("quit", |a, _| a.quit()),
     cmd("detach", |a, _| a.cmd_detach()),
@@ -153,6 +153,8 @@ pub(super) static HANDLERS: [Handler; 41] = [
     cmd("plugins", App::cmd_plugins),
     cmd("theme", App::cmd_theme).complete(complete_theme),
     cmd("mcp", App::mcp_cmd).complete(|_| MCP_SUBCOMMANDS.iter().map(|&(a, d)| (a.to_string(), d.to_string())).unzip()),
+    cmd("context", App::context_cmd)
+        .complete(|_| CONTEXT_SUBCOMMANDS.iter().map(|&(a, d)| (a.to_string(), d.to_string())).unzip()),
     cmd("hotkeys", |a, _| a.notice(HOTKEYS)),
     cmd("copy", App::copy_cmd).complete(|_| strings(&["code", "cmd", "link", "local"])),
     cmd("reply", |a, _| a.open_reply()),
@@ -187,6 +189,10 @@ pub fn interactive_reference() -> String {
     s.push_str("\n### `/mcp` subcommands\n\n");
     for (name, desc) in MCP_SUBCOMMANDS {
         s.push_str(&format!("- `/mcp {name}`: {desc}\n"));
+    }
+    s.push_str("\n### `/context` subcommands\n\n");
+    for (name, desc) in CONTEXT_SUBCOMMANDS {
+        s.push_str(&format!("- `/context {name}`: {desc}\n"));
     }
     s.push_str("\n## Key bindings\n\n```\n");
     s.push_str(HOTKEYS);

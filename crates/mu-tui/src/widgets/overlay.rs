@@ -124,6 +124,11 @@ pub enum Overlay {
         sel: Select,
         files: Vec<(PathBuf, String, Vec<String>)>,
     },
+    /// The offer to trust the directories that `@`-imports of context files were refused from.
+    ContextTrust {
+        sel: Select,
+        dirs: Vec<PathBuf>,
+    },
     Session {
         pick: Picker<PathBuf>,
     },
@@ -214,7 +219,8 @@ macro_rules! picker_select {
             | Overlay::Custom { sel }
             | Overlay::Web { sel }
             | Overlay::ModelImport { sel, .. }
-            | Overlay::McpTrust { sel, .. } => Some(sel.$m()),
+            | Overlay::McpTrust { sel, .. }
+            | Overlay::ContextTrust { sel, .. } => Some(sel.$m()),
             Overlay::ModelRoles { .. }
             | Overlay::Ask(_)
             | Overlay::Approve(_)
@@ -269,6 +275,8 @@ pub enum OverlayEvent {
     ModelImport(Option<String>),
     /// The MCP trust offer: `true` to trust these files as they were shown.
     McpTrust(bool, Vec<(PathBuf, String, Vec<String>)>),
+    /// The `@`-import trust offer: `true` to trust these directories.
+    ContextTrust(bool, Vec<PathBuf>),
     Copy(Option<String>),
     /// Open this file of the agent's machine (`/open <path>`).
     Open(String),
@@ -547,6 +555,11 @@ impl Overlay {
                 SelectResult::Pending => (Some(Overlay::McpTrust { sel, files }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::McpTrust(i.first() == Some(&0), files))),
                 _ => (None, Some(OverlayEvent::McpTrust(false, files))),
+            },
+            Overlay::ContextTrust { mut sel, dirs } => match sel.on_term_key(k, km) {
+                SelectResult::Pending => (Some(Overlay::ContextTrust { sel, dirs }), None),
+                SelectResult::Chosen(i) => (None, Some(OverlayEvent::ContextTrust(i.first() == Some(&0), dirs))),
+                _ => (None, Some(OverlayEvent::ContextTrust(false, dirs))),
             },
             Overlay::Copy { mut pick } => match pick.on_key(k, km) {
                 Pick::Pending => (Some(Overlay::Copy { pick }), None),

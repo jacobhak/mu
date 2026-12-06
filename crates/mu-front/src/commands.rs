@@ -33,7 +33,7 @@ impl Command {
     }
 }
 
-pub static COMMANDS: [Command; 41] = [
+pub static COMMANDS: [Command; 42] = [
     cmd("exit", "Exit mu"),
     cmd("quit", "Exit mu"),
     cmd("detach", "Leave the agent running and close this client").busy_ok(),
@@ -62,6 +62,7 @@ pub static COMMANDS: [Command; 41] = [
     cmd("plugins", "List plugins").busy_ok(),
     cmd("theme", "Pick a colour theme, previewed live, and save it [name]").busy_ok(),
     cmd("mcp", "Manage MCP servers (picker; or add, import, remove, enable, test…)"),
+    cmd("context", "Directories context files may @-import from [trust [dir] | untrust dir | list]"),
     cmd("hotkeys", "Show key bindings"),
     cmd("copy", "Copy a reply, code block or command").busy_ok(),
     cmd("reply", "Quote parts of the last reply into the composer").busy_ok(),
@@ -96,6 +97,14 @@ pub const MCP_SUBCOMMANDS: [(&str, &str); 13] = [
     ("reload", "Re-read the config files"),
     ("trust", "Start this project's MCP servers"),
     ("untrust", "Stop trusting this project's MCP servers"),
+    ("help", "Show the syntax"),
+];
+
+/// `/context` subcommands for the completion menu, with what each does.
+pub const CONTEXT_SUBCOMMANDS: [(&str, &str); 4] = [
+    ("list", "Show the trusted directories"),
+    ("trust", "Trust a directory, or those of the refused @-imports"),
+    ("untrust", "Stop trusting a directory"),
     ("help", "Show the syntax"),
 ];
 

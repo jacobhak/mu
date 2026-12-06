@@ -111,6 +111,7 @@ impl LocalHost {
         super::results::register(&mut registry);
         super::state::register(&mut registry);
         super::cwd::register(&mut registry);
+        super::context::register(&mut registry);
         super::review::register(&mut registry);
         Self {
             local: Rc::new(Local {

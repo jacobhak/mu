@@ -12,6 +12,7 @@ pub mod cache;
 pub mod child;
 pub mod commands;
 pub mod composer;
+pub mod context_cmd;
 pub mod dialogs;
 pub mod editor;
 pub mod flow;

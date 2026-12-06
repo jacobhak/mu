@@ -78,6 +78,8 @@ pub enum Command {
     KillJobs(Option<String>),
     /// An MCP login added tools: rebuild the tool list for the next request (one prompt-cache miss).
     RefreshTools,
+    /// The `@`-import trust list changed: read the context files again (the directory stays).
+    ReloadContext,
     Exit,
     /// List the repository's pending plans.
     ListPlans,

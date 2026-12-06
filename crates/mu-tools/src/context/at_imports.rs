@@ -1,4 +1,6 @@
 //! `@path` imports in AGENTS.md-style files (port of omp's `discovery/at-imports.ts`).
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,12 +19,29 @@ fn key(p: &Path) -> PathBuf {
 struct Scope<'a> {
     home: &'a Path,
     roots: Vec<PathBuf>,
+    refused: RefCell<Vec<RefusedImport>>,
+}
+
+/// An import skipped only because it lies outside the allowed directories: what a front end needs to
+/// offer to trust the directory (`context::trust`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedImport {
+    /// The context file that asked for the import.
+    pub importer: PathBuf,
+    /// The imported file, canonical (symlinks resolved).
+    pub path: PathBuf,
+    /// The directory trusting would allow: the imported file's parent.
+    pub dir: PathBuf,
 }
 
 enum Fail {
     Read(String),
     Refused(String),
+    /// Outside every allowed root.
+    Outside,
 }
+
+const OUTSIDE: &str = "outside the project and mu's directories";
 
 /// Reads a canonical path through the opened file, never a FIFO or device: `O_NONBLOCK` keeps the
 /// open from waiting on a FIFO, and the type and size are checked on the handle that is then read.
@@ -50,13 +69,27 @@ fn read_import(path: &Path) -> Result<String, Fail> {
 
 /// Expands `@path` imports in `content`, which was read from `file`. Only files under `roots` or
 /// `file`'s own directory are read; any other import is replaced by a notice saying it was skipped.
-pub fn expand(content: &str, file: &Path, home: &Path, roots: &[PathBuf], warn: &mut dyn FnMut(String)) -> String {
+/// An import skipped for lying outside them is also added to `refused`.
+pub fn expand(
+    content: &str,
+    file: &Path,
+    home: &Path,
+    roots: &[PathBuf],
+    refused: &mut Vec<RefusedImport>,
+    warn: &mut dyn FnMut(String),
+) -> String {
     let mut visited = HashSet::from([key(file)]);
     let base = file.parent().unwrap_or(Path::new("."));
     let mut roots: Vec<PathBuf> = roots.iter().chain(std::iter::once(&base.to_path_buf())).map(|r| key(r)).collect();
     roots.dedup();
-    let scope = Scope { home, roots };
-    expand_at(content, base, 0, file, &scope, &mut visited, warn)
+    let scope = Scope { home, roots, refused: RefCell::new(Vec::new()) };
+    let out = expand_at(content, base, 0, file, &scope, &mut visited, warn);
+    for r in scope.refused.into_inner() {
+        if !refused.contains(&r) {
+            refused.push(r);
+        }
+    }
+    out
 }
 
 fn fence_of(line: &str) -> Option<(char, usize)> {
@@ -170,7 +203,7 @@ fn expand_line(
             let result = match &canon {
                 Err(e) => Err(Fail::Read(e.to_string())),
                 Ok(c) if scope.roots.iter().any(|r| c.starts_with(r)) => read_import(c),
-                Ok(_) => Err(Fail::Refused("outside the project and mu's directories".into())),
+                Ok(_) => Err(Fail::Outside),
             };
             let canon = canon.unwrap_or_else(|_| resolved.clone());
             match result {
@@ -179,6 +212,17 @@ fn expand_line(
                         warn(format!("{}: cannot read @-import {}: {e}", importer.display(), resolved.display()));
                     }
                     out.push_str(original);
+                }
+                Err(Fail::Outside) => {
+                    warn(format!("{}: skipped @-import {}: {OUTSIDE}", importer.display(), canon.display()));
+                    out.push_str(&format!("[@-import {} skipped: {OUTSIDE}]", canon.display()));
+                    if let Some(dir) = canon.parent() {
+                        scope.refused.borrow_mut().push(RefusedImport {
+                            importer: importer.to_path_buf(),
+                            path: canon.clone(),
+                            dir: dir.to_path_buf(),
+                        });
+                    }
                 }
                 Err(Fail::Refused(why)) => {
                     warn(format!("{}: skipped @-import {}: {why}", importer.display(), canon.display()));
@@ -209,14 +253,20 @@ mod tests {
     }
     fn run(dir: &Path, name: &str, input: &str, home: &Path) -> (String, Vec<String>) {
         let mut warns = Vec::new();
-        let out = expand(input, &dir.join(name), home, &[home.to_path_buf()], &mut |x| warns.push(x));
+        let out = expand(input, &dir.join(name), home, &[home.to_path_buf()], &mut Vec::new(), &mut |x| warns.push(x));
         (out, warns)
     }
 
     fn confined(project: &Path, input: &str) -> (String, Vec<String>) {
         let mut warns = Vec::new();
-        let out = expand(input, &project.join("AGENTS.md"), project, &[], &mut |x| warns.push(x));
+        let out = expand(input, &project.join("AGENTS.md"), project, &[], &mut Vec::new(), &mut |x| warns.push(x));
         (out, warns)
+    }
+
+    fn refusals(project: &Path, roots: &[PathBuf], input: &str) -> (String, Vec<String>, Vec<RefusedImport>) {
+        let (mut warns, mut refused) = (Vec::new(), Vec::new());
+        let out = expand(input, &project.join("AGENTS.md"), project, roots, &mut refused, &mut |x| warns.push(x));
+        (out, warns, refused)
     }
 
     fn skipped(o: &str, warns: &[String], secret: &str, why: &str) {
@@ -235,6 +285,49 @@ mod tests {
     }
 
     #[test]
+    fn outside_import_is_reported_for_a_trust_offer() {
+        let d = tmp();
+        w(&d.join("out/key"), "SECRET-KEY");
+        std::fs::create_dir_all(d.join("proj")).unwrap();
+        let input = format!("@{}\n", d.join("out/key").display());
+        let (o, warns, refused) = refusals(&d.join("proj"), &[], &input);
+        skipped(&o, &warns, "SECRET-KEY", "outside");
+        let out = std::fs::canonicalize(d.join("out")).unwrap();
+        assert_eq!(refused, [RefusedImport { importer: d.join("proj/AGENTS.md"), path: out.join("key"), dir: out }]);
+        let (_, _, refused) = refusals(&d.join("proj"), &[], "@./big-missing.md\n@./nothing\n");
+        assert!(refused.is_empty(), "a missing file is not an offer");
+    }
+
+    #[test]
+    fn trusted_directory_is_imported() {
+        let d = tmp();
+        w(&d.join("out/sub/rules.md"), "TRUSTED-RULE");
+        w(&d.join("other/key"), "SECRET-KEY");
+        std::fs::create_dir_all(d.join("proj")).unwrap();
+        let roots = [d.join("out")];
+        let input = format!("@{}\n@{}\n", d.join("out/sub/rules.md").display(), d.join("other/key").display());
+        let (o, warns, refused) = refusals(&d.join("proj"), &roots, &input);
+        assert!(o.contains("TRUSTED-RULE"), "{o}");
+        assert!(!o.contains("SECRET-KEY") && warns.len() == 1, "{o} {warns:?}");
+        assert_eq!(refused.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_out_of_a_trusted_directory_is_skipped() {
+        let d = tmp();
+        w(&d.join("out/ok.md"), "TRUSTED-RULE");
+        w(&d.join("secret/key"), "SECRET-KEY");
+        std::os::unix::fs::symlink(d.join("secret/key"), d.join("out/link.md")).unwrap();
+        std::fs::create_dir_all(d.join("proj")).unwrap();
+        let roots = [d.join("out")];
+        let (o, warns, refused) = refusals(&d.join("proj"), &roots, "@../out/ok.md\n@../out/link.md\n");
+        assert!(o.contains("TRUSTED-RULE") && !o.contains("SECRET-KEY"), "{o}");
+        assert_eq!(warns.len(), 1);
+        assert_eq!(refused[0].dir, std::fs::canonicalize(d.join("secret")).unwrap());
+    }
+
+    #[test]
     fn dotdot_escape_is_skipped() {
         let d = tmp();
         w(&d.join("out/key"), "SECRET-KEY");
@@ -249,9 +342,14 @@ mod tests {
         w(&d.join("home/.ssh/id"), "SECRET-KEY");
         std::fs::create_dir_all(d.join("proj")).unwrap();
         let mut warns = Vec::new();
-        let o = expand("@~/.ssh/id\n", &d.join("proj/AGENTS.md"), &d.join("home"), &[d.join("home/.omp")], &mut |x| {
-            warns.push(x)
-        });
+        let o = expand(
+            "@~/.ssh/id\n",
+            &d.join("proj/AGENTS.md"),
+            &d.join("home"),
+            &[d.join("home/.omp")],
+            &mut Vec::new(),
+            &mut |x| warns.push(x),
+        );
         skipped(&o, &warns, "SECRET-KEY", "outside");
     }
 

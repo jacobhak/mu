@@ -34,6 +34,9 @@ pub struct Input {
     pub text: Secret,
 }
 
+/// How long the output stays quiet after an open line ending in `:` before it is taken for a question.
+const PROMPT_IDLE: Duration = Duration::from_millis(100);
+
 /// What a running sign-in shows: a link to open, a question, a line of status, or the end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GatewayStep {
@@ -61,8 +64,8 @@ pub struct Recognizer {
 }
 
 impl Recognizer {
-    /// The output so far. A prompt is the open line that ends in `:` (omp writes it without a newline and
-    /// waits); a complete line is never a prompt.
+    /// The output so far: its complete lines. The open line is not looked at yet, because a read can end
+    /// before the newline of a line that is not a prompt (`idle` decides).
     pub fn feed(&mut self, raw: &str) -> Vec<GatewayStep> {
         let mut steps = Vec::new();
         for line in self.cleaner.push(raw).lines() {
@@ -71,13 +74,23 @@ impl Recognizer {
             }
             steps.extend(self.line(line));
         }
-        if !self.asked
-            && let Some(step) = prompt(self.cleaner.partial())
-        {
-            self.asked = true;
-            steps.push(step);
-        }
         steps
+    }
+
+    /// Whether the open line is a prompt not yet asked: it ends in `:` (omp writes a prompt without a
+    /// newline and waits).
+    pub fn pending(&self) -> bool {
+        !self.asked && prompt(self.cleaner.partial()).is_some()
+    }
+
+    /// The output has been quiet: an open line that still ends in `:` is a prompt, since a line that was
+    /// only split by a read would have been completed by now.
+    pub fn idle(&mut self) -> Vec<GatewayStep> {
+        let Some(step) = self.pending().then(|| prompt(self.cleaner.partial())).flatten() else {
+            return Vec::new();
+        };
+        self.asked = true;
+        vec![step]
     }
 
     /// The output ended: what the open line says.
@@ -161,6 +174,11 @@ pub async fn drive(
                 }
                 _ => eof = true,
             },
+            _ = tokio::time::sleep(PROMPT_IDLE), if rec.pending() => {
+                for step in rec.idle() {
+                    push(step);
+                }
+            }
             Some(text) = input.recv() => {
                 rec.answered(&text);
                 let mut bytes = format!("{text}\r").into_bytes();
@@ -209,17 +227,37 @@ pub async fn drive(
 mod tests {
     use super::*;
 
+    /// The chunks as reads, with the output quiet after each: what a program that waits shows.
     fn feed_all(chunks: &[&str]) -> Vec<GatewayStep> {
         let mut rec = Recognizer::default();
-        let mut steps: Vec<GatewayStep> = chunks.iter().flat_map(|c| rec.feed(c)).collect();
+        let mut steps = Vec::new();
+        for c in chunks {
+            steps.extend(rec.feed(c));
+            steps.extend(rec.idle());
+        }
         steps.extend(rec.finish());
         steps
     }
 
     #[test]
+    fn a_read_that_ends_before_the_newline_does_not_make_a_prompt() {
+        let mut rec = Recognizer::default();
+        let mut steps = rec.feed("Open this URL in your browser:");
+        assert!(steps.is_empty() && rec.pending(), "{steps:?}");
+        steps.extend(rec.feed("\r\nhttps://auth.example/a\r\n"));
+        steps.extend(rec.idle());
+        steps.extend(rec.finish());
+        assert_eq!(
+            steps,
+            [notice("Open this URL in your browser:"), GatewayStep::Url("https://auth.example/a".into())]
+        );
+    }
+
+    #[test]
     fn an_answer_is_not_shown_when_the_terminal_echoes_it() {
         let mut rec = Recognizer::default();
-        assert_eq!(rec.feed("Enter your API key: "), [prompt_of("Enter your API key:", true)]);
+        assert!(rec.feed("Enter your API key: ").is_empty());
+        assert_eq!(rec.idle(), [prompt_of("Enter your API key:", true)]);
         rec.answered("sk-1");
         assert!(rec.feed("sk-1\r\n").is_empty());
         assert_eq!(rec.feed("Saved\n"), [notice("Saved")]);
@@ -300,8 +338,9 @@ mod tests {
     #[test]
     fn a_line_that_ends_without_a_colon_is_not_a_prompt_until_it_does() {
         let mut rec = Recognizer::default();
-        assert!(rec.feed("Check the code").is_empty());
-        assert_eq!(rec.feed(": "), [prompt_of("Check the code:", true)]);
+        assert!(rec.feed("Check the code").is_empty() && rec.idle().is_empty());
+        assert!(rec.feed(": ").is_empty());
+        assert_eq!(rec.idle(), [prompt_of("Check the code:", true)]);
     }
 
     #[test]

@@ -44,8 +44,9 @@ use tokio::sync::{mpsc, oneshot};
 /// it wants: `None` for a client that only follows what the agent is doing (it is sent the agent's state and the
 /// events that change it, no prose, no tool output and no stored conversation), `Recent(bytes)` for the previous
 /// turn and up to that many bytes of the stored conversation before the turn in progress, with `Earlier` saying
-/// where the rest is; 25: `history_page`, the host call that reads stored history by page).
-pub const WIRE: u32 = 25;
+/// where the rest is; 25: `history_page`, the host call that reads stored history by page; 26: `Command::ReloadContext`,
+/// the `context_trust`, `context_untrust` and `context_list` host calls, and the refused `@`-imports in `startup` and `set_cwd`).
+pub const WIRE: u32 = 26;
 
 /// How much of the conversation a connection is sent: the catch-up and the live events.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -832,6 +833,7 @@ mod tests {
             Command::Rename("n".into()),
             Command::KillJobs(None),
             Command::RefreshTools,
+            Command::ReloadContext,
             Command::Exit,
             Command::ListPlans,
             Command::OpenPlan("p".into()),
