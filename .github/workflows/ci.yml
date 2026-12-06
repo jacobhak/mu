@@ -15,8 +15,8 @@ jobs:
     # A hung step otherwise holds the runner for GitHub's 6 h default.
     timeout-minutes: 60
     env:
-      # This runner reserves 2 cores; cargo would otherwise use every core it can see.
-      CARGO_BUILD_JOBS: 2
+      # arc-mu prefers 6-core build-1 (falling back to 4-core NUCs) with no CPU limit.
+      CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install && rustup component add rustfmt clippy
@@ -26,6 +26,8 @@ jobs:
         env:
           REGISTRY: ${{ secrets.OFFLOAD_REGISTRY }}
         run: scripts/publish-offload-base.sh
+      - run: sccache --show-stats || true
+        if: always()
       - run: df -h / && du -sh target
         if: always()
   check-arm64:
@@ -45,6 +47,8 @@ jobs:
         env:
           REGISTRY: ${{ secrets.OFFLOAD_REGISTRY }}
         run: scripts/publish-offload-base.sh
+      - run: sccache --show-stats || true
+        if: always()
   offload-base:
     # Makes the multi-arch main from the per-arch bases. A failed arch keeps its previous, still valid base.
     needs: [check, check-arm64]
@@ -75,14 +79,49 @@ jobs:
     runs-on: arc-mu
     timeout-minutes: 60
     env:
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 4
+      # perf_budget exercises platform-independent GPUI TestAppContext layout/shaping and is enforced on real
+      # hardware by gui-macos; skipping the separate --release build here avoids ~17 min of cold compilation.
+      MU_GUI_SKIP_PERF_BUDGET: "1"
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install && rustup component add rustfmt clippy
-      - run: scripts/gui-checks.sh
+        with:
+          fetch-depth: 2
+      - name: check changed paths
+        id: paths
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] || ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          if [ -z "$changed" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          while IFS= read -r f; do
+            case "$f" in
+              Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|src/*|plugins/remote/*|\
+              crates/mu-gui/*|crates/mu-front/*|crates/mu-base/*|crates/mu-common/*|\
+              crates/mu-session/*|crates/mu-agent/*|crates/mu-antigravity/*|crates/mu-claude/*|\
+              crates/mu-provider/*|crates/mu-tools/*|crates/mu-tui/*|crates/mu-testutil/*|\
+              scripts/gui-checks.sh|.github/workflows/ci.yml|.github/runner/*)
+                echo "run=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+          done <<< "$changed"
+          echo "No GUI-relevant files changed; skipping gui-linux."
+          echo "run=false" >> "$GITHUB_OUTPUT"
+      - if: steps.paths.outputs.run == 'true'
+        run: rustup toolchain install && rustup component add rustfmt clippy
+      - if: steps.paths.outputs.run == 'true'
+        run: scripts/gui-checks.sh
+      - if: always() && steps.paths.outputs.run == 'true'
+        run: sccache --show-stats || true
       # The scenes the check rendered, for the reviewer to look at.
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.paths.outputs.run == 'true'
         with:
           name: gui-scenes
           path: target/shots

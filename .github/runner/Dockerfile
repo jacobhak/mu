@@ -23,7 +23,7 @@ RUN apt-get update \
        libxcb1-dev libxcb-xkb-dev mesa-vulkan-drivers fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
-# cargo-deny has no apt package: the release binary, checked against its published digest.
+# cargo-deny and sccache have no apt package: release binaries, checked against their published digests.
 ARG CARGO_DENY_VERSION=0.22.2
 RUN case "$(uname -m)" in \
       x86_64) arch=x86_64; sha=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf ;; \
@@ -36,6 +36,37 @@ RUN case "$(uname -m)" in \
     && tar -xzf /tmp/cargo-deny.tar.gz -C /usr/local/bin --strip-components=1 \
       "cargo-deny-${CARGO_DENY_VERSION}-${arch}-unknown-linux-musl/cargo-deny" \
     && rm /tmp/cargo-deny.tar.gz
+
+ARG SCCACHE_VERSION=0.21.0
+RUN case "$(uname -m)" in \
+      x86_64) arch=x86_64; sha=178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80 ;; \
+      aarch64) arch=aarch64; sha=3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918 ;; \
+      *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/sccache.tar.gz \
+      "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-${arch}-unknown-linux-musl.tar.gz" \
+    && echo "${sha}  /tmp/sccache.tar.gz" | sha256sum --check --quiet \
+    && tar -xzf /tmp/sccache.tar.gz -C /usr/local/bin --strip-components=1 \
+      "sccache-v${SCCACHE_VERSION}-${arch}-unknown-linux-musl/sccache" \
+    && rm /tmp/sccache.tar.gz
+
+# Entrypoint that trusts the cluster CA (for in-cluster MinIO) alongside system CAs and starts sccache
+# before launching the runner. Setting RUSTC_WRAPPER=sccache also makes cc-rs wrap C builds (tree-sitter, ring).
+RUN printf '%s\n' \
+      '#!/usr/bin/env bash' \
+      'set -euo pipefail' \
+      'if [ -n "${SCCACHE_BUCKET:-}" ] && command -v sccache >/dev/null 2>&1; then' \
+      '  if [ -r /var/run/secrets/kubernetes.io/serviceaccount/ca.crt ]; then' \
+      '    cat /etc/ssl/certs/ca-certificates.crt /var/run/secrets/kubernetes.io/serviceaccount/ca.crt > /tmp/ca-bundle.crt' \
+      '    export SSL_CERT_FILE=/tmp/ca-bundle.crt' \
+      '  fi' \
+      '  export RUSTC_WRAPPER=sccache' \
+      '  export SCCACHE_IDLE_TIMEOUT=0' \
+      '  sccache --start-server || true' \
+      'fi' \
+      'exec /home/runner/run.sh "$@"' \
+      > /usr/local/bin/arc-entrypoint.sh \
+    && chmod +x /usr/local/bin/arc-entrypoint.sh
 
 USER runner
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none

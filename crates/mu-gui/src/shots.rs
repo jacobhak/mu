@@ -10,9 +10,12 @@ use crate::theme::{Theme, metrics, ty};
 use anyhow::{Context as _, Result};
 use gpui::prelude::*;
 use gpui::{AnyWindowHandle, App, Entity, HeadlessAppContext, SharedString, Window, div, px, size};
-use image::{GenericImage as _, Rgba, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ColorType, GenericImage as _, ImageEncoder as _, Rgba, RgbaImage};
+use serde::{Deserialize, Serialize};
+use std::io::BufWriter;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// noir, and catppuccin-latte for the light check (`theme::PALETTES`).
 const DARK: usize = 0;
@@ -51,9 +54,53 @@ fn watchdog() {
     });
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct WorkerReport {
+    files: Vec<String>,
+    advisory: Vec<String>,
+    failing: Vec<String>,
+}
+
+fn worker_jobs(areas: usize) -> usize {
+    let env_jobs = std::env::var("MU_SHOTS_JOBS")
+        .or_else(|_| std::env::var("CARGO_BUILD_JOBS"))
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let default_jobs = std::thread::available_parallelism().map(usize::from).unwrap_or(1).min(4);
+    env_jobs.unwrap_or(default_jobs).clamp(1, areas.max(1))
+}
+
 /// Renders the scenes whose `area` or `name` contains `only` (all of them when it is empty).
 pub fn run(out: &Path, only: &str) -> Result<()> {
     std::fs::create_dir_all(out)?;
+    let exact_area = std::env::var_os("MU_SHOTS_EXACT_AREA").is_some();
+    let area_filter = std::env::var("MU_SHOTS_AREA_FILTER").ok();
+    let matching: Vec<Scene> = scenes::all()
+        .into_iter()
+        .filter(|s| {
+            if let Some(ref area) = area_filter
+                && s.area != area
+            {
+                return false;
+            }
+            if exact_area { s.area == only } else { only.is_empty() || s.area.contains(only) || s.name.contains(only) }
+        })
+        .collect();
+
+    // Fan out across areas in worker subprocesses so each gets its own HeadlessAppContext/Vulkan instance.
+    if std::env::var_os("MU_SHOTS_WORKER").is_none() {
+        let mut area_names: Vec<&'static str> = vec![];
+        for s in &matching {
+            if area_names.last() != Some(&s.area) {
+                area_names.push(s.area);
+            }
+        }
+        let jobs = worker_jobs(area_names.len());
+        if area_names.len() > 1 && jobs > 1 {
+            return run_parallel(out, only, &area_names, jobs);
+        }
+    }
+
     watchdog();
     let text = gpui_platform::current_platform(true).text_system();
     crate::theme::resolve_fonts(&text.all_font_names());
@@ -69,7 +116,7 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
     cx.update(|cx| cx.set_global(crate::views::StillGlyphs));
 
     let mut areas: Vec<Area> = vec![];
-    for scene in scenes::all().iter().filter(|s| only.is_empty() || s.area.contains(only) || s.name.contains(only)) {
+    for scene in &matching {
         if areas.last().is_none_or(|a| a.name != scene.area) {
             areas.push(Area { name: scene.area.to_string(), dark: vec![], light: vec![] });
         }
@@ -97,6 +144,8 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
     if let Ok(mut c) = CURRENT.lock() {
         c.clear();
     }
+    let report_path = std::env::var_os("MU_SHOTS_REPORT").map(std::path::PathBuf::from);
+    let mut files = vec![];
     let mut n = 0;
     for a in &areas {
         for (kind, items) in [("", &a.dark), ("-light", &a.light)] {
@@ -107,18 +156,114 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
             for (k, sheet) in sheets.iter().enumerate() {
                 n += 1;
                 let part = if sheets.len() > 1 { format!("-{}", k + 1) } else { String::new() };
-                save(sheet, &out.join(format!("{n:02}-{}{kind}{part}.png", a.name.to_lowercase().replace(' ', "-"))))?;
+                let suffix = format!("{}{kind}{part}.png", a.name.to_lowercase().replace(' ', "-"));
+                let name = format!("{n:02}-{suffix}");
+                save(sheet, &out.join(&name), report_path.is_none())?;
+                files.push(suffix);
             }
         }
     }
-    if !found.advisory.is_empty() {
-        eprintln!("shots: {} advisory finding(s), not failing:\n{}", found.advisory.len(), found.advisory.join("\n"));
+    if let Some(path) = report_path {
+        let report = WorkerReport { files, advisory: found.advisory, failing: found.failing };
+        std::fs::write(&path, serde_json::to_vec(&report)?).with_context(|| format!("write {}", path.display()))?;
+        return Ok(());
+    }
+    finish_findings(found.advisory, found.failing)
+}
+
+fn run_parallel(out: &Path, only: &str, area_names: &[&'static str], jobs: usize) -> Result<()> {
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let queue = Mutex::new((0..area_names.len()).peekable());
+    let results: Mutex<Vec<Option<Result<WorkerReport>>>> = Mutex::new((0..area_names.len()).map(|_| None).collect());
+
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    let idx = {
+                        let mut q = queue.lock().expect("queue lock");
+                        q.next()
+                    };
+                    let Some(idx) = idx else { break };
+                    let area = area_names[idx];
+                    let worker_dir = out.join(format!(".worker-{idx:02}"));
+                    let res = run_worker(&exe, &worker_dir, area, only);
+                    results.lock().expect("results lock")[idx] = Some(res);
+                }
+            });
+        }
+    });
+
+    let mut advisory = vec![];
+    let mut failing = vec![];
+    let mut n = 0usize;
+    let mut first_err: Option<anyhow::Error> = None;
+
+    for (idx, slot) in results.into_inner().expect("results lock").into_iter().enumerate() {
+        let worker_dir = out.join(format!(".worker-{idx:02}"));
+        let report = match slot.expect("worker result") {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&worker_dir);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
+        };
+        for (k, suffix) in report.files.into_iter().enumerate() {
+            n += 1;
+            let src = worker_dir.join(format!("{:02}-{suffix}", k + 1));
+            let dst = out.join(format!("{n:02}-{suffix}"));
+            std::fs::rename(&src, &dst).with_context(|| format!("move {} to {}", src.display(), dst.display()))?;
+            println!("{}", dst.display());
+        }
+        let _ = std::fs::remove_dir_all(&worker_dir);
+        advisory.extend(report.advisory);
+        failing.extend(report.failing);
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    finish_findings(advisory, failing)
+}
+
+fn run_worker(exe: &Path, worker_dir: &Path, area: &str, only: &str) -> Result<WorkerReport> {
+    let _ = std::fs::remove_dir_all(worker_dir);
+    std::fs::create_dir_all(worker_dir)?;
+    let report_path = worker_dir.join("report.json");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--shots").arg(worker_dir);
+    // When no filter was passed, match the exact area; otherwise pass the original filter and
+    // let the worker narrow further only if needed (exact area is only used when `only` is empty).
+    if only.is_empty() {
+        cmd.arg(area).env("MU_SHOTS_EXACT_AREA", "1");
+    } else {
+        cmd.arg(only).env("MU_SHOTS_AREA_FILTER", area);
+    }
+    let output = cmd
+        .env("MU_SHOTS_WORKER", "1")
+        .env("MU_SHOTS_REPORT", &report_path)
+        .output()
+        .with_context(|| format!("spawn shots worker for `{area}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("shots worker for `{area}` failed ({}): {}", output.status, stderr.trim());
+    }
+    let bytes = std::fs::read(&report_path).with_context(|| format!("read {}", report_path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", report_path.display()))
+}
+
+fn finish_findings(advisory: Vec<String>, failing: Vec<String>) -> Result<()> {
+    if !advisory.is_empty() {
+        eprintln!("shots: {} advisory finding(s), not failing:\n{}", advisory.len(), advisory.join("\n"));
     }
     anyhow::ensure!(
-        found.failing.is_empty(),
+        failing.is_empty(),
         "{} finding(s) in what the scenes painted:\n{}",
-        found.failing.len(),
-        found.failing.join("\n")
+        failing.len(),
+        failing.join("\n")
     );
     Ok(())
 }
@@ -274,8 +419,14 @@ fn pack(items: &[RgbaImage]) -> Vec<RgbaImage> {
     groups.iter().map(|g| flow(g)).collect()
 }
 
-fn save(img: &RgbaImage, path: &Path) -> Result<()> {
-    img.save(path).with_context(|| format!("write {}", path.display()))?;
-    println!("{}", path.display());
+fn save(img: &RgbaImage, path: &Path, print: bool) -> Result<()> {
+    let file = std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
+    let encoder = PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Sub);
+    encoder
+        .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
+        .with_context(|| format!("write {}", path.display()))?;
+    if print {
+        println!("{}", path.display());
+    }
     Ok(())
 }
