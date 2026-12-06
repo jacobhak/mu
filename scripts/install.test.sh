@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # install.sh's attestation check, against a fake gh and curl: a gh without `attestation` is no failure,
-# a failed verification still refuses to install.
+# a failed verification still refuses to install. Nothing here may depend on or touch the desktop app that
+# is installed on the machine running it.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -33,6 +34,7 @@ cat > "$tmp/bin/gh" <<'MOCK'
 case "$1" in
   auth) exit 0 ;;
   api) echo 1 ;;
+  release) exit 1 ;;
   attestation)
     [ -z "${OLD_GH:-}" ] || { echo 'unknown command "attestation" for "gh"' >&2; exit 1; }
     case " $* " in *" --help "*) exit 0 ;; esac
@@ -40,7 +42,8 @@ case "$1" in
 esac
 MOCK
 chmod +x "$tmp/bin/curl" "$tmp/bin/gh"
-export TEST_TMP="$tmp" PATH="$tmp/bin:$PATH"
+export TEST_TMP="$tmp" PATH="$tmp/bin:$PATH" MU_APPLICATIONS_DIR="$tmp/Applications"
+mkdir -p "$MU_APPLICATIONS_DIR"
 
 run() { MU_HOME="$tmp/home" "$here/install.sh" 2>&1; }
 fail() { echo "install.test: $*" >&2; exit 1; }
@@ -57,4 +60,14 @@ rm -rf "${tmp:?}/home"
 if out=$(BAD_ATTESTATION=1 run); then fail "bad attestation: installed: $out"; fi
 case "$out" in *"does not verify; not installing"*) ;; *) fail "bad attestation: wrong error: $out" ;; esac
 [ ! -e "$tmp/home/bin/mu" ] || fail "bad attestation: mu installed"
+
+# An installed desktop app is kept, and untouched, when the release has no desktop asset.
+rm -rf "${tmp:?}/home"
+mkdir -p "$tmp/home/bin"
+if [ "$(uname -s)" = Darwin ]; then mkdir -p "$MU_APPLICATIONS_DIR/mu.app"; gui="$MU_APPLICATIONS_DIR/mu.app/keep"
+else gui="$tmp/home/bin/mu-gui"; fi
+echo keep > "$gui"
+out=$(run) || fail "installed app, no gui asset: install failed: $out"
+case "$out" in *"keeping the installed one"*) ;; *) fail "installed app, no gui asset: no notice: $out" ;; esac
+[ "$(cat "$gui")" = keep ] || fail "installed app, no gui asset: the app was changed"
 echo "install.test: ok"
