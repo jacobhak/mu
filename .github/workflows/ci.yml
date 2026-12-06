@@ -5,6 +5,11 @@ on:
   pull_request:
 permissions:
   contents: read
+# Cancel superseded PR runs immediately so stale commits don't hold Linux or Mac runners;
+# never cancel pushes to main (which publish offload-base).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
     # Self-hosted runners must never run a fork's code: a fork PR can rewrite this workflow or
@@ -90,29 +95,11 @@ jobs:
       - name: check changed paths
         id: paths
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ] || ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          run=$(scripts/ci-gui-paths.sh)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" != "true" ]; then
+            echo "No GUI-relevant files changed; skipping gui-linux."
           fi
-          changed=$(git diff --name-only HEAD^1 HEAD)
-          if [ -z "$changed" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          while IFS= read -r f; do
-            case "$f" in
-              Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|src/*|plugins/remote/*|\
-              crates/mu-gui/*|crates/mu-front/*|crates/mu-base/*|crates/mu-common/*|\
-              crates/mu-session/*|crates/mu-agent/*|crates/mu-antigravity/*|crates/mu-claude/*|\
-              crates/mu-provider/*|crates/mu-tools/*|crates/mu-tui/*|crates/mu-testutil/*|\
-              scripts/gui-checks.sh|.github/workflows/ci.yml|.github/runner/*)
-                echo "run=true" >> "$GITHUB_OUTPUT"
-                exit 0
-                ;;
-            esac
-          done <<< "$changed"
-          echo "No GUI-relevant files changed; skipping gui-linux."
-          echo "run=false" >> "$GITHUB_OUTPUT"
       - if: steps.paths.outputs.run == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy
       - if: steps.paths.outputs.run == 'true'
@@ -133,10 +120,23 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install && rustup component add rustfmt clippy
-      - run: scripts/gui-checks.sh
+        with:
+          fetch-depth: 2
+      - name: check changed paths
+        id: paths
+        run: |
+          run=$(scripts/ci-gui-paths.sh)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" != "true" ]; then
+            echo "No GUI-relevant files changed; skipping gui-macos."
+          fi
+      - if: steps.paths.outputs.run == 'true'
+        run: rustup toolchain install && rustup component add rustfmt clippy
+      - if: steps.paths.outputs.run == 'true'
+        run: scripts/gui-checks.sh
       # The app bundle builds and its signature holds (a debug build: the release one is the release job's).
-      - run: |
+      - if: steps.paths.outputs.run == 'true'
+        run: |
           cargo build -p mu-gui -p mu --locked
           MU_PACKAGE_PROFILE=debug scripts/package-gui.sh
           codesign -v dist/mu.app

@@ -78,14 +78,19 @@ dirs=()
 d=$GITHUB_WORKSPACE
 case $d in "$HOME"/*) while [ "$d" != "$HOME" ]; do dirs=("${d#/}" ${dirs[@]+"${dirs[@]}"}); d=$(dirname "$d"); done ;; esac
 
-tar -C / --owner="$(id -u)" --group="$(id -g)" --numeric-owner -czf "$work/layer.tar.gz" \
+# Fast parallel gzip when pigz is present; otherwise fast gzip (-1) to avoid 4–5 min of single-core compression.
+compress=(gzip -1)
+command -v pigz >/dev/null 2>&1 && compress=(pigz -1)
+
+tar -C / --owner="$(id -u)" --group="$(id -g)" --numeric-owner \
+  -I "${compress[*]}" -cf "$work/layer.tar.gz" \
   --no-recursion ${dirs[@]+"${dirs[@]}"} --recursion "${paths[@]}"
 du -h "$work/layer.tar.gz"
 
 base=$REGISTRY/arc-mu-runner$suffix@$("$crane" digest "$REGISTRY/arc-mu-runner$suffix:latest")
 old=$("$crane" digest "$image:main-$arch" || true)
 
-"$crane" append --base "$base" -f "$work/layer.tar.gz" -t "$image:main-$arch"
+"$crane" append --platform "linux/$arch" --base "$base" -f "$work/layer.tar.gz" -t "$image:main-$arch"
 new=$("$crane" digest "$image:main-$arch")
 
 # The current main index may still list the replaced manifest; the index step deletes it once main moves on.
