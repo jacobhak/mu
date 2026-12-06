@@ -495,7 +495,7 @@ impl Configs {
         names
     }
 
-    pub(crate) fn model_limits(&self, id: &str) -> Option<ModelLimits> {
+    pub fn model_limits(&self, id: &str) -> Option<ModelLimits> {
         self.models.borrow().models.get(id).copied()
     }
 

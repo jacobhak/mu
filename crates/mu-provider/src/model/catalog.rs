@@ -124,19 +124,81 @@ pub fn row(provider: &str, id: &str) -> Option<&'static Row> {
     rows(provider).iter().find(|r| r.id == id)
 }
 
+/// Strip a legacy Antigravity effort suffix (`-low`, `-medium`, `-high`, `-xhigh`) when present.
+pub fn strip_antigravity_effort(wire_id: &str) -> &str {
+    for suffix in ["-xhigh", "-medium", "-high", "-low"] {
+        if let Some(base) = wire_id.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            return base;
+        }
+    }
+    wire_id
+}
+
+/// Backing provider (`anthropic` or `google`) and base model id for an `antigravity/<wire_id>` model.
+pub fn antigravity_backing(wire_id: &str) -> (&'static str, &str) {
+    let provider = if wire_id.starts_with("claude-") { "anthropic" } else { "google" };
+    if row(provider, wire_id).is_some() {
+        return (provider, wire_id);
+    }
+    (provider, strip_antigravity_effort(wire_id))
+}
+
+/// Catalog row backing an `antigravity/<wire_id>` model (context window, max output, pricing, efforts).
+pub fn antigravity_row(wire_id: &str) -> Option<&'static Row> {
+    let (provider, id) = antigravity_backing(wire_id);
+    row(provider, id)
+}
+
+/// A `ModelSpec` for `antigravity/<wire_id>` populated with its catalog context window, output limit,
+/// and supported thinking efforts.
+pub fn antigravity_spec(wire_id: &str) -> Option<ModelSpec> {
+    let r = antigravity_row(wire_id)?;
+    let mut spec = ModelSpec::antigravity(wire_id);
+    if let Some(cw) = r.context_window {
+        spec.context_window = cw;
+    }
+    if let Some(mt) = r.max_tokens {
+        spec.max_output = mt;
+    }
+    if let Some(t) = &r.thinking
+        && !t.efforts.is_empty()
+    {
+        spec.thinking.efforts = t.efforts.clone();
+    }
+    Some(spec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn snapshot_parses_and_covers_the_three_providers() {
-        for p in ["anthropic", "openai", "baseten"] {
+        for p in ["anthropic", "openai", "baseten", "google"] {
             assert!(!rows(p).is_empty(), "{p}");
         }
         for r in rows("anthropic") {
             assert_eq!(r.api, "anthropic-messages", "{}", r.id);
         }
         assert!(rows("baseten").iter().all(|r| r.api == "openai-completions" && r.compat.is_some()));
+    }
+
+    #[test]
+    fn antigravity_specs_inherit_catalog_context_windows_and_efforts() {
+        let neon = antigravity_spec("gemini-4-neon").expect("gemini-4-neon in google catalog");
+        assert_eq!(neon.context_window, 1_048_576);
+        assert_eq!(neon.max_output, 262_144);
+        assert!(neon.is_antigravity());
+
+        let neon_high = antigravity_spec("gemini-4-neon-high").expect("effort suffix stripped");
+        assert_eq!(neon_high.id, "antigravity/gemini-4-neon-high");
+        assert_eq!(neon_high.context_window, 1_048_576);
+
+        let opus = antigravity_spec("claude-opus-5-5").expect("claude-opus-5-5 in anthropic catalog");
+        assert_eq!(opus.context_window, 1_000_000);
+        assert_eq!(opus.max_output, 128_000);
     }
 
     #[test]
