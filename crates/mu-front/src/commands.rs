@@ -52,7 +52,7 @@ pub static COMMANDS: [Command; 42] = [
     cmd("web", "Choose the web search backend"),
     cmd("thinking", "Set the thinking level").busy_ok(),
     cmd("permissions", "Show or set tool permissions: ask, edits or yolo").busy_ok(),
-    cmd("compact", "Compact the context [focus]; waits for a running turn").busy_ok(),
+    cmd("compact", "Compact the context [focus]; runs at the next step if busy").busy_ok(),
     cmd("review", "Review changes against the approved plan [focus]"),
     cmd("refresh", "Refresh Git and gateway quota status").busy_ok(),
     cmd("session", "Show the session file, title and local:// directory").busy_ok(),

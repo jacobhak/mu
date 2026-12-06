@@ -8,13 +8,12 @@ use super::*;
 use mu_base::message::Usage;
 use mu_claude::{
     Client, ClientHandle, HostReply, HostRequest, HostRequestKind, Inbound, PromptPriority, SpawnOpts, StreamFrame,
-    UserMessage, classify_auth_error, complete_once, resolve_command,
+    UserMessage, classify_auth_error, resolve_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub(super) const CLAUDE_CHECKPOINT_TYPE: &str = "claude_runtime_v1";
 const MCP_PREFIX: &str = "mcp__mu__";
@@ -1001,27 +1000,6 @@ impl Agent {
         let hits = self.redact_output(&mut out, true);
         self.log_redaction(&format!("subagent:{agent_id}:{name}"), &hits);
         out
-    }
-
-    /// One-shot tool-free completion through Claude Code for internal helpers (compaction, titles).
-    pub(super) async fn complete_via_claude(
-        &self,
-        model_wire_id: &str,
-        system: &str,
-        prompt: &str,
-    ) -> Result<String, String> {
-        let (command, config_dir) = self.resolve_claude_env()?;
-        complete_once(
-            &command,
-            &self.cwd,
-            config_dir.as_deref(),
-            model_wire_id,
-            Some(system),
-            prompt,
-            Duration::from_secs(60),
-        )
-        .await
-        .map_err(|e| secrets::redact(&format!("{e:#}"), &self.cwd).text)
     }
 }
 

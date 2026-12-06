@@ -227,12 +227,12 @@ fn announce_mode(events: &EventTx, m: PermissionMode) {
 
 /// Runs `fut` (a turn) while still reading commands. Commands that are safe mid-turn (`KillJobs`)
 /// take effect at once, so `/jobs kill` works mid-turn; the rest queue in `backlog`.
-async fn drive<F: std::future::Future<Output = ()>>(fut: F, q: &mut Queue) {
+async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> T {
     tokio::pin!(fut);
     let mut open = true;
-    loop {
+    let out = loop {
         tokio::select! {
-            () = &mut fut => break,
+            res = &mut fut => break res,
             c = q.rx.recv(), if open => match c {
                 Some(Command::KillJobs(id)) => {
                     let n = q.jobs.as_ref().map_or(0, |j| j.kill(id.as_deref()));
@@ -243,11 +243,15 @@ async fn drive<F: std::future::Future<Output = ()>>(fut: F, q: &mut Queue) {
                     q.perms.set_mode(m);
                     announce_mode(&q.events, m);
                 }
+                Some(Command::Compact(focus)) => {
+                    q.inbox.borrow_mut().compact = Some(focus);
+                }
                 Some(Command::Cancel) => {
-                    // Esc drops a compaction queued behind the turn along with the turn itself.
+                    // Esc drops a compaction queued for this turn along with the turn itself.
                     let n = q.backlog.len();
                     q.backlog.retain(|c| !matches!(c, Command::Compact(_)));
-                    if q.backlog.len() < n {
+                    let dropped = q.backlog.len() < n || q.inbox.borrow_mut().compact.take().is_some();
+                    if dropped {
                         let _ = q.events.send(AgentEvent::Notice("queued compaction dropped".into()));
                     }
                     q.inbox.borrow().cancel.cancel();
@@ -288,8 +292,9 @@ async fn drive<F: std::future::Future<Output = ()>>(fut: F, q: &mut Queue) {
                 None => open = false,
             },
         }
-    }
+    };
     report_dropped(&q.inbox, &q.events);
+    out
 }
 
 fn model_chain(cfg: &mu_base::config::Configs, selector: &str, primary: &str) -> Option<ModelChain> {
@@ -542,7 +547,10 @@ impl Agent {
                     }
                 } => {
                     if let Some((at_ms, _)) = idle {
-                        drive(self.idle_compact(at_ms), &mut q).await;
+                        let queued = drive(self.idle_compact(at_ms), &mut q).await;
+                        for input in queued.into_iter().rev() {
+                            q.backlog.push_front(Command::Prompt(input));
+                        }
                     }
                     continue;
                 }
@@ -631,7 +639,12 @@ impl Agent {
                 }
             }
             Command::ExitMode => self.exit_mode(),
-            Command::Compact(focus) => drive(self.manual_compact(focus), q).await,
+            Command::Compact(focus) => {
+                let queued = drive(self.manual_compact(focus), q).await;
+                for input in queued.into_iter().rev() {
+                    q.backlog.push_front(Command::Prompt(input));
+                }
+            }
             Command::Review(focus) => drive(self.review(focus), q).await,
             Command::Rename(t) => {
                 self.ensure_session().await;

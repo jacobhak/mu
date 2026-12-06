@@ -2,6 +2,11 @@ use super::*;
 use mu_session::session::inbox;
 
 impl Agent {
+    /// Takes a mid-turn `/compact [focus]` request, if one was queued.
+    pub(super) fn take_compact(&mut self) -> Option<Option<String>> {
+        self.ports.inbox.borrow_mut().compact.take()
+    }
+
     /// Takes queued steering text and pushes it as user messages. Returns whether any was pending.
     pub(super) fn take_steer(&mut self) -> bool {
         let steer: Vec<UserInput> = {
@@ -87,6 +92,16 @@ fn take_queue(inbox: &SharedInbox) -> Vec<UserInput> {
     let mut ib = inbox.borrow_mut();
     let mut q: Vec<UserInput> = ib.steer.drain(..).collect();
     q.extend(ib.follow_up.drain(..));
+    q
+}
+
+/// Drains steer and follow-up and publishes the empty queue to the front end, so a compaction turn
+/// can hand queued prompts off to run immediately afterward instead of dropping them.
+pub(super) fn take_queued(inbox: &SharedInbox, events: &EventTx) -> Vec<UserInput> {
+    let q = take_queue(inbox);
+    if !q.is_empty() {
+        publish(inbox, events);
+    }
     q
 }
 

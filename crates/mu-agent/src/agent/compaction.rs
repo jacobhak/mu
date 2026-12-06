@@ -1,11 +1,16 @@
-use super::Agent;
+use super::{Agent, inbox, secrets};
 use mu_base::config::Threshold;
 use mu_base::events::{AgentEvent, CACHE_TTL_MS};
-use mu_base::message::{Block, Message, is_dismissal, text_of};
+use mu_base::message::{Block, Message, UserInput, is_dismissal, text_of};
 use mu_base::models::ModelSpec;
+use mu_provider::provider::client::Providers;
 use mu_session::session::format::CompactionState;
+use mu_tools::plugin::host::PluginHost;
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -162,15 +167,116 @@ fn extract_title(s: &str) -> Option<String> {
     (!t.is_empty() && !t.eq_ignore_ascii_case("none")).then(|| t.chars().take(100).collect())
 }
 
-/// How long from `now_ms` until `lead` before a cache last written at `at_ms` expires; `None` once it
-/// has expired. Zero when the expiry is already within `lead`.
-pub(crate) fn idle_compact_delay(at_ms: i64, now_ms: i64, lead: Duration) -> Option<Duration> {
+/// How long from `now_ms` until `lead` before a cache last written at `at_ms` expires.
+/// Zero once the expiry is within `lead` or already past.
+pub(crate) fn idle_compact_delay(at_ms: i64, now_ms: i64, lead: Duration) -> Duration {
     let expiry = at_ms + CACHE_TTL_MS;
-    if now_ms >= expiry {
-        return None;
-    }
     let due = expiry.saturating_sub(i64::try_from(lead.as_millis()).unwrap_or(i64::MAX));
-    Some(Duration::from_millis(u64::try_from(due - now_ms).unwrap_or(0)))
+    Duration::from_millis(u64::try_from(due.saturating_sub(now_ms)).unwrap_or(0))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactMode {
+    Auto,
+    Manual,
+}
+
+enum Summarizer {
+    Provider {
+        providers: Rc<Providers>,
+        model_id: String,
+    },
+    Claude {
+        command: PathBuf,
+        config_dir: Option<PathBuf>,
+        cwd: PathBuf,
+        model_wire_id: String,
+    },
+    Antigravity {
+        command: PathBuf,
+        gemini_dir: Option<PathBuf>,
+        app_data_dir: Option<String>,
+        cwd: PathBuf,
+        model: String,
+    },
+}
+
+impl Summarizer {
+    async fn complete(&self, prompt: &str, cancel: &CancellationToken) -> Result<String, String> {
+        match self {
+            Self::Provider { providers, model_id } => providers
+                .complete(model_id, SYSTEM_PROMPT, prompt, SUMMARY_MAX_TOKENS, cancel)
+                .await
+                .map_err(|e| e.to_string()),
+            Self::Claude { command, config_dir, cwd, model_wire_id } => mu_claude::complete_once(
+                command,
+                cwd,
+                config_dir.as_deref(),
+                model_wire_id,
+                Some(SYSTEM_PROMPT),
+                prompt,
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|e| secrets::redact(&format!("{e:#}"), cwd).text),
+            Self::Antigravity { command, gemini_dir, app_data_dir, cwd, model } => {
+                let mut opts = mu_antigravity::SpawnOpts::new(command.clone(), cwd.clone());
+                opts.gemini_dir = gemini_dir.clone();
+                opts.app_data_dir = app_data_dir.clone();
+                opts.init_timeout = Duration::from_secs(30);
+                opts.request_timeout = Duration::from_secs(120);
+                let (text, _res) =
+                    mu_antigravity::complete_once(opts, Some(model), Some(SYSTEM_PROMPT), prompt, cancel.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                Ok(text)
+            }
+        }
+    }
+}
+
+async fn summarize_chunks(
+    summarizer: &Summarizer,
+    plugins: &PluginHost,
+    chunks: &[String],
+    mut prev: Option<String>,
+    focus: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let extra: Vec<String> = plugins
+        .hook("pre_compaction", json!({}))
+        .await
+        .into_iter()
+        .filter_map(|(_, v)| v["context"].as_str().filter(|c| !c.is_empty()).map(String::from))
+        .collect();
+    let mut summary = String::new();
+    for chunk in chunks {
+        let prompt = summary_prompt(chunk, prev.as_deref(), focus, &extra);
+        summary = match summarizer.complete(&prompt, cancel).await {
+            Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+            Ok(_) => return Err("empty summary".into()),
+            Err(e) => return Err(e),
+        };
+        prev = Some(summary.clone());
+    }
+    Ok(summary)
+}
+
+/// An in-flight background autocompaction scheduled while foreground tool calls or waits run.
+pub(super) struct BgCompaction {
+    at_ms: i64,
+    cut: usize,
+    first_kept: Option<String>,
+    before: u64,
+    started: Rc<Cell<bool>>,
+    cancel: CancellationToken,
+    handle: tokio::task::JoinHandle<Result<String, String>>,
+}
+
+impl Drop for BgCompaction {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 pub enum Outcome {
@@ -222,22 +328,44 @@ impl Agent {
         self.compaction.failed_at.is_none_or(|at| self.context_tokens() >= at + margin)
     }
 
-    /// When to compact the idle session ahead of its prompt cache expiring (`[autocompact]`): the
-    /// reply the cache dates from, and the wait. `None` when it is off, the context is no bigger than
-    /// `min_tokens`, the cache is gone or already broken, or that cache was already compacted for.
+    /// Timestamp of the reply `[autocompact]` measures its timer from: the newest reply that hit or
+    /// wrote the prompt cache, or the newest assistant reply when the provider does not report cache
+    /// metrics.
+    fn autocompact_anchor_ms(&self) -> Option<i64> {
+        if let Some(cache) = self.cache_status() {
+            return Some(cache.at_ms);
+        }
+        self.messages.iter().rev().find_map(|m| match m {
+            Message::Assistant { timestamp, .. } => Some(*timestamp),
+            _ => None,
+        })
+    }
+
+    /// When to compact ahead of prompt cache expiry (`[autocompact]`): the reply timestamp and the
+    /// wait (zero when already within `before_cache_expiry` or expired). Applies uniformly across
+    /// providers and subagents. `None` when off, already compacted since that reply, or under
+    /// `min_tokens`.
     pub(super) fn idle_compact_due(&self) -> Option<(i64, Duration)> {
         let cfg = &self.ports.providers.cfg.mu.autocompact;
         let lead = cfg.lead()?;
-        let model = &self.model.model;
-        if self.run.subagent || model.is_claude_code() || model.is_antigravity() {
+        if self.compaction.since == 0 {
             return None;
         }
-        let cache = self.cache_status()?;
-        if cache.changed.is_some() || self.compaction.idle_done == Some(cache.at_ms) {
+        let at_ms = self.autocompact_anchor_ms()?;
+        if self.compaction.idle_done == Some(at_ms) {
             return None;
         }
-        let delay = idle_compact_delay(cache.at_ms, mu_base::message::now_ms(), lead)?;
-        (self.context_tokens() > cfg.min_tokens).then_some((cache.at_ms, delay))
+        if self.context_tokens() <= cfg.min_tokens {
+            return None;
+        }
+        let delay = idle_compact_delay(at_ms, mu_base::message::now_ms(), lead);
+        Some((at_ms, delay))
+    }
+
+    /// Whether `[autocompact]` is due right now (cache within `before_cache_expiry` or expired).
+    pub(super) fn autocompact_due_now(&self) -> Option<i64> {
+        let (at_ms, delay) = self.idle_compact_due()?;
+        delay.is_zero().then_some(at_ms)
     }
 
     /// Compacts and reports a failure once, remembering the context size it failed at.
@@ -245,6 +373,107 @@ impl Agent {
         if let Outcome::Failed(e) = self.compact(None, cancel).await {
             self.compaction.failed_at = Some(self.context_tokens());
             self.report_compaction_failure(e, cancel);
+        }
+    }
+
+    /// Runs an `[autocompact]` pass inside an active turn (before the next request), recording
+    /// `idle_done` so the same reply is never retried in a loop.
+    pub(super) async fn run_autocompact(&mut self, cache_at_ms: i64, cancel: &CancellationToken) {
+        self.compaction.idle_done = Some(cache_at_ms);
+        self.notice(format!(
+            "prompt cache expires soon: compacting the {}k token context",
+            self.context_tokens() / 1000
+        ));
+        match self.compact(None, cancel).await {
+            Outcome::Done | Outcome::Skipped(_) => {}
+            Outcome::Failed(e) => self.report_compaction_failure(e, cancel),
+        }
+    }
+
+    fn summarizer(&self) -> Result<Summarizer, String> {
+        if self.model.model.is_claude_code() {
+            let (command, config_dir) = self.resolve_claude_env()?;
+            Ok(Summarizer::Claude {
+                command,
+                config_dir,
+                cwd: self.cwd.clone(),
+                model_wire_id: self.model.model.wire_id.clone(),
+            })
+        } else if self.model.model.is_antigravity() {
+            let (command, gemini_dir, app_data_dir) = self.resolve_antigravity_env()?;
+            Ok(Summarizer::Antigravity {
+                command,
+                gemini_dir,
+                app_data_dir,
+                cwd: self.cwd.clone(),
+                model: self.model.model.wire_id.clone(),
+            })
+        } else {
+            Ok(Summarizer::Provider { providers: self.ports.providers.clone(), model_id: self.model.model.id.clone() })
+        }
+    }
+
+    /// Starts a timer that runs `[autocompact]` in the background if foreground tool calls or waits
+    /// outlast `before_cache_expiry`. Cancelled with zero cost when the calls finish sooner.
+    pub(super) fn start_bg_autocompact(&self, turn_cancel: &CancellationToken) -> Option<BgCompaction> {
+        let (at_ms, delay) = self.idle_compact_due()?;
+        if self.messages.len() < 2 {
+            return None;
+        }
+        let history = self.messages.to_vec();
+        let cut = cut_point(&history, &self.model.model, keep_tokens(self.thresholds().1));
+        if cut == 0 {
+            return None;
+        }
+        let first_kept = self.messages.id(cut).map(String::from);
+        if self.session.is_some() && first_kept.is_none() {
+            return None;
+        }
+        let summarizer = self.summarizer().ok()?;
+        let chunks = match chunks_within(&history[..cut], summary_input_chars(self.model.model.context_window)) {
+            c if c.is_empty() => vec![String::new()],
+            c => c,
+        };
+        let prev = self.compaction.state.as_ref().map(|c| c.summary.clone());
+        let before = self.context_tokens();
+        let plugins = self.ports.plugins.clone();
+        let events = self.ports.events.clone();
+        let cancel = turn_cancel.child_token();
+        let cancel_task = cancel.clone();
+        let started = Rc::new(Cell::new(false));
+        let started_task = started.clone();
+        let handle = tokio::task::spawn_local(async move {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = cancel_task.cancelled() => return Err("cancelled".into()),
+            }
+            started_task.set(true);
+            let _ = events.send(AgentEvent::Notice(format!(
+                "prompt cache expires soon: compacting the {}k token context",
+                before / 1000
+            )));
+            let _ = events.send(AgentEvent::Compacting);
+            summarize_chunks(&summarizer, &plugins, &chunks, prev, None, &cancel_task).await
+        });
+        Some(BgCompaction { at_ms, cut, first_kept, before, started, cancel, handle })
+    }
+
+    /// Settles a background autocompaction after tool calls return: cancels it if the timer never
+    /// fired, or awaits and applies its summary if it already started.
+    pub(super) async fn finish_bg_autocompact(&mut self, mut bg: BgCompaction, cancel: &CancellationToken) {
+        if !bg.started.get() {
+            bg.cancel.cancel();
+            return;
+        }
+        self.compaction.idle_done = Some(bg.at_ms);
+        if cancel.is_cancelled() {
+            bg.cancel.cancel();
+            return;
+        }
+        match (&mut bg.handle).await {
+            Ok(Ok(summary)) => self.apply_compaction(summary, bg.cut, bg.first_kept.take(), bg.before),
+            Ok(Err(e)) => self.report_compaction_failure(e, cancel),
+            Err(e) => self.report_compaction_failure(format!("compaction task failed: {e}"), cancel),
         }
     }
 
@@ -270,59 +499,80 @@ impl Agent {
     }
 
     pub async fn compact(&mut self, focus: Option<&str>, cancel: &CancellationToken) -> Outcome {
-        if self.messages.len() < 2 {
-            return Outcome::Skipped("Nothing to compact");
-        }
-        if self.compaction.since == 0 {
-            return Outcome::Skipped("Already compacted");
-        }
+        self.compact_with(CompactMode::Auto, focus, cancel).await
+    }
+
+    pub(super) async fn compact_with(
+        &mut self,
+        mode: CompactMode,
+        focus: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Outcome {
+        let has_focus = focus.is_some_and(|f| !f.trim().is_empty());
         let history = self.messages.to_vec();
-        let cut = cut_point(&history, &self.model.model, keep_tokens(self.thresholds().1));
-        if cut == 0 {
-            return Outcome::Skipped("Nothing to compact");
+        let cut = match mode {
+            CompactMode::Auto => {
+                if self.messages.len() < 2 {
+                    return Outcome::Skipped("Nothing to compact");
+                }
+                if self.compaction.since == 0 {
+                    return Outcome::Skipped("Already compacted");
+                }
+                let cut = cut_point(&history, &self.model.model, keep_tokens(self.thresholds().1));
+                if cut == 0 {
+                    return Outcome::Skipped("Nothing to compact");
+                }
+                cut
+            }
+            CompactMode::Manual => {
+                if history.is_empty() && !(has_focus && self.compaction.state.is_some()) {
+                    return Outcome::Skipped("Nothing to compact");
+                }
+                let mut cut = cut_point(&history, &self.model.model, keep_tokens(self.thresholds().1));
+                if cut == 0 {
+                    // Under `keep_tokens`: keep only the latest non-ToolResult exchange so manual
+                    // `/compact` still compacts short conversations without splitting a tool pair.
+                    cut = history.iter().rposition(|m| !matches!(m, Message::ToolResult { .. })).unwrap_or(0);
+                }
+                if cut == 0 {
+                    if has_focus && self.compaction.state.is_some() {
+                        0
+                    } else if self.compaction.since == 0 && self.compaction.state.is_some() {
+                        return Outcome::Skipped("Already compacted");
+                    } else {
+                        return Outcome::Skipped("Nothing to compact");
+                    }
+                } else {
+                    cut
+                }
+            }
+        };
+        let first_kept = self.messages.id(cut).map(String::from);
+        if self.session.is_some() && !self.messages.is_empty() && first_kept.is_none() {
+            // The entry the summary would point at was never written; cutting there would corrupt the chain.
+            return Outcome::Skipped("Cannot compact: the session file is missing entries");
         }
+        let summarizer = match self.summarizer() {
+            Ok(s) => s,
+            Err(e) => return Outcome::Failed(e),
+        };
         self.emit(AgentEvent::Compacting);
         let before = self.context_tokens();
-        let extra: Vec<String> = self
-            .ports
-            .plugins
-            .hook("pre_compaction", json!({}))
-            .await
-            .into_iter()
-            .filter_map(|(_, v)| v["context"].as_str().filter(|c| !c.is_empty()).map(String::from))
-            .collect();
         // Each chunk is folded into the summary so far, so the last call has seen everything.
         let chunks = match chunks_within(&history[..cut], summary_input_chars(self.model.model.context_window)) {
             c if c.is_empty() => vec![String::new()],
             c => c,
         };
-        let mut prev = self.compaction.state.as_ref().map(|c| c.summary.clone());
-        let mut summary = String::new();
-        for chunk in &chunks {
-            let prompt = summary_prompt(chunk, prev.as_deref(), focus, &extra);
-            let completed = if self.model.model.is_claude_code() {
-                self.complete_via_claude(&self.model.model.wire_id, SYSTEM_PROMPT, &prompt).await
-            } else if self.model.model.is_antigravity() {
-                self.complete_via_antigravity(&self.model.model.wire_id, SYSTEM_PROMPT, &prompt, cancel).await
-            } else {
-                self.ports
-                    .providers
-                    .complete(&self.model.model.id, SYSTEM_PROMPT, &prompt, SUMMARY_MAX_TOKENS, cancel)
-                    .await
-                    .map_err(|e| e.to_string())
-            };
-            summary = match completed {
-                Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
-                Ok(_) => return Outcome::Failed("empty summary".into()),
-                Err(e) => return Outcome::Failed(e),
-            };
-            prev = Some(summary.clone());
-        }
-        let first_kept = self.messages.id(cut).map(String::from);
-        if self.session.is_some() && first_kept.is_none() {
-            // The entry the summary would point at was never written; cutting there would corrupt the chain.
-            return Outcome::Skipped("Cannot compact: the session file is missing entries");
-        }
+        let prev = self.compaction.state.as_ref().map(|c| c.summary.clone());
+        let summary = match summarize_chunks(&summarizer, &self.ports.plugins, &chunks, prev, focus, cancel).await {
+            Ok(s) => s,
+            Err(e) => return Outcome::Failed(e),
+        };
+        self.apply_compaction(summary, cut, first_kept, before);
+        Outcome::Done
+    }
+
+    fn apply_compaction(&mut self, summary: String, cut: usize, first_kept: Option<String>, before: u64) {
         self.messages.drain_front(cut);
         let after_est = self.system_tokens()
             + mu_base::tool::tool_tokens(&self.tool_defs())
@@ -347,7 +597,6 @@ impl Agent {
         }
         self.emit(AgentEvent::Compacted { before, after: after_est });
         self.emit_status();
-        Outcome::Done
     }
 
     /// Fire-and-forget title for the first exchange of a new session.
@@ -435,34 +684,37 @@ impl Agent {
         });
     }
 
-    pub(super) async fn manual_compact(&mut self, focus: Option<String>) {
+    /// Runs a manual `/compact [focus]` inside an active turn (at a tool-round boundary or turn end).
+    pub(super) async fn run_manual_compact_step(&mut self, focus: Option<&str>, cancel: &CancellationToken) {
+        match self.compact_with(CompactMode::Manual, focus, cancel).await {
+            Outcome::Done => {}
+            Outcome::Skipped(why) => self.notice(why),
+            Outcome::Failed(e) => self.report_compaction_failure(e, cancel),
+        }
+    }
+
+    pub(super) async fn manual_compact(&mut self, focus: Option<String>) -> Vec<UserInput> {
         let cancel = CancellationToken::new();
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
         self.emit_turn_start();
-        match self.compact(focus.as_deref(), &cancel).await {
-            Outcome::Done => {}
-            Outcome::Skipped(why) => self.notice(why),
-            Outcome::Failed(e) => self.report_compaction_failure(e, &cancel),
-        }
+        self.run_manual_compact_step(focus.as_deref(), &cancel).await;
+        let queued =
+            if cancel.is_cancelled() { Vec::new() } else { inbox::take_queued(&self.ports.inbox, &self.ports.events) };
         self.emit(AgentEvent::TurnEnd { aborted: cancel.is_cancelled() });
+        queued
     }
 
     /// The compaction `idle_compact_due` scheduled, for the cache that dates from `cache_at_ms`. It runs
     /// once per cache whatever the outcome, so a failure is not retried in a loop.
-    pub(super) async fn idle_compact(&mut self, cache_at_ms: i64) {
-        self.compaction.idle_done = Some(cache_at_ms);
+    pub(super) async fn idle_compact(&mut self, cache_at_ms: i64) -> Vec<UserInput> {
         let cancel = CancellationToken::new();
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
         self.emit_turn_start();
-        self.notice(format!(
-            "prompt cache expires soon: compacting the {}k token context",
-            self.context_tokens() / 1000
-        ));
-        match self.compact(None, &cancel).await {
-            Outcome::Done | Outcome::Skipped(_) => {}
-            Outcome::Failed(e) => self.report_compaction_failure(e, &cancel),
-        }
+        self.run_autocompact(cache_at_ms, &cancel).await;
+        let queued =
+            if cancel.is_cancelled() { Vec::new() } else { inbox::take_queued(&self.ports.inbox, &self.ports.events) };
         self.emit(AgentEvent::TurnEnd { aborted: cancel.is_cancelled() });
+        queued
     }
 }
 
@@ -511,10 +763,10 @@ mod tests {
     fn idle_compaction_lands_the_lead_before_the_cache_expires() {
         let now = 1_000_000;
         let lead = Duration::from_secs(60);
-        assert_eq!(idle_compact_delay(now, now, lead), Some(Duration::from_secs(240)));
-        assert_eq!(idle_compact_delay(now - 100_000, now, lead), Some(Duration::from_secs(140)));
-        assert_eq!(idle_compact_delay(now - 250_000, now, lead), Some(Duration::ZERO), "expiry within the lead");
-        assert_eq!(idle_compact_delay(now - CACHE_TTL_MS, now, lead), None, "already expired");
+        assert_eq!(idle_compact_delay(now, now, lead), Duration::from_secs(240));
+        assert_eq!(idle_compact_delay(now - 100_000, now, lead), Duration::from_secs(140));
+        assert_eq!(idle_compact_delay(now - 250_000, now, lead), Duration::ZERO, "expiry within the lead");
+        assert_eq!(idle_compact_delay(now - CACHE_TTL_MS, now, lead), Duration::ZERO, "already expired");
     }
 
     #[test]

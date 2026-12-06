@@ -76,6 +76,8 @@ pub(super) struct Inbox {
     pub(super) tool_cancel: CancellationToken,
     /// An `Interrupt` arrived and its steering text has not been taken yet: calls not started are skipped.
     pub(super) urgent: bool,
+    /// A `/compact [focus]` queued mid-turn; runs at the next tool-round boundary (or turn end).
+    pub(super) compact: Option<Option<String>>,
 }
 
 pub(super) type SharedInbox = Rc<RefCell<Inbox>>;
@@ -88,6 +90,7 @@ pub(super) fn new_inbox() -> SharedInbox {
         stop: false,
         tool_cancel: CancellationToken::new(),
         urgent: false,
+        compact: None,
     }))
 }
 

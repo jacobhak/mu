@@ -14,7 +14,7 @@ use super::mcp_http_loopback::{LoopbackMcpServer, McpHttpEvent};
 use super::*;
 use mu_antigravity::{
     Client, ClientHandle, ConfigOption, ContentBlock, Inbound, McpServerConfig, PermissionDecision, PermissionRequest,
-    RpcCallError, SessionUpdate, SpawnOpts, complete_once, is_auth_error, resolve_command,
+    RpcCallError, SessionUpdate, SpawnOpts, is_auth_error, resolve_command,
 };
 use mu_base::message::Usage;
 use mu_base::models::Thinking;
@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub(super) const ANTIGRAVITY_CHECKPOINT_TYPE: &str = "antigravity_runtime_v1";
@@ -304,26 +303,6 @@ impl Agent {
             )
         })?;
         Ok((cmd, cfg.gemini_dir.clone(), cfg.app_data_dir.clone()))
-    }
-
-    /// One-shot tool-free completion via `antigravity acp` (for compaction summaries and titles).
-    pub(super) async fn complete_via_antigravity(
-        &self,
-        model: &str,
-        system_append: &str,
-        prompt_text: &str,
-        cancel: &CancellationToken,
-    ) -> Result<String, String> {
-        let (cmd, gemini_dir, app_data_dir) = self.resolve_antigravity_env()?;
-        let mut opts = SpawnOpts::new(cmd, self.cwd.clone());
-        opts.gemini_dir = gemini_dir;
-        opts.app_data_dir = app_data_dir;
-        opts.init_timeout = Duration::from_secs(30);
-        opts.request_timeout = Duration::from_secs(120);
-        let (text, _res) = complete_once(opts, Some(model), Some(system_append), prompt_text, cancel.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(text)
     }
 
     /// Build a bounded text handoff of prior `self.messages` (excluding the latest user prompt)

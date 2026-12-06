@@ -2107,21 +2107,184 @@ fn a_failed_idle_compaction_is_not_attempted_again_for_the_same_cache() {
 }
 
 #[test]
-fn idle_compaction_waits_for_its_config_a_big_context_and_a_live_cache() {
+fn idle_compaction_waits_for_its_config_and_min_tokens_and_works_across_providers_and_subagents() {
     run(async {
         for (cfg, reply, why) in [
             (autocompact_cfg(None, 50_000), cached_reply("hello", 0), "off unless before_cache_expiry is set"),
             (autocompact_cfg(Some("1m"), 500_000), cached_reply("hello", 0), "context under min_tokens"),
-            (autocompact_cfg(Some("1m"), 50_000), cached_reply("hello", 6 * 60_000), "cache already expired"),
-            (
-                autocompact_cfg(Some("1m"), 50_000),
-                Ok(assistant(vec![Block::text("hello")], StopReason::Stop)),
-                "no cache",
-            ),
         ] {
             let (a, _rx) = long_history_cached(reply, vec![], cfg).await;
             assert!(a.idle_compact_due().is_none(), "{why}");
         }
+        // Expired cache is immediately due (delay = 0), not skipped.
+        let (a, _rx) =
+            long_history_cached(cached_reply("hello", 6 * 60_000), vec![], autocompact_cfg(Some("1m"), 50_000)).await;
+        let (_, delay) = a.idle_compact_due().expect("expired cache is still due");
+        assert_eq!(delay, std::time::Duration::ZERO);
+        assert!(a.autocompact_due_now().is_some());
+
+        // Providers that omit cache metrics, subagents, claude-code and antigravity all schedule the same.
+        let (mut a, _rx) = long_history_cached(
+            Ok(assistant(vec![Block::text("hello")], StopReason::Stop)),
+            vec![],
+            autocompact_cfg(Some("1m"), 50_000),
+        )
+        .await;
+        assert!(a.idle_compact_due().is_some(), "provider without cache metrics");
+        a.run.subagent = true;
+        assert!(a.idle_compact_due().is_some(), "subagent");
+        a.model.model = ModelSpec::claude_code("sonnet");
+        assert!(a.idle_compact_due().is_some(), "claude-code");
+        a.model.model = ModelSpec::antigravity("gemini-4");
+        assert!(a.idle_compact_due().is_some(), "antigravity");
+    });
+}
+
+#[test]
+fn autocompact_runs_before_next_request_when_cache_expired() {
+    run(async {
+        let script = vec![summary_reply("EXPIRED_SUMMARY"), Ok(assistant(vec![Block::text("done")], StopReason::Stop))];
+        let (mut a, mut rx) =
+            long_history_cached(cached_reply("hello", 6 * 60_000), script, autocompact_cfg(Some("1m"), 50_000)).await;
+        a.turn(Some("continue".to_string().into())).await;
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("EXPIRED_SUMMARY"));
+    });
+}
+
+#[test]
+fn autocompact_runs_in_background_during_foreground_tool() {
+    run(async {
+        let mut tool_reply = assistant(
+            vec![Block::ToolCall { id: "c1".into(), name: "bash".into(), arguments: json!({"command": "echo hi"}) }],
+            StopReason::ToolUse,
+        );
+        if let Message::Assistant { usage, timestamp, .. } = &mut tool_reply {
+            usage.cache_read = 1000;
+            // Already within the 1m lead so the background timer fires immediately during `run_calls`.
+            *timestamp = mu_base::message::now_ms() - 250_000;
+        }
+        let script = vec![
+            Ok(tool_reply),
+            summary_reply("BG_SUMMARY"),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ];
+        let (mut a, mut rx) =
+            long_history_cached(cached_reply("hello", 0), script, autocompact_cfg(Some("1m"), 50_000)).await;
+        a.turn(Some("run build".to_string().into())).await;
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("BG_SUMMARY"));
+    });
+}
+
+#[test]
+fn mid_turn_compact_runs_at_next_tool_round_boundary() {
+    run(async {
+        let script = vec![
+            Ok(assistant(
+                vec![Block::ToolCall { id: "c1".into(), name: "bash".into(), arguments: json!({"command": "echo 1"}) }],
+                StopReason::ToolUse,
+            )),
+            summary_reply("MID_TURN_SUMMARY"),
+            Ok(assistant(vec![Block::text("after compact")], StopReason::Stop)),
+        ];
+        let (a, mut rx) = long_history_cached(cached_reply("hello", 0), script, Configs::default()).await;
+        let (tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Command::Prompt("do work".to_string().into())).unwrap();
+
+        let tx_bg = tx.clone();
+        let watcher = tokio::task::spawn_local(async move {
+            let mut events = Vec::new();
+            let mut sent_compact = false;
+            while let Some(ev) = rx.recv().await {
+                if !sent_compact && matches!(ev, AgentEvent::ToolStart { .. }) {
+                    tx_bg.send(Command::Compact(Some("keep auth".into()))).unwrap();
+                    sent_compact = true;
+                }
+                let done = matches!(ev, AgentEvent::TurnEnd { .. });
+                events.push(ev);
+                if done {
+                    tx_bg.send(Command::Exit).unwrap();
+                    break;
+                }
+            }
+            events
+        });
+
+        a.run(cmd_rx).await;
+        let events = watcher.await.unwrap();
+        let tool_end = events.iter().position(|e| matches!(e, AgentEvent::ToolEnd { .. })).expect("tool end");
+        let compacted = events.iter().position(|e| matches!(e, AgentEvent::Compacted { .. })).expect("compacted");
+        let turn_end = events.iter().position(|e| matches!(e, AgentEvent::TurnEnd { .. })).expect("turn end");
+        assert!(tool_end < compacted && compacted < turn_end, "compaction ran at the next tool-round boundary");
+    });
+}
+
+#[test]
+fn manual_compact_honors_small_context_and_recompact_with_focus() {
+    run(async {
+        let script = vec![
+            Ok(assistant(vec![Block::text("reply")], StopReason::Stop)),
+            summary_reply("SMALL_SUMMARY"),
+            summary_reply("FOCUSED_SUMMARY"),
+        ];
+        let (mut a, mut rx) = agent_with(script, Configs::default());
+        a.turn(Some("short question".to_string().into())).await;
+        drain(&mut rx);
+
+        // Short context (well under 20k KEEP_TOKENS) still compacts on manual `/compact`.
+        let queued = a.manual_compact(None).await;
+        assert!(queued.is_empty());
+        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("SMALL_SUMMARY"));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+
+        // Re-compacting with a new focus works even when `compaction.since == 0`.
+        a.manual_compact(Some("focus on auth".into())).await;
+        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("FOCUSED_SUMMARY"));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+
+        // Bare `/compact` with nothing left to fold reports Already compacted.
+        a.manual_compact(None).await;
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Notice(m) if m == "Already compacted")));
+    });
+}
+
+#[test]
+fn prompts_typed_during_compaction_run_immediately_afterward() {
+    run(async {
+        let script = vec![
+            Ok(assistant(vec![Block::text("first")], StopReason::Stop)),
+            summary_reply("COMPACT_SUMMARY"),
+            Ok(assistant(vec![Block::text("handled after compact")], StopReason::Stop)),
+        ];
+        let (mut a, mut rx) = agent_with(script, Configs::default());
+        a.turn(Some("hi".to_string().into())).await;
+        drain(&mut rx);
+
+        // Simulate a prompt queued while compaction is running (the front end sends Steer/FollowUp
+        // while `agent.running` is true).
+        a.ports.inbox.borrow_mut().steer.push_back("next prompt".to_string().into());
+        let (tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Command::Compact(None)).unwrap();
+        tx.send(Command::Exit).unwrap();
+        a.run(cmd_rx).await;
+
+        let events = drain(&mut rx);
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::QueuedDropped(_))),
+            "prompt typed during compaction must not be dropped"
+        );
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        let replied: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(replied.contains("handled after compact"), "queued prompt ran as a turn right after compaction");
     });
 }
 
