@@ -4,14 +4,12 @@
 //! in place of its icon while the pointer or the cursor rests on it, and a click on its head calls the `Toggle` the
 //! caller passes in; `toggle` does the folding on the view.
 use super::markdown::{self, Style};
-use super::{
-    Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, roles, scroll_list, separator, small, ui,
-};
+use super::{Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, roles, separator, small, ui};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::Sentence;
 use crate::ux::press;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, ElementId, Hsla, MouseButton, Pixels, Point, Window, div, px};
+use gpui::{AnyElement, App, Div, ElementId, Hsla, MouseButton, Pixels, Point, ScrollHandle, Window, div, px};
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
 use mu_front::agent_view::AgentView;
@@ -1167,7 +1165,7 @@ const TODO_ROWS: f32 = 10.0;
 /// The agent's todo list, over the top right of the tile: a header (the count, and a chevron that folds the list to
 /// it) and the checklist. The list is the agent's current one, not an entry that scrolls away with the transcript.
 /// `None` while the agent has no list. `toggle` folds or unfolds it.
-pub fn todo_overlay(t: &Theme, phases: &[Phase], open: bool, toggle: TodoFold) -> Option<Div> {
+pub fn todo_overlay(t: &Theme, phases: &[Phase], open: bool, scroll: &ScrollHandle, toggle: TodoFold) -> Option<Div> {
     let (done, total) = todo_counts(phases);
     if total == 0 {
         return None;
@@ -1199,7 +1197,13 @@ pub fn todo_overlay(t: &Theme, phases: &[Phase], open: bool, toggle: TodoFold) -
     )
     .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, ty::SUBHEADLINE, t.tertiary));
     let body = open.then(|| {
-        scroll_list("todo-overlay", None)
+        div()
+            .id("todo-overlay")
+            .debug_selector(|| "todo-overlay-body".to_string())
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
             .max_h(px(metrics::ROW_H * TODO_ROWS))
             .px(px(metrics::GRID))
             .pb(px(metrics::GRID))
