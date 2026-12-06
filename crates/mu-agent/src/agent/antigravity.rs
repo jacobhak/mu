@@ -16,7 +16,7 @@ use mu_antigravity::{
     Client, ClientHandle, ConfigOption, ContentBlock, Inbound, McpServerConfig, PermissionDecision, PermissionRequest,
     RpcCallError, SessionUpdate, SpawnOpts, complete_once, is_auth_error, resolve_command,
 };
-use mu_base::message::{Image, Usage};
+use mu_base::message::Usage;
 use mu_base::models::Thinking;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -100,16 +100,15 @@ fn tool_output_to_mcp(out: &ToolOutput) -> Value {
         content.push(json!({"type": "text", "text": out.text}));
     }
     for img in &out.images {
-        content.push(json!({
-            "type": "image",
-            "data": img.data,
-            "mimeType": img.mime_type,
-        }));
+        content.push(match images::base64_of(img) {
+            Some(data) => json!({"type": "image", "data": data, "mimeType": img.mime_type}),
+            None => json!({"type": "text", "text": images::unavailable(img)}),
+        });
     }
     json!({"content": content, "isError": out.is_error})
 }
 
-fn user_message_to_acp_blocks(msg: &Message) -> Vec<ContentBlock> {
+pub(super) fn user_message_to_acp_blocks(msg: &Message) -> Vec<ContentBlock> {
     match msg {
         Message::User { content, .. } => {
             let mut blocks = Vec::new();
@@ -118,9 +117,10 @@ fn user_message_to_acp_blocks(msg: &Message) -> Vec<ContentBlock> {
                     Block::Text { text } if !text.is_empty() => {
                         blocks.push(ContentBlock::text(text.clone()));
                     }
-                    Block::Image(Image { data, mime_type, .. }) => {
-                        blocks.push(ContentBlock::image(data.clone(), mime_type.clone()));
-                    }
+                    Block::Image(img) => blocks.push(match images::base64_of(img) {
+                        Some(data) => ContentBlock::image(data, img.mime_type.clone()),
+                        None => ContentBlock::text(images::unavailable(img)),
+                    }),
                     _ => {}
                 }
             }

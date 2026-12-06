@@ -5,7 +5,7 @@
 //! jobs, and canonical v3 JSONL transcript.
 
 use super::*;
-use mu_base::message::{Image, Usage};
+use mu_base::message::Usage;
 use mu_claude::{
     Client, ClientHandle, HostReply, HostRequest, HostRequestKind, Inbound, PromptPriority, SpawnOpts, StreamFrame,
     UserMessage, classify_auth_error, complete_once, resolve_command,
@@ -139,16 +139,15 @@ fn tool_output_to_mcp(out: &ToolOutput) -> Value {
         content.push(json!({"type": "text", "text": out.text}));
     }
     for img in &out.images {
-        content.push(json!({
-            "type": "image",
-            "data": img.data,
-            "mimeType": img.mime_type,
-        }));
+        content.push(match images::base64_of(img) {
+            Some(data) => json!({"type": "image", "data": data, "mimeType": img.mime_type}),
+            None => json!({"type": "text", "text": images::unavailable(img)}),
+        });
     }
     json!({"content": content, "isError": out.is_error})
 }
 
-fn user_message_to_claude(msg: &Message, session_id: Option<&str>) -> UserMessage {
+pub(super) fn user_message_to_claude(msg: &Message, session_id: Option<&str>) -> UserMessage {
     let content = match msg {
         Message::User { content, .. } => {
             let has_images = content.iter().any(|p| matches!(p, Block::Image(_)));
@@ -161,16 +160,13 @@ fn user_message_to_claude(msg: &Message, session_id: Option<&str>) -> UserMessag
                         Block::Text { text } if !text.is_empty() => {
                             blocks.push(json!({"type": "text", "text": text}));
                         }
-                        Block::Image(Image { data, mime_type, .. }) => {
-                            blocks.push(json!({
+                        Block::Image(img) => blocks.push(match images::base64_of(img) {
+                            Some(data) => json!({
                                 "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": mime_type,
-                                    "data": data,
-                                }
-                            }));
-                        }
+                                "source": {"type": "base64", "media_type": img.mime_type, "data": data}
+                            }),
+                            None => json!({"type": "text", "text": images::unavailable(img)}),
+                        }),
                         _ => {}
                     }
                 }

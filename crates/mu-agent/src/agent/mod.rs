@@ -6,6 +6,7 @@ mod cwd;
 #[cfg(test)]
 mod cwd_tests;
 mod history;
+mod images;
 mod mcp_http_loopback;
 mod state;
 pub use state::RunConfig;
