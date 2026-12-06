@@ -161,7 +161,7 @@ fn user_message_to_claude(msg: &Message, session_id: Option<&str>) -> UserMessag
                         Block::Text { text } if !text.is_empty() => {
                             blocks.push(json!({"type": "text", "text": text}));
                         }
-                        Block::Image(Image { data, mime_type }) => {
+                        Block::Image(Image { data, mime_type, .. }) => {
                             blocks.push(json!({
                                 "type": "image",
                                 "source": {
@@ -626,6 +626,7 @@ impl Agent {
                                                 .get("signature")
                                                 .and_then(Value::as_str)
                                                 .map(String::from),
+                                            secs: None,
                                         });
                                     }
                                 }
@@ -699,8 +700,11 @@ impl Agent {
                     // Build canonical assistant message if we didn't get structured blocks.
                     if assistant_blocks.is_empty() {
                         if !streamed_thinking.is_empty() {
-                            assistant_blocks
-                                .push(Block::Thinking { thinking: streamed_thinking, thinking_signature: None });
+                            assistant_blocks.push(Block::Thinking {
+                                thinking: streamed_thinking,
+                                thinking_signature: None,
+                                secs: None,
+                            });
                         }
                         let text = if !streamed_text.is_empty() { streamed_text } else { result_text };
                         if !text.is_empty() {

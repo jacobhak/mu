@@ -3,35 +3,18 @@
 //! `mu_provider::auth::chatgpt`; this file drives them and shows the results.
 
 use super::*;
-use crate::host::chatgpt::{self as host, Done, Flow, Gone, Notice, Paste, Revoke, Saved, Url};
-use crate::host::keys::ChatgptLabel;
-use crate::keymap;
-use crate::widgets::overlay::{KeyOption, LoginTarget};
+use crate::host::chatgpt::{self as host, Done, Notice, Url};
+use crate::keymap::{self, KeymapExt as _};
+use crate::widgets::overlay::KeyOption;
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
 use crossterm::event::KeyEvent;
-use mu_provider::auth::chatgpt::{self, AUTH_BASE, LABEL, PROVIDER_ID, USAGE_URL};
-
-/// A sign-in waiting for the browser's callback or for the redirect URL typed into the composer.
-/// The composer is locked to that input until the flow ends. The sign-in itself runs on the host.
-pub(super) struct ChatgptFlow {
-    /// Tells a late result from the current flow's.
-    pub(super) id: u64,
-}
+use mu_front::flow::chatgpt;
+use mu_provider::auth::chatgpt::{LABEL, PROVIDER_ID};
 
 /// `openai-chatgpt`, or its `chatgpt` alias.
 pub(super) fn is_chatgpt(id: &str) -> bool {
     matches!(id, PROVIDER_ID | "chatgpt")
-}
-
-/// The `/login` row for the ChatGPT sign-in and its status.
-pub(super) fn login_item(account: Option<&ChatgptLabel>) -> (Item, LoginTarget) {
-    let detail = match account {
-        Some(a) if a.plan_usage => format!("signed in as {} · chat on your plan", a.label),
-        Some(a) if a.signed_in => "signed in · plan usage not enabled".into(),
-        _ => "not signed in".into(),
-    };
-    (Item { label: "Continue with ChatGPT".into(), detail }, LoginTarget::ChatGpt)
 }
 
 /// The ChatGPT menu for a saved account: sign in (again), sign out when signed in, forget the
@@ -61,17 +44,6 @@ pub(super) fn chatgpt_menu(signed_in: bool) -> Vec<(Item, KeyOption)> {
     rows
 }
 
-/// Whether the client may open `url`: `https` on the sign-in's own host, with no userinfo or port.
-/// The URL comes from the host, which may be a remote agent.
-fn auth_url_openable(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    AUTH_BASE.strip_prefix("https://").is_some_and(|h| h.eq_ignore_ascii_case(authority))
-}
-
 /// The picker's marker for a model that runs natively: the ChatGPT plan, or the API key.
 pub(super) fn native_label(provider: &str) -> &'static str {
     if provider == PROVIDER_ID { LABEL } else { "key" }
@@ -85,153 +57,67 @@ impl App {
 
     /// Starts the browser sign-in, as `/login chatgpt` and the `/login` row do.
     pub(super) fn start_chatgpt(&mut self) {
-        self.leave_custom_wizard();
         if self.chatgpt_typing() {
             return self.notice(&format!(
                 "a ChatGPT sign-in is already waiting: paste its redirect URL, or press {}",
-                keymap::WIZARD_CANCEL.label()
+                self.keys.label(&keymap::WIZARD_CANCEL)
             ));
         }
         self.flows.chatgpt_seq += 1;
-        let id = self.flows.chatgpt_seq;
-        // The flow is live before the host answers: its URL can arrive ahead of the reply.
-        self.flows.begin(Active::Chatgpt(ChatgptFlow { id }));
-        self.prompt.composer.set_private(true);
-        self.prompt.composer.set_closed(true);
-        self.host_call(host::CHATGPT_START, &Flow { flow: id }, move |app, r: Result<(), String>| match r {
-            Ok(()) => app.notice("signing in with ChatGPT…"),
-            Err(e) => {
-                if app.flows.chatgpt().is_some_and(|f| f.id == id) {
-                    app.flows.end_chatgpt();
-                    app.unlock_composer();
-                }
-                app.error(&format!("could not start the ChatGPT sign-in: {e}"));
-            }
-        });
+        let fx = self.flows.active.begin_chatgpt(self.flows.chatgpt_seq);
+        self.run_effects(fx);
     }
 
     /// A value the host pushed for the sign-in: its URL, a line it reports, or its end.
     pub(super) fn on_chatgpt_pushed(&mut self, p: crate::host::Pushed) {
-        match p.name.as_str() {
-            host::URL => {
-                if let Ok(u) = serde_json::from_value::<Url>(p.data) {
-                    if self.flows.chatgpt().is_some_and(|f| f.id == u.flow) && !cfg!(test) {
-                        if auth_url_openable(&u.url) {
-                            let _ = chatgpt::browser::open_browser(&u.url);
-                        } else {
-                            self.notice(
-                                "the sign-in link is not on the ChatGPT sign-in host, so no browser was opened",
-                            );
-                        }
-                    }
-                    self.on_chatgpt_url(u.flow, &u.url);
-                }
-            }
-            host::NOTICE => {
-                if let Ok(n) = serde_json::from_value::<Notice>(p.data) {
-                    self.on_chatgpt_notice(n.flow, &n.text);
-                }
-            }
-            host::DONE => {
-                if let Ok(d) = serde_json::from_value::<Done>(p.data) {
-                    self.on_chatgpt_done(d.flow, d.error.map_or(Ok(()), Err));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// A line the sign-in reports while it waits: a callback or pasted URL that did not match it.
-    pub(super) fn on_chatgpt_notice(&mut self, flow: u64, text: &str) {
-        if self.flows.chatgpt().is_some_and(|f| f.id == flow) {
-            self.notice(text);
-        }
-    }
-
-    /// Shows the authorization link the browser was asked to open, and how to finish by hand.
-    pub(super) fn on_chatgpt_url(&mut self, flow: u64, url: &str) {
-        if self.flows.chatgpt().is_some_and(|f| f.id == flow) {
-            self.notice(&format!(
-                "A browser should open to sign in with ChatGPT. If it does not, open this link:\n{url}\n\
-                 If the browser can't reach this machine, paste the final redirect URL here and press {} ({} cancels).",
-                keymap::SUBMIT.label(),
-                keymap::WIZARD_CANCEL.label()
-            ));
-        }
+        let fx = match p.name.as_str() {
+            host::URL => match serde_json::from_value::<Url>(p.data) {
+                Ok(u) => self.flows.active.chatgpt_url(u.flow, &u.url, &self.keys),
+                Err(_) => return,
+            },
+            host::NOTICE => match serde_json::from_value::<Notice>(p.data) {
+                Ok(n) => self.flows.active.chatgpt_notice(n.flow, &n.text),
+                Err(_) => return,
+            },
+            host::DONE => match serde_json::from_value::<Done>(p.data) {
+                Ok(d) => self.flows.active.chatgpt_done(d.flow, d.error.map_or(Ok(()), Err)),
+                Err(_) => return,
+            },
+            _ => return,
+        };
+        self.run_effects(fx);
     }
 
     /// Keys the redirect-URL input takes before the composer. True when handled.
     pub(super) fn chatgpt_key(&mut self, k: KeyEvent) -> bool {
-        if keymap::WIZARD_CANCEL.hit(&k) {
-            self.cancel_chatgpt();
+        if self.keys.hit_event(&keymap::WIZARD_CANCEL, &k) {
+            let fx = self.flows.active.chatgpt_cancel();
+            self.run_effects(fx);
             return true;
         }
-        if keymap::SUBMIT.hit(&k) {
+        if self.keys.hit_event(&keymap::SUBMIT, &k) {
             self.send_redirect();
             return true;
         }
         false
     }
 
-    /// Enter in the redirect-URL input: the login task takes the text. The composer is cleared and
-    /// stays locked until the sign-in ends.
+    /// Enter in the redirect-URL input: the host takes the text. The composer is cleared and stays
+    /// locked until the sign-in ends.
     fn send_redirect(&mut self) {
-        let text = self.prompt.composer.secret_text().trim().to_string();
+        let text = self.prompt.composer.secret_text().expose().trim().to_string();
         if text.is_empty() {
             return;
         }
         self.prompt.composer.take_secret();
-        if let Some(flow) = self.flows.chatgpt().map(|f| f.id) {
-            self.host_call(host::CHATGPT_PASTE, &Paste { flow, text }, |app, r: Result<(), String>| {
-                if let Err(e) = r {
-                    app.error(&e);
-                }
-            });
-        }
-        self.notice("checking the redirect URL…");
+        let fx = self.flows.active.chatgpt_paste(text);
+        self.run_effects(fx);
     }
 
-    /// Esc while a sign-in waits: the flow ends, and its late result is ignored.
-    fn cancel_chatgpt(&mut self) {
-        let Some(f) = self.flows.end_chatgpt() else { return };
-        self.host_call(host::CHATGPT_CANCEL, &Flow { flow: f.id }, |_, _: Result<(), String>| {});
-        self.unlock_composer();
-        self.notice("sign-in cancelled; nothing changed");
-    }
-
+    #[cfg(test)]
     pub(super) fn on_chatgpt_done(&mut self, flow: u64, r: Result<(), String>) {
-        if !self.flows.chatgpt().is_some_and(|f| f.id == flow) {
-            return;
-        }
-        self.flows.end_chatgpt();
-        self.unlock_composer();
-        match r {
-            Ok(()) => self.save_chatgpt(flow),
-            Err(e) => {
-                self.error(&format!("ChatGPT sign-in did not finish: {e}. Nothing was saved; /login to try again"))
-            }
-        }
-    }
-
-    /// Saves a finished sign-in by the same rules as `mu auth login`, then says what it means.
-    fn save_chatgpt(&mut self, flow: u64) {
-        self.host_call(host::CHATGPT_SAVE, &Flow { flow }, |app, r: Result<Saved, String>| {
-            let saved = match r {
-                Ok(s) => s,
-                Err(m) => return app.error(&m),
-            };
-            app.send(Command::RefreshModel);
-            if !saved.plan_usage {
-                return app.error(&format!(
-                    "signed in as {}, but plan usage is not enabled for this sign-in, so {PROVIDER_ID}/* models cannot run yet. /login again and approve the plan permission",
-                    saved.label
-                ));
-            }
-            app.notice(&format!("signed in as {}; {PROVIDER_ID}/* models now run on your ChatGPT plan", saved.label));
-            if saved.welcome {
-                app.notice(&format!("You're using your ChatGPT plan. Manage usage: {USAGE_URL}"));
-            }
-        });
+        let fx = self.flows.active.chatgpt_done(flow, r);
+        self.run_effects(fx);
     }
 
     /// The `/login` row: signs in when no account is saved, else opens the ChatGPT menu (signed in or not).
@@ -258,58 +144,18 @@ impl App {
 
     /// Drops the tokens now and revokes the refresh token in the background.
     pub(super) fn chatgpt_sign_out(&mut self) {
-        self.host_call(host::CHATGPT_SIGN_OUT, &(), |app, r: Result<Option<Gone>, String>| {
-            let account = match r {
-                Ok(Some(a)) => a,
-                Ok(None) => return app.notice("not signed in with ChatGPT"),
-                Err(e) => return app.error(&format!("could not sign out of ChatGPT: {e}")),
-            };
-            app.notice(&format!(
-                "signed out of ChatGPT ({}); {PROVIDER_ID}/* models stop running until you sign in again",
-                account.label
-            ));
-            app.send(Command::RefreshModel);
-            app.revoke_chatgpt(account.revoke);
-        });
+        self.run_effects(chatgpt::sign_out());
     }
 
-    fn revoke_chatgpt(&mut self, revoke: Option<u64>) {
-        if let Some(revoke) = revoke {
-            self.host_call(host::CHATGPT_REVOKE, &Revoke { revoke }, |app, r: Result<(), String>| {
-                app.on_chatgpt_revoked(r)
-            });
-        }
-    }
-
-    /// Forgets the registration, so the sign-in that follows may be another ChatGPT account. The
-    /// sign-in is revoked in the background, as a sign-out is, and the browser sign-in starts now.
+    /// Forgets the registration, so the sign-in that follows may be another ChatGPT account.
     pub(super) fn chatgpt_forget(&mut self) {
-        if self.chatgpt_typing() {
-            return self.start_chatgpt();
-        }
-        self.host_call(host::CHATGPT_FORGET, &(), |app, r: Result<Option<Gone>, String>| {
-            let account = match r {
-                Ok(a) => a,
-                Err(e) => return app.error(&format!("could not forget the ChatGPT registration: {e}")),
-            };
-            if let Some(account) = account {
-                app.notice(&format!(
-                    "forgot the ChatGPT registration ({}); the next sign-in may use another ChatGPT account. The old app stays listed under your ChatGPT settings, apps, until you disconnect it there",
-                    account.label
-                ));
-                app.send(Command::RefreshModel);
-                app.revoke_chatgpt(account.revoke);
-            }
-            app.start_chatgpt();
-        });
+        let fx = self.flows.active.chatgpt_forget();
+        self.run_effects(fx);
     }
 
-    pub(super) fn on_chatgpt_revoked(&mut self, r: Result<(), String>) {
-        if let Err(m) = r {
-            self.notice(&format!(
-                "could not confirm that ChatGPT revoked the sign-in ({m}); disconnect mu under your ChatGPT settings, apps"
-            ));
-        }
+    #[cfg(test)]
+    fn revoke_chatgpt(&mut self, revoke: Option<u64>) {
+        self.run_effects(chatgpt::revoke(revoke));
     }
 }
 
@@ -328,6 +174,7 @@ mod tests {
         ui: UnboundedReceiver<UiMsg>,
         pushed: UnboundedReceiver<Pushed>,
         _cmds: UnboundedReceiver<Command>,
+        local: Rc<crate::host::local::Local>,
     }
 
     /// An app whose host is the local one, or the local one wrapped in `Deferred`.
@@ -335,16 +182,12 @@ mod tests {
         let (mut app, _cmds) = test_app_with_commands(std::env::temp_dir().join("mu-chatgpt-ui-history"));
         let (ui_tx, ui) = tokio::sync::mpsc::unbounded_channel();
         app.ui_tx = ui_tx;
-        if deferred {
-            app.host = Rc::new(Deferred(LocalHost::new(
-                app.services.providers.clone(),
-                app.ctx.clone(),
-                app.plugins.clone(),
-                app.cwd.clone(),
-            )));
-        }
+        let host =
+            LocalHost::new(app.services.providers.clone(), app.ctx.clone(), app.plugins.clone(), app.cwd.clone());
+        let local = host.local();
+        app.host = if deferred { Rc::new(Deferred(host)) } else { Rc::new(host) };
         let pushed = app.host.pushed().unwrap();
-        Rig { app, ui, pushed, _cmds }
+        Rig { app, ui, pushed, _cmds, local }
     }
 
     impl Rig {
@@ -379,8 +222,8 @@ mod tests {
         on_both_hosts(|mut r| async move {
             save_account(&r.app, account(false, false));
             r.app.chatgpt_row();
-            r.pump(|app| app.overlay.is_some()).await;
-            assert!(matches!(r.app.overlay, Some(Overlay::KeyChoice { .. })));
+            r.pump(|app| app.dialogs.shown.is_some()).await;
+            assert!(matches!(r.app.dialogs.shown, Some(Overlay::KeyChoice { .. })));
         });
     }
 
@@ -422,15 +265,17 @@ mod tests {
                 t.refresh_token = "ref-test-0123456789".into();
                 t.id_token = "id-test-0123456789".into();
             }
-            r.app.flows.active = Active::Chatgpt(ChatgptFlow { id: 4 });
-            crate::host::chatgpt::finish_for_test(4, a);
+            r.app.flows.active = FlowSlot::Chatgpt(chatgpt::Flow::new(4));
+            let _ = r.app.flows.active.reply(mu_front::flow::Tag::owned(4, 1), Ok(serde_json::json!({"flow": 4})));
+            crate::host::chatgpt::finish_for_test(&r.local, 4, a);
             r.app.on_chatgpt_done(4, Ok(()));
             r.pump(|app| transcript_text(app).contains("Manage usage")).await;
             let t = transcript_text(&r.app);
             assert!(t.contains(&format!("signed in as me@example.com; {PROVIDER_ID}/* models now run")), "{t}");
             assert!(r.app.services.providers.store().chatgpt_account().is_some_and(|a| a.signed_in()));
             // A second save has nothing to save.
-            r.app.flows.active = Active::Chatgpt(ChatgptFlow { id: 4 });
+            r.app.flows.active = FlowSlot::Chatgpt(chatgpt::Flow::new(4));
+            let _ = r.app.flows.active.reply(mu_front::flow::Tag::owned(4, 1), Ok(serde_json::json!({"flow": 4})));
             r.app.on_chatgpt_done(4, Ok(()));
             r.pump(|app| transcript_text(app).contains("no finished ChatGPT sign-in")).await;
         });
@@ -475,46 +320,6 @@ mod tests {
             tokens,
             added: "2026-01-01T00:00:00Z".into(),
         }
-    }
-
-    fn label(signed_in: bool, plan: bool) -> ChatgptLabel {
-        ChatgptLabel {
-            signed_in,
-            plan_usage: signed_in && plan,
-            label: "me@example.com".into(),
-            added: "2026-01-01T00:00:00Z".into(),
-        }
-    }
-
-    #[test]
-    fn only_https_urls_on_the_auth_host_open() {
-        assert!(auth_url_openable("https://auth.openai.com/api/accounts/authorize?client_id=x&state=y"));
-        for bad in [
-            "http://auth.openai.com/a",
-            "file:///etc/passwd",
-            "https://auth.openai.com.evil.example/a",
-            "https://auth.openai.com@evil.example/a",
-            "https://evil.example/https://auth.openai.com/",
-            "https://auth.openai.com:8443/a",
-            "https://auth.openai.com/a b",
-            "https://auth.openai.com/a\n--flag",
-            "-https://auth.openai.com/",
-            "",
-        ] {
-            assert!(!auth_url_openable(bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn the_login_row_shows_each_status() {
-        let detail = |a: Option<ChatgptLabel>| login_item(a.as_ref()).0.detail;
-        assert_eq!(detail(None), "not signed in");
-        assert_eq!(detail(Some(label(false, false))), "not signed in");
-        assert_eq!(detail(Some(label(true, true))), "signed in as me@example.com · chat on your plan");
-        assert_eq!(detail(Some(label(true, false))), "signed in · plan usage not enabled");
-        let (item, target) = login_item(None);
-        assert_eq!(item.label, "Continue with ChatGPT");
-        assert_eq!(target, LoginTarget::ChatGpt);
     }
 
     #[test]

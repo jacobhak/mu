@@ -1,0 +1,572 @@
+//! How the shell draws: the tile tree with its dividers, the bars, the tab bar, the status bar, and the layers over
+//! the window (the palette, the setup panel, the floating panel).
+use super::*;
+use crate::ux::press;
+use crate::views::composer::{usage_facts, usage_row};
+
+impl Shell {
+    /// The view a tile shows. A session tile draws its entity, the other views their own; a tile whose entity is gone
+    /// (a session that ended) holds a placeholder.
+    fn render_tile(&self, kind: &ViewKind, focused: bool) -> AnyElement {
+        if let ViewKind::Session(k) = kind
+            && let Some(view) = self.sessions.get(k)
+        {
+            return view.clone().into_any_element();
+        }
+        if let Some(h) = self.views.iter().find(|h| &h.kind == kind) {
+            return h.view.clone().into_any_element();
+        }
+        self.placeholder(kind, focused)
+    }
+
+    fn placeholder(&self, kind: &ViewKind, focused: bool) -> AnyElement {
+        let t = &self.theme;
+        let c = ViewCtx { t, focused, dimmed: !focused };
+        let label = kind.label();
+        let header = ui(t)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(metrics::GRID))
+            .h(px(metrics::ROW_H))
+            .px(px(metrics::PAD))
+            .child(press::truncated(
+                "placeholder-title",
+                div().flex_1().font_weight(ty::BODY.emphasized).child(label),
+                label,
+            ));
+        let body =
+            div().flex_1().flex().items_center().justify_center().child(small(t).child(format!("{label} is closed")));
+        dim(&c, div().flex().flex_col().size_full().child(header).child(separator(t)).child(body)).into_any_element()
+    }
+
+    fn render_node(
+        &self,
+        node: &Node,
+        path: &mut Vec<bool>,
+        tab: &Tab,
+        rects: &[(TileId, Rect)],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            Node::Leaf(id) => self.render_leaf(*id, tab, rects, cx),
+            Node::Split { axis, ratio, a, b } => {
+                let mut part = |n: &Node, side: bool, grow: f32, cx: &mut Context<Self>| {
+                    let c = div().flex_basis(px(0.)).flex_grow(grow).flex_shrink(1.0).min_w_0().min_h_0();
+                    let c = match axis {
+                        Axis::Row => c.h_full(),
+                        Axis::Col => c.w_full(),
+                    };
+                    path.push(side);
+                    let child = self.render_node(n, path, tab, rects, cx);
+                    path.pop();
+                    c.child(child)
+                };
+                let first = part(a, false, *ratio, cx);
+                let second = part(b, true, 1.0 - ratio, cx);
+                let bounds = Rc::new(Cell::new(Bounds::default()));
+                let handle = self.handle(*axis, path.clone(), bounds.clone(), cx);
+                let measure = {
+                    let bounds = bounds.clone();
+                    gpui::canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full()
+                };
+                let d = div().relative().flex().size_full();
+                let d = match axis {
+                    Axis::Row => d.flex_row(),
+                    Axis::Col => d.flex_col(),
+                };
+                d.child(measure).child(first).child(handle).child(second).into_any_element()
+            }
+        }
+    }
+
+    /// A split's divider: a hairline with a few points either side that take the pointer, which turns to the resize
+    /// cursor over it (NSSplitView's thin style: nothing else changes).
+    fn handle(&self, axis: Axis, path: Vec<bool>, bounds: Rc<Cell<Bounds<Pixels>>>, cx: &mut Context<Self>) -> Div {
+        let t = &self.theme;
+        const GRAB: f32 = 3.0;
+        let line = divider(t, axis);
+        let h = div().flex_none().relative().occlude();
+        let h = match axis {
+            Axis::Row => h.w(px(GRAB)).ml(px(-(GRAB - metrics::DIVIDER))).h_full().cursor_col_resize(),
+            Axis::Col => h.h(px(GRAB)).mt(px(-(GRAB - metrics::DIVIDER))).w_full().cursor_row_resize(),
+        };
+        let line = match axis {
+            Axis::Row => line.absolute().right_0().top_0(),
+            Axis::Col => line.absolute().bottom_0().left_0(),
+        };
+        press::surface_down(
+            h.debug_selector(|| "split-divider".to_string()).child(line),
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                this.drag = Some(Drag { path: path.clone(), axis, bounds: bounds.clone() });
+                cx.stop_propagation();
+            }),
+        )
+    }
+
+    /// The pointer moved with a divider held: its split takes the pointer's place as its ratio.
+    fn drag_to(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = &self.drag else { return };
+        let b = drag.bounds.get();
+        let (from, size, pos) = match drag.axis {
+            Axis::Row => (b.origin.x, b.size.width, at.x),
+            Axis::Col => (b.origin.y, b.size.height, at.y),
+        };
+        let size: f32 = size.into();
+        if size <= 0.0 {
+            return;
+        }
+        let ratio = (f32::from(pos) - f32::from(from)) / size;
+        let path = drag.path.clone();
+        if self.tab_mut().set_ratio(&path, ratio) {
+            cx.notify();
+        }
+    }
+
+    fn render_leaf(&self, id: TileId, tab: &Tab, rects: &[(TileId, Rect)], cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme;
+        let Some(kind) = tab.kind(id) else { return div().into_any_element() };
+        let focused = tab.focus == Focus::Tile(id);
+        let multi = rects.len() > 1 || tab.left_on || tab.right_on;
+        press::surface_down(
+            panel().id(("tile", id)).size_full().bg(if focused { t.window } else { t.sunk }).when(multi, |d| {
+                d.border_t_2().border_color(if focused { t.accent } else { gpui::transparent_black() })
+            }),
+            cx.listener(move |this, _: &MouseDownEvent, window, cx| this.focus_view(Focus::Tile(id), window, cx)),
+        )
+        .child(self.render_tile(kind, focused))
+        .into_any_element()
+    }
+
+    /// A bar holds one view, or several stacked or tabbed. The view that takes the keys is the bar's selected one.
+    fn render_bar(&self, tab: &Tab, side: Side, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (bar, on) = match side {
+            Side::Left => (tab.left.as_ref(), tab.left_on),
+            Side::Right => (tab.right.as_ref(), tab.right_on),
+        };
+        let bar: &Bar = bar.filter(|_| on)?;
+        let sel = bar.selected.min(bar.views.len().checked_sub(1)?);
+        let t = &self.theme;
+        let bar_focused = tab.focus == Focus::Bar(side);
+        let w = match side {
+            Side::Left => metrics::LEFT_BAR_W,
+            Side::Right => metrics::RIGHT_BAR_W,
+        };
+        let section = |i: usize, kind: &ViewKind, cx: &mut Context<Self>| {
+            let focused = bar_focused && i == sel;
+            press::surface_down(
+                panel().flex_1().min_h_0().w_full(),
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| this.bar_select(side, i, window, cx)),
+            )
+            .child(self.render_tile(kind, focused))
+        };
+        let body = match bar.mode {
+            BarMode::Stacked => {
+                let mut col = div().flex().flex_col().size_full().min_h_0();
+                for (i, v) in bar.views.iter().enumerate() {
+                    if i > 0 {
+                        col = col.child(divider(t, Axis::Col));
+                    }
+                    col = col.child(section(i, v, cx));
+                }
+                col.into_any_element()
+            }
+            BarMode::Tabbed => {
+                let labels: Vec<&'static str> = bar.views.iter().map(ViewKind::label).collect();
+                let weak = cx.weak_entity();
+                let on_seg: crate::views::SegSelect = Rc::new(move |i, window, cx| {
+                    ux::gone::update(&weak, cx, |this, cx| this.bar_select(side, i, window, cx));
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .p(px(metrics::PAD))
+                            .child(crate::views::segmented_click(t, &labels, sel, on_seg).w_full()),
+                    )
+                    .child(section(sel, &bar.views[sel], cx))
+                    .into_any_element()
+            }
+        };
+        Some(
+            panel()
+                .w(px(w))
+                .h_full()
+                .flex_none()
+                .border_t_2()
+                .border_color(if bar_focused { t.accent } else { gpui::transparent_black() })
+                .bg(t.sunk)
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
+    /// A tab's label: its name, and while its sessions need you, a flag with their count.
+    fn tab_label(&self, n: usize, cx: &App) -> Div {
+        let t = &self.theme;
+        let tab = &self.tabs[n];
+        let waiting =
+            tab.sessions().iter().filter(|s| self.sessions.get(s).is_some_and(|v| v.read(cx).needs_you())).count();
+        div().flex().items_center().gap(px(metrics::GRID)).child(self.tab_title(n, cx)).when(waiting > 0, |d| {
+            d.child(
+                small(t)
+                    .flex()
+                    .items_center()
+                    .text_color(t.warn)
+                    .child(icon(Icon::Flag, ty::SUBHEADLINE, t.warn))
+                    .child(waiting.to_string()),
+            )
+        })
+    }
+
+    /// The tab bar, in the title bar after the window controls: it drags the window like a title bar does.
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme;
+        let bar = ui(t)
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(metrics::TITLE_BAR_H))
+            .pl(px(metrics::TRAFFIC_LIGHTS_W))
+            .pr(px(metrics::PAD))
+            .gap(px(metrics::GRID))
+            .window_control_area(WindowControlArea::Drag)
+            .text_color(t.secondary);
+        // A double click on the bar, as on a title bar. The tabs and the plus stop their own presses.
+        let mut bar = press::surface_down(
+            bar,
+            cx.listener(|_, ev: &MouseDownEvent, window, _| {
+                if ev.click_count == 2 {
+                    // macOS does what the system setting says (zoom, minimize or nothing).
+                    if cfg!(target_os = "macos") {
+                        window.titlebar_double_click();
+                    } else {
+                        window.zoom_window();
+                    }
+                }
+            }),
+        );
+        for (n, tab) in self.tabs.iter().enumerate() {
+            let active = n == self.active;
+            // A tab being renamed holds its field in place of its title; the field has its own fill.
+            let label = if active && tab.renaming {
+                text_field(t, tab.name.as_deref().unwrap_or(""), "", true).into_any_element()
+            } else {
+                self.tab_label(n, cx).into_any_element()
+            };
+            bar = bar.child(
+                press::pressable_down(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(metrics::CONTROL_H))
+                        .px(px(metrics::STACK))
+                        .rounded(px(metrics::RADIUS))
+                        .when(active && !tab.renaming, |d| d.bg(t.fill).text_color(t.label)),
+                    None,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.go_tab(n);
+                        this.after_change(window, cx);
+                    }),
+                )
+                .child(label),
+            );
+        }
+        bar = bar.child(press::tip(
+            press::pressable_down(
+                div().id("new-tab").flex().items_center().justify_center().size(px(metrics::CONTROL_H)).child(icon(
+                    Icon::Plus,
+                    ty::BODY,
+                    t.tertiary,
+                )),
+                None,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.new_tab(window, cx)
+                }),
+            ),
+            "New Tab",
+        ));
+        // On macOS the menus are the platform's. Elsewhere there is no menu button until its menu is built (Phase 6).
+        bar.into_any_element()
+    }
+
+    /// The status bar covers the whole app: the profile, how many sessions run or need you, and the last message.
+    fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme;
+        let running = self.sessions.values().filter(|v| v.read(cx).running()).count();
+        let need = self.sessions.values().filter(|v| v.read(cx).needs_you()).count();
+        let profile = paths::profile().map_or_else(|| "μ".to_string(), |p| format!("μ {p}"));
+        let pending = window
+            .pending_input_keystrokes()
+            .map(|k| k.iter().map(|k| k.unparse(HOST_OS)).collect::<Vec<_>>().join(" "))
+            // gate: allow(swallowed-error) no pending keystroke shows nothing: an empty string
+            .unwrap_or_default();
+        // The account's quota, from the session the focus has (else the tab's last): it is the same for every session
+        // of one provider.
+        let usage = self
+            .focused_session()
+            .or(self.tab().last_session)
+            .and_then(|k| self.sessions.get(&k))
+            .map(|v| usage_facts(v.read(cx).agent()))
+            // gate: allow(swallowed-error) no focused session shows no usage: an empty list
+            .unwrap_or_default();
+        let item = || div().flex().items_center().gap(px(metrics::GRID));
+        let profile_button = press::pressable_down(
+            div()
+                .id("profile-selector")
+                .flex()
+                .items_center()
+                .gap(px(metrics::GRID / 2.0))
+                .px(px(metrics::GRID))
+                .py(px(2.0))
+                .rounded(px(metrics::RADIUS))
+                .text_color(t.label),
+            Some(t.fill),
+            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.switch_profile_picker(window, cx);
+            }),
+        )
+        .child(profile)
+        .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary));
+        let left = div()
+            .flex()
+            .items_center()
+            .gap(px(metrics::PAD))
+            .child(profile_button)
+            // Like the TUI's footer, a count that is zero is left out.
+            .when(running > 0, |d| {
+                d.child(item().child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent)).child(format!("{running} running")))
+            })
+            .when(need > 0, |d| {
+                d.child(
+                    item()
+                        .text_color(t.warn)
+                        .child(icon(Icon::Flag, ty::SUBHEADLINE, t.warn))
+                        .child(format!("{need} need you")),
+                )
+            });
+        small(t)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(metrics::STACK))
+            .h(px(metrics::STATUS_BAR_H))
+            .px(px(metrics::PAD))
+            .child(left)
+            .when(!pending.is_empty(), |d| d.child(div().text_color(t.accent).child(format!("{pending} …"))))
+            .when_some(self.note.clone(), |d, n| d.child(div().child(n.to_string())))
+            .child(div().flex_1())
+            .when(!usage.is_empty(), |d| d.child(usage_row(t, &usage)))
+            .into_any_element()
+    }
+
+    /// The palette over the window, under the title bar on a scrim. Its keys are its own
+    /// context's, and typed text goes to its query.
+    fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.palette.as_ref()?;
+        let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
+        let list = crate::views::palette::view(&c, &p.model, Some(&p.line));
+        Some(
+            press::surface_down(
+                div()
+                    .key_context("palette")
+                    .track_focus(&p.focus)
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
+                    .bg(self.theme.scrim),
+                cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_palette(window, cx)),
+            )
+            .on_action(cx.listener(|this, run: &Run, window, cx| this.palette_action(run, window, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let Some(key) = crate::keys::key_of(&ev.keystroke) else { return };
+                let bind = if this.km.hit(&mu_front::keymap::SELECT_CONTEXT_UP, &key) {
+                    &mu_front::keymap::SELECT_CONTEXT_UP
+                } else if this.km.hit(&mu_front::keymap::SELECT_CONTEXT_DOWN, &key) {
+                    &mu_front::keymap::SELECT_CONTEXT_DOWN
+                } else {
+                    return;
+                };
+                this.palette_action(&Run { ctx: bind.ctx, name: bind.name }, window, cx);
+                cx.stop_propagation();
+            }))
+            .child(press::swallow_down(div()).child(list))
+            .into_any_element(),
+        )
+    }
+
+    /// The setup panel over the window: the flow's screen, with the keys its context takes.
+    fn render_setup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = self.setup.panel()?;
+        let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let click: crate::views::setup::Click = Rc::new(move |hit, window, cx: &mut App| {
+            ux::gone::update(&weak, cx, |this, cx| {
+                let acts = this.setup.press(hit);
+                this.run_setup(acts, window, cx);
+                cx.notify();
+            });
+        });
+        let dismissable = matches!(panel, crate::views::setup::Panel::List(_) | crate::views::setup::Panel::Loading(_));
+        let view = press::swallow_down(div())
+            .child(crate::views::setup::view(&c, &panel, Some(&click), self.setup_line.as_ref()))
+            .into_any_element();
+        let root = div()
+            .key_context("select")
+            .track_focus(&self.setup_focus)
+            .absolute()
+            .inset_0()
+            .on_action(cx.listener(|this, run: &Run, window, cx| this.setup_action(run, window, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.setup_typed(ev, window, cx)))
+            .child(if self.setup.scrim() {
+                floating::layer(&self.theme, view)
+            } else {
+                // The theme picker has no scrim, so the preview behind it is true.
+                div().absolute().inset_0().flex().justify_center().items_center().child(view)
+            });
+        // A click outside a picker or a wait is its Esc; a typed field keeps what is typed.
+        let root = if dismissable {
+            press::surface_down(
+                root,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    let acts = this.setup.cancel();
+                    this.run_setup(acts, window, cx);
+                }),
+            )
+        } else {
+            root
+        };
+        Some(root.into_any_element())
+    }
+
+    /// The floating panel over the window: the session with its request docked, its header's Open in Tile and
+    /// Close. The session is the same entity its tile shows, if a tile shows it.
+    fn render_float(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let key = self.float?;
+        let view = self.sessions.get(&key)?.clone();
+        let (title, host) = {
+            let s = view.read(cx);
+            (s.title(), s.host_name().to_string())
+        };
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let (open_weak, close_weak) = (weak.clone(), weak);
+        let on_open: Press = Rc::new(move |window: &mut Window, cx: &mut App| {
+            ux::gone::update(&open_weak, cx, |this, cx| this.open_float_in_tile(window, cx));
+        });
+        let on_close: Press = Rc::new(move |window: &mut Window, cx: &mut App| {
+            ux::gone::update(&close_weak, cx, |this, cx| this.close_float(window, cx));
+        });
+        let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
+        let panel = FloatingPanel {
+            title,
+            host,
+            body: view.into_any_element(),
+            on_open: Some(on_open),
+            on_close: Some(on_close),
+        };
+        Some(floating::layer(&self.theme, floating::view(&c, panel)).into_any_element())
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        let Some(tab) = self.tabs.get(self.active) else {
+            return div().size_full().bg(t.chrome).into_any_element();
+        };
+        let rects = tab.rects();
+        let main = match tab.zoom {
+            Some(z) => self.render_leaf(z, tab, &rects, cx),
+            None => self.render_node(&tab.root, &mut Vec::new(), tab, &rects, cx),
+        };
+        let body = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .border_y_1()
+            .border_color(t.separator)
+            .when_some(self.render_bar(tab, Side::Left, cx), |d, b| d.child(b).child(divider(&t, Axis::Row)))
+            .child(div().flex_1().min_w_0().h_full().bg(t.window).child(main))
+            .when_some(self.render_bar(tab, Side::Right, cx), |d, b| d.child(divider(&t, Axis::Row)).child(b));
+
+        let root = div()
+            .key_context("window")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(t.chrome)
+            .text_color(t.text)
+            .on_action(cx.listener(|this, run: &Run, window, cx| {
+                // Quit and Settings are the app's, handled past the window (`app.rs`): an action stops at its
+                // first listener unless it propagates.
+                let app_owned =
+                    matches!(run.name, "quit" | "settings") || (run.name == "close_tile" && this.closes_window());
+                // Modal overlays block background tile/tab mutations (next_request still cycles waiting floats).
+                let modal =
+                    this.palette.is_some() || this.setup.open() || (this.float.is_some() && run.name != "next_request");
+                if run.ctx == "menu"
+                    && let Some(text) = menus::slash_text(run.name)
+                {
+                    if modal {
+                        this.note = Some("Close the open panel first (Esc), then try again.".into());
+                        cx.notify();
+                    } else {
+                        this.menu_slash(&text, window, cx);
+                    }
+                } else if run.ctx == "window" && !app_owned {
+                    if modal {
+                        this.note = Some("Close the open panel first (Esc), then try again.".into());
+                        cx.notify();
+                        return;
+                    }
+                    if !this.window_action(run.name, window, cx) {
+                        cx.propagate();
+                    }
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            .on_modifiers_changed(cx.listener(|this, ev: &gpui::ModifiersChangedEvent, _, cx| {
+                let held = crate::keys::mods_of(&ev.modifiers);
+                let numbering = crate::keys::holds_modifiers_of(&this.km, &mu_front::keymap::WINDOW_AGENT_1, held);
+                this.number_hints(numbering, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if ev.dragging() {
+                    this.drag_to(ev.position, cx);
+                }
+            }));
+        // A click on blank space focuses the shell's own handle: the composer takes the keys back. A held
+        // divider lets go.
+        press::surface_up(
+            root,
+            cx.listener(|this, _, window, cx| {
+                if this.drag.take().is_some() {
+                    return;
+                }
+                cx.defer_in(window, |this, window, cx| this.focus_default(window, cx))
+            }),
+        )
+        .child(self.render_tab_bar(cx))
+        .child(body)
+        .child(self.render_status_bar(window, cx))
+        .when_some(self.render_float(cx), |d, f| d.child(f))
+        .when_some(self.render_palette(cx), |d, p| d.child(p))
+        .when_some(self.render_setup(cx), |d, p| d.child(p))
+        .into_any_element()
+    }
+}

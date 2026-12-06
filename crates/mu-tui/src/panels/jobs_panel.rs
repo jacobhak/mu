@@ -11,7 +11,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::host::results::ResultArgs;
 use crate::host::sessions::{AttachTarget, Live, LiveArgs, TailArgs, TailDelta};
-use crate::keymap;
+use crate::keymap::{self, Keymap, KeymapExt as _};
 use crate::panels::reply::rule;
 use crate::panels::session_view;
 use crate::panels::sessions_tab::{self, Row};
@@ -315,7 +315,7 @@ impl View {
         self.follow = self.top == self.max_top;
     }
 
-    fn build(&mut self, width: usize, output: Option<&str>) {
+    fn build(&mut self, width: usize, output: Option<&str>, home: Option<&str>) {
         let content = match (&self.tail, output) {
             (Some(t), _) => (((t.messages().len() + t.dropped()) as u64) << 1) | u64::from(t.caught_up()),
             (None, o) => {
@@ -335,7 +335,7 @@ impl View {
                 if t.dropped() > 0 {
                     l.push(line::styled(format!("  … {} earlier messages not shown", t.dropped()), |_| dim()));
                 }
-                l.extend(session_view::lines(t.messages(), width));
+                l.extend(session_view::lines(t.messages(), width, home));
             }
             None => l.extend(output_lines(output.unwrap_or(""), width)),
         }
@@ -642,34 +642,34 @@ impl JobsPanel {
         }
     }
 
-    fn view_key(&mut self, k: KeyEvent) -> JobsResult {
+    fn view_key(&mut self, k: KeyEvent, km: &Keymap) -> JobsResult {
         let Some(v) = self.view.as_mut() else { return JobsResult::Pending };
         let page = v.body_h.max(1) as isize;
-        if keymap::JOBS_VIEW_CLOSE.hit(&k) {
+        if km.hit_event(&keymap::JOBS_VIEW_CLOSE, &k) {
             self.view = None;
-        } else if keymap::JOBS_VIEW_DOWN.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_VIEW_DOWN, &k) {
             v.scroll(1);
-        } else if keymap::JOBS_VIEW_UP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_VIEW_UP, &k) {
             v.scroll(-1);
-        } else if keymap::JOBS_VIEW_PAGE_DOWN.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_VIEW_PAGE_DOWN, &k) {
             v.scroll(page);
-        } else if keymap::JOBS_VIEW_PAGE_UP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_VIEW_PAGE_UP, &k) {
             v.scroll(-page);
-        } else if keymap::JOBS_VIEW_HALF_DOWN.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_VIEW_HALF_DOWN, &k) {
             v.scroll(page / 2);
-        } else if keymap::JOBS_VIEW_HALF_UP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_VIEW_HALF_UP, &k) {
             v.scroll(-(page / 2));
-        } else if keymap::JOBS_VIEW_TOP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_VIEW_TOP, &k) {
             v.top = 0;
             v.follow = v.max_top == 0;
-        } else if keymap::JOBS_VIEW_BOTTOM.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_VIEW_BOTTOM, &k) {
             v.follow = true;
-        } else if keymap::JOBS_VIEW_FOLLOW.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_VIEW_FOLLOW, &k) {
             if v.follow {
                 v.top = v.max_top;
             }
             v.follow = !v.follow;
-        } else if keymap::JOBS_VIEW_KILL.hit(&k) && v.label.is_none() {
+        } else if km.hit_event(&keymap::JOBS_VIEW_KILL, &k) && v.label.is_none() {
             let name = v.name.clone();
             if self.jobs.iter().any(|j| j.name == name && j.state.is_active()) {
                 return JobsResult::Kill(Some(name));
@@ -679,12 +679,12 @@ impl JobsPanel {
     }
 
     /// Typing a message: Enter sends it, Esc drops it.
-    fn input_key(&mut self, k: KeyEvent) -> JobsResult {
+    fn input_key(&mut self, k: KeyEvent, km: &Keymap) -> JobsResult {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let Some(c) = self.input.as_mut() else { return JobsResult::Pending };
-        if keymap::JOBS_INPUT_CANCEL.hit(&k) {
+        if km.hit_event(&keymap::JOBS_INPUT_CANCEL, &k) {
             self.input = None;
-        } else if keymap::SUBMIT.hit(&k) {
+        } else if km.hit_event(&keymap::SUBMIT, &k) {
             if let Some(c) = self.input.take() {
                 let text = c.text.trim().to_string();
                 if !text.is_empty() {
@@ -696,11 +696,11 @@ impl JobsPanel {
                     };
                 }
             }
-        } else if keymap::JOBS_INPUT_BACKSPACE.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_INPUT_BACKSPACE, &k) {
             c.text.pop();
-        } else if keymap::JOBS_INPUT_CLEAR.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_INPUT_CLEAR, &k) {
             c.text.clear();
-        } else if keymap::JOBS_INPUT_DELETE_WORD.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_INPUT_DELETE_WORD, &k) {
             let kept = c.text.trim_end().rfind(' ').map_or(0, |i| i + 1);
             c.text.truncate(kept);
         } else if let KeyCode::Char(ch) = k.code
@@ -748,69 +748,69 @@ impl JobsPanel {
         Some((j, args, c.applied || self.applied.contains(&j.name)))
     }
 
-    pub fn on_key(&mut self, k: KeyEvent) -> JobsResult {
+    pub fn on_key(&mut self, k: KeyEvent, km: &Keymap) -> JobsResult {
         if k.kind == KeyEventKind::Release {
             return JobsResult::Pending;
         }
         self.status = None;
         if std::mem::take(&mut self.confirm_kill_all) {
-            return if keymap::JOBS_CONFIRM.hit(&k) { JobsResult::Kill(None) } else { JobsResult::Pending };
+            return if km.hit_event(&keymap::JOBS_CONFIRM, &k) { JobsResult::Kill(None) } else { JobsResult::Pending };
         }
         if self.confirm.is_some() {
-            return self.confirm_key(k);
+            return self.confirm_key(k, km);
         }
         if self.input.is_some() {
-            return self.input_key(k);
+            return self.input_key(k, km);
         }
         if self.view.is_some() {
-            return self.view_key(k);
+            return self.view_key(k, km);
         }
-        if keymap::JOBS_SWITCH_TAB.hit(&k) {
+        if km.hit_event(&keymap::JOBS_SWITCH_TAB, &k) {
             self.switch_tab();
             return JobsResult::Pending;
         }
         match self.tab {
-            Tab::Jobs => self.jobs_key(k),
-            Tab::Sessions => self.sessions_key(k),
+            Tab::Jobs => self.jobs_key(k, km),
+            Tab::Sessions => self.sessions_key(k, km),
         }
     }
 
-    fn jobs_key(&mut self, k: KeyEvent) -> JobsResult {
+    fn jobs_key(&mut self, k: KeyEvent, km: &Keymap) -> JobsResult {
         let last = self.jobs.len().saturating_sub(1);
-        if keymap::JOBS_CLOSE.hit(&k) {
+        if km.hit_event(&keymap::JOBS_CLOSE, &k) {
             return JobsResult::Close;
-        } else if keymap::JOBS_DOWN.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_DOWN, &k) {
             self.at = (self.at + 1).min(last);
-        } else if keymap::JOBS_UP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_UP, &k) {
             self.at = self.at.saturating_sub(1);
-        } else if keymap::JOBS_TOP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_TOP, &k) {
             self.at = 0;
-        } else if keymap::JOBS_BOTTOM.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_BOTTOM, &k) {
             self.at = last;
-        } else if keymap::JOBS_PAGE_DOWN.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_PAGE_DOWN, &k) {
             self.at = (self.at + self.page).min(last);
-        } else if keymap::JOBS_PAGE_UP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_PAGE_UP, &k) {
             self.at = self.at.saturating_sub(self.page);
-        } else if keymap::JOBS_OPEN.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_OPEN, &k) {
             self.open_view();
-        } else if keymap::JOBS_KILL.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_KILL, &k) {
             if let Some(j) = self.jobs.get(self.at).filter(|j| j.state.is_active()) {
                 return JobsResult::Kill(Some(j.name.clone()));
             }
-        } else if keymap::JOBS_KILL_ALL.hit(&k) && self.running() > 0 {
+        } else if km.hit_event(&keymap::JOBS_KILL_ALL, &k) && self.running() > 0 {
             self.confirm_kill_all = true;
-        } else if keymap::JOBS_DIFF.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_DIFF, &k) {
             if let Some((j, result, _)) = self.result_of() {
                 return JobsResult::Diff { job: j.name.clone(), result };
             }
-        } else if keymap::JOBS_APPLY.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_APPLY, &k) {
             let r = self.result_of().map(|(j, result, applied)| (j.name.clone(), result, applied));
             match r {
                 Some((_, _, true)) => self.status = Some("that result is already applied".into()),
                 Some((job, result, false)) => return JobsResult::Apply { job, result },
                 None => {}
             }
-        } else if keymap::JOBS_OPEN_PORT.hit(&k)
+        } else if km.hit_event(&keymap::JOBS_OPEN_PORT, &k)
             && let Some(j) = self.jobs.get(self.at).filter(|j| j.state.is_active())
         {
             return JobsResult::OpenPorts { job: j.name.clone(), ports: j.ports.clone() };
@@ -818,31 +818,31 @@ impl JobsPanel {
         JobsResult::Pending
     }
 
-    fn sessions_key(&mut self, k: KeyEvent) -> JobsResult {
+    fn sessions_key(&mut self, k: KeyEvent, km: &Keymap) -> JobsResult {
         let last = self.rows.len().saturating_sub(1);
-        if keymap::JOBS_CLOSE.hit(&k) {
+        if km.hit_event(&keymap::JOBS_CLOSE, &k) {
             return JobsResult::Close;
-        } else if keymap::JOBS_DOWN.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_DOWN, &k) {
             self.s_at = (self.s_at + 1).min(last);
-        } else if keymap::JOBS_UP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_UP, &k) {
             self.s_at = self.s_at.saturating_sub(1);
-        } else if keymap::JOBS_TOP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_TOP, &k) {
             self.s_at = 0;
-        } else if keymap::JOBS_BOTTOM.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_BOTTOM, &k) {
             self.s_at = last;
-        } else if keymap::JOBS_PAGE_DOWN.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_PAGE_DOWN, &k) {
             self.s_at = (self.s_at + self.s_page).min(last);
-        } else if keymap::JOBS_PAGE_UP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_PAGE_UP, &k) {
             self.s_at = self.s_at.saturating_sub(self.s_page);
-        } else if keymap::JOBS_OPEN.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_OPEN, &k) {
             if let Some(result) = self.open_session_view() {
                 return result;
             }
-        } else if keymap::JOBS_MESSAGE.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_MESSAGE, &k) {
             if let Some(r) = self.rows.get(self.s_at).filter(|r| r.can_message()) {
                 self.input = Some(Compose { target: Target::of(r), label: r.label(), text: String::new() });
             }
-        } else if keymap::JOBS_STOP.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_STOP, &k) {
             if let Some(r) = self.rows.get(self.s_at).filter(|r| r.can_stop()) {
                 if let Target::Remote { host, id } = Target::of(r) {
                     return JobsResult::RemoteAction { host, id, action: "cancel", text: None };
@@ -854,11 +854,11 @@ impl JobsPanel {
                     kind: r.live.kind.clone().unwrap_or_default(),
                 };
             }
-        } else if keymap::JOBS_TAKE.hit(&k) {
+        } else if km.hit_event(&keymap::JOBS_TAKE, &k) {
             if let Some(r) = self.rows.get(self.s_at).filter(|r| r.can_take()) {
                 return JobsResult::Take { session: r.live.path.clone() };
             }
-        } else if keymap::JOBS_TERMINATE.hit(&k)
+        } else if km.hit_event(&keymap::JOBS_TERMINATE, &k)
             && let Some(r) = self.rows.get(self.s_at).filter(|r| r.can_terminate())
         {
             self.confirm = Some(Confirm {
@@ -872,9 +872,9 @@ impl JobsPanel {
     }
 
     /// `y` terminates; any other key keeps the session.
-    fn confirm_key(&mut self, k: KeyEvent) -> JobsResult {
+    fn confirm_key(&mut self, k: KeyEvent, km: &Keymap) -> JobsResult {
         let Some(c) = self.confirm.take() else { return JobsResult::Pending };
-        if keymap::JOBS_CONFIRM.hit(&k) {
+        if km.hit_event(&keymap::JOBS_CONFIRM, &k) {
             return match c.target {
                 Target::Local(session) => JobsResult::Terminate { session, pid: c.pid, started: c.started },
                 Target::Remote { host, id } => JobsResult::RemoteAction { host, id, action: "stop", text: None },
@@ -884,13 +884,19 @@ impl JobsPanel {
     }
 
     /// The panel's rows (at most `max_rows`) and the cursor within them. `now` times running jobs.
-    pub fn render(&mut self, width: usize, max_rows: usize, now: SystemTime) -> (Vec<Line>, (usize, usize)) {
+    pub fn render(
+        &mut self,
+        width: usize,
+        max_rows: usize,
+        now: SystemTime,
+        km: &Keymap,
+    ) -> (Vec<Line>, (usize, usize)) {
         if self.view.is_some() {
             return self.render_view(width, max_rows, now);
         }
         let mut screen = match self.tab {
             Tab::Jobs => self.jobs_frame(width, now),
-            Tab::Sessions => self.sessions_frame(width, now),
+            Tab::Sessions => self.sessions_frame(width, now, km),
         };
         if let Some(s) = &self.status {
             screen.footer = vec![span(s.clone(), accent())];
@@ -945,7 +951,7 @@ impl JobsPanel {
         }
     }
 
-    fn sessions_frame(&self, width: usize, now: SystemTime) -> Screen {
+    fn sessions_frame(&self, width: usize, now: SystemTime, km: &Keymap) -> Screen {
         let label_w = self.rows.iter().map(|r| r.depth * 2 + r.label().chars().count()).max().unwrap_or(0).min(26);
         let host_w = match self.rows.iter().any(|r| r.host.is_some()) {
             true => self.rows.iter().map(|r| r.host.as_deref().unwrap_or("here").chars().count()).max().unwrap_or(0),
@@ -985,8 +991,8 @@ impl JobsPanel {
                 let lead = format!(
                     "message to {} ({} send, {} cancel): ",
                     c.label,
-                    keymap::SUBMIT.label(),
-                    keymap::JOBS_INPUT_CANCEL.label()
+                    km.label(&keymap::SUBMIT),
+                    km.label(&keymap::JOBS_INPUT_CANCEL)
                 );
                 let col = lead.chars().count() + c.text.chars().count();
                 (vec![span(lead, dim()), span(c.text.clone(), Default::default())], Some(col))
@@ -1021,6 +1027,7 @@ impl JobsPanel {
             .and_then(|v| self.jobs.iter().find(|j| j.name == v.name))
             .cloned();
         let output = self.view.as_ref().and_then(|v| self.outputs.get(&v.name)).map(String::as_str);
+        let home = self.home.as_deref().filter(|h| !h.is_empty());
         let Some(v) = self.view.as_mut() else { return (Vec::new(), (0, 0)) };
         let mut frame = Frame::default();
         if max_rows >= 3 {
@@ -1046,7 +1053,7 @@ impl JobsPanel {
             frame.footer = vec![rule(None, width), line::styled(keys, |_| dim())];
         }
         let h = frame.body_rows(max_rows, 1);
-        v.build(width, output);
+        v.build(width, output, home);
         v.body_h = h;
         v.max_top = v.lines.len().saturating_sub(h);
         let top = if v.follow { v.max_top } else { v.top.min(v.max_top) };
@@ -1282,7 +1289,7 @@ fn detail(j: &SubagentStatus, cost: &str, width: usize, now: SystemTime) -> Vec<
 mod tests {
     use super::*;
     use crate::host::sessions::LiveRow;
-    use crate::keymap::with_keys;
+    use crate::keymap::Keymap;
     use crate::text::line::line_text;
     use crossterm::event::{KeyCode, KeyModifiers};
     use mu_session::session::owner::LiveSession;
@@ -1310,6 +1317,8 @@ mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         }
     }
 
@@ -1331,9 +1340,13 @@ mod tests {
         }
     }
 
+    fn km() -> Keymap {
+        Keymap::defaults()
+    }
+
     fn text(p: &mut JobsPanel, w: usize, h: usize) -> Vec<String> {
         serve(p);
-        p.render(w, h, now()).0.iter().map(line_text).collect()
+        p.render(w, h, now(), &km()).0.iter().map(line_text).collect()
     }
 
     fn live_of(lives: Vec<LiveSession>) -> Live {
@@ -1374,25 +1387,25 @@ mod tests {
             _ => None,
         };
         let mut p = remote_panel(&["stop", "cancel", "notify"]);
-        assert_eq!(got(p.on_key(key(KeyCode::Char('s')))), want("cancel", None));
+        assert_eq!(got(p.on_key(key(KeyCode::Char('s')), &km())), want("cancel", None));
 
-        assert!(matches!(p.on_key(key(KeyCode::Char('S'))), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('S')), &km()), JobsResult::Pending));
         let rows = text(&mut p, 140, 14);
         assert!(rows.last().unwrap().contains("stop agent on far? it ends the agent there"), "{rows:?}");
-        assert_eq!(got(p.on_key(key(KeyCode::Char('y')))), want("stop", None));
+        assert_eq!(got(p.on_key(key(KeyCode::Char('y')), &km())), want("stop", None));
 
-        p.on_key(key(KeyCode::Char('n')));
+        p.on_key(key(KeyCode::Char('n')), &km());
         for ch in "hello".chars() {
-            p.on_key(key(KeyCode::Char(ch)));
+            p.on_key(key(KeyCode::Char(ch)), &km());
         }
-        assert_eq!(got(p.on_key(key(KeyCode::Enter))), want("notify", Some("hello")));
+        assert_eq!(got(p.on_key(key(KeyCode::Enter), &km())), want("notify", Some("hello")));
     }
 
     #[test]
     fn a_remote_row_with_no_actions_ignores_s_shift_s_and_n() {
         let mut p = remote_panel(&[]);
         for c in ['s', 'S', 'n'] {
-            assert!(matches!(p.on_key(key(KeyCode::Char(c))), JobsResult::Pending));
+            assert!(matches!(p.on_key(key(KeyCode::Char(c)), &km()), JobsResult::Pending));
         }
         assert!(p.confirm.is_none() && p.input.is_none());
     }
@@ -1440,7 +1453,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("/work/proj")));
         assert!(rows.iter().any(|r| r.contains("task Find where subagent rows are drawn")));
         assert!(!rows.iter().any(|r| r.contains("delivered")), "a running job has no delivery state");
-        p.on_key(key(KeyCode::Char('j')));
+        p.on_key(key(KeyCode::Char('j')), &km());
         let rows = text(&mut p, 80, 14);
         assert!(rows.iter().any(|r| r.starts_with("── review · scout")), "{rows:?}");
         assert!(rows.iter().any(|r| r.contains("done · 0:41") && r.contains("result not delivered yet")), "{rows:?}");
@@ -1476,7 +1489,7 @@ mod tests {
         let rows = text(&mut p, 60, 16);
         assert!(rows.iter().any(|r| r.contains("j19")), "newest job selected and visible: {rows:?}");
         assert!(!rows.iter().any(|r| r.contains("j00")));
-        p.on_key(key(KeyCode::Home));
+        p.on_key(key(KeyCode::Home), &km());
         let rows = text(&mut p, 60, 16);
         assert!(rows.iter().any(|r| r.contains("j00")) && !rows.iter().any(|r| r.contains("j19")));
     }
@@ -1488,11 +1501,11 @@ mod tests {
         j.ports = vec![3000, 8080];
         let mut p = JobsPanel::new(vec![j, job("b", SubagentState::Done)]);
         p.at = 0;
-        assert!(matches!(p.on_key(key(KeyCode::Char('o'))), JobsResult::OpenPorts { job, ports }
+        assert!(matches!(p.on_key(key(KeyCode::Char('o')), &km()), JobsResult::OpenPorts { job, ports }
             if job == "a" && ports == [3000, 8080]));
         p.at = 1;
         assert!(
-            matches!(p.on_key(key(KeyCode::Char('o'))), JobsResult::Pending),
+            matches!(p.on_key(key(KeyCode::Char('o')), &km()), JobsResult::Pending),
             "a finished job has no ports to open"
         );
         // The row and its detail say where it listens.
@@ -1504,27 +1517,30 @@ mod tests {
     fn keys_move_close_and_kill() {
         let mut p = JobsPanel::new(vec![job("a", SubagentState::Running), job("b", SubagentState::Done)]);
         p.at = 0;
-        assert!(matches!(p.on_key(key(KeyCode::Char('x'))), JobsResult::Kill(Some(id)) if id == "a"));
-        p.on_key(key(KeyCode::Char('j')));
+        assert!(matches!(p.on_key(key(KeyCode::Char('x')), &km()), JobsResult::Kill(Some(id)) if id == "a"));
+        p.on_key(key(KeyCode::Char('j')), &km());
         assert_eq!(p.at, 1);
-        assert!(matches!(p.on_key(key(KeyCode::Char('x'))), JobsResult::Pending), "a finished job is not killed");
-        assert!(matches!(p.on_key(key(KeyCode::Char('X'))), JobsResult::Pending), "X asks first");
-        assert!(matches!(p.on_key(key(KeyCode::Char('y'))), JobsResult::Kill(None)));
-        p.on_key(key(KeyCode::Down));
+        assert!(
+            matches!(p.on_key(key(KeyCode::Char('x')), &km()), JobsResult::Pending),
+            "a finished job is not killed"
+        );
+        assert!(matches!(p.on_key(key(KeyCode::Char('X')), &km()), JobsResult::Pending), "X asks first");
+        assert!(matches!(p.on_key(key(KeyCode::Char('y')), &km()), JobsResult::Kill(None)));
+        p.on_key(key(KeyCode::Down), &km());
         assert_eq!(p.at, 1, "stops at the last job");
-        p.on_key(key(KeyCode::Char('k')));
+        p.on_key(key(KeyCode::Char('k')), &km());
         assert_eq!(p.at, 0);
-        assert!(matches!(p.on_key(key(KeyCode::Char('q'))), JobsResult::Close));
-        assert!(matches!(p.on_key(key(KeyCode::Esc)), JobsResult::Close));
+        assert!(matches!(p.on_key(key(KeyCode::Char('q')), &km()), JobsResult::Close));
+        assert!(matches!(p.on_key(key(KeyCode::Esc), &km()), JobsResult::Close));
     }
 
     #[test]
     fn kill_all_is_cancelled_by_any_key_but_y() {
         let mut p = JobsPanel::new(vec![job("a", SubagentState::Running)]);
-        p.on_key(key(KeyCode::Char('X')));
+        p.on_key(key(KeyCode::Char('X')), &km());
         assert!(text(&mut p, 80, 10).iter().any(|r| r.contains("cancel all 1 running")));
-        assert!(matches!(p.on_key(key(KeyCode::Char('n'))), JobsResult::Pending));
-        assert!(matches!(p.on_key(key(KeyCode::Char('y'))), JobsResult::Pending), "the question is gone");
+        assert!(matches!(p.on_key(key(KeyCode::Char('n')), &km()), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('y')), &km()), JobsResult::Pending), "the question is gone");
     }
 
     fn left_result(name: &str, state: SubagentState, applied: bool) -> SubagentStatus {
@@ -1535,11 +1551,11 @@ mod tests {
     #[test]
     fn d_and_a_name_the_result_of_a_finished_launched_job() {
         let mut p = JobsPanel::new(vec![left_result("a", SubagentState::Done, false)]);
-        let JobsResult::Diff { job, result } = p.on_key(key(KeyCode::Char('d'))) else { panic!("not a diff") };
+        let JobsResult::Diff { job, result } = p.on_key(key(KeyCode::Char('d')), &km()) else { panic!("not a diff") };
         assert_eq!((job.as_str(), result.r#ref.as_str()), ("a", "refs/mu/result/a-1"));
         assert_eq!(result.cwd, PathBuf::from("/work/proj"));
         assert_eq!(result.base, "0".repeat(40));
-        assert!(matches!(p.on_key(key(KeyCode::Char('a'))), JobsResult::Apply { job, .. } if job == "a"));
+        assert!(matches!(p.on_key(key(KeyCode::Char('a')), &km()), JobsResult::Apply { job, .. } if job == "a"));
         let rows = text(&mut p, 100, 20);
         assert!(rows.iter().any(|r| r.contains("result not applied · d diff · a apply")), "{rows:?}");
         assert!(
@@ -1551,24 +1567,24 @@ mod tests {
     #[test]
     fn a_result_applied_automatically_or_from_the_panel_is_not_applied_again() {
         let mut p = JobsPanel::new(vec![left_result("a", SubagentState::Done, true)]);
-        assert!(matches!(p.on_key(key(KeyCode::Char('a'))), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('a')), &km()), JobsResult::Pending));
         assert!(text(&mut p, 100, 20).iter().any(|r| r.contains("already applied")));
-        assert!(matches!(p.on_key(key(KeyCode::Char('d'))), JobsResult::Diff { .. }), "the diff stays readable");
+        assert!(matches!(p.on_key(key(KeyCode::Char('d')), &km()), JobsResult::Diff { .. }), "the diff stays readable");
 
         let mut p = JobsPanel::new(vec![left_result("b", SubagentState::Done, false)]);
         p.mark_applied("b");
-        assert!(matches!(p.on_key(key(KeyCode::Char('a'))), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('a')), &km()), JobsResult::Pending));
         assert!(text(&mut p, 100, 20).iter().any(|r| r.contains("result applied")));
     }
 
     #[test]
     fn d_and_a_do_nothing_without_a_finished_result() {
         let mut p = JobsPanel::new(vec![left_result("a", SubagentState::Running, false)]);
-        assert!(matches!(p.on_key(key(KeyCode::Char('d'))), JobsResult::Pending));
-        assert!(matches!(p.on_key(key(KeyCode::Char('a'))), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('d')), &km()), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('a')), &km()), JobsResult::Pending));
         let mut p = JobsPanel::new(vec![job("b", SubagentState::Done)]);
-        assert!(matches!(p.on_key(key(KeyCode::Char('d'))), JobsResult::Pending));
-        assert!(matches!(p.on_key(key(KeyCode::Char('a'))), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('d')), &km()), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('a')), &km()), JobsResult::Pending));
         assert!(!text(&mut p, 100, 20).iter().any(|r| r.contains("d diff")));
     }
 
@@ -1579,7 +1595,7 @@ mod tests {
         let rows = text(&mut p, 80, 12);
         assert!(rows[0].contains("a · diff"), "{rows:?}");
         assert!(rows.iter().any(|r| r.contains("+two")) && rows.iter().any(|r| r.contains("-one")), "{rows:?}");
-        p.on_key(key(KeyCode::Char('q')));
+        p.on_key(key(KeyCode::Char('q')), &km());
         assert!(p.view.is_none());
         p.show_diff("a", "");
         assert!(text(&mut p, 80, 12).iter().any(|r| r.contains("changes nothing")));
@@ -1597,7 +1613,7 @@ mod tests {
     #[test]
     fn kill_all_needs_something_running() {
         let mut p = JobsPanel::new(vec![job("a", SubagentState::Done)]);
-        assert!(matches!(p.on_key(key(KeyCode::Char('X'))), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('X')), &km()), JobsResult::Pending));
     }
 
     #[test]
@@ -1669,7 +1685,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("scout-1") && r.contains("$0.25")), "cost in the list: {rows:?}");
         assert!(rows.iter().any(|r| r.contains("Enter  read its transcript")), "{rows:?}");
 
-        assert!(matches!(p.on_key(key(KeyCode::Enter)), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Enter), &km()), JobsResult::Pending));
         let rows = text(&mut p, 80, 20);
         assert_eq!(rows.len(), 20, "the transcript takes the height");
         assert!(rows[0].starts_with("── scout-1 · scout"), "{rows:?}");
@@ -1682,9 +1698,9 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("Second thought")), "{rows:?}");
         assert!(rows[0].contains("$0.75"), "{rows:?}");
 
-        assert!(matches!(p.on_key(key(KeyCode::Char('q'))), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('q')), &km()), JobsResult::Pending));
         assert!(text(&mut p, 80, 20)[0].starts_with("── jobs"), "q goes back to the list");
-        assert!(matches!(p.on_key(key(KeyCode::Esc)), JobsResult::Close), "and Esc then closes");
+        assert!(matches!(p.on_key(key(KeyCode::Esc), &km()), JobsResult::Close), "and Esc then closes");
     }
 
     #[test]
@@ -1693,35 +1709,35 @@ mod tests {
         let entries: Vec<_> = (0..40).map(|i| reply_entry(&format!("message-{i:02}"), 0.0)).collect();
         append(&path, &entries);
         let mut p = JobsPanel::new(vec![with_session("a", SubagentState::Running, &path)]);
-        p.on_key(key(KeyCode::Enter));
+        p.on_key(key(KeyCode::Enter), &km());
         let rows = text(&mut p, 80, 12);
         assert!(rows[0].contains("following") && rows.iter().any(|r| r.contains("message-39")), "{rows:?}");
-        p.on_key(key(KeyCode::PageUp));
+        p.on_key(key(KeyCode::PageUp), &km());
         let rows = text(&mut p, 80, 12);
         assert!(rows[0].contains("paused") && !rows.iter().any(|r| r.contains("message-39")), "{rows:?}");
         append(&path, &[reply_entry("message-40", 0.0)]);
         p.refresh();
         assert!(text(&mut p, 80, 12)[0].contains("paused"), "new output does not pull a paused view down");
-        p.on_key(key(KeyCode::Char('G')));
+        p.on_key(key(KeyCode::Char('G')), &km());
         let rows = text(&mut p, 80, 12);
         assert!(rows[0].contains("following") && rows.iter().any(|r| r.contains("message-40")), "{rows:?}");
-        p.on_key(key(KeyCode::Char('g')));
+        p.on_key(key(KeyCode::Char('g')), &km());
         let rows = text(&mut p, 80, 12);
         assert!(rows[0].contains("paused") && rows.iter().any(|r| r.contains("message-00")), "{rows:?}");
-        p.on_key(key(KeyCode::Char('f')));
+        p.on_key(key(KeyCode::Char('f')), &km());
         assert!(text(&mut p, 80, 12)[0].contains("following"), "f toggles");
     }
 
     #[test]
     fn a_job_without_a_session_has_no_transcript_and_a_vanished_job_closes_it() {
         let mut p = JobsPanel::new(vec![job("a", SubagentState::Running)]);
-        p.on_key(key(KeyCode::Enter));
+        p.on_key(key(KeyCode::Enter), &km());
         assert!(text(&mut p, 80, 20)[0].starts_with("── jobs"), "nothing to open");
 
         let path = session_path();
         append(&path, &[user_entry("hi")]);
         let mut p = JobsPanel::new(vec![with_session("b", SubagentState::Done, &path)]);
-        p.on_key(key(KeyCode::Enter));
+        p.on_key(key(KeyCode::Enter), &km());
         assert!(text(&mut p, 80, 20)[0].starts_with("── b ·"));
         p.set_jobs(vec![]);
         assert!(text(&mut p, 80, 20).iter().any(|r| r.contains("no background jobs")));
@@ -1737,7 +1753,7 @@ mod tests {
         let mut p = JobsPanel::new(vec![bash_job("bg_1", SubagentState::Running)]).with_outputs(out);
         let rows = text(&mut p, 80, 20);
         assert!(rows.iter().any(|r| r.contains("Enter  see its output")), "{rows:?}");
-        p.on_key(key(KeyCode::Enter));
+        p.on_key(key(KeyCode::Enter), &km());
         let rows = text(&mut p, 80, 20);
         assert!(rows[0].starts_with("── bg_1 · bash") && rows[0].contains("following"), "{rows:?}");
         assert!(rows.iter().any(|r| r.contains("compiling")), "{rows:?}");
@@ -1745,10 +1761,10 @@ mod tests {
         p.set_output("bg_1", "compiling\nred\nlinking\n");
         let rows = text(&mut p, 80, 20);
         assert!(rows.iter().any(|r| r.contains("linking")), "{rows:?}");
-        assert!(matches!(p.on_key(key(KeyCode::Char('x'))), JobsResult::Kill(Some(id)) if id == "bg_1"));
+        assert!(matches!(p.on_key(key(KeyCode::Char('x')), &km()), JobsResult::Kill(Some(id)) if id == "bg_1"));
 
         let mut quiet = JobsPanel::new(vec![bash_job("bg_2", SubagentState::Running)]);
-        quiet.on_key(key(KeyCode::Enter));
+        quiet.on_key(key(KeyCode::Enter), &km());
         assert!(text(&mut quiet, 80, 20).iter().any(|r| r.contains("no output yet")));
     }
 
@@ -1775,6 +1791,8 @@ mod tests {
             abort: false,
             waiting: false,
             locked: false,
+            clients: Vec::new(),
+            running: false,
             client: None,
         }
     }
@@ -1784,22 +1802,25 @@ mod tests {
         let path = session_path();
         let mut older = lived(&path, "tui", "2026-01-01T00:00:00Z");
         let mut p = sessions_panel(vec![older.clone()]);
-        assert!(matches!(p.on_key(key(KeyCode::Char('s'))), JobsResult::Pending), "no abort without the promise");
+        assert!(
+            matches!(p.on_key(key(KeyCode::Char('s')), &km()), JobsResult::Pending),
+            "no abort without the promise"
+        );
         older.abort = true;
         let mut p = sessions_panel(vec![older]);
-        assert!(matches!(p.on_key(key(KeyCode::Char('s'))), JobsResult::Stop { kind, .. } if kind == "tui"));
-        let d = p.render(100, 14, now()).0.iter().map(line_text).collect::<Vec<_>>();
+        assert!(matches!(p.on_key(key(KeyCode::Char('s')), &km()), JobsResult::Stop { kind, .. } if kind == "tui"));
+        let d = p.render(100, 14, now(), &km()).0.iter().map(line_text).collect::<Vec<_>>();
         assert!(d.iter().any(|r| r.contains("s abort its turn") && r.contains("S terminate")), "{d:?}");
 
         // S asks first; nothing but `y` goes through.
-        assert!(matches!(p.on_key(key(KeyCode::Char('S'))), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('S')), &km()), JobsResult::Pending));
         let rows = text(&mut p, 140, 14);
         assert!(rows.last().unwrap().contains("terminate tui (pid 4242)?"), "{rows:?}");
-        assert!(matches!(p.on_key(key(KeyCode::Char('n'))), JobsResult::Pending), "another key cancels");
+        assert!(matches!(p.on_key(key(KeyCode::Char('n')), &km()), JobsResult::Pending), "another key cancels");
         assert!(p.confirm.is_none() && p.input.is_none(), "and is not taken as `n`");
-        p.on_key(key(KeyCode::Char('S')));
+        p.on_key(key(KeyCode::Char('S')), &km());
         assert!(
-            matches!(p.on_key(key(KeyCode::Char('y'))), JobsResult::Terminate { pid: 4242, session, .. } if session == path)
+            matches!(p.on_key(key(KeyCode::Char('y')), &km()), JobsResult::Terminate { pid: 4242, session, .. } if session == path)
         );
         assert!(p.confirm.is_none());
     }
@@ -1814,7 +1835,7 @@ mod tests {
         ]);
         for i in 0..3 {
             p.s_at = i;
-            p.on_key(key(KeyCode::Char('S')));
+            p.on_key(key(KeyCode::Char('S')), &km());
             assert!(p.confirm.is_none(), "row {i}");
         }
     }
@@ -1832,14 +1853,14 @@ mod tests {
         let mut p = JobsPanel::new(vec![job("a", SubagentState::Running)]);
         p.polled_totals = Some(Instant::now());
         assert!(text(&mut p, 80, 14)[0].starts_with("── jobs ·"));
-        p.on_key(key(KeyCode::Tab));
+        p.on_key(key(KeyCode::Tab), &km());
         assert_eq!(p.tab, Tab::Sessions);
         p.set_sessions(live_of(vec![lived(&session_path(), "print", "2026-01-01T00:00:00Z")]));
         let rows = text(&mut p, 80, 14);
         assert!(rows[0].starts_with("── sessions · 1 live"), "{rows:?}");
         assert!(rows.iter().any(|r| r.contains("print") && r.contains("4242")), "{rows:?}");
         assert!(rows.last().unwrap().contains("n message") && rows.last().unwrap().contains("Tab jobs"));
-        p.on_key(key(KeyCode::BackTab));
+        p.on_key(key(KeyCode::BackTab), &km());
         assert_eq!(p.tab, Tab::Jobs);
     }
 
@@ -1848,7 +1869,7 @@ mod tests {
         let mut p = sessions_panel(vec![]);
         assert!(text(&mut p, 80, 14).iter().any(|r| r.contains("no other mu sessions are running")));
         for c in ['n', 's', 't'] {
-            assert!(matches!(p.on_key(key(KeyCode::Char(c))), JobsResult::Pending));
+            assert!(matches!(p.on_key(key(KeyCode::Char(c)), &km()), JobsResult::Pending));
         }
         assert!(p.input.is_none());
     }
@@ -1860,16 +1881,16 @@ mod tests {
         let mut p = sessions_panel(vec![lived(&path, "print", "2026-01-01T00:00:00Z")]);
         p.refresh();
         assert!(text(&mut p, 80, 20).iter().any(|r| r.contains("$0.50")), "cost in the list");
-        p.on_key(key(KeyCode::Enter));
+        p.on_key(key(KeyCode::Enter), &km());
         let rows = text(&mut p, 80, 20);
         assert!(rows[0].starts_with("── print · pid 4242") && rows[0].contains("$0.50"), "{rows:?}");
         assert!(rows.iter().any(|r| r.contains("Fix the flaky test")) && rows.iter().any(|r| r.contains("On it.")));
         assert!(rows.last().unwrap().contains("q back") && !rows.last().unwrap().contains("x kill"), "{rows:?}");
-        assert!(matches!(p.on_key(key(KeyCode::Char('x'))), JobsResult::Pending), "no kill from a session view");
+        assert!(matches!(p.on_key(key(KeyCode::Char('x')), &km()), JobsResult::Pending), "no kill from a session view");
         append(&path, &[reply_entry("Done.", 0.25)]);
         p.refresh();
         assert!(text(&mut p, 80, 20).iter().any(|r| r.contains("Done.")), "a session keeps being followed");
-        p.on_key(key(KeyCode::Char('q')));
+        p.on_key(key(KeyCode::Char('q')), &km());
         assert!(text(&mut p, 80, 20)[0].starts_with("── sessions"), "q goes back to the Sessions tab");
     }
 
@@ -1885,33 +1906,35 @@ mod tests {
         assert_eq!(p.rows.len(), 3);
         p.s_at = 0;
         assert!(
-            matches!(p.on_key(key(KeyCode::Char('s'))), JobsResult::Stop { pid: 4242, kind, .. } if kind == "print")
+            matches!(p.on_key(key(KeyCode::Char('s')), &km()), JobsResult::Stop { pid: 4242, kind, .. } if kind == "print")
         );
-        assert!(matches!(p.on_key(key(KeyCode::Char('t'))), JobsResult::Take { session } if session == a));
+        assert!(matches!(p.on_key(key(KeyCode::Char('t')), &km()), JobsResult::Take { session } if session == a));
         p.s_at = 1;
-        assert!(matches!(p.on_key(key(KeyCode::Char('s'))), JobsResult::Stop { kind, .. } if kind == "subagent"));
-        assert!(matches!(p.on_key(key(KeyCode::Char('t'))), JobsResult::Pending), "only -p runs hand over");
+        assert!(
+            matches!(p.on_key(key(KeyCode::Char('s')), &km()), JobsResult::Stop { kind, .. } if kind == "subagent")
+        );
+        assert!(matches!(p.on_key(key(KeyCode::Char('t')), &km()), JobsResult::Pending), "only -p runs hand over");
         p.s_at = 2;
-        assert!(matches!(p.on_key(key(KeyCode::Char('s'))), JobsResult::Pending));
-        assert!(matches!(p.on_key(key(KeyCode::Char('t'))), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('s')), &km()), JobsResult::Pending));
+        assert!(matches!(p.on_key(key(KeyCode::Char('t')), &km()), JobsResult::Pending));
     }
 
     #[test]
     fn a_message_is_typed_in_the_footer_and_sent_with_enter() {
         let path = session_path();
         let mut p = sessions_panel(vec![lived(&path, "tui", "2026-01-01T00:00:00Z")]);
-        p.on_key(key(KeyCode::Char('n')));
+        p.on_key(key(KeyCode::Char('n')), &km());
         assert!(p.input.is_some());
         for ch in "hello wide world".chars() {
-            p.on_key(key(KeyCode::Char(ch)));
+            p.on_key(key(KeyCode::Char(ch)), &km());
         }
-        let (rows, cursor) = p.render(80, 14, now());
+        let (rows, cursor) = p.render(80, 14, now(), &km());
         let last = line_text(rows.last().unwrap());
         assert!(last.starts_with("message to tui") && last.ends_with("hello wide world"), "{last}");
         assert_eq!(cursor, (rows.len() - 1, last.chars().count()), "the cursor sits at the end of the text");
         p.on_paste("!\nnext");
-        p.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
-        match p.on_key(key(KeyCode::Enter)) {
+        p.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL), &km());
+        match p.on_key(key(KeyCode::Enter), &km()) {
             JobsResult::Notify { session, text } => {
                 assert_eq!(session, path);
                 assert_eq!(text, "hello wide world!", "sent trimmed");
@@ -1920,12 +1943,15 @@ mod tests {
         }
         assert!(p.input.is_none());
 
-        p.on_key(key(KeyCode::Char('n')));
-        p.on_key(key(KeyCode::Char('x')));
-        assert!(matches!(p.on_key(key(KeyCode::Esc)), JobsResult::Pending), "Esc drops the message, not the panel");
+        p.on_key(key(KeyCode::Char('n')), &km());
+        p.on_key(key(KeyCode::Char('x')), &km());
+        assert!(
+            matches!(p.on_key(key(KeyCode::Esc), &km()), JobsResult::Pending),
+            "Esc drops the message, not the panel"
+        );
         assert!(p.input.is_none());
-        p.on_key(key(KeyCode::Char('n')));
-        assert!(matches!(p.on_key(key(KeyCode::Enter)), JobsResult::Pending), "an empty message is not sent");
+        p.on_key(key(KeyCode::Char('n')), &km());
+        assert!(matches!(p.on_key(key(KeyCode::Enter), &km()), JobsResult::Pending), "an empty message is not sent");
     }
 
     #[test]
@@ -1933,7 +1959,7 @@ mod tests {
         let mut p = sessions_panel(vec![lived(&session_path(), "tui", "2026-01-01T00:00:00Z")]);
         p.set_status("message to a: delivered (pid 7)");
         assert!(text(&mut p, 80, 14).last().unwrap().contains("delivered (pid 7)"));
-        p.on_key(key(KeyCode::Char('j')));
+        p.on_key(key(KeyCode::Char('j')), &km());
         assert!(text(&mut p, 80, 14).last().unwrap().contains("Tab jobs"));
     }
 
@@ -1955,51 +1981,57 @@ mod tests {
     fn a_missing_session_file_says_it_is_waiting_and_kill_works_from_the_view() {
         let path = session_path();
         let mut p = JobsPanel::new(vec![with_session("a", SubagentState::Running, &path)]);
-        p.on_key(key(KeyCode::Enter));
+        p.on_key(key(KeyCode::Enter), &km());
         assert!(text(&mut p, 80, 12).iter().any(|r| r.contains("waiting for the session file")));
-        assert!(matches!(p.on_key(key(KeyCode::Char('x'))), JobsResult::Kill(Some(id)) if id == "a"));
+        assert!(matches!(p.on_key(key(KeyCode::Char('x')), &km()), JobsResult::Kill(Some(id)) if id == "a"));
         assert!(text(&mut p, 80, 12).iter().any(|r| r.contains("waiting for the session file")), "the view stays");
         p.set_jobs(vec![with_session("a", SubagentState::Failed, &path)]);
-        assert!(matches!(p.on_key(key(KeyCode::Char('x'))), JobsResult::Pending), "a finished job is not killed");
+        assert!(
+            matches!(p.on_key(key(KeyCode::Char('x')), &km()), JobsResult::Pending),
+            "a finished job is not killed"
+        );
     }
 
     #[test]
     fn rebinding_moves_the_list_view_and_prompt_keys() {
         let two = || vec![job("a", SubagentState::Done), job("b", SubagentState::Done)];
         let f5 = || key(KeyCode::F(5));
-        with_keys(&[("jobs", "up", &["f5"]), ("jobs", "close", &["f6"])], || {
+        let km = Keymap::with_overrides(&[("jobs", "up", &["f5"]), ("jobs", "close", &["f6"])]);
+        {
             let mut p = JobsPanel::new(two());
             assert_eq!(p.at, 1);
-            p.on_key(key(KeyCode::Char('k')));
+            p.on_key(key(KeyCode::Char('k')), &km);
             assert_eq!(p.at, 1, "the old default no longer moves");
-            p.on_key(f5());
+            p.on_key(f5(), &km);
             assert_eq!(p.at, 0);
-            assert!(matches!(p.on_key(key(KeyCode::Char('q'))), JobsResult::Pending));
-            assert!(matches!(p.on_key(key(KeyCode::F(6))), JobsResult::Close));
-        });
+            assert!(matches!(p.on_key(key(KeyCode::Char('q')), &km), JobsResult::Pending));
+            assert!(matches!(p.on_key(key(KeyCode::F(6)), &km), JobsResult::Close));
+        }
 
         let path = session_path();
         let j = with_session("a", SubagentState::Running, &path);
-        with_keys(&[("jobs_view", "close", &["f5"]), ("jobs_view", "kill", &["f6"])], || {
+        let km = Keymap::with_overrides(&[("jobs_view", "close", &["f5"]), ("jobs_view", "kill", &["f6"])]);
+        {
             let mut p = JobsPanel::new(vec![j.clone()]);
-            p.on_key(key(KeyCode::Enter));
+            p.on_key(key(KeyCode::Enter), &km);
             assert!(p.view.is_some());
-            assert!(matches!(p.on_key(key(KeyCode::Char('x'))), JobsResult::Pending), "x no longer kills");
-            assert!(matches!(p.on_key(key(KeyCode::F(6))), JobsResult::Kill(Some(_))));
-            p.on_key(key(KeyCode::Esc));
+            assert!(matches!(p.on_key(key(KeyCode::Char('x')), &km), JobsResult::Pending), "x no longer kills");
+            assert!(matches!(p.on_key(key(KeyCode::F(6)), &km), JobsResult::Kill(Some(_))));
+            p.on_key(key(KeyCode::Esc), &km);
             assert!(p.view.is_some(), "Esc no longer closes");
-            p.on_key(f5());
+            p.on_key(f5(), &km);
             assert!(p.view.is_none());
-        });
+        }
 
-        with_keys(&[("jobs_input", "cancel", &["f5"])], || {
+        let km = Keymap::with_overrides(&[("jobs_input", "cancel", &["f5"])]);
+        {
             let mut p = sessions_panel(vec![lived(&session_path(), "tui", "2026-01-01T00:00:00Z")]);
-            p.on_key(key(KeyCode::Char('n')));
-            p.on_key(key(KeyCode::Esc));
+            p.on_key(key(KeyCode::Char('n')), &km);
+            p.on_key(key(KeyCode::Esc), &km);
             assert!(p.input.is_some(), "Esc no longer cancels");
-            p.on_key(f5());
+            p.on_key(f5(), &km);
             assert!(p.input.is_none());
-        });
+        }
     }
 
     #[test]
@@ -2008,7 +2040,7 @@ mod tests {
         j.task = "word ".repeat(60);
         let mut p = JobsPanel::new(vec![j]);
         for w in [20, 40, 80] {
-            let (rows, _) = p.render(w, 14, now());
+            let (rows, _) = p.render(w, 14, now(), &km());
             for r in &rows {
                 assert!(line::line_width(r) <= w, "width {w}: {:?}", line_text(r));
             }

@@ -1,9 +1,10 @@
 //! `/theme`: the themes to pick from. The screen takes the highlighted theme as the highlight moves;
 //! Enter keeps it, anything else puts the old one back.
 
+use crate::keymap::Keymap;
 use crate::theme::{self, Active, Entry, Origin};
 use crate::widgets::picker::{HasSelect, Pick, Picker};
-use crate::widgets::select::{Item, Select};
+use crate::widgets::select::{Hint, Item, Select};
 use crossterm::event::KeyEvent;
 
 pub struct ThemePicker {
@@ -56,7 +57,11 @@ impl ThemePicker {
             })
             .collect();
         let pick = Picker::from_rows(rows, |items| {
-            let s = Select::new("Theme", items).hint("↑↓ preview · Enter apply and save · Esc cancel");
+            let s = Select::new("Theme", items).hint(Hint::of(&[
+                ("↑↓", "preview"),
+                ("Enter", "apply and save"),
+                ("Esc", "cancel"),
+            ]));
             match current {
                 Some(i) => s.preselect(i),
                 None => s,
@@ -71,9 +76,9 @@ impl ThemePicker {
         }
     }
 
-    pub fn on_key(&mut self, k: KeyEvent) -> ThemeAction {
+    pub fn on_key(&mut self, k: KeyEvent, km: &Keymap) -> ThemeAction {
         let before = self.pick.highlighted().cloned();
-        match self.pick.on_key(k) {
+        match self.pick.on_key(k, km) {
             Pick::Pending | Pick::Chosen(None) => {
                 let now = self.pick.highlighted().cloned();
                 if now != before
@@ -115,6 +120,7 @@ impl HasSelect for ThemePicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::select::SelectView;
     use crossterm::event::KeyCode;
     use mu_testutil::key;
 
@@ -131,7 +137,7 @@ mod tests {
             entry("terminal", Origin::Terminal, None),
         ];
         let p = ThemePicker::with(entries, theme::active());
-        let items = p.sel().render(80, 12).0;
+        let items = p.sel().render(80, 12, &Keymap::defaults()).0;
         let text: Vec<String> = items.iter().map(crate::text::line::line_text).collect();
         let row = |name: &str| text.iter().find(|l| l.contains(name)).unwrap_or_else(|| panic!("{name} in {text:?}"));
         assert!(row("tokyo-night").contains("dark · current"), "{text:?}");
@@ -145,11 +151,12 @@ mod tests {
     fn enter_chooses_the_highlighted_theme_and_escape_closes() {
         let entries =
             vec![entry("tokyo-night", Origin::Bundled, Some(true)), entry("white", Origin::Bundled, Some(false))];
+        let km = Keymap::defaults();
         let mut p = ThemePicker::with(entries.clone(), theme::active());
-        assert!(matches!(p.on_key(key(KeyCode::Enter)), ThemeAction::Chosen(s) if s == "tokyo-night"));
+        assert!(matches!(p.on_key(key(KeyCode::Enter), &km), ThemeAction::Chosen(s) if s == "tokyo-night"));
         assert!(p.original.is_none(), "a choice is not put back");
         let mut p = ThemePicker::with(entries, theme::active());
-        assert!(matches!(p.on_key(key(KeyCode::Esc)), ThemeAction::Close));
+        assert!(matches!(p.on_key(key(KeyCode::Esc), &km), ThemeAction::Close));
     }
 
     #[test]

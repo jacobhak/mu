@@ -1,0 +1,250 @@
+//! The workspace: the window's tabs as data (`workspace.rs`), written as they change, and tabs built back from it at
+//! start. A session comes back by its agent when that still runs, else by an agent started on its session file.
+use super::*;
+use crate::tiling::Focus;
+use crate::workspace::{self, Mode, SavedAgents, SavedBar, SavedFocus, SavedSession, SavedTab, WindowState, Workspace};
+use gpui::WindowBounds;
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+/// How long a started agent is waited for before the workspace is written without it.
+const STARTING_WAIT: Duration = Duration::from_secs(30);
+
+impl Shell {
+    /// From now on the workspace is written as it changes.
+    pub fn persist_workspace_on(&mut self) {
+        self.persist = true;
+    }
+
+    /// The tabs, the sessions and the window as they are now. A tile with no agent to name (a draft) is left out.
+    pub(super) fn workspace_snapshot(&self, window: &Window, cx: &App) -> Workspace {
+        let files = RefCell::new(BTreeMap::new());
+        let agent_of = |k: SessionKey| -> Option<String> {
+            // A tile on a remote's agent is named by its list row, and saved with how to attach to it again.
+            if let (Some(saved), Some(id)) = (self.remote_tiles.get(&k), self.opened.get(&k)) {
+                files.borrow_mut().insert(id.clone(), saved.clone());
+                return Some(id.clone());
+            }
+            let v = self.sessions.get(&k)?.read(cx);
+            let id = v.agent_id()?.to_string();
+            let file = v.agent().status.session_path.clone()?;
+            let cwd = v.cwd().to_path_buf();
+            files.borrow_mut().insert(id.clone(), SavedSession { file: file.into(), cwd, attach: None });
+            Some(id)
+        };
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let (root, kept) = match layouts::snapshot_ordered(&tab.root, &tab.tiles, &agent_of) {
+                    Some((node, kept)) => (Some(node), kept),
+                    None => (None, Vec::new()),
+                };
+                let ordinal = |id: TileId| kept.iter().position(|k| *k == id);
+                let bar = |bar: &Option<Bar>, on: bool| {
+                    bar.as_ref().map(|b| SavedBar {
+                        on,
+                        mode: b.mode,
+                        selected: b.selected,
+                        views: b.views.iter().filter_map(|v| layouts::leaf(v, &agent_of)).collect(),
+                    })
+                };
+                SavedTab {
+                    name: tab.name.clone(),
+                    root,
+                    left: bar(&tab.left, tab.left_on),
+                    right: bar(&tab.right, tab.right_on),
+                    focus: match tab.focus {
+                        Focus::Tile(id) => ordinal(id).map(|n| SavedFocus::Tile { n }),
+                        Focus::Bar(side) => Some(SavedFocus::Bar { side }),
+                    },
+                    zoom: tab.zoom.and_then(ordinal),
+                }
+            })
+            .collect();
+        let (mode, b) = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (Mode::Windowed, b),
+            WindowBounds::Maximized(b) => (Mode::Maximized, b),
+            WindowBounds::Fullscreen(b) => (Mode::Fullscreen, b),
+        };
+        let window = WindowState {
+            mode,
+            x: f32::from(b.origin.x),
+            y: f32::from(b.origin.y),
+            w: f32::from(b.size.width),
+            h: f32::from(b.size.height),
+        };
+        let agents = SavedAgents {
+            folded: self.agent_shape.folded.iter().cloned().collect(),
+            more: self.agent_shape.more.iter().cloned().collect(),
+        };
+        Workspace { active: self.active, window: Some(window), tabs, sessions: files.into_inner(), agents }
+    }
+
+    /// Queues the workspace for writing when it differs from the last one. One write runs at a time, so the file is
+    /// always a whole workspace and the last one queued is the last written.
+    pub(super) fn persist_workspace(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.persist || workspace::frozen() || self.tabs.is_empty() {
+            return;
+        }
+        // A restored session whose agent has not said its file yet would be left out: wait for it.
+        let sessions = &self.sessions;
+        self.starting.retain(|k, since| {
+            since.elapsed() < STARTING_WAIT
+                && sessions.get(k).is_some_and(|v| v.read(cx).agent().status.session_path.is_none())
+        });
+        if !self.starting.is_empty() {
+            return;
+        }
+        let snapshot = self.workspace_snapshot(window, cx);
+        if self.ws_last.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.ws_last = Some(snapshot.clone());
+        self.ws_want = Some(snapshot);
+        self.write_workspace(cx);
+    }
+
+    fn write_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.ws_writing {
+            return;
+        }
+        let Some(workspace) = self.ws_want.take() else { return };
+        let path = workspace::path();
+        let generation = self.profile_generation;
+        self.ws_writing = true;
+        cx.spawn(async move |this, cx| {
+            let saved = guard::spawn(cx.background_executor(), move || workspace.save_to(&path)).await;
+            ux::gone::update(&this, cx, |this, cx| {
+                if this.profile_generation != generation {
+                    return;
+                }
+                this.ws_writing = false;
+                if let Err(e) = saved {
+                    this.note = Some(format!("cannot save the window's layout: {e}").into());
+                    cx.notify();
+                }
+                this.write_workspace(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// A tile on an agent of a remote, attached again from what the workspace saved of it, as an observer and
+    /// without waiting for a poll. An agent that is gone shows the attach's failure in the tile.
+    fn reattach_remote(
+        &mut self,
+        id: &str,
+        saved: &SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SessionKey {
+        let key = self.new_session(window, cx);
+        let Some(a) = &saved.attach else { return key };
+        if let Some(host) = a.host.clone()
+            && let Some(view) = self.sessions.get(&key)
+        {
+            view.update(cx, |v, _| v.set_host_name(host));
+        }
+        self.opened.insert(key, id.to_string());
+        self.remote_tiles.insert(key, saved.clone());
+        let link = attach_link_of(&a.command, a.helper.as_deref(), a.state_key.as_deref());
+        self.attach_link(key, None, link, Role::Observe, window, cx);
+        key
+    }
+
+    /// Builds the saved tabs: each session attaches to its agent when `live` lists it, else an agent is started on its
+    /// session file. `false` (and nothing changed) when no tab came out of it.
+    pub fn restore_workspace(
+        &mut self,
+        saved: &Workspace,
+        live: &[AgentRow],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let live: HashSet<&str> = live.iter().map(|a| a.id.as_str()).collect();
+        let mut made: HashMap<String, SessionKey> = HashMap::new();
+        let mut tabs: Vec<Tab> = Vec::new();
+        for st in &saved.tabs {
+            let (built, bars) = {
+                let mut attach = |id: &str| -> SessionKey {
+                    if let Some(k) = made.get(id) {
+                        return *k;
+                    }
+                    let key = match (live.contains(id), saved.sessions.get(id)) {
+                        (_, Some(s)) if s.attach.is_some() => self.reattach_remote(id, s, window, cx),
+                        (true, _) => self.attach_agent(id.to_string(), window, cx),
+                        (false, Some(s)) => self.resume_in_new_session(s.file.clone(), Some(s.cwd.clone()), window, cx),
+                        (false, None) => {
+                            let key = self.new_session(window, cx);
+                            self.failed(key, "The session of this agent was not saved".to_string(), window, cx);
+                            key
+                        }
+                    };
+                    made.insert(id.to_string(), key);
+                    key
+                };
+                let built = st.root.as_ref().and_then(|root| layouts::build(root, &mut attach));
+                let last = built.as_ref().and_then(|b| b.2);
+                let mut bar = |b: &Option<SavedBar>| -> Option<(Bar, bool)> {
+                    let b = b.as_ref()?;
+                    let views: Vec<ViewKind> =
+                        b.views.iter().filter_map(|v| layouts::build_view(v, last, &mut attach)).map(|v| v.0).collect();
+                    let selected = b.selected.min(views.len().saturating_sub(1));
+                    (!views.is_empty()).then_some((Bar { views, mode: b.mode, selected }, b.on))
+                };
+                (built, [bar(&st.left), bar(&st.right)])
+            };
+            let mut tab = match built {
+                Some((root, tiles, last)) => {
+                    let mut tab = Tab::new(ViewKind::Agents);
+                    tab.set_arrangement(root, tiles, last);
+                    tab
+                }
+                None => Tab::new(ViewKind::Session(self.new_draft(window, cx))),
+            };
+            tab.name = st.name.clone();
+            let [left, right] = bars;
+            if let Some((bar, on)) = left {
+                (tab.left, tab.left_on) = (Some(bar), on);
+            }
+            if let Some((bar, on)) = right {
+                (tab.right, tab.right_on) = (Some(bar), on);
+            }
+            // Tile `n` of the saved arrangement was made the `n`th (ids run in tree order).
+            tab.zoom = st.zoom.filter(|n| tab.tiles.contains_key(n));
+            match st.focus {
+                Some(SavedFocus::Tile { n }) => tab.set_focus(Focus::Tile(n)),
+                Some(SavedFocus::Bar { side }) => tab.set_focus(Focus::Bar(side)),
+                None => {}
+            }
+            tabs.push(tab);
+        }
+        if tabs.is_empty() {
+            return false;
+        }
+        self.active = saved.active.min(tabs.len() - 1);
+        self.tabs = tabs;
+        self.agent_shape.folded = saved.agents.folded.iter().cloned().collect();
+        self.agent_shape.more = saved.agents.more.iter().cloned().collect();
+        self.after_change(window, cx);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_workspace_snapshot_names_each_tab_and_leaves_out_drafts() {
+        // Only the data side is checked here: the tiles of a draft tab are not saved, so its root is `None`.
+        let tab = Tab::new(ViewKind::Agents);
+        let agent_of = |_: SessionKey| None;
+        let (root, kept) = match layouts::snapshot_ordered(&tab.root, &tab.tiles, &agent_of) {
+            Some((n, k)) => (Some(n), k),
+            None => (None, Vec::new()),
+        };
+        assert_eq!((root, kept), (Some(LayoutNode::Agents), vec![0]));
+    }
+}

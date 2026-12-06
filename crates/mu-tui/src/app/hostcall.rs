@@ -30,6 +30,32 @@ impl App {
 }
 
 impl App {
+    /// A call a flow asked for: its answer goes back to the slot under `tag`, which drops it when
+    /// that flow or step is over.
+    pub(super) fn flow_call(&mut self, tag: FlowTag, name: &'static str, args: serde_json::Value) {
+        match self.host.call(name, args) {
+            Answer::Ready(r) => self.on_flow_reply(tag, r),
+            Answer::Pending(fut) => {
+                let tx = self.ui_tx.clone();
+                tokio::task::spawn_local(async move {
+                    let r = fut.await;
+                    let _ = tx.send(UiMsg::Host(Box::new(move |app| app.on_flow_reply(tag, r))));
+                });
+            }
+        }
+    }
+
+    pub(super) fn on_flow_reply(&mut self, tag: FlowTag, r: Result<serde_json::Value, String>) {
+        // The answer to a custom panel's start that a newer start displaced is dropped.
+        if mu_front::flow::custom::start_flow(tag.step, &tag.note)
+            .is_some_and(|flow| flow != self.flows.custom_wizard_seq)
+        {
+            return;
+        }
+        let fx = self.flows.active.reply(tag, r);
+        self.run_effects(fx);
+    }
+
     /// A value the host sent unasked. Each surface that pushes adds an arm for its name.
     pub(super) fn on_pushed(&mut self, p: Pushed) {
         self.screen.dirty = true;
@@ -41,6 +67,7 @@ impl App {
             crate::host::mcp_login::URL | crate::host::mcp_login::NOTICE | crate::host::mcp_login::DONE => {
                 self.on_mcp_login_pushed(p)
             }
+            crate::host::gateway_login::GATEWAY_STEP => self.on_gateway_pushed(p),
             _ => {}
         }
     }

@@ -548,6 +548,12 @@ pub struct SubagentStatus {
     /// The ports a running bash job's processes listen on, sorted.
     #[serde(default)]
     pub ports: Vec<u16>,
+    /// The tool call that started the job (`task`, or `bash` in the background), when there is one.
+    #[serde(default)]
+    pub call: Option<String>,
+    /// A subagent's result, first non-empty line, set when the job ends.
+    #[serde(default)]
+    pub result_line: Option<String>,
 }
 
 /// Input from the TUI to a command running on a pseudo-terminal.
@@ -570,6 +576,11 @@ pub enum AgentEvent {
     /// `Replay(true)` before what it missed (the view starts afresh and stays quiet: no bell), and
     /// `Replay(false)` when it is caught up.
     Replay(bool),
+    /// Sent first in a catch-up that was cut to its tail (`History::Recent`): the stored conversation goes further
+    /// back, up to and including the session entry `upto`, which the host call `history_page` reads.
+    Earlier {
+        upto: String,
+    },
     /// Sent immediately before every `TurnStart`: the session entry the turn begins after (`None`
     /// with no session file yet). A client that attaches mid-turn shows history up to here and
     /// replays the turn's events after it.
@@ -578,10 +589,23 @@ pub enum AgentEvent {
     },
     TurnStart,
     /// Sent right after `TurnStart` when the turn began without user input (a background job
-    /// finished or a `mu notify` message arrived).
-    Woken,
-    /// A user message entered the conversation (initial, steer or follow-up).
-    UserPrompt(String),
+    /// finished or a `mu notify` message arrived): what woke it.
+    Woken {
+        /// Finished jobs (or output a job was watched for) were handed to the model.
+        jobs: bool,
+        /// `mu notify` messages were handed to the model.
+        notify: bool,
+    },
+    /// A user message entered the conversation (initial, steer or follow-up). The images are the
+    /// ones attached; an older prompt's come as metadata only (`image::metadata`).
+    UserPrompt {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<crate::message::Image>,
+        /// The slash command `text` was expanded from, as typed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+    },
     Text(String),
     Thinking(String),
     /// Desired thinking level changed while a turn is running.
@@ -596,6 +620,9 @@ pub enum AgentEvent {
     ToolCallStart {
         id: String,
         name: String,
+        /// The agent runs its own built-in tool of this name (not a plugin's or an MCP tool's).
+        #[serde(default)]
+        builtin: bool,
     },
     /// Raw JSON fragment of a streaming tool call's arguments.
     ToolCallDelta {
@@ -606,6 +633,9 @@ pub enum AgentEvent {
         id: String,
         name: String,
         args: Value,
+        /// As on `ToolCallStart`.
+        #[serde(default)]
+        builtin: bool,
     },
     /// For a pty call the chunk is raw terminal text, escape sequences included.
     ToolOutput {
@@ -654,6 +684,11 @@ pub enum AgentEvent {
         success: bool,
     },
     Notice(String),
+    /// The thinking just sent took this many seconds: a replayed history says so, where a live one
+    /// is timed by the view.
+    Thought {
+        secs: u64,
+    },
     /// A line of a nested child's session file, passing through a mirrored worker to its parent.
     ChildEntry {
         file: String,
@@ -696,6 +731,24 @@ pub enum AgentEvent {
         request: ReviewRequest,
         reply: oneshot::Sender<ActionChoice>,
     },
+    /// A question or an approval was answered, by whichever client got there first. Both UIs print it;
+    /// across a wire it comes from the agent as `WireEvent::Answered`, and a UI that is not attached
+    /// raises it itself.
+    Answered {
+        /// An approval (otherwise a question).
+        approval: bool,
+        summary: String,
+        /// The answering client's host.
+        host: String,
+        /// One line: what was answered.
+        answer: String,
+    },
+    /// This connection's role changed: `control` when it acts on the session, else it only watches the
+    /// connection `controller` (the client that has the session). Sent when it joins and when it is demoted.
+    Role {
+        control: bool,
+        controller: Option<crate::live::ClientInfo>,
+    },
     /// A plan was saved to the store without being approved.
     PlanParked {
         id: String,
@@ -721,6 +774,76 @@ pub enum AgentEvent {
     /// Queued input a finished turn did not take. Sent after its `TurnEnd`; the front end restores it.
     QueuedDropped(Vec<UserInput>),
     Exit,
+}
+
+/// An approval's answer as one line: `allow once`, `allow for this session (touch *)`, `deny`.
+pub fn decision_line(d: &ApprovalDecision) -> String {
+    use crate::permissions::ApprovalScope;
+    match d {
+        ApprovalDecision::Allow { scope, note, patterns, model } => {
+            let mut s = match scope {
+                ApprovalScope::Once => "allow once".to_string(),
+                ApprovalScope::Session => "allow for this session".into(),
+                ApprovalScope::Project => "allow in this project".into(),
+                ApprovalScope::Global => "allow everywhere".into(),
+            };
+            if let Some(m) = model {
+                s.push_str(&format!(" on {m}"));
+            }
+            if let Some(p) = patterns.as_ref().filter(|p| !p.is_empty()) {
+                s.push_str(&format!(" ({})", p.join(", ")));
+            }
+            if note.is_some() {
+                s.push_str(", with a note");
+            }
+            one_line(&s)
+        }
+        ApprovalDecision::Deny { note } => {
+            if note.is_some() {
+                "deny, with a note".into()
+            } else {
+                "deny".into()
+            }
+        }
+        ApprovalDecision::Unavailable => "unavailable".into(),
+    }
+}
+
+/// A question's answers as one line, the questions' answers joined by `; `.
+pub fn answers_line(answers: &Option<Vec<Answer>>) -> String {
+    let Some(answers) = answers else { return "cancelled".into() };
+    if answers.is_empty() {
+        return "no answer".into();
+    }
+    let part = |a: &Answer| match a {
+        Answer::Options(picks) => picks.join(", "),
+        Answer::Noted { picks, .. } => format!("{}, with a note", picks.join(", ")),
+        Answer::Custom(t) => format!("\"{t}\""),
+        Answer::Skipped => "skipped".to_string(),
+        Answer::Cancelled => "cancelled".to_string(),
+    };
+    one_line(&answers.iter().map(part).collect::<Vec<_>>().join("; "))
+}
+
+/// At most 100 columns, on one line.
+fn one_line(s: &str) -> String {
+    crate::text::truncate_text(&s.replace('\n', " "), 100)
+}
+
+impl AgentEvent {
+    /// A user prompt with no images and no command.
+    pub fn user_prompt(text: impl Into<String>) -> Self {
+        AgentEvent::UserPrompt { text: text.into(), images: Vec::new(), command: None }
+    }
+
+    /// The prompt an input makes: its text, images and command.
+    pub fn prompt_of(input: &UserInput) -> Self {
+        AgentEvent::UserPrompt {
+            text: input.text.clone(),
+            images: input.images.clone(),
+            command: input.command.clone(),
+        }
+    }
 }
 
 pub type EventTx = mpsc::UnboundedSender<AgentEvent>;

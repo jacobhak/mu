@@ -81,7 +81,7 @@ impl App {
                     (Item { label: s.name.clone(), detail }, s.name)
                 })
                 .collect();
-            app.overlay =
+            app.dialogs.shown =
                 Some(Overlay::ModelSet { pick: Picker::from_rows(rows, |items| Select::new("Model sets", items)) });
         });
     }
@@ -167,7 +167,7 @@ impl App {
         let path = offers.first().map(|o| o.models_path.display().to_string()).unwrap_or_default();
         let context = format!("mu now keeps model roles in {path}.\n{found}");
         let sources = offers.iter().map(|o| o.source.clone()).collect();
-        self.overlay = Some(Overlay::ModelImport {
+        self.dialogs.shown = Some(Overlay::ModelImport {
             sel: Select::new(&format!("Import setup from {names}?"), items).context(&context),
             sources,
         });

@@ -1,1 +1,1 @@
-pub mod panel;
+pub use mu_front::flow::custom::panel;

@@ -9,6 +9,7 @@
 
 use crate::events::{ActionChoice, AgentEvent, Answer, AskQuestion, Command, PtyInput, QueueState, ReviewRequest};
 use crate::image;
+use crate::message::Image;
 use crate::message::UserInput;
 use crate::permissions::{ApprovalDecision, ApprovalRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -21,8 +22,44 @@ use tokio::sync::{mpsc, oneshot};
 /// 5: the plan dialog became a generic document review; 6: the `read_bytes` and `write_bytes` host
 /// calls, and listening `ports` on a job; 7: session rows carry `helper`, `state_key` and `actions`;
 /// the `remote_action` host call; 8: the `new_agent` host call, and `targets` in the live sessions;
-/// 9: `SubagentState::Queued` and `Command::Interrupt`; 10: failover events).
-pub const WIRE: u32 = 10;
+/// 9: `SubagentState::Queued` and `Command::Interrupt`; 10: failover events;
+/// 11: a key travels as a write-only `KeyChoice` in the arguments of `check_key`, `save_key` and the
+/// custom-endpoint probe and save; 12: `custom_get` answers an `EndpointDef` and a `KeyStatus`, and
+/// `custom_save` takes an `EndpointDef`; 13: `key_rows` answers the rows of the key list, and a
+/// `key_target` carries the notices shown after a key is saved; 14: `ToolCallStart` and `ToolStart`
+/// say whether the agent runs a built-in tool of that name; 15: `ToolMeta` records a read's lines and
+/// image, a search's count, a review's verdict and an ask's answers; 16: `UserPrompt` carries its
+/// images and command, `ToolEnd` its images, an older image comes as metadata only, and the
+/// `image_bytes` host call; 17: `Answered`, the agent's word that request `id` was answered, and by
+/// whom; 18: `Woken` says what woke the turn; 19: a job's status carries the `call` that started it
+/// and a subagent's `result_line`; 20: `Thought` says how long replayed thinking took; 21: a hello says
+/// its `role` (`Control` or `Observe`) and whether it `attend`s, `Demoted` says a connection lost
+/// control to another, and `Role` tells a connection which it is); 22: a gateway sign-in runs on the agent's
+/// host and its steps are pushed (`GATEWAY_LOGIN` answers at once, `GATEWAY_LOGIN_INPUT` and
+/// `GATEWAY_LOGIN_CANCEL` answer its prompts, `gateway_login_step` carries a step), `CHATGPT_START` and
+/// `MCP_LOGIN_START` answer the id the host minted for the sign-in, and `MCP_SERVERS` lists found servers
+/// as rows that `MCP_ADD` names by index (`NewEntry::Found`), so their tokens stay on the host; 23: a hello
+/// may say `host_only`, a connection to a host process (`mu host --stdio`) that answers host calls and pushes
+/// the values they produce, with no session, no catch-up and no events; 24: a hello may say how much `history`
+/// it wants: `None` for a client that only follows what the agent is doing (it is sent the agent's state and the
+/// events that change it, no prose, no tool output and no stored conversation), `Recent(bytes)` for the previous
+/// turn and up to that many bytes of the stored conversation before the turn in progress, with `Earlier` saying
+/// where the rest is; 25: `history_page`, the host call that reads stored history by page).
+pub const WIRE: u32 = 25;
+
+/// How much of the conversation a connection is sent: the catch-up and the live events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum History {
+    /// All of it (what a client that does not say gets).
+    #[default]
+    All,
+    /// None: the agent's state and the events that change it, for a client that only follows the agent.
+    None,
+    /// The tail of it: the previous turn and up to this many bytes of earlier stored conversation (whole turns), then
+    /// the turn in progress. `Earlier { before }` is sent first when there is more, for `history_page` to read.
+    Recent(usize),
+}
 
 /// Front end to agent.
 #[derive(Serialize, Deserialize)]
@@ -61,6 +98,14 @@ pub enum WireCommand {
     },
 }
 
+impl WireCommand {
+    /// Whether this is the answer to a request, which any connection may give (the first one stands); every other
+    /// command is the controller's.
+    pub fn answers_a_request(&self) -> bool {
+        matches!(self, Self::Answer { .. } | Self::Approval { .. } | Self::Decided { .. } | Self::WebSetupDone { .. })
+    }
+}
+
 /// Agent to front end.
 #[derive(Serialize, Deserialize)]
 pub enum WireEvent {
@@ -94,11 +139,40 @@ pub enum WireEvent {
     Pending {
         ids: Vec<u64>,
     },
+    /// The agent took the first answer to request `id`, from the client on `host`: a client that still
+    /// shows the request closes it, and every client prints the line.
+    Answered {
+        id: u64,
+        approval: bool,
+        summary: String,
+        host: String,
+        answer: String,
+    },
     /// Another client took the session, or the agent ended the connection: the client prints the
     /// reason and exits.
     Detached {
         reason: String,
     },
+    /// Another connection took control (on `host`, since `since`): this connection only watches now.
+    Demoted {
+        host: String,
+        since: i64,
+    },
+}
+
+/// What a connection does with the session. One connection controls it; any number may observe. Answers to
+/// requests come from every connection (the first wins), and the rest of the commands from the controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Observe,
+    #[default]
+    Control,
+}
+
+/// A hello that says nothing about attending attends (what a client did before the field existed).
+fn attends() -> bool {
+    true
 }
 
 /// The lines a client sends, over the one stream that also carries the host requests.
@@ -120,6 +194,19 @@ pub enum ClientLine {
         /// Take the session from the client that has it, instead of being answered `Busy`.
         #[serde(default)]
         take: bool,
+        /// `Control` acts on the session (and may take it); `Observe` watches, and answers requests.
+        #[serde(default)]
+        role: Role,
+        /// Whether this connection notifies its user itself: while one attends, the agent does not.
+        #[serde(default = "attends")]
+        attend: bool,
+        /// The connection is to a host process, not an agent: it asks host calls and nothing else. An
+        /// agent refuses a hello that says so, and a host process refuses one that does not.
+        #[serde(default)]
+        host_only: bool,
+        /// How much conversation the connection is sent.
+        #[serde(default)]
+        history: History,
     },
     Command(WireCommand),
     /// A request for host state; answered by an `AgentLine::HostReply` with the same id.
@@ -185,6 +272,34 @@ pub enum AgentLine {
     Error(String),
 }
 
+/// Whether a connection that follows the agent only (`History::None`) is sent this event: the requests that wait,
+/// the turn's start and end, the state a client keeps (status, jobs, queue, todo, mode, thinking, directory),
+/// what woke a turn, errors and the end of the agent. Prose, thinking, tool calls and their output are not.
+pub fn follows(e: &AgentEvent) -> bool {
+    matches!(
+        e,
+        AgentEvent::Ask { .. }
+            | AgentEvent::Approve { .. }
+            | AgentEvent::WebSetup { .. }
+            | AgentEvent::Review { .. }
+            | AgentEvent::Answered { .. }
+            | AgentEvent::Role { .. }
+            | AgentEvent::TurnStart
+            | AgentEvent::TurnEnd { .. }
+            | AgentEvent::TurnFailed
+            | AgentEvent::Woken { .. }
+            | AgentEvent::Status(_)
+            | AgentEvent::Jobs(_)
+            | AgentEvent::Queue(_)
+            | AgentEvent::Todo(_)
+            | AgentEvent::PermissionMode(_)
+            | AgentEvent::ThinkingLevel(_)
+            | AgentEvent::Cwd(_)
+            | AgentEvent::Error(_)
+            | AgentEvent::Exit
+    )
+}
+
 pub fn to_line<T: Serialize>(v: &T) -> String {
     // The types are plain data with string keys: serialising them cannot fail.
     serde_json::to_string(v).unwrap_or_default()
@@ -199,39 +314,73 @@ pub fn from_line<T: DeserializeOwned>(line: &str) -> Result<T, serde_json::Error
     serde_json::from_str(line)
 }
 
-/// A prompt crossing the wire carries its images inline: a blob reference names a file on the machine
-/// that attached it.
-fn inline(input: &mut UserInput) {
-    for img in &mut input.images {
-        if let Some(data) = image::resolve(&img.data) {
-            img.data = data;
-        }
+/// What happens to the images a prompt, a queued input or a tool result carries as they cross the wire.
+struct Carry {
+    input: fn(&mut UserInput),
+    image: fn(&mut Image),
+}
+
+/// Sending: an image crosses with its bytes inline, since a blob reference names a file on the
+/// machine that attached it.
+const INLINE: Carry = Carry { input: inline, image: inline_image };
+
+/// Receiving: inline images go into the receiver's own blob store.
+const KEEP: Carry = Carry { input: keep, image: keep_image };
+
+fn inline_image(img: &mut Image) {
+    if let Some(data) = image::resolve(&img.data) {
+        img.data = data;
     }
 }
 
-/// The receiving side puts inline images into its own blob store.
+fn keep_image(img: &mut Image) {
+    *img = image::externalize(std::mem::take(img));
+}
+
+fn inline(input: &mut UserInput) {
+    input.images.iter_mut().for_each(inline_image);
+}
+
 fn keep(input: &mut UserInput) {
-    input.images = std::mem::take(&mut input.images).into_iter().map(image::externalize).collect();
+    input.images.iter_mut().for_each(keep_image);
 }
 
 fn map_inputs(inputs: &mut [UserInput], f: fn(&mut UserInput)) {
     inputs.iter_mut().for_each(f);
 }
 
-fn command_inputs(c: &mut Command, f: fn(&mut UserInput)) {
+fn command_inputs(c: &mut Command, carry: &Carry) {
     if let Command::Prompt(i) | Command::Steer(i) | Command::Interrupt(i) | Command::FollowUp(i) = c {
-        f(i);
+        (carry.input)(i);
     }
 }
 
-fn event_inputs(e: &mut AgentEvent, f: fn(&mut UserInput)) {
+fn event_inputs(e: &mut AgentEvent, carry: &Carry) {
     match e {
         AgentEvent::Queue(QueueState { steer, follow_up }) => {
-            map_inputs(steer, f);
-            map_inputs(follow_up, f);
+            map_inputs(steer, carry.input);
+            map_inputs(follow_up, carry.input);
         }
-        AgentEvent::QueuePopped(i) => f(i),
-        AgentEvent::QueuedDropped(v) => map_inputs(v, f),
+        AgentEvent::QueuePopped(i) => (carry.input)(i),
+        AgentEvent::QueuedDropped(v) => map_inputs(v, carry.input),
+        AgentEvent::UserPrompt { images, .. } => images.iter_mut().for_each(carry.image),
+        AgentEvent::ToolEnd { output, .. } => output.images.iter_mut().for_each(carry.image),
+        _ => {}
+    }
+}
+
+/// How many bytes of wire lines these events come to, close enough to budget a page of history by.
+pub fn events_size(events: &[AgentEvent]) -> usize {
+    events.iter().map(|e| serde_json::to_string(e).map_or(0, |s| s.len() + 16)).sum()
+}
+
+/// Catch-up history: an older prompt's and result's images go as metadata only (their type and
+/// size). A client that shows one asks for its bytes.
+pub fn without_image_data(e: &mut AgentEvent) {
+    let thin = |images: &mut Vec<Image>| *images = images.iter().map(image::metadata).collect();
+    match e {
+        AgentEvent::UserPrompt { images, .. } => thin(images),
+        AgentEvent::ToolEnd { output, .. } => thin(&mut output.images),
         _ => {}
     }
 }
@@ -290,7 +439,7 @@ impl AgentAdapter {
                 if let AgentEvent::ToolEnd { id, .. } = &ev {
                     self.parked.retain(|_, p| !matches!(p, Parked::Pty { tool, .. } if tool == id));
                 }
-                event_inputs(&mut ev, inline);
+                event_inputs(&mut ev, &INLINE);
                 WireEvent::Event(ev)
             }
         }
@@ -300,7 +449,7 @@ impl AgentAdapter {
     pub fn command(&mut self, c: WireCommand) -> Option<Command> {
         match c {
             WireCommand::Command(mut c) => {
-                command_inputs(&mut c, keep);
+                command_inputs(&mut c, &KEEP);
                 return Some(c);
             }
             WireCommand::Answer { id, answers } => {
@@ -357,6 +506,8 @@ pub enum Incoming {
     Event(AgentEvent),
     CaughtUp,
     Detached(String),
+    /// This connection lost control to the client on the host named (since its time).
+    Demoted(crate::live::ClientInfo),
     /// Nothing to show: a request the client already shows, or the list of pending ones.
     Skip,
 }
@@ -377,7 +528,7 @@ impl ClientAdapter {
     }
 
     pub fn command(&self, mut c: Command) -> WireCommand {
-        command_inputs(&mut c, inline);
+        command_inputs(&mut c, &INLINE);
         WireCommand::Command(c)
     }
 
@@ -414,6 +565,15 @@ impl ClientAdapter {
         }
     }
 
+    /// The request was answered elsewhere: its reply handle closes, which closes its dialog.
+    fn forget(&self, id: u64) {
+        if let Ok(mut l) = self.live.lock()
+            && let Some(task) = l.remove(&id)
+        {
+            task.abort();
+        }
+    }
+
     fn shown(&self, id: u64) -> bool {
         self.live.lock().is_ok_and(|l| l.contains_key(&id))
     }
@@ -423,6 +583,9 @@ impl ClientAdapter {
         match w {
             WireEvent::CaughtUp => Incoming::CaughtUp,
             WireEvent::Detached { reason } => Incoming::Detached(reason),
+            WireEvent::Demoted { host, since } => {
+                Incoming::Demoted(crate::live::ClientInfo { host, since, observer: false })
+            }
             WireEvent::Pending { ids } => {
                 self.settle(&ids);
                 Incoming::Skip
@@ -444,11 +607,16 @@ impl ClientAdapter {
     /// they come out as an empty notice.
     pub fn event(&self, w: WireEvent) -> AgentEvent {
         match w {
-            WireEvent::CaughtUp | WireEvent::Detached { .. } | WireEvent::Pending { .. } => {
-                AgentEvent::Notice(String::new())
+            WireEvent::CaughtUp
+            | WireEvent::Detached { .. }
+            | WireEvent::Pending { .. }
+            | WireEvent::Demoted { .. } => AgentEvent::Notice(String::new()),
+            WireEvent::Answered { id, approval, summary, host, answer } => {
+                self.forget(id);
+                AgentEvent::Answered { approval, summary, host, answer }
             }
             WireEvent::Event(mut ev) => {
-                event_inputs(&mut ev, keep);
+                event_inputs(&mut ev, &KEEP);
                 ev
             }
             WireEvent::Ask { id, questions } => {
@@ -521,7 +689,7 @@ pub fn roundtrip_event(e: AgentEvent) -> AgentEvent {
     let line = to_line(&AgentAdapter::new().event(e));
     match from_line::<WireEvent>(&line) {
         Ok(WireEvent::Event(mut ev)) => {
-            event_inputs(&mut ev, keep);
+            event_inputs(&mut ev, &KEEP);
             ev
         }
         _ => unreachable!("an event line decodes to an event"),
@@ -617,6 +785,29 @@ mod tests {
         serde_json::to_value(v).unwrap()
     }
 
+    /// An observer answers any kind of request the agent has parked, a plan review included: its other commands
+    /// are the controller's, and a dropped dialog is not an answer.
+    #[test]
+    fn every_answer_to_a_request_may_come_from_any_connection() {
+        use crate::events::ActionChoice;
+        let answers = [
+            WireCommand::Answer { id: 1, answers: None },
+            WireCommand::Approval { id: 1, decision: ApprovalDecision::Unavailable },
+            WireCommand::WebSetupDone { id: 1, ready: true },
+            WireCommand::Decided {
+                id: 1,
+                choice: ActionChoice { id: "refine".into(), text: Some("t".into()), model: None },
+            },
+        ];
+        assert!(answers.iter().all(WireCommand::answers_a_request));
+        let others = [
+            WireCommand::Command(Command::Prompt("x".into())),
+            WireCommand::PtySize { id: 1, cols: 80, rows: 24 },
+            WireCommand::Dropped { id: 1 },
+        ];
+        assert!(others.iter().all(|c| !c.answers_a_request()));
+    }
+
     #[test]
     fn every_command_survives_a_line() {
         let cmds = vec![
@@ -707,6 +898,8 @@ mod tests {
             }),
             progress: None,
             ports: vec![3000, 8080],
+            call: Some("c1".into()),
+            result_line: Some("done".into()),
         }
     }
 
@@ -714,16 +907,21 @@ mod tests {
     fn every_plain_event_survives_a_line() {
         let events = vec![
             AgentEvent::TurnStart,
-            AgentEvent::Woken,
-            AgentEvent::UserPrompt("u".into()),
+            AgentEvent::Woken { jobs: true, notify: false },
+            AgentEvent::Role {
+                control: false,
+                controller: Some(crate::live::ClientInfo { host: "h".into(), since: 5, observer: false }),
+            },
+            AgentEvent::Thought { secs: 7 },
+            AgentEvent::user_prompt("u"),
             AgentEvent::Text("t".into()),
             AgentEvent::Thinking("t".into()),
             AgentEvent::ThinkingLevel(crate::models::Thinking::Low),
             AgentEvent::PermissionMode(PermissionMode::Yolo),
             AgentEvent::BlockEnd,
-            AgentEvent::ToolCallStart { id: "1".into(), name: "read".into() },
+            AgentEvent::ToolCallStart { id: "1".into(), name: "read".into(), builtin: true },
             AgentEvent::ToolCallDelta { id: "1".into(), json: "{\"a".into() },
-            AgentEvent::ToolStart { id: "1".into(), name: "read".into(), args: json!({"path": "a"}) },
+            AgentEvent::ToolStart { id: "1".into(), name: "read".into(), args: json!({"path": "a"}), builtin: true },
             AgentEvent::ToolOutput { id: "1".into(), chunk: "\u{1b}[0mx".into() },
             AgentEvent::Todo(json!([{"name": "p"}])),
             AgentEvent::ToolSkipped { id: "1".into() },
@@ -928,7 +1126,7 @@ mod tests {
             while let Some(c) = cmd_rx.recv().await {
                 match c {
                     Command::Prompt(p) => {
-                        let _ = ev_tx.send(AgentEvent::UserPrompt(p.text));
+                        let _ = ev_tx.send(AgentEvent::user_prompt(p.text));
                         let (reply, rx) = oneshot::channel();
                         let _ = ev_tx.send(AgentEvent::Approve { request: request(), reply });
                         approved = Some(rx.await);
@@ -945,7 +1143,7 @@ mod tests {
         });
 
         ui_cmd.send(Command::Prompt("hello".into())).unwrap();
-        assert!(matches!(ui_ev.recv().await, Some(AgentEvent::UserPrompt(t)) if t == "hello"));
+        assert!(matches!(ui_ev.recv().await, Some(AgentEvent::UserPrompt { text, .. }) if text == "hello"));
         let Some(AgentEvent::Approve { request, reply }) = ui_ev.recv().await else { panic!("no approval") };
         assert_eq!(request.tool, "bash");
         reply
@@ -1043,6 +1241,47 @@ mod tests {
         assert_eq!(got.images[0], client_img, "same content, same reference");
         let Image { data, .. } = &got.images[0];
         assert_eq!(image::resolve(data).unwrap(), base64_of(&png));
+    }
+
+    #[test]
+    fn the_images_of_a_prompt_and_a_result_cross_and_old_ones_cross_as_metadata() {
+        mu_testutil::home();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        let img = image::from_bytes(png.clone()).unwrap();
+        let prompt =
+            || AgentEvent::UserPrompt { text: "see".into(), images: vec![img.clone()], command: Some("/see".into()) };
+        let end = || {
+            let mut result = ToolOutput::ok("Image: x.png (image/png, 16 bytes)");
+            result.images = vec![img.clone()];
+            AgentEvent::ToolEnd { id: "t".into(), name: "read".into(), output: result }
+        };
+
+        let mut agent = AgentAdapter::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = ClientAdapter::new(tx);
+        for e in [prompt(), end()] {
+            let line = to_line(&agent.event(e));
+            assert!(!line.contains("blob:sha256:"), "the line carries the bytes, not the reference");
+            match client.event(from_line(&line).unwrap()) {
+                AgentEvent::UserPrompt { images, command, .. } => {
+                    assert_eq!((images, command.as_deref()), (vec![img.clone()], Some("/see")));
+                }
+                AgentEvent::ToolEnd { output, .. } => assert_eq!(output.images, std::slice::from_ref(&img)),
+                _ => panic!("an event of another kind"),
+            }
+        }
+
+        let mut old = prompt();
+        without_image_data(&mut old);
+        let line = to_line(&agent.event(old));
+        let AgentEvent::UserPrompt { images, .. } = client.event(from_line(&line).unwrap()) else { panic!() };
+        let blob = image::blob_hash(&img.data).unwrap().to_string();
+        assert_eq!(
+            images,
+            [Image { data: String::new(), mime_type: "image/png".into(), bytes: png.len() as u64, blob }]
+        );
+        assert_eq!(image::blob_bytes(&images[0].blob).as_deref(), Some(base64_of(&png).as_str()));
+        assert_eq!(image::blob_bytes("not-a-hash"), None);
     }
 
     fn base64_of(b: &[u8]) -> String {

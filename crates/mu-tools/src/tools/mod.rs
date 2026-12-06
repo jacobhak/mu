@@ -31,7 +31,6 @@ use crate::jobs::JobsHandle;
 use crate::permissions::Access;
 use crate::plugin::host::PluginHost;
 use mu_base::events::EventTx;
-use mu_base::text::truncate_text as trunc;
 use mu_base::tool::{ToolDef, ToolOutput};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -254,6 +253,12 @@ impl Tools {
     /// Whether `name` is the exit tool of some mode.
     pub fn is_mode_tool(&self, name: &str) -> bool {
         self.mode_tools.borrow().iter().any(|(t, _)| t == name)
+    }
+
+    /// Whether a call of `name` runs one of the agent's own built-in tools (a mode's exit tool
+    /// and a plugin's or an MCP tool's are not, whatever they are called).
+    pub fn runs_builtin(&self, name: &str) -> bool {
+        is_builtin(name) && !self.is_mode_tool(name)
     }
 
     /// How the permission gate judges a tool: a built-in's own declaration, a plugin's manifest, and
@@ -544,38 +549,7 @@ fn with_args<A: DeserializeOwned>(name: &str, args: &Value, f: impl FnOnce(A) ->
     }
 }
 
-/// One-line description of a tool call.
-pub fn summary(name: &str, args: &Value) -> String {
-    let first = |k: &str| args[k].as_str().and_then(|s| s.lines().next()).unwrap_or("");
-    let s = match name {
-        "read" | "write" | "set_cwd" => first("path"),
-        "glob" | "grep" => first("pattern"),
-        "edit" => first("input"),
-        "bash" => first("command"),
-        "job_cancel" if args["all"].as_bool() == Some(true) => "all",
-        "job_cancel" => first("id"),
-        "job_status" if args["id"].is_null() => "all",
-        "job_status" => first("id"),
-        "job_send" => {
-            let id = first("id");
-            return if args["urgent"].as_bool() == Some(true) { format!("{id} (urgent)") } else { trunc(id, 120) };
-        }
-        "wait" => {
-            let ids: Vec<&str> = args["ids"].as_array().into_iter().flatten().filter_map(|i| i.as_str()).collect();
-            return if ids.is_empty() { "any".into() } else { trunc(&ids.join(", "), 120) };
-        }
-        "web_search" => first("query"),
-        "chart" => first("title"),
-        "fetch" => first("url"),
-        "review" => first("scope"),
-        "task" => {
-            let n = args["tasks"].as_array().map_or(0, |t| t.len());
-            return format!("{n} subagent{}", if n == 1 { "" } else { "s" });
-        }
-        _ => "",
-    };
-    trunc(s, 120)
-}
+pub use mu_base::tool_summary::summary;
 
 #[cfg(test)]
 mod path_tests {

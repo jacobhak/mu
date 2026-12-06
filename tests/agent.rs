@@ -1,7 +1,7 @@
 //! `mu agent` and `mu attach`: the real binary, a private `MU_HOME` and cwd, a fake Anthropic API, and a
 //! scripted client speaking the wire lines over the agent's Unix socket.
 use mu_base::events::Command as AgentCommand;
-use mu_base::wire::{ClientLine, WIRE, WireCommand, to_line};
+use mu_base::wire::{ClientLine, Role, WIRE, WireCommand, to_line};
 use mu_testutil::{Reply, block_on, fake_server};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -192,6 +192,11 @@ impl Client {
 }
 
 fn hello_line(wire: u32, host: &str, take: bool) -> ClientLine {
+    hello_as(wire, host, take, Role::Control, true)
+}
+
+/// A hello for `role`, attending or not.
+fn hello_as(wire: u32, host: &str, take: bool, role: Role, attend: bool) -> ClientLine {
     ClientLine::Hello {
         wire,
         version: "test".into(),
@@ -199,6 +204,10 @@ fn hello_line(wire: u32, host: &str, take: bool) -> ClientLine {
         host: host.into(),
         client: format!("client-of-{host}"),
         take,
+        role,
+        attend,
+        host_only: false,
+        history: mu_base::wire::History::All,
     }
 }
 
@@ -257,6 +266,28 @@ fn a_different_wire_number_is_refused() {
 }
 
 #[test]
+fn a_host_only_hello_is_refused_by_an_agent() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut c = Client::connect(&agent.socket);
+    c.send(&ClientLine::Hello {
+        wire: WIRE,
+        version: "test".into(),
+        reconnect: false,
+        host: "test".into(),
+        client: "c".into(),
+        take: false,
+        role: Role::Control,
+        attend: true,
+        host_only: true,
+        history: mu_base::wire::History::All,
+    });
+    let reply = c.next().unwrap();
+    assert!(reply["error"].as_str().unwrap().contains("not a host process"), "{reply}");
+    assert!(c.next().is_none(), "and the connection closes");
+}
+
+#[test]
 fn a_detached_client_leaves_the_agent_running_and_the_next_one_sees_the_conversation() {
     let (home, cwd) = fixture();
     let mut agent = Agent::start(&home, &cwd, &[]);
@@ -274,25 +305,30 @@ fn a_detached_client_leaves_the_agent_running_and_the_next_one_sees_the_conversa
     let lines = again.until(caught_up);
     let prompts: Vec<&Value> = lines.iter().filter(|v| v["event"]["Event"].get("UserPrompt").is_some()).collect();
     assert_eq!(prompts.len(), 1, "history is replayed: {lines:?}");
-    assert_eq!(prompts[0]["event"]["Event"]["UserPrompt"], "remember me");
+    assert_eq!(prompts[0]["event"]["Event"]["UserPrompt"]["text"], "remember me");
     assert!(lines.iter().any(|v| v["event"]["Event"].get("Text").is_some()), "the reply too");
 }
 
 #[test]
-fn a_second_client_takes_the_session_and_the_first_is_told() {
+fn a_second_client_takes_the_session_and_the_first_watches_on_as_an_observer() {
     let (home, cwd) = fixture();
     let agent = Agent::start(&home, &cwd, &[]);
     let mut first = Client::connect(&agent.socket);
-    first.hello();
+    first.send(&hello_line(WIRE, "first", false));
+    first.next().unwrap();
     first.until(caught_up);
     let mut second = Client::connect(&agent.socket);
-    second.hello();
+    second.send(&hello_line(WIRE, "second", true));
+    second.next().unwrap();
     second.until(caught_up);
-    let told = first.until(|v| v["event"].get("Detached").is_some());
-    assert!(told.last().unwrap()["event"]["Detached"]["reason"].is_string());
-    assert!(first.next().is_none(), "and its connection closes");
+    let told = first.until(|v| v["event"].get("Demoted").is_some());
+    assert_eq!(told.last().unwrap()["event"]["Demoted"]["host"], "second", "{told:?}");
+    // The demoted connection stays: it sees the new controller's turn, and its own prompt does nothing.
+    first.command(AgentCommand::Prompt("from the demoted".into()));
     second.command(AgentCommand::Prompt("still here".into()));
-    second.until(|v| event_is(v, "TurnEnd"));
+    let seen = first.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "still here"), "{seen:?}");
+    assert!(!seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from the demoted"), "{seen:?}");
 }
 
 #[test]
@@ -516,7 +552,7 @@ fn a_session_is_taken_over_through_the_agent_and_reached_by_a_tunnel() {
     };
     assert!(tunnelled[0].get("hello").is_some(), "the second agent answers the nested hello: {tunnelled:?}");
     assert!(
-        tunnelled.iter().any(|v| v["event"]["Event"]["UserPrompt"] == "an earlier question"),
+        tunnelled.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "an earlier question"),
         "and replays the conversation taken over: {tunnelled:?}"
     );
 
@@ -600,7 +636,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":10,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":25,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -640,6 +676,55 @@ fn a_detached_agent_prints_its_id_and_survives_sighup() {
     c.until(|v| event_is(v, "TurnEnd"));
     c.command(AgentCommand::Exit);
     c.until(|v| event_is(v, "Exit"));
+}
+
+/// An agent started by a process that blocks SIGTERM (GPUI's executor threads on macOS do) still stops.
+#[test]
+fn an_agent_started_with_sigterm_blocked_stops_within_a_second() {
+    let (home, cwd) = fixture();
+    let mut cmd = mu(&home, &cwd);
+    cmd.args(["agent", "--detach", "--model", MODEL, "--permissions", "yolo"]).stdin(Stdio::null());
+    // SAFETY: only pthread_sigmask and sigset calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            Ok(())
+        })
+    };
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let id = serde_json::from_slice::<Value>(&o.stdout).unwrap()["id"].as_str().unwrap().to_string();
+    let pid = pid_of(&home, &id);
+    let started = std::time::Instant::now();
+    let o = mu(&home, &cwd).args(["agent", "stop", &id]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(started.elapsed() < Duration::from_secs(1), "stopping took {:?}", started.elapsed());
+    // An unreaped zombie still answers signal 0 (a container without init); it has exited.
+    let zombie = std::fs::read_to_string(format!("/proc/{}/stat", pid.0))
+        .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')));
+    assert!(zombie || unsafe { libc::kill(pid.0, 0) } != 0, "the agent is gone");
+}
+
+/// A client that dies between starting an agent and recording it finds the agent again by its owner name.
+#[test]
+fn a_detached_agent_lists_who_started_it() {
+    let (home, cwd) = fixture();
+    let o = mu(&home, &cwd)
+        .args(["agent", "--detach", "--owner", "gui:4242", "--model", MODEL, "--permissions", "yolo"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let id = serde_json::from_slice::<Value>(&o.stdout).unwrap()["id"].as_str().unwrap().to_string();
+    let _agent = pid_of(&home, &id);
+    let rows = agent_list(&home, &cwd);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["owner"], "gui:4242");
+    let o = mu(&home, &cwd).args(["agent", "stop", &id]).output().unwrap();
+    assert!(o.status.success());
 }
 
 #[test]
@@ -761,14 +846,14 @@ fn a_second_client_is_told_who_has_the_session_and_takes_it_only_when_it_says_so
     again.send(&hello_line(WIRE, "alpha", false));
     assert!(again.next().unwrap().get("hello").is_some());
     again.until(caught_up);
-    alpha.until(|v| v["event"].get("Detached").is_some());
+    alpha.until(|v| v["event"].get("Demoted").is_some());
 
     // The explicit take-over.
     let mut beta = Client::connect(&agent.socket);
     beta.send(&hello_line(WIRE, "beta", true));
     assert!(beta.next().unwrap().get("hello").is_some());
     beta.until(caught_up);
-    again.until(|v| v["event"].get("Detached").is_some());
+    again.until(|v| v["event"].get("Demoted").is_some());
     wait_until("beta in the listing", || agent_list(&home, &cwd)[0]["client"]["host"] == "beta");
 }
 
@@ -783,6 +868,23 @@ fn allow() -> WireCommand {
         id: 1,
         decision: ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None },
     }
+}
+
+#[test]
+fn an_agent_waiting_on_an_approval_stops_when_asked_to() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut c = Client::connect(&agent.socket);
+    c.hello();
+    c.until(caught_up);
+    c.command(AgentCommand::Prompt("go".into()));
+    c.until(|v| v["event"].get("Approve").is_some());
+    // The turn waits for an answer nobody gives: `mu agent stop` still ends the agent, and the call never runs.
+    let o = mu(&home, &cwd).args(["agent", "stop", &agent.session[..8]]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("stopped agent"));
+    assert!(!cwd.join("made-by-the-test").exists());
 }
 
 #[test]
@@ -839,7 +941,11 @@ fn a_client_that_attaches_is_told_which_requests_are_pending_and_a_waiting_flag_
 
     // Answered on this client; the next one learns that nothing is pending any more.
     second.send(&ClientLine::Command(allow()));
-    second.until(|v| event_is(v, "TurnEnd"));
+    let lines = second.until(|v| event_is(v, "TurnEnd"));
+    let said = lines.iter().find(|v| v["event"].get("Answered").is_some()).expect("the answer is announced");
+    let said = &said["event"]["Answered"];
+    assert_eq!((said["id"].as_u64(), said["approval"].as_bool()), (Some(1), Some(true)));
+    assert_eq!((said["host"].as_str(), said["answer"].as_str()), (Some("test"), Some("allow once")));
     let mut third = Client::connect(&agent.socket);
     third.hello();
     let lines = third.until(caught_up);
@@ -853,6 +959,8 @@ struct Term {
     child: Child,
     writer: std::fs::File,
     out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Set when the reader thread has met the end of the pty: everything the program drew is in `out`.
+    drained: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Term {
@@ -891,14 +999,17 @@ impl Term {
         let mut reader = std::fs::File::from(master);
         let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = out.clone();
+        let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = drained.clone();
         std::thread::spawn(move || {
             use std::io::Read;
             let mut buf = [0u8; 4096];
             while let Ok(n @ 1..) = reader.read(&mut buf) {
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        Term { child, writer, out }
+        Term { child, writer, out, drained }
     }
 
     fn text(&self) -> String {
@@ -933,9 +1044,18 @@ impl Term {
         self.writer.write_all(bytes.as_bytes()).unwrap();
     }
 
+    /// Waits for the client to end and for what it drew to be read: the reader thread lags the exit, and a test
+    /// that reads `text` straight after saw nothing on a loaded machine. A program that left a process holding
+    /// the pty keeps the reader waiting, so that wait is bounded.
     fn wait_exit(&mut self) -> std::process::ExitStatus {
         for _ in 0..200 {
             if let Some(s) = self.child.try_wait().unwrap() {
+                for _ in 0..100 {
+                    if self.drained.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 return s;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1114,7 +1234,7 @@ fn attaching_by_hand_to_a_busy_agent_asks_and_takes_over_only_on_t() {
     takes.wait_for("[t]ake it over");
     takes.send("t");
     wait_until("the take-over", || far.client_host().is_some_and(|h| h != "alpha"));
-    alpha.until(|v| v["event"].get("Detached").is_some());
+    alpha.until(|v| v["event"].get("Demoted").is_some());
 }
 
 /// An SSH ed25519 identity on disk the way `ssh-keygen` leaves it: the private key and `<private>.pub`.
@@ -1148,8 +1268,11 @@ fn set_client_key(far: &Far, key: &Path) {
 fn ssh_far(key: &Identity) -> Far {
     let far = Far::new();
     set_client_key(&far, &key.private);
-    let config =
-        format!("[agent]\nstate_key = 'ssh'\nnotify_command = 'echo \"$2\" >> {}/notified'\n", far.dir.display());
+    // `[notify] locked` is off by default: the tests that expect the locked notice switch it on.
+    let config = format!(
+        "[agent]\nstate_key = 'ssh'\nnotify_command = 'echo \"$2\" >> {}/notified'\n[notify]\nlocked = true\n",
+        far.dir.display()
+    );
     std::fs::write(far.remote.join("config.toml"), config).unwrap();
     far
 }
@@ -1378,4 +1501,405 @@ fn a_session_source_lists_rows_that_open_by_their_attach_command_or_show_their_h
     term.wait_for("back from the attached session");
     wait_until("the nested client to leave", || far.client_host().is_none());
     term.send("q");
+}
+
+#[test]
+fn an_observer_sees_what_the_controller_sees_and_its_commands_do_nothing() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut control = Client::connect(&agent.socket);
+    control.send(&hello_line(WIRE, "driver", false));
+    control.next().unwrap();
+    let own = control.until(caught_up);
+    assert!(own.iter().any(|v| v["event"]["Event"]["Role"]["control"] == true), "{own:?}");
+
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    let lines = watch.until(caught_up);
+    let said = lines.iter().find(|v| v["event"]["Event"].get("Role").is_some()).expect("its role is said");
+    assert_eq!(said["event"]["Event"]["Role"]["control"], false);
+    assert_eq!(said["event"]["Event"]["Role"]["controller"]["host"], "driver", "{said}");
+
+    // The observer's prompt does nothing; the controller's turn is seen by both.
+    watch.command(AgentCommand::Prompt("from the observer".into()));
+    control.command(AgentCommand::Prompt("from the driver".into()));
+    let seen = watch.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from the driver"), "{seen:?}");
+    assert!(!seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from the observer"), "{seen:?}");
+    control.until(|v| event_is(v, "TurnEnd"));
+}
+
+#[test]
+fn the_first_answer_wins_and_an_observers_dropped_dialog_does_not_deny() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut control = Client::connect(&agent.socket);
+    control.hello();
+    control.until(caught_up);
+    control.command(AgentCommand::Prompt("go".into()));
+    control.until(|v| v["event"].get("Approve").is_some());
+
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    watch.until(caught_up);
+    // Closing its dialog is not an answer; the approval still waits for one.
+    watch.send(&ClientLine::Command(WireCommand::Dropped { id: 1 }));
+    watch.send(&ClientLine::Command(allow()));
+    let answered = watch.until(|v| v["event"].get("Answered").is_some());
+    assert_eq!(answered.last().unwrap()["event"]["Answered"]["host"], "watcher", "{answered:?}");
+    // The controller's late answer finds nothing waiting: the first one stands.
+    control.send(&ClientLine::Command(WireCommand::Approval {
+        id: 1,
+        decision: mu_base::permissions::ApprovalDecision::Deny { note: None },
+    }));
+    let seen = control.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"].get("Answered").is_some()), "{seen:?}");
+    assert!(cwd.join("made-by-the-test").exists(), "the observer's allow ran the call");
+}
+
+#[test]
+fn a_terminal_request_is_not_replayed_to_an_observer() {
+    let home = home_with_key(&pty_model());
+    let cwd = mu_testutil::tmp();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut control = Client::connect(&agent.socket);
+    control.hello();
+    control.until(caught_up);
+    control.command(AgentCommand::Prompt("run it".into()));
+    let open = control.until(|v| v["event"].get("PtyOpen").is_some()).pop().unwrap();
+    let id = open["event"]["PtyOpen"]["id"].as_u64().unwrap();
+
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    let lines = watch.until(caught_up);
+    assert!(lines.iter().all(|v| v["event"].get("PtyOpen").is_none()), "a terminal is the controller's: {lines:?}");
+    assert!(lines.iter().any(|v| v["event"].get("Pending").is_some_and(|p| p["ids"] == json!([]))));
+    // The controller still feeds its terminal, and the turn ends.
+    control.send(&ClientLine::Command(WireCommand::PtySize { id, cols: 80, rows: 24 }));
+    control.until(|v| event_is(v, "TurnEnd"));
+}
+
+#[test]
+fn a_request_nobody_attends_is_flagged_until_an_attending_connection_joins() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut quiet = Client::connect(&agent.socket);
+    quiet.send(&hello_as(WIRE, "quiet", false, Role::Control, false));
+    quiet.next().unwrap();
+    quiet.until(caught_up);
+    quiet.command(AgentCommand::Prompt("go".into()));
+    quiet.until(|v| v["event"].get("Approve").is_some());
+    quiet.send(&ClientLine::Detach);
+    wait_until("the waiting flag", || waiting_flag(&home, &agent.session));
+
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    watch.until(caught_up);
+    wait_until("the flag to clear for an attending observer", || !waiting_flag(&home, &agent.session));
+    watch.send(&ClientLine::Command(allow()));
+    watch.until(|v| event_is(v, "TurnEnd"));
+}
+
+#[test]
+fn an_agent_nobody_uses_stops_after_idle_stop_but_not_while_a_client_is_attached() {
+    let (home, cwd) = fixture();
+    std::fs::write(home.join("config.toml"), "[agent]\nidle_stop = \"2s\"\n").unwrap();
+    let mut agent = Agent::start(&home, &cwd, &[]);
+    let mut c = Client::connect(&agent.socket);
+    c.hello();
+    c.until(caught_up);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(agent.child.try_wait().unwrap().is_none(), "a connected client keeps it running");
+    c.send(&ClientLine::Detach);
+    assert!(agent.wait_exit().success(), "the idle agent ends");
+    assert!(!agent.socket.exists());
+}
+
+/// The id of the session a terminal hosts in `home`: the owner record of kind `tui`.
+fn tui_hosted_id(home: &Path) -> Option<String> {
+    std::fs::read_dir(home.join("run")).ok()?.flatten().find_map(|e| {
+        let path = e.path();
+        if path.extension()? != "json" {
+            return None;
+        }
+        let rec: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        (rec["kind"] == "tui").then(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))?
+    })
+}
+
+#[test]
+fn a_session_a_terminal_hosts_is_observed_and_its_control_is_refused() {
+    let home = home_with_key(&serve(vec![sse(ANSWER), sse(ANSWER), sse(ANSWER), sse(ANSWER)]));
+    std::fs::set_permissions(home.join("auth.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cwd = mu_testutil::tmp();
+    let mut command = mu(&home, &cwd);
+    command.args(["--model", MODEL, "--permissions", "yolo"]);
+    let mut term = Term::spawn(command);
+    term.command("a question");
+    term.wait_for("hello from the fake");
+
+    let mut id = None;
+    wait_until("the terminal's session to listen", || {
+        id = tui_hosted_id(&home).filter(|i| home.join("run").join(format!("{i}.sock")).exists());
+        id.is_some()
+    });
+    let socket = home.join("run").join(format!("{}.sock", id.unwrap()));
+    let mut watch = Client::connect(&socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.next().unwrap();
+    let lines = watch.until(caught_up);
+    assert!(lines.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "a question"), "{lines:?}");
+    assert!(lines.iter().any(|v| v["event"]["Event"]["Role"]["control"] == false), "{lines:?}");
+
+    let mut driver = Client::connect(&socket);
+    driver.send(&hello_line(WIRE, "driver", true));
+    let busy = driver.next().unwrap();
+    assert!(busy.get("busy").is_some(), "the terminal keeps control: {busy}");
+    assert!(driver.next().is_none(), "and the connection closes");
+
+    term.command("again");
+    let seen = watch.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "again"), "{seen:?}");
+}
+
+/// A hello for an observer that asks for `history`.
+fn hello_history(host: &str, history: mu_base::wire::History, attend: bool) -> ClientLine {
+    ClientLine::Hello {
+        wire: WIRE,
+        version: "test".into(),
+        reconnect: false,
+        host: host.into(),
+        client: format!("client-of-{host}"),
+        take: false,
+        role: Role::Observe,
+        attend,
+        host_only: false,
+        history,
+    }
+}
+
+/// The names of the events among `lines`.
+fn event_names(lines: &[Value]) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|v| {
+            let e = &v["event"]["Event"];
+            e.as_str().map(String::from).or_else(|| e.as_object().and_then(|o| o.keys().next().cloned()))
+        })
+        .collect()
+}
+
+#[test]
+fn an_observer_that_asks_for_no_history_is_sent_the_agents_state_and_no_prose() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut control = Client::connect(&agent.socket);
+    control.hello();
+    control.until(caught_up);
+    control.command(AgentCommand::Prompt("first".into()));
+    control.until(|v| event_is(v, "TurnEnd"));
+
+    // a late observer with no history: state, no conversation
+    let mut slim = Client::connect(&agent.socket);
+    slim.send(&hello_history("slim", History::None, true));
+    slim.next().unwrap();
+    let caught = slim.until(caught_up);
+    let names = event_names(&caught);
+    assert!(names.iter().any(|n| n == "Status"), "the latest status: {names:?}");
+    assert!(
+        !names.iter().any(|n| matches!(n.as_str(), "UserPrompt" | "Text" | "ToolStart" | "ToolOutput" | "BlockEnd")),
+        "no conversation in the catch-up: {names:?}"
+    );
+
+    // and live: the turn's start and end and its state, not its prose
+    control.command(AgentCommand::Prompt("second".into()));
+    let live = slim.until(|v| event_is(v, "TurnEnd"));
+    let names = event_names(&live);
+    assert!(names.iter().any(|n| n == "TurnStart"), "{names:?}");
+    assert!(!names.iter().any(|n| matches!(n.as_str(), "UserPrompt" | "Text" | "BlockEnd")), "{names:?}");
+    // the controller still gets everything
+    let seen = control.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["Text"] == "hello from the fake"), "{seen:?}");
+}
+
+#[test]
+fn a_client_that_asks_for_recent_history_is_sent_whole_turns_from_the_end_and_where_the_rest_is() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut control = Client::connect(&agent.socket);
+    control.hello();
+    control.until(caught_up);
+    for text in ["one", "two"] {
+        control.command(AgentCommand::Prompt(text.into()));
+        control.until(|v| event_is(v, "TurnEnd"));
+    }
+    let mut tail = Client::connect(&agent.socket);
+    tail.send(&hello_history("tail", History::Recent(1), true));
+    tail.next().unwrap();
+    let caught = tail.until(caught_up);
+    let prompts: Vec<&str> = caught.iter().filter_map(|v| v["event"]["Event"]["UserPrompt"]["text"].as_str()).collect();
+    assert_eq!(prompts, ["two"], "the last turn is the second prompt and its reply: {caught:?}");
+    let earlier = caught.iter().find_map(|v| v["event"]["Event"]["Earlier"]["upto"].as_str());
+    assert!(earlier.is_some_and(|e| !e.is_empty()), "the catch-up says where the first turn ends: {caught:?}");
+    assert!(
+        caught.iter().any(|v| v["event"]["Event"]["TurnMark"].is_object()),
+        "each turn carries its mark, for a client that pages: {caught:?}"
+    );
+    // A budget that holds everything is sent all of it, and nothing is said to be earlier.
+    let mut all = Client::connect(&agent.socket);
+    all.send(&hello_history("all", History::Recent(1 << 20), true));
+    all.next().unwrap();
+    let caught = all.until(caught_up);
+    let prompts: Vec<&str> = caught.iter().filter_map(|v| v["event"]["Event"]["UserPrompt"]["text"].as_str()).collect();
+    assert_eq!(prompts, ["one", "two"], "{caught:?}");
+    assert!(caught.iter().all(|v| v["event"]["Event"]["Earlier"].is_null()), "{caught:?}");
+}
+
+/// A session file of one real exchange (so the agent can resume it) with `turns` more turns appended, each a
+/// prompt, a tool call, its result and a reply, the result and the reply `kb` kilobytes long. Returns the file and
+/// its size in bytes.
+fn big_session(home: &Path, cwd: &Path, turns: usize, kb: usize) -> (PathBuf, u64) {
+    let mut first = Agent::start(home, cwd, &[]);
+    let mut c = Client::connect(&first.socket);
+    c.hello();
+    c.until(caught_up);
+    c.command(AgentCommand::Prompt("q0".into()));
+    c.until(|v| event_is(v, "TurnEnd"));
+    c.command(AgentCommand::Exit);
+    assert!(first.wait_exit().success());
+    let file = session_file(home, &first.session);
+    let text = fs_text(&file);
+    let mut parent = text
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| v["id"].as_str().map(String::from)))
+        .expect("the session has an entry");
+    let filler = "x".repeat(kb * 1024);
+    let usage = json!({"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"total":0.0}});
+    let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(&file).unwrap());
+    let mut n = 0u64;
+    let mut entry = |message: Value| {
+        n += 1;
+        let id = format!("b{n:08x}");
+        let line = json!({"type":"message","id":id,"parentId":parent,"message":message});
+        writeln!(out, "{line}").unwrap();
+        parent = id;
+    };
+    let assistant = |blocks: Value, stop: &str| {
+        json!({"role":"assistant","content":blocks,"api":"a","provider":"p","model":"m","usage":usage,
+               "stopReason":stop,"timestamp":2})
+    };
+    for i in 1..=turns {
+        entry(json!({"role":"user","content":format!("q{i}"),"timestamp":1}));
+        let call = json!([{"type":"toolCall","id":format!("c{i}"),"name":"bash","arguments":{"command":"ls"}}]);
+        entry(assistant(call, "toolUse"));
+        entry(json!({"role":"toolResult","toolCallId":format!("c{i}"),"toolName":"bash",
+                     "content":[{"type":"text","text":filler}],"isError":false,"timestamp":3}));
+        entry(assistant(json!([{"type":"text","text":filler}]), "stop"));
+    }
+    drop(entry);
+    out.flush().unwrap();
+    drop(out);
+    let size = std::fs::metadata(&file).unwrap().len();
+    (file, size)
+}
+
+fn fs_text(file: &Path) -> String {
+    String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned()
+}
+
+#[test]
+fn attaching_to_a_long_session_sends_a_tail_and_the_rest_is_read_by_page() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    // 2,500 turns of four messages, each of the long two about 10 KB: some 50 MB and 10,000 messages.
+    let (file, size) = big_session(&home, &cwd, 2500, 10);
+    assert!(size > 48_000_000, "the fixture is a long session: {size} bytes");
+    let agent = Agent::start(&home, &cwd, &["--resume", file.to_str().unwrap()]);
+    let mut c = Client::connect(&agent.socket);
+    c.send(&hello_history("page", History::Recent(mu_front::limits::CATCHUP_BYTES), true));
+    c.next().unwrap();
+    let caught = c.until(caught_up);
+    let sent: usize = caught.iter().map(|v| v.to_string().len()).sum();
+    assert!(sent < 300 * 1024, "attaching sent {sent} bytes of a {size} byte session");
+    let prompt = |v: &Value| v["event"]["Event"]["UserPrompt"]["text"].as_str().map(String::from);
+    let prompts: Vec<String> = caught.iter().filter_map(prompt).collect();
+    assert_eq!(prompts.last().map(String::as_str), Some("q2500"), "the newest turn is there: {prompts:?}");
+    let upto = caught
+        .iter()
+        .find_map(|v| v["event"]["Event"]["Earlier"]["upto"].as_str())
+        .expect("the catch-up says there is more")
+        .to_string();
+
+    // The rest is read by page, turn by turn, back from where the catch-up stopped.
+    let first_held: usize = prompts.first().unwrap().trim_start_matches('q').parse().unwrap();
+    let mut upto = Some(upto);
+    let mut expect = first_held - 1;
+    for call in 1..=3u64 {
+        let args = json!({"session": file, "upto": upto, "budget": mu_front::limits::PAGE_BYTES});
+        c.send(&ClientLine::Host { id: call, call: "history_page".into(), args });
+        let reply = c.until(|v| v["hostReply"]["id"] == call).pop().unwrap();
+        let page = &reply["hostReply"]["result"]["Ok"];
+        assert!(page["events"].is_array(), "{reply}");
+        let size = page.to_string().len();
+        assert!(size < 400 * 1024, "a page of {size} bytes");
+        let events = page["events"].as_array().unwrap();
+        let prompts: Vec<usize> = events
+            .iter()
+            .filter_map(|v| v["UserPrompt"]["text"].as_str())
+            .map(|t| t.trim_start_matches('q').parse().unwrap())
+            .collect();
+        assert_eq!(prompts.last().copied(), Some(expect), "page {call} ends where the one after it began");
+        assert!(prompts.windows(2).all(|w| w[1] == w[0] + 1), "the page is whole turns in order: {prompts:?}");
+        expect = prompts[0] - 1;
+        assert!(events.iter().any(|v| v["TurnMark"].is_object()));
+        upto = page["earlier"].as_str().map(String::from);
+        assert!(upto.is_some(), "there is more before q{}", prompts[0]);
+    }
+}
+
+#[test]
+fn a_follower_that_does_not_attend_does_not_keep_an_idle_agent_alive() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    std::fs::write(home.join("config.toml"), "[agent]\nidle_stop = \"2s\"\n").unwrap();
+    let mut agent = Agent::start(&home, &cwd, &[]);
+    let mut slim = Client::connect(&agent.socket);
+    slim.send(&hello_history("slim", History::None, false));
+    slim.next().unwrap();
+    slim.until(caught_up);
+    assert!(agent.wait_exit().success(), "the idle agent ends although a follower is connected");
+}
+
+#[test]
+fn a_model_switch_takes_effect_idle_and_after_a_running_turn() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut c = Client::connect(&agent.socket);
+    c.hello();
+    c.until(caught_up);
+    let status_model = |seen: &[Value]| {
+        seen.iter().rev().find_map(|v| v["event"]["Event"]["Status"]["model_id"].as_str().map(String::from))
+    };
+    c.command(AgentCommand::SetModel("anthropic/claude-opus-5-5".into()));
+    let seen = c.until(|v| v["event"]["Event"]["Status"]["model_id"] == "anthropic/claude-opus-5-5");
+    assert_eq!(status_model(&seen).as_deref(), Some("anthropic/claude-opus-5-5"), "{seen:?}");
+
+    c.command(AgentCommand::Prompt("go".into()));
+    c.until(|v| v["event"].get("Approve").is_some());
+    c.command(AgentCommand::SetModel(MODEL.into()));
+    c.send(&ClientLine::Command(allow()));
+    let seen = c.until(|v| event_is(v, "TurnEnd"));
+    assert!(!seen.is_empty());
+    let seen = c.until(|v| v["event"]["Event"]["Status"]["model_id"] == MODEL);
+    assert_eq!(status_model(&seen).as_deref(), Some(MODEL), "{seen:?}");
 }

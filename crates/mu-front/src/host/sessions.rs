@@ -1,0 +1,587 @@
+//! Session lists and the jobs panel's sources (table rows "/resume, session picker" and "Jobs panel
+//! and Sessions tab"): recent sessions, who owns one, the live sessions, a session file followed from
+//! an offset, what sessions cost, and messages to or signals for another session.
+
+use mu_base::live::{ClientInfo, LiveSession, id_of};
+use mu_base::message::Message;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+pub const RECENT_SESSIONS: &str = "recent_sessions";
+pub const SESSION_OWNER: &str = "session_owner";
+pub const SESSION_EXISTS: &str = "session_exists";
+pub const LIVE_SESSIONS: &str = "live_sessions";
+pub const TAIL_READ: &str = "tail_read";
+pub const SESSION_COST: &str = "session_cost";
+pub const TREE_COST: &str = "tree_cost";
+pub const SEND_MESSAGE: &str = "send_message";
+pub const STOP_SESSION: &str = "stop_session";
+pub const TERMINATE_SESSION: &str = "terminate_session";
+pub const REMOTE_ACTION: &str = "remote_action";
+pub const NEW_AGENT: &str = "new_agent";
+
+/// The reply of `session_exists`: whether the file is there, and the `--profile` flag a resume hint needs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Exists {
+    pub exists: bool,
+    pub profile_flag: String,
+}
+
+/// `live_sessions` arguments: sessions whose title the caller has (not read again), and paths to
+/// canonicalise on the host.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveArgs {
+    pub titled: Vec<PathBuf>,
+    pub canon: Vec<PathBuf>,
+}
+
+/// One live session with what the Sessions tab shows of it, read on the host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiveRow {
+    pub live: LiveSession,
+    /// The spawning session's path, canonicalised.
+    pub parent: Option<PathBuf>,
+    /// When the session file was last written.
+    pub modified: Option<SystemTime>,
+    /// Its title, else its first prompt; `None` when the caller has it already or there is none.
+    pub title: Option<String>,
+    /// The machine it runs on, for a row that is not on this host.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// How to open a row that is not on this host, shown in the Sessions tab's status line.
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// A shell command that opens it: `mu --attach` runs it, as a take-over's nested client does.
+    #[serde(default)]
+    pub attach: Option<String>,
+    /// A shell command line that becomes `MU_ATTACH_HELPER` for that attach.
+    #[serde(default)]
+    pub helper: Option<String>,
+    /// The private key file passed as `--state-key` for that attach.
+    #[serde(default)]
+    pub state_key: Option<String>,
+    /// The actions the row offers (`stop`, `cancel`, `notify`, in that order); their commands stay on the host.
+    #[serde(default)]
+    pub actions: Vec<String>,
+}
+
+impl LiveRow {
+    /// `here` for a row of this host, else the machine's name.
+    pub fn host_label(&self) -> &str {
+        self.host.as_deref().unwrap_or("here")
+    }
+
+    /// The id commands take: what the source gave for a row of another machine (its file stem, whole),
+    /// else the session id.
+    pub fn agent_id(&self) -> String {
+        match self.host {
+            Some(_) => self.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            None => id_of(&self.live.path),
+        }
+    }
+}
+
+/// What `mu --attach` is started with for a row of another machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachTarget {
+    pub command: String,
+    pub helper: Option<String>,
+    pub state_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Live {
+    pub rows: Vec<LiveRow>,
+    /// Each of `LiveArgs::canon` with its canonical form.
+    pub canon: Vec<(PathBuf, PathBuf)>,
+    /// A line the tab shows under the list: worker results kept because nobody applied them.
+    #[serde(default)]
+    pub notice: Option<String>,
+    /// The remotes the sources say can start an agent, sorted.
+    #[serde(default)]
+    pub targets: Vec<String>,
+}
+
+/// `tail_read` arguments: the session file, how far the caller has read it, and whether it was caught up.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TailArgs {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub caught_up: bool,
+    /// False when only the totals are wanted.
+    pub messages: bool,
+}
+
+/// What was appended to a session file since `from`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TailDelta {
+    /// The offset the read started from, as the caller sent it.
+    pub from: u64,
+    /// The file shrank: everything before is void and `messages` and the totals start from the top.
+    pub reset: bool,
+    pub messages: Vec<Message>,
+    /// Where the next read starts.
+    pub offset: u64,
+    pub cost: f64,
+    pub tokens: u64,
+    pub caught_up: bool,
+}
+
+/// What the subagents of the root session have spent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Spend {
+    pub total: f64,
+    pub costs: Vec<(PathBuf, f64)>,
+}
+
+/// A subagent this session started, as its jobs list knows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRef {
+    pub path: PathBuf,
+    pub running: bool,
+}
+
+/// `tree_cost` arguments: the root session and the subagents it started.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TreeArgs {
+    pub root: Option<PathBuf>,
+    pub children: Vec<SubagentRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MessageArgs {
+    pub session: PathBuf,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StopArgs {
+    pub session: PathBuf,
+    pub pid: u32,
+    pub started: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminateArgs {
+    pub session: PathBuf,
+    pub pid: u32,
+    pub started: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteActionArgs {
+    pub host: String,
+    pub id: String,
+    pub action: String,
+    pub text: Option<String>,
+}
+
+/// `new_agent` arguments: the remote, and the words typed after its name, which go to the source's command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NewAgentArgs {
+    pub remote: String,
+    pub args: Vec<String>,
+}
+
+/// How long one session source may take.
+pub const SOURCE_WAIT: Duration = Duration::from_secs(20);
+
+/// How long one row action (stop, cancel, notify) may take.
+pub const ACTION_WAIT: Duration = Duration::from_secs(60);
+
+/// How long starting an agent may take (a pod may have to pull an image first).
+pub const NEW_WAIT: Duration = Duration::from_secs(300);
+
+/// A source row's commands for acting on it, as argument vectors run with no shell.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Actions {
+    stop: Option<Vec<String>>,
+    cancel: Option<Vec<String>>,
+    notify: Option<Vec<String>>,
+}
+
+impl Actions {
+    pub fn names(&self) -> Vec<String> {
+        [("stop", &self.stop), ("cancel", &self.cancel), ("notify", &self.notify)]
+            .into_iter()
+            .filter(|(_, a)| a.is_some())
+            .map(|(n, _)| n.to_string())
+            .collect()
+    }
+
+    pub fn argv(&self, action: &str) -> Option<&Vec<String>> {
+        match action {
+            "stop" => self.stop.as_ref(),
+            "cancel" => self.cancel.as_ref(),
+            "notify" => self.notify.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// A command a source gives, as an argument vector (each word quoted for `sh`; preferred) or as a shell
+/// line that is run as written.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Words {
+    Line(String),
+    Argv(Vec<String>),
+}
+
+impl Words {
+    /// The shell line, or `None` for a blank one or an empty argument vector.
+    fn line(self) -> Option<String> {
+        let line = match self {
+            Words::Line(l) => l,
+            Words::Argv(v) => v.iter().map(|w| mu_common::text::sh_quote(w)).collect::<Vec<_>>().join(" "),
+        };
+        (!line.trim().is_empty()).then_some(line)
+    }
+}
+
+/// An array of strings with a non-blank first word; anything else is no command, and not a bad row.
+fn argv_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<Vec<String>>(v).ok().filter(|a| a.first().is_some_and(|w| !w.trim().is_empty())))
+}
+
+/// What a session source prints, a line per agent: the shape of `mu agent list --json`, plus where it
+/// runs and how to open it.
+#[derive(Deserialize)]
+pub struct SourceRow {
+    id: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    started: i64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    client: Option<ClientInfo>,
+    #[serde(default)]
+    waiting: bool,
+    #[serde(default)]
+    locked: bool,
+    /// A turn runs: the row reads as running, not idle.
+    #[serde(default)]
+    running: bool,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    hint: Option<String>,
+    #[serde(default)]
+    attach: Option<Words>,
+    #[serde(default)]
+    helper: Option<Words>,
+    #[serde(default)]
+    state_key: Option<String>,
+    #[serde(default, deserialize_with = "argv_or_none")]
+    stop: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "argv_or_none")]
+    cancel: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "argv_or_none")]
+    notify: Option<Vec<String>>,
+}
+
+/// A line of a source that says agents can be started on a remote: no `id`, a `remote` and a `new` command.
+#[derive(Deserialize)]
+struct SourceTarget {
+    remote: String,
+    #[serde(default, deserialize_with = "argv_or_none")]
+    new: Option<Vec<String>>,
+}
+
+impl SourceRow {
+    /// The list row and its actions. A row with no host of its own is the source's.
+    pub fn row(self, source: &str) -> (LiveRow, Actions) {
+        let host = self.host.filter(|h| !h.trim().is_empty()).unwrap_or_else(|| source.to_string());
+        let started = jiff::Timestamp::from_second(self.started).map(|t| t.to_string()).unwrap_or_default();
+        let actions = Actions { stop: self.stop, cancel: self.cancel, notify: self.notify };
+        let row = LiveRow {
+            live: LiveSession {
+                path: Path::new("remote").join(&host).join(format!("{}.jsonl", self.id)),
+                pid: 0,
+                print_run: false,
+                inbox: false,
+                started,
+                kind: Some("agent".into()),
+                agent: None,
+                cwd: Some(self.cwd.into()),
+                parent: None,
+                abort: false,
+                waiting: self.waiting,
+                locked: self.locked,
+                client: self.client,
+                clients: Vec::new(),
+                running: self.running,
+            },
+            parent: None,
+            modified: None,
+            title: self.title,
+            host: Some(host),
+            hint: self.hint,
+            attach: self.attach.and_then(Words::line),
+            helper: self.helper.and_then(Words::line),
+            state_key: self.state_key.filter(|k| !k.trim().is_empty()),
+            actions: actions.names(),
+        };
+        (row, actions)
+    }
+}
+
+/// The rows a session source's output holds; a line that is not one is skipped.
+fn source_rows(source: &str, out: &str) -> Vec<(LiveRow, Actions)> {
+    out.lines().filter_map(|l| serde_json::from_str::<SourceRow>(l).ok()).map(|r| r.row(source)).collect()
+}
+
+/// The remotes a source's output says can start an agent, with the command that does.
+fn source_targets(out: &str) -> Vec<(String, Vec<String>)> {
+    out.lines()
+        .filter_map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).ok()?;
+            if v.get("id").is_some() {
+                return None;
+            }
+            let t: SourceTarget = serde_json::from_value(v).ok()?;
+            let name = t.remote.trim().to_string();
+            (!name.is_empty()).then_some(())?;
+            Some((name, t.new?))
+        })
+        .collect()
+}
+
+/// What `remote_rows` found: the rows, their actions by (host, id), and the remotes that can start an agent
+/// with the command that does.
+#[derive(Default)]
+pub struct Remote {
+    pub rows: Vec<LiveRow>,
+    pub actions: HashMap<(String, String), Actions>,
+    pub targets: HashMap<String, Vec<String>>,
+}
+
+/// Runs every source at once and collects what they print. A source that fails or is slow adds none.
+pub async fn remote_rows(sources: &[Vec<String>]) -> Remote {
+    let mut runs = tokio::task::JoinSet::new();
+    for argv in sources.iter().filter(|s| !s.is_empty()).cloned() {
+        runs.spawn(async move {
+            let mut cmd = tokio::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
+            let out = mu_base::process::run_capture(cmd, SOURCE_WAIT).await.unwrap_or_default();
+            (source_rows(&argv[0], &out), source_targets(&out))
+        });
+    }
+    let mut remote = Remote::default();
+    while let Some(done) = runs.join_next().await {
+        let (found, news) = done.unwrap_or_default();
+        for (row, a) in found {
+            if let Some(host) = &row.host {
+                let id = row.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                remote.actions.insert((host.clone(), id), a);
+            }
+            remote.rows.push(row);
+        }
+        remote.targets.extend(news);
+    }
+    remote
+}
+
+/// Runs a row action's command in `dir` (else mu's own); `stdin` is fed to it (else it reads nothing). Ok is
+/// the first line it prints, Err the first line it complains with.
+pub async fn run_action(
+    argv: &[String],
+    stdin: Option<String>,
+    dir: Option<&Path>,
+    wait: Duration,
+) -> Result<String, String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+    cmd.args(&argv[1..])
+        .env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string())
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
+    let pgid = child.id().map_or(0, |p| p as i32);
+    if let (Some(text), Some(mut si)) = (stdin, child.stdin.take()) {
+        let _ = si.write_all(format!("{text}\n").as_bytes()).await;
+    }
+    let first = |b: &[u8]| String::from_utf8_lossy(b).lines().map(str::trim).find(|l| !l.is_empty()).map(String::from);
+    match tokio::time::timeout(wait, child.wait_with_output()).await {
+        Ok(Ok(out)) if out.status.success() => Ok(first(&out.stdout).unwrap_or_else(|| "done".into())),
+        Ok(Ok(out)) => Err(first(&out.stderr).unwrap_or_else(|| format!("exited with {}", out.status))),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => {
+            mu_base::process::kill_group(pgid, libc::SIGKILL);
+            Err(format!("{} did not finish in {wait:?}", argv[0]))
+        }
+    }
+}
+
+/// Starts an agent on remote `a.remote` with the source's `new` command `argv` (run in `cwd`, with `a.args`
+/// appended). The first line it prints is a source row for the new agent: the row comes back with the
+/// commands for acting on it.
+pub async fn start_on_remote(
+    argv: Option<Vec<String>>,
+    a: NewAgentArgs,
+    cwd: &Path,
+) -> Result<(LiveRow, Actions), String> {
+    let Some(mut argv) = argv else {
+        return Err(format!("{} does not offer to start agents; the list may be out of date", a.remote));
+    };
+    argv.extend(a.args);
+    let line = run_action(&argv, None, Some(cwd), NEW_WAIT).await?;
+    let row =
+        serde_json::from_str::<SourceRow>(&line).map_err(|_| format!("{} printed no agent row: {line}", argv[0]))?;
+    Ok(row.row(&a.remote))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A script in `dir`, run with `sh`.
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let s = dir.join("act.sh");
+        std::fs::write(&s, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755)).unwrap();
+        s
+    }
+
+    #[test]
+    fn a_session_source_line_becomes_a_remote_row_and_a_stray_line_is_skipped() {
+        let out = concat!(
+            "{\"id\":\"abc\",\"cwd\":\"/w\",\"started\":1700000000,\"title\":\"t\",\"waiting\":true,\"running\":true,",
+            "\"client\":{\"host\":\"laptop\",\"since\":5},\"host\":\"far\",\"hint\":\"open with X\",\"attach\":\"x abc\"}\n",
+            "not json\n",
+            "{\"id\":\"def\"}\n",
+        );
+        let rows: Vec<LiveRow> = source_rows("prog", out).into_iter().map(|r| r.0).collect();
+        assert_eq!(rows.len(), 2);
+        let first = &rows[0];
+        assert_eq!(first.host.as_deref(), Some("far"));
+        assert_eq!((first.hint.as_deref(), first.attach.as_deref()), (Some("open with X"), Some("x abc")));
+        assert!(first.live.waiting && first.live.client.as_ref().is_some_and(|c| c.host == "laptop"));
+        assert!(first.live.running && !rows[1].live.running, "a source says whether a turn runs");
+        assert_eq!(first.title.as_deref(), Some("t"));
+        assert_eq!(rows[1].host.as_deref(), Some("prog"), "a row with no host names the source");
+        assert!(rows[1].attach.is_none());
+    }
+
+    #[test]
+    fn an_argv_attach_is_quoted_and_helper_and_state_key_reach_the_row() {
+        let out = concat!(
+            "{\"id\":\"a\",\"attach\":[\"/o pt/x\",\"a'b\"],\"helper\":[\"h\",\"1 2\"],\"state_key\":\"/k/id\"}\n",
+            "{\"id\":\"b\",\"attach\":[],\"helper\":\"  \",\"state_key\":\" \"}\n",
+            "{\"id\":\"c\",\"attach\":\"x $HOME\",\"helper\":\"h --flag\"}\n",
+        );
+        let rows: Vec<LiveRow> = source_rows("prog", out).into_iter().map(|r| r.0).collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].attach.as_deref(), Some(r"'/o pt/x' 'a'\''b'"));
+        assert_eq!(rows[0].helper.as_deref(), Some("'h' '1 2'"));
+        assert_eq!(rows[0].state_key.as_deref(), Some("/k/id"));
+        assert!(rows[1].attach.is_none() && rows[1].helper.is_none() && rows[1].state_key.is_none());
+        assert_eq!((rows[2].attach.as_deref(), rows[2].helper.as_deref()), (Some("x $HOME"), Some("h --flag")));
+    }
+
+    #[test]
+    fn a_row_lists_the_actions_it_offers_and_a_bad_command_drops_only_itself() {
+        let out = concat!(
+            "{\"id\":\"a\",\"stop\":[\"x\",\"stop\",\"a\"],\"cancel\":[\"x\",\"cancel\"],\"notify\":[\"x\",\"n\",\"-\"]}\n",
+            "{\"id\":\"b\",\"stop\":[],\"cancel\":\"x\",\"notify\":[\" \"]}\n",
+        );
+        let rows = source_rows("prog", out);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.actions, ["stop", "cancel", "notify"]);
+        assert_eq!(rows[0].1.argv("cancel"), Some(&vec!["x".to_string(), "cancel".to_string()]));
+        assert!(rows[1].0.actions.is_empty());
+        assert_eq!(rows[1].1, Actions::default());
+    }
+
+    #[test]
+    fn a_line_with_a_remote_and_a_new_command_and_no_id_is_a_target() {
+        let out = concat!(
+            "{\"remote\":\"far\",\"new\":[\"x\",\"new\",\"far\"]}\n",
+            "{\"remote\":\"empty\",\"new\":[]}\n",
+            "{\"remote\":\" \",\"new\":[\"x\"]}\n",
+            "{\"remote\":\"bad\",\"new\":\"x new\"}\n",
+            "{\"remote\":\"far2\"}\n",
+            "{\"id\":\"a\",\"remote\":\"row\",\"new\":[\"x\"]}\n",
+            "not json\n",
+        );
+        assert_eq!(source_targets(out), [("far".to_string(), vec!["x".to_string(), "new".into(), "far".into()])]);
+        let rows = source_rows("prog", out);
+        assert_eq!(rows.len(), 1, "a target line is not a row");
+        assert_eq!(rows[0].0.host.as_deref(), Some("prog"));
+    }
+
+    #[tokio::test]
+    async fn a_new_agents_command_runs_in_the_given_directory_and_its_first_line_is_a_row() {
+        let dir = mu_testutil::tmp();
+        let d = dir.path();
+        let s = script(
+            d,
+            "echo \"$@\" > \"$(dirname \"$0\")/args\"; pwd > \"$(dirname \"$0\")/cwd\"; \
+             echo '{\"id\":\"n1\",\"host\":\"far\",\"attach\":[\"x\",\"n1\"],\"stop\":[\"x\",\"stop\",\"n1\"]}'",
+        );
+        let work = d.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let argv: Vec<String> =
+            ["/bin/sh", &s.display().to_string(), "new", "far", "--model", "p/m"].map(String::from).into();
+        let args = NewAgentArgs { remote: "far".into(), args: Vec::new() };
+        let (row, actions) = start_on_remote(Some(argv), args, &work).await.unwrap();
+        assert_eq!((row.host.as_deref(), row.attach.as_deref()), (Some("far"), Some("'x' 'n1'")));
+        assert_eq!(actions.names(), ["stop"]);
+        assert_eq!(std::fs::read_to_string(d.join("args")).unwrap(), "new far --model p/m\n");
+        let cwd = std::fs::canonicalize(&work).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("cwd")).unwrap().trim(), cwd.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn starting_on_a_remote_without_a_target_or_a_row_says_why() {
+        let dir = mu_testutil::tmp();
+        let args = NewAgentArgs { remote: "far".into(), args: Vec::new() };
+        let err = start_on_remote(None, args.clone(), dir.path()).await.unwrap_err();
+        assert_eq!(err, "far does not offer to start agents; the list may be out of date");
+        let s = script(dir.path(), "echo not a row");
+        let argv = vec!["/bin/sh".to_string(), s.display().to_string()];
+        let err = start_on_remote(Some(argv.clone()), args, dir.path()).await.unwrap_err();
+        assert_eq!(err, "/bin/sh printed no agent row: not a row");
+    }
+
+    #[tokio::test]
+    async fn an_action_gets_its_words_and_text_unchanged_and_reports_how_it_ended() {
+        let dir = mu_testutil::tmp();
+        let d = dir.path();
+        let s = script(d, "d=$(dirname \"$0\"); echo \"$1|$2\" > \"$d/args\"; cat > \"$d/in\"; echo queued; echo more");
+        let argv: Vec<String> = ["/bin/sh", &s.display().to_string(), "/o pt/x", "a b"].map(String::from).into();
+        let line = run_action(&argv, Some("hello there".into()), None, ACTION_WAIT).await;
+        assert_eq!(line, Ok("queued".to_string()));
+        assert_eq!(std::fs::read_to_string(d.join("args")).unwrap(), "/o pt/x|a b\n");
+        assert_eq!(std::fs::read_to_string(d.join("in")).unwrap(), "hello there\n");
+
+        let bad_dir = d.join("bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let bad = script(&bad_dir, "echo ' '; echo 'no such agent' >&2; echo again >&2; exit 3");
+        let err = run_action(&["/bin/sh".into(), bad.display().to_string()], None, None, ACTION_WAIT).await;
+        assert_eq!(err, Err("no such agent".to_string()));
+
+        let slow_dir = d.join("slow");
+        std::fs::create_dir_all(&slow_dir).unwrap();
+        let slow = script(&slow_dir, "sleep 5");
+        let t = std::time::Instant::now();
+        let argv = ["/bin/sh".to_string(), slow.display().to_string()];
+        let err = run_action(&argv, None, None, Duration::from_millis(200)).await.unwrap_err();
+        assert!(err.contains("did not finish"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(4));
+    }
+}

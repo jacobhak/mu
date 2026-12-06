@@ -113,17 +113,15 @@ impl ShellWorker {
     pub fn jam(&self, secs: u64) {
         let inner = self.inner();
         let (started, rx) = std::sync::mpsc::channel();
+        // One task at a time, each spawned once the previous one holds its thread: tasks spawned together can
+        // queue behind one thread that sleeps for the whole jam, and the wait below then ends with it. The wait
+        // is bounded so a lost task fails the test instead of hanging it.
         for _ in 0..WORKERS {
             let started = started.clone();
             inner.handle().spawn(async move {
                 let _ = started.send(());
                 std::thread::sleep(Duration::from_secs(secs));
             });
-        }
-        // A sleeping task holds its thread, so each of the tasks lands on a different one; a thread
-        // busy with other work picks its task up when free. The wait is bounded so a lost task fails
-        // the test instead of hanging it.
-        for _ in 0..WORKERS {
             rx.recv_timeout(Duration::from_secs(secs.max(30))).expect("every worker thread was jammed");
         }
     }

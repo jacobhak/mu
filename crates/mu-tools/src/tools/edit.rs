@@ -439,10 +439,8 @@ impl Tools {
         match s.apply(ApplyRequest::default(), &writer).await {
             Ok(o) => {
                 let mut out = ToolOutput::ok(o.text);
-                out.meta = o
-                    .files
-                    .first()
-                    .map(|f| ToolMeta::File(FileMeta { path: f.display.clone(), tag: None, plan: false }));
+                out.meta =
+                    o.files.first().map(|f| ToolMeta::File(FileMeta { path: f.display.clone(), ..Default::default() }));
                 let diffs: Vec<&str> = o.files.iter().map(|f| f.diff.as_str()).filter(|d| !d.is_empty()).collect();
                 if !diffs.is_empty() {
                     out.display = Some(diffs.join("\n"));

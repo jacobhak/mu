@@ -21,6 +21,36 @@ pub enum Readiness {
     Error { path: Option<PathBuf>, message: String },
 }
 
+impl Readiness {
+    /// What `/login claude-code` tells the user: `Ok` is the notice, `Err` the error.
+    pub fn report(&self) -> Result<String, String> {
+        match self {
+            Self::Ready { path, version, config_dir, auth_method, models } => {
+                let cfg_note = config_dir.as_ref().map(|d| format!(" · config {}", d.display())).unwrap_or_default();
+                Ok(format!(
+                    "Claude Code ready ({version} at {}, auth: {auth_method}{cfg_note}, {} models). Pick a `claude-code/…` model in /switch.",
+                    path.display(),
+                    models.len()
+                ))
+            }
+            Self::NotInstalled { command } => Err(format!(
+                "Claude Code CLI `{command}` not found. Install Claude Code or set `[claude] command` in config.toml."
+            )),
+            Self::UnsupportedVersion { path, version, minimum } => {
+                Err(format!("Claude Code at {} is {version}; upgrade to >= {minimum}.", path.display()))
+            }
+            Self::NotAuthenticated { path, version, config_dir, detail } => {
+                let cfg_note = config_dir.as_ref().map(|d| format!(" (config {})", d.display())).unwrap_or_default();
+                Err(format!("Claude Code {version} at {}{cfg_note}: {detail}", path.display()))
+            }
+            Self::Error { path, message } => {
+                let where_ = path.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                Err(format!("Claude Code probe failed{where_}: {message}"))
+            }
+        }
+    }
+}
+
 /// Resolve the Claude Code executable path.
 ///
 /// - If `configured` is `Some`:
@@ -171,6 +201,42 @@ pub async fn probe_readiness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_words_each_readiness() {
+        let path = PathBuf::from("/bin/claude");
+        let ready = Readiness::Ready {
+            path: path.clone(),
+            version: "2.1.0".into(),
+            config_dir: Some(PathBuf::from("/cfg")),
+            auth_method: "claude.ai".into(),
+            models: Vec::new(),
+        };
+        assert_eq!(
+            ready.report(),
+            Ok("Claude Code ready (2.1.0 at /bin/claude, auth: claude.ai · config /cfg, 0 models). Pick a `claude-code/…` model in /switch.".into())
+        );
+        assert_eq!(
+            Readiness::NotInstalled { command: "claude".into() }.report(),
+            Err("Claude Code CLI `claude` not found. Install Claude Code or set `[claude] command` in config.toml."
+                .into())
+        );
+        let old = Readiness::UnsupportedVersion { path: path.clone(), version: "1.0".into(), minimum: "2.0".into() };
+        assert_eq!(old.report(), Err("Claude Code at /bin/claude is 1.0; upgrade to >= 2.0.".into()));
+        let anon = Readiness::NotAuthenticated {
+            path: path.clone(),
+            version: "2.1.0".into(),
+            config_dir: Some(PathBuf::from("/cfg")),
+            detail: "not logged in".into(),
+        };
+        assert_eq!(anon.report(), Err("Claude Code 2.1.0 at /bin/claude (config /cfg): not logged in".into()));
+        let broke = Readiness::Error { path: Some(path), message: "boom".into() };
+        assert_eq!(broke.report(), Err("Claude Code probe failed (/bin/claude): boom".into()));
+        assert_eq!(
+            Readiness::Error { path: None, message: "boom".into() }.report(),
+            Err("Claude Code probe failed: boom".into())
+        );
+    }
 
     #[test]
     fn parses_noisy_auth_json() {

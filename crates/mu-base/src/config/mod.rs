@@ -4,10 +4,17 @@ use mu_common::paths;
 use serde::Deserialize;
 use std::cell::RefCell;
 
+mod edit;
 mod mu;
 mod retry;
 
-pub use mu::{Cards, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuPermissions, MuStatus, MuTheme};
+pub use edit::{Edit, Setting, edit_config};
+
+pub use mu::{AgentGroup, AgentScope, JumpCount, MuGui, Word};
+pub use mu::{
+    Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
+    NotifyKind,
+};
 pub use mu::{MuAgent, MuAutocompact, StateKey};
 use mu::{MuPredict, check_autocompact, check_predict, check_status, load_permissions};
 use retry::check_retry;
@@ -269,6 +276,19 @@ fn set_config_value(path: &std::path::Path, table: &str, key: &str, v: toml_edit
     mu_common::fs::write_atomic(path, doc.to_string().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The switches that ring: `[notify]` when the table is set (`[bell]` is then ignored, with a warning),
+/// else what `[bell]` implies.
+fn notify_switches(table: &toml::Table, bell: MuBell, warn: &mut Vec<String>) -> MuNotify {
+    let Some(v) = table.get("notify") else { return MuNotify::from_bell(bell) };
+    if table.contains_key("bell") {
+        warn.push("config.toml: [bell] is ignored because [notify] is set".to_string());
+    }
+    v.clone().try_into().unwrap_or_else(|e| {
+        warn.push(format!("config.toml: ignoring [notify]: {e}"));
+        MuNotify::default()
+    })
+}
+
 fn load_mu(warn: &mut Vec<String>) -> MuConfig {
     let (table, problems) = paths::load_config();
     warn.extend(problems);
@@ -296,6 +316,8 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
     if table.contains_key("experimental") {
         warn.push("config.toml: [experimental] is no longer read; `interruptible_wait` is now always on".to_string());
     }
+    let bell: MuBell = parse(section("bell"), "bell", warn);
+    let notify = notify_switches(&table, bell, warn);
     let predict: MuPredict = parse(section("predict"), "predict", warn);
     check_predict(&predict, warn);
     let retry: MuRetry = parse(section("retry"), "retry", warn);
@@ -319,12 +341,14 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
         task: parse(section("task"), "task", warn),
         agent: parse(section("agent"), "agent", warn),
         permissions: load_permissions(&section("permissions"), warn),
-        bell: parse(section("bell"), "bell", warn),
+        bell,
+        notify,
         sessions: parse(section("sessions"), "sessions", warn),
         keys: parse(section("keys"), "keys", warn),
         cwd: parse(section("cwd"), "cwd", warn),
         claude: parse(section("claude"), "claude", warn),
         antigravity: parse(section("antigravity"), "antigravity", warn),
+        gui: parse(section("gui"), "gui", warn),
         autocompact,
     }
 }
@@ -527,6 +551,23 @@ impl Configs {
         self.mu.display.hide_thinking_block.unwrap_or(self.omp.hide_thinking_block)
     }
 
+    /// `hide_thinking_block` for the desktop app: thinking is folded to its marker unless `[display]
+    /// hide_thinking_block = false` says to show it (omp's setting is the terminal's).
+    pub fn gui_hides_thinking(&self) -> bool {
+        self.mu.display.hide_thinking_block.unwrap_or(true)
+    }
+
+    /// `[theme] source` for the desktop app: `noir` unless `[theme] source` (or `MU_THEME`) was set explicitly.
+    pub fn gui_theme_source(&self) -> &str {
+        if self.mu.theme.source_explicit { &self.mu.theme.source } else { "noir" }
+    }
+
+    /// Whether streamed text is revealed at a steady pace: `[display] smooth_streaming`, else omp's
+    /// `display.smoothStreaming`.
+    pub fn smooth_streaming(&self) -> bool {
+        self.mu.display.smooth_streaming.unwrap_or(self.omp.display.smooth_streaming)
+    }
+
     /// Writes the parts of a pi import that are mu's own files: `models.toml` (never over an
     /// existing one without `force`), `[theme] source` and `[display] hide_thinking_block` (never
     /// over a value `config.toml` already sets without `force`). Each item reports on its own.
@@ -663,6 +704,7 @@ impl Configs {
         // `--theme` (via MU_THEME) overrides `[theme] source` for this run.
         if let Some(t) = std::env::var("MU_THEME").ok().filter(|t| !t.is_empty()) {
             mu.theme.source = t;
+            mu.theme.source_explicit = true;
         }
         let omp = load_omp(&mut warnings);
         let path = models_path();
@@ -961,6 +1003,65 @@ mod tests {
     }
 
     #[test]
+    fn notify_is_what_bell_implies_until_a_notify_table_is_set() {
+        let table = |text: &str| text.parse::<toml::Table>().unwrap();
+        let bell = MuBell { turn_end: false, attention: false };
+        let mut w = Vec::new();
+        let n = notify_switches(&table(""), bell, &mut w);
+        assert_eq!(n, MuNotify { request: false, turn_end: false, ..MuNotify::default() });
+        assert!(w.is_empty());
+        assert_eq!(notify_switches(&table(""), MuBell::default(), &mut w), MuNotify::default());
+        assert_eq!(MuConfig::default().notify, MuNotify::default());
+    }
+
+    #[test]
+    fn a_notify_table_wins_over_bell_and_a_bad_one_reads_as_defaults() {
+        let mut w = Vec::new();
+        let text = "[notify]\nrequest = true\njob_done = true\n[bell]\nturn_end = false\nattention = false\n";
+        let n = notify_switches(&text.parse().unwrap(), MuBell { turn_end: false, attention: false }, &mut w);
+        assert_eq!(n, MuNotify { request: true, turn_end: true, turn_failed: false, job_done: true, locked: false });
+        assert_eq!(w.len(), 1, "[bell] is named as ignored: {w:?}");
+        assert!(w[0].contains("[bell] is ignored"));
+
+        let mut w = Vec::new();
+        let n = notify_switches(&"notify = 3".parse().unwrap(), MuBell::default(), &mut w);
+        assert_eq!(n, MuNotify::default());
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn notify_switches_parse_and_each_kind_follows_its_own() {
+        let n = toml::from_str::<MuNotify>("turn_failed = true\nlocked = true").unwrap();
+        assert_eq!(n, MuNotify { turn_failed: true, locked: true, ..MuNotify::default() });
+        let kinds =
+            [NotifyKind::Request, NotifyKind::TurnEnd, NotifyKind::TurnFailed, NotifyKind::JobDone, NotifyKind::Locked];
+        assert_eq!(kinds.map(|k| MuNotify::default().wants(k)), [true, true, false, false, false]);
+        assert_eq!(kinds.map(|k| n.wants(k)), [true, true, true, false, true]);
+    }
+
+    #[test]
+    fn display_cut_offs_and_fold_are_optional_and_a_bad_fold_reads_as_unset() {
+        let d = toml::from_str::<MuConfig>("").unwrap().display;
+        assert_eq!((d.fold, d.smooth_streaming, d.bash_tail, d.diff_cut), (None, None, None, None));
+        let text = "[display]\nfold = \"expanded\"\nsmooth_streaming = false\nbash_tail = 30\ndiff_cut = 100\n";
+        let d = toml::from_str::<MuConfig>(text).unwrap().display;
+        assert_eq!((d.fold, d.smooth_streaming), (Some(DisplayFold::Expanded), Some(false)));
+        assert_eq!((d.bash_tail, d.diff_cut, d.text_cut), (Some(30), Some(100), None));
+        let d = toml::from_str::<MuConfig>("[display]\nfold = \"sideways\"").unwrap().display;
+        assert_eq!(d.fold, None);
+    }
+
+    #[test]
+    fn smooth_streaming_follows_omp_unless_display_sets_it() {
+        let mut cfg = Configs::default();
+        assert!(cfg.smooth_streaming());
+        cfg.omp.display.smooth_streaming = false;
+        assert!(!cfg.smooth_streaming());
+        cfg.mu.display.smooth_streaming = Some(true);
+        assert!(cfg.smooth_streaming());
+    }
+
+    #[test]
     fn hyperlinks_default_on_and_switch_off() {
         assert!(toml::from_str::<MuConfig>("").unwrap().display.hyperlinks);
         assert!(toml::from_str::<MuConfig>("[display]\nhide_thinking_block = true").unwrap().display.hyperlinks);
@@ -1088,6 +1189,30 @@ mod tests {
         assert!(!cfg.hide_thinking_block());
         cfg.mu = toml::from_str("[display]\n").unwrap();
         assert!(cfg.hide_thinking_block());
+    }
+
+    #[test]
+    fn the_desktop_app_folds_thinking_unless_told_to_show_it() {
+        let mut cfg = Configs::default();
+        assert!(cfg.gui_hides_thinking());
+        cfg.mu = toml::from_str("[display]\nhide_thinking_block = false\n").unwrap();
+        assert!(!cfg.gui_hides_thinking());
+        cfg.mu = toml::from_str("[display]\nhide_thinking_block = true\n").unwrap();
+        assert!(cfg.gui_hides_thinking());
+    }
+
+    #[test]
+    fn the_desktop_app_defaults_to_noir_unless_theme_source_is_set() {
+        let mut cfg = Configs::default();
+        assert_eq!(cfg.mu.theme.source, "tokyo-night");
+        assert_eq!(cfg.gui_theme_source(), "noir");
+        cfg.mu = toml::from_str("[theme]\ncards = \"outline\"\n").unwrap();
+        assert_eq!(cfg.mu.theme.source, "tokyo-night");
+        assert_eq!(cfg.gui_theme_source(), "noir");
+        cfg.mu = toml::from_str("[theme]\nsource = \"tokyo-night\"\n").unwrap();
+        assert_eq!(cfg.gui_theme_source(), "tokyo-night");
+        cfg.mu = toml::from_str("[theme]\nsource = \"catppuccin\"\n").unwrap();
+        assert_eq!(cfg.gui_theme_source(), "catppuccin");
     }
 
     #[test]

@@ -300,6 +300,11 @@ impl Cleaner {
         !self.line.is_empty()
     }
 
+    /// The text of the line still open: a prompt that waits for its answer has no newline yet.
+    pub fn partial(&self) -> &str {
+        &self.line
+    }
+
     fn step(&mut self, c: char, out: &mut String) {
         match self.state {
             State::Esc => {

@@ -1,0 +1,245 @@
+//! Scenes of the composer area: the field's states, the `/` menu, the queue, the session bar and its pickers, and
+//! the states a request or an external editor puts it in. Each is the real `ComposerView` fed the way the session
+//! feeds it.
+use super::{Scene, fixtures};
+use crate::theme::Theme;
+use crate::views::ViewCtx;
+use crate::views::composer::{Chip, Choices, ComposerView, render_composer};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Window, div};
+use mu_base::events::{GitInfo, QueueState};
+use mu_base::message::{Image, UserInput};
+use mu_base::permissions::PermissionMode;
+use mu_front::agent_view::AgentView;
+use mu_front::host::complete::Entry;
+use mu_front::keymap::Keymap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// What a scene's composer is in: the text and the state the session would put it in.
+#[derive(Default)]
+struct Spec {
+    text: &'static str,
+    /// A paste, as the engine's paste handler gives it to the composer.
+    paste: Option<&'static str>,
+    /// How many pictures are attached.
+    images: usize,
+    receded: bool,
+    observed_by: Option<&'static str>,
+    attaching: Option<&'static str>,
+    masked: bool,
+    editing: Option<&'static str>,
+    grown: bool,
+    chip: Option<Chip>,
+    commands: bool,
+    running: bool,
+    queue: bool,
+}
+
+pub fn scenes() -> Vec<Scene> {
+    vec![
+        Scene { area: "Composer", name: "empty", width: 480.0, height: 120.0, light: false, build: empty },
+        Scene { area: "Composer", name: "typed", width: 480.0, height: 120.0, light: true, build: typed },
+        Scene { area: "Composer", name: "grown", width: 480.0, height: 320.0, light: false, build: grown },
+        Scene { area: "Composer", name: "slash menu", width: 480.0, height: 200.0, light: false, build: slash_menu },
+        Scene {
+            area: "Composer",
+            name: "paste token and image",
+            width: 480.0,
+            height: 220.0,
+            light: false,
+            build: paste,
+        },
+        Scene {
+            area: "Composer",
+            name: "attached pictures",
+            width: 480.0,
+            height: 220.0,
+            light: true,
+            build: pictures,
+        },
+        Scene { area: "Composer", name: "queue", width: 480.0, height: 200.0, light: true, build: queue },
+        Scene {
+            area: "Composer",
+            name: "session bar running",
+            width: 480.0,
+            height: 120.0,
+            light: false,
+            build: running,
+        },
+        Scene { area: "Composer", name: "receded", width: 480.0, height: 120.0, light: false, build: receded },
+        Scene { area: "Composer", name: "observer", width: 480.0, height: 120.0, light: false, build: observer },
+        Scene { area: "Composer", name: "attaching", width: 480.0, height: 120.0, light: false, build: attaching },
+        Scene { area: "Composer", name: "masked", width: 480.0, height: 120.0, light: false, build: masked },
+        Scene { area: "Composer", name: "editing", width: 480.0, height: 120.0, light: false, build: editing },
+        Scene {
+            area: "Composer",
+            name: "model picker",
+            width: 480.0,
+            height: 260.0,
+            light: false,
+            build: model_picker,
+        },
+        Scene { area: "Composer", name: "mode picker", width: 480.0, height: 200.0, light: false, build: mode_picker },
+    ]
+}
+
+fn empty(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec::default())
+}
+
+fn typed(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { text: "run the attach tests again on both platforms and push", ..Spec::default() })
+}
+
+fn grown(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    let text = "Rewrite section 5 of the plan with these changes:\n- lead each agent row with its client id\n- show the take-over card under the selected row\n- keep the jobs footer to the keys the TUI has\n\nThen check the narrow form in a bar and the wide table in a tile.";
+    show(t, w, cx, Spec { text, grown: true, ..Spec::default() })
+}
+
+fn slash_menu(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { text: "/m", commands: true, ..Spec::default() })
+}
+
+fn paste(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    let pasted = "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = a + b;\n    println!(\"{c}\");\n    for i in 0..c {\n        println!(\"{i}\");\n    }\n    assert_eq!(c, 3);\n    drop(a);\n    drop(b);\n    done();\n}";
+    show(t, w, cx, Spec { text: "review this and ", paste: Some(pasted), images: 1, ..Spec::default() })
+}
+
+fn pictures(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { text: "why does the second one render blurry?", images: 2, ..Spec::default() })
+}
+
+fn queue(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { text: "", queue: true, ..Spec::default() })
+}
+
+fn running(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { running: true, ..Spec::default() })
+}
+
+fn receded(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { text: "after the answer, run the tests", receded: true, ..Spec::default() })
+}
+
+fn attaching(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { attaching: Some("Mac.home"), ..Spec::default() })
+}
+
+fn observer(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { observed_by: Some("laptop"), ..Spec::default() })
+}
+
+fn masked(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { text: "sk-ant-api03-7fQ2xK9", masked: true, ..Spec::default() })
+}
+
+fn editing(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { editing: Some("TextEdit"), ..Spec::default() })
+}
+
+fn model_picker(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { chip: Some(Chip::Model), ..Spec::default() })
+}
+
+fn mode_picker(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { chip: Some(Chip::Mode), ..Spec::default() })
+}
+
+/// The composer in the state `spec` describes, as the session shows it in a tile.
+fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement {
+    let agent = agent(&spec);
+    let view = cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), t, window, cx));
+    view.update(cx, |v, cx| {
+        v.set_choices(choices());
+        v.set_commands(commands(&spec), window, cx);
+        v.sync(&agent, spec.receded, spec.observed_by, spec.attaching, window, cx);
+        if let Some(app) = spec.editing {
+            v.set_editing(Some(app), cx);
+        }
+        if spec.masked {
+            v.set_masked(true, window, cx);
+        }
+        if !spec.text.is_empty() {
+            v.set_text(spec.text, window, cx);
+        }
+        if let Some(pasted) = spec.paste {
+            v.paste(pasted, window, cx);
+        }
+        for n in 0..spec.images {
+            v.attach_image(image(n), window, cx);
+        }
+        if spec.grown {
+            v.toggle_grow(cx);
+        }
+        v.open_chip(spec.chip, cx);
+    });
+    // A tile gives the composer its height and its room above for the pickers: the scene does the same.
+    let el = render_composer(&ViewCtx { t, focused: true, dimmed: false }, view.read(cx), &agent);
+    div().size_full().flex().flex_col().justify_end().child(el).into_any_element()
+}
+
+/// The session the composer reads: a model, git counts, some context used, and the queue or a running turn.
+fn agent(spec: &Spec) -> AgentView {
+    let mut agent = fixtures::view(Vec::new());
+    agent.status.model_id = "anthropic/haiku-5.5".into();
+    agent.status.model_name = "Haiku 5.5".into();
+    agent.status.thinking = "high".into();
+    agent.status.permissions = PermissionMode::Ask;
+    agent.status.context_window = 1_000_000;
+    agent.status.context_tokens = Some(410_000);
+    agent.status.cost = 3.10;
+    agent.status.git =
+        Some(GitInfo { branch: Some("gui-design".into()), dirty: 2, staged: 0, untracked: 0, ahead: 0, behind: 0 });
+    if spec.running {
+        agent.running = true;
+        agent.turn_started = Some(Instant::now() - Duration::from_secs(72));
+    }
+    if spec.queue {
+        agent.queued = QueueState {
+            steer: vec![UserInput::from("also check that the macOS job is green".to_string())],
+            follow_up: vec![UserInput::from("then open a PR".to_string())],
+        };
+    }
+    agent
+}
+
+fn choices() -> Choices {
+    Choices {
+        models: ["@smol", "@fast", "anthropic/opus-5", "anthropic/haiku-5.5"].map(String::from).to_vec(),
+        roles: 2,
+        thinking: ["off", "low", "medium", "high"].map(String::from).to_vec(),
+        modes: ["ask", "edits", "yolo"].map(String::from).to_vec(),
+    }
+}
+
+fn commands(spec: &Spec) -> Vec<Entry> {
+    if !spec.commands {
+        return vec![];
+    }
+    [("model", "switch model"), ("mcp", "MCP servers"), ("memory", "memory history")]
+        .into_iter()
+        .map(|(name, desc)| Entry {
+            name: name.into(),
+            desc: desc.into(),
+            needs_arg: false,
+            args: vec![],
+            arg_descs: vec![],
+            paths: false,
+            sub: vec![],
+        })
+        .collect()
+}
+
+/// A picture (a diagonal gradient, a different one for each `n`) in the blob store, as a paste leaves it.
+fn image(n: usize) -> Image {
+    let hue = [(40u32, 120u32, 220u32), (230, 120, 60), (60, 180, 110)][n % 3];
+    let pic = image::RgbaImage::from_fn(160, 120, |x, y| {
+        let k = (x + y) * 255 / 280;
+        let mix = |c: u32| (c * (255 - k) / 255 + 235 * k / 255) as u8;
+        image::Rgba([mix(hue.0), mix(hue.1), mix(hue.2), 255])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    pic.write_to(&mut png, image::ImageFormat::Png).expect("encode a picture");
+    mu_base::image::from_bytes(png.into_inner()).expect("a picture")
+}

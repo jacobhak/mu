@@ -36,7 +36,7 @@ fn find_socket(session: Option<&str>, cwd: &Path) -> Result<PathBuf> {
     }
     let here: Vec<String> = owner::live_sessions()
         .into_iter()
-        .filter(|s| s.kind.as_deref() == Some("agent") && s.cwd.as_deref() == Some(cwd))
+        .filter(|s| matches!(s.kind.as_deref(), Some("agent" | "tui")) && s.cwd.as_deref() == Some(cwd))
         .map(|s| list::id_of(&s.path))
         .collect();
     let mut found = sockets(&|id| here.iter().any(|h| h == id));

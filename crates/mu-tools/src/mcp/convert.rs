@@ -187,7 +187,11 @@ pub fn convert_result(server: &str, tool: &str, result: &Value) -> Converted {
             }
             Some("image") => {
                 if let (Some(data), Some(mime)) = (item["data"].as_str(), item["mimeType"].as_str()) {
-                    images.push(mu_base::image::externalize(Image { data: data.into(), mime_type: mime.into() }));
+                    images.push(mu_base::image::externalize(Image {
+                        data: data.into(),
+                        mime_type: mime.into(),
+                        ..Default::default()
+                    }));
                 }
             }
             Some("audio") => parts.push(format!("[audio: {}]", item["mimeType"].as_str().unwrap_or("unknown"))),

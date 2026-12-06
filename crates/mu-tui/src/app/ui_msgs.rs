@@ -36,13 +36,13 @@ impl App {
             UiMsg::Host(then) => then(self),
             UiMsg::ClipboardImage(r) => match r {
                 Ok(Some(_)) if self.typing() => self.notice("image paste ignored while typing"),
-                Ok(Some(img)) if self.overlay.is_none() => self.prompt.composer.attach_image(img),
+                Ok(Some(img)) if self.dialogs.shown.is_none() => self.prompt.composer.attach_image(img),
                 Ok(Some(_)) => self.notice("image paste ignored in picker"),
                 Ok(None) => self.notice("clipboard has no image"),
                 Err(e) => self.notice(&e),
             },
             UiMsg::Ghost { seq, text, ghost } => {
-                if seq == self.prompt.ghost_seq && self.overlay.is_none() && !self.key_flow_pending() {
+                if seq == self.prompt.ghost_seq && self.dialogs.shown.is_none() && !self.key_flow_pending() {
                     self.prompt.composer.set_ghost(&text, ghost);
                 }
             }
@@ -56,7 +56,7 @@ impl App {
         if self.agent.spend.due() {
             self.poll_spend();
         }
-        if let Some(Overlay::Jobs { st }) = &mut self.overlay {
+        if let Some(Overlay::Jobs { st }) = &mut self.dialogs.shown {
             st.poll();
         }
         self.service_panel();

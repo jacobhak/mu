@@ -29,6 +29,16 @@ pub(super) const ANTIGRAVITY_CHECKPOINT_TYPE: &str = "antigravity_runtime_v1";
 const MCP_SERVER_NAME: &str = "mu";
 const MCP_TOOL_PREFIX: &str = "mcp_mu_";
 const HANDOFF_MAX_CHARS: usize = 24_000;
+/// One user or assistant message in a handoff is cut to this, so one long message cannot take the whole budget.
+const HANDOFF_MSG_CHARS: usize = 4_000;
+
+/// `s` cut to `max` characters, with a mark when it was cut.
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…[cut]", &s[..end]),
+        None => s.to_string(),
+    }
+}
 
 /// Persisted via `SessionFile::custom("antigravity_runtime_v1", ...)` at settled turn boundaries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +114,7 @@ fn user_message_to_acp_blocks(msg: &Message) -> Vec<ContentBlock> {
                     Block::Text { text } if !text.is_empty() => {
                         blocks.push(ContentBlock::text(text.clone()));
                     }
-                    Block::Image(Image { data, mime_type }) => {
+                    Block::Image(Image { data, mime_type, .. }) => {
                         blocks.push(ContentBlock::image(data.clone(), mime_type.clone()));
                     }
                     _ => {}
@@ -276,30 +286,44 @@ impl Agent {
             return None;
         }
         let mut out = String::from("<prior-conversation>\n");
-        for m in self.messages.iter().take(count) {
+        if let Some(c) = &self.compaction.state {
+            out.push_str("Summary of the earliest part:\n");
+            out.push_str(c.summary.trim());
+            out.push('\n');
+        }
+        // Newest first, so what fits is the end of the conversation, which is what the next prompt continues.
+        let prior = &self.messages.to_vec()[..count];
+        let mut kept: Vec<String> = Vec::new();
+        let mut used = out.len();
+        let mut omitted = false;
+        for m in prior.iter().rev() {
             let line = match m {
-                Message::User { content, .. } => format!("User: {}\n", text_of(content)),
+                Message::User { content, .. } => format!("User: {}\n", clip(&text_of(content), HANDOFF_MSG_CHARS)),
                 Message::Assistant { content, .. } => {
                     let t = text_of(content);
                     if t.is_empty() {
                         continue;
                     }
-                    format!("Assistant: {t}\n")
+                    format!("Assistant: {}\n", clip(&t, HANDOFF_MSG_CHARS))
                 }
                 Message::ToolResult { tool_name, content, is_error, .. } => {
                     let status = if *is_error { "error" } else { "ok" };
-                    let t: String = text_of(content).chars().take(400).collect();
-                    format!("Tool({tool_name}, {status}): {t}\n")
+                    format!("Tool({tool_name}, {status}): {}\n", clip(&text_of(content), 400))
                 }
             };
-            if out.len() + line.len() > HANDOFF_MAX_CHARS {
-                out.push_str("...(earlier messages truncated)...\n");
+            if used + line.len() > HANDOFF_MAX_CHARS {
+                omitted = true;
                 break;
             }
-            out.push_str(&line);
+            used += line.len();
+            kept.push(line);
         }
+        if omitted {
+            out.push_str("...(earlier messages omitted)...\n");
+        }
+        out.extend(kept.iter().rev().map(String::as_str));
         out.push_str("</prior-conversation>");
-        Some(out)
+        Some(secrets::redact(&out, &self.cwd).text)
     }
 
     /// Ensure a live `AntigravityRuntime` is running and synchronized with model/thinking/tools.
@@ -516,6 +540,40 @@ impl Agent {
                         rt.inflight_cancels.insert(rk.clone(), call_cancel.clone());
                     }
 
+                    // The call is stored before its result, with what the model said up to it, so the history
+                    // stays paired for whichever model answers next.
+                    let mut blocks = Vec::new();
+                    if !streamed_thinking.is_empty() {
+                        blocks.push(Block::Thinking {
+                            thinking: std::mem::take(&mut streamed_thinking),
+                            thinking_signature: None,
+                            secs: None,
+                        });
+                    }
+                    if !streamed_text.is_empty() {
+                        blocks.push(Block::Text { text: std::mem::take(&mut streamed_text) });
+                    }
+                    if !blocks.is_empty() {
+                        self.emit(AgentEvent::BlockEnd);
+                    }
+                    blocks.push(Block::ToolCall {
+                        id: tool_use_id.clone(),
+                        name: name.clone(),
+                        arguments: args.clone(),
+                    });
+                    let call = Message::Assistant {
+                        content: blocks,
+                        api: self.model.model.api.as_str().into(),
+                        provider: self.model.model.provider.clone(),
+                        model: self.model.model.wire_id.clone(),
+                        usage: Usage::default(),
+                        stop_reason: StopReason::ToolUse,
+                        error_message: None,
+                        response_id: None,
+                        timestamp: now_ms(),
+                    };
+                    self.record_reply(call, StopReason::ToolUse);
+
                     let (args, stop) = self.open_tool(&tool_use_id, &name, args).await;
                     let out = self.run_opened(&tool_use_id, &name, args, stop, None, &call_cancel).await;
                     self.push_result(&tool_use_id, &name, &out);
@@ -632,8 +690,11 @@ impl Agent {
 
                     let mut assistant_blocks = Vec::new();
                     if !streamed_thinking.is_empty() {
-                        assistant_blocks
-                            .push(Block::Thinking { thinking: streamed_thinking, thinking_signature: None });
+                        assistant_blocks.push(Block::Thinking {
+                            thinking: streamed_thinking,
+                            thinking_signature: None,
+                            secs: None,
+                        });
                     }
                     if !streamed_text.is_empty() {
                         assistant_blocks.push(Block::Text { text: streamed_text });
@@ -820,6 +881,35 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_keeps_the_newest_messages_and_a_huge_old_one_does_not_empty_it() {
+        let (mut a, _rx) = agent_with(vec![], Configs::default());
+        let huge = "plan ".repeat(20_000);
+        a.messages.push(Message::user(&huge), None, false);
+        for n in 0..60 {
+            a.messages.push(Message::user(&format!("question {n}")), None, false);
+            let text = format!("answer {n} {}", "x".repeat(900));
+            a.messages.push(crate::testing::assistant(vec![Block::text(text)], StopReason::Stop), None, false);
+        }
+        a.messages.push(Message::user("continue"), None, false);
+
+        let handoff = a.build_antigravity_handoff().expect("a handoff");
+        assert!(handoff.len() <= HANDOFF_MAX_CHARS + 200, "bounded: {}", handoff.len());
+        assert!(handoff.contains("answer 59"), "the newest reply is there");
+        assert!(handoff.contains("earlier messages omitted"), "the cut is marked");
+        assert!(!handoff.contains("plan plan"), "the huge first message is out, not the whole handoff");
+        assert!(!handoff.contains("answer 0 "), "the oldest replies were dropped, not the newest");
+        let (old, new) = (handoff.find("question 40"), handoff.find("question 59"));
+        assert!(old.is_some() && new.is_some() && old < new, "kept messages stay in order");
+    }
+
+    #[test]
+    fn a_long_message_in_a_handoff_is_cut_and_a_short_one_is_not() {
+        assert_eq!(clip("abc", 3), "abc");
+        assert_eq!(clip("abcd", 3), "abc…[cut]");
+        assert_eq!(clip("ééé", 2), "éé…[cut]");
+    }
+
+    #[test]
     fn failover_compatibility_rejects_antigravity_models() {
         let model = ModelSpec::antigravity("gemini-4-neon-low");
         assert!(turn::failover_compatibility(&model, &[], 0).is_err());
@@ -894,6 +984,70 @@ done
             assert!(log.contains("\"id\":7002") && log.contains("\"optionId\":\"allow\""), "mcp_mu_* must be allowed");
 
             a.shutdown_antigravity().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn a_turn_after_leaving_antigravity_with_its_tool_results_in_the_history_answers() {
+        run(async {
+            let dir = tmp_dir();
+            let fake_bin = dir.join("fake-agy");
+            std::fs::write(dir.join("a.txt"), "a file\n").expect("a file to read");
+            // An `agy` that reads a file through mu's MCP server, as the real one does, then answers.
+            let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"x","version":"1"},"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      URL=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      TOK=$(printf '%s' "$line" | sed -n 's/.*"value":"Bearer \([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ag-sess-1","models":{"currentModelId":"gemini-4-neon-low","availableModels":[{"modelId":"gemini-4-neon-low","name":"G"}]},"configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reading"}}}}\n'
+      curl -s -X POST "$URL" -H "Authorization: Bearer $TOK" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"path":"a.txt"}}}' > /dev/null
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"503 no capacity"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+            std::fs::write(&fake_bin, script).expect("write fake");
+            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+
+            let mut cfg = Configs::default();
+            cfg.mu.antigravity.enabled = true;
+            cfg.mu.antigravity.command = Some(fake_bin.display().to_string());
+
+            let reply = crate::testing::assistant(vec![Block::text("from anthropic")], StopReason::Stop);
+            let (mut a, mut rx) = agent_with(vec![Ok(reply)], cfg);
+            a.cwd = dir.clone();
+            a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
+            a.model.model = ModelSpec::antigravity("gemini-4-neon-low");
+
+            a.turn(Some("look around".into())).await;
+            drain(&mut rx);
+            assert!(
+                a.messages.iter().any(|m| matches!(m, Message::ToolResult { .. })),
+                "the tool ran through mu, so the test means something"
+            );
+            let path = a.session.as_ref().expect("a session").path.clone();
+
+            a.drop_antigravity();
+            a.model.model = ModelSpec::gateway("anthropic/m", 200_000, 8192);
+            a.turn(Some("continue".into())).await;
+            let evs = drain(&mut rx);
+
+            assert!(evs.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "from anthropic")), "no reply");
+            assert!(matches!(evs.last(), Some(AgentEvent::TurnEnd { aborted: false })), "the turn did not end");
+            assert!(a.session.as_ref().is_some_and(|s| s.path == path), "the session is still held");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

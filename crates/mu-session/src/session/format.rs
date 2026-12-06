@@ -1,12 +1,14 @@
-//! The session file format: entry kinds, the fixed title slot, and `load`, which reads a session
-//! back along its active chain.
+//! The session file format: entry kinds, the fixed title slot, `load`, which reads a session back along its active
+//! chain, and `history_page`, which reads one page of it without loading the rest.
 use anyhow::{Context, Result, bail};
+use mu_base::events::AgentEvent;
 use mu_base::message::Message;
 use mu_common::time::iso_ms;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub(super) const TITLE_SLOT_BYTES: usize = 256;
 
@@ -163,15 +165,28 @@ struct ProbeMessage {
     is_error: Option<bool>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes this thread read from session files, and the entries it deserialized: what the cost tests count.
+    static READ_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static READ_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn read_at(r: &mut std::io::BufReader<File>, offset: u64) -> Option<Value> {
     use std::io::{BufRead, Seek, SeekFrom};
     r.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = Vec::new();
     r.read_until(b'\n', &mut buf).ok()?;
+    #[cfg(test)]
+    {
+        READ_BYTES.with(|c| c.set(c.get() + buf.len() as u64));
+        READ_ENTRIES.with(|c| c.set(c.get() + 1));
+    }
     serde_json::from_slice(&buf).ok()
 }
 
-/// The first pass over a file: an index of its entries, and the active chain's end.
+/// The first pass over a file: an index of its entries, and the active chain's end. It can be carried on from where
+/// it stopped (`read_more`), which is how a page of a growing file is found without reading the file again.
 struct Scan {
     title: Option<String>,
     index: Vec<Index>,
@@ -180,9 +195,119 @@ struct Scan {
     last: Option<usize>,
     /// 1-based line numbers, with offsets, of lines that did not parse or carry no id.
     damaged: Vec<(usize, u64)>,
+    /// Where the next line starts: the end of what was read.
+    end: u64,
+    line_no: usize,
+    header_seen: bool,
+    first_seen: bool,
+    /// The last line read ended with a newline. One that did not may be a write in progress.
+    complete: bool,
 }
 
 impl Scan {
+    fn new() -> Self {
+        Self {
+            title: None,
+            index: Vec::new(),
+            by_id: HashMap::new(),
+            last: None,
+            damaged: Vec::new(),
+            end: 0,
+            line_no: 0,
+            header_seen: false,
+            first_seen: false,
+            complete: true,
+        }
+    }
+
+    /// Reads the lines from `self.end` on and adds them to the index.
+    fn read_more(&mut self, path: &Path) -> Result<()> {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        let file = File::open(path).with_context(|| format!("read {}", path.display()))?;
+        let mut reader = BufReader::new(file);
+        reader.seek(SeekFrom::Start(self.end))?;
+        let mut offset = self.end;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let start = offset;
+            let n = reader.read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            #[cfg(test)]
+            READ_BYTES.with(|c| c.set(c.get() + n as u64));
+            offset += n as u64;
+            self.line_no += 1;
+            self.complete = buf.ends_with(b"\n");
+            if buf.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            if !self.header_seen {
+                let v: Option<Value> = serde_json::from_slice(&buf).ok();
+                if !self.first_seen && v.as_ref().is_some_and(|v| v["type"] == "title") {
+                    self.first_seen = true;
+                    self.title = v.as_ref().and_then(slot_title);
+                    continue;
+                }
+                // A title slot torn by a crash: full size, not JSON. The file goes on without a title.
+                if !self.first_seen && v.is_none() && n == TITLE_SLOT_BYTES {
+                    self.first_seen = true;
+                    continue;
+                }
+                if !v.is_some_and(|h| h["type"] == "session" && h["version"] == 3) {
+                    bail!("not a v3 session file: {}", path.display());
+                }
+                self.header_seen = true;
+                continue;
+            }
+            let Some(p) = serde_json::from_slice::<Probe>(&buf).ok().filter(|p| p.id.is_some()) else {
+                self.damaged.push((self.line_no, start));
+                continue;
+            };
+            let Some(id) = p.id else { continue };
+            let kind = p.kind.unwrap_or_default();
+            let todo = kind == "message"
+                && p.message.is_some_and(|m| m.tool_name.as_deref() == Some("todo") && m.is_error == Some(false));
+            let custom = |name: &str| kind == "custom" && p.custom_type.as_deref() == Some(name);
+            let (plugin_ctx, review_base) = (custom("plugin_context"), custom("review_base"));
+            let (claude_runtime, antigravity_runtime) = (custom("claude_runtime_v1"), custom("antigravity_runtime_v1"));
+            let (cwd_change, model_chain) = (custom(super::file::CWD_CHANGE), custom("model_chain"));
+            self.by_id.insert(id.clone(), self.index.len());
+            self.last = Some(self.index.len());
+            self.index.push(Index {
+                id,
+                parent: p.parent_id,
+                offset: start,
+                kind,
+                todo,
+                plugin_ctx,
+                review_base,
+                claude_runtime,
+                antigravity_runtime,
+                cwd_change,
+                model_chain,
+            });
+        }
+        self.end = offset;
+        if !self.header_seen {
+            bail!("not a v3 session file: {}", path.display());
+        }
+        Ok(())
+    }
+
+    /// How many bytes the line of entry `i` takes (the lines up to the next entry's, or the end of what was read).
+    fn line_bytes(&self, i: usize) -> usize {
+        let next = self.index.get(i + 1).map_or(self.end, |e| e.offset);
+        next.saturating_sub(self.index[i].offset) as usize
+    }
+
+    /// Whether the last entry indexed is still where it was: a file rewritten in place under the index shows here.
+    fn last_entry_intact(&self, path: &Path) -> bool {
+        let Some(last) = self.index.last() else { return true };
+        let Ok(file) = File::open(path) else { return false };
+        read_at(&mut std::io::BufReader::new(file), last.offset).is_some_and(|v| v["id"].as_str() == Some(&last.id))
+    }
     /// Positions in `index` of the active chain, root first.
     fn chain(&self) -> Vec<usize> {
         let mut chain: Vec<usize> = Vec::new();
@@ -226,83 +351,133 @@ pub(super) fn chain_lines(path: &Path) -> Result<Vec<(String, Option<String>, u6
 
 /// Reads line by line and keeps only an index.
 fn scan(path: &Path) -> Result<Scan> {
-    use std::io::{BufRead, BufReader};
-    let file = File::open(path).with_context(|| format!("read {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut offset = 0u64;
-    let mut buf = Vec::new();
-    let mut title = None;
-    let mut header_seen = false;
-    let mut first_seen = false;
-    let mut index: Vec<Index> = Vec::new();
-    let mut by_id: HashMap<String, usize> = HashMap::new();
-    let mut last: Option<usize> = None;
-    let mut damaged: Vec<(usize, u64)> = Vec::new();
-    let mut line_no = 0usize;
-    loop {
-        buf.clear();
-        let start = offset;
-        let n = reader.read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        offset += n as u64;
-        line_no += 1;
-        if buf.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        if !header_seen {
-            let v: Option<Value> = serde_json::from_slice(&buf).ok();
-            if !first_seen && v.as_ref().is_some_and(|v| v["type"] == "title") {
-                first_seen = true;
-                title = v.as_ref().and_then(slot_title);
-                continue;
+    let mut scan = Scan::new();
+    scan.read_more(path)?;
+    Ok(scan)
+}
+
+/// Where the window of messages a session loads begins, as a position in `chain`: entries before the latest
+/// compaction's first kept entry are summarized away. With the compaction entry that says so, if there is one.
+fn compaction_window(index: &[Index], chain: &[usize], rd: &mut std::io::BufReader<File>) -> (usize, Option<Value>) {
+    let Some(c) = chain.iter().rposition(|&i| index[i].kind == "compaction") else { return (0, None) };
+    let v = read_at(rd, index[chain[c]].offset).unwrap_or(Value::Null);
+    let kept = v["firstKeptEntryId"].as_str();
+    let start = chain[..c].iter().position(|&i| Some(index[i].id.as_str()) == kept).unwrap_or(c);
+    (start, Some(v))
+}
+
+/// How many session files keep an index between page reads.
+const INDEXED_FILES: usize = 8;
+
+/// The indexes of the files `history_page` has read, least recently used first. An index holds ids and line
+/// offsets, never messages. It stays right while the file only grows: a session file is append-only except for its
+/// title slot, which is rewritten in place at the same size. A shorter file, a last entry that is no longer where
+/// the index put it, or a tail that did not end its line (a write in progress) read the file afresh.
+static INDEXES: Mutex<Vec<(PathBuf, Arc<Mutex<Scan>>)>> = Mutex::new(Vec::new());
+
+/// `f` over the index of `path`, brought up to what the file holds now.
+fn with_index<T>(path: &Path, f: impl FnOnce(&Scan) -> Result<T>) -> Result<T> {
+    let handle = {
+        let mut all = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
+        match all.iter().position(|(p, _)| p == path) {
+            Some(i) => {
+                let entry = all.remove(i);
+                let handle = entry.1.clone();
+                all.push(entry);
+                handle
             }
-            // A title slot torn by a crash: full size, not JSON. The file goes on without a title.
-            if !first_seen && v.is_none() && n == TITLE_SLOT_BYTES {
-                first_seen = true;
-                continue;
+            None => {
+                if all.len() >= INDEXED_FILES {
+                    all.remove(0);
+                }
+                let handle = Arc::new(Mutex::new(Scan::new()));
+                all.push((path.to_path_buf(), handle.clone()));
+                handle
             }
-            if !v.is_some_and(|h| h["type"] == "session" && h["version"] == 3) {
-                bail!("not a v3 session file: {}", path.display());
-            }
-            header_seen = true;
-            continue;
         }
-        let Some(p) = serde_json::from_slice::<Probe>(&buf).ok().filter(|p| p.id.is_some()) else {
-            damaged.push((line_no, start));
-            continue;
+    };
+    let mut scan = handle.lock().unwrap_or_else(|e| e.into_inner());
+    let len = std::fs::metadata(path).with_context(|| format!("read {}", path.display()))?.len();
+    if scan.header_seen && scan.complete && len >= scan.end && scan.last_entry_intact(path) {
+        if len > scan.end {
+            scan.read_more(path)?;
+        }
+    } else {
+        *scan = Scan::new();
+        scan.read_more(path)?;
+    }
+    f(&scan)
+}
+
+/// The least a chunk of messages a page is cut from reaches back, in bytes of the file.
+const PAGE_CHUNK_MIN: usize = 64 * 1024;
+
+/// One page of a session's stored history, without loading the rest: the events of the messages up to and including
+/// the entry `upto` (the end of the conversation for `None`), reaching back about `budget` bytes (`size` says how many
+/// bytes events come to) and on to the start of the turn it stopped in, and the entry the conversation before the
+/// page ends at. It is what `mu_base::message::history_page` gives over `load`'s messages, read from the entries
+/// that make the page: the file is indexed once (`INDEXES`), and a page deserializes only the lines it needs.
+pub fn history_page(
+    path: &Path,
+    upto: Option<&str>,
+    budget: usize,
+    size: impl Fn(&[AgentEvent]) -> usize,
+) -> Result<(Vec<AgentEvent>, Option<String>)> {
+    with_index(path, |scan| {
+        let chain = scan.chain();
+        let mut rd = std::io::BufReader::new(File::open(path)?);
+        let (start, _) = compaction_window(&scan.index, &chain, &mut rd);
+        let kinds = |i: usize| matches!(scan.index[i].kind.as_str(), "message" | "custom_message");
+        let held: Vec<usize> = chain[start..].iter().copied().filter(|&i| kinds(i)).collect();
+        let end = match upto {
+            None => held.len(),
+            // An entry that is not one of the messages loaded: nothing is before it.
+            Some(id) => held.iter().position(|&i| scan.index[i].id == id).map_or(0, |p| p + 1),
         };
-        let Some(id) = p.id else { continue };
-        let kind = p.kind.unwrap_or_default();
-        let todo = kind == "message"
-            && p.message.is_some_and(|m| m.tool_name.as_deref() == Some("todo") && m.is_error == Some(false));
-        let plugin_ctx = kind == "custom" && p.custom_type.as_deref() == Some("plugin_context");
-        let review_base = kind == "custom" && p.custom_type.as_deref() == Some("review_base");
-        let claude_runtime = kind == "custom" && p.custom_type.as_deref() == Some("claude_runtime_v1");
-        let antigravity_runtime = kind == "custom" && p.custom_type.as_deref() == Some("antigravity_runtime_v1");
-        let cwd_change = kind == "custom" && p.custom_type.as_deref() == Some(super::file::CWD_CHANGE);
-        let model_chain = kind == "custom" && p.custom_type.as_deref() == Some("model_chain");
-        by_id.insert(id.clone(), index.len());
-        last = Some(index.len());
-        index.push(Index {
-            id,
-            parent: p.parent_id,
-            offset: start,
-            kind,
-            todo,
-            plugin_ctx,
-            review_base,
-            claude_runtime,
-            antigravity_runtime,
-            cwd_change,
-            model_chain,
-        });
+        // Bytes of the file stand in for the page's size until the messages are read; a chunk that does not reach
+        // back to the start of a turn is read again, longer.
+        let mut want = budget.max(PAGE_CHUNK_MIN).saturating_mul(2);
+        loop {
+            let (mut lo, mut bytes) = (end, 0usize);
+            while lo > 0 && bytes < want {
+                lo -= 1;
+                bytes += scan.line_bytes(held[lo]);
+            }
+            let (mut messages, mut ids) = read_messages(&mut rd, &scan.index, &held[lo..end]);
+            mu_base::message::repair_tool_pairs_with_ids(&mut messages, Some(&mut ids));
+            // The page starts inside the chunk, so it starts at a turn the chunk holds whole.
+            if lo == 0 || mu_base::message::page_back(&messages, messages.len(), budget, &size) > 0 {
+                return Ok(mu_base::message::history_page(&messages, &ids, None, budget, &size));
+            }
+            want = want.saturating_mul(2);
+        }
+    })
+}
+
+/// The messages of the entries `at`, as `parse` loads them: a `system` message and one that does not parse are
+/// left out, a `custom_message` is a reminder to the model.
+fn read_messages(rd: &mut std::io::BufReader<File>, index: &[Index], at: &[usize]) -> (Vec<Message>, Vec<String>) {
+    let (mut messages, mut ids) = (Vec::new(), Vec::new());
+    for &i in at {
+        let e = &index[i];
+        let Some(v) = read_at(rd, e.offset) else { continue };
+        if e.kind == "message" {
+            if v["message"]["role"] == "system" {
+                continue;
+            }
+            let Ok(m) = serde_json::from_value::<Message>(v["message"].clone()) else { continue };
+            messages.push(m);
+        } else {
+            let text = match &v["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(a) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                _ => continue,
+            };
+            messages.push(Message::user(&format!("<system-reminder>\n{text}\n</system-reminder>")));
+        }
+        ids.push(e.id.clone());
     }
-    if !header_seen {
-        bail!("not a v3 session file: {}", path.display());
-    }
-    Ok(Scan { title, index, by_id, last, damaged })
+    (messages, ids)
 }
 
 /// Two passes over the file. The first (`scan`) keeps only an index; the second deserializes just
@@ -318,13 +493,8 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
     let mut rd = BufReader::new(File::open(path)?);
     let mut loaded = Loaded { title, ..Default::default() };
     loaded.warnings.extend(cut);
-    // Entries before the latest compaction's first kept entry are summarized away.
-    let comp = chain.iter().rposition(|&i| index[i].kind == "compaction");
-    let mut start = 0;
-    if let Some(c) = comp {
-        let v = read_at(&mut rd, index[chain[c]].offset).unwrap_or(Value::Null);
-        let kept = v["firstKeptEntryId"].as_str();
-        start = chain[..c].iter().position(|&i| Some(index[i].id.as_str()) == kept).unwrap_or(c);
+    let (start, compaction) = compaction_window(&index, &chain, &mut rd);
+    if let Some(v) = compaction {
         loaded.compaction = Some(CompactionState { summary: v["summary"].as_str().unwrap_or_default().into() });
     }
     let last_todo = chain.iter().rposition(|&i| index[i].todo);
@@ -522,5 +692,213 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["root", "leaf"]);
+    }
+
+    /// A session file written line by line, as the agent writes one: every entry under the one before it.
+    struct Written {
+        lines: Vec<String>,
+        parent: Value,
+        n: usize,
+        users: Vec<String>,
+        results: Vec<String>,
+    }
+
+    impl Written {
+        fn new() -> Self {
+            let header = json!({"type":"session","version":3,"id":"a","timestamp":"t","cwd":"/"});
+            Self { lines: vec![header.to_string()], parent: Value::Null, n: 0, users: vec![], results: vec![] }
+        }
+
+        fn entry(&mut self, mut v: Value) -> String {
+            self.n += 1;
+            let id = format!("e{}", self.n);
+            v["id"] = json!(id);
+            v["parentId"] = self.parent.clone();
+            self.parent = json!(id);
+            self.lines.push(v.to_string());
+            id
+        }
+
+        fn message(&mut self, m: Value) -> String {
+            self.entry(json!({"type":"message","message":m}))
+        }
+
+        /// A turn: a prompt, a call, its result of `filler` bytes, and a reply.
+        fn turn(&mut self, i: usize, filler: usize) {
+            let usage = json!({"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"total":0.0}});
+            let assistant = |blocks: Value, stop: &str| {
+                json!({"role":"assistant","content":blocks,"api":"a","provider":"p","model":"m","usage":usage,
+                       "stopReason":stop,"timestamp":2})
+            };
+            let user = self.message(json!({"role":"user","content":format!("q{i}"),"timestamp":1}));
+            self.users.push(user);
+            let call = json!([{"type":"toolCall","id":format!("c{i}"),"name":"bash","arguments":{"command":"ls"}}]);
+            self.message(assistant(call, "toolUse"));
+            let result = self.message(json!({"role":"toolResult","toolCallId":format!("c{i}"),"toolName":"bash",
+                "content":[{"type":"text","text":"x".repeat(filler)}],"isError":false,"timestamp":3}));
+            self.results.push(result);
+            self.message(assistant(json!([{"type":"text","text":format!("a{i} {}", "y".repeat(filler / 2))}]), "stop"));
+        }
+
+        fn write(&self, path: &Path) {
+            std::fs::write(path, self.lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        }
+    }
+
+    /// Every page from the end of the conversation back to its start: the events as wire JSON, and where the earlier
+    /// history ends. `reference` reads them the way `load` and `mu_base::message::history_page` do.
+    fn pages(path: &Path, budget: usize, reference: bool) -> Vec<(String, Option<String>)> {
+        let (mut out, mut upto) = (Vec::new(), None::<String>);
+        loop {
+            let (events, earlier) = if reference {
+                let l = load(path).unwrap();
+                mu_base::message::history_page(
+                    &l.messages,
+                    &l.entry_ids,
+                    upto.as_deref(),
+                    budget,
+                    mu_base::wire::events_size,
+                )
+            } else {
+                history_page(path, upto.as_deref(), budget, mu_base::wire::events_size).unwrap()
+            };
+            out.push((serde_json::to_string(&events).unwrap(), earlier.clone()));
+            let Some(e) = earlier else { return out };
+            upto = Some(e);
+            assert!(out.len() < 5_000, "paging does not end");
+        }
+    }
+
+    fn assert_same_pages(w: &Written, what: &str) {
+        let d = tmp("pages");
+        let p = d.join("s.jsonl");
+        w.write(&p);
+        assert!(pages(&p, 700, true).len() > 1, "{what}: the session is paged");
+        for budget in [1, 700, 5_000, 60_000, usize::MAX / 4] {
+            assert_eq!(pages(&p, budget, false), pages(&p, budget, true), "{what}, budget {budget}");
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn pages_are_what_load_and_history_page_give_for_a_plain_session() {
+        let mut w = Written::new();
+        (1..=40).for_each(|i| w.turn(i, 50 + i * 37 % 400));
+        assert_same_pages(&w, "linear");
+    }
+
+    #[test]
+    fn pages_follow_the_active_branch_only() {
+        let mut w = Written::new();
+        (1..=12).for_each(|i| w.turn(i, 200));
+        let fork = w.parent.clone();
+        w.message(json!({"role":"user","content":"abandoned","timestamp":1}));
+        w.message(json!({"role":"user","content":"abandoned too","timestamp":1}));
+        w.parent = fork;
+        (13..=20).for_each(|i| w.turn(i, 200));
+        assert_same_pages(&w, "branch");
+    }
+
+    #[test]
+    fn pages_stop_at_the_latest_compactions_first_kept_entry() {
+        let mut w = Written::new();
+        (1..=24).for_each(|i| w.turn(i, 300));
+        let kept = w.users[9].clone();
+        w.entry(json!({"type":"compaction","summary":"s","firstKeptEntryId":kept,"tokensBefore":1}));
+        (25..=30).for_each(|i| w.turn(i, 300));
+        assert_same_pages(&w, "compaction at a prompt");
+
+        // The window may begin at a result whose call went with the summary: it is dropped, as `load` drops it.
+        let mut w = Written::new();
+        (1..=10).for_each(|i| w.turn(i, 300));
+        let kept = w.results[4].clone();
+        w.entry(json!({"type":"compaction","summary":"s","firstKeptEntryId":kept,"tokensBefore":1}));
+        (11..=14).for_each(|i| w.turn(i, 300));
+        assert_same_pages(&w, "compaction at an orphan result");
+
+        let mut w = Written::new();
+        (1..=6).for_each(|i| w.turn(i, 300));
+        w.entry(json!({"type":"compaction","summary":"s","firstKeptEntryId":"nowhere","tokensBefore":1}));
+        (7..=9).for_each(|i| w.turn(i, 300));
+        assert_same_pages(&w, "compaction that names no entry");
+    }
+
+    #[test]
+    fn pages_skip_what_load_skips_and_turn_reminders_into_messages() {
+        let mut w = Written::new();
+        (1..=5).for_each(|i| w.turn(i, 200));
+        w.entry(json!({"type":"custom_message","customType":"x","content":"remember this","display":true}));
+        w.message(json!({"role":"system","content":"a system prompt"}));
+        w.message(json!({"role":"user"}));
+        w.lines.push("{ this line is damaged".into());
+        w.entry(json!({"type":"custom_message","customType":"x","content":[{"type":"text","text":"in blocks"}]}));
+        w.entry(json!({"type":"custom_message","customType":"x","content":7}));
+        w.entry(json!({"type":"model_change","model":"p/m"}));
+        (6..=12).for_each(|i| w.turn(i, 200));
+        assert_same_pages(&w, "skipped entries");
+    }
+
+    #[test]
+    fn a_session_that_grows_or_is_rewritten_is_paged_afresh() {
+        let d = tmp("pages-growth");
+        let p = d.join("s.jsonl");
+        let mut w = Written::new();
+        (1..=10).for_each(|i| w.turn(i, 300));
+        w.write(&p);
+        assert_eq!(pages(&p, 2_000, false), pages(&p, 2_000, true));
+        // appended to: the page at the end holds the new turns
+        (11..=16).for_each(|i| w.turn(i, 300));
+        w.write(&p);
+        assert_eq!(pages(&p, 2_000, false), pages(&p, 2_000, true));
+        let last = history_page(&p, None, usize::MAX / 4, mu_base::wire::events_size).unwrap().0;
+        assert!(serde_json::to_string(&last).unwrap().contains("a16"));
+        // a line written in two parts: what is there is read, and the rest is read once it is written
+        let mut file = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        std::io::Write::write_all(&mut file, b"{\"type\":\"message\",\"id\":\"half").unwrap();
+        assert_eq!(pages(&p, 2_000, false), pages(&p, 2_000, true));
+        w.write(&p);
+        // shorter, with other bytes at the offsets the index holds
+        let mut w = Written::new();
+        (1..=4).for_each(|i| w.turn(i, 900));
+        w.write(&p);
+        assert_eq!(pages(&p, 2_000, false), pages(&p, 2_000, true));
+        // longer, with other bytes at the offsets the index holds
+        let mut w = Written::new();
+        (1..=30).for_each(|i| w.turn(i, 120));
+        w.write(&p);
+        assert_eq!(pages(&p, 2_000, false), pages(&p, 2_000, true));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_page_deep_in_a_big_session_reads_the_page_and_not_the_file() {
+        let d = tmp("pages-cost");
+        let p = d.join("s.jsonl");
+        let mut w = Written::new();
+        (1..=500).for_each(|i| w.turn(i, 8 * 1024));
+        w.write(&p);
+        let file = std::fs::metadata(&p).unwrap().len();
+        assert!(file > 6 * 1024 * 1024, "the session is big: {file} bytes");
+        let budget = 128 * 1024;
+        let read = |upto: Option<&str>| {
+            let before = (READ_BYTES.with(|c| c.get()), READ_ENTRIES.with(|c| c.get()));
+            let (_, earlier) = history_page(&p, upto, budget, mu_base::wire::events_size).unwrap();
+            let after = (READ_BYTES.with(|c| c.get()), READ_ENTRIES.with(|c| c.get()));
+            (earlier, after.0 - before.0, after.1 - before.1)
+        };
+        // the first page reads the file once, for its index
+        let (mut upto, first, _) = read(None);
+        assert!(first >= file, "the index reads the file once: {first} of {file}");
+        let mut deepest = (0, 0);
+        for _ in 0..25 {
+            let (earlier, bytes, entries) = read(upto.as_deref());
+            deepest = (deepest.0.max(bytes), deepest.1.max(entries));
+            upto = earlier;
+            assert!(upto.is_some(), "the session goes further back");
+        }
+        let (bytes, entries) = deepest;
+        assert!(bytes <= 8 * budget as u64, "a page read {bytes} bytes for a budget of {budget}");
+        assert!(entries <= 200, "a page deserialized {entries} entries");
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

@@ -49,7 +49,7 @@ impl Drop for Term {
         // Not `eprint!`: a second panic here aborts the process, and this runs exactly when the
         // terminal may have hung up.
         if fatal && !is_lost() {
-            let msg = PANIC.lock().ok().and_then(|mut g| g.take());
+            let msg = take_panic();
             say_err(format_args!("\r\n{}\r\n", msg.unwrap_or_else(|| "mu: internal error".into())));
         }
     }
@@ -72,8 +72,8 @@ pub fn tty() -> Option<std::os::fd::RawFd> {
 
 /// Rows between the cursor and the bottom of the drawn viewport; set by the renderer.
 static ROWS_BELOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// The latest panic message not yet shown.
-static PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// The panic messages not yet shown, oldest first: a second panic must not replace the first unseen one.
+static PANIC: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn set_rows_below(n: usize) {
     ROWS_BELOW.store(n, SeqCst);
@@ -82,7 +82,8 @@ pub fn set_rows_below(n: usize) {
 /// A panic recorded since the last call, to show as an error. Panics that are caught (a tool, a
 /// background task) land here; a fatal one is printed by `Term::drop` instead.
 pub fn take_panic() -> Option<String> {
-    PANIC.lock().ok().and_then(|mut g| g.take())
+    let seen = std::mem::take(&mut *PANIC.lock().ok()?);
+    (!seen.is_empty()).then(|| seen.join("\n"))
 }
 
 /// True once the terminal hung up.
@@ -235,7 +236,7 @@ pub fn install_panic_hook() {
             }
         }
         if let Ok(mut g) = PANIC.lock() {
-            *g = Some(msg);
+            g.push(msg);
         }
     }));
 }

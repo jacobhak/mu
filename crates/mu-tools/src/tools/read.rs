@@ -436,10 +436,11 @@ impl Tools {
             self.edit_store.record_seen_lines(&key, tag, &seen);
         }
         let mut result = ToolOutput::ok(out);
-        result.meta = Some(ToolMeta::File(FileMeta { path: disp.clone(), tag, plan: false }));
         if let Some(note) = self.repeated_read(&a.path, &result.text) {
             result.text.push_str(&note);
         }
+        let lines = Some(result.text.lines().count().saturating_sub(1));
+        result.meta = Some(ToolMeta::File(FileMeta { path: disp.clone(), tag, lines, ..Default::default() }));
         result
     }
 
@@ -485,7 +486,14 @@ enum Source {
 fn image_output(raw: Vec<u8>, disp: &str, mime: &str) -> ToolOutput {
     let n = raw.len();
     match mu_base::image::from_bytes(raw) {
-        Ok(img) => ToolOutput { images: vec![img], ..ToolOutput::ok(format!("Image: {disp} ({mime}, {n} bytes)")) },
+        Ok(img) => {
+            let image = Some(mu_base::tool::ImageMeta { mime: mime.to_string(), bytes: n as u64 });
+            ToolOutput {
+                images: vec![img],
+                meta: Some(ToolMeta::File(FileMeta { path: disp.to_string(), image, ..Default::default() })),
+                ..ToolOutput::ok(format!("Image: {disp} ({mime}, {n} bytes)"))
+            }
+        }
         Err(e) => ToolOutput::err(format!("{disp}: {e}")),
     }
 }
@@ -633,8 +641,9 @@ fn read_large(path: &Path, sel: Option<&str>, raw_mode: bool, disp: &str, size: 
         return ToolOutput::err(format!("{disp} has only {t} lines"));
     }
     let (out, _) = render(&head_line, disp, sel, raw_mode, &ranges, picker.finish(), total);
+    let lines = Some(out.lines().count().saturating_sub(1));
     ToolOutput {
-        meta: Some(ToolMeta::File(FileMeta { path: disp.to_string(), tag: None, plan: false })),
+        meta: Some(ToolMeta::File(FileMeta { path: disp.to_string(), lines, ..Default::default() })),
         ..ToolOutput::ok(out)
     }
 }

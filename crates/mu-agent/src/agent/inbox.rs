@@ -13,7 +13,7 @@ impl Agent {
             publish(&self.ports.inbox, &self.ports.events);
         }
         for s in &steer {
-            self.emit(AgentEvent::UserPrompt(s.text.clone()));
+            self.emit(AgentEvent::prompt_of(s));
             self.push(Message::user_input(s));
         }
         !steer.is_empty()

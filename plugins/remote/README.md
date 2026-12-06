@@ -69,7 +69,7 @@ The image comes from `plugins/remote/Dockerfile`, built from mu's repository roo
 | Command | Does |
 |---|---|
 | `mu-remote [NAME] [--resume ID \| -c] [--model M]` | pick or start an agent on NAME and attach to it |
-| `mu-remote new NAME [--model M]` | start an agent on NAME and print a session-source row for it (what mu's `/remote new` runs) |
+| `mu-remote new NAME [--model M] [--dir PATH]` | start an agent on NAME, in `PATH` there when given (no repository is sent), and print a session-source row for it (what mu's `/remote new` runs) |
 | `mu-remote connect NAME ID` | the encrypted stream to agent ID, for `mu --attach` |
 | `mu-remote bridge ID` | on the remote: the far end of `connect` |
 | `mu-remote key` | this machine's bridge key fingerprint |

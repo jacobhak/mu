@@ -1,0 +1,311 @@
+//! A session tile's own pieces: the header (title, host, and the `⋯` menu), and a draft's header with its host
+//! and folder pop-ups. The tile's body is assembled in `session.rs`, where the entities are.
+
+use super::composer::PickItem;
+use super::{Icon, ViewCtx, icon, popover, row, row_fg, separator, text, text_field};
+use crate::theme::{Theme, metrics, ty};
+use crate::ux::press;
+use gpui::prelude::*;
+use gpui::{App, Div, Window, deferred, div, px};
+use std::rc::Rc;
+
+/// What the `⋯` menu holds (the owner's decision): Rename…, Fork, Detach and Close Tile,
+/// Stop Agent….
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    Rename,
+    Fork,
+    Detach,
+    Stop,
+}
+
+impl Item {
+    fn label(self) -> &'static str {
+        match self {
+            Item::Rename => "Rename…",
+            Item::Fork => "Fork",
+            Item::Detach => "Detach and Close Tile",
+            Item::Stop => "Stop Agent…",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Item::Rename => "tile-menu-rename",
+            Item::Fork => "tile-menu-fork",
+            Item::Detach => "tile-menu-detach",
+            Item::Stop => "tile-menu-stop",
+        }
+    }
+}
+
+/// The menu: whether it is open, and which items the tile has (a tile with no agent only closes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Menu {
+    pub open: bool,
+    pub has_agent: bool,
+}
+
+impl Menu {
+    pub fn items(&self) -> &'static [Item] {
+        if self.has_agent { &[Item::Rename, Item::Fork, Item::Detach, Item::Stop] } else { &[Item::Detach] }
+    }
+}
+
+/// What a click in the header asks: the `⋯` opens or closes the menu, a click outside it closes it, a row is chosen.
+/// A draft's host and folder buttons open or close their pop-up, a row of it is chosen, a click outside closes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    Toggle,
+    Close,
+    Item(Item),
+    Place(Open),
+    Row(usize),
+    Dismiss,
+}
+
+pub type Pick = Rc<dyn Fn(Press, &mut Window, &mut App)>;
+
+/// The header row: the title (truncated), the host in secondary text, and the `⋯` button, whose menu opens under it.
+/// A header drawn with no `pick` (a scene) has no `⋯`.
+pub fn header(c: &ViewCtx, title: &str, host: &str, menu: &Menu, pick: Option<&Pick>) -> Div {
+    let t = c.t;
+    let row_ = header_row(t)
+        .child(press::truncated(
+            "session-title",
+            div().flex_1().font_weight(ty::BODY.emphasized).child(title.to_string()),
+            title.to_string(),
+        ))
+        .child(div().flex_none().text_color(t.secondary).child(host.to_string()));
+    match pick {
+        Some(pick) => with_menu(c, row_, menu, pick),
+        None => row_,
+    }
+}
+
+/// Which of a draft's two pop-ups hangs under its button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Open {
+    Host,
+    Folder,
+}
+
+/// What a draft's header shows: its folder and host, the open pop-up's rows, or the path being typed.
+#[derive(Clone, Debug, Default)]
+pub struct Place {
+    pub folder: String,
+    pub host: String,
+    pub open: Option<Open>,
+    /// The rows of the open pop-up.
+    pub items: Vec<PickItem>,
+    /// The text of the one-line folder field, which hangs under the folder button in place of its rows.
+    pub typing: Option<String>,
+}
+
+/// A draft's header: its folder (emphasized, where the title sits once it has a session) and its host as pop-up
+/// buttons, then the `⋯`. A pop-up hangs under its button.
+pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>) -> Div {
+    let t = c.t;
+    let folder_open = place.open == Some(Open::Folder);
+    let button = |which: Open, i: Icon, value: &str, emphasized: bool, open: bool| {
+        let id = match which {
+            Open::Folder => "place-folder",
+            Open::Host => "place-host",
+        };
+        let el = place_button(t, i, value, emphasized, open);
+        match pick {
+            Some(pick) => {
+                let choose = pick.clone();
+                press::pressable_fill(id, el, Some(t.border), move |_, window, cx| {
+                    choose(Press::Place(which), window, cx)
+                })
+                .debug_selector(move || id.to_string())
+            }
+            None => el.id(id),
+        }
+    };
+    let mut row_ = header_row(t)
+        .child(button(Open::Folder, Icon::Folder, &place.folder, true, folder_open))
+        .child(div().flex_1())
+        .child(button(Open::Host, Icon::Server, &place.host, false, place.open == Some(Open::Host)));
+    row_ = match pick {
+        Some(pick) => with_menu(c, row_, menu, pick),
+        None => row_,
+    };
+    if let Some(open) = place.open {
+        let hang = div().absolute().top_full().pt(px(metrics::GRID));
+        let body = match (open, &place.typing) {
+            (Open::Folder, Some(text)) => {
+                hang.left(px(metrics::PAD)).child(deferred(dismissing(folder_field(t, text), pick)))
+            }
+            (Open::Folder, None) => {
+                hang.left(px(metrics::PAD)).child(deferred(dismissing(items_menu(t, &place.items, pick), pick)))
+            }
+            (Open::Host, _) => {
+                hang.right(px(metrics::PAD)).child(deferred(dismissing(items_menu(t, &place.items, pick), pick)))
+            }
+        };
+        row_ = row_.child(body);
+    }
+    row_
+}
+
+/// `pop` closing when the pointer goes down outside it. It occludes what is under it, as the `⋯` menu does.
+fn dismissing(pop: Div, pick: Option<&Pick>) -> Div {
+    match pick {
+        Some(pick) => {
+            let close = pick.clone();
+            pop.occlude().on_mouse_down_out(move |_, window, cx| close(Press::Dismiss, window, cx))
+        }
+        None => pop,
+    }
+}
+
+/// A pop-up button (HIG pop-up buttons): icon, value, chevron on `fill`. `emphasized` for the folder, which stands
+/// where the title does.
+fn place_button(t: &Theme, i: Icon, value: &str, emphasized: bool, open: bool) -> Div {
+    div()
+        .flex()
+        .flex_shrink(1.0)
+        .min_w_0()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::CONTROL_H_SM))
+        .px(px(metrics::GRID))
+        .rounded(px(metrics::RADIUS))
+        .bg(if open { t.border } else { t.fill })
+        .child(icon(i, ty::BODY, t.secondary))
+        .child(press::truncated(
+            if emphasized { "place-folder" } else { "place-host" },
+            div()
+                .when(emphasized, |d| d.font_weight(ty::BODY.emphasized))
+                .when(!emphasized, |d| d.text_color(t.secondary))
+                .child(value.to_string()),
+            value.to_string(),
+        ))
+        .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary))
+}
+
+/// The element id of a draft pop-up's `n`th row, which the end-to-end tests click.
+pub fn row_id(n: usize) -> &'static str {
+    const IDS: [&str; 12] = [
+        "place-row-0",
+        "place-row-1",
+        "place-row-2",
+        "place-row-3",
+        "place-row-4",
+        "place-row-5",
+        "place-row-6",
+        "place-row-7",
+        "place-row-8",
+        "place-row-9",
+        "place-row-10",
+        "place-row-11",
+    ];
+    IDS.get(n).copied().unwrap_or("place-row-more")
+}
+
+/// A pop-up's rows: the checkmark on the current value, a hairline above a row that asks for one.
+fn items_menu(t: &Theme, items: &[PickItem], pick: Option<&Pick>) -> Div {
+    popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).max_w(px(metrics::LEFT_BAR_W * 2.0)).children(
+        items.iter().enumerate().flat_map(|(n, m)| {
+            let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+            let body = row(t, m.selected, true)
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(ty::BODY.line))
+                        .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, row_fg(t, m.selected, true, t.label)))),
+                )
+                .child(press::truncated(
+                    press::item_id("pick-label", n),
+                    div().flex_1().child(m.label.clone()),
+                    m.label.clone(),
+                ));
+            let r = match pick {
+                Some(pick) => {
+                    let choose = pick.clone();
+                    press::pressable_fill(row_id(n), body, Some(t.fill), move |_, window, cx| {
+                        choose(Press::Row(n), window, cx)
+                    })
+                    .debug_selector(move || row_id(n).to_string())
+                }
+                None => body.id(row_id(n)),
+            };
+            sep.into_iter().chain(std::iter::once(r.into_any_element()))
+        }),
+    )
+}
+
+/// "Other Folder…": a path typed on the draft's host, under the folder button.
+fn folder_field(t: &Theme, typed: &str) -> Div {
+    popover(t)
+        .w(px(metrics::LEFT_BAR_W * 1.5))
+        .gap(px(metrics::GRID))
+        .child(div().px(px(metrics::GRID)).child(super::small(t).child("Folder on this host · Return to start there")))
+        .child(text_field(t, typed, "/path/to/folder", true))
+}
+
+fn header_row(t: &Theme) -> Div {
+    text(t, ty::BODY)
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .h(px(metrics::ROW_H + 4.0))
+        .px(px(metrics::PAD))
+}
+
+/// `row_` with the `⋯` button at its end, and the menu under it while it is open.
+fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
+    let t = c.t;
+    let toggle = pick.clone();
+    row_ = row_.child(press::tip(
+        press::pressable_fill(
+            "tile-menu",
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(metrics::CONTROL_H_SM))
+                .rounded(px(metrics::RADIUS))
+                .when(menu.open, |d| d.bg(t.fill))
+                .debug_selector(|| "tile-menu".to_string())
+                .child(icon(Icon::Ellipsis, ty::BODY, t.secondary)),
+            Some(t.fill),
+            move |_, window, cx| toggle(Press::Toggle, window, cx),
+        ),
+        "Actions",
+    ));
+    if menu.open {
+        let close = pick.clone();
+        row_ = row_.child(
+            div().absolute().top_full().right(px(metrics::PAD)).child(deferred(
+                popover(t)
+                    .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+                    .occlude()
+                    .on_mouse_down_out(move |_, window, cx| close(Press::Close, window, cx))
+                    .children(menu.items().iter().enumerate().flat_map(|(n, item)| {
+                        let choose = pick.clone();
+                        let item = *item;
+                        // Stopping the agent is set apart from the rest by a hairline.
+                        let sep = (item == Item::Stop && n > 0)
+                            .then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+                        let r =
+                            press::pressable_fill(
+                                item.id(),
+                                row(t, false, true)
+                                    .debug_selector(move || item.id().to_string())
+                                    .child(press::truncated("label", div().flex_1().child(item.label()), item.label())),
+                                Some(t.fill),
+                                move |_, window, cx| choose(Press::Item(item), window, cx),
+                            );
+                        sep.into_iter().chain(std::iter::once(r.into_any_element()))
+                    })),
+            )),
+        );
+    }
+    row_
+}

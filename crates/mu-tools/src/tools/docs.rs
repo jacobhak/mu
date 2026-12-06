@@ -20,6 +20,7 @@ const PAGES: &[(&str, &str)] = &[
     ("background-jobs.md", include_str!("../../../../docs/background-jobs.md")),
     ("config.md", include_str!("../../../../docs/config.md")),
     ("custom-agents.md", include_str!("../../../../docs/custom-agents.md")),
+    ("desktop-app.md", include_str!("../../../../docs/desktop-app.md")),
     ("detached-runs.md", include_str!("../../../../docs/detached-runs.md")),
     ("durable-plans.md", include_str!("../../../../docs/durable-plans.md")),
     ("ghost-text.md", include_str!("../../../../docs/ghost-text.md")),

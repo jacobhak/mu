@@ -41,25 +41,30 @@ pub fn set_abort_signal() {
     ABORT.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The client an agent serves: its host name and when it attached (unix seconds).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ClientInfo {
-    pub host: String,
-    pub since: i64,
-}
+pub use mu_base::live::{ClientInfo, LiveSession};
 
 /// What an agent adds to every owner record this process holds: a request waits for the user, and
 /// who is attached.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attention {
     pub waiting: bool,
+    /// The connection that controls the session.
     pub client: Option<ClientInfo>,
+    /// Every connection the session serves, the controller included.
+    pub clients: Vec<ClientInfo>,
+    /// A turn runs.
+    pub running: bool,
     /// State encryption is on and nothing has unlocked it yet.
     pub locked: bool,
 }
 
-static ATTENTION: std::sync::Mutex<Attention> =
-    std::sync::Mutex::new(Attention { waiting: false, client: None, locked: false });
+static ATTENTION: std::sync::Mutex<Attention> = std::sync::Mutex::new(Attention {
+    waiting: false,
+    client: None,
+    clients: Vec::new(),
+    running: false,
+    locked: false,
+});
 
 /// The owner records this process holds, by path.
 static CLAIMED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -129,6 +134,22 @@ fn set_attention_fields(rec: &mut Value, a: &Attention) {
             }
         }
     }
+    match a.clients.is_empty() {
+        false => rec["clients"] = json!(a.clients),
+        true => {
+            if let Some(o) = rec.as_object_mut() {
+                o.remove("clients");
+            }
+        }
+    }
+    match a.running {
+        true => rec["running"] = json!(true),
+        false => {
+            if let Some(o) = rec.as_object_mut() {
+                o.remove("running");
+            }
+        }
+    }
 }
 
 /// What a process is, as its owner records name it.
@@ -158,15 +179,25 @@ impl RunKind {
 struct RunInfo {
     kind: Option<RunKind>,
     agent: Option<String>,
+    owner: Option<String>,
 }
 
-static RUN_INFO: std::sync::Mutex<RunInfo> = std::sync::Mutex::new(RunInfo { kind: None, agent: None });
+static RUN_INFO: std::sync::Mutex<RunInfo> = std::sync::Mutex::new(RunInfo { kind: None, agent: None, owner: None });
+
+/// Names who started this process (`gui:<pid>`), for its owner records. A client that dies before it records the
+/// agent it started finds it again by this name. Call it before any session is created.
+pub fn set_run_owner(owner: &str) {
+    if let Ok(mut i) = RUN_INFO.lock() {
+        i.owner = Some(owner.to_string());
+    }
+}
 
 /// What this process is, for its owner records, and the custom agent it runs as. Call it before
 /// any session is created.
 pub fn set_run_info(kind: RunKind, agent: Option<&str>) {
     if let Ok(mut i) = RUN_INFO.lock() {
-        *i = RunInfo { kind: Some(kind), agent: agent.map(String::from) };
+        let owner = i.owner.take();
+        *i = RunInfo { kind: Some(kind), agent: agent.map(String::from), owner };
     }
 }
 
@@ -192,12 +223,15 @@ pub(super) struct LiveRecord {
     session: PathBuf,
     kind: Option<String>,
     agent: Option<String>,
+    owner: Option<String>,
     cwd: Option<PathBuf>,
     parent: Option<PathBuf>,
     abort: bool,
     waiting: bool,
     locked: bool,
     client: Option<ClientInfo>,
+    clients: Vec<ClientInfo>,
+    running: bool,
 }
 
 fn record_path(session: &Path) -> Option<PathBuf> {
@@ -231,44 +265,27 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
         session: PathBuf::from(v["session"].as_str()?),
         kind: text("kind"),
         agent: text("agent"),
+        owner: text("owner"),
         cwd: text("cwd").map(PathBuf::from),
         parent: text("parent").map(PathBuf::from),
         abort: v["abort"].as_bool().unwrap_or(false),
         waiting: v["waiting"].as_bool().unwrap_or(false),
         locked: v["locked"].as_bool().unwrap_or(false),
         client: serde_json::from_value(v["client"].clone()).ok(),
+        clients: serde_json::from_value(v["clients"].clone()).unwrap_or_default(),
+        running: v["running"].as_bool().unwrap_or(false),
     })
+}
+
+/// Who started the live session `session`, as `set_run_owner` named it.
+pub fn record_owner(session: &Path) -> Option<String> {
+    live_record(session)?.owner
 }
 
 /// The owner record of `session`, trusted only while it names this very file.
 pub(super) fn live_record(session: &Path) -> Option<LiveRecord> {
     let r = read_record(&record_path(session)?)?;
     same_file(&r.session, session).then_some(r)
-}
-
-/// A live mu process with a session open, from its owner record.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LiveSession {
-    pub path: PathBuf,
-    pub pid: u32,
-    pub print_run: bool,
-    pub inbox: bool,
-    pub started: String,
-    /// `tui`, `print`, `subagent` or `acp`; a record from an older mu is guessed from its flags.
-    pub kind: Option<String>,
-    pub agent: Option<String>,
-    pub cwd: Option<PathBuf>,
-    /// The session that spawned this one.
-    pub parent: Option<PathBuf>,
-    /// SIGUSR1 cancels the current turn (an interactive mu that said so).
-    pub abort: bool,
-    /// An agent has a question or approval that waits for a client.
-    pub waiting: bool,
-    /// The agent's state encryption is on and still locked.
-    #[serde(default)]
-    pub locked: bool,
-    /// The client an agent serves, when one is attached.
-    pub client: Option<ClientInfo>,
 }
 
 /// Every live owner record of this profile (`<profile home>/run`). A record whose writer is gone (its
@@ -308,6 +325,8 @@ pub fn live_sessions_in(run_dir: &Path) -> Vec<LiveSession> {
                 waiting: r.waiting,
                 locked: r.locked,
                 client: r.client,
+                clients: r.clients,
+                running: r.running,
             }
         })
         .collect()
@@ -391,6 +410,7 @@ pub(super) struct OwnerRecord {
 struct Extra {
     kind: Option<RunKind>,
     agent: Option<String>,
+    owner: Option<String>,
     cwd: Option<PathBuf>,
     parent: Option<PathBuf>,
     abort: bool,
@@ -404,6 +424,7 @@ impl OwnerRecord {
         let extra = Extra {
             kind: info.kind,
             agent: info.agent,
+            owner: info.owner,
             cwd: cwd.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()),
             parent: parent.map(Path::to_path_buf),
             abort: ABORT.load(std::sync::atomic::Ordering::SeqCst),
@@ -451,6 +472,9 @@ impl OwnerRecord {
             }
             if let Some(a) = &extra.agent {
                 rec["agent"] = json!(a);
+            }
+            if let Some(o) = &extra.owner {
+                rec["owner"] = json!(o);
             }
             if let Some(c) = &extra.cwd {
                 rec["cwd"] = json!(c.to_string_lossy());
@@ -632,11 +656,18 @@ mod tests {
         set_attention(|a| {
             a.waiting = true;
             a.locked = true;
-            a.client = Some(ClientInfo { host: "laptop".into(), since: 100 });
+            a.client = Some(ClientInfo { host: "laptop".into(), since: 100, observer: false });
+            a.clients = vec![
+                ClientInfo { host: "laptop".into(), since: 100, observer: false },
+                ClientInfo { host: "tab".into(), since: 101, observer: true },
+            ];
+            a.running = true;
         });
         let l = listed(&s.path).unwrap();
-        assert!(l.waiting && l.locked);
-        assert_eq!(l.client, Some(ClientInfo { host: "laptop".into(), since: 100 }));
+        assert!(l.waiting && l.locked && l.running);
+        assert_eq!(l.client, Some(ClientInfo { host: "laptop".into(), since: 100, observer: false }));
+        assert_eq!(l.clients.len(), 2, "every connection is listed");
+        assert!(l.clients[1].observer);
         // A record claimed later starts with what is set now.
         let late = SessionFile::create(Path::new("/opt/attention-late"), None).unwrap();
         assert!(listed(&late.path).unwrap().waiting);

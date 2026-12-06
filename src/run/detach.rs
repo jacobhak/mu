@@ -38,7 +38,7 @@ pub fn run() -> Result<i32> {
     unsafe {
         command.pre_exec(|| {
             libc::setsid();
-            Ok(())
+            mu_base::process::clear_signal_mask()
         })
     };
     let mut child = command.spawn().context("cannot start the agent")?;

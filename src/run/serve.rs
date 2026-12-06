@@ -1,27 +1,33 @@
-//! `mu agent`: the agent with no terminal, serving one client at a time over a Unix socket.
+//! `mu agent`: the agent with no terminal, serving its connections over a Unix socket. A terminal that hosts
+//! a session serves the same socket for observers (`observe`).
 //!
-//! The socket sits beside the session's owner record (`<profile home>/run/<session id>.sock`, mode
-//! 0600) and there is no network listener: reaching a remote agent is `ssh host mu attach --stdio ID` or
-//! `kubectl exec -i pod -- mu attach --stdio ID`, a raw pipe to this socket. Every line is plain JSON,
-//! so the stream is as private as the pipe that carries it (see docs/remote.md). A connection starts with
-//! the client's hello (the wire number, so a mismatch gets a readable answer, and who the client is) and
-//! the agent's hello back (or `Busy`, when another client has the session); then the client's
-//! commands and host requests come in, and the agent's events, host replies and pushed values go out.
-//! The agent keeps running when the client goes away (`mu_base::catchup::Catchup` keeps what a client
-//! that attaches later needs) and ends only on `Command::Exit` or a signal.
+//! The socket sits beside the session's owner record (`<profile home>/run/<session id>.sock`, mode 0600) and
+//! there is no network listener: reaching a remote agent is `ssh host mu attach --stdio ID` or
+//! `kubectl exec -i pod -- mu attach --stdio ID`, a raw pipe to this socket. Every line is plain JSON, so the
+//! stream is as private as the pipe that carries it (see docs/remote.md). A connection starts with the
+//! client's hello (the wire number, so a mismatch gets a readable answer, who the client is, and its role) and
+//! the agent's hello back (or `Busy`, when another client controls the session); then the client's commands
+//! and host requests come in, and the agent's events, host replies and pushed values go out. One connection
+//! controls the session; the others observe it, and any of them may answer a request. The agent keeps running
+//! when its connections go away (`mu_base::catchup::Catchup` keeps what a connection that attaches later
+//! needs) and ends on `Command::Exit`, a signal, or when `[agent] idle_stop` finds it idle.
 
-use mu_base::catchup::{Catchup, Waiting};
-use mu_base::config::MuAgent;
+use mu_base::catchup::{Catchup, Wait, Waiting};
+use mu_base::config::{MuAgent, MuNotify, NotifyKind, parse_duration};
 use mu_base::events::{AgentEvent, Command};
+use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
-use mu_base::wire::{AgentLine, ClientLine, WIRE, WireCommand, WireEvent, event_line, to_line};
+use mu_base::wire::{AgentLine, ClientLine, History, Role, WIRE, WireCommand, WireEvent, event_line, to_line};
 use mu_common::paths;
 use mu_common::rpc::{Framed, Line};
 use mu_session::session::format;
-use mu_session::session::owner::{self, ClientInfo};
+use mu_session::session::listen;
+use mu_session::session::owner;
 use mu_tui::host::Host;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -30,8 +36,8 @@ use tokio::sync::oneshot;
 /// Set for an agent started by `mu agent --detach`.
 pub static DETACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `sun_path` holds 104 bytes on macOS (108 on Linux), the terminating NUL included.
-const MAX_SOCKET_PATH: usize = 100;
+/// How long the connections get to write what they hold when the agent ends.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 pub struct Init {
     pub host: Rc<dyn Host>,
@@ -42,8 +48,18 @@ pub struct Init {
     /// The session is resumed, so it exists already.
     pub resumed: bool,
     pub config: MuAgent,
+    /// The `[notify]` switches: which events run the notify command while no connection attends.
+    pub notify: MuNotify,
     /// The model selector that could not be resolved while the state was locked: set once it is open.
     pub deferred_model: Option<String>,
+}
+
+/// What a terminal that hosts a session gives `observe`: the host, the command channel (an observer's
+/// commands never reach it), and the events of the session as `copy` makes them.
+pub struct Hosted {
+    pub host: Rc<dyn Host>,
+    pub cmd: UnboundedSender<Command>,
+    pub events: UnboundedReceiver<AgentEvent>,
 }
 
 /// Who said hello (see `ClientLine::Hello`).
@@ -51,6 +67,9 @@ struct Hello {
     client: String,
     host: String,
     take: bool,
+    role: Role,
+    attend: bool,
+    history: History,
 }
 
 /// What a connection's tasks tell the loop.
@@ -66,13 +85,29 @@ enum Inbox {
     Closed(u64),
 }
 
-struct Client {
+/// One connection the agent serves.
+struct Conn {
     id: u64,
     /// The client's own id, the same across its connections.
     who: String,
-    info: ClientInfo,
+    host: String,
+    since: i64,
+    role: Role,
+    attend: bool,
+    history: History,
     writer: UnboundedSender<String>,
     written: oneshot::Receiver<()>,
+}
+
+impl Conn {
+    fn info(&self) -> ClientInfo {
+        ClientInfo { host: self.host.clone(), since: self.since, observer: self.role == Role::Observe }
+    }
+
+    /// A connection that only follows the agent and does not notify its user: it keeps nothing alive (`idle_stop`).
+    fn idle_ok(&self) -> bool {
+        self.history == History::None && !self.attend
+    }
 }
 
 struct Server {
@@ -82,17 +117,29 @@ struct Server {
     session: Option<PathBuf>,
     socket: Option<PathBuf>,
     listener: Option<UnixListener>,
-    client: Option<Client>,
+    conns: Vec<Conn>,
+    /// The terminal that hosts the session, when one does: it controls the session, and no connection takes it.
+    hosted: Option<ClientInfo>,
     /// Open tunnels, by id: where the client's lines for each go.
-    tunnels: std::collections::HashMap<u64, UnboundedSender<String>>,
+    tunnels: HashMap<u64, UnboundedSender<String>>,
     config: MuAgent,
-    /// The requests that wait with no client attached, and since when.
-    unattended: std::collections::HashMap<u64, std::time::Instant>,
+    notify: MuNotify,
+    /// `[agent] idle_stop`, when set and valid.
+    idle_stop: Option<Duration>,
+    /// Since when the agent has been idle: no turn, nothing waiting, no connection.
+    idle_since: Option<Instant>,
+    /// The requests that wait with no connection attending, and since when.
+    unattended: HashMap<u64, Instant>,
     flagged: bool,
     /// The profile has a state key, so the agent is locked until something unlocks it.
     sealed: bool,
     locked: bool,
+    /// A turn runs / a background job is active: either reads as `running` in the owner record.
+    turn: bool,
+    jobs: bool,
     deferred_model: Option<String>,
+    /// Host calls that wait for an answer, by the connection that made them.
+    asking: HashMap<u64, usize>,
     /// Replies of calls that finished later, by the id of the connection that asked. They go through the loop so
     /// that everything the call pushed before it ended is sent first.
     replies: UnboundedSender<(u64, String)>,
@@ -137,37 +184,92 @@ async fn take(args: serde_json::Value) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "session": v["session"] }))
 }
 
-pub fn socket_path(session: &Path) -> Result<PathBuf, String> {
-    let id = mu_session::session::list::id_of(session);
-    let path = paths::profile_home().join("run").join(format!("{id}.sock"));
-    if path.as_os_str().len() > MAX_SOCKET_PATH {
-        return Err(format!(
-            "the socket path is too long for a Unix socket ({MAX_SOCKET_PATH} bytes at most): {}",
-            path.display()
-        ));
+/// Whether an event is a request that waits for an answer from whoever holds its reply handle.
+fn is_request(e: &AgentEvent) -> bool {
+    matches!(
+        e,
+        AgentEvent::Ask { .. }
+            | AgentEvent::Approve { .. }
+            | AgentEvent::WebSetup { .. }
+            | AgentEvent::Review { .. }
+            | AgentEvent::PtyOpen { .. }
+    )
+}
+
+/// The copy of an event that a hosted session's observers are sent: none for a request (the terminal that
+/// holds its reply handle answers it alone), else the event as the wire carries it.
+pub fn copy(e: &AgentEvent) -> Option<AgentEvent> {
+    if is_request(e) {
+        return None;
     }
-    Ok(path)
+    serde_json::from_value(serde_json::to_value(e).ok()?).ok()
+}
+
+/// Passes each event to the terminal, and a copy of it to the observers of a session the terminal hosts.
+pub async fn tee(
+    mut from: UnboundedReceiver<AgentEvent>,
+    to_ui: UnboundedSender<AgentEvent>,
+    to_observers: UnboundedSender<AgentEvent>,
+) {
+    while let Some(e) = from.recv().await {
+        if let Some(c) = copy(&e) {
+            let _ = to_observers.send(c);
+        }
+        let exit = matches!(e, AgentEvent::Exit);
+        if to_ui.send(e).is_err() || exit {
+            break;
+        }
+    }
 }
 
 impl Server {
+    fn new(
+        host: Rc<dyn Host>,
+        cmd: UnboundedSender<Command>,
+        config: MuAgent,
+        notify: MuNotify,
+        replies: UnboundedSender<(u64, String)>,
+    ) -> Self {
+        let idle_stop = config.idle_stop.as_deref().and_then(|s| {
+            let d = parse_duration(s);
+            if d.is_none() {
+                eprintln!("mu agent: idle_stop {s:?} is not a duration; the agent does not stop when idle");
+            }
+            d
+        });
+        Self {
+            host,
+            cmd,
+            catchup: Catchup::new(),
+            session: None,
+            socket: None,
+            listener: None,
+            conns: Vec::new(),
+            hosted: None,
+            tunnels: HashMap::new(),
+            config,
+            notify,
+            idle_stop,
+            idle_since: None,
+            unattended: HashMap::new(),
+            flagged: false,
+            sealed: false,
+            locked: false,
+            turn: false,
+            jobs: false,
+            deferred_model: None,
+            asking: HashMap::new(),
+            replies,
+        }
+    }
+
     /// Binds the socket of `session` and drops the one of the session it replaces.
     fn bind(&mut self, session: &Path) -> Result<(), String> {
-        let path = socket_path(session)?;
+        let path = listen::socket_path(session)?;
         if self.socket.as_deref() == Some(path.as_path()) {
             return Ok(());
         }
-        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        mu_common::fs::create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        // A stale file from a process that died: nobody holds the session's lock, so it is ours.
-        let _ = std::fs::remove_file(&path);
-        // The socket is born 0600 so it is never reachable between bind and chmod.
-        let listener = mu_common::fs::with_umask(0o077, || UnixListener::bind(&path))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-        }
+        let (path, listener) = listen::bind(session)?;
         if let Some(old) = self.socket.replace(path) {
             let _ = std::fs::remove_file(old);
         }
@@ -176,35 +278,69 @@ impl Server {
         Ok(())
     }
 
-    /// The client left: what it started for itself goes with it (tunnels).
-    fn client_gone(&mut self) {
-        self.client = None;
-        self.tunnels.clear();
-        owner::set_attention(|a| a.client = None);
+    fn controller(&self) -> Option<&Conn> {
+        self.conns.iter().find(|c| c.role == Role::Control)
     }
 
-    /// Keeps what waits with no client in view: the owner record's `waiting`, the notify command (once
-    /// per request) and the clock the approval timeout runs on. A locked agent is `locked` and `waiting`
-    /// too, and runs the notify command once when it becomes so.
+    /// The controller as observers are told of it: the terminal hosting the session, else the connection.
+    fn controller_info(&self) -> Option<ClientInfo> {
+        self.hosted.clone().or_else(|| self.controller().map(Conn::info))
+    }
+
+    fn attended(&self) -> bool {
+        self.conns.iter().any(|c| c.attend)
+    }
+
+    fn to_conn(&self, id: u64, line: String) {
+        if let Some(c) = self.conns.iter().find(|c| c.id == id) {
+            let _ = c.writer.send(line);
+        }
+    }
+
+    fn to_controller(&self, line: &str) {
+        if let Some(c) = self.controller() {
+            let _ = c.writer.send(line.to_string());
+        }
+    }
+
+    fn broadcast(&self, line: &str) {
+        for c in &self.conns {
+            let _ = c.writer.send(line.to_string());
+        }
+    }
+
+    /// Tells the owner record who is connected (`client` is the controller, `clients` every connection).
+    fn publish(&self) {
+        let client = self.controller().map(Conn::info);
+        let clients: Vec<ClientInfo> = self.conns.iter().map(Conn::info).collect();
+        owner::set_attention(|a| {
+            a.client = client;
+            a.clients = clients;
+        });
+    }
+
+    /// Keeps what waits with no connection attending in view: the owner record's `waiting`, the notify command
+    /// (once per request) and the clock the approval timeout runs on. A locked agent is `locked` and `waiting`
+    /// too, and notifies once when it becomes so.
     fn attend(&mut self) {
         let locked = self.sealed && !mu_common::sealed::is_unlocked();
         if locked != self.locked {
             self.locked = locked;
             owner::set_attention(|a| a.locked = locked);
             if locked {
-                self.notify_summary("locked: attach to unlock");
+                self.notify_event(NotifyKind::Locked, "locked: attach to unlock");
             } else if let Some(model) = self.deferred_model.take() {
                 let _ = self.cmd.send(Command::SetModel(model));
             }
         }
         let waiting = self.catchup.waiting();
         self.unattended.retain(|id, _| waiting.iter().any(|w| w.id == *id));
-        if self.client.is_some() {
+        if self.attended() {
             self.unattended.clear();
         } else {
             for w in &waiting {
                 let known = self.unattended.len();
-                self.unattended.entry(w.id).or_insert_with(std::time::Instant::now);
+                self.unattended.entry(w.id).or_insert_with(Instant::now);
                 if self.unattended.len() > known {
                     self.notify(w);
                 }
@@ -215,11 +351,44 @@ impl Server {
             self.flagged = flag;
             owner::set_attention(|a| a.waiting = flag);
         }
+        self.idle();
+    }
+
+    /// Starts or clears the idle clock of `idle_stop`: idle is no turn, nothing waiting and no connection.
+    fn idle(&mut self) {
+        let idle = self.hosted.is_none()
+            && self.catchup.turn_base().is_none()
+            && self.catchup.parked() == 0
+            && self.conns.iter().all(Conn::idle_ok);
+        self.idle_since = if idle { self.idle_since.or_else(|| Some(Instant::now())) } else { None };
+    }
+
+    /// When the agent stops for being idle.
+    fn idle_deadline(&self) -> Option<tokio::time::Instant> {
+        let stop = self.idle_stop?;
+        self.idle_since.map(|since| (since + stop).into())
+    }
+
+    /// The idle deadline passed: asks the agent to end if it is still idle. The clock starts again otherwise.
+    fn stop_if_idle(&mut self) {
+        let due = self.idle_stop.zip(self.idle_since).is_some_and(|(stop, since)| since.elapsed() >= stop);
+        self.idle_since = None;
+        if due {
+            let _ = self.cmd.send(Command::Exit);
+        }
     }
 
     fn notify(&self, w: &Waiting) {
-        let what = if w.approval { "approval" } else { "question" };
-        self.notify_summary(&format!("{what}: {}", w.summary));
+        if self.notify.wants(NotifyKind::Request) {
+            self.notify_summary(&format!("{}: {}", w.kind.name(), w.summary));
+        }
+    }
+
+    /// The notify command for an event that no connection attends to, when `[notify]` switches it on.
+    fn notify_event(&self, kind: NotifyKind, summary: &str) {
+        if self.hosted.is_none() && !self.attended() && self.notify.wants(kind) {
+            self.notify_summary(summary);
+        }
     }
 
     fn notify_summary(&self, summary: &str) {
@@ -255,34 +424,32 @@ impl Server {
         self.unattended.values().min().map(|s| (*s + t).into())
     }
 
-    /// Answers the requests nobody took up in time: an approval as unavailable, a question as cancelled.
+    /// Answers the questions and approvals nobody took up in time: an approval as unavailable, a question as
+    /// cancelled. Reviews and web setups wait for as long as they take.
     fn expire(&mut self) {
         let Some(limit) = self.timeout() else { return };
         for w in self.catchup.waiting() {
-            if !self.unattended.get(&w.id).is_some_and(|s| s.elapsed() >= limit) {
+            let timed = matches!(w.kind, Wait::Question | Wait::Approval);
+            if !timed || !self.unattended.get(&w.id).is_some_and(|s| s.elapsed() >= limit) {
                 continue;
             }
-            let answer = if w.approval {
+            let answer = if w.kind == Wait::Approval {
                 WireCommand::Approval { id: w.id, decision: ApprovalDecision::Unavailable }
             } else {
                 WireCommand::Answer { id: w.id, answers: None }
             };
             self.catchup.command(answer);
-            let note = format!(
-                "no client answered the {} within {}s: {}",
-                if w.approval { "approval" } else { "question" },
-                limit.as_secs(),
-                w.summary
-            );
+            let note = format!("no client answered the {} within {}s: {}", w.kind.name(), limit.as_secs(), w.summary);
             eprintln!("mu agent: {note}");
-            self.catchup.event(AgentEvent::Notice(note));
+            let line = self.catchup.event(AgentEvent::Notice(note));
+            self.broadcast(&line);
         }
     }
 
-    /// A tunnel to the agent of `session`, which runs on this host: its lines go both ways untouched.
-    fn open_tunnel(&mut self, id: u64, session: &str) {
-        let Some(client) = &self.client else { return };
-        let out = client.writer.clone();
+    /// A tunnel to the agent of `session`, which runs on this host: its lines go both ways untouched. `out` is
+    /// the connection that opened it.
+    fn open_tunnel(&mut self, id: u64, session: &str, out: UnboundedSender<String>) {
+        let lines_out = out.clone();
         let closed = move |error: Option<String>| {
             let _ = out.send(to_line(&AgentLine::TunnelClose { id, error }));
         };
@@ -292,7 +459,6 @@ impl Server {
         let socket = paths::profile_home().join("run").join(format!("{session}.sock"));
         let (tx, mut to_socket) = unbounded_channel::<String>();
         self.tunnels.insert(id, tx);
-        let lines_out = client.writer.clone();
         tokio::task::spawn_local(async move {
             let stream = match UnixStream::connect(&socket).await {
                 Ok(s) => s,
@@ -317,12 +483,6 @@ impl Server {
         });
     }
 
-    fn send(&self, line: &AgentLine) {
-        if let Some(c) = &self.client {
-            let _ = c.writer.send(to_line(line));
-        }
-    }
-
     fn on_event(&mut self, ev: AgentEvent) -> Option<PathBuf> {
         let moved = match &ev {
             AgentEvent::Status(s) => {
@@ -337,17 +497,50 @@ impl Server {
         if let AgentEvent::Review { request, .. } = &ev
             && let Some(file) = &request.file
         {
-            mu_tui::host::plans::hand_out(file);
+            self.host.hand_out(file);
         }
+        self.note(&ev);
+        // A pseudo-terminal waits for the controller alone; the others are told of everything else.
+        let pty = matches!(ev, AgentEvent::PtyOpen { .. });
+        let follows = mu_base::wire::follows(&ev);
         let line = self.catchup.event(ev);
-        if let Some(c) = &self.client {
-            let _ = c.writer.send(line);
+        if pty {
+            self.to_controller(&line);
+        } else {
+            for c in self.conns.iter().filter(|c| follows || c.history != History::None) {
+                let _ = c.writer.send(line.clone());
+            }
         }
         moved
     }
 
-    /// The stored conversation up to where the turn in progress began, as lines.
-    fn history(&self) -> Vec<String> {
+    /// What an event says about the agent: whether a turn runs (the owner record's `running`), and the notify
+    /// command for a turn or a job that ends while nobody attends.
+    fn note(&mut self, ev: &AgentEvent) {
+        match ev {
+            AgentEvent::TurnStart => self.turn = true,
+            AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed => self.turn = false,
+            AgentEvent::Jobs(jobs) => self.jobs = jobs.iter().any(|j| j.state.is_active()),
+            _ => {}
+        }
+        if matches!(
+            ev,
+            AgentEvent::TurnStart | AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed | AgentEvent::Jobs(_)
+        ) {
+            let running = self.turn || self.jobs;
+            owner::set_attention(|a| a.running = running);
+        }
+        match ev {
+            AgentEvent::TurnEnd { .. } => self.notify_event(NotifyKind::TurnEnd, "turn ended"),
+            AgentEvent::TurnFailed => self.notify_event(NotifyKind::TurnFailed, "turn failed"),
+            AgentEvent::Woken { jobs: true, .. } => self.notify_event(NotifyKind::JobDone, "a background job finished"),
+            _ => {}
+        }
+    }
+
+    /// The stored conversation up to where the turn in progress began, as lines: all of it, or (`Recent`) its tail
+    /// with `Earlier` first when there is more.
+    fn history(&self, how: History) -> Vec<String> {
         let Some(path) = &self.session else { return Vec::new() };
         let Ok(loaded) = format::load(path) else { return Vec::new() };
         let upto = match self.catchup.turn_base() {
@@ -359,84 +552,239 @@ impl Server {
                 .position(|id| !id.is_empty() && id == leaf)
                 .map_or(loaded.messages.len(), |i| i + 1),
         };
-        mu_base::message::history_events(&loaded.messages[..upto])
-            .into_iter()
-            .map(|e| event_line(WireEvent::Event(e)))
-            .collect()
+        let strip = |mut e: AgentEvent| {
+            // Older images go as metadata: the turn in progress carries its own in full.
+            mu_base::wire::without_image_data(&mut e);
+            event_line(WireEvent::Event(e))
+        };
+        match how {
+            History::Recent(budget) => {
+                let (events, earlier) = mu_base::message::history_page(
+                    &loaded.messages[..upto],
+                    &loaded.entry_ids,
+                    None,
+                    budget,
+                    mu_base::wire::events_size,
+                );
+                earlier
+                    .map(|upto| event_line(WireEvent::Event(AgentEvent::Earlier { upto })))
+                    .into_iter()
+                    .chain(events.into_iter().map(strip))
+                    .collect()
+            }
+            _ => mu_base::message::history_events(&loaded.messages[..upto]).into_iter().map(strip).collect(),
+        }
     }
 
+    /// Admits a connection. An observer always joins. A controller joins unless another controls the session
+    /// (then it is `Busy`), or it says `take` (then the controller becomes an observer, told `Demoted`). A
+    /// terminal that hosts the session never gives its control up.
     fn join(&mut self, id: u64, hello: Hello, writer: UnboundedSender<String>, written: oneshot::Receiver<()>) {
-        if let Some(old) = self.client.take() {
-            let same = !old.who.is_empty() && old.who == hello.client;
-            if !same && !hello.take {
-                let _ = writer.send(to_line(&AgentLine::Busy { host: old.info.host.clone(), since: old.info.since }));
-                self.client = Some(old);
+        let since = jiff::Timestamp::now().as_second();
+        if hello.role == Role::Control {
+            if let Some(host) = self.hosted.clone() {
+                let _ = writer.send(to_line(&AgentLine::Busy { host: host.host, since: host.since }));
                 return;
             }
-            self.tunnels.clear();
-            let _ = old.writer.send(to_line(&AgentLine::Event(WireEvent::Detached {
-                reason: "another client took this session".into(),
-            })));
+            if let Some(i) = self.conns.iter().position(|c| c.role == Role::Control) {
+                let old = &self.conns[i];
+                let same = !old.who.is_empty() && old.who == hello.client;
+                if !same && !hello.take {
+                    let _ = writer.send(to_line(&AgentLine::Busy { host: old.host.clone(), since: old.since }));
+                    return;
+                }
+                let old = &mut self.conns[i];
+                old.role = Role::Observe;
+                let _ =
+                    old.writer.send(to_line(&AgentLine::Event(WireEvent::Demoted { host: hello.host.clone(), since })));
+                self.tunnels.clear();
+            }
         }
-        let info = ClientInfo { host: hello.host, since: jiff::Timestamp::now().as_second() };
-        owner::set_attention(|a| a.client = Some(info.clone()));
+        let conn = Conn {
+            id,
+            who: hello.client,
+            host: hello.host,
+            since,
+            role: hello.role,
+            attend: hello.attend,
+            history: hello.history,
+            writer,
+            written,
+        };
         let greeting = AgentLine::Hello {
             wire: WIRE,
             version: env!("MU_VERSION").into(),
             host: serde_json::to_value(self.host.info()).unwrap_or_default(),
         };
-        let _ = writer.send(to_line(&greeting));
-        for line in self.catchup.catch_up(self.history()) {
-            let _ = writer.send(line);
+        let _ = conn.writer.send(to_line(&greeting));
+        let control = conn.role == Role::Control;
+        let controller = if control { None } else { self.controller_info() };
+        let _ = conn.writer.send(event_line(WireEvent::Event(AgentEvent::Role { control, controller })));
+        let lines = match hello.history {
+            History::None => self.catchup.catch_up_state(!control),
+            how => self.catchup.catch_up_as(self.history(how), !control),
+        };
+        for line in lines {
+            let _ = conn.writer.send(line);
         }
-        self.client = Some(Client { id, who: hello.client, info, writer, written });
+        self.conns.push(conn);
+        self.publish();
     }
 
-    fn on_line(&mut self, id: u64, line: ClientLine) {
-        if self.client.as_ref().map(|c| c.id) != Some(id) {
-            return;
+    /// A connection left (its client detached or its socket closed). Nobody is promoted in its place.
+    fn drop_conn(&mut self, id: u64) {
+        let was_controller = self.conns.iter().any(|c| c.id == id && c.role == Role::Control);
+        self.conns.retain(|c| c.id != id);
+        self.asking.remove(&id);
+        if was_controller {
+            self.tunnels.clear();
         }
+        self.publish();
+    }
+
+    /// A value the host pushed goes to the connections that have a host call in flight, or to the controller
+    /// when none has.
+    fn push(&self, name: String, data: serde_json::Value) {
+        let line = to_line(&AgentLine::Pushed { name, data });
+        let asking: Vec<u64> = self.asking.iter().filter(|(_, n)| **n > 0).map(|(id, _)| *id).collect();
+        if asking.is_empty() {
+            self.to_controller(&line);
+        } else {
+            for id in asking {
+                self.to_conn(id, line.clone());
+            }
+        }
+    }
+
+    fn on_line(&mut self, conn_id: u64, line: ClientLine) {
+        let Some(conn) = self.conns.iter().find(|c| c.id == conn_id) else { return };
+        let role = conn.role;
+        let writer = conn.writer.clone();
+        let host = if conn.host.is_empty() { "unknown host".to_string() } else { conn.host.clone() };
         match line {
             ClientLine::Hello { .. } => {}
             ClientLine::Command(c) => {
-                if let Some(c) = self.catchup.command(c) {
+                // Any connection may answer a request, and the first answer is the one taken. The other
+                // commands are the controller's.
+                if !c.answers_a_request() && role != Role::Control {
+                    return;
+                }
+                let (command, answered) = self.catchup.command_from(c, &host);
+                if let Some(c) = command {
                     let _ = self.cmd.send(c);
                 }
+                if let Some(line) = answered {
+                    self.broadcast(&line);
+                }
             }
-            ClientLine::Detach => self.client_gone(),
+            ClientLine::Detach => self.drop_conn(conn_id),
             ClientLine::Host { id, call, args } if call == "take" => {
-                let Some(client) = &self.client else { return };
-                let writer = client.writer.clone();
+                if self.hosted.is_some() {
+                    let result = Err("a terminal hosts this session: take it there".to_string());
+                    let _ = writer.send(to_line(&AgentLine::HostReply { id, result }));
+                    return;
+                }
                 tokio::task::spawn_local(async move {
                     let result = take(args).await;
                     let _ = writer.send(to_line(&AgentLine::HostReply { id, result }));
                 });
             }
-            ClientLine::TunnelOpen { id, session } => self.open_tunnel(id, &session),
+            ClientLine::TunnelOpen { id, session } => {
+                if role == Role::Control {
+                    self.open_tunnel(id, &session, writer);
+                } else {
+                    let error = Some("only the controlling connection opens a tunnel".to_string());
+                    let _ = writer.send(to_line(&AgentLine::TunnelClose { id, error }));
+                }
+            }
             ClientLine::TunnelLine { id, line } => {
-                if let Some(tx) = self.tunnels.get(&id) {
+                if let (Role::Control, Some(tx)) = (role, self.tunnels.get(&id)) {
                     let _ = tx.send(line);
                 }
             }
             ClientLine::TunnelClose { id } => {
-                self.tunnels.remove(&id);
+                if role == Role::Control {
+                    self.tunnels.remove(&id);
+                }
             }
             ClientLine::Host { id, call, args } => {
-                let Some(client) = &self.client else { return };
                 let reply = move |result| to_line(&AgentLine::HostReply { id, result });
                 match self.host.call(&call, args) {
                     mu_tui::host::Answer::Ready(r) => {
-                        let _ = client.writer.send(reply(r));
+                        let _ = writer.send(reply(r));
                     }
                     mu_tui::host::Answer::Pending(fut) => {
-                        let (replies, client_id) = (self.replies.clone(), client.id);
+                        *self.asking.entry(conn_id).or_default() += 1;
+                        let replies = self.replies.clone();
                         tokio::task::spawn_local(async move {
-                            let _ = replies.send((client_id, reply(fut.await)));
+                            let _ = replies.send((conn_id, reply(fut.await)));
                         });
                     }
                 }
             }
         }
+    }
+}
+
+/// Serves a session's observers from the terminal that hosts it. The terminal keeps control: a connection that
+/// asks for control is refused `Busy`, and requests stay with the terminal (`copy`), which answers them. The
+/// socket is bound once the session has a file, and removed when the session ends.
+pub async fn observe(h: Hosted) {
+    let (replies_tx, mut replies) = unbounded_channel::<(u64, String)>();
+    let mut server = Server::new(h.host, h.cmd, MuAgent::default(), MuNotify::default(), replies_tx);
+    server.hosted =
+        Some(ClientInfo { host: mu_common::host::name(), since: jiff::Timestamp::now().as_second(), observer: false });
+    let mut events = h.events;
+    let (inbox_tx, mut inbox) = unbounded_channel::<Inbox>();
+    let mut next_id = 0u64;
+    loop {
+        tokio::select! {
+            e = events.recv() => match e {
+                Some(AgentEvent::Exit) | None => break,
+                Some(e) => {
+                    // A socket that cannot be bound leaves the session unobserved; the terminal shows it all the same.
+                    if let Some(path) = server.on_event(e) {
+                        let _ = server.bind(&path);
+                    }
+                }
+            },
+            accepted = async {
+                match &server.listener {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((stream, _)) = accepted {
+                    next_id += 1;
+                    tokio::task::spawn_local(connection(next_id, stream, inbox_tx.clone()));
+                }
+            }
+            Some(m) = inbox.recv() => match m {
+                Inbox::Joined { id, hello, writer, written } => server.join(id, hello, writer, written),
+                Inbox::Line(id, line) => server.on_line(id, line),
+                Inbox::Closed(id) => server.drop_conn(id),
+            },
+            Some((conn_id, line)) = replies.recv() => {
+                if let Some(n) = server.asking.get_mut(&conn_id) {
+                    *n = n.saturating_sub(1);
+                }
+                server.to_conn(conn_id, line);
+            }
+        }
+    }
+    if let Some(socket) = &server.socket {
+        let _ = std::fs::remove_file(socket);
+    }
+    server.broadcast(&event_line(WireEvent::Event(AgentEvent::Exit)));
+    close(std::mem::take(&mut server.conns)).await;
+}
+
+/// Ends the connections: each writes what it holds, for `CLOSE_WAIT` at most.
+async fn close(conns: Vec<Conn>) {
+    let deadline = tokio::time::Instant::now() + CLOSE_WAIT;
+    for c in conns {
+        drop(c.writer);
+        let _ = tokio::time::timeout_at(deadline, c.written).await;
     }
 }
 
@@ -449,9 +797,19 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
     let hello = tokio::time::timeout(limit, lines.next_line()).await;
     let Ok(Some(Line::Value(v))) = hello else { return };
     let hello = match serde_json::from_value::<ClientLine>(v) {
-        Ok(ClientLine::Hello { wire, host, client, take, .. }) if wire == WIRE => Hello { client, host, take },
-        Ok(ClientLine::Hello { wire, .. }) => {
-            let refusal = AgentLine::Error(format!("this agent speaks wire {WIRE}, the client wire {wire}"));
+        Ok(ClientLine::Hello { wire, host, client, take, role, attend, host_only: false, history, .. })
+            if wire == WIRE =>
+        {
+            Hello { client, host, take, role, attend, history }
+        }
+        Ok(ClientLine::Hello { wire, host_only, .. }) => {
+            let refusal = if wire == WIRE && host_only {
+                AgentLine::Error(
+                    "this is an agent, not a host process: connect to `mu host --stdio` for host calls".into(),
+                )
+            } else {
+                AgentLine::Error(format!("this agent speaks wire {WIRE}, the client wire {wire}"))
+            };
             let _ = write.write_all(format!("{}\n", to_line(&refusal)).as_bytes()).await;
             // Closing with the client's next bytes unread would reset the connection and could drop the answer.
             let _ = write.shutdown().await;
@@ -494,25 +852,10 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
 }
 
 pub async fn run(init: Init) -> i32 {
-    let Init { host, cmd, mut ev, mut notices, resumed, config, deferred_model } = init;
+    let Init { host, cmd, mut ev, mut notices, resumed, config, notify, deferred_model } = init;
     let (replies_tx, mut replies) = unbounded_channel::<(u64, String)>();
-    let mut server = Server {
-        host,
-        cmd,
-        catchup: Catchup::new(),
-        session: None,
-        socket: None,
-        listener: None,
-        client: None,
-        tunnels: Default::default(),
-        config,
-        unattended: Default::default(),
-        flagged: false,
-        sealed: false,
-        locked: false,
-        deferred_model,
-        replies: replies_tx,
-    };
+    let mut server = Server::new(host, cmd, config, notify, replies_tx);
+    server.deferred_model = deferred_model;
     server.sealed = mu_common::sealed::is_initialised(&paths::profile_home());
     // Before the socket exists: whoever reads the first line may signal at once.
     let (mut term, mut hup, mut int) = {
@@ -567,6 +910,7 @@ pub async fn run(init: Init) -> i32 {
     let mut asked_to_stop = false;
     loop {
         let expiry = server.next_expiry();
+        let idle_at = server.idle_deadline();
         tokio::select! {
             e = ev.recv() => match e {
                 Some(AgentEvent::Exit) | None => break,
@@ -592,22 +936,19 @@ pub async fn run(init: Init) -> i32 {
             Some(m) = inbox.recv() => match m {
                 Inbox::Joined { id, hello, writer, written } => server.join(id, hello, writer, written),
                 Inbox::Line(id, line) => server.on_line(id, line),
-                Inbox::Closed(id) => {
-                    if server.client.as_ref().map(|c| c.id) == Some(id) {
-                        server.client_gone();
-                    }
-                }
+                Inbox::Closed(id) => server.drop_conn(id),
             },
             Some(p) = async { match pushed.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {
-                server.send(&AgentLine::Pushed { name: p.name, data: p.data });
+                server.push(p.name, p.data);
             }
-            Some((client_id, line)) = replies.recv() => {
+            Some((conn_id, line)) = replies.recv() => {
                 while let Some(p) = pushed.as_mut().and_then(|r| r.try_recv().ok()) {
-                    server.send(&AgentLine::Pushed { name: p.name, data: p.data });
+                    server.push(p.name, p.data);
                 }
-                if let Some(c) = server.client.as_ref().filter(|c| c.id == client_id) {
-                    let _ = c.writer.send(line);
+                if let Some(n) = server.asking.get_mut(&conn_id) {
+                    *n = n.saturating_sub(1);
                 }
+                server.to_conn(conn_id, line);
             }
             Some(n) = notices.recv() => eprintln!("mu agent: {n}"),
             () = async {
@@ -616,6 +957,12 @@ pub async fn run(init: Init) -> i32 {
                     None => std::future::pending().await,
                 }
             } => server.expire(),
+            () = async {
+                match idle_at {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => server.stop_if_idle(),
             _ = term.recv() => stop(&mut asked_to_stop, &server.cmd, 143),
             _ = hup.recv() => {
                 if !detached {
@@ -629,12 +976,9 @@ pub async fn run(init: Init) -> i32 {
     if let Some(socket) = &server.socket {
         let _ = std::fs::remove_file(socket);
     }
-    // The client learns the agent ended: its last lines are written before the process goes.
-    server.send(&AgentLine::Event(WireEvent::Event(AgentEvent::Exit)));
-    if let Some(c) = server.client.take() {
-        drop(c.writer);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), c.written).await;
-    }
+    // The clients learn the agent ended: their last lines are written before the process goes.
+    server.broadcast(&event_line(WireEvent::Event(AgentEvent::Exit)));
+    close(std::mem::take(&mut server.conns)).await;
     0
 }
 
@@ -645,5 +989,8 @@ fn stop(asked: &mut bool, cmd: &UnboundedSender<Command>, code: i32) {
         std::process::exit(code);
     }
     *asked = true;
+    // Not only an exit: one waits for the turn in flight, which may wait on a question nobody answers. Cancelling
+    // first ends the turn; when idle it does nothing.
+    let _ = cmd.send(Command::Cancel);
     let _ = cmd.send(Command::Exit);
 }

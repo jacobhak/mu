@@ -1,0 +1,1072 @@
+//! The shell, headless: the palette, the views, the floating panel, a session's list in the palette, and a layout's
+//! round trip. Each window action runs through `act`, which dispatches the `Run` the keymap would dispatch for its
+//! key (GPUI's test dispatch does not resolve the window's bindings here); typed text goes through the key path. The
+//! sessions are made without starting an agent.
+
+use super::*;
+use crate::bridge::SessionOut;
+use crate::keys::Run;
+use crate::notify::Badge;
+use crate::palette::{Item, Kind, Mode};
+use crate::session::SessionEvent;
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use mu_base::config::MuNotify;
+use mu_base::events::AgentEvent;
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
+use mu_front::host::sessions::SourceRow;
+use mu_front::keymap::Keymap;
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+fn options() -> AgentOptions {
+    AgentOptions {
+        show_thinking: true,
+        smooth: false,
+        fold: Fold::Folded,
+        notify: MuNotify::default(),
+        draft: DraftSettings::default(),
+        gui: mu_base::config::MuGui::default(),
+    }
+}
+
+/// A shell whose local host answers nothing: a real host process would wake the test's tasks from the shared I/O
+/// thread, which the test scheduler rejects.
+fn shell_without_host(opts: AgentOptions, cx: &mut Context<Shell>) -> Shell {
+    let mut shell =
+        Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, crate::layouts::Layouts::empty(), cx);
+    shell.hosts.insert(mu_common::host::name(), HostConn::closed());
+    shell
+}
+
+fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+    cx.update(gpui_component::init);
+    cx.add_window_view(|_, cx| shell_without_host(options(), cx))
+}
+
+/// Runs the action `ctx`/`name` on the focused element, as the key bound to it would.
+fn act(vcx: &mut VisualTestContext, ctx: &'static str, name: &'static str) {
+    vcx.update(|window, cx| window.dispatch_action(Box::new(Run { ctx, name }), cx));
+    vcx.run_until_parked();
+}
+
+/// A new tab whose one tile shows a new session (no agent is started).
+fn session_tab(shell: &Entity<Shell>, vcx: &mut VisualTestContext) -> SessionKey {
+    let key = shell.update_in(vcx, |s, window, cx| {
+        let key = s.new_session(window, cx);
+        s.tabs.push(Tab::new(ViewKind::Session(key)));
+        s.active = s.tabs.len() - 1;
+        s.after_change(window, cx);
+        key
+    });
+    // The window draws the new tab, so its focus is in the dispatch tree the keys go through.
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key
+}
+
+fn session_of(shell: &Entity<Shell>, vcx: &mut VisualTestContext, key: SessionKey) -> Entity<SessionView> {
+    shell.read_with(vcx, |s, _| s.sessions[&key].clone())
+}
+
+/// The session asks to run `title`. The answer is kept (a dropped one would close the dock).
+fn request(shell: &Entity<Shell>, vcx: &mut VisualTestContext, key: SessionKey, title: &str) {
+    let request = ApprovalRequest {
+        tool: "bash".into(),
+        call_id: title.into(),
+        title: format!("bash: {title}"),
+        reason: "not covered by your rules (mode: ask)".into(),
+        body: title.into(),
+        from: None,
+        grant: None,
+        models: Vec::new(),
+    };
+    let (reply, answer) = oneshot::channel::<ApprovalDecision>();
+    std::mem::forget(answer);
+    let view = session_of(shell, vcx, key);
+    view.update_in(vcx, |v, window, cx| {
+        v.on_out(SessionOut::Event(AgentEvent::Approve { request, reply }), window, cx)
+    });
+}
+
+#[gpui::test]
+fn quit_and_settings_reach_the_apps_handler_past_the_window(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    vcx.update(|_, cx| {
+        cx.on_action(move |run: &Run, _: &mut App| sink.borrow_mut().push((run.ctx, run.name)));
+    });
+    act(vcx, "window", "quit");
+    act(vcx, "window", "settings");
+    assert_eq!(*seen.borrow(), [("window", "quit"), ("window", "settings")]);
+}
+
+/// The window as the app builds it: the shell under gpui-component's `Root`, the keymap's keys bound, the app's
+/// global handlers listening. Returns the shell and what the global handler saw.
+type Seen = Rc<std::cell::RefCell<Vec<(&'static str, &'static str)>>>;
+
+fn app_window(cx: &mut TestAppContext) -> (Entity<Shell>, Seen, &mut VisualTestContext) {
+    cx.update(gpui_component::init);
+    cx.update(|cx| {
+        crate::keys::install(cx, &mu_base::config::MuKeys::default());
+    });
+    let seen: Seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (quits, opens) = (seen.clone(), seen.clone());
+    cx.update(|cx| {
+        crate::app::on_window_actions(
+            cx,
+            move |_| quits.borrow_mut().push(("window", "quit-or-close")),
+            move |_| opens.borrow_mut().push(("window", "settings")),
+        );
+    });
+    let made = Rc::new(std::cell::RefCell::new(None));
+    let slot = made.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let opts = options();
+        let shell = cx.new(|cx| shell_without_host(opts, cx));
+        *slot.borrow_mut() = Some(shell.clone());
+        gpui_component::Root::new(shell, window, cx)
+    });
+    let shell = made.borrow().clone().expect("the shell");
+    (shell, seen, vcx)
+}
+
+#[gpui::test]
+fn the_apps_keys_reach_its_handlers_through_the_root_with_the_composer_focused(cx: &mut TestAppContext) {
+    let (shell, seen, vcx) = app_window(cx);
+    let key = session_tab(&shell, vcx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    shell.update_in(vcx, |s, window, cx| s.focus_default(window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let view = session_of(&shell, vcx, key);
+    let composer = vcx.update(|window, cx| view.read(cx).composer_focused(window, cx));
+    assert!(composer, "the composer has the focus at the start");
+    vcx.simulate_keystrokes("cmd-q");
+    assert_eq!(*seen.borrow(), [("window", "quit-or-close")], "Cmd+Q reaches the app");
+    seen.borrow_mut().clear();
+    vcx.simulate_keystrokes("cmd-w");
+    assert_eq!(*seen.borrow(), [("window", "quit-or-close")], "Cmd+W on the last tile reaches the app");
+    seen.borrow_mut().clear();
+    vcx.simulate_keystrokes("cmd-,");
+    assert_eq!(*seen.borrow(), [("window", "settings")], "Cmd+, reaches the app");
+}
+
+/// The keys the dock takes are bound actions too: one that no listener lets through never reaches the dock.
+#[gpui::test]
+fn tab_opens_a_questions_note_through_the_real_key_bindings(cx: &mut TestAppContext) {
+    use mu_base::events::{AskOption, AskQuestion};
+    let (shell, _seen, vcx) = app_window(cx);
+    let key = session_tab(&shell, vcx);
+    let view = session_of(&shell, vcx, key);
+    let (reply, _answer) = oneshot::channel();
+    let option = |l: &str| AskOption { label: l.into(), description: None, preview: None, kind: None };
+    let questions = vec![AskQuestion {
+        question: "Which?".into(),
+        context: None,
+        header: None,
+        options: vec![option("alpha"), option("beta")],
+        multi: false,
+        recommended: None,
+        confirm: false,
+        skippable: false,
+    }];
+    view.update_in(vcx, |v, window, cx| v.on_out(SessionOut::Event(AgentEvent::Ask { questions, reply }), window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(!view.read_with(vcx, |v, _| v.dock_is_typing()));
+    vcx.simulate_keystrokes("tab");
+    assert!(view.read_with(vcx, |v, _| v.dock_is_typing()), "Tab opens the note");
+    vcx.simulate_keystrokes("escape shift-tab");
+    assert!(view.read_with(vcx, |v, _| !v.dock_is_typing()), "Esc closes it again; Shift+Tab is not swallowed");
+}
+
+/// The agent list's fields take Esc and Backspace through the real bindings: `jobs_input` and `jobs_confirm` are
+/// bound contexts, so `/` does not trap the keys.
+#[gpui::test]
+fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext) {
+    use crate::views::agents::Mode as Find;
+    let (shell, _seen, vcx) = app_window(cx);
+    session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    // a list with no agents draws nothing, not even its field
+    let row = crate::views::agents::Row {
+        key: "a".into(),
+        title: "an agent".into(),
+        host: "here".into(),
+        attached: "—".into(),
+        ran: "1m".into(),
+        cost: String::new(),
+        state: crate::views::AgentState::Idle,
+        project: "/p".into(),
+        started: 0,
+        waiting_since: None,
+        recent: false,
+        fresh: false,
+    };
+    shell.update_in(vcx, |s, _, cx| {
+        let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
+        list.update(cx, |v, cx| v.set_listing(crate::views::agents::Listing::of(vec![row]), cx));
+    });
+    let mode = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, cx| {
+            let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list");
+            list.view.read(cx).agents_state().mode.clone()
+        })
+    };
+    shell.update_in(vcx, |s, window, cx| {
+        let focus = s.views.iter().find(|h| h.kind == ViewKind::Agents).map(|h| h.view.read(cx).focus.clone());
+        window.focus(&focus.expect("the list's focus"), cx);
+    });
+    vcx.simulate_keystrokes("/");
+    assert_eq!(mode(&shell, vcx), Find::Find(String::new()), "/ opens Find and is not part of the filter");
+    // the field is in the next frame's dispatch tree
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let list = shell.read_with(vcx, |s, _| s.views.iter().find(|h| h.kind == ViewKind::Agents).unwrap().view.clone());
+    let lf = vcx.update(|w, cx| list.read(cx).line_focused(w, cx));
+    assert_eq!(lf, Some(true), "the field has the focus");
+    vcx.simulate_input("zz");
+    let held = vcx.update(|_, cx| list.read(cx).line.as_ref().map(|l| l.read(cx).text(cx)));
+    assert_eq!(held.as_deref(), Some("zz"), "the engine holds the text");
+    assert_eq!(mode(&shell, vcx), Find::Find("zz".into()));
+    vcx.simulate_keystrokes("backspace");
+    assert_eq!(mode(&shell, vcx), Find::Find("z".into()), "Backspace deletes");
+    vcx.simulate_input("y x");
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "alt-backspace" } else { "ctrl-backspace" });
+    assert_eq!(mode(&shell, vcx), Find::Find("zy ".into()), "word backspace deletes a word");
+    vcx.simulate_keystrokes("secondary-a");
+    vcx.simulate_input("q");
+    assert_eq!(mode(&shell, vcx), Find::Find("q".into()), "Select All selects it all, and typing replaces it");
+    vcx.simulate_keystrokes("escape");
+    assert_eq!(mode(&shell, vcx), Find::Plain, "Esc leaves Find, and the filter is gone");
+}
+
+/// Moving the focus from a tile to the left bar takes the keys and the focus ring away from the tile: the list has
+/// them, and the tile's composer neither has the keyboard nor draws as focused.
+#[gpui::test]
+fn focusing_the_left_bar_leaves_the_tile_unfocused(cx: &mut TestAppContext) {
+    for keys in ["alt-cmd-left", "ctrl-shift-h", "ctrl-x left"] {
+        let (shell, _seen, vcx) = app_window(cx);
+        let key = session_tab(&shell, vcx);
+        shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
+        shell.update_in(vcx, |s, window, cx| s.focus_view(Focus::Tile(0), window, cx));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let view = session_of(&shell, vcx, key);
+        assert!(vcx.update(|w, cx| view.read(cx).composer_focused(w, cx)), "{keys}: the composer starts with the keys");
+
+        vcx.simulate_keystrokes(keys);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Bar(Side::Left), "{keys}");
+        let list =
+            shell.read_with(vcx, |s, _| s.views.iter().find(|h| h.kind == ViewKind::Agents).unwrap().view.clone());
+        let list_focused = vcx.update(|w, cx| list.read(cx).focus.contains_focused(w, cx));
+        assert!(list_focused, "{keys}: the list has the keys");
+        assert!(!vcx.update(|w, cx| view.read(cx).composer_focused(w, cx)), "{keys}: the composer gave them up");
+        assert!(!view.read_with(vcx, |v, _| v.tile_focused()), "{keys}: the tile does not draw as focused");
+        vcx.simulate_input("zz");
+        assert_eq!(view.read_with(vcx, |v, cx| v.composer_text(cx)), "", "{keys}: typing does not reach the tile");
+    }
+}
+
+/// A click into a tile's composer while the bar has the focus moves the focus to that tile: the bar stops drawing
+/// as focused and the keys go to the composer.
+#[gpui::test]
+fn clicking_a_tiles_composer_takes_the_focus_from_the_bar(cx: &mut TestAppContext) {
+    let (shell, _seen, vcx) = app_window(cx);
+    let key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
+    shell.update_in(vcx, |s, window, cx| s.focus_view(Focus::Bar(Side::Left), window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let field = vcx.debug_bounds("composer-field").expect("the composer's field");
+    vcx.simulate_click(field.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Tile(0));
+    let view = session_of(&shell, vcx, key);
+    assert!(view.read_with(vcx, |v, _| v.tile_focused()));
+    assert!(vcx.update(|w, cx| view.read(cx).composer_focused(w, cx)));
+}
+
+/// Ctrl+V pastes the clipboard's text into the composer; an image on the clipboard is not text, and one that is not
+/// a picture is said so in the transcript.
+#[gpui::test]
+fn ctrl_v_pastes_text_and_a_bad_image_says_so(cx: &mut TestAppContext) {
+    let (shell, _seen, vcx) = app_window(cx);
+    let key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.focus_default(window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let view = session_of(&shell, vcx, key);
+    vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted words".into())));
+    vcx.simulate_keystrokes("ctrl-v");
+    let text = view.read_with(vcx, |v, cx| v.composer_text(cx));
+    assert_eq!(text, "pasted words");
+    let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
+    vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(png)] }));
+    vcx.simulate_keystrokes("ctrl-v");
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, cx| {
+        assert_eq!(v.composer_text(cx), "pasted words", "an image is not text");
+        let said = v
+            .agent()
+            .entries()
+            .iter()
+            .any(|e| matches!(&e.block, mu_front::block::Block::Error { text } if text.starts_with("Image: ")));
+        assert!(said, "the transcript says the bytes are not a picture");
+    });
+}
+
+#[gpui::test]
+fn closing_the_last_tile_closes_the_tab_then_the_window(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    session_tab(&shell, vcx);
+    let seen = Rc::new(std::cell::RefCell::new(0));
+    let sink = seen.clone();
+    vcx.update(|_, cx| {
+        cx.on_action(move |run: &Run, _: &mut App| {
+            if run.name == "close_tile" {
+                *sink.borrow_mut() += 1;
+            }
+        });
+    });
+    let tabs = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.tabs.len());
+    let before = tabs(&shell, vcx);
+    act(vcx, "window", "close_tile");
+    assert_eq!((tabs(&shell, vcx), *seen.borrow()), (before - 1, 0), "a tab goes first");
+    while tabs(&shell, vcx) > 1 {
+        act(vcx, "window", "close_tile");
+    }
+    act(vcx, "window", "close_tile");
+    assert_eq!((tabs(&shell, vcx), *seen.borrow()), (1, 1), "the last tile asks the app to close the window");
+}
+
+#[gpui::test]
+fn the_full_palette_filters_on_typing_and_closes(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    act(vcx, "window", "full_palette");
+    shell.read_with(vcx, |s, _| assert_eq!(s.palette.as_ref().map(|p| p.model.mode), Some(Mode::Full)));
+    vcx.simulate_keystrokes("v i e w");
+    shell.read_with(vcx, |s, _| {
+        let p = s.palette.as_ref().expect("the palette is open");
+        assert_eq!(p.model.query, "view");
+        assert!(p.model.rows().iter().any(|r| r.label == "View: jobs"), "the views are listed");
+    });
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "alt-backspace" } else { "ctrl-backspace" });
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.palette.as_ref().unwrap().model.query, "", "word backspace deletes a word")
+    });
+    vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted query".into())));
+    vcx.simulate_keystrokes("secondary-v");
+    shell.read_with(vcx, |s, _| assert_eq!(s.palette.as_ref().unwrap().model.query, "pasted query"));
+    act(vcx, "palette", "cancel");
+    shell.read_with(vcx, |s, _| assert!(s.palette.is_none(), "cancel closes the palette"));
+}
+
+#[gpui::test]
+fn a_view_chosen_in_the_palette_takes_the_focused_tile(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    act(vcx, "window", "open_view");
+    shell.read_with(vcx, |s, _| assert_eq!(s.palette.as_ref().map(|p| p.model.mode), Some(Mode::Narrow(Kind::Views))));
+    vcx.simulate_keystrokes("j o b s");
+    act(vcx, "palette", "run");
+    shell.read_with(vcx, |s, _| {
+        assert!(s.palette.is_none(), "choosing a view closes the palette");
+        assert_eq!(
+            s.tab().kind(0),
+            Some(&ViewKind::Jobs { session: key }),
+            "the jobs view replaces the tile's session"
+        );
+        assert!(s.views.iter().any(|h| h.kind == ViewKind::Jobs { session: key }), "the view has its entity");
+    });
+}
+
+#[gpui::test]
+fn next_request_opens_the_oldest_request_then_the_next(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    let b = session_tab(&shell, vcx);
+    request(&shell, vcx, a, "git push a");
+    request(&shell, vcx, b, "git push b");
+    // The shell times each request as it comes; here b's came first.
+    shell.update_in(vcx, |s, _, _| {
+        let now = Instant::now();
+        s.waiting.insert(b, now - Duration::from_secs(60));
+        s.waiting.insert(a, now);
+    });
+    act(vcx, "window", "next_request");
+    shell.read_with(vcx, |s, _| assert_eq!(s.float, Some(b), "the oldest request opens in the panel"));
+    act(vcx, "window", "next_request");
+    shell.read_with(vcx, |s, _| assert_eq!(s.float, Some(a), "pressed again, the next request"));
+}
+
+#[gpui::test]
+fn a_notice_marks_a_hidden_session_unread_and_focusing_it_reads_it(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    // The test shell posts nowhere: the OS is not reached from a test.
+    shell.update(vcx, |s, _| s.notifier = Notifier::quiet());
+    let a = session_tab(&shell, vcx);
+    let b = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.on_notify(b, NotifyKind::TurnEnd, "4m 12s", window, cx));
+    shell.read_with(vcx, |s, cx| assert_eq!(s.badge(b, cx), Badge::None, "a shown session is not unread"));
+    shell.update_in(vcx, |s, window, cx| s.on_notify(a, NotifyKind::TurnEnd, "4m 12s", window, cx));
+    shell.read_with(vcx, |s, cx| assert_eq!(s.badge(a, cx), Badge::Unread, "a hidden session is"));
+    // A click on its notification brings its tab forward and reads it.
+    shell.update_in(vcx, |s, window, cx| s.focus_session(a, window, cx));
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(a)));
+        assert_eq!(s.badge(a, cx), Badge::None);
+    });
+}
+
+#[gpui::test]
+fn a_session_list_opens_in_the_palette_and_its_pick_goes_to_that_session(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    let view = session_of(&shell, vcx, key);
+    let items = vec![Item::Pick {
+        kind: Kind::Plans,
+        tag: crate::palette::Tag::Plain,
+        label: "Attach reconnect".into(),
+        detail: "p1".into(),
+        value: "p1".into(),
+    }];
+    view.update(vcx, |_, cx| cx.emit(SessionEvent::Picker { kind: Kind::Plans, items }));
+    shell.read_with(vcx, |s, _| {
+        let p = s.palette.as_ref().expect("the list opened");
+        assert_eq!(p.model.mode, Mode::Narrow(Kind::Plans));
+        assert_eq!(p.target, Some(key));
+    });
+    act(vcx, "palette", "run");
+    shell.read_with(vcx, |s, _| assert!(s.palette.is_none()));
+    // The session is not connected, so the pick is refused in its transcript (no command is sent).
+    view.read_with(vcx, |v, _| {
+        let said = v
+            .agent()
+            .entries()
+            .iter()
+            .any(|e| matches!(&e.block, mu_front::block::Block::Error { text } if text.contains("Not connected")));
+        assert!(said, "the pick reached the session");
+    });
+}
+
+#[gpui::test]
+fn a_layout_snapshot_builds_the_same_tiles_again(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    let b = session_tab(&shell, vcx);
+    for (key, id) in [(a, "agent-a"), (b, "agent-b")] {
+        session_of(&shell, vcx, key).update(vcx, |v, _| v.set_agent_id(id.into()));
+    }
+    // One tab holds both tiles: b joins a's tab beside it.
+    shell.update_in(vcx, |s, window, cx| {
+        s.tabs.pop();
+        s.active = 0;
+        s.tab_mut().split(Some(Axis::Row), ViewKind::Session(b));
+        s.after_change(window, cx);
+    });
+    let node = shell.read_with(vcx, |s, cx| s.layout_snapshot(cx)).expect("a layout");
+    let keys = [("agent-a", a), ("agent-b", b)];
+    let mut attach = |id: &str| keys.iter().find(|(name, _)| *name == id).map(|(_, k)| *k).expect("an attached agent");
+    let (root, tiles, _) = crate::layouts::build(&node, &mut attach).expect("the layout builds");
+    assert_eq!(root.leaves().len(), 2);
+    assert_eq!(tiles.values().cloned().collect::<Vec<_>>(), vec![ViewKind::Session(a), ViewKind::Session(b)]);
+}
+
+#[gpui::test]
+fn opening_a_listed_agent_focuses_the_tile_that_shows_it_in_whichever_tab(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
+    let b = session_tab(&shell, vcx);
+    shell.update(vcx, |s, _| {
+        s.opened.insert(b, "far/r1".into());
+    });
+    assert_eq!(shell.read_with(vcx, |s, cx| s.session_of_row("far/r1", cx)), Some(b));
+    assert_eq!(shell.read_with(vcx, |s, cx| s.session_of_row("agent-a", cx)), Some(a));
+    let sessions = shell.read_with(vcx, |s, _| s.sessions.len());
+    // b's tab is the active one; opening a's agent brings a's tab forward and focuses its tile, and makes no tile.
+    shell.update_in(vcx, |s, window, cx| s.open_agent("agent-a", false, None, window, cx));
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.sessions.len(), sessions, "no session is made for a row already shown");
+        let tab = &s.tabs[s.active];
+        assert_eq!(tab.focused_view(), Some(&ViewKind::Session(a)));
+        assert_eq!(s.tabs.iter().filter(|t| t.views().any(|v| *v == ViewKind::Session(a))).count(), 1);
+    });
+}
+
+fn list_row(key: &str, project: &str, recent: bool) -> crate::views::agents::Row {
+    crate::views::agents::Row {
+        key: key.into(),
+        title: format!("title {key}"),
+        host: "here".into(),
+        attached: "—".into(),
+        ran: "1m".into(),
+        cost: String::new(),
+        state: crate::views::AgentState::Idle,
+        project: project.into(),
+        started: 0,
+        waiting_since: None,
+        recent,
+        fresh: false,
+    }
+}
+
+/// `[gui] agent_list`: every row, the live ones, the active tab's, or the focused session's project's.
+#[gpui::test]
+fn the_agent_lists_scope_keeps_the_rows_it_names(cx: &mut TestAppContext) {
+    use mu_base::config::AgentScope;
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
+    let b = session_tab(&shell, vcx);
+    session_of(&shell, vcx, b).update(vcx, |v, _| v.set_agent_id("agent-b".into()));
+    let home = "/home/me";
+    let here =
+        shell.read_with(vcx, |s, cx| crate::watch::project(&s.sessions[&b].read(cx).cwd().display().to_string(), home));
+    let rows = || {
+        vec![list_row("agent-a", "/elsewhere", false), list_row("agent-b", &here, false), list_row("old", &here, true)]
+    };
+    let keys = |shell: &Entity<Shell>, vcx: &mut VisualTestContext, scope| {
+        shell.update(vcx, |s, cx| {
+            s.opts.gui.agent_list = scope;
+            s.in_scope(rows(), home, cx).into_iter().map(|r| r.key).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(keys(&shell, vcx, AgentScope::All), ["agent-a", "agent-b", "old"]);
+    assert_eq!(keys(&shell, vcx, AgentScope::Live), ["agent-a", "agent-b"], "no ended sessions");
+    assert_eq!(keys(&shell, vcx, AgentScope::Tab), ["agent-b"], "b's tab is the active one");
+    assert_eq!(keys(&shell, vcx, AgentScope::Project), ["agent-b", "old"], "b's project");
+}
+
+/// A click on a project's heading folds it and another unfolds it; "Show more" opens and closes the same way; and
+/// the list's limit is `[gui] project_rows`.
+#[gpui::test]
+fn a_heading_click_folds_its_project_and_the_shape_reaches_the_list(cx: &mut TestAppContext) {
+    use crate::views::agents::Head;
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.opts.gui.project_rows = 2;
+        s.agents_action(AgentOutcome::Head(Head::Fold("/p".into())), window, cx);
+        s.agents_action(AgentOutcome::Head(Head::More("/q".into())), window, cx);
+        let shape = s.listing(cx).shape;
+        assert!(shape.folded.contains("/p") && shape.more.contains("/q"));
+        assert_eq!(shape.project_rows, 2);
+        assert_eq!(shape.group, mu_base::config::AgentGroup::State, "the list defaults to state sections");
+        s.opts.gui.agent_group = mu_base::config::AgentGroup::Project;
+        assert_eq!(s.listing(cx).shape.group, mu_base::config::AgentGroup::Project);
+        s.agents_action(AgentOutcome::Head(Head::Fold("/p".into())), window, cx);
+        assert!(!s.agent_shape.folded.contains("/p"), "a second click unfolds it");
+    });
+}
+
+/// `agent_N` opens the Nth row the list draws: a folded project's rows are not counted.
+#[gpui::test]
+fn an_agent_number_key_opens_the_nth_row_the_list_draws(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
+    let b = session_tab(&shell, vcx);
+    session_of(&shell, vcx, b).update(vcx, |v, _| v.set_agent_id("agent-b".into()));
+    shell.update_in(vcx, |s, window, cx| s.show_agent_list(window, cx));
+    let set = |shell: &Entity<Shell>, vcx: &mut VisualTestContext, folded: &[&str]| {
+        shell.update(vcx, |s, cx| {
+            let newest_first = |key, project, started| {
+                let mut r = list_row(key, project, false);
+                r.started = started;
+                r
+            };
+            let mut l = Listing::of(vec![
+                newest_first("hidden", "/a", 3),
+                newest_first("agent-a", "/b", 2),
+                newest_first("agent-b", "/c", 1),
+            ]);
+            l.shape.group = mu_base::config::AgentGroup::Project;
+            l.shape.folded = folded.iter().map(|p| p.to_string()).collect();
+            let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
+            list.update(cx, |v, cx| v.set_listing(l, cx));
+        })
+    };
+    let focused = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, _| s.tabs[s.active].focused_view().cloned())
+    };
+    set(&shell, vcx, &[]);
+    assert!(shell.update_in(vcx, |s, window, cx| s.window_action("agent_2", window, cx)));
+    assert_eq!(focused(&shell, vcx), Some(ViewKind::Session(a)), "row 2 of hidden, agent-a, agent-b");
+    set(&shell, vcx, &["/a"]);
+    shell.update_in(vcx, |s, window, cx| s.window_action("agent_2", window, cx));
+    assert_eq!(focused(&shell, vcx), Some(ViewKind::Session(b)), "with /a folded, row 2 is agent-b");
+    set(&shell, vcx, &["/a"]);
+    let numbers = shell.update(vcx, |s, cx| {
+        s.number_hints(true, cx);
+        let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).unwrap().view.clone();
+        list.read(cx).jump_rows(mu_base::config::JumpCount::Shown)
+    });
+    assert_eq!(numbers, ["agent-a", "agent-b"], "what the numbers are drawn beside");
+}
+
+#[test]
+fn a_remote_rows_attach_line_runs_with_its_helper_and_its_state_key() {
+    let row = serde_json::from_str::<SourceRow>(
+        r#"{"id":"r1","host":"far","attach":["x","r 1"],"helper":"h --flag","state_key":"/k/id"}"#,
+    )
+    .unwrap()
+    .row("far")
+    .0;
+    let link = remote_link(&row).unwrap();
+    assert_eq!(link.command, "MU_ATTACH_HELPER='h --flag' 'x' 'r 1'");
+    assert_eq!(link.state_key, PathBuf::from("/k/id"));
+    let bare = serde_json::from_str::<SourceRow>(r#"{"id":"r2","host":"far"}"#).unwrap().row("far").0;
+    let why = remote_link(&bare).err().expect("a row with no attach command has no link");
+    assert!(why.contains("no way to open it"), "{why}");
+}
+
+#[test]
+fn a_setup_flow_starts_on_an_idle_session_of_the_host() {
+    let (a, b) = (SessionKey(1), SessionKey(2));
+    assert_eq!(pick_on_host(&[(a, false), (b, false)], Some(b), "h"), Ok(b), "the focused one");
+    assert_eq!(pick_on_host(&[(a, false), (b, true)], Some(b), "h"), Ok(a), "a busy focused one is skipped");
+    assert_eq!(pick_on_host(&[(a, false)], None, "h"), Ok(a));
+    assert_eq!(pick_on_host(&[], None, "far"), Err("Open a session on far first.".into()));
+    assert!(pick_on_host(&[(a, true)], Some(a), "h").unwrap_err().contains("busy"));
+}
+
+/// Every window action the app offers (the keymap's, the palette's, the menus') has an arm in the shell, or is the
+/// app's own (Quit and Settings, `app.rs`).
+#[gpui::test]
+fn every_window_action_is_carried_out(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    session_tab(&shell, vcx);
+    // New Tab and the splits start an agent until a tile is a draft (Phase 2): the journeys cover them.
+    let starts_an_agent = ["new_tab", "split", "split_right", "split_down"];
+    // The test platform's window cannot be zoomed (it panics).
+    let needs_a_real_window = ["zoom_window"];
+    for name in crate::keys::WINDOW_ACTIONS.iter().filter(|n| {
+        !matches!(**n, "quit" | "settings") && !starts_an_agent.contains(n) && !needs_a_real_window.contains(n)
+    }) {
+        let done = shell.update_in(vcx, |s, window, cx| s.window_action(name, window, cx));
+        assert!(done, "window.{name} is offered but the shell has no arm for it");
+    }
+    let bad = shell.update_in(vcx, |s, window, cx| s.window_action("no_such_action", window, cx));
+    assert!(!bad);
+    for b in mu_front::keymap::all().filter(|b| b.ctx == "window") {
+        assert!(crate::keys::handled(b.ctx, b.name), "window.{} is bound in the keymap but not handled", b.name);
+    }
+}
+
+#[gpui::test]
+fn settings_written_to_the_config_apply_to_the_window_now(cx: &mut TestAppContext) {
+    let (shell, _seen, vcx) = app_window(cx);
+    session_tab(&shell, vcx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    shell.update_in(vcx, |s, window, cx| s.focus_default(window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let mut cfg = mu_base::config::Configs::default();
+    let other = crate::theme::palette_names().into_iter().find(|n| *n != Theme::build(0).name).expect("two themes");
+    cfg.mu.theme.source = other.to_string();
+    cfg.mu.theme.source_explicit = true;
+    let mut table = std::collections::BTreeMap::new();
+    table.insert("rename_tab".to_string(), mu_base::config::KeySpec::One("ctrl+shift+y".into()));
+    cfg.mu.keys.0.insert("window".into(), table);
+    shell.update_in(vcx, |s, window, cx| s.apply_config(&cfg, window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert_eq!(shell.read_with(vcx, |s, _| s.theme.name), other, "the theme applies without a restart");
+    let renaming =
+        |shell: &Entity<Shell>, vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.tabs[s.active].renaming);
+    vcx.simulate_keystrokes("ctrl-shift-y");
+    assert!(renaming(&shell, vcx), "the new key renames the tab");
+    shell.update_in(vcx, |s, _, _| s.tabs[s.active].renaming = false);
+    vcx.simulate_keystrokes("ctrl-x t r");
+    assert!(!renaming(&shell, vcx), "the keys it replaced do nothing");
+}
+
+#[gpui::test]
+fn switching_from_a_draft_tile_parks_it_and_preserves_its_composer_text(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    // Create a tab with a draft session and type unsent text in its composer.
+    let draft_key = shell.update_in(vcx, |s, window, cx| {
+        let k = s.new_session(window, cx);
+        let settings = s.opts.draft.clone();
+        s.sessions[&k].update(cx, |v, cx| {
+            v.make_draft(settings, None, window, cx);
+            v.draft("work in progress", window, cx);
+        });
+        s.tabs.push(Tab::new(ViewKind::Session(k)));
+        s.active = s.tabs.len() - 1;
+        s.after_change(window, cx);
+        k
+    });
+    // Create another session in a second tab and switch the first tab's tile to it via put_in_tile.
+    let other_key = shell.update_in(vcx, |s, window, cx| {
+        let other = s.new_session(window, cx);
+        s.sessions[&other].update(cx, |v, _| v.set_agent_id("agent-other".into()));
+        s.put_in_tile(ViewKind::Session(other), cx);
+        s.after_change(window, cx);
+        other
+    });
+    // The draft was parked, kept in sessions, and listed in the sidebar with its composer text as title.
+    let draft_row = format!("{}{}", crate::watch::DRAFT_KEY, draft_key.0);
+    shell.read_with(vcx, |s, cx| {
+        assert!(s.sessions.contains_key(&draft_key), "displaced draft must not be dropped");
+        assert!(s.parked_drafts.contains(&draft_key));
+        assert_eq!(s.sessions[&draft_key].read(cx).composer_text(cx), "work in progress");
+        assert_eq!(s.tabs[s.active].focused_view(), Some(&ViewKind::Session(other_key)));
+        let rows = s.listing(cx).rows;
+        let found = rows.iter().find(|r| r.key == draft_row).expect("draft appears in sidebar");
+        assert_eq!(found.title, "work in progress");
+    });
+    // Opening the draft row from the sidebar restores the exact draft session and its composer text.
+    shell.update_in(vcx, |s, window, cx| s.open_agent(&draft_row, false, None, window, cx));
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(s.tabs[s.active].focused_view(), Some(&ViewKind::Session(draft_key)));
+        assert_eq!(s.sessions[&draft_key].read(cx).composer_text(cx), "work in progress");
+    });
+}
+
+#[gpui::test]
+fn switching_from_a_live_session_saves_unsent_composer_text(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let a = session_tab(&shell, vcx);
+    session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
+    session_of(&shell, vcx, a).update_in(vcx, |v, window, cx| v.draft("half-typed prompt", window, cx));
+    // Replacing the tile with another session detaches `a` and saves its unsent composer text.
+    shell.update_in(vcx, |s, window, cx| {
+        let b = s.new_session(window, cx);
+        s.sessions[&b].update(cx, |v, _| v.set_agent_id("agent-b".into()));
+        s.put_in_tile(ViewKind::Session(b), cx);
+        s.after_change(window, cx);
+    });
+    shell.read_with(vcx, |s, _| {
+        assert!(!s.sessions.contains_key(&a), "live session detached when no tile shows it");
+        assert_eq!(s.composer_drafts.get("agent-a").map(String::as_str), Some("half-typed prompt"));
+    });
+    // Restoring it on a newly attached session puts the text back in its composer.
+    shell.update_in(vcx, |s, window, cx| {
+        let reopened = s.new_session(window, cx);
+        s.restore_composer_draft(reopened, "agent-a", window, cx);
+        assert_eq!(s.sessions[&reopened].read(cx).composer_text(cx), "half-typed prompt");
+        assert!(!s.composer_drafts.contains_key("agent-a"));
+    });
+}
+
+#[gpui::test]
+fn focus_left_bar_opens_and_focuses_the_sidebar_and_bars_do_not_dim(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    assert!(!shell.read_with(vcx, |s, _| s.tabs[s.active].left_on));
+    shell.update_in(vcx, |s, window, cx| s.window_action("focus_left_bar", window, cx));
+    shell.read_with(vcx, |s, _| {
+        assert!(s.tabs[s.active].left_on, "focus_left_bar opens the left bar if hidden");
+        assert_eq!(s.tabs[s.active].focus, Focus::Bar(Side::Left));
+    });
+    // Focusing back to the tile must not dim the sidebar.
+    shell.update_in(vcx, |s, window, cx| s.window_action("focus_right", window, cx));
+    shell.read_with(vcx, |s, cx| {
+        assert!(matches!(s.tabs[s.active].focus, Focus::Tile(_)));
+        let list = s.agent_list().expect("agent list view");
+        assert!(!list.read(cx).is_dimmed(), "sidebars are never dimmed");
+    });
+}
+
+#[gpui::test]
+fn sidebar_filter_and_grouping_controls_update_the_listing(cx: &mut TestAppContext) {
+    use crate::views::agents::Head;
+    use mu_base::config::{AgentGroup, AgentScope};
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        assert_eq!(s.listing(cx).shape.scope, AgentScope::Tab);
+        assert_eq!(s.listing(cx).shape.group, AgentGroup::State);
+        s.agents_action(AgentOutcome::Head(Head::Scope(AgentScope::Live)), window, cx);
+        assert_eq!(s.listing(cx).shape.scope, AgentScope::Live);
+        s.window_action("cycle_agent_scope", window, cx);
+        assert_eq!(s.listing(cx).shape.scope, AgentScope::Project);
+        s.agents_action(AgentOutcome::CycleGroup, window, cx);
+        assert_eq!(s.listing(cx).shape.group, AgentGroup::Project);
+        s.window_action("cycle_agent_group", window, cx);
+        assert_eq!(s.listing(cx).shape.group, AgentGroup::None);
+        s.agents_action(AgentOutcome::Head(Head::CycleGroup), window, cx);
+        assert_eq!(s.listing(cx).shape.group, AgentGroup::State);
+    });
+}
+
+/// What the active tab shows as focused: a tile, or a shown bar section whose list has a row to select.
+fn visibly_focused(s: &Shell, cx: &App) -> bool {
+    let tab = s.tab();
+    match tab.focus {
+        Focus::Tile(i) => tab.tiles.contains_key(&i),
+        Focus::Bar(side) => {
+            let (bar, on) = match side {
+                Side::Left => (tab.left.as_ref(), tab.left_on),
+                Side::Right => (tab.right.as_ref(), tab.right_on),
+            };
+            let Some(bar) = bar.filter(|_| on) else { return false };
+            match bar.views.get(bar.selected) {
+                Some(ViewKind::Agents) => !s.listing(cx).shown("").is_empty(),
+                Some(_) => true,
+                None => false,
+            }
+        }
+    }
+}
+
+/// The shell notifies for many reasons (a poll, a tab, a menu) and the window draws its tiles again each time: a
+/// tile's transcript is replayed, not built, unless the tile itself changed.
+#[gpui::test]
+fn a_shell_redraw_does_not_build_a_tiles_transcript_again(cx: &mut TestAppContext) {
+    use crate::pane;
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    let tile = session_of(&shell, vcx, key);
+    for i in 0..30 {
+        tile.update_in(vcx, |v, window, cx| {
+            v.on_out(SessionOut::Event(AgentEvent::Notice(format!("note {i}"))), window, cx)
+        });
+    }
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let built = pane::draws("transcript");
+    assert!(built > 0, "the first frame builds it");
+    for _ in 0..5 {
+        shell.update(vcx, |_, cx| cx.notify());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert_eq!(pane::draws("transcript"), built, "a redraw of the shell built the transcript again");
+}
+
+/// The agent poll comes every 2 s: one that finds the rows it found before leaves the window alone, since a redraw
+/// of a long transcript each time is most of an idle window's CPU.
+#[gpui::test]
+fn a_poll_that_finds_nothing_new_does_not_redraw_the_window(cx: &mut TestAppContext) {
+    use mu_base::live::LiveSession;
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    let redraws = Rc::new(std::cell::Cell::new(0));
+    let counted = redraws.clone();
+    vcx.update(|_, cx| cx.observe(&shell, move |_, _| counted.set(counted.get() + 1)).detach());
+    // A remote row: a local one would start a real observer, which the test scheduler rejects.
+    let row = |running: bool| LiveRow {
+        live: LiveSession {
+            path: "remote/far/a.jsonl".into(),
+            pid: 0,
+            print_run: false,
+            inbox: false,
+            started: "2026-01-01T00:00:00Z".into(),
+            kind: Some("agent".into()),
+            agent: None,
+            cwd: Some("/w".into()),
+            parent: None,
+            abort: false,
+            waiting: false,
+            locked: false,
+            client: None,
+            clients: Vec::new(),
+            running,
+        },
+        parent: None,
+        modified: None,
+        title: Some("Deploy".into()),
+        host: Some("far".into()),
+        hint: None,
+        attach: None,
+        helper: None,
+        state_key: None,
+        actions: Vec::new(),
+    };
+    let mut poll = |running: bool| {
+        shell.update_in(vcx, |s, window, cx| {
+            s.opts.gui.agent_list = mu_base::config::AgentScope::All;
+            let generation = s.profile_generation;
+            let remote = Remote { rows: vec![row(running)], ..Remote::default() };
+            s.polled(generation, (Ok(Vec::new()), remote, None), window, cx);
+        });
+        vcx.run_until_parked();
+        redraws.get()
+    };
+    assert!(poll(false) > 0, "a new agent is a change");
+    let seen = redraws.get();
+    assert_eq!(poll(false), seen, "the same rows again change nothing");
+    assert!(poll(true) > seen, "an agent that starts running is a change");
+}
+
+#[gpui::test]
+fn every_focus_action_leaves_one_visible_focus(cx: &mut TestAppContext) {
+    use crate::launch::AgentRow;
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.opts.gui.agent_list = mu_base::config::AgentScope::All;
+        s.roster.local.push(AgentRow {
+            id: "a".into(),
+            cwd: "/w/mu".into(),
+            started: 1,
+            title: Some("one".into()),
+            owner: None,
+            client: None,
+            clients: Vec::new(),
+            running: false,
+            waiting: false,
+            locked: false,
+        });
+        s.window_action("split_right", window, cx);
+        s.window_action("split_down", window, cx);
+        let tab = s.tab_mut();
+        tab.toggle_bar(Side::Left, ViewKind::Agents);
+        tab.toggle_bar(Side::Right, ViewKind::Agents);
+    });
+    for action in [
+        "focus_next",
+        "focus_prev",
+        "focus_left",
+        "focus_right",
+        "focus_up",
+        "focus_down",
+        "focus_left_bar",
+        "focus_next",
+        "focus_left_bar",
+        "focus_prev",
+        "focus_right",
+        "focus_right",
+        "focus_right",
+        "focus_left",
+        "focus_left",
+        "focus_left",
+        "focus_left",
+    ] {
+        shell.update_in(vcx, |s, window, cx| {
+            s.window_action(action, window, cx);
+            assert!(visibly_focused(s, cx), "{action}: focus {:?} is not visible", s.tab().focus);
+        });
+    }
+}
+
+/// What a window action can change, as one comparable value.
+fn window_state(s: &Shell) -> String {
+    let tabs: Vec<String> = s
+        .tabs
+        .iter()
+        .map(|t| {
+            format!(
+                "{:?}",
+                (&t.name, t.renaming, &t.root, &t.tiles, t.focus, t.zoom, t.left_on, t.right_on, &t.left, &t.right)
+            )
+        })
+        .collect();
+    format!(
+        "{tabs:?} {} {:?} {:?} {} {:?}",
+        s.active,
+        s.opts.gui.agent_list,
+        s.opts.gui.agent_group,
+        s.palette.is_some(),
+        s.float
+    )
+}
+
+/// Every window action, run where it cannot apply, changes the window or says why it did not.
+#[gpui::test]
+fn a_window_action_that_cannot_apply_changes_something_or_says_why(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    type Make = fn(SessionKey) -> Tab;
+    let states: [(&str, Make, bool); 3] = [
+        ("one session tile", |k| Tab::new(ViewKind::Session(k)), false),
+        (
+            "a sidebar focused",
+            |k| {
+                let mut tab = Tab::new(ViewKind::Session(k));
+                tab.toggle_bar(Side::Left, ViewKind::Agents);
+                tab.set_focus(Focus::Bar(Side::Left));
+                tab
+            },
+            true,
+        ),
+        ("only the agent list", |_| Tab::new(ViewKind::Agents), false),
+    ];
+    // New Tab and the splits start a draft: where they apply they change the window, and the journeys run them.
+    let applies_always = ["new_tab"];
+    let needs_a_real_window = ["zoom_window"];
+    let app_owned = ["quit", "settings"];
+    for (state, make, bar_focused) in states {
+        for name in crate::keys::WINDOW_ACTIONS.iter().copied().filter(|n| {
+            !app_owned.contains(n)
+                && !needs_a_real_window.contains(n)
+                && !applies_always.contains(n)
+                && (bar_focused || !n.starts_with("split"))
+        }) {
+            shell.update_in(vcx, |s, window, cx| {
+                s.tabs = vec![make(key)];
+                s.active = 0;
+                s.palette = None;
+                s.float = None;
+                s.note = None;
+                let before = window_state(s);
+                assert!(s.window_action(name, window, cx), "window.{name} is no action");
+                assert!(
+                    window_state(s) != before || s.note.is_some(),
+                    "window.{name} with {state} changed nothing and said nothing"
+                );
+            });
+        }
+    }
+}
+
+#[gpui::test]
+fn the_refusals_of_the_window_actions_name_their_reason(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    let note_of = |name: &str, shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        shell.update_in(vcx, |s, window, cx| {
+            s.note = None;
+            s.window_action(name, window, cx);
+            s.note.as_ref().map(ToString::to_string)
+        })
+    };
+    shell.update_in(vcx, |s, _, _| s.tabs = vec![Tab::new(ViewKind::Session(key))]);
+    let only_tab = note_of("close_tab", &shell, vcx).expect("close_tab on the only tab says why");
+    assert!(only_tab.contains("only tab"), "{only_tab}");
+    assert!(note_of("next_tab", &shell, vcx).expect("one tab").contains("only one tab"));
+    assert!(note_of("tab_3", &shell, vcx).expect("no such tab").contains("no tab 3"));
+    assert!(note_of("focus_next", &shell, vcx).expect("one tile").contains("one tile"));
+    assert!(note_of("swap_left", &shell, vcx).expect("no neighbour").contains("No tile left"));
+    assert!(note_of("agent_4", &shell, vcx).expect("no row").contains("no agent 4"));
+    assert!(note_of("stop_agent", &shell, vcx).expect("no agent").contains("no agent to stop"));
+    assert!(note_of("next_request", &shell, vcx).expect("none waiting").contains("No request"));
+
+    shell.update_in(vcx, |s, _, _| {
+        let mut tab = Tab::new(ViewKind::Session(key));
+        tab.toggle_bar(Side::Left, ViewKind::Agents);
+        tab.set_focus(Focus::Bar(Side::Left));
+        s.tabs = vec![tab];
+    });
+    for (name, word) in [("close_tile", "sidebar"), ("split", "sidebar"), ("zoom", "sidebar"), ("taller", "sidebar")] {
+        let note = note_of(name, &shell, vcx).unwrap_or_else(|| panic!("{name} with a sidebar focused says why"));
+        assert!(note.contains(word), "{name}: {note}");
+        assert!(shell.read_with(vcx, |s, _| s.tabs[0].left_on), "{name} leaves the sidebar shown");
+    }
+    assert!(note_of("focus_left_bar", &shell, vcx).expect("already focused").contains("already"));
+}
+
+#[gpui::test]
+fn the_menu_marks_follow_the_sidebars_and_the_rename_item_needs_a_session(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    let marks = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.menu_marks);
+    shell.update_in(vcx, |s, window, cx| s.window_action("toggle_left_bar", window, cx));
+    assert!(marks(&shell, vcx).left_bar && !marks(&shell, vcx).right_bar);
+    shell.update_in(vcx, |s, window, cx| s.window_action("toggle_left_bar", window, cx));
+    assert!(!marks(&shell, vcx).left_bar);
+    shell.update_in(vcx, |s, window, cx| {
+        s.tabs = vec![Tab::new(ViewKind::Agents)];
+        s.active = 0;
+        s.menu_slash("/rename ", window, cx);
+        assert!(s.note.as_ref().is_some_and(|n| n.as_str().contains("Focus a session")), "{:?}", s.note);
+        s.tabs = vec![Tab::new(ViewKind::Session(key))];
+        s.note = None;
+        s.menu_slash("/rename ", window, cx);
+        assert_eq!(s.note, None, "a focused session takes the command");
+    });
+}
