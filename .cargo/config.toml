@@ -6,6 +6,8 @@ include = [{ path = "local.toml", optional = true }]
 [unstable]
 feature-unification = true
 checksum-freshness = true
+# Shallow git fetches for git dependencies (oh-my-pi): ~5 s instead of ~80 s on a cold runner.
+git = { shallow-deps = true }
 
 [resolver]
 feature-unification = "workspace"
