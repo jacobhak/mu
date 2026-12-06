@@ -840,11 +840,14 @@ impl Shell {
     }
 
     /// Parks a draft session that was replaced in a tile by another view so neither the draft nor its composer text
-    /// is lost when switching sessions.
+    /// is lost when switching sessions. Empty drafts are not parked.
     pub(super) fn park_displaced_draft(&mut self, old: Option<ViewKind>, new: &ViewKind, cx: &App) {
+        if let ViewKind::Session(k) = new {
+            self.parked_drafts.remove(k);
+        }
         if let Some(ViewKind::Session(k)) = old
             && ViewKind::Session(k) != *new
-            && self.sessions.get(&k).is_some_and(|v| v.read(cx).is_draft())
+            && self.sessions.get(&k).is_some_and(|v| v.read(cx).has_draft_content(cx))
         {
             self.parked_drafts.insert(k);
         }
@@ -868,7 +871,7 @@ impl Shell {
     /// The sessions no tab shows are dropped, which detaches them, except the floating panel's session and parked
     /// draft sessions. Unsent composer text on a detached live session is saved and restored if opened again.
     fn release(&mut self, cx: &App) {
-        self.parked_drafts.retain(|k| self.sessions.get(k).is_some_and(|v| v.read(cx).is_draft()));
+        self.parked_drafts.retain(|k| self.sessions.get(k).is_some_and(|v| v.read(cx).has_draft_content(cx)));
         let mut live: BTreeSet<SessionKey> =
             self.tabs.iter().flat_map(|t| t.views()).filter_map(ViewKind::session).collect();
         live.extend(self.float);

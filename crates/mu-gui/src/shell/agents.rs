@@ -218,7 +218,7 @@ impl Shell {
         for &key in &self.parked_drafts {
             let Some(view) = self.sessions.get(&key) else { continue };
             let s = view.read(cx);
-            if !s.is_draft() {
+            if !s.has_draft_content(cx) {
                 continue;
             }
             let text = s.composer_text(cx);

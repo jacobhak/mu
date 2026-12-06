@@ -743,6 +743,88 @@ fn switching_from_a_draft_tile_parks_it_and_preserves_its_composer_text(cx: &mut
 }
 
 #[gpui::test]
+fn switching_from_an_empty_draft_tile_does_not_park_it(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    // An empty draft tile (as opened by a new window or tab) replaced by another session must not become a parked draft.
+    let empty_draft = shell.update_in(vcx, |s, window, cx| {
+        let k = s.new_session(window, cx);
+        let settings = s.opts.draft.clone();
+        s.sessions[&k].update(cx, |v, cx| v.make_draft(settings, None, window, cx));
+        s.tabs.push(Tab::new(ViewKind::Session(k)));
+        s.active = s.tabs.len() - 1;
+        s.after_change(window, cx);
+        k
+    });
+    shell.update_in(vcx, |s, window, cx| {
+        let other = s.new_session(window, cx);
+        s.sessions[&other].update(cx, |v, _| v.set_agent_id("agent-other".into()));
+        s.put_in_tile(ViewKind::Session(other), cx);
+        s.after_change(window, cx);
+    });
+    let draft_row = format!("{}{}", crate::watch::DRAFT_KEY, empty_draft.0);
+    shell.read_with(vcx, |s, cx| {
+        assert!(!s.parked_drafts.contains(&empty_draft), "empty draft must not be parked");
+        assert!(!s.sessions.contains_key(&empty_draft), "empty displaced draft must be released");
+        assert!(s.listing(cx).rows.iter().all(|r| r.key != draft_row), "empty draft must not appear in sidebar");
+    });
+
+    // A whitespace-only draft is also treated as empty.
+    let ws_draft = shell.update_in(vcx, |s, window, cx| {
+        let k = s.new_session(window, cx);
+        let settings = s.opts.draft.clone();
+        s.sessions[&k].update(cx, |v, cx| {
+            v.make_draft(settings, None, window, cx);
+            v.draft("   \n\t ", window, cx);
+        });
+        s.put_in_tile(ViewKind::Session(k), cx);
+        s.after_change(window, cx);
+        k
+    });
+    shell.update_in(vcx, |s, window, cx| {
+        let other = s.new_session(window, cx);
+        s.sessions[&other].update(cx, |v, _| v.set_agent_id("agent-other-2".into()));
+        s.put_in_tile(ViewKind::Session(other), cx);
+        s.after_change(window, cx);
+    });
+    shell.read_with(vcx, |s, _| {
+        assert!(!s.parked_drafts.contains(&ws_draft), "whitespace-only draft must not be parked");
+        assert!(!s.sessions.contains_key(&ws_draft), "whitespace-only draft must be released");
+    });
+
+    // Reopening a parked draft, clearing its composer, and switching away drops it instead of leaving it parked.
+    let cleared_draft = shell.update_in(vcx, |s, window, cx| {
+        let k = s.new_session(window, cx);
+        let settings = s.opts.draft.clone();
+        s.sessions[&k].update(cx, |v, cx| {
+            v.make_draft(settings, None, window, cx);
+            v.draft("temporary note", window, cx);
+        });
+        s.put_in_tile(ViewKind::Session(k), cx);
+        s.after_change(window, cx);
+        let other = s.new_session(window, cx);
+        s.sessions[&other].update(cx, |v, _| v.set_agent_id("agent-other-3".into()));
+        s.put_in_tile(ViewKind::Session(other), cx);
+        s.after_change(window, cx);
+        k
+    });
+    let cleared_row = format!("{}{}", crate::watch::DRAFT_KEY, cleared_draft.0);
+    shell.read_with(vcx, |s, _| assert!(s.parked_drafts.contains(&cleared_draft)));
+    shell.update_in(vcx, |s, window, cx| {
+        s.open_agent(&cleared_row, false, None, window, cx);
+        s.sessions[&cleared_draft].update(cx, |v, cx| v.draft("", window, cx));
+        let other = s.new_session(window, cx);
+        s.sessions[&other].update(cx, |v, _| v.set_agent_id("agent-other-4".into()));
+        s.put_in_tile(ViewKind::Session(other), cx);
+        s.after_change(window, cx);
+    });
+    shell.read_with(vcx, |s, cx| {
+        assert!(!s.parked_drafts.contains(&cleared_draft), "cleared draft must not stay parked");
+        assert!(!s.sessions.contains_key(&cleared_draft), "cleared draft must be released");
+        assert!(s.listing(cx).rows.iter().all(|r| r.key != cleared_row), "cleared draft must not appear in sidebar");
+    });
+}
+
+#[gpui::test]
 fn switching_from_a_live_session_saves_unsent_composer_text(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     let a = session_tab(&shell, vcx);
