@@ -19,6 +19,24 @@ pub fn import(blocks: Vec<Vec<String>>, rows: Vec<Row>, host: Option<String>) ->
     })
 }
 
+/// The offer to trust the directories that context files import from: each file and its refused import. Trusting
+/// allows every file under the listed directories, for any context file.
+pub fn context_trust(blocks: Vec<Vec<String>>, rows: Vec<Row>, host: Option<String>) -> Panel {
+    Panel::List(List {
+        common: Common {
+            title: "Allow imports from outside the project?".into(),
+            host,
+            status: None,
+            notes: vec!["Trusting a directory allows every file under it, for any context file.".into()],
+        },
+        rows,
+        selected: 0,
+        blocks,
+        filter: String::new(),
+        hints: vec![("↩", "Choose"), ("Esc", "Not now")],
+    })
+}
+
 /// The trust offer: each project file and its servers as written. "Not now" leaves them off.
 pub fn trust(blocks: Vec<Vec<String>>, rows: Vec<Row>, host: Option<String>) -> Panel {
     Panel::List(List {

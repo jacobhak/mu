@@ -195,6 +195,13 @@ impl Shell {
                         });
                     }
                 }
+                Act::ReloadContext => {
+                    if let Some(v) = view.filter(|v| !v.read(cx).is_draft()) {
+                        v.update(cx, |s, _| {
+                            s.command(Command::ReloadContext);
+                        });
+                    }
+                }
                 Act::RefreshCommands => {
                     if let Some(v) = view {
                         v.update(cx, |s, cx| s.refresh_commands(window, cx));
@@ -293,7 +300,10 @@ impl Shell {
             self.offers.push_back((key, host.clone(), setup::Offer::Import(import)));
         }
         if !start.untrusted_mcp.is_empty() {
-            self.offers.push_back((key, host, setup::Offer::Trust(start.untrusted_mcp)));
+            self.offers.push_back((key, host.clone(), setup::Offer::Trust(start.untrusted_mcp)));
+        }
+        if !start.refused_imports.is_empty() {
+            self.offers.push_back((key, host, setup::Offer::ContextTrust(start.refused_imports)));
         }
         self.show_offers(window, cx);
     }

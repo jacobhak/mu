@@ -131,6 +131,8 @@ These run in a panel over the session and use the same host calls as the termina
 - Removing a stored key, signing out of ChatGPT, removing an MCP server, stopping trust in a project's MCP servers, deleting a role and reverting memory each ask with a native alert first; so do cancelling a job (`k`, `X` for all) and applying its result (`a`) in the jobs view.
 - `/theme`: picks a palette, previewing as the highlight moves; Enter keeps it and writes `[theme] source`. `/theme NAME` selects one directly.
 
+When a context file's `@`-import was refused for lying outside the allowed directories, the app offers at start, once per host and after the other startup offers, **Allow imports from outside the project?** It lists each file and the import refused; **Trust** trusts every directory listed (one button for all of them) and has the agent read its context files again, **Not now** leaves the imports skipped until the next start. Trusting, listing and removing directories at other times is `/context` in the terminal UI (see [usage](usage.md#trusted-import-directories)); the app has no `/context` and no list of trusted directories yet.
+
 ### Scheduled prompts
 
 `/schedule 10m <prompt>` sends a prompt after a positive duration in a connected session; combined units such as `1h30m` work too. `/schedule` or `/schedule list` lists pending prompts in deadline order, `/schedule cancel N` cancels the numbered entry, and `/schedule cancel` or `/schedule cancel all` cancels all of them. A prompt due during a turn waits until the turn ends rather than interrupting it. Its text is sent literally as a prompt, not interpreted as a slash or shell command. See [Scheduled prompts](schedule.md) for the duration syntax and delivery behaviour.

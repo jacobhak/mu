@@ -646,6 +646,7 @@ impl Agent {
                 self.notice(format!("killed {n} job(s)"));
             }
             Command::RefreshTools => self.refresh_tool_defs(),
+            Command::ReloadContext => self.reload_context(),
             Command::ListPlans => self.list_plans().await,
             Command::OpenPlan(id) => {
                 // The dialog runs under `drive`, so Esc and cancel reach it.

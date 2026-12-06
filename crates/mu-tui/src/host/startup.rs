@@ -66,6 +66,7 @@ fn startup(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             import_offer,
             pi_import_offer,
             untrusted_mcp,
+            refused_imports: super::context::refused_of(&l.ctx()),
             predict: l.providers.cfg.mu.predict.enabled,
         })
     })

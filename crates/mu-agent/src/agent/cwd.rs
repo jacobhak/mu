@@ -55,6 +55,25 @@ impl Agent {
         }
     }
 
+    /// Derives the context (AGENTS.md, rules, skills, commands, agents) for `dir` again.
+    fn load_context(&mut self, dir: &Path) {
+        let ctx = Context::load_for(dir, &self.ports.providers.cfg);
+        for w in &ctx.warnings {
+            self.notice(format!("warning: {w}"));
+        }
+        self.ctx = Rc::new(ctx);
+        self.tools.set_skills(self.ctx.skills.iter().map(|s| (s.name.clone(), s.dir.clone())).collect());
+        self.tools.set_context_page(prompt::context_page(&self.ctx));
+        self.sync_mode_tables();
+    }
+
+    /// `/context trust`, `/context untrust`: the files are read again, in the directory the session is in.
+    pub(super) fn reload_context(&mut self) {
+        let cwd = self.cwd.clone();
+        self.load_context(&cwd);
+        *self.memo.system.borrow_mut() = None;
+    }
+
     /// Moves the session to `dir`. `false` when it did not move (an error or notice says why).
     pub(super) async fn set_cwd(&mut self, dir: PathBuf, why: Why) -> bool {
         let new = match std::fs::canonicalize(&dir) {
@@ -88,14 +107,7 @@ impl Agent {
             self.notice(w);
         }
 
-        let ctx = Context::load_for(&new, &self.ports.providers.cfg);
-        for w in &ctx.warnings {
-            self.notice(format!("warning: {w}"));
-        }
-        self.ctx = Rc::new(ctx);
-        self.tools.set_skills(self.ctx.skills.iter().map(|s| (s.name.clone(), s.dir.clone())).collect());
-        self.tools.set_context_page(prompt::context_page(&self.ctx));
-        self.sync_mode_tables();
+        self.load_context(&new);
         if self.plan.mode.as_ref().is_some_and(|m| self.ctx.mode(&m.name).is_none()) {
             self.notice("the active mode is not defined here");
             self.exit_mode();
