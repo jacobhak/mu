@@ -67,9 +67,16 @@ fn main() {
     // Started from the Dock or a launcher, the app has the system's `PATH` and none of the variables the shell's
     // startup files set (`MU_PROFILE`, where `mu` and `agy` live): the agents it starts would inherit that.
     if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        for (k, v) in mu_common::login_env::load().unwrap_or_default() {
-            // SAFETY: nothing else runs yet: no window, runtime or worker thread has started.
-            unsafe { std::env::set_var(k, v) };
+        match mu_common::login_env::load() {
+            Some(vars) => {
+                for (k, v) in vars {
+                    // SAFETY: nothing else runs yet: no window, runtime or worker thread has started.
+                    unsafe { std::env::set_var(k, v) };
+                }
+            }
+            None => eprintln!(
+                "mu-gui: the login shell gave no environment (failed or took over 5 s); keeping the launcher's"
+            ),
         }
     }
     // `--profile <name>` / `--profile=<name>`: start under that profile.
