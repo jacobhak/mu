@@ -1040,6 +1040,7 @@ impl Shell {
             SessionEvent::Attach(command) => self.attach_command(command.clone(), window, cx),
             SessionEvent::Notify { kind, detail } => self.on_notify(key, *kind, detail, window, cx),
             SessionEvent::Setup(start) => self.start_setup(key, *start, None, window, cx),
+            SessionEvent::SetupCommand { name, arg } => self.start_setup_command(key, name, arg, window, cx),
             SessionEvent::WebSetup(reply) => {
                 // Another call waiting on a flow is told no: one flow runs at a time.
                 self.web_done(false);

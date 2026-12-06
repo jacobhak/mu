@@ -26,6 +26,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod commands;
 mod logout_theme;
 mod mcp_panel;
 mod memory_panel;
@@ -112,7 +113,9 @@ pub enum Act {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
     RemoveServer(String),
+    UntrustMcp,
     DeleteRole(String),
+    DeleteSet(String),
     RemoveKey(KeyInfo),
     SignOut,
     RevertMemory(String),
@@ -256,6 +259,8 @@ enum Pending {
 enum Then {
     /// Open the key's flow (or its menu).
     Open,
+    /// A named command reports an unknown provider.
+    CommandLogin(String),
     /// The choice of a key's menu.
     Choice(KeyOption),
     /// Add the key for web search.
@@ -1057,7 +1062,7 @@ impl Setup {
             },
             Pending::Trust => match decode::<usize>(r) {
                 Ok(0) => vec![Act::Say("no project MCP servers are waiting for trust".into())],
-                Ok(_) => vec![Act::Say("trusted the project's MCP servers".into()), Act::RefreshTools],
+                Ok(_) => self.mcp_apply("trusted the project's MCP servers".into(), true),
                 Err(e) => self.fail(e),
             },
             Pending::Probe(target) => {
@@ -1072,7 +1077,7 @@ impl Setup {
             }
             Pending::Target(then) => match decode::<Option<KeyInfo>>(r) {
                 Ok(Some(target)) => match then {
-                    Then::Open => self.open_key(target),
+                    Then::Open | Then::CommandLogin(_) => self.open_key(target),
                     Then::Choice(option) => self.key_chosen(target, option),
                     Then::Web => {
                         let id = self.next();
@@ -1083,6 +1088,10 @@ impl Setup {
                 },
                 Ok(None) if matches!(then, Then::Remove(_)) => {
                     let Then::Remove(provider) = then else { return Vec::new() };
+                    self.fail(format!("No API key support for `{provider}`"))
+                }
+                Ok(None) if matches!(then, Then::CommandLogin(_)) => {
+                    let Then::CommandLogin(provider) = then else { return Vec::new() };
                     self.fail(format!("No API key support for `{provider}`"))
                 }
                 Ok(None) if then == Then::Web => {
@@ -1326,7 +1335,9 @@ impl Setup {
                 self.pick = None;
                 self.mcp_remove(name, yes)
             }
+            Ask::UntrustMcp => self.mcp_untrust(yes),
             Ask::DeleteRole(name) => self.role_delete(name, yes),
+            Ask::DeleteSet(name) => self.set_delete(name, yes),
             Ask::RemoveKey(target) => self.remove_key(target, yes),
             Ask::SignOut => self.sign_out(yes),
             Ask::RevertMemory(sha) => self.memory_revert(sha, yes),

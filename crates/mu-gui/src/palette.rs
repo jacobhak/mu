@@ -38,6 +38,7 @@ pub enum Mode {
 pub enum Kind {
     Resume,
     Plans,
+    Deliver,
     Rewind,
     Copy,
     Open,
@@ -366,6 +367,14 @@ impl Palette {
         }
     }
 
+    /// Selects and chooses row `index` (a pointer click).
+    pub fn pick(&mut self, index: usize) -> Option<Outcome> {
+        let rows = self.rows();
+        let row = rows.get(index)?;
+        self.selected = index;
+        Some(self.choose_item(&self.items[row.item]))
+    }
+
     fn choose(&self) -> Option<Outcome> {
         // Saving under a typed name saves under it, even when the list holds a row: the typed text narrows the
         // list, so a new name leaves no row selected.
@@ -387,7 +396,11 @@ impl Palette {
             return None;
         }
         let item = self.highlighted()?;
-        Some(match item {
+        Some(self.choose_item(item))
+    }
+
+    fn choose_item(&self, item: &Item) -> Outcome {
+        match item {
             Item::Action { ctx, name, .. } => Outcome::RunAction { ctx, name },
             Item::Slash { command, needs_arg, .. } => {
                 Outcome::SendSlash(if *needs_arg { format!("/{command} ") } else { format!("/{command}") })
@@ -400,7 +413,7 @@ impl Palette {
             Item::Profile { name, .. } => Outcome::SwitchProfile(name.clone()),
             Item::View { name } => Outcome::OpenView(name),
             Item::Pick { kind, value, .. } => Outcome::Picked(*kind, value.clone()),
-        })
+        }
     }
 
     /// The label and detail of `item` as this palette lists it: the full palette prefixes the kind.
@@ -477,8 +490,9 @@ pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
 /// for is not offered (the full palette and the composer's `/` menu) until it has one (Phase 7). A command that is
 /// not a built-in (a skill, a user command) is the host's to expand, and is offered.
 pub const APP_COMMANDS: &[&str] = &[
-    "login", "logout", "web", "mcp", "model", "modelset", "theme", "memory", "resume", "plans", "rewind", "copy",
-    "rename", "fork", "compact", "image", "upload", "open", "remote",
+    "login", "logout", "web", "mcp", "model", "modelset", "theme", "memory", "resume", "plans", "deliver", "rewind",
+    "retry", "review", "cd", "refresh", "session", "skills", "plugins", "copy", "rename", "fork", "compact", "image",
+    "upload", "open", "remote", "schedule",
 ];
 
 /// The entries of the host's completion list that the app runs.
@@ -574,14 +588,14 @@ pub fn recent_files(files: &[String]) -> Vec<Item> {
         .collect()
 }
 
-/// The parked plans of the repository, as `PlanList` sends them.
-pub fn plans(list: &[PlanMeta]) -> Vec<Item> {
+/// The parked plans of the repository, tagged with the picker `kind` (`Plans` to open, `Deliver` to run).
+pub fn plans(list: &[PlanMeta], kind: Kind) -> Vec<Item> {
     list.iter()
         .map(|m| {
             let mode = if m.mode == "plan" { String::new() } else { format!(" · {}", m.mode) };
             let day = m.updated.get(..10).unwrap_or(m.updated.as_str());
             Item::Pick {
-                kind: Kind::Plans,
+                kind,
                 tag: Tag::Plain,
                 label: m.title.clone(),
                 detail: format!("{} · {day}{mode}", m.id),
@@ -924,12 +938,8 @@ mod tests {
             paths: false,
             sub: vec![],
         };
-        let entries = vec![entry("copy", "Copy a reply"), entry("retry", "Resend the last request")];
-        assert_eq!(
-            commands(&entries),
-            [slash("copy", "Copy a reply")],
-            "a built-in the app does not run is not listed"
-        );
+        let entries = vec![entry("copy", "Copy a reply"), entry("schedule", "Send a prompt later")];
+        assert_eq!(commands(&entries), [slash("copy", "Copy a reply"), slash("schedule", "Send a prompt later")]);
     }
 
     #[test]
@@ -981,7 +991,7 @@ mod tests {
             approved: None,
             mode: mode.into(),
         };
-        let items = plans(&[meta("b04e19", "edits"), meta("7f3a2c", "plan")]);
+        let items = plans(&[meta("b04e19", "edits"), meta("7f3a2c", "plan")], Kind::Plans);
         let p = Palette::new(Mode::Narrow(Kind::Plans), items, MAC);
         let got = p.rows();
         assert_eq!(got[0].detail, "b04e19 · 2026-11-20 · edits");
@@ -995,6 +1005,14 @@ mod tests {
         p.on_action("palette", "next");
         p.on_action("palette", "next");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::OpenView("jobs")));
+    }
+
+    #[test]
+    fn picking_a_row_by_index_selects_and_returns_its_outcome() {
+        let mut p = Palette::new(Mode::Narrow(Kind::Views), views(), MAC);
+        assert_eq!(p.pick(3), Some(Outcome::OpenView("review")));
+        assert_eq!(p.selected, 3);
+        assert_eq!(p.pick(99), None);
     }
 
     #[test]

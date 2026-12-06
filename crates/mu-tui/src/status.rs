@@ -3,10 +3,10 @@ use crate::text::line::{Line, line_width, span, truncate};
 use crate::theme::{self, Role};
 use crossterm::style::ContentStyle;
 use mu_base::config::MuStatus;
-use mu_base::events::{
-    CACHE_TTL_MS, CacheBreak, CacheStatus, GitInfo, ProviderUsage, StatusSnapshot, SubagentState, SubagentStatus,
-};
+use mu_base::events::{GitInfo, ProviderUsage, StatusSnapshot, SubagentState, SubagentStatus};
 use mu_base::permissions::PermissionMode;
+use mu_front::cache::{cache_cold, hit_percent};
+pub(crate) use mu_front::cache::{cache_expires_in, cache_summary};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -377,39 +377,6 @@ fn seg_cost(s: &StatusSnapshot, env: &StatusEnv, _: usize) -> Option<Line> {
     Some(vec![span(text, st(Role::SynType))])
 }
 
-/// Why the next message will miss the prompt cache, when it will.
-fn cache_cold(c: &CacheStatus, now_ms: i64) -> Option<String> {
-    let reason = match c.changed {
-        Some(CacheBreak::Model) => "model changed",
-        Some(CacheBreak::Thinking) => "thinking level changed",
-        Some(CacheBreak::Tools) => "tool set changed",
-        Some(CacheBreak::SystemPrompt) => "system prompt changed",
-        Some(CacheBreak::Compacted) => "context was compacted",
-        None => {
-            let idle = now_ms - c.at_ms;
-            return (idle > CACHE_TTL_MS).then(|| format!("expired after {} min idle", idle / 60_000));
-        }
-    };
-    Some(reason.into())
-}
-
-/// How long until a warm cache expires, so the footer can redraw as it does; `None` when the next
-/// request already misses (expired or something changed) or the cache is not in use.
-pub(crate) fn cache_expires_in(c: &CacheStatus, now_ms: i64) -> Option<Duration> {
-    if c.changed.is_some() {
-        return None;
-    }
-    let left = c.at_ms + CACHE_TTL_MS - now_ms;
-    // `cache_cold` flips once the idle time is *over* the TTL: land just past it.
-    (left >= 0).then(|| Duration::from_millis(left as u64 + 50))
-}
-
-/// Share of the last reply's input the provider served from cache, rounded.
-fn hit_percent(c: &CacheStatus) -> u64 {
-    let total = c.cache_read + c.cache_write + c.input;
-    (c.cache_read * 100 + total / 2).checked_div(total).unwrap_or(0)
-}
-
 fn seg_cache(s: &StatusSnapshot, _: &StatusEnv, _: usize) -> Option<Line> {
     let c = s.cache.as_ref()?;
     let line = match cache_cold(c, mu_base::message::now_ms()) {
@@ -417,22 +384,6 @@ fn seg_cache(s: &StatusSnapshot, _: &StatusEnv, _: usize) -> Option<Line> {
         None => vec![span(format!("cache {}%", hit_percent(c)), st(Role::Muted))],
     };
     Some(line)
-}
-
-/// `/session`'s two lines about the prompt cache: the last reply's hit, and the next request's fate.
-pub(crate) fn cache_summary(c: &CacheStatus, now_ms: i64) -> String {
-    let total = c.cache_read + c.cache_write + c.input;
-    let first = format!(
-        "Prompt cache: last reply read {}% from cache ({} of {} input tokens)",
-        hit_percent(c),
-        format_number(c.cache_read),
-        format_number(total)
-    );
-    let next = match cache_cold(c, now_ms) {
-        Some(reason) => format!("Next message: not cached — {reason}"),
-        None => "Next message: likely cached".to_string(),
-    };
-    format!("{first}\n{next}")
 }
 
 /// `◌2 ✓1 ✗1`: running, done and failed background jobs; a count of zero is left out and no jobs at
@@ -602,6 +553,7 @@ mod tests {
     use super::*;
     use crate::text::line::line_text;
     use mu_base::events::QuotaWindow;
+    use mu_base::events::{CACHE_TTL_MS, CacheBreak, CacheStatus};
     #[test]
     fn the_model_segment_marks_the_plan_apart_from_a_key() {
         let mut s = StatusSnapshot {
