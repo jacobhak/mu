@@ -50,16 +50,9 @@ RUN case "$(uname -m)" in \
       "sccache-v${SCCACHE_VERSION}-${arch}-unknown-linux-musl/sccache" \
     && rm /tmp/sccache.tar.gz
 
-# C compiler wrapper so cc-rs (tree-sitter grammars) shares the sccache bucket too, and an entrypoint
-# that trusts the cluster CA (for in-cluster MinIO) alongside system CAs before starting the runner.
+# Entrypoint that trusts the cluster CA (for in-cluster MinIO) alongside system CAs and starts sccache
+# before launching the runner. Setting RUSTC_WRAPPER=sccache also makes cc-rs wrap C builds (tree-sitter, ring).
 RUN printf '%s\n' \
-      '#!/bin/sh' \
-      'if [ -n "${SCCACHE_BUCKET:-}" ] && [ -z "${SCCACHE_DISABLE:-}" ]; then' \
-      '  exec sccache gcc "$@"' \
-      'fi' \
-      'exec gcc "$@"' \
-      > /usr/local/bin/sccache-cc \
-    && printf '%s\n' \
       '#!/usr/bin/env bash' \
       'set -euo pipefail' \
       'if [ -n "${SCCACHE_BUCKET:-}" ] && command -v sccache >/dev/null 2>&1; then' \
@@ -68,13 +61,12 @@ RUN printf '%s\n' \
       '    export SSL_CERT_FILE=/tmp/ca-bundle.crt' \
       '  fi' \
       '  export RUSTC_WRAPPER=sccache' \
-      '  export CC=/usr/local/bin/sccache-cc' \
       '  export SCCACHE_IDLE_TIMEOUT=0' \
       '  sccache --start-server || true' \
       'fi' \
       'exec /home/runner/run.sh "$@"' \
       > /usr/local/bin/arc-entrypoint.sh \
-    && chmod +x /usr/local/bin/sccache-cc /usr/local/bin/arc-entrypoint.sh
+    && chmod +x /usr/local/bin/arc-entrypoint.sh
 
 USER runner
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
