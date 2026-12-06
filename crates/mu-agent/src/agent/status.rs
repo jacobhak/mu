@@ -256,12 +256,18 @@ impl Agent {
 
     /// Picks up gateway-reported context windows once they are known.
     pub(super) fn refresh_model_meta(&mut self) {
-        if let Ok((spec, _)) = self.ports.providers.resolve(&self.model.model.id) {
+        if let Ok((mut spec, _)) = self.ports.providers.resolve(&self.model.model.id) {
             // A custom endpoint whose definition vanished mid-session stays native, so its next
             // request fails locally instead of starting the gateway.
             let m = &self.model.model;
             if m.native && !spec.native && native_def(&m.provider).is_none() {
                 return;
+            }
+            if spec.is_antigravity()
+                && self.ports.providers.cfg.model_limits(&spec.id).and_then(|l| l.context_window).is_none()
+                && let Some(sz) = self.antigravity_context_window()
+            {
+                spec.context_window = sz;
             }
             self.model.model = spec;
             self.sync_model_state();

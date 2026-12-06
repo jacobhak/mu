@@ -202,6 +202,9 @@ impl Agent {
 
     /// Newest usage if it postdates the last compaction, else an estimate.
     pub fn context_tokens(&self) -> u64 {
+        if let Some(used) = self.antigravity_context_tokens() {
+            return used;
+        }
         self.fresh_usage_tokens().unwrap_or_else(|| self.estimate_tokens())
     }
 

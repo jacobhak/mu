@@ -447,9 +447,9 @@ pub fn resolve(
         if model.is_empty() {
             bail!("antigravity model selector cannot be empty");
         }
-        let mut spec = ModelSpec::antigravity(model);
-        spec.context_window = lim.and_then(|l| l.context_window).unwrap_or(DEFAULT_WINDOW);
-        spec.max_output = lim.and_then(|l| l.max_tokens).unwrap_or(DEFAULT_MAX_OUT);
+        let mut spec = native_spec(provider, model).unwrap_or_else(|| ModelSpec::antigravity(model));
+        spec.context_window = lim.and_then(|l| l.context_window).unwrap_or(spec.context_window);
+        spec.max_output = lim.and_then(|l| l.max_tokens).unwrap_or(spec.max_output);
         return Ok((spec, level));
     }
     let gw = gateway_models.and_then(|g| g.iter().find(|m| m.id == base));

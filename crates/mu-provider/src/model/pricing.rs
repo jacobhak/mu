@@ -245,40 +245,60 @@ fn cost_in(t: &Table, model_id: &str, usage: &Usage) -> Option<Cost> {
     if let Some(c) = t.cost_with(model_id, usage) {
         return Some(c);
     }
-    if let Some(id) = openai_plan_model(model_id)
-        && let Some(c) = t.cost_with(&id, usage)
-    {
-        return Some(c);
+    if let Some(id) = backed_model(model_id) {
+        if let Some(c) = t.cost_with(&id, usage) {
+            return Some(c);
+        }
+        if let Some(c) = snapshot_entry(&id).and_then(|e| price(&e, usage)) {
+            return Some(c);
+        }
     }
     snapshot_entry(model_id)
         .and_then(|e| price(&e, usage))
         .or_else(|| custom_entry(model_id).and_then(|e| price(&e, usage)))
 }
 
-fn openai_plan_model(model_id: &str) -> Option<String> {
+fn backed_model(model_id: &str) -> Option<String> {
     let (provider, model) = model_id.split_once('/')?;
-    (provider == crate::auth::chatgpt::PROVIDER_ID).then(|| format!("openai/{model}"))
+    if provider == crate::auth::chatgpt::PROVIDER_ID {
+        return Some(format!("openai/{model}"));
+    }
+    if provider == mu_base::models::ANTIGRAVITY_PROVIDER {
+        let (backing, id) = crate::model::catalog::antigravity_backing(model);
+        return Some(format!("{backing}/{id}"));
+    }
+    None
 }
 
 /// Whether the model is reasoning-capable; `None` when unknown.
 pub fn reasoning(model_id: &str) -> Option<bool> {
-    table().entries.get(model_id).map(|e| e.reasoning).or_else(|| snapshot_entry(model_id).map(|e| e.reasoning))
+    table()
+        .entries
+        .get(model_id)
+        .map(|e| e.reasoning)
+        .or_else(|| snapshot_entry(model_id).map(|e| e.reasoning))
+        .or_else(|| {
+            let id = backed_model(model_id)?;
+            table().entries.get(&id).map(|e| e.reasoning).or_else(|| snapshot_entry(&id).map(|e| e.reasoning))
+        })
 }
 
 /// Whether a catalogue has an entry for the model, priced or not.
 pub fn known(model_id: &str) -> bool {
     table().entries.contains_key(model_id)
-        || openai_plan_model(model_id).is_some_and(|id| table().entries.contains_key(&id))
         || snapshot_entry(model_id).is_some()
+        || backed_model(model_id).is_some_and(|id| table().entries.contains_key(&id) || snapshot_entry(&id).is_some())
 }
 
 /// Catalogue name without the `Claude ` prefix, else a name derived from the model id.
 pub fn display_name(model_id: &str) -> String {
+    let strip = |n: &str| n.strip_prefix("Claude ").unwrap_or(n).to_string();
     table()
         .display_name_with(model_id)
+        .or_else(|| snapshot_entry(model_id)?.name.as_deref().map(strip))
         .or_else(|| {
-            let n = snapshot_entry(model_id)?.name?;
-            Some(n.strip_prefix("Claude ").unwrap_or(&n).to_string())
+            let id = backed_model(model_id)?;
+            table().display_name_with(&id).or_else(|| snapshot_entry(&id)?.name.as_deref().map(strip))
         })
         .unwrap_or_else(|| heuristic_name(model_id))
 }
@@ -400,6 +420,23 @@ mod tests {
         .unwrap();
         let u = usage(1_000_000, 1_000_000, 0, 0);
         assert_eq!(cost_in(&t, "openai-chatgpt/new-model", &u).unwrap().total, 6.0);
+    }
+
+    #[test]
+    fn antigravity_models_price_against_google_and_anthropic_catalogs() {
+        let u = usage(1_000_000, 1_000_000, 0, 0);
+        let neon = cost_in(&Table::default(), "antigravity/gemini-4-neon", &u).expect("gemini-4-neon priced");
+        assert!(neon.total > 0.0, "expected non-zero API cost for gemini-4-neon");
+        let neon_low = cost_in(&Table::default(), "antigravity/gemini-4-neon-low", &u).expect("effort suffix priced");
+        assert_eq!(neon.total, neon_low.total);
+
+        let opus = cost_in(&Table::default(), "antigravity/claude-opus-5-5", &u).expect("claude-opus-5-5 priced");
+        let direct_opus = cost_in(&Table::default(), "anthropic/claude-opus-5-5", &u).expect("anthropic opus priced");
+        assert_eq!(opus.total, direct_opus.total);
+
+        assert!(known("antigravity/gemini-4-neon"));
+        assert_eq!(display_name("antigravity/gemini-4-neon"), "Gemini 4 Neon");
+        assert_eq!(display_name("antigravity/claude-opus-5-5"), "Opus 5.5");
     }
 
     #[test]
