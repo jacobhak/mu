@@ -90,7 +90,10 @@ impl Agent {
         if let Err(e) = self.write_local_file(&report_uri, &md) {
             self.error(format!("cannot save the review to {report_uri}: {e}"));
         }
-        let output = ToolOutput::ok(md.clone());
+        let mut output = ToolOutput::ok(md.clone());
+        output.meta = Some(mu_base::tool::ToolMeta::Review(mu_base::tool::ReviewMeta {
+            needs_fixes: md.starts_with("## Review: NEEDS FIXES"),
+        }));
         self.emit(AgentEvent::ToolEnd { id: "review".into(), name: "review".into(), output });
         let plan_uri = scope.plan_uri.as_deref();
         let Some(report) = report else {
@@ -203,6 +206,7 @@ impl Agent {
         let hint = job.as_deref().map(|id| format!(" · job {id} (Alt+J)")).unwrap_or_default();
         self.emit(AgentEvent::ToolStart {
             id: "review".into(),
+            builtin: true,
             name: "review".into(),
             args: json!({"scope": format!(
                 "{} files +{}/−{} vs {} · {}{hint}",
@@ -536,7 +540,7 @@ mod tests {
             let dropped = ev.iter().position(|e| matches!(e, AgentEvent::QueuedDropped(d) if d[0].text == "typed"));
             let fix_start = ev.iter().rposition(|e| matches!(e, AgentEvent::TurnStart)).unwrap();
             assert!(dropped.is_some_and(|d| first_end < d && d < fix_start), "returned between the two turns");
-            assert!(!ev.iter().any(|e| matches!(e, AgentEvent::UserPrompt(t) if t == "typed")));
+            assert!(!ev.iter().any(|e| matches!(e, AgentEvent::UserPrompt { text, .. } if text == "typed")));
         });
     }
 
@@ -574,7 +578,7 @@ mod tests {
             };
             tokio::join!(review_cmd(&mut a), answer);
             let fix = ev.iter().find_map(|e| match e {
-                AgentEvent::UserPrompt(t) => Some(t.clone()),
+                AgentEvent::UserPrompt { text, .. } => Some(text.clone()),
                 _ => None,
             });
             let fix = fix.expect("a fix message is sent");

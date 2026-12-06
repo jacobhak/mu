@@ -290,6 +290,8 @@ struct Spec {
     cwd: PathBuf,
     /// The task prompt (truncated) or the command (whole up to `COMMAND_KEEP`); kept for the jobs panel.
     task: String,
+    /// The tool call that started it.
+    call: Option<String>,
 }
 
 /// What differs between the kinds of job.
@@ -382,6 +384,8 @@ struct Job {
     listed: bool,
     /// The ports its processes listen on, as the last scan found them.
     ports: Vec<u16>,
+    /// A subagent's result, first non-empty line, once it ended.
+    result_line: Option<String>,
     cancel: CancellationToken,
     /// Jobs that must succeed before this one starts.
     after: Vec<String>,
@@ -411,6 +415,8 @@ pub struct SpawnOpts {
     pub timeout: Option<Duration>,
     /// Run on a worker through this launcher instead of here.
     pub launch: Option<WorkerLaunch>,
+    /// The tool call that started this job.
+    pub call: Option<String>,
 }
 
 impl Job {
@@ -436,6 +442,7 @@ impl Job {
             ended: None,
             delivered: false,
             ports: Vec::new(),
+            result_line: None,
             notice_owned,
             listed,
             cancel,
@@ -786,6 +793,8 @@ impl JobsHandle {
                     changes,
                     progress,
                     ports: j.ports.clone(),
+                    call: j.spec.call.clone(),
+                    result_line: j.result_line.clone(),
                 }
             })
             .collect()
@@ -902,6 +911,9 @@ impl JobsHandle {
         if let Some(mut j) = self.job_mut(seq) {
             j.state = if done.ok { SubagentState::Done } else { SubagentState::Failed };
             j.ended = Some(SystemTime::now());
+            if matches!(j.work, Work::Subagent { .. }) {
+                j.result_line = done.text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| one_line(l, 200));
+            }
             if handed_back {
                 j.delivered = true;
             }
@@ -1052,10 +1064,11 @@ impl JobsHandle {
         let cancel = CancellationToken::new();
         let child_cancel = cancel.clone();
         let label = format!("{id} ({agent})");
-        let SpawnOpts { after, timeout, launch } = opts;
+        let SpawnOpts { after, timeout, launch, call } = opts;
         let (stx, srx) = unbounded_channel::<String>();
         let job_id = id.clone();
-        let spec = Spec { id, agent, cwd: cwd.clone(), task: command_line(payload["task"].as_str().unwrap_or("")) };
+        let spec =
+            Spec { id, agent, cwd: cwd.clone(), task: command_line(payload["task"].as_str().unwrap_or("")), call };
         let mut work = Work::subagent();
         if let Work::Subagent { steer, payload: kept, launched, resumes, .. } = &mut work {
             *steer = Some(stx);
@@ -1145,6 +1158,7 @@ impl JobsHandle {
             agent: agent.into(),
             cwd: cwd.to_path_buf(),
             task: command_line(payload["task"].as_str().unwrap_or("")),
+            call: None,
         };
         let seq = self.start(spec, Work::subagent(), String::new(), own.clone(), false, true);
         let out = self
@@ -1238,7 +1252,7 @@ impl JobsHandle {
     where
         F: Future<Output = BackgroundResult> + 'static,
     {
-        self.spawn_bash_job(command, cwd, None, None, run)
+        self.spawn_bash_job(command, cwd, None, None, None, run)
     }
 
     /// `spawn_bash`, with output lines that match `notify` reported to the model as the job runs.
@@ -1247,12 +1261,13 @@ impl JobsHandle {
         command: String,
         cwd: PathBuf,
         notify: Option<regex::Regex>,
+        call: String,
         run: impl FnOnce(CancellationToken, OutputSink) -> F,
     ) -> (String, OutputSink)
     where
         F: Future<Output = BackgroundResult> + 'static,
     {
-        self.spawn_bash_job(command, cwd, None, notify, run)
+        self.spawn_bash_job(command, cwd, None, Some(call), notify, run)
     }
 
     /// Starts a foreground call's command: a job so an interrupted call leaves it running, but not
@@ -1268,7 +1283,7 @@ impl JobsHandle {
     where
         F: Future<Output = BackgroundResult> + 'static,
     {
-        self.spawn_bash_job(command, cwd, Some(call), None, run)
+        self.spawn_bash_job(command, cwd, Some(call.clone()), Some(call), None, run)
     }
 
     fn spawn_bash_job<F>(
@@ -1276,6 +1291,7 @@ impl JobsHandle {
         command: String,
         cwd: PathBuf,
         call: Option<String>,
+        origin: Option<String>,
         notify: Option<regex::Regex>,
         run: impl FnOnce(CancellationToken, OutputSink) -> F,
     ) -> (String, OutputSink)
@@ -1291,7 +1307,8 @@ impl JobsHandle {
         if let Some(re) = notify {
             sink.watch(re, Rc::downgrade(self));
         }
-        let spec = Spec { id: id.clone(), agent: "bash".into(), cwd, task: one_line(&command, COMMAND_KEEP) };
+        let spec =
+            Spec { id: id.clone(), agent: "bash".into(), cwd, task: one_line(&command, COMMAND_KEEP), call: origin };
         let run_cancel = cancel.clone();
         let kept = sink.clone();
         self.spawn_job(spec, Work::bash(command, sink.clone()), line, cancel, listed, move |_| {
@@ -1656,7 +1673,7 @@ impl JobsHandle {
     pub(crate) fn push_running(&self, id: &str) {
         let seq = self.next_seq.get();
         self.next_seq.set(seq + 1);
-        let spec = Spec { id: id.into(), agent: "scout".into(), cwd: PathBuf::new(), task: String::new() };
+        let spec = Spec { id: id.into(), agent: "scout".into(), cwd: PathBuf::new(), task: String::new(), call: None };
         self.inner.borrow_mut().push(Job::new(
             seq,
             spec,
@@ -1688,7 +1705,7 @@ impl JobsHandle {
     pub(crate) fn push_queued(&self, id: &str, after: &[&str], payloads: tokio::sync::mpsc::UnboundedSender<Value>) {
         let seq = self.next_seq.get();
         self.next_seq.set(seq + 1);
-        let spec = Spec { id: id.into(), agent: "scout".into(), cwd: PathBuf::new(), task: String::new() };
+        let spec = Spec { id: id.into(), agent: "scout".into(), cwd: PathBuf::new(), task: String::new(), call: None };
         let mut work = Work::subagent();
         if let Work::Subagent { payload, .. } = &mut work {
             *payload = Some(json!({"task": "t"}));
@@ -1915,7 +1932,7 @@ pub(crate) mod tests {
         let sink = OutputSink::new("A".into(), PathBuf::from("/w"), events, None);
         let mut job = Job::new(
             0,
-            Spec { id: "A".into(), agent: "scout".into(), cwd: PathBuf::from("/w"), task: "echo".into() },
+            Spec { id: "A".into(), agent: "scout".into(), cwd: PathBuf::from("/w"), task: "echo".into(), call: None },
             Work::Bash {
                 command: Some("echo".into()),
                 meta: None,
@@ -1987,7 +2004,7 @@ pub(crate) mod tests {
                     base.join("artifacts"),
                     Mirror::Off,
                     None,
-                    SpawnOpts::default(),
+                    SpawnOpts { call: Some("call-1".into()), ..SpawnOpts::default() },
                 );
                 assert_eq!(h.finished().await.len(), 1);
             })
@@ -1995,6 +2012,8 @@ pub(crate) mod tests {
         let snap = h.snapshot();
         assert_eq!(snap[0].session.as_deref(), Some(std::path::Path::new("/s/child.jsonl")));
         assert_eq!(snap[0].task, "find x now", "the task is one line");
+        assert_eq!(snap[0].call.as_deref(), Some("call-1"), "the job knows the call that started it");
+        assert_eq!(snap[0].result_line.as_deref(), Some("ok"), "the first line of the result");
         assert_eq!((snap[0].cwd.as_path(), snap[0].state.clone()), (base.as_path(), SubagentState::Done));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2210,6 +2229,42 @@ pub(crate) mod tests {
             meta: None,
         };
         assert_eq!(result_text(&d), "## bg_1 (bash: make test) — failed, exit 2\nout");
+    }
+
+    /// What a stored job message replays as: the live session's own events for it.
+    fn replayed(text: &str) -> Vec<AgentEvent> {
+        mu_base::message::history_events(&[mu_base::message::Message::user(text)])
+    }
+
+    #[test]
+    fn a_stored_job_notice_replays_as_the_delivery_the_live_session_announced() {
+        let done = |id: &str, agent: &str| Done {
+            id: id.into(),
+            agent: agent.into(),
+            ok: true,
+            text: "found it".into(),
+            command: None,
+            note: None,
+            meta: None,
+        };
+        let one = replayed(&notice(&[done("scout-1", "scout")]));
+        assert!(matches!(one.as_slice(), [AgentEvent::JobsDelivered(ids)] if ids == &["scout-1"]));
+        let two = replayed(&notice(&[done("a", "scout"), done("bg_2", "bash")]));
+        assert!(matches!(two.as_slice(), [AgentEvent::JobsDelivered(ids)] if ids == &["a", "bg_2"]));
+    }
+
+    #[test]
+    fn a_stored_matches_notice_replays_as_a_line_per_job() {
+        let m = |id: &str, line: &str| Matched { id: id.into(), pattern: "ready".into(), lines: vec![line.into()] };
+        let got = replayed(&matches_notice(&[m("bg_1", "server ready on 8080"), m("bg_2", "ready")]));
+        let lines: Vec<&str> = got
+            .iter()
+            .map(|e| match e {
+                AgentEvent::Notice(n) => n.as_str(),
+                _ => panic!("a notice was expected"),
+            })
+            .collect();
+        assert_eq!(lines, ["↳ bg_1 output matched: server ready on 8080", "↳ bg_2 output matched: ready"]);
     }
 
     #[test]

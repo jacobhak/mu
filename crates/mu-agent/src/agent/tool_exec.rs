@@ -115,6 +115,7 @@ impl Agent {
     }
 
     pub(super) fn push_result(&mut self, id: &str, name: &str, out: &ToolOutput) {
+        let builtin = self.tools.runs_builtin(name);
         self.push(Message::ToolResult {
             tool_call_id: id.into(),
             tool_name: name.into(),
@@ -123,14 +124,15 @@ impl Agent {
                 .collect(),
             is_error: out.is_error,
             timestamp: now_ms(),
-            details: out.stored_details(),
+            details: out.stored_details_with_origin(builtin),
         });
     }
 
     /// Marks a call that will not run: it still gets a visible start, an end and a result.
     pub(super) fn emit_skipped(&mut self, id: &str, name: &str, args: &Value, reason: &str) {
         self.emit(AgentEvent::ToolSkipped { id: id.into() });
-        self.emit(AgentEvent::ToolStart { id: id.into(), name: name.into(), args: args.clone() });
+        let builtin = self.tools.runs_builtin(name);
+        self.emit(AgentEvent::ToolStart { id: id.into(), name: name.into(), args: args.clone(), builtin });
         self.emit(AgentEvent::ToolEnd { id: id.into(), name: name.into(), output: ToolOutput::err(reason) });
         self.push_result(id, name, &ToolOutput::err(reason));
     }
@@ -268,7 +270,7 @@ impl Agent {
         self.emit_turn_start();
         let args = json!({"command": cmd});
         let id = "user-bash".to_string();
-        self.emit(AgentEvent::ToolStart { id: id.clone(), name: "bash".into(), args: args.clone() });
+        self.emit(AgentEvent::ToolStart { id: id.clone(), name: "bash".into(), args: args.clone(), builtin: true });
         let ctx = ToolCtx {
             events: self.ports.events.clone(),
             cancel: cancel.clone(),
@@ -319,7 +321,8 @@ impl Agent {
             Ok(a) => args = a,
             Err(b) => blocked = Some(b),
         }
-        self.emit(AgentEvent::ToolStart { id: id.into(), name: name.into(), args: args.clone() });
+        let builtin = self.tools.runs_builtin(name);
+        self.emit(AgentEvent::ToolStart { id: id.into(), name: name.into(), args: args.clone(), builtin });
         let denied = self.policy().check(name).err().or_else(|| secrets::guard(name, &args).err());
         (args, blocked.or(denied).map(ToolOutput::err))
     }

@@ -20,6 +20,8 @@ fn main() {
 }
 
 fn dispatch() -> Result<i32> {
+    // Before any thread starts: every thread inherits the mask, and a blocked SIGTERM cannot be handled.
+    let _ = mu_base::process::clear_signal_mask();
     mu_common::paths::check_home().map_err(anyhow::Error::msg)?;
     mu_provider::net::install_crypto();
     secrets::set_stored_refresh(mu_provider::auth::store::sync_redaction).map_err(anyhow::Error::msg)?;
@@ -47,9 +49,12 @@ fn dispatch() -> Result<i32> {
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Stop { id }), .. }) => cli::agents::stop(&id),
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Cancel { id }), .. }) => cli::agents::cancel(&id),
         Some(Sub::Agent { detach: true, .. }) => run::detach::run(),
-        Some(Sub::Agent { model, thinking, resume, continue_latest, detached, .. }) => {
+        Some(Sub::Agent { model, thinking, resume, continue_latest, detached, owner, .. }) => {
             if detached {
                 run::mark_detached();
+            }
+            if let Some(owner) = owner {
+                mu_session::session::owner::set_run_owner(&owner);
             }
             cli.model = model.or(cli.model.take());
             cli.thinking = thinking.or(cli.thinking.take());
@@ -81,6 +86,7 @@ fn subcommand(sub: Sub) -> Result<i32> {
             println!("{}", mu_base::contracts::json());
             Ok(0)
         }
+        Sub::Host { .. } => run::host::run(),
         Sub::Plan { .. } => unreachable!("`mu plan` is routed in dispatch"),
         Sub::Agent { .. } => unreachable!("`mu agent` is routed in dispatch"),
     }

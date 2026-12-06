@@ -31,6 +31,8 @@ fn the_local_adapter_passes_the_full_check() {
             .env("MU_HOME", home.join("mu"))
             .env("MU_TEST_HOME", home.join("mu"))
             .env("HOME", &home)
+            .env_remove("MU_PROFILE")
+            .env_remove("OMP_PROFILE")
             .output()
             .unwrap()
     };
@@ -78,6 +80,8 @@ fn the_local_adapter_stops_cancels_and_messages_an_agent() {
             .env("MU_HOME", &home)
             .env("MU_TEST_HOME", &home)
             .env("HOME", &home)
+            .env_remove("MU_PROFILE")
+            .env_remove("OMP_PROFILE")
             .output()
             .unwrap()
     };

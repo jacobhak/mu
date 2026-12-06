@@ -29,6 +29,40 @@ pub enum ToolMeta {
     Bash(BashMeta),
     /// `read`, `write` and `edit`: the file the call touched.
     File(FileMeta),
+    /// `grep` and `glob`: how many matches or files the result lists.
+    Search(SearchMeta),
+    /// `review`: how the reviewer ruled.
+    Review(ReviewMeta),
+    /// `ask`: each question's answer, in question order (`None` for one not answered).
+    Ask(AskMeta),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchMeta {
+    /// What `n` counts: `matches` (grep) or `files` (glob).
+    pub what: String,
+    pub n: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewMeta {
+    pub needs_fixes: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskMeta {
+    pub answers: Vec<Option<String>>,
+}
+
+/// An image a tool read: what the model was sent.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageMeta {
+    pub mime: String,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -66,6 +100,12 @@ pub struct FileMeta {
     pub tag: Option<String>,
     /// A plan file (`local://<slug>-plan.md`): shown as a line count, not a diff.
     pub plan: bool,
+    /// `read`: the lines the result shows after its header line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+    /// `read` of an image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageMeta>,
 }
 
 /// One file a tool wrote, with its text before and after, for front ends that show a real diff.
@@ -91,8 +131,9 @@ pub struct ToolOutput {
     pub display: Option<String>,
     pub details: Option<Value>,
     pub meta: Option<ToolMeta>,
-    /// Images the model sees after the text (e.g. `read` of a png). Not shown in the transcript.
-    #[serde(skip)]
+    /// Images the model sees after the text (e.g. `read` of a png). They cross the wire with the
+    /// result, so a UI can show them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::message::Image>,
     /// Files the call wrote (`write`, `edit`).
     pub changes: Vec<FileChange>,
@@ -100,8 +141,8 @@ pub struct ToolOutput {
 
 /// Key under which `meta` is stored in a persisted tool result's `details`.
 pub(crate) const META_KEY: &str = "muMeta";
-/// Larger display diffs are not persisted; a resumed session shows the result text instead.
-const STORED_DIFF_MAX: usize = 64 * 1024;
+/// Key under which a persisted tool result says its call ran a built-in tool.
+const BUILTIN_KEY: &str = "muBuiltin";
 
 impl ToolOutput {
     pub fn ok(text: impl Into<String>) -> Self {
@@ -142,7 +183,6 @@ impl ToolOutput {
             d[META_KEY] = serde_json::to_value(meta).unwrap_or(Value::Null);
         }
         if let Some(diff) = &self.display
-            && diff.len() <= STORED_DIFF_MAX
             && d.get("diff").is_none()
         {
             d["diff"] = Value::String(diff.clone());
@@ -150,11 +190,34 @@ impl ToolOutput {
         Some(d)
     }
 
-    /// The reverse of `stored_details`: a result rebuilt from a stored message.
-    pub fn from_stored(text: String, is_error: bool, details: Option<Value>) -> Self {
+    /// `stored_details`, plus whether the call ran a built-in tool (a replay classifies by it).
+    pub fn stored_details_with_origin(&self, builtin: bool) -> Option<Value> {
+        let mut d = match self.stored_details() {
+            Some(Value::Object(m)) => Value::Object(m),
+            None | Some(Value::Null) => Value::Object(Default::default()),
+            Some(other) => return Some(other),
+        };
+        d[BUILTIN_KEY] = Value::Bool(builtin);
+        Some(d)
+    }
+
+    /// Whether a stored result says its call ran a built-in tool. A session written before it
+    /// said so has no answer: the replay then classifies by name.
+    pub fn stored_builtin(details: Option<&Value>) -> Option<bool> {
+        details?.get(BUILTIN_KEY)?.as_bool()
+    }
+
+    /// The reverse of `stored_details`: a result rebuilt from a stored message. `images` are the
+    /// image blocks of the stored content.
+    pub fn from_stored(
+        text: String,
+        is_error: bool,
+        details: Option<Value>,
+        images: Vec<crate::message::Image>,
+    ) -> Self {
         let meta = details.as_ref().and_then(|d| d.get(META_KEY)).and_then(|m| serde_json::from_value(m.clone()).ok());
         let display = details.as_ref().and_then(|d| d.get("diff")).and_then(Value::as_str).map(str::to_string);
-        Self { text, is_error, display, details, meta, images: Vec::new(), changes: Vec::new() }
+        Self { text, is_error, display, details, meta, images, changes: Vec::new() }
     }
 }
 

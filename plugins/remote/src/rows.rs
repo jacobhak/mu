@@ -132,6 +132,7 @@ fn row(remote: &str, exe: &Path, a: &AgentInfo, state_key: Option<&Path>) -> Val
         "client": a.client.as_ref().map(|c| json!({"host": c.host, "since": c.since})),
         "waiting": a.waiting,
         "locked": a.locked,
+        "running": a.running,
         "host": remote,
         "hint": format!("mu-remote {remote} --resume {}", a.id),
         "attach": [exe, "connect", remote, a.id],
@@ -285,6 +286,7 @@ mod tests {
         assert_eq!(lines_of("far", &keyed, exe)[1]["state_key"], "/k/id");
         assert_eq!(r[0]["client"]["host"], "h");
         assert_eq!(r[0]["waiting"], true);
+        assert_eq!(r[0]["running"], true, "whether a turn runs reaches the row");
         assert!(lines_of("far", &program(&adapter, false), exe).is_empty(), "untrusted: no rows, no new");
         assert!(lines_of("far", &program(&dir.join("nope"), true), exe).is_empty(), "unreachable: no rows, no new");
     }

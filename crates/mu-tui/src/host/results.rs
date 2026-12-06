@@ -5,27 +5,9 @@
 use super::local::{Local, Registry};
 use super::{Answer, pending};
 use mu_tools::tools::changes;
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::rc::Rc;
 
-pub const RESULT_DIFF: &str = "result_diff";
-pub const RESULT_APPLY: &str = "result_apply";
-
-/// The job's directory, and the ref and base of its result.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ResultArgs {
-    pub cwd: PathBuf,
-    pub r#ref: String,
-    pub base: String,
-}
-
-/// What `result_apply` did.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Applied {
-    pub files: usize,
-    pub conflicts: Vec<String>,
-}
+pub use mu_front::host::results::{Applied, RESULT_APPLY, RESULT_DIFF, ResultArgs};
 
 pub(super) fn register(r: &mut Registry) {
     r.add(RESULT_DIFF, result_diff);

@@ -6,7 +6,7 @@
 //! the turn in progress, that turn's events, the latest status, jobs, queue and todo, every request
 //! still waiting for an answer, then `CaughtUp`.
 
-use crate::events::{AgentEvent, Command};
+use crate::events::{AgentEvent, Command, answers_line, decision_line};
 use crate::wire::{AgentAdapter, WireCommand, WireEvent, event_line};
 use std::collections::BTreeMap;
 
@@ -45,12 +45,39 @@ fn is_boundary(e: &AgentEvent) -> bool {
     matches!(e, AgentEvent::BlockEnd | AgentEvent::ToolEnd { .. })
 }
 
-/// A question or an approval that waits for an answer, as a one-line summary.
+/// What a request waits for. A pseudo-terminal is not one: it waits for a client's size, not a decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    Question,
+    Approval,
+    Review,
+    WebSetup,
+}
+
+impl Wait {
+    /// The word a notice uses for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Approval => "approval",
+            Self::Review => "review",
+            Self::WebSetup => "web setup",
+        }
+    }
+}
+
+/// A request that waits for an answer, as a one-line summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
     pub id: u64,
-    pub approval: bool,
+    pub kind: Wait,
     pub summary: String,
+}
+
+/// A request as the lines a client that attaches now is sent, and whether it is a terminal.
+struct Request {
+    line: String,
+    pty: bool,
 }
 
 #[derive(Default)]
@@ -63,8 +90,8 @@ pub struct Catchup {
     /// `Some(leaf)` while a turn runs: the session entry it began after.
     base: Option<Option<String>>,
     last: BTreeMap<State, String>,
-    /// Requests waiting for an answer, by id, as the lines to send again.
-    requests: BTreeMap<u64, String>,
+    /// Requests waiting for an answer, by id.
+    requests: BTreeMap<u64, Request>,
     waiting: BTreeMap<u64, Waiting>,
 }
 
@@ -80,10 +107,12 @@ impl Catchup {
         let mark = if let AgentEvent::TurnMark { leaf } = &ev { Some(leaf.clone()) } else { None };
         let ends = matches!(ev, AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed);
         let waits = match &ev {
-            AgentEvent::Approve { request, .. } => Some((true, request.title.clone())),
+            AgentEvent::Approve { request, .. } => Some((Wait::Approval, request.title.clone())),
             AgentEvent::Ask { questions, .. } => {
-                Some((false, questions.first().map(|q| q.question.clone()).unwrap_or_default()))
+                Some((Wait::Question, questions.first().map(|q| q.question.clone()).unwrap_or_default()))
             }
+            AgentEvent::Review { request, .. } => Some((Wait::Review, request.title.clone())),
+            AgentEvent::WebSetup { .. } => Some((Wait::WebSetup, String::new())),
             _ => None,
         };
         let wire = self.adapter.event(ev);
@@ -92,15 +121,15 @@ impl Catchup {
             | WireEvent::Approve { id, .. }
             | WireEvent::WebSetup { id }
             | WireEvent::Review { id, .. }
-            | WireEvent::PtyOpen { id, .. } => Some(*id),
+            | WireEvent::PtyOpen { id, .. } => Some((*id, matches!(wire, WireEvent::PtyOpen { .. }))),
             _ => None,
         };
         let line = event_line(wire);
         match request {
-            Some(id) => {
-                self.requests.insert(id, line.clone());
-                if let Some((approval, summary)) = waits {
-                    self.waiting.insert(id, Waiting { id, approval, summary });
+            Some((id, pty)) => {
+                self.requests.insert(id, Request { line: line.clone(), pty });
+                if let Some((kind, summary)) = waits {
+                    self.waiting.insert(id, Waiting { id, kind, summary });
                 }
             }
             None => {
@@ -141,9 +170,40 @@ impl Catchup {
 
     /// A command from the client: completes the handle a reply names, or returns the command for the agent.
     pub fn command(&mut self, c: WireCommand) -> Option<Command> {
+        self.command_from(c, "").0
+    }
+
+    /// `command` for a command sent by the client on `host`. When it answers a request that was waiting, the
+    /// second value is the line that tells every client (and goes in the turn log, so a client that attaches
+    /// later sees it too).
+    pub fn command_from(&mut self, c: WireCommand, host: &str) -> (Option<Command>, Option<String>) {
+        let said = match &c {
+            WireCommand::Answer { id, answers } => self.waiting.get(id).map(|w| (w.clone(), answers_line(answers))),
+            WireCommand::Approval { id, decision } => {
+                self.waiting.get(id).map(|w| (w.clone(), decision_line(decision)))
+            }
+            WireCommand::Decided { id, choice } => self.waiting.get(id).map(|w| (w.clone(), choice.id.clone())),
+            WireCommand::WebSetupDone { id, ready } => {
+                self.waiting.get(id).map(|w| (w.clone(), if *ready { "ready" } else { "not ready" }.to_string()))
+            }
+            _ => None,
+        };
         let out = self.adapter.command(c);
         self.forget_answered();
-        out
+        let line = said.filter(|(w, _)| !self.adapter.is_parked(w.id)).map(|(w, answer)| {
+            let line = event_line(WireEvent::Answered {
+                id: w.id,
+                approval: w.kind == Wait::Approval,
+                summary: w.summary,
+                host: host.to_string(),
+                answer,
+            });
+            if self.base.is_some() {
+                self.log(false, line.clone());
+            }
+            line
+        });
+        (out, line)
     }
 
     fn forget_answered(&mut self) {
@@ -152,7 +212,7 @@ impl Catchup {
         self.waiting.retain(|id, _| adapter.is_parked(*id));
     }
 
-    /// The questions and approvals that wait for an answer, oldest first.
+    /// The questions, approvals, reviews and web setups that wait for an answer, oldest first.
     pub fn waiting(&self) -> Vec<Waiting> {
         self.waiting.values().cloned().collect()
     }
@@ -166,14 +226,36 @@ impl Catchup {
     /// The lines that bring a newly attached client level, after `history` (the stored conversation up to
     /// `turn_base`, as lines).
     pub fn catch_up(&self, history: Vec<String>) -> Vec<String> {
+        self.catch_up_as(history, false)
+    }
+
+    /// `catch_up` for a client that `observer`s (it only watches): a terminal waits for the controller, so it
+    /// is not sent to one.
+    pub fn catch_up_as(&self, history: Vec<String>, observer: bool) -> Vec<String> {
         let mut out = history;
         if self.cut {
             out.push(event_line(WireEvent::Event(AgentEvent::Notice(TRUNCATED.into()))));
         }
         out.extend(self.turn.iter().map(|(_, l)| l.clone()));
         out.extend(self.last.values().cloned());
-        out.push(event_line(WireEvent::Pending { ids: self.requests.keys().copied().collect() }));
-        out.extend(self.requests.values().cloned());
+        let shown: Vec<(&u64, &Request)> = self.requests.iter().filter(|(_, r)| !(observer && r.pty)).collect();
+        out.push(event_line(WireEvent::Pending { ids: shown.iter().map(|(id, _)| **id).collect() }));
+        out.extend(shown.iter().map(|(_, r)| r.line.clone()));
+        out.push(event_line(WireEvent::CaughtUp));
+        out
+    }
+
+    /// The catch-up of a client that only follows the agent (`History::None`): the agent's state, no conversation.
+    /// The latest status, jobs, queue, todo, permission mode, thinking level and directory; a `TurnStart` when a
+    /// turn runs (its events are not sent); the requests that wait; then `CaughtUp`. `observer` as in `catch_up_as`.
+    pub fn catch_up_state(&self, observer: bool) -> Vec<String> {
+        let mut out: Vec<String> = self.last.values().cloned().collect();
+        if self.base.is_some() {
+            out.push(event_line(WireEvent::Event(AgentEvent::TurnStart)));
+        }
+        let shown: Vec<(&u64, &Request)> = self.requests.iter().filter(|(_, r)| !(observer && r.pty)).collect();
+        out.push(event_line(WireEvent::Pending { ids: shown.iter().map(|(id, _)| **id).collect() }));
+        out.extend(shown.iter().map(|(_, r)| r.line.clone()));
         out.push(event_line(WireEvent::CaughtUp));
         out
     }
@@ -195,6 +277,39 @@ mod tests {
 
     fn text(t: &str) -> AgentEvent {
         AgentEvent::Text(t.into())
+    }
+
+    #[test]
+    fn a_review_and_a_web_setup_wait_like_a_question_but_a_terminal_does_not() {
+        let mut c = Catchup::new();
+        let (reply, _rx) = oneshot::channel();
+        c.event(AgentEvent::WebSetup { reply });
+        let (reply, _rx) = oneshot::channel();
+        let request = crate::events::ReviewRequest {
+            header: "Plan review".into(),
+            title: "The plan".into(),
+            uri: None,
+            file: None,
+            content: String::new(),
+            note: None,
+            actions: vec![],
+            default: 0,
+            models: false,
+            cancel_turn: false,
+            cancel_notice: String::new(),
+        };
+        c.event(AgentEvent::Review { request, reply });
+        let (input, _keys) = tokio::sync::mpsc::unbounded_channel();
+        let (reply, _rx) = oneshot::channel();
+        c.event(AgentEvent::PtyOpen { id: "call".into(), input, reply });
+        let kinds: Vec<Wait> = c.waiting().into_iter().map(|w| w.kind).collect();
+        assert_eq!(kinds, [Wait::WebSetup, Wait::Review]);
+        assert_eq!(c.waiting()[1].summary, "The plan");
+        assert_eq!(
+            c.catch_up_as(Vec::new(), true).len(),
+            c.catch_up(Vec::new()).len() - 1,
+            "a terminal is not sent to an observer"
+        );
     }
 
     fn start(c: &mut Catchup, leaf: &str) {
@@ -227,6 +342,7 @@ mod tests {
                     Incoming::CaughtUp => "caught-up".into(),
                     Incoming::Skip => "skip".into(),
                     Incoming::Detached(r) => format!("detached:{r}"),
+                    Incoming::Demoted(by) => format!("demoted:{}", by.host),
                 }
             })
             .filter(|l| l != "skip")
@@ -260,7 +376,7 @@ mod tests {
         });
         c.event(text("two"));
 
-        let lines = c.catch_up(vec![event_line(WireEvent::Event(AgentEvent::UserPrompt("hist".into())))]);
+        let lines = c.catch_up(vec![event_line(WireEvent::Event(AgentEvent::user_prompt("hist")))]);
         let got = shown(&lines);
         assert_eq!(got[0], "event:UserPrompt");
         let rest: Vec<&str> = got[1..].iter().map(String::as_str).collect();
@@ -287,6 +403,104 @@ mod tests {
         assert!(matches!(rx.await.unwrap(), ApprovalDecision::Allow { .. }));
         assert_eq!(c.parked(), 0);
         assert!(!shown(&c.catch_up(vec![])).iter().any(|l| l.starts_with("approve")));
+    }
+
+    fn approval(title: &str) -> (AgentEvent, oneshot::Receiver<ApprovalDecision>) {
+        let (reply, rx) = oneshot::channel();
+        let request = ApprovalRequest {
+            tool: "bash".into(),
+            call_id: "c".into(),
+            title: title.into(),
+            reason: "r".into(),
+            body: "b".into(),
+            from: None,
+            grant: None,
+            models: Vec::new(),
+        };
+        (AgentEvent::Approve { request, reply }, rx)
+    }
+
+    /// The `Answered` a line carries, as `(id, approval, summary, host, answer)`.
+    fn answered(line: &str) -> (u64, bool, String, String, String) {
+        match from_line::<AgentLine>(line).unwrap() {
+            AgentLine::Event(WireEvent::Answered { id, approval, summary, host, answer }) => {
+                (id, approval, summary, host, answer)
+            }
+            _ => panic!("not an Answered line: {line}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_answer_is_announced_with_who_gave_it_and_the_second_is_not() {
+        let mut c = Catchup::new();
+        start(&mut c, "e1");
+        let (ev, mut rx) = approval("bash: ls");
+        c.event(ev);
+        let allow = || ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None };
+        let (cmd, line) = c.command_from(WireCommand::Approval { id: 1, decision: allow() }, "devbox");
+        assert!(cmd.is_none());
+        assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { .. })));
+        let line = line.expect("an answer to a waiting approval is announced");
+        assert_eq!(answered(&line), (1, true, "bash: ls".into(), "devbox".into(), "allow once".into()));
+
+        let (_, again) = c.command_from(WireCommand::Approval { id: 1, decision: allow() }, "laptop");
+        assert!(again.is_none(), "a request is answered once");
+
+        // A client that attaches later sees what was answered during the turn.
+        let log = c.catch_up(vec![]);
+        assert!(log.contains(&line), "the turn log keeps it");
+        assert!(shown(&log).contains(&"event:Answered".to_string()), "a late client reads it as an event");
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_question_is_one_line_and_closes_the_dialog_elsewhere() {
+        use crate::events::{Answer, AskQuestion};
+        let mut c = Catchup::new();
+        let (reply, _rx) = oneshot::channel();
+        let q = AskQuestion {
+            question: "Which one?".into(),
+            context: None,
+            header: None,
+            options: Vec::new(),
+            multi: false,
+            recommended: None,
+            confirm: false,
+            skippable: false,
+        };
+        c.event(AgentEvent::Ask { questions: vec![q], reply });
+        let (tx, _out) = mpsc::unbounded_channel();
+        let client = ClientAdapter::new(tx);
+        let mut shown_reply = None;
+        for l in c.catch_up(vec![]) {
+            if let AgentLine::Event(w) = from_line::<AgentLine>(&l).unwrap()
+                && let Incoming::Event(AgentEvent::Ask { reply, .. }) = client.incoming(w)
+            {
+                shown_reply = Some(reply);
+            }
+        }
+        let shown_reply = shown_reply.expect("the question is shown");
+        let answers = Some(vec![Answer::Options(vec!["A".into(), "B".into()]), Answer::Skipped]);
+        let (_, line) = c.command_from(WireCommand::Answer { id: 1, answers }, "devbox");
+        let line = line.expect("announced");
+        assert_eq!(answered(&line), (1, false, "Which one?".into(), "devbox".into(), "A, B; skipped".into()));
+
+        // The client that did not answer closes its dialog and prints the line.
+        let AgentLine::Event(w) = from_line::<AgentLine>(&line).unwrap() else { unreachable!() };
+        match client.incoming(w) {
+            Incoming::Event(AgentEvent::Answered { approval: false, host, answer, .. }) => {
+                assert_eq!((host.as_str(), answer.as_str()), ("devbox", "A, B; skipped"));
+            }
+            _ => panic!("expected the Answered event"),
+        }
+        tokio::task::yield_now().await;
+        assert!(shown_reply.is_closed());
+    }
+
+    #[test]
+    fn an_answer_nobody_waits_for_is_not_announced() {
+        let mut c = Catchup::new();
+        let (_, line) = c.command_from(WireCommand::Answer { id: 9, answers: None }, "h");
+        assert!(line.is_none());
     }
 
     #[test]

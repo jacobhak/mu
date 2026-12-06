@@ -150,6 +150,32 @@ Reading the columns:
 - Native-provider and interactive tables (Linux; need `tmux` and `python3`): `scripts/measure-sessions.sh -m native target/release/mu 1 2 4 8` runs N interactive sessions against `scripts/fake-anthropic.py`, and `-m bypass` does the same through `MU_GATEWAY_URL`. A table row is the median of 5 runs with the rows interleaved (one run of each row per round). For the "before native providers" row, build the parent of that commit in a separate worktree (`git worktree add --detach <dir> <commit>^`, `CARGO_TARGET_DIR=<elsewhere> cargo build --release -p mu`) and pass its binary. The script aborts if another process runs the binary, since that would share its pages.
 - Gateway pair: `scripts/measure-gateway.sh 1` and `scripts/measure-gateway.sh 8` (an empty `HOME`, `omp` on `PATH` or `MU_GATEWAY_OMP=~/.mu/bin/omp` for the omp that mu pins, the network). The requests are rejected at once by the real API and no real credential is sent. A held-open model stream through the gateway cannot be measured offline (see `crates/mu-bench/README.md`).
 
+## Desktop app (macOS)
+
+CPU of the real `mu-gui` window, as a percentage of one core, from `scripts/measure-gui.sh` (it runs the release bundle as the `gui` user on the LAN Mac, an Apple-silicon machine, against a loopback fake model, with a 2,000-message session restored in its one tile). Each run samples the app's CPU time over 30 s: **idle** has no turn, **waiting** has a turn waiting on the model (the loader turns, the elapsed time ticks), **streaming** has a reply of about 12 words every 50 ms revealed at 30 frames a second into one growing paragraph. Budgets: idle < 2 %, waiting < 10 %, streaming < 30 %. Measured 2026-12-05, a few runs each on a Mac with other work on it (load 3 to 14 during the runs; a VM of another user took a core for part of them), so read the ranges, not the digits.
+
+| | idle | waiting | streaming |
+|---|---|---|---|
+| before any fix (spinner on `with_animation`, whole window redrawn each display frame) | 27 to 34 % | | 38 to 40 % |
+| loader on the compositor at 30 fps (`SPIN_FPS`) | 2.1 to 2.2 % | 8.6 to 8.8 % | 30.9 to 31.2 % |
+| transcript as a cached `Pane`, polls that find nothing new leave the window alone | 1.2 to 1.8 % | 4.9 to 8.6 % | 25.6 to 31.0 % |
+
+- **What the cost was.** A window draw rebuilds every view that is not cached. A caret blink (twice a second), the 2-second agent poll and the 1-second clock each caused a draw, and each draw laid out the visible transcript again. `pane::Pane` makes the transcript a cached view that is built only when its tile notifies (tests: `the_transcript_is_not_built_again_while_only_the_caret_blinks`, `a_shell_redraw_does_not_build_a_tiles_transcript_again`); the draw cost in an idle window went from about 1.5 % to about 0.3 % of a core (a 20 s `sample` of the main thread).
+- **What is left at idle.** The poll starts `mu agent list` every 2 s (a fork and exec from a process holding the session), and the composer's caret still blinks and redraws the rest of the window (header, composer, sidebars).
+- **Streaming** spreads from 26 % to 31 % between runs of the same build. It is dominated by laying out the growing paragraph on each reveal frame (about 60 % of the main thread in `Window::draw`); the paragraph here is one 8,000-word block, which is harsher than a real reply.
+- Reproduce: `rsync -a scripts/ mac-gui:gui-drive/scripts/`, then `ssh mac-gui 'cd ~/gui-drive && bash scripts/measure-gui.sh mu.app'` when the Mac's load is under 4 (`.agents/skills/gui-drive/SKILL.md`).
+
+### TUI against main (`mu-bench check`)
+
+The `mu` of this branch (head `d2505ad1`, which includes the desktop app and the merge of `origin/main` `ea76c348`) against the `mu` built from `origin/main`, on dev-vm (2 CPUs, 3.4 GB, quiet: load 1.5), 2026-12-06. Both are release builds made on the same offload node type with `CARGO_BUILD_JOBS=1` (binaries 108.9 MB against 106.6 MB). `mu-bench check --runs 7`, baseline written from main and the branch checked against it; the limit is +20 % and 1 MB of slack. Incidental private kB per row, main → branch:
+
+| scenario | start | turn 1 | turn 2 | turn 3 | turn 4 | verdict |
+|---|---|---|---|---|---|---|
+| `read-heavy` | 3,540 → 3,644 | 4,408 → 4,588 | 4,458 → 4,606 | 5,294 → 5,758 | 5,644 → 5,884 | ok |
+| `streaming` | 3,380 → 3,504 | 3,456 → 3,576 | 3,559 → 3,715 | 3,906 → 4,102 | | ok |
+
+Every row is 2 to 9 % over main and well inside its limit. The desktop app's real-window CPU numbers are in the section above.
+
 ## History
 
 This file previously held an informal comparison from 2026-10-25 (one real-model task, 1 to 5 runs per tool, reasoning effort not pinned, an idle-memory table). It is replaced because its method was not repeatable, and its idle figure for mu (7 MB) did not reproduce: on this machine mu's idle terminal UI measures about 17 MB total. The old text is in the git history.

@@ -5,35 +5,11 @@
 use super::local::{Local, Registry};
 use super::{Answer, ready};
 use base64::Engine;
-use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
 use std::rc::Rc;
 
-pub const READ_BYTES: &str = "read_bytes";
-pub const WRITE_BYTES: &str = "write_bytes";
-
-/// The largest file sent over the attach stream; its base64 stays under the 64 MiB line limit.
-pub const STREAM_FILE_MAX: u64 = 32 * 1024 * 1024;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ReadBytes {
-    pub path: PathBuf,
-    pub max: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ReadReply {
-    pub size: u64,
-    pub data_b64: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WriteBytes {
-    pub path: PathBuf,
-    pub data_b64: String,
-}
+pub use mu_front::host::files::{READ_BYTES, ReadBytes, ReadReply, STREAM_FILE_MAX, WRITE_BYTES, WriteBytes};
 
 pub(super) fn register(r: &mut Registry) {
     r.add(READ_BYTES, |_: &Rc<Local>, args| -> Answer { ready(args, read_bytes) });

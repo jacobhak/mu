@@ -247,7 +247,7 @@ Non-goal: running pi or omp TypeScript extensions.
 | Eager initialization | Data built into the binary or loaded on first use; nothing parsed at startup |
 | Allocator retention | Each request body is built as a JSON tree, serialised to one string and the tree dropped before the send; the string is held until the response returns. It is not streamed to the socket. Release memory after each turn (allocator choice measured) |
 | Background processes | None in the core; plugins start on use and follow their lifetime |
-| Threads | Single-threaded runtime; worker threads only for the duration of parallel work. The in-process shell is the exception: its builtins do blocking I/O, so it runs on a two-thread runtime of its own, started by the first `bash` call, and a stuck shell is abandoned instead of freezing the UI |
+| Threads | Single-threaded runtime; worker threads only for the duration of parallel work. The in-process shell is the exception: its builtins do blocking I/O, so it runs on a two-thread runtime of its own, started by the first `bash` call, and a stuck shell is abandoned instead of freezing the UI. The desktop app runs every connection (a session, an observer, a host process) as a task on one I/O thread of its own, so its thread count does not grow with the agents it lists |
 | Disk reads on the UI thread | No file I/O on the draw path or in the ACP request loop when it takes more than ~10 ms. Measured (release build, warm page cache): `session_cost` of a finished subagent, 48 MB session file: 30-40 ms (capped at 16 passes of 1 MB), so it runs in `spawn_blocking` and the row is printed when the cost arrives; context loading (`Context::load_all`): 1-3 ms for this repo, 10-22 ms for a 4,400-directory tree with 200 nested `AGENTS.md`, 50 skills and 50 commands, 80 ms for `~/code`, so ACP's `setup` reads (config, context, plugin manifests, MCP config) run in `spawn_blocking` and only the `Rc` state is built on the thread. Left on the thread: `/mcp` config load (6 files, 0.13 ms), `find_id` for ACP `session/delete` (5,000 sessions plus 10,000 files in other projects, 2.5 ms). Startup before the UI exists reads synchronously |
 | Terminal UI copies | Finished output lives in the terminal's scrollback; resize redraws from the session file |
 | Inactive session parts | Old branches and compacted history stay on disk |
@@ -257,6 +257,22 @@ Non-goal: running pi or omp TypeScript extensions.
 **Check:** `incidental = private RAM − bytes of content held`. `mu-bench check` enforces it by hand, on a quiet machine (neither CI nor the release runs it: the baseline is calibrated to one machine): each row of the read-heavy scenario must stay within 20% plus 1 MB of its committed baseline (`crates/mu-bench/baselines/read-heavy.json`).
 `mu-bench` (`crates/mu-bench`) runs scripted sessions against a fake model and reports private memory after
 each turn, split by region, and compares other harnesses; `check` is its pass/fail gate (`crates/mu-bench/README.md`).
+
+## Desktop app
+
+- A separate binary, `mu-gui` (GPUI with gpui-component): a `.app` on macOS, a binary and a `.desktop` file on Linux. `mu` stays free of the GUI stack. Builds are ad-hoc signed until a Developer ID exists.
+- Both UIs are first-class. Where the TUI has an interaction, the app does the same thing, drawn natively. Parity comes from shared code in `mu-front`, which depends only on `mu-base` and `mu-common`.
+- Shared model, laid out by each UI: width-free semantic blocks, prose parsed once into a tree, tool calls typed per tool, styles as theme roles, one reveal pacer, one keymap with the same defaults.
+- Every session is an ordinary `mu agent`, attached over the wire like a remote one. A renderer crash takes no agent down; the app and its agents are the same release.
+- A new tile creates no session until its first message, and starting one is asynchronous. A host process (`mu host --stdio`, one per host) answers host calls for tiles without a session; the TUI shares that code, not the process.
+- Agents no tile shows are followed by slim observers: status only, no transcript.
+- The app never holds a whole transcript. The limits are constants in `crates/mu-front/src/limits.rs`, not settings.
+- Nothing slow on the UI thread. Every connection runs on one I/O thread, and the frame loop runs only while something on screen moves.
+- An agent has several connections: one controls, the others observe. Any may answer a request and the first answer wins. Only when no connection attends does the agent run `notify_command`.
+- Quit stops only the agents the app started, asking first when one is busy.
+- Keyboard-first: everything is reachable without the mouse, and everything is in a menu.
+- Look: Apple's HIG is the visual reference and the TUI the reference for behaviour only. Surfaces are layered, so a box never shares its container's background. Confirmations are HIG alerts, forms are grouped forms, and empty states show nothing.
+- Visual decisions are the owner's; the app as it draws today is the decided look.
 
 ## Technology
 

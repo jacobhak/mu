@@ -3,78 +3,31 @@
 
 use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
+use mu_base::mcp::Found;
 use mu_common::paths;
+use mu_front::mcp::wizard::literal_values;
 use mu_tools::mcp::config::{self, Entry, Kind};
-use mu_tools::mcp::discover::{self, Found, Roots};
+use mu_tools::mcp::discover::{self, Roots};
 use mu_tools::mcp::store::{self, Level};
 use mu_tools::mcp::trust;
 use mu_tools::plugin::host::McpInfo;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// `with_found` -> `McpServers`.
-pub const MCP_SERVERS: &str = "mcp_servers";
-/// `show_warnings` -> `Applied` (pending).
-pub const MCP_APPLY: &str = "mcp_apply";
-/// `(name, verbose)` -> `Reconnected` (pending).
-pub const MCP_RECONNECT: &str = "mcp_reconnect";
-/// `files`, or `None` for every file waiting for trust -> how many were trusted.
-pub const MCP_TRUST: &str = "mcp_trust";
-pub const MCP_UNTRUST: &str = "mcp_untrust";
-/// `name` -> tool count and whether the tool set changed (pending).
-pub const MCP_AFTER_LOGIN: &str = "mcp_after_login";
-/// The names of the loaded servers.
-pub const MCP_NAMES: &str = "mcp_names";
-/// Names of environment variables -> those that are set and non-empty.
-pub const MCP_ENV_SET: &str = "mcp_env_set";
-/// `(level, name, entry)` -> the file written.
-pub const MCP_ADD: &str = "mcp_add";
-/// `name` -> the files it was removed from.
-pub const MCP_REMOVE: &str = "mcp_remove";
-/// `(name, on)` -> whether anything changed.
-pub const MCP_SET_ENABLED: &str = "mcp_set_enabled";
+pub use mu_front::host::mcp::{
+    Applied, FoundRow, MCP_ADD, MCP_APPLY, MCP_ENV_SET, MCP_NAMES, MCP_RECONNECT, MCP_REMOVE, MCP_SERVERS,
+    MCP_SET_ENABLED, MCP_TRUST, MCP_UNTRUST, McpServers, NewEntry, Reconnected, ServerRow,
+};
+pub use mu_front::host::mcp_login::MCP_AFTER_LOGIN;
 
-/// One configured server, as the lists show it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ServerRow {
-    pub name: String,
-    pub kind_label: String,
-    /// The command, or `scheme://host` of the url.
-    pub target: String,
-    /// `user`, `project` or the file.
-    pub level: String,
-    pub state: String,
-    pub enabled: bool,
-    pub needs_login: bool,
-    pub wants_oauth: bool,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct McpServers {
-    pub servers: Vec<ServerRow>,
-    pub warnings: Vec<String>,
-    /// Servers other tools have configured; empty unless asked for.
-    pub found: Vec<Found>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Applied {
-    pub lines: Vec<String>,
-    /// The tool list changed.
-    pub refresh: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Reconnected {
-    pub tools: usize,
-    pub changed: bool,
-    pub ms: u64,
-    /// The tool names under the status line, when `verbose`.
-    pub listing: String,
+/// The entries the last import listing found, which `MCP_ADD` names by row: they stay on this host.
+#[derive(Default)]
+pub(super) struct Held {
+    found: RefCell<Vec<Found>>,
 }
 
 pub(super) fn register(r: &mut Registry) {
@@ -151,10 +104,22 @@ fn servers(l: &Rc<Local>, args: Value) -> Answer {
         let user_file = agent.join("mcp.json");
         let found = if with_found {
             let roots = Roots { home: paths::home(), cwd, agent_dir: agent };
-            discover::scan(&roots, &all)
+            let found = discover::scan(&roots, &all);
+            *l.mcp.found.borrow_mut() = found.clone();
+            found
         } else {
             Vec::new()
         };
+        let found = found
+            .into_iter()
+            .map(|f| FoundRow {
+                secrets: literal_values(&f.entry),
+                tool: f.tool,
+                name: f.name,
+                kind: f.kind,
+                target: f.target,
+            })
+            .collect();
         let servers = all
             .iter()
             .map(|e| {
@@ -274,8 +239,18 @@ fn env_set(_: &Rc<Local>, args: Value) -> Answer {
     })
 }
 
+/// Writes the server; an imported one takes the entry the listing kept for its row.
 fn add(l: &Rc<Local>, args: Value) -> Answer {
-    ready(args, |(level, name, entry): (Level, String, Value)| {
+    ready(args, |(level, name, entry): (Level, String, NewEntry)| {
+        let entry =
+            match entry {
+                NewEntry::Typed(entry) => entry,
+                NewEntry::Found(row) => {
+                    l.mcp.found.borrow().get(row).map(|f| f.entry.clone()).ok_or_else(|| {
+                        format!("no discovered server is listed as {}; list the servers again", row + 1)
+                    })?
+                }
+            };
         store::add(level, &l.cwd(), &paths::omp_agent_dir(), &name, entry)
     })
 }

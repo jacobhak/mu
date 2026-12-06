@@ -14,13 +14,15 @@ Every worktree builds into its own `target/`; never share a target dir between w
 
 PR checks run on the PR merged with `main`; if CI fails on files you didn't touch, merge `origin/main`, fix, and push.
 
+The desktop app, `crates/mu-gui`, is a workspace member that `scripts/ci-checks.sh` leaves out of clippy and the tests (`--exclude mu-gui`): GPUI needs system libraries on Linux (listed in `.github/runner/Dockerfile`) and a long build. `scripts/gui-checks.sh` (clippy `-D warnings` and the tests for `-p mu-gui`) runs in the `gui-linux` and `gui-macos` jobs of `ci.yml`; run it before pushing a change to that crate, through offload on both platforms (`offload run -- …`, `offload run --os macos -- …`). The rules for changing the app are in `crates/mu-gui/AGENTS.md`. cargo-deny still covers its dependency tree. On macOS it builds with only the Command Line Tools, because `gpui-pre-platform`'s `runtime_shaders` feature compiles the Metal shaders at run time.
+
 `ci.yml` has a `macos` job on the self-hosted Mac as well as the Linux one, and release builds run `scripts/ci-checks.sh` on both. Treat a red job as a signal to act on. Be careful about platform specifics: `/proc`, `/sys`, `readlink -f`, GNU `sed`/`date`/`stat` flags, `/tmp` vs `$TMPDIR`, case-insensitive filesystems and Linux-only syscalls. mu supports Linux and macOS equally: use portable APIs, and where the platforms differ, implement both rather than skipping one.
 
 Do not add a GitHub Actions cache (no `rust-cache`) to CI.
 
 Start work in a worktree with `scripts/start.sh <branch>`, never in the main checkout.
 
-Run builds, tests and checks as `offload run -- <command>` (for example `offload run -- scripts/ci-checks.sh`), never locally. A subagent that builds must run where `offload` is available: with a `[task] launcher`, list only agent kinds that need no build in `launch` (workers behind a launcher have no toolchain or `offload`).
+Run builds, tests and checks as `offload run -- <command>` (for example `offload run -- scripts/ci-checks.sh`), never locally. macOS: `offload run --os macos -- <command>` (the LAN Mac over ssh). A subagent that builds must run where `offload` is available: with a `[task] launcher`, list only agent kinds that need no build in `launch` (workers behind a launcher have no toolchain or `offload`).
 
 `scripts/install.sh --from-source` (so `scripts/ship.sh`'s install step) builds on an offload node when it can: on Linux, with `offload` installed (one that has `run --fetch`/`--arch`) and an `offload.toml`. Set `MU_BUILD_SHA` to give that build the real commit, since the job's checkout is a snapshot commit. `MU_INSTALL_OFFLOAD=0` forces a local build; so does any other platform, no `offload`, or a failed offloaded build.
 

@@ -1,12 +1,17 @@
 //! How a `Select` draws: title and context, the filtered list, the described layout.
 
 use super::preview::{INDENT, PREVIEW_MAX_LINES, indented, preview_box};
-use super::{Mode, Row, Select};
+use super::{Mode, Row, Select, SelectResult, SelectView, hint_text};
+use crate::keymap::{self, Keymap};
+use crate::term::input::key_of;
 use crate::text::accent;
 use crate::text::line::{self, Line, bold, dim, span};
-use crate::text::markdown::{chars_to_line, chs, wrap_chs};
+use crate::text::markdown::words;
 use crate::theme::{self, Role};
+use crate::widgets::editor;
+use crossterm::event::KeyEvent;
 use crossterm::style::ContentStyle;
+use mu_front::style::Attrs;
 
 /// Rows the title may take; a longer one ends in `…`.
 pub(super) const TITLE_MAX_LINES: usize = 6;
@@ -21,28 +26,48 @@ const CONTEXT_MAX_LINES: usize = 8;
 const DETAIL_MAX_LINES: usize = 6;
 
 /// The newline chords read badly as a list, so that part stays literal.
-fn text_hint() -> String {
+fn text_hint(km: &Keymap) -> String {
     format!(
         "{} submit · Shift/Alt/Ctrl-Enter newline · {} to options",
-        crate::keymap::SUBMIT.label(),
-        crate::keymap::SELECT_CANCEL.label()
+        km.label(&keymap::SUBMIT),
+        km.label(&keymap::SELECT_CANCEL)
     )
 }
 
-impl Select {
-    /// Lines (title, input, rows) fitted to `max_rows`, and the cursor (row, col).
-    pub fn render(&self, width: usize, max_rows: usize) -> (Vec<Line>, (usize, usize)) {
-        let (lines, cursor, _) = self.render_inner(width, max_rows);
+impl SelectView for Select {
+    fn render(&self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize)) {
+        let (lines, cursor, _) = self.render_inner(width, max_rows, km);
         (lines, cursor)
     }
 
-    pub fn render_with_hint(&self, width: usize, max_rows: usize) -> (Vec<Line>, (usize, usize), Option<Line>) {
-        let (mut lines, cursor, has_hint) = self.render_inner(width, max_rows);
+    fn render_with_hint(
+        &self,
+        width: usize,
+        max_rows: usize,
+        km: &Keymap,
+    ) -> (Vec<Line>, (usize, usize), Option<Line>) {
+        let (mut lines, cursor, has_hint) = self.render_inner(width, max_rows, km);
         let hint = if has_hint { lines.pop() } else { None };
         (lines, cursor, hint)
     }
 
-    fn render_inner(&self, width: usize, max_rows: usize) -> (Vec<Line>, (usize, usize), bool) {
+    fn on_term_key(&mut self, key: KeyEvent, km: &Keymap) -> SelectResult {
+        key_of(&key).map_or(SelectResult::Pending, |k| self.on_key(k, km))
+    }
+}
+
+/// The drawing steps behind `SelectView::render`.
+trait Lay {
+    fn render_inner(&self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize), bool);
+    fn detail_rows(&self, row: Option<Row>, width: usize, cap: usize) -> Vec<Line>;
+    fn title_rows(&self, width: usize, max_rows: usize) -> Vec<Line>;
+    fn described_list(&self, rows: &[Row], sel: usize, width: usize, avail: usize) -> Vec<Line>;
+    fn free_label(&self) -> String;
+    fn row_line(&self, row: Row, selected: bool, width: usize) -> Line;
+}
+
+impl Lay for Select {
+    fn render_inner(&self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize), bool) {
         let width = width.max(1);
         if max_rows == 0 {
             self.context_scroll.set(0);
@@ -59,11 +84,11 @@ impl Select {
             Mode::Text => {
                 let hint = room >= 2;
                 has_hint = hint;
-                let (lines, cur) = self.text.view("› ", width, room - usize::from(hint));
+                let (lines, cur) = editor::view(&self.text, "› ", width, room - usize::from(hint));
                 cursor = (out.len() + cur.0, cur.1);
                 out.extend(lines);
                 if hint {
-                    out.push(line::styled(text_hint(), |_| dim()));
+                    out.push(line::styled(text_hint(km), |_| dim()));
                 }
             }
             Mode::Note => {
@@ -74,25 +99,25 @@ impl Select {
                 if let (1, Some(&row)) = (hl, rows.get(sel)) {
                     out.push(self.row_line(row, true, width));
                 }
-                let (lines, cur) = self.note.view("note › ", width, body - hl);
+                let (lines, cur) = editor::view(&self.note, "note › ", width, body - hl);
                 cursor = (out.len() + cur.0, cur.1);
                 out.extend(lines);
                 if hint {
-                    out.push(line::styled(text_hint(), |_| dim()));
+                    out.push(line::styled(text_hint(km), |_| dim()));
                 }
             }
             Mode::List => {
                 // Without a filter the cursor rests at the start of the list.
                 cursor = (out.len(), 0);
                 if self.filterable {
-                    let (line, col) = self.filter.view_line("› ", width);
+                    let (line, col) = editor::view_line(&self.filter, "› ", width);
                     cursor = (out.len(), col);
                     out.push(line);
                 }
                 // The list budget is the room after the filter line; the hint takes the last row only
                 // when one list row is left under it.
                 let list_room = room - usize::from(self.filterable);
-                let hint = self.hint.as_ref().filter(|_| list_room >= 2);
+                let hint = self.hint.as_ref().filter(|_| list_room >= 2).map(|h| hint_text(h, km));
                 has_hint = hint.is_some();
                 let avail = list_room - usize::from(hint.is_some());
                 let detail = self.detail_rows(rows.get(sel).copied(), width, avail.saturating_sub(3));
@@ -138,8 +163,7 @@ impl Select {
         if cap == 0 {
             return Vec::new();
         }
-        let mut rows: Vec<Line> =
-            wrap_chs(&chs(text, dim()), width.saturating_sub(2)).iter().map(|r| chars_to_line(r)).collect();
+        let mut rows = words(text, None, Attrs::DIM, width.saturating_sub(2));
         if rows.len() > cap {
             rows.truncate(cap);
             if let Some(last) = rows.last_mut() {
@@ -164,9 +188,9 @@ impl Select {
             self.context_scroll_max.set(0);
             return Vec::new();
         }
-        let title_style = if self.described { bold() } else { accent() };
-        let mut rows: Vec<Line> =
-            wrap_chs(&chs(&self.title, title_style), width).iter().map(|r| chars_to_line(r)).collect();
+        let (title_fg, title_attrs) =
+            if self.described { (None, Attrs::BOLD) } else { (Some(Role::Accent), Attrs::BOLD) };
+        let mut rows = words(&self.title, title_fg, title_attrs, width);
         if rows.is_empty() {
             rows.push(Vec::new());
         }
@@ -191,10 +215,7 @@ impl Select {
             }
             return rows;
         }
-        let ctx: Vec<Line> = wrap_chs(&chs(&self.context, ContentStyle::default()), width.saturating_sub(2).max(1))
-            .iter()
-            .map(|r| chars_to_line(r))
-            .collect();
+        let ctx = words(&self.context, None, Attrs::default(), width.saturating_sub(2).max(1));
         let max_scroll = ctx.len().saturating_sub(ctx_cap);
         self.context_scroll_max.set(max_scroll);
         let start = self.context_scroll.get().min(max_scroll);
@@ -386,8 +407,7 @@ fn desc_rows(detail: &str, width: usize, max: usize) -> Vec<Line> {
         return Vec::new();
     }
     let tw = width.saturating_sub(INDENT).max(1);
-    let rows = wrap_chs(&chs(detail, dim()), tw);
-    let mut out: Vec<Line> = rows.iter().map(|r| chars_to_line(r)).collect();
+    let mut out = words(detail, None, Attrs::DIM, tw);
     if out.len() > max {
         out.truncate(max);
         if let Some(last) = out.last_mut() {

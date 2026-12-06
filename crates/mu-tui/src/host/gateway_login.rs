@@ -1,38 +1,40 @@
-//! Signing in to the providers a gateway plugin serves (omp's or pi's): the plugin names the program, the UI
-//! runs it on its terminal (so it must be the plugin's machine), and the plugin is told when it has exited.
+//! Signing in to the providers a gateway plugin serves (omp's or pi's). The plugin names the program; this
+//! host runs it in a hidden pty and pushes its steps to the connection that asked. When it exits the host
+//! seals what it wrote and pushes the result.
 
 use super::local::{Local, Registry};
-use super::{pending, ready};
-use serde::{Deserialize, Serialize};
+use super::{Answer, Pushed, encode, pending, ready};
+use std::cell::RefCell;
 use std::rc::Rc;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
-pub const GATEWAY_LOGINS: &str = "gateway_logins";
-pub const GATEWAY_LOGIN: &str = "gateway_login";
-pub const GATEWAY_LOGIN_DONE: &str = "gateway_login_done";
+pub use mu_front::host::gateway_login::{
+    GATEWAY_LOGIN, GATEWAY_LOGIN_CANCEL, GATEWAY_LOGIN_INPUT, GATEWAY_LOGINS, GATEWAY_STEP, GatewayStep, Input,
+    LoginRow,
+};
 
-/// A provider the gateway plugin signs in to; without an `id`, the plugin's tool asks which.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LoginRow {
-    pub id: Option<String>,
-    pub label: String,
+struct Running {
+    input: UnboundedSender<String>,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
-/// The program to run on the terminal, and the environment it needs besides its own.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LoginCommand {
-    pub argv: Vec<String>,
-    pub env: Vec<(String, String)>,
+/// The sign-in this host runs; one at a time.
+#[derive(Default)]
+pub(super) struct Held {
+    running: RefCell<Option<Running>>,
 }
 
 pub(super) fn register(r: &mut Registry) {
     r.add(GATEWAY_LOGINS, logins);
     r.add(GATEWAY_LOGIN, login);
-    r.add(GATEWAY_LOGIN_DONE, login_done);
+    r.add(GATEWAY_LOGIN_INPUT, input);
+    r.add(GATEWAY_LOGIN_CANCEL, cancel);
 }
 
 /// `()`: the providers to offer. A plugin that does not answer is no reason to break `/login`, so a
 /// failure is an empty list.
-fn logins(l: &Rc<Local>, args: serde_json::Value) -> super::Answer {
+fn logins(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     if !l.plugins.has_gateway_plugin() {
         return ready(args, |(): ()| Ok(Vec::<LoginRow>::new()));
     }
@@ -45,40 +47,59 @@ fn logins(l: &Rc<Local>, args: serde_json::Value) -> super::Answer {
     })
 }
 
-/// `provider`: the program that signs in to it, or to the plugin's own choice for `None`.
-fn login(l: &Rc<Local>, args: serde_json::Value) -> super::Answer {
-    pending(args, |provider: Option<String>| {
-        let plugins = l.plugins.clone();
-        async move {
-            let c = plugins.gateway_login(provider.as_deref()).await?;
-            Ok(LoginCommand { argv: c.argv, env: c.env })
+/// `provider`: starts the program that signs in to it (or the plugin's own choice for `None`). Its steps
+/// follow as pushed `GATEWAY_STEP`s; the reply says only whether it started.
+fn login(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    let l = l.clone();
+    pending(args, move |provider: Option<String>| async move {
+        if l.gateway.running.borrow().is_some() {
+            return Err("a sign-in is already running".to_string());
         }
+        let c = l.plugins.gateway_login(provider.as_deref()).await?;
+        let (input, input_rx) = unbounded_channel();
+        let (cancel, cancelled) = oneshot::channel();
+        *l.gateway.running.borrow_mut() = Some(Running { input, cancel: Some(cancel) });
+        let (push, cwd) = (l.push.clone(), l.cwd());
+        let l = l.clone();
+        tokio::task::spawn_local(async move {
+            let r =
+                mu_front::host::gateway_login::drive(&c.argv, &c.env, &cwd, input_rx, cancelled, |s| step(&push, s))
+                    .await;
+            let sealed = l.plugins.gateway_login_done().await;
+            l.providers.invalidate_gateway_models();
+            l.gateway.running.borrow_mut().take();
+            let outcome = match (r, sealed) {
+                (Err(e), _) => Err(e),
+                (Ok(()), Err(e)) => Err(format!("the gateway could not keep the sign-in: {e}")),
+                (Ok(()), Ok(())) => Ok(()),
+            };
+            step(&push, GatewayStep::Done(outcome));
+        });
+        Ok(())
     })
 }
 
-/// `()`: the program has exited. The plugin seals what it wrote, and the model list is read again.
-fn login_done(l: &Rc<Local>, args: serde_json::Value) -> super::Answer {
-    pending(args, |(): ()| {
-        let (plugins, providers) = (l.plugins.clone(), l.providers.clone());
-        async move {
-            let sealed = plugins.gateway_login_done().await;
-            providers.invalidate_gateway_models();
-            sealed
+/// The answer to the prompt the program asked.
+fn input(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |a: Input| match l.gateway.running.borrow().as_ref() {
+        Some(r) => {
+            let _ = r.input.send(a.text.expose().to_string());
+            Ok(())
         }
+        None => Err("no sign-in is waiting for an answer".to_string()),
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Stops the program; what it wrote is sealed when it exits.
+fn cancel(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |(): ()| {
+        if let Some(tx) = l.gateway.running.borrow_mut().as_mut().and_then(|r| r.cancel.take()) {
+            let _ = tx.send(());
+        }
+        Ok(())
+    })
+}
 
-    #[test]
-    fn replies_survive_a_round_trip() {
-        let c = LoginCommand { argv: vec!["omp".into(), "login".into()], env: vec![("K".into(), "v".into())] };
-        let back: LoginCommand = serde_json::from_value(super::super::encode(&c)).unwrap();
-        assert_eq!(back, c);
-        let r = LoginRow { id: None, label: "Other".into() };
-        let back: LoginRow = serde_json::from_value(super::super::encode(&r)).unwrap();
-        assert_eq!(back, r);
-    }
+fn step(push: &UnboundedSender<Pushed>, s: GatewayStep) {
+    let _ = push.send(Pushed { name: GATEWAY_STEP.into(), data: encode(&s) });
 }

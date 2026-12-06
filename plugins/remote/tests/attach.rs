@@ -351,7 +351,7 @@ fn attaching_by_hand_to_a_busy_agent_asks_and_takes_over_only_on_t() {
     takes.wait_for("[t]ake it over");
     takes.send("t");
     wait_until("the take-over", || far.client_host().is_some_and(|h| h != "alpha"));
-    alpha.until(|v| v["event"].get("Detached").is_some());
+    alpha.until(|v| v["event"].get("Demoted").is_some());
 }
 
 #[test]
@@ -467,8 +467,11 @@ fn set_client_key(far: &Far, key: &Path) {
 fn ssh_far(key: &Identity) -> Option<Far> {
     let far = Far::new(true)?;
     set_client_key(&far, &key.private);
-    let config =
-        format!("[agent]\nstate_key = 'ssh'\nnotify_command = 'echo \"$2\" >> {}/notified'\n", far.dir.display());
+    // `[notify] locked` is off by default: the tests that expect the locked notice switch it on.
+    let config = format!(
+        "[agent]\nstate_key = 'ssh'\nnotify_command = 'echo \"$2\" >> {}/notified'\n[notify]\nlocked = true\n",
+        far.dir.display()
+    );
     std::fs::write(far.remote.join("config.toml"), config).unwrap();
     Some(far)
 }

@@ -51,13 +51,35 @@ readonly_bash = true   # the built-in read-only command set counts as reading; f
 # bash = { "cargo test *" = "allow", "git push *" = "deny" }
 # "mcp__github_*" = "allow"
 
-[bell]                # what rings the terminal (BEL, plus a toast in some terminals; see detached-runs.md); omp's `completion: {notify: off}` silences both
+[bell]                # the alias of [notify] below, for existing settings: `attention` is `request` and `turn_end` is `turn_end`. Ignored when [notify] is set. What rings the terminal (BEL, plus a toast in some terminals; see detached-runs.md); omp's `completion: {notify: off}` silences both
 turn_end = true       # a turn you typed ends with no background command or subagent running
 attention = true      # a running turn asks you something or needs an approval or plan review, or a pty command waits for keyboard input, whoever started it
 
+# [notify]              # one switch per event that notifies: the TUI rings the terminal, the app posts an OS notification. Without this table [bell] sets request and turn_end; with it, [bell] is ignored (a warning says so). omp's `completion: {notify: off}` silences all of them
+# request = true        # a running turn needs you: a question, an approval, a plan review or web setup
+# turn_end = true       # a turn you typed ends with no background command or subagent running
+# turn_failed = false   # a turn ends on a fatal error (while this is off, a failed turn rings as a turn end)
+# job_done = false      # a background job or subagent finishes
+# locked = false        # an agent's state is sealed and needs unlocking (no UI sends this notice yet)
+
 # [display]
-# hide_thinking_block = false  # hide the model's thinking blocks; unset follows omp's `hideThinkingBlock`. `mu models import --from pi` sets it from pi's setting
+# hide_thinking_block = false  # hide the model's thinking blocks; unset follows omp's `hideThinkingBlock` in the terminal, and folds thinking to its marker in the desktop app. `mu models import --from pi` sets it from pi's setting
 # hyperlinks = true           # write URLs in replies as OSC 8 links your terminal opens on click (see remote.md#open-upload-and-ports for tmux)
+# smooth_streaming = true     # reveal streamed text at a steady pace; unset follows omp's `display.smoothStreaming`
+# fold = "folded"             # "folded" (default) or "expanded": where tool cards, thinking and job rows start; Ctrl+O still toggles them all
+# bash_tail = 10              # the last lines of a bash card's output (a running one shows this many too)
+# stream_tail = 12            # the last lines of a `write` or `edit` call's body while it streams
+# text_cut = 10               # the lines of a plain text result
+# error_lines = 10            # the lines of an error
+# job_tail = 8                # the last lines of a bash job's output under its row in the jobs list
+# diff_cut = 40               # the rows of a diff
+
+# [gui]                       # the desktop app's agent list (left bar) and its number keys
+# agent_group = "none"        # "none" (default): one list of sessions, newest activity first; "project": folders by project, with "Show more" after project_rows
+# agent_list = "all"          # "all" (default), "live" (no ended sessions), "tab" (the agents the tab's tiles show) or "project" (the focused session's project)
+# project_rows = 5            # with agent_group = "project": agents a folder lists before its "Show more" row; 0 lists them all
+# jump_counts = "shown"       # what Cmd+1…9 (Ctrl+Shift+1…9 on Linux) counts: "shown", the rows the list draws, or "on_screen", only those scrolled into view
+# number_hints = true         # show each agent's number while that modifier is held
 
 [mcp]
 lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"

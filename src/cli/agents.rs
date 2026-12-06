@@ -6,25 +6,34 @@ use mu_session::session::{control, list, owner};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+/// The row `mu agent list --json` prints for one agent. The desktop app reads it (`launch::AgentRow`); the golden
+/// `tests/golden/agent-list-row.json` pins both sides.
+fn row_of(s: &LiveSession, title: Option<String>, owner: Option<String>) -> (i64, Value) {
+    let started = s.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
+    let row = json!({
+        "id": list::id_of(&s.path),
+        "kind": s.kind,
+        "cwd": s.cwd.as_ref().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default(),
+        "started": started,
+        "title": title,
+        "owner": owner,
+        "client": s.client,
+        "clients": s.clients,
+        "running": s.running,
+        "waiting": s.waiting,
+        "locked": s.locked,
+    });
+    (started, row)
+}
+
 /// One object per live agent: the shape `mu agent list --json` prints, a line each.
 fn agents() -> Vec<Value> {
     let mut found: Vec<(i64, Value)> = owner::live_sessions()
         .into_iter()
         .filter(|s| s.kind.as_deref() == Some("agent"))
         .map(|s| {
-            let started = s.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
             let title = list::info(&s.path).and_then(|i| i.title);
-            let row = json!({
-                "id": list::id_of(&s.path),
-                "kind": s.kind,
-                "cwd": s.cwd.map(|c| c.to_string_lossy().into_owned()).unwrap_or_default(),
-                "started": started,
-                "title": title,
-                "client": s.client,
-                "waiting": s.waiting,
-                "locked": s.locked,
-            });
-            (started, row)
+            row_of(&s, title, owner::record_owner(&s.path))
         })
         .collect();
     found.sort_by_key(|(started, _)| *started);
@@ -143,4 +152,37 @@ pub fn list(json: bool) -> Result<i32> {
         println!("{}  {}  {client}{waiting}{title}", r["id"].as_str().unwrap_or(""), r["cwd"].as_str().unwrap_or(""));
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mu_base::live::ClientInfo;
+
+    /// The row of one agent with every field set, as the desktop app's `launch::AgentRow` reads it.
+    #[test]
+    fn the_row_is_the_golden_the_app_reads() {
+        let laptop = ClientInfo { host: "laptop".into(), since: 1_700_000_000, observer: false };
+        let phone = ClientInfo { host: "phone".into(), since: 1_700_000_001, observer: true };
+        let s = LiveSession {
+            path: "/s/2026-11-30T10-00-00_0192f3a1-aaaa.jsonl".into(),
+            pid: 1,
+            print_run: false,
+            inbox: false,
+            started: "2026-11-30T10:00:00Z".into(),
+            kind: Some("agent".into()),
+            agent: None,
+            cwd: Some("/work".into()),
+            parent: None,
+            abort: false,
+            waiting: true,
+            locked: false,
+            client: Some(laptop.clone()),
+            clients: vec![laptop, phone],
+            running: true,
+        };
+        let (_, row) = row_of(&s, Some("A title".into()), Some("gui:4242".into()));
+        let golden: Value = serde_json::from_str(include_str!("../../tests/golden/agent-list-row.json")).unwrap();
+        assert_eq!(row, golden, "the row changed: update tests/golden/agent-list-row.json and the app's `AgentRow`");
+    }
 }

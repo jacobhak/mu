@@ -1,0 +1,1520 @@
+//! The session tile, headless. The view is a GPUI window in GPUI's test context; the agent is either fed directly
+//! (`on_out`) or a shell script on the other end of a `Link`, as `bridge/tests.rs` does, so the composer's Enter
+//! reaches the bridge and comes back as an event.
+
+use super::*;
+use crate::bridge::Session;
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use mu_base::config::NotifyKind;
+use mu_base::events::{AgentEvent, AskOption, AskQuestion, PtyInput};
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
+use mu_base::wire::{AgentLine, WIRE, WireEvent, to_line};
+use mu_front::attach::Link;
+use mu_front::host::Reply;
+use mu_front::keys::KeyCode;
+use serde_json::json;
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
+
+fn setup(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        let agent = AgentView::new(true, false).with_home(Some("/Users/me".into()));
+        SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    });
+    // The shell gives the focus to a tile; a lone view here is the focused tile, so it takes the keys.
+    view.update_in(vcx, |v, window, cx| v.set_tile(true, false, window, cx));
+    (view, vcx)
+}
+
+fn feed(vcx: &mut VisualTestContext, view: &Entity<SessionView>, out: SessionOut) {
+    view.update_in(vcx, |v, window, cx| v.on_out(out, window, cx));
+}
+
+fn event(vcx: &mut VisualTestContext, view: &Entity<SessionView>, e: AgentEvent) {
+    feed(vcx, view, SessionOut::Event(e));
+}
+
+/// A key the way the window delivers it: the dock takes it, then the tile settles what the answer changed.
+fn key(vcx: &mut VisualTestContext, view: &Entity<SessionView>, k: Key) -> bool {
+    view.update_in(vcx, |v, window, cx| {
+        let handled = v.dock_key(k, window, cx);
+        v.settle(window, cx);
+        handled
+    })
+}
+
+fn notices(view: &SessionView) -> Vec<String> {
+    view.agent
+        .entries()
+        .iter()
+        .filter_map(|e| match &e.block {
+            Block::Notice { text, .. } | Block::Error { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn approval(tool: &str, body: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        tool: tool.into(),
+        call_id: "c1".into(),
+        title: format!("{tool}: {body}"),
+        reason: "ask mode: bash needs approval".into(),
+        body: body.into(),
+        from: None,
+        grant: None,
+        models: Vec::new(),
+    }
+}
+
+fn question(q: &str, options: &[&str]) -> AskQuestion {
+    AskQuestion {
+        question: q.into(),
+        context: None,
+        header: None,
+        options: options
+            .iter()
+            .map(|o| AskOption { label: (*o).into(), description: None, preview: None, kind: None })
+            .collect(),
+        multi: false,
+        recommended: None,
+        confirm: false,
+        skippable: false,
+    }
+}
+
+#[gpui::test]
+fn attaching_shows_its_state_with_a_cancel_and_the_replay_is_drawn_once_read(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.update(vcx, |v, _| v.set_host_name("dev-vm".into()));
+    feed(vcx, &view, SessionOut::Connected(connected_info()));
+    view.read_with(vcx, |v, _| {
+        assert!(v.attaching_host().is_some(), "still attaching");
+        assert_eq!(v.dock_name(), "connection");
+        assert_eq!(v.conn.as_ref().map(|c| c.buttons().0), Some(&["Cancel"][..]), "and a way out");
+    });
+    event(vcx, &view, AgentEvent::Replay(true));
+    for i in 0..300 {
+        event(vcx, &view, AgentEvent::Notice(format!("old {i}")));
+    }
+    view.read_with(vcx, |v, _| {
+        assert!(v.agent.catching_up && v.attaching_host().is_some() && v.dock_name() == "connection");
+    });
+    event(vcx, &view, AgentEvent::Replay(false));
+    event(vcx, &view, AgentEvent::Notice("live".into()));
+    view.read_with(vcx, |v, _| {
+        assert!(!v.agent.catching_up && v.attaching_host().is_none(), "caught up");
+        assert_eq!(notices(v).len(), 301);
+    });
+}
+
+#[gpui::test]
+fn esc_while_attaching_lets_go_of_the_session(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.update(vcx, |v, _| v.set_host_name("dev-vm".into()));
+    // The session's own thread wakes the window's task when it ends: the scheduler must allow a wake from outside.
+    vcx.executor().allow_parking();
+    // A command that never answers the hello: the session stays attaching.
+    let session = Session::start(Link::new("exec sleep 30".into(), None)).unwrap();
+    view.update_in(vcx, |v, window, cx| {
+        v.attach(session, window, cx);
+        v.settle(window, cx);
+    });
+    view.read_with(vcx, |v, _| assert!(v.attaching_host().is_some() && v.session.is_some()));
+    vcx.simulate_keystrokes("escape");
+    view.read_with(vcx, |v, _| {
+        assert!(v.session.is_none(), "Esc gave up attaching");
+        assert!(v.attaching_host().is_none(), "no 'attaching' left on screen");
+        assert_eq!(v.dock_line(), format!("Detached · the agent on {} keeps running", v.host_name));
+    });
+}
+
+/// What each pending state turns into for each way out, and what the tile then shows.
+#[gpui::test]
+fn every_pending_state_can_be_left_by_esc_and_by_its_button(cx: &mut TestAppContext) {
+    #[derive(Clone, Copy, Debug)]
+    enum Out {
+        Esc,
+        Button,
+    }
+    let host = |v: &SessionView| v.host_name.clone();
+    for out in [Out::Esc, Out::Button] {
+        for state in ["attaching", "reconnecting", "starting"] {
+            let (view, vcx) = setup(cx);
+            view.update(vcx, |v, _| v.set_host_name("dev-vm".into()));
+            view.update_in(vcx, |v, window, cx| {
+                if state == "starting" {
+                    v.make_draft(DraftSettings::default(), None, window, cx);
+                    v.conn = Some(ConnState::Starting { host: host(v) });
+                    v.first = Some(First {
+                        input: UserInput { text: "hello".into(), images: Vec::new(), command: None },
+                        shown: None,
+                        sent: false,
+                        before: Vec::new(),
+                    });
+                } else if state == "reconnecting" {
+                    v.conn = Some(ConnState::Reconnecting { host: host(v), secs: 3 });
+                } else {
+                    v.conn = Some(ConnState::Attaching { host: host(v), messages: None });
+                }
+                v.settle(window, cx);
+            });
+            view.read_with(vcx, |v, _| assert_eq!(v.dock_name(), "connection", "{state}: the state is shown"));
+            let cancelled = Rc::new(RefCell::new(false));
+            let seen = cancelled.clone();
+            let _sub = vcx.update(|_, cx| {
+                cx.subscribe(&view, move |_, ev: &SessionEvent, _| {
+                    if matches!(ev, SessionEvent::CancelStart) {
+                        *seen.borrow_mut() = true;
+                    }
+                })
+            });
+            match out {
+                Out::Esc => {
+                    view.update_in(vcx, |v, window, cx| v.on_key(&esc(), window, cx));
+                }
+                Out::Button => view.update_in(vcx, |v, window, cx| v.dock_press(Press::Cancel, window, cx)),
+            }
+            view.read_with(vcx, |v, cx| match state {
+                "starting" => {
+                    assert!(v.conn.is_none() && v.is_draft() && v.first.is_none(), "{out:?} {state}: a draft again");
+                    assert_eq!(v.composer_text(cx), "hello", "{out:?}: the message is back");
+                    assert!(notices(v).iter().any(|n| n.starts_with("Start cancelled")), "{out:?}: and it says so");
+                    assert!(*cancelled.borrow(), "{out:?}: the window is told");
+                }
+                _ => {
+                    assert!(v.session.is_none() && v.ended, "{out:?} {state}: let go");
+                    assert_eq!(
+                        v.dock_line(),
+                        format!("Detached · the agent on {} keeps running", v.host_name),
+                        "{out:?} {state}: shown"
+                    );
+                    assert!(v.attaching_host().is_none());
+                }
+            });
+        }
+    }
+}
+
+fn esc() -> KeyDownEvent {
+    KeyDownEvent { keystroke: gpui::Keystroke::parse("escape").unwrap(), is_held: false, prefer_character_input: false }
+}
+
+#[gpui::test]
+fn a_failed_start_survives_unrelated_events(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let failed = ConnState::StartFailed { host: "devbox".into(), why: "no space".into() };
+    view.update_in(vcx, |v, window, cx| {
+        v.conn = Some(failed.clone());
+        v.settle(window, cx);
+    });
+    event(vcx, &view, AgentEvent::Replay(true));
+    event(vcx, &view, AgentEvent::Replay(false));
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.conn, Some(failed));
+        assert_eq!(v.dock_name(), "connection");
+    });
+}
+
+/// A send that fails leaves no turn running and says why; the message comes back where it can.
+#[gpui::test]
+fn a_failed_send_leaves_running_false_with_a_notice(cx: &mut TestAppContext) {
+    use mu_front::composer::route::Delivery;
+    let prompt = Route::Send {
+        input: UserInput { text: "hi".into(), images: Vec::new(), command: None },
+        delivery: Delivery::Prompt,
+        observe: None,
+    };
+    for (name, route) in [("bash", Route::Bash { cmd: "ls".into(), include: false }), ("prompt", prompt)] {
+        let (view, vcx) = setup(cx);
+        view.update_in(vcx, |v, window, cx| {
+            v.ended = true;
+            v.submit(route, window, cx);
+        });
+        view.read_with(vcx, |v, cx| {
+            assert!(!v.agent.running, "{name}: nothing runs");
+            assert!(notices(v).iter().any(|n| n.starts_with("Not connected")), "{name}: the notice");
+            if name == "prompt" {
+                assert_eq!(v.composer_text(cx), "hi", "the message is back in the composer");
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn the_first_message_of_a_start_that_cannot_be_sent_comes_back(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.ended = true;
+        v.first = Some(First {
+            input: UserInput { text: "first".into(), images: Vec::new(), command: None },
+            shown: None,
+            sent: false,
+            before: Vec::new(),
+        });
+        v.send_first(window, cx);
+    });
+    view.read_with(vcx, |v, cx| {
+        assert!(!v.agent.running);
+        assert_eq!(v.composer_text(cx), "first");
+        assert!(v.first.is_none());
+    });
+}
+
+#[gpui::test]
+fn bash_command_well_wraps_and_can_be_opened_without_output(cx: &mut TestAppContext) {
+    use mu_base::tool::{BashMeta, ToolMeta, ToolOutput};
+    let (view, vcx) = setup(cx);
+    let command = format!("echo {}", "word ".repeat(100));
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolStart { id: "b".into(), name: "bash".into(), args: json!({"command": command}), builtin: true },
+    );
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let running = vcx.debug_bounds("bash-command").expect("running command is visible");
+    assert!(f32::from(running.size.height) > 40.0, "long command wraps: {running:?}");
+    let mut output = ToolOutput::ok("");
+    output.meta = Some(ToolMeta::Bash(BashMeta::default()));
+    event(vcx, &view, AgentEvent::ToolEnd { id: "b".into(), name: "bash".into(), output });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("bash-command").is_none(), "finished command starts folded");
+    view.update_in(vcx, |v, window, cx| {
+        let id = v.agent.entries()[0].id;
+        transcript::toggle(&mut v.agent, id);
+        v.settle(window, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let expanded = vcx.debug_bounds("bash-command").expect("command can be expanded without output");
+    assert_eq!(expanded.size.height, running.size.height);
+}
+
+#[gpui::test]
+fn a_failed_bash_row_keeps_its_title_in_a_narrow_tile_and_wraps_its_facts(cx: &mut TestAppContext) {
+    use mu_base::tool::{BashMeta, ToolMeta, ToolOutput};
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(gpui::size(gpui::px(320.0), gpui::px(600.0)));
+    let args = json!({"command": "cargo clippy -p mu -- -D warnings", "timeout": 60});
+    event(vcx, &view, AgentEvent::ToolStart { id: "b".into(), name: "bash".into(), args, builtin: true });
+    let mut output = ToolOutput::err("");
+    output.meta = Some(ToolMeta::Bash(BashMeta { exit_code: Some(101), wall_secs: Some(18.0), ..BashMeta::default() }));
+    event(vcx, &view, AgentEvent::ToolEnd { id: "b".into(), name: "bash".into(), output });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let title = vcx.debug_bounds("bash-title").expect("the row's title is drawn");
+    assert!(f32::from(title.size.width) > 120.0, "the title keeps its room: {title:?}");
+}
+
+#[gpui::test]
+fn streamed_bash_arguments_update_the_card_before_tool_start(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::ToolCallStart { id: "b".into(), name: "bash".into(), builtin: true });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let first = view.read_with(vcx, |v, _| v.unit_keys.clone());
+    event(vcx, &view, AgentEvent::ToolCallDelta { id: "b".into(), json: "{\"command\":\"echo first\\nsecond".into() });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(vcx, |v, _| {
+        assert_ne!(v.unit_keys, first, "changed arguments remeasure the list unit");
+        let (_, call) = v.agent.open_calls()[0];
+        assert_eq!(call.args["command"], "echo first\nsecond");
+    });
+    assert!(vcx.debug_bounds("bash-command").is_some(), "streamed command is drawn before the tool starts");
+}
+
+#[gpui::test]
+fn events_become_transcript_entries(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Notice("hello".into()));
+    event(vcx, &view, AgentEvent::Text("Hi there".into()));
+    event(vcx, &view, AgentEvent::BlockEnd);
+    view.read_with(vcx, |v, _| {
+        assert_eq!(notices(v), ["hello"]);
+        assert!(
+            v.agent.entries().iter().any(|e| matches!(&e.block, Block::Prose { md, .. } if md.src == "Hi there")),
+            "the reply is a prose block"
+        );
+    });
+}
+
+#[gpui::test]
+fn the_notices_reach_the_window_with_their_detail(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let got: Rc<RefCell<Vec<(NotifyKind, String)>>> = Rc::default();
+    let sink = got.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &SessionEvent, _| {
+            if let SessionEvent::Notify { kind, detail } = ev {
+                sink.borrow_mut().push((*kind, detail.clone()));
+            }
+        })
+    });
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+    event(vcx, &view, AgentEvent::Approve { request: approval("bash", "touch a.txt"), reply: oneshot::channel().0 });
+    assert_eq!(
+        *got.borrow(),
+        [(NotifyKind::TurnEnd, "0s".to_string()), (NotifyKind::Request, "Approve bash: touch a.txt".to_string())],
+        "a finished turn with its run time, then the request with what it asks"
+    );
+}
+
+#[gpui::test]
+fn an_approval_docks_and_the_dock_keys_answer_it(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (tx, mut rx) = oneshot::channel();
+    event(vcx, &view, AgentEvent::Approve { request: approval("bash", "touch a.txt"), reply: tx });
+    assert!(view.read_with(vcx, |v, _| v.request_docked()), "the approval docks above the composer");
+    assert!(view.read_with(vcx, |v, _| !v.wants_composer()), "the composer gives up the keys");
+    key(vcx, &view, Key::plain(KeyCode::Char('y')));
+    assert!(key(vcx, &view, Key::plain(KeyCode::Enter)));
+    assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { scope: ApprovalScope::Once, .. })));
+    assert!(view.read_with(vcx, |v, _| !v.request_docked()), "answered: the dock closes");
+    assert!(view.read_with(vcx, |v, _| v.wants_composer()), "and the composer has the keys back");
+}
+
+#[gpui::test]
+fn a_question_docks_and_a_number_picks_its_option(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (tx, mut rx) = oneshot::channel();
+    let questions = vec![question("Which?", &["alpha", "beta"])];
+    event(vcx, &view, AgentEvent::Ask { questions, reply: tx });
+    assert!(view.read_with(vcx, |v, _| v.request_docked()));
+    key(vcx, &view, Key::plain(KeyCode::Char('2')));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    let answered = rx.try_recv().expect("the question is answered");
+    assert!(answered.is_some(), "an answer, not a decline");
+}
+
+/// A plan longer than the window scrolls inside the dock's card: the dock keeps to the room the transcript leaves
+/// instead of growing past the window, and the wheel and the page keys move the document.
+#[gpui::test]
+fn a_long_plan_in_the_dock_scrolls(cx: &mut TestAppContext) {
+    use mu_base::events::{ActionInput, ActionSpec, ReviewRequest};
+    use mu_front::keys::KeyCode;
+    let (view, vcx) = setup(cx);
+    let content = (1..=300).map(|i| format!("{i}. step number {i}\n")).collect::<String>();
+    let action = |id: &str, label: &str| ActionSpec {
+        id: id.into(),
+        label: label.into(),
+        disabled: false,
+        input: ActionInput::None,
+        keeps_context: false,
+        approves: false,
+    };
+    let request = ReviewRequest {
+        header: "Plan review".into(),
+        title: "Long".into(),
+        uri: None,
+        file: None,
+        content,
+        note: None,
+        actions: vec![action("execute", "Approve and execute"), action("park", "Park plan")],
+        default: 0,
+        models: false,
+        cancel_turn: false,
+        cancel_notice: String::new(),
+    };
+    let (reply, _answer) = oneshot::channel();
+    event(vcx, &view, AgentEvent::Review { request, reply });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let window = vcx.update(|window, _| window.viewport_size().height);
+    let field = vcx.debug_bounds("composer-field").expect("the composer is drawn");
+    assert!(field.bottom() <= window, "the dock does not push the composer out of the window");
+    let max = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.max_offset().y));
+    assert!(max > 0.0, "the document is taller than its card, so it scrolls");
+    key(vcx, &view, Key::plain(KeyCode::PageDown));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let at = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+    assert!(at < 0.0, "Page Down moved the document");
+    key(vcx, &view, Key::plain(KeyCode::Char(' ')));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let spaced = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+    assert!(spaced < at, "Space pages down, as Page Down does");
+    key(vcx, &view, Key::plain(KeyCode::Home));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let top = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+    assert_eq!(top, 0.0, "Home goes to the top");
+    key(vcx, &view, Key::plain(KeyCode::Tab));
+    for code in [KeyCode::Down, KeyCode::Char('j')] {
+        let before = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+        key(vcx, &view, Key::plain(code));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let after = view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y));
+        assert!(after < before, "{code:?} scrolls the document once it has the keys");
+    }
+    let focus = |vcx: &mut VisualTestContext| {
+        view.read_with(vcx, |v, _| match &v.dialogs.shown {
+            Some(Dock::Review(r)) => r.review.focus,
+            _ => panic!("the plan is docked"),
+        })
+    };
+    assert_eq!(focus(vcx), mu_front::review::Focus::Body, "scrolling keeps the document's keys");
+    key(vcx, &view, Key::plain(KeyCode::End));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key(vcx, &view, Key::plain(KeyCode::Down));
+    assert_eq!(focus(vcx), mu_front::review::Focus::Actions, "Down at the end of the document moves to the actions");
+}
+
+/// A model picked from its chip during a turn is refused, as `/switch` is in the terminal; thinking is not.
+#[gpui::test]
+fn the_model_chip_is_refused_during_a_turn_as_the_slash_command_is(cx: &mut TestAppContext) {
+    use crate::views::composer::Chip;
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.agent.running = true;
+        v.chose(Chip::Model, "anthropic/other", window, cx);
+        v.chose(Chip::Thinking, "low", window, cx);
+    });
+    let said = view.read_with(vcx, |v, _| notices(v));
+    assert!(said.iter().any(|n| n == mu_front::commands::BUSY), "the model switch is refused: {said:?}");
+    assert_eq!(
+        said.iter().filter(|n| n.contains("Not connected")).count(),
+        1,
+        "only thinking got as far as sending (this tile has no agent): {said:?}"
+    );
+}
+
+/// "Approve and execute" continues on the role the model control names: the review is docked with the host's
+/// plan tiers, and Left picks the role before the current one.
+#[gpui::test]
+fn approving_a_plan_continues_on_the_role_the_tier_control_names(cx: &mut TestAppContext) {
+    use mu_base::events::{ActionInput, ActionSpec, ReviewRequest};
+    use mu_front::host::models::Tier;
+    use mu_front::keys::KeyCode;
+    let (view, vcx) = setup(cx);
+    let request = ReviewRequest {
+        header: "Plan review".into(),
+        title: "T".into(),
+        uri: None,
+        file: None,
+        content: "a plan".into(),
+        note: None,
+        actions: vec![ActionSpec {
+            id: "execute".into(),
+            label: "Approve and execute".into(),
+            disabled: false,
+            input: ActionInput::None,
+            keeps_context: false,
+            approves: true,
+        }],
+        default: 0,
+        models: true,
+        cancel_turn: false,
+        cancel_notice: String::new(),
+    };
+    let tiers = vec![
+        Tier { role: "smol".into(), detail: "fast".into(), model: Some("@smol".into()) },
+        Tier { role: "default".into(), detail: "the session's".into(), model: None },
+    ];
+    let (reply, mut answer) = oneshot::channel();
+    view.update(vcx, |v, cx| v.open_review(request, reply, None, tiers, cx));
+    assert!(view.read_with(vcx, |v, _| matches!(&v.dialogs.shown, Some(Dock::Review(r)) if r.review.slider())));
+    key(vcx, &view, Key::plain(KeyCode::Left));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    let choice = answer.try_recv().expect("the decision reached the reply handle");
+    assert_eq!((choice.id.as_str(), choice.model.as_deref()), ("execute", Some("@smol")));
+}
+
+/// Refining a plan: the action that wants a note opens the field, the typed text goes with Enter, and the
+/// decision reaches the agent's reply handle whatever the document's scroll state or the focus was.
+#[gpui::test]
+fn refining_a_plan_sends_the_note_on_the_reply_handle(cx: &mut TestAppContext) {
+    use mu_base::events::{ActionInput, ActionSpec, ReviewRequest};
+    use mu_front::keys::KeyCode;
+    let (view, vcx) = setup(cx);
+    let content = (1..=200).map(|i| format!("{i}. step {i}\n")).collect::<String>();
+    let action = |id: &str, label: &str, input| ActionSpec {
+        id: id.into(),
+        label: label.into(),
+        disabled: false,
+        input,
+        keeps_context: false,
+        approves: false,
+    };
+    let request = ReviewRequest {
+        header: "Plan review".into(),
+        title: "Long".into(),
+        uri: None,
+        file: None,
+        content,
+        note: None,
+        actions: vec![
+            action("execute", "Approve and execute", ActionInput::None),
+            action("park", "Park plan", ActionInput::None),
+            action("refine", "Refine plan", ActionInput::Required),
+        ],
+        default: 0,
+        models: false,
+        cancel_turn: false,
+        cancel_notice: String::new(),
+    };
+    let (reply, mut answer) = oneshot::channel();
+    event(vcx, &view, AgentEvent::Review { request, reply });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key(vcx, &view, Key::plain(KeyCode::PageDown));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key(vcx, &view, Key::plain(KeyCode::Char('3')));
+    assert!(view.read_with(vcx, |v, _| v.request_docked()), "the note is asked for first");
+    for c in "tighter".chars() {
+        key(vcx, &view, Key::plain(KeyCode::Char(c)));
+    }
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    let choice = answer.try_recv().expect("the decision reached the reply handle");
+    assert_eq!((choice.id.as_str(), choice.text.as_deref()), ("refine", Some("tighter")));
+    assert!(view.read_with(vcx, |v, _| !v.request_docked()), "answered: the dock closes");
+}
+
+#[gpui::test]
+fn a_passphrase_is_typed_into_the_dock_and_sent(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (tx, mut rx) = oneshot::channel();
+    let ask = mu_front::attach::SecretAsk { prompt: "passphrase".into(), reply: tx };
+    feed(vcx, &view, SessionOut::Secret(ask));
+    for c in "sekrit".chars() {
+        key(vcx, &view, Key::plain(KeyCode::Char(c)));
+    }
+    key(vcx, &view, Key::plain(KeyCode::Backspace));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    let sent = rx.try_recv().expect("answered").expect("a passphrase");
+    assert_eq!(sent.as_str(), "sekri", "the last character is removed, the rest is sent");
+}
+
+#[gpui::test]
+fn a_second_request_waits_behind_the_first(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (t1, mut r1) = oneshot::channel();
+    let (t2, _r2) = oneshot::channel();
+    event(vcx, &view, AgentEvent::Approve { request: approval("bash", "one"), reply: t1 });
+    event(vcx, &view, AgentEvent::Approve { request: approval("bash", "two"), reply: t2 });
+    view.read_with(vcx, |v, _| assert_eq!(v.dialogs.approvals_len(), 1, "the second one waits"));
+    key(vcx, &view, Key::plain(KeyCode::Char('n')));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    assert!(matches!(r1.try_recv(), Ok(ApprovalDecision::Deny { .. })));
+    view.read_with(vcx, |v, _| assert!(v.request_docked(), "the next one is docked now"));
+}
+
+#[gpui::test]
+fn a_dropped_connection_shows_its_state_in_the_dock(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Notice("connection lost; reconnecting in 2s (Ctrl-C quits)".into()));
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.conn, Some(ConnState::Reconnecting { host: v.host_name.clone(), secs: 2 }));
+        assert!(matches!(v.dialogs.shown, Some(Dock::Connection(_))), "the state is the dock");
+        assert!(!v.request_docked(), "but no request");
+    });
+    event(vcx, &view, AgentEvent::Replay(false));
+    view.read_with(vcx, |v, _| assert!(v.conn.is_none(), "live again"));
+}
+
+#[gpui::test]
+fn the_composer_sends_a_prompt_to_the_agent_and_its_reply_comes_back(cx: &mut TestAppContext) {
+    let dir = mu_testutil::tmp();
+    let (view, vcx) = setup(cx);
+    let link = script(dir.path(), &format!("read c; echo \"$c\" > '{0}/got'; cat '{0}/heard'", dir.path().display()));
+    write(dir.path(), "heard", line(&event_line(AgentEvent::Notice("heard".into()))));
+    let mut session = Session::start(link).expect("the session starts");
+    let mut out = session.take_output();
+    view.update(vcx, |v, _| v.session = Some(session));
+    // The attach's first messages: the agent's hello, then the event the script says after the prompt.
+    until(&mut out, |m| matches!(m, SessionOut::Connected(_)).then_some(()));
+    feed(vcx, &view, SessionOut::Connected(connected_info()));
+    // A model is chosen (the agent's status says so), or the composer refuses the prompt.
+    let status = mu_base::events::StatusSnapshot { model_id: "anthropic/haiku-5.5".into(), ..Default::default() };
+    event(vcx, &view, AgentEvent::Status(status));
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.composer.update(cx, |c, cx| c.set_text("hello agent", window, cx)));
+    });
+    vcx.simulate_keystrokes("enter");
+    view.read_with(vcx, |v, _| assert!(v.agent.running, "the enter submitted: {:?}", notices(v)));
+    let heard = until(&mut out, |m| match m {
+        SessionOut::Event(AgentEvent::Notice(t)) => Some(t),
+        _ => None,
+    });
+    assert_eq!(heard, "heard");
+    let got = std::fs::read_to_string(dir.path().join("got")).unwrap();
+    assert!(got.contains("hello agent"), "the agent read the prompt: {got}");
+    feed(vcx, &view, SessionOut::Event(AgentEvent::Notice(heard)));
+    view.read_with(vcx, |v, _| assert!(v.agent.running, "a turn started, as the composer's Enter starts one"));
+}
+
+#[gpui::test]
+fn a_terminal_takes_the_keys_while_it_is_open(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (input, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    let (reply, _size) = oneshot::channel();
+    event(vcx, &view, AgentEvent::PtyOpen { id: "p1".into(), input, reply });
+    view.read_with(vcx, |v, _| assert!(v.agent.pty.is_some() && !v.wants_composer(), "the terminal has the keys"));
+    vcx.simulate_keystrokes("x");
+    assert!(matches!(keys.try_recv(), Ok(PtyInput::Bytes(b)) if b == b"x"), "the key went to the program");
+}
+
+#[gpui::test]
+fn ctrl_r_enters_the_transcript_cursor_and_escape_leaves_it(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Notice("one".into()));
+    vcx.simulate_keystrokes("ctrl-r");
+    view.read_with(vcx, |v, _| assert!(v.cursor.is_some() && !v.wants_composer(), "the cursor has the keys"));
+    vcx.simulate_keystrokes("escape");
+    view.read_with(vcx, |v, _| assert!(v.cursor.is_none() && v.wants_composer(), "escape leaves it"));
+}
+
+#[test]
+fn a_retry_wait_reads_its_seconds_from_the_reconnect_notice() {
+    assert_eq!(retry_secs("connection lost; reconnecting in 2s (Ctrl-C quits)"), Some(2));
+    assert_eq!(retry_secs("connection lost; reconnecting in 30s (Ctrl-C quits)"), Some(30));
+    assert_eq!(retry_secs("not connected: waiting to reconnect"), None);
+    let sent = mu_front::attach::reconnect_notice(Duration::from_secs(7), "/reconnect retries now, Ctrl-C quits");
+    assert_eq!(retry_secs(&sent), Some(7));
+}
+
+// ------------------------------------------------------------------ the script agent, as bridge/tests.rs has it
+
+const SETTLE_ID: u64 = u64::MAX - 1;
+
+fn line(l: &AgentLine) -> String {
+    format!("{}\n", to_line(l))
+}
+
+fn event_line(e: AgentEvent) -> AgentLine {
+    AgentLine::Event(WireEvent::Event(e))
+}
+
+fn hello() -> AgentLine {
+    let host = json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"});
+    AgentLine::Hello { wire: WIRE, version: "x".into(), host }
+}
+
+fn connected_info() -> HostInfo {
+    serde_json::from_value(json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"})).unwrap()
+}
+
+fn write(dir: &Path, name: &str, text: String) {
+    std::fs::write(dir.join(name), text).unwrap();
+}
+
+/// A link to a script: it answers the hello and the state call, then runs `rest` in `dir`.
+fn script(dir: &Path, rest: &str) -> Link {
+    write(dir, "hello", line(&hello()));
+    let settle: Reply = Err("no such call".into());
+    write(dir, "settle", line(&AgentLine::HostReply { id: SETTLE_ID, result: settle }));
+    let body = format!("cd '{}'; read _h; cat hello; read _s; cat settle; {rest}", dir.display());
+    Link::new(body, None)
+}
+
+/// The next message the session sends that `pick` takes, within a bounded wait.
+fn until<T>(out: &mut UnboundedReceiver<SessionOut>, mut pick: impl FnMut(SessionOut) -> Option<T>) -> T {
+    let rt = mu_base::runtime::current_thread_runtime().unwrap();
+    loop {
+        let message = rt
+            .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(20), out.recv()).await })
+            .expect("the session said nothing in time")
+            .expect("the session's output closed");
+        if let Some(t) = pick(message) {
+            return t;
+        }
+    }
+}
+
+#[gpui::test]
+fn a_program_the_window_runs_shows_its_line_and_its_exit_returns_the_text(cx: &mut TestAppContext) {
+    use crate::child::Editors;
+    let dir = mu_testutil::tmp();
+    write(dir.path(), "visual.sh", "#!/bin/sh\nsleep 30\n".into());
+    let program = dir.path().join("visual.sh");
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (view, vcx) = setup(cx);
+    // The program's own thread wakes the window's task: the scheduler must not call that a nondeterministic test.
+    vcx.executor().allow_parking();
+    view.update(vcx, |v, _| v.editors = Editors { visual: Some(program.display().to_string()), editor: None });
+    view.update_in(vcx, |v, window, cx| v.edit_composer(window, cx));
+    // The private file is written in the background, and the program starts when it is there.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while view.read_with(vcx, |v, _| v.child_line().is_none()) && std::time::Instant::now() < end {
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.child_line().map(|(line, _)| line), Some("Editing in visual.sh…".to_string()));
+        assert!(!v.wants_composer(), "the program holds the window");
+    });
+    // The program's file is the composer's text, which the editor saves before it exits.
+    let file = view.read_with(vcx, |v, _| match v.child.as_ref().map(|c| &c.then) {
+        Some(ChildThen::ComposerEdit(path)) => path.clone(),
+        _ => panic!("the composer's text is the program's file"),
+    });
+    std::fs::write(&file, "edited text\n").unwrap();
+    let exit = <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(0);
+    view.update_in(vcx, |v, window, cx| v.child_event(ChildEvent::Exited(Ok(exit)), window, cx));
+    // What the exit means reads the file in the background.
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, cx| {
+        assert!(v.child_line().is_none() && v.child.is_none(), "the program is done");
+        assert_eq!(v.composer.read(cx).text(cx), "edited text", "its text is the composer's");
+    });
+}
+
+/// No offered slash command is a stub: every built-in the app lists runs, and none ends in a "not available" notice.
+#[gpui::test]
+fn every_offered_slash_command_has_a_handler(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    for name in palette::APP_COMMANDS {
+        let before = view.read_with(vcx, |v, _| notices(v).len());
+        view.update_in(vcx, |v, window, cx| v.slash(name, window, cx));
+        vcx.run_until_parked();
+        let said = view.read_with(vcx, |v, _| notices(v).split_off(before));
+        assert!(
+            !said.iter().any(|t| t.contains("not available") || t.contains("does not take")),
+            "/{name} is offered but not handled: {said:?}"
+        );
+    }
+}
+
+/// A built-in the app does not run says so when typed, and is not offered; a skill or user command is expanded by
+/// the host, so it is offered.
+#[gpui::test]
+fn commands_the_app_does_not_run_are_not_offered(cx: &mut TestAppContext) {
+    let entry = |name: &str| mu_front::host::complete::Entry {
+        name: name.into(),
+        desc: String::new(),
+        needs_arg: false,
+        args: Vec::new(),
+        arg_descs: Vec::new(),
+        paths: false,
+        sub: Vec::new(),
+    };
+    let names = |v: Vec<mu_front::host::complete::Entry>| v.into_iter().map(|e| e.name).collect::<Vec<_>>();
+    assert_eq!(
+        names(palette::offered(vec![entry("login"), entry("retry"), entry("skill:deploy"), entry("hotkeys")])),
+        ["login", "skill:deploy"]
+    );
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| v.slash("retry", window, cx));
+    let said = view.read_with(vcx, |v, _| notices(v));
+    assert!(said.iter().any(|t| t == "/retry is not available in the desktop app"), "{said:?}");
+}
+
+/// The frame loop runs only while something on screen moves: a clock once a second, a reveal at the frame rate, and
+/// nothing for an idle tile or one that is not on screen.
+#[gpui::test]
+fn the_frame_loop_runs_only_while_something_moves(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Still, "an idle tile ticks nothing"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "a turn waiting on the model: its elapsed time"));
+    view.update_in(vcx, |v, window, cx| v.set_visible(false, window, cx));
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Still, "a tile that is not on screen"));
+    view.update_in(vcx, |v, window, cx| v.set_visible(true, window, cx));
+}
+
+#[gpui::test]
+fn text_being_revealed_runs_the_frame_loop_at_the_frame_rate(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        SessionView::new(AgentView::new(true, true), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    });
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Text("a long reply that is revealed a few characters at a time".into()));
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Reveal));
+}
+
+/// What a model's message that thinks, says something and then calls a tool streams as, with the reply revealed a
+/// few characters at a time: all of it is in the transcript, text before the call.
+#[gpui::test]
+fn text_a_reply_says_before_its_tool_call_stays_when_the_call_starts(cx: &mut TestAppContext) {
+    a_reply_that_thinks_says_something_and_calls_a_tool(cx, true);
+}
+
+/// The same with thinking folded away, as the app shows it by default ("Thought for 0s"), and with the prompt
+/// that was sent while a tool ran taken in between the tool's result and the reply.
+#[gpui::test]
+fn text_before_a_tool_call_stays_when_thinking_is_hidden(cx: &mut TestAppContext) {
+    a_reply_that_thinks_says_something_and_calls_a_tool(cx, false);
+}
+
+fn a_reply_that_thinks_says_something_and_calls_a_tool(cx: &mut TestAppContext, show_thinking: bool) {
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        SessionView::new(AgentView::new(show_thinking, true), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    });
+    let said = "One job, bg_372: a loop that runs the failing test twelve times.";
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolStart {
+            id: "b".into(),
+            name: "bash".into(),
+            args: json!({"command": "sleep 60", "async": true}),
+            builtin: true,
+        },
+    );
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolEnd {
+            id: "b".into(),
+            name: "bash".into(),
+            output: mu_base::tool::ToolOutput::ok("started job"),
+        },
+    );
+    event(
+        vcx,
+        &view,
+        AgentEvent::UserPrompt { text: "what are you running now?".into(), images: vec![], command: None },
+    );
+    event(vcx, &view, AgentEvent::Thinking("answer what is running".into()));
+    event(vcx, &view, AgentEvent::Thought { secs: 0 });
+    event(vcx, &view, AgentEvent::Text(said.into()));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    event(vcx, &view, AgentEvent::ToolCallStart { id: "w".into(), name: "wait".into(), builtin: true });
+    event(vcx, &view, AgentEvent::ToolCallDelta { id: "w".into(), json: "{\"ids\":[\"bg_372\"]}".into() });
+    event(vcx, &view, AgentEvent::BlockEnd);
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolStart { id: "w".into(), name: "wait".into(), args: json!({"ids": ["bg_372"]}), builtin: true },
+    );
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(vcx, |v, _| {
+        let prose: Vec<&str> = v
+            .agent
+            .entries()
+            .iter()
+            .filter_map(|e| match &e.block {
+                Block::Prose { md, .. } => Some(md.src.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prose, [said], "the reply's text is in the transcript: {:?}", v.agent.entries().len());
+        assert!(v.unit_keys.len() >= 3, "the list has the thought, the text and the call: {:?}", v.unit_keys);
+    });
+}
+
+/// A transcript of thousands of units builds only those in view, however long it is, and a frame builds the same
+/// few again and again (the list keeps the rest as heights).
+#[gpui::test]
+fn a_long_transcript_builds_only_the_units_in_view(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Replay(true));
+    for i in 0..3000 {
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    event(vcx, &view, AgentEvent::Replay(false));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let built = crate::views::transcript::BUILT.with(|n| n.replace(0));
+    assert!(built > 0, "something is drawn");
+    assert!(built < 300, "{built} units built for a screen of a 3000-unit transcript");
+    let at_end = view.read_with(vcx, |v, _| v.list.is_following_tail());
+    assert!(at_end, "the list follows the end");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let again = crate::views::transcript::BUILT.with(|n| n.replace(0));
+    assert!(again < 100, "{again} units built for a second frame");
+}
+
+/// A reply streaming into a 2,000-unit transcript builds only the units in view for each frame, the streaming
+/// text's parse is kept for as long as it does not change, and an idle window does nothing at all.
+#[gpui::test]
+fn a_streaming_reply_in_a_long_session_costs_a_few_units_a_frame(cx: &mut TestAppContext) {
+    use crate::views::transcript::BUILT;
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Replay(true));
+    for i in 0..2000 {
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    event(vcx, &view, AgentEvent::Replay(false));
+    event(vcx, &view, AgentEvent::TurnStart);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    BUILT.with(|n| n.set(0));
+    let mut most = 0;
+    for i in 0..100 {
+        event(vcx, &view, AgentEvent::Text(format!("word{i} ")));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        most = most.max(BUILT.with(|n| n.replace(0)));
+    }
+    // The test window is 1920 x 1080: about 85 one-line units are in view.
+    assert!(most < 120, "a frame of a streaming reply built {most} units");
+    // Nothing changed: the next frame reuses everything, so it builds only what is in view, and sets nothing going.
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let idle = BUILT.with(|n| n.replace(0));
+    assert!(idle < 120, "an idle frame built {idle} units");
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "waiting on the model: a clock, once a second"));
+}
+
+/// A tile attaching to another machine says so, in the dock, with a way to give up; one attaching here shows
+/// nothing, since that takes no time.
+#[gpui::test]
+fn attaching_to_another_machine_shows_the_connection_dock_and_attaching_here_does_not(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| v.settle(window, cx));
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_name()), "none", "attaching to this machine");
+    view.update_in(vcx, |v, window, cx| {
+        v.set_host_name("dev-vm".into());
+        v.conn = Some(ConnState::Attaching { host: "dev-vm".into(), messages: None });
+        v.settle(window, cx);
+    });
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_name()), "connection", "attaching to dev-vm");
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_line()), "Attaching to dev-vm");
+    view.update_in(vcx, |v, window, cx| {
+        v.dock_press(Press::Cancel, window, cx);
+        v.settle(window, cx);
+    });
+    assert!(view.read_with(vcx, |v, _| v.dock_line().contains("Detached")), "Cancel gives up the attach");
+}
+
+/// What a draft says (a refused `/remote`, "this tile has no agent yet") is drawn in it, not kept out of sight.
+#[gpui::test]
+fn a_draft_shows_what_it_says(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    assert!(view.read_with(vcx, |v, _| v.unit_keys.is_empty()), "a new draft has nothing to show");
+    view.update_in(vcx, |v, window, cx| {
+        v.say("no agent on a remote matches zzz");
+        v.settle(window, cx);
+    });
+    assert_eq!(view.read_with(vcx, |v, _| v.unit_keys.len()), 1, "the notice is a unit of the draft's transcript");
+}
+
+fn draft_with_places(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.set_place(DraftHost::Local, "/work/here".into());
+        let places = Places::stamped(
+            vec!["dev-vm".into(), "gpu-box".into()],
+            vec![(9, "/work/here".into()), (5, "/work/other".into())],
+            vec![("dev-vm".into(), 7, "/srv/app".into())],
+        );
+        v.set_places(places, cx);
+    });
+    (view, vcx)
+}
+
+fn press_place(vcx: &mut VisualTestContext, view: &Entity<SessionView>, press: tile::Press) {
+    view.update_in(vcx, |v, window, cx| v.menu_press(press, window, cx));
+}
+
+fn draft_place(vcx: &mut VisualTestContext, view: &Entity<SessionView>) -> (DraftHost, PathBuf) {
+    view.read_with(vcx, |v, _| v.draft_place()).expect("a draft")
+}
+
+fn remote(name: &str) -> DraftHost {
+    DraftHost::Remote(name.into())
+}
+
+/// A key as the tile's key handler sees it, and whether the draft's folder field took it.
+fn typed(vcx: &mut VisualTestContext, view: &Entity<SessionView>, k: Key) -> bool {
+    view.update_in(vcx, |v, window, cx| {
+        let taken = v.place_key(k, window, cx);
+        v.settle(window, cx);
+        taken
+    })
+}
+
+#[gpui::test]
+fn a_drafts_host_pop_up_moves_it_to_the_remote_and_back(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    let rows = view.read_with(vcx, |v, _| v.place_rows());
+    assert_eq!(rows.len(), 3, "this machine, then the remotes by name: {rows:?}");
+    press_place(vcx, &view, tile::Press::Row(1));
+    assert_eq!(
+        draft_place(vcx, &view),
+        (remote("dev-vm"), "/srv/app".into()),
+        "a remote starts where an agent last ran on it"
+    );
+    assert!(view.read_with(vcx, |v, _| v.place_rows().is_empty()), "choosing closes the pop-up");
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(2));
+    assert_eq!(draft_place(vcx, &view), (remote("gpu-box"), "~".into()), "a remote with no agent starts at home");
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(0));
+    assert_eq!(draft_place(vcx, &view), (DraftHost::Local, "/work/here".into()), "back here, the folder it had");
+}
+
+#[gpui::test]
+fn a_drafts_folder_pop_up_picks_a_listed_folder_and_this_machine_keeps_it(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    let rows = view.read_with(vcx, |v, _| v.place_rows());
+    assert_eq!(rows, ["here", "other", "Choose Folder…"]);
+    press_place(vcx, &view, tile::Press::Row(1));
+    assert_eq!(draft_place(vcx, &view), (DraftHost::Local, "/work/other".into()));
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(1));
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(0));
+    assert_eq!(draft_place(vcx, &view).1, PathBuf::from("/work/other"), "the folder chosen on this machine stays");
+}
+
+#[gpui::test]
+fn another_folder_on_a_remote_is_typed_and_taken_with_return(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(1));
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    let last = view.read_with(vcx, |v, _| v.place_rows()).len() - 1;
+    assert_eq!(view.read_with(vcx, |v, _| v.place_rows()[last].clone()), "Other Folder…");
+    press_place(vcx, &view, tile::Press::Row(last));
+    for c in "/srv/x".chars() {
+        assert!(typed(vcx, &view, Key::plain(KeyCode::Char(c))), "the field takes {c}");
+    }
+    typed(vcx, &view, Key::plain(KeyCode::Backspace));
+    typed(vcx, &view, Key::plain(KeyCode::Char('y')));
+    assert_eq!(draft_place(vcx, &view), (remote("dev-vm"), "/srv/app".into()), "nothing changes until Return");
+    assert!(typed(vcx, &view, Key::plain(KeyCode::Enter)));
+    assert_eq!(draft_place(vcx, &view), (remote("dev-vm"), "/srv/y".into()));
+    assert!(!typed(vcx, &view, Key::plain(KeyCode::Char('z'))), "with the field closed, the keys are not its");
+}
+
+#[gpui::test]
+fn escape_and_a_click_outside_close_a_pop_up_and_the_field_keeps_nothing(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(1));
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    let last = view.read_with(vcx, |v, _| v.place_rows()).len() - 1;
+    press_place(vcx, &view, tile::Press::Row(last));
+    typed(vcx, &view, Key::plain(KeyCode::Char('q')));
+    typed(vcx, &view, Key::plain(KeyCode::Esc));
+    assert_eq!(draft_place(vcx, &view), (remote("dev-vm"), "/srv/app".into()), "Esc drops what was typed");
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    press_place(vcx, &view, tile::Press::Dismiss);
+    assert!(view.read_with(vcx, |v, _| v.place_rows().is_empty()), "a click outside closes it");
+    // The click on the button that follows the same press does not open it again.
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    assert!(view.read_with(vcx, |v, _| v.place_rows().is_empty()));
+    // Another button is a new gesture.
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    press_place(vcx, &view, tile::Press::Dismiss);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    assert_eq!(view.read_with(vcx, |v, _| v.place_rows().len()), 3, "the host pop-up opens");
+}
+
+#[gpui::test]
+fn a_remote_that_leaves_the_poll_takes_its_drafts_back_to_this_machine(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(1));
+    view.update(vcx, |v, cx| v.set_places(Places::stamped(vec!["gpu-box".into()], Vec::new(), Vec::new()), cx));
+    assert_eq!(draft_place(vcx, &view), (DraftHost::Local, "/work/here".into()));
+}
+
+/// A reader who browsed back and returns to the end lets the window shrink at once: the turns browsing kept come
+/// off in the same sync, not at the next event or page that happens to come.
+#[gpui::test]
+fn the_window_lets_go_of_old_turns_as_soon_as_the_reader_is_back_at_the_end(cx: &mut TestAppContext) {
+    const CAP: usize = 16 * 1024;
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        let agent = AgentView::new(true, false).with_retention(mu_front::agent_view::Retention::Window { cap: CAP });
+        SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    });
+    let turn = |vcx: &mut VisualTestContext, i: usize| {
+        event(vcx, &view, AgentEvent::TurnMark { leaf: Some(format!("leaf{i}")) });
+        event(vcx, &view, AgentEvent::TurnStart);
+        let text = format!("q{i} {}", "p".repeat(512));
+        event(vcx, &view, AgentEvent::UserPrompt { text, images: Vec::new(), command: None });
+        event(vcx, &view, AgentEvent::Text("r".repeat(512)));
+        event(vcx, &view, AgentEvent::BlockEnd);
+        event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+    };
+    let draw = |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let scroll = |vcx: &mut VisualTestContext, dy: f32| {
+        let centre = vcx.update(|w, _| w.viewport_size()).center();
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+            ..Default::default()
+        });
+        draw(vcx);
+    };
+    for i in 0..3 {
+        turn(vcx, i);
+    }
+    draw(vcx);
+    // Reading back: the list leaves the end, and the window may grow past its size while the reader is there.
+    for _ in 0..5 {
+        scroll(vcx, 4000.);
+    }
+    assert!(!view.read_with(vcx, |v, _| v.list.is_following_tail()), "scrolled back");
+    for i in 3..40 {
+        turn(vcx, i);
+    }
+    draw(vcx);
+    let held = view.read_with(vcx, |v, _| v.agent.held_bytes());
+    assert!(held > CAP, "browsing holds more than the window's size: {held} of {CAP}");
+    // Back at the end: the one frame that sees it lets the extra turns go.
+    for _ in 0..200 {
+        if view.read_with(vcx, |v, _| v.list.is_following_tail()) {
+            break;
+        }
+        scroll(vcx, -4000.);
+    }
+    assert!(view.read_with(vcx, |v, _| v.list.is_following_tail()), "back at the end");
+    draw(vcx);
+    let (browsing, held) = view.read_with(vcx, |v, _| (v.agent.browsing(), v.agent.held_bytes()));
+    assert!(!browsing && held <= CAP, "back at the end the window holds {held} bytes of {CAP}");
+}
+
+/// The time of one window draw, in a release build, with a 400-turn (about 2,000-unit) transcript and a turn
+/// streaming into it. Streaming: a draw per `FRAME` while text is revealed, so the CPU share is `p95 × 30/s` and
+/// `p95 < 8 ms` keeps it under 30 %. Idle (a clock only, once a second): `p95 × 1/s` under 2 % needs `p95 < 20 ms`.
+#[gpui::test]
+#[cfg_attr(debug_assertions, ignore = "perf budget: release builds only")]
+fn perf_budget_in_a_long_session(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    const STREAMING: Duration = Duration::from_millis(8);
+    const IDLE: Duration = Duration::from_millis(20);
+    fn percentiles(mut times: Vec<Duration>) -> (Duration, Duration) {
+        times.sort();
+        (times[times.len() / 2], times[times.len() * 95 / 100])
+    }
+    let paragraph = "A paragraph of **markdown** with a [link](https://example.com) and `inline code`:\n\n\
+                     - the first item, with `code` in it\n\
+                     - the second item, a little longer than the first\n\
+                     - the third item\n\n\
+                     ```rust\nfn main() {\n    let n = 1;\n    println!(\"{n}\");\n}\n```";
+    cx.update(gpui_component::init);
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        SessionView::new(AgentView::new(true, true), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+    });
+    event(vcx, &view, AgentEvent::Replay(true));
+    for i in 0..400 {
+        event(vcx, &view, AgentEvent::TurnStart);
+        event(vcx, &view, AgentEvent::Text(format!("{paragraph} {i}")));
+        event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    event(vcx, &view, AgentEvent::Replay(false));
+    event(vcx, &view, AgentEvent::TurnStart);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let start = Instant::now();
+    let mut now = start;
+    let mut streaming = Vec::new();
+    for i in 0..100 {
+        event(vcx, &view, AgentEvent::Text(format!("word{i} ")));
+        now += FRAME;
+        view.update(vcx, |v, cx| {
+            v.agent.tick(now);
+            cx.notify();
+        });
+        let t = Instant::now();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        streaming.push(t.elapsed());
+    }
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Reveal, "text is still unrevealed"));
+    let (p50, p95) = percentiles(streaming);
+    assert!(p95 < STREAMING, "streaming draw: p50 {p50:?}, p95 {p95:?}, budget p95 < {STREAMING:?}");
+    eprintln!("streaming draw: p50 {p50:?}, p95 {p95:?}");
+
+    for _ in 0..10_000 {
+        if !view.read_with(vcx, |v, _| v.agent.revealing()) {
+            break;
+        }
+        now += FRAME;
+        view.update(vcx, |v, cx| {
+            v.agent.tick(now);
+            cx.notify();
+        });
+    }
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(vcx, |v, _| {
+        assert!(!v.agent.revealing(), "the reveal completes");
+        assert_eq!(v.pace(), Pace::Clock, "waiting on the model: a clock, once a second");
+    });
+    let mut idle = Vec::new();
+    for _ in 0..100 {
+        let t = Instant::now();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        idle.push(t.elapsed());
+    }
+    let (p50, p95) = percentiles(idle);
+    assert!(p95 < IDLE, "idle draw: p50 {p50:?}, p95 {p95:?}, budget p95 < {IDLE:?}");
+    eprintln!("idle draw: p50 {p50:?}, p95 {p95:?}");
+}
+
+/// The transcript costs milliseconds to build and the window draws for many reasons that do not touch it. While it
+/// has not changed it is replayed, not built: a focused composer's caret blinks, and the window draws for each.
+#[gpui::test]
+fn the_transcript_is_not_built_again_while_only_the_caret_blinks(cx: &mut TestAppContext) {
+    use crate::pane;
+    let (view, vcx) = setup(cx);
+    for i in 0..30 {
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    view.update_in(vcx, |v, window, cx| {
+        v.composer.update(cx, |c, cx| c.focus(window, cx));
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let built = pane::draws("transcript");
+    assert!(built > 0, "the first frame builds it");
+    for _ in 0..20 {
+        vcx.executor().advance_clock(Duration::from_millis(500));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert_eq!(pane::draws("transcript"), built, "ten seconds of blinking built the transcript again");
+    event(vcx, &view, AgentEvent::Notice("a new note".into()));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(pane::draws("transcript") > built, "a change to it builds it");
+}
+
+/// Esc while the reader is scrolled up from the end (the "new output" pill on show) goes back to the end; the turn
+/// runs on, and only an Esc at the end stops it.
+#[gpui::test]
+fn esc_away_from_the_end_jumps_to_it_instead_of_stopping_the_turn(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::TurnStart);
+    vcx.run_until_parked();
+    view.update(vcx, |v, _| {
+        v.list.pause_following_tail();
+        v.transcript.new_output = true;
+    });
+    vcx.simulate_keystrokes("escape");
+    view.read_with(vcx, |v, _| {
+        assert!(v.list.is_following_tail() && !v.transcript.new_output, "back at the end");
+        assert!(v.agent.running, "the turn runs on");
+    });
+    view.update(vcx, |v, _| assert!(!v.jump_to_end(), "at the end, Esc is the turn's"));
+}
+
+/// Every tile's composer reads the app's prompt history and adds to it: what the file held is there for the first
+/// Up, and what a tile submits is in the store, for the others.
+#[gpui::test]
+fn the_composer_reads_and_adds_to_the_apps_prompt_history(cx: &mut TestAppContext) {
+    let store = crate::history::Store::new(None);
+    store.fill(vec!["an earlier prompt".into()]);
+    cx.update(|cx| cx.set_global(store.clone()));
+    let (view, vcx) = setup(cx);
+    // Attached: Esc is the composer's, not the attach's cancel.
+    view.update_in(vcx, |v, window, cx| {
+        v.conn = None;
+        v.settle(window, cx);
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("up");
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, cx| assert_eq!(v.composer_text(cx), "an earlier prompt"));
+    vcx.simulate_keystrokes("escape");
+    vcx.simulate_input(" and more");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let (prompts, _) = store.since(u64::MAX).unwrap();
+    assert_eq!(prompts.last().map(String::as_str), Some("an earlier prompt and more"), "{prompts:?}");
+}
+
+/// The transcript cursor runs on the keymap's own contexts: Ctrl+R enters it, the tile's context is `reply` while
+/// it is on, and its keys (the binds of `reply`, and a digit's count) move it, through the real bindings.
+#[gpui::test]
+fn the_transcript_cursor_is_the_reply_context_and_its_keys_are_the_keymaps(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::keys::install(cx, &mu_base::config::MuKeys::default());
+    });
+    let (view, vcx) = setup(cx);
+    for i in 0..5 {
+        event(vcx, &view, AgentEvent::Notice(format!("note {i}")));
+    }
+    vcx.run_until_parked();
+    let at = |vcx: &mut VisualTestContext| {
+        view.read_with(vcx, |v, _| {
+            let id = v.cursor.as_ref().and_then(|c| c.at)?;
+            v.agent.entries().iter().position(|e| e.id == id)
+        })
+    };
+    vcx.simulate_keystrokes("ctrl-r");
+    view.read_with(vcx, |v, _| assert_eq!(v.key_mode(), "reply", "the cursor's context is the keymap's"));
+    vcx.simulate_keystrokes("k");
+    assert_eq!(at(vcx), Some(3), "k moves up one block, from the end");
+    vcx.simulate_keystrokes("2 k");
+    assert_eq!(at(vcx), Some(1), "a count moves by that many");
+    vcx.simulate_keystrokes("g g");
+    assert_eq!(at(vcx), Some(0), "g g goes to the top");
+    vcx.simulate_keystrokes("G");
+    assert_eq!(at(vcx), Some(4));
+    vcx.simulate_keystrokes("escape");
+    view.read_with(vcx, |v, _| assert!(v.cursor.is_none() && v.key_mode() == "chat", "Esc leaves the cursor"));
+}
+
+/// A chip is a pop-up button: a click opens its picker, a click on a row chooses, and a draft's settings (what its
+/// agent starts with) change, with the chip showing it.
+#[gpui::test]
+fn a_chip_opens_its_picker_and_a_choice_changes_the_drafts_settings(cx: &mut TestAppContext) {
+    use crate::views::composer::Choices;
+    use gpui::Modifiers;
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.composer.update(cx, |c, _| {
+            c.set_choices(Choices {
+                models: vec!["@fast".into(), "opus-5".into()],
+                roles: 1,
+                thinking: vec!["off".into(), "high".into()],
+                modes: vec!["ask".into(), "yolo".into()],
+            })
+        });
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let click = |vcx: &mut VisualTestContext, selector: &'static str| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let b = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("nothing is drawn as {selector}"));
+        vcx.simulate_click(b.center(), Modifiers::none());
+    };
+    click(vcx, "chip-thinking");
+    click(vcx, "chip-choice-1");
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.thinking.as_deref()), Some("high"));
+        assert_eq!(v.agent.status.thinking, "high", "the chip shows the choice");
+    });
+    click(vcx, "chip-mode");
+    click(vcx, "chip-choice-1");
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.permissions.as_deref()), Some("yolo"));
+    });
+    assert!(vcx.debug_bounds("chip-choice-0").is_none(), "the picker closes once a row is chosen");
+}
+
+/// A model list that failed to load is read again when the chip is opened, and the picker opens once the list is
+/// there; a read that fails again says why.
+#[gpui::test]
+fn the_model_chip_reads_a_list_that_failed_to_load_when_it_is_opened(cx: &mut TestAppContext) {
+    use crate::bridge::{HostProxy, SessionIn};
+    use crate::views::composer::Chip;
+    use mu_front::host::models::{MODEL_ROWS, ModelKind, ModelRow, ModelRows};
+    let (view, vcx) = setup(cx);
+    let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), Some(HostProxy::new(tx)), window, cx);
+    });
+    // Answers every pending call: `models` to the model list, an error to the rest. Returns how many lists were asked.
+    let answer = |vcx: &mut VisualTestContext, calls: &mut UnboundedReceiver<SessionIn>, models: Reply| {
+        vcx.run_until_parked();
+        let mut asked = 0;
+        while let Ok(SessionIn::HostCall { name, reply, .. }) = calls.try_recv() {
+            if name == MODEL_ROWS {
+                asked += 1;
+                let _ = reply.send(models.clone());
+            } else {
+                let _ = reply.send(Err("not answered".into()));
+            }
+        }
+        vcx.run_until_parked();
+        asked
+    };
+    let lost = || Err::<serde_json::Value, String>("the connection to the agent was lost".into());
+    assert_eq!(answer(vcx, &mut calls, lost()), 1, "read at start");
+    let open = |vcx: &mut VisualTestContext| {
+        view.update_in(vcx, |v, window, cx| v.composer.update(cx, |c, cx| c.toggle_chip(Chip::Model, window, cx)));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+
+    open(vcx);
+    assert_eq!(answer(vcx, &mut calls, lost()), 1, "read again on open");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("chip-choice-0").is_none(), "nothing to pick from yet");
+    view.read_with(vcx, |v, _| {
+        assert!(notices(v).iter().any(|n| n.contains("Cannot list models")), "the failed read is reported");
+    });
+
+    open(vcx);
+    let rows = ModelRows {
+        roles: Vec::new(),
+        rows: vec![ModelRow { id: "anthropic/claude-opus-5-5".into(), kind: ModelKind::Listed }],
+        error: None,
+    };
+    assert_eq!(answer(vcx, &mut calls, Ok(serde_json::to_value(&rows).unwrap())), 1);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("chip-choice-0").is_some(), "the picker opens with the list");
+}
+
+/// The agent's todo list is drawn over the tile, not in the transcript, and its header folds it.
+#[gpui::test]
+fn the_todo_list_is_an_overlay_that_folds(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    use mu_base::todo::{Phase, Status, Task};
+    let (view, vcx) = setup(cx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("todo-overlay-head").is_none(), "no list, no overlay");
+    let task = |content: &str, status| Task { content: content.into(), status, blocker: None };
+    let phase = Phase {
+        name: "Tasks".into(),
+        tasks: vec![task("first", Status::Completed), task("second", Status::InProgress)],
+    };
+    event(vcx, &view, AgentEvent::Todo(serde_json::to_value(vec![phase]).unwrap()));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let keys = view.read_with(vcx, |v, _| crate::views::transcript::keys(&v.agent, &v.transcript));
+    assert!(keys.is_empty(), "the list is not a unit of the transcript");
+    let head = vcx.debug_bounds("todo-overlay-head").expect("the overlay is drawn");
+    vcx.simulate_click(head.center(), Modifiers::none());
+    view.read_with(vcx, |v, _| assert!(!v.todo_open, "a click on the header folds the list"));
+}
+
+/// Opening a chip's picker gives it the keys even when the field did not have them (a click on the chip, with the
+/// focus on the tile).
+#[gpui::test]
+fn opening_a_chip_picker_takes_the_focus_for_its_keys(cx: &mut TestAppContext) {
+    use crate::views::composer::Choices;
+    use gpui::Modifiers;
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.composer.update(cx, |c, _| {
+            c.set_choices(Choices {
+                models: Vec::new(),
+                roles: 0,
+                thinking: vec!["off".into(), "low".into(), "high".into()],
+                modes: vec!["ask".into()],
+            })
+        });
+        window.focus(&v.focus, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let composer = view.read_with(vcx, |v, _| v.composer.clone());
+    vcx.update(|window, cx| assert!(!composer.read(cx).has_focus(window, cx), "the field lacks focus"));
+    let b = vcx.debug_bounds("chip-thinking").expect("the chip is drawn");
+    vcx.simulate_click(b.center(), Modifiers::none());
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.thinking.as_deref()), Some("low"));
+    });
+}
+
+/// An open chip picker takes the keys: Down and Up move the highlight, Enter chooses it, Esc closes it, and none of
+/// them reach the field (Enter does not send, Up does not walk the history).
+#[gpui::test]
+fn a_chip_picker_is_chosen_from_with_the_keys(cx: &mut TestAppContext) {
+    use crate::views::composer::{Chip, Choices};
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.composer.update(cx, |c, cx| {
+            c.set_choices(Choices {
+                models: Vec::new(),
+                roles: 0,
+                thinking: vec!["off".into(), "low".into(), "high".into()],
+                modes: vec!["ask".into(), "yolo".into()],
+            });
+            c.open_chip(Some(Chip::Thinking), cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("down down");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, cx| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.thinking.as_deref()), Some("high"));
+        assert_eq!(v.composer_text(cx), "", "the keys were the picker's");
+    });
+    assert!(vcx.debug_bounds("chip-choice-0").is_none(), "the picker closes once a row is chosen");
+    view.update_in(vcx, |v, _, cx| v.composer.update(cx, |c, cx| c.open_chip(Some(Chip::Mode), cx)));
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("down escape");
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.permissions.as_deref()), None, "Esc chose nothing");
+    });
+}

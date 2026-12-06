@@ -154,6 +154,10 @@ pub enum Sub {
         /// What `--detach` starts: an agent that ignores SIGHUP and has its output in a log.
         #[arg(long, hide = true)]
         detached: bool,
+        /// Who started this agent, for its owner record (`gui:<pid>`): a client that died before it
+        /// recorded the agent finds it again by this name.
+        #[arg(long)]
+        owner: Option<String>,
         #[command(subcommand)]
         cmd: Option<AgentCmd>,
     },
@@ -171,6 +175,14 @@ pub enum Sub {
     },
     /// Print the version of each contract that programs reaching other machines use (docs/remote-contracts.md), as one JSON line.
     Contracts,
+    /// A host process: answers a front end's host calls (models, keys, sign-ins, MCP, sessions, files) with no
+    /// session behind it, over the lines of an agent's socket on stdin and stdout. The desktop app starts one per
+    /// host; it ends when the connection does.
+    Host {
+        /// Required: the protocol on stdin and stdout, as `mu attach --stdio`.
+        #[arg(long, required = true)]
+        stdio: bool,
+    },
     /// Take over a running `mu -p` session: stop it after its current step, then resume it here.
     Take {
         /// Session file or id (prefix).

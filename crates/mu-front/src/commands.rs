@@ -1,0 +1,170 @@
+//! The built-in slash commands: name, description and flags. What a command does, and the argument
+//! completions that need the host's state, stay with the front end, keyed by name.
+
+pub struct Command {
+    pub name: &'static str,
+    pub desc: &'static str,
+    /// Enter on the bare name in the completion menu completes it and waits, instead of running it.
+    pub needs_arg: bool,
+    /// May run while a turn is in progress.
+    pub busy_ok: bool,
+    /// The argument is a directory path, completed from the host's file system (`Entry::paths`).
+    pub paths: bool,
+}
+
+const fn cmd(name: &'static str, desc: &'static str) -> Command {
+    Command { name, desc, needs_arg: false, busy_ok: false, paths: false }
+}
+
+impl Command {
+    const fn needs_arg(mut self) -> Self {
+        self.needs_arg = true;
+        self
+    }
+
+    const fn busy_ok(mut self) -> Self {
+        self.busy_ok = true;
+        self
+    }
+
+    const fn paths(mut self) -> Self {
+        self.paths = true;
+        self
+    }
+}
+
+pub static COMMANDS: [Command; 41] = [
+    cmd("exit", "Exit mu"),
+    cmd("quit", "Exit mu"),
+    cmd("detach", "Leave the agent running and close this client").busy_ok(),
+    cmd("reconnect", "Connect to the agent again now, without waiting out the pause").busy_ok(),
+    cmd("new", "Start a new session"),
+    cmd("resume", "Resume a session from this directory"),
+    cmd("cd", "Change the working directory [dir]; shows it without one").paths(),
+    cmd("fork", "Continue in a copy of this session; the original stays as it is"),
+    cmd("rewind", "Go back to before an earlier prompt, or to after an earlier reply"),
+    cmd("retry", "Resend the last request after a failed or aborted turn"),
+    cmd("model", "Edit saved model roles [@role]"),
+    cmd("switch", "Switch this session's model"),
+    cmd("modelset", "Switch model sets [name | new | delete | rename | import]"),
+    cmd("login", "Sign in with ChatGPT, add an API key, or add a custom endpoint"),
+    cmd("logout", "Remove a stored API key, or sign out of ChatGPT"),
+    cmd("web", "Choose the web search backend"),
+    cmd("thinking", "Set the thinking level").busy_ok(),
+    cmd("permissions", "Show or set tool permissions: ask, edits or yolo").busy_ok(),
+    cmd("compact", "Compact the context [focus]; waits for a running turn").busy_ok(),
+    cmd("review", "Review changes against the approved plan [focus]"),
+    cmd("refresh", "Refresh Git and gateway quota status").busy_ok(),
+    cmd("session", "Show the session file, title and local:// directory").busy_ok(),
+    cmd("rename", "Rename this session").needs_arg(),
+    cmd("todo", "Show the todo list").busy_ok(),
+    cmd("skills", "List skills").busy_ok(),
+    cmd("plugins", "List plugins").busy_ok(),
+    cmd("theme", "Pick a colour theme, previewed live, and save it [name]").busy_ok(),
+    cmd("mcp", "Manage MCP servers (picker; or add, import, remove, enable, test…)"),
+    cmd("hotkeys", "Show key bindings"),
+    cmd("copy", "Copy a reply, code block or command").busy_ok(),
+    cmd("reply", "Quote parts of the last reply into the composer").busy_ok(),
+    cmd("open", "Open a file of the agent's machine here [path]; no path lists touched or mentioned files").busy_ok(),
+    cmd("image", "Attach an image file").needs_arg().busy_ok(),
+    cmd("upload", "Send files of this machine to the agent's session (when attached)").needs_arg().busy_ok(),
+    cmd("jobs", "Show background jobs and other mu sessions").busy_ok(),
+    cmd("agents", "List mu agents here and on other machines [stop | cancel | notify | attach <id> …]").busy_ok(),
+    cmd(
+        "remote",
+        "List agents on your remotes, start one or act on one [new <remote> | stop | cancel | notify | attach <id> …]",
+    )
+    .busy_ok(),
+    cmd("schedule", "Send a prompt later [<delay> <prompt> | list | cancel [N|all]]").needs_arg().busy_ok(),
+    cmd("plans", "Approve, refine or drop a parked plan"),
+    cmd("memory", "Show and edit memory: files, notes and history; revert a commit"),
+    cmd("deliver", "Implement, review and commit a parked plan in a worktree [id]"),
+];
+
+/// `/mcp` subcommands for the completion menu, with what each does. The names that need a server
+/// open the server picker when typed bare.
+pub const MCP_SUBCOMMANDS: [(&str, &str); 13] = [
+    ("add", "Add a server: discovered, popular or custom"),
+    ("import", "Copy servers other tools have configured"),
+    ("list", "Show servers and their state"),
+    ("enable", "Turn a server on"),
+    ("disable", "Turn a server off"),
+    ("remove", "Delete a server from the config"),
+    ("test", "Reconnect a server and list its tools"),
+    ("reconnect", "Restart a server and refresh its tools"),
+    ("login", "Sign in to a server that uses OAuth"),
+    ("reload", "Re-read the config files"),
+    ("trust", "Start this project's MCP servers"),
+    ("untrust", "Stop trusting this project's MCP servers"),
+    ("help", "Show the syntax"),
+];
+
+/// What a front end says when a command that needs an idle session is given during a turn.
+pub const BUSY: &str = "busy — Esc to abort first";
+
+/// The refusal for running `/name` while a turn is in progress: a built-in that may not run then, or any command
+/// that is not a built-in (a skill, a user command). `None` when it may run.
+pub fn busy_refusal(name: &str, running: bool) -> Option<&'static str> {
+    (running && !find(name).is_some_and(|c| c.busy_ok)).then_some(BUSY)
+}
+
+pub fn find(name: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.name == name)
+}
+
+pub fn is_builtin(name: &str) -> bool {
+    find(name).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for c in &COMMANDS {
+            assert!(seen.insert(c.name), "{} is listed twice", c.name);
+        }
+    }
+
+    #[test]
+    fn commands_that_work_bare_do_not_wait_for_an_argument() {
+        for name in ["permissions", "mcp", "model", "jobs", "copy", "theme", "open"] {
+            assert!(!find(name).unwrap().needs_arg, "/{name} runs without an argument");
+        }
+        for name in ["rename", "image", "upload", "schedule"] {
+            assert!(find(name).unwrap().needs_arg, "/{name} needs an argument");
+        }
+    }
+
+    #[test]
+    fn the_commands_that_run_during_a_turn() {
+        let busy: Vec<&str> = COMMANDS.iter().filter(|c| c.busy_ok).map(|c| c.name).collect();
+        assert_eq!(
+            busy,
+            [
+                "detach",
+                "reconnect",
+                "thinking",
+                "permissions",
+                "compact",
+                "refresh",
+                "session",
+                "todo",
+                "skills",
+                "plugins",
+                "theme",
+                "copy",
+                "reply",
+                "open",
+                "image",
+                "upload",
+                "jobs",
+                "agents",
+                "remote",
+                "schedule"
+            ]
+        );
+    }
+}

@@ -202,7 +202,7 @@ impl Agent {
         let extra = match &step {
             Step::Prompt { input, synthetic } => {
                 if !*synthetic {
-                    self.emit(AgentEvent::UserPrompt(input.text.clone()));
+                    self.emit(AgentEvent::prompt_of(input));
                 }
                 self.user_turn += 1;
                 self.compaction.failed_at = None;
@@ -240,10 +240,11 @@ impl Agent {
             }
             Step::Wake => {
                 let jobs = self.take_jobs();
-                if !(self.take_notify() | jobs) {
+                let notify = self.take_notify();
+                if !(notify || jobs) {
                     return false;
                 }
-                self.emit(AgentEvent::Woken);
+                self.emit(AgentEvent::Woken { jobs, notify });
             }
             Step::Retry => {}
         }
@@ -553,6 +554,8 @@ impl Agent {
         self.memo.sent_prefix = if model.id == self.model.model.id { Some(self.prefix_key(&defs)) } else { None };
         let mut held = Vec::new();
         let mut failed = Vec::new();
+        // How long each stretch of thinking took, for the reply's thinking blocks.
+        let mut thinking = (None::<std::time::Instant>, Vec::<u64>::new());
         let reply = {
             let req = Request {
                 model,
@@ -564,13 +567,25 @@ impl Agent {
                 session_id: Some(&sid),
             };
             let tx = self.ports.events.clone();
+            let tools = &self.tools;
             let mut ev = |e: StreamEvent| {
+                match (&e, thinking.0) {
+                    (StreamEvent::Thinking(_), None) => thinking.0 = Some(std::time::Instant::now()),
+                    (StreamEvent::Thinking(_), Some(_)) => {}
+                    (_, Some(began)) => {
+                        thinking.1.push(began.elapsed().as_secs());
+                        thinking.0 = None;
+                    }
+                    (_, None) => {}
+                }
                 let e = match e {
                     StreamEvent::Text(t) => AgentEvent::Text(t.into()),
                     StreamEvent::Thinking(t) => AgentEvent::Thinking(t.into()),
-                    StreamEvent::ToolCallStart { id, name } => {
-                        AgentEvent::ToolCallStart { id: id.into(), name: name.into() }
-                    }
+                    StreamEvent::ToolCallStart { id, name } => AgentEvent::ToolCallStart {
+                        id: id.into(),
+                        name: name.into(),
+                        builtin: tools.runs_builtin(name),
+                    },
                     StreamEvent::ToolCallDelta { id, json } => {
                         AgentEvent::ToolCallDelta { id: id.into(), json: json.into() }
                     }
@@ -594,6 +609,13 @@ impl Agent {
                 None => self.ports.providers.stream(&req, cancel, &mut ev).await,
             }
         };
+        if let Some(began) = thinking.0 {
+            thinking.1.push(began.elapsed().as_secs());
+        }
+        let reply = reply.map(|mut m| {
+            mu_base::message::stamp_thinking(&mut m, &thinking.1);
+            m
+        });
         if !failed.is_empty() {
             for mut u in failed {
                 self.costs.cost.record(&model.provider, &model.id, &mut u);

@@ -1,0 +1,853 @@
+//! Followers: a connection to a listed agent that no tile shows while that agent runs a turn or waits on the user,
+//! so the list shows what it is doing and what it waits for, live, and notifications fire for it. A follower is an
+//! observer (`Role::Observe`) that asks the agent for no history (`History::None`): the agent sends it its state
+//! and the events that change it, never prose or tool output, so what the app keeps for an agent is a small
+//! `AgentStatus`, not a transcript. It never controls the agent, and the requests it is shown are not answered from
+//! here. A follower attaches when `mu agent list` shows its agent running or waiting, and lets go `OBSERVER_LINGER`
+//! after it shows neither: an idle agent holds no connection from the app, and a request is noticed within one
+//! poll at worst.
+//!
+//! `let _ = this.update(..)` in a task: the error is the list having closed while the task waited.
+use crate::bridge::{Session, SessionOut};
+use crate::launch::{self, AgentRow};
+use crate::ux;
+use crate::views::agents::{Row, state_of};
+use gpui::{Context, EventEmitter, Task};
+use mu_base::config::{MuNotify, NotifyKind};
+use mu_base::events::AgentEvent;
+use mu_base::live::id_of;
+use mu_base::wire::{History, Role};
+use mu_front::bell::{self, WokenBell};
+use mu_front::host::sessions::{Actions, LiveRow};
+use mu_session::session::list::SessionInfo;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// How long a follower stays after its agent shows neither a running turn nor a waiting request.
+pub const OBSERVER_LINGER: Duration = Duration::from_secs(60);
+
+/// What the watchers tell the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchEvent {
+    /// A watched agent's status changed: the list reads it again.
+    Changed,
+    /// A watched agent asks for the user, as `[notify]` says to tell: the OS notification is the app's to post.
+    Notify { agent: String, kind: NotifyKind },
+}
+
+/// What a followed agent is doing, as its follower has seen it so far: all the app keeps of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentStatus {
+    /// A turn runs.
+    pub running: bool,
+    /// The session's spend in dollars.
+    pub cost: f64,
+    /// The session's title, when it has one.
+    pub title: Option<String>,
+    /// When a request began to wait on the user (a question, an approval, a review or a web setup), until it is
+    /// answered or its turn ends, and what it asks.
+    pub waiting_since: Option<Instant>,
+    pub waiting: Option<String>,
+    /// The last error the agent reported.
+    pub last_error: Option<String>,
+    /// The agent's connection ended; the list keeps its last status until the agent leaves the list.
+    pub ended: bool,
+}
+
+/// The reducer of a follower: the events that come to a follower (see `mu_base::wire::follows`) into an
+/// `AgentStatus`, and the notifications `[notify]` asks for.
+pub struct Follower {
+    pub status: AgentStatus,
+    bell: WokenBell,
+    notify: MuNotify,
+    catching_up: bool,
+    jobs_committed: HashSet<String>,
+    jobs_running: bool,
+}
+
+impl Follower {
+    pub fn new(notify: MuNotify) -> Self {
+        Self {
+            status: AgentStatus::default(),
+            bell: WokenBell::default(),
+            notify,
+            catching_up: false,
+            jobs_committed: HashSet::new(),
+            jobs_running: false,
+        }
+    }
+
+    fn gate(&self, kind: NotifyKind, notes: &mut Vec<NotifyKind>) {
+        if let Some(kind) = bell::gate(kind, &self.notify, self.catching_up) {
+            notes.push(kind);
+        }
+    }
+
+    fn request(&mut self, summary: String, notes: &mut Vec<NotifyKind>) {
+        self.status.waiting_since.get_or_insert_with(Instant::now);
+        self.status.waiting = Some(summary);
+        if self.bell.on_attention() {
+            self.gate(NotifyKind::Request, notes);
+        }
+    }
+
+    /// One event; the notifications it asks for.
+    pub fn event(&mut self, e: AgentEvent) -> Vec<NotifyKind> {
+        let mut notes = Vec::new();
+        match e {
+            AgentEvent::Replay(on) => self.catching_up = on,
+            AgentEvent::TurnStart => {
+                self.status.running = true;
+                self.bell.on_turn_start();
+            }
+            AgentEvent::Woken { .. } => self.bell.on_woken(),
+            AgentEvent::TurnFailed => self.bell.on_turn_failed(),
+            AgentEvent::TurnEnd { aborted } => {
+                self.status.running = false;
+                self.status.waiting_since = None;
+                self.status.waiting = None;
+                if let Some(kind) = self.bell.on_turn_end(aborted, self.jobs_running) {
+                    self.gate(bell::finished_as(kind, &self.notify), &mut notes);
+                }
+            }
+            AgentEvent::Status(s) => {
+                self.status.cost = s.cost;
+                self.status.title = s.title.filter(|t| !t.trim().is_empty());
+            }
+            AgentEvent::Jobs(jobs) => {
+                if jobs.is_empty() {
+                    self.jobs_committed.clear();
+                }
+                self.jobs_running = jobs.iter().any(|j| j.state.is_active());
+                for j in jobs.iter().filter(|j| !j.state.is_active()) {
+                    if self.jobs_committed.insert(j.name.clone()) {
+                        self.gate(NotifyKind::JobDone, &mut notes);
+                    }
+                }
+            }
+            AgentEvent::Ask { questions, .. } => {
+                // gate: allow(swallowed-error) a request with no question text notifies with a blank summary
+                let summary = questions.first().map(|q| q.question.clone()).unwrap_or_default();
+                self.request(summary, &mut notes);
+            }
+            AgentEvent::Approve { request, .. } => self.request(request.title, &mut notes),
+            AgentEvent::Review { request, .. } => self.request(request.title, &mut notes),
+            AgentEvent::WebSetup { .. } => self.request(String::new(), &mut notes),
+            AgentEvent::Answered { .. } => {
+                self.status.waiting_since = None;
+                self.status.waiting = None;
+            }
+            AgentEvent::Error(text) => self.status.last_error = text.lines().next().map(str::to_string),
+            AgentEvent::Exit => {
+                self.status.running = false;
+                self.status.waiting_since = None;
+                self.status.waiting = None;
+                self.status.ended = true;
+            }
+            _ => {}
+        }
+        notes
+    }
+}
+
+struct Watched {
+    /// The follower's connection. Dropping it leaves the agent, which then runs on as before.
+    _session: Session,
+    status: AgentStatus,
+    /// Since when the agent shows neither a running turn nor a waiting request, for `OBSERVER_LINGER`.
+    quiet_since: Option<Instant>,
+    _task: Task<()>,
+}
+
+/// The followers of the listed agents, by agent id.
+pub struct Watch {
+    watched: BTreeMap<String, Watched>,
+    notify: MuNotify,
+}
+
+impl EventEmitter<WatchEvent> for Watch {}
+
+impl Watch {
+    /// No followers yet; `notify` is the `[notify]` policy the followers' notifications follow.
+    pub fn new(notify: MuNotify) -> Self {
+        Self { watched: BTreeMap::new(), notify }
+    }
+
+    /// Drops every follower (e.g. when switching profiles) and updates the notification switches.
+    pub fn clear(&mut self, notify: MuNotify) {
+        self.watched.clear();
+        self.notify = notify;
+    }
+
+    /// The status of the followed agent `id`, if one is followed.
+    pub fn status(&self, id: &str) -> Option<AgentStatus> {
+        self.watched.get(id).map(|w| w.status.clone())
+    }
+
+    /// How many followers there are.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.watched.len()
+    }
+
+    /// Brings the followers in line with the last poll: `listed` is every agent the list shows that no tile does,
+    /// with whether it runs a turn or waits on the user. `now` is the poll's time (see `plan`).
+    pub fn sync(&mut self, listed: &[(String, bool)], mu: &Path, now: Instant, cx: &mut Context<Self>) {
+        let watched: Vec<(String, Option<Instant>)> =
+            self.watched.iter().map(|(id, w)| (id.clone(), w.quiet_since)).collect();
+        let Plan { drop, start, quiet } = plan(&watched, listed, now);
+        for id in drop {
+            self.watched.remove(&id);
+        }
+        for (id, since) in quiet {
+            if let Some(w) = self.watched.get_mut(&id) {
+                w.quiet_since = since;
+            }
+        }
+        for id in start {
+            self.start(&id, mu, cx);
+        }
+    }
+
+    fn start(&mut self, id: &str, mu: &Path, cx: &mut Context<Self>) {
+        let Ok(mut session) = Session::start_with(launch::link_to(mu, id), Role::Observe, History::None) else {
+            return;
+        };
+        let mut output = session.take_output();
+        let notify = self.notify;
+        let agent = id.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let mut follower = Follower::new(notify);
+            while let Some(out) = output.recv().await {
+                let mut notes = Vec::new();
+                match out {
+                    SessionOut::Event(e) => notes = follower.event(e),
+                    SessionOut::Ended(_) => {
+                        ux::gone::update(&this, cx, |w, cx| w.ended(&agent, cx));
+                        return;
+                    }
+                    _ => {}
+                }
+                let status = follower.status.clone();
+                ux::gone::update(&this, cx, |w, cx| {
+                    w.record(&agent, status, cx);
+                    for kind in notes {
+                        cx.emit(WatchEvent::Notify { agent: agent.clone(), kind });
+                    }
+                });
+            }
+        });
+        self.watched.insert(
+            id.to_string(),
+            Watched { _session: session, status: AgentStatus::default(), quiet_since: None, _task: task },
+        );
+    }
+
+    /// Records the status a follower read; the list is told only when it differs.
+    fn record(&mut self, id: &str, status: AgentStatus, cx: &mut Context<Self>) {
+        let Some(w) = self.watched.get_mut(id) else { return };
+        if w.status != status {
+            w.status = status;
+            cx.emit(WatchEvent::Changed);
+        }
+    }
+
+    /// The agent's connection ended: its status stops changing, and it is not followed again until it leaves the list.
+    fn ended(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(w) = self.watched.get_mut(id) else { return };
+        w.status = AgentStatus { running: false, waiting_since: None, waiting: None, ended: true, ..w.status.clone() };
+        cx.emit(WatchEvent::Changed);
+    }
+}
+
+/// What a sync does: the followers it drops, the agents it starts one for, and the new `quiet_since` of the
+/// followers it keeps whose agent has changed between busy and quiet.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub drop: Vec<String>,
+    pub start: Vec<String>,
+    pub quiet: Vec<(String, Option<Instant>)>,
+}
+
+/// Which followers a sync drops and which it starts. `watched` is each follower and since when its agent has been
+/// quiet; `listed` is each listed agent that no tile shows and whether it is busy (a turn runs or a request waits).
+/// An agent that is not listed any more loses its follower; a busy one that has none gets one; a quiet one keeps
+/// its follower for `OBSERVER_LINGER` and then loses it. A quiet agent that has no follower gets none.
+pub fn plan(watched: &[(String, Option<Instant>)], listed: &[(String, bool)], now: Instant) -> Plan {
+    let mut plan = Plan::default();
+    for (id, quiet_since) in watched {
+        match listed.iter().find(|(l, _)| l == id) {
+            None => plan.drop.push(id.clone()),
+            Some((_, true)) if quiet_since.is_some() => plan.quiet.push((id.clone(), None)),
+            Some((_, true)) => {}
+            Some((_, false)) => match quiet_since {
+                None => plan.quiet.push((id.clone(), Some(now))),
+                Some(since) if now.saturating_duration_since(*since) >= OBSERVER_LINGER => plan.drop.push(id.clone()),
+                Some(_) => {}
+            },
+        }
+    }
+    for (id, busy) in listed {
+        if *busy && !watched.iter().any(|(w, _)| w == id) {
+            plan.start.push(id.clone());
+        }
+    }
+    plan
+}
+
+/// The agents the last polls listed: `mu agent list` for this machine, and the `[sessions] sources` rows.
+#[derive(Default)]
+pub struct Roster {
+    pub local: Vec<AgentRow>,
+    pub remote: Vec<LiveRow>,
+    /// The commands of the remote rows, by (host, id): what the list's actions run.
+    pub actions: HashMap<(String, String), Actions>,
+    /// The command that starts an agent on each remote, by remote name: what a draft on that host runs.
+    pub targets: HashMap<String, Vec<String>>,
+    /// Why the last poll failed, if it did; the list keeps the rows it had.
+    pub note: Option<String>,
+    /// The newest session files of every project, newest first: the ended sessions the list shows, and when its
+    /// live agents last wrote.
+    pub recent: Vec<SessionInfo>,
+}
+
+/// How many session files one scan reads.
+pub const RECENT_SCAN: usize = 100;
+
+/// The key of a recent row: its session file, which `launch::resume_agent` resumes.
+pub const RECENT_KEY: &str = "recent:";
+
+/// The key of an unsent draft session row: its `SessionKey` id.
+pub const DRAFT_KEY: &str = "draft:";
+
+fn unix(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The ended sessions, as list rows: those with no live agent and something said in them.
+fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
+    let live: HashSet<&str> = roster.local.iter().map(|a| a.id.as_str()).collect();
+    let mut out = Vec::new();
+    for s in &roster.recent {
+        let modified = unix(s.modified);
+        // gate: allow(swallowed-error) a session with no directory shows it blank
+        let cwd = s.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(title) = session_title(s.title.as_deref(), &s.first_prompt) else { continue };
+        if live.contains(id_of(&s.path).as_str()) {
+            continue;
+        }
+        out.push(Row {
+            key: format!("{RECENT_KEY}{}", s.path.display()),
+            title,
+            host: "here".into(),
+            attached: "—".into(),
+            ran: age(now - modified),
+            cost: String::new(),
+            state: state_of(false, false, None),
+            project: project(&cwd, home),
+            started: modified,
+            waiting_since: None,
+            recent: true,
+            fresh: false,
+        });
+    }
+    out
+}
+
+/// What a tile says of the agent it shows. It is fresher than an observer's facts, so it wins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    /// A turn runs or a background job is active.
+    pub running: bool,
+    pub waiting: bool,
+    pub waiting_since: Option<Instant>,
+    pub cost: f64,
+    /// The title the tile has for the session (its agent's, else its first prompt), when it has one.
+    pub title: Option<String>,
+    /// The tile has read an empty conversation: the agent has had no message.
+    pub fresh: bool,
+}
+
+/// The key a remote row is listed and acted on by: its host and its id.
+pub fn remote_key(r: &LiveRow) -> (String, String) {
+    // gate: allow(swallowed-error) a path with no file name keys as an empty id, which matches no tile
+    let id = r.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    (r.host_label().to_string(), id)
+}
+
+/// A remote row's key in the list (`Row::key`): `host/id`.
+pub fn row_key(r: &LiveRow) -> String {
+    let (host, id) = remote_key(r);
+    format!("{host}/{id}")
+}
+
+/// The list's rows: this machine's agents from `roster.local`, with the facts of their tile or their observer
+/// (`facts` gives an observer's, by id), then the remote rows and the ended sessions. A row's `started` is its last
+/// activity: the session file's last write, or when the agent started if that is later or unknown. `home` shortens
+/// a project's path to `~`; `now` is unix seconds, for the ages.
+pub fn rows(
+    roster: &Roster,
+    facts: impl Fn(&str) -> AgentStatus,
+    shown: &HashMap<String, Shown>,
+    home: &str,
+    now: i64,
+) -> Vec<Row> {
+    let files: HashMap<String, &SessionInfo> = roster.recent.iter().map(|s| (id_of(&s.path), s)).collect();
+    let local = roster.local.iter().map(|a| {
+        let tile = shown.get(&a.id);
+        let facts = facts(&a.id);
+        let file = files.get(&a.id);
+        let running = a.running || facts.running || tile.is_some_and(|t| t.running);
+        let waiting = a.waiting || a.locked || facts.waiting_since.is_some() || tile.is_some_and(|t| t.waiting);
+        let active = a.started.max(file.map_or(0, |s| unix(s.modified)));
+        let title = a.title.as_deref().or(facts.title.as_deref()).or(file.and_then(|s| s.title.as_deref()));
+        let named =
+            session_title(title, file.map_or("", |s| &s.first_prompt)).or_else(|| tile.and_then(|t| t.title.clone()));
+        Row {
+            key: a.id.clone(),
+            fresh: named.is_none() && !running && tile.is_none_or(|t| t.fresh),
+            title: named.unwrap_or_else(|| NEW_SESSION.into()),
+            host: "here".into(),
+            attached: a.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
+            ran: age(now - active),
+            cost: money(tile.map_or(facts.cost, |t| t.cost)),
+            state: state_of(waiting, running, None),
+            project: project(&a.cwd, home),
+            started: active,
+            waiting_since: tile.and_then(|t| t.waiting_since).or(facts.waiting_since),
+            recent: false,
+        }
+    });
+    let remote = roster.remote.iter().map(|r| {
+        let host = r.host_label().to_string();
+        // A remote agent's tile is known by the row that opened it.
+        let tile = shown.get(&row_key(r));
+        let running = r.live.running || tile.is_some_and(|t| t.running);
+        let waiting = r.live.waiting || r.live.locked || tile.is_some_and(|t| t.waiting);
+        let started = r.live.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
+        let active = started.max(r.modified.map_or(0, unix));
+        // gate: allow(swallowed-error) an agent with no directory shows it blank
+        let cwd = r.live.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        // A source says nothing of whether an untitled agent has had a message, so a row is "waiting for the first
+        // message" only when a tile of the app has read its conversation and found it empty.
+        let named = session_title(r.title.as_deref(), "").or_else(|| tile.and_then(|t| t.title.clone()));
+        Row {
+            key: row_key(r),
+            fresh: named.is_none() && tile.is_some_and(|t| t.fresh),
+            title: named.unwrap_or_else(|| NEW_SESSION.into()),
+            attached: r.live.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
+            ran: if active > 0 { age(now - active) } else { String::new() },
+            cost: String::new(),
+            state: state_of(waiting, running, None),
+            project: project(&cwd, home),
+            host,
+            started: active,
+            waiting_since: None,
+            recent: false,
+        }
+    });
+    local.chain(remote).chain(recent_rows(roster, home, now)).collect()
+}
+
+/// `4m`, `2h`, `1d`: how long ago, in the list's terms.
+pub fn age(secs: i64) -> String {
+    match secs.max(0) {
+        s @ 0..60 => format!("{s}s"),
+        s @ 60..3600 => format!("{}m", s / 60),
+        s @ 3600..86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
+    }
+}
+
+/// `$0.41`, or nothing when nothing has been spent (or it is not known).
+fn money(cost: f64) -> String {
+    if cost > 0.0 { format!("${cost:.2}") } else { String::new() }
+}
+
+/// What a session with no title and nothing said is called.
+pub const NEW_SESSION: &str = "New session";
+
+/// The one name a session has everywhere (tab, header, agent list, palette, notifications): its title, else its
+/// first prompt as one plain line, else nothing (callers say `NEW_SESSION` or fall back to the id).
+pub fn session_title(title: Option<&str>, first_prompt: &str) -> Option<String> {
+    title.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| {
+        let line = plain_line(first_prompt);
+        (!line.is_empty()).then_some(line)
+    })
+}
+
+/// `text` as one line without its markdown scaffolding: heading, quote and list markers at the start of a line,
+/// emphasis and code marks, and runs of whitespace.
+pub fn plain_line(text: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut rest = line.trim_start();
+        loop {
+            let next = rest
+                .trim_start_matches('#')
+                .strip_prefix(' ')
+                .filter(|_| rest.starts_with('#'))
+                .or_else(|| rest.strip_prefix("> ").or_else(|| rest.strip_prefix('>')))
+                .or_else(|| ['-', '*', '+'].iter().find_map(|m| rest.strip_prefix(*m)?.strip_prefix(' ')))
+                .or_else(|| {
+                    let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                    (digits.len() < rest.len()).then(|| digits.strip_prefix(". ")).flatten()
+                });
+            match next {
+                Some(n) => rest = n.trim_start(),
+                None => break,
+            }
+        }
+        words.extend(rest.split_whitespace().map(|w| w.replace(['*', '`'], "").trim_matches('_').to_string()));
+    }
+    words.retain(|w| !w.is_empty());
+    words.join(" ")
+}
+
+/// A working directory as the list groups it: `~` for the home directory, `~/code/x` under it.
+pub fn project(cwd: &str, home: &str) -> String {
+    if cwd.is_empty() {
+        return "Unknown directory".into();
+    }
+    if !home.is_empty() {
+        if cwd == home {
+            return "~".into();
+        }
+        if let Some(rest) = cwd.strip_prefix(&format!("{home}/")) {
+            return format!("~/{rest}");
+        }
+    }
+    cwd.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::AgentState;
+    use mu_base::live::{ClientInfo, LiveSession};
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn quiet(ids: &[&str]) -> Vec<(String, Option<Instant>)> {
+        ids.iter().map(|i| (i.to_string(), None)).collect()
+    }
+
+    fn listed(v: &[(&str, bool)]) -> Vec<(String, bool)> {
+        v.iter().map(|(i, busy)| (i.to_string(), *busy)).collect()
+    }
+
+    #[test]
+    fn a_follower_attaches_while_its_agent_is_busy_and_never_to_an_idle_agent() {
+        let now = Instant::now();
+        let p = plan(&[], &listed(&[("busy", true), ("idle", false)]), now);
+        assert_eq!(p.start, s(&["busy"]), "an idle agent holds no connection from the app");
+        let kept = plan(&quiet(&["busy"]), &listed(&[("busy", true)]), now);
+        assert_eq!(kept, Plan::default(), "a follower is not started again");
+    }
+
+    #[test]
+    fn a_follower_stays_for_the_linger_after_its_agent_goes_quiet_and_then_lets_go() {
+        let t0 = Instant::now();
+        let busy = plan(&quiet(&["a"]), &listed(&[("a", false)]), t0);
+        assert_eq!(busy.quiet, [("a".to_string(), Some(t0))], "the clock starts when the agent goes quiet");
+        let within = plan(&[("a".into(), Some(t0))], &listed(&[("a", false)]), t0 + OBSERVER_LINGER / 2);
+        assert_eq!(within, Plan::default());
+        let after = plan(&[("a".into(), Some(t0))], &listed(&[("a", false)]), t0 + OBSERVER_LINGER);
+        assert_eq!(after.drop, s(&["a"]));
+        let again = plan(&[("a".into(), Some(t0))], &listed(&[("a", true)]), t0 + OBSERVER_LINGER / 2);
+        assert_eq!(again.quiet, [("a".to_string(), None)], "busy again: the clock stops");
+        let gone = plan(&quiet(&["a"]), &[], t0);
+        assert_eq!(gone.drop, s(&["a"]), "an agent that left the list loses its follower");
+    }
+
+    #[test]
+    fn a_follower_reads_the_agents_state_from_the_events_it_is_sent() {
+        use mu_base::events::{AskQuestion, StatusSnapshot};
+        let mut f = Follower::new(MuNotify::default());
+        f.event(AgentEvent::Status(StatusSnapshot { cost: 0.5, title: Some("Deploy".into()), ..Default::default() }));
+        assert_eq!((f.status.cost, f.status.title.as_deref()), (0.5, Some("Deploy")));
+        f.event(AgentEvent::TurnStart);
+        assert!(f.status.running);
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        let question = AskQuestion {
+            question: "Which?".into(),
+            context: None,
+            header: None,
+            options: Vec::new(),
+            multi: false,
+            recommended: None,
+            confirm: false,
+            skippable: false,
+        };
+        let notes = f.event(AgentEvent::Ask { questions: vec![question], reply });
+        assert_eq!(notes, [NotifyKind::Request], "a request notifies once");
+        assert_eq!(f.status.waiting.as_deref(), Some("Which?"));
+        assert!(f.status.waiting_since.is_some());
+        f.event(AgentEvent::Error("boom\nmore".into()));
+        assert_eq!(f.status.last_error.as_deref(), Some("boom"));
+        let notes = f.event(AgentEvent::TurnEnd { aborted: false });
+        assert!(!f.status.running && f.status.waiting_since.is_none(), "the turn's end clears the wait");
+        assert!(notes.is_empty(), "the request already notified for this turn");
+        f.event(AgentEvent::Exit);
+        assert!(f.status.ended);
+    }
+
+    #[test]
+    fn a_follower_notifies_when_a_turn_ends_with_nothing_asked() {
+        let mut f = Follower::new(MuNotify::default());
+        f.event(AgentEvent::TurnStart);
+        assert_eq!(f.event(AgentEvent::TurnEnd { aborted: false }), [NotifyKind::TurnEnd]);
+        // what it was sent while it caught up has already happened
+        f.event(AgentEvent::Replay(true));
+        f.event(AgentEvent::TurnStart);
+        assert!(f.event(AgentEvent::TurnEnd { aborted: false }).is_empty());
+    }
+
+    #[test]
+    fn ages_read_as_the_list_prints_them() {
+        assert_eq!(age(-3), "0s");
+        assert_eq!(age(59), "59s");
+        assert_eq!(age(4 * 60 + 9), "4m");
+        assert_eq!(age(2 * 3600 + 30), "2h");
+        assert_eq!(age(26 * 3600), "1d");
+    }
+
+    #[test]
+    fn a_project_is_its_directory_with_the_home_shortened() {
+        assert_eq!(project("/home/me", "/home/me"), "~");
+        assert_eq!(project("/home/me/code/mu", "/home/me"), "~/code/mu");
+        assert_eq!(project("/srv/x", "/home/me"), "/srv/x");
+        assert_eq!(project("", "/home/me"), "Unknown directory");
+        assert_eq!(project("/home/mex", "/home/me"), "/home/mex", "a prefix of a name is not the home directory");
+    }
+
+    fn local(id: &str, title: Option<&str>, waiting: bool, running: bool) -> AgentRow {
+        AgentRow {
+            id: id.into(),
+            cwd: "/home/me/code/mu".into(),
+            started: 1_000,
+            title: title.map(String::from),
+            owner: None,
+            client: None,
+            clients: Vec::new(),
+            running,
+            waiting,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn a_tile_is_fresher_than_an_observer_and_a_request_needs_you() {
+        let roster = Roster {
+            local: vec![local("a", Some("A"), false, false), local("b", None, false, false)],
+            ..Roster::default()
+        };
+        let observed = |id: &str| match id {
+            "a" => AgentStatus { running: true, cost: 0.2, ..AgentStatus::default() },
+            _ => AgentStatus::default(),
+        };
+        let mut shown = HashMap::new();
+        let tile = |title: Option<&str>, fresh| Shown {
+            running: false,
+            waiting: true,
+            waiting_since: None,
+            cost: 1.5,
+            title: title.map(String::from),
+            fresh,
+        };
+        shown.insert("b".to_string(), tile(None, true));
+        let got = rows(&roster, observed, &shown, "/home/me", 1_240);
+        let a = got.iter().find(|r| r.key == "a").unwrap();
+        assert_eq!((a.state, a.cost.as_str(), a.ran.as_str()), (AgentState::Running, "$0.20", "4m"));
+        let b = got.iter().find(|r| r.key == "b").unwrap();
+        assert_eq!((b.state, b.cost.as_str(), b.title.as_str()), (AgentState::NeedsYou, "$1.50", NEW_SESSION));
+        assert_eq!(b.project, "~/code/mu");
+        assert!((b.fresh, a.fresh) == (true, false), "only an agent with no title or prompt is fresh");
+    }
+
+    #[test]
+    fn a_title_falls_back_to_the_first_prompt_as_one_plain_line_and_then_to_nothing() {
+        assert_eq!(session_title(Some(" Deploy "), "ignored").as_deref(), Some("Deploy"));
+        assert_eq!(
+            session_title(None, "# Goal\n\nRead-only audit of **the** `brewery`\n- first\n> quoted").as_deref(),
+            Some("Goal Read-only audit of the brewery first quoted")
+        );
+        assert_eq!(session_title(Some("  "), "1. Fix it\n   now").as_deref(), Some("Fix it now"));
+        assert_eq!(session_title(None, "## > - _keep_ #tag").as_deref(), Some("keep #tag"));
+        assert_eq!(session_title(None, "  \n # \n"), None);
+        assert_eq!(session_title(None, ""), None, "the working directory no longer names a session");
+    }
+
+    #[test]
+    fn a_live_agent_is_sorted_by_its_session_files_last_write_and_named_from_its_first_prompt() {
+        let info = |name: &str, prompt: &str, at: u64| SessionInfo {
+            path: format!("/s/2026-01-01T00-00-00-000Z_{name}.jsonl").into(),
+            title: None,
+            first_prompt: prompt.into(),
+            modified: std::time::UNIX_EPOCH + Duration::from_secs(at),
+            cwd: Some("/home/me/code/mu".into()),
+        };
+        let roster = Roster {
+            local: vec![local("busy", None, false, true), local("quiet", Some("Quiet"), false, false)],
+            recent: vec![info("busy", "# Fix the build", 5_000)],
+            ..Roster::default()
+        };
+        let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", 5_060);
+        let busy = got.iter().find(|r| r.key == "busy").unwrap();
+        assert_eq!((busy.started, busy.ran.as_str(), busy.title.as_str()), (5_000, "1m", "Fix the build"));
+        let quiet = got.iter().find(|r| r.key == "quiet").unwrap();
+        assert_eq!(quiet.started, 1_000, "no session file seen: the start time");
+    }
+
+    #[test]
+    fn ended_rows_leave_out_live_agents_and_empty_sessions_and_have_no_window_or_cap() {
+        let day = 86_400;
+        let now = 100 * day;
+        let info = |name: &str, title: Option<&str>, prompt: &str, age_secs: i64, cwd: &str| SessionInfo {
+            path: format!("/s/2026-01-01T00-00-00-000Z_{name}.jsonl").into(),
+            title: title.map(String::from),
+            first_prompt: prompt.into(),
+            modified: std::time::UNIX_EPOCH + Duration::from_secs((now - age_secs) as u64),
+            cwd: Some(cwd.into()),
+        };
+        let mut recent = vec![
+            info("live", Some("Running now"), "p", 60, "/home/me/code/mu"),
+            info("titled", Some("Attach fix"), "p", 2 * day, "/home/me/code/mu"),
+            info("prompt", None, "# Why is it slow", 3 * day, "/home/me/code/mu"),
+            info("empty", None, "", 60, "/home/me/code/mu"),
+            info("old", Some("Ancient"), "p", 30 * day, "/home/me/code/mu"),
+        ];
+        for n in 0..20 {
+            recent.push(info(&format!("fill{n}"), Some("fill"), "p", 4 * day + n as i64, "/home/me/code/mu"));
+        }
+        recent.push(info("elsewhere", Some("Other"), "p", 5 * day, "/srv/x"));
+        let mut running = local("live", Some("Running now"), false, true);
+        running.id = "live".into();
+        let roster = Roster { local: vec![running], recent, ..Roster::default() };
+        let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", now);
+        let ended: Vec<&Row> = got.iter().filter(|r| r.recent).collect();
+        let titles: Vec<&str> = ended.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles[..2], ["Attach fix", "Why is it slow"], "a first prompt names an untitled one");
+        assert_eq!(ended.iter().filter(|r| r.project == "~/code/mu").count(), 23, "no cap per project");
+        assert!(titles.contains(&"Other") && titles.contains(&"Ancient"), "no window");
+        assert!(!titles.contains(&"Running now"), "a live agent is not listed twice");
+        assert_eq!((ended[0].ran.as_str(), ended[0].state), ("2d", AgentState::Idle));
+        assert!(ended[0].key.starts_with(RECENT_KEY) && ended[0].key.ends_with("_titled.jsonl"), "{}", ended[0].key);
+    }
+
+    fn remote_row(id: &str, running: bool, waiting: bool, locked: bool) -> LiveRow {
+        let live = LiveSession {
+            path: format!("remote/far/{id}.jsonl").into(),
+            pid: 0,
+            print_run: false,
+            inbox: false,
+            started: "2026-01-01T00:00:00Z".into(),
+            kind: Some("agent".into()),
+            agent: None,
+            cwd: Some("/w".into()),
+            parent: None,
+            abort: false,
+            waiting,
+            locked,
+            client: Some(ClientInfo { host: "laptop".into(), since: 1, observer: false }),
+            clients: Vec::new(),
+            running,
+        };
+        LiveRow {
+            live,
+            parent: None,
+            modified: None,
+            title: Some("Deploy".into()),
+            host: Some("far".into()),
+            hint: None,
+            attach: None,
+            helper: None,
+            state_key: None,
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_session_is_busy_when_a_turn_runs_or_a_job_is_active_wherever_it_lives_and_is_shown() {
+        use AgentState::{Idle, NeedsYou, Running};
+        // (name, record running, tile running (a turn or active jobs), waiting, locked, state)
+        let cases = [
+            ("turn", true, true, false, false, Running),
+            ("jobs", false, true, false, false, Running),
+            ("waiting", false, false, true, false, NeedsYou),
+            ("locked", false, false, false, true, NeedsYou),
+            ("none", false, false, false, false, Idle),
+        ];
+        for remote in [false, true] {
+            for tiled in [false, true] {
+                for (name, record, tile, waiting, locked, want) in cases {
+                    // A row listed only has what its record says: an agent with active jobs reports `running`.
+                    let record = record || (!tiled && tile);
+                    let mut roster = Roster::default();
+                    if remote {
+                        roster.remote.push(remote_row("x", record, waiting, locked));
+                    } else {
+                        let mut a = local("x", None, waiting, record);
+                        a.locked = locked;
+                        roster.local.push(a);
+                    }
+                    let mut shown = HashMap::new();
+                    if tiled {
+                        // A local tile is keyed by its agent's id, a remote one by the row that opened it.
+                        let key = roster.remote.first().map_or_else(|| "x".to_string(), row_key);
+                        shown.insert(
+                            key,
+                            Shown {
+                                running: tile,
+                                waiting: false,
+                                waiting_since: None,
+                                cost: 0.0,
+                                title: None,
+                                fresh: false,
+                            },
+                        );
+                    }
+                    let got = rows(&roster, |_| AgentStatus::default(), &shown, "/home/me", 0);
+                    assert_eq!(got[0].state, want, "remote={remote} tiled={tiled} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_row_is_listed_by_its_host_and_id_with_its_own_waiting() {
+        let r = remote_row("r1", false, true, false);
+        assert_eq!(remote_key(&r), ("far".to_string(), "r1".to_string()));
+        let roster = Roster { remote: vec![r], ..Roster::default() };
+        let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", 0);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].key.as_str(), got[0].host.as_str(), got[0].attached.as_str()), ("far/r1", "far", "laptop"));
+        assert_eq!((got[0].state, got[0].title.as_str()), (AgentState::NeedsYou, "Deploy"));
+        assert!(!got[0].fresh, "a named agent is not waiting for a first message");
+
+        let mut untitled = roster.remote[0].clone();
+        untitled.title = None;
+        let roster = Roster { remote: vec![untitled], ..Roster::default() };
+        let tile = |title: Option<&str>, fresh| Shown {
+            running: false,
+            waiting: false,
+            waiting_since: None,
+            cost: 0.0,
+            title: title.map(String::from),
+            fresh,
+        };
+        let listed =
+            |shown: HashMap<String, Shown>| rows(&roster, |_| AgentStatus::default(), &shown, "/home/me", 0).remove(0);
+        let row = listed(HashMap::new());
+        assert!(!row.fresh, "a source's untitled row may have a conversation: it is not called fresh");
+        let row = listed(HashMap::from([("far/r1".to_string(), tile(None, true))]));
+        assert!(row.fresh, "a tile that read an empty conversation says the agent waits for its first message");
+        let row = listed(HashMap::from([("far/r1".to_string(), tile(None, false))]));
+        assert!(!row.fresh, "a tile still reading is no evidence");
+        let row = listed(HashMap::from([("far/r1".to_string(), tile(Some("hello there"), false))]));
+        assert_eq!((row.fresh, row.title.as_str()), (false, "hello there"), "the tile's title names the row");
+    }
+}

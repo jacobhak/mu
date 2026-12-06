@@ -27,9 +27,136 @@ pub struct MuConfig {
     #[serde(skip)]
     pub permissions: MuPermissions,
     pub bell: MuBell,
+    /// The switches that ring: `[notify]`, or `[bell]` when there is no `[notify]`. `load_mu` sets it.
+    #[serde(skip)]
+    pub notify: MuNotify,
     pub claude: MuClaude,
     pub antigravity: MuAntigravity,
+    pub gui: MuGui,
     pub autocompact: MuAutocompact,
+}
+
+/// `[gui]`: the desktop app's agent list in the left bar, and what the agent number keys (`agent_N`) reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MuGui {
+    /// Which agents the list shows.
+    #[serde(deserialize_with = "lenient")]
+    pub agent_list: AgentScope,
+    /// Whether the list is one flat list of sessions or grouped under project folders.
+    #[serde(deserialize_with = "lenient")]
+    pub agent_group: AgentGroup,
+    /// With `agent_group = "project"`: the agents a project lists before its "Show more" row; 0 lists them all.
+    pub project_rows: usize,
+    /// Which rows `agent_N` counts.
+    #[serde(deserialize_with = "lenient")]
+    pub jump_counts: JumpCount,
+    /// The numbers beside the agents while the number keys' modifier is held.
+    pub number_hints: bool,
+}
+
+impl Default for MuGui {
+    fn default() -> Self {
+        Self {
+            agent_list: AgentScope::Tab,
+            agent_group: AgentGroup::State,
+            project_rows: 5,
+            jump_counts: JumpCount::Shown,
+            number_hints: true,
+        }
+    }
+}
+
+/// `[gui] agent_group`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentGroup {
+    /// Sections by session state: Needs you, Working, Idle, Recent.
+    #[default]
+    State,
+    /// Folders, one per project, with the sessions under them.
+    Project,
+    /// One list of sessions, newest activity first.
+    None,
+}
+
+/// `[gui] agent_list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentScope {
+    /// Every agent, and the ended sessions.
+    All,
+    /// The agents that run, wait or idle; no ended sessions.
+    Live,
+    /// The agents the tiles of the tab on show hold.
+    #[default]
+    Tab,
+    /// The agents in the focused session's project.
+    Project,
+}
+
+/// `[gui] jump_counts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JumpCount {
+    /// The rows the list draws: a folded project's and those behind "Show more" are not counted.
+    #[default]
+    Shown,
+    /// The rows on screen now, as the list is scrolled.
+    OnScreen,
+}
+
+/// A setting's word in `config.toml`, and back.
+pub trait Word: Sized + Copy + Default + PartialEq + 'static {
+    const WORDS: &'static [(&'static str, Self)];
+
+    fn word(self) -> &'static str {
+        Self::WORDS.iter().find(|(_, v)| *v == self).map_or("", |(w, _)| w)
+    }
+}
+
+impl Word for AgentScope {
+    const WORDS: &'static [(&'static str, Self)] =
+        &[("all", Self::All), ("live", Self::Live), ("tab", Self::Tab), ("project", Self::Project)];
+}
+
+impl Word for AgentGroup {
+    const WORDS: &'static [(&'static str, Self)] =
+        &[("state", Self::State), ("project", Self::Project), ("none", Self::None)];
+}
+
+impl Word for JumpCount {
+    const WORDS: &'static [(&'static str, Self)] = &[("shown", Self::Shown), ("on_screen", Self::OnScreen)];
+}
+
+#[cfg(test)]
+mod gui_tests {
+    use super::*;
+
+    #[test]
+    fn the_gui_table_reads_its_words_and_a_bad_one_keeps_the_default() {
+        let read = |s: &str| toml::from_str::<MuConfig>(s).expect("parses").gui;
+        assert_eq!(read(""), MuGui::default());
+        let g = read(
+            "[gui]\nagent_list = \"project\"\nagent_group = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false",
+        );
+        assert_eq!(
+            g,
+            MuGui {
+                agent_list: AgentScope::Project,
+                agent_group: AgentGroup::Project,
+                project_rows: 0,
+                jump_counts: JumpCount::OnScreen,
+                number_hints: false
+            }
+        );
+        assert_eq!(read("[gui]\nagent_list = \"everything\"").agent_list, AgentScope::Tab);
+        assert_eq!(read("[gui]\nagent_group = \"folders\"").agent_group, AgentGroup::State);
+        assert_eq!(AgentScope::Live.word(), "live");
+    }
+}
+
+/// A word of `T::WORDS`; anything else reads as the default rather than failing the file.
+fn lenient<'de, D: serde::Deserializer<'de>, T: Word>(d: D) -> Result<T, D::Error> {
+    let s = Option::<String>::deserialize(d)?;
+    Ok(s.and_then(|s| T::WORDS.iter().find(|(w, _)| *w == s).map(|(_, v)| *v)).unwrap_or_default())
 }
 
 /// `[autocompact]`: compact an idle session shortly before its provider prompt cache expires, so the
@@ -246,6 +373,58 @@ impl Default for MuBell {
     }
 }
 
+/// `[notify]`: one switch per event that rings the terminal (the TUI) or posts a notice (the app).
+/// Without this table `[bell]` sets `request` and `turn_end` (`MuNotify::from_bell`); with it, `[bell]`
+/// is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MuNotify {
+    /// A running turn needs you: a question, an approval, a plan review or web setup.
+    pub request: bool,
+    /// A turn you typed ends with no background command or subagent running.
+    pub turn_end: bool,
+    /// A turn ends on a fatal error.
+    pub turn_failed: bool,
+    /// A background job or subagent finishes.
+    pub job_done: bool,
+    /// An agent's state is sealed and needs unlocking.
+    pub locked: bool,
+}
+
+impl Default for MuNotify {
+    fn default() -> Self {
+        Self { request: true, turn_end: true, turn_failed: false, job_done: false, locked: false }
+    }
+}
+
+/// What a notice is for: one per `[notify]` switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyKind {
+    Request,
+    TurnEnd,
+    TurnFailed,
+    JobDone,
+    Locked,
+}
+
+impl MuNotify {
+    /// The switches `[bell]` implies when there is no `[notify]`: `attention` is `request`, `turn_end` is `turn_end`.
+    pub fn from_bell(bell: MuBell) -> Self {
+        Self { request: bell.attention, turn_end: bell.turn_end, ..Self::default() }
+    }
+
+    /// Whether a notice of `kind` is switched on.
+    pub fn wants(&self, kind: NotifyKind) -> bool {
+        match kind {
+            NotifyKind::Request => self.request,
+            NotifyKind::TurnEnd => self.turn_end,
+            NotifyKind::TurnFailed => self.turn_failed,
+            NotifyKind::JobDone => self.job_done,
+            NotifyKind::Locked => self.locked,
+        }
+    }
+}
+
 /// `[status]`: when the footer's context share turns warning or error colour. A level is reached at
 /// its percent of the window or its token count, whichever is lower. `wrap = true` flows a footer
 /// that does not fit onto further lines instead of dropping segments.
@@ -328,14 +507,17 @@ impl Default for MuTask {
 /// `[agent]`: what `mu agent` does when a question or approval waits and no client is attached.
 /// `notify_command` is run (under `sh -c`) with the session id and a one-line summary as `$1` and
 /// `$2`; `approval_timeout` is the seconds after which a waiting approval is answered `Unavailable`
-/// (a waiting question is cancelled); 0 (the default) waits for ever. `state_key = "ssh"` encrypts the
-/// agent's credentials at rest under a key a client unlocks with its SSH key; `state_key_file` and
-/// `state_key_command` give an unattended 32-byte key instead (the file wins), and imply encryption.
+/// (a waiting question is cancelled); 0 (the default) waits for ever. `idle_stop` (a duration, as
+/// `retry`'s) ends the agent once no turn runs, nothing waits and no connection is open for that long; the
+/// session resumes like any other. `state_key = "ssh"` encrypts the agent's credentials at rest under a key a
+/// client unlocks with its SSH key; `state_key_file` and `state_key_command` give an unattended 32-byte key
+/// instead (the file wins), and imply encryption.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct MuAgent {
     pub notify_command: Option<String>,
     pub approval_timeout: u64,
+    pub idle_stop: Option<String>,
     pub state_key: StateKey,
     pub state_key_file: Option<String>,
     pub state_key_command: Option<String>,
@@ -400,20 +582,65 @@ pub struct MuDisplay {
     pub hide_thinking_block: Option<bool>,
     /// Write URLs in the assistant's replies as clickable terminal hyperlinks (OSC 8).
     pub hyperlinks: bool,
+    /// Reveal streamed text at a steady pace; unset follows omp's `display.smoothStreaming`.
+    pub smooth_streaming: Option<bool>,
+    /// Whether blocks start folded or expanded: `"folded"` (the default) or `"expanded"`; anything
+    /// else reads as unset.
+    #[serde(deserialize_with = "lenient_fold")]
+    pub fold: Option<DisplayFold>,
+    /// The last lines of a bash card's output (default 10).
+    pub bash_tail: Option<usize>,
+    /// The last lines of a `write` or `edit` call's body while it streams (default 12).
+    pub stream_tail: Option<usize>,
+    /// The lines of a plain text result (default 10).
+    pub text_cut: Option<usize>,
+    /// The lines of an error (default 10).
+    pub error_lines: Option<usize>,
+    /// The last lines of a bash job's output under its row (default 8).
+    pub job_tail: Option<usize>,
+    /// The rows of a diff (default 40).
+    pub diff_cut: Option<usize>,
 }
 
 impl Default for MuDisplay {
     fn default() -> Self {
-        Self { hide_thinking_block: None, hyperlinks: true }
+        Self {
+            hide_thinking_block: None,
+            hyperlinks: true,
+            smooth_streaming: None,
+            fold: None,
+            bash_tail: None,
+            stream_tail: None,
+            text_cut: None,
+            error_lines: None,
+            job_tail: None,
+            diff_cut: None,
+        }
     }
 }
 
+/// `[display] fold`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayFold {
+    Folded,
+    Expanded,
+}
+
+fn lenient_fold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DisplayFold>, D::Error> {
+    Ok(match Option::<String>::deserialize(d)?.as_deref() {
+        Some("folded") => Some(DisplayFold::Folded),
+        Some("expanded") => Some(DisplayFold::Expanded),
+        _ => None,
+    })
+}
+
 /// `[theme]`: palette source, accent and card style.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone)]
 pub struct MuTheme {
     /// Bundled or ~/.mu/themes name | "terminal" | "omarchy" | path to a colors.toml. Default "tokyo-night".
     pub source: String,
+    /// Whether `[theme] source` (or `MU_THEME`) was set explicitly rather than defaulted.
+    pub source_explicit: bool,
     /// Palette key (e.g. "blue", "magenta", "accent") or "#rrggbb".
     pub accent: Option<String>,
     pub cards: Cards,
@@ -421,7 +648,23 @@ pub struct MuTheme {
 
 impl Default for MuTheme {
     fn default() -> Self {
-        Self { source: "tokyo-night".into(), accent: None, cards: Cards::Filled }
+        Self { source: "tokyo-night".into(), source_explicit: false, accent: None, cards: Cards::Filled }
+    }
+}
+
+impl<'de> Deserialize<'de> for MuTheme {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Raw {
+            source: Option<String>,
+            accent: Option<String>,
+            cards: Cards,
+        }
+        let raw = Raw::deserialize(d)?;
+        let source_explicit = raw.source.is_some();
+        let source = raw.source.unwrap_or_else(|| "tokyo-night".into());
+        Ok(Self { source, source_explicit, accent: raw.accent, cards: raw.cards })
     }
 }
 

@@ -16,7 +16,12 @@ fn candidate_compatibility_checks_images_and_context() {
     let mut model = ModelSpec::gateway("a/b", 100, 20);
     let input = UserInput {
         text: "hi".into(),
-        images: vec![mu_base::message::Image { data: "AA".into(), mime_type: "image/png".into() }],
+        images: vec![mu_base::message::Image {
+            data: "AA".into(),
+            mime_type: "image/png".into(),
+            bytes: 0,
+            blob: String::new(),
+        }],
         command: None,
     };
     let messages = vec![Message::user_input(&input)];
@@ -628,7 +633,7 @@ fn retry_resends_the_unanswered_request_without_recording_the_prompt() {
         assert_eq!(kept.len(), 2, "only the reply is added: {kept:?}");
         assert!(matches!(kept[0], Message::User { .. }) && matches!(kept[1], Message::Assistant { .. }));
         let events = drain(&mut rx);
-        assert!(!events.iter().any(|e| matches!(e, AgentEvent::UserPrompt(_))), "the prompt is echoed again");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::UserPrompt { .. })), "the prompt is echoed again");
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnStart)));
     });
 }
@@ -699,7 +704,7 @@ fn a_wake_with_nothing_pending_starts_no_turn() {
         a.ensure_session().await;
         drain(&mut rx);
         a.turn(None).await;
-        assert!(drain(&mut rx).iter().all(|e| !matches!(e, AgentEvent::TurnStart | AgentEvent::Woken)));
+        assert!(drain(&mut rx).iter().all(|e| !matches!(e, AgentEvent::TurnStart | AgentEvent::Woken { .. })));
     });
 }
 
@@ -1053,7 +1058,7 @@ fn the_nudge_is_not_echoed_on_resume() {
         let (mut a, mut rx) = agent(vec![]);
         a.messages.push(Message::user(mu_base::ask_nudge::REMINDER), None, true);
         a.replay_history();
-        assert!(drain(&mut rx).iter().all(|e| !matches!(e, AgentEvent::UserPrompt(_))));
+        assert!(drain(&mut rx).iter().all(|e| !matches!(e, AgentEvent::UserPrompt { .. })));
     });
 }
 
@@ -1147,7 +1152,7 @@ fn a_wake_delivers_the_queued_message_and_empties_the_inbox() {
         enqueue(&id, "steward", "say PONG").unwrap();
         a.turn(None).await;
         let evs = drain(&mut rx);
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Woken)));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Woken { .. })));
         assert!(
             evs.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("mu notify from steward: say PONG")))
         );
@@ -1181,7 +1186,7 @@ fn a_message_during_a_turn_joins_that_turn() {
         assert!(a.ports.providers.scripted.borrow().is_empty(), "two requests in one turn");
         let evs = drain(&mut rx);
         assert_eq!(evs.iter().filter(|e| matches!(e, AgentEvent::TurnStart)).count(), 1);
-        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Woken)));
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Woken { .. })));
         let at = |f: &dyn Fn(&Message) -> bool| a.messages.iter().position(f).unwrap();
         let result = at(&|m| matches!(m, Message::ToolResult { .. }));
         let notice = at(&|m| user_text(m).is_some_and(|t| t.contains("also HELLO")));
@@ -1794,8 +1799,8 @@ fn the_waiting_notice_follows_the_replayed_history() {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(waiting.len(), 1, "notice emitted exactly once");
-        let prompt =
-            pos(&|e| matches!(e, AgentEvent::UserPrompt(t) if t == "earlier prompt")).expect("prompt replayed");
+        let prompt = pos(&|e| matches!(e, AgentEvent::UserPrompt { text, .. } if text == "earlier prompt"))
+            .expect("prompt replayed");
         let reply = pos(&|e| matches!(e, AgentEvent::Text(t) if t == "earlier reply")).expect("reply replayed");
         assert!(prompt < waiting[0] && reply < waiting[0], "notice follows the replayed history");
         assert!(inbox::has_pending(&id), "still delivered with the next prompt, not at open");
@@ -1828,7 +1833,7 @@ fn rewind_takes_a_prompt_back_and_the_session_continues_from_before_it() {
         a.rewind(&points[2].id).await;
         let evs = drain(&mut rx);
         assert!(evs.iter().any(|e| matches!(e, AgentEvent::QueuePopped(p) if p.text == "second")));
-        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::UserPrompt(_))), "the screen is not replayed");
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::UserPrompt { .. })), "the screen is not replayed");
         assert_eq!(user_texts(&a), ["first"]);
         assert_eq!(a.messages.len(), 2);
         assert_eq!(a.session.as_ref().unwrap().path, path, "same file");
@@ -1911,7 +1916,7 @@ fn fork_continues_in_a_copy_and_leaves_the_original_alone() {
         assert_ne!(forked, original);
         let evs = drain(&mut rx);
         assert!(evs.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("forked"))));
-        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::UserPrompt(_))), "the screen is not replayed");
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::UserPrompt { .. })), "the screen is not replayed");
         assert_eq!(user_texts(&a), ["first"]);
 
         a.turn(Some("only in the fork".to_string().into())).await;

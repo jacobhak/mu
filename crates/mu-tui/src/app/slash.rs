@@ -11,6 +11,7 @@ use mu_base::image;
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
 use mu_common::text::sh_quote as quote;
+use mu_front::composer::route::{Delivery, Route, RouteCx, delivery, route};
 use mu_provider::provider::client::Providers;
 use mu_tools::tools::todo::Status;
 
@@ -41,34 +42,29 @@ impl App {
         });
     }
 
-    pub(super) fn submit(&mut self, mut input: UserInput, follow_up: bool) {
-        if self.flows.mcp().is_some() && input.images.is_empty() {
-            let line = input.text.trim().to_string();
-            return self.mcp_wizard_line(&line);
-        }
-        input.text = input.text.trim().to_string();
-        if input.text.is_empty() && input.images.is_empty() {
-            return;
-        }
-        if input.images.is_empty() {
-            let t = input.text.as_str();
-            if !t.starts_with(['/', '!']) && self.agent.status.model_id.is_empty() {
+    pub(super) fn submit(&mut self, input: UserInput, follow_up: bool) {
+        let cx = RouteCx {
+            wizard: self.flows.mcp().is_some(),
+            model_chosen: !self.agent.status.model_id.is_empty(),
+            running: self.agent.running,
+            follow_up,
+        };
+        match route(input, &cx) {
+            Route::Wizard(line) => self.mcp_wizard_line(&line),
+            Route::Nothing => {}
+            Route::NoModel(input) => {
                 self.notice("no model chosen: sign in with /login if you have not, then pick one with /switch");
-                return self.restore_queued(vec![input]);
+                self.restore_queued(vec![input]);
             }
-            if let Some(cmd) = t.strip_prefix("!!") {
-                return self.user_bash(cmd.trim(), false);
+            Route::Bash { cmd, include } => self.user_bash(&cmd, include),
+            Route::Slash(cmd) => self.slash(&cmd),
+            Route::Send { input, delivery, observe } => {
+                if let Some(text) = observe {
+                    self.observe_prompt(&text);
+                }
+                self.deliver(input, delivery);
             }
-            if let Some(cmd) = t.strip_prefix('!') {
-                return self.user_bash(cmd.trim(), true);
-            }
-            if let Some(cmd) = t.strip_prefix('/') {
-                return self.slash(cmd);
-            }
-            let t = t.to_string();
-            self.observe_prompt(&t);
         }
-        self.send_prompt(input, follow_up);
     }
 
     pub(super) fn model_cmd(&mut self, arg: &str) {
@@ -99,12 +95,17 @@ impl App {
     }
 
     pub(super) fn send_prompt(&mut self, input: impl Into<UserInput>, follow_up: bool) {
-        let input = input.into();
-        if self.agent.running {
-            self.send(if follow_up { Command::FollowUp(input) } else { Command::Steer(input) });
-        } else {
-            self.agent.running = true;
-            self.send(Command::Prompt(input));
+        self.deliver(input.into(), delivery(self.agent.running, follow_up));
+    }
+
+    fn deliver(&mut self, input: UserInput, how: Delivery) {
+        match how {
+            Delivery::Prompt => {
+                self.agent.running = true;
+                self.send(Command::Prompt(input));
+            }
+            Delivery::Steer => self.send(Command::Steer(input)),
+            Delivery::FollowUp => self.send(Command::FollowUp(input)),
         }
     }
 
@@ -116,14 +117,11 @@ impl App {
 
     fn slash(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(char::is_whitespace).map_or((cmd, ""), |(n, a)| (n, a.trim()));
-        if let Some(b) = commands::find(name) {
-            if self.agent.running && !b.busy_ok {
-                return self.notice("busy — Esc to abort first");
-            }
-            return (b.run)(self, arg);
+        if let Some(why) = mu_front::commands::busy_refusal(name, self.agent.running) {
+            return self.notice(why);
         }
-        if self.agent.running {
-            return self.notice("busy — Esc to abort first");
+        if let Some(b) = commands::find(name) {
+            return (b.handler.run)(self, arg);
         }
         let (shown, name, arg) = (cmd.to_string(), name.to_string(), arg.to_string());
         self.host_call(
@@ -542,7 +540,7 @@ impl App {
         match arg {
             "" => self.open_copy_picker(),
             "code" => {
-                let t = self.agent.tr.replies.iter().rev().find_map(|r| markdown::code_blocks(r).pop().map(|(_, b)| b));
+                let t = self.agent.replies().iter().rev().find_map(|r| markdown::code_blocks(r).pop().map(|(_, b)| b));
                 self.copy_text(t, "No code block to copy.");
             }
             "cmd" | "command" => {
@@ -550,7 +548,7 @@ impl App {
                 self.copy_text(t, "No command to copy.");
             }
             "link" | "url" => {
-                let t = self.agent.tr.replies.iter().rev().find_map(|r| markdown::links(r).pop());
+                let t = self.agent.replies().iter().rev().find_map(|r| markdown::links(r).pop());
                 self.copy_text(t, "No link to copy.");
             }
             "local" => match self.agent.status.local_dir.clone() {
@@ -674,6 +672,8 @@ mod agents_tests {
                 abort: false,
                 waiting: false,
                 locked: false,
+                clients: Vec::new(),
+                running: false,
                 client: None,
             },
             parent: None,

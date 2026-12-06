@@ -81,6 +81,16 @@ pub fn resolve(data: &str) -> Option<String> {
     Some(STANDARD.encode(bytes))
 }
 
+/// The file that holds the bytes of the blob `data` names (mu's store, then omp's), for a viewer that reads the
+/// picture from disk. `None` for inline base64 or a blob that is gone.
+pub fn blob_file(data: &str) -> Option<PathBuf> {
+    let hash = blob_hash(data)?;
+    [blob_dir(), mu_common::paths::omp_agent_dir().join("blobs")]
+        .into_iter()
+        .map(|d| d.join(hash))
+        .find(|p| p.is_file())
+}
+
 const BLOB_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 const BLOB_GC_EVERY: u64 = 86_400;
 /// Where blob references live: session files and their run, inbox and delivery records.
@@ -152,13 +162,36 @@ pub fn prune_blobs_now() -> usize {
 /// Moves an image's inline base64 into the blob store, so what stays in memory (and in the session
 /// file) is a short reference. An image that cannot be stored stays inline: attaching never fails for it.
 pub fn externalize(img: Image) -> Image {
-    if is_ref(&img.data) {
+    // A reference, or an image sent as metadata only: there are no bytes to keep.
+    if is_ref(&img.data) || img.data.is_empty() {
         return img;
     }
     match STANDARD.decode(&img.data).ok().and_then(|b| store(&b).ok()) {
         Some(data) => Image { data, ..img },
         None => img,
     }
+}
+
+/// The image without its data: its type, its size in bytes (0 when the blob is gone) and the blob
+/// that holds its bytes, for a client to ask for.
+pub fn metadata(img: &Image) -> Image {
+    let (bytes, blob) = match blob_hash(&img.data) {
+        Some(hash) => (
+            [blob_dir(), mu_common::paths::omp_agent_dir().join("blobs")]
+                .iter()
+                .find_map(|d| std::fs::metadata(d.join(hash)).ok())
+                .map_or(0, |m| m.len()),
+            hash.to_string(),
+        ),
+        None if img.data.is_empty() => (img.bytes, img.blob.clone()),
+        None => (STANDARD.decode(&img.data).map_or(0, |b| b.len() as u64), String::new()),
+    };
+    Image { data: String::new(), mime_type: img.mime_type.clone(), bytes, blob }
+}
+
+/// The base64 bytes of the blob `hash` on this host, for a client that holds only the metadata.
+pub fn blob_bytes(hash: &str) -> Option<String> {
+    resolve(&format!("{BLOB_PREFIX}{hash}")).filter(|_| is_ref(&format!("{BLOB_PREFIX}{hash}")))
 }
 
 /// Validates size and type, then stores the bytes. No resizing.
@@ -168,7 +201,7 @@ pub fn from_bytes(bytes: Vec<u8>) -> Result<Image, String> {
     }
     let mime = sniff(&bytes).ok_or("not a png, jpeg, gif or webp image")?;
     let data = store(&bytes).unwrap_or_else(|_| STANDARD.encode(&bytes));
-    Ok(Image { data, mime_type: mime.into() })
+    Ok(Image { data, mime_type: mime.into(), ..Default::default() })
 }
 
 pub fn load(path: &Path) -> Result<Image, String> {
@@ -319,7 +352,8 @@ mod tests {
         assert_eq!(resolve(&img.data).unwrap(), STANDARD.encode(&png));
         assert_eq!(blob_hash("QUJD"), None);
         // Inline data can be moved into the store.
-        let moved = externalize(Image { data: STANDARD.encode(&png), mime_type: "image/png".into() });
+        let moved =
+            externalize(Image { data: STANDARD.encode(&png), mime_type: "image/png".into(), ..Default::default() });
         assert_eq!(moved.data, img.data);
     }
 

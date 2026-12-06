@@ -3,15 +3,15 @@
 pub mod app;
 pub(crate) mod chat;
 pub(crate) mod custom;
+#[cfg(test)]
+pub(crate) mod golden;
 pub mod host;
 pub(crate) mod keymap;
 pub mod labels;
-pub(crate) mod mcp;
 pub(crate) mod panels;
 pub(crate) mod render;
 pub(crate) mod status;
 pub(crate) mod term;
 pub(crate) mod text;
 pub(crate) mod theme;
-pub(crate) mod web;
 pub(crate) mod widgets;

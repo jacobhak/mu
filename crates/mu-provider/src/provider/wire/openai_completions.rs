@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// Field names a reasoning delta may arrive under, in the order they are tried.
-pub(crate) const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
+pub(crate) use mu_base::custom::REASONING_FIELDS;
 
 pub struct Completions;
 
@@ -212,7 +212,7 @@ fn assistant(
     for b in content {
         match b {
             Block::Text { text } if !text.trim().is_empty() => parts.push((text.as_str().into(), false)),
-            Block::Thinking { thinking: t, thinking_signature } if !t.trim().is_empty() => {
+            Block::Thinking { thinking: t, thinking_signature, .. } if !t.trim().is_empty() => {
                 if same_model || zai {
                     if thinking.is_empty() {
                         signature = thinking_signature.as_deref();
@@ -460,6 +460,7 @@ impl Assembler {
             content.push(Block::Thinking {
                 thinking: std::mem::take(&mut self.reasoning),
                 thinking_signature: self.reasoning_field.map(String::from),
+                secs: None,
             });
         }
         if !self.text.is_empty() {
@@ -607,6 +608,7 @@ mod tests {
                 Block::Thinking {
                     thinking: "secret plan".into(),
                     thinking_signature: Some("reasoning_content".into()),
+                    secs: None,
                 },
                 Block::text("ok"),
                 Block::ToolCall { id: id.into(), name: "read".into(), arguments: json!({}) },
@@ -770,7 +772,7 @@ mod tests {
         let msgs = [Message::User {
             content: vec![
                 Block::text("look"),
-                Block::Image(Image { data: "QUJD".into(), mime_type: "image/png".into() }),
+                Block::Image(Image { data: "QUJD".into(), mime_type: "image/png".into(), ..Default::default() }),
             ],
             timestamp: 0,
             synthetic: false,
@@ -802,7 +804,11 @@ mod tests {
             Message::ToolResult {
                 tool_call_id: "c1".into(),
                 tool_name: "read".into(),
-                content: vec![Block::Image(Image { data: "QUJD".into(), mime_type: "image/png".into() })],
+                content: vec![Block::Image(Image {
+                    data: "QUJD".into(),
+                    mime_type: "image/png".into(),
+                    ..Default::default()
+                })],
                 is_error: false,
                 details: None,
                 timestamp: 0,
@@ -825,7 +831,11 @@ mod tests {
             own(
                 &m,
                 vec![
-                    Block::Thinking { thinking: "plan A".into(), thinking_signature: Some("reasoning_content".into()) },
+                    Block::Thinking {
+                        thinking: "plan A".into(),
+                        thinking_signature: Some("reasoning_content".into()),
+                        secs: None,
+                    },
                     Block::text("Checking."),
                     Block::ToolCall { id: "call|x 1".into(), name: "read".into(), arguments: json!({"path":"a"}) },
                 ],
@@ -869,7 +879,11 @@ mod tests {
             own(
                 &m,
                 vec![
-                    Block::Thinking { thinking: "t".into(), thinking_signature: Some("reasoning_content".into()) },
+                    Block::Thinking {
+                        thinking: "t".into(),
+                        thinking_signature: Some("reasoning_content".into()),
+                        secs: None,
+                    },
                     Block::text("a"),
                 ],
             ),
@@ -896,6 +910,7 @@ mod tests {
                     Block::Thinking {
                         thinking: "secret plan".into(),
                         thinking_signature: Some("reasoning_content".into()),
+                        secs: None,
                     },
                     Block::text("ok"),
                     Block::ToolCall { id: "d4".into(), name: "read".into(), arguments: json!({}) },
@@ -943,7 +958,11 @@ mod tests {
             own(
                 &m,
                 vec![
-                    Block::Thinking { thinking: "t".into(), thinking_signature: Some("reasoning_content".into()) },
+                    Block::Thinking {
+                        thinking: "t".into(),
+                        thinking_signature: Some("reasoning_content".into()),
+                        secs: None,
+                    },
                     Block::ToolCall { id: "d1".into(), name: "read".into(), arguments: json!({}) },
                 ],
             ),

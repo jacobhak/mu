@@ -1,46 +1,13 @@
 //! A stored conversation as transcript lines, for the jobs panel's view of a subagent's session. It
-//! reuses the live transcript's blocks (prompt band, markdown, tool results), so a subagent reads
-//! like the main session.
+//! is the live transcript fed the stored history, so a subagent reads like the main session.
 
-use serde_json::Value;
-
-use crate::chat::blocks;
-use crate::text::line::{Line, dim, styled};
-use crate::text::markdown;
-use mu_base::events::AgentEvent;
-use mu_base::message::{Message, history_events};
+use crate::text::line::Line;
+use mu_base::message::Message;
 
 /// `messages` drawn at `width` columns. A tool call without a result yet (the subagent is still
 /// running it) shows as a call in progress.
-pub fn lines(messages: &[Message], width: usize) -> Vec<Line> {
-    let mut out: Vec<Line> = Vec::new();
-    let mut open: Vec<(String, String, Value)> = Vec::new();
-    for e in history_events(messages) {
-        match e {
-            AgentEvent::UserPrompt(t) => {
-                out.push(Vec::new());
-                out.extend(blocks::user_prompt(&t, width));
-                out.push(Vec::new());
-            }
-            AgentEvent::Text(t) => out.extend(markdown::render(&t, width)),
-            AgentEvent::BlockEnd => out.push(Vec::new()),
-            AgentEvent::Thinking(_) => out.push(styled("◇ thinking", |_| dim())),
-            AgentEvent::Notice(s) => out.push(styled(s, |_| dim())),
-            AgentEvent::ToolStart { id, name, args } => open.push((id, name, args)),
-            AgentEvent::ToolEnd { id, name, output } => {
-                let args = match open.iter().position(|(i, ..)| *i == id) {
-                    Some(at) => open.remove(at).2,
-                    None => Value::Null,
-                };
-                out.extend(blocks::tool_result(&name, &args, &output, false, width));
-            }
-            _ => {}
-        }
-    }
-    for (_, name, args) in open {
-        out.extend(blocks::tool_streaming(&name, &args, '◌', width));
-    }
-    out
+pub fn lines(messages: &[Message], width: usize, home: Option<&str>) -> Vec<Line> {
+    crate::app::history_lines(messages, width, home)
 }
 
 #[cfg(test)]
@@ -48,7 +15,7 @@ mod tests {
     use super::*;
     use crate::text::line::{line_text, line_width};
     use serde::Deserialize;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn msg(v: Value) -> Message {
         Message::deserialize(v).unwrap()
@@ -85,7 +52,7 @@ mod tests {
             result("c1", "fn main() {}"),
             assistant(json!([{"type":"text","text":"Found **it**."}])),
         ];
-        let t = text(&lines(&ms, 80));
+        let t = text(&lines(&ms, 80, None));
         assert!(t.contains("Find the bug"), "{t}");
         assert!(t.contains("Looking."), "{t}");
         assert!(t.contains("Read src/a.rs"), "{t}");
@@ -95,7 +62,7 @@ mod tests {
     #[test]
     fn a_call_without_a_result_is_shown_as_running() {
         let ms = vec![user("go"), assistant(json!([call("c1", "src/b.rs")]))];
-        let t = text(&lines(&ms, 80));
+        let t = text(&lines(&ms, 80, None));
         assert!(t.contains("◌") && t.contains("src/b.rs"), "{t}");
     }
 
@@ -119,24 +86,41 @@ mod tests {
                 "content":[{"type":"text","text":"the output\nexit 3"}],"isError":false,"timestamp":3,
                 "details":stored})),
         ];
-        let t = text(&lines(&ms, 80));
+        let t = text(&lines(&ms, 80, None));
         assert!(t.contains("the output"), "no historical job snapshot is needed: {t}");
         assert!(t.contains("artifact://2") && t.contains("Exit: 3"), "{t}");
     }
 
     #[test]
-    fn thinking_is_a_marker_not_the_text() {
-        let ms = vec![assistant(json!([{"type":"thinking","thinking":"secret plans"},{"type":"text","text":"ok"}]))];
-        let t = text(&lines(&ms, 80));
-        assert!(t.contains("◇ thinking") && !t.contains("secret plans"), "{t}");
+    fn thinking_is_a_marker_with_its_time_not_the_text() {
+        let ms = vec![assistant(json!([
+            {"type":"thinking","thinking":"secret plans","secs":5},
+            {"type":"text","text":"ok"}
+        ]))];
+        let t = text(&lines(&ms, 80, None));
+        assert!(t.contains("◇ Thought for 5s") && !t.contains("secret plans"), "{t}");
+    }
+
+    #[test]
+    fn what_a_live_session_announced_reads_the_same_here() {
+        let ms = vec![
+            user(
+                "<system-notice>\nBackground job scout-1 has completed. Resume your work using the result below.\n## r\n</system-notice>",
+            ),
+            user("<mu-notify from=\"steward\" at=\"T\">\nhi there\n</mu-notify>"),
+        ];
+        let t = text(&lines(&ms, 80, None));
+        assert!(t.contains("job results delivered: scout-1"), "{t}");
+        assert!(t.contains("mu notify from steward: hi there"), "{t}");
+        assert!(!t.contains("system-notice"), "{t}");
     }
 
     #[test]
     fn nothing_is_wider_than_the_width_and_empty_input_is_empty() {
-        assert!(lines(&[], 40).is_empty());
+        assert!(lines(&[], 40, None).is_empty());
         let ms = vec![user(&"word ".repeat(50)), assistant(json!([{"type":"text","text":"x ".repeat(80)}]))];
         for w in [10, 30, 80] {
-            for l in lines(&ms, w) {
+            for l in lines(&ms, w, None) {
                 assert!(line_width(&l) <= w, "width {w}: {:?}", line_text(&l));
             }
         }

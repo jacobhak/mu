@@ -1,0 +1,57 @@
+[package]
+name = "mu-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "mu's desktop app (DESIGN.md, Desktop app)."
+
+[[bin]]
+name = "mu-gui"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui-component = "=0.11.0"
+base64.workspace = true
+mu-base.workspace = true
+mu-antigravity.workspace = true
+mu-claude.workspace = true
+mu-common.workspace = true
+mu-front = { workspace = true, features = ["syntax"] }
+mu-session.workspace = true
+notify-rust = "4.19"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+uuid.workspace = true
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+jiff.workspace = true
+libc.workspace = true
+anyhow = { workspace = true, optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+zeroize.workspace = true
+
+[features]
+# `mu-gui --shots <dir>`: scenes rendered headless (GPUI's offscreen renderer: no window, no focus taken) into PNGs
+# for review. Test-support only, so it is off in the app.
+shots = ["dep:anyhow", "dep:image", "gpui/test-support", "gpui_platform/test-support"]
+
+# macOS needs both features (the sketch's finding, still true for gpui-pre):
+# - `runtime_shaders` compiles GPUI's Metal shaders at run time, so building needs only the Command Line Tools:
+#   the offline `metal` compiler ships with full Xcode.
+# - `font-kit` compiles the Core Text text system; without it the window draws boxes and no text.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["runtime_shaders", "font-kit"] }
+
+# Linux needs a window system: without `wayland` or `x11` GPUI builds its no-op text system (no fonts, no glyphs).
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland", "x11"] }
+
+[dev-dependencies]
+mu-testutil.workspace = true
+# The session tile's tests run in GPUI's test context, which needs its test support (the `shots` feature has it too).
+gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+
+[lints]
+workspace = true

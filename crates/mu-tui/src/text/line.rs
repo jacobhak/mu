@@ -1,9 +1,9 @@
+use crate::theme::Theme;
 use crossterm::style::{Attribute, Color, ContentStyle, StyledContent};
-use mu_base::text::{grapheme_width, sanitize};
-use std::borrow::Cow;
+pub use mu_front::style::link_ok;
+use mu_front::style::{Attrs, Piece};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Span {
@@ -17,32 +17,44 @@ pub struct Span {
 pub type Line = Vec<Span>;
 
 pub fn span(text: impl Into<String>, style: ContentStyle) -> Span {
-    let text: String = text.into();
-    let text = match sanitize(&text) {
-        Cow::Borrowed(_) => text,
-        Cow::Owned(clean) => clean,
-    };
-    Span { text, style, link: None }
+    Span { text: mu_front::style::clean(text.into()), style, link: None }
 }
 
-/// A span with `s`'s style and link and other text.
-fn like(s: &Span, text: impl Into<String>) -> Span {
-    Span { link: s.link.clone(), ..span(text, s.style) }
+impl Piece for Span {
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn with_text(&self, text: String) -> Span {
+        Span { link: self.link.clone(), ..span(text, self.style) }
+    }
 }
 
-/// Longest URL written as a hyperlink.
-const LINK_MAX: usize = 2048;
-
-/// Whether `url` is safe to put in an OSC 8 escape: an http(s) URL with no control character and no space.
-pub fn link_ok(url: &str) -> bool {
-    (url.starts_with("http://") || url.starts_with("https://"))
-        && url.len() <= LINK_MAX
-        && !url.chars().any(|c| c.is_control() || c == ' ')
+/// The one place a role becomes a crossterm colour: the role's foreground (and Dim where the
+/// palette fell back to SGR dim), its background, and the attributes.
+pub fn to_content(s: &mu_front::style::Span, theme: &Theme) -> Span {
+    let mut style = ContentStyle::default();
+    for (a, attr) in [
+        (Attrs::BOLD, Attribute::Bold),
+        (Attrs::DIM, Attribute::Dim),
+        (Attrs::ITALIC, Attribute::Italic),
+        (Attrs::UNDERLINE, Attribute::Underlined),
+        (Attrs::REVERSE, Attribute::Reverse),
+        (Attrs::STRIKE, Attribute::CrossedOut),
+    ] {
+        if s.attrs.has(a) {
+            style.attributes.set(attr);
+        }
+    }
+    if let Some(r) = s.fg {
+        style = theme.apply(r, style);
+    }
+    style.background_color = s.bg.and_then(|r| theme.color(r));
+    Span { link: s.link.clone(), ..span(s.text.clone(), style) }
 }
 
-/// A span's link, when it is one that can be written.
-pub fn link(url: &str) -> Option<Arc<str>> {
-    link_ok(url).then(|| Arc::from(url))
+pub fn to_lines(lines: &[mu_front::style::Line], theme: &Theme) -> Vec<Line> {
+    lines.iter().map(|l| l.iter().map(|s| to_content(s, theme)).collect()).collect()
 }
 
 static HYPERLINKS: AtomicBool = AtomicBool::new(true);
@@ -73,118 +85,29 @@ pub fn bold() -> ContentStyle {
 }
 
 pub fn line_width(l: &Line) -> usize {
-    l.iter().map(|s| s.text.graphemes(true).map(grapheme_width).sum::<usize>()).sum()
+    mu_front::style::line_width(l)
 }
 
 pub fn line_text(l: &Line) -> String {
-    l.iter().map(|s| s.text.as_str()).collect()
+    mu_front::style::line_text(l)
 }
 
-/// One grapheme cluster of the source line, placed by `layout`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cell {
-    /// Wrapped row and the column where the cluster starts.
-    pub row: usize,
-    pub col: usize,
-    pub width: usize,
-    /// Char offset of the cluster's first char in the source text.
-    pub src: usize,
-    /// Display column of the cluster's start in the *unwrapped* line.
-    pub disp: usize,
-}
-
-/// A line hard-wrapped at a width, with where every cluster landed. The single source of wrap
-/// geometry: drawing, cursor placement and the composer all read it.
-#[derive(Clone, Debug)]
-pub struct Layout {
-    pub rows: Vec<Line>,
-    pub cells: Vec<Cell>,
-    /// Row and column just after the last cluster.
-    pub end: (usize, usize),
-    /// Number of chars in the source text.
-    pub chars: usize,
-}
-
-impl Layout {
-    /// Row and column of the cluster containing char offset `idx`; the end position for `idx` past the text.
-    pub fn locate_char(&self, idx: usize) -> (usize, usize) {
-        match self.cells.iter().rev().find(|c| c.src <= idx) {
-            Some(c) if idx < self.chars => (c.row, c.col),
-            _ => self.end,
-        }
-    }
-
-    /// Where the cursor sits after the clusters that start before display column `target` of the
-    /// unwrapped line.
-    pub fn locate_col(&self, target: usize) -> (usize, usize) {
-        match self.cells.iter().take_while(|c| c.disp < target).last() {
-            Some(c) => (c.row, c.col + c.width),
-            None => (0, 0),
-        }
-    }
-}
+pub type Layout = mu_front::style::Layout<Span>;
 
 /// Hard-wraps `l` at `width` columns by grapheme cluster, preserving span styles. A cluster wider
 /// than `width` sits alone on its row. An empty line yields one empty row.
 pub fn layout(l: &Line, width: usize) -> Layout {
-    let width = width.max(1);
-    let mut rows: Vec<Line> = vec![vec![]];
-    let mut cells = Vec::new();
-    let (mut row, mut col, mut disp, mut src) = (0, 0, 0, 0);
-    for s in l {
-        let mut cur = String::new();
-        for g in s.text.graphemes(true) {
-            let w = grapheme_width(g);
-            if col > 0 && col + w > width {
-                if !cur.is_empty() {
-                    rows[row].push(like(s, std::mem::take(&mut cur)));
-                }
-                rows.push(vec![]);
-                row += 1;
-                col = 0;
-            }
-            cells.push(Cell { row, col, width: w, src, disp });
-            cur.push_str(g);
-            col += w;
-            disp += w;
-            src += g.chars().count();
-        }
-        if !cur.is_empty() {
-            rows[row].push(like(s, cur));
-        }
-    }
-    Layout { rows, cells, end: (row, col), chars: src }
+    mu_front::style::layout(l, width)
 }
 
 /// Hard-wraps at `width` columns, preserving span styles. An empty line yields one empty line.
 pub fn wrap(l: &Line, width: usize) -> Vec<Line> {
-    layout(l, width).rows
+    mu_front::style::wrap(l, width)
 }
 
 /// Cuts to `width` columns by grapheme cluster, ending with `…` when cut.
 pub fn truncate(l: &Line, width: usize) -> Line {
-    if line_width(l) <= width {
-        return l.clone();
-    }
-    let mut out: Line = vec![];
-    let mut col = 0;
-    'outer: for s in l {
-        let mut cur = String::new();
-        for g in s.text.graphemes(true) {
-            let w = grapheme_width(g);
-            if col + w + 1 > width {
-                if !cur.is_empty() {
-                    out.push(like(s, cur));
-                }
-                out.push(like(s, "…"));
-                break 'outer;
-            }
-            cur.push_str(g);
-            col += w;
-        }
-        out.push(like(s, cur));
-    }
-    out
+    mu_front::style::truncate(l, width)
 }
 
 /// Background-only style; `None` is the terminal default.
@@ -247,6 +170,19 @@ pub fn to_ansi_with(l: &Line, hyperlinks: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mu_base::text::sanitize;
+    use mu_front::style::{LINK_MAX, Role, link};
+
+    #[test]
+    fn a_neutral_span_becomes_a_styled_one() {
+        let t = crate::theme::get();
+        let n =
+            mu_front::style::Span::new("hi").fg(Role::Err).bg(Role::Surface).attrs(Attrs::BOLD).link("https://a.test");
+        let s = to_content(&n, t);
+        let mut want = t.apply(Role::Err, bold());
+        want.background_color = t.color(Role::Surface);
+        assert_eq!((s.text.as_str(), s.style, s.link.as_deref()), ("hi", want, Some("https://a.test")));
+    }
 
     #[test]
     fn wrap_and_truncate_by_display_width() {

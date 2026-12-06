@@ -145,7 +145,7 @@ pub fn to_wire(messages: &[Message], model: &ModelSpec) -> Vec<Value> {
                 let mut b = Vec::new();
                 for blk in content {
                     match blk {
-                        Block::Thinking { thinking, thinking_signature: Some(sig) } if origin => {
+                        Block::Thinking { thinking, thinking_signature: Some(sig), .. } if origin => {
                             b.push(json!({"type":"thinking","thinking":thinking,"signature":sig}))
                         }
                         Block::RedactedThinking { data } if origin => {
@@ -274,7 +274,7 @@ impl Assembler {
                 Some(Open::Text(text)) => self.done.push(Block::text(text)),
                 Some(Open::Redacted(data)) => self.done.push(Block::RedactedThinking { data }),
                 Some(Open::Thinking(thinking, sig)) => {
-                    self.done.push(Block::Thinking { thinking, thinking_signature: sig })
+                    self.done.push(Block::Thinking { thinking, thinking_signature: sig, secs: None })
                 }
                 Some(Open::Tool { id, name, json }) => {
                     let arguments = if json.trim().is_empty() {
@@ -472,7 +472,7 @@ mod tests {
         };
         let msgs = vec![
             asst(vec![
-                Block::Thinking { thinking: "t".into(), thinking_signature: None },
+                Block::Thinking { thinking: "t".into(), thinking_signature: None, secs: None },
                 Block::ToolCall { id: "a".into(), name: "read".into(), arguments: json!({}) },
                 Block::ToolCall { id: "b".into(), name: "read".into(), arguments: json!({}) },
             ]),
@@ -494,7 +494,11 @@ mod tests {
         use mu_base::message::UserInput;
         let input = UserInput {
             text: "look".into(),
-            images: vec![mu_base::message::Image { data: "QUJD".into(), mime_type: "image/png".into() }],
+            images: vec![mu_base::message::Image {
+                data: "QUJD".into(),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            }],
             command: None,
         };
         let w = to_wire(&[Message::user_input(&input)], &gw());
@@ -506,7 +510,7 @@ mod tests {
 
     #[test]
     fn tool_result_carries_its_images() {
-        let img = mu_base::message::Image { data: "QUJD".into(), mime_type: "image/png".into() };
+        let img = mu_base::message::Image { data: "QUJD".into(), mime_type: "image/png".into(), ..Default::default() };
         let msgs = vec![
             asst(vec![Block::ToolCall { id: "a".into(), name: "read".into(), arguments: json!({}) }]),
             Message::ToolResult {
@@ -638,7 +642,11 @@ mod redacted_tests {
         assert_eq!(w[1]["content"][0], json!({"type":"redacted_thinking","data":"abc"}));
         let img = mu_base::message::UserInput {
             text: String::new(),
-            images: vec![mu_base::message::Image { data: "x".into(), mime_type: "image/png".into() }],
+            images: vec![mu_base::message::Image {
+                data: "x".into(),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            }],
             command: None,
         };
         let w = to_wire(&[Message::user_input(&img)], &model);

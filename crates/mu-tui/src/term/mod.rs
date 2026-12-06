@@ -1,4 +1,3 @@
-pub(crate) mod bell;
 pub(crate) mod clipboard;
 pub(crate) mod input;
 pub(crate) mod probe;

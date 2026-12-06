@@ -364,7 +364,7 @@ impl Tools {
             && a.r#async
             && !a.pty
         {
-            return self.bash_background(a, jobs).await;
+            return self.bash_background(a, jobs, &ctx.call_id).await;
         }
         if !a.pty
             && !a.r#async
@@ -393,13 +393,13 @@ impl Tools {
 
     /// `async`: the command runs as a tracked job; its result arrives as a system notice. The job
     /// starts from the persistent shell's cwd and exported environment as of launch.
-    async fn bash_background(&self, a: Args, jobs: &Rc<JobsHandle>) -> ToolOutput {
+    async fn bash_background(&self, a: Args, jobs: &Rc<JobsHandle>, call: &str) -> ToolOutput {
         let notify = match a.notify.as_deref().filter(|p| !p.is_empty()).map(regex::Regex::new).transpose() {
             Ok(re) => re,
             Err(e) => return ToolOutput::err(format!("notify: invalid regex: {e}")),
         };
         let watching = notify.is_some();
-        let (id, note, _sink) = match self.start_bash_job(a, jobs, None, None, None, notify).await {
+        let (id, note, _sink) = match self.start_bash_job(a, jobs, None, None, None, notify, call).await {
             Ok(started) => started,
             Err(e) => return ToolOutput::err(e),
         };
@@ -422,7 +422,15 @@ impl Tools {
         interrupt: &CancellationToken,
     ) -> ToolOutput {
         let (id, note, sink) = match self
-            .start_bash_job(a, jobs, Some(&ctx.cancel), Some(self.cwd.clone()), Some(ctx.call_id.clone()), None)
+            .start_bash_job(
+                a,
+                jobs,
+                Some(&ctx.cancel),
+                Some(self.cwd.clone()),
+                Some(ctx.call_id.clone()),
+                None,
+                &ctx.call_id,
+            )
             .await
         {
             Ok(started) => started,
@@ -475,7 +483,8 @@ impl Tools {
     /// its own shell instead of inheriting the persistent one's; `cancel` is checked again just
     /// before the spawn, so a cancelled call never launches. `waiting`: the tool call of a
     /// foreground call, whose job is not listed while it waits and streams its output to that call;
-    /// `None` starts a listed background job.
+    /// `None` starts a listed background job. `call`: the tool call that starts the job.
+    #[allow(clippy::too_many_arguments)]
     async fn start_bash_job(
         &self,
         a: Args,
@@ -484,6 +493,7 @@ impl Tools {
         base: Option<PathBuf>,
         waiting: Option<String>,
         notify: Option<regex::Regex>,
+        call: &str,
     ) -> Result<(String, String, crate::jobs::OutputSink), String> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err("Command cancelled before launch.".into());
@@ -521,7 +531,7 @@ impl Tools {
         };
         let (id, sink) = match waiting {
             Some(call) => jobs.spawn_bash_waiting(a.command, job_cwd, call, run),
-            None => jobs.spawn_bash_notify(a.command, job_cwd, notify, run),
+            None => jobs.spawn_bash_notify(a.command, job_cwd, notify, call.to_string(), run),
         };
         let note = if inherited {
             String::new()

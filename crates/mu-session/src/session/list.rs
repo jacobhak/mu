@@ -21,11 +21,7 @@ pub struct SessionInfo {
     pub cwd: Option<PathBuf>,
 }
 
-/// Session id from a file named `<timestamp>_<id>.jsonl`.
-pub fn id_of(path: &Path) -> String {
-    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    name.rsplit_once('_').map_or(name.clone(), |(_, id)| id.to_string())
-}
+pub use mu_base::live::id_of;
 
 /// The newest session of `cwd` that has content and a readable header: a crash can leave a newer,
 /// empty or torn file behind, and that one is not what `--continue` means.

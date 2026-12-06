@@ -16,6 +16,9 @@ pub enum Block {
         thinking: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking_signature: Option<String>,
+        /// How long the model thought, in seconds, when it was timed; a resumed session shows it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secs: Option<u64>,
     },
     ToolCall {
         id: String,
@@ -128,11 +131,23 @@ pub fn now_ms() -> i64 {
 }
 
 /// Base64 image data with its MIME type; serializes like omp's `ImageContent`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Image {
     pub data: String,
     pub mime_type: String,
+    /// The size in bytes, set only on an image sent without its data (`image::metadata`): the
+    /// receiver knows what it is and how big, and asks for the bytes if it shows it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes: u64,
+    /// With no `data`: the hash of the blob that holds the bytes on the sender's host, which a
+    /// client asks that host for (`image_bytes`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// A user prompt: text plus attached images.
@@ -174,6 +189,11 @@ pub fn text_of(blocks: &[Block]) -> String {
         .join("\n")
 }
 
+/// The image blocks of `blocks`.
+pub fn images_of(blocks: &[Block]) -> Vec<Image> {
+    blocks.iter().filter_map(|b| if let Block::Image(i) = b { Some(i.clone()) } else { None }).collect()
+}
+
 /// Bytes `v` takes as JSON, counted without building the string.
 pub(crate) fn json_len(v: &Value) -> usize {
     struct Count(usize);
@@ -200,7 +220,7 @@ impl Block {
     fn est_bytes(&self) -> usize {
         match self {
             Block::Text { text } => text.len(),
-            Block::Thinking { thinking, thinking_signature } => {
+            Block::Thinking { thinking, thinking_signature, .. } => {
                 thinking.len() + thinking_signature.as_ref().map_or(0, String::len)
             }
             Block::ToolCall { id, name, arguments } => id.len() + name.len() + json_len(arguments),
@@ -223,7 +243,7 @@ fn assistant_bytes(
         Block::Text { text } => text.len(),
         Block::ToolCall { id, name, arguments } => id.len() + name.len() + json_len(arguments),
         Block::Image(_) | Block::Unknown => 0,
-        Block::Thinking { thinking, thinking_signature } => {
+        Block::Thinking { thinking, thinking_signature, .. } => {
             let origin = same_origin(api, provider, target);
             match target.api {
                 // Signed same-origin thinking replays verbatim; unsigned and foreign thinking is dropped.
@@ -356,26 +376,178 @@ pub fn is_dismissal(m: &Message) -> bool {
     matches!(m, Message::Assistant { content, .. } if tool_calls(m).is_empty() && text_of(content).trim() == ".")
 }
 
+/// What a live session showed when it injected this user message, rather than the message itself:
+/// the job ids of a delivered job notice, a line per output match, a line per `mu notify` message.
+/// `None` for any other text.
+fn injected_events(text: &str) -> Option<Vec<AgentEvent>> {
+    let t = text.trim_start();
+    let first_line = |s: &str| -> String { s.lines().next().unwrap_or("").chars().take(80).collect() };
+    if t.starts_with("<mu-notify ") {
+        let mut out = Vec::new();
+        for envelope in t.split("<mu-notify from=\"").skip(1) {
+            let (from, rest) = envelope.split_once('"')?;
+            let body = rest.split_once(">\n").map_or("", |(_, b)| b);
+            let body = body.split("\n</mu-notify>").next().unwrap_or(body).replace("<\\/mu-notify>", "</mu-notify>");
+            out.push(AgentEvent::Notice(format!("↳ mu notify from {from}: {}", first_line(&body))));
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    if !t.starts_with("<system-notice>") {
+        return None;
+    }
+    let (mut delivered, mut matched) = (Vec::new(), Vec::new());
+    let mut lines = t.lines().peekable();
+    while let Some(l) = lines.next() {
+        if let Some(rest) = l.strip_prefix("Background job ") {
+            if let Some(id) = rest.strip_suffix(" has completed. Resume your work using the result below.") {
+                delivered.push(id.to_string());
+            } else if let Some((id, _)) = rest.split_once(" printed output matching `") {
+                let line = lines.peek().copied().unwrap_or("");
+                matched.push(AgentEvent::Notice(format!("↳ {id} output matched: {}", first_line(line))));
+            }
+        } else if let Some(rest) = l.strip_prefix("── Job ")
+            && let Some((id, _)) = rest.split_once(" (")
+            && rest.ends_with(" ──")
+        {
+            delivered.push(id.to_string());
+        }
+    }
+    if !delivered.is_empty() {
+        return Some(vec![AgentEvent::JobsDelivered(delivered)]);
+    }
+    (!matched.is_empty()).then_some(matched)
+}
+
+/// Sets how long each thinking block of `msg` took, when `took` has one timing per block (or one
+/// timing in all, for a reply that has one block). Anything else leaves the blocks untimed.
+pub fn stamp_thinking(msg: &mut Message, took: &[u64]) {
+    let Message::Assistant { content, .. } = msg else { return };
+    let blocks: Vec<&mut Option<u64>> = content
+        .iter_mut()
+        .filter_map(|b| if let Block::Thinking { secs, .. } = b { Some(secs) } else { None })
+        .collect();
+    match (blocks.len(), took.len()) {
+        (0, _) | (_, 0) => {}
+        (n, m) if n == m => blocks.into_iter().zip(took).for_each(|(b, t)| *b = Some(*t)),
+        (1, _) => {
+            if let Some(b) = blocks.into_iter().next() {
+                *b = Some(took.iter().sum());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A user message that begins a turn: a prompt (or an injected one), not a plan approval or a reminder.
+fn starts_turn(m: &Message) -> bool {
+    matches!(m, Message::User { content, synthetic: false, .. } if !ask_nudge::is_reminder(&text_of(content)))
+}
+
+/// The page of stored history that ends before message index `before`: where it starts. It reaches back until the wire
+/// lines of its events are `budget` bytes or more, then on to the user message that began the turn it stopped in, so a
+/// page never starts in the middle of a turn. `size` gives the bytes of a message's events in the caller's wire
+/// encoding. An empty range starts at `before`.
+pub fn page_back(messages: &[Message], before: usize, budget: usize, size: impl Fn(&[AgentEvent]) -> usize) -> usize {
+    let before = before.min(messages.len());
+    let mut from = before;
+    let mut bytes = 0usize;
+    while from > 0 {
+        from -= 1;
+        // A message is sized alone: a page's tool-call classification (`history_events`) looks across it, but a
+        // message's own size does not change by much.
+        bytes += size(&history_events(&messages[from..=from]));
+        if bytes >= budget && starts_turn(&messages[from]) {
+            break;
+        }
+    }
+    from
+}
+
+/// The entry before message `i`: the nearest earlier one that has an id (repaired messages have none), `None` at
+/// the start of the conversation.
+pub fn entry_before(ids: &[String], i: usize) -> Option<String> {
+    ids[..i.min(ids.len())].iter().rev().find(|id| !id.is_empty()).cloned()
+}
+
+/// A page of stored history: the events of the messages up to and including the entry `upto` (all of them for
+/// `None`), from where `size` says `budget` bytes are reached back to a turn's start, with a `TurnMark` before
+/// each turn (its leaf is the entry before it, as the live stream's marks are), and the entry the conversation
+/// before the page ends at (`None` when the page starts it).
+pub fn history_page(
+    messages: &[Message],
+    ids: &[String],
+    upto: Option<&str>,
+    budget: usize,
+    size: impl Fn(&[AgentEvent]) -> usize,
+) -> (Vec<AgentEvent>, Option<String>) {
+    let end = match upto {
+        None => messages.len(),
+        Some(leaf) => ids.iter().position(|id| id == leaf).map_or(0, |i| i + 1),
+    };
+    let from = page_back(messages, end, budget, size);
+    let earlier = entry_before(ids, from);
+    let ids = &ids[from.min(ids.len())..end.min(ids.len())];
+    (events_of(&messages[from..end], Some((ids, earlier.as_deref()))), earlier)
+}
+
 /// The UI events that show a stored conversation: what a resumed session replays and what the jobs
 /// panel renders for a subagent's session.
 pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
+    events_of(messages, None)
+}
+
+/// `history_events`, with a `TurnMark` before each turn's first message when `marks` gives the entry ids of
+/// `messages` and the entry before the first.
+fn events_of(messages: &[Message], marks: Option<(&[String], Option<&str>)>) -> Vec<AgentEvent> {
     let mut out = Vec::new();
     let mut after_reminder = false;
-    for m in messages {
+    // A call is a built-in's unless its stored result says otherwise (older sessions say nothing).
+    let plugin_calls: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult { tool_call_id, details, .. }
+                if ToolOutput::stored_builtin(details.as_ref()) == Some(false) =>
+            {
+                Some(tool_call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    for (i, m) in messages.iter().enumerate() {
         let reminded = std::mem::replace(
             &mut after_reminder,
             matches!(m, Message::User { content, .. } if ask_nudge::is_reminder(&text_of(content))),
         );
+        if let Some((ids, before)) = marks
+            && starts_turn(m)
+        {
+            let leaf = entry_before(ids, i).or_else(|| before.map(String::from));
+            out.push(AgentEvent::TurnMark { leaf });
+        }
+        if let Message::User { content, synthetic: false, .. } = m
+            && let Some(events) = injected_events(&text_of(content))
+        {
+            out.extend(events);
+            continue;
+        }
         match m {
             Message::User { synthetic: true, .. } => out.push(AgentEvent::Notice("▸ Plan approved".into())),
             Message::User { content, .. } if ask_nudge::is_reminder(&text_of(content)) => {}
-            Message::User { content, .. } => out.push(AgentEvent::UserPrompt(text_of(content))),
+            Message::User { content, command, .. } => out.push(AgentEvent::UserPrompt {
+                text: text_of(content),
+                images: images_of(content),
+                command: command.clone(),
+            }),
             Message::Assistant { .. } if reminded && is_dismissal(m) => {}
             Message::Assistant { content, .. } => {
                 for b in content {
                     match b {
-                        Block::Thinking { thinking, .. } if !thinking.trim().is_empty() => {
+                        // A blank thinking that was timed still leaves its `Thought for Ns` line.
+                        Block::Thinking { thinking, secs, .. } if !thinking.trim().is_empty() || secs.is_some() => {
                             out.push(AgentEvent::Thinking(thinking.clone()));
+                            if let Some(secs) = secs {
+                                out.push(AgentEvent::Thought { secs: *secs });
+                            }
                         }
                         Block::Text { text } => {
                             out.push(AgentEvent::Text(text.clone()));
@@ -386,6 +558,7 @@ pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
                                 id: id.clone(),
                                 name: name.clone(),
                                 args: arguments.clone(),
+                                builtin: !plugin_calls.contains(id.as_str()),
                             });
                         }
                         _ => {}
@@ -393,7 +566,7 @@ pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
                 }
             }
             Message::ToolResult { tool_call_id, tool_name, content, is_error, details, .. } => {
-                let output = ToolOutput::from_stored(text_of(content), *is_error, details.clone());
+                let output = ToolOutput::from_stored(text_of(content), *is_error, details.clone(), images_of(content));
                 out.push(AgentEvent::ToolEnd { id: tool_call_id.clone(), name: tool_name.clone(), output });
             }
         }
@@ -580,7 +753,11 @@ mod estimate_tests {
         let with_image = Message::User {
             content: vec![
                 Block::text("hi"),
-                Block::Image(Image { data: "A".repeat(1_000_000), mime_type: "image/png".into() }),
+                Block::Image(Image {
+                    data: "A".repeat(1_000_000),
+                    mime_type: "image/png".into(),
+                    ..Default::default()
+                }),
             ],
             timestamp: 0,
             synthetic: false,
@@ -608,12 +785,53 @@ mod estimate_tests {
     }
 
     #[test]
+    fn a_timed_thinking_replays_with_its_time_and_a_blank_one_only_when_timed() {
+        let think = |text: &str, secs| Block::Thinking { thinking: text.into(), thinking_signature: None, secs };
+        let events = |blocks: Vec<Block>| history_events(&[assistant(blocks, "a", "p", "m")]);
+        let got = events(vec![think("pondering", Some(5)), think("", Some(2)), think("", None), think("hm", None)]);
+        let names: Vec<String> = got
+            .iter()
+            .map(|e| match e {
+                AgentEvent::Thinking(t) => format!("thinking:{t}"),
+                AgentEvent::Thought { secs } => format!("thought:{secs}"),
+                _ => panic!("an event that is not thinking"),
+            })
+            .collect();
+        assert_eq!(names, ["thinking:pondering", "thought:5", "thinking:", "thought:2", "thinking:hm"]);
+    }
+
+    #[test]
+    fn stamping_times_the_thinking_blocks_when_the_timings_line_up() {
+        let think = || Block::Thinking { thinking: "t".into(), thinking_signature: None, secs: None };
+        let secs = |m: &Message| match m {
+            Message::Assistant { content, .. } => content
+                .iter()
+                .filter_map(|b| if let Block::Thinking { secs, .. } = b { Some(*secs) } else { None })
+                .collect::<Vec<_>>(),
+            _ => unreachable!(),
+        };
+        let mut two = assistant(vec![think(), Block::text("x"), think()], "a", "p", "m");
+        stamp_thinking(&mut two, &[3, 4]);
+        assert_eq!(secs(&two), [Some(3), Some(4)]);
+        let mut one = assistant(vec![think()], "a", "p", "m");
+        stamp_thinking(&mut one, &[3, 4]);
+        assert_eq!(secs(&one), [Some(7)], "one block takes all the time the stream spent thinking");
+        let mut odd = assistant(vec![think(), think(), think()], "a", "p", "m");
+        stamp_thinking(&mut odd, &[3, 4]);
+        assert_eq!(secs(&odd), [None, None, None], "timings that do not line up are not guessed at");
+    }
+
+    #[test]
     fn anthropic_counts_foreign_thinking_as_nothing_on_the_wire() {
         let target = target();
         let signed = |provider: &str| {
             assistant(
                 vec![
-                    Block::Thinking { thinking: "t".repeat(400), thinking_signature: Some("s".repeat(40_000)) },
+                    Block::Thinking {
+                        thinking: "t".repeat(400),
+                        thinking_signature: Some("s".repeat(40_000)),
+                        secs: None,
+                    },
                     Block::RedactedThinking { data: "r".repeat(40_000) },
                 ],
                 "anthropic-messages",
@@ -631,13 +849,13 @@ mod estimate_tests {
         target.api = Api::OpenAiResponses;
         let sig = "s".repeat(4000);
         let with_text = assistant(
-            vec![Block::Thinking { thinking: "t".repeat(400), thinking_signature: Some(sig.clone()) }],
+            vec![Block::Thinking { thinking: "t".repeat(400), thinking_signature: Some(sig.clone()), secs: None }],
             "openai-responses",
             "openai",
             "openai/gpt-5",
         );
         let bare = assistant(
-            vec![Block::Thinking { thinking: String::new(), thinking_signature: Some(sig) }],
+            vec![Block::Thinking { thinking: String::new(), thinking_signature: Some(sig), secs: None }],
             "openai-responses",
             "openai",
             "openai/gpt-5",
@@ -650,7 +868,11 @@ mod estimate_tests {
     #[test]
     fn an_assistant_image_costs_nothing() {
         let image = assistant(
-            vec![Block::Image(Image { data: "A".repeat(1_000_000), mime_type: "image/png".into() })],
+            vec![Block::Image(Image {
+                data: "A".repeat(1_000_000),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            })],
             "anthropic-messages",
             "anthropic",
             "anthropic/x",

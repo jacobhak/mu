@@ -1,0 +1,1529 @@
+//! The composer: the queue rows above one card that holds the typed text and the session bar. The `/` menu opens
+//! above the whole block, so it covers the transcript and never the queue. `ComposerView` owns the text (through
+//! the seam in `input.rs`) and mu-front's `Composer`; keys reach it through an interceptor, so they run before the
+//! text engine's own bindings. Its events are what the session does with what was typed (`ComposerEvent`).
+
+#[path = "input.rs"]
+pub mod input;
+
+use self::input::{Input, TextField};
+use super::transcript::picture_file;
+use super::{Icon, ViewCtx, icon, popover, prose, row, row_fg, scroll_list, separator, shortcut, small, tabular, ui};
+use crate::history::Store;
+use crate::keys::{self, Prim};
+use crate::theme::{Theme, metrics, ty};
+use crate::ux::{self, copy, press};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Hsla, Keystroke, ObjectFit, SharedString,
+    Subscription, WeakEntity, Window, deferred, div, px,
+};
+use gpui_component::input::InputEvent;
+#[cfg(test)]
+use mu_base::events::Command;
+use mu_base::events::QueueState;
+use mu_base::message::{Image, UserInput};
+use mu_front::agent_view::AgentView;
+use mu_front::block::ImageRef;
+#[cfg(test)]
+use mu_front::composer::route::Delivery;
+use mu_front::composer::route::{self, Route, RouteCx};
+use mu_front::composer::{Action, Composer, Menu, ghost_after};
+use mu_front::host::complete::Entry;
+use mu_front::host::models::ModelRows;
+use mu_front::keymap::{self, Keymap};
+use mu_front::keys::{Key, Mods};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// The `[status]` defaults (`MuStatus`). A level is reached at its percent or its token count, whichever is
+/// lower, as the TUI's `context_color` does.
+const WARN_PERCENT: f64 = 50.0;
+const WARN_TOKENS: u64 = 270_000;
+const ERR_PERCENT: f64 = 70.0;
+const ERR_TOKENS: u64 = 500_000;
+/// How many rows a chip's picker shows before it scrolls.
+const PICKER_ROWS: f32 = 12.0;
+
+/// The session bar's chips that open a picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chip {
+    Model,
+    Thinking,
+    Mode,
+}
+
+/// What the chip pickers list: `/switch` rows (roles first), `/thinking` levels, `/permissions` modes.
+#[derive(Clone, Debug, Default)]
+pub struct Choices {
+    pub models: Vec<String>,
+    /// How many of `models` are roles (`@smol`).
+    pub roles: usize,
+    pub thinking: Vec<String>,
+    pub modes: Vec<String>,
+}
+
+impl Choices {
+    /// The choices the host's completion list holds: the arguments of `/switch` (roles, `@name`, first),
+    /// `/thinking` and `/permissions`.
+    pub fn of(entries: &[Entry]) -> Choices {
+        // gate: allow(swallowed-error) a command the host did not list has no arguments to offer: an empty list
+        let args = |name: &str| entries.iter().find(|e| e.name == name).map(|e| e.args.clone()).unwrap_or_default();
+        let mut models = args("switch");
+        // Roles first, as `/switch` lists them.
+        models.sort_by_key(|m| !m.starts_with('@'));
+        let roles = models.iter().take_while(|m| m.starts_with('@')).count();
+        Choices { models, roles, thinking: args("thinking"), modes: args("permissions") }
+    }
+
+    /// The model chip's rows as `/switch` lists them: the roles that are set (`@name`), then the models.
+    pub fn models_of(rows: &ModelRows) -> (Vec<String>, usize) {
+        let mut models: Vec<String> =
+            rows.roles.iter().filter(|r| r.value.is_some()).map(|r| format!("@{}", r.name)).collect();
+        let roles = models.len();
+        models.extend(rows.rows.iter().map(|m| m.id.clone()));
+        (models, roles)
+    }
+}
+
+/// What the composer tells the session. The app runs it: `command_for` gives the command a route sends.
+pub enum ComposerEvent {
+    /// Text was submitted (Enter, or Ctrl+Q for a follow-up): a prompt, a `/` command or a `!` line.
+    Submitted(Route),
+    /// Esc aborts the turn.
+    Abort,
+    /// An attached picture's tile was clicked: the session shows it (by index into `ComposerView::images`).
+    Preview(usize),
+    /// Shift+Tab cycles the thinking level.
+    CycleThinking,
+    /// Shift+Up takes back the last queued message.
+    PopQueue,
+    /// A key the app handles itself (toggle thinking or tool output, the reply picker, jobs, paste an image...).
+    Key(Action),
+    /// A paste could not be read (an image path that does not load).
+    Error(String),
+    /// A value picked from a chip's picker: the model, thinking level or permission mode to change to.
+    Chose(Chip, String),
+    /// The model chip was opened with no list: the session reads it again and opens the picker.
+    ModelsWanted,
+}
+
+/// The command a submitted route sends. `None` for the routes the app runs itself (commands, the wizard, no model).
+#[cfg(test)]
+pub fn command_for(route: &Route) -> Option<Command> {
+    match route {
+        Route::Send { input, delivery: Delivery::Prompt, .. } => Some(Command::Prompt(input.clone())),
+        Route::Send { input, delivery: Delivery::Steer, .. } => Some(Command::Steer(input.clone())),
+        Route::Send { input, delivery: Delivery::FollowUp, .. } => Some(Command::FollowUp(input.clone())),
+        Route::Bash { cmd, include } => Some(Command::Bash { cmd: cmd.clone(), include: *include }),
+        _ => None,
+    }
+}
+
+/// The composer as the session shows it: the typed text, the commands and choices it completes from, and what
+/// the agent is doing. Views read it (`render_composer`); the session changes it through its methods.
+pub struct ComposerView {
+    composer: Composer,
+    /// The app's prompt history, and the version of it this composer holds.
+    store: Store,
+    seen: u64,
+    input: Input,
+    commands: Vec<Entry>,
+    pub(crate) choices: Choices,
+    km: Rc<Keymap>,
+    weak: WeakEntity<Self>,
+    /// The engine's text as the composer last saw it: a change to anything else was typed (or composed).
+    last_text: String,
+    /// Paste tokens are in the engine as labelled inline tokens (see `settle`).
+    tokens_on: bool,
+    placeholder: String,
+    /// The host the session is attaching to: the placeholder says so.
+    attaching: Option<String>,
+    grown: bool,
+    receded: bool,
+    running: bool,
+    has_queue: bool,
+    model_chosen: bool,
+    editing: Option<&'static str>,
+    chip: Option<Chip>,
+    /// The highlighted row of the open chip's picker: the keys move it, Enter chooses it.
+    chip_at: usize,
+    /// The typed filter query while `Chip::Model` is open.
+    chip_query: String,
+    /// Focus handle for the open chip picker so macOS text input does not leak into `input`.
+    chip_focus: FocusHandle,
+    /// What each chip shows now (model id, thinking level, mode), which its picker opens on.
+    current: [String; 3],
+    _subs: [Subscription; 2],
+}
+
+impl EventEmitter<ComposerEvent> for ComposerView {}
+
+impl ComposerView {
+    /// The keymap the composer's keys are read with, after Settings changed a key.
+    pub fn set_keymap(&mut self, km: Rc<Keymap>) {
+        self.km = km;
+    }
+
+    /// The prompt history is the app's (`history::Store`), shared by every composer. `km` is the keymap the
+    /// composer's keys are read with: the app's, with the user's `[keys]`.
+    pub fn new(km: Rc<Keymap>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = Input::new(window, cx);
+        input::sync_theme(t, cx);
+        let mut composer = Composer::with_history(Vec::new(), None);
+        composer.hold_images();
+        let change = cx.subscribe_in(input.state(), window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.on_engine_change(window, cx);
+            }
+        });
+        let weak = cx.weak_entity();
+        let interceptor = weak.clone();
+        let keys = cx.intercept_keystrokes(move |ev, window, cx| {
+            let Some(this) = interceptor.upgrade() else { return };
+            if this.update(cx, |this, cx| this.intercept(&ev.keystroke, window, cx)) {
+                cx.stop_propagation();
+            }
+        });
+        let placeholder = placeholder(None, None, false, false);
+        input.set_placeholder(&placeholder, window, cx);
+        Self {
+            composer,
+            store: Store::of(cx),
+            seen: u64::MAX,
+            input,
+            commands: vec![],
+            choices: Choices::default(),
+            km,
+            weak,
+            last_text: String::new(),
+            tokens_on: false,
+            placeholder,
+            attaching: None,
+            grown: false,
+            receded: false,
+            running: false,
+            has_queue: false,
+            model_chosen: false,
+            editing: None,
+            chip: None,
+            chip_at: 0,
+            chip_query: String::new(),
+            chip_focus: cx.focus_handle(),
+            current: Default::default(),
+            _subs: [change, keys],
+        }
+    }
+
+    /// The completion list of the `/` menu (the host's `completion` call).
+    pub fn set_commands(&mut self, commands: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
+        self.commands = commands;
+        self.edit(window, cx, |c, cmds, f| c.refresh(cmds, f));
+    }
+
+    /// The prompts submitted go into the shared history, and a history another composer (or the file's read) has
+    /// changed is taken in, unless the history is being browsed.
+    fn sync_history(&mut self, cx: &mut Context<Self>) {
+        for (text, cwd) in self.composer.take_fresh() {
+            self.store.record(&text, &cwd, cx.background_executor());
+        }
+        if self.composer.browse.is_none()
+            && let Some((prompts, version)) = self.store.since(self.seen)
+        {
+            self.composer.replace_history(prompts);
+            self.seen = version;
+        }
+    }
+
+    /// The completion list's choices. The model list does not come with it (the host has no `/switch` argument
+    /// list, `set_models` fills it), so it is kept when the new choices have none.
+    pub fn set_choices(&mut self, mut choices: Choices) {
+        if choices.models.is_empty() {
+            choices.models = std::mem::take(&mut self.choices.models);
+            choices.roles = self.choices.roles;
+        }
+        self.choices = choices;
+    }
+
+    /// The model chip's rows, from the host's model list.
+    pub fn set_models(&mut self, rows: &ModelRows) {
+        let (models, roles) = Choices::models_of(rows);
+        self.choices.models = models;
+        self.choices.roles = roles;
+    }
+
+    /// Records the directory each prompt is written to the history with.
+    pub fn set_cwd(&mut self, cwd: &std::path::Path) {
+        self.composer.set_cwd(cwd);
+    }
+
+    /// Takes the composer's state from the agent and the session. `receded`: a request waits, so the composer
+    /// takes no keys and looks inactive. `observed_by`: another connection controls the session.
+    pub fn sync(
+        &mut self,
+        agent: &AgentView,
+        receded: bool,
+        observed_by: Option<&str>,
+        attaching: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.running = agent.running;
+        self.has_queue = !agent.queued.steer.is_empty() || !agent.queued.follow_up.is_empty();
+        self.model_chosen = !agent.status.model_id.is_empty();
+        self.current = [
+            agent.status.model_id.clone(),
+            agent.status.thinking.clone(),
+            format!("{:?}", agent.status.permissions).to_lowercase(),
+        ];
+        self.receded = receded;
+        self.attaching = attaching.map(str::to_string);
+        let text = placeholder(observed_by, attaching, receded, self.composer.masked());
+        if text != self.placeholder {
+            self.input.set_placeholder(&text, window, cx);
+            self.placeholder = text;
+        }
+    }
+
+    /// The field has the keyboard. The session moves the focus off it while a request, the transcript cursor or a
+    /// terminal has the keys: the field then takes none.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.input.focus(window, cx);
+    }
+
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.input.focused(window, cx)
+    }
+
+    /// The field's focus handle, for a view that redraws when the keyboard moves into or out of it.
+    pub fn field_focus(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+
+    /// Ctrl+G: the composer fills its tile, or goes back to its own height.
+    pub fn toggle_grow(&mut self, cx: &mut Context<Self>) {
+        self.grown = !self.grown;
+        cx.notify();
+    }
+
+    /// An external editor has the prompt: "Editing in <app>…" takes the field's place. `None` gives it back.
+    #[cfg(feature = "shots")]
+    pub fn set_editing(&mut self, app: Option<&'static str>, cx: &mut Context<Self>) {
+        self.editing = app;
+        cx.notify();
+    }
+
+    /// The chip whose picker is open. The picker opens on the chip's current value.
+    pub fn open_chip(&mut self, chip: Option<Chip>, cx: &mut Context<Self>) {
+        self.chip = chip;
+        self.chip_query.clear();
+        self.chip_at =
+            chip.map_or(0, |c| self.list(c).iter().position(|m| *m == self.current[c as usize]).unwrap_or(0));
+        cx.notify();
+    }
+
+    /// The values a chip's picker lists.
+    fn list(&self, which: Chip) -> &[String] {
+        match which {
+            Chip::Model => &self.choices.models,
+            Chip::Thinking => &self.choices.thinking,
+            Chip::Mode => &self.choices.modes,
+        }
+    }
+
+    /// The visible values of a chip's picker, narrowed by `chip_query` for `Chip::Model`.
+    fn filtered_list(&self, which: Chip) -> Vec<String> {
+        let query = if which == Chip::Model { self.chip_query.as_str() } else { "" };
+        chip_items_filtered(&self.choices, which, &self.current[which as usize], query, 0)
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    }
+
+    /// A key for the open picker: Up and Down (Ctrl+P and Ctrl+N) move the highlight, wrapping; Home and End go to the
+    /// ends; Enter chooses; Esc clears a filter first, then closes. Typing narrows `Chip::Model`.
+    fn chip_key(&mut self, key: &Key, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(which) = self.chip else { return false };
+        let items = self.filtered_list(which);
+        let n = items.len();
+        let at = self.chip_at.min(n.saturating_sub(1));
+        let km = self.km.clone();
+        let to = if km.hit(&keymap::SELECT_UP, key) {
+            (at + n.saturating_sub(1)) % n.max(1)
+        } else if km.hit(&keymap::SELECT_DOWN, key) {
+            (at + 1) % n.max(1)
+        } else if keys::is(key, Prim::Left) || keys::is(key, Prim::Right) {
+            let order = [Chip::Model, Chip::Thinking, Chip::Mode];
+            let pos = order.iter().position(|&c| c == which).unwrap_or(0);
+            for step in 1..=order.len() {
+                let next = if keys::is(key, Prim::Left) {
+                    order[(pos + order.len() - step) % order.len()]
+                } else {
+                    order[(pos + step) % order.len()]
+                };
+                if !self.list(next).is_empty() {
+                    self.open_chip(Some(next), cx);
+                    break;
+                }
+            }
+            return true;
+        } else if keys::is(key, Prim::Home) {
+            0
+        } else if keys::is(key, Prim::End) {
+            n.saturating_sub(1)
+        } else if km.hit(&keymap::SELECT_CHOOSE, key) {
+            if let Some(value) = items.get(at).cloned() {
+                self.choose(which, value, window, cx);
+            } else if which != Chip::Model || self.chip_query.is_empty() {
+                self.close_chip(window, cx);
+            }
+            return true;
+        } else if km.hit(&keymap::SELECT_CANCEL, key) {
+            if which == Chip::Model && !self.chip_query.is_empty() {
+                self.chip_query.clear();
+                self.chip_at =
+                    self.list(Chip::Model).iter().position(|m| *m == self.current[Chip::Model as usize]).unwrap_or(0);
+                cx.notify();
+            } else {
+                self.close_chip(window, cx);
+            }
+            return true;
+        } else if keys::is(key, Prim::Backspace) && which == Chip::Model {
+            if self.chip_query.pop().is_some() {
+                self.chip_at = 0;
+                cx.notify();
+            }
+            return true;
+        } else {
+            if which == Chip::Model
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && let Some(text) = ks.key_char.as_deref()
+                && !text.is_empty()
+                && !text.chars().any(char::is_control)
+            {
+                self.chip_query.push_str(text);
+                self.chip_at = 0;
+                cx.notify();
+                return true;
+            }
+            return false;
+        };
+        self.chip_at = to;
+        cx.notify();
+        true
+    }
+
+    /// Closes the open chip picker and restores focus to the composer field.
+    fn close_chip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_chip(None, cx);
+        self.input.focus(window, cx);
+    }
+
+    /// A click on a chip, or its key: its picker opens, or closes when it is the one open. A chip with nothing to
+    /// pick from does nothing. An open picker takes its own focus so typed filter text never enters the composer.
+    pub fn toggle_chip(&mut self, which: Chip, window: &mut Window, cx: &mut Context<Self>) {
+        if self.receded {
+            return;
+        }
+        let none = match which {
+            Chip::Model => self.choices.models.is_empty(),
+            Chip::Thinking => self.choices.thinking.is_empty(),
+            Chip::Mode => self.choices.modes.is_empty(),
+        };
+        if none {
+            if which == Chip::Model {
+                cx.emit(ComposerEvent::ModelsWanted);
+            }
+            return;
+        }
+        let open = self.chip != Some(which);
+        self.open_chip(open.then_some(which), cx);
+        if open {
+            window.focus(&self.chip_focus, cx);
+        } else {
+            self.input.focus(window, cx);
+        }
+    }
+
+    /// A row of a picker was clicked: the choice goes to the session, and the picker closes.
+    fn choose(&mut self, which: Chip, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.chip = None;
+        self.chip_query.clear();
+        self.input.focus(window, cx);
+        cx.emit(ComposerEvent::Chose(which, value));
+        cx.notify();
+    }
+
+    pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |c, cmds, f| {
+            c.set_text(text, f);
+            c.refresh(cmds, f);
+        });
+    }
+
+    /// Quotes (the reply picker's) go after the text, and the cursor goes under the first one.
+    pub fn quote(&mut self, quotes: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |c, _, f| c.append_quotes(quotes, f));
+    }
+
+    /// Queued messages go back into the field, as Shift+Up does. Refused (and returned) while a key or command is
+    /// typed.
+    pub fn restore(
+        &mut self,
+        items: Vec<UserInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Vec<UserInput>> {
+        self.edit(window, cx, |c, _, f| c.restore(items, f))
+    }
+
+    /// A secret is typed: the field shows bullets and nothing typed leaves the composer.
+    pub fn set_masked(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |c, _, f| c.set_masked(on, f));
+        let text = placeholder(None, self.attaching.as_deref(), self.receded, on);
+        self.input.set_placeholder(&text, window, cx);
+        self.placeholder = text;
+    }
+
+    /// Attaches an image: the text is left alone, and the image goes with the next submit.
+    pub fn attach_image(&mut self, img: Image, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |c, _, f| c.attach_image(img, f));
+    }
+
+    /// The attached images, in the order they are sent.
+    pub fn images(&self) -> &[Image] {
+        self.composer.held_images()
+    }
+
+    /// Takes the attached image at `index` off the next submit.
+    pub fn remove_image(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.composer.remove_held_image(index) {
+            cx.notify();
+        }
+    }
+
+    /// The field's text, as the engine holds it.
+    pub fn text(&self, cx: &App) -> String {
+        self.input.text(cx)
+    }
+
+    /// A paste: long text becomes a paste token, a paste of image paths attaches the images.
+    pub fn paste(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = self.edit(window, cx, |c, cmds, f| c.on_paste(text, cmds, f)) {
+            cx.emit(ComposerEvent::Error(e));
+        }
+    }
+
+    /// Runs one composer operation on the field, then brings the field and the composer back in step.
+    fn edit<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        op: impl FnOnce(&mut Composer, &[Entry], &mut TextField<'_, '_>) -> R,
+    ) -> R {
+        self.sync_history(cx);
+        let Self { input, composer, commands, .. } = self;
+        let r = input.with_field(window, cx, |f| op(composer, commands, f));
+        self.settle(window, cx);
+        self.sync_history(cx);
+        cx.notify();
+        r
+    }
+
+    /// After an edit: paste tokens get their labels (the engine only has their characters), and the text the
+    /// composer last saw is recorded, so the engine's own change event is not taken for typing.
+    fn settle(&mut self, window: &mut Window, cx: &mut App) {
+        let text = self.input.text(cx);
+        let composer = &self.composer;
+        let label_of = |c: char| {
+            let s = c.to_string();
+            let m = composer.swap_tokens(&s, false);
+            (m != s).then_some(m)
+        };
+        let any = text.chars().any(|c| label_of(c).is_some());
+        if any || self.tokens_on {
+            self.input.relabel(label_of, window, cx);
+        }
+        self.tokens_on = any;
+        self.last_text = text;
+    }
+
+    /// The engine changed by means other than the composer's keys: typed or composed text (the input method's),
+    /// which the engine took itself. The menu and the prediction follow it.
+    fn on_engine_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.text(cx);
+        if text == self.last_text {
+            return;
+        }
+        let typed = typed_char(&self.last_text, &text);
+        // Typing is for the field: a picker left open would be answering keys it no longer takes.
+        self.chip = None;
+        self.composer.browse = None;
+        self.composer.ghost = match (typed, self.composer.ghost.take()) {
+            (Some(c), Some(g)) => ghost_after(&keys::char_key(c), &g),
+            _ => None,
+        };
+        self.edit(window, cx, |c, cmds, f| c.refresh(cmds, f));
+    }
+
+    /// Keys before the engine sees them. True when the composer took the key (the engine and the keymap's own
+    /// bindings do not then run). Typed characters and composing keys are the engine's.
+    fn intercept(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(key) = keys::key_of(ks) else { return false };
+        // The second key of a chord that began elsewhere (`Ctrl+X Left`, `Ctrl+X Enter`) is the keymap's, not the
+        // field's: this runs before the keymap does, so it must stand aside while a chord is pending.
+        if window.pending_input_keystrokes().is_some() {
+            return false;
+        }
+        if self.receded || self.editing.is_some() || self.composer.masked() {
+            return false;
+        }
+        if self.chip.is_some()
+            && (self.chip_focus.is_focused(window) || self.input.focused(window, cx))
+            && self.chip_key(&key, ks, window, cx)
+        {
+            return true;
+        }
+        if !self.input.focused(window, cx) {
+            return false;
+        }
+        if self.input.composing(window, cx) {
+            return false;
+        }
+        if !takes_key(&key) {
+            return false;
+        }
+        // Backspace at the very start of the field takes the last attached picture back, as chat apps do.
+        if keys::is(&key, Prim::Backspace)
+            && !self.composer.held_images().is_empty()
+            && self.input.with_field(window, cx, |f| f.at_start())
+        {
+            let last = self.composer.held_images().len() - 1;
+            self.remove_image(last, cx);
+            return true;
+        }
+        // Alt+Shift+M opens the permission mode chip picker (Alt+M is model, Shift+Tab is thinking).
+        if self.km.hit(&keymap::MODE_PICKER, &key) {
+            self.toggle_chip(Chip::Mode, window, cx);
+            return true;
+        }
+        // Ctrl+Shift+G grows/shrinks the composer; Ctrl+G stays bound to chat.edit_external.
+        if self.km.hit(&keymap::TOGGLE_GROW, &key) {
+            self.toggle_grow(cx);
+            return true;
+        }
+        // Let Shift+Up extend text selection in multiline prompts when nothing is queued.
+        if self.km.hit(&keymap::POP_QUEUE, &key) && !self.has_queue {
+            return false;
+        }
+        // Ctrl+V is the image paste, but text on the clipboard is pasted as text, as Cmd+V does.
+        if self.km.hit(&keymap::PASTE_IMAGE, &key)
+            && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+        {
+            self.paste(&text, window, cx);
+            return true;
+        }
+        let (running, km) = (self.running, self.km.clone());
+        let (action, unhandled) = self.edit(window, cx, |c, cmds, f| {
+            let action = c.on_key(&key, running, cmds, f, &km);
+            (action, f.unhandled)
+        });
+        // Esc with nothing to abort is not the composer's: the window may use it (closing a panel, say).
+        let esc_idle = keys::is_any(&key, Prim::Cancel) && action == Action::None;
+        let took = !esc_idle && (!unhandled || action != Action::None);
+        self.dispatch(action, cx);
+        took
+    }
+
+    fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
+        match action {
+            Action::None | Action::Redraw => {}
+            Action::Submit(input) => self.submit(input, false, cx),
+            Action::QueueFollowUp(input) => self.submit(input, true, cx),
+            Action::Abort => cx.emit(ComposerEvent::Abort),
+            Action::CycleThinking => cx.emit(ComposerEvent::CycleThinking),
+            Action::PopQueue => cx.emit(ComposerEvent::PopQueue),
+            other => cx.emit(ComposerEvent::Key(other)),
+        }
+    }
+
+    fn submit(&mut self, input: UserInput, follow_up: bool, cx: &mut Context<Self>) {
+        let rc = RouteCx { wizard: false, model_chosen: self.model_chosen, running: self.running, follow_up };
+        cx.emit(ComposerEvent::Submitted(route::route(input, &rc)));
+    }
+}
+
+/// Whether the composer decides a key. A typed character is the engine's (the input method takes it), and so is a
+/// Command chord (copy, paste, select all): the engine's own bindings handle those, as they do in any text field.
+pub fn takes_key(key: &Key) -> bool {
+    !keys::is_char(key) || (key.mods.intersects(Mods::CTRL | Mods::ALT) && !key.mods.contains(Mods::SUPER))
+}
+
+/// The character typed when `new` is `old` with one char added at its end.
+fn typed_char(old: &str, new: &str) -> Option<char> {
+    let mut rest = new.strip_prefix(old)?.chars();
+    let c = rest.next()?;
+    rest.next().is_none().then_some(c)
+}
+
+/// The field's placeholder: what the composer is for right now.
+// gate: allow(secret-bullets) the flag picks the placeholder's wording; no text passes through it
+pub fn placeholder(observed_by: Option<&str>, attaching: Option<&str>, waiting: bool, masked: bool) -> String {
+    if masked {
+        "Paste the API key".into()
+    } else if let Some(host) = observed_by {
+        format!("Message mu — {host} controls this session")
+    } else if let Some(host) = attaching {
+        format!("Message mu — attaching to {host}…")
+    } else if waiting {
+        "Message mu — the agent waits for your answer above".into()
+    } else {
+        "Message mu — / for commands".into()
+    }
+}
+
+/// One queued message as its row shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueRow {
+    /// `steer` or `after turn`.
+    pub kind: &'static str,
+    pub text: String,
+    /// The newest row: it shows "shift+↑ edit".
+    pub newest: bool,
+}
+
+/// The queue's rows: steers first, then the follow-ups, one line each.
+pub fn queue_rows(queued: &QueueState) -> Vec<QueueRow> {
+    let all: Vec<(&'static str, &UserInput)> =
+        queued.steer.iter().map(|i| ("steer", i)).chain(queued.follow_up.iter().map(|i| ("after turn", i))).collect();
+    let last = all.len().saturating_sub(1);
+    all.into_iter()
+        .enumerate()
+        .map(|(n, (kind, input))| QueueRow {
+            kind,
+            text: input.text.split_whitespace().collect::<Vec<_>>().join(" "),
+            newest: n == last,
+        })
+        .collect()
+}
+
+/// A picker's row: its label, whether it is the current value, and a hairline above it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickItem {
+    pub label: String,
+    pub on: bool,
+    /// The row the keys are on: Enter chooses it.
+    pub selected: bool,
+    pub separator: bool,
+}
+
+/// The rows of a chip's picker. The model list is `/switch`'s (roles first, with a hairline after them). `at` is the
+/// row the keys are on.
+#[cfg(test)]
+pub fn chip_items(choices: &Choices, which: Chip, current: &str, at: usize) -> Vec<PickItem> {
+    chip_items_filtered(choices, which, current, "", at)
+}
+
+/// The rows of a chip's picker, narrowed by whitespace-separated case-insensitive terms in `query` for `Chip::Model`.
+pub fn chip_items_filtered(choices: &Choices, which: Chip, current: &str, query: &str, at: usize) -> Vec<PickItem> {
+    let list = match which {
+        Chip::Model => &choices.models,
+        Chip::Thinking => &choices.thinking,
+        Chip::Mode => &choices.modes,
+    };
+    let terms: Vec<String> =
+        if which == Chip::Model { query.split_whitespace().map(str::to_lowercase).collect() } else { Vec::new() };
+    let mut out = Vec::new();
+    let mut saw_role = false;
+    let mut separated = false;
+    for (i, m) in list.iter().enumerate() {
+        if !terms.is_empty() {
+            let lower = m.to_lowercase();
+            if !terms.iter().all(|term| lower.contains(term.as_str())) {
+                continue;
+            }
+        }
+        let is_role = which == Chip::Model && i < choices.roles;
+        let separator = which == Chip::Model && !is_role && saw_role && !separated;
+        if is_role {
+            saw_role = true;
+        }
+        if separator {
+            separated = true;
+        }
+        let shown_idx = out.len();
+        out.push(PickItem { label: m.clone(), on: m == current, selected: shown_idx == at, separator });
+    }
+    out
+}
+
+/// A context window's size as its label: `1M`, `200k`.
+pub fn window_label(size: u32) -> String {
+    if size >= 1_000_000 && size % 1_000_000 == 0 {
+        format!("{}M", size / 1_000_000)
+    } else if size >= 1000 {
+        format!("{}k", size / 1000)
+    } else {
+        size.to_string()
+    }
+}
+
+/// What the session bar shows, read from the agent.
+#[derive(Debug, PartialEq)]
+pub struct BarFacts {
+    pub timer: Option<String>,
+    pub model: String,
+    pub thinking: String,
+    pub mode: String,
+    pub branch: String,
+    pub used: u64,
+    pub size: u32,
+    pub cost: String,
+}
+
+/// One quota window: `5h 34% 3h43m`.
+#[derive(Debug, PartialEq)]
+pub struct UsageFact {
+    pub label: String,
+    pub percent: i64,
+    pub resets: String,
+}
+
+/// Time to a window's reset, as the terminal's status line writes it: minutes for the 5h window, hours and days
+/// for the rest.
+fn reset_text(label: &str, resets_in: Duration) -> String {
+    let secs = resets_in.as_secs_f64();
+    if label == "5h" {
+        let m = (secs / 60.0).round() as u64;
+        return if m < 60 {
+            format!("{m}m")
+        } else if m.is_multiple_of(60) {
+            format!("{}h", m / 60)
+        } else {
+            format!("{}h{}m", m / 60, m % 60)
+        };
+    }
+    let h = (secs / 3600.0).round() as u64;
+    if h < 24 {
+        format!("{h}h")
+    } else if h.is_multiple_of(24) {
+        format!("{}d", h / 24)
+    } else {
+        format!("{}d{}h", h / 24, h % 24)
+    }
+}
+
+pub fn bar_facts(agent: &AgentView, now: Instant) -> BarFacts {
+    let s = &agent.status;
+    let (dirty, staged, untracked, branch) = s
+        .git
+        .as_ref()
+        // gate: allow(swallowed-error) a detached head has no branch name to show: an empty string
+        .map_or((0, 0, 0, String::new()), |g| (g.dirty, g.staged, g.untracked, g.branch.clone().unwrap_or_default()));
+    let counts: String = [(dirty, '*'), (staged, '+'), (untracked, '?')]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, mark)| format!(" {mark}{n}"))
+        .collect();
+    BarFacts {
+        timer: agent
+            .running
+            .then(|| agent.turn_started.map(|t| copy::duration(now.saturating_duration_since(t))))
+            .flatten(),
+        model: if s.model_name.is_empty() { s.model_id.clone() } else { s.model_name.clone() },
+        thinking: s.thinking.clone(),
+        mode: format!("{:?}", s.permissions).to_lowercase(),
+        branch: format!("{branch}{counts}"),
+        used: s.context_tokens.unwrap_or(0),
+        size: s.context_window,
+        cost: if s.cost > 0.0 { format!("${:.2}", s.cost) } else { String::new() },
+    }
+}
+
+/// The provider's subscription windows (the gateway's quota) the agent reports, none for a native key. The status bar
+/// shows them: a quota belongs to the account, not to the session.
+pub fn usage_facts(agent: &AgentView) -> Vec<UsageFact> {
+    agent
+        .status
+        .usage
+        .iter()
+        .flat_map(|u| &u.windows)
+        .map(|w| UsageFact {
+            label: w.label.clone(),
+            percent: w.used_percent.round() as i64,
+            resets: reset_text(&w.label, w.resets_in),
+        })
+        .collect()
+}
+
+/// The quota windows as the TUI's footer writes them: warn from half used, err from 80%.
+pub fn usage_row(t: &Theme, usage: &[UsageFact]) -> Div {
+    div().flex().flex_none().whitespace_nowrap().gap(px(metrics::STACK)).children(usage.iter().map(|u| {
+        let level = match u.percent {
+            80.. => t.err,
+            50.. => t.warn,
+            _ => t.secondary,
+        };
+        tabular(div().flex().gap(px(metrics::GRID)))
+            .child(div().text_color(t.tertiary).child(u.label.clone()))
+            .child(div().text_color(level).child(format!("{}%", u.percent)))
+            .child(div().text_color(t.tertiary).child(u.resets.clone()))
+    }))
+}
+
+/// Context share in warn or err once it reaches that level; secondary otherwise.
+fn ctx_colour(t: &Theme, used: u64, size: u32) -> Hsla {
+    let size = size as f64;
+    let share = used as f64 / size * 100.0;
+    let reaches = |percent: f64, tokens: u64| share >= percent.min(tokens as f64 / size * 100.0);
+    if reaches(ERR_PERCENT, ERR_TOKENS) {
+        t.err
+    } else if reaches(WARN_PERCENT, WARN_TOKENS) {
+        t.warn
+    } else {
+        t.secondary
+    }
+}
+
+/// The composer's element tree: queue rows, the input card, and the `/` menu over the block.
+pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> AnyElement {
+    let t = c.t;
+    let rows = queue_rows(&agent.queued);
+    let mut block = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_w(px(metrics::PROSE_MAX_W + 2.0 * metrics::PAD))
+        .mx_auto()
+        .gap(px(metrics::STACK))
+        .p(px(metrics::PAD));
+    if view.grown {
+        block = block.flex_1().min_h_0();
+    }
+    if !rows.is_empty() {
+        block = block.child(queue(t, &rows));
+    }
+    block = block.child(input_card(c, view, agent));
+    if let Some(m) = &view.composer.menu {
+        block = block.child(slash_menu(c, m));
+    }
+    block.into_any_element()
+}
+
+/// One row per queued message. Indented by the card's padding, so the queued text lines up with the typed text.
+fn queue(t: &Theme, rows: &[QueueRow]) -> Div {
+    div().flex().flex_col().gap(px(metrics::GRID)).px(px(metrics::PAD)).children(rows.iter().map(|q| queue_row(t, q)))
+}
+
+fn queue_row(t: &Theme, q: &QueueRow) -> Div {
+    let mut r = div()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .child(small(t).flex_none().font_weight(ty::SUBHEADLINE.emphasized).child(capitalised(q.kind)))
+        .child(press::truncated("queue-text", ui(t).flex_1().child(q.text.clone()), q.text.clone()));
+    if q.newest {
+        r = r.child(small(t).flex_none().child("Edit")).child(shortcut(t, "S-Up"));
+    }
+    r
+}
+
+fn capitalised(s: &str) -> String {
+    let mut it = s.chars();
+    // gate: allow(swallowed-error) an empty string has nothing to capitalise
+    it.next().map(|f| f.to_uppercase().chain(it).collect()).unwrap_or_default()
+}
+
+/// The input card: the field (or the external editor's row) and the session bar. It floats over the transcript
+/// (the owner's decision): its own layer, a border, the overlay shadow. The border is the focus ring while it has
+/// the keys; while a request waits it recedes.
+fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
+    let t = c.t;
+    let keys = c.focused && !view.receded && view.editing.is_none();
+    let content: AnyElement = match view.editing {
+        Some(app) => editing_row(t, app).into_any_element(),
+        None if view.grown => div().id("composer-field").flex_1().min_h_0().child(field(view, t)).into_any_element(),
+        None => field(view, t).into_any_element(),
+    };
+    let images = view.composer.held_images();
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(metrics::CARD_RADIUS))
+        .bg(t.raised)
+        .border_1()
+        .border_color(if keys { t.focus_ring } else { t.border })
+        .shadow(t.overlay_shadow())
+        .p(px(metrics::PAD))
+        .gap(px(metrics::STACK))
+        .when(view.grown, |d| d.flex_1().min_h_0())
+        .children((!images.is_empty()).then(|| attachments(t, view)))
+        .child(content)
+        .child(session_bar(c, view, agent))
+}
+
+/// The attached pictures as a row of tiles above the field. A click opens one (`ComposerEvent::Preview`); the ×
+/// on its corner, shown while the pointer is over it, takes it off the next submit.
+fn attachments(t: &Theme, view: &ComposerView) -> Div {
+    let tile = |n: usize, img: &Image| {
+        let group: SharedString = format!("attachment-{n}").into();
+        let r = ImageRef::of(img);
+        let frame = div()
+            .flex_none()
+            .size(px(metrics::THUMB))
+            .rounded(px(metrics::RADIUS))
+            .overflow_hidden()
+            .bg(t.fill)
+            .flex()
+            .items_center()
+            .justify_center();
+        let frame = match picture_file(&r) {
+            Some(file) => frame.child(gpui::img(file).size_full().object_fit(ObjectFit::Cover)),
+            None => frame.child(icon(Icon::Image, ty::TITLE2, t.tertiary)),
+        };
+        let open = view.weak.clone();
+        let drop = view.weak.clone();
+        let close = div()
+            .absolute()
+            .top(px(3.0))
+            .right(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(metrics::CONTROL_H_SM))
+            .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.border)
+            .invisible()
+            .group_hover(group.clone(), |d| d.visible())
+            .debug_selector(move || format!("attachment-remove-{n}"))
+            .child(icon(Icon::X, ty::SUBHEADLINE, t.label));
+        let close = press::tip(
+            press::pressable_fill(press::item_id("attachment-remove", n), close, None, move |_, window, cx| {
+                cx.stop_propagation();
+                ux::gone::update(&drop, cx, |this, cx| {
+                    this.remove_image(n, cx);
+                    this.input.focus(window, cx);
+                });
+            }),
+            "Remove image",
+        );
+        press::pressable_fill(
+            press::item_id("attachment", n),
+            div().group(group).relative().flex_none().debug_selector(move || format!("attachment-{n}")),
+            None,
+            move |_, _, cx| {
+                ux::gone::update(&open, cx, |_, cx| cx.emit(ComposerEvent::Preview(n)));
+            },
+        )
+        .child(frame)
+        .child(close)
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(metrics::GRID))
+        .children(view.composer.held_images().iter().enumerate().map(|(n, img)| tile(n, img)))
+}
+
+/// The typed text, drawn by the engine. A paste token is an inline token with its marker as the label. A secret is
+/// bullets, drawn here: the engine is not rendered while the composer is masked.
+fn field(view: &ComposerView, t: &Theme) -> Div {
+    if view.composer.masked() {
+        let n = view.last_text.chars().count();
+        let shown = if n == 0 { view.placeholder.clone() } else { crate::ux::secret::bullets(n) };
+        let colour = if n == 0 { t.secondary } else { t.text };
+        return prose(t).flex().flex_col().min_w_0().w_full().child(div().text_color(colour).child(shown));
+    }
+    let chip_theme = t.clone();
+    let weak = view.weak.clone();
+    let element = view.input.element(
+        view.grown,
+        move |label: &str| token_chip(&chip_theme, label),
+        move |item: &ClipboardItem, window: &mut Window, cx: &mut App| {
+            let Some(text) = item.text() else { return false };
+            let weak = weak.clone();
+            // Deferred: the paste comes from inside the engine's own update.
+            window.defer(cx, move |window, cx| {
+                ux::gone::update(&weak, cx, |this, cx| this.paste(&text, window, cx));
+            });
+            true
+        },
+    );
+    prose(t)
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .w_full()
+        .when(view.grown, |d| d.flex_1().min_h_0())
+        .when(view.receded, |d| d.text_color(t.tertiary))
+        .debug_selector(|| "composer-field".into())
+        .child(element)
+}
+
+/// A paste token in the text: the chip the image attachments use, as the TUI's marker.
+fn token_chip(t: &Theme, label: &str) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(metrics::CONTROL_H_SM))
+        .px(px(metrics::GRID))
+        .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+        .bg(t.fill)
+        .child(small(t).text_color(t.label).child(label.to_string()))
+}
+
+/// "Editing in TextEdit…" with a spinner and Cancel, in place of the field while an external editor has the prompt.
+fn editing_row(t: &Theme, app: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .min_h(px(metrics::CONTROL_H))
+        .child(icon(Icon::Loader, ty::BODY, t.accent))
+        .child(press::truncated(
+            "editing-in",
+            ui(t).flex_1().text_color(t.secondary).child(format!("Editing in {app}…")),
+            format!("Editing in {app}…"),
+        ))
+}
+
+/// The session bar in small text: the turn timer, then the model, thinking and mode chips and the branch with its
+/// git counts on the left; the context share, cost and the stop control on the right. Hue marks only the state.
+fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
+    let t = c.t;
+    let f = bar_facts(agent, Instant::now());
+    let mut left = div().flex().items_center().gap(px(metrics::STACK)).min_w_0();
+    if let Some(timer) = f.timer {
+        left = left.child(
+            tabular(div().flex().flex_none().whitespace_nowrap().items_center().gap(px(metrics::GRID)))
+                .text_color(t.accent)
+                .child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent))
+                .child(timer),
+        );
+    }
+    left = left
+        .child(chip(c, view, Chip::Model, f.model, agent.status.model_id.clone()))
+        .child(chip(c, view, Chip::Thinking, f.thinking.clone(), f.thinking))
+        .child(chip(c, view, Chip::Mode, f.mode.clone(), f.mode))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(metrics::GRID))
+                .min_w_0()
+                .child(icon(Icon::Branch, ty::SUBHEADLINE, t.secondary))
+                .child(press::truncated("branch", div().child(f.branch.clone()), f.branch)),
+        );
+    let size_label = window_label(f.size);
+    let bar = small(t)
+        .flex()
+        .items_center()
+        .gap(px(metrics::STACK))
+        .child(left)
+        .child(div().flex_1())
+        // As the TUI's footer: the window alone before anything is used, and no cost before any is spent.
+        .child(div().flex().flex_none().whitespace_nowrap().map(|d| {
+            if f.used == 0 {
+                d.child(size_label)
+            } else {
+                let share = f.used as f64 / f.size as f64 * 100.0;
+                d.child(div().text_color(ctx_colour(t, f.used, f.size)).child(format!("{share:.1}%")))
+                    .child(format!(" of {size_label}"))
+            }
+        }))
+        .when(!f.cost.is_empty(), |d| d.child(div().flex_none().whitespace_nowrap().child(f.cost)));
+    // The stop control is not drawn until it has a click (Phase 6); Esc stops the turn.
+    bar
+}
+
+/// A session bar chip: a pop-up button (a click opens its picker). Its picker opens above it while the composer says
+/// it is open, marking `current` (the model's id: `/switch` lists ids, the chip shows the name).
+fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: String) -> Div {
+    let t = c.t;
+    let open = view.chip == Some(which);
+    let weak = view.weak.clone();
+    let toggle = weak.clone();
+    let name = match which {
+        Chip::Model => "chip-model",
+        Chip::Thinking => "chip-thinking",
+        Chip::Mode => "chip-mode",
+    };
+    let button = press::pressable_fill(
+        name,
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(metrics::GRID))
+            .h(px(metrics::CONTROL_H_SM))
+            .px(px(metrics::GRID))
+            .rounded(px(metrics::RADIUS))
+            .when(open, |d| d.bg(t.fill))
+            .debug_selector(move || name.to_string())
+            .child(value)
+            .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary)),
+        Some(t.fill),
+        move |_, window, cx| {
+            ux::gone::update(&toggle, cx, |this, cx| this.toggle_chip(which, window, cx));
+        },
+    );
+    // Deferred: it paints after everything else in the window, so no later sibling (a tile divider, the next
+    // tile's border) draws over it.
+    div().relative().flex_none().child(button).when(open, |d| {
+        let query = if which == Chip::Model { view.chip_query.as_str() } else { "" };
+        let items = chip_items_filtered(&view.choices, which, &current, query, view.chip_at);
+        d.child(deferred(
+            div()
+                .absolute()
+                .bottom_full()
+                .left_0()
+                .pb(px(metrics::GRID))
+                .child(picker(t, &items, query, which, &view.chip_focus, weak).occlude()),
+        ))
+    })
+}
+
+/// A chip's picker: a popover of rows, the checkmark on the current value and the highlight on the row the keys are
+/// on. A click on a row chooses it, as Enter does. A long list scrolls to keep the highlight in view.
+fn picker(
+    t: &Theme,
+    items: &[PickItem],
+    query: &str,
+    which: Chip,
+    focus: &FocusHandle,
+    weak: WeakEntity<ComposerView>,
+) -> Div {
+    let close = weak.clone();
+    let selected =
+        items.iter().position(|m| m.selected).map(|i| i + items[..=i].iter().filter(|m| m.separator).count());
+    let rows = items.iter().enumerate().flat_map(move |(i, m)| {
+        let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+        let fg = |c| row_fg(t, m.selected, true, c);
+        let (weak, label) = (weak.clone(), m.label.clone());
+        let r = press::pressable_fill(
+            press::item_id("chip-choice", i),
+            row(t, m.selected, true)
+                .debug_selector(move || format!("chip-choice-{i}"))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(ty::BODY.line))
+                        .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
+                )
+                .child(press::truncated("chip-label", div().flex_1().child(m.label.clone()), m.label.clone())),
+            None,
+            move |_, window, cx| {
+                ux::gone::update(&weak, cx, |this, cx| this.choose(which, label.clone(), window, cx));
+            },
+        );
+        sep.into_iter().chain(std::iter::once(r.into_any_element()))
+    });
+    popover(t)
+        .track_focus(focus)
+        .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+        .on_mouse_down_out(move |_, window, cx| {
+            ux::gone::update(&close, cx, |this, cx| this.close_chip(window, cx));
+        })
+        .when(which == Chip::Model, |d| {
+            let text = if query.is_empty() { "Type to filter…".to_string() } else { query.to_string() };
+            let colour = if query.is_empty() { t.tertiary } else { t.label };
+            d.child(
+                div()
+                    .px(px(metrics::PAD))
+                    .py(px(metrics::GRID))
+                    .border_b_1()
+                    .border_color(t.separator)
+                    .child(small(t).text_color(colour).child(text)),
+            )
+        })
+        .child(if items.is_empty() && !query.is_empty() {
+            div()
+                .px(px(metrics::PAD))
+                .py(px(metrics::PAD))
+                .child(small(t).text_color(t.tertiary).child("No matching models"))
+                .into_any_element()
+        } else {
+            scroll_list("chip-picker", selected)
+                .max_h(px(metrics::ROW_H * PICKER_ROWS))
+                .children(rows)
+                .into_any_element()
+        })
+}
+
+/// The `/` menu: a popover over the whole composer block, so it sits above the queue rows. Commands are `/name`;
+/// an argument completes after its command.
+fn slash_menu(c: &ViewCtx, m: &Menu) -> Div {
+    let t = c.t;
+    let rows = m.items.iter().enumerate().map(|(i, item)| {
+        let on = i == m.sel;
+        let label = match &m.arg {
+            None => format!("/{item}"),
+            Some(cmd) => format!("/{cmd} {item}"),
+        };
+        // gate: allow(swallowed-error) an item without a description shows none: an empty string
+        let desc = m.descs.get(i).cloned().unwrap_or_default();
+        row(t, on, c.focused).gap(px(metrics::COLUMN)).child(div().flex_none().child(label)).child(press::truncated(
+            "slash-desc",
+            small(t).flex_1().text_color(row_fg(t, on, c.focused, t.secondary)).child(desc.clone()),
+            desc,
+        ))
+    });
+    div().absolute().bottom_full().left(px(metrics::PAD)).right(px(metrics::PAD)).pb(px(metrics::GRID)).child(deferred(
+        div()
+            .flex()
+            .flex_col()
+            .p(px(metrics::GRID))
+            .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
+            .bg(t.raised)
+            .shadow(t.overlay_shadow())
+            .occlude()
+            .child(scroll_list("slash-menu", Some(m.sel)).max_h(px(metrics::ROW_H * PICKER_ROWS)).children(rows)),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mu_base::events::GitInfo;
+    use mu_base::permissions::PermissionMode;
+    use mu_front::keys::KeyCode;
+
+    fn user(text: &str) -> UserInput {
+        UserInput::from(text.to_string())
+    }
+
+    #[test]
+    fn the_placeholder_says_what_the_composer_waits_for() {
+        assert_eq!(placeholder(None, None, false, false), "Message mu — / for commands");
+        assert_eq!(placeholder(None, None, true, false), "Message mu — the agent waits for your answer above");
+        assert_eq!(placeholder(Some("laptop"), None, false, false), "Message mu — laptop controls this session");
+        assert_eq!(placeholder(None, Some("devbox"), false, false), "Message mu — attaching to devbox…");
+        assert_eq!(placeholder(None, None, false, true), "Paste the API key");
+    }
+
+    #[test]
+    fn the_queue_lists_steers_then_follow_ups_and_marks_the_newest() {
+        let q = QueueState { steer: vec![user("also check\nthe mac")], follow_up: vec![user("then open a PR")] };
+        let rows = queue_rows(&q);
+        assert_eq!(
+            rows,
+            vec![
+                QueueRow { kind: "steer", text: "also check the mac".into(), newest: false },
+                QueueRow { kind: "after turn", text: "then open a PR".into(), newest: true },
+            ]
+        );
+        assert!(queue_rows(&QueueState::default()).is_empty());
+        assert_eq!(capitalised("after turn"), "After turn");
+    }
+
+    #[test]
+    fn a_key_the_engine_types_is_not_the_composers() {
+        let typed = |c: char, mods| takes_key(&Key::new(KeyCode::Char(c), mods));
+        assert!(!typed('a', Mods::NONE) && !typed('A', Mods::SHIFT));
+        assert!(!typed('c', Mods::SUPER), "copy stays with the engine");
+        assert!(typed('a', Mods::CTRL), "Ctrl-A is the editor's Home");
+        assert!(typed('x', Mods::ALT));
+        assert!(takes_key(&Key::plain(KeyCode::Enter)) && takes_key(&Key::plain(KeyCode::Tab)));
+    }
+
+    #[test]
+    fn a_typed_character_is_one_char_appended_at_the_end() {
+        assert_eq!(typed_char("ab", "abc"), Some('c'));
+        assert_eq!(typed_char("ab", "abcd"), None);
+        assert_eq!(typed_char("ab", "xab"), None);
+        assert_eq!(typed_char("", "é"), Some('é'));
+    }
+
+    #[test]
+    fn a_route_sends_the_command_it_names() {
+        let rc = RouteCx { wizard: false, model_chosen: true, running: true, follow_up: false };
+        let sent = |r: &Route| command_for(r);
+        assert!(matches!(sent(&route::route(user("hi"), &rc)), Some(Command::Steer(i)) if i.text == "hi"));
+        let rc = RouteCx { running: false, ..rc };
+        assert!(matches!(sent(&route::route(user("hi"), &rc)), Some(Command::Prompt(i)) if i.text == "hi"));
+        assert!(matches!(
+            sent(&route::route(user("!ls"), &rc)),
+            Some(Command::Bash { cmd, include: true }) if cmd == "ls"
+        ));
+        assert!(sent(&route::route(user("/model"), &rc)).is_none(), "commands run in the app");
+    }
+
+    #[test]
+    fn the_chip_pickers_list_the_choices_with_the_current_one_on() {
+        let c = Choices {
+            models: vec!["@smol".into(), "@fast".into(), "opus-5".into()],
+            roles: 2,
+            thinking: vec!["off".into(), "high".into()],
+            modes: vec!["ask".into()],
+        };
+        let items = chip_items(&c, Chip::Model, "opus-5", 1);
+        assert_eq!(items.iter().map(|i| i.on).collect::<Vec<_>>(), [false, false, true]);
+        assert_eq!(items.iter().map(|i| i.selected).collect::<Vec<_>>(), [false, true, false], "the keys' row");
+        assert_eq!(
+            items.iter().map(|i| i.separator).collect::<Vec<_>>(),
+            [false, false, true],
+            "a rule above the first model"
+        );
+        assert!(chip_items(&c, Chip::Thinking, "high", 0)[1].on);
+        assert!(!chip_items(&c, Chip::Mode, "ask", 0)[0].separator);
+    }
+
+    #[test]
+    fn the_model_chip_picker_filters_case_insensitively_by_terms() {
+        let c = Choices {
+            models: vec![
+                "@smol".into(),
+                "@fast".into(),
+                "antigravity/gemini-4-neon".into(),
+                "anthropic/claude-opus-5-5".into(),
+            ],
+            roles: 2,
+            thinking: vec!["low".into(), "high".into()],
+            modes: vec!["ask".into()],
+        };
+        let items = chip_items_filtered(&c, Chip::Model, "antigravity/gemini-4-neon", "ANTI neon", 0);
+        assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["antigravity/gemini-4-neon"]);
+        assert!(items[0].on && items[0].selected && !items[0].separator);
+
+        let mixed = chip_items_filtered(&c, Chip::Model, "", "a", 1);
+        assert_eq!(
+            mixed.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["@fast", "antigravity/gemini-4-neon", "anthropic/claude-opus-5-5"]
+        );
+        assert_eq!(mixed.iter().map(|i| i.separator).collect::<Vec<_>>(), [false, true, false]);
+    }
+
+    #[test]
+    fn the_session_bar_lists_the_quota_windows_with_their_resets() {
+        use mu_base::events::{ProviderUsage, QuotaWindow};
+        let mut agent = AgentView::new(true, false);
+        assert!(usage_facts(&agent).is_empty(), "no quota, nothing to show");
+        let w = |label: &str, used_percent: f64, mins: u64| QuotaWindow {
+            label: label.into(),
+            used_percent,
+            resets_in: Duration::from_secs(mins * 60),
+        };
+        agent.status.usage = Some(ProviderUsage {
+            provider: "anthropic".into(),
+            windows: vec![w("5h", 33.6, 223), w("7d", 25.2, 4 * 24 * 60 - 240)],
+        });
+        let usage = usage_facts(&agent);
+        assert_eq!(
+            usage.iter().map(|u| (u.label.as_str(), u.percent, u.resets.as_str())).collect::<Vec<_>>(),
+            [("5h", 34, "3h43m"), ("7d", 25, "3d20h")]
+        );
+    }
+
+    #[test]
+    fn the_model_chip_lists_the_set_roles_then_the_models() {
+        use mu_base::roles;
+        use mu_front::host::models::{ModelKind, ModelRow};
+        let mut set = roles::unsaved("fast");
+        set.value = Some("a/b".into());
+        let rows = ModelRows {
+            roles: vec![set, roles::unsaved("slow")],
+            rows: vec![ModelRow { id: "a/b".into(), kind: ModelKind::Listed }],
+            error: None,
+        };
+        let (models, roles) = Choices::models_of(&rows);
+        assert_eq!((models, roles), (vec!["@fast".to_string(), "a/b".to_string()], 1), "unset roles are left out");
+    }
+
+    #[test]
+    fn the_session_bar_reads_the_agent_and_formats_the_counts() {
+        let mut agent = AgentView::new(true, false);
+        agent.status.model_name = "Haiku 5.5".into();
+        agent.status.context_window = 1_000_000;
+        agent.status.context_tokens = Some(410_000);
+        agent.status.cost = 3.1;
+        agent.status.permissions = PermissionMode::Ask;
+        agent.status.git =
+            Some(GitInfo { branch: Some("gui-design".into()), dirty: 2, staged: 0, untracked: 1, ahead: 0, behind: 0 });
+        let f = bar_facts(&agent, Instant::now());
+        assert_eq!(f.model, "Haiku 5.5");
+        assert_eq!(f.mode, "ask");
+        assert_eq!(f.branch, "gui-design *2 ?1");
+        assert_eq!((f.used, f.size, f.cost.as_str()), (410_000, 1_000_000, "$3.10"));
+        assert_eq!(f.timer, None, "no timer while idle");
+        assert_eq!(window_label(1_000_000), "1M");
+        assert_eq!(window_label(200_000), "200k");
+    }
+
+    #[test]
+    fn the_context_level_turns_warn_and_err_as_the_status_defaults_say() {
+        let t = Theme::build(0);
+        assert_eq!(ctx_colour(&t, 100_000, 1_000_000), t.secondary);
+        assert_eq!(ctx_colour(&t, 300_000, 1_000_000), t.warn, "270k tokens is the warn level");
+        assert_eq!(ctx_colour(&t, 600_000, 1_000_000), t.err, "500k tokens is the err level");
+    }
+}
+
+/// The keys and the engine together, in a window: typed text goes to the engine, the composer's keys go through
+/// `Composer::on_key`, and Enter submits.
+#[cfg(all(test, feature = "shots"))]
+mod headless {
+    use super::*;
+    use gpui::{Entity, Render, TestAppContext};
+    use std::cell::RefCell;
+
+    struct Host {
+        view: Entity<ComposerView>,
+        agent: AgentView,
+        t: Theme,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            render_composer(&ViewCtx { t: &self.t, focused: true, dimmed: false }, self.view.read(cx), &self.agent)
+        }
+    }
+
+    #[gpui::test]
+    fn keys_and_text_reach_the_composer(cx: &mut TestAppContext) {
+        let t = Theme::build(0);
+        let host_theme = t.clone();
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), &host_theme, window, cx));
+            let mut agent = AgentView::new(true, false);
+            agent.status.model_id = "anthropic/haiku-5.5".into();
+            Host { view, agent, t: host_theme }
+        });
+        let view = host.read_with(cx, |h, _| h.view.clone());
+        let submitted = Rc::new(RefCell::new(Vec::new()));
+        let sink = submitted.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &ComposerEvent, _| {
+                if let ComposerEvent::Submitted(Route::Send { input, .. }) = ev {
+                    sink.borrow_mut().push(input.text.clone());
+                }
+            })
+        });
+        cx.update(|window, cx| {
+            host.update(cx, |h, cx| h.view.update(cx, |v, cx| v.sync(&h.agent, false, None, None, window, cx)));
+            let input = view.read(cx).input.state().clone();
+            input.update(cx, |s, cx| s.focus(window, cx));
+        });
+        cx.run_until_parked();
+
+        cx.simulate_input("bc");
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| assert_eq!(v.text(cx), "bc"));
+
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("a");
+        cx.run_until_parked();
+        // Ctrl-A is Home: the typed text goes before what is there.
+        view.read_with(cx, |v, cx| assert_eq!(v.text(cx), "abc"));
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| assert_eq!(v.text(cx), ""));
+        assert_eq!(*submitted.borrow(), ["abc".to_string()]);
+    }
+}

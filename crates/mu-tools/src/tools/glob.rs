@@ -48,7 +48,7 @@ fn glob_blocking(cwd: &std::path::Path, root: std::path::PathBuf, prefix: Option
         Err(GlobError::Walk(e)) => return ToolOutput::err(format!("Walk failed: {e}")),
     };
     if v.is_empty() {
-        return ToolOutput::ok("No files found matching pattern");
+        return search_result("No files found matching pattern".into());
     }
     let extra = v.len().saturating_sub(MAX);
     let mut lines: Vec<String> =
@@ -56,7 +56,15 @@ fn glob_blocking(cwd: &std::path::Path, root: std::path::PathBuf, prefix: Option
     if extra > 0 {
         lines.push(format!("… {extra} more"));
     }
-    ToolOutput::ok(lines.join("\n"))
+    search_result(lines.join("\n"))
+}
+
+/// The result text, with how many rows it lists recorded for the UI.
+fn search_result(text: String) -> ToolOutput {
+    let n = text.lines().count();
+    let mut out = ToolOutput::ok(text);
+    out.meta = Some(mu_base::tool::ToolMeta::Search(mu_base::tool::SearchMeta { what: "files".into(), n }));
+    out
 }
 
 #[cfg(test)]

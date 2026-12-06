@@ -794,11 +794,12 @@ impl Server {
                     update(sid, u);
                 }
             }
-            AgentEvent::ToolStart { id, name, args } => {
+            AgentEvent::ToolStart { id, name, args, builtin } => {
                 if s.mode_tools.contains(&name) {
                     s.plan_call = Some(id.clone());
                 }
-                for u in translate_with(&s.cwd, AgentEvent::ToolStart { id, name, args }, true, &s.mode_tools) {
+                let start = AgentEvent::ToolStart { id, name, args, builtin };
+                for u in translate_with(&s.cwd, start, true, &s.mode_tools) {
                     update(sid, u);
                 }
             }
@@ -1026,6 +1027,7 @@ fn user_input(blocks: &Value) -> UserInput {
             Some("image") => images.push(mu_base::image::externalize(Image {
                 data: b["data"].as_str().unwrap_or("").into(),
                 mime_type: b["mimeType"].as_str().unwrap_or("").into(),
+                ..Default::default()
             })),
             Some("resource") => {
                 let r = &b["resource"];

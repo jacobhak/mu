@@ -1,12 +1,14 @@
-//! Charts as `Line`s. ratatui's widgets draw into an offscreen `Buffer`; `to_lines` turns that buffer
-//! into mu's own spans, so a chart is committed to scrollback or shown in a panel like any other text.
+//! Charts as neutral `Line`s. ratatui's widgets draw into an offscreen `Buffer`; `to_lines` turns that
+//! buffer into mu-front's spans, so a chart is laid out in a card like any other block. A cell's colour
+//! is a theme role, carried through the buffer as an indexed colour (see `role`), so the TUI's theme
+//! resolves it when the lines are drawn.
 //! Only `ratatui-core` (Buffer, Style) and `ratatui-widgets` (Chart, BarChart, Sparkline) are used: no
 //! backend, no terminal, no event loop.
 //!
 //! Charts draw ASCII, block and Braille cells only: a double-width grapheme in a buffer is followed by a
 //! blank cell, which `to_lines` would print as an extra space.
 
-use crossterm::style::{Attribute, Color as Ct, ContentStyle};
+use mu_front::style::{Attrs, Line, Role, Span};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::{Constraint, Rect};
 use ratatui_core::style::{Color, Modifier, Style};
@@ -19,80 +21,41 @@ use ratatui_widgets::sparkline::Sparkline;
 
 use mu_tools::tools::chart as spec;
 
-use crate::text::line::{Line, span};
-use crate::theme::{self, Role};
-
 /// Series colours, in order; a chart with more series than this wraps around.
 const CYCLE: [Role; 6] = [Role::Accent, Role::Ok, Role::Warn, Role::Err, Role::Tool, Role::Literal];
 
-fn from_ct(c: Ct) -> Color {
+/// The roles a chart draws in; a cell's indexed colour is a position in this list.
+const USED: [Role; 9] =
+    [Role::Accent, Role::Ok, Role::Warn, Role::Err, Role::Tool, Role::Literal, Role::Muted, Role::Strong, Role::Faint];
+
+/// A ratatui style that stands for `role`.
+fn role(r: Role) -> Style {
+    Style::default().fg(Color::Indexed(USED.iter().position(|u| *u == r).map_or(0, |i| i as u8)))
+}
+
+fn role_of(c: Color) -> Option<Role> {
     match c {
-        Ct::Reset => Color::Reset,
-        Ct::Black => Color::Black,
-        Ct::DarkGrey => Color::DarkGray,
-        Ct::Red => Color::LightRed,
-        Ct::DarkRed => Color::Red,
-        Ct::Green => Color::LightGreen,
-        Ct::DarkGreen => Color::Green,
-        Ct::Yellow => Color::LightYellow,
-        Ct::DarkYellow => Color::Yellow,
-        Ct::Blue => Color::LightBlue,
-        Ct::DarkBlue => Color::Blue,
-        Ct::Magenta => Color::LightMagenta,
-        Ct::DarkMagenta => Color::Magenta,
-        Ct::Cyan => Color::LightCyan,
-        Ct::DarkCyan => Color::Cyan,
-        Ct::White => Color::White,
-        Ct::Grey => Color::Gray,
-        Ct::Rgb { r, g, b } => Color::Rgb(r, g, b),
-        Ct::AnsiValue(n) => Color::Indexed(n),
+        Color::Indexed(i) => USED.get(usize::from(i)).copied(),
+        _ => None,
     }
 }
 
-fn to_ct(c: Color) -> Option<Ct> {
-    Some(match c {
-        Color::Reset => return None,
-        Color::Black => Ct::Black,
-        Color::DarkGray => Ct::DarkGrey,
-        Color::LightRed => Ct::Red,
-        Color::Red => Ct::DarkRed,
-        Color::LightGreen => Ct::Green,
-        Color::Green => Ct::DarkGreen,
-        Color::LightYellow => Ct::Yellow,
-        Color::Yellow => Ct::DarkYellow,
-        Color::LightBlue => Ct::Blue,
-        Color::Blue => Ct::DarkBlue,
-        Color::LightMagenta => Ct::Magenta,
-        Color::Magenta => Ct::DarkMagenta,
-        Color::LightCyan => Ct::Cyan,
-        Color::Cyan => Ct::DarkCyan,
-        Color::White => Ct::White,
-        Color::Gray => Ct::Grey,
-        Color::Rgb(r, g, b) => Ct::Rgb { r, g, b },
-        Color::Indexed(n) => Ct::AnsiValue(n),
-    })
-}
-
-/// A ratatui style in the theme's colour for `role`.
-fn role(r: Role) -> Style {
-    theme::get().color(r).map_or_else(Style::default, |c| Style::default().fg(from_ct(c)))
-}
-
-fn content_style(fg: Color, bg: Color, m: Modifier) -> ContentStyle {
-    let mut s = ContentStyle { foreground_color: to_ct(fg), background_color: to_ct(bg), ..ContentStyle::default() };
-    for (flag, attr) in [
-        (Modifier::BOLD, Attribute::Bold),
-        (Modifier::DIM, Attribute::Dim),
-        (Modifier::ITALIC, Attribute::Italic),
-        (Modifier::UNDERLINED, Attribute::Underlined),
-        (Modifier::REVERSED, Attribute::Reverse),
-        (Modifier::CROSSED_OUT, Attribute::CrossedOut),
+/// The `(role, attributes)` a cell's style stands for.
+fn style_of(fg: Color, m: Modifier) -> (Option<Role>, Attrs) {
+    let mut attrs = Attrs::default();
+    for (flag, a) in [
+        (Modifier::BOLD, Attrs::BOLD),
+        (Modifier::DIM, Attrs::DIM),
+        (Modifier::ITALIC, Attrs::ITALIC),
+        (Modifier::UNDERLINED, Attrs::UNDERLINE),
+        (Modifier::REVERSED, Attrs::REVERSE),
+        (Modifier::CROSSED_OUT, Attrs::STRIKE),
     ] {
         if m.contains(flag) {
-            s.attributes.set(attr);
+            attrs = attrs.with(a);
         }
     }
-    s
+    (role_of(fg), attrs)
 }
 
 /// The buffer as one `Line` per row: runs of cells with the same style become one span. Trailing
@@ -101,22 +64,22 @@ pub fn to_lines(buf: &Buffer) -> Vec<Line> {
     let a = buf.area;
     (a.top()..a.bottom())
         .map(|y| {
-            let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+            let mut spans: Vec<((Option<Role>, Attrs), String)> = Vec::new();
             for x in a.left()..a.right() {
                 let cell = &buf[(x, y)];
-                let st = content_style(cell.fg, cell.bg, cell.modifier);
+                let st = style_of(cell.fg, cell.modifier);
                 match spans.last_mut() {
                     Some((s, t)) if *s == st => t.push_str(cell.symbol()),
                     _ => spans.push((st, cell.symbol().to_string())),
                 }
             }
             if let Some((s, t)) = spans.last_mut()
-                && *s == ContentStyle::default()
+                && *s == (None, Attrs::default())
             {
                 t.truncate(t.trim_end().len());
             }
             spans.retain(|(_, t)| !t.is_empty());
-            spans.into_iter().map(|(s, t)| span(t, s)).collect()
+            spans.into_iter().map(|((fg, attrs), t)| Span { fg, attrs, ..Span::new(t) }).collect()
         })
         .collect()
 }
@@ -265,7 +228,7 @@ pub fn render(c: &spec::Chart, width: usize) -> Vec<Line> {
             let note = format!(" {}‥{}", num(lo), num(hi));
             let w = width.saturating_sub(note.chars().count()).max(1);
             let mut row = sparkline(&c.values, w);
-            row.push(span(note, theme::get().fg(Role::Faint)));
+            row.push(Span::new(note).fg(Role::Faint));
             vec![row]
         }
     }
@@ -274,10 +237,10 @@ pub fn render(c: &spec::Chart, width: usize) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::line::{line_text, line_width};
+    use mu_front::style::{line_text, line_width};
 
     fn text(rows: &[Line]) -> Vec<String> {
-        rows.iter().map(line_text).collect()
+        rows.iter().map(|r| line_text(r)).collect()
     }
 
     fn series(name: &str, points: Vec<(f64, f64)>) -> spec::Series {
@@ -302,26 +265,25 @@ mod tests {
     }
 
     #[test]
-    fn colours_round_trip() {
-        for c in
-            [Ct::Red, Ct::DarkRed, Ct::Grey, Ct::DarkGrey, Ct::White, Ct::Rgb { r: 1, g: 2, b: 3 }, Ct::AnsiValue(99)]
-        {
-            assert_eq!(to_ct(from_ct(c)), Some(c));
+    fn roles_round_trip_through_a_buffer_colour() {
+        for r in USED {
+            assert_eq!(role(r).fg.and_then(role_of), Some(r));
         }
-        assert_eq!(to_ct(Color::Reset), None);
+        assert_eq!(role_of(Color::Reset), None);
+        assert_eq!(role_of(Color::Rgb(1, 2, 3)), None);
     }
 
     #[test]
     fn a_buffer_becomes_styled_runs() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 8, 2));
-        buf.set_string(0, 0, "ab", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD));
+        buf.set_string(0, 0, "ab", role(Role::Err).add_modifier(Modifier::BOLD));
         buf.set_string(2, 0, "cd", Style::default());
         let rows = to_lines(&buf);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].len(), 2, "two runs, trailing blanks trimmed");
         assert_eq!(rows[0][0].text, "ab");
-        assert_eq!(rows[0][0].style.foreground_color, Some(Ct::DarkRed));
-        assert!(rows[0][0].style.attributes.has(Attribute::Bold));
+        assert_eq!(rows[0][0].fg, Some(Role::Err));
+        assert!(rows[0][0].attrs.has(Attrs::BOLD));
         assert_eq!(rows[0][1].text, "cd");
         assert!(rows[1].is_empty());
     }

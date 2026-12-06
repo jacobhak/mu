@@ -77,7 +77,7 @@ fn helper_command(exe: &Path, name: &str, id: &str) -> String {
 /// Starts the agent `s` describes and returns its id. A new session gets a bundle of the repository in the
 /// current directory when the adapter takes one.
 fn start(adapter: &Adapter, mut s: StartAgent) -> Result<String> {
-    let staged = if adapter.takes_bundle() && s.resume.is_none() && !s.continue_latest {
+    let staged = if adapter.takes_bundle() && s.resume.is_none() && !s.continue_latest && s.dir.is_none() {
         let base = adapter.setting("work_dir").unwrap_or_else(|| DEFAULT_WORK_DIR.to_string());
         let cwd = std::env::current_dir()?;
         stage_bundle(&cwd, &base, &std::env::temp_dir()).context("could not bundle the repository")?
@@ -92,16 +92,17 @@ fn start(adapter: &Adapter, mut s: StartAgent) -> Result<String> {
     adapter.start(&Start::Agent(s), &mut |p| eprintln!("mu-remote: {p}…"))
 }
 
-/// `mu-remote new NAME [--model M]`: starts an agent on the remote and prints a session-source row for it
-/// (sources contract 2: what `/remote new` attaches with). Progress goes to stderr.
-pub fn new_agent(name: &str, model: Option<String>) -> Result<i32> {
+/// `mu-remote new NAME [--model M] [--dir PATH]`: starts an agent on the remote, in `PATH` there when given
+/// (no repository is sent then), and prints a session-source row for it (sources contract 2: what
+/// `/remote new` attaches with). Progress goes to stderr.
+pub fn new_agent(name: &str, model: Option<String>, dir: Option<String>) -> Result<i32> {
     let cfg = Config::load()?;
     let (name, remote) = cfg.pick(Some(name))?;
     let adapter = Adapter::from_config(name, remote)?;
     if !adapter.trusted() {
         return Err(adapter.untrusted_agent());
     }
-    let id = start(&adapter, StartAgent { model, ..Default::default() })?;
+    let id = start(&adapter, StartAgent { model, dir, ..Default::default() })?;
     println!("{}", crate::rows::started_row(name, remote, &adapter, &id)?);
     Ok(0)
 }

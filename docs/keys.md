@@ -20,7 +20,8 @@ Modifiers and one key joined by `+`, case-insensitive: `ctrl+t`, `alt+enter`, `c
 
 - Modifiers: `ctrl`, `alt` (also `meta`, `opt`), `shift`, `super` (also `cmd`, `win`).
 - Keys: a single character, or `enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `space`, `plus`, `f1` to `f24`.
-- A shifted character is the character: write `K`, not `shift+k`; `ctrl+T` is `ctrl+t`. `shift+tab` is the back-tab key.
+- A shifted character is the character: write `K`, not `shift+k`; `ctrl+T` is `ctrl+t`. `shift+tab` is the back-tab key. A symbol with `ctrl`, `alt` or `super` held keeps its `shift`: `ctrl+shift+1` is not `ctrl+1`.
+- A sequence is chords pressed one after the other, written with spaces: `ctrl+x o`, `ctrl+x t 2`. The desktop app reads them; the terminal reads single chords only and ignores a sequence. A warning at start-up names a sequence that is another binding's beginning (pressing the shorter one would act first).
 - Terminals cannot tell some chords apart: `ctrl+i` is Tab, `ctrl+m` is Enter, `ctrl+[` is Esc, and without the kitty keyboard protocol `shift+enter` and `ctrl+enter` arrive as plain Enter. Bind what your terminal sends.
 
 The defaults below are what mu does without any `[keys]` section.
@@ -42,6 +43,8 @@ The defaults below are what mu does without any `[keys]` section.
 | `toggle_thinking` | `ctrl+t` | Show or hide thinking blocks. |
 | `toggle_expanded` | `ctrl+o` | Expand or collapse tool output. |
 | `model_picker` | `alt+m` | |
+| `mode_picker` | `alt+shift+m` | The desktop app's permission mode picker. |
+| `toggle_grow` | `ctrl+shift+g` | The desktop app's composer: grow or shrink the field. |
 | `edit_external` | `ctrl+g` | Edit the line in `$EDITOR`. |
 | `reply` | `ctrl+r` | The reply picker. |
 | `jobs` | `alt+j` | The jobs panel. |
@@ -84,7 +87,7 @@ The list, on both of its tabs (Jobs and Sessions), is context `jobs`:
 | `top`, `bottom` | `home`, `g` / `end`, `G` | |
 | `page_down`, `page_up` | `pagedown` / `pageup` | |
 | `open` | `enter` | Jobs: open the transcript. Sessions: peek at the session. |
-| `switch_tab` | `tab`, `shift+tab` | Between Jobs and Sessions. |
+| `switch_tab` | `tab`, `shift+tab` | TUI: between Jobs and Sessions. Desktop sidebar: cycle the filter (`Tab`, `Live`, `Project`, `All`). |
 | `kill` | `x` | Jobs: cancel the selected running job. |
 | `kill_all` | `X` | Jobs: cancel every running job (asks first). |
 | `diff`, `apply` | `d` / `a` | Jobs: show or apply a finished job's result. |
@@ -92,6 +95,9 @@ The list, on both of its tabs (Jobs and Sessions), is context `jobs`:
 | `stop` | `s` | Sessions: stop the selected session's turn, or on another machine's agent through its session source. |
 | `terminate` | `S` | Sessions: terminate the session (asks first), or on another machine's agent through its session source. |
 | `take` | `t` | Sessions: take the session over. |
+| `find` | `/` | Sessions: filter the list by a typed text. The desktop app's agent list reads it; the TUI does not yet. |
+| `cycle_scope` | `f` | Sessions: cycle the sidebar filter (`All`, `Live`, `Tab`, `Project`). |
+| `cycle_group` | `v` | Sessions: cycle the sidebar grouping (`State`, `Project`, `Flat`). |
 | `open_port` | `o` | Jobs: forward the job's listening ports and open the first in the browser. |
 
 A transcript opened from either tab is context `jobs_view`:
@@ -146,6 +152,62 @@ Counts (`3j`, `3[`) are typed digits, not binds.
 | `block_prev`, `block_next` | `{` / `}` | Previous or next block. |
 | `prev_reply`, `next_reply` | `[`, `shift+tab`, `ctrl+alt+[` / `]`, `tab`, `ctrl+alt+]` | Older or newer reply (`ctrl+alt` is how some terminals report AltGr). |
 
+The desktop app's transcript cursor reads these too (the terminal's reply picker ignores them):
+
+| Action | Default | |
+|---|---|---|
+| `fold` | `z` | Fold or unfold the block under the cursor (not `tab`, which moves to the next reply). |
+| `copy` | `y` | Copy the selection, or the block under the cursor when there is none. |
+| `copy_block` | `Y` | Copy the whole block under the cursor. |
+| `open_in_tile` | `o` | Open the block under the cursor in a tile of its own. |
+| `quick_look` | `i` | Open the block's first image in Quick Look. |
+
+## window (the desktop app's tabs, tiles, bars and palettes)
+
+The terminal never reads these. The frequent actions sit on the platform's modifier (`cmd` on macOS, `ctrl+shift` on Linux; both are listed, and a keyboard only sends its own). The rest follow the leader key `ctrl+x`, as in Emacs. A default written `macos:` or `linux:` is bound on that platform only.
+
+| Action | Default | |
+|---|---|---|
+| `agent_palette` | `cmd+p`, `ctrl+shift+p`, `ctrl+x b` | The palette narrowed to agents and sessions. |
+| `full_palette` | `cmd+k`, `ctrl+shift+k`, `alt+x` | The palette over actions, slash commands, agents, layouts and views. |
+| `next_request` | `ctrl+x a` | Jump to the oldest request waiting on you. |
+| `new_tab`, `close_tab` | `cmd+t`, `ctrl+shift+t`, `ctrl+x t 2` / `ctrl+x t 0` | |
+| `next_tab`, `prev_tab` | `cmd+shift+]`, `ctrl+pagedown`, `ctrl+x t o` / `cmd+shift+[`, `ctrl+pageup`, `ctrl+x t O` | |
+| `rename_tab` | `ctrl+x t r` | |
+| `tab_1`, `tab_2`, `tab_3`, `tab_4`, `tab_5`, `tab_6`, `tab_7`, `tab_8`, `tab_9` | `macos:ctrl+N`, `linux:alt+N`, `ctrl+x t N` | Go to tab N (`tab_2` has no `ctrl+x t 2`: that opens a tab). Option+digit is left to typing on macOS. |
+| `agent_1`, `agent_2`, `agent_3`, `agent_4`, `agent_5`, `agent_6`, `agent_7`, `agent_8`, `agent_9` | `cmd+N`, `ctrl+shift+N` | Go to the Nth agent of the agent list in the left bar: the rows it draws (folded projects and rows behind "Show more" are not counted), or only those on screen with `[gui] jump_counts = "on_screen"`. Holding the modifier shows the numbers. |
+| `split` | `cmd+n`, `ctrl+shift+n`, `ctrl+x enter` | Split the tile in the spiral order. |
+| `split_right`, `split_down` | `cmd+shift+\`, `ctrl+x 3` / `cmd+shift+-`, `ctrl+x 2` | |
+| `close_tile` | `cmd+w`, `ctrl+shift+w`, `ctrl+x 0` | |
+| `stop_agent` | `cmd+shift+w`, `ctrl+x S` | Stop the focused tile's agent (asks first; its conversation stays on disk). |
+| `focus_next`, `focus_prev` | `ctrl+x o` / `ctrl+x O` | The next or previous tile, wrapping; never a sidebar. |
+| `focus_left`, `focus_down` | `cmd+alt+left`, `ctrl+shift+h`, `ctrl+x left` / `cmd+alt+down`, `ctrl+shift+j`, `ctrl+x down` | |
+| `focus_up`, `focus_right` | `cmd+alt+up`, `ctrl+shift+up`, `ctrl+x up` / `cmd+alt+right`, `ctrl+shift+l`, `ctrl+x right` | `ctrl+shift+k` is the full palette. |
+| `swap_left`, `swap_down`, `swap_up`, `swap_right` | `ctrl+x shift+left`, `ctrl+x shift+down`, `ctrl+x shift+up`, `ctrl+x shift+right` | Swap the tile with its neighbour. |
+| `taller`, `shorter` | `ctrl+x ^` / `ctrl+x -` | |
+| `narrower`, `wider` | `ctrl+x {` / `ctrl+x }` | |
+| `zoom` | `ctrl+x 1` | Zoom the tile, or zoom back. |
+| `zoom_window` | `cmd+ctrl+m`, `ctrl+shift+m`, `ctrl+x z` | Maximize the window, or restore it. A double click on the tab bar does the same. |
+| `toggle_left_bar`, `toggle_right_bar` | `cmd+b`, `ctrl+shift+b`, `ctrl+x [` / `ctrl+x ]` | |
+| `focus_left_bar` | `cmd+0`, `ctrl+shift+0`, `ctrl+x s` | Open (if hidden) and focus the left sidebar directly. |
+| `cycle_agent_scope`, `cycle_agent_group` | `ctrl+x f` / `ctrl+x g` | Cycle the sidebar filter or grouping from anywhere in the window. |
+| `open_view` | `ctrl+x v` | Open a view (agent list, review, jobs, plan, files) in the tile. |
+| `pin_view` | `ctrl+x p` | Pin the view to its session, or unpin it. |
+| `save_layout`, `switch_layout` | `ctrl+x r w` / `ctrl+x r j` | |
+| `switch_profile` | `ctrl+x P` | Switch to another profile (or create one). |
+| `settings` | `cmd+,`, `ctrl+shift+,` | Open the Settings window (or bring it to the front). |
+| `quit` | `cmd+q`, `ctrl+x ctrl+c` | End the app, after the alert when agents are busy. |
+
+## palette (the desktop app's palette, once open)
+
+Choosing a row goes through `select`; these are the palette's own.
+
+| Action | Default | |
+|---|---|---|
+| `cancel` | `esc`, `ctrl+g` | Close the palette. |
+| `run` | `enter` | Run the highlighted row. |
+| `next`, `prev` | `down`, `ctrl+n` / `up`, `ctrl+p` | |
+
 ## select (pickers, the ask dialog, overlays)
 
 Text typed into a picker's filter, the free-text row or a note goes through the `editor` context, and Enter in those uses `submit` and `newline` from it.
@@ -187,7 +249,7 @@ The document review (context `review`). Typing feedback uses the `editor` keys (
 | `edit` | `ctrl+g` | Open the document in the editor (when it is a file). |
 | `note` | `n` | On an action that takes an optional note: type it. |
 | `toggle_focus` | `tab`, `shift+tab` | Move between the document and the actions. |
-| `page_up`, `page_down` | `pageup` / `pagedown` | |
+| `page_up`, `page_down` | `pageup` / `pagedown`, `space` | |
 | `top`, `bottom` | `home` / `end` | |
 | `scroll_up`, `scroll_down` | `up`, `k` / `down`, `j` | Document focused; scrolling down past the end moves to the actions. |
 | `doc_top`, `doc_bottom` | `g` / `G` | Document focused. |
@@ -196,12 +258,26 @@ The document review (context `review`). Typing feedback uses the `editor` keys (
 | `tier_prev`, `tier_next` | `left` / `right` | Actions focused: the model slider. |
 | `slider_prev`, `slider_next` | `h` / `l` | The same, only while the slider shows. |
 | `confirm` | `enter` | Take the selected action. |
+| `open_in_tile` | `o` | The desktop app: show the document in a tile of its own. |
 
 The embedded terminal (context `terminal`); every other key goes to the command.
 
 | Action | Default | |
 |---|---|---|
 | `kill` | `esc` | Kill the command and close the view. |
+
+## The desktop app's panels and views
+
+Contexts the terminal never reads.
+
+| Context | Action | Default | |
+|---|---|---|---|
+| `float` | `close` | `esc` | Close the floating panel. |
+| `float` | `open_in_tile` | `o` | Promote the floating panel into a tile. |
+| `view` | `close` | `q` | Close a review, plan, files or output tile. |
+| `memory` | `save` | `macos:cmd+s`, `ctrl+s` | Save the memory file. |
+| `rename` | `keep` | `enter` | Keep the tab name being typed. |
+| `rename` | `cancel` | `esc` | Revert the tab name. |
 
 ## wizards (login, custom providers, MCP)
 

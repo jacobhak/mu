@@ -1,5 +1,6 @@
 //! The TUI's event loop and the state it runs on. The method groups live in the sibling files:
-//! `agent_view` (the agent-event reducer), `ui_msgs` (results of background work and the tick),
+//! `agent` (mu-front's agent-event reducer: its lines, live rows and effects), `ui_msgs`
+//! (results of background work and the tick),
 //! `slash` (what the composer submits), `commands` (the table of built-in slash commands),
 //! `schedule` (prompts sent at a later time), `pickers` (overlays), `child` (programs that take the
 //! terminal), `keys` (input routing and API keys),
@@ -7,11 +8,13 @@
 //! custom-endpoint panel), and `services` (the writes that leave the screen: config, stored keys,
 //! MCP definitions, session control).
 
-mod agent_view;
+mod agent;
 mod chatgpt;
 mod child;
 mod commands;
 mod custom_providers;
+#[cfg(test)]
+mod flow_pins;
 mod gateway_login;
 mod hostcall;
 mod keys;
@@ -25,16 +28,16 @@ mod schedule;
 #[cfg(test)]
 mod services;
 mod slash;
+#[cfg(test)]
+mod transcript_golden;
 mod transfer;
 mod ui_msgs;
 mod web;
 
-use self::agent_view::{AgentView, error_lines, notice_lines};
-use self::chatgpt::ChatgptFlow;
+use self::agent::Agent;
+pub(crate) use self::agent::history_lines;
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
-use self::keys::KeyFlow;
-use self::mcp_login::McpLoginFlow;
 use self::schedule::Schedule;
 #[cfg(test)]
 use self::services::Services;
@@ -44,7 +47,6 @@ use crate::chat::composer::Composer;
 use crate::host::completion::{self, Completions, Expanded, PluginRow, SkillRow};
 use crate::host::startup::{self, ImportOffer, Startup, UntrustedFile};
 use crate::host::{self, Host};
-use crate::mcp::mcp_wizard::Wizard;
 use crate::render::Renderer;
 use crate::status;
 use crate::term::input::{self, Input};
@@ -56,15 +58,20 @@ use crate::widgets::overlay::Overlay;
 use crossterm::event::Event;
 use mu_base::events::{AgentEvent, Command};
 use mu_base::message::UserInput;
-use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::text::truncate_text as trunc;
 use mu_common::paths;
+use mu_front::agent_view::AgentView;
+use mu_front::block::{Block, NoticeTone};
+use mu_front::dialogs::Dialogs;
+#[cfg(test)]
+use mu_front::flow::web::Flow as WebFlow;
+use mu_front::flow::{Effect, FlowSlot, Screen as FlowScreen, Tag as FlowTag};
+use mu_front::mcp::wizard::Wizard;
 #[cfg(test)]
 use mu_tools::context::Context;
 #[cfg(test)]
 use mu_tools::plugin::host::PluginHost;
 use serde_json::json;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -74,6 +81,8 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 const FRAME: Duration = Duration::from_millis(33);
 /// Shown under whatever the screen holds while the first Ctrl-C waits for the second.
 const CTRL_C_HINT: &str = "  (press Ctrl-C again to exit)";
+/// The composer's placeholder while another connection controls the session.
+const OBSERVING_HINT: &str = "another connection controls this session · typing takes control";
 
 pub struct AppInit {
     /// Where the host's state is: this process (`host::local::LocalHost`) or a remote one.
@@ -89,19 +98,21 @@ pub struct AppInit {
     /// running turn needs you: a question, an approval or a plan review, whoever started it (omp's
     /// `completion.notify`).
     pub notify: bool,
-    /// Which events ring (`[bell]` in config.toml); `notify` off silences all of them.
-    pub bell: mu_base::config::MuBell,
+    /// Which events ring (`[notify]`, or `[bell]` without one); `notify` off silences all of them.
+    pub switches: mu_base::config::MuNotify,
     /// `hide_thinking_block`, `smooth_streaming` and the `[status]` levels: they describe this
     /// terminal, so they come from the client's own config, not from the host.
     pub hide_thinking: bool,
     pub smooth_streaming: bool,
+    /// `[display]`: the initial fold and where long blocks are cut off.
+    pub display: mu_base::config::MuDisplay,
     pub status_levels: mu_base::config::MuStatus,
     /// `[display] hyperlinks`: write URLs as OSC 8 links.
     pub hyperlinks: bool,
 }
 
 struct App {
-    agent: AgentView,
+    agent: Agent,
     host: Rc<dyn Host>,
     /// The tests' way to the objects the host answers from, to set them up and to check what was written.
     #[cfg(test)]
@@ -113,15 +124,15 @@ struct App {
     plugins: Rc<PluginHost>,
     ui_tx: UnboundedSender<UiMsg>,
     cwd: PathBuf,
+    /// The bindings every key handler and hint reads.
+    keys: crate::keymap::Keymap,
     screen: Screen,
     prompt: Prompt,
-    overlay: Option<Overlay>,
-    /// Dialogs opened while an approval, ask or plan review was up; see `open_overlay`.
-    parked: VecDeque<Overlay>,
+    /// The dialog on screen, those queued behind an approval, ask or plan review, and the tool
+    /// calls waiting for approval (one is on screen at a time).
+    dialogs: Dialogs<Overlay>,
     /// Prompts that go out later; see `schedule`.
     schedule: Schedule,
-    /// Tool calls waiting for approval, oldest first; one is on screen at a time.
-    approvals: VecDeque<(ApprovalRequest, tokio::sync::oneshot::Sender<ApprovalDecision>)>,
     flows: Flows,
     quitting: bool,
     /// The first Ctrl-C was pressed: the next one exits, whatever the screen holds.
@@ -185,190 +196,52 @@ struct Prompt {
     held_back: Vec<UserInput>,
 }
 
-/// The `/web` wizard, and who is waiting for it: a `web_search` call that found no backend.
-type WebFlow = (crate::web::wizard::Wizard, Option<tokio::sync::oneshot::Sender<bool>>);
-
-/// The multi-step flow that owns input, if any. Starting one replaces the last.
-#[derive(Default)]
-enum Active {
-    #[default]
-    None,
-    /// An `/mcp add` wizard is collecting answers; the composer's lines go to it.
-    Mcp(Box<Wizard>),
-    /// An API-key flow in progress; while it types, the composer takes its text. A `/web` wizard
-    /// that asked for the key waits inside it.
-    Key(Box<KeyFlow>),
-    /// A ChatGPT sign-in in progress; while it waits the composer takes the redirect URL.
-    Chatgpt(ChatgptFlow),
-    /// An MCP server's OAuth sign-in in progress; while it waits the composer takes the redirect URL.
-    McpLogin(McpLoginFlow),
-    Web(Box<WebFlow>),
-    /// The custom-endpoint wizard in progress.
-    Custom(Box<custom_providers::CustomFlow>),
-}
-
 /// Multi-step interactions that take over input.
 struct Flows {
     model_request_seq: u64,
     pick_deliver: bool,
-    active: Active,
+    active: FlowSlot,
+    /// The `web_search` call that waits for a `/web` setup to end.
+    web_waiter: Option<tokio::sync::oneshot::Sender<bool>>,
+    /// Tells a late `/web` answer from another setup's.
+    web_seq: u64,
     key_flow_seq: u64,
     /// Tells a late sign-in result from another's.
     chatgpt_seq: u64,
+    gateway_seq: u64,
     /// Tells a late MCP sign-in result from another's.
     mcp_login_seq: u64,
+    /// Tells a late `/mcp add` answer from another's.
+    mcp_seq: u64,
     /// Tells a late custom-endpoint answer from another's.
     custom_wizard_seq: u64,
 }
 
 impl Flows {
+    /// The `/mcp add` wizard while it runs; the composer's lines are its answers.
     fn mcp(&self) -> Option<&Wizard> {
-        match &self.active {
-            Active::Mcp(w) => Some(w),
-            _ => None,
-        }
+        self.active.mcp_wizard()
     }
 
-    fn mcp_mut(&mut self) -> Option<&mut Wizard> {
-        match &mut self.active {
-            Active::Mcp(w) => Some(w),
-            _ => None,
-        }
+    fn key(&self) -> Option<&mu_front::flow::key::Flow> {
+        self.active.key()
     }
 
-    fn key(&self) -> Option<&KeyFlow> {
-        match &self.active {
-            Active::Key(f) => Some(f),
-            _ => None,
-        }
+    fn chatgpt(&self) -> Option<&mu_front::flow::chatgpt::Flow> {
+        self.active.chatgpt()
     }
 
-    fn key_mut(&mut self) -> Option<&mut KeyFlow> {
-        match &mut self.active {
-            Active::Key(f) => Some(f),
-            _ => None,
-        }
+    fn mcp_login(&self) -> Option<&mu_front::flow::mcp_login::Flow> {
+        self.active.mcp_login()
     }
 
-    fn chatgpt(&self) -> Option<&ChatgptFlow> {
-        match &self.active {
-            Active::Chatgpt(f) => Some(f),
-            _ => None,
-        }
-    }
-
-    fn mcp_login(&self) -> Option<&McpLoginFlow> {
-        match &self.active {
-            Active::McpLogin(f) => Some(f),
-            _ => None,
-        }
-    }
-
+    #[cfg(test)]
     fn web(&self) -> Option<&WebFlow> {
-        match &self.active {
-            Active::Web(f) => Some(f),
-            _ => None,
-        }
+        self.active.web()
     }
 
-    fn web_mut(&mut self) -> Option<&mut WebFlow> {
-        match &mut self.active {
-            Active::Web(f) => Some(f),
-            _ => None,
-        }
-    }
-
-    fn custom(&self) -> Option<&custom_providers::CustomFlow> {
-        match &self.active {
-            Active::Custom(f) => Some(f),
-            _ => None,
-        }
-    }
-
-    fn custom_mut(&mut self) -> Option<&mut custom_providers::CustomFlow> {
-        match &mut self.active {
-            Active::Custom(f) => Some(f),
-            _ => None,
-        }
-    }
-
-    /// Makes `next` the active flow. A `/web` wizard it displaces (or that waits inside a key
-    /// flow it displaces) releases its waiting call.
-    fn begin(&mut self, next: Active) {
-        let web = match std::mem::replace(&mut self.active, next) {
-            Active::Web(w) => Some(w),
-            Active::Key(f) => f.web,
-            _ => None,
-        };
-        if let Some(reply) = web.and_then(|w| w.1) {
-            let _ = reply.send(false);
-        }
-    }
-
-    fn end_mcp(&mut self) -> Option<Wizard> {
-        match std::mem::take(&mut self.active) {
-            Active::Mcp(w) => Some(*w),
-            other => {
-                self.active = other;
-                None
-            }
-        }
-    }
-
-    /// Ends the key flow; the `/web` wizard that was waiting on it becomes active again.
-    fn end_key(&mut self) -> Option<KeyFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::Key(mut f) => {
-                if let Some(w) = f.web.take() {
-                    self.active = Active::Web(w);
-                }
-                Some(*f)
-            }
-            other => {
-                self.active = other;
-                None
-            }
-        }
-    }
-
-    fn end_chatgpt(&mut self) -> Option<ChatgptFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::Chatgpt(f) => Some(f),
-            other => {
-                self.active = other;
-                None
-            }
-        }
-    }
-
-    fn end_mcp_login(&mut self) -> Option<McpLoginFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::McpLogin(f) => Some(f),
-            other => {
-                self.active = other;
-                None
-            }
-        }
-    }
-
-    fn end_web(&mut self) -> Option<WebFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::Web(f) => Some(*f),
-            other => {
-                self.active = other;
-                None
-            }
-        }
-    }
-
-    fn end_custom(&mut self) -> Option<custom_providers::CustomFlow> {
-        match std::mem::take(&mut self.active) {
-            Active::Custom(f) => Some(*f),
-            other => {
-                self.active = other;
-                None
-            }
-        }
+    fn custom(&self) -> Option<&mu_front::flow::custom::Flow> {
+        self.active.custom()
     }
 }
 
@@ -391,16 +264,18 @@ pub async fn run(init: AppInit) -> i32 {
         theme,
         keys,
         notify,
-        bell,
+        switches,
         hide_thinking,
         smooth_streaming,
+        display,
         status_levels,
         hyperlinks,
     } = init;
     crate::text::line::set_hyperlinks(hyperlinks);
-    crate::host::set_facts(host.info().clone());
+    crate::chat::blocks::set_limits(mu_front::layout::Limits::of(&display));
     let mut theme_warnings = theme::init(&theme);
-    theme_warnings.extend(crate::keymap::init(&keys));
+    let (keys, key_warnings) = crate::keymap::Keymap::build(&keys);
+    theme_warnings.extend(key_warnings);
     let (ui_tx, mut ui_rx) = unbounded_channel();
     let completions: Completions = crate::host::call(&*host, completion::COMPLETIONS, &()).await.unwrap_or_else(|e| {
         Completions { entries: Vec::new(), error: Some(format!("cannot read the completion list: {e}")) }
@@ -415,7 +290,16 @@ pub async fn run(init: AppInit) -> i32 {
     #[cfg(test)]
     let (services, ctx, plugins) = test_handles();
     let mut app = App {
-        agent: AgentView::new(!hide_thinking, smooth_streaming).with_bell(bell),
+        agent: Agent::new(
+            AgentView::new(!hide_thinking, smooth_streaming)
+                .with_fold(match display.fold {
+                    Some(mu_base::config::DisplayFold::Expanded) => mu_front::block::Fold::Expanded,
+                    _ => mu_front::block::Fold::Folded,
+                })
+                .with_notify(switches)
+                .with_retention(mu_front::agent_view::Retention::Open)
+                .with_home(crate::host::host_home(host.info())),
+        ),
         host,
         #[cfg(test)]
         services,
@@ -426,6 +310,7 @@ pub async fn run(init: AppInit) -> i32 {
         plugins,
         ui_tx,
         cwd: cwd.clone(),
+        keys,
         screen: Screen {
             renderer: Renderer::new(),
             last_draw: Instant::now() - FRAME,
@@ -447,17 +332,19 @@ pub async fn run(init: AppInit) -> i32 {
             held_back: Vec::new(),
             predict: startup.predict,
         },
-        overlay: None,
-        parked: VecDeque::new(),
+        dialogs: Dialogs::default(),
         schedule: Schedule::default(),
-        approvals: VecDeque::new(),
         flows: Flows {
             model_request_seq: 0,
             pick_deliver: false,
-            active: Active::None,
+            active: FlowSlot::Idle,
+            web_waiter: None,
+            web_seq: 0,
             key_flow_seq: 0,
             chatgpt_seq: 0,
+            gateway_seq: 0,
             mcp_login_seq: 0,
+            mcp_seq: 0,
             custom_wizard_seq: 0,
         },
         quitting: false,
@@ -465,6 +352,8 @@ pub async fn run(init: AppInit) -> i32 {
         opened: Default::default(),
         forwards: Default::default(),
     };
+    let (cols, rows) = app.screen.renderer.size();
+    app.agent.set_size(cols, rows);
     for w in theme_warnings.iter().chain(startup.warnings.iter()) {
         app.agent.tr.pending.push(styled(w.clone(), |_| theme::get().fg(Role::Warn)));
     }
@@ -481,7 +370,7 @@ pub async fn run(init: AppInit) -> i32 {
         }
     }
     if !startup.untrusted_mcp.is_empty() {
-        if app.overlay.is_none() && !pick_session {
+        if app.dialogs.shown.is_none() && !pick_session {
             app.open_mcp_trust(startup.untrusted_mcp);
         } else {
             app.notice("this project's MCP servers are off until you trust them: /mcp trust");
@@ -587,7 +476,7 @@ impl App {
     /// Whether the screen needs redrawing on a timer: something is running, or the jobs panel is open
     /// (it follows sessions and clocks that change without any event).
     fn busy(&self) -> bool {
-        self.agent.busy() || matches!(self.overlay, Some(Overlay::Jobs { .. }))
+        self.agent.busy() || matches!(self.dialogs.shown, Some(Overlay::Jobs { .. }))
     }
 
     fn width(&self) -> usize {
@@ -600,11 +489,17 @@ impl App {
     }
 
     fn notice(&mut self, s: &str) {
-        self.commit(notice_lines(s));
+        self.local(Block::Notice { text: s.to_string(), tone: NoticeTone::Info });
     }
 
     fn error(&mut self, s: &str) {
-        self.commit(error_lines(s));
+        self.local(Block::Error { text: s.to_string() });
+    }
+
+    fn local(&mut self, b: Block) {
+        let w = self.screen.renderer.size().0;
+        self.agent.local(b, w);
+        self.screen.dirty = true;
     }
 
     fn send(&mut self, c: Command) {
@@ -669,17 +564,17 @@ impl App {
 
     fn draw(&mut self) -> std::io::Result<()> {
         let w = self.width();
-        self.agent.tr.advance_reveal(w);
+        self.agent.tick(Instant::now(), w);
         self.agent.refresh_call_args();
         let (w, rows) = self.screen.renderer.size();
         let mut vp: Vec<Line> = Vec::new();
-        let (live, pty_cursor) = self.agent.live_lines(w, self.spin());
+        let (live, pty_cursor) = self.agent.live_lines(w, self.spin(), &self.keys);
         vp.extend(live);
         vp.extend(self.agent.todo_hud(w));
         vp.extend(self.queue_bar(w));
         vp.extend(self.schedule_bar(w));
-        let mut env = status::StatusEnv::new(&self.cwd);
-        env.expanded = self.agent.expanded;
+        let mut env = status::StatusEnv::new(&self.cwd, self.host.info());
+        env.expanded = self.agent.default_fold.expanded();
         env.turn_elapsed = self.agent.turn_started.map(|t| t.elapsed());
         env.jobs = status::JobCounts::of(&self.agent.jobs);
         env.subagent_cost = self.agent.subagent_cost;
@@ -690,10 +585,13 @@ impl App {
         }
         let status_lines = status::render(&status, &env, w);
         let pty_open = self.agent.pty.is_some();
-        let (lines, cur) = match &mut self.overlay {
+        let (lines, cur) = match &mut self.dialogs.shown {
             _ if pty_open => (vec![styled("  keys go to the command · Esc kills it".to_string(), |_| dim())], (0, 0)),
-            Some(ov) => ov.render(w, rows, vp.len() + status_lines.len()),
-            None => self.prompt.composer.render(w),
+            Some(ov) => ov.render(w, rows, vp.len() + status_lines.len(), &self.keys),
+            None if self.agent.observing => {
+                crate::chat::composer::render_hinted(&self.prompt.composer, w, OBSERVING_HINT)
+            }
+            None => crate::chat::composer::render(&self.prompt.composer, w),
         };
         let cursor = pty_cursor.filter(|_| pty_open).unwrap_or((vp.len() + cur.0, cur.1));
         vp.extend(lines);
@@ -710,7 +608,7 @@ impl App {
             return Err(e);
         }
         self.screen.last_draw = Instant::now();
-        self.screen.dirty = self.agent.tr.revealing();
+        self.screen.dirty = self.agent.revealing();
         Ok(())
     }
 }

@@ -370,7 +370,12 @@ impl Tools {
                     self.artifact_dir(),
                     mirror_of(agent),
                     relay.clone(),
-                    SpawnOpts { after: after[i].clone(), timeout: timeouts[i], launch: remote(agent).cloned() },
+                    SpawnOpts {
+                        after: after[i].clone(),
+                        timeout: timeouts[i],
+                        launch: remote(agent).cloned(),
+                        call: Some(ctx.call_id.clone()),
+                    },
                 );
                 started.push(format!("{id} ({agent}){}", queued_note(jobs, &id, &after[i])));
             }
@@ -531,6 +536,8 @@ async fn run_foreground(
                 changes: None,
                 progress: None,
                 ports: Vec::new(),
+                call: None,
+                result_line: None,
             })
             .collect::<Vec<_>>(),
     );

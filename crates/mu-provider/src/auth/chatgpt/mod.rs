@@ -12,18 +12,12 @@ pub mod store;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The provider id of models that run on the plan: `openai-chatgpt/gpt-6.1-sol`. A separate id from
-/// `openai` (API key) so the model picker, not a precedence rule, chooses the credential.
-pub const PROVIDER_ID: &str = "openai-chatgpt";
-/// Shown after `· ` in the status line and next to models in pickers.
-pub const LABEL: &str = "ChatGPT plan";
-pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
+pub use mu_base::chatgpt::{AUTH_BASE, LABEL, PROVIDER_ID, USAGE_URL};
 /// The name mu registers with (`agent_name_hint`), used for every installation.
 pub const AGENT_NAME: &str = "mu";
 /// Scope that authorizes ChatGPT plan usage; sign-in alone does not.
 pub const DIRECT_SCOPE: &str = "chatgpt.tokens.use.direct";
 pub const API_BASE: &str = "https://api.openai.com/v1";
-pub const AUTH_BASE: &str = "https://auth.openai.com";
 /// The labels the access, refresh and ID tokens are redacted under.
 pub const REDACT_LABEL: &str = "OPENAI_CHATGPT_TOKEN";
 pub const REDACT_REFRESH_LABEL: &str = "OPENAI_CHATGPT_REFRESH_TOKEN";

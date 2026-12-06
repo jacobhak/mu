@@ -48,13 +48,7 @@ struct CustomEntry {
     models: Vec<CustomRow>,
 }
 
-/// A model a custom endpoint lists. Missing metadata is unknown, never a limit or a price.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CustomRow {
-    pub id: String,
-    pub context_length: Option<u32>,
-    pub max_completion_tokens: Option<u32>,
-}
+pub use mu_base::custom::CustomRow;
 
 /// Why a custom endpoint's listing could not be fetched.
 #[derive(Debug)]

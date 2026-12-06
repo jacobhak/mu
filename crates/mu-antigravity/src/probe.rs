@@ -17,6 +17,32 @@ pub enum Readiness {
     Error { path: Option<PathBuf>, message: String },
 }
 
+impl Readiness {
+    /// What `/login antigravity` tells the user: `Ok` is the notice, `Err` the error.
+    pub fn report(&self) -> Result<String, String> {
+        match self {
+            Self::Ready { path, version, tier, models } => {
+                let tier_note = tier.as_ref().map(|t| format!(" · {}", t.name)).unwrap_or_default();
+                Ok(format!(
+                    "Antigravity ready ({version} at {}{tier_note}, {} models). Pick an `antigravity/…` model in /switch.",
+                    path.display(),
+                    models.len()
+                ))
+            }
+            Self::NotInstalled { command } => Err(format!(
+                "Antigravity CLI `{command}` not found. Install Antigravity or set `[antigravity] command` in config.toml."
+            )),
+            Self::NotAuthenticated { path, version, detail } => {
+                Err(format!("Antigravity {version} at {}: {detail}", path.display()))
+            }
+            Self::Error { path, message } => {
+                let where_ = path.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                Err(format!("Antigravity probe failed{where_}: {message}"))
+            }
+        }
+    }
+}
+
 /// Resolve the Antigravity CLI executable path.
 ///
 /// - If `configured` is `Some`:
@@ -108,6 +134,35 @@ pub async fn probe_readiness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_words_each_readiness() {
+        let path = PathBuf::from("/bin/agy");
+        let tier = TierInfo { name: "Pro".into(), id: "pro".into(), upgrade_uri: None };
+        let ready =
+            Readiness::Ready { path: path.clone(), version: "1.2".into(), tier: Some(tier), models: Vec::new() };
+        assert_eq!(
+            ready.report(),
+            Ok("Antigravity ready (1.2 at /bin/agy · Pro, 0 models). Pick an `antigravity/…` model in /switch.".into())
+        );
+        let plain = Readiness::Ready { path: path.clone(), version: "1.2".into(), tier: None, models: Vec::new() };
+        assert_eq!(
+            plain.report(),
+            Ok("Antigravity ready (1.2 at /bin/agy, 0 models). Pick an `antigravity/…` model in /switch.".into())
+        );
+        assert_eq!(
+            Readiness::NotInstalled { command: "antigravity".into() }.report(),
+            Err("Antigravity CLI `antigravity` not found. Install Antigravity or set `[antigravity] command` in config.toml.".into())
+        );
+        let anon = Readiness::NotAuthenticated { path: path.clone(), version: "1.2".into(), detail: "sign in".into() };
+        assert_eq!(anon.report(), Err("Antigravity 1.2 at /bin/agy: sign in".into()));
+        let broke = Readiness::Error { path: Some(path), message: "boom".into() };
+        assert_eq!(broke.report(), Err("Antigravity probe failed (/bin/agy): boom".into()));
+        assert_eq!(
+            Readiness::Error { path: None, message: "boom".into() }.report(),
+            Err("Antigravity probe failed: boom".into())
+        );
+    }
 
     #[test]
     fn resolve_missing_absolute_returns_none() {

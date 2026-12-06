@@ -100,10 +100,10 @@ pub(super) fn translate(cwd: &Path, e: AgentEvent, live: bool) -> Vec<Value> {
 pub(super) fn translate_with(cwd: &Path, e: AgentEvent, live: bool, mode_tools: &[String]) -> Vec<Value> {
     let text = |kind: &str, t: String| json!({"sessionUpdate": kind, "content": {"type": "text", "text": t}});
     match e {
-        AgentEvent::UserPrompt(t) if !live => vec![text("user_message_chunk", t)],
+        AgentEvent::UserPrompt { text: t, .. } if !live => vec![text("user_message_chunk", t)],
         AgentEvent::Text(t) => vec![text("agent_message_chunk", t)],
         AgentEvent::Thinking(t) => vec![text("agent_thought_chunk", t)],
-        AgentEvent::ToolStart { id, name, args } => {
+        AgentEvent::ToolStart { id, name, args, .. } => {
             let paths = tool_paths(cwd, &name, &args);
             let shown = |p: &PathBuf| p.strip_prefix(cwd).unwrap_or(p).display().to_string();
             let title = match (name.as_str(), paths.is_empty()) {
@@ -375,21 +375,28 @@ mod tests {
             changes: None,
             progress: None,
             ports: Vec::new(),
+            call: None,
+            result_line: None,
         }
     }
 
     #[test]
     fn history_replays_user_text_but_live_prompts_are_not_echoed() {
         let cwd = Path::new("/w");
-        assert_eq!(kinds(&translate(cwd, AgentEvent::UserPrompt("hi".into()), false)), ["user_message_chunk"]);
-        assert!(translate(cwd, AgentEvent::UserPrompt("hi".into()), true).is_empty());
+        assert_eq!(kinds(&translate(cwd, AgentEvent::user_prompt("hi"), false)), ["user_message_chunk"]);
+        assert!(translate(cwd, AgentEvent::user_prompt("hi"), true).is_empty());
     }
 
     #[test]
     fn tool_call_carries_name_kind_title_and_absolute_location() {
         let u = translate(
             Path::new("/w"),
-            AgentEvent::ToolStart { id: "c1".into(), name: "read".into(), args: json!({"path": "a/b.rs"}) },
+            AgentEvent::ToolStart {
+                id: "c1".into(),
+                name: "read".into(),
+                args: json!({"path": "a/b.rs"}),
+                builtin: true,
+            },
             true,
         );
         assert_eq!((u[0]["kind"].as_str(), u[0]["name"].as_str()), (Some("read"), Some("read")));
@@ -397,7 +404,12 @@ mod tests {
         assert_eq!(u[0]["locations"][0]["path"], "/w/a/b.rs");
         let u = translate(
             Path::new("/w"),
-            AgentEvent::ToolStart { id: "c2".into(), name: "bash".into(), args: json!({"command": "ls"}) },
+            AgentEvent::ToolStart {
+                id: "c2".into(),
+                name: "bash".into(),
+                args: json!({"command": "ls"}),
+                builtin: true,
+            },
             true,
         );
         assert_eq!((u[0]["kind"].as_str(), u[0].get("locations")), (Some("execute"), None));
@@ -409,7 +421,7 @@ mod tests {
             "[src/a.rs#AB12]\nPUT 1.=1:\n+x\n[src/b.rs#CD34]\nPUT 2.=2:\n+y\n[local://plan.md#EF56]\nPUT 1.=1:\n+z\n";
         let u = translate(
             Path::new("/w"),
-            AgentEvent::ToolStart { id: "e".into(), name: "edit".into(), args: json!({"input": input}) },
+            AgentEvent::ToolStart { id: "e".into(), name: "edit".into(), args: json!({"input": input}), builtin: true },
             true,
         );
         assert_eq!(u[0]["title"], "edit: src/a.rs, src/b.rs");
@@ -420,7 +432,7 @@ mod tests {
         // No header it understands: the generic title, no locations.
         let u = translate(
             Path::new("/w"),
-            AgentEvent::ToolStart { id: "e".into(), name: "edit".into(), args: json!({"input": "odd"}) },
+            AgentEvent::ToolStart { id: "e".into(), name: "edit".into(), args: json!({"input": "odd"}), builtin: true },
             true,
         );
         assert_eq!((u[0]["title"].as_str(), u[0].get("locations")), (Some("edit: odd"), None));
