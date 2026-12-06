@@ -1,6 +1,6 @@
 use super::host::{InitParams, McpSync, PluginHost};
 use super::manifest::{self, Manifest};
-use super::process::sibling_of;
+use super::process::{companion_in, sibling_of};
 use crate::mcp;
 use serde_json::json;
 use std::rc::Rc;
@@ -490,6 +490,23 @@ fn a_sibling_binary_is_found_when_the_running_exe_was_replaced() {
     assert!(std::fs::canonicalize(&exe).is_err());
     assert_eq!(sibling_of(&exe, "mu-mcp-http"), Some(dir.join("mu-mcp-http")));
     assert_eq!(sibling_of(&exe, "nope"), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn companion_binary_checks_sibling_then_mu_home_bin_then_path() {
+    let dir = std::env::temp_dir().join(format!("mu-comp-{}", uuid::Uuid::new_v4()));
+    let app = dir.join("app");
+    let mu_bin = dir.join("mu-home/bin");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&mu_bin).unwrap();
+    let exe = app.join("mu");
+
+    assert_eq!(companion_in(Some(&exe), &mu_bin, "mu-web"), std::path::PathBuf::from("mu-web"));
+    std::fs::write(mu_bin.join("mu-web"), "").unwrap();
+    assert_eq!(companion_in(Some(&exe), &mu_bin, "mu-web"), mu_bin.join("mu-web"));
+    std::fs::write(app.join("mu-web"), "").unwrap();
+    assert_eq!(companion_in(Some(&exe), &mu_bin, "mu-web"), app.join("mu-web"));
     let _ = std::fs::remove_dir_all(dir);
 }
 

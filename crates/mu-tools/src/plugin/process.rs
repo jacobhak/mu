@@ -140,11 +140,7 @@ fn resolve_command(m: &Manifest) -> std::path::PathBuf {
     if c.contains('/') {
         return m.dir.join(c);
     }
-    // `current_exe` may read "... (deleted)" after a reinstall; `sibling_of` copes with that.
-    if let Some(sib) = std::env::current_exe().ok().and_then(|e| sibling_of(&e, c)) {
-        return sib;
-    }
-    c.into()
+    sibling_or_path(c)
 }
 
 /// Counts a plugin request as served until dropped.
@@ -475,9 +471,22 @@ pub(super) fn sibling_of(exe: &std::path::Path, name: &str) -> Option<std::path:
     exe.parent().map(|d| d.join(name)).filter(|p| p.exists())
 }
 
-/// Where a first-party binary lives: next to the mu binary, else on PATH.
+/// Where a first-party binary lives: next to `exe`, else in `mu_bin` (`$MU_HOME/bin`), else bare `name` on `PATH`.
+pub(super) fn companion_in(exe: Option<&std::path::Path>, mu_bin: &std::path::Path, name: &str) -> std::path::PathBuf {
+    if let Some(sib) = exe.and_then(|e| sibling_of(e, name)) {
+        return sib;
+    }
+    let home = mu_bin.join(name);
+    if home.is_file() {
+        return home;
+    }
+    name.into()
+}
+
+/// Where a first-party binary lives: next to the mu binary, else `$MU_HOME/bin`, else on `PATH`.
 pub(super) fn sibling_or_path(c: &str) -> std::path::PathBuf {
-    std::env::current_exe().ok().and_then(|e| sibling_of(&e, c)).unwrap_or_else(|| c.into())
+    let exe = std::env::current_exe().ok();
+    companion_in(exe.as_deref(), &mu_common::paths::mu_home().join("bin"), c)
 }
 
 impl PluginHost {

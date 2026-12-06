@@ -80,40 +80,50 @@ fn home_dir_for(b: Backend) -> PathBuf {
     }
 }
 
-/// The pi binary: `$MU_GATEWAY_PI`, else the `pi` next to this executable when it is a file, else `pi` on `PATH`.
-pub fn pi_bin() -> PathBuf {
-    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    pi_bin_in(env_dir("MU_GATEWAY_PI"), exe_dir.as_deref())
-}
-
-fn pi_bin_in(env: Option<PathBuf>, exe_dir: Option<&Path>) -> PathBuf {
+/// A backend binary (`omp` or `pi`): env override, else next to this executable, else `$MU_HOME/bin/<name>`,
+/// else bare `<name>` on `PATH`. Checking `$MU_HOME/bin` lets a bundled `mu-gateway` inside `mu.app` find the
+/// opt-in `omp`/`pi` installed by `scripts/install.sh`.
+fn backend_bin_in(name: &str, env: Option<PathBuf>, exe_dir: Option<&Path>, mu_bin: &Path) -> PathBuf {
     if let Some(p) = env {
         return p;
     }
-    let pinned = exe_dir.map(|d| d.join("pi"));
-    pinned.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("pi"))
+    if let Some(p) = exe_dir.map(|d| d.join(name)).filter(|p| p.is_file()) {
+        return p;
+    }
+    let home = mu_bin.join(name);
+    if home.is_file() {
+        return home;
+    }
+    PathBuf::from(name)
+}
+
+/// The pi binary: `$MU_GATEWAY_PI`, else `pi` next to this executable, else `$MU_HOME/bin/pi`, else `pi` on `PATH`.
+pub fn pi_bin() -> PathBuf {
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    backend_bin_in("pi", env_dir("MU_GATEWAY_PI"), exe_dir.as_deref(), &mu_home().join("bin"))
 }
 
 /// The proxy extension: `$MU_GATEWAY_PI_PROXY`, else `proxy.mjs` in the working directory (mu starts plugins in
-/// their own directory), else `<exe dir>/../plugins/gateway-pi/proxy.mjs`. Falls back to the last when none exists,
-/// so the error names a real path.
+/// their own directory), else `<exe dir>/../plugins/gateway-pi/proxy.mjs`, else `$MU_HOME/plugins/gateway-pi/proxy.mjs`.
 pub fn proxy_path() -> PathBuf {
     let cwd = std::env::current_dir().ok();
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    proxy_path_in(env_dir("MU_GATEWAY_PI_PROXY"), cwd.as_deref(), exe_dir.as_deref())
+    proxy_path_in(env_dir("MU_GATEWAY_PI_PROXY"), cwd.as_deref(), exe_dir.as_deref(), &mu_home())
 }
 
-fn proxy_path_in(env: Option<PathBuf>, cwd: Option<&Path>, exe_dir: Option<&Path>) -> PathBuf {
+fn proxy_path_in(env: Option<PathBuf>, cwd: Option<&Path>, exe_dir: Option<&Path>, home: &Path) -> PathBuf {
     if let Some(p) = env {
         return p;
     }
     if let Some(p) = cwd.map(|d| d.join("proxy.mjs")).filter(|p| p.is_file()) {
         return p;
     }
-    exe_dir.map_or_else(
-        || PathBuf::from("proxy.mjs"),
-        |d| d.join("..").join("plugins").join("gateway-pi").join("proxy.mjs"),
-    )
+    if let Some(p) =
+        exe_dir.map(|d| d.join("..").join("plugins").join("gateway-pi").join("proxy.mjs")).filter(|p| p.is_file())
+    {
+        return p;
+    }
+    home.join("plugins").join("gateway-pi").join("proxy.mjs")
 }
 
 /// `<dir>/token`: the pi proxy's bearer token, created (0600) before the proxy starts.
@@ -137,14 +147,10 @@ pub fn write_token(dir: &Path) -> io::Result<String> {
     Ok(token)
 }
 
-/// The omp binary: `$MU_GATEWAY_OMP`, else the `omp` next to this executable (where mu's installer puts the
-/// pinned copy) when it is a file, else `omp` on `PATH`.
+/// The omp binary: `$MU_GATEWAY_OMP`, else `omp` next to this executable, else `$MU_HOME/bin/omp`, else `omp` on `PATH`.
 pub fn omp_bin() -> PathBuf {
-    if let Some(p) = env_dir("MU_GATEWAY_OMP") {
-        return p;
-    }
-    let pinned = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("omp")));
-    pinned.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("omp"))
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    backend_bin_in("omp", env_dir("MU_GATEWAY_OMP"), exe_dir.as_deref(), &mu_home().join("bin"))
 }
 
 pub fn gw_dir() -> PathBuf {
@@ -322,27 +328,44 @@ mod tests {
     }
 
     #[test]
-    fn pi_binary_resolution_order() {
-        let dir = scratch("pi-bin");
-        assert_eq!(pi_bin_in(Some("/x/pi".into()), Some(&dir)), PathBuf::from("/x/pi"));
-        assert_eq!(pi_bin_in(None, Some(&dir)), PathBuf::from("pi"), "no pi beside the executable");
-        fs::write(dir.join("pi"), "").unwrap();
-        assert_eq!(pi_bin_in(None, Some(&dir)), dir.join("pi"));
-        assert_eq!(pi_bin_in(None, None), PathBuf::from("pi"));
+    fn backend_binary_resolution_order() {
+        let dir = scratch("backend-bin");
+        let exe = dir.join("app");
+        let mu_bin = dir.join("mu-home/bin");
+        fs::create_dir_all(&exe).unwrap();
+        fs::create_dir_all(&mu_bin).unwrap();
+        assert_eq!(backend_bin_in("pi", Some("/x/pi".into()), Some(&exe), &mu_bin), PathBuf::from("/x/pi"));
+        assert_eq!(
+            backend_bin_in("pi", None, Some(&exe), &mu_bin),
+            PathBuf::from("pi"),
+            "neither exe dir nor MU_HOME/bin has pi"
+        );
+        fs::write(mu_bin.join("pi"), "").unwrap();
+        assert_eq!(backend_bin_in("pi", None, Some(&exe), &mu_bin), mu_bin.join("pi"), "falls back to MU_HOME/bin");
+        fs::write(exe.join("pi"), "").unwrap();
+        assert_eq!(backend_bin_in("pi", None, Some(&exe), &mu_bin), exe.join("pi"), "sibling beats MU_HOME/bin");
+        assert_eq!(backend_bin_in("omp", None, None, &mu_bin), PathBuf::from("omp"));
+        fs::write(mu_bin.join("omp"), "").unwrap();
+        assert_eq!(backend_bin_in("omp", None, None, &mu_bin), mu_bin.join("omp"));
     }
 
     #[test]
     fn proxy_resolution_order() {
         let dir = scratch("proxy");
-        let exe = dir.join("bin");
-        assert_eq!(proxy_path_in(Some("/x/p.mjs".into()), Some(&dir), Some(&exe)), PathBuf::from("/x/p.mjs"));
+        let exe = dir.join("app/Contents/MacOS");
+        let home = dir.join("mu-home");
+        assert_eq!(proxy_path_in(Some("/x/p.mjs".into()), Some(&dir), Some(&exe), &home), PathBuf::from("/x/p.mjs"));
         assert_eq!(
-            proxy_path_in(None, Some(&dir), Some(&exe)),
-            exe.join("../plugins/gateway-pi/proxy.mjs"),
-            "no proxy.mjs in the cwd"
+            proxy_path_in(None, Some(&dir), Some(&exe), &home),
+            home.join("plugins/gateway-pi/proxy.mjs"),
+            "falls back to MU_HOME/plugins when absent from cwd and beside exe"
         );
+        let beside = exe.join("../plugins/gateway-pi");
+        fs::create_dir_all(&beside).unwrap();
+        fs::write(beside.join("proxy.mjs"), "").unwrap();
+        assert_eq!(proxy_path_in(None, Some(&dir), Some(&exe), &home), beside.join("proxy.mjs"));
         fs::write(dir.join("proxy.mjs"), "").unwrap();
-        assert_eq!(proxy_path_in(None, Some(&dir), Some(&exe)), dir.join("proxy.mjs"));
+        assert_eq!(proxy_path_in(None, Some(&dir), Some(&exe), &home), dir.join("proxy.mjs"));
     }
 
     #[test]
