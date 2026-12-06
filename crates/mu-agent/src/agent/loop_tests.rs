@@ -2568,3 +2568,40 @@ fn a_budget_needs_a_subagent_and_a_nonzero_ceiling() {
         );
     });
 }
+
+#[test]
+fn read_tool_end_event_preserves_image_attachments() {
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+        0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d,
+        0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    run(async {
+        let dir = tmp_dir();
+        std::fs::write(dir.join("pic.png"), PNG).unwrap();
+        let read_call =
+            Block::ToolCall { id: "tc1".into(), name: "read".into(), arguments: json!({"path": "pic.png"}) };
+        let (mut a, mut rx) = agent_in(
+            vec![
+                Ok(assistant(vec![read_call], StopReason::ToolUse)),
+                Ok(assistant(vec![Block::text("seen")], StopReason::Stop)),
+            ],
+            Configs::default(),
+            RunConfig::default(),
+            dir.clone(),
+        );
+        a.turn(Some("look".into())).await;
+        let events = drain(&mut rx);
+        let images = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolEnd { name, output, .. } if name == "read" => Some(&output.images),
+                _ => None,
+            })
+            .expect("read ToolEnd event");
+        assert_eq!(images.len(), 1, "{images:?}");
+        assert_eq!(images[0].mime_type, "image/png");
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}

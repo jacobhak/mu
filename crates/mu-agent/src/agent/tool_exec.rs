@@ -540,7 +540,7 @@ impl Agent {
                 display: out.display.clone(),
                 details: out.details.clone(),
                 meta: out.meta.clone(),
-                images: Vec::new(),
+                images: out.images.clone(),
                 changes: std::mem::take(&mut out.changes),
             },
         });

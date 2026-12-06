@@ -1921,7 +1921,7 @@ mod events;
 mod history;
 mod images;
 mod input;
-mod open;
+pub(crate) mod open;
 mod pointer;
 mod render;
 mod schedule;

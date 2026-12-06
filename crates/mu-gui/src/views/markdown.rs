@@ -14,6 +14,7 @@ use mu_front::text::markdown::{Markdown, links};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
@@ -497,7 +498,7 @@ impl<'a> Cur<'a> {
                     stack.push(sty);
                     sty.link = true;
                     if self.linked
-                        && let Some(u) = style::link(url)
+                        && let Some(u) = markdown_link(url)
                     {
                         sty.url = out.intern(u);
                     }
@@ -571,7 +572,7 @@ impl<'a> Cur<'a> {
         } else {
             let (ranges, urls): (Vec<_>, Vec<_>) = clicks.into_iter().unzip();
             let id = crate::ux::press::item_id2("md-text", self.key as usize, span as usize);
-            let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, _, cx| cx.open_url(&urls[i]));
+            let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, _, cx| open_link(&urls[i], cx));
             div().min_w_0().child(clickable)
         };
         attach_text_select(wrap, span, raw_text, layout, self.select.as_ref()).into_any_element()
@@ -967,6 +968,32 @@ fn key(src: &str) -> u64 {
     h.finish()
 }
 
+/// A markdown link URL the desktop app will open on click: `http(s)://` or a local non-executable `file://`.
+fn markdown_link(url: &str) -> Option<Arc<str>> {
+    if let Some(u) = style::link(url) {
+        return Some(u);
+    }
+    file_url_path(url).map(|_| Arc::from(url))
+}
+
+/// The local path of a `file:///` or `file://localhost/` URL, refusing executable extensions.
+fn file_url_path(url: &str) -> Option<PathBuf> {
+    let path = style::file_url_path(url)?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if crate::session::open::NEVER_OPEN.contains(&ext.as_str()) {
+        return None;
+    }
+    Some(path)
+}
+
+fn open_link(url: &str, cx: &mut App) {
+    if let Some(path) = file_url_path(url) {
+        cx.open_with_system(&path);
+    } else {
+        cx.open_url(url);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,5 +1054,26 @@ mod tests {
     fn a_link_text_that_is_its_url_is_clicked_once() {
         let p = inline_of("[https://a.b](https://a.b)", true);
         assert_eq!(urls(&p), ["https://a.b"]);
+    }
+
+    #[test]
+    fn local_file_links_are_clickable_and_resolve_paths() {
+        let p = inline_of("[sheet](file:///tmp/my%20dir/contact-sheet.png#L10-L20)", true);
+        assert_eq!(urls(&p), ["file:///tmp/my%20dir/contact-sheet.png#L10-L20"]);
+        assert_eq!(
+            file_url_path("file:///tmp/my%20dir/contact-sheet.png#L10-L20"),
+            Some(PathBuf::from("/tmp/my dir/contact-sheet.png"))
+        );
+        assert_eq!(file_url_path("file://localhost/tmp/a.rs?x=1#L2"), Some(PathBuf::from("/tmp/a.rs")));
+        for bad in [
+            "file://remote.host/share/a.png",
+            "file:///Applications/Evil.app",
+            "file:///tmp/run.command",
+            "file:///tmp/a%00b.png",
+            "file:///tmp/a\nb.png",
+            "javascript:alert(1)",
+        ] {
+            assert!(markdown_link(bad).is_none(), "{bad:?}");
+        }
     }
 }

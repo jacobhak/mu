@@ -1862,3 +1862,31 @@ fn pointer_text_selection_copies_characters_words_and_transitions_across_blocks(
     });
     assert_eq!(vcx.read_from_clipboard().and_then(|c| c.text()), Some("first prompt here\n\nalpha beta gamma".into()));
 }
+
+#[gpui::test]
+fn read_tool_result_image_renders_thumbnail_and_opens_quicklook(cx: &mut TestAppContext) {
+    use crate::views::transcript::Touch;
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+        0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d,
+        0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let (view, vcx) = setup(cx);
+    let img = mu_base::image::from_bytes(PNG.to_vec()).expect("store png blob");
+    let mut output = mu_base::tool::ToolOutput::ok("Image: pic.png (image/png, 67 bytes)");
+    output.images.push(img);
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolStart { id: "r1".into(), name: "read".into(), args: json!({"path": "pic.png"}), builtin: true },
+    );
+    event(vcx, &view, AgentEvent::ToolEnd { id: "r1".into(), name: "read".into(), output });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert!(vcx.debug_bounds("thumbnail").is_some(), "read tool result should render an inline image thumbnail");
+    let block_id = view.read_with(vcx, |v, _| v.agent.entries().last().expect("result entry").id);
+    view.update_in(vcx, |v, window, cx| v.touch(Touch::Image(block_id, 0), window, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("quicklook").is_some(), "clicking the read thumbnail opens Quick Look");
+}

@@ -276,6 +276,10 @@ if [ "$want_gui" = 1 ] && { [ -n "$src" ] || [ "$gui_asset" = 1 ]; }; then
     *)
       cp "$tmp/gui/mu-gui/mu-gui" "$home/bin/.mu-gui.new"
       mv -f "$home/bin/.mu-gui.new" "$home/bin/mu-gui"
+      if [ -f "$tmp/gui/mu-gui/mu.png" ]; then
+        mkdir -p "$HOME/.local/share/icons/hicolor/512x512/apps"
+        cp "$tmp/gui/mu-gui/mu.png" "$HOME/.local/share/icons/hicolor/512x512/apps/mu.png"
+      fi
       mkdir -p "$HOME/.local/share/applications"
       sed "s|^Exec=.*|Exec=$home/bin/mu-gui|" "$tmp/gui/mu-gui/mu-gui.desktop" > "$HOME/.local/share/applications/mu-gui.desktop"
       echo "installed $home/bin/mu-gui" ;;
