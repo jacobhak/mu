@@ -231,8 +231,7 @@ async fn command(
         tell(out, ChildEvent::Exited(Err("no program to run".into())));
         return;
     };
-    // gate: allow(ui-thread-io) runs on the child's own runtime thread, never the UI thread
-    let mut cmd = tokio::process::Command::new(program);
+    let mut cmd = mu_common::paths::tokio_command(program);
     // The window has no terminal to give the program: its streams go nowhere.
     // Its own group, so Cancel reaches what the shell started too.
     crate::launch::unmask(cmd.as_std_mut());

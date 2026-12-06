@@ -3,7 +3,6 @@
 //! the command ends (an agent takes a moment to start): run them off the UI thread.
 
 use mu_base::live::ClientInfo;
-use mu_common::paths::apply_profile_env;
 use mu_front::attach::Link;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
@@ -57,10 +56,10 @@ pub fn init() {
 }
 
 /// A command whose child starts with no blocked signals. GPUI's executor threads on macOS block SIGTERM, and
-/// a child that inherits that mask cannot be stopped. Every `Command` the app runs is made here.
+/// a child that inherits that mask cannot be stopped. It also sees the profile the app switched to
+/// (`mu_common::paths::command`). Every `Command` the app runs is made here, or by `mu_common::paths::tokio_command`.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    // gate: allow(ui-thread-io) only builds the command; running it is the caller's, off the UI thread
-    let mut command = Command::new(program);
+    let mut command = mu_common::paths::command(program);
     unmask(&mut command);
     command
 }
@@ -72,19 +71,9 @@ pub fn unmask(command: &mut Command) {
     unsafe { command.pre_exec(mu_base::process::clear_signal_mask) };
 }
 
-/// Shell env prefix for a `Link` command when the GUI has overridden the profile at runtime.
-fn profile_link_prefix() -> String {
-    match mu_common::paths::profile_override() {
-        None => String::new(),
-        Some(Some(p)) => format!("MU_PROFILE={} ", shell_quote(&p)),
-        Some(None) => "MU_PROFILE= OMP_PROFILE= PI_PROFILE= ".to_string(),
-    }
-}
-
 fn run(mu: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
     crate::guard::blocking("running mu");
     let mut command = command(mu);
-    apply_profile_env(&mut command);
     command.args(args).stdin(Stdio::null());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
@@ -213,7 +202,6 @@ pub fn stop_agent(mu: &Path, id: &str) -> Result<(), String> {
 pub fn stop_agent_spawned(mu: &Path, id: &str) -> Result<std::process::Child, String> {
     crate::guard::blocking("starting mu agent stop");
     let mut cmd = command(mu);
-    apply_profile_env(&mut cmd);
     cmd.args(["agent", "stop", id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -259,15 +247,12 @@ pub fn host_link(mu: &Path) -> Link {
     // In the directory a draft starts agents in: a program started from the Dock has `/`, which the host would
     // scan for nested AGENTS.md files until that times out.
     let dir = shell_quote(&start_dir().to_string_lossy());
-    Link::new(format!("cd {dir} && {}{} host --stdio", profile_link_prefix(), shell_quote(&mu.to_string_lossy())), None)
+    Link::new(format!("cd {dir} && {} host --stdio", shell_quote(&mu.to_string_lossy())), None)
 }
 
 /// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.
 pub fn link_to(mu: &Path, id: &str) -> Link {
-    Link::new(
-        format!("{}{} attach --stdio {}", profile_link_prefix(), shell_quote(&mu.to_string_lossy()), shell_quote(id)),
-        None,
-    )
+    Link::new(format!("{} attach --stdio {}", shell_quote(&mu.to_string_lossy()), shell_quote(id)), None)
 }
 
 fn shell_quote(s: &str) -> String {

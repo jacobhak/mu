@@ -229,6 +229,7 @@ fn run_parallel(out: &Path, only: &str, area_names: &[&'static str], jobs: usize
     finish_findings(advisory, failing)
 }
 
+#[allow(clippy::disallowed_methods, reason = "starts this renderer again; it reads no profile")]
 fn run_worker(exe: &Path, worker_dir: &Path, area: &str, only: &str) -> Result<WorkerReport> {
     let _ = std::fs::remove_dir_all(worker_dir);
     std::fs::create_dir_all(worker_dir)?;
