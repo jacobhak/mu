@@ -1266,7 +1266,8 @@ fn bash_body<'a>(e: &Entry, output: &'a [String]) -> Option<&'a [String]> {
     (e.fold.expanded() && !output.is_empty()).then_some(output)
 }
 
-/// A bash card with a compact header, an expanded command well, and optional output.
+/// A bash card with a compact header, an expanded command well, and optional output. The header names the
+/// command only while the well is closed: open, the well holds it once.
 fn bash_card(
     cx: &Cx<'_>,
     here: &Here,
@@ -1280,6 +1281,7 @@ fn bash_card(
     let trimmed = command.trim_end();
     let summary = trimmed.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     let slot = lead(t, here, fold_of.map(|e| e.fold), Icon::Terminal, t.tertiary);
+    let in_well = show_command && !command.is_empty();
     let title = div()
         .flex()
         .flex_grow(1.0)
@@ -1288,7 +1290,13 @@ fn bash_card(
         .gap(px(metrics::STACK))
         .debug_selector(|| "bash-title".to_string())
         .child(slot)
-        .child(press::truncated(here.id("summary"), mono(t).flex_1().child(summary.to_string()), summary.to_string()));
+        .children((!in_well).then(|| {
+            div().flex().flex_1().min_w_0().debug_selector(|| "bash-summary".to_string()).child(press::truncated(
+                here.id("summary"),
+                mono(t).flex_1().child(summary.to_string()),
+                summary.to_string(),
+            ))
+        }));
     let head = div()
         .flex()
         .flex_wrap()
@@ -1303,7 +1311,7 @@ fn bash_card(
         None => head.into_any_element(),
     };
     let mut out = card(t).w_full().min_w_0().overflow_hidden().child(head);
-    if show_command && !command.is_empty() {
+    if in_well {
         let cmd_lines = mono(t).flex().flex_col().min_w_0().text_color(t.text).children(
             command
                 .split('\n')
