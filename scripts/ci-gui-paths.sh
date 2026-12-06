@@ -21,6 +21,7 @@ while IFS= read -r f; do
     crates/mu-session/*|crates/mu-agent/*|crates/mu-antigravity/*|crates/mu-claude/*|\
     crates/mu-provider/*|crates/mu-tools/*|crates/mu-tui/*|crates/mu-testutil/*|\
     scripts/gui-checks.sh|scripts/package-gui.sh|scripts/ci-gui-paths.sh|\
+    scripts/lib-layout.sh|scripts/build-mcp-http.sh|\
     .github/workflows/ci.yml|.github/runner/*)
       echo "true"
       exit 0

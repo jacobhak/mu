@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
+# First-party binaries shipped in a release and bundled alongside mu-gui.
+MU_BINS=(mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory mu-remote)
+
 # stage_layout <repo-root> <release-dir> <dest-dir>: lays out the mu distribution under <dest-dir>/mu.
 stage_layout() {
   local root="$1" rel="$2" dest="$3" p
   rm -rf "$dest/mu"
   mkdir -p "$dest/mu/bin" "$dest/mu/plugins" "$dest/mu/scripts"
-  for p in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory mu-remote; do
+  for p in "${MU_BINS[@]}"; do
     cp "$rel/$p" "$dest/mu/bin/$p"
   done
   for p in gateway predict memory; do

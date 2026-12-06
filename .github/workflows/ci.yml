@@ -139,7 +139,8 @@ jobs:
       # The app bundle builds and its signature holds (a debug build: the release one is the release job's).
       - if: steps.paths.outputs.run == 'true'
         run: |
-          cargo build -p mu-gui -p mu --locked
+          cargo build --workspace --locked
+          MU_PACKAGE_PROFILE=debug scripts/build-mcp-http.sh build
           MU_PACKAGE_PROFILE=debug scripts/package-gui.sh
           codesign -v dist/mu.app
   macos:

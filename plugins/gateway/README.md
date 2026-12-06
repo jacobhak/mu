@@ -67,9 +67,10 @@ A profile name must be one path component (no `/`, not `.` or `..`); anything el
 ## How it finds omp
 
 1. `$MU_GATEWAY_OMP`, if set.
-2. The `omp` next to the `mu-gateway` binary (`~/.mu/bin/omp`), which mu's `scripts/install.sh --with-omp`
-   installs at the `omp` pin in `upstream.toml` (`scripts/fetch-omp.sh`, which checks the release's checksum). An
-   omp already installed there is kept at the pin by later installs and `mu update`.
+2. The `omp` next to the `mu-gateway` binary, else `$MU_HOME/bin/omp` (`~/.mu/bin/omp`), which mu's
+   `scripts/install.sh --with-omp` installs at the `omp` pin in `upstream.toml` (`scripts/fetch-omp.sh`, which
+   checks the release's checksum). An omp already installed there is kept at the pin by later installs and
+   `mu update`.
 3. `omp` on `PATH`.
 
 omp's own config and credentials stay where omp keeps them: `~/.omp` (`~/.omp/profiles/<name>` under a profile),
@@ -160,7 +161,7 @@ Anthropic Messages at `/v1/messages`, `/v1/models`, `/v1/usage` and an unauthent
   the daemon, so pi also exits when the daemon dies. Leases, idle timers, `status` and `stop` work as above.
 - **State.** `$MU_GATEWAY_PI_HOME`, else `<mu home>/gateway-pi`, with the same layout as the omp home plus
   `token`; `--profile` selects a mu profile directory only and is not passed to pi.
-- **Finding pi.** `$MU_GATEWAY_PI`, else the `pi` next to the `mu-gateway` binary (`~/.mu/bin/pi`), else `pi` on
+- **Finding pi.** `$MU_GATEWAY_PI`, else `pi` next to the `mu-gateway` binary, else `$MU_HOME/bin/pi`, else `pi` on
   `PATH`. **Finding the proxy.** `$MU_GATEWAY_PI_PROXY`, else `proxy.mjs` in the working directory (mu starts
   plugins in their own directory), else `<exe dir>/../plugins/gateway-pi/proxy.mjs`.
 - **Prices.** A one-shot run of the same command with `MU_GW_PI_MODE=prices` and `MU_GW_PI_OUT=<temp file>`
