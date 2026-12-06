@@ -205,7 +205,7 @@ fn refresh_status_waits_in_the_backlog_during_a_turn() {
 }
 
 #[test]
-fn compact_waits_in_the_backlog_during_a_turn() {
+fn compact_queues_in_the_inbox_during_a_turn() {
     run(async {
         let (tx, rx) = unbounded_channel();
         let (events, _erx) = unbounded_channel();
@@ -213,7 +213,7 @@ fn compact_waits_in_the_backlog_during_a_turn() {
         let mut q = queue(rx, &inbox, events);
         tx.send(Command::Compact(Some("focus".into()))).unwrap();
         drive(crate::testing::long_turn(), &mut q).await;
-        assert!(matches!(q.backlog.pop_front(), Some(Command::Compact(Some(f))) if f == "focus"));
+        assert_eq!(inbox.borrow().compact.as_ref(), Some(&Some("focus".into())));
     });
 }
 

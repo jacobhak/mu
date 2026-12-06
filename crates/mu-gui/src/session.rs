@@ -1042,6 +1042,9 @@ impl SessionView {
                 self.send(Command::Fork);
             }
             ("compact", _) => {
+                if self.agent.running {
+                    self.notice("Compaction queued for the next step");
+                }
                 self.send(Command::Compact((!arg.is_empty()).then(|| arg.to_string())));
             }
             ("resume", true) => self.load_resume(cx),

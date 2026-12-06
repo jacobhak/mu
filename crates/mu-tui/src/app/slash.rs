@@ -218,7 +218,7 @@ impl App {
 
     pub(super) fn cmd_compact(&mut self, arg: &str) {
         if self.agent.running {
-            self.notice("compaction queued until the current turn finishes");
+            self.notice("compaction queued for the next step");
         }
         self.agent.running = true;
         self.send(Command::Compact((!arg.is_empty()).then(|| arg.to_string())));

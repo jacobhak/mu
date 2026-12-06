@@ -158,7 +158,16 @@ impl Agent {
                     self.turn_end_hook().await;
                     break;
                 }
-                Flow::Done => {}
+                Flow::Done => {
+                    if let Some(focus) = self.take_compact() {
+                        self.run_manual_compact_step(focus.as_deref(), &cancel).await;
+                        if cancel.is_cancelled() {
+                            aborted = true;
+                            self.turn_end_hook().await;
+                            break;
+                        }
+                    }
+                }
             }
             self.turn_end_hook().await;
             if let Some(p) = self.plan.exec_plan.take() {
@@ -228,6 +237,8 @@ impl Agent {
         };
         if self.needs_compaction(extra) {
             self.compact_reporting(cancel).await;
+        } else if let Some(at_ms) = self.autocompact_due_now() {
+            self.run_autocompact(at_ms, cancel).await;
         }
         match step {
             Step::Prompt { input, synthetic } => {
@@ -285,8 +296,15 @@ impl Agent {
         }
         let mut st = LoopState::default();
         loop {
-            if st.compaction == CompactionCheck::Due && self.compaction_due(0) {
+            if let Some(focus) = self.take_compact() {
+                self.run_manual_compact_step(focus.as_deref(), cancel).await;
+                if cancel.is_cancelled() {
+                    return Flow::Aborted;
+                }
+            } else if st.compaction == CompactionCheck::Due && self.compaction_due(0) {
                 self.compact_reporting(cancel).await;
+            } else if let Some(at_ms) = self.autocompact_due_now() {
+                self.run_autocompact(at_ms, cancel).await;
             }
             st.compaction = CompactionCheck::Due;
             // MCP servers without a cached tool list are started and listed once, before the first request.
@@ -366,7 +384,11 @@ impl Agent {
                     None => continue,
                 }
             }
+            let bg = self.start_bg_autocompact(cancel);
             let yielded = self.run_calls(calls, cancel).await;
+            if let Some(bg) = bg {
+                self.finish_bg_autocompact(bg, cancel).await;
+            }
             if cancel.is_cancelled() {
                 return Flow::Aborted;
             }

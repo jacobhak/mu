@@ -1445,7 +1445,7 @@ pub(super) mod tests {
         app.agent.running = true;
         app.submit(UserInput::from("/compact keep x"), false);
         assert!(matches!(commands.try_recv(), Ok(Command::Compact(Some(f))) if f == "keep x"));
-        assert!(transcript_text(&app).contains("compaction queued until the current turn finishes"));
+        assert!(transcript_text(&app).contains("compaction queued for the next step"));
         assert!(!transcript_text(&app).contains("busy"));
     }
 
