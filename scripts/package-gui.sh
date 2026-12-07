@@ -71,7 +71,7 @@ Type=Application
 Name=mu
 Comment=Coding agent
 Exec=mu-gui
-Icon=${icon:-mu}
+Icon=mu
 Terminal=false
 Categories=Development;
 DESKTOP

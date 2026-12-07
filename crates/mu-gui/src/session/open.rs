@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// How much of a file decides whether it is text.
 const SNIFF: usize = 8 * 1024;
 /// Files the system's app would run rather than show.
-const NEVER_OPEN: [&str; 19] = [
+pub(crate) const NEVER_OPEN: [&str; 19] = [
     "app", "command", "desktop", "terminal", "scpt", "workflow", "jar", "dmg", "pkg", "exe", "bat", "cmd", "com",
     "msi", "ps1", "lnk", "url", "webloc", "inetloc",
 ];

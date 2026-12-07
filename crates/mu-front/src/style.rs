@@ -159,6 +159,34 @@ pub fn link(url: &str) -> Option<Arc<str>> {
     link_ok(url).then(|| Arc::from(url))
 }
 
+/// The local path of a `file:///` or `file://localhost/` URL, stripping any `?query` or `#fragment`.
+pub fn file_url_path(url: &str) -> Option<std::path::PathBuf> {
+    if url.len() > LINK_MAX || url.chars().any(char::is_control) {
+        return None;
+    }
+    let rest = url.strip_prefix("file://localhost").or_else(|| url.strip_prefix("file://"))?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let raw = rest.split(['#', '?']).next()?;
+    let mut out = Vec::with_capacity(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hi = (b[i + 1] as char).to_digit(16)?;
+            let lo = (b[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    (!decoded.contains('\0')).then(|| std::path::PathBuf::from(decoded))
+}
+
 pub fn plain(text: impl Into<String>) -> Line {
     vec![Span::new(text)]
 }
