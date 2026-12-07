@@ -4,7 +4,8 @@ use crate::setup::Start;
 use crate::views::memory::MemoryFile;
 use crate::views::settings::Pane;
 use mu_base::config::{
-    AgentGroup, AgentScope, Configs, DisplayFold, JumpCount, MuDisplay, MuGui, MuNotify, MuStatus, NotifyKind, Word,
+    AgentGroup, AgentScope, Configs, DisplayFold, JumpCount, MuDisplay, MuGui, MuNotify, MuStatus, NotifyKind,
+    OpenSession, Word,
 };
 use mu_front::host::keys::KeyFacts;
 use mu_front::host::mcp::McpServers;
@@ -47,6 +48,7 @@ impl Prefs {
             Choice::AgentList => self.gui.agent_list.word(),
             Choice::AgentGroup => self.gui.agent_group.word(),
             Choice::JumpCounts => self.gui.jump_counts.word(),
+            Choice::OpenSession => self.gui.open_session.word(),
         }
     }
 
@@ -77,6 +79,8 @@ pub enum Choice {
     AgentGroup,
     /// `[gui] jump_counts`.
     JumpCounts,
+    /// `[gui] open_session`.
+    OpenSession,
 }
 
 impl Choice {
@@ -85,6 +89,7 @@ impl Choice {
             Choice::AgentList => "agent_list",
             Choice::AgentGroup => "agent_group",
             Choice::JumpCounts => "jump_counts",
+            Choice::OpenSession => "open_session",
         }
     }
 
@@ -98,6 +103,7 @@ impl Choice {
             Choice::AgentList => after::<AgentScope>(now),
             Choice::AgentGroup => after::<AgentGroup>(now),
             Choice::JumpCounts => after::<JumpCount>(now),
+            Choice::OpenSession => after::<OpenSession>(now),
         }
     }
 
@@ -107,6 +113,10 @@ impl Choice {
             (Choice::AgentGroup, "state") => "By state",
             (Choice::AgentGroup, "project") => "By project",
             (Choice::AgentGroup, "none") => "Flat",
+            (Choice::OpenSession, "fit") => "Fit beside, else new tab",
+            (Choice::OpenSession, "replace") => "Replace the focused tile",
+            (Choice::OpenSession, "split") => "Split the focused tile",
+            (Choice::OpenSession, "tab") => "New tab",
             (_, "all") => "All agents",
             (_, "live") => "Running and idle",
             (_, "tab") => "In this tab",
@@ -161,6 +171,7 @@ pub enum Field {
     ErrPercent,
     ErrTokens,
     ProjectRows,
+    MinTileWidth,
 }
 
 impl Field {
@@ -175,6 +186,7 @@ impl Field {
             Field::WarnTokens => p.status.warn_tokens.to_string(),
             Field::ErrTokens => p.status.err_tokens.to_string(),
             Field::ProjectRows => p.gui.project_rows.to_string(),
+            Field::MinTileWidth => p.gui.min_tile_width.to_string(),
         }
     }
 }

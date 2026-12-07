@@ -41,19 +41,11 @@ impl Shell {
                     None => (None, Vec::new()),
                 };
                 let ordinal = |id: TileId| kept.iter().position(|k| *k == id);
-                let bar = |bar: &Option<Bar>, on: bool| {
-                    bar.as_ref().map(|b| SavedBar {
-                        on,
-                        mode: b.mode,
-                        selected: b.selected,
-                        views: b.views.iter().filter_map(|v| layouts::leaf(v, &agent_of)).collect(),
-                    })
-                };
                 SavedTab {
                     name: tab.name.clone(),
                     root,
-                    left: bar(&tab.left, tab.left_on),
-                    right: bar(&tab.right, tab.right_on),
+                    left: None,
+                    right: bar_of(&tab.right, tab.right_on, &agent_of),
                     focus: match tab.focus {
                         Focus::Tile(id) => ordinal(id).map(|n| SavedFocus::Tile { n }),
                         Focus::Bar(side) => Some(SavedFocus::Bar { side }),
@@ -78,7 +70,8 @@ impl Shell {
             folded: self.agent_shape.folded.iter().cloned().collect(),
             more: self.agent_shape.more.iter().cloned().collect(),
         };
-        Workspace { active: self.active, window: Some(window), tabs, sessions: files.into_inner(), agents }
+        let left = self.tabs.get(self.active).and_then(|t| bar_of(&t.left, t.left_on, &agent_of));
+        Workspace { active: self.active, window: Some(window), left, tabs, sessions: files.into_inner(), agents }
     }
 
     /// Queues the workspace for writing when it differs from the last one. One write runs at a time, so the file is
@@ -186,14 +179,14 @@ impl Shell {
                 };
                 let built = st.root.as_ref().and_then(|root| layouts::build(root, &mut attach));
                 let last = built.as_ref().and_then(|b| b.2);
-                let mut bar = |b: &Option<SavedBar>| -> Option<(Bar, bool)> {
-                    let b = b.as_ref()?;
+                let mut bar = |b: Option<&SavedBar>| -> Option<(Bar, bool)> {
+                    let b = b?;
                     let views: Vec<ViewKind> =
                         b.views.iter().filter_map(|v| layouts::build_view(v, last, &mut attach)).map(|v| v.0).collect();
                     let selected = b.selected.min(views.len().saturating_sub(1));
                     (!views.is_empty()).then_some((Bar { views, mode: b.mode, selected }, b.on))
                 };
-                (built, [bar(&st.left), bar(&st.right)])
+                (built, [bar(saved.left.as_ref().or(st.left.as_ref())), bar(st.right.as_ref())])
             };
             let mut tab = match built {
                 Some((root, tiles, last)) => {
@@ -211,13 +204,13 @@ impl Shell {
             if let Some((bar, on)) = right {
                 (tab.right, tab.right_on) = (Some(bar), on);
             }
-            // Tile `n` of the saved arrangement was made the `n`th (ids run in tree order).
-            tab.zoom = st.zoom.filter(|n| tab.tiles.contains_key(n));
             match st.focus {
                 Some(SavedFocus::Tile { n }) => tab.set_focus(Focus::Tile(n)),
                 Some(SavedFocus::Bar { side }) => tab.set_focus(Focus::Bar(side)),
                 None => {}
             }
+            // Tile `n` of the saved arrangement was made the `n`th (ids run in tree order).
+            tab.zoom = st.zoom.filter(|n| tab.tiles.contains_key(n));
             tabs.push(tab);
         }
         if tabs.is_empty() {
@@ -225,11 +218,21 @@ impl Shell {
         }
         self.active = saved.active.min(tabs.len() - 1);
         self.tabs = tabs;
+        self.share_left_bar();
         self.agent_shape.folded = saved.agents.folded.iter().cloned().collect();
         self.agent_shape.more = saved.agents.more.iter().cloned().collect();
         self.after_change(window, cx);
         true
     }
+}
+
+fn bar_of(bar: &Option<Bar>, on: bool, agent_of: &dyn Fn(SessionKey) -> Option<String>) -> Option<SavedBar> {
+    bar.as_ref().map(|b| SavedBar {
+        on,
+        mode: b.mode,
+        selected: b.selected,
+        views: b.views.iter().filter_map(|v| layouts::leaf(v, agent_of)).collect(),
+    })
 }
 
 #[cfg(test)]

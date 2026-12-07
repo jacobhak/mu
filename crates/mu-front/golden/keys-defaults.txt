@@ -52,6 +52,9 @@ jobs.bottom: End, G
 jobs.page_down: PageDown
 jobs.page_up: PageUp
 jobs.open: Enter
+jobs.open_tab: Super+Enter, Ctrl+Enter
+jobs.open_split: Alt+Enter
+jobs.open_replace: Shift+Enter
 jobs.switch_tab: Tab, Shift+Tab
 jobs.kill: x
 jobs.kill_all: X

@@ -214,6 +214,7 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
         waiting_since: None,
         recent: false,
         fresh: false,
+        open: Default::default(),
     };
     shell.update_in(vcx, |s, _, cx| {
         let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
@@ -536,6 +537,7 @@ fn list_row(key: &str, project: &str, recent: bool) -> crate::views::agents::Row
         waiting_since: None,
         recent,
         fresh: false,
+        open: Default::default(),
     }
 }
 
@@ -1309,4 +1311,320 @@ fn the_menu_marks_follow_the_sidebars_and_the_rename_item_needs_a_session(cx: &m
         s.menu_slash("/rename ", window, cx);
         assert_eq!(s.note, None, "a focused session takes the command");
     });
+}
+
+// ---------------------------------------------------------------- opening a session
+
+mod opening {
+    use super::super::agents::fits;
+    use super::*;
+    use mu_base::config::OpenSession;
+
+    fn agent(s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>, id: &str) -> SessionKey {
+        let k = s.new_session(window, cx);
+        s.sessions[&k].update(cx, |v, _| v.set_agent_id(id.into()));
+        k
+    }
+
+    fn draft(s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>, text: &str) -> SessionKey {
+        let k = s.new_session(window, cx);
+        let settings = s.opts.draft.clone();
+        s.sessions[&k].update(cx, |v, cx| {
+            v.make_draft(settings, None, window, cx);
+            if !text.is_empty() {
+                v.draft(text, window, cx);
+            }
+        });
+        k
+    }
+
+    /// A shell with one tab of one tile showing `first` (a draft with `text`, or an agent when `None`).
+    fn one_tile(
+        shell: &Entity<Shell>,
+        vcx: &mut VisualTestContext,
+        mode: OpenSession,
+        first: Option<&str>,
+    ) -> SessionKey {
+        shell.update_in(vcx, |s, window, cx| {
+            s.opts.gui.open_session = mode;
+            s.opts.gui.min_tile_width = 100;
+            let k = match first {
+                Some(text) => draft(s, window, cx, text),
+                None => agent(s, window, cx, "first"),
+            };
+            s.tabs = vec![Tab::new(ViewKind::Session(k))];
+            s.active = 0;
+            s.after_change(window, cx);
+            k
+        })
+    }
+
+    fn open(shell: &Entity<Shell>, vcx: &mut VisualTestContext, id: &str, how: Option<OpenSession>) -> SessionKey {
+        shell.update_in(vcx, |s, window, cx| {
+            let k = agent(s, window, cx, id);
+            s.open_session(k, how, window, cx);
+            s.after_change(window, cx);
+            k
+        })
+    }
+
+    #[test]
+    fn fit_needs_room_for_one_more_column_beside_the_open_bars() {
+        assert!(fits(1500.0, (false, false), 2, 500));
+        assert!(!fits(1500.0, (false, false), 3, 500));
+        assert!(fits(1500.0, (true, false), 1, 500), "(1500 - 261) / 2");
+        assert!(!fits(1500.0, (true, false), 2, 500), "(1500 - 261) / 3");
+        assert!(!fits(1500.0, (true, true), 1, 500), "(1500 - 261 - 301) / 2");
+    }
+
+    #[gpui::test]
+    fn fit_adds_equal_columns_then_opens_a_tab_and_leaves_the_tab_alone(cx: &mut TestAppContext) {
+        let (shell, vcx) = setup(cx);
+        let first = one_tile(&shell, vcx, OpenSession::Fit, None);
+        let b = open(&shell, vcx, "b", None);
+        shell.read_with(vcx, |s, _| {
+            assert_eq!((s.tabs.len(), s.tab().columns()), (1, 2));
+            assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(b)));
+        });
+        shell.update_in(vcx, |s, _, _| {
+            s.opts.gui.min_tile_width = 100_000;
+            s.tab_mut().set_focus(Focus::Tile(0));
+            s.tab_mut().toggle_zoom();
+        });
+        let c = open(&shell, vcx, "c", None);
+        shell.read_with(vcx, |s, _| {
+            assert_eq!((s.tabs.len(), s.active), (2, 1), "too narrow: a new tab comes forward");
+            assert_eq!(s.tab().first_session(), Some(c));
+            assert_eq!(s.tabs[0].columns(), 2);
+            assert_eq!(s.tabs[0].zoom, Some(0), "the tab it left keeps its layout and zoom");
+            assert_eq!(s.tabs[0].kind(0), Some(&ViewKind::Session(first)));
+        });
+    }
+
+    #[gpui::test]
+    fn split_replace_and_tab_place_by_mode_and_a_one_off_overrides_it(cx: &mut TestAppContext) {
+        let (shell, vcx) = setup(cx);
+        let first = one_tile(&shell, vcx, OpenSession::Split, None);
+        open(&shell, vcx, "b", None);
+        shell.read_with(vcx, |s, _| assert_eq!((s.tabs.len(), s.tab().tiles.len()), (1, 2), "split"));
+        shell.update(vcx, |s, _| s.opts.gui.open_session = OpenSession::Tab);
+        open(&shell, vcx, "c", None);
+        shell.read_with(vcx, |s, _| assert_eq!((s.tabs.len(), s.active, s.tabs[0].tiles.len()), (2, 1, 2), "tab"));
+        shell.update_in(vcx, |s, _, _| s.active = 0);
+        let d = open(&shell, vcx, "d", Some(OpenSession::Replace));
+        shell.read_with(vcx, |s, _| {
+            assert_eq!((s.tabs.len(), s.tab().tiles.len()), (2, 2), "a Shift-click replaces whatever the mode is");
+            assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(d)));
+        });
+        shell.update(vcx, |s, _| s.opts.gui.open_session = OpenSession::Replace);
+        open(&shell, vcx, "e", Some(OpenSession::Split));
+        shell.read_with(vcx, |s, _| {
+            assert_eq!(s.tab().tiles.len(), 3, "an Alt-click splits");
+            assert!(s.tab().tiles.values().any(|v| *v == ViewKind::Session(first)));
+        });
+        open(&shell, vcx, "f", Some(OpenSession::Tab));
+        shell.read_with(vcx, |s, _| assert_eq!(s.tabs.len(), 3, "a Cmd-click opens a tab"));
+    }
+
+    #[gpui::test]
+    fn an_untouched_empty_draft_is_filled_in_place_and_a_draft_with_text_is_kept(cx: &mut TestAppContext) {
+        for mode in [OpenSession::Fit, OpenSession::Split, OpenSession::Tab] {
+            let (shell, vcx) = setup(cx);
+            let blank = one_tile(&shell, vcx, mode, Some(""));
+            let a = open(&shell, vcx, "a", None);
+            shell.read_with(vcx, |s, _| {
+                assert_eq!((s.tabs.len(), s.tab().tiles.len()), (1, 1), "{mode:?}: no blank draft is left beside");
+                assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(a)));
+                assert!(!s.sessions.contains_key(&blank), "{mode:?}: the empty draft is released");
+            });
+        }
+        for mode in [OpenSession::Fit, OpenSession::Split, OpenSession::Tab] {
+            let (shell, vcx) = setup(cx);
+            let typed = one_tile(&shell, vcx, mode, Some("work in progress"));
+            open(&shell, vcx, "a", None);
+            shell.read_with(vcx, |s, cx| {
+                assert!(s.tabs.iter().any(|t| t.views().any(|v| *v == ViewKind::Session(typed))), "{mode:?}");
+                assert_eq!(s.sessions[&typed].read(cx).composer_text(cx), "work in progress");
+            });
+        }
+        let (shell, vcx) = setup(cx);
+        let typed = one_tile(&shell, vcx, OpenSession::Replace, Some("kept text"));
+        open(&shell, vcx, "a", None);
+        shell.read_with(vcx, |s, _| assert!(s.parked_drafts.contains(&typed), "replace parks a draft with text"));
+    }
+
+    #[gpui::test]
+    fn a_tab_in_tab_mode_with_two_tiles_does_not_reuse_a_blank_draft(cx: &mut TestAppContext) {
+        let (shell, vcx) = setup(cx);
+        one_tile(&shell, vcx, OpenSession::Tab, Some(""));
+        shell.update_in(vcx, |s, window, cx| {
+            let k = agent(s, window, cx, "x");
+            s.tab_mut().split(Some(Axis::Row), ViewKind::Session(k));
+            s.tab_mut().set_focus(Focus::Tile(0));
+        });
+        open(&shell, vcx, "a", None);
+        shell.read_with(vcx, |s, _| assert_eq!((s.tabs.len(), s.tabs[0].tiles.len()), (2, 2)));
+    }
+
+    #[gpui::test]
+    fn a_sidebar_open_goes_by_the_tile_focused_last(cx: &mut TestAppContext) {
+        let (shell, vcx) = setup(cx);
+        one_tile(&shell, vcx, OpenSession::Replace, None);
+        let b = open(&shell, vcx, "b", Some(OpenSession::Split));
+        shell.update_in(vcx, |s, window, cx| {
+            s.tab_mut().set_focus(Focus::Tile(0));
+            s.tab_mut().toggle_bar(Side::Left, ViewKind::Agents);
+            s.tab_mut().set_focus(Focus::Bar(Side::Left));
+            let c = agent(s, window, cx, "c");
+            s.open_session(c, None, window, cx);
+            assert_eq!(s.tab().kind(0), Some(&ViewKind::Session(c)), "tile 0 had the focus last");
+            assert_eq!(s.tab().kind(1), Some(&ViewKind::Session(b)));
+        });
+    }
+
+    #[gpui::test]
+    fn replace_keeps_a_follow_focus_view_open_and_replaces_a_pinned_one(cx: &mut TestAppContext) {
+        let (shell, vcx) = setup(cx);
+        let first = one_tile(&shell, vcx, OpenSession::Replace, None);
+        shell.update_in(vcx, |s, _, _| {
+            s.tab_mut().split(Some(Axis::Row), ViewKind::Review { session: first, pinned: false });
+        });
+        let b = open(&shell, vcx, "b", None);
+        shell.read_with(vcx, |s, _| {
+            assert_eq!(s.tab().kind(0), Some(&ViewKind::Session(b)), "the session tile is replaced");
+            assert_eq!(s.tab().kind(1), Some(&ViewKind::Review { session: b, pinned: false }), "the review follows");
+        });
+        shell.update_in(vcx, |s, _, _| {
+            s.tab_mut().set_focus(Focus::Tile(1));
+            s.tab_mut().pin().unwrap();
+        });
+        let c = open(&shell, vcx, "c", None);
+        shell.read_with(vcx, |s, _| {
+            assert_eq!(s.tab().kind(1), Some(&ViewKind::Session(c)), "a pinned view is replaced as it is");
+            assert_eq!(s.tab().kind(0), Some(&ViewKind::Session(b)));
+        });
+    }
+
+    #[gpui::test]
+    fn an_open_session_is_focused_where_it_is_and_the_zoom_of_a_sibling_ends(cx: &mut TestAppContext) {
+        let (shell, vcx) = setup(cx);
+        let first = one_tile(&shell, vcx, OpenSession::Split, None);
+        let b = open(&shell, vcx, "b", None);
+        shell.update_in(vcx, |s, window, cx| {
+            s.tab_mut().toggle_zoom();
+            assert_eq!(s.tab().zoom, Some(1));
+            s.open_session(first, None, window, cx);
+            assert_eq!((s.tab().focused_view(), s.tab().zoom), (Some(&ViewKind::Session(first)), None));
+            assert_eq!(s.tab().tiles.len(), 2, "no tile is made for it");
+        });
+        // another tab: the open brings it forward
+        shell.update_in(vcx, |s, window, cx| {
+            s.new_tab(window, cx);
+            assert_eq!(s.active, 1);
+            s.open_session(b, None, window, cx);
+            assert_eq!((s.active, s.tab().focused_view()), (0, Some(&ViewKind::Session(b))));
+        });
+    }
+
+    #[gpui::test]
+    fn the_palette_and_the_floating_panel_open_like_the_list(cx: &mut TestAppContext) {
+        let (shell, vcx) = setup(cx);
+        one_tile(&shell, vcx, OpenSession::Split, None);
+        let b = open(&shell, vcx, "b", None);
+        shell.update_in(vcx, |s, window, cx| {
+            s.tab_mut().toggle_bar(Side::Left, ViewKind::Agents);
+            s.tab_mut().set_focus(Focus::Bar(Side::Left));
+            s.show_agent("b".into(), window, cx);
+            assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(b)), "an open session is jumped to");
+            assert!(s.tab().left.as_ref().is_some_and(|l| l.views == [ViewKind::Agents]), "the sidebar stays");
+            let tiles = s.tab().tiles.len();
+            let f = agent(s, window, cx, "f");
+            s.float = Some(f);
+            s.open_float_in_tile(window, cx);
+            assert_eq!((s.float, s.tab().tiles.len()), (None, tiles + 1));
+            assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(f)));
+            assert!(s.tab().left.as_ref().is_some_and(|l| l.views == [ViewKind::Agents]));
+        });
+    }
+
+    #[gpui::test]
+    fn the_left_bar_belongs_to_the_window(cx: &mut TestAppContext) {
+        let (shell, vcx) = setup(cx);
+        one_tile(&shell, vcx, OpenSession::Tab, None);
+        shell.update_in(vcx, |s, window, cx| {
+            s.window_action("toggle_left_bar", window, cx);
+            s.new_tab(window, cx);
+            assert!(s.tab().left_on && s.tab().left.is_some(), "a new tab shows the bar");
+            assert!(s.menu_marks.left_bar);
+            s.window_action("toggle_left_bar", window, cx);
+            s.window_action("tab_1", window, cx);
+            assert!(!s.tab().left_on, "hiding it in one tab hides it in all");
+            s.window_action("focus_left_bar", window, cx);
+            assert_eq!(s.tab().focus, Focus::Bar(Side::Left));
+            s.window_action("next_tab", window, cx);
+            assert_eq!((s.active, s.tab().focus), (1, Focus::Bar(Side::Left)), "the focus stays on the bar");
+            s.window_action("focus_right", window, cx);
+            assert!(s.tab().focused_tile().is_some());
+            s.window_action("focus_left", window, cx);
+            assert_eq!(s.tab().focus, Focus::Bar(Side::Left));
+            let snap = s.workspace_snapshot(window, cx);
+            assert!(snap.left.as_ref().is_some_and(|b| b.on));
+            assert!(snap.tabs.iter().all(|t| t.left.is_none()));
+        });
+    }
+
+    #[gpui::test]
+    fn an_older_workspace_with_a_left_bar_per_tab_restores_the_active_tabs(cx: &mut TestAppContext) {
+        use crate::layouts::LayoutNode;
+        use crate::tiling::BarMode;
+        use crate::workspace::{SavedBar, SavedTab, Workspace};
+        let (shell, vcx) = setup(cx);
+        let bar = |on| Some(SavedBar { on, mode: BarMode::Stacked, selected: 0, views: vec![LayoutNode::Agents] });
+        let tab =
+            |left| SavedTab { name: None, root: Some(LayoutNode::Agents), left, right: None, focus: None, zoom: None };
+        let ws = Workspace { active: 1, tabs: vec![tab(bar(false)), tab(bar(true))], ..Workspace::default() };
+        shell.update_in(vcx, |s, window, cx| {
+            assert!(s.restore_workspace(&ws, &[], window, cx));
+            assert!(s.tabs.iter().all(|t| t.left_on && t.left.is_some()), "every tab takes the active tab's bar");
+        });
+    }
+
+    #[gpui::test]
+    fn rows_say_which_sessions_a_tile_shows_and_which_is_in_focus(cx: &mut TestAppContext) {
+        use crate::views::agents::Open;
+        let (shell, vcx) = setup(cx);
+        one_tile(&shell, vcx, OpenSession::Split, None);
+        open(&shell, vcx, "b", None);
+        shell.update_in(vcx, |s, window, cx| {
+            s.new_tab(window, cx);
+            let t = agent(s, window, cx, "t");
+            s.open_session(t, None, window, cx);
+            s.window_action("tab_1", window, cx);
+            let states = s.open_states(cx);
+            assert_eq!(states.get("first"), Some(&Open::InTab));
+            assert_eq!(states.get("b"), Some(&Open::Focused));
+            assert_eq!(states.get("t"), Some(&Open::OtherTab));
+            assert_eq!(states.get("nobody"), None);
+            s.tab_mut().toggle_bar(Side::Left, ViewKind::Agents);
+            s.tab_mut().set_focus(Focus::Bar(Side::Left));
+            assert_eq!(s.open_states(cx).get("b"), Some(&Open::Focused), "the last tile stays marked");
+        });
+    }
+
+    #[gpui::test]
+    fn an_agent_list_outcome_with_an_override_opens_there(cx: &mut TestAppContext) {
+        use crate::views::agents::Outcome;
+        let (shell, vcx) = setup(cx);
+        one_tile(&shell, vcx, OpenSession::Replace, None);
+        let b = shell.update_in(vcx, |s, window, cx| {
+            let b = agent(s, window, cx, "b");
+            s.opened.insert(b, "row-b".into());
+            b
+        });
+        shell.update_in(vcx, |s, window, cx| {
+            s.agents_action(Outcome::OpenAs("row-b".into(), OpenSession::Tab), window, cx);
+            assert_eq!((s.tabs.len(), s.active), (2, 1));
+            assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(b)));
+        });
+    }
 }

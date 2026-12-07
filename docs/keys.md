@@ -90,6 +90,7 @@ The list, on both of its tabs (Jobs and Sessions), is context `jobs`:
 | `top`, `bottom` | `home`, `g` / `end`, `G` | |
 | `page_down`, `page_up` | `pagedown` / `pageup` | |
 | `open` | `enter` | Jobs: open the transcript. Sessions: peek at the session. |
+| `open_tab`, `open_split`, `open_replace` | `cmd+enter`, `ctrl+enter` / `alt+enter` / `shift+enter` | Desktop sidebar: open the selected session in a new tab, in a split of the focused tile, or in the focused tile, whatever `[gui] open_session` says (the same as a Cmd-click on macOS or Ctrl-click elsewhere, an Alt-click, a Shift-click). The TUI does not read them. |
 | `switch_tab` | `tab`, `shift+tab` | TUI: between Jobs and Sessions. Desktop sidebar: cycle the filter (`Tab`, `Live`, `Project`, `All`). |
 | `kill` | `x` | Jobs: cancel the selected running job. |
 | `kill_all` | `X` | Jobs: cancel every running job (asks first). |

@@ -30,7 +30,7 @@ use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Render, Subscription, Task, WeakEntity,
     Window, div,
 };
-use mu_base::config::JumpCount;
+use mu_base::config::{JumpCount, OpenSession};
 use mu_base::events::Command;
 use mu_front::block::{Block, BlockId};
 use mu_front::child::ChildThen;
@@ -573,14 +573,17 @@ impl TileView {
         }
     }
 
-    /// A click on row `at` of the agent list: it opens (in the focused tile, or in the tile that already shows it).
-    /// A click ends a message that was waiting.
-    fn pick_agent(&mut self, at: usize, cx: &mut Context<Self>) {
+    /// A click on row `at` of the agent list: it opens where `[gui] open_session` says, or where `how` (a modifier
+    /// held) asks. A click ends a message that was waiting.
+    fn pick_agent(&mut self, at: usize, how: Option<OpenSession>, cx: &mut Context<Self>) {
         if matches!(self.agents.mode, agents::Mode::Message { .. }) {
             self.agents.mode = agents::Mode::Plain;
         }
         self.agents.at = at;
-        let outcome = agents::on_enter(&mut self.agents, &self.listing);
+        let outcome = match (agents::on_enter(&mut self.agents, &self.listing), how) {
+            (Ok(Some(AgentOutcome::Open(key))), Some(how)) => Ok(Some(AgentOutcome::OpenAs(key, how))),
+            (outcome, _) => outcome,
+        };
         self.agents_outcome(outcome, cx);
         cx.notify();
     }
@@ -1064,8 +1067,8 @@ impl TileView {
             ViewKind::Agents => {
                 let ctx = agents_context(&self.agents.mode);
                 let weak: WeakEntity<Self> = cx.weak_entity();
-                let pick: agents::Pick = Rc::new(move |at, _, cx: &mut App| {
-                    ux::gone::update(&weak, cx, |this, cx| this.pick_agent(at, cx));
+                let pick: agents::Pick = Rc::new(move |at, how, _, cx: &mut App| {
+                    ux::gone::update(&weak, cx, |this, cx| this.pick_agent(at, how, cx));
                 });
                 let weak: WeakEntity<Self> = cx.weak_entity();
                 let on_head: agents::OnHead = Rc::new(move |head, _, cx: &mut App| {

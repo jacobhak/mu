@@ -29,6 +29,9 @@ pub struct Workspace {
     pub active: usize,
     #[serde(default)]
     pub window: Option<WindowState>,
+    /// The left bar, which every tab shows alike. Older files kept one per tab (`SavedTab::left`).
+    #[serde(default)]
+    pub left: Option<SavedBar>,
     #[serde(default)]
     pub tabs: Vec<SavedTab>,
     /// Where each agent's session lives: a dead agent is started again on its file, in its directory.
@@ -114,7 +117,8 @@ pub struct SavedTab {
     /// The tiles that show something saved; `None` for a tab of drafts alone, which comes back as a new tab.
     #[serde(default)]
     pub root: Option<LayoutNode>,
-    #[serde(default)]
+    /// Only read, from files written before the left bar was the window's.
+    #[serde(default, skip_serializing)]
     pub left: Option<SavedBar>,
     #[serde(default)]
     pub right: Option<SavedBar>,
@@ -174,6 +178,7 @@ mod tests {
         let ws = Workspace {
             active: 1,
             window: Some(WindowState { mode: Mode::Maximized, x: 10.0, y: 20.0, w: 900.0, h: 700.0 }),
+            left: Some(SavedBar { on: true, mode: BarMode::Tabbed, selected: 0, views: vec![LayoutNode::Agents] }),
             tabs: vec![SavedTab {
                 name: Some("work".into()),
                 root: Some(LayoutNode::Split {
@@ -182,7 +187,7 @@ mod tests {
                     a: Box::new(LayoutNode::Session { agent: "a1".into() }),
                     b: Box::new(LayoutNode::Review { pinned: false, agent: None }),
                 }),
-                left: Some(SavedBar { on: true, mode: BarMode::Tabbed, selected: 0, views: vec![LayoutNode::Agents] }),
+                left: None,
                 right: None,
                 focus: Some(SavedFocus::Tile { n: 1 }),
                 zoom: Some(0),
@@ -207,6 +212,13 @@ mod tests {
         };
         let text = serde_json::to_string(&ws).unwrap();
         assert_eq!(serde_json::from_str::<Workspace>(&text).unwrap(), ws);
+    }
+
+    #[test]
+    fn a_workspace_saved_with_a_left_bar_per_tab_still_reads_it() {
+        let old = r#"{"tabs":[{"root":null,"left":{"on":true,"mode":"stacked","selected":0,"views":[]}}]}"#;
+        let ws = serde_json::from_str::<Workspace>(old).unwrap();
+        assert_eq!((ws.left, ws.tabs[0].left.as_ref().map(|b| b.on)), (None, Some(true)));
     }
 
     #[test]

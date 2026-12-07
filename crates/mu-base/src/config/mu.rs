@@ -53,6 +53,11 @@ pub struct MuGui {
     pub jump_counts: JumpCount,
     /// The numbers beside the agents while the number keys' modifier is held.
     pub number_hints: bool,
+    /// Where a session opened from the agent list, the palette or the number keys goes.
+    #[serde(deserialize_with = "lenient")]
+    pub open_session: OpenSession,
+    /// With `open_session = "fit"`: the narrowest a tile may get, in logical pixels, before a new tab opens instead.
+    pub min_tile_width: usize,
 }
 
 impl Default for MuGui {
@@ -63,8 +68,24 @@ impl Default for MuGui {
             project_rows: 5,
             jump_counts: JumpCount::Shown,
             number_hints: true,
+            open_session: OpenSession::Fit,
+            min_tile_width: 500,
         }
     }
+}
+
+/// `[gui] open_session`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpenSession {
+    /// A new column beside the others while each stays `min_tile_width` wide, else a new tab.
+    #[default]
+    Fit,
+    /// The focused tile.
+    Replace,
+    /// A split of the focused tile.
+    Split,
+    /// A new tab.
+    Tab,
 }
 
 /// `[gui] agent_group`.
@@ -126,6 +147,11 @@ impl Word for JumpCount {
     const WORDS: &'static [(&'static str, Self)] = &[("shown", Self::Shown), ("on_screen", Self::OnScreen)];
 }
 
+impl Word for OpenSession {
+    const WORDS: &'static [(&'static str, Self)] =
+        &[("fit", Self::Fit), ("replace", Self::Replace), ("split", Self::Split), ("tab", Self::Tab)];
+}
+
 #[cfg(test)]
 mod gui_tests {
     use super::*;
@@ -135,7 +161,7 @@ mod gui_tests {
         let read = |s: &str| toml::from_str::<MuConfig>(s).expect("parses").gui;
         assert_eq!(read(""), MuGui::default());
         let g = read(
-            "[gui]\nagent_list = \"project\"\nagent_group = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false",
+            "[gui]\nagent_list = \"project\"\nagent_group = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false\nopen_session = \"split\"\nmin_tile_width = 640",
         );
         assert_eq!(
             g,
@@ -144,11 +170,15 @@ mod gui_tests {
                 agent_group: AgentGroup::Project,
                 project_rows: 0,
                 jump_counts: JumpCount::OnScreen,
-                number_hints: false
+                number_hints: false,
+                open_session: OpenSession::Split,
+                min_tile_width: 640
             }
         );
         assert_eq!(read("[gui]\nagent_list = \"everything\"").agent_list, AgentScope::Tab);
         assert_eq!(read("[gui]\nagent_group = \"folders\"").agent_group, AgentGroup::State);
+        assert_eq!(read("[gui]\nopen_session = \"bogus\"").open_session, OpenSession::Fit);
+        assert_eq!(read("").min_tile_width, 500);
         assert_eq!(AgentScope::Live.word(), "live");
     }
 }

@@ -32,7 +32,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseDownEvent, Pixels, Point,
     Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
-use mu_base::config::{AgentGroup, AgentScope, Configs, DisplayFold, MuGui, MuNotify, NotifyKind};
+use mu_base::config::{AgentGroup, AgentScope, Configs, DisplayFold, MuGui, MuNotify, NotifyKind, OpenSession};
 use mu_base::events::Command;
 use mu_base::wire::Role;
 use mu_common::paths;
@@ -463,10 +463,39 @@ impl Shell {
     /// A tab with a new draft; the draft's key.
     fn new_draft_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> SessionKey {
         let key = self.new_draft(window, cx);
-        self.tabs.push(Tab::new(ViewKind::Session(key)));
-        self.active = self.tabs.len() - 1;
+        self.push_tab(ViewKind::Session(key));
         self.after_change(window, cx);
         key
+    }
+
+    /// A new tab showing `kind`, which comes forward. It shows the window's left bar like the others.
+    pub(super) fn push_tab(&mut self, kind: ViewKind) {
+        let mut tab = Tab::new(kind);
+        if let Some(cur) = self.tabs.get(self.active) {
+            tab.adopt_left(cur.left.clone(), cur.left_on);
+        }
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// The left bar is the window's: every tab takes the active tab's, whichever tab changed it.
+    fn share_left_bar(&mut self) {
+        let Some(cur) = self.tabs.get(self.active) else { return };
+        let (left, on) = (cur.left.clone(), cur.left_on);
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i != self.active && (tab.left_on != on || tab.left != left) {
+                tab.adopt_left(left.clone(), on);
+            }
+        }
+    }
+
+    /// Shows tab `n`. A focus on the left bar stays on it.
+    fn switch_tab(&mut self, n: usize) {
+        let on_bar = self.tabs.get(self.active).is_some_and(|t| t.focus == Focus::Bar(Side::Left));
+        self.active = n;
+        if on_bar {
+            self.tab_mut().set_focus(Focus::Bar(Side::Left));
+        }
     }
 
     /// A session with no agent: a draft, which shows its settings and starts an agent at its first message. It needs
@@ -667,10 +696,10 @@ impl Shell {
         key
     }
 
-    /// The agent `id` in the focused tile (a row of the palette or the agent list).
+    /// Opens the agent `id` (from the palette or the agent list), attaching one first if needed.
     pub fn show_agent(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.attach_agent(id, window, cx);
-        self.put_focused(ViewKind::Session(key), cx);
+        self.open_session(key, None, window, cx);
         self.after_change(window, cx);
     }
 
@@ -793,7 +822,7 @@ impl Shell {
 
     fn go_tab(&mut self, n: usize) {
         if n < self.tabs.len() {
-            self.active = n;
+            self.switch_tab(n);
         }
     }
 
@@ -824,6 +853,7 @@ impl Shell {
     /// What the tile views and the sessions are told after anything changed: the dropped entities go, the new ones
     /// are made, and each view learns whether it has the focus.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.share_left_bar();
         self.release(cx);
         self.ensure_views(window, cx);
         let visible = self.visible_sessions();
@@ -1524,7 +1554,7 @@ impl Shell {
         if self.tabs.len() < 2 {
             return Err(Refusal::new("There is only one tab."));
         }
-        self.active = (self.active + by) % self.tabs.len();
+        self.switch_tab((self.active + by) % self.tabs.len());
         Ok(())
     }
 
@@ -1536,7 +1566,7 @@ impl Shell {
         if n == self.active {
             return Err(Refusal::new(format!("Tab {} is already shown.", n + 1)));
         }
-        self.active = n;
+        self.switch_tab(n);
         Ok(())
     }
 

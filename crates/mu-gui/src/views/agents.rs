@@ -10,8 +10,8 @@ use super::{
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{self, Refusal, press};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Entity, Hsla, SharedString, Stateful, Window, div, px};
-use mu_base::config::{AgentGroup, AgentScope};
+use gpui::{AnyElement, App, Div, Entity, Hsla, Modifiers, SharedString, Stateful, Window, div, px};
+use mu_base::config::{AgentGroup, AgentScope, OpenSession};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Instant;
@@ -40,6 +40,21 @@ pub struct Row {
     pub recent: bool,
     /// A live agent that has had no message yet: the list says it is waiting for one, not "New session".
     pub fresh: bool,
+    /// Whether a tile shows the session, and whether it is the one in focus.
+    pub open: Open,
+}
+
+/// How a row's session is shown in the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Open {
+    #[default]
+    Closed,
+    /// A tile of another tab shows it.
+    OtherTab,
+    /// A tile of the tab on show shows it.
+    InTab,
+    /// The tab's focused tile shows it, or showed it last while a bar has the focus.
+    Focused,
 }
 
 /// What a fresh agent's row says in place of its title.
@@ -353,6 +368,8 @@ pub enum Outcome {
     Close,
     /// Enter: the agent opens as an observer, in the focused tile, or in the tile that already shows it.
     Open(String),
+    /// A modified Enter or click: the agent opens as `[gui] open_session` would not (a tab, a split, or the tile).
+    OpenAs(String, OpenSession),
     /// `t`: the agent is taken over.
     Take(String),
     /// `s`: the agent's turn stops.
@@ -416,6 +433,9 @@ pub fn on_action(st: &mut State, listing: &Listing, ctx: &str, name: &str) -> Re
         ("jobs", "page_down") => st.at = (st.at + PAGE).min(last),
         ("jobs", "page_up") => st.at = st.at.saturating_sub(PAGE),
         ("jobs", "open") => return ask(Outcome::Open(selected(st, &shown, &q)?)),
+        ("jobs", "open_tab") => return ask(Outcome::OpenAs(selected(st, &shown, &q)?, OpenSession::Tab)),
+        ("jobs", "open_split") => return ask(Outcome::OpenAs(selected(st, &shown, &q)?, OpenSession::Split)),
+        ("jobs", "open_replace") => return ask(Outcome::OpenAs(selected(st, &shown, &q)?, OpenSession::Replace)),
         ("jobs", "take") => return ask(Outcome::Take(selected_live(st, &shown, &q, "take over")?)),
         ("jobs", "stop") => return ask(Outcome::Cancel(selected_live(st, &shown, &q, "stop")?)),
         ("jobs", "terminate") => return ask(Outcome::Terminate(selected_live(st, &shown, &q, "end")?)),
@@ -502,8 +522,23 @@ pub fn set_text(st: &mut State, s: &str) {
 /// How many rows a page moves the selection.
 const PAGE: usize = 10;
 
-/// What a click on a row calls: the row's place among the rows shown.
-pub type Pick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+/// What a click on a row calls: the row's place among the rows shown, and how a held modifier asks it to open.
+pub type Pick = Rc<dyn Fn(usize, Option<OpenSession>, &mut Window, &mut App)>;
+
+/// The one-off placement a click's modifiers ask for: the platform's shortcut key a new tab (`jobs.open_tab`), Alt a
+/// split (`jobs.open_split`), Shift the focused tile (`jobs.open_replace`). The shortcut key is Cmd on macOS.
+pub fn open_override(m: &Modifiers, mac: bool) -> Option<OpenSession> {
+    let secondary = if mac { m.platform } else { m.control };
+    if secondary {
+        Some(OpenSession::Tab)
+    } else if m.alt {
+        Some(OpenSession::Split)
+    } else if m.shift {
+        Some(OpenSession::Replace)
+    } else {
+        None
+    }
+}
 
 /// A row that a click picks (`pick`); a list drawn with none (a scene) is not clickable. `hover` is the fill under
 /// the pointer.
@@ -515,7 +550,7 @@ fn pickable(row: Div, at: usize, pick: Option<&Pick>, hover: Option<Hsla>) -> An
         row,
         hover,
         press::KeyRoute::Bind(&mu_front::keymap::JOBS_OPEN),
-        move |_, window, cx| pick(at, window, cx),
+        move |ev, window, cx| pick(at, open_override(&ev.modifiers(), cx.platform_info().is_mac()), window, cx),
     ))
     .debug_selector(move || format!("agent-row-{at}"))
     .into_any_element()
@@ -817,6 +852,7 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
     if listing.shape.group == AgentGroup::Project {
         return card
             .gap(px(metrics::GRID))
+            .child(open_mark(t, r.open, on))
             .child(title("narrow-title").flex_1())
             .child(pill())
             .child(status(t, r, on))
@@ -838,7 +874,13 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
         .child(div().flex_1())
         .child(status(t, r, on))
         .children(number);
-    card.flex_col().items_stretch().gap(px(0.)).child(top).child(title("narrow-title"))
+    let line = div()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .child(open_mark(t, r.open, on))
+        .child(title("narrow-title").flex_1().min_w_0());
+    card.flex_col().items_stretch().gap(px(0.)).child(top).child(line)
 }
 
 /// The end of a card's first line: a running agent works, one that needs the user says so, the rest give their age
@@ -853,6 +895,20 @@ fn status(t: &Theme, r: &Row, on_selection: bool) -> Div {
         }
         NeedsYou => slot.text_color(ink(t.warn)).child("Needs you"),
         _ => tabular(slot.text_color(ink(t.secondary)).child(facts(&r.ran, &r.cost))),
+    }
+}
+
+/// The gutter before a title: a filled accent dot for the session in focus, a quiet one for another tile of the
+/// tab, a ring for a tile of another tab, and room only for a session no tile shows, so titles line up.
+fn open_mark(t: &Theme, open: Open, on_selection: bool) -> Div {
+    const DOT: f32 = 6.0;
+    let ink = |c: Hsla| if on_selection { t.on_selection } else { c };
+    let slot = div().flex_none().w(px(DOT)).h(px(DOT)).rounded_full();
+    match open {
+        Open::Closed => slot,
+        Open::OtherTab => slot.border_1().border_color(ink(t.tertiary)),
+        Open::InTab => slot.bg(ink(t.secondary)),
+        Open::Focused => slot.bg(ink(t.accent)),
     }
 }
 
@@ -987,7 +1043,7 @@ fn table_row(c: &ViewCtx, listing: &Listing, r: &Row, w: Widths, selected: bool,
     row(t, selected, c.focused)
         .gap(px(metrics::COLUMN))
         .child(
-            title_cell().child(lead(t, r)).child(press::truncated(
+            title_cell().child(open_mark(t, r.open, selected && c.focused)).child(lead(t, r)).child(press::truncated(
                 "row-title",
                 ui(t)
                     .text_color(row_fg(t, selected, c.focused, if r.fresh { t.tertiary } else { t.label }))
@@ -1030,6 +1086,28 @@ mod tests {
     use super::*;
     use crate::views::AgentState;
 
+    #[test]
+    fn a_held_modifier_or_its_key_opens_the_row_somewhere_else_than_the_mode_says() {
+        let held = |f: fn(&mut Modifiers)| {
+            let mut m = Modifiers::default();
+            f(&mut m);
+            m
+        };
+        assert_eq!(open_override(&Modifiers::default(), true), None);
+        assert_eq!(open_override(&held(|m| m.platform = true), true), Some(OpenSession::Tab));
+        assert_eq!(open_override(&held(|m| m.control = true), true), None, "Ctrl-click is a right click on a Mac");
+        assert_eq!(open_override(&held(|m| m.control = true), false), Some(OpenSession::Tab));
+        assert_eq!(open_override(&held(|m| m.alt = true), false), Some(OpenSession::Split));
+        assert_eq!(open_override(&held(|m| m.shift = true), false), Some(OpenSession::Replace));
+        let l = Listing::of(vec![row("w", "/p", AgentState::Idle, 1)]);
+        let mut st = State::default();
+        for (name, how) in
+            [("open_tab", OpenSession::Tab), ("open_split", OpenSession::Split), ("open_replace", OpenSession::Replace)]
+        {
+            assert_eq!(on_action(&mut st, &l, "jobs", name), Some(Outcome::OpenAs("w".into(), how)), "{name}");
+        }
+    }
+
     fn row(key: &str, project: &str, state: AgentState, started: i64) -> Row {
         Row {
             key: key.into(),
@@ -1044,6 +1122,7 @@ mod tests {
             waiting_since: None,
             recent: false,
             fresh: false,
+            open: Open::Closed,
         }
     }
 

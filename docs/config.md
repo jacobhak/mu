@@ -80,6 +80,8 @@ attention = true      # a running turn asks you something or needs an approval o
 # project_rows = 5            # with agent_group = "project": agents a folder lists before its "Show more" row; 0 lists them all
 # jump_counts = "shown"       # what Cmd+1…9 (Ctrl+Shift+1…9 on Linux) counts: "shown", the rows the list draws, or "on_screen", only those scrolled into view
 # number_hints = true         # show each agent's number while that modifier is held
+# open_session = "fit"        # where a session opened from the list, the palette or the number keys goes: "fit" (a new column beside the others while each stays min_tile_width wide, else a new tab), "replace" (the focused tile), "split" (a split of the focused tile) or "tab" (a new tab); a session a tile already shows is focused instead
+# min_tile_width = 500        # with open_session = "fit": the narrowest a tile may get, in points (at least 200 in Settings)
 
 [mcp]
 lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"
