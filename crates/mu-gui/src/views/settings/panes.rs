@@ -111,6 +111,8 @@ pub fn actions(m: &Model) -> Vec<Msg> {
                 Msg::Begin(Field::ProjectRows),
                 Msg::Cycle(Choice::JumpCounts),
                 Msg::Toggle(Switch::NumberHints),
+                Msg::Cycle(Choice::OpenSession),
+                Msg::Begin(Field::MinTileWidth),
             ]);
         }
         Pane::Transcript => {
@@ -588,20 +590,49 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
     } else {
         "Show numbers while Ctrl+Shift is held"
     };
-    column().child(titled_group(t, "Theme", group(t, rows))).child(titled_group(
-        t,
-        "Agent List",
-        group(
+    column()
+        .child(titled_group(t, "Theme", group(t, rows)))
+        .child(titled_group(
             t,
-            vec![
-                choice(t, ask, m, "Agents listed", Choice::AgentList, cur.next_selected()),
-                choice(t, ask, m, "Group agents", Choice::AgentGroup, cur.next_selected()),
-                number(t, ask, m, "Agents per project (grouped)", Field::ProjectRows, per_project, cur.next_selected()),
-                choice(t, ask, m, "Number keys count", Choice::JumpCounts, cur.next_selected()),
-                switch_row(ask, t, m, hints, p.gui.number_hints, Switch::NumberHints, cur.next_selected()),
-            ],
-        ),
-    ))
+            "Agent List",
+            group(
+                t,
+                vec![
+                    choice(t, ask, m, "Agents listed", Choice::AgentList, cur.next_selected()),
+                    choice(t, ask, m, "Group agents", Choice::AgentGroup, cur.next_selected()),
+                    number(
+                        t,
+                        ask,
+                        m,
+                        "Agents per project (grouped)",
+                        Field::ProjectRows,
+                        per_project,
+                        cur.next_selected(),
+                    ),
+                    choice(t, ask, m, "Number keys count", Choice::JumpCounts, cur.next_selected()),
+                    switch_row(ask, t, m, hints, p.gui.number_hints, Switch::NumberHints, cur.next_selected()),
+                ],
+            ),
+        ))
+        .child(titled_group(
+            t,
+            "Opening Sessions",
+            group(
+                t,
+                vec![
+                    choice(t, ask, m, "Open a session", Choice::OpenSession, cur.next_selected()),
+                    number(
+                        t,
+                        ask,
+                        m,
+                        "Narrowest tile (points)",
+                        Field::MinTileWidth,
+                        p.gui.min_tile_width.to_string(),
+                        cur.next_selected(),
+                    ),
+                ],
+            ),
+        ))
 }
 
 /// A setting of a few words: its word as a pop-up button; a click steps to the next and saves it.

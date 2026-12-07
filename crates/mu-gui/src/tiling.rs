@@ -227,6 +227,8 @@ pub struct Tab {
     pub tiles: BTreeMap<TileId, ViewKind>,
     next_id: TileId,
     pub focus: Focus,
+    /// The tile that had the focus last: where an opened session goes while a bar has it.
+    pub last_focused_tile: Option<TileId>,
     pub zoom: Option<TileId>,
     pub left: Option<Bar>,
     pub right: Option<Bar>,
@@ -247,6 +249,7 @@ impl Tab {
             tiles: BTreeMap::from([(0, kind)]),
             next_id: 1,
             focus: Focus::Tile(0),
+            last_focused_tile: Some(0),
             zoom: None,
             left: None,
             right: None,
@@ -262,10 +265,26 @@ impl Tab {
         self.root = root;
         self.tiles = tiles;
         self.zoom = None;
+        self.repair_last_focused();
         if last.is_some() {
             self.last_session = last;
         }
         self.set_focus(Focus::Tile(self.root.first_leaf()));
+    }
+
+    fn repair_last_focused(&mut self) {
+        if self.last_focused_tile.is_some_and(|i| !self.tiles.contains_key(&i)) {
+            self.last_focused_tile = None;
+        }
+    }
+
+    /// Takes over the window's left bar: every tab shows it alike.
+    pub fn adopt_left(&mut self, left: Option<Bar>, on: bool) {
+        self.left = left;
+        self.left_on = on;
+        if self.focus == Focus::Bar(Side::Left) && !(self.left_on && self.left.is_some()) {
+            self.set_focus(Focus::Tile(self.last_focused_tile.unwrap_or_else(|| self.root.first_leaf())));
+        }
     }
 
     /// Every view the tab shows: its tiles and its bars'.
@@ -343,6 +362,12 @@ impl Tab {
             return;
         }
         self.focus = f;
+        if let Focus::Tile(i) = f {
+            self.last_focused_tile = Some(i);
+            if self.zoom.is_some_and(|z| z != i) {
+                self.zoom = None;
+            }
+        }
         if let Some(ViewKind::Session(s)) = self.focused_view() {
             self.last_session = Some(*s);
         }
@@ -439,6 +464,47 @@ impl Tab {
         Some(new)
     }
 
+    /// The columns of the top-level row: a lone tile or a stack is one.
+    pub fn columns(&self) -> usize {
+        fn count(n: &Node) -> usize {
+            match n {
+                Node::Split { axis: Axis::Row, a, b, .. } => count(a) + count(b),
+                _ => 1,
+            }
+        }
+        count(&self.root)
+    }
+
+    /// Adds a column showing `kind` at the right of the top-level row and makes every column equally wide. Stacks
+    /// inside the columns stay. The new tile takes the focus.
+    pub fn fit(&mut self, kind: ViewKind) -> TileId {
+        fn flatten(n: Node, out: &mut Vec<Node>) {
+            match n {
+                Node::Split { axis: Axis::Row, a, b, .. } => {
+                    flatten(*a, out);
+                    flatten(*b, out);
+                }
+                other => out.push(other),
+            }
+        }
+        let new = self.next_id;
+        self.next_id += 1;
+        self.tiles.insert(new, kind);
+        let mut cols = Vec::new();
+        flatten(std::mem::replace(&mut self.root, Node::Leaf(new)), &mut cols);
+        cols.push(Node::Leaf(new));
+        let total = cols.len();
+        let mut chain = cols.pop().unwrap_or(Node::Leaf(new));
+        while let Some(col) = cols.pop() {
+            let ratio = 1.0 / (total - cols.len()) as f32;
+            chain = Node::Split { axis: Axis::Row, ratio, a: Box::new(col), b: Box::new(chain) };
+        }
+        self.root = chain;
+        self.zoom = None;
+        self.set_focus(Focus::Tile(new));
+        new
+    }
+
     /// Closes the focused tile; its neighbour takes its space and focus. The last tile stays.
     pub fn close_tile(&mut self) -> Result<(), &'static str> {
         let Some(id) = self.focused_tile() else { return Ok(()) };
@@ -449,6 +515,7 @@ impl Tab {
                 self.root = root;
                 self.tiles.remove(&id);
                 self.zoom = None;
+                self.repair_last_focused();
                 let next = adjacent.filter(|n| self.tiles.contains_key(n)).unwrap_or_else(|| self.root.first_leaf());
                 self.set_focus(Focus::Tile(next));
                 Ok(())
@@ -715,6 +782,75 @@ mod tests {
         t.set_focus(Focus::Tile(2));
         assert_eq!(t.pin(), Ok(()));
         assert_eq!(t.sessions(), vec![SessionKey(0), SessionKey(1)], "a pinned view's session is listed once");
+    }
+
+    fn widths(t: &Tab) -> Vec<f32> {
+        let mut cols: Vec<(f32, f32)> = t.rects().iter().filter(|(_, r)| r.y < EPS).map(|(_, r)| (r.x, r.w)).collect();
+        cols.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cols.into_iter().map(|c| c.1).collect()
+    }
+
+    #[test]
+    fn fit_equalizes_the_top_level_columns() {
+        let mut t = Tab::new(s(0));
+        assert_eq!(t.columns(), 1);
+        for n in 1..5u64 {
+            t.fit(s(n));
+            let w = widths(&t);
+            assert_eq!(w.len() as u64, n + 1);
+            assert!(w.iter().all(|w| (w - 1.0 / (n + 1) as f32).abs() < 1e-4), "{n}: {w:?}");
+            assert_eq!(t.columns() as u64, n + 1);
+            assert_eq!(t.focused_tile(), Some(n as usize), "the new tile takes the focus");
+        }
+    }
+
+    #[test]
+    fn fit_keeps_the_stacks_inside_a_column_and_clears_the_zoom() {
+        let mut t = Tab::new(s(0));
+        t.split(Some(Axis::Row), s(1));
+        t.split(Some(Axis::Col), s(2));
+        assert_eq!(shape(&t.root), "row(0,col(1,2))");
+        t.toggle_zoom();
+        assert!(t.zoom.is_some());
+        t.fit(s(3));
+        assert_eq!(t.zoom, None);
+        assert_eq!(shape(&t.root), "row(0,row(col(1,2),3))");
+        assert_eq!(t.columns(), 3);
+        let w = widths(&t);
+        assert!(w.iter().all(|w| (w - 1.0 / 3.0).abs() < 1e-4), "{w:?}");
+        let mut lone_stack = Tab::new(s(0));
+        lone_stack.split(Some(Axis::Col), s(1));
+        assert_eq!(lone_stack.columns(), 1, "a stack is one column");
+    }
+
+    #[test]
+    fn focusing_another_tile_ends_the_zoom_and_the_last_focused_tile_is_kept() {
+        let mut t = Tab::new(s(0));
+        t.split(Some(Axis::Row), s(1));
+        t.toggle_zoom();
+        assert_eq!(t.zoom, Some(1));
+        t.set_focus(Focus::Tile(1));
+        assert_eq!(t.zoom, Some(1), "the zoomed tile keeps its zoom");
+        t.set_focus(Focus::Tile(0));
+        assert_eq!(t.zoom, None);
+        t.toggle_bar(Side::Left, ViewKind::Agents);
+        t.set_focus(Focus::Bar(Side::Left));
+        assert_eq!((t.focused_tile(), t.last_focused_tile), (None, Some(0)));
+        t.set_focus(Focus::Tile(1));
+        t.set_focus(Focus::Bar(Side::Left));
+        assert_eq!(t.last_focused_tile, Some(1), "a bar's focus leaves the last tile alone");
+        t.set_focus(Focus::Tile(1));
+        assert_eq!(t.close_tile(), Ok(()));
+        assert_eq!(t.last_focused_tile, Some(0), "closing repairs it to the tile that took the focus");
+    }
+
+    #[test]
+    fn adopting_a_hidden_left_bar_moves_the_focus_to_a_tile() {
+        let mut t = Tab::new(s(0));
+        t.toggle_bar(Side::Left, ViewKind::Agents);
+        t.set_focus(Focus::Bar(Side::Left));
+        t.adopt_left(None, false);
+        assert_eq!(t.focus, Focus::Tile(0));
     }
 
     #[test]

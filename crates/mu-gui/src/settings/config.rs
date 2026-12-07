@@ -6,6 +6,8 @@ use super::model::{Choice, Field, Switch};
 use mu_base::config::{Edit, MuNotify, NotifyKind, Setting, edit_config};
 use std::path::Path;
 
+const MIN_TILE_WIDTH: i64 = 200;
+
 /// Sets one `[display]`, `[status]` or other number from a typed field. Refuses, writing nothing, a value the
 /// validator rejects, with its message.
 pub fn write_field(path: &Path, field: Field, text: &str) -> Result<(), String> {
@@ -19,6 +21,7 @@ pub fn write_field(path: &Path, field: Field, text: &str) -> Result<(), String> 
         Field::WarnTokens => ("status", "warn_tokens", Setting::Int(tokens(text)?)),
         Field::ErrTokens => ("status", "err_tokens", Setting::Int(tokens(text)?)),
         Field::ProjectRows => ("gui", "project_rows", Setting::Int(rows(text)?)),
+        Field::MinTileWidth => ("gui", "min_tile_width", Setting::Int(tile_width(text)?)),
     };
     write(path, &[Edit { table: &[table], key, value: Some(value) }])
 }
@@ -91,7 +94,7 @@ fn all_notify_edits(n: MuNotify, kind: NotifyKind, on: bool) -> Vec<Edit<'static
     .collect()
 }
 
-/// Sets a choice's word (`[gui] agent_list`, `agent_group`, `jump_counts`).
+/// Sets a choice's word (`[gui] agent_list`, `agent_group`, `jump_counts`, `open_session`).
 pub fn write_choice(path: &Path, c: Choice, word: &'static str) -> Result<(), String> {
     write(path, &[Edit { table: &["gui"], key: c.key(), value: Some(Setting::Str(word)) }])
 }
@@ -118,6 +121,15 @@ pub fn lines(text: &str) -> Result<i64, String> {
 pub fn rows(text: &str) -> Result<i64, String> {
     let Ok(n) = text.parse::<i64>() else { return Err(format!("\"{text}\" is not a whole number of rows.")) };
     if n >= 0 { Ok(n) } else { Err("Enter 0 (all of them) or more.".into()) }
+}
+
+/// The narrowest a tile may be before a session opens in a new tab: a whole number of points, at least 200.
+pub fn tile_width(text: &str) -> Result<i64, String> {
+    let Ok(n) = text.parse::<i64>() else { return Err(format!("\"{text}\" is not a whole number of points.")) };
+    if n >= MIN_TILE_WIDTH {
+        return Ok(n);
+    }
+    Err(format!("Enter at least {}.", crate::ux::copy::count(MIN_TILE_WIDTH as usize, "point", "points")))
 }
 
 /// A level as a percentage of the context window: above 0 and up to 100.
@@ -178,7 +190,12 @@ mod tests {
         write_choice(&path, Choice::JumpCounts, Choice::JumpCounts.next("shown")).unwrap();
         write_field(&path, Field::ProjectRows, "0").unwrap();
         write_switch(&path, Switch::NumberHints, false).unwrap();
+        write_choice(&path, Choice::OpenSession, Choice::OpenSession.next("fit")).unwrap();
+        write_field(&path, Field::MinTileWidth, " 640 ").unwrap();
         let (_, cfg) = read(&path);
+        assert_eq!((cfg.gui.open_session, cfg.gui.min_tile_width), (mu_base::config::OpenSession::Replace, 640));
+        assert!(write_field(&path, Field::MinTileWidth, "199").unwrap_err().contains("200"));
+        assert!(write_field(&path, Field::MinTileWidth, "wide").unwrap_err().contains("not a whole number"));
         assert_eq!(cfg.gui.agent_list, AgentScope::Live);
         assert_eq!(cfg.gui.agent_group, AgentGroup::Project);
         assert_eq!(cfg.gui.jump_counts, JumpCount::OnScreen);

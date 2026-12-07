@@ -11,6 +11,12 @@ binds! {
     JOBS_PAGE_UP = "jobs", "page_up", ["pageup"];
     /// Open the transcript (Jobs) or peek at the session (Sessions).
     JOBS_OPEN = "jobs", "open", ["enter"];
+    /// Desktop sidebar: open the session in a new tab, whatever `[gui] open_session` says.
+    JOBS_OPEN_TAB = "jobs", "open_tab", ["cmd+enter", "ctrl+enter"];
+    /// Desktop sidebar: open the session in a split of the focused tile.
+    JOBS_OPEN_SPLIT = "jobs", "open_split", ["alt+enter"];
+    /// Desktop sidebar: open the session in the focused tile.
+    JOBS_OPEN_REPLACE = "jobs", "open_replace", ["shift+enter"];
     JOBS_SWITCH_TAB = "jobs", "switch_tab", ["tab", "shift+tab"];
     JOBS_KILL = "jobs", "kill", ["x"];
     JOBS_KILL_ALL = "jobs", "kill_all", ["X"];

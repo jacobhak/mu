@@ -4,7 +4,7 @@ use super::*;
 use crate::settings::config;
 use crate::settings::model::Choice;
 use crate::ux::Confirmed;
-use crate::views::agents::{Head, Row as ListRow};
+use crate::views::agents::{Head, Open, Row as ListRow};
 use gpui::Task;
 use mu_base::config::Word;
 
@@ -14,13 +14,26 @@ enum AgentTarget {
     Remote((String, String)),
 }
 
+/// Whether a tab of `columns` columns can take one more while each stays `min` points wide, in a window of `width`
+/// points less the bars that are open (each with its divider).
+pub(super) fn fits(width: f32, bars: (bool, bool), columns: usize, min: usize) -> bool {
+    let mut room = width;
+    if bars.0 {
+        room -= metrics::LEFT_BAR_W + metrics::DIVIDER;
+    }
+    if bars.1 {
+        room -= metrics::RIGHT_BAR_W + metrics::DIVIDER;
+    }
+    room / (columns + 1) as f32 >= min as f32
+}
+
 impl Shell {
     /// The session sources `[sessions] sources` names: each poll reads their rows. Call it before `start_polling`.
     pub fn set_sources(&mut self, sources: Vec<Vec<String>>) {
         self.sources = sources;
     }
 
-    /// Shows the agent list in the active tab's left bar, beside its session (the first window's layout).
+    /// Shows the agent list in the left bar, beside the session (the first window's layout).
     pub fn show_agent_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_mut().toggle_bar(Side::Left, ViewKind::Agents);
         self.after_change(window, cx);
@@ -184,6 +197,31 @@ impl Shell {
         self.sessions.values().filter_map(|v| v.read(cx).agent_id().map(str::to_string)).collect()
     }
 
+    /// Where a tile shows each row's session: in the focused tile's place (the session focused last, while a bar has
+    /// the focus), in the tab on show, or in another tab. A session no tile shows has no entry.
+    pub(super) fn open_states(&self, cx: &App) -> HashMap<String, Open> {
+        let mut out: HashMap<String, Open> = HashMap::new();
+        let focused = self.tab().last_session.filter(|k| self.tab().tiles.values().any(|v| v.session() == Some(*k)));
+        for (i, tab) in self.tabs.iter().enumerate() {
+            for key in tab.tiles.values().filter_map(ViewKind::session) {
+                let Some(view) = self.sessions.get(&key) else { continue };
+                let state = match (i == self.active, Some(key) == focused) {
+                    (false, _) => Open::OtherTab,
+                    (true, false) => Open::InTab,
+                    (true, true) => Open::Focused,
+                };
+                let s = view.read(cx);
+                let draft = s.is_draft().then(|| format!("{}{}", watch::DRAFT_KEY, key.0));
+                let rows = self.opened.get(&key).cloned().into_iter().chain(s.agent_id().map(str::to_string));
+                for row in rows.chain(draft) {
+                    let at = out.entry(row).or_default();
+                    *at = (*at).max(state);
+                }
+            }
+        }
+        out
+    }
+
     /// The rows the list shows now: the last poll's, with what each tile (else each observer) says of its agent.
     pub(super) fn listing(&self, cx: &App) -> Listing {
         if let Some(rows) = &self.fixed_rows {
@@ -214,6 +252,10 @@ impl Shell {
         // gate: allow(swallowed-error) an agent not observed yet has the blank status
         let facts = |id: &str| observers.status(id).unwrap_or_default();
         let mut all_rows = watch::rows(&self.roster, facts, &shown, &home, now);
+        let opens = self.open_states(cx);
+        for r in &mut all_rows {
+            r.open = opens.get(&r.key).map_or(Open::Closed, |o| *o);
+        }
         // Include parked draft sessions (displaced when switching sessions) so switching away from a draft never loses it.
         for &key in &self.parked_drafts {
             let Some(view) = self.sessions.get(&key) else { continue };
@@ -237,6 +279,7 @@ impl Shell {
                 waiting_since: None,
                 recent: false,
                 fresh: false,
+                open: Open::Closed,
             });
         }
         let rows = self.in_scope(all_rows, &home, cx);
@@ -380,6 +423,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_agent_as(key, take, draft, None, window, cx);
+    }
+
+    /// `open_agent` with a one-off placement: `how` instead of `[gui] open_session`.
+    pub(super) fn open_agent_as(
+        &mut self,
+        key: &str,
+        take: bool,
+        draft: Option<String>,
+        how: Option<OpenSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = match self.session_of_row(key, cx) {
             Some(s) => {
                 if take && self.sessions.get(&s).is_some_and(|v| v.read(cx).is_observing()) {
@@ -397,7 +453,7 @@ impl Shell {
         {
             view.update(cx, |v, cx| v.draft(&text, window, cx));
         }
-        self.show_session(session, cx);
+        self.open_session(session, how, window, cx);
         self.after_change(window, cx);
     }
 
@@ -531,9 +587,17 @@ impl Shell {
         session
     }
 
-    /// Shows the session `key`: the tile that holds it, in whichever tab, takes the focus and its tab comes forward;
-    /// a bar of the active tab that holds it takes the focus; otherwise it goes in a tile.
-    pub(super) fn show_session(&mut self, key: SessionKey, cx: &App) {
+    /// Opens the session `key`, the one way every entry point does (the list, the number keys, the palette, the
+    /// floating panel). A tile that shows it, in whichever tab, takes the focus and its tab comes forward. Else it
+    /// goes where `how`, or `[gui] open_session`, says; an untouched empty draft is filled in place rather than
+    /// left beside it.
+    pub(super) fn open_session(
+        &mut self,
+        key: SessionKey,
+        how: Option<OpenSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let kind = ViewKind::Session(key);
         let found = self
             .tabs
@@ -547,31 +611,95 @@ impl Shell {
         }
         let tab = self.tab_mut();
         if tab.left.as_ref().is_some_and(|b| b.views.contains(&kind)) {
-            tab.set_focus(Focus::Bar(Side::Left));
-        } else if tab.right.as_ref().is_some_and(|b| b.views.contains(&kind)) {
-            tab.set_focus(Focus::Bar(Side::Right));
-        } else {
-            self.put_in_tile(kind, cx);
+            return tab.set_focus(Focus::Bar(Side::Left));
+        }
+        if tab.right.as_ref().is_some_and(|b| b.views.contains(&kind)) {
+            return tab.set_focus(Focus::Bar(Side::Right));
+        }
+        let target = self.open_target();
+        let blank = self.is_blank_draft(self.tab().tiles.get(&target), cx);
+        match how.unwrap_or(self.opts.gui.open_session) {
+            OpenSession::Fit if blank => self.replace_tile(target, kind, cx),
+            OpenSession::Fit => {
+                let tab = self.tab();
+                let (left, right) = (tab.left_on && tab.left.is_some(), tab.right_on && tab.right.is_some());
+                let width = f32::from(window.viewport_size().width);
+                if fits(width, (left, right), tab.columns(), self.opts.gui.min_tile_width) {
+                    self.tab_mut().fit(kind);
+                } else {
+                    self.push_tab(kind);
+                }
+            }
+            OpenSession::Split if blank => self.replace_tile(target, kind, cx),
+            OpenSession::Split => {
+                let tab = self.tab_mut();
+                tab.set_focus(Focus::Tile(target));
+                tab.split(None, kind);
+            }
+            OpenSession::Tab if blank && self.tab().tiles.len() == 1 => self.replace_tile(target, kind, cx),
+            OpenSession::Tab => self.push_tab(kind),
+            OpenSession::Replace => {
+                let id = self.replace_target();
+                self.replace_tile(id, kind, cx);
+            }
         }
     }
 
-    /// Puts `kind` in the focused tile, or in the tab's first tile when a bar has the focus. `false` when the tab
-    /// has no tile.
-    pub(super) fn put_in_tile(&mut self, kind: ViewKind, cx: &App) -> bool {
-        let prev = {
-            let tab = self.tab_mut();
-            let id = match tab.focus {
-                Focus::Tile(i) if tab.tiles.contains_key(&i) => i,
-                _ => match tab.tiles.keys().next() {
-                    Some(i) => *i,
-                    None => return false,
-                },
-            };
-            let prev = tab.tiles.insert(id, kind.clone());
-            tab.set_focus(Focus::Tile(id));
-            prev
-        };
+    /// The tile an opened session goes by: the focused one, else the one focused last (while a bar has the focus).
+    fn open_target(&self) -> TileId {
+        let tab = self.tab();
+        tab.focused_tile()
+            .or(tab.last_focused_tile)
+            .filter(|i| tab.tiles.contains_key(i))
+            .unwrap_or_else(|| tab.root.first_leaf())
+    }
+
+    /// The tile a replacing open takes. A follow-focus view (an unpinned review, plan or files, or jobs) stays open and
+    /// follows the new session, so the session it shows is replaced instead.
+    fn replace_target(&self) -> TileId {
+        let tab = self.tab();
+        let target = self.open_target();
+        let follows = matches!(
+            tab.tiles.get(&target),
+            Some(
+                ViewKind::Review { pinned: false, .. }
+                    | ViewKind::Plan { pinned: false, .. }
+                    | ViewKind::Files { pinned: false, .. }
+                    | ViewKind::Jobs { .. }
+            )
+        );
+        let shown = tab.last_session.map(ViewKind::Session).and_then(|k| tab.tiles.iter().find(|(_, v)| **v == k));
+        match shown {
+            Some((id, _)) if follows => *id,
+            _ => target,
+        }
+    }
+
+    /// A draft tile that holds nothing yet: opening a session in it loses nothing.
+    fn is_blank_draft(&self, kind: Option<&ViewKind>, cx: &App) -> bool {
+        let Some(ViewKind::Session(k)) = kind else { return false };
+        self.sessions.get(k).is_some_and(|v| {
+            let v = v.read(cx);
+            v.is_draft() && !v.has_draft_content(cx)
+        })
+    }
+
+    /// `kind` takes the tile `id` and the focus; a displaced draft with text is parked.
+    fn replace_tile(&mut self, id: TileId, kind: ViewKind, cx: &App) {
+        let tab = self.tab_mut();
+        let prev = tab.tiles.insert(id, kind.clone());
+        tab.set_focus(Focus::Tile(id));
         self.park_displaced_draft(prev, &kind, cx);
+    }
+
+    /// Puts `kind` in the tile an open goes by. `false` when the tab has no tile.
+    #[cfg(test)]
+    pub(super) fn put_in_tile(&mut self, kind: ViewKind, cx: &App) -> bool {
+        if self.tab().tiles.is_empty() {
+            return false;
+        }
+        let id = self.open_target();
+        self.replace_tile(id, kind, cx);
         true
     }
 
@@ -599,6 +727,7 @@ impl Shell {
             AgentOutcome::CycleScope => self.cycle_agent_scope(cx),
             AgentOutcome::CycleGroup => self.cycle_agent_group(cx),
             AgentOutcome::Open(key) => self.open_agent(&key, false, None, window, cx),
+            AgentOutcome::OpenAs(key, how) => self.open_agent_as(&key, false, None, Some(how), window, cx),
             AgentOutcome::Take(key) => {
                 // Taking an agent another connection controls ends that connection's control: asked first.
                 let controller =

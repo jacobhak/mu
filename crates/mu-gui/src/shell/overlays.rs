@@ -246,13 +246,11 @@ impl Shell {
         Ok(())
     }
 
-    /// The floating panel's Open in Tile: its session takes the focused tile.
+    /// The floating panel's Open in Tile: its session opens as `[gui] open_session` says.
     pub(super) fn open_float_in_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.float.take() else { return };
         self.float_saw_request = false;
-        if !self.put_focused(ViewKind::Session(key), cx) {
-            self.note = Some("no tile is focused to open the session in".into());
-        }
+        self.open_session(key, None, window, cx);
         self.after_change(window, cx);
     }
 
