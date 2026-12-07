@@ -196,7 +196,13 @@ impl Tools {
             let r = match (&t.resume, &self.jobs) {
                 (Some(id), Some(jobs)) => match jobs.resumable(id) {
                     Ok(r) => Some(r),
-                    Err(e) => return ToolOutput::err(format!("task: resume: {e}")),
+                    Err(e) => {
+                        let mut out = ToolOutput::err(format!("task: resume: {e}"));
+                        if let Some((head, _)) = e.split_once("; message it with") {
+                            out.display = Some(format!("task: resume: {head}"));
+                        }
+                        return out;
+                    }
                 },
                 _ => None,
             };
@@ -384,7 +390,8 @@ impl Tools {
                 "Started {} background job(s): {}\n{next}",
                 started.len(),
                 started.join(", ")
-            ));
+            ))
+            .with_display("");
         }
         let alloc = || self.next_artifact();
         let how = Starter { exe: &exe, launch: self.launch.as_ref(), mirror: &mirror_of, timeouts: &timeouts };

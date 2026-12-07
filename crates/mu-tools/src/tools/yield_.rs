@@ -38,14 +38,17 @@ pub struct Args {
 impl Tools {
     pub fn yield_result(&self, a: Args) -> ToolOutput {
         let Some(output) = self.output_schema.borrow().clone() else {
-            return ToolOutput::err("yield: this task has no output schema; finish with a normal message");
+            return ToolOutput::err("yield: this task has no output schema; finish with a normal message")
+                .with_display("This task has no output schema.");
         };
         let error = a.error.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
         let data = a.data.filter(|d| !d.is_null());
         match (data, error) {
-            (Some(_), Some(_)) => ToolOutput::err("yield: submit `data` or `error`, never both"),
+            (Some(_), Some(_)) => ToolOutput::err("yield: submit `data` or `error`, never both")
+                .with_display("Expected either data or error, not both."),
             (None, None) => {
                 ToolOutput::err("yield: submit `{data: ...}` for success or `{error: \"...\"}` for failure")
+                    .with_display("Missing result data or error.")
             }
             (None, Some(e)) => {
                 let mut out = ToolOutput::ok("Failure recorded.");
@@ -59,10 +62,13 @@ impl Tools {
                     out.details = Some(json!({"status": "success", "data": d}));
                     out
                 }
-                Err(errs) => ToolOutput::err(format!(
-                    "yield: data does not match the output schema; nothing was submitted. Fix and call yield again.\n{}",
-                    errs.join("\n")
-                )),
+                Err(errs) => {
+                    let list = errs.join("\n");
+                    ToolOutput::err(format!(
+                        "yield: data does not match the output schema; nothing was submitted. Fix and call yield again.\n{list}"
+                    ))
+                    .with_display(format!("Result does not match the output schema:\n{list}"))
+                }
             },
         }
     }

@@ -35,11 +35,12 @@ impl Tools {
         if !self.mode_entry.borrow().iter().any(|(n, ..)| *n == a.mode) {
             return ToolOutput::err(format!("unknown mode {}", a.mode));
         }
+        let title = capitalize(&a.mode);
         let mut o = ToolOutput::ok(format!(
-            "{} mode is on. Follow the {}-mode instructions in the system prompt.",
-            capitalize(&a.mode),
+            "{title} mode is on. Follow the {}-mode instructions in the system prompt.",
             a.mode
-        ));
+        ))
+        .with_display(format!("{title} mode is on."));
         o.details = Some(json!({"enterMode": a.mode}));
         o
     }

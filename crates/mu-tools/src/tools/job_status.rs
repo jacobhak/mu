@@ -28,7 +28,13 @@ impl Tools {
             return ToolOutput::err("job_status: this session has no background jobs");
         };
         match jobs.status(a.id.as_deref(), a.tail.unwrap_or(DEFAULT_TAIL).clamp(1, MAX_TAIL)) {
-            Ok(text) => ToolOutput::ok(text),
+            Ok(text) => {
+                let mut out = ToolOutput::ok(text);
+                if out.text.contains("result: waiting (use `wait`)") {
+                    out.display = Some(out.text.replace("result: waiting (use `wait`)", "result: waiting"));
+                }
+                out
+            }
             Err(e) => ToolOutput::err(e),
         }
     }

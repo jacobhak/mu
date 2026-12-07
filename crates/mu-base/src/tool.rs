@@ -168,6 +168,12 @@ impl ToolOutput {
         }
     }
 
+    /// Sets the human-facing UI text; never sent to the model. An empty string suppresses the body.
+    pub fn with_display(mut self, display: impl Into<String>) -> Self {
+        self.display = Some(display.into());
+        self
+    }
+
     /// `details` as stored in the session: the tool's own details plus `meta`, and the display diff
     /// under `diff` (where omp keeps it), so a resumed session still shows it.
     pub fn stored_details(&self) -> Option<Value> {

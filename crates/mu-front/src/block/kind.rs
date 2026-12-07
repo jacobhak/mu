@@ -193,9 +193,11 @@ impl ToolKind {
                         recorded: true,
                     }
                 }
-                _ => {
-                    ToolKind::Other { name: "bash".into(), text: out.text.clone(), target: summary("bash", args, None) }
-                }
+                _ => ToolKind::Other {
+                    name: "bash".into(),
+                    text: display_text(out, false),
+                    target: summary("bash", args, None),
+                },
             },
             ToolKind::Grep { pattern, .. } => ToolKind::Grep { pattern, n: searched(out) },
             ToolKind::Glob { pattern, .. } => ToolKind::Glob { pattern, n: searched(out) },
@@ -214,14 +216,14 @@ impl ToolKind {
                 ToolKind::Ask { questions, answers }
             }
             ToolKind::Review { .. } => ToolKind::Review {
-                body: out.text.clone(),
+                body: strip_model_notes(&out.text).to_string(),
                 needs_fixes: match &out.meta {
                     Some(ToolMeta::Review(r)) => r.needs_fixes,
                     _ => out.text.starts_with("## Review: NEEDS FIXES"),
                 },
             },
-            ToolKind::Task { .. } => ToolKind::Task { text: out.text.clone() },
-            ToolKind::Other { name, target, .. } => ToolKind::Other { name, text: out.text.clone(), target },
+            ToolKind::Task { .. } => ToolKind::Task { text: display_text(out, true) },
+            ToolKind::Other { name, target, .. } => ToolKind::Other { name, text: display_text(out, false), target },
             chart @ ToolKind::Chart(_) => chart,
         }
     }
@@ -248,10 +250,12 @@ impl ToolKind {
         }
         let mut blocks = vec![header(out.is_error)];
         if out.is_error {
-            blocks.push(ToolBlock::Error { text: out.text.clone() });
+            let err = display_text(out, false);
+            if !err.is_empty() {
+                blocks.push(ToolBlock::Error { text: err });
+            }
             return blocks;
         }
-        let text = |heading: bool| ToolBlock::Text { text: out.text.clone(), heading };
         let diff_block = |path: &str, diff: &str, kind: DiffKind| {
             let lang = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
             ToolBlock::Diff { path: path.to_string(), lang, diff: diff.to_string(), kind }
@@ -279,13 +283,82 @@ impl ToolKind {
                 ToolBlock::Ask { questions: questions.clone(), answers: answers.clone() }
             }
             ToolKind::Chart(c) => ToolBlock::Chart(c.clone()),
-            ToolKind::Task { .. } => text(true),
+            ToolKind::Task { text } => {
+                if !text.is_empty() {
+                    blocks.push(ToolBlock::Text { text: text.clone(), heading: true });
+                }
+                return blocks;
+            }
+            ToolKind::Other { text, .. } => {
+                if !text.is_empty() {
+                    blocks.push(ToolBlock::Text { text: text.clone(), heading: false });
+                }
+                return blocks;
+            }
+            ToolKind::Write { diff: None, .. } | ToolKind::Edit { diff: None, .. } => {
+                let s = strip_file_tag(strip_model_notes(&out.text));
+                if !s.is_empty() {
+                    blocks.push(ToolBlock::Text { text: s.to_string(), heading: false });
+                }
+                return blocks;
+            }
             ToolKind::Todo { phases } if !phases.is_empty() => ToolBlock::Todo { phases: phases.clone() },
-            _ => text(false),
+            _ => {
+                let s = display_text(out, false);
+                if !s.is_empty() {
+                    blocks.push(ToolBlock::Text { text: s, heading: false });
+                }
+                return blocks;
+            }
         };
         blocks.push(body);
         blocks
     }
+}
+
+/// Human-facing body text of a tool result: `out.display` when provided, otherwise `out.text` with
+/// model-only trailing notes stripped. Legacy async `task` results without `display` are empty.
+fn display_text(out: &ToolOutput, is_task: bool) -> String {
+    if let Some(d) = &out.display {
+        return d.clone();
+    }
+    let s = strip_model_notes(&out.text);
+    if is_task && s.starts_with("Started ") && s.contains("background job(s):") {
+        return String::new();
+    }
+    s.to_string()
+}
+
+/// Strips trailing model-only blocks appended to a tool result (`<background-jobs>`, path notes).
+fn strip_model_notes(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_end();
+        if let Some(body) = trimmed.strip_suffix("</background-jobs>")
+            && let Some(i) = body.rfind("<background-jobs>")
+        {
+            text = body[..i].trim_end();
+            continue;
+        }
+        if let Some(body) = trimmed.strip_suffix(']')
+            && let Some(i) = body.rfind("[mu: the relative path `")
+        {
+            text = body[..i].trim_end();
+            continue;
+        }
+        return text;
+    }
+}
+
+/// Strips a leading `[path#TAG]` hash header line (used by the model's `edit` tool).
+fn strip_file_tag(text: &str) -> &str {
+    if let Some((first, rest)) = text.split_once('\n')
+        && first.starts_with('[')
+        && first.ends_with(']')
+        && first.contains('#')
+    {
+        return rest;
+    }
+    text
 }
 
 /// How many rows a `grep` or `glob` result lists: as recorded, else counted from the text.

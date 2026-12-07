@@ -1767,6 +1767,30 @@ mod tests {
     }
 
     #[test]
+    fn async_task_result_is_one_line_without_agent_instructions() {
+        let mut v = view(vec![
+            AgentEvent::ToolStart {
+                id: "t1".into(),
+                name: "task".into(),
+                args: json!({"tasks": [{"name": "Phase3RemoteFleet", "task": "audit"}]}),
+                builtin: true,
+            },
+            AgentEvent::ToolEnd {
+                id: "t1".into(),
+                name: "task".into(),
+                output: ToolOutput::ok(
+                    "Started 1 background job(s): Phase3RemoteFleet (task)\nWhen each finishes, mu automatically starts your next turn with its result.",
+                )
+                .with_display(""),
+            },
+        ]);
+        assert_eq!(v.entries().len(), 1);
+        assert!(one_line(&v.entries()[0]), "async task renders as a single header line");
+        v.set_fold(v.entries()[0].id, Fold::Expanded);
+        assert!(one_line(&v.entries()[0]), "no agent-facing body even when expanded");
+    }
+
+    #[test]
     fn thinking_shown_as_it_streamed_is_one_unit_that_ctrl_t_hides_behind_a_marker() {
         let mut v = view(vec![
             AgentEvent::Thinking("first thought\n\nsecond thought\n\n".into()),

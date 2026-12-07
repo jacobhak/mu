@@ -797,4 +797,67 @@ mod tests {
         assert!(matches!(&sub, JobBlock::Details { last: Some(l), output_tail: None, .. } if l == "ran it"));
         roundtrip(&sub);
     }
+
+    #[test]
+    fn agent_facing_tool_text_is_hidden_or_replaced_by_display() {
+        let task_args = json!({"tasks": [{"name": "Phase3RemoteFleet", "task": "do work"}]});
+        // Async task with explicit empty display (new sessions).
+        let out = ToolOutput::ok(
+            "Started 1 background job(s): Phase3RemoteFleet (task)\nWhen each finishes, mu automatically starts your next turn with its result; use `wait` to block on results now.",
+        )
+        .with_display("");
+        let blocks = ToolKind::from_call("task", true, &task_args)
+            .from_result(&task_args, &out)
+            .blocks("task", &task_args, &out);
+        assert_eq!(blocks.len(), 1, "async task shows only its header: {blocks:?}");
+        assert!(matches!(blocks[0], ToolBlock::Header { .. }));
+
+        // Legacy async task persisted without display.
+        let legacy = ToolOutput::ok(
+            "Started 1 background job(s): Phase3RemoteFleet (task)\nWhen each finishes, mu automatically starts your next turn with its result.",
+        );
+        let blocks = ToolKind::from_call("task", true, &task_args)
+            .from_result(&task_args, &legacy)
+            .blocks("task", &task_args, &legacy);
+        assert_eq!(blocks.len(), 1, "legacy async task shows only its header: {blocks:?}");
+
+        // Foreground task still shows its markdown report.
+        let fg = ToolOutput::ok("## Scout (scout) — ok\nFound 2 issues.");
+        let blocks =
+            ToolKind::from_call("task", true, &task_args).from_result(&task_args, &fg).blocks("task", &task_args, &fg);
+        assert!(matches!(blocks.last(), Some(ToolBlock::Text { text, heading: true }) if text.contains("Found 2")));
+
+        // Tool with human display replaces model instructions (ok and err).
+        let mode_args = json!({"mode": "plan", "reason": "big change"});
+        let mode_out = ToolOutput::ok("Plan mode is on. Follow the plan-mode instructions in the system prompt.")
+            .with_display("Plan mode is on.");
+        let blocks = ToolKind::from_call("enter_mode", true, &mode_args).from_result(&mode_args, &mode_out).blocks(
+            "enter_mode",
+            &mode_args,
+            &mode_out,
+        );
+        assert!(matches!(blocks.last(), Some(ToolBlock::Text { text, .. }) if text == "Plan mode is on."));
+
+        let err_out = ToolOutput::err(
+            "Plan mode: the working tree is read-only. Write your plan to a local://x-plan.md file instead.",
+        )
+        .with_display("Plan mode: the working tree is read-only.");
+        let blocks = ToolKind::from_call("write", true, &json!({"path": "a.rs"}))
+            .from_result(&json!({"path": "a.rs"}), &err_out)
+            .blocks("write", &json!({"path": "a.rs"}), &err_out);
+        assert!(
+            matches!(blocks.last(), Some(ToolBlock::Error { text }) if text == "Plan mode: the working tree is read-only.")
+        );
+
+        // Trailing <background-jobs> and path notes stored in replayed results are stripped.
+        let replayed = ToolOutput::ok(
+            "Result line.\n\n[mu: the relative path `a.rs` was resolved against the session directory /a, but the bash shell is in /b. If you meant the shell's directory, repeat the call with an absolute path.]\n\n<background-jobs>\nbg_1 (bash: cargo test) has been running for 10s.\nWhen it finishes, mu automatically starts your next turn with its result; use `wait` when you need it now.\n</background-jobs>",
+        );
+        let blocks = ToolKind::from_call("custom", false, &json!({})).from_result(&json!({}), &replayed).blocks(
+            "custom",
+            &json!({}),
+            &replayed,
+        );
+        assert!(matches!(blocks.last(), Some(ToolBlock::Text { text, .. }) if text == "Result line."));
+    }
 }

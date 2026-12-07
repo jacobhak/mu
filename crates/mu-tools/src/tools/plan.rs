@@ -68,10 +68,12 @@ impl Tools {
                 model,
                 true,
             ),
-            ModeAction::Keep { model } => approved(format!("{noun} approved. Implement it now."), model, false),
+            ModeAction::Keep { model } => approved(format!("{noun} approved. Implement it now."), model, false)
+                .with_display(format!("{noun} approved.")),
             ModeAction::Refine(t) => ToolOutput::ok(format!("User requested changes:\n{t}")),
             ModeAction::Park => {
                 approved(format!("{noun} parked. End your turn now; the user approves it later."), None, true)
+                    .with_display(format!("{noun} parked."))
             }
             ModeAction::Exit => approved(format!("{noun} accepted; {} mode is off.", m.name), None, false),
             ModeAction::Drop => ToolOutput::err(format!("{noun} review was closed without a decision")),
