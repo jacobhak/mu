@@ -342,6 +342,20 @@ mod tests {
     }
 
     #[test]
+    fn an_async_task_call_is_one_line() {
+        let text = "Started 1 background job(s): Phase3RemoteFleet (task)\nWhen each finishes, mu automatically starts your next turn with its result; use `wait` to block on results now.";
+        let out = ToolOutput::ok(text).with_display("");
+        let t = texts(&tool_result(
+            "task",
+            &json!({"tasks": [{"name": "Phase3RemoteFleet", "task": "audit"}]}),
+            &out,
+            false,
+            40,
+        ));
+        assert_eq!(t, ["● Task 1 subagent"]);
+    }
+
+    #[test]
     fn a_bash_job_row_says_how_long_it_has_run() {
         let row = |state, secs| text_of(&subagent_rows(&[bash_job(state, secs)], fixed_now(), '⠋', |_| None)[0]);
         assert_eq!(row(SubagentState::Running, 0.0), "  ⠋ bg_1 · 0.0s · cargo build", "no tool count");

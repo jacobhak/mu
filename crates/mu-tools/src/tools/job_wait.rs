@@ -98,7 +98,8 @@ impl Tools {
             WaitReady::Nothing => ToolOutput::ok("No matching background jobs running."),
             WaitReady::Interrupted => ToolOutput::ok(
                 "Waiting stopped for your new prompt. Jobs continue running; their results will arrive automatically.",
-            ),
+            )
+            .with_display("Waiting stopped. Jobs continue running."),
             WaitReady::Cancelled => ToolOutput::err("Wait cancelled"),
             WaitReady::Unknown(ids) => ToolOutput::err(format!("wait: unknown job ids: {}", ids.join(", "))),
         }

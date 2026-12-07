@@ -30,12 +30,9 @@ impl Tools {
             return ToolOutput::err(format!("{}:// is read-only", s.name()));
         }
         if let Some(m) = mode.filter(|m| m.read_only() && res.scheme != Some(Scheme::Local)) {
-            return ToolOutput::err(format!(
-                "{} mode: the working tree is read-only. Write your {} to a {} file instead.",
-                m.title(),
-                m.noun(),
-                m.file_pattern()
-            ));
+            let head = format!("{} mode: the working tree is read-only.", m.title());
+            return ToolOutput::err(format!("{head} Write your {} to a {} file instead.", m.noun(), m.file_pattern()))
+                .with_display(head);
         }
         let abs = res.path;
         let disp = if res.scheme.is_some() { a.path.clone() } else { self.display(&abs) };

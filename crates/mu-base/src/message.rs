@@ -415,7 +415,15 @@ fn injected_events(text: &str) -> Option<Vec<AgentEvent>> {
     if !delivered.is_empty() {
         return Some(vec![AgentEvent::JobsDelivered(delivered)]);
     }
-    (!matched.is_empty()).then_some(matched)
+    Some(matched)
+}
+
+/// A model-only reminder or compaction context stored as a user message: never shown to the user.
+fn is_hidden_reminder(text: &str) -> bool {
+    let t = text.trim_start();
+    ask_nudge::is_reminder(text)
+        || t.starts_with("<system-reminder>")
+        || t.starts_with("Prior model work/tool state available.")
 }
 
 /// Sets how long each thinking block of `msg` took, when `took` has one timing per block (or one
@@ -440,7 +448,7 @@ pub fn stamp_thinking(msg: &mut Message, took: &[u64]) {
 
 /// A user message that begins a turn: a prompt (or an injected one), not a plan approval or a reminder.
 fn starts_turn(m: &Message) -> bool {
-    matches!(m, Message::User { content, synthetic: false, .. } if !ask_nudge::is_reminder(&text_of(content)))
+    matches!(m, Message::User { content, synthetic: false, .. } if !is_hidden_reminder(&text_of(content)))
 }
 
 /// The page of stored history that ends before message index `before`: where it starts. It reaches back until the wire
@@ -531,8 +539,12 @@ fn events_of(messages: &[Message], marks: Option<(&[String], Option<&str>)>) -> 
             continue;
         }
         match m {
-            Message::User { synthetic: true, .. } => out.push(AgentEvent::Notice("▸ Plan approved".into())),
-            Message::User { content, .. } if ask_nudge::is_reminder(&text_of(content)) => {}
+            Message::User { content, synthetic: true, .. } => {
+                if !text_of(content).starts_with("The user changed the working directory from ") {
+                    out.push(AgentEvent::Notice("▸ Plan approved".into()));
+                }
+            }
+            Message::User { content, .. } if is_hidden_reminder(&text_of(content)) => {}
             Message::User { content, command, .. } => out.push(AgentEvent::UserPrompt {
                 text: text_of(content),
                 images: images_of(content),
@@ -907,5 +919,27 @@ mod estimate_tests {
         for t in ["please fix the bug", "what is <system-notice>?", "I ran `cargo test` and it failed"] {
             assert!(!is_injected(t), "{t}");
         }
+    }
+
+    #[test]
+    fn agent_only_user_messages_are_hidden_on_replay() {
+        let msgs = vec![
+            Message::user("fix the bug"),
+            Message::user("<system-reminder>\n[budget notice] 80% used\n</system-reminder>"),
+            Message::user("<system-reminder>\nYou stopped with 1 open todo item(s):\n- x\n</system-reminder>"),
+            Message::user("Prior model work/tool state available.\nSummary"),
+            Message::user("<system-notice>\nUnknown internal notice.\n</system-notice>"),
+            Message::synthetic_user(
+                "The user changed the working directory from /a to /b. Relative paths in earlier tool results refer to the old directory.",
+            ),
+            Message::synthetic_user("Implement the plan."),
+        ];
+        let evs = history_events(&msgs);
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(&evs[0], AgentEvent::UserPrompt { text, .. } if text == "fix the bug"));
+        assert!(matches!(&evs[1], AgentEvent::Notice(n) if n == "▸ Plan approved"));
+        assert!(!starts_turn(&msgs[1]));
+        assert!(!starts_turn(&msgs[2]));
+        assert!(!starts_turn(&msgs[3]));
     }
 }

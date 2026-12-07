@@ -36,10 +36,19 @@ impl Tools {
         match jobs.send(id, &a.message, a.urgent) {
             Ok(Sent::Live) if a.urgent => ToolOutput::ok(format!(
                 "Sent to {id} as urgent: its running tool call is cancelled and it reads the message now."
-            )),
-            Ok(Sent::Live) => ToolOutput::ok(format!("Sent to {id}; it reads the message at its next tool boundary.")),
-            Ok(Sent::Queued) => ToolOutput::ok(format!("{id} has not started yet; the message was added to its task.")),
-            Err(e) => ToolOutput::err(format!("job_send: {e}")),
+            ))
+            .with_display(format!("Sent urgent message to {id}.")),
+            Ok(Sent::Live) => ToolOutput::ok(format!("Sent to {id}; it reads the message at its next tool boundary."))
+                .with_display(format!("Sent message to {id}.")),
+            Ok(Sent::Queued) => ToolOutput::ok(format!("{id} has not started yet; the message was added to its task."))
+                .with_display(format!("Queued message for {id}.")),
+            Err(e) => {
+                let mut out = ToolOutput::err(format!("job_send: {e}"));
+                if let Some((head, _)) = e.split_once("; continue it with") {
+                    out.display = Some(format!("job_send: {head}"));
+                }
+                out
+            }
         }
     }
 }

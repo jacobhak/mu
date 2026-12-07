@@ -46,11 +46,10 @@ impl Tools {
         if !target.is_dir() {
             return ToolOutput::err(format!("{} is not a directory", target.display()));
         }
-        let mut o = ToolOutput::ok(format!(
-            "Working directory is now {} (was {}). Relative paths in earlier tool results refer to the old directory.",
-            target.display(),
-            self.cwd.display()
-        ));
+        let summary = format!("Working directory is now {} (was {}).", target.display(), self.cwd.display());
+        let mut o =
+            ToolOutput::ok(format!("{summary} Relative paths in earlier tool results refer to the old directory."))
+                .with_display(summary);
         o.details = Some(json!({"setCwd": target.to_string_lossy()}));
         o
     }
