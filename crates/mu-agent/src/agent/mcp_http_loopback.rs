@@ -17,8 +17,17 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// A `tools/call` or `notifications/cancelled` event forwarded from the loopback HTTP server to `Agent`.
 pub(super) enum McpHttpEvent {
-    Call { rpc_id: Value, name: String, args: Value, reply_tx: oneshot::Sender<Value>, cancel: CancellationToken },
-    Cancel { request_id: Value },
+    /// `cancel` fires when the HTTP request ends before a reply (client timeout or drop, server shutdown).
+    Call {
+        rpc_id: Value,
+        name: String,
+        args: Value,
+        reply_tx: oneshot::Sender<Value>,
+        cancel: CancellationToken,
+    },
+    Cancel {
+        request_id: Value,
+    },
 }
 
 /// Handle to the running loopback HTTP MCP server. Shuts down automatically on drop.
@@ -328,7 +337,8 @@ async fn handle_conn(
                 return write_response(&mut stream, "200 OK", Some("application/json"), &bytes).await;
             }
 
-            // Wait for tool execution, cancelling it if the HTTP client disconnects or server shuts down.
+            // Wait for the reply. A disconnect or shutdown only signals `cancel`: the agent decides whether
+            // the tool is still wanted.
             let mut probe = [0u8; 1];
             let resp = tokio::select! {
                 res = reply_rx => match res {
