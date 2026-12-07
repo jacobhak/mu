@@ -27,6 +27,11 @@ use tokio::sync::mpsc;
 pub(super) const ANTIGRAVITY_CHECKPOINT_TYPE: &str = "antigravity_runtime_v1";
 const MCP_SERVER_NAME: &str = "mu";
 const MCP_TOOL_PREFIX: &str = "mcp_mu_";
+/// How long a `tools/call` is held open. Antigravity's MCP client gives up on a call after 3 minutes.
+pub(super) const MCP_CALL_GRACE: std::time::Duration = std::time::Duration::from_secs(150);
+/// Headroom under the grace for a capped `wait`, so it answers before the turn is parked.
+const WAIT_CAP_MARGIN_SECS: u64 = 5;
+type PromptRecv = Result<Result<Value, mu_antigravity::JsonRpcError>, tokio::sync::oneshot::error::RecvError>;
 const HANDOFF_MAX_CHARS: usize = 24_000;
 /// One user or assistant message in a handoff is cut to this, so one long message cannot take the whole budget.
 const HANDOFF_MSG_CHARS: usize = 4_000;
@@ -105,6 +110,39 @@ fn tool_output_to_mcp(out: &ToolOutput) -> Value {
         });
     }
     json!({"content": content, "isError": out.is_error})
+}
+
+/// Caps a `wait` call's `timeout` so it ends inside `grace`. True when it was lowered or added.
+fn cap_wait_timeout(name: &str, args: &mut Value, grace: std::time::Duration) -> bool {
+    if name != "wait" {
+        return false;
+    }
+    let secs = grace.as_secs();
+    let cap = if secs > WAIT_CAP_MARGIN_SECS { secs - WAIT_CAP_MARGIN_SECS } else { secs.max(1) };
+    let requested = args["timeout"].as_u64();
+    if requested.is_some_and(|t| t == 0 || t <= cap) {
+        return false;
+    }
+    let Some(obj) = args.as_object_mut() else { return false };
+    obj.insert("timeout".into(), json!(cap));
+    true
+}
+
+/// The follow-up prompt that delivers a tool result whose MCP call was parked.
+fn parked_result_blocks(name: &str, out: &ToolOutput) -> Vec<ContentBlock> {
+    let mut blocks = vec![ContentBlock::text(format!(
+        "mu: your `{name}` call ran longer than the MCP call limit, so the turn was paused while it finished. \
+         Its result{}:\n\n{}",
+        if out.is_error { " (an error)" } else { "" },
+        out.text
+    ))];
+    for img in &out.images {
+        blocks.push(match images::base64_of(img) {
+            Some(data) => ContentBlock::image(data, img.mime_type.clone()),
+            None => ContentBlock::text(images::unavailable(img)),
+        });
+    }
+    blocks
 }
 
 pub(super) fn user_message_to_acp_blocks(msg: &Message) -> Vec<ContentBlock> {
@@ -541,7 +579,7 @@ impl Agent {
             None => return Flow::Failed,
         };
 
-        loop {
+        'turn: loop {
             let mut prompt_rx = match handle.session_prompt_start(&session_id, &prompt_blocks).await {
                 Ok(rx) => rx,
                 Err(e) => {
@@ -602,15 +640,9 @@ impl Agent {
                             }
                         }
                     }
-                    Event::Mcp(Some(McpHttpEvent::Call { rpc_id, name, args, reply_tx, cancel: http_cancel })) => {
+                    Event::Mcp(Some(McpHttpEvent::Call { rpc_id, name, mut args, reply_tx, cancel: http_cancel })) => {
                         let tool_use_id = format!("ag-mcp-{}", rpc_key(&rpc_id));
                         let call_cancel = cancel.child_token();
-                        // Also cancel if HTTP client drops the connection.
-                        let linked_cancel = call_cancel.clone();
-                        let watcher = tokio::spawn(async move {
-                            http_cancel.cancelled().await;
-                            linked_cancel.cancel();
-                        });
 
                         let rk = rpc_key(&rpc_id);
                         if let Some(rt) = self.antigravity.as_mut() {
@@ -633,6 +665,8 @@ impl Agent {
                         if !blocks.is_empty() {
                             self.emit(AgentEvent::BlockEnd);
                         }
+                        let grace = self.antigravity_call_grace;
+                        let capped = cap_wait_timeout(&name, &mut args, grace);
                         blocks.push(Block::ToolCall {
                             id: tool_use_id.clone(),
                             name: name.clone(),
@@ -651,21 +685,107 @@ impl Agent {
                         };
                         self.record_reply(call, StopReason::ToolUse);
 
-                        let (args, stop) = self.open_tool(&tool_use_id, &name, args).await;
-                        let out = self.run_opened(&tool_use_id, &name, args, stop, None, &call_cancel).await;
+                        // The tool outlives the HTTP request when Antigravity's 3 minute limit (or a dropped
+                        // connection) ends the request first: the turn is parked, never the tool.
+                        let events = self.ports.events.clone();
+                        let mut reply_tx = Some(reply_tx);
+                        let mut parked = false;
+                        let mut parked_prompt: Option<PromptRecv> = None;
+                        let out = {
+                            let run = async {
+                                let (args, stop) = self.open_tool(&tool_use_id, &name, args).await;
+                                let mut out =
+                                    self.run_opened(&tool_use_id, &name, args, stop, None, &call_cancel).await;
+                                if capped && out.text.starts_with("Timed out after") {
+                                    out.text.push_str(
+                                        "\nThis wait was capped for this client; call `wait` again to keep waiting.",
+                                    );
+                                }
+                                out
+                            };
+                            tokio::pin!(run);
+                            let grace_timer = tokio::time::sleep(grace);
+                            tokio::pin!(grace_timer);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    out = &mut run => break out,
+                                    _ = &mut grace_timer, if !parked => parked = true,
+                                    _ = http_cancel.cancelled(), if !parked => parked = true,
+                                    p = &mut prompt_rx, if parked && parked_prompt.is_none() => parked_prompt = Some(p),
+                                }
+                                if parked && let Some(tx) = reply_tx.take() {
+                                    // Cancel the turn before answering, so Antigravity sees a cancelled turn
+                                    // rather than a result it would carry on from.
+                                    if !cancel_sent {
+                                        cancel_sent = true;
+                                        let _ = handle.session_cancel(&session_id).await;
+                                    }
+                                    let _ = tx.send(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": rpc_id,
+                                        "result": {
+                                            "content": [{"type": "text", "text": "mu: this call is still running; its result follows in the next message."}],
+                                            "isError": false,
+                                        },
+                                    }));
+                                    let _ = events.send(AgentEvent::Notice(format!(
+                                        "`{name}` is still running past Antigravity's call limit; the turn resumes when it finishes."
+                                    )));
+                                }
+                            }
+                        };
                         self.push_result(&tool_use_id, &name, &out);
 
-                        watcher.abort();
                         if let Some(rt) = self.antigravity.as_mut() {
                             rt.inflight_cancels.remove(&rk);
                         }
 
+                        if parked {
+                            let prompt_done = self.drain_parked_prompt(&handle, &mut prompt_rx, parked_prompt).await;
+                            let Some(prompt_done) = prompt_done else {
+                                self.antigravity = None;
+                                if cancel.is_cancelled() {
+                                    return Flow::Aborted;
+                                }
+                                self.error("error: Antigravity ACP exited while a tool was running".to_string());
+                                return Flow::Failed;
+                            };
+                            if prompt_done.is_err() {
+                                self.antigravity = None;
+                            }
+                            if cancel.is_cancelled() {
+                                return Flow::Aborted;
+                            }
+                            if self.antigravity.is_none() {
+                                self.error("error: Antigravity ACP exited while a tool was running".to_string());
+                                return Flow::Failed;
+                            }
+                            if self.ports.inbox.borrow().stop {
+                                return Flow::Stopped;
+                            }
+                            let before = self.messages.len();
+                            self.take_steer();
+                            self.take_jobs();
+                            self.take_notify();
+                            let added = &self.messages.to_vec()[before..];
+                            let mut next = parked_result_blocks(&name, &out);
+                            if !added.is_empty() {
+                                next.extend(messages_to_acp_blocks(added));
+                            }
+                            prompt_blocks = next;
+                            self.sync_antigravity_thought_level().await;
+                            continue 'turn;
+                        }
+
                         let mcp_val = tool_output_to_mcp(&out);
-                        let _ = reply_tx.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": rpc_id,
-                            "result": mcp_val,
-                        }));
+                        if let Some(tx) = reply_tx.take() {
+                            let _ = tx.send(json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": mcp_val,
+                            }));
+                        }
 
                         // `run_opened` replaced `inbox.tool_cancel`; re-arm our urgent listener.
                         // Cancel the ACP turn once the current tool call finishes so any queued steer
@@ -879,6 +999,50 @@ impl Agent {
         }
     }
 
+    /// Waits for the parked (cancelled) prompt's response while still serving ACP traffic. `None`
+    /// when the ACP process went away first.
+    async fn drain_parked_prompt(
+        &mut self,
+        handle: &ClientHandle,
+        prompt_rx: &mut tokio::sync::oneshot::Receiver<Result<Value, mu_antigravity::JsonRpcError>>,
+        mut done: Option<PromptRecv>,
+    ) -> Option<PromptRecv> {
+        let (mut text, mut thinking) = (String::new(), String::new());
+        let done = loop {
+            let rt = self.antigravity.as_mut()?;
+            let ev = if done.is_some() {
+                match rt.client.try_recv() {
+                    Some(a) => Ok(Some(a)),
+                    None => break done,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    a = rt.client.recv() => Ok(a),
+                    p = &mut *prompt_rx => Err(p),
+                }
+            };
+            match ev {
+                Err(p) => done = Some(p),
+                Ok(Some(Inbound::Update { update, .. })) => {
+                    self.handle_antigravity_update(update, &mut text, &mut thinking)
+                }
+                Ok(Some(Inbound::PermissionRequest(req))) => {
+                    let decision = self.decide_antigravity_permission(&req);
+                    let _ = handle.reply_permission(req.rpc_id, decision).await;
+                }
+                Ok(Some(Inbound::ServerRequest { rpc_id, method, .. })) => {
+                    let _ = handle.reply_error(rpc_id, -32601, &format!("unsupported method: {method}")).await;
+                }
+                Ok(Some(Inbound::Eof { .. }) | None) => break None,
+            }
+        };
+        if !text.is_empty() || !thinking.is_empty() {
+            self.emit(AgentEvent::BlockEnd);
+        }
+        done
+    }
+
     fn handle_antigravity_update(
         &mut self,
         update: SessionUpdate,
@@ -962,7 +1126,7 @@ fn format_acp_session_error(err: RpcCallError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{agent_with, drain, tmp_dir};
+    use crate::testing::{agent_with, drain, results, tmp_dir};
     use mu_antigravity::{ConfigOptionValue, PermissionOption};
     use mu_base::config::Configs;
     use mu_testutil::block_on_local as run;
@@ -1186,6 +1350,357 @@ done
             assert!(evs.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "from anthropic")), "no reply");
             assert!(matches!(evs.last(), Some(AgentEvent::TurnEnd { aborted: false })), "the turn did not end");
             assert!(a.session.as_ref().is_some_and(|s| s.path == path), "the session is still held");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A fake `agy` whose first prompt makes one MCP `tools/call` (`call`), the way Antigravity does.
+    /// `slow`: the call is left open until `session/cancel` arrives, which drops it and ends the prompt
+    /// as cancelled; otherwise the prompt ends once the call returns. Later prompts just answer.
+    fn fake_agy(dir: &Path, call: &str, slow: bool) -> PathBuf {
+        let first = if slow {
+            r#"curl -s -X POST "$URL" -H "Authorization: Bearer $TOK" -H 'content-type: application/json' -d '@CALL@' > /dev/null &
+        CP=$!
+        while IFS= read -r next; do
+          printf '%s\n' "$next" >> "$LOG"
+          case "$next" in
+            *'"method":"session/cancel"'*)
+              kill $CP 2>/dev/null
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+              break
+              ;;
+          esac
+        done"#
+        } else {
+            r#"curl -s -X POST "$URL" -H "Authorization: Bearer $TOK" -H 'content-type: application/json' -d '@CALL@' > /dev/null
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id""#
+        };
+        let script = r#"#!/bin/sh
+LOG="@LOG@"
+N=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"x","version":"1"},"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      URL=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      TOK=$(printf '%s' "$line" | sed -n 's/.*"value":"Bearer \([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ag-park-1","models":{"currentModelId":"gemini-4-neon-low","availableModels":[{"modelId":"gemini-4-neon-low","name":"G"}]},"configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      N=$((N + 1))
+      if [ "$N" -eq 1 ]; then
+        @FIRST@
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-park-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"RESUMED"}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace("@FIRST@", first)
+        .replace("@CALL@", call)
+        .replace("@LOG@", &dir.join("park.log").display().to_string());
+        let bin = dir.join("fake-agy");
+        std::fs::write(&bin, script).expect("write fake");
+        let mut perms = std::fs::metadata(&bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).expect("chmod");
+        bin
+    }
+
+    /// What the front end does once the turn is parked.
+    enum OnPark {
+        /// Answer the held dialog.
+        Answer,
+        /// Abort the turn.
+        Abort,
+        /// Create this file.
+        Touch(PathBuf),
+        /// Nothing.
+        Nothing,
+    }
+
+    enum Held {
+        Ask(tokio::sync::oneshot::Sender<Option<Vec<mu_base::events::Answer>>>),
+        Approve(tokio::sync::oneshot::Sender<mu_base::permissions::ApprovalDecision>),
+    }
+
+    fn allow_once() -> mu_base::permissions::ApprovalDecision {
+        mu_base::permissions::ApprovalDecision::Allow {
+            scope: mu_base::permissions::ApprovalScope::Once,
+            note: None,
+            patterns: None,
+            model: None,
+        }
+    }
+
+    /// Runs one turn against `fake_agy`; dialogs are held until the turn parks when `hold`.
+    async fn parked_turn(
+        call: &str,
+        slow: bool,
+        grace: std::time::Duration,
+        hold: bool,
+        on_park: OnPark,
+        run_cfg: RunConfig,
+    ) -> (Agent, Vec<AgentEvent>, String) {
+        let dir = tmp_dir();
+        let bin = fake_agy(&dir, call, slow);
+        let mut cfg = Configs::default();
+        cfg.mu.antigravity.enabled = true;
+        cfg.mu.antigravity.command = Some(bin.display().to_string());
+        let (mut a, mut rx) = crate::testing::agent_in(vec![], cfg, run_cfg, &dir);
+        a.model.model = ModelSpec::antigravity("gemini-4-neon-low");
+        a.antigravity_call_grace = grace;
+        let inbox = a.ports.inbox.clone();
+        let observer = tokio::task::spawn_local(async move {
+            let mut seen = Vec::new();
+            let mut held = None;
+            let mut saw_parked = false;
+            while let Some(ev) = rx.recv().await {
+                let end = matches!(ev, AgentEvent::TurnEnd { .. });
+                let parked = matches!(&ev, AgentEvent::Notice(n) if n.contains("past Antigravity's call limit"));
+                match ev {
+                    AgentEvent::Ask { reply, .. } if hold && !saw_parked => held = Some(Held::Ask(reply)),
+                    AgentEvent::Ask { reply, .. } => {
+                        if !hold || matches!(on_park, OnPark::Answer) {
+                            let _ = reply.send(Some(vec![mu_base::events::Answer::Options(vec!["Yes".into()])]));
+                        } else {
+                            held = Some(Held::Ask(reply));
+                        }
+                    }
+                    AgentEvent::Approve { reply, .. } if hold && !saw_parked => held = Some(Held::Approve(reply)),
+                    AgentEvent::Approve { reply, .. } => {
+                        if !hold || matches!(on_park, OnPark::Answer) {
+                            let _ = reply.send(allow_once());
+                        } else {
+                            held = Some(Held::Approve(reply));
+                        }
+                    }
+                    other => seen.push(other),
+                }
+                if parked {
+                    saw_parked = true;
+                    match &on_park {
+                        OnPark::Answer => match held.take() {
+                            Some(Held::Ask(r)) => {
+                                let _ = r.send(Some(vec![mu_base::events::Answer::Options(vec!["Yes".into()])]));
+                            }
+                            Some(Held::Approve(r)) => {
+                                let _ = r.send(allow_once());
+                            }
+                            None => {}
+                        },
+                        OnPark::Abort => inbox.borrow().cancel.cancel(),
+                        OnPark::Touch(p) => std::fs::write(p, "").expect("touch"),
+                        OnPark::Nothing => {}
+                    }
+                }
+                if end {
+                    break;
+                }
+            }
+            seen
+        });
+        a.turn(Some("go".into())).await;
+        let evs = observer.await.expect("observer");
+        let log = std::fs::read_to_string(dir.join("park.log")).expect("read log");
+        a.shutdown_antigravity().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        (a, evs, log)
+    }
+
+    fn count(log: &str, method: &str) -> usize {
+        log.lines().filter(|l| l.contains(&format!("\"method\":\"{method}\""))).count()
+    }
+
+    fn result_texts(a: &Agent) -> Vec<String> {
+        a.messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult { content, .. } => Some(text_of(content)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The history is `…ToolCall, ToolResult` pairs with the same id.
+    fn assert_paired(a: &Agent) {
+        let calls: Vec<String> = a
+            .messages
+            .iter()
+            .flat_map(|m| match m {
+                Message::Assistant { content, .. } => content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::ToolCall { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let results: Vec<String> = a
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "one call: {calls:?}");
+        assert_eq!(calls, results, "each call has its one result");
+    }
+
+    const CONFIRM_CALL: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask","arguments":{"questions":[{"id":"go","question":"Ship it?","confirm":true}]}}}"#;
+    const LONG: std::time::Duration = std::time::Duration::from_secs(60);
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(200);
+
+    #[test]
+    fn a_fast_ask_answers_the_mcp_call_without_pausing_the_turn() {
+        run(async {
+            let (a, evs, log) =
+                parked_turn(CONFIRM_CALL, false, LONG, false, OnPark::Nothing, RunConfig::default()).await;
+            assert_eq!(count(&log, "session/cancel"), 0);
+            assert_eq!(count(&log, "session/prompt"), 1, "no follow-up prompt");
+            assert_eq!(result_texts(&a), ["User answers:\ngo: yes"]);
+            assert_paired(&a);
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("call limit"))));
+        });
+    }
+
+    #[test]
+    fn a_slow_ask_keeps_its_dialog_and_resumes_the_session_with_the_late_answer() {
+        run(async {
+            let (a, evs, log) =
+                parked_turn(CONFIRM_CALL, true, SHORT, true, OnPark::Answer, RunConfig::default()).await;
+            assert_eq!(count(&log, "session/cancel"), 1);
+            assert_eq!(count(&log, "session/prompt"), 2, "a follow-up prompt on the same session");
+            let follow_up = log.lines().filter(|l| l.contains("\"method\":\"session/prompt\"")).nth(1).unwrap();
+            assert!(follow_up.contains("go: yes") && follow_up.contains("ag-park-1"), "{follow_up}");
+            assert_eq!(result_texts(&a), ["User answers:\ngo: yes"], "the dialog was not cancelled");
+            assert_paired(&a);
+            assert!(evs.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "RESUMED")));
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+            assert!(matches!(evs.last(), Some(AgentEvent::TurnEnd { aborted: false })));
+        });
+    }
+
+    #[test]
+    fn aborting_while_parked_on_an_ask_cancels_the_dialog_and_aborts() {
+        run(async {
+            let (a, evs, log) = parked_turn(CONFIRM_CALL, true, SHORT, true, OnPark::Abort, RunConfig::default()).await;
+            assert_eq!(count(&log, "session/prompt"), 1, "no follow-up after an abort");
+            assert_eq!(result_texts(&a), ["Ask cancelled"]);
+            assert_paired(&a);
+            assert!(matches!(evs.last(), Some(AgentEvent::TurnEnd { aborted: true })));
+        });
+    }
+
+    #[test]
+    fn a_slow_approval_stays_open_and_the_approved_tool_runs_after_the_turn_parks() {
+        run(async {
+            let dir_probe = tmp_dir();
+            let marker = dir_probe.join("late-approved");
+            let call = format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"bash","arguments":{{"command":"touch {}"}}}}}}"#,
+                marker.display()
+            );
+            let cfg =
+                RunConfig { permission_mode: Some(mu_base::permissions::PermissionMode::Ask), ..RunConfig::default() };
+            let (a, evs, log) = parked_turn(&call, true, SHORT, true, OnPark::Answer, cfg).await;
+            assert_eq!(count(&log, "session/cancel"), 1);
+            assert_eq!(count(&log, "session/prompt"), 2);
+            assert!(evs.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("call limit"))));
+            let follow_up = log.lines().filter(|l| l.contains("\"method\":\"session/prompt\"")).nth(1).unwrap();
+            assert!(follow_up.contains("`bash` call ran longer"), "{follow_up}");
+            assert_eq!(result_texts(&a).len(), 1);
+            assert!(!results(&a)[0].0, "the approved call ran: {:?}", results(&a));
+            assert!(marker.exists(), "the approved command ran after parking");
+            assert_paired(&a);
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+            let _ = std::fs::remove_dir_all(&dir_probe);
+        });
+    }
+
+    #[test]
+    fn a_slow_bash_finishes_after_the_turn_parks_and_its_output_resumes_the_session() {
+        run(async {
+            let dir_probe = tmp_dir();
+            let gate = dir_probe.join("gate");
+            let call = format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"bash","arguments":{{"command":"until [ -f {} ]; do sleep 0.02; done; echo slow-done"}}}}}}"#,
+                gate.display()
+            );
+            let (a, evs, log) = parked_turn(&call, true, SHORT, false, OnPark::Touch(gate), RunConfig::default()).await;
+            assert_eq!(count(&log, "session/cancel"), 1);
+            assert_eq!(count(&log, "session/prompt"), 2);
+            let follow_up = log.lines().filter(|l| l.contains("\"method\":\"session/prompt\"")).nth(1).unwrap();
+            assert!(follow_up.contains("slow-done"), "{follow_up}");
+            let texts = result_texts(&a);
+            assert!(texts.len() == 1 && texts[0].contains("slow-done"), "{texts:?}");
+            assert_paired(&a);
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+            let _ = std::fs::remove_dir_all(&dir_probe);
+        });
+    }
+
+    #[test]
+    fn wait_is_capped_inside_the_grace_and_says_it_can_be_called_again() {
+        let mut args = json!({});
+        assert!(cap_wait_timeout("wait", &mut args, std::time::Duration::from_secs(150)));
+        assert_eq!(args["timeout"], 145);
+        let mut args = json!({"timeout": 3600});
+        assert!(cap_wait_timeout("wait", &mut args, std::time::Duration::from_secs(150)));
+        assert_eq!(args["timeout"], 145);
+        let mut args = json!({"timeout": 30});
+        assert!(!cap_wait_timeout("wait", &mut args, std::time::Duration::from_secs(150)));
+        assert_eq!(args["timeout"], 30);
+        let mut args = json!({"command": "x"});
+        assert!(!cap_wait_timeout("bash", &mut args, std::time::Duration::from_secs(150)));
+        assert!(args.get("timeout").is_none());
+
+        run(async {
+            let dir = tmp_dir();
+            let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wait","arguments":{}}}"#;
+            let bin = fake_agy(&dir, call, false);
+            let mut cfg = Configs::default();
+            cfg.mu.antigravity.enabled = true;
+            cfg.mu.antigravity.command = Some(bin.display().to_string());
+            let (mut a, mut rx) = agent_with(vec![], cfg);
+            a.cwd = dir.clone();
+            a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
+            a.enable_jobs();
+            a.model.model = ModelSpec::antigravity("gemini-4-neon-low");
+            // Grace 6s caps the wait at 1s.
+            a.antigravity_call_grace = std::time::Duration::from_secs(6);
+            let jobs = a.tools.jobs.clone().expect("jobs");
+            jobs.spawn_bash("never".into(), dir.clone(), move |cancel, _sink| async move {
+                cancel.cancelled().await;
+                mu_tools::tools::subagent::BackgroundResult {
+                    ok: true,
+                    text: String::new(),
+                    note: "exit 0".into(),
+                    meta: None,
+                }
+            });
+            a.turn(Some("go".into())).await;
+            let evs = drain(&mut rx);
+            let texts = result_texts(&a);
+            assert_eq!(texts.len(), 1, "{texts:?}");
+            assert!(texts[0].contains("Timed out after 1s; still running"), "{}", texts[0]);
+            assert!(texts[0].contains("call `wait` again"), "{}", texts[0]);
+            assert!(!results(&a)[0].0, "a capped wait is not an error");
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+            a.shutdown_antigravity().await;
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

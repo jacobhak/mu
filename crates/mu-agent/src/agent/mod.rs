@@ -96,6 +96,8 @@ pub struct Agent {
     antigravity: Option<antigravity::AntigravityRuntime>,
     /// Latest `antigravity_runtime_v1` checkpoint on the active chain for `session/resume`.
     antigravity_checkpoint: Option<antigravity::AntigravityCheckpoint>,
+    /// How long an Antigravity MCP `tools/call` is held open before the turn is parked; tests shorten it.
+    antigravity_call_grace: std::time::Duration,
     /// Test seam: the executable `/review` runs as its child instead of this mu.
     #[cfg(test)]
     review_child: Option<PathBuf>,
@@ -395,6 +397,7 @@ impl Agent {
             claude_checkpoint: None,
             antigravity: None,
             antigravity_checkpoint: None,
+            antigravity_call_grace: antigravity::MCP_CALL_GRACE,
             #[cfg(test)]
             review_child: None,
         }
