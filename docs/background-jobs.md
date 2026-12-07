@@ -6,7 +6,7 @@ A result longer than 5000 characters comes back as its head plus a pointer: the 
 
 `/review` runs its `review-lead` as a job too (the card says `job review`): it is listed here, Enter opens its transcript and `x` cancels it, but its result goes to the findings dialog, never to the model as a notice.
 
-A `bash` call with `async` shows in the transcript as one line, `● Bash <command>`, since all it does is start the job. Its row above the prompt carries the run time while it runs, and when the job finishes its output is printed as the usual `bash` card: the command, the tail of its output and a footer with `Wall:` and, unless it ended at exit 0, how it ended.
+A `bash` call with `async` shows in the transcript as one line, `● Bash <command>`, since all it does is start the job. Its row above the prompt carries the run time while it runs, and when the job finishes its output replaces that line as the usual `bash` card, where the command was started: the command, the tail of its output and a footer with `Wall:` and, unless it ended at exit 0, how it ended. The terminal prints each block once, so there the card is printed when the job finishes, below what came after the launch.
 
 A turn that began this way rings the terminal only when it needs you (a question, an approval, plan review), not when it finishes; see [Detached runs](detached-runs.md#terminal-bell).
 

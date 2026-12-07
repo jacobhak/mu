@@ -6,7 +6,7 @@
 use crate::bell::{self, WokenBell};
 use crate::block::{
     Block, BlockId, Call, CallState, Compaction, CostState, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput,
-    NoticeTone, Origin, State, ToolKind,
+    NoticeTone, Origin, State, ToolBlock, ToolKind,
 };
 use crate::limits;
 use crate::partial_json::Partial;
@@ -377,6 +377,15 @@ impl AgentView {
 
     fn index_of(&self, id: BlockId) -> Option<usize> {
         self.entries.binary_search_by_key(&id, |e| e.id).ok()
+    }
+
+    /// The closed entry of the `bash` call that started background job `job`.
+    fn launch_row(&self, job: &str) -> Option<usize> {
+        self.entries.iter().rposition(|e| {
+            e.state == State::Closed
+                && matches!(&e.block, Block::Result { blocks, .. }
+                    if blocks.iter().any(|b| matches!(b, ToolBlock::BashBackground { id } if id == job)))
+        })
     }
 
     /// The entry of an open call.
@@ -958,6 +967,17 @@ impl AgentView {
                             }
                             JobKind::Subagent => (Block::Job(JobBlock::row(r, SystemTime::now(), None)), Fold::Folded),
                         };
+                        // A bash job's card takes the place of the row that launched it.
+                        let launch = (r.kind == JobKind::Bash).then(|| self.launch_row(&r.name)).flatten();
+                        if let Some(i) = launch {
+                            let e = &mut self.entries[i];
+                            e.block = block;
+                            e.key = key;
+                            e.fold = fold;
+                            e.generation += 1;
+                            self.changes.push(Change::Closed(e.id));
+                            continue;
+                        }
                         let id = self.next_entry(key, State::Closed, fold, block);
                         self.changes.push(Change::Closed(id));
                     }
@@ -1969,6 +1989,108 @@ mod tests {
         assert!(printed.contains("$ cargo build"), "{printed}");
         assert!(printed.contains("Compiling mu"), "the job's output is shown: {printed}");
         assert!(printed.contains("Wall: 0.0s"), "{printed}");
+    }
+
+    /// A `bash` call with `async` that started job `name`.
+    fn launch_bash_job(v: &mut AgentView, call: &str, name: &str) {
+        use mu_base::tool::BashMeta;
+        v.on_event(start(call, "bash", json!({"command": "cargo build", "async": true})));
+        let mut out = output(&format!("Started background job {name}."));
+        out.meta = Some(ToolMeta::Bash(BashMeta { background: Some(name.into()), ..Default::default() }));
+        v.on_event(AgentEvent::ToolEnd { id: call.into(), name: "bash".into(), output: out });
+    }
+
+    fn finished_bash(name: &str) -> SubagentStatus {
+        let mut done = job(name, SubagentState::Done, JobKind::Bash);
+        done.task = "cargo build".into();
+        done.ended = Some(done.started);
+        done.note = Some("exit 0".into());
+        done
+    }
+
+    fn kinds(v: &AgentView) -> Vec<&'static str> {
+        v.entries()
+            .iter()
+            .map(|e| match &e.block {
+                Block::Prose { .. } => "prose",
+                Block::Job(JobBlock::BashResult { .. }) => "card",
+                Block::Result { blocks, .. } if matches!(blocks.last(), Some(ToolBlock::BashBackground { .. })) => {
+                    "launch"
+                }
+                _ => "other",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_finished_bash_job_replaces_the_row_that_launched_it() {
+        let mut v = view();
+        launch_bash_job(&mut v, "t1", "bg_1");
+        v.on_event(AgentEvent::Text("meanwhile".into()));
+        v.on_event(AgentEvent::BlockEnd);
+        assert_eq!(kinds(&v), ["launch", "prose"]);
+        let (launch, gen_) = (v.entries()[0].id, v.entries()[0].generation);
+        v.take_changes();
+
+        v.on_event(AgentEvent::JobOutput { id: "bg_1".into(), tail: "Compiling mu\n".into() });
+        v.on_event(AgentEvent::Jobs(vec![finished_bash("bg_1")]));
+        assert_eq!(kinds(&v), ["card", "prose"], "the card sits where the command was started");
+        let e = &v.entries()[0];
+        assert_eq!((e.id, e.state, e.key.clone()), (launch, State::Closed, Some(Key::Job("bg_1".into()))));
+        assert!(e.generation > gen_);
+        assert_eq!(v.take_changes(), [Change::Closed(launch)]);
+        let shown = pending(&v);
+        assert!(shown.contains("$ cargo build") && shown.contains("Compiling mu"), "{shown}");
+        assert!(shown.contains("Wall: 0.0s") && !shown.contains("Started background job"), "{shown}");
+
+        v.on_event(AgentEvent::Jobs(vec![finished_bash("bg_1")]));
+        assert_eq!(kinds(&v), ["card", "prose"], "a second snapshot changes nothing");
+        assert!(v.take_changes().is_empty());
+    }
+
+    #[test]
+    fn each_finished_bash_job_replaces_its_own_row() {
+        let mut v = view();
+        launch_bash_job(&mut v, "t1", "bg_1");
+        launch_bash_job(&mut v, "t2", "bg_2");
+        let mut second = finished_bash("bg_2");
+        second.task = "make".into();
+        v.on_event(AgentEvent::Jobs(vec![second]));
+        assert_eq!(kinds(&v), ["launch", "card"]);
+        v.on_event(AgentEvent::Jobs(vec![finished_bash("bg_1")]));
+        assert_eq!(kinds(&v), ["card", "card"]);
+    }
+
+    #[test]
+    fn a_finished_bash_job_with_no_launch_row_is_appended() {
+        let mut v = view();
+        v.on_event(AgentEvent::Text("before".into()));
+        v.on_event(AgentEvent::BlockEnd);
+        v.on_event(AgentEvent::Jobs(vec![finished_bash("bg_9")]));
+        assert_eq!(kinds(&v), ["prose", "card"]);
+        let last = v.entries()[1].id;
+        assert_eq!(v.take_changes().last(), Some(&Change::Closed(last)));
+    }
+
+    #[test]
+    fn a_launch_row_the_view_let_go_of_leaves_the_card_appended() {
+        let mut v = view().with_retention(Retention::Open);
+        launch_bash_job(&mut v, "t1", "bg_1");
+        v.take_changes();
+        v.take_changes();
+        assert!(v.entries().is_empty());
+        v.on_event(AgentEvent::Jobs(vec![finished_bash("bg_1")]));
+        assert_eq!(kinds(&v), ["card"]);
+    }
+
+    #[test]
+    fn a_finished_subagent_does_not_take_over_a_bash_launch_row() {
+        let mut v = view();
+        launch_bash_job(&mut v, "t1", "bg_1");
+        v.on_event(AgentEvent::Jobs(vec![job("bg_1", SubagentState::Done, JobKind::Subagent)]));
+        assert_eq!(v.entries().len(), 2);
+        assert_eq!(kinds(&v)[0], "launch");
+        assert!(matches!(&v.entries()[1].block, Block::Job(JobBlock::Row { .. })));
     }
 
     #[test]
