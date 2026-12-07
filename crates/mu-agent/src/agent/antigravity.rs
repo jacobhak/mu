@@ -668,8 +668,14 @@ impl Agent {
                         }));
 
                         // `run_opened` replaced `inbox.tool_cancel`; re-arm our urgent listener.
+                        // Cancel the ACP turn once the current tool call finishes so any queued steer
+                        // is delivered before more tool calls run.
                         urgent_tok = self.call_token(cancel);
-                        if !cancel_sent && !urgent_sent && self.ports.inbox.borrow().urgent {
+                        let should_steer = {
+                            let ib = self.ports.inbox.borrow();
+                            ib.urgent || !ib.steer.is_empty()
+                        };
+                        if !cancel_sent && !urgent_sent && should_steer {
                             urgent_sent = true;
                             let _ = handle.session_cancel(&session_id).await;
                         }

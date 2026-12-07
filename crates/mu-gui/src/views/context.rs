@@ -64,6 +64,7 @@ pub fn view(t: &Theme, items: &[Item], at: Point<Pixels>, pick: &Pick) -> AnyEle
                     item.label(),
                 )),
                 Some(t.fill),
+                press::KeyRoute::Bind(&mu_front::keymap::REPLY),
                 move |_, window, cx| choose(Press::Item(item), window, cx),
             )
         }));

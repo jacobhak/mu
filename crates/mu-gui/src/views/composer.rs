@@ -1013,19 +1013,26 @@ fn attachments(t: &Theme, view: &ComposerView) -> Div {
             .debug_selector(move || format!("attachment-remove-{n}"))
             .child(icon(Icon::X, ty::SUBHEADLINE, t.label));
         let close = press::tip(
-            press::pressable_fill(press::item_id("attachment-remove", n), close, None, move |_, window, cx| {
-                cx.stop_propagation();
-                ux::gone::update(&drop, cx, |this, cx| {
-                    this.remove_image(n, cx);
-                    this.input.focus(window, cx);
-                });
-            }),
+            press::pressable_fill(
+                press::item_id("attachment-remove", n),
+                close,
+                None,
+                press::KeyRoute::Nav("Backspace at start of composer"),
+                move |_, window, cx| {
+                    cx.stop_propagation();
+                    ux::gone::update(&drop, cx, |this, cx| {
+                        this.remove_image(n, cx);
+                        this.input.focus(window, cx);
+                    });
+                },
+            ),
             "Remove image",
         );
         press::pressable_fill(
             press::item_id("attachment", n),
             div().group(group).relative().flex_none().debug_selector(move || format!("attachment-{n}")),
             None,
+            press::KeyRoute::Bind(&mu_front::keymap::PREVIEW_ATTACHMENT),
             move |_, _, cx| {
                 ux::gone::update(&open, cx, |_, cx| cx.emit(ComposerEvent::Preview(n)));
             },
@@ -1164,6 +1171,11 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
         Chip::Thinking => "chip-thinking",
         Chip::Mode => "chip-mode",
     };
+    let key = match which {
+        Chip::Model => press::KeyRoute::Bind(&mu_front::keymap::MODEL_PICKER),
+        Chip::Thinking => press::KeyRoute::Bind(&mu_front::keymap::CYCLE_THINKING),
+        Chip::Mode => press::KeyRoute::Bind(&mu_front::keymap::MODE_PICKER),
+    };
     let button = press::pressable_fill(
         name,
         div()
@@ -1179,6 +1191,7 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
             .child(value)
             .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary)),
         Some(t.fill),
+        key,
         move |_, window, cx| {
             ux::gone::update(&toggle, cx, |this, cx| this.toggle_chip(which, window, cx));
         },
@@ -1228,6 +1241,7 @@ fn picker(
                 )
                 .child(press::truncated("chip-label", div().flex_1().child(m.label.clone()), m.label.clone())),
             None,
+            press::KeyRoute::Nav("arrows + Enter + Esc"),
             move |_, window, cx| {
                 ux::gone::update(&weak, cx, |this, cx| this.choose(which, label.clone(), window, cx));
             },

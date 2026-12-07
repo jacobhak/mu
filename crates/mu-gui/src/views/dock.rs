@@ -117,7 +117,7 @@ impl ConnState {
         match self {
             ConnState::Attaching { .. } => (&["Cancel"], None),
             ConnState::Reconnecting { .. } => (&["Cancel"], None),
-            ConnState::Exited { .. } => (&["Close Tile"], None),
+            ConnState::Exited { .. } => (&["Close Tile"], Some("New Agent")),
             ConnState::Detached { .. } => (&["Close Tile"], Some("Attach")),
             ConnState::Starting { .. } => (&["Cancel"], None),
             ConnState::StartFailed { .. } => (&["Close Tile"], Some("Try Again")),

@@ -128,14 +128,18 @@ impl Shell {
         let Some(kind) = tab.kind(id) else { return div().into_any_element() };
         let focused = tab.focus == Focus::Tile(id);
         let multi = rects.len() > 1 || tab.left_on || tab.right_on;
-        press::surface_down(
-            panel().id(("tile", id)).size_full().bg(if focused { t.window } else { t.sunk }).when(multi, |d| {
-                d.border_t_2().border_color(if focused { t.accent } else { gpui::transparent_black() })
-            }),
-            cx.listener(move |this, _: &MouseDownEvent, window, cx| this.focus_view(Focus::Tile(id), window, cx)),
-        )
-        .child(self.render_tile(kind, focused))
-        .into_any_element()
+        panel()
+            .id(("tile", id))
+            .size_full()
+            .bg(if focused { t.window } else { t.sunk })
+            .when(multi, |d| d.border_t_2().border_color(if focused { t.accent } else { gpui::transparent_black() }))
+            .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                if this.tab().focus != Focus::Tile(id) || this.tab().renaming {
+                    this.focus_view(Focus::Tile(id), window, cx);
+                }
+            }))
+            .child(self.render_tile(kind, focused))
+            .into_any_element()
     }
 
     /// A bar holds one view, or several stacked or tabbed. The view that takes the keys is the bar's selected one.
@@ -154,11 +158,21 @@ impl Shell {
         };
         let section = |i: usize, kind: &ViewKind, cx: &mut Context<Self>| {
             let focused = bar_focused && i == sel;
-            press::surface_down(
-                panel().flex_1().min_h_0().w_full(),
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| this.bar_select(side, i, window, cx)),
-            )
-            .child(self.render_tile(kind, focused))
+            panel()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    let tab = this.tab();
+                    let cur = match side {
+                        Side::Left => tab.left.as_ref().map(|b| b.selected),
+                        Side::Right => tab.right.as_ref().map(|b| b.selected),
+                    };
+                    if tab.focus != Focus::Bar(side) || cur != Some(i) || tab.renaming {
+                        this.bar_select(side, i, window, cx);
+                    }
+                }))
+                .child(self.render_tile(kind, focused))
         };
         let body = match bar.mode {
             BarMode::Stacked => {
@@ -268,6 +282,7 @@ impl Shell {
                         .rounded(px(metrics::RADIUS))
                         .when(active && !tab.renaming, |d| d.bg(t.fill).text_color(t.label)),
                     None,
+                    press::KeyRoute::Bind(&mu_front::keymap::WINDOW_NEXT_TAB),
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         this.go_tab(n);
@@ -285,6 +300,7 @@ impl Shell {
                     t.tertiary,
                 )),
                 None,
+                press::KeyRoute::Bind(&mu_front::keymap::WINDOW_NEW_TAB),
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     this.new_tab(window, cx)
@@ -328,6 +344,7 @@ impl Shell {
                 .rounded(px(metrics::RADIUS))
                 .text_color(t.label),
             Some(t.fill),
+            press::KeyRoute::Bind(&mu_front::keymap::WINDOW_SWITCH_PROFILE),
             cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 this.switch_profile_picker(window, cx);

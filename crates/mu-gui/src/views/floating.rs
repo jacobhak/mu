@@ -86,7 +86,10 @@ fn actions(t: &Theme, on_open: Option<Press>, on_close: Option<Press>) -> Div {
 fn action(t: &Theme, label: &'static str, keys: &str, on: Option<Press>) -> AnyElement {
     let b = button(t, label, false).gap(px(metrics::GRID)).child(shortcut(t, keys));
     match on {
-        Some(f) => press::pressable_fill(label, b, None, move |_, w, cx| f(w, cx)).into_any_element(),
+        Some(f) => {
+            press::pressable_fill(label, b, None, press::KeyRoute::Nav("dialog shortcut"), move |_, w, cx| f(w, cx))
+                .into_any_element()
+        }
         None => b.into_any_element(),
     }
 }
@@ -122,6 +125,7 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
                     "program-cancel",
                     button(t, "Cancel", false).gap(px(metrics::GRID)).child(shortcut(t, &cancel_key)),
                     None,
+                    press::KeyRoute::Nav("Esc"),
                     move |_, w, cx| f(true, w, cx),
                 )
                 .into_any_element(),
@@ -138,6 +142,7 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
                         .gap(px(metrics::GRID))
                         .child(shortcut(t, &submit_key).when(c.focused, |d| d.text_color(t.on_selection))),
                     None,
+                    press::KeyRoute::Nav("Enter"),
                     move |_, w, cx| f(false, w, cx),
                 )
                 .into_any_element(),

@@ -26,6 +26,8 @@ binds! {
     JOBS_CYCLE_SCOPE = "jobs", "cycle_scope", ["f"];
     /// Cycle the agent list grouping (State / Project / Flat).
     JOBS_CYCLE_GROUP = "jobs", "cycle_group", ["v"];
+    /// Fold or expand the selected group (or expand "Show more") in the desktop app's agent list.
+    JOBS_FOLD = "jobs", "fold", ["z"];
     /// Forward the job's listening ports here and open the first in the browser.
     JOBS_OPEN_PORT = "jobs", "open_port", ["o"];
 

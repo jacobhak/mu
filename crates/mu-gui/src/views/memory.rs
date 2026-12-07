@@ -95,6 +95,7 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
             "memory-external",
             button(t, "Open in External Editor", false).gap(px(metrics::GRID)).child(super::shortcut(t, "C-g")),
             None,
+            press::KeyRoute::Bind(&mu_front::keymap::EDIT_EXTERNAL),
             move |_, w, cx| external(Outcome::OpenExternal, w, cx),
         ))
         .child(press::pressable_fill(
@@ -103,6 +104,7 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
                 .gap(px(metrics::GRID))
                 .child(super::shortcut(t, save_key).text_color(t.on_selection)),
             None,
+            press::KeyRoute::Nav("Cmd+S / Ctrl+S"),
             move |_, w, cx| save(Outcome::Save, w, cx),
         ));
     let root = div().flex().flex_col().size_full().child(header).child(separator(t)).child(page).child(footer);

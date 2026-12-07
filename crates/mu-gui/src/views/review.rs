@@ -85,7 +85,13 @@ fn file(c: &ViewCtx, f: &FileDiff, n: usize, selected: bool, toggle: Option<&Tog
     let click = |el: Div, hover: Option<gpui::Hsla>| match toggle {
         Some(toggle) => {
             let (toggle, path) = (toggle.clone(), f.path.clone());
-            press::pressable_fill(("review-file", n), el, hover, move |_, window, cx| toggle(path.clone(), window, cx))
+            press::pressable_fill(
+                ("review-file", n),
+                el,
+                hover,
+                press::KeyRoute::Nav("arrows + Enter"),
+                move |_, window, cx| toggle(path.clone(), window, cx),
+            )
         }
         None => el.id(("review-file", n)),
     };

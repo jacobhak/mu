@@ -56,7 +56,10 @@ const PALETTE_ONLY: &[(&[Id], &str)] = &[
         &[("window", "cycle_agent_scope"), ("window", "cycle_agent_group")],
         "the agent list's own keys and header buttons",
     ),
-    (&[("chat", "pop_queue"), ("chat", "edit_external")], "composer actions, on the composer's keys"),
+    (
+        &[("chat", "pop_queue"), ("chat", "edit_external"), ("chat", "toggle_todo"), ("chat", "preview_attachment")],
+        "composer and overlay actions, on the session's keys",
+    ),
 ];
 
 /// Chat binds that are the composer engine's own keys (`mu-front` `composer.rs`): the field reads them, no action

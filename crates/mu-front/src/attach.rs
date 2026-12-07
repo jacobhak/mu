@@ -560,10 +560,10 @@ pub async fn open(
     events: &UnboundedSender<AgentEvent>,
     secrets: &UnboundedSender<SecretAsk>,
     commands: &mut UnboundedReceiver<Command>,
-    how: (Role, History),
+    how: (Role, History, bool),
 ) -> Opened {
-    let (role, history) = how;
-    let mut join = Join { reconnect: false, take: false, role, attend: true, host_only: false, history };
+    let (role, history, take) = how;
+    let mut join = Join { reconnect: false, take, role, attend: true, host_only: false, history };
     loop {
         match connect(link, notices, who, join).await {
             Ok((mut conn, info)) => {
@@ -620,9 +620,9 @@ fn take_control_question(controller: &ClientInfo) -> AskQuestion {
         question: format!("Take control from {}?", controller.host),
         context: None,
         header: None,
-        options: vec![option("Cancel"), option(TAKE_CONTROL)],
+        options: vec![option(TAKE_CONTROL), option("Cancel")],
         multi: false,
-        recommended: Some(0),
+        recommended: Some(1),
         confirm: true,
         skippable: false,
     }
@@ -1045,6 +1045,9 @@ mod tests {
             let driven = tokio::task::spawn_local(async move { session(&mut conn, &mut w).await });
             let (questions, reply) = asked(&mut rig.events).await;
             assert_eq!(questions[0].question, "Take control from laptop?");
+            assert_eq!(questions[0].options[0].label, TAKE_CONTROL, "confirm y picks Take Control");
+            assert_eq!(questions[0].options[1].label, "Cancel", "confirm n picks Cancel");
+            assert_eq!(questions[0].recommended, Some(1), "Cancel is preselected");
             reply.send(Some(vec![Answer::Options(vec!["Cancel".into()])])).unwrap();
             // Cancelled: the session stays with the observer, and the next prompt asks again. Let the session
             // take the answer first: a command read before that is refused as a question still waiting.

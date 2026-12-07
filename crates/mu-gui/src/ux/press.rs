@@ -12,23 +12,49 @@ use gpui::{
 use std::ops::Range;
 use std::sync::Arc;
 
-/// `el` as a control: the pointer cursor, `hover` under the pointer if any, `on_press` on a click.
+/// How a clickable control is reached from the keyboard: every `pressable_fill` and `pressable_down` requires one.
+#[derive(Clone, Copy, Debug)]
+pub enum KeyRoute {
+    /// A keymap binding (`&mu_front::keymap::...`).
+    Bind(&'static mu_front::keymap::Bind),
+    /// Keyboard navigation inside a list, menu, dock, cursor mode, or settings window.
+    Nav(&'static str),
+    /// A slash command or palette action.
+    Command(&'static str),
+}
+
+impl KeyRoute {
+    fn assert_valid(self) {
+        match self {
+            KeyRoute::Bind(b) => debug_assert!(!b.name.is_empty(), "empty keymap bind"),
+            KeyRoute::Nav(how) => debug_assert!(!how.is_empty(), "empty keyboard nav description"),
+            KeyRoute::Command(cmd) => debug_assert!(cmd.starts_with('/'), "command must start with '/': {cmd}"),
+        }
+    }
+}
+
+/// `el` as a control: the pointer cursor, `hover` under the pointer if any, `key` naming its keyboard equivalent,
+/// and `on_press` on a click.
 pub fn pressable_fill(
     id: impl Into<ElementId>,
     el: Div,
     hover: Option<Hsla>,
+    key: KeyRoute,
     on_press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    key.assert_valid();
     el.id(id).cursor_pointer().when_some(hover, |d, c| d.hover(move |s| s.bg(c))).on_click(on_press)
 }
 
-/// A control that acts when the left button goes down (the settings rows): the pointer cursor, `hover` under the
-/// pointer if any, and `on_down`.
+/// A control that acts when the left button goes down: the pointer cursor, `hover` under the pointer if any, `key`
+/// naming its keyboard equivalent, and `on_down`.
 pub fn pressable_down<E: InteractiveElement + Styled>(
     el: E,
     hover: Option<Hsla>,
+    key: KeyRoute,
     on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> E {
+    key.assert_valid();
     let el = el.cursor_pointer();
     let el = match hover {
         Some(c) => el.hover(move |s| s.bg(c)),

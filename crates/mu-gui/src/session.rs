@@ -130,8 +130,9 @@ struct Draft {
     place_closed: Option<(Instant, tile::Open)>,
     /// What the host and folder pop-ups offer: the last poll's remotes and recent folders.
     places: Places,
-    /// The pop-up open under its button, and the path typed in "Other Folder…".
+    /// The pop-up open under its button, its highlighted row, and the path typed in "Other Folder…".
     open: Option<tile::Open>,
+    sel: usize,
     typing: Option<String>,
 }
 
@@ -189,12 +190,14 @@ pub enum SessionEvent {
     Pushed(Pushed),
     /// The agent's host answered the first connection: its startup offers may be asked for.
     Connected,
-    /// The connection's button: close this tile, or attach to the agent again (as its controller).
+    /// The connection's button: close this tile, attach to the agent again (as its controller), or start a new draft
+    /// in place of an exited one.
     CloseTile,
     Reattach,
+    NewAgent,
     /// A view of this session in the focused tile (`Open in Tile`).
     OpenView(&'static str),
-    /// The tile menu's `Stop Agent…`: the shell asks, and stops the agent.
+    /// The tile menu's `Stop Agent`: stops the agent.
     StopAgent,
     /// A block of this session in a tile of its own (the context menu's `Open Block in Tile`, the cursor's `o`).
     OpenBlock(BlockId),
@@ -262,6 +265,8 @@ pub struct SessionView {
     /// No timers: a scene draws the state as it is.
     pub(crate) still: bool,
     timer: Option<Task<()>>,
+    /// Drains the active bridge's output channel; replaced on reattach so a prior connection's `Ended` is dropped.
+    drain_task: Option<Task<()>>,
     /// The shell's tile has the focus: this session takes the keys. Set by `set_tile`.
     tile_focus: bool,
     /// The shell's tile is unfocused: the tile's content fades (`views::dim`), but not a waiting request.
@@ -342,6 +347,7 @@ impl SessionView {
             visible: true,
             still: false,
             timer: None,
+            drain_task: None,
             tile_focus: false,
             dimmed: false,
             editors: Editors::from_env(),
@@ -393,6 +399,7 @@ impl SessionView {
             place_closed: None,
             places: Places::default(),
             open: None,
+            sel: 0,
             typing: None,
         });
         self.refresh_commands(window, cx);
@@ -488,7 +495,12 @@ impl SessionView {
             && let Some(d) = &mut self.draft
         {
             d.open = Some(open);
+            d.sel = match open {
+                tile::Open::Host => d.places.hosts().iter().position(|h| *h == d.host).unwrap_or(0),
+                tile::Open::Folder => d.places.folders(&d.host, &d.dir).iter().position(|p| *p == d.dir).unwrap_or(0),
+            };
             self.menu.open = false;
+            self.sync_focus(window, cx);
         }
         cx.notify();
     }
@@ -498,10 +510,9 @@ impl SessionView {
     fn close_place(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<tile::Open> {
         let d = self.draft.as_mut()?;
         let was = d.open.take();
-        if d.typing.take().is_some() {
-            self.composer.update(cx, |c, cx| c.focus(window, cx));
-        }
+        d.typing = None;
         if was.is_some() {
+            self.sync_focus(window, cx);
             cx.notify();
         }
         was
@@ -579,33 +590,60 @@ impl SessionView {
     /// A key typed into a draft's folder field: text, Backspace, Return (the draft starts there) or Esc. `false`
     /// when no field is open, so the key is not this field's.
     pub(super) fn place_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.draft.as_ref().and_then(|d| d.typing.as_ref()) else { return false };
-        let mut text = text.clone();
-        if keys::is(&key, Prim::Cancel) {
-            self.close_place(window, cx);
-            return true;
-        } else if keys::is(&key, Prim::Submit) {
-            let typed = text.trim();
-            if !typed.is_empty()
-                && let Some(d) = &mut self.draft
-            {
-                d.dir = PathBuf::from(typed);
+        let Some(d) = self.draft.as_ref() else { return false };
+        let Some(open) = d.open else { return false };
+        if let Some(mut text) = d.typing.clone() {
+            if keys::is(&key, Prim::Cancel) {
                 self.close_place(window, cx);
+                return true;
+            } else if keys::is(&key, Prim::Submit) {
+                let typed = text.trim();
+                if !typed.is_empty()
+                    && let Some(d) = &mut self.draft
+                {
+                    d.dir = PathBuf::from(typed);
+                    self.close_place(window, cx);
+                }
+                return true;
+            } else if keys::text_edit(&key) == Some(keys::Text::KillLine) {
+                text.clear();
+            } else if keys::is_any(&key, Prim::Backspace) {
+                text.pop();
+            } else if let Some(c) = keys::typed(&key) {
+                text.push(c);
+            } else {
+                return true;
             }
-            return true;
-        } else if keys::text_edit(&key) == Some(keys::Text::KillLine) {
-            text.clear();
-        } else if keys::is_any(&key, Prim::Backspace) {
-            text.pop();
-        } else if let Some(c) = keys::typed(&key) {
-            text.push(c);
-        } else {
+            if let Some(d) = &mut self.draft {
+                d.typing = Some(text);
+            }
+            cx.notify();
             return true;
         }
-        if let Some(d) = &mut self.draft {
-            d.typing = Some(text);
+        let count = match open {
+            tile::Open::Host => d.places.hosts().len(),
+            tile::Open::Folder => d.places.folders(&d.host, &d.dir).len() + 1,
+        };
+        if keys::is(&key, Prim::Cancel) || self.km.hit(&keymap::MENU_CLOSE, &key) {
+            self.close_place(window, cx);
+        } else if keys::is(&key, Prim::Submit) {
+            let sel = d.sel.min(count.saturating_sub(1));
+            self.pick_place(sel, window, cx);
+        } else if (keys::is(&key, Prim::Up) || self.km.hit(&keymap::MENU_PREV, &key))
+            && count > 0
+            && let Some(d) = &mut self.draft
+        {
+            let cur = d.sel.min(count - 1);
+            d.sel = if cur == 0 { count - 1 } else { cur - 1 };
+            cx.notify();
+        } else if (keys::is(&key, Prim::Down) || self.km.hit(&keymap::MENU_NEXT, &key))
+            && count > 0
+            && let Some(d) = &mut self.draft
+        {
+            let cur = d.sel.min(count - 1);
+            d.sel = (cur + 1) % count;
+            cx.notify();
         }
-        cx.notify();
         true
     }
 
@@ -764,6 +802,10 @@ impl SessionView {
         self.agent.catching_up
     }
 
+    pub fn is_observing(&self) -> bool {
+        self.agent.observing
+    }
+
     /// The agent's session from the bridge: its events come in through `on_out`, which `drain` feeds.
     pub fn attach(&mut self, mut session: Session, window: &mut Window, cx: &mut Context<Self>) {
         self.draft = None;
@@ -773,7 +815,7 @@ impl SessionView {
         let mut output = session.take_output();
         self.host = Some(session.host());
         self.session = Some(session);
-        cx.spawn_in(window, async move |this, cx| {
+        self.drain_task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = output.recv().await {
                 // What has already arrived is taken together (a history replay is thousands of messages) and
                 // the window gets a turn between batches, so it never waits on a long replay.
@@ -799,8 +841,7 @@ impl SessionView {
                     cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     /// The agent did not start: the reason is shown in the tile.
@@ -1318,27 +1359,42 @@ impl SessionView {
             DraftHost::Local => (Some(home.as_path()), self.host_name.clone()),
             DraftHost::Remote(name) => (None, name.clone()),
         };
-        let item = |label: String, on: bool| PickItem { label, on, selected: on, separator: false };
         let items = match d.open {
-            Some(tile::Open::Host) => d
-                .places
-                .hosts()
-                .into_iter()
-                .map(|h| match &h {
-                    DraftHost::Local => item(self.host_name.clone(), h == d.host),
-                    DraftHost::Remote(name) => item(name.clone(), h == d.host),
-                })
-                .collect(),
+            Some(tile::Open::Host) => {
+                let hosts = d.places.hosts();
+                let sel = d.sel.min(hosts.len().saturating_sub(1));
+                hosts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, h)| {
+                        let label = match &h {
+                            DraftHost::Local => self.host_name.clone(),
+                            DraftHost::Remote(name) => name.clone(),
+                        };
+                        PickItem { label, on: h == d.host, selected: i == sel, separator: false }
+                    })
+                    .collect()
+            }
             Some(tile::Open::Folder) => {
                 let dirs = d.places.folders(&d.host, &d.dir);
                 let names = crate::places::folder_names(&dirs, home);
+                let sel = d.sel.min(dirs.len());
                 let last = match d.host {
                     DraftHost::Local => "Choose Folder…",
                     DraftHost::Remote(_) => "Other Folder…",
                 };
-                let mut rows: Vec<PickItem> =
-                    dirs.iter().zip(names).map(|(dir, name)| item(name, *dir == d.dir)).collect();
-                rows.push(PickItem { separator: true, ..item(last.into(), false) });
+                let mut rows: Vec<PickItem> = dirs
+                    .iter()
+                    .zip(names)
+                    .enumerate()
+                    .map(|(i, (dir, name))| PickItem {
+                        label: name,
+                        on: *dir == d.dir,
+                        selected: i == sel,
+                        separator: false,
+                    })
+                    .collect();
+                rows.push(PickItem { label: last.into(), on: false, selected: sel == dirs.len(), separator: true });
                 rows
             }
             None => Vec::new(),
@@ -1397,6 +1453,11 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         if let Some(d) = &mut self.draft {
+            d.sel = match open {
+                Some(tile::Open::Host) => places.hosts().iter().position(|h| *h == host).unwrap_or(0),
+                Some(tile::Open::Folder) => places.folders(&host, &dir).iter().position(|p| *p == dir).unwrap_or(0),
+                None => 0,
+            };
             (d.host, d.dir, d.places, d.open, d.typing) = (host, dir, places, open, typing);
         }
         cx.notify();
@@ -1753,7 +1814,7 @@ impl SessionView {
             && self.child.is_none()
             && !self.pointer.takes_keys()
             && !self.menu.open
-            && !self.draft.as_ref().is_some_and(|d| d.typing.is_some())
+            && !self.draft.as_ref().is_some_and(|d| d.open.is_some())
     }
 
     /// The dialogs after anything changed: stale ones close, the next queued one opens, and the connection's state

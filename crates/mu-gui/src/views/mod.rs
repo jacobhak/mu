@@ -538,6 +538,7 @@ pub fn segmented_click(t: &Theme, labels: &[&'static str], selected: usize, on_s
                     .when(i == selected, |d| d.bg(t.raised).text_color(t.label).shadow_sm())
                     .child(*l),
                 None,
+                press::KeyRoute::Bind(&mu_front::keymap::WINDOW_FOCUS_DOWN),
                 move |_, window, cx| on_select(i, window, cx),
             )
         }))

@@ -47,6 +47,7 @@ pub fn view(c: &ViewCtx, img: &ImageRef, n: usize, close: &Close) -> AnyElement 
                     .debug_selector(|| "quicklook-close".to_string())
                     .child(icon(Icon::X, ty::BODY, t.secondary)),
                 Some(t.fill),
+                press::KeyRoute::Nav("Esc"),
                 move |_, window, cx| x(window, cx),
             ),
             "Close",

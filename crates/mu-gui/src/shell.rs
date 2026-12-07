@@ -734,7 +734,30 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        match Session::start_as(link, role) {
+        self.finish_attach(key, id, Session::start_as(link, role), window, cx)
+    }
+
+    /// Starts the session's thread on `link` and takes control immediately (for an already-confirmed takeover).
+    fn attach_link_taking(
+        &mut self,
+        key: SessionKey,
+        id: Option<String>,
+        link: Link,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.finish_attach(key, id, Session::start_taking(link), window, cx)
+    }
+
+    fn finish_attach(
+        &mut self,
+        key: SessionKey,
+        id: Option<String>,
+        started: std::io::Result<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match started {
             Ok(session) => {
                 if let Some(view) = self.sessions.get(&key).cloned() {
                     view.update(cx, |v, cx| {
@@ -1052,8 +1075,9 @@ impl Shell {
             }
             SessionEvent::Connected => self.connected_session(key, window, cx),
             SessionEvent::CloseTile => self.close_session_tile(key, window, cx),
+            SessionEvent::NewAgent => self.new_agent_in_tile(key, window, cx),
             SessionEvent::StopAgent => {
-                let done = self.stop_session_agent(key, window, cx);
+                let done = self.stop_session_agent(key, cx);
                 self.refused(done);
             }
             SessionEvent::Remote(arg) => self.remote_command(key, arg, window, cx),
@@ -1395,7 +1419,7 @@ impl Shell {
                 Focus::Tile(_) => self.close_focused(),
             },
             "stop_agent" => match self.focused_session() {
-                Some(key) => self.stop_session_agent(key, window, cx),
+                Some(key) => self.stop_session_agent(key, cx),
                 None => Err(Refusal::new("The focused tile is not a session: there is no agent to stop.")),
             },
             "focus_next" => self.cycle_focus(true),
@@ -1635,6 +1659,44 @@ impl Shell {
             self.refused(done);
             self.after_change(window, cx);
         }
+    }
+
+    /// Replaces an exited session `key` in place with a fresh draft in the same folder and host.
+    fn new_agent_in_tile(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.sessions.get(&key).map(|v| {
+            let v = v.read(cx);
+            let host = if v.host_name() == mu_common::host::name() || !self.roster.targets.contains_key(v.host_name()) {
+                DraftHost::Local
+            } else {
+                DraftHost::Remote(v.host_name().to_string())
+            };
+            let cwd = v.cwd().to_path_buf();
+            (host, (!cwd.as_os_str().is_empty()).then_some(cwd))
+        });
+        let draft = self.new_draft(window, cx);
+        if let (Some((host, dir)), Some(view)) = (place, self.sessions.get(&draft).cloned()) {
+            view.update(cx, |v, cx| v.set_draft_host(host, dir, cx));
+        }
+        let old = ViewKind::Session(key);
+        let next = ViewKind::Session(draft);
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let mut focused = None;
+            for (id, kind) in &mut tab.tiles {
+                if *kind == old {
+                    *kind = next.clone();
+                    if i == self.active {
+                        focused = Some(*id);
+                    }
+                }
+            }
+            if let Some(id) = focused {
+                tab.set_focus(Focus::Tile(id));
+            }
+        }
+        if self.float == Some(key) {
+            self.float = Some(draft);
+        }
+        self.after_change(window, cx);
     }
 
     /// The session `key` attaches to its agent again, as its controller (a detached tile's `Attach`).

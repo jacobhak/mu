@@ -235,8 +235,14 @@ fn clickable_row(
         Some(pick) => {
             let pick = pick.clone();
             let hover = (!selected).then_some(t.fill);
-            press::pressable_fill(press::item_id(id_prefix, at), body, hover, move |_, window, cx| pick(at, window, cx))
-                .into_any_element()
+            press::pressable_fill(
+                press::item_id(id_prefix, at),
+                body,
+                hover,
+                press::KeyRoute::Nav("arrows + Enter + Esc"),
+                move |_, window, cx| pick(at, window, cx),
+            )
+            .into_any_element()
         }
         None => body.into_any_element(),
     }

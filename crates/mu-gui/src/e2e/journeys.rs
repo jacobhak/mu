@@ -93,7 +93,7 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn the_agent_list_filters_confirms_and_terminates(cx: &mut TestAppContext) {
+fn the_agent_list_filters_and_terminates(cx: &mut TestAppContext) {
     let env = env();
     let mut app = App::launch(cx);
     let view = app.session();
@@ -118,15 +118,10 @@ fn the_agent_list_filters_confirms_and_terminates(cx: &mut TestAppContext) {
     app.press("z escape");
     assert_eq!(app.vcx.read_entity(&list, |l, _| l.agents_shown().len()), 2, "Esc leaves Find with the rows back");
 
-    // `S` asks with a native alert; Cancel leaves the agent, Stop Agent terminates the selected one
+    // `S` stops the selected agent immediately.
     let selected = app.vcx.read_entity(&list, |l, _| l.agents_shown()[l.agents_state().at].clone());
     app.press("shift-s");
-    app.wait_for("the terminate alert", |app| app.vcx.has_pending_prompt());
-    app.vcx.simulate_prompt_answer("Cancel");
-    assert!(env.agents().iter().any(|a| a.id == selected), "Cancel leaves the agent running");
-    app.press("shift-s");
-    app.wait_for("the terminate alert", |app| app.vcx.has_pending_prompt());
-    app.vcx.simulate_prompt_answer("Stop Agent");
+    assert!(!app.vcx.has_pending_prompt(), "stopping an agent asks no confirmation");
     app.wait_for("the selected agent to be gone", |_| !env.agents().iter().any(|a| a.id == selected));
     assert_eq!(env.agents().len(), 1, "the other agent runs on");
 }
@@ -681,8 +676,7 @@ fn the_remote_command_starts_notifies_and_stops_an_agent_on_a_remote(cx: &mut Te
     });
     assert_eq!(env.agents().len(), 1, "a stop that names no agent stops none");
     send(&mut app, &format!("/remote stop {id}"));
-    app.wait_for("the stop alert", |app| app.vcx.has_pending_prompt());
-    app.vcx.simulate_prompt_answer("Stop Agent");
+    assert!(!app.vcx.has_pending_prompt(), "stopping a remote agent asks no confirmation");
     app.wait_for("the agent to stop", |_| env.agents().is_empty());
 }
 

@@ -2,7 +2,7 @@ name: schedule release tag
 on:
   schedule:
     # GitHub can drop scheduled runs at the top of the hour under load.
-    - cron: '17 4 * * *'
+    - cron: '05 4 * * *'
 permissions:
   contents: read
 concurrency:

@@ -539,7 +539,10 @@ impl TileView {
     /// A key of the agent list's contexts (`jobs`, or `jobs_input` while a field takes them). The window's actions
     /// pass through.
     fn on_agents_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
-        cx.propagate();
+        if !matches!(run.ctx, "jobs" | "jobs_input") {
+            cx.propagate();
+            return;
+        }
         let before = self.agents.mode.clone();
         self.note = None;
         let outcome = agents::on_action(&mut self.agents, &self.listing, run.ctx, run.name);
@@ -593,8 +596,10 @@ impl TileView {
 
     /// A key of the `jobs` context, carried out here or by the session.
     fn on_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
-        // The window's actions pass through to the shell.
-        cx.propagate();
+        if run.ctx != "jobs" {
+            cx.propagate();
+            return;
+        }
         let rows = self.job_rows(cx);
         self.note = None;
         match jobs::on_action(&mut self.jobs, &rows, run.ctx, run.name) {
