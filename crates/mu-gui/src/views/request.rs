@@ -49,9 +49,15 @@ pub type Click = Rc<dyn Fn(Press, &mut Window, &mut App)>;
 fn pressable(el: Div, id: (&'static str, usize), press: Press, click: Option<&Click>) -> AnyElement {
     let Some(click) = click else { return el.into_any_element() };
     let click = click.clone();
-    crate::ux::press::pressable_fill(id, el, None, move |_, window, cx| click(press.clone(), window, cx))
-        .debug_selector(move || selector(id))
-        .into_any_element()
+    crate::ux::press::pressable_fill(
+        id,
+        el,
+        None,
+        crate::ux::press::KeyRoute::Nav("Enter / Esc / arrows / digits"),
+        move |_, window, cx| click(press.clone(), window, cx),
+    )
+    .debug_selector(move || selector(id))
+    .into_any_element()
 }
 
 /// The name a test finds a control of the dock by: `dock-row-2`, `dock-primary`, `dock-cancel`, `dock-button-0`.

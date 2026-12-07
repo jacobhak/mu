@@ -381,7 +381,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let session = match self.session_of_row(key, cx) {
-            Some(s) => s,
+            Some(s) => {
+                if take && self.sessions.get(&s).is_some_and(|v| v.read(cx).is_observing()) {
+                    self.take_over_session(s, key, window, cx);
+                }
+                s
+            }
             None => match self.attach_row(key, take, window, cx) {
                 Some(s) => s,
                 None => return,
@@ -394,6 +399,34 @@ impl Shell {
         }
         self.show_session(session, cx);
         self.after_change(window, cx);
+    }
+
+    /// Reattaches an already-open observer session as controller, taking control immediately.
+    fn take_over_session(&mut self, session: SessionKey, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let local_id = self
+            .roster
+            .local
+            .iter()
+            .find(|r| r.id == key)
+            .map(|r| r.id.clone())
+            .or_else(|| self.sessions.get(&session).and_then(|v| v.read(cx).agent_id().map(str::to_string)));
+        let (link, id) = if let Some(id) = local_id {
+            (launch::link_to(&launch::mu_binary(), &id), Some(id))
+        } else if let Some(row) = self.roster.remote.iter().find(|r| watch::row_key(r) == key) {
+            match remote_link(row) {
+                Ok(link) => (link, None),
+                Err(why) => {
+                    self.note = Some(why.into());
+                    return;
+                }
+            }
+        } else if let Some(a) = self.remote_tiles.get(&session).and_then(|s| s.attach.as_ref()) {
+            (attach_link_of(&a.command, a.helper.as_deref(), a.state_key.as_deref()), None)
+        } else {
+            self.note = Some(format!("{key} is not listed any more").into());
+            return;
+        };
+        self.attach_link_taking(session, id, link, window, cx);
     }
 
     /// The session that shows the row `key`: a draft by its key, one the list opened, or one attached to that agent.
@@ -420,7 +453,6 @@ impl Shell {
         if let Some(path) = key.strip_prefix(watch::RECENT_KEY) {
             return Some(self.resume_session(PathBuf::from(path), key, window, cx));
         }
-        let role = if take { Role::Control } else { Role::Observe };
         let local = self.roster.local.iter().find(|r| r.id == key).map(|r| r.id.clone());
         let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key);
         let mut machine = None;
@@ -449,7 +481,11 @@ impl Shell {
         if let Some(saved) = saved {
             self.remote_tiles.insert(session, saved);
         }
-        self.attach_link(session, id, link, role, window, cx);
+        if take {
+            self.attach_link_taking(session, id, link, window, cx);
+        } else {
+            self.attach_link(session, id, link, Role::Observe, window, cx);
+        }
         self.restore_composer_draft(session, key, window, cx);
         Some(session)
     }
@@ -565,7 +601,10 @@ impl Shell {
             AgentOutcome::Open(key) => self.open_agent(&key, false, None, window, cx),
             AgentOutcome::Take(key) => {
                 // Taking an agent another connection controls ends that connection's control: asked first.
-                let controller = self.roster.local.iter().find(|r| r.id == key).and_then(|r| r.client.clone());
+                let controller =
+                    self.roster.local.iter().find(|r| r.id == key).and_then(|r| r.client.clone()).or_else(|| {
+                        self.roster.remote.iter().find(|r| watch::row_key(r) == key).and_then(|r| r.live.client.clone())
+                    });
                 match controller {
                     Some(c) => {
                         let detail = format!("{} controls this agent now. Taking it over ends their control.", c.host);
@@ -601,26 +640,23 @@ impl Shell {
                 }
             }
             AgentOutcome::Terminate(key) => {
-                let is_draft = key.starts_with(watch::DRAFT_KEY);
-                let (title, detail, ok) = if is_draft {
-                    ("Discard this draft?", "The unsent text is lost.", "Discard Draft")
+                // gate: allow(swallowed-error) a key that is not a draft's number is an agent's: it is stopped below
+                if let Some(id) = key.strip_prefix(watch::DRAFT_KEY).and_then(|s| s.parse::<u64>().ok()) {
+                    self.confirm(
+                        window,
+                        cx,
+                        "Discard this draft?",
+                        "The unsent text is lost.",
+                        "Discard Draft",
+                        move |this, _, _, cx| {
+                            this.parked_drafts.remove(&SessionKey(id));
+                            cx.notify();
+                        },
+                    );
                 } else {
-                    (
-                        "Stop this agent?",
-                        "The agent exits, and its work stops. Its conversation stays on disk.",
-                        "Stop Agent",
-                    )
-                };
-                self.confirm(window, cx, title, detail, ok, move |this, yes, _, cx| {
-                    // gate: allow(swallowed-error) a key that is not a draft's number is an agent's: it is stopped below
-                    if let Some(id) = key.strip_prefix(watch::DRAFT_KEY).and_then(|s| s.parse::<u64>().ok()) {
-                        this.parked_drafts.remove(&SessionKey(id));
-                    } else {
-                        let done = this.stop_agent_of(&key, yes, cx);
-                        this.refused(done);
-                        cx.notify();
-                    }
-                });
+                    let done = self.stop_agent_of(&key, cx);
+                    self.refused(done);
+                }
             }
         }
         self.after_change(window, cx);
@@ -639,26 +675,12 @@ impl Shell {
         crate::ux::confirm(window, cx, crate::ux::Alert::new(title, detail, ok), then);
     }
 
-    /// The tile menu's `Stop Agent…`: the agent of the session `key` exits once the alert says so.
-    pub(super) fn stop_session_agent(
-        &mut self,
-        key: SessionKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> ux::Outcome {
-        let Some((id, title)) = self.sessions.get(&key).and_then(|v| {
-            let v = v.read(cx);
-            v.agent_id().map(|id| (id.to_string(), v.title()))
-        }) else {
+    /// The tile menu's `Stop Agent`: the agent of the session `key` exits.
+    pub(super) fn stop_session_agent(&mut self, key: SessionKey, cx: &mut Context<Self>) -> ux::Outcome {
+        let Some(id) = self.sessions.get(&key).and_then(|v| v.read(cx).agent_id().map(str::to_string)) else {
             return Err(Refusal::new("This session has no agent to stop."));
         };
-        let detail = format!("{title} exits, and its work stops. Its conversation stays on disk.");
-        self.confirm(window, cx, "Stop this agent?", &detail, "Stop Agent", move |this, yes, _, cx| {
-            let done = this.stop_agent_of(&id, yes, cx);
-            this.refused(done);
-            cx.notify();
-        });
-        Ok(())
+        self.stop_agent_of(&id, cx)
     }
 
     /// The agent `key` names: this machine's, by id (an agent no row lists yet, one a tile just started, is still
@@ -725,12 +747,8 @@ impl Shell {
                     });
                 }
                 Ok(row) => {
-                    let detail = "The agent exits, and its work stops. Its conversation stays on disk.";
-                    self.confirm(window, cx, "Stop this agent?", detail, "Stop Agent", move |this, yes, _, cx| {
-                        let done = this.stop_agent_of(&row, yes, cx);
-                        this.refused(done);
-                        cx.notify();
-                    });
+                    let done = self.stop_agent_of(&row, cx);
+                    self.refused(done);
                 }
                 Err(e) => self.tell(key, &e, cx),
             },
@@ -827,14 +845,16 @@ impl Shell {
     }
 
     /// `S`: the agent exits, for a local agent, or the row's own stop on another machine.
-    fn stop_agent_of(&mut self, key: &str, _: Confirmed, cx: &mut Context<Self>) -> ux::Outcome {
+    fn stop_agent_of(&mut self, key: &str, cx: &mut Context<Self>) -> ux::Outcome {
         let job = match self.agent_target(key)? {
             AgentTarget::Local(id) => {
                 let mu = launch::mu_binary();
+                // gate: allow(destructive-without-confirmed) stopping an agent is routine and its conversation stays on disk
                 guard::spawn(cx.background_executor(), move || launch::stop_agent(&mu, &id))
             }
             AgentTarget::Remote(name) => {
                 let argv = self.remote_action(&name, "stop")?;
+                // gate: allow(destructive-without-confirmed) stopping an agent is routine and its conversation stays on disk
                 guard::spawn(cx.background_executor(), move || run_blocking(&argv).map(drop))
             }
         };

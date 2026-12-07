@@ -512,6 +512,7 @@ impl Agent {
         }
 
         let mut interrupt_sent = false;
+        let mut urgent_tok = self.call_token(cancel);
         let mut assistant_blocks: Vec<Block> = Vec::new();
         let mut seen_tool_ids: HashSet<String> = HashSet::new();
         let mut streamed_text = String::new();
@@ -520,15 +521,17 @@ impl Agent {
 
         loop {
             // Deliver any queued mid-turn steering messages immediately on stdin.
-            let steers: std::collections::VecDeque<UserInput> = {
+            let (steers, urgent): (std::collections::VecDeque<UserInput>, bool) = {
                 let mut ib = self.ports.inbox.borrow_mut();
-                std::mem::take(&mut ib.steer)
+                let u = std::mem::take(&mut ib.urgent);
+                (std::mem::take(&mut ib.steer), u)
             };
+            let priority = if urgent { PromptPriority::Now } else { PromptPriority::Next };
             for s in steers {
                 let msg = Message::user_input(&s);
                 self.push(msg.clone());
                 let sid = self.claude.as_ref().and_then(|r| r.session_id.clone());
-                let wire = user_message_to_claude(&msg, sid.as_deref()).with_priority(PromptPriority::Next);
+                let wire = user_message_to_claude(&msg, sid.as_deref()).with_priority(priority);
                 let _ = handle.send_user(&wire).await;
             }
 
@@ -544,6 +547,10 @@ impl Agent {
                         tokio::spawn(async move {
                             let _ = h.interrupt().await;
                         });
+                        continue;
+                    }
+                    _ = urgent_tok.cancelled(), if !interrupt_sent => {
+                        urgent_tok = self.call_token(cancel);
                         continue;
                     }
                     ev = rt.client.recv() => ev,
@@ -662,6 +669,7 @@ impl Agent {
                 }
                 Inbound::HostRequest(req) => {
                     self.handle_claude_host_request(req, &handle, cancel).await;
+                    urgent_tok = self.call_token(cancel);
                 }
                 Inbound::HostCancel { request_id, .. } => {
                     if let Some(rt) = self.claude.as_mut()
@@ -693,17 +701,16 @@ impl Agent {
                     }
 
                     // Build canonical assistant message if we didn't get structured blocks.
-                    if assistant_blocks.is_empty() {
-                        if !streamed_thinking.is_empty() {
-                            assistant_blocks.push(Block::Thinking {
-                                thinking: streamed_thinking,
-                                thinking_signature: None,
-                                secs: None,
-                            });
+                    let mut reply_blocks = std::mem::take(&mut assistant_blocks);
+                    let thinking = std::mem::take(&mut streamed_thinking);
+                    let text_buf = std::mem::take(&mut streamed_text);
+                    if reply_blocks.is_empty() {
+                        if !thinking.is_empty() {
+                            reply_blocks.push(Block::Thinking { thinking, thinking_signature: None, secs: None });
                         }
-                        let text = if !streamed_text.is_empty() { streamed_text } else { result_text };
+                        let text = if !text_buf.is_empty() { text_buf } else { result_text };
                         if !text.is_empty() {
-                            assistant_blocks.push(Block::Text { text });
+                            reply_blocks.push(Block::Text { text });
                         }
                     }
 
@@ -727,9 +734,9 @@ impl Agent {
                     };
 
                     let stop = if cancel.is_cancelled() { StopReason::Aborted } else { StopReason::Stop };
-                    if !assistant_blocks.is_empty() {
+                    if !reply_blocks.is_empty() {
                         let msg = Message::Assistant {
-                            content: assistant_blocks,
+                            content: reply_blocks,
                             api: self.model.model.api.as_str().into(),
                             provider: self.model.model.provider.clone(),
                             model: self.model.model.wire_id.clone(),
@@ -771,6 +778,27 @@ impl Agent {
                     }
                     if self.ports.inbox.borrow().stop {
                         return Flow::Stopped;
+                    }
+                    // Deliver steering, finished background jobs, or `mu notify` notes that arrived as the turn ended.
+                    let before = self.messages.len();
+                    let steered = self.take_steer();
+                    let delivered = self.take_jobs() | self.take_notify();
+                    if steered || delivered {
+                        let sid = self.claude.as_ref().and_then(|r| r.session_id.clone());
+                        let wires: Vec<_> = (before..self.messages.len())
+                            .map(|i| user_message_to_claude(&self.messages[i], sid.as_deref()))
+                            .collect();
+                        for wire in wires {
+                            if let Err(e) = handle.send_user(&wire).await {
+                                self.error(format!("error: failed to send follow-up to Claude Code: {e}"));
+                                self.shutdown_claude().await;
+                                return Flow::Failed;
+                            }
+                        }
+                        seen_tool_ids.clear();
+                        emitted_any_delta = false;
+                        urgent_tok = self.call_token(cancel);
+                        continue;
                     }
                     return Flow::Done;
                 }

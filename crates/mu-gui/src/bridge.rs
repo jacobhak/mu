@@ -103,11 +103,20 @@ impl Session {
         Self::start_with(link, role, History::Recent(mu_front::limits::CATCHUP_BYTES))
     }
 
+    /// Connects as controller and immediately takes control from any existing controller (after the UI already confirmed).
+    pub fn start_taking(link: Link) -> std::io::Result<Self> {
+        Self::start_with_take(link, Role::Control, History::Recent(mu_front::limits::CATCHUP_BYTES), true)
+    }
+
     /// `start_as` asking the agent for `history`: `History::None` follows the agent without its conversation.
     pub fn start_with(link: Link, role: Role, history: History) -> std::io::Result<Self> {
+        Self::start_with_take(link, role, history, false)
+    }
+
+    fn start_with_take(link: Link, role: Role, history: History, take: bool) -> std::io::Result<Self> {
         let (input, in_rx) = unbounded_channel();
         let (out, output) = unbounded_channel();
-        crate::io::connect(move || run(link, role, history, in_rx, out))?;
+        crate::io::connect(move || run(link, role, history, take, in_rx, out))?;
         Ok(Self { input, output })
     }
 
@@ -130,10 +139,11 @@ async fn run(
     link: Link,
     role: Role,
     history: History,
+    take: bool,
     mut input: UnboundedReceiver<SessionIn>,
     out: UnboundedSender<SessionOut>,
 ) {
-    let ended = serve(link, role, history, &mut input, &out).await;
+    let ended = serve(link, role, history, take, &mut input, &out).await;
     ux::gone::send(out.send(SessionOut::Ended(ended)));
 }
 
@@ -141,6 +151,7 @@ async fn serve(
     link: Link,
     role: Role,
     history: History,
+    take: bool,
     input: &mut UnboundedReceiver<SessionIn>,
     out: &UnboundedSender<SessionOut>,
 ) -> Ended {
@@ -157,7 +168,7 @@ async fn serve(
     // The first connection may ask (take the session over? a passphrase?), so the app hears events and
     // answers them while it is made.
     let (first, info) = {
-        let opening = open(&link, &who, &notice_tx, &events, &secrets, &mut commands, (role, history));
+        let opening = open(&link, &who, &notice_tx, &events, &secrets, &mut commands, (role, history, take));
         tokio::pin!(opening);
         loop {
             tokio::select! {

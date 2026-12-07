@@ -10,6 +10,12 @@ binds! {
     MODEL_PICKER = "chat", "model_picker", ["alt+m"];
     /// The desktop app's composer: pick the permission mode.
     MODE_PICKER = "chat", "mode_picker", ["alt+shift+m"];
+    /// The desktop app's draft tile: open the folder picker.
+    FOLDER_PICKER = "chat", "folder_picker", ["cmd+o", "ctrl+shift+o"];
+    /// The desktop app: fold or unfold the todo checklist overlay.
+    TOGGLE_TODO = "chat", "toggle_todo", ["alt+t"];
+    /// The desktop app: preview the composer's attached image in Quick Look.
+    PREVIEW_ATTACHMENT = "chat", "preview_attachment", ["alt+p"];
     /// The desktop app's composer: grow or shrink the field.
     TOGGLE_GROW = "chat", "toggle_grow", ["ctrl+shift+g"];
     EDIT_EXTERNAL = "chat", "edit_external", ["ctrl+g"];

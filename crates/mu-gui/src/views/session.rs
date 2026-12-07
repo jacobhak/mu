@@ -9,8 +9,8 @@ use gpui::prelude::*;
 use gpui::{App, Div, Window, deferred, div, px};
 use std::rc::Rc;
 
-/// What the `⋯` menu holds (the owner's decision): Rename…, Fork, Detach and Close Tile,
-/// Stop Agent….
+/// What the `⋯` menu holds: Rename…, Fork, Detach and Close Tile,
+/// Stop Agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Rename,
@@ -25,7 +25,7 @@ impl Item {
             Item::Rename => "Rename…",
             Item::Fork => "Fork",
             Item::Detach => "Detach and Close Tile",
-            Item::Stop => "Stop Agent…",
+            Item::Stop => "Stop Agent",
         }
     }
 
@@ -116,7 +116,11 @@ pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>
         match pick {
             Some(pick) => {
                 let choose = pick.clone();
-                press::pressable_fill(id, el, Some(t.border), move |_, window, cx| {
+                let key = match which {
+                    Open::Folder => press::KeyRoute::Bind(&mu_front::keymap::FOLDER_PICKER),
+                    Open::Host => press::KeyRoute::Command("/remote"),
+                };
+                press::pressable_fill(id, el, Some(t.border), key, move |_, window, cx| {
                     choose(Press::Place(which), window, cx)
                 })
                 .debug_selector(move || id.to_string())
@@ -225,9 +229,13 @@ fn items_menu(t: &Theme, items: &[PickItem], pick: Option<&Pick>) -> Div {
             let r = match pick {
                 Some(pick) => {
                     let choose = pick.clone();
-                    press::pressable_fill(row_id(n), body, Some(t.fill), move |_, window, cx| {
-                        choose(Press::Row(n), window, cx)
-                    })
+                    press::pressable_fill(
+                        row_id(n),
+                        body,
+                        Some(t.fill),
+                        press::KeyRoute::Nav("arrows + Enter + Esc"),
+                        move |_, window, cx| choose(Press::Row(n), window, cx),
+                    )
                     .debug_selector(move || row_id(n).to_string())
                 }
                 None => body.id(row_id(n)),
@@ -275,6 +283,7 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                 .debug_selector(|| "tile-menu".to_string())
                 .child(icon(Icon::Ellipsis, ty::BODY, t.secondary)),
             Some(t.fill),
+            press::KeyRoute::Bind(&mu_front::keymap::WINDOW_FULL_PALETTE),
             move |_, window, cx| toggle(Press::Toggle, window, cx),
         ),
         "Actions",
@@ -293,6 +302,12 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                         // Stopping the agent is set apart from the rest by a hairline.
                         let sep = (item == Item::Stop && n > 0)
                             .then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+                        let key = match item {
+                            Item::Rename => press::KeyRoute::Command("/rename"),
+                            Item::Fork => press::KeyRoute::Command("/fork"),
+                            Item::Detach => press::KeyRoute::Bind(&mu_front::keymap::WINDOW_CLOSE_TILE),
+                            Item::Stop => press::KeyRoute::Bind(&mu_front::keymap::WINDOW_STOP_AGENT),
+                        };
                         let r =
                             press::pressable_fill(
                                 item.id(),
@@ -300,6 +315,7 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                                     .debug_selector(move || item.id().to_string())
                                     .child(press::truncated("label", div().flex_1().child(item.label()), item.label())),
                                 Some(t.fill),
+                                key,
                                 move |_, window, cx| choose(Press::Item(item), window, cx),
                             );
                         sep.into_iter().chain(std::iter::once(r.into_any_element()))

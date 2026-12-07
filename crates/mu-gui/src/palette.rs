@@ -186,7 +186,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("split_right", "Tile: split right"),
     ("split_down", "Tile: split down"),
     ("close_tile", "Tile: close"),
-    ("stop_agent", "Session: stop agent…"),
+    ("stop_agent", "Session: stop agent"),
     ("focus_next", "Tile: focus next"),
     ("focus_prev", "Tile: focus previous"),
     ("focus_left", "Tile: focus left"),
@@ -221,6 +221,9 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("pop_queue", "Session: edit queued message"),
     ("toggle_thinking", "Session: toggle thinking blocks"),
     ("toggle_expanded", "Session: toggle tool output"),
+    ("folder_picker", "Session: choose folder"),
+    ("toggle_todo", "Session: toggle todo list"),
+    ("preview_attachment", "Session: preview attached image"),
     ("reply", "Session: transcript cursor"),
     ("edit_external", "Session: edit prompt in external editor"),
 ];

@@ -98,10 +98,8 @@ impl SessionView {
 
     /// The window's and the session's bound actions. The composer's own keys never reach here.
     pub(super) fn on_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
-        // An action stops at its first listener unless it propagates: the window's actions reach the shell from here.
-        cx.propagate();
         match (run.ctx, run.name) {
-            ("chat", "abort") => self.abort(window, cx),
+            ("chat", "abort") if self.wants_composer() => self.abort(window, cx),
             ("chat", "cycle_thinking") => {
                 self.cycle_thinking(window, cx);
             }
@@ -110,13 +108,28 @@ impl SessionView {
             }
             ("chat", "toggle_thinking") => self.toggle_thinking(),
             ("chat", "toggle_expanded") => self.toggle_expanded(),
+            ("chat", "folder_picker") => self.toggle_place(tile::Open::Folder, window, cx),
+            ("chat", "toggle_todo") => {
+                if !self.agent.todo.is_empty() {
+                    self.todo_open = !self.todo_open;
+                }
+            }
+            ("chat", "preview_attachment") => {
+                let n = self.composer.read(cx).images().len();
+                if let Some(last) = n.checked_sub(1) {
+                    self.pointer.quick = None;
+                    self.pointer.quick_draft = Some(last);
+                }
+            }
             ("chat", "reply") => self.enter_cursor(),
             ("chat", "edit_external") => self.edit_composer(window, cx),
             ("reply", name) => self.cursor_run(name, window, cx),
             // Queue, history and completion are the composer's own keys (`on_composer`). The window's actions are the
             // shell's, which sees the same key (`shell.rs`).
-            ("window", _) | ("menu", _) => {}
-            _ => {}
+            _ => {
+                cx.propagate();
+                return;
+            }
         }
         self.settle(window, cx);
     }
@@ -324,6 +337,9 @@ impl SessionView {
             (ConnState::Starting { .. }, Press::Cancel) => self.cancel_start(window, cx),
             (_, Press::Cancel | Press::Other(_)) if state.buttons().0.contains(&"Close Tile") => {
                 cx.emit(SessionEvent::CloseTile);
+            }
+            (ConnState::Exited { .. }, Press::Primary) => {
+                cx.emit(SessionEvent::NewAgent);
             }
             (ConnState::Detached { .. }, Press::Primary) => {
                 cx.emit(SessionEvent::Reattach);

@@ -95,6 +95,18 @@ fn take_queue(inbox: &SharedInbox) -> Vec<UserInput> {
     q
 }
 
+/// Pops one queued prompt for the next pass of a turn (steer before follow-up) and publishes the updated queue.
+pub(super) fn take_next(inbox: &SharedInbox, events: &EventTx) -> Option<UserInput> {
+    let next = {
+        let mut ib = inbox.borrow_mut();
+        ib.steer.pop_front().or_else(|| ib.follow_up.pop_front())
+    };
+    if next.is_some() {
+        publish(inbox, events);
+    }
+    next
+}
+
 /// Drains steer and follow-up and publishes the empty queue to the front end, so a compaction turn
 /// can hand queued prompts off to run immediately afterward instead of dropping them.
 pub(super) fn take_queued(inbox: &SharedInbox, events: &EventTx) -> Vec<UserInput> {

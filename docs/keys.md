@@ -44,6 +44,9 @@ The defaults below are what mu does without any `[keys]` section.
 | `toggle_expanded` | `ctrl+o` | Expand or collapse tool output. |
 | `model_picker` | `alt+m` | |
 | `mode_picker` | `alt+shift+m` | The desktop app's permission mode picker. |
+| `folder_picker` | `cmd+o`, `ctrl+shift+o` | The desktop app's draft tile folder picker. |
+| `toggle_todo` | `alt+t` | The desktop app: fold or unfold the todo checklist overlay. |
+| `preview_attachment` | `alt+p` | The desktop app: preview the composer's attached image. |
 | `toggle_grow` | `ctrl+shift+g` | The desktop app's composer: grow or shrink the field. |
 | `edit_external` | `ctrl+g` | Edit the line in `$EDITOR`. |
 | `reply` | `ctrl+r` | The reply picker. |
@@ -98,6 +101,7 @@ The list, on both of its tabs (Jobs and Sessions), is context `jobs`:
 | `find` | `/` | Sessions: filter the list by a typed text. The desktop app's agent list reads it; the TUI does not yet. |
 | `cycle_scope` | `f` | Sessions: cycle the sidebar filter (`All`, `Live`, `Tab`, `Project`). |
 | `cycle_group` | `v` | Sessions: cycle the sidebar grouping (`State`, `Project`, `Flat`). |
+| `fold` | `z` | Sessions: fold or expand the selected group (or expand "Show more"). |
 | `open_port` | `o` | Jobs: forward the job's listening ports and open the first in the browser. |
 
 A transcript opened from either tab is context `jobs_view`:

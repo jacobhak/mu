@@ -129,7 +129,12 @@ pub fn press(ask: &Ask, msg: Msg) -> impl Fn(&MouseDownEvent, &mut Window, &mut 
 
 /// `el` as a control that asks the window for `msg` when pressed.
 pub fn pressed(el: Div, ask: &Ask, msg: Msg) -> Div {
-    crate::ux::press::pressable_down(el, None, press(ask, msg))
+    crate::ux::press::pressable_down(
+        el,
+        None,
+        crate::ux::press::KeyRoute::Nav("Tab / digits / arrows / Enter / Esc"),
+        press(ask, msg),
+    )
 }
 
 /// The toolbar: one pane per item, icon above its label, the selected one on `fill`.

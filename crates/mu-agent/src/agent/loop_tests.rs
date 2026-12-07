@@ -2289,6 +2289,22 @@ fn prompts_typed_during_compaction_run_immediately_afterward() {
 }
 
 #[test]
+fn take_next_drains_steer_before_follow_up() {
+    use crate::agent::inbox::take_next;
+
+    let (a, mut rx) = agent_with(vec![], Configs::default());
+    drain(&mut rx);
+    a.ports.inbox.borrow_mut().steer.push_back("s1".to_string().into());
+    a.ports.inbox.borrow_mut().follow_up.push_back("f1".to_string().into());
+
+    assert_eq!(take_next(&a.ports.inbox, &a.ports.events).map(|i| i.text), Some("s1".into()));
+    assert_eq!(take_next(&a.ports.inbox, &a.ports.events).map(|i| i.text), Some("f1".into()));
+    assert!(take_next(&a.ports.inbox, &a.ports.events).is_none());
+    let queues: Vec<_> = drain(&mut rx).into_iter().filter(|e| matches!(e, AgentEvent::Queue(_))).collect();
+    assert_eq!(queues.len(), 2, "each pop publishes the updated queue");
+}
+
+#[test]
 fn a_second_overflow_after_compaction_fails_the_turn() {
     run(async {
         let script = vec![

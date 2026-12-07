@@ -357,7 +357,7 @@ pub enum Outcome {
     Take(String),
     /// `s`: the agent's turn stops.
     Cancel(String),
-    /// `S`: the agent is terminated, once the shell's alert is confirmed.
+    /// `S`: the agent is stopped.
     Terminate(String),
     /// Enter in the message field: the text goes to the agent (sending it asks to take control).
     Message { key: String, text: String },
@@ -426,10 +426,46 @@ pub fn on_action(st: &mut State, listing: &Listing, ctx: &str, name: &str) -> Re
         ("jobs", "find") => st.mode = Mode::Find(String::new()),
         ("jobs", "switch_tab") | ("jobs", "cycle_scope") => return ask(Outcome::CycleScope),
         ("jobs", "cycle_group") => return ask(Outcome::CycleGroup),
+        ("jobs", "fold") => {
+            if let Some(head) = fold_target(st, listing, &q) {
+                return ask(Outcome::Head(head));
+            }
+        }
         ("jobs_input", "cancel") => st.mode = Mode::Plain,
         _ => {}
     }
     Ok(None)
+}
+
+/// The group heading or "Show more" target for `jobs.fold` (`z`): expands a cut group first, else folds the selected
+/// row's group, else unfolds the first folded group.
+fn fold_target(st: &State, listing: &Listing, q: &str) -> Option<Head> {
+    let items = listing.items(q);
+    let mut row_idx = 0usize;
+    let mut cur_group: Option<&str> = None;
+    let mut selected_group: Option<&str> = None;
+    let mut first_folded: Option<&str> = None;
+    for item in &items {
+        match item {
+            Item::Head { key, folded, .. } => {
+                cur_group = Some(key);
+                if *folded && first_folded.is_none() {
+                    first_folded = Some(key);
+                }
+            }
+            Item::Row(_) => {
+                if row_idx == st.at {
+                    selected_group = cur_group;
+                }
+                row_idx += 1;
+            }
+            Item::More { group, hidden } if *hidden > 0 && selected_group == Some(*group) => {
+                return Some(Head::More((*group).to_string()));
+            }
+            Item::More { .. } => {}
+        }
+    }
+    selected_group.or(first_folded).map(|g| Head::Fold(g.to_string()))
 }
 
 /// Enter: a message is sent, else the selected row opens.
@@ -474,9 +510,15 @@ pub type Pick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 fn pickable(row: Div, at: usize, pick: Option<&Pick>, hover: Option<Hsla>) -> AnyElement {
     let Some(pick) = pick else { return row.into_any_element() };
     let pick = pick.clone();
-    press::swallow_down(press::pressable_fill(("agent-row", at), row, hover, move |_, window, cx| pick(at, window, cx)))
-        .debug_selector(move || format!("agent-row-{at}"))
-        .into_any_element()
+    press::swallow_down(press::pressable_fill(
+        ("agent-row", at),
+        row,
+        hover,
+        press::KeyRoute::Bind(&mu_front::keymap::JOBS_OPEN),
+        move |_, window, cx| pick(at, window, cx),
+    ))
+    .debug_selector(move || format!("agent-row-{at}"))
+    .into_any_element()
 }
 
 /// What the list draws besides its rows: what a click on a heading or a "Show more" row does, and the rows the
@@ -611,8 +653,14 @@ fn clickable(
 ) -> AnyElement {
     let Some(f) = on_head else { return d.into_any_element() };
     let f = f.clone();
-    press::swallow_down(press::pressable_fill(id, d, hover, move |_, window, cx| f(head.clone(), window, cx)))
-        .into_any_element()
+    press::swallow_down(press::pressable_fill(
+        id,
+        d,
+        hover,
+        press::KeyRoute::Bind(&mu_front::keymap::JOBS_FOLD),
+        move |_, window, cx| f(head.clone(), window, cx),
+    ))
+    .into_any_element()
 }
 
 /// The number the agent keys reach a row by, drawn at its end while their modifier is held.

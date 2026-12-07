@@ -886,6 +886,7 @@ fn thumb(cx: &Cx<'_>, id: BlockId, index: usize, img: &ImageRef) -> Div {
                 thumb_id,
                 row.debug_selector(|| "thumbnail".to_string()),
                 None,
+                press::KeyRoute::Nav("cursor mode + o"),
                 move |_, window, app| p(Touch::Image(id, index), window, app),
             ),
             "Open image",
@@ -920,7 +921,14 @@ fn pill_with(t: &Theme, on_click: Option<PillClick>) -> Div {
         .child(icon(Icon::ArrowDown, ty::BODY, t.label))
         .child("new output");
     let badge = match on_click {
-        Some(cb) => press::pressable_fill("new-output-pill", badge, None, move |_, w, cx| cb(w, cx)).into_any_element(),
+        Some(cb) => press::pressable_fill(
+            "new-output-pill",
+            badge,
+            None,
+            press::KeyRoute::Nav("End / scroll down"),
+            move |_, w, cx| cb(w, cx),
+        )
+        .into_any_element(),
         None => badge.id("new-output-pill").into_any_element(),
     };
     div().absolute().bottom(px(metrics::PAD)).left_0().right_0().flex().justify_center().child(badge)
@@ -1182,6 +1190,7 @@ pub fn todo_overlay(t: &Theme, phases: &[Phase], open: bool, scroll: &ScrollHand
             .h(px(metrics::ROW_H))
             .debug_selector(|| "todo-overlay-head".to_string()),
         None,
+        press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_TODO),
         move |_, window, cx| toggle(window, cx),
     )
     .child(icon(Icon::ListTodo, ty::BODY, t.secondary))
@@ -1632,8 +1641,14 @@ fn fold_head(cx: &Cx<'_>, e: &Entry, foldable: bool, head: Div) -> AnyElement {
 /// `el` clickable: a click calls `toggle` with the block's id.
 fn click(el: Div, key: (&'static str, u64), id: BlockId, toggle: &Toggle) -> AnyElement {
     let toggle = toggle.clone();
-    press::pressable_fill(press::item_id(key.0, key.1 as usize), el, None, move |_, w, cx| toggle(id, w, cx))
-        .into_any_element()
+    press::pressable_fill(
+        press::item_id(key.0, key.1 as usize),
+        el,
+        None,
+        press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
+        move |_, w, cx| toggle(id, w, cx),
+    )
+    .into_any_element()
 }
 
 /// A row: its leading slot, then its text, both in the row's tone.

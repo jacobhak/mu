@@ -7,6 +7,9 @@ chat.toggle_thinking: Ctrl+T
 chat.toggle_expanded: Ctrl+O
 chat.model_picker: Alt+m
 chat.mode_picker: Alt+Shift+M
+chat.folder_picker: Super+o, Ctrl+Shift+O
+chat.toggle_todo: Alt+t
+chat.preview_attachment: Alt+p
 chat.toggle_grow: Ctrl+Shift+G
 chat.edit_external: Ctrl+G
 chat.reply: Ctrl+R
@@ -61,6 +64,7 @@ jobs.take: t
 jobs.find: /
 jobs.cycle_scope: f
 jobs.cycle_group: v
+jobs.fold: z
 jobs.open_port: o
 jobs_view.close: Esc, q
 jobs_view.down: Down, j, Ctrl+N

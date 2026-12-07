@@ -38,8 +38,20 @@ fn shell_without_host(opts: AgentOptions, cx: &mut Context<Shell>) -> Shell {
     shell
 }
 
+struct ComponentInit;
+impl gpui::Global for ComponentInit {}
+
+fn init_components(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        if !cx.has_global::<ComponentInit>() {
+            gpui_component::init(cx);
+            cx.set_global(ComponentInit);
+        }
+    });
+}
+
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
-    cx.update(gpui_component::init);
+    init_components(cx);
     cx.add_window_view(|_, cx| shell_without_host(options(), cx))
 }
 
@@ -106,7 +118,7 @@ fn quit_and_settings_reach_the_apps_handler_past_the_window(cx: &mut TestAppCont
 type Seen = Rc<std::cell::RefCell<Vec<(&'static str, &'static str)>>>;
 
 fn app_window(cx: &mut TestAppContext) -> (Entity<Shell>, Seen, &mut VisualTestContext) {
-    cx.update(gpui_component::init);
+    init_components(cx);
     cx.update(|cx| {
         crate::keys::install(cx, &mu_base::config::MuKeys::default());
     });
@@ -697,6 +709,138 @@ fn settings_written_to_the_config_apply_to_the_window_now(cx: &mut TestAppContex
     shell.update_in(vcx, |s, _, _| s.tabs[s.active].renaming = false);
     vcx.simulate_keystrokes("ctrl-x t r");
     assert!(!renaming(&shell, vcx), "the keys it replaced do nothing");
+}
+
+#[gpui::test]
+fn left_bar_keys_fire_once_even_after_config_reinstalls(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    // Re-apply config twice so keys::install runs multiple times.
+    let cfg = mu_base::config::Configs::default();
+    shell.update_in(vcx, |s, window, cx| {
+        s.apply_config(&cfg, window, cx);
+        s.apply_config(&cfg, window, cx);
+    });
+    // Park two drafts in the left bar so `S` triggers the draft discard alert and `j` moves selection.
+    shell.update_in(vcx, |s, window, cx| {
+        let settings = s.opts.draft.clone();
+        for text in ["first draft", "second draft"] {
+            let k = s.new_session(window, cx);
+            s.sessions[&k].update(cx, |v, cx| {
+                v.make_draft(settings.clone(), None, window, cx);
+                v.draft(text, window, cx);
+            });
+            s.parked_drafts.insert(k);
+        }
+        s.show_agent_list(window, cx);
+        s.window_action("focus_left_bar", window, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // A single `S` on a parked draft shows exactly one confirmation alert.
+    vcx.simulate_keystrokes("shift-s");
+    assert!(vcx.has_pending_prompt(), "discarding a parked draft asks once");
+    vcx.simulate_prompt_answer("Cancel");
+    assert!(!vcx.has_pending_prompt(), "a single S press must not open multiple alerts");
+
+    // A single `j` moves the selection by one row, not once per keys::install.
+    let list = shell.read_with(vcx, |s, _| s.agent_list()).expect("the agent list");
+    assert_eq!(vcx.read_entity(&list, |l, _| l.agents_state().at), 0);
+    vcx.simulate_keystrokes("j");
+    assert_eq!(vcx.read_entity(&list, |l, _| l.agents_state().at), 1);
+}
+
+#[gpui::test]
+fn clicking_text_inside_an_unfocused_tile_focuses_it(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let k0 = session_tab(&shell, vcx);
+    // Put a text block in Tile(0) so markdown renders selectable text, then split so Tile(1) has focus.
+    shell.update_in(vcx, |s, window, cx| {
+        s.sessions[&k0].update(cx, |v, cx| {
+            v.on_out(
+                crate::bridge::SessionOut::Event(mu_base::events::AgentEvent::Text("click this text to focus".into())),
+                window,
+                cx,
+            );
+            v.on_out(
+                crate::bridge::SessionOut::Event(mu_base::events::AgentEvent::TurnEnd { aborted: false }),
+                window,
+                cx,
+            );
+        });
+        s.window_action("split_right", window, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_ne!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Tile(0));
+
+    let at = vcx.debug_bounds("block-reply").expect("reply block in tile 0").center();
+    vcx.simulate_mouse_down(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.simulate_mouse_up(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Tile(0));
+}
+
+#[gpui::test]
+fn exited_tile_new_agent_replaces_it_in_place_with_a_fresh_draft(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let old_key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.sessions[&old_key].update(cx, |v, cx| {
+            v.on_out(crate::bridge::SessionOut::Event(mu_base::events::AgentEvent::Exit), window, cx);
+        });
+        s.after_change(window, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Pressing Return activates the primary "New Agent" button on ConnState::Exited.
+    vcx.simulate_keystrokes("enter");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(s.tab().tiles.len(), 1, "replaces the tile in place");
+        let new_key = s.tab().focused_view().and_then(ViewKind::session).expect("a session in tile 0");
+        assert_ne!(new_key, old_key, "the exited session was replaced by a new draft");
+        assert!(s.sessions[&new_key].read(cx).is_draft(), "the replacement tile is a fresh draft");
+        assert!(!s.sessions.contains_key(&old_key), "the old exited session is pruned");
+    });
+}
+
+#[gpui::test]
+fn folder_picker_shortcut_opens_and_navigates_with_keyboard(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    vcx.update(|_, cx| {
+        crate::keys::install(cx, &mu_base::config::MuKeys::default());
+    });
+    let dir_a = std::path::PathBuf::from("/tmp/proj-a");
+    let dir_b = std::path::PathBuf::from("/tmp/proj-b");
+    let key = shell.update_in(vcx, |s, window, cx| {
+        let k = s.new_draft_tab(window, cx);
+        let places =
+            crate::places::Places::stamped(Vec::new(), vec![(20, dir_a.clone()), (10, dir_b.clone())], Vec::new());
+        s.sessions[&k].update(cx, |v, cx| {
+            v.set_places(places, cx);
+            v.set_draft_host(crate::places::DraftHost::Local, Some(dir_a.clone()), cx);
+        });
+        s.after_change(window, cx);
+        k
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let view = shell.read_with(vcx, |s, _| s.sessions[&key].clone());
+    assert!(vcx.read_entity(&view, |v, _| v.place_rows().is_empty()));
+
+    vcx.simulate_keystrokes("cmd-o");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(!vcx.read_entity(&view, |v, _| v.place_rows().is_empty()), "Cmd+O opens the folder picker");
+
+    vcx.simulate_keystrokes("down");
+    vcx.simulate_keystrokes("enter");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.read_entity(&view, |v, _| v.place_rows().is_empty()), "Enter picks and closes the popup");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.draft_place()),
+        Some((crate::places::DraftHost::Local, dir_b)),
+        "Down + Enter selected the second folder"
+    );
 }
 
 #[gpui::test]

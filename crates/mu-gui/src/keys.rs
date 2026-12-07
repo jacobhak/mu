@@ -99,8 +99,18 @@ pub const WINDOW_ACTIONS: &[&str] = &[
 ];
 
 /// The `chat` actions a session carries out on top of the composer's own keys (`session.rs` `on_run`).
-pub const CHAT_ACTIONS: &[&str] =
-    &["abort", "cycle_thinking", "pop_queue", "toggle_thinking", "toggle_expanded", "reply", "edit_external"];
+pub const CHAT_ACTIONS: &[&str] = &[
+    "abort",
+    "cycle_thinking",
+    "pop_queue",
+    "toggle_thinking",
+    "toggle_expanded",
+    "folder_picker",
+    "toggle_todo",
+    "preview_attachment",
+    "reply",
+    "edit_external",
+];
 
 /// Whether the app carries out the bind `ctx`.`name`: what a menu or the palette may offer.
 pub fn handled(ctx: &str, name: &str) -> bool {
@@ -453,13 +463,13 @@ pub fn seq_string(s: &Seq) -> String {
     s.chords().iter().map(chord_string).collect::<Vec<_>>().join(" ")
 }
 
-/// The (context, keystrokes) pairs `install` bound last.
-struct Installed(Vec<(&'static str, String)>);
+/// The bindings `install` registered last.
+struct Installed(Vec<Planned>);
 
 impl gpui::Global for Installed {}
 
 /// A binding to make: `keystrokes` in `ctx` runs `Run { ctx, name }`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned {
     pub ctx: &'static str,
     pub name: &'static str,
@@ -510,23 +520,27 @@ pub fn install(cx: &mut App, cfg: &MuKeys) -> Vec<String> {
     let planned = plan(&km);
     // gate: allow(swallowed-error) no earlier install: nothing to unbind
     let before = cx.try_global::<Installed>().map(|i| i.0.clone()).unwrap_or_default();
+    let first = before.is_empty();
     for old in &before {
-        if !planned.iter().any(|p| p.ctx == old.0 && p.keystrokes == old.1) {
-            let predicate = match KeyBindingContextPredicate::parse(old.0) {
+        if !planned.iter().any(|p| p.ctx == old.ctx && p.keystrokes == old.keystrokes) {
+            let predicate = match KeyBindingContextPredicate::parse(old.ctx) {
                 Ok(p) => Some(Rc::new(p)),
                 Err(e) => {
-                    warnings.push(format!("{}: `{}` could not be unbound: {e}", old.0, old.1));
+                    warnings.push(format!("{}: `{}` could not be unbound: {e}", old.ctx, old.keystrokes));
                     continue;
                 }
             };
-            match KeyBinding::load(&old.1, Box::new(gpui::NoAction {}), predicate, false, None, cx) {
+            match KeyBinding::load(&old.keystrokes, Box::new(gpui::NoAction {}), predicate, false, None, cx) {
                 Ok(b) => bindings.push(b),
-                Err(e) => warnings.push(format!("{}: `{}` could not be unbound: {e}", old.0, old.1)),
+                Err(e) => warnings.push(format!("{}: `{}` could not be unbound: {e}", old.ctx, old.keystrokes)),
             }
         }
     }
-    cx.set_global(Installed(planned.iter().map(|p| (p.ctx, p.keystrokes.clone())).collect()));
+    cx.set_global(Installed(planned.clone()));
     for p in planned {
+        if before.contains(&p) {
+            continue;
+        }
         let predicate = match KeyBindingContextPredicate::parse(p.ctx) {
             Ok(p) => Some(Rc::new(p)),
             Err(e) => {
@@ -542,12 +556,16 @@ pub fn install(cx: &mut App, cfg: &MuKeys) -> Vec<String> {
             }
         }
     }
-    // gpui-component's `Root` binds Tab and Shift+Tab to its focus traversal, which takes the key before any key
-    // handler sees it: the dock's note key (Tab) and its back key (Shift+Tab) never arrived. A `NoAction` in the
-    // window's context out-ranks the Root's; the binds of the keymap in deeper contexts (`chat.complete`) still win.
-    bindings.push(KeyBinding::new("tab", gpui::NoAction {}, Some("window")));
-    bindings.push(KeyBinding::new("shift-tab", gpui::NoAction {}, Some("window")));
-    cx.bind_keys(bindings);
+    if first {
+        // gpui-component's `Root` binds Tab and Shift+Tab to its focus traversal, which takes the key before any key
+        // handler sees it: the dock's note key (Tab) and its back key (Shift+Tab) never arrived. A `NoAction` in the
+        // window's context out-ranks the Root's; the binds of the keymap in deeper contexts (`chat.complete`) still win.
+        bindings.push(KeyBinding::new("tab", gpui::NoAction {}, Some("window")));
+        bindings.push(KeyBinding::new("shift-tab", gpui::NoAction {}, Some("window")));
+    }
+    if !bindings.is_empty() {
+        cx.bind_keys(bindings);
+    }
     warnings
 }
 

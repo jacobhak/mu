@@ -51,9 +51,15 @@ fn pressable(el: Div, hit: Hit, click: Option<&Click>) -> AnyElement {
         Hit::Leading(i) => ("setup-leading", i),
         Hit::Primary => ("setup-primary", 0),
     };
-    crate::ux::press::pressable_fill(id, el, None, move |_, window, cx| click(hit, window, cx))
-        .debug_selector(move || name.clone())
-        .into_any_element()
+    crate::ux::press::pressable_fill(
+        id,
+        el,
+        None,
+        crate::ux::press::KeyRoute::Nav("arrows + Enter + Esc"),
+        move |_, window, cx| click(hit, window, cx),
+    )
+    .debug_selector(move || name.clone())
+    .into_any_element()
 }
 
 /// One screen of the panel, as the driver describes it.
