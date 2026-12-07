@@ -73,7 +73,7 @@ pub static COMMANDS: [Command; 42] = [
     cmd("agents", "List mu agents here and on other machines [stop | cancel | notify | attach <id> …]").busy_ok(),
     cmd(
         "remote",
-        "List agents on your remotes, start one or act on one [new <remote> | stop | cancel | notify | attach <id> …]",
+        "List agents on your remotes, start one or act on one, update mu there [new <remote> | stop | cancel | notify | attach <id> | update [<remote>|--all] | status [<remote>] …]",
     )
     .busy_ok(),
     cmd("schedule", "Send a prompt later [<delay> <prompt> | list | cancel [N|all]]").needs_arg().busy_ok(),

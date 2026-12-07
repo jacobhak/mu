@@ -1,5 +1,5 @@
 //! The adapter contract (version 2; 1 still works, without the file and port verbs; `stop` of an agent, `cancel` and
-//! `notify` are optional, exit 64 meaning not supported): `<adapter> <verb> ...` with
+//! `notify`, `status`, `update` and `restart` are optional, exit 64 meaning not supported): `<adapter> <verb> ...` with
 //! `MU_REMOTE_NAME`, `MU_REMOTE_SETTINGS` (JSON), `MU_REMOTE_TRUSTED` (`0`/`1`), `MU_REMOTE_CONTRACT` and
 //! `MU_REMOTE_EXE` (this program; `mu-config` prints mu's config as the active profile sees it) in the
 //! environment (docs/adapters.md is the spec). Replies are
@@ -107,6 +107,10 @@ pub struct AgentInfo {
     pub running: bool,
     /// `agent` or `worker`; absent means agent.
     pub kind: String,
+    /// The mu build the agent runs (`mu agent list --json`); absent for an older mu or another adapter.
+    pub version: Option<String>,
+    /// The agent runs another build than the mu installed there.
+    pub stale: bool,
 }
 
 impl AgentInfo {
@@ -120,6 +124,86 @@ impl AgentInfo {
 pub struct ClientInfo {
     pub host: String,
     pub since: i64,
+}
+
+/// The options of `update`, as the verb's arguments (`mu update`'s own flags).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UpdateOpts {
+    pub tag: Option<String>,
+    pub force: bool,
+    /// `--upstream [TOOL]`: only the upstream omp/pi, not mu.
+    pub upstream: Option<Option<String>>,
+}
+
+impl UpdateOpts {
+    pub fn args(&self) -> Vec<String> {
+        let mut a = Vec::new();
+        if let Some(t) = &self.tag {
+            a.extend(["--tag".to_string(), t.clone()]);
+        }
+        if self.force {
+            a.push("--force".into());
+        }
+        if let Some(tool) = &self.upstream {
+            a.push("--upstream".into());
+            a.extend(tool.clone());
+        }
+        a
+    }
+}
+
+/// Which agents `restart` replaces.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Which {
+    Id(String),
+    All,
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestartOpts {
+    pub which: Which,
+    /// Seconds a busy agent may take to end its turn; `None`: `mu`'s default.
+    pub wait: Option<u64>,
+}
+
+impl RestartOpts {
+    pub fn args(&self) -> Vec<String> {
+        let mut a = match &self.which {
+            Which::Id(id) => vec![id.clone()],
+            Which::All => vec!["--all".to_string()],
+            Which::Stale => vec!["--stale".to_string()],
+        };
+        if let Some(w) = self.wait {
+            a.extend(["--wait".to_string(), w.to_string()]);
+        }
+        a
+    }
+}
+
+/// The `status` object: a JSON object that names the `version`.
+fn parse_status(text: &str) -> Result<serde_json::Value> {
+    let v: serde_json::Value =
+        serde_json::from_str(text.trim()).with_context(|| format!("status reply {:?}", text.trim()))?;
+    if !v.is_object() || !v.get("version").is_some_and(|x| x.is_string()) {
+        bail!("status reply has no `version`: {:?}", text.trim());
+    }
+    Ok(v)
+}
+
+/// What `status` says for a `mu` that has no `update --check --json`: its `--version` and `contracts`.
+fn legacy_status(version: &str, contracts: &str) -> Result<serde_json::Value> {
+    let c: serde_json::Value = serde_json::from_str(contracts.trim()).context("`mu contracts` is not JSON")?;
+    let wire = c.get("wire").and_then(|w| w.as_u64()).context("`mu contracts` has no `wire`")?;
+    let version = version.split_whitespace().nth(1).context("`mu --version` is empty")?;
+    Ok(serde_json::json!({
+        "version": version,
+        "wire": wire,
+        "min_wire": c.get("min_wire").and_then(|w| w.as_u64()).unwrap_or(wire),
+        "update": {"status": "unknown", "reason": "this mu has no `update --check --json`"},
+        "upstream": null,
+        "gateway": null,
+    }))
 }
 
 pub fn parse_list(text: &str) -> Result<Vec<AgentInfo>> {
@@ -387,7 +471,10 @@ impl Adapter {
             bail!("`{verb}` timed out after {}s", timeout.map_or(0, |t| t.as_secs()));
         }
         let status = status.context("adapter status unknown")?;
-        let optional = matches!(verb, "forward" | "unforward" | "read" | "write" | "stop" | "cancel" | "notify");
+        let optional = matches!(
+            verb,
+            "forward" | "unforward" | "read" | "write" | "stop" | "cancel" | "notify" | "status" | "update" | "restart"
+        );
         if status.code() == Some(NOT_SUPPORTED) && optional && matches!(self.kind, Kind::Program(_)) {
             let why =
                 errors.first().cloned().unwrap_or_else(|| format!("adapter `{}` does not support `{verb}`", self.name));
@@ -564,6 +651,51 @@ impl Adapter {
         self.capture("cancel", cmd, timeout, &mut |_| {}).map(drop)
     }
 
+    fn require_trusted(&self, what: &str) -> Result<()> {
+        if self.trusted {
+            return Ok(());
+        }
+        bail!("remote {} is not trusted to {what} (set trusted = true on a remote you control)", self.name)
+    }
+
+    /// The `mu` there: version, wire range, release, upstream tools and gateway, as `mu update --check --json`
+    /// prints them. An older `mu` over ssh is described from `--version` and `contracts`.
+    pub fn status(&self, timeout: Option<Duration>) -> Result<serde_json::Value> {
+        let cmd = self.command("status", &[], || Ok(ssh::status()))?;
+        let first = self.capture("status", cmd, timeout, &mut |_| {}).and_then(|t| parse_status(&t));
+        match (first, &self.kind) {
+            (Err(e), Kind::Ssh { .. }) => {
+                let ask = |remote: String| -> Result<String> {
+                    let cmd = self.command("status", &[], || Ok(remote))?;
+                    self.capture("status", cmd, timeout, &mut |_| {})
+                };
+                let old = ask(ssh::version()).and_then(|v| legacy_status(&v, &ask(ssh::contracts())?));
+                old.map_err(|_| e)
+            }
+            (r, _) => r,
+        }
+    }
+
+    /// Runs `mu update` there; its stdout is the result. Only a trusted remote.
+    pub fn update(&self, o: &UpdateOpts, timeout: Option<Duration>, progress: &mut dyn FnMut(&str)) -> Result<String> {
+        self.require_trusted("update mu")?;
+        let args = o.args();
+        let cmd = self.command("update", &args, || Ok(ssh::update(&args)))?;
+        self.capture("update", cmd, timeout, progress)
+    }
+
+    /// Runs `mu agent restart … --json` there: its stdout (one JSON object per agent, kept when some failed) and
+    /// whether it succeeded. Only a trusted remote.
+    pub fn restart(&self, o: &RestartOpts, timeout: Option<Duration>) -> (String, Result<()>) {
+        let mut out = Vec::new();
+        let r = self.require_trusted("restart agents").and_then(|()| {
+            let args = o.args();
+            let cmd = self.command("restart", &args, || Ok(ssh::restart(&args)))?;
+            self.exec("restart", cmd, timeout, &mut |_| {}, &mut out)
+        });
+        (String::from_utf8_lossy(&out).into_owned(), r)
+    }
+
     /// Leaves `text` for agent `id`; the adapter's one line of stdout says what happened.
     pub fn notify(&self, id: &str, text: &str, timeout: Option<Duration>) -> Result<String> {
         let cmd = self.command("notify", &[id.to_string()], || Ok(ssh::notify(id)))?;
@@ -594,7 +726,7 @@ case "$1" in
     echo '{{"progress":"starting"}}' >&2
     echo '{{"id":"abc123"}}' ;;
   list)
-    echo '{{"id":"abc123","cwd":"/w","started":100,"title":null,"client":{{"host":"h","since":150}},"waiting":true,"running":true,"extra":1}}'
+    echo '{{"id":"abc123","cwd":"/w","started":100,"title":null,"client":{{"host":"h","since":150}},"waiting":true,"running":true,"version":"0.9.0","stale":true,"extra":1}}'
     echo '{{"id":"def456"}}' ;;
   connect) cat ;;
   fetch) printf 'BUNDLE' ;;
@@ -625,6 +757,46 @@ esac
 
     fn log(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_to_string(dir.join("log")).unwrap().lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn verb_arguments_follow_mu_updates_and_restarts_flags() {
+        assert!(UpdateOpts::default().args().is_empty());
+        let u = UpdateOpts { tag: Some("t".into()), force: true, upstream: None };
+        assert_eq!(u.args(), ["--tag", "t", "--force"]);
+        let any = UpdateOpts { upstream: Some(None), ..Default::default() };
+        assert_eq!(any.args(), ["--upstream"]);
+        let omp = UpdateOpts { upstream: Some(Some("omp".into())), ..Default::default() };
+        assert_eq!(omp.args(), ["--upstream", "omp"]);
+        let r = RestartOpts { which: Which::Stale, wait: Some(5) };
+        assert_eq!(r.args(), ["--stale", "--wait", "5"]);
+        assert_eq!(RestartOpts { which: Which::Id("ab".into()), wait: None }.args(), ["ab"]);
+        assert_eq!(RestartOpts { which: Which::All, wait: None }.args(), ["--all"]);
+    }
+
+    #[test]
+    fn an_older_mu_is_described_from_its_version_and_contracts() {
+        let v = legacy_status("mu 0.1.0 (abc) oh-my-pi crates 19", r#"{"wire":26,"launcher":2}"#).unwrap();
+        assert_eq!(v["version"], "0.1.0");
+        assert_eq!((v["wire"].as_u64(), v["min_wire"].as_u64()), (Some(26), Some(26)));
+        assert_eq!(v["update"]["status"], "unknown");
+        assert!(legacy_status("", "{}").is_err());
+        assert!(parse_status("{\"wire\":1}").is_err() && parse_status("[]").is_err());
+        assert!(parse_status("{\"version\":\"1\"}").is_ok());
+    }
+
+    #[test]
+    fn update_and_restart_need_a_trusted_remote_and_only_a_64_is_unsupported() {
+        let dir = crate::testutil::tmp();
+        let a = Adapter::from_config("far", &remote(&fake(&dir, 2), false)).unwrap();
+        let e = a.update(&UpdateOpts::default(), None, &mut |_| {}).unwrap_err().to_string();
+        assert!(e.contains("not trusted to update mu"), "{e}");
+        let (out, r) = a.restart(&RestartOpts { which: Which::All, wait: None }, None);
+        assert!(out.is_empty() && r.unwrap_err().to_string().contains("not trusted"));
+        // The fake adapter answers an unknown verb with exit 3.
+        let t = Adapter::from_config("far", &remote(&fake(&dir, 2), true)).unwrap();
+        let e = t.update(&UpdateOpts::default(), None, &mut |_| {}).unwrap_err();
+        assert!(e.downcast_ref::<Unsupported>().is_none() && e.to_string().contains("first problem"), "{e}");
     }
 
     #[test]
@@ -660,6 +832,8 @@ esac
                 locked: false,
                 running: true,
                 kind: String::new(),
+                version: Some("0.9.0".into()),
+                stale: true,
             }
         );
         assert_eq!(agents[1].id, "def456");

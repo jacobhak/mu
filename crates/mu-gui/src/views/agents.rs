@@ -5,7 +5,8 @@
 //! connections; the list itself holds only the selection and the field.
 use super::line::Line;
 use super::{
-    Icon, ViewCtx, dim, icon, row, row_fg, scroll_list, separator, shortcut, small, state_icon, tabular, text_field, ui,
+    Icon, ViewCtx, button, card, dim, icon, row, row_fg, scroll_list, separator, shortcut, small, state_icon, tabular,
+    text_field, ui,
 };
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{self, Refusal, press};
@@ -70,6 +71,8 @@ fn shown_title(r: &Row) -> &str {
 pub struct Listing {
     pub rows: Vec<Row>,
     pub shape: Shape,
+    /// The remotes with agents on an older build, which the Updates card offers to mend.
+    pub updates: Vec<Update>,
     /// Each project's folder name, by project.
     labels: BTreeMap<String, String>,
 }
@@ -123,6 +126,18 @@ pub enum Head {
     More(String),
     Scope(AgentScope),
     CycleGroup,
+    /// A button of the Updates card: update the remote, or every one the card lists (`None`).
+    Update(Option<String>),
+}
+
+/// A remote with agents on an older build, as the Updates card lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Update {
+    pub remote: String,
+    /// What is outdated there: `2 agents on an older build`.
+    pub what: String,
+    /// Its update runs now.
+    pub running: bool,
 }
 
 /// Each project's folder name: the last component of its path, with as many parents as it takes to tell projects
@@ -160,7 +175,7 @@ impl Listing {
     pub fn of(mut rows: Vec<Row>) -> Listing {
         rows.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| a.key.cmp(&b.key)));
         let labels = folder_labels(&rows);
-        Listing { rows, shape: Shape::default(), labels }
+        Listing { rows, shape: Shape::default(), updates: Vec::new(), labels }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -634,6 +649,96 @@ fn div_col() -> Div {
     div().flex().flex_col()
 }
 
+/// A button of the Updates card. A click runs `head`; the keyboard route is `/remote update`. While the update runs
+/// the button reads `Updating…` and does nothing.
+fn update_button(
+    t: &Theme,
+    id: (&'static str, usize),
+    selector: String,
+    (label, primary, running): (&'static str, bool, bool),
+    head: Head,
+    on_head: Option<&OnHead>,
+) -> AnyElement {
+    if running {
+        return press::disabled(t, id, button(t, "Updating…", false).w(px(metrics::UPDATE_BUTTON_W)))
+            .into_any_element();
+    }
+    let b = button(t, label, primary).w(px(metrics::UPDATE_BUTTON_W));
+    let Some(f) = on_head else { return b.into_any_element() };
+    let f = f.clone();
+    press::swallow_down(press::pressable_fill(
+        id,
+        b,
+        None,
+        press::KeyRoute::Command("/remote update"),
+        move |_, window, cx| f(head.clone(), window, cx),
+    ))
+    .debug_selector(move || selector.clone())
+    .into_any_element()
+}
+
+/// The Updates card above the list: its header with `Update All`, then a row per remote with what is outdated there
+/// and its `Update`. The buttons share one width, so their edges line up down the card; they sit `PAD` from its edge,
+/// `PARA_GAP` from the text, and centred in rows of one height.
+fn updates_card(t: &Theme, updates: &[Update], on_head: Option<&OnHead>) -> Option<Div> {
+    if updates.is_empty() {
+        return None;
+    }
+    let row_h = metrics::ROW_H + 2.0 * metrics::GRID;
+    let any_running = updates.iter().any(|u| u.running);
+    let all = update_button(
+        t,
+        ("update-all", 0),
+        "update-all".into(),
+        ("Update All", true, any_running),
+        Head::Update(None),
+        on_head,
+    );
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(px(metrics::PARA_GAP))
+        .px(px(metrics::PAD))
+        .min_h(px(row_h))
+        .child(ui(t).flex_1().min_w_0().font_weight(ty::HEADLINE.weight).child("Updates"))
+        .child(all);
+    let mut card = card(t).mx(px(metrics::PAD)).mb(px(metrics::PAD)).child(header);
+    for (i, u) in updates.iter().enumerate() {
+        let name = u.remote.clone();
+        let text = div_col()
+            .flex_1()
+            .min_w_0()
+            .child(
+                press::truncated(("update-name", i), ui(t).font_weight(ty::HEADLINE.weight), name.clone())
+                    .child(name.clone()),
+            )
+            .child(
+                press::truncated(("update-what", i), small(t).text_color(t.secondary), u.what.clone())
+                    .child(u.what.clone()),
+            );
+        let action = update_button(
+            t,
+            ("update-row", i),
+            format!("update-{i}"),
+            ("Update", false, u.running),
+            Head::Update(Some(u.remote.clone())),
+            on_head,
+        );
+        card = card.child(separator(t)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(metrics::PARA_GAP))
+                .px(px(metrics::PAD))
+                .py(px(metrics::GRID))
+                .min_h(px(row_h))
+                .child(text)
+                .child(action),
+        );
+    }
+    Some(card)
+}
+
 /// The list's column: it takes the height left, scrolls, and follows the selected child.
 fn scroll_rows(id: &'static str, selected: Option<usize>) -> gpui::Stateful<Div> {
     scroll_list(id, selected).flex_1().min_h_0()
@@ -823,6 +928,7 @@ fn narrow_view(
     let root = div_col()
         .size_full()
         .child(div_col().flex_none().gap(px(metrics::GRID)).p(px(metrics::PAD)).child(find).child(filters))
+        .children(updates_card(t, &listing.updates, extras.head))
         .child(list_body);
     dim(c, root).into_any_element()
 }
@@ -1014,7 +1120,9 @@ fn wide_view(
         .child(key_hint(t, "/", "Find"))
         .child(key_hint(t, "Tab", "Filter"))
         .child(key_hint(t, "v", "Group"));
-    dim(c, div_col().size_full().child(top).child(body).child(separator(t)).child(footer)).into_any_element()
+    let card = updates_card(t, &listing.updates, extras.head);
+    dim(c, div_col().size_full().child(top).children(card).child(body).child(separator(t)).child(footer))
+        .into_any_element()
 }
 
 fn header_row(t: &Theme, w: Widths) -> Div {

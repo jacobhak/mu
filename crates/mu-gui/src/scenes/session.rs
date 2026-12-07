@@ -11,6 +11,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Window, div, px};
 use mu_base::events::{AgentEvent, GitInfo, StatusSnapshot};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, PermissionMode};
+use mu_base::wire::WireMismatch;
 use mu_front::keymap::Keymap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -19,6 +20,22 @@ use tokio::sync::oneshot;
 pub fn scenes() -> Vec<Scene> {
     vec![
         Scene { area: "Session", name: "at rest", width: 960.0, height: 600.0, light: true, build: at_rest },
+        Scene {
+            area: "Session",
+            name: "wire mismatch, remote behind",
+            width: 960.0,
+            height: 600.0,
+            light: true,
+            build: remote_behind,
+        },
+        Scene {
+            area: "Session",
+            name: "wire mismatch, this mu behind",
+            width: 960.0,
+            height: 600.0,
+            light: false,
+            build: client_behind,
+        },
         Scene { area: "Session", name: "mid-turn", width: 960.0, height: 600.0, light: false, build: mid_turn },
         Scene { area: "Session", name: "approval waiting", width: 960.0, height: 600.0, light: false, build: approval },
         Scene {
@@ -216,6 +233,39 @@ fn turn() -> Vec<AgentEvent> {
         ),
         AgentEvent::BlockEnd,
     ]
+}
+
+/// A tile of `devbox` whose first connection ended on a wire mismatch: the banner under the header, the transcript
+/// dimmed beneath it. `updatable`: the remote offers an update from here.
+fn mismatched(
+    t: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+    id: &'static str,
+    mismatch: WireMismatch,
+    updatable: bool,
+) -> AnyElement {
+    let t = t.clone();
+    let view = window.use_keyed_state(id, cx, move |window, cx| {
+        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, window, cx);
+        v.still = true;
+        v.set_host_name("devbox".into());
+        v.set_updatable(updatable, cx);
+        for e in turn() {
+            v.on_out(crate::bridge::SessionOut::Event(e), window, cx);
+        }
+        v.on_out(crate::bridge::SessionOut::Ended(crate::bridge::Ended::Wire(mismatch)), window, cx);
+        v
+    });
+    div().size_full().child(view).into_any_element()
+}
+
+fn remote_behind(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    mismatched(t, window, cx, "scene-wire-remote", WireMismatch { agent: (25, 25), client: (26, 27) }, true)
+}
+
+fn client_behind(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    mismatched(t, window, cx, "scene-wire-client", WireMismatch { agent: (28, 29), client: (26, 27) }, true)
 }
 
 fn at_rest(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {

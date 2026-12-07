@@ -25,6 +25,11 @@ unless it says otherwise.
   `MU_GATEWAY_IDLE_SECS` (default 1800), checking every `MU_GATEWAY_TICK_SECS` (default 30).
   It also stops when the broker or the gateway exits, and on SIGTERM, SIGHUP or SIGINT. A lease is refreshed
   by every `endpoint` call, so a long-lived client should call it again before the idle time passes.
+- **Stale binary.** The daemon records its backend binary (`bin_path`, `bin_mtime`, `bin_mtime_nanos`, `bin_size` in
+  `state.json`; the path is canonical, so a swapped symlink counts). When the binary on disk differs, `status` says
+  `"stale":true`. The next `endpoint` call recycles the daemon unless another live client holds a lease; the daemon
+  also exits by itself when no lease was touched within `MU_GATEWAY_STALE_GRACE_SECS` (default 300), so the next
+  `endpoint` starts one on the new binary.
 - **Cleanup.** The daemon is detached (`setsid`). Each omp child is its own process group, with a guard process
   that kills the group if the daemon dies by any means. A start that finds a dead daemon's recorded children
   stops them first.
@@ -40,7 +45,7 @@ Every command takes `--profile NAME` (default `$MU_PROFILE`, then `$OMP_PROFILE`
 | --- | --- |
 | `endpoint [--client-pid PID] [--no-start]` | `{"baseUrl":"http://127.0.0.1:PORT","token":"…"}`. Takes a lease for `PID` and starts the daemon if needed. With `--no-start` and no daemon running it prints `null`, exits 0, and touches nothing (no lease, no files). |
 | `prices` | The parsed output of `omp models ls --json` (60 s limit): `{"models":[{provider,id,name?,reasoning?,pricingStatus?,cost:{input,output,cacheRead,cacheWrite,longContext?}}]}`. |
-| `status` | `{"running":true,"pid":123,"url":"http://127.0.0.1:PORT","leases":2}`, or `running:false` with `pid` and `url` null. `leases` counts leases of live processes. |
+| `status` | `{"running":true,"pid":123,"url":"http://127.0.0.1:PORT","leases":2,"stale":false,"binary":"/path/to/omp"}`, or `running:false` with `pid` and `url` null. `leases` counts leases of live processes. |
 | `stop` | `{"stopped":true}` after stopping the daemon (SIGTERM, then SIGKILL after the grace omp's broker needs to finish a token refresh), `{"stopped":false}` when none ran. |
 | `login [PROVIDER]` | Runs `omp login [PROVIDER]` (`pi auth login [PROVIDER]` with `--backend pi`) with your terminal, so subscription logins need no other tool. |
 | `mu-plugin` | mu's plugin protocol on stdio (below). |

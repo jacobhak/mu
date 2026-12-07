@@ -41,7 +41,8 @@ use mu_front::attach::Link;
 use mu_front::block::{BlockId, Fold};
 use mu_front::flow::Tag;
 use mu_front::host::sessions::{
-    ACTION_WAIT, Actions, LiveRow, NewAgentArgs, Remote, remote_rows, run_action, start_on_remote,
+    ACTION_WAIT, Actions, LiveRow, Maintain, MaintainArgs, MaintainResult, NewAgentArgs, Remote, maintain, remote_rows,
+    run_action, start_on_remote,
 };
 use mu_front::host::startup::{self, ImportOffer, Startup};
 use mu_front::host::{Pushed, decode};
@@ -260,6 +261,8 @@ pub struct Shell {
     watch_keys: BTreeMap<String, SessionKey>,
     /// `[sessions] sources`, which each poll reads.
     sources: Vec<Vec<String>>,
+    /// The remotes whose update runs now.
+    updating: BTreeSet<String>,
     polling: bool,
     /// When the session files were last scanned for the list's "Recent" (a scan reads every project's directory, so
     /// it runs less often than the poll).
@@ -351,6 +354,7 @@ impl Shell {
             composer_drafts: HashMap::new(),
             watch_keys: BTreeMap::new(),
             sources: Vec::new(),
+            updating: BTreeSet::new(),
             polling: false,
             recent_at: None,
             starting: BTreeMap::new(),
@@ -430,6 +434,7 @@ impl Shell {
             composer_drafts: HashMap::new(),
             watch_keys: BTreeMap::new(),
             sources: Vec::new(),
+            updating: BTreeSet::new(),
             polling: false,
             recent_at: None,
             starting: BTreeMap::new(),
@@ -789,10 +794,12 @@ impl Shell {
         match started {
             Ok(session) => {
                 if let Some(view) = self.sessions.get(&key).cloned() {
+                    let updatable = self.offers_update(view.read(cx).host_name());
                     view.update(cx, |v, cx| {
                         if let Some(id) = id {
                             v.set_agent_id(id);
                         }
+                        v.set_updatable(updatable, cx);
                         v.attach(session, window, cx);
                     });
                 }
@@ -1112,6 +1119,7 @@ impl Shell {
             }
             SessionEvent::Remote(arg) => self.remote_command(key, arg, window, cx),
             SessionEvent::Reattach => self.reattach(key, window, cx),
+            SessionEvent::UpdateHost(host) => self.update_remotes(vec![host.clone()], Some(key), window, cx),
             SessionEvent::OpenView(name) => {
                 self.open_view(name, Some(key), cx);
                 self.after_change(window, cx);
@@ -1731,6 +1739,11 @@ impl Shell {
 
     /// The session `key` attaches to its agent again, as its controller (a detached tile's `Attach`).
     fn reattach(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(a) = self.remote_tiles.get(&key).and_then(|s| s.attach.as_ref()) {
+            let link = attach_link_of(&a.command, a.helper.as_deref(), a.state_key.as_deref());
+            self.attach_link(key, None, link, Role::Observe, window, cx);
+            return;
+        }
         let Some(id) = self.sessions.get(&key).and_then(|v| v.read(cx).agent_id().map(str::to_string)) else { return };
         let link = launch::link_to(&launch::mu_binary(), &id);
         self.attach_link(key, Some(id), link, Role::Control, window, cx);
@@ -2126,6 +2139,12 @@ fn start_on_remote_blocking(
 ) -> Result<(LiveRow, Actions), String> {
     let rt = mu_base::runtime::current_thread_runtime().map_err(|e| e.to_string())?;
     rt.block_on(start_on_remote(argv, args, cwd))
+}
+
+/// `maintain` run to its end on a runtime of its own (on a background thread).
+fn maintain_blocking(known: HashMap<String, Maintain>, args: MaintainArgs) -> Result<Vec<MaintainResult>, String> {
+    let rt = mu_base::runtime::current_thread_runtime().map_err(|e| e.to_string())?;
+    rt.block_on(maintain(known, args))
 }
 
 /// A row action's command, run to its end on a runtime of its own (on a background thread).

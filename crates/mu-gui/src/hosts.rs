@@ -186,6 +186,7 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
             }
             Err(refused) => match refused {
                 mu_front::attach::Refused::Failed(why) => why,
+                mu_front::attach::Refused::Wire(mismatch) => mismatch.to_string(),
                 mu_front::attach::Refused::Busy { host, .. } => format!("the host is busy with {host}"),
             },
         };

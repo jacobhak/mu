@@ -24,6 +24,9 @@ pub fn scenes() -> Vec<Scene> {
         scene("agents, find", W, false, find),
         scene("agents, a message under a row", W, false, message),
         scene("agents, empty", W, false, empty),
+        scene("agents, updates available", W, true, updates),
+        scene("agents, in a bar, updates available", NARROW, true, bar_updates),
+        scene("agents, in a bar, an update running", NARROW, false, bar_updating),
         Scene {
             area: "Agents",
             name: "Agents: a new remote agent",
@@ -243,6 +246,36 @@ fn bar_shaped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let noop: agents::OnHead = std::rc::Rc::new(|_, _, _| {});
     let extras = agents::Extras { head: Some(&noop), numbers: &numbers };
     agents::view(&ctx(t), false, &l, &State::default(), None, None, &extras)
+}
+
+/// The list with the Updates card: two remotes with agents on an older build.
+fn with_updates(running: bool) -> Listing {
+    let mut l = listing();
+    let update =
+        |remote: &str, what: &str, running| agents::Update { remote: remote.into(), what: what.into(), running };
+    l.updates = vec![
+        update("buildbox", "1 agent on an older build", false),
+        update("devbox", "2 agents on an older build", running),
+    ];
+    l
+}
+
+fn draw_updates(t: &Theme, wide: bool, running: bool) -> AnyElement {
+    let noop: agents::OnHead = std::rc::Rc::new(|_, _, _| {});
+    let extras = agents::Extras { head: Some(&noop), numbers: &[] };
+    agents::view(&ctx(t), wide, &with_updates(running), &State::default(), None, None, &extras)
+}
+
+fn updates(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    draw_updates(t, true, false)
+}
+
+fn bar_updates(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    draw_updates(t, false, false)
+}
+
+fn bar_updating(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    draw_updates(t, false, true)
 }
 
 fn find(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {

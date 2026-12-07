@@ -5,6 +5,7 @@
 
 use mu_base::events::ActionChoice;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
+use mu_base::wire::WireMismatch;
 use mu_front::approve::ApproveState;
 use mu_front::ask::AskState;
 use mu_front::attach::SecretAsk;
@@ -93,9 +94,31 @@ pub enum ConnState {
         host: String,
         why: String,
     },
+    /// The agent and this app share no wire. `can_update`: the agent is the one behind and its remote offers an
+    /// update from here.
+    WireMismatch {
+        host: String,
+        mismatch: WireMismatch,
+        can_update: bool,
+    },
+}
+
+/// A wire range as the banner says it: `26–27`, or `26`.
+fn wires((min, max): (u32, u32)) -> String {
+    if min == max { min.to_string() } else { format!("{min}–{max}") }
 }
 
 impl ConnState {
+    /// What a wire mismatch with `host` says, as one sentence, and what to do about it.
+    pub fn mismatch_line(host: &str, m: &WireMismatch, can_update: bool) -> String {
+        let facts = format!("wire {}; this mu speaks {}", wires(m.agent), wires(m.client));
+        match (m.agent_behind(), can_update) {
+            (true, true) => format!("{host} is behind ({facts})"),
+            (true, false) => format!("{host} is behind ({facts}). Update mu on {host}, then retry."),
+            (false, _) => format!("This mu is behind {host} ({facts}). Update this mu, then retry."),
+        }
+    }
+
     /// The line in the dock's place.
     pub fn line(&self) -> Sentence {
         let line = match self {
@@ -108,6 +131,7 @@ impl ConnState {
             ConnState::Detached { host } => format!("Detached · the agent on {host} keeps running"),
             ConnState::Starting { host } => format!("Starting an agent on {host}…"),
             ConnState::StartFailed { host, why } => format!("The agent did not start on {host}: {why}"),
+            ConnState::WireMismatch { host, mismatch, can_update } => Self::mismatch_line(host, mismatch, *can_update),
         };
         line.into()
     }
@@ -121,6 +145,8 @@ impl ConnState {
             ConnState::Detached { .. } => (&["Close Tile"], Some("Attach")),
             ConnState::Starting { .. } => (&["Cancel"], None),
             ConnState::StartFailed { .. } => (&["Close Tile"], Some("Try Again")),
+            ConnState::WireMismatch { can_update: true, .. } => (&["Retry"], Some("Update")),
+            ConnState::WireMismatch { can_update: false, .. } => (&[], Some("Retry")),
         }
     }
 }
@@ -245,6 +271,12 @@ pub fn hints(d: &Dock, km: &Keymap) -> Vec<(String, String)> {
         Dock::Approve(a) => select_hints(a.select(), km),
         Dock::Review(r) => resolve(&r.review.help(), km),
         Dock::Secret(_) => button_hints(&["Leave Locked"], Some("Unlock")),
+        Dock::Connection(s @ ConnState::WireMismatch { can_update, .. }) => {
+            let (_, primary) = s.buttons();
+            let retry = (chord("R"), "Retry".to_string());
+            let enter = primary.map(|p| (chord("Enter"), p.to_string()));
+            if *can_update { enter.into_iter().chain([retry]).collect() } else { enter.into_iter().collect() }
+        }
         Dock::Connection(s) => {
             let (leading, primary) = s.buttons();
             button_hints(leading, primary)
@@ -402,6 +434,23 @@ mod tests {
         let (typed, _) = typed.key(Key::plain(KeyCode::Tab), &km);
         let typed = Dock::Ask(Box::new(typed.expect("open")));
         assert!(typing(&typed));
+    }
+
+    #[test]
+    fn a_wire_mismatch_says_which_end_is_behind_and_offers_what_can_be_done() {
+        let behind = WireMismatch { agent: (25, 25), client: (26, 27) };
+        let ahead = WireMismatch { agent: (28, 29), client: (26, 27) };
+        let state = |mismatch, can_update| ConnState::WireMismatch { host: "devbox".into(), mismatch, can_update };
+        let ConnState::WireMismatch { host, mismatch, can_update } = state(behind, true) else { unreachable!() };
+        assert_eq!(
+            ConnState::mismatch_line(&host, &mismatch, can_update),
+            "devbox is behind (wire 25; this mu speaks 26–27)"
+        );
+        assert_eq!(state(behind, true).buttons(), (&["Retry"][..], Some("Update")));
+        assert!(state(behind, false).line().as_str().contains("Update mu on devbox, then retry"));
+        assert_eq!(state(behind, false).buttons(), (&[][..], Some("Retry")));
+        assert!(state(ahead, true).line().as_str().starts_with("This mu is behind devbox (wire 28–29;"));
+        assert!(state(ahead, true).line().as_str().ends_with("Update this mu, then retry."));
     }
 
     #[test]

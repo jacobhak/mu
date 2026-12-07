@@ -293,6 +293,10 @@ fn serve() -> Result<i32, String> {
         unsafe { libc::signal(sig, handler as libc::sighandler_t) };
     }
 
+    // Taken before the children start: a swap during startup then reads as stale.
+    let bin = state::BinId::of(&state::backend_binary());
+    let stale_grace = env_secs("MU_GATEWAY_STALE_GRACE_SECS", 300.0);
+
     // Dropping `kids` (on any early return) terminates the children.
     let mut kids = Kids(Vec::new(), Vec::new());
     let (gw_url, broker_url) = match state::backend() {
@@ -300,7 +304,7 @@ fn serve() -> Result<i32, String> {
         Backend::Pi => (spawn_pi_proxy(&dir, &mut kids)?, String::new()),
     };
     let kid_pids: Vec<i32> = kids.0.iter().map(|c| c.id() as i32).collect();
-    state::write_state_with_kids(&dir, me, &gw_url, &broker_url, &kid_pids).map_err(|e| e.to_string())?;
+    state::write_state_with_kids(&dir, me, &gw_url, &broker_url, &kid_pids, bin.as_ref()).map_err(|e| e.to_string())?;
     eprintln!("{prefix} daemon {me}: gateway at {gw_url}");
 
     loop {
@@ -321,6 +325,18 @@ fn serve() -> Result<i32, String> {
             return Ok(1);
         }
         state::prune_leases(&dir);
+        if !state::has_fresh_lease(&dir, stale_grace) && binary_replaced(&dir, me) {
+            // Re-check under the lock: a client holding it is about to adopt this daemon.
+            if let Some(lock) = state::try_lock(&dir).map_err(|e| e.to_string())?
+                && !state::has_fresh_lease(&dir, stale_grace)
+            {
+                state::remove_state_if_owned(&dir, me);
+                drop(lock);
+                eprintln!("{prefix} daemon {me}: backend binary changed on disk; stopping to restart on it");
+                return Ok(0);
+            }
+            continue;
+        }
         if state::has_fresh_lease(&dir, idle) {
             continue;
         }
@@ -334,6 +350,11 @@ fn serve() -> Result<i32, String> {
             return Ok(0);
         }
     }
+}
+
+fn binary_replaced(dir: &Path, me: u32) -> bool {
+    state::read_state(dir)
+        .is_some_and(|st| st.pid == me as i32 && state::is_binary_stale(&st, &state::backend_binary()))
 }
 
 /// Owns the omp children and their guards; terminates them on drop.

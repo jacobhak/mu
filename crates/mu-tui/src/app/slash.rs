@@ -356,8 +356,18 @@ impl App {
                 Some(name) => ("new", name.into(), r[name.len()..].trim().into()),
                 None => return self.error("usage: /remote new <remote> [args…]"),
             },
+            ("update" | "status", r) if remote => {
+                let verb: &'static str = if verb == "update" { "update" } else { "status" };
+                // A name is the first word that is not a flag; `--all` (and none) means every remote.
+                let mut words = r.split_whitespace().peekable();
+                let name = words.next_if(|w| !w.starts_with("--")).unwrap_or_default();
+                let flags: Vec<&str> = words.filter(|w| *w != "--all").collect();
+                (verb, name.into(), flags.join(" "))
+            }
             _ if remote => {
-                return self.error("usage: /remote [stop|cancel|notify|attach <id> [text] | new <remote> [args…]]");
+                return self.error(
+                    "usage: /remote [stop|cancel|notify|attach <id> [text] | new <remote> [args…] | update [<remote>|--all] [--no-restart] [--upstream [omp|pi]] | status [<remote>]]",
+                );
             }
             _ => return self.error("usage: /agents [stop|cancel|notify|attach <id> [text]]"),
         };
@@ -369,6 +379,7 @@ impl App {
             match verb {
                 "list" => app.list_agents(&rows, remote.then_some(targets.as_slice())),
                 "new" => app.new_remote_agent(&targets, &id, &text),
+                "update" | "status" => app.maintain_remotes(verb, &id, &text),
                 _ => match pick_agent(&rows, &id) {
                     Ok(row) => app.act_on_agent(verb, row, text),
                     Err(e) => app.error(&e),
@@ -398,6 +409,10 @@ impl App {
             if remote {
                 let descs = live.targets.iter().map(|_| "start an agent here".to_string()).collect();
                 sub.push(SubArgs { arg: "new".into(), items: live.targets.clone(), descs });
+                for arg in ["update", "status"] {
+                    let descs = live.targets.iter().map(|_| format!("{arg} mu here")).collect();
+                    sub.push(SubArgs { arg: arg.into(), items: live.targets.clone(), descs });
+                }
             }
             if let Some(e) = self.prompt.commands.iter_mut().find(|e| e.name == name) {
                 e.sub = sub;
@@ -405,6 +420,34 @@ impl App {
         }
         self.prompt.composer.refresh(&self.prompt.commands);
         self.screen.dirty = true;
+    }
+
+    /// `/remote update` and `/remote status`: runs the source's command for remote `name` (every remote that
+    /// offers it when empty), with `args` appended, and shows what each said.
+    fn maintain_remotes(&mut self, verb: &'static str, name: &str, args: &str) {
+        let what = if name.is_empty() { "every remote".to_string() } else { name.to_string() };
+        self.notice(&if verb == "update" {
+            format!("updating mu on {what}; agents on the old build restart when idle…")
+        } else {
+            format!("asking {what} which mu it runs…")
+        });
+        let call = sessions::MaintainArgs {
+            verb: verb.into(),
+            remote: (!name.is_empty()).then(|| name.to_string()),
+            args: args.split_whitespace().map(String::from).collect(),
+        };
+        self.host_call(
+            sessions::REMOTE_MAINTAIN,
+            &call,
+            |app, r: Result<Vec<sessions::MaintainResult>, String>| match r {
+                Err(e) => app.error(&e),
+                Ok(results) => {
+                    for m in results {
+                        if m.ok { app.notice(&m.text) } else { app.error(&m.text) }
+                    }
+                }
+            },
+        );
     }
 
     /// Starts an agent on remote `name` (its source's `new` command gets `args` appended) and attaches to it.

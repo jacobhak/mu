@@ -180,37 +180,106 @@ pub fn try_lock(dir: &Path) -> io::Result<Option<FileLock>> {
     FileLock::try_exclusive(&dir.join("lock"))
 }
 
+/// Identity of the backend binary a daemon was started from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinId {
+    /// Canonical path (symlinks resolved), so a swapped link is a different binary.
+    pub path: PathBuf,
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub size: u64,
+}
+
+impl BinId {
+    /// `None` when the binary cannot be found or read.
+    pub fn of(bin: &Path) -> Option<Self> {
+        let path = fs::canonicalize(resolve_on_path(bin)?).ok()?;
+        let meta = fs::metadata(&path).ok()?;
+        let m = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self { path, mtime_secs: m.as_secs(), mtime_nanos: m.subsec_nanos(), size: meta.len() })
+    }
+}
+
+/// A bare command name is looked up on `PATH`; anything with a separator is taken as is.
+fn resolve_on_path(bin: &Path) -> Option<PathBuf> {
+    if bin.components().count() > 1 || bin.is_absolute() {
+        return bin.exists().then(|| bin.to_path_buf());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(bin)).find(|p| p.is_file())
+}
+
+/// The binary the current backend's daemon runs.
+pub fn backend_binary() -> PathBuf {
+    match backend() {
+        Backend::Omp => omp_bin(),
+        Backend::Pi => pi_bin(),
+    }
+}
+
+/// True when `bin` on disk differs from what the daemon recorded at start. A state without a record (written
+/// by an older daemon) or a binary that cannot be read is not stale.
+pub fn is_binary_stale(st: &State, bin: &Path) -> bool {
+    match (&st.bin, BinId::of(bin)) {
+        (Some(recorded), Some(now)) => *recorded != now,
+        _ => false,
+    }
+}
+
 pub struct State {
     pub pid: i32,
     pub url: String,
     /// The daemon's omp children (broker, gateway), each the leader of its own process group. Absent
     /// in state.json files written before this field existed.
     pub kids: Vec<i32>,
+    /// Absent in state.json files written before the binary was recorded.
+    pub bin: Option<BinId>,
 }
 
 pub fn read_state(dir: &Path) -> Option<State> {
     let v: Value = serde_json::from_str(&fs::read_to_string(dir.join("state.json")).ok()?).ok()?;
+    let bin = v["bin_path"].as_str().and_then(|p| {
+        Some(BinId {
+            path: PathBuf::from(p),
+            mtime_secs: v["bin_mtime"].as_u64()?,
+            mtime_nanos: v["bin_mtime_nanos"].as_u64().unwrap_or(0) as u32,
+            size: v["bin_size"].as_u64()?,
+        })
+    });
     Some(State {
         pid: v["pid"].as_i64()? as i32,
         url: v["url"].as_str()?.to_string(),
         kids: v["kids"]
             .as_array()
             .map_or_else(Vec::new, |a| a.iter().filter_map(|k| k.as_i64()).map(|k| k as i32).collect()),
+        bin,
     })
 }
 
 /// Writes a state with no children recorded (tests set up states this way).
 #[cfg(test)]
 pub fn write_state(dir: &Path, pid: u32, url: &str, broker_url: &str) -> io::Result<()> {
-    write_state_with_kids(dir, pid, url, broker_url, &[])
+    write_state_with_kids(dir, pid, url, broker_url, &[], None)
 }
 
 /// As `write_state`, also recording the daemon's child pids, so a later start can clean them up
 /// after a crash.
-pub fn write_state_with_kids(dir: &Path, pid: u32, url: &str, broker_url: &str, kids: &[i32]) -> io::Result<()> {
+pub fn write_state_with_kids(
+    dir: &Path,
+    pid: u32,
+    url: &str,
+    broker_url: &str,
+    kids: &[i32],
+    bin: Option<&BinId>,
+) -> io::Result<()> {
     let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let tmp = dir.join("state.json.tmp");
-    let body = json!({"pid": pid, "url": url, "brokerUrl": broker_url, "kids": kids, "startedAt": started});
+    let mut body = json!({"pid": pid, "url": url, "brokerUrl": broker_url, "kids": kids, "startedAt": started});
+    if let Some(b) = bin {
+        body["bin_path"] = json!(b.path);
+        body["bin_mtime"] = json!(b.mtime_secs);
+        body["bin_mtime_nanos"] = json!(b.mtime_nanos);
+        body["bin_size"] = json!(b.size);
+    }
     fs::write(&tmp, body.to_string())?;
     fs::rename(tmp, dir.join("state.json"))
 }
@@ -278,6 +347,16 @@ pub fn prune_leases(dir: &Path) {
 pub fn live_leases(dir: &Path) -> usize {
     let Ok(entries) = fs::read_dir(dir.join("leases")) else { return 0 };
     entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()).filter(|p| alive(*p)).count()
+}
+
+/// Live leases other than `pid`'s own.
+pub fn other_live_leases(dir: &Path, pid: u32) -> usize {
+    let Ok(entries) = fs::read_dir(dir.join("leases")) else { return 0 };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|p| *p != pid as i32 && alive(*p))
+        .count()
 }
 
 /// True when some lease was touched within `idle`.
@@ -396,7 +475,7 @@ mod tests {
     #[test]
     fn state_records_the_daemon_children() {
         let dir = scratch("state-kids");
-        write_state_with_kids(&dir, 42, "http://127.0.0.1:1", "http://127.0.0.1:2", &[7, 8]).unwrap();
+        write_state_with_kids(&dir, 42, "http://127.0.0.1:1", "http://127.0.0.1:2", &[7, 8], None).unwrap();
         assert_eq!(read_state(&dir).expect("state").kids, [7, 8]);
         write_state(&dir, 42, "http://127.0.0.1:1", "http://127.0.0.1:2").unwrap();
         assert!(read_state(&dir).expect("state").kids.is_empty());
@@ -409,6 +488,56 @@ mod tests {
         let st = read_state(&dir).expect("state");
         assert_eq!((st.pid, st.url.as_str()), (42, "http://127.0.0.1:1"));
         assert!(st.kids.is_empty());
+    }
+
+    #[test]
+    fn state_records_the_binary_and_notices_a_replacement() {
+        let dir = scratch("state-bin");
+        let bin = dir.join("omp");
+        fs::write(&bin, "v1").unwrap();
+        let id = BinId::of(&bin).expect("id");
+        write_state_with_kids(&dir, 42, "http://127.0.0.1:1", "http://127.0.0.1:2", &[], Some(&id)).unwrap();
+        let st = read_state(&dir).expect("state");
+        assert_eq!(st.bin.as_ref(), Some(&id));
+        assert_eq!(id.path, fs::canonicalize(&bin).unwrap());
+        assert!(!is_binary_stale(&st, &bin));
+
+        fs::write(&bin, "version 2").unwrap();
+        assert!(is_binary_stale(&st, &bin), "size changed");
+
+        let now = BinId::of(&bin).unwrap();
+        write_state_with_kids(&dir, 42, "http://127.0.0.1:1", "", &[], Some(&now)).unwrap();
+        assert!(!is_binary_stale(&read_state(&dir).unwrap(), &bin));
+        let other = BinId { mtime_nanos: (now.mtime_nanos + 1) % 1_000_000_000, ..now };
+        write_state_with_kids(&dir, 42, "http://127.0.0.1:1", "", &[], Some(&other)).unwrap();
+        assert!(is_binary_stale(&read_state(&dir).unwrap(), &bin), "mtime changed");
+    }
+
+    #[test]
+    fn a_swapped_symlink_is_stale() {
+        let dir = scratch("state-link");
+        fs::write(dir.join("a"), "same").unwrap();
+        fs::write(dir.join("b"), "same").unwrap();
+        let link = dir.join("omp");
+        std::os::unix::fs::symlink(dir.join("a"), &link).unwrap();
+        let id = BinId::of(&link).unwrap();
+        write_state_with_kids(&dir, 42, "http://127.0.0.1:1", "", &[], Some(&id)).unwrap();
+        let st = read_state(&dir).unwrap();
+        assert!(!is_binary_stale(&st, &link));
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.join("b"), &link).unwrap();
+        assert!(is_binary_stale(&st, &link));
+    }
+
+    #[test]
+    fn states_without_a_binary_record_are_never_stale() {
+        let dir = scratch("state-nobin");
+        write_state(&dir, 42, "http://127.0.0.1:1", "http://127.0.0.1:2").unwrap();
+        let bin = dir.join("omp");
+        fs::write(&bin, "x").unwrap();
+        let st = read_state(&dir).unwrap();
+        assert!(st.bin.is_none());
+        assert!(!is_binary_stale(&st, &bin));
     }
 
     #[test]

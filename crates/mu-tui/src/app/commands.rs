@@ -87,16 +87,18 @@ fn strings(items: &[&str]) -> (Vec<String>, Vec<String>) {
 }
 
 /// The verbs of `/agents` and `/remote` (`new` only for the latter), with what each does.
-const AGENT_VERBS: [(&str, &str); 5] = [
+const AGENT_VERBS: [(&str, &str); 7] = [
     ("new", "Start an agent on a remote and attach to it"),
     ("stop", "End an agent"),
     ("cancel", "Cancel an agent's current turn"),
     ("notify", "Leave an agent a message"),
     ("attach", "Open an agent here"),
+    ("update", "Update mu on a remote and restart its agents that run the old build"),
+    ("status", "Show which mu a remote runs and how many of its agents are behind"),
 ];
 
 fn complete_agents(_: &CompleteCtx) -> (Vec<String>, Vec<String>) {
-    AGENT_VERBS[1..].iter().map(|&(a, d)| (a.to_string(), d.to_string())).unzip()
+    AGENT_VERBS[1..5].iter().map(|&(a, d)| (a.to_string(), d.to_string())).unzip()
 }
 
 fn complete_remote(_: &CompleteCtx) -> (Vec<String>, Vec<String>) {

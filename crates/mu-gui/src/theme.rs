@@ -112,6 +112,10 @@ pub mod metrics {
     /// The split view's divider (HIG split-views#macOS).
     pub const DIVIDER: f32 = 1.0;
     pub const STATUS_BAR_H: f32 = ROW_H;
+    /// The narrowest a banner's message gets before its buttons wrap to the next line.
+    pub const BANNER_TEXT_MIN_W: f32 = 180.0;
+    /// The width of the buttons in the agent list's Updates card, so they line up.
+    pub const UPDATE_BUTTON_W: f32 = 96.0;
     pub const LEFT_BAR_W: f32 = 260.0;
     pub const RIGHT_BAR_W: f32 = 300.0;
     /// The palette's width, which the setup panel shares (the owner's decision), and the jump panel's size, the

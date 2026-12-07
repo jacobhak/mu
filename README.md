@@ -49,7 +49,7 @@ Then start `mu` and run `/login` to add a key or sign in with ChatGPT (see Statu
 
 ### Updating
 
-`mu update` installs the latest release; `mu update --check` only reports. The TUI checks for a newer release once a day and shows a notice; turn that off with `[update] check = false` in config.toml.
+`mu update` installs the latest release; `mu update --check` only reports, and also says when an installed `~/.mu/bin/omp` or `pi` is not at the version this build pins. `mu update --check --json` prints one object (`version`, `sha`, `dev`, `wire`, `min_wire`, `update`, `upstream`, `gateway`) for tools. `mu update --upstream [omp|pi]` brings those binaries to the pins (checksum-verified, as the installer does) without touching mu; a running `mu-gateway` then restarts on the new binary once its clients are idle. The TUI checks for a newer release once a day and shows a notice; turn that off with `[update] check = false` in config.toml.
 
 ### Manual build
 

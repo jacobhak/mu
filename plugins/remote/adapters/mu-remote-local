@@ -89,6 +89,17 @@ verb_stop() {
   rm -rf -- "$root/work/$1" "$state/workers/$1"
 }
 
+# What `mu update --check --json` prints; a mu without it is described by `--version` and `contracts`.
+verb_status() {
+  "$mu" update --check --json 2> /dev/null && return 0
+  v=$("$mu" --version | awk '{ print $2 }')
+  c=$("$mu" contracts)
+  wire=$(printf '%s' "$c" | sed -n 's/.*"wire":\([0-9]*\).*/\1/p')
+  min=$(printf '%s' "$c" | sed -n 's/.*"min_wire":\([0-9]*\).*/\1/p')
+  printf '{"version":"%s","wire":%s,"min_wire":%s,"update":{"status":"unknown"},"upstream":null,"gateway":null}\n' \
+    "$v" "${wire:-0}" "${min:-${wire:-0}}"
+}
+
 verb=${1:-}
 [ $# -eq 0 ] || shift
 case $verb in
@@ -98,6 +109,9 @@ case $verb in
   connect) exec mu-remote bridge "$1" ;;
   fetch) exec mu-remote worker bundle "$1" ;;
   stop) verb_stop "$@" ;;
+  status) verb_status ;;
+  update) exec "$mu" update "$@" ;;
+  restart) exec "$mu" agent restart "$@" --json ;;
   cancel) exec "$mu" agent cancel "$1" ;;
   notify) exec "$mu" notify "$1" - ;;
   forward | unforward)

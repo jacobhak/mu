@@ -1,7 +1,7 @@
 //! `mu agent` and `mu attach`: the real binary, a private `MU_HOME` and cwd, a fake Anthropic API, and a
 //! scripted client speaking the wire lines over the agent's Unix socket.
 use mu_base::events::Command as AgentCommand;
-use mu_base::wire::{ClientLine, Role, WIRE, WireCommand, to_line};
+use mu_base::wire::{ClientLine, MIN_WIRE, Role, WIRE, WireCommand, to_line};
 use mu_testutil::{Reply, block_on, fake_server};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -164,7 +164,11 @@ impl Client {
 
     /// A hello that takes the session from whoever has it.
     fn hello(&mut self) -> Value {
-        self.send(&hello_line(WIRE, "test", true));
+        self.hello_on(WIRE)
+    }
+
+    fn hello_on(&mut self, wire: u32) -> Value {
+        self.send(&hello_line(wire, "test", true));
         self.next().expect("the agent's hello")
     }
 
@@ -199,6 +203,7 @@ fn hello_line(wire: u32, host: &str, take: bool) -> ClientLine {
 fn hello_as(wire: u32, host: &str, take: bool, role: Role, attend: bool) -> ClientLine {
     ClientLine::Hello {
         wire,
+        min_wire: None,
         version: "test".into(),
         reconnect: false,
         host: host.into(),
@@ -255,14 +260,45 @@ fn an_agent_prints_its_socket_and_serves_a_prompt_then_exits_on_exit() {
 }
 
 #[test]
-fn a_different_wire_number_is_refused() {
+fn a_wire_with_nothing_in_common_is_refused_and_says_who_is_behind() {
     let (home, cwd) = fixture();
     let agent = Agent::start(&home, &cwd, &[]);
     let mut c = Client::connect(&agent.socket);
     c.send(&hello_line(WIRE + 1, "test", false));
     let reply = c.next().unwrap();
-    assert!(reply["error"].as_str().unwrap().contains("wire"), "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("wire") && error.contains("update mu on the remote"), "{reply}");
     assert!(c.next().is_none(), "and the connection closes");
+
+    let mut c = Client::connect(&agent.socket);
+    c.send(&hello_line(MIN_WIRE - 1, "test", false));
+    let reply = c.next().unwrap();
+    assert!(reply["error"].as_str().unwrap().contains("update this mu"), "{reply}");
+}
+
+#[test]
+fn a_client_that_overlaps_gets_the_highest_wire_both_speak() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+
+    // A wire-26 client says no `min_wire`: it speaks 26 only.
+    let mut old = Client::connect(&agent.socket);
+    let hello = old.hello_on(MIN_WIRE);
+    assert_eq!((hello["hello"]["wire"].as_u64(), hello["hello"]["min_wire"].as_u64()), (Some(26), Some(26)), "{hello}");
+    old.send(&ClientLine::Detach);
+
+    // A newer client that still speaks up to a future wire.
+    let mut newer = Client::connect(&agent.socket);
+    newer.write_text(
+        &json!({"hello": {"wire": WIRE + 5, "min_wire": MIN_WIRE, "version": "future", "take": true}}).to_string(),
+    );
+    let hello = newer.next().unwrap();
+    assert_eq!(hello["hello"]["wire"], WIRE, "{hello}");
+    assert_eq!(hello["hello"]["min_wire"], MIN_WIRE, "{hello}");
+
+    // Lines of a newer client that this agent lacks are skipped, not fatal.
+    newer.write_text(r#"{"futureLine":{"x":1}}"#);
+    newer.until(caught_up);
 }
 
 #[test]
@@ -272,6 +308,7 @@ fn a_host_only_hello_is_refused_by_an_agent() {
     let mut c = Client::connect(&agent.socket);
     c.send(&ClientLine::Hello {
         wire: WIRE,
+        min_wire: None,
         version: "test".into(),
         reconnect: false,
         host: "test".into(),
@@ -636,7 +673,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":27,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -952,6 +989,116 @@ fn a_client_that_attaches_is_told_which_requests_are_pending_and_a_waiting_flag_
     let pending = lines.iter().find(|v| v["event"].get("Pending").is_some()).unwrap();
     assert_eq!(pending["event"]["Pending"]["ids"], json!([]), "a dialog shown for id 1 is closed");
     assert!(cwd.join("made-by-the-test").exists());
+}
+
+fn detached(home: &Path, cwd: &Path) -> String {
+    let o = mu(home, cwd)
+        .args(["agent", "--detach", "--model", MODEL, "--permissions", "yolo"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice::<Value>(&o.stdout).unwrap()["id"].as_str().unwrap().to_string()
+}
+
+fn restart_json(home: &Path, cwd: &Path, args: &[&str]) -> (Option<i32>, Vec<Value>) {
+    let o = mu(home, cwd).args(["agent", "restart", "--json"]).args(args).output().unwrap();
+    let rows = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    (o.status.code(), rows)
+}
+
+#[test]
+fn the_listing_names_the_build_and_wire_of_each_agent() {
+    let (home, cwd) = fixture();
+    let id = detached(&home, &cwd);
+    let _agent = pid_of(&home, &id);
+    let rows = agent_list(&home, &cwd);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0]["version"].as_str().is_some_and(|v| !v.is_empty()), "{:?}", rows[0]);
+    assert_eq!((rows[0]["wire"].as_u64(), rows[0]["min_wire"].as_u64()), (Some(WIRE.into()), Some(MIN_WIRE.into())));
+    assert_eq!(rows[0]["stale"], false, "it runs this very binary");
+}
+
+#[test]
+fn restarting_an_idle_agent_replaces_its_process_and_clients_see_no_exit() {
+    let (home, cwd) = fixture();
+    let id = detached(&home, &cwd);
+    let old_guard = pid_of(&home, &id);
+    let old = old_guard.0;
+    let before = agent_list(&home, &cwd);
+    let mut c = Client::connect(&home.join("run").join(format!("{id}.sock")));
+    c.hello();
+    c.until(caught_up);
+
+    let o = mu(&home, &cwd).args(["agent", "restart", &id[..8]]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("restarted"), "{}", String::from_utf8_lossy(&o.stdout));
+
+    // The old agent closed the connection without saying `Exit`, so a client reconnects instead of ending.
+    let mut said = Vec::new();
+    while let Some(v) = c.next() {
+        said.push(v);
+    }
+    assert!(!said.iter().any(|v| event_is(v, "Exit")), "{said:?}");
+
+    let new = pid_of(&home, &id);
+    assert_ne!(old, new.0, "a new process serves the session");
+    assert_ne!(unsafe { libc::kill(old, 0) }, 0, "the old one is gone");
+    let after = agent_list(&home, &cwd);
+    assert_eq!((after.len(), &after[0]["id"], &after[0]["cwd"]), (1, &before[0]["id"], &before[0]["cwd"]));
+    let mut again = Client::connect(&home.join("run").join(format!("{id}.sock")));
+    again.hello();
+    again.until(caught_up);
+    assert!(!home.join("run").join(format!("{id}.restart")).exists());
+}
+
+#[test]
+fn restarting_an_agent_that_waits_for_an_approval_leaves_it_paused() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let mut agent = ask_mode_agent(&home, &cwd, "");
+    let mut c = Client::connect(&agent.socket);
+    c.hello();
+    c.until(caught_up);
+    c.command(AgentCommand::Prompt("go".into()));
+    c.until(|v| v["event"].get("Approve").is_some());
+    c.send(&ClientLine::Detach);
+    wait_until("the waiting flag", || waiting_flag(&home, &agent.session));
+
+    let (code, rows) = restart_json(&home, &cwd, &[&agent.session[..8]]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        (rows.len(), rows[0]["id"].as_str(), rows[0]["status"].as_str()),
+        (1, Some(&*agent.session), Some("skipped_waiting"))
+    );
+    assert!(agent.child.try_wait().unwrap().is_none(), "the agent still runs");
+    assert!(waiting_flag(&home, &agent.session), "and still waits");
+    let mut late = Client::connect(&agent.socket);
+    late.hello();
+    let lines = late.until(caught_up);
+    assert!(lines.iter().any(|v| v["event"].get("Approve").is_some()), "the request is still there");
+}
+
+#[test]
+fn restarting_all_agents_reports_each_and_stale_ones_only_when_they_are() {
+    let (home, cwd) = fixture();
+    let ids = [detached(&home, &cwd), detached(&home, &cwd)];
+
+    let (code, rows) = restart_json(&home, &cwd, &["--all"]);
+    assert_eq!(code, Some(0));
+    let mut got: Vec<(String, String)> =
+        rows.iter().map(|r| (r["id"].as_str().unwrap().into(), r["status"].as_str().unwrap().into())).collect();
+    got.sort();
+    let mut want: Vec<(String, String)> = ids.iter().map(|id| (id.clone(), "restarted".to_string())).collect();
+    want.sort();
+    assert_eq!(got, want);
+    let _new: Vec<Pid> = ids.iter().map(|id| pid_of(&home, id)).collect();
+
+    let (code, rows) = restart_json(&home, &cwd, &["--stale"]);
+    assert_eq!((code, rows.len()), (Some(0), 0), "agents on this binary are not stale: {rows:?}");
+
+    let o = mu(&home, &cwd).args(["agent", "restart", "nosuch"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
 }
 
 /// A terminal for the real client: a pty with a reader thread that keeps everything the program drew.
@@ -1672,6 +1819,7 @@ fn a_session_a_terminal_hosts_is_observed_and_its_control_is_refused() {
 fn hello_history(host: &str, history: mu_base::wire::History, attend: bool) -> ClientLine {
     ClientLine::Hello {
         wire: WIRE,
+        min_wire: None,
         version: "test".into(),
         reconnect: false,
         host: host.into(),

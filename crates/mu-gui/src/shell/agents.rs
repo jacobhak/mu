@@ -4,7 +4,7 @@ use super::*;
 use crate::settings::config;
 use crate::settings::model::Choice;
 use crate::ux::Confirmed;
-use crate::views::agents::{Head, Open, Row as ListRow};
+use crate::views::agents::{Head, Open, Row as ListRow, Update};
 use gpui::Task;
 use mu_base::config::Word;
 
@@ -166,6 +166,7 @@ impl Shell {
         self.roster.remote = remote.rows;
         self.roster.actions = remote.actions;
         self.roster.targets = remote.targets;
+        self.roster.maintain = remote.maintain;
         self.feed_places(cx);
         let tiled = self.tiled_agents(cx);
         let listed: Vec<(String, bool)> = self
@@ -188,7 +189,11 @@ impl Shell {
     pub(super) fn feed_places(&self, cx: &mut Context<Self>) {
         let places = crate::places::Places::of(&self.roster);
         for view in self.sessions.values() {
-            view.update(cx, |v, cx| v.set_places(places.clone(), cx));
+            let updatable = self.offers_update(view.read(cx).host_name());
+            view.update(cx, |v, cx| {
+                v.set_places(places.clone(), cx);
+                v.set_updatable(updatable, cx);
+            });
         }
     }
 
@@ -284,6 +289,7 @@ impl Shell {
         }
         let rows = self.in_scope(all_rows, &home, cx);
         let mut listing = Listing::of(rows);
+        listing.updates = self.update_rows();
         listing.shape = AgentShape {
             scope: self.opts.gui.agent_list,
             group: self.opts.gui.agent_group,
@@ -723,6 +729,13 @@ impl Shell {
                 }
                 Head::Scope(scope) => self.set_agent_scope(scope, cx),
                 Head::CycleGroup => self.cycle_agent_group(cx),
+                Head::Update(remote) => {
+                    let names = match remote {
+                        Some(name) => vec![name],
+                        None => self.update_rows().into_iter().map(|u| u.remote).collect(),
+                    };
+                    self.update_remotes(names, None, window, cx);
+                }
             },
             AgentOutcome::CycleScope => self.cycle_agent_scope(cx),
             AgentOutcome::CycleGroup => self.cycle_agent_group(cx),
@@ -855,8 +868,7 @@ impl Shell {
     /// `/remote [new <remote> [folder] | stop | cancel | attach <id> | notify <id> <text>]`, typed in the tile `key`:
     /// the agents of the remotes, listed, started, opened and acted on by id. What it has to say goes to that tile.
     pub(super) fn remote_command(&mut self, key: SessionKey, arg: &str, window: &mut Window, cx: &mut Context<Self>) {
-        const USAGE: &str =
-            "Usage: /remote [new <remote> [folder] | stop <id> | cancel <id> | attach <id> | notify <id> <text>]";
+        const USAGE: &str = "Usage: /remote [new <remote> [folder] | update [<remote>] | stop <id> | cancel <id> | attach <id> | notify <id> <text>]";
         let arg = arg.trim();
         let (verb, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(v, r)| (v, r.trim()));
         match verb {
@@ -866,6 +878,7 @@ impl Shell {
                 self.after_change(window, cx);
             }
             "new" => self.remote_new(key, rest, window, cx),
+            "update" => self.remote_update(key, rest, window, cx),
             "stop" | "cancel" => match self.remote_row(rest) {
                 Ok(row) if verb == "cancel" => {
                     let detail = "The agent's turn stops where it is. The agent stays.";
@@ -897,6 +910,112 @@ impl Shell {
             }
             _ => self.tell(key, USAGE, cx),
         }
+    }
+
+    /// The remote `host` offers an `update` command.
+    pub(super) fn offers_update(&self, host: &str) -> bool {
+        self.roster.maintain.get(host).is_some_and(|m| m.update.is_some())
+    }
+
+    /// The Updates card's rows: the remotes that offer an update and have agents on an older build, by name.
+    pub(super) fn update_rows(&self) -> Vec<Update> {
+        let mut rows: Vec<Update> = self
+            .roster
+            .maintain
+            .iter()
+            .filter(|(_, m)| m.update.is_some() && m.stale_agents > 0)
+            .map(|(name, m)| Update {
+                remote: name.clone(),
+                what: format!("{} on an older build", ux::copy::count(m.stale_agents, "agent", "agents")),
+                running: self.updating.contains(name),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.remote.cmp(&b.remote));
+        rows
+    }
+
+    /// `/remote update [<remote>]`: the update of `name`, or of every remote that offers one.
+    fn remote_update(&mut self, key: SessionKey, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut offering: Vec<String> =
+            self.roster.maintain.iter().filter(|(_, m)| m.update.is_some()).map(|(n, _)| n.clone()).collect();
+        offering.sort();
+        let names = match name {
+            "" | "--all" => offering,
+            one if offering.iter().any(|n| n == one) => vec![one.to_string()],
+            one => {
+                return self.tell(
+                    key,
+                    &format!("{one} offers no update. Remotes that do: {}.", offering.join(", ")),
+                    cx,
+                );
+            }
+        };
+        if names.is_empty() {
+            return self.tell(key, "No remote offers an update.", cx);
+        }
+        self.update_remotes(names, None, window, cx);
+    }
+
+    /// Runs the update of each of `remotes` off the UI thread, one command each, at once. A remote whose update runs
+    /// already is left alone. Each says how it ended in the status bar and the agent list polls again; the tile
+    /// `tile` (a wire mismatch's `Update`) attaches again when its remote updated, else says why not.
+    pub(super) fn update_remotes(
+        &mut self,
+        remotes: Vec<String>,
+        tile: Option<SessionKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remotes: Vec<String> = remotes.into_iter().filter(|r| self.updating.insert(r.clone())).collect();
+        if remotes.is_empty() {
+            self.note = Some("An update is running already.".into());
+            return;
+        }
+        self.note = Some(format!("Updating {}…", remotes.join(", ")).into());
+        self.push_listing(cx);
+        for name in remotes {
+            let known = self.roster.maintain.clone();
+            let args = MaintainArgs { verb: "update".into(), remote: Some(name.clone()), args: Vec::new() };
+            let generation = self.profile_generation;
+            cx.spawn_in(window, async move |this, cx| {
+                let done = guard::spawn(cx.background_executor(), move || maintain_blocking(known, args)).await;
+                ux::gone::update_in(&this, cx, |this, window, cx| {
+                    if this.profile_generation != generation {
+                        return;
+                    }
+                    this.updated(&name, tile, done, window, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The update of `name` ended: the status bar says how, and the lists read the remote again.
+    fn updated(
+        &mut self,
+        name: &str,
+        tile: Option<SessionKey>,
+        done: Result<Vec<MaintainResult>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.updating.remove(name);
+        let (ok, text) = match done.map(|mut r| r.pop()) {
+            Ok(Some(r)) => (r.ok, r.text),
+            Ok(None) => (false, format!("{name} printed no result")),
+            Err(why) => (false, why),
+        };
+        self.note = Some(if ok { text.clone() } else { format!("Update of {name} failed: {text}") }.into());
+        if let Some(key) = tile {
+            if ok {
+                self.reattach(key, window, cx);
+            } else {
+                self.tell(key, &format!("Update of {name} failed: {text}"), cx);
+            }
+        }
+        self.push_listing(cx);
+        self.poll(window, cx);
+        self.after_change(window, cx);
     }
 
     /// Says `text` in the tile `key`, as a notice.

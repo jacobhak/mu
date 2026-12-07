@@ -84,6 +84,9 @@ impl SessionView {
         } else if keys::is(&key, Prim::Cancel) {
             self.connection_press(&state, Press::Cancel, window, cx);
             true
+        } else if matches!(state, ConnState::WireMismatch { .. }) && keys::typed(&key) == Some('r') {
+            self.connection_press(&state, Press::Other("Retry".into()), window, cx);
+            true
         } else {
             false
         }
@@ -345,6 +348,13 @@ impl SessionView {
                 cx.emit(SessionEvent::Reattach);
             }
             (ConnState::StartFailed { .. }, Press::Primary) => self.start_again(window, cx),
+            (ConnState::WireMismatch { host, can_update: true, .. }, Press::Primary) => {
+                cx.emit(SessionEvent::UpdateHost(host.clone()));
+            }
+            (ConnState::WireMismatch { .. }, Press::Primary) => cx.emit(SessionEvent::Reattach),
+            (ConnState::WireMismatch { .. }, Press::Other(label)) if label == "Retry" => {
+                cx.emit(SessionEvent::Reattach);
+            }
             _ => {}
         }
         self.settle(window, cx);

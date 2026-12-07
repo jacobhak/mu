@@ -50,9 +50,18 @@ pub fn endpoint(pid: u32, start: bool) -> Result<Option<Endpoint>, String> {
     }
     fs::create_dir_all(dir.join("leases")).map_err(|e| e.to_string())?;
     let _lock = state::lock(&dir).map_err(|e| e.to_string())?;
-    let url = match state::read_state(&dir) {
-        Some(st) if state::alive(st.pid) && state::healthy(&st.url) => st.url,
-        _ => {
+    let mut running = state::read_state(&dir).filter(|st| state::alive(st.pid) && state::healthy(&st.url));
+    // A daemon on a replaced backend binary is recycled now unless another client's session may be using it;
+    // the daemon's own tick recycles it once those leases go quiet.
+    if running.as_ref().is_some_and(|st| {
+        state::is_binary_stale(st, &state::backend_binary()) && state::other_live_leases(&dir, pid) == 0
+    }) {
+        daemon::stop(&dir);
+        running = None;
+    }
+    let url = match running {
+        Some(st) => st.url,
+        None => {
             let url = daemon::start(&dir)?;
             if state::backend() == Backend::Omp {
                 // The daemon may have rotated or created credentials while starting.
@@ -153,7 +162,15 @@ fn run_capture(
 pub fn status() -> Value {
     let dir = state::gw_dir();
     match state::read_state(&dir).filter(|st| state::alive(st.pid) && state::healthy(&st.url)) {
-        Some(st) => json!({"running": true, "pid": st.pid, "url": st.url, "leases": state::live_leases(&dir)}),
+        Some(st) => {
+            let bin = state::backend_binary();
+            let stale = state::is_binary_stale(&st, &bin);
+            let binary = st.bin.as_ref().map_or(bin, |b| b.path.clone());
+            json!({
+                "running": true, "pid": st.pid, "url": st.url, "leases": state::live_leases(&dir),
+                "stale": stale, "binary": binary,
+            })
+        }
         None => json!({"running": false, "pid": null, "url": null, "leases": state::live_leases(&dir)}),
     }
 }

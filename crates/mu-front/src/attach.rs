@@ -15,7 +15,10 @@ use crate::host::{HostInfo, Tunnel, TunnelIn};
 use crate::unlock::{self, Calls, Terminal};
 use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, Command};
 use mu_base::live::ClientInfo;
-use mu_base::wire::{AgentLine, ClientAdapter, ClientLine, History, Incoming, Role, WIRE, WireCommand, to_line};
+use mu_base::wire::{
+    AgentLine, ClientAdapter, ClientLine, Decoded, History, Incoming, MIN_WIRE, Role, WIRE, WireCommand, WireMismatch,
+    decode_line, hello_range, negotiate_wire, to_line,
+};
 use mu_common::rpc::{Framed, Line};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -67,6 +70,8 @@ pub enum Refused {
         since: i64,
     },
     Failed(String),
+    /// The agent and this client share no wire: which one is behind.
+    Wire(WireMismatch),
 }
 
 impl From<String> for Refused {
@@ -144,6 +149,8 @@ pub struct Conn {
     pub role: Role,
     /// How much conversation it was asked for: a reconnect asks again for the same.
     pub history: History,
+    /// The wire negotiated with the agent.
+    pub wire: u32,
     /// The connection that controls the session, as the agent last said.
     pub controller: Option<ClientInfo>,
 }
@@ -177,6 +184,7 @@ pub async fn connect(
 
     let hello = ClientLine::Hello {
         wire: WIRE,
+        min_wire: Some(MIN_WIRE),
         version: who.version.clone(),
         reconnect: join.reconnect,
         host: who.host.clone(),
@@ -201,13 +209,13 @@ pub async fn connect(
             return Err(ended(&mut child, stderr_task, &seen, none).await);
         }
     };
-    let info = match serde_json::from_value::<AgentLine>(value) {
-        Ok(AgentLine::Hello { wire, host, .. }) if wire == WIRE => serde_json::from_value::<HostInfo>(host)
-            .map_err(|e| format!("the agent's host facts are unreadable: {e}"))?,
-        Ok(AgentLine::Hello { wire, .. }) => {
-            return Err(
-                format!("the agent speaks wire {wire}, this mu wire {WIRE}: use the same mu on both sides").into()
-            );
+    let (info, wire) = match serde_json::from_value::<AgentLine>(value) {
+        Ok(AgentLine::Hello { wire, min_wire, host, .. }) => {
+            let (agent_min, agent_max) = hello_range(wire, min_wire);
+            let wire = negotiate_wire(agent_min, agent_max, MIN_WIRE, WIRE).map_err(Refused::Wire)?;
+            let info = serde_json::from_value::<HostInfo>(host)
+                .map_err(|e| format!("the agent's host facts are unreadable: {e}"))?;
+            (info, wire)
         }
         Ok(AgentLine::Busy { host, since }) => return Err(Refused::Busy { host, since }),
         Ok(AgentLine::Error(e)) => return Err(e.into()),
@@ -227,7 +235,8 @@ pub async fn connect(
         loop {
             match framed.next_line().await {
                 Some(Line::Value(v)) => {
-                    if let Ok(line) = serde_json::from_value::<AgentLine>(v)
+                    // A line of a newer agent that this build lacks is skipped, not a broken stream.
+                    if let Decoded::Line(line) = decode_line::<AgentLine>(v)
                         && lines_tx.send(line).is_err()
                     {
                         return;
@@ -262,6 +271,7 @@ pub async fn connect(
             backlog: VecDeque::new(),
             role: join.role,
             history: join.history,
+            wire,
             controller: None,
         },
         info,
@@ -548,6 +558,8 @@ pub enum Opened {
     /// The user chose to leave rather than take the session over.
     Declined,
     Failed(String),
+    /// The agent and this client share no wire.
+    Wire(WireMismatch),
 }
 
 /// The first connection, as a UI that is up already makes it: a `Busy` agent is asked about in the
@@ -573,6 +585,7 @@ pub async fn open(
                 return Opened::Ready(Box::new(conn), info);
             }
             Err(Refused::Failed(e)) => return Opened::Failed(e),
+            Err(Refused::Wire(m)) => return Opened::Wire(m),
             Err(Refused::Busy { host, since }) => {
                 if !ask_take_over(events, commands, &host, since).await {
                     return Opened::Declined;
@@ -759,6 +772,10 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                             failure = Some(e);
                             pause = (pause * 2).min(LONGEST_PAUSE);
                         }
+                        Err(Refused::Wire(m)) => {
+                            failure = Some(m.to_string());
+                            pause = (pause * 2).min(LONGEST_PAUSE);
+                        }
                     }
                 }
             }
@@ -902,7 +919,7 @@ mod tests {
 
     fn hello(wire: u32) -> AgentLine {
         let host = json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"});
-        AgentLine::Hello { wire, version: "x".into(), host }
+        AgentLine::Hello { wire, min_wire: None, version: "x".into(), host }
     }
 
     /// A link that reads the client's hello, then prints `answer` (a line of JSON) and `then`.
@@ -939,6 +956,7 @@ mod tests {
     fn failed(r: Refused) -> String {
         match r {
             Refused::Failed(e) => e,
+            Refused::Wire(m) => m.to_string(),
             Refused::Busy { .. } => panic!("busy, not failed"),
         }
     }
@@ -989,6 +1007,7 @@ mod tests {
             backlog: VecDeque::new(),
             role: Role::Control,
             history: History::All,
+            wire: WIRE,
             controller: None,
         };
         let host = RemoteHost::new(HostInfo::default());
@@ -1105,14 +1124,64 @@ mod tests {
             };
             assert_eq!((info.home, info.cwd), (PathBuf::from("/h"), PathBuf::from("/work")));
             let sent = from_line::<ClientLine>(&std::fs::read_to_string(&file.0).unwrap()).unwrap();
-            let ClientLine::Hello { wire, version, reconnect, host, client, take, role, attend, .. } = sent else {
+            let ClientLine::Hello { wire, min_wire, version, reconnect, host, client, take, role, attend, .. } = sent
+            else {
                 panic!("not a hello")
             };
-            assert_eq!((wire, version.as_str(), reconnect, take), (WIRE, "9.9.9-test", true, true));
+            assert_eq!((wire, min_wire), (WIRE, Some(MIN_WIRE)));
+            assert_eq!((version.as_str(), reconnect, take), ("9.9.9-test", true, true));
             assert_eq!((role, attend), (Role::Observe, false));
             assert_eq!((host.as_str(), client.as_str()), ("h", "c"));
             assert_eq!(within(notices.recv()).await, "early", "kept while the hello was awaited, then shown");
             assert_eq!(within(notices.recv()).await, "late");
+        });
+    }
+
+    #[test]
+    fn an_agent_on_any_wire_in_range_is_accepted_and_its_wire_kept() {
+        local(async {
+            let (tx, _notices) = unbounded_channel();
+            let join = || Join {
+                reconnect: false,
+                take: false,
+                role: Role::Control,
+                attend: true,
+                host_only: false,
+                history: History::All,
+            };
+            for wire in MIN_WIRE..=WIRE {
+                let answer = to_line(&hello(wire));
+                let script = format!("read _l; printf '%s\\n' '{answer}'; exec sleep 30");
+                let Ok((conn, _)) = connect(&Link::new(script, None), &tx, &who(), join()).await else {
+                    panic!("wire {wire} refused")
+                };
+                assert_eq!(conn.wire, wire);
+            }
+        });
+    }
+
+    #[test]
+    fn lines_of_a_newer_agent_are_skipped_without_dropping_the_connection() {
+        local(async {
+            let (tx, _notices) = unbounded_channel();
+            let join = Join {
+                reconnect: false,
+                take: false,
+                role: Role::Control,
+                attend: true,
+                host_only: false,
+                history: History::All,
+            };
+            let script = format!(
+                "read _l; printf '%s\\n' '{}'; printf '%s\\n' '{{\"futureLine\":{{\"a\":1}}}}' '{{\"event\":{{\"FutureEvent\":null}}}}' '{}'; exec sleep 30",
+                to_line(&hello(WIRE)),
+                to_line(&notice_line("after"))
+            );
+            let Ok((mut conn, _)) = connect(&Link::new(script, None), &tx, &who(), join).await else {
+                panic!("refused")
+            };
+            let line = within(conn.lines.recv()).await;
+            assert!(matches!(line, AgentLine::Event(WireEvent::Event(AgentEvent::Notice(t))) if t == "after"));
         });
     }
 
@@ -1123,6 +1192,7 @@ mod tests {
             match refused(&link(&busy, "true")).await {
                 Refused::Busy { host, since } => assert_eq!((host.as_str(), since), ("alpha", 42)),
                 Refused::Failed(e) => panic!("failed: {e}"),
+                Refused::Wire(m) => panic!("wire: {m}"),
             }
         });
     }
@@ -1134,11 +1204,13 @@ mod tests {
             assert_eq!(e, "nope");
 
             let e = failed(refused(&link(&hello(WIRE + 1), "true")).await);
-            let want =
-                format!("the agent speaks wire {}, this mu wire {WIRE}: use the same mu on both sides", WIRE + 1);
-            assert_eq!(e, want);
+            assert!(e.contains("this client is behind") && e.contains("update this mu"), "{e}");
+            assert!(e.contains(&format!("wire {}", WIRE + 1)) && e.contains(&format!("{MIN_WIRE}..={WIRE}")), "{e}");
 
-            let facts = AgentLine::Hello { wire: WIRE, version: "x".into(), host: json!(5) };
+            let e = failed(refused(&link(&hello(MIN_WIRE - 1), "true")).await);
+            assert!(e.contains("the agent is behind") && e.contains("update mu on the remote"), "{e}");
+
+            let facts = AgentLine::Hello { wire: WIRE, min_wire: None, version: "x".into(), host: json!(5) };
             let e = failed(refused(&link(&facts, "true")).await);
             assert!(e.starts_with("the agent's host facts are unreadable"), "{e}");
 
@@ -1227,7 +1299,7 @@ mod tests {
             send(AgentLine::TunnelLine { id: tunnel_id, line: "t".into() });
             send(AgentLine::TunnelClose { id: tunnel_id, error: Some("gone".into()) });
             send(AgentLine::Error("oops".into()));
-            send(AgentLine::Hello { wire: WIRE, version: "x".into(), host: json!(null) });
+            send(AgentLine::Hello { wire: WIRE, min_wire: None, version: "x".into(), host: json!(null) });
             send(AgentLine::Event(WireEvent::Detached { reason: "taken".into() }));
             send(notice_line("never"));
 

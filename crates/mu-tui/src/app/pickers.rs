@@ -1044,11 +1044,51 @@ mod session_tests {
                 let t = transcript_text(&app);
                 assert!(t.contains("usage: /remote new <remote> [args…]"), "{deferred}: {t}");
                 assert!(
-                    t.contains("usage: /remote [stop|cancel|notify|attach <id> [text] | new <remote> [args…]]"),
+                    t.contains("usage: /remote [stop|cancel|notify|attach <id> [text] | new <remote> [args…] | update"),
                     "{t}"
                 );
                 assert!(t.contains("usage: /remote notify <id> <text>"), "{deferred}: {t}");
             });
         }
+    }
+
+    #[test]
+    fn remote_update_and_status_run_the_commands_the_source_offers() {
+        use std::os::unix::fs::PermissionsExt;
+        mu_testutil::home();
+        let dir = fresh_dir();
+        let script = |name: &str, body: String| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let act = script(
+            "act.sh",
+            "echo \"{\\\"remote\\\":\\\"$1\\\",\\\"status\\\":\\\"updated\\\",\\\"reason\\\":\\\"$*\\\"}\"".into(),
+        );
+        let cmd = |verb: &str| format!("[\"/bin/sh\",\"{}\",\"far\",\"{verb}\"]", act.display());
+        let source = script(
+            "src.sh",
+            format!(
+                "echo '{{\"remote\":\"far\",\"new\":[\"x\"],\"update\":{},\"status\":{}}}'",
+                cmd("update"),
+                cmd("status")
+            ),
+        );
+        let (mut app, mut rx, _cmds) = app_with(false, dir.clone());
+        let local = LocalHost::new(app.services.providers.clone(), app.ctx.clone(), app.plugins.clone(), dir.clone())
+            .with_session_sources(vec![vec![source.display().to_string()]]);
+        app.host = Rc::new(local);
+        in_local(async {
+            app.remote_cmd("update far --no-restart");
+            pump(&mut app, &mut rx, |a| transcript_text(a).contains("far: updated")).await;
+            let t = transcript_text(&app);
+            assert!(t.contains("far update --no-restart --json"), "{t}");
+            app.remote_cmd("update --all");
+            pump(&mut app, &mut rx, |a| transcript_text(a).matches("far: updated").count() == 2).await;
+            app.remote_cmd("update nosuch");
+            pump(&mut app, &mut rx, |a| transcript_text(a).contains("nosuch offers no `update`")).await;
+        });
     }
 }

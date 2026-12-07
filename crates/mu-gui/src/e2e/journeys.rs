@@ -479,7 +479,7 @@ fn a_long_session_shows_its_tail_and_pages_earlier_history_in_and_out_within_the
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(4000.))),
             ..Default::default()
         });
-        app.wait_for("a frame", |_| true);
+        app.wait_for("earlier page", |app| !app.vcx.read_entity(&view, |v, _| v.paging()));
         let (now, _, _) = held_turns(&mut app, &view);
         if now < before {
             before = now;
@@ -785,4 +785,52 @@ fn a_remote_start_that_fails_puts_the_prompt_back(cx: &mut TestAppContext) {
         assert!(v.dock_line().contains("broken: no route to host"), "{}", v.dock_line());
     });
     assert!(env.agents().is_empty());
+}
+
+fn fleet_env() -> Env {
+    Env::with_fleet("[permissions]\nmode = \"ask\"\n", model())
+}
+
+/// The Updates card lists a remote whose agents run an older build; its `Update` runs the remote's update command
+/// off the window's thread, and the card goes once the next poll finds nothing stale.
+#[gpui::test]
+fn the_updates_card_updates_a_remote_with_stale_agents(cx: &mut TestAppContext) {
+    let env = fleet_env();
+    let mut app = App::launch(cx);
+    app.wait_for("the Updates card", |app| app.bounds("update-0").is_some());
+    assert!(app.bounds("update-all").is_some(), "the card's header offers Update All");
+    assert!(!env.home.join("stale-updated").exists(), "listing the remote does not update it");
+    app.click("update-0");
+    app.wait_for("the update to run", |_| env.home.join("stale-updated").exists());
+    app.wait_for("the card to go", |app| app.bounds("update-0").is_none());
+}
+
+/// A remote behind this mu's wire: its tile says so in a banner under the header. `Retry` (by key) attaches again
+/// and meets the same wall; `Update <host>` runs the remote's update and attaches again, on the new wire.
+#[gpui::test]
+fn a_wire_mismatch_banner_retries_and_updates_the_remote(cx: &mut TestAppContext) {
+    let env = fleet_env();
+    let mut app = App::launch(cx);
+    app.wait_for("the remote's agent to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_agent_ids().iter().any(|id| id == "oldagent"))
+    });
+    send(&mut app, "/remote attach oldagent");
+    let view = app.newest_session();
+    let log = env.home.join("old-attaches");
+    let attaches = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+    let banner = |app: &mut App| {
+        app.vcx.read_entity(&view, |v, _| v.dock_line().contains("is behind (wire 25; this mu speaks 26–27)"))
+    };
+    app.wait_for("the banner", banner);
+    assert!(app.bounds("dock-primary").is_some() && app.bounds("dock-button-0").is_some(), "Update and Retry");
+    assert_eq!(attaches(), ["25"]);
+
+    app.press("r");
+    app.wait_for("the second attach", |_| attaches().len() == 2);
+    app.wait_for("the banner again", banner);
+
+    app.click("dock-primary");
+    app.wait_for("the update to run", |_| env.home.join("old-updated").exists());
+    app.wait_for("the attach on the new wire", |_| attaches().last().is_some_and(|w| w == "27"));
+    app.wait_for("the banner to go", |app| app.vcx.read_entity(&view, |v, _| !v.dock_line().contains("is behind")));
 }
