@@ -26,11 +26,11 @@ mu-provider = { path = "crates/mu-provider" }
 mu-session = { path = "crates/mu-session" }
 mu-tools = { path = "crates/mu-tools" }
 mu-tui = { path = "crates/mu-tui" }
-omp-edit = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
-omp-shell = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
-omp-diff = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
-omp-xfs = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
-omp-predict = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
+omp-edit = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
+omp-shell = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
+omp-diff = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
+omp-xfs = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
+omp-predict = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
 encoding_rs = "0.8"
 httpdate = "1"
 tokio = "1"
@@ -74,7 +74,7 @@ grep-regex = "0.1"
 regex = "1"
 grep-searcher = "0.1"
 clap = { version = "4", features = ["derive"] }
-uuid = { version = "1", features = ["v4", "v7"] }
+uuid = { version = "1.29.3", features = ["v4", "v7"] }
 jiff = "0.2"
 anyhow = "1"
 libc = "0.2"
@@ -128,11 +128,11 @@ mu-provider = { workspace = true, features = ["test-support"] }
 mu-tools = { workspace = true, features = ["test-support"] }
 
 [patch.crates-io]
-tree-sitter-go = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
-grep-searcher = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
-jaq-core = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
-jaq-json = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
-jaq-std = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.3" }
+tree-sitter-go = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
+grep-searcher = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
+jaq-core = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
+jaq-json = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
+jaq-std = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.4.5" }
 
 [lints]
 workspace = true
