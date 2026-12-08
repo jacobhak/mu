@@ -1,14 +1,21 @@
-//! `mu agent list`, `stop` and `cancel`: the agents running here, from their owner records.
+//! `mu agent list`, `stop`, `cancel` and `restart`: the agents running here, from their owner records.
 
 use anyhow::Result;
-use mu_session::session::owner::LiveSession;
+use mu_session::session::owner::{Build, LiveSession};
 use mu_session::session::{control, list, owner};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 /// The row `mu agent list --json` prints for one agent. The desktop app reads it (`launch::AgentRow`); the golden
 /// `tests/golden/agent-list-row.json` pins both sides.
-fn row_of(s: &LiveSession, title: Option<String>, owner: Option<String>) -> (i64, Value) {
+/// `version`, `wire` and `min_wire` are null for an agent from before records named them; such an agent is `stale`.
+fn row_of(
+    s: &LiveSession,
+    title: Option<String>,
+    owner: Option<String>,
+    build: Option<&Build>,
+    current: &str,
+) -> (i64, Value) {
     let started = s.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
     let row = json!({
         "id": list::id_of(&s.path),
@@ -22,6 +29,10 @@ fn row_of(s: &LiveSession, title: Option<String>, owner: Option<String>) -> (i64
         "running": s.running,
         "waiting": s.waiting,
         "locked": s.locked,
+        "version": build.map(|b| &b.version),
+        "wire": build.map(|b| b.wire),
+        "min_wire": build.map(|b| b.min_wire),
+        "stale": build.is_none_or(|b| b.version != current),
     });
     (started, row)
 }
@@ -33,7 +44,7 @@ fn agents() -> Vec<Value> {
         .filter(|s| s.kind.as_deref() == Some("agent"))
         .map(|s| {
             let title = list::info(&s.path).and_then(|i| i.title);
-            row_of(&s, title, owner::record_owner(&s.path))
+            row_of(&s, title, owner::record_owner(&s.path), owner::record_build(&s.path).as_ref(), env!("MU_VERSION"))
         })
         .collect();
     found.sort_by_key(|(started, _)| *started);
@@ -127,6 +138,133 @@ pub fn cancel(id: &str) -> Result<i32> {
     }
 }
 
+/// How a restart of one agent ended.
+enum Restart {
+    Restarted,
+    SkippedWaiting,
+    Failed(String),
+}
+
+fn live(path: &std::path::Path) -> Option<LiveSession> {
+    owner::live_sessions().into_iter().find(|l| l.path == path)
+}
+
+/// Stops `s` once it is idle and starts the installed `mu` on its session in its directory.
+fn restart_one(s: &LiveSession, wait: Duration) -> Restart {
+    let id = list::id_of(&s.path);
+    let Some(cwd) = s.cwd.clone() else { return Restart::Failed("its record names no directory".into()) };
+    let deadline = Instant::now() + wait;
+    let mut s = s.clone();
+    loop {
+        if s.waiting {
+            return Restart::SkippedWaiting;
+        }
+        if !s.running {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Restart::Failed(format!("still busy after {} s", wait.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        match live(&s.path) {
+            Some(now) if now.pid == s.pid && now.started == s.started => s = now,
+            _ => return Restart::Failed("the agent exited or changed hands".into()),
+        }
+    }
+    let Some(marker) = owner::restart_marker(&s.path) else { return Restart::Failed("bad session id".into()) };
+    let owned = owner::record_owner(&s.path);
+    if let Err(e) = std::fs::write(&marker, b"") {
+        return Restart::Failed(format!("cannot write {}: {e}", marker.display()));
+    }
+    let stopped = control::terminate_session(&s.path, s.pid, &s.started).map_err(|e| e.to_string()).and_then(|_| {
+        let deadline = Instant::now() + STOP_WAIT;
+        let mut record_gone_since = None;
+        while !gone(&s, &mut record_gone_since) {
+            if Instant::now() >= deadline {
+                return Err("it was asked to exit but still runs after 15 s".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    });
+    let _ = std::fs::remove_file(&marker);
+    if let Err(e) = stopped {
+        return Restart::Failed(e);
+    }
+    match start(&id, &cwd, owned.as_deref()) {
+        Ok(()) => Restart::Restarted,
+        Err(e) => Restart::Failed(format!("stopped, but the new agent did not start: {e}")),
+    }
+}
+
+/// `mu agent --resume ID --detach` from the executable on disk, which is the installed one.
+fn start(id: &str, cwd: &std::path::Path, owner: Option<&str>) -> Result<(), String> {
+    let exe = mu_common::paths::self_exe().map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(exe);
+    command.args(["agent", "--resume", id, "--detach"]);
+    if let Some(o) = owner {
+        command.args(["--owner", o]);
+    }
+    let out = command
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(err.lines().last().unwrap_or("it exited with an error").to_string())
+}
+
+pub fn restart(id: Option<&str>, stale: bool, json: bool, wait: u64) -> Result<i32> {
+    let mut targets: Vec<LiveSession> = match id {
+        Some(id) => match find(id) {
+            Ok(s) => vec![s],
+            Err(e) => {
+                eprintln!("mu agent restart: {e}");
+                return Ok(1);
+            }
+        },
+        None => owner::live_sessions().into_iter().filter(|s| s.kind.as_deref() == Some("agent")).collect(),
+    };
+    if stale {
+        targets.retain(|s| owner::record_build(&s.path).is_none_or(|b| b.version != env!("MU_VERSION")));
+    }
+    let wait = Duration::from_secs(wait);
+    let results: Vec<(String, Restart)> = std::thread::scope(|scope| {
+        let jobs: Vec<_> =
+            targets.iter().map(|s| (list::id_of(&s.path), scope.spawn(move || restart_one(s, wait)))).collect();
+        jobs.into_iter()
+            .map(|(id, job)| (id, job.join().unwrap_or_else(|_| Restart::Failed("internal error".into()))))
+            .collect()
+    });
+    let mut failed = false;
+    for (id, r) in &results {
+        let (status, reason) = match r {
+            Restart::Restarted => ("restarted", None),
+            Restart::SkippedWaiting => ("skipped_waiting", Some("it waits for an answer; it stays paused")),
+            Restart::Failed(e) => {
+                failed = true;
+                ("failed", Some(e.as_str()))
+            }
+        };
+        if json {
+            println!("{}", json!({ "id": id, "status": status, "reason": reason }));
+        } else {
+            match reason {
+                Some(why) => println!("{id}  {status}: {why}"),
+                None => println!("{id}  {status}"),
+            }
+        }
+    }
+    if results.is_empty() && !json {
+        println!("no agents to restart");
+    }
+    Ok(i32::from(failed))
+}
+
 pub fn list(json: bool) -> Result<i32> {
     let rows = agents();
     if json {
@@ -181,7 +319,8 @@ mod tests {
             clients: vec![laptop, phone],
             running: true,
         };
-        let (_, row) = row_of(&s, Some("A title".into()), Some("gui:4242".into()));
+        let build = Build { version: "1.2.3".into(), wire: 27, min_wire: 26 };
+        let (_, row) = row_of(&s, Some("A title".into()), Some("gui:4242".into()), Some(&build), "1.2.4");
         let golden: Value = serde_json::from_str(include_str!("../../tests/golden/agent-list-row.json")).unwrap();
         assert_eq!(row, golden, "the row changed: update tests/golden/agent-list-row.json and the app's `AgentRow`");
     }

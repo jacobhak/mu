@@ -21,6 +21,7 @@ pub const STOP_SESSION: &str = "stop_session";
 pub const TERMINATE_SESSION: &str = "terminate_session";
 pub const REMOTE_ACTION: &str = "remote_action";
 pub const NEW_AGENT: &str = "new_agent";
+pub const REMOTE_MAINTAIN: &str = "remote_maintain";
 
 /// The reply of `session_exists`: whether the file is there, and the `--profile` flag a resume hint needs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -186,6 +187,24 @@ pub struct NewAgentArgs {
     pub args: Vec<String>,
 }
 
+/// `remote_maintain` arguments: `verb` is `update` or `status`; `remote` the one it runs on (`None`: every remote
+/// whose source offers the verb); `args` are appended to the source's command (`--json` is always added).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaintainArgs {
+    pub verb: String,
+    pub remote: Option<String>,
+    pub args: Vec<String>,
+}
+
+/// What `remote_maintain` answers for one remote: whether the command succeeded and its first line, rendered
+/// as text (`describe_maintain`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaintainResult {
+    pub remote: String,
+    pub ok: bool,
+    pub text: String,
+}
+
 /// How long one session source may take.
 pub const SOURCE_WAIT: Duration = Duration::from_secs(20);
 
@@ -194,6 +213,9 @@ pub const ACTION_WAIT: Duration = Duration::from_secs(60);
 
 /// How long starting an agent may take (a pod may have to pull an image first).
 pub const NEW_WAIT: Duration = Duration::from_secs(300);
+
+/// How long updating a remote and restarting its agents may take.
+pub const MAINTAIN_WAIT: Duration = Duration::from_secs(30 * 60);
 
 /// A source row's commands for acting on it, as argument vectors run with no shell.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -292,6 +314,31 @@ struct SourceTarget {
     remote: String,
     #[serde(default, deserialize_with = "argv_or_none")]
     new: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "argv_or_none")]
+    update: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "argv_or_none")]
+    status: Option<Vec<String>>,
+    #[serde(default)]
+    stale_agents: usize,
+}
+
+/// A remote's commands for keeping `mu` there up to date, from its target line, and how many of its agents run an
+/// older build.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Maintain {
+    pub update: Option<Vec<String>>,
+    pub status: Option<Vec<String>>,
+    pub stale_agents: usize,
+}
+
+impl Maintain {
+    fn argv(&self, verb: &str) -> Option<&Vec<String>> {
+        match verb {
+            "update" => self.update.as_ref(),
+            "status" => self.status.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 impl SourceRow {
@@ -353,13 +400,30 @@ fn source_targets(out: &str) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// What `remote_rows` found: the rows, their actions by (host, id), and the remotes that can start an agent
-/// with the command that does.
+/// The remotes a source's output offers `update` or `status` for.
+fn source_maintain(out: &str) -> Vec<(String, Maintain)> {
+    out.lines()
+        .filter_map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).ok()?;
+            if v.get("id").is_some() {
+                return None;
+            }
+            let t: SourceTarget = serde_json::from_value(v).ok()?;
+            let name = t.remote.trim().to_string();
+            (!name.is_empty() && (t.update.is_some() || t.status.is_some()))
+                .then_some((name, Maintain { update: t.update, status: t.status, stale_agents: t.stale_agents }))
+        })
+        .collect()
+}
+
+/// What `remote_rows` found: the rows, their actions by (host, id), the remotes that can start an agent
+/// with the command that does, and the commands that update or describe a remote's `mu`.
 #[derive(Default)]
 pub struct Remote {
     pub rows: Vec<LiveRow>,
     pub actions: HashMap<(String, String), Actions>,
     pub targets: HashMap<String, Vec<String>>,
+    pub maintain: HashMap<String, Maintain>,
 }
 
 /// Runs every source at once and collects what they print. A source that fails or is slow adds none.
@@ -370,12 +434,13 @@ pub async fn remote_rows(sources: &[Vec<String>]) -> Remote {
             let mut cmd = mu_common::paths::tokio_command(&argv[0]);
             cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
             let out = mu_base::process::run_capture(cmd, SOURCE_WAIT).await.unwrap_or_default();
-            (source_rows(&argv[0], &out), source_targets(&out))
+            (source_rows(&argv[0], &out), source_targets(&out), source_maintain(&out))
         });
     }
     let mut remote = Remote::default();
     while let Some(done) = runs.join_next().await {
-        let (found, news) = done.unwrap_or_default();
+        let (found, news, maintain) = done.unwrap_or_default();
+        remote.maintain.extend(maintain);
         for (row, a) in found {
             if let Some(host) = &row.host {
                 let id = row.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -396,6 +461,30 @@ pub async fn run_action(
     dir: Option<&Path>,
     wait: Duration,
 ) -> Result<String, String> {
+    let ran = run_command(argv, stdin, dir, wait).await?;
+    if ran.ok { Ok(ran.stdout.unwrap_or_else(|| "done".into())) } else { Err(ran.error()) }
+}
+
+/// How a command ended: whether it succeeded, and the first line of each stream.
+struct Ran {
+    ok: bool,
+    status: std::process::ExitStatus,
+    stdout: Option<String>,
+    stderr: Option<String>,
+}
+
+impl Ran {
+    fn error(&self) -> String {
+        self.stderr.clone().unwrap_or_else(|| format!("exited with {}", self.status))
+    }
+}
+
+async fn run_command(
+    argv: &[String],
+    stdin: Option<String>,
+    dir: Option<&Path>,
+    wait: Duration,
+) -> Result<Ran, String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     let mut cmd = mu_common::paths::tokio_command(&argv[0]);
@@ -416,14 +505,116 @@ pub async fn run_action(
     }
     let first = |b: &[u8]| String::from_utf8_lossy(b).lines().map(str::trim).find(|l| !l.is_empty()).map(String::from);
     match tokio::time::timeout(wait, child.wait_with_output()).await {
-        Ok(Ok(out)) if out.status.success() => Ok(first(&out.stdout).unwrap_or_else(|| "done".into())),
-        Ok(Ok(out)) => Err(first(&out.stderr).unwrap_or_else(|| format!("exited with {}", out.status))),
+        Ok(Ok(out)) => Ok(Ran {
+            ok: out.status.success(),
+            status: out.status,
+            stdout: first(&out.stdout),
+            stderr: first(&out.stderr),
+        }),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => {
             mu_base::process::kill_group(pgid, libc::SIGKILL);
             Err(format!("{} did not finish in {wait:?}", argv[0]))
         }
     }
+}
+
+/// The line a `mu-remote update --json` or `status --json` printed, as one line of text; anything else as is.
+pub fn describe_maintain(verb: &str, line: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return line.to_string() };
+    let remote = v["remote"].as_str().unwrap_or("this machine");
+    if verb == "status" {
+        if let Some(e) = v["error"].as_str() {
+            return format!("{remote}: {e}");
+        }
+        let wire = match (v["min_wire"].as_u64(), v["wire"].as_u64()) {
+            (Some(lo), Some(hi)) if lo != hi => format!("{lo}..={hi}"),
+            (_, Some(hi)) => hi.to_string(),
+            _ => "?".into(),
+        };
+        let release = match v["update"]["status"].as_str() {
+            Some("available") => format!("newer release {}", v["update"]["tag"].as_str().unwrap_or("")),
+            Some("up_to_date") => "up to date".into(),
+            Some(s) => s.replace('_', " "),
+            None => "release unknown".into(),
+        };
+        let behind = |key: &str, what: &str| -> Vec<String> {
+            v[key]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, t)| t["stale"].as_bool().unwrap_or(false))
+                .map(|(n, _)| format!("{n} {what}"))
+                .collect()
+        };
+        let mut parts = vec![format!("mu {} (wire {wire})", v["version"].as_str().unwrap_or("?")), release];
+        parts.extend(behind("upstream", "behind its pin"));
+        parts.extend(behind("gateway", "gateway stale"));
+        if let (Some(n), Some(s)) = (v["agents"].as_u64(), v["stale_agents"].as_u64()) {
+            parts.push(format!("{s} of {n} agent{} on an older build", if n == 1 { "" } else { "s" }));
+        }
+        return format!("{remote}: {}", parts.join(", "));
+    }
+    let mut s = format!("{remote}: {}", v["status"].as_str().unwrap_or("?").replace('_', " "));
+    match (v["from"].as_str(), v["to"].as_str()) {
+        (Some(f), Some(t)) => s.push_str(&format!(" {f} -> {t}")),
+        (None, Some(t)) => s.push_str(&format!(" ({t})")),
+        _ => {}
+    }
+    let r = &v["restart"];
+    if r.is_object() {
+        let n = r["restarted"].as_u64().unwrap_or(0);
+        s.push_str(&format!("; restarted {n} agent{}", if n == 1 { "" } else { "s" }));
+        if let Some(n) = r["skipped_waiting"].as_u64().filter(|&n| n > 0) {
+            s.push_str(&format!(", {n} waiting for an answer (left paused)"));
+        }
+        if let Some(n) = r["failed"].as_u64().filter(|&n| n > 0) {
+            s.push_str(&format!(", {n} failed"));
+        }
+    }
+    if let Some(why) = v["reason"].as_str() {
+        s.push_str(&format!(": {why}"));
+    }
+    s
+}
+
+/// Runs the `update` or `status` command of remote `a.remote` (every remote that offers it, in parallel, for
+/// `None`) with `a.args` and `--json` appended, and describes what each printed.
+pub async fn maintain(known: HashMap<String, Maintain>, a: MaintainArgs) -> Result<Vec<MaintainResult>, String> {
+    let mut names: Vec<String> = match &a.remote {
+        Some(r) => vec![r.clone()],
+        None => known.iter().filter(|(_, m)| m.argv(&a.verb).is_some()).map(|(n, _)| n.clone()).collect(),
+    };
+    names.sort();
+    if names.is_empty() {
+        return Err(format!("no remote offers `{}`; the list may be out of date", a.verb));
+    }
+    let mut runs = tokio::task::JoinSet::new();
+    for name in names {
+        let argv = known.get(&name).and_then(|m| m.argv(&a.verb)).cloned();
+        let (verb, args) = (a.verb.clone(), a.args.clone());
+        runs.spawn(async move {
+            let Some(mut argv) = argv else {
+                let text = format!("{name} offers no `{verb}`; the list may be out of date");
+                return MaintainResult { remote: name, ok: false, text };
+            };
+            argv.extend(args);
+            if !argv.iter().any(|w| w == "--json") {
+                argv.push("--json".into());
+            }
+            let (ok, text) = match run_command(&argv, None, None, MAINTAIN_WAIT).await {
+                Ok(ran) => (ran.ok, ran.stdout.as_deref().map_or_else(|| ran.error(), |l| describe_maintain(&verb, l))),
+                Err(e) => (false, e),
+            };
+            MaintainResult { remote: name, ok, text }
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(done) = runs.join_next().await {
+        out.extend(done.ok());
+    }
+    out.sort_by(|x, y| x.remote.cmp(&y.remote));
+    Ok(out)
 }
 
 /// Starts an agent on remote `a.remote` with the source's `new` command `argv` (run in `cwd`, with `a.args`
@@ -544,6 +735,71 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("args")).unwrap(), "new far --model p/m\n");
         let cwd = std::fs::canonicalize(&work).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("cwd")).unwrap().trim(), cwd.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn maintain_runs_each_remotes_command_with_json_and_the_words_appended() {
+        let dir = mu_testutil::tmp();
+        let d = dir.path();
+        let s = script(
+            d,
+            "echo \"$@\" >> \"$(dirname \"$0\")/args\"; \
+             echo \"{\\\"remote\\\":\\\"$2\\\",\\\"status\\\":\\\"updated\\\",\\\"restart\\\":null}\"; [ \"$2\" != b ] || exit 1",
+        );
+        let cmd = |name: &str| Some(["/bin/sh", &s.display().to_string(), "update", name].map(String::from).into());
+        let known: HashMap<String, Maintain> = ["b", "a"]
+            .into_iter()
+            .map(|n| (n.to_string(), Maintain { update: cmd(n), status: None, stale_agents: 0 }))
+            .chain([("c".to_string(), Maintain { update: None, status: cmd("c"), stale_agents: 0 })])
+            .collect();
+        let all = MaintainArgs { verb: "update".into(), remote: None, args: vec!["--no-restart".into()] };
+        let r = maintain(known.clone(), all).await.unwrap();
+        let shown: Vec<_> = r.iter().map(|m| (m.remote.as_str(), m.ok, m.text.as_str())).collect();
+        assert_eq!(shown, [("a", true, "a: updated"), ("b", false, "b: updated")]);
+        let mut args: Vec<String> =
+            std::fs::read_to_string(d.join("args")).unwrap().lines().map(String::from).collect();
+        args.sort();
+        assert_eq!(args, ["update a --no-restart --json", "update b --no-restart --json"]);
+        let one = MaintainArgs { verb: "status".into(), remote: Some("a".into()), args: vec![] };
+        let r = maintain(known.clone(), one).await.unwrap();
+        assert!(!r[0].ok && r[0].text.contains("offers no `status`"), "{r:?}");
+        let none = MaintainArgs { verb: "restart".into(), remote: None, args: vec![] };
+        assert!(maintain(known, none).await.unwrap_err().contains("no remote offers"));
+    }
+
+    #[test]
+    fn a_target_may_offer_update_and_status_commands() {
+        let out = concat!(
+            "{\"remote\":\"far\",\"new\":[\"x\",\"new\",\"far\"],\"update\":[\"x\",\"update\",\"far\"],",
+            "\"status\":[\"x\",\"status\",\"far\",\"--json\"],\"stale_agents\":2}\n",
+            "{\"remote\":\"old\",\"new\":[\"x\"]}\n",
+            "{\"remote\":\"bad\",\"update\":\"x\"}\n",
+        );
+        let found = source_maintain(out);
+        assert_eq!(found.len(), 1, "a remote that offers neither is not listed");
+        assert_eq!(found[0].0, "far");
+        assert_eq!(found[0].1.argv("update"), Some(&vec!["x".to_string(), "update".into(), "far".into()]));
+        assert_eq!(found[0].1.argv("status").map(Vec::len), Some(4));
+        assert_eq!(found[0].1.stale_agents, 2);
+        assert_eq!(source_targets(out).len(), 2, "update and status do not change what `new` offers");
+    }
+
+    #[test]
+    fn update_and_status_lines_read_as_one_line_of_text() {
+        let up = r#"{"remote":"far","status":"updated","from":"1","to":"2","reason":null,"restart":{"restarted":2,"skipped_waiting":1,"failed":0,"agents":[]}}"#;
+        assert_eq!(
+            describe_maintain("update", up),
+            "far: updated 1 -> 2; restarted 2 agents, 1 waiting for an answer (left paused)"
+        );
+        let failed = r#"{"remote":"far","status":"failed","from":null,"to":null,"reason":"no route","restart":null}"#;
+        assert_eq!(describe_maintain("update", failed), "far: failed: no route");
+        let st = r#"{"remote":"far","version":"1.2.3","wire":27,"min_wire":26,"update":{"status":"available","tag":"t1"},"upstream":{"omp":{"stale":true}},"gateway":null,"agents":3,"stale_agents":2}"#;
+        assert_eq!(
+            describe_maintain("status", st),
+            "far: mu 1.2.3 (wire 26..=27), newer release t1, omp behind its pin, 2 of 3 agents on an older build"
+        );
+        assert_eq!(describe_maintain("status", r#"{"remote":"far","error":"no route"}"#), "far: no route");
+        assert_eq!(describe_maintain("update", "plain text"), "plain text");
     }
 
     #[tokio::test]

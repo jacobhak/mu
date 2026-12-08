@@ -14,7 +14,7 @@ const MAX_MESSAGE: u64 = 64 * 1024;
 const NOT_SUPPORTED: i32 = 64;
 
 /// Runs `act` on the adapter of remote `name`. An adapter that cannot do `verb` exits 64.
-fn on_adapter(name: &str, verb: &str, act: impl FnOnce(&Adapter) -> Result<()>) -> Result<i32> {
+pub(crate) fn on_adapter(name: &str, verb: &str, act: impl FnOnce(&Adapter) -> Result<()>) -> Result<i32> {
     let cfg = Config::load()?;
     let (name, remote) = cfg.pick(Some(name))?;
     let adapter = Adapter::from_config(name, remote)?;
@@ -84,6 +84,8 @@ fn state(a: &AgentInfo) -> &'static str {
         "locked"
     } else if a.waiting {
         "waiting"
+    } else if a.stale {
+        "stale"
     } else {
         "-"
     }
@@ -100,6 +102,8 @@ fn json_line(remote: &str, a: &AgentInfo) -> String {
         "locked": a.locked,
         "remote": remote,
         "kind": kind(a),
+        "version": a.version,
+        "stale": a.stale,
     })
     .to_string()
 }

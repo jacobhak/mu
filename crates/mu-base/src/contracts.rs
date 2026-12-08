@@ -1,7 +1,7 @@
 //! The versions of the contracts a program that reaches other machines is built on (docs/remote-contracts.md).
 //! A number goes up when a program written for the old one could break; `mu contracts` prints them.
 
-pub use crate::wire::WIRE;
+pub use crate::wire::{MIN_WIRE, WIRE};
 
 /// A: `[task] launcher`.
 pub const LAUNCHER: u32 = 2;
@@ -25,6 +25,7 @@ pub const HELPER_ENV: &str = "MU_ATTACH_HELPER_CONTRACT";
 pub fn json() -> serde_json::Value {
     serde_json::json!({
         "wire": WIRE,
+        "min_wire": MIN_WIRE,
         "launcher": LAUNCHER,
         "agents": AGENTS,
         "attach": ATTACH,
@@ -47,6 +48,7 @@ mod tests {
             format!("| D | sources | {SOURCES} | `{SOURCES_ENV}` |"),
             format!("| E | helper | {HELPER} | `{HELPER_ENV}` |"),
             format!("| - | wire | {WIRE} | - |"),
+            format!("| - | min_wire | {MIN_WIRE} | - |"),
         ];
         for row in rows {
             assert!(doc.contains(&row), "docs/remote-contracts.md lacks the row `{row}`");
@@ -55,6 +57,9 @@ mod tests {
 
     #[test]
     fn the_json_line_is_stable() {
-        assert_eq!(json().to_string(), r#"{"wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}"#);
+        assert_eq!(
+            json().to_string(),
+            r#"{"wire":27,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}"#
+        );
     }
 }

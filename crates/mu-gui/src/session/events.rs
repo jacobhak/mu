@@ -163,6 +163,10 @@ impl SessionView {
                 self.agent.local(Block::Error { text: why });
                 self.conn = Some(ConnState::Exited { host });
             }
+            Ended::Wire(mismatch) => {
+                let can_update = self.updatable && mismatch.agent_behind();
+                self.conn = Some(ConnState::WireMismatch { host, mismatch, can_update });
+            }
         }
         self.ended = true;
     }

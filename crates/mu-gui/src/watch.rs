@@ -18,7 +18,7 @@ use mu_base::events::AgentEvent;
 use mu_base::live::id_of;
 use mu_base::wire::{History, Role};
 use mu_front::bell::{self, WokenBell};
-use mu_front::host::sessions::{Actions, LiveRow};
+use mu_front::host::sessions::{Actions, LiveRow, Maintain};
 use mu_session::session::list::SessionInfo;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -305,6 +305,9 @@ pub struct Roster {
     pub actions: HashMap<(String, String), Actions>,
     /// The command that starts an agent on each remote, by remote name: what a draft on that host runs.
     pub targets: HashMap<String, Vec<String>>,
+    /// The commands that update or describe a remote's `mu`, and how many of its agents run an older build, by
+    /// remote name.
+    pub maintain: HashMap<String, Maintain>,
     /// Why the last poll failed, if it did; the list keeps the rows it had.
     pub note: Option<String>,
     /// The newest session files of every project, newest first: the ended sessions the list shows, and when its

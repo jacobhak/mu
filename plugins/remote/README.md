@@ -78,6 +78,9 @@ The image comes from `plugins/remote/Dockerfile`, built from mu's repository roo
 | `mu-remote list`, `check NAME [--full [--agent ID]]` | the remotes; what fails on one (`--full` runs a synthetic worker, and with an agent the file and port verbs, through its adapter) |
 | `mu-remote rows [NAME]` | agents as JSON lines, for `[sessions] sources` (mu's default when `mu-remote` is installed) |
 | `mu-remote agents [NAME] [--json]` | the agents and workers on every remote, or on NAME |
+| `mu-remote status [NAME] [--json]` | the `mu` here and on each remote: version, wire range, newer release, omp/pi against their pins, gateway, and how many agents run an older build |
+| `mu-remote update [NAME] [--tag T] [--force] [--no-restart] [--upstream [omp\|pi]] [--wait S] [--json]` | `mu update` on every trusted remote, or on NAME, then restart the agents that run the old build (`--no-restart` leaves them; `--upstream` only brings omp/pi to their pins) |
+| `mu-remote restart NAME ID\|--all\|--stale [--wait S] [--json]` | gracefully restart agents on NAME (`mu agent restart` there) |
 | `mu-remote stop NAME ID` | end agent (or worker) ID on NAME |
 | `mu-remote cancel NAME ID` | cancel the current turn of agent ID on NAME |
 | `mu-remote notify NAME ID TEXT\|-` | leave agent ID on NAME a message |
@@ -87,6 +90,10 @@ The image comes from `plugins/remote/Dockerfile`, built from mu's repository roo
 ### Managing agents
 
 `mu-remote agents` lists them; `mu-remote stop|cancel|notify NAME ID` ends one, cancels its turn or messages it (the remote's adapter must support it; `ssh` and the shipped pod and local adapters do). In mu, rows from `mu-remote rows` get the same on the Sessions tab (`s` cancels the turn, `S` stops after `y`, `n` messages) and `/agents` does it from the composer (`/agents stop|cancel|notify|attach ID`). `/remote` is the same for remotes only, and `/remote new NAME [--model M]` starts an agent on NAME (`mu-remote new`; `rows` offers it for every trusted remote that answers) and attaches to it. `/quit` inside an attached agent ends it too.
+
+### Keeping remotes current
+
+`mu-remote status` shows which `mu` each remote runs, whether a newer release exists, whether its omp and pi are at the pins that `mu` embeds, whether its gateway daemons run an old binary, and how many of its agents still run an older build (it asks each remote, so it can take a while; `mu-remote list` stays fast). `mu-remote update` runs `mu update` on each trusted remote at once (or on NAME) and, unless `--no-restart` or `--upstream` is given, then `mu agent restart --stale` there: an idle agent restarts at once, a busy one when its turn ends (up to `--wait`, default 600 s), and one that waits for an answer is left paused and reported as skipped. Each remote ends as `updated`, `up to date`, `unsupported` (the adapter has no `update`: the `pod` adapter, whose images are immutable), `skipped` (not trusted) or `failed`; the exit status is 1 when any failed. `mu-remote restart` is the second half on its own. A remote's `mu` must be new enough to have `mu agent restart`; an older one still updates, and `status` describes it from `mu --version` and `mu contracts`. In mu, `/remote update` and `/remote status` run the same.
 
 ### Files and ports
 

@@ -175,14 +175,31 @@ impl RunKind {
     }
 }
 
+/// The build a process runs and the wire versions it speaks, as its `hello` says them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    pub version: String,
+    pub wire: u32,
+    pub min_wire: u32,
+}
+
 #[derive(Clone, Default)]
 struct RunInfo {
     kind: Option<RunKind>,
     agent: Option<String>,
     owner: Option<String>,
+    build: Option<Build>,
 }
 
-static RUN_INFO: std::sync::Mutex<RunInfo> = std::sync::Mutex::new(RunInfo { kind: None, agent: None, owner: None });
+static RUN_INFO: std::sync::Mutex<RunInfo> =
+    std::sync::Mutex::new(RunInfo { kind: None, agent: None, owner: None, build: None });
+
+/// Names the build in this process's owner records. Call it before any session is created.
+pub fn set_run_build(version: &str, wire: u32, min_wire: u32) {
+    if let Ok(mut i) = RUN_INFO.lock() {
+        i.build = Some(Build { version: version.to_string(), wire, min_wire });
+    }
+}
 
 /// Names who started this process (`gui:<pid>`), for its owner records. A client that dies before it records the
 /// agent it started finds it again by this name. Call it before any session is created.
@@ -197,7 +214,8 @@ pub fn set_run_owner(owner: &str) {
 pub fn set_run_info(kind: RunKind, agent: Option<&str>) {
     if let Ok(mut i) = RUN_INFO.lock() {
         let owner = i.owner.take();
-        *i = RunInfo { kind: Some(kind), agent: agent.map(String::from), owner };
+        let build = i.build.take();
+        *i = RunInfo { kind: Some(kind), agent: agent.map(String::from), owner, build };
     }
 }
 
@@ -224,6 +242,7 @@ pub(super) struct LiveRecord {
     kind: Option<String>,
     agent: Option<String>,
     owner: Option<String>,
+    build: Option<Build>,
     cwd: Option<PathBuf>,
     parent: Option<PathBuf>,
     abort: bool,
@@ -266,6 +285,11 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
         kind: text("kind"),
         agent: text("agent"),
         owner: text("owner"),
+        build: text("version").map(|version| Build {
+            version,
+            wire: v["wire"].as_u64().and_then(|w| u32::try_from(w).ok()).unwrap_or(0),
+            min_wire: v["min_wire"].as_u64().and_then(|w| u32::try_from(w).ok()).unwrap_or(0),
+        }),
         cwd: text("cwd").map(PathBuf::from),
         parent: text("parent").map(PathBuf::from),
         abort: v["abort"].as_bool().unwrap_or(false),
@@ -280,6 +304,17 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
 /// Who started the live session `session`, as `set_run_owner` named it.
 pub fn record_owner(session: &Path) -> Option<String> {
     live_record(session)?.owner
+}
+
+/// The build the live session `session` runs, when its record names one (older mu's do not).
+pub fn record_build(session: &Path) -> Option<Build> {
+    live_record(session)?.build
+}
+
+/// A file next to the owner record that `mu agent restart` creates before it stops an agent: the agent that finds
+/// it on its way out closes its connections without saying `Exit`, so attached clients reconnect.
+pub fn restart_marker(session: &Path) -> Option<PathBuf> {
+    record_path(session).map(|p| p.with_extension("restart"))
 }
 
 /// The owner record of `session`, trusted only while it names this very file.
@@ -411,6 +446,7 @@ struct Extra {
     kind: Option<RunKind>,
     agent: Option<String>,
     owner: Option<String>,
+    build: Option<Build>,
     cwd: Option<PathBuf>,
     parent: Option<PathBuf>,
     abort: bool,
@@ -425,6 +461,7 @@ impl OwnerRecord {
             kind: info.kind,
             agent: info.agent,
             owner: info.owner,
+            build: info.build,
             cwd: cwd.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()),
             parent: parent.map(Path::to_path_buf),
             abort: ABORT.load(std::sync::atomic::Ordering::SeqCst),
@@ -475,6 +512,11 @@ impl OwnerRecord {
             }
             if let Some(o) = &extra.owner {
                 rec["owner"] = json!(o);
+            }
+            if let Some(b) = &extra.build {
+                rec["version"] = json!(b.version);
+                rec["wire"] = json!(b.wire);
+                rec["min_wire"] = json!(b.min_wire);
             }
             if let Some(c) = &extra.cwd {
                 rec["cwd"] = json!(c.to_string_lossy());

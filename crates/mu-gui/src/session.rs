@@ -194,6 +194,8 @@ pub enum SessionEvent {
     /// in place of an exited one.
     CloseTile,
     Reattach,
+    /// A wire mismatch's `Update`: the window runs the update of the remote `host` and attaches again when it is done.
+    UpdateHost(String),
     NewAgent,
     /// A view of this session in the focused tile (`Open in Tile`).
     OpenView(&'static str),
@@ -240,6 +242,8 @@ pub struct SessionView {
     conn: Option<ConnState>,
     /// The bridge has ended: nothing more is sent.
     ended: bool,
+    /// The tile's remote offers an update from here: what a wire mismatch with it can be mended by.
+    updatable: bool,
     /// Queued messages the composer could not take back yet (it was in use).
     held_back: Vec<UserInput>,
     schedule: schedule::Schedule,
@@ -327,6 +331,7 @@ impl SessionView {
             dialogs: Dialogs::default(),
             conn: Some(ConnState::Attaching { host: host_name, messages: None }),
             ended: false,
+            updatable: false,
             held_back: Vec::new(),
             schedule: schedule::Schedule::default(),
             cursor: None,
@@ -806,6 +811,11 @@ impl SessionView {
         self.agent.observing
     }
 
+    #[cfg(test)]
+    pub fn paging(&self) -> bool {
+        self.paging
+    }
+
     /// The agent's session from the bridge: its events come in through `on_out`, which `drain` feeds.
     pub fn attach(&mut self, mut session: Session, window: &mut Window, cx: &mut Context<Self>) {
         self.draft = None;
@@ -842,6 +852,8 @@ impl SessionView {
                 }
             }
         }));
+        // The attach's state shows at once (a wire mismatch's banner goes), not with the first thing the agent says.
+        self.settle(window, cx);
     }
 
     /// The agent did not start: the reason is shown in the tile.
@@ -1344,6 +1356,18 @@ impl SessionView {
     /// connection's lines say it.
     pub fn set_host_name(&mut self, name: String) {
         self.host_name = name;
+    }
+
+    /// Whether the tile's remote offers an update from here. A wire mismatch shown meanwhile offers it too.
+    pub fn set_updatable(&mut self, updatable: bool, cx: &mut Context<Self>) {
+        if self.updatable == updatable {
+            return;
+        }
+        self.updatable = updatable;
+        if let Some(ConnState::WireMismatch { mismatch, can_update, .. }) = &mut self.conn {
+            *can_update = updatable && mismatch.agent_behind();
+        }
+        cx.notify();
     }
 
     pub fn host_name(&self) -> &str {

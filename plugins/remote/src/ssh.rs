@@ -146,6 +146,31 @@ pub fn list() -> String {
     "mu agent list --json".to_string()
 }
 
+/// `prefix` and `args`, each argument quoted for the remote shell.
+fn with_args(prefix: &str, args: &[String]) -> String {
+    args.iter().fold(prefix.to_string(), |s, a| format!("{s} {}", quote(a)))
+}
+
+pub fn status() -> String {
+    "mu update --check --json".to_string()
+}
+
+pub fn version() -> String {
+    "mu --version".to_string()
+}
+
+pub fn contracts() -> String {
+    "mu contracts".to_string()
+}
+
+pub fn update(args: &[String]) -> String {
+    with_args("mu update", args)
+}
+
+pub fn restart(args: &[String]) -> String {
+    format!("{} --json", with_args("mu agent restart", args))
+}
+
 pub fn connect(id: &str) -> String {
     format!("mu-remote bridge {}", quote(id))
 }
@@ -258,6 +283,17 @@ mod tests {
         assert_eq!(cancel("a'b"), r"mu agent cancel 'a'\''b'");
         assert_eq!(notify("a'b"), r"mu notify 'a'\''b' -");
         assert_eq!(write("/a b"), "umask 077; mkdir -p -- \"$(dirname -- '/a b')\" && [ ! -e '/a b' ] && cat > '/a b'");
+    }
+
+    #[test]
+    fn update_and_restart_quote_every_argument() {
+        assert_eq!(update(&[]), "mu update");
+        assert_eq!(update(&["--tag".into(), "v 1".into()]), "mu update '--tag' 'v 1'");
+        assert_eq!(
+            restart(&["--stale".into(), "--wait".into(), "5".into()]),
+            "mu agent restart '--stale' '--wait' '5' --json"
+        );
+        assert_eq!(restart(&["a'b".into()]), r"mu agent restart 'a'\''b' --json");
     }
 
     #[test]

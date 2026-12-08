@@ -10,7 +10,9 @@
 
 use super::setup::{self, Setup};
 use anyhow::Result;
-use mu_base::wire::{AgentLine, ClientLine, WIRE, to_line};
+use mu_base::wire::{
+    AgentLine, ClientLine, Decoded, MIN_WIRE, WIRE, decode_line, hello_range, negotiate_wire, to_line,
+};
 use mu_common::rpc::{Framed, Line};
 use mu_tools::plugin;
 use mu_tui::host::{Answer, Host, local::LocalHost};
@@ -55,27 +57,32 @@ pub async fn serve<H: Host + 'static>(
         }
     });
 
-    let refusal = match lines.next_line().await {
+    let negotiated = match lines.next_line().await {
         Some(Line::Value(v)) => match serde_json::from_value::<ClientLine>(v) {
-            Ok(ClientLine::Hello { wire, host_only: true, .. }) if wire == WIRE => None,
-            Ok(ClientLine::Hello { wire, host_only: true, .. }) => {
-                Some(format!("this host process speaks wire {WIRE}, the client wire {wire}"))
+            Ok(ClientLine::Hello { wire, min_wire, host_only: true, .. }) => {
+                let (client_min, client_max) = hello_range(wire, min_wire);
+                negotiate_wire(MIN_WIRE, WIRE, client_min, client_max)
+                    .map_err(|e| e.to_string().replacen("the agent speaks", "this host process speaks", 1))
             }
             Ok(ClientLine::Hello { .. }) => {
-                Some("this is a host process, not an agent: say `host_only` in the hello".to_string())
+                Err("this is a host process, not an agent: say `host_only` in the hello".to_string())
             }
-            _ => Some("the first line must be a hello".to_string()),
+            _ => Err("the first line must be a hello".to_string()),
         },
-        _ => Some("no hello".to_string()),
+        _ => Err("no hello".to_string()),
     };
-    if let Some(why) = refusal {
-        let _ = out.send(to_line(&AgentLine::Error(why)));
-        drop(out);
-        let _ = writer.await;
-        return 1;
-    }
+    let wire = match negotiated {
+        Ok(wire) => wire,
+        Err(why) => {
+            let _ = out.send(to_line(&AgentLine::Error(why)));
+            drop(out);
+            let _ = writer.await;
+            return 1;
+        }
+    };
     let greeting = AgentLine::Hello {
-        wire: WIRE,
+        wire,
+        min_wire: Some(MIN_WIRE),
         version: env!("MU_VERSION").into(),
         host: serde_json::to_value(host.info()).unwrap_or_default(),
     };
@@ -86,9 +93,9 @@ pub async fn serve<H: Host + 'static>(
         tokio::select! {
             next = lines.next_line() => match next {
                 None => break,
-                Some(Line::Value(v)) => match serde_json::from_value::<ClientLine>(v) {
-                    Ok(ClientLine::Detach) => break,
-                    Ok(ClientLine::Host { id, call, args }) => {
+                Some(Line::Value(v)) => match decode_line::<ClientLine>(v) {
+                    Decoded::Line(ClientLine::Detach) => break,
+                    Decoded::Line(ClientLine::Host { id, call, args }) => {
                         let reply = move |result| to_line(&AgentLine::HostReply { id, result });
                         match host.call(&call, args) {
                             Answer::Ready(r) => {
@@ -103,8 +110,8 @@ pub async fn serve<H: Host + 'static>(
                             }
                         }
                     }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("mu host: unreadable line from the client: {e}"),
+                    Decoded::Line(_) | Decoded::Unknown => {}
+                    Decoded::Malformed(e) => eprintln!("mu host: unreadable line from the client: {e}"),
                 },
                 Some(Line::Bad(e)) => eprintln!("mu host: unreadable line from the client: {e}"),
             },

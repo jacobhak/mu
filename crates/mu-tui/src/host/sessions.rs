@@ -4,7 +4,7 @@
 
 use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
-use mu_front::host::sessions::{ACTION_WAIT, Actions, remote_rows, run_action, start_on_remote};
+use mu_front::host::sessions::{ACTION_WAIT, Actions, Maintain, maintain, remote_rows, run_action, start_on_remote};
 use mu_session::session::control;
 use mu_session::session::inbox;
 use mu_session::session::list;
@@ -19,10 +19,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub use mu_front::host::sessions::{
-    AttachTarget, Exists, LIVE_SESSIONS, Live, LiveArgs, LiveRow, MessageArgs, NEW_AGENT, NewAgentArgs,
-    RECENT_SESSIONS, REMOTE_ACTION, RemoteActionArgs, SEND_MESSAGE, SESSION_COST, SESSION_EXISTS, SESSION_OWNER,
-    STOP_SESSION, Spend, StopArgs, SubagentRef, TAIL_READ, TERMINATE_SESSION, TREE_COST, TailArgs, TailDelta,
-    TerminateArgs, TreeArgs,
+    AttachTarget, Exists, LIVE_SESSIONS, Live, LiveArgs, LiveRow, MaintainArgs, MaintainResult, MessageArgs, NEW_AGENT,
+    NewAgentArgs, RECENT_SESSIONS, REMOTE_ACTION, REMOTE_MAINTAIN, RemoteActionArgs, SEND_MESSAGE, SESSION_COST,
+    SESSION_EXISTS, SESSION_OWNER, STOP_SESSION, Spend, StopArgs, SubagentRef, TAIL_READ, TERMINATE_SESSION, TREE_COST,
+    TailArgs, TailDelta, TerminateArgs, TreeArgs,
 };
 
 /// Most sessions the resume picker lists.
@@ -37,6 +37,8 @@ pub(super) struct Held {
     actions: RefCell<HashMap<(String, String), Actions>>,
     /// The `new` commands of the last refresh, by the remote's name.
     targets: RefCell<HashMap<String, Vec<String>>>,
+    /// The `update` and `status` commands of the last refresh, by the remote's name.
+    maintain: RefCell<HashMap<String, Maintain>>,
     /// The reader of the subagents' session files: its state lives on the host between calls.
     spend: RefCell<Option<TreeCost>>,
 }
@@ -47,6 +49,7 @@ impl Held {
             sources: sources.into_iter().filter(|s| !s.is_empty()).collect(),
             actions: RefCell::default(),
             targets: RefCell::default(),
+            maintain: RefCell::default(),
             spend: RefCell::new(Some(TreeCost::default())),
         }
     }
@@ -65,6 +68,7 @@ pub(super) fn register(r: &mut Registry) {
     r.add(TERMINATE_SESSION, terminate_session);
     r.add(REMOTE_ACTION, remote_action);
     r.add(NEW_AGENT, new_agent);
+    r.add(REMOTE_MAINTAIN, remote_maintain);
 }
 
 thread_local! {
@@ -149,6 +153,7 @@ fn live_sessions(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             live.targets = names;
             *l.sessions.actions.borrow_mut() = remote.actions;
             *l.sessions.targets.borrow_mut() = remote.targets;
+            *l.sessions.maintain.borrow_mut() = remote.maintain;
             Ok::<_, String>(live)
         }
     })
@@ -254,6 +259,14 @@ fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             }
             Ok(row)
         }
+    })
+}
+
+/// Runs the `update` or `status` command the sources offer for a remote (or every remote).
+fn remote_maintain(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    pending(args, |a: MaintainArgs| {
+        let known = l.sessions.maintain.borrow().clone();
+        async move { maintain(known, a).await }
     })
 }
 

@@ -88,6 +88,8 @@ pub fn dock_with(
         Dock::Approve(a) => approval(c, a, queue, click),
         Dock::Review(r) => review(c, r, queue, click, scroll),
         Dock::Secret(s) => secret(c, s, queue, click),
+        // A wire mismatch is the tile's banner (`banner`), not the dock.
+        Dock::Connection(ConnState::WireMismatch { .. }) => return None,
         Dock::Connection(s) => connection(c, s, click),
     };
     // A request's keys, under its body; a connection's are its buttons.
@@ -97,6 +99,38 @@ pub fn dock_with(
     };
     // The border is always drawn so focus never shifts the layout.
     Some(dock_frame(c.t, c.focused && !dock::typing(shown)).child(body).children(keys).into_any_element())
+}
+
+/// The banner of a wire mismatch, under the tile's header: what is behind, and `Update <host>` (when the remote can be
+/// updated from here) and `Retry`. Keys and clicks are the connection's (`Enter`, `R`).
+pub fn banner(c: &ViewCtx, d: &Dialogs<Dock>, click: Option<&Click>) -> Option<AnyElement> {
+    let Some(Dock::Connection(ConnState::WireMismatch { host, mismatch, can_update })) = d.shown.as_ref() else {
+        return None;
+    };
+    let t = c.t;
+    let update = format!("Update {host}");
+    let (leading, primary): (&[&str], &str) = if *can_update { (&["Retry"], &update) } else { (&[], "Retry") };
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(metrics::STACK))
+            .px(px(metrics::PAD))
+            .py(px(metrics::STACK))
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.separator)
+            .child(icon(Icon::TriangleAlert, ty::BODY, t.warn))
+            .child(ui(t).flex_1().min_w(px(metrics::BANNER_TEXT_MIN_W)).child(ConnState::mismatch_line(
+                host,
+                mismatch,
+                *can_update,
+            )))
+            .child(buttons(c, leading, Some(primary), false, click))
+            .into_any_element(),
+    )
 }
 
 /// The keys a request takes, as one line of small print: `y yes · n no · Esc cancel`.
@@ -590,6 +624,7 @@ fn connection(c: &ViewCtx, s: &ConnState, click: Option<&Click>) -> Div {
         ConnState::Reconnecting { .. } => (Icon::WifiOff, t.warn),
         ConnState::Exited { .. } | ConnState::StartFailed { .. } => (Icon::CircleX, t.err),
         ConnState::Detached { .. } => (Icon::Unplug, t.secondary),
+        ConnState::WireMismatch { .. } => (Icon::TriangleAlert, t.warn),
     };
     let (leading, primary) = s.buttons();
     let line = s.line().to_string();

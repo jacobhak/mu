@@ -77,15 +77,21 @@ pub struct Cli {
 pub enum Sub {
     /// Check for a newer release and install it (uses the public GitHub API; falls back to an authenticated gh for a private fork).
     Update {
-        /// Only report whether a newer release exists.
+        /// Only report whether a newer release exists, and whether installed omp/pi are at their pins.
         #[arg(long)]
         check: bool,
+        /// With --check: print one JSON object (version, wire range, release status, upstream tools, gateway).
+        #[arg(long, requires = "check")]
+        json: bool,
         /// Replace a dev build.
         #[arg(long)]
         force: bool,
         /// Install this release tag instead of the latest.
         #[arg(long)]
         tag: Option<String>,
+        /// Bring the installed omp and pi (or just the named one) to the pins this build embeds, leaving mu itself alone.
+        #[arg(long, value_name = "omp|pi", num_args = 0..=1, conflicts_with_all = ["check", "force", "tag"])]
+        upstream: Option<Option<String>>,
     },
     /// Provider API keys and the ChatGPT sign-in: `mu auth add|login|logout|list|rm|test`. A provider
     /// with a key or a sign-in is used directly, without omp.
@@ -229,6 +235,26 @@ pub enum AgentCmd {
     Stop { id: String },
     /// Cancel the current turn of a running agent here; the agent keeps running.
     Cancel { id: String },
+    /// Replace running agents with ones started from the installed `mu`, keeping their sessions and clients
+    /// (which reconnect). An idle agent restarts at once; a busy one when its turn ends (up to --wait); one
+    /// that waits for an answer is left alone. Exit codes: 0 nothing failed, 1 something failed.
+    Restart {
+        /// Session id (prefix) of one agent.
+        #[arg(required_unless_present_any = ["all", "stale"], conflicts_with_all = ["all", "stale"])]
+        id: Option<String>,
+        /// Every agent running here.
+        #[arg(long)]
+        all: bool,
+        /// Only agents that run another build than this `mu`.
+        #[arg(long)]
+        stale: bool,
+        /// One JSON object per agent: id, status (`restarted`, `skipped_waiting` or `failed`), reason.
+        #[arg(long)]
+        json: bool,
+        /// Seconds to wait for a busy agent's turn to end.
+        #[arg(long, default_value_t = 600)]
+        wait: u64,
+    },
 }
 
 #[cfg(test)]
@@ -268,5 +294,10 @@ mod tests {
         assert!(Cli::try_parse_from(["mu", "agent", "stop", "abc"]).is_ok());
         assert!(Cli::try_parse_from(["mu", "agent", "cancel", "abc"]).is_ok());
         assert!(Cli::try_parse_from(["mu", "agent", "stop"]).is_err());
+        assert!(Cli::try_parse_from(["mu", "agent", "restart", "abc"]).is_ok());
+        assert!(Cli::try_parse_from(["mu", "agent", "restart", "--all", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["mu", "agent", "restart", "--all", "--stale"]).is_ok());
+        assert!(Cli::try_parse_from(["mu", "agent", "restart"]).is_err());
+        assert!(Cli::try_parse_from(["mu", "agent", "restart", "abc", "--all"]).is_err());
     }
 }

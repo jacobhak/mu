@@ -9,7 +9,7 @@
 //! session's thread waits for each and sends the answer on.
 
 use mu_base::events::{AgentEvent, Command};
-use mu_base::wire::{ClientAdapter, History, Role};
+use mu_base::wire::{ClientAdapter, History, Role, WireMismatch};
 use mu_front::attach::{Link, Opened, SecretAsk, Who, Wires, drive, open};
 use mu_front::host::remote::RemoteHost;
 use mu_front::host::{Answer, Host, HostInfo, Pushed, Reply};
@@ -51,6 +51,8 @@ pub enum Ended {
     Over,
     /// No connection was made, and why.
     Failed(String),
+    /// No connection was made: the agent and this app share no wire.
+    Wire(WireMismatch),
 }
 
 /// Host calls from any thread: each is a `SessionIn::HostCall`, answered when the agent replies.
@@ -176,6 +178,7 @@ async fn serve(
                     Opened::Ready(conn, info) => break (conn, info),
                     Opened::Declined => return Ended::Over,
                     Opened::Failed(why) => return Ended::Failed(why),
+                    Opened::Wire(mismatch) => return Ended::Wire(mismatch),
                 },
                 message = input.recv() => match message {
                     None => return Ended::Over,

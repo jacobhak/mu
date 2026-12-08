@@ -407,5 +407,9 @@ case $verb in
     load_settings
     "verb_$verb" "$@"
     ;;
+  status | update | restart)
+    echo "pod images are immutable: build a new image and roll the pod instead of running \`$verb\` in it" >&2
+    exit 64
+    ;;
   *) die "unknown verb '$verb' (version, start, list, connect, fetch, stop, cancel, notify, forward, unforward, read, write)" ;;
 esac

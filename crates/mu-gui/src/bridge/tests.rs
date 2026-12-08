@@ -20,7 +20,7 @@ fn line(l: &AgentLine) -> String {
 
 fn hello() -> AgentLine {
     let host = json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"});
-    AgentLine::Hello { wire: WIRE, version: "x".into(), host }
+    AgentLine::Hello { wire: WIRE, min_wire: None, version: "x".into(), host }
 }
 
 fn event(e: AgentEvent) -> AgentLine {

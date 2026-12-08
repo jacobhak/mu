@@ -292,6 +292,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
     let name = name.map(String::from);
     let mode = Mode::of(cli, plan, task, agent, resume.is_some());
     owner::set_run_info(mode.run_kind(), name.as_deref());
+    owner::set_run_build(env!("MU_VERSION"), mu_base::wire::WIRE, mu_base::wire::MIN_WIRE);
 
     let cfgs_ui = cfgs.clone();
     let (providers_ui, ctx_ui, cwd_ui) = (providers.clone(), ctx.clone(), cwd.clone());

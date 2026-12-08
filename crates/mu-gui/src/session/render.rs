@@ -183,6 +183,9 @@ impl Render for SessionView {
         let dock: Option<AnyElement> =
             request::dock_with(&c, &self.dialogs, &self.km, Some(&press), Some(&self.dock_scroll))
                 .or_else(|| self.child_line().map(|(line, mode)| floating::editing(&c, &line, mode, Some(act))));
+        // A wire mismatch: its banner under the header, and the transcript dimmed beneath it.
+        let banner = request::banner(&c, &self.dialogs, Some(&press));
+        let still = ViewCtx { dimmed: self.dimmed || banner.is_some(), ..c };
         let floating = dim(&c, div().child(render_composer(&c, self.composer.read(cx), &self.agent)));
         let body = div()
             .relative()
@@ -192,7 +195,7 @@ impl Render for SessionView {
             .min_h_0()
             .child(match self.child_screen() {
                 Some((rows, _)) => program_screen(&c, &rows),
-                None => dim(&c, transcript_area).into_any_element(),
+                None => dim(&still, transcript_area).into_any_element(),
             })
             .children(dock.map(|d| {
                 div()
@@ -266,6 +269,7 @@ impl Render for SessionView {
                     .min_h_0()
                     .child(header)
                     .child(separator(c.t))
+                    .children(banner)
                     .child(body),
             )
             .children(quick)

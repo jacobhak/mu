@@ -212,6 +212,18 @@ impl Env {
     /// machine) and one named `broken` (its start command exits 1 with a message), both listed through
     /// `[sessions] sources`, as the app finds remotes.
     pub fn with_remote(config: &str, say: Say) -> Self {
+        Self::with_remotes(config, say, false)
+    }
+
+    /// `with_remote`, plus two remotes that run scripts: `stale` offers an update (which touches `stale-updated` in
+    /// the home and answers it ran; its `stale_agents` is 2 until then) and `old`, whose one agent speaks wire 25
+    /// until its update (which touches `old-updated`) has run. Each attach of `old` appends the wire it spoke to
+    /// `old-attaches`.
+    pub fn with_fleet(config: &str, say: Say) -> Self {
+        Self::with_remotes(config, say, true)
+    }
+
+    fn with_remotes(config: &str, say: Say, fleet: bool) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let env = Self::new(config, say);
         let remote = remote_bin();
@@ -226,7 +238,51 @@ impl Env {
             "broken-source",
             format!("echo '{}'", json!({"remote": "broken", "new": [fails.display().to_string()]})),
         );
-        let sources = [vec![remote.display().to_string(), "rows".to_string()], vec![source.display().to_string()]];
+        let mut sources =
+            vec![vec![remote.display().to_string(), "rows".to_string()], vec![source.display().to_string()]];
+        if fleet {
+            let said = |remote: &str| {
+                json!({"remote": remote, "status": "updated", "from": "1", "to": "2", "reason": null,
+                       "restart": {"restarted": 2, "skipped_waiting": 0, "failed": 0, "agents": []}})
+            };
+            let touching = |name: &str, remote: &str| {
+                let marker = env.home.join(format!("{remote}-updated"));
+                script(name, format!("touch '{}'\necho '{}'", marker.display(), said(remote)))
+            };
+            let stale_update = touching("stale-update", "stale");
+            let old_update = touching("old-update", "old");
+            let hello = |wire: u32| {
+                let host = json!({"home": "/tmp", "profile_home": "/tmp", "tmp": "/tmp", "cwd": "/tmp"});
+                json!({"hello": {"wire": wire, "version": "1", "host": host}})
+            };
+            let (updated, log) = (env.home.join("old-updated"), env.home.join("old-attaches"));
+            let old_attach = script(
+                "old-attach",
+                format!(
+                    "read hello\nif [ -e '{u}' ]; then echo 27 >> '{l}'; echo '{good}'; cat > /dev/null\n\
+                     else echo 25 >> '{l}'; echo '{old}'; fi",
+                    u = updated.display(),
+                    l = log.display(),
+                    good = hello(27),
+                    old = hello(25),
+                ),
+            );
+            let stale =
+                |n: u32| json!({"remote": "stale", "update": [stale_update.display().to_string()], "stale_agents": n});
+            let old = json!({"remote": "old", "update": [old_update.display().to_string()]});
+            let old_row = json!({"id": "oldagent", "cwd": "/tmp", "started": 1, "title": "Old agent", "host": "old",
+                                 "attach": [old_attach.display().to_string()]});
+            let fleet_source = script(
+                "fleet-source",
+                format!(
+                    "if [ -e '{}' ]; then echo '{}'; else echo '{}'; fi\necho '{old}'\necho '{old_row}'",
+                    env.home.join("stale-updated").display(),
+                    stale(0),
+                    stale(2),
+                ),
+            );
+            sources.push(vec![fleet_source.display().to_string()]);
+        }
         let mut text = std::fs::read_to_string(env.home.join("config.toml")).expect("config.toml");
         text.push_str(&format!("\n[sessions]\nsources = {}\n", json!(sources)));
         std::fs::write(env.home.join("config.toml"), text).expect("config.toml");

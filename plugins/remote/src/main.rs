@@ -7,6 +7,7 @@ mod client;
 mod config;
 mod conformance;
 mod connect;
+mod fleet;
 mod fs;
 mod helper;
 mod install;
@@ -92,6 +93,57 @@ enum Cmd {
     },
     /// A `[sessions] sources` command: the agents on every remote (or NAME), as JSON lines.
     Rows { name: Option<String> },
+    /// Which `mu` this machine and each remote (or NAME) runs: version, wire range, newer release, omp/pi against
+    /// their pins, gateway, and how many agents run an older build. Asks each remote, so it can take a while.
+    Status {
+        name: Option<String>,
+        /// One JSON object per line (`remote` is null for this machine).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update `mu` on every trusted remote, or on NAME (`mu update` there), then restart the agents that run the
+    /// old build: an idle agent at once, a busy one when its turn ends, one that waits for an answer stays paused.
+    Update {
+        name: Option<String>,
+        /// Every trusted remote (the default without NAME).
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+        /// Install this release tag instead of the latest.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Replace a dev build.
+        #[arg(long)]
+        force: bool,
+        /// Leave the running agents on the old build.
+        #[arg(long)]
+        no_restart: bool,
+        /// Only bring the remote's omp and pi (or the named one) to their pins; `mu` and the agents stay as they are.
+        #[arg(long, value_name = "omp|pi", num_args = 0..=1, conflicts_with_all = ["tag", "force"])]
+        upstream: Option<Option<String>>,
+        /// Seconds a busy agent may take to end its turn before it is restarted.
+        #[arg(long, value_name = "SECONDS")]
+        wait: Option<u64>,
+        /// One JSON object per remote.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart agent ID, every agent (`--all`) or those on an older build (`--stale`) on remote NAME, keeping their
+    /// sessions and clients.
+    Restart {
+        name: String,
+        #[arg(required_unless_present_any = ["all", "stale"], conflicts_with_all = ["all", "stale"])]
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        stale: bool,
+        /// Seconds a busy agent may take to end its turn.
+        #[arg(long, value_name = "SECONDS")]
+        wait: Option<u64>,
+        /// One JSON object per agent.
+        #[arg(long)]
+        json: bool,
+    },
     /// End agent (or worker) ID on remote NAME.
     Stop { name: String, id: String },
     /// Cancel the current turn of agent ID on remote NAME.
@@ -182,6 +234,20 @@ fn dispatch() -> Result<i32> {
         Some(Cmd::List) => rows::list(),
         Some(Cmd::Check { name, full, agent }) => rows::check(&name, full, agent.as_deref()),
         Some(Cmd::Rows { name }) => rows::rows(name.as_deref()),
+        Some(Cmd::Status { name, json }) => fleet::status(name.as_deref(), json),
+        Some(Cmd::Update { name, all: _, tag, force, no_restart, upstream, wait, json }) => {
+            let opts = adapter::UpdateOpts { tag, force, upstream };
+            let restart = !no_restart && opts.upstream.is_none();
+            fleet::update(name.as_deref(), &opts, restart, wait, json)
+        }
+        Some(Cmd::Restart { name, id, all: _, stale, wait, json }) => {
+            let which = match id {
+                Some(id) => adapter::Which::Id(id),
+                None if stale => adapter::Which::Stale,
+                None => adapter::Which::All,
+            };
+            fleet::restart(&name, which, wait, json)
+        }
         Some(Cmd::Stop { name, id }) => manage::stop(&name, &id),
         Some(Cmd::Cancel { name, id }) => manage::cancel(&name, &id),
         Some(Cmd::Notify { name, id, text }) => manage::notify(&name, &id, &text),

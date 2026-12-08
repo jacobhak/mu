@@ -45,8 +45,56 @@ use tokio::sync::{mpsc, oneshot};
 /// events that change it, no prose, no tool output and no stored conversation), `Recent(bytes)` for the previous
 /// turn and up to that many bytes of the stored conversation before the turn in progress, with `Earlier` saying
 /// where the rest is; 25: `history_page`, the host call that reads stored history by page; 26: `Command::ReloadContext`,
-/// the `context_trust`, `context_untrust` and `context_list` host calls, and the refused `@`-imports in `startup` and `set_cwd`).
-pub const WIRE: u32 = 26;
+/// the `context_trust`, `context_untrust` and `context_list` host calls, and the refused `@`-imports in `startup` and `set_cwd`;
+/// 27: a hello says its `min_wire`, the oldest wire it speaks, and the two ends settle on the highest wire both speak).
+///
+/// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
+/// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
+pub const WIRE: u32 = 27;
+
+/// The oldest wire this build still speaks (see `WIRE`).
+pub const MIN_WIRE: u32 = 26;
+
+/// Two ends whose wire ranges do not overlap: which one is behind, and what each speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireMismatch {
+    pub agent: (u32, u32),
+    pub client: (u32, u32),
+}
+
+impl WireMismatch {
+    /// The agent's newest wire is older than the client's oldest.
+    pub fn agent_behind(&self) -> bool {
+        self.agent.1 < self.client.0
+    }
+}
+
+impl std::fmt::Display for WireMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let range = |(min, max): (u32, u32)| if min == max { min.to_string() } else { format!("{min}..={max}") };
+        let fix = if self.agent_behind() {
+            "the agent is behind: update mu on the remote"
+        } else {
+            "this client is behind: update this mu"
+        };
+        write!(f, "the agent speaks wire {}, the client wire {}: {fix}", range(self.agent), range(self.client))
+    }
+}
+
+/// The wire two ends talk: the highest both speak.
+pub fn negotiate_wire(agent_min: u32, agent_max: u32, client_min: u32, client_max: u32) -> Result<u32, WireMismatch> {
+    let top = agent_max.min(client_max);
+    if agent_min.max(client_min) <= top {
+        Ok(top)
+    } else {
+        Err(WireMismatch { agent: (agent_min, agent_max), client: (client_min, client_max) })
+    }
+}
+
+/// The range a hello speaks: a peer that does not say its `min_wire` speaks `wire` only.
+pub fn hello_range(wire: u32, min_wire: Option<u32>) -> (u32, u32) {
+    (min_wire.map_or(wire, |m| m.min(wire)), wire)
+}
 
 /// How much of the conversation a connection is sent: the catch-up and the live events.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +230,9 @@ fn attends() -> bool {
 pub enum ClientLine {
     Hello {
         wire: u32,
+        /// The oldest wire the client speaks (absent: `wire` only).
+        #[serde(default)]
+        min_wire: Option<u32>,
         version: String,
         /// The connection follows a lost one: it must not take the session from another client.
         #[serde(default)]
@@ -240,7 +291,11 @@ pub enum ClientLine {
 #[allow(clippy::large_enum_variant)] // one value per line on the wire, never stored
 pub enum AgentLine {
     Hello {
+        /// The wire the agent will speak on this connection.
         wire: u32,
+        /// The oldest wire the agent speaks (absent: `wire` only).
+        #[serde(default)]
+        min_wire: Option<u32>,
         version: String,
         /// What the client needs to know about the host (`HostInfo`, in the UI crate's terms).
         host: serde_json::Value,
@@ -269,7 +324,7 @@ pub enum AgentLine {
         id: u64,
         error: Option<String>,
     },
-    /// The agent refuses the connection (a different `wire`) and closes it.
+    /// The agent refuses the connection (no wire in common) and closes it.
     Error(String),
 }
 
@@ -313,6 +368,21 @@ pub fn event_line(w: WireEvent) -> String {
 
 pub fn from_line<T: DeserializeOwned>(line: &str) -> Result<T, serde_json::Error> {
     serde_json::from_str(line)
+}
+
+/// A line of a newer peer: a variant (at any depth) this build lacks. Unknown fields are ignored by serde already.
+pub enum Decoded<T> {
+    Line(T),
+    Unknown,
+    Malformed(serde_json::Error),
+}
+
+pub fn decode_line<T: DeserializeOwned>(v: serde_json::Value) -> Decoded<T> {
+    match serde_json::from_value(v) {
+        Ok(l) => Decoded::Line(l),
+        Err(e) if e.to_string().starts_with("unknown variant") => Decoded::Unknown,
+        Err(e) => Decoded::Malformed(e),
+    }
 }
 
 /// What happens to the images a prompt, a queued input or a tool result carries as they cross the wire.
@@ -784,6 +854,54 @@ mod tests {
 
     fn json_of<T: Serialize>(v: &T) -> serde_json::Value {
         serde_json::to_value(v).unwrap()
+    }
+
+    #[test]
+    fn negotiation_takes_the_highest_wire_both_speak() {
+        assert_eq!(negotiate_wire(26, 26, 26, 26), Ok(26));
+        assert_eq!(negotiate_wire(26, 27, 26, 27), Ok(27));
+        assert_eq!(negotiate_wire(26, 27, 26, 26), Ok(26), "an older client");
+        assert_eq!(negotiate_wire(26, 26, 26, 28), Ok(26), "an older agent");
+        assert_eq!(negotiate_wire(27, 28, 26, 27), Ok(27));
+    }
+
+    #[test]
+    fn disjoint_ranges_say_who_is_behind() {
+        let e = negotiate_wire(26, 27, 29, 30).unwrap_err();
+        assert!(e.agent_behind());
+        let text = e.to_string();
+        assert!(
+            text.contains("26..=27") && text.contains("29..=30") && text.contains("update mu on the remote"),
+            "{text}"
+        );
+        let e = negotiate_wire(29, 30, 26, 27).unwrap_err();
+        assert!(!e.agent_behind());
+        assert!(e.to_string().contains("update this mu"), "{e}");
+    }
+
+    #[test]
+    fn a_hello_without_min_wire_speaks_one_wire() {
+        let old: ClientLine = from_line(r#"{"hello":{"wire":26,"version":"1"}}"#).unwrap();
+        let ClientLine::Hello { wire, min_wire, .. } = old else { panic!() };
+        assert_eq!(hello_range(wire, min_wire), (26, 26));
+        let old: AgentLine = from_line(r#"{"hello":{"wire":26,"version":"1","host":null}}"#).unwrap();
+        let AgentLine::Hello { wire, min_wire, .. } = old else { panic!() };
+        assert_eq!(hello_range(wire, min_wire), (26, 26));
+        assert_eq!(hello_range(27, Some(26)), (26, 27));
+    }
+
+    #[test]
+    fn lines_of_a_newer_peer_are_unknown_not_malformed() {
+        let decode = |s: &str| decode_line::<AgentLine>(serde_json::from_str(s).unwrap());
+        assert!(matches!(decode(r#"{"futureLine":{"x":1}}"#), Decoded::Unknown));
+        assert!(matches!(decode(r#"{"event":{"FutureEvent":{"x":1}}}"#), Decoded::Unknown));
+        assert!(matches!(decode(r#"{"event":{"Event":{"FutureAgentEvent":null}}}"#), Decoded::Unknown));
+        assert!(matches!(
+            decode(r#"{"busy":{"host":"h","since":1,"extra":true}}"#),
+            Decoded::Line(AgentLine::Busy { .. })
+        ));
+        assert!(matches!(decode(r#"{"busy":{"host":1}}"#), Decoded::Malformed(_)));
+        assert!(matches!(decode_line::<ClientLine>(json!({"futureLine": 1})), Decoded::Unknown));
     }
 
     /// An observer answers any kind of request the agent has parked, a plan review included: its other commands

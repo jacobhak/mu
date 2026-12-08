@@ -6,7 +6,8 @@ mu -p PROMPT [--agent NAME] [--max-cost USD]
 mu --acp
 mu take <session|id>
 mu review [--base REF] [--plan FILE] [--focus TEXT] [--out FILE] [--markdown]
-mu update [--check] [--tag TAG] [--force]
+mu update [--check [--json]] [--tag TAG] [--force]
+mu update --upstream [omp|pi]
 mu migrate-profile NAME [--dry-run]
 ```
 

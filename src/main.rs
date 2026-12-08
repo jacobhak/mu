@@ -48,6 +48,9 @@ fn dispatch() -> Result<i32> {
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::List { json }), .. }) => cli::agents::list(json),
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Stop { id }), .. }) => cli::agents::stop(&id),
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Cancel { id }), .. }) => cli::agents::cancel(&id),
+        Some(Sub::Agent { cmd: Some(cli::AgentCmd::Restart { id, stale, json, wait, .. }), .. }) => {
+            cli::agents::restart(id.as_deref(), stale, json, wait)
+        }
         Some(Sub::Agent { detach: true, .. }) => run::detach::run(),
         Some(Sub::Agent { model, thinking, resume, continue_latest, detached, owner, .. }) => {
             if detached {
@@ -74,7 +77,7 @@ fn subcommand(sub: Sub) -> Result<i32> {
             Ok(review_cli::run_cli(review_cli::CliOpts { base, plan, focus, out, markdown }, &std::env::current_dir()?))
         }
         Sub::Deliver(a) => Ok(deliver::run_cli(a, &std::env::current_dir()?)),
-        Sub::Update { check, force, tag } => update::run(check, force, tag),
+        Sub::Update { check, json, force, tag, upstream } => update::run(check, force, tag, json, upstream),
         Sub::Auth { cmd } => cli::auth::run(cmd),
         Sub::Providers { cmd } => cli::providers::run(cmd),
         Sub::Web { cmd } => cli::web::run(cmd),

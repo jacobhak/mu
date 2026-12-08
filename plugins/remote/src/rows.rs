@@ -133,6 +133,8 @@ fn row(remote: &str, exe: &Path, a: &AgentInfo, state_key: Option<&Path>) -> Val
         "waiting": a.waiting,
         "locked": a.locked,
         "running": a.running,
+        "version": a.version,
+        "stale": a.stale,
         "host": remote,
         "hint": format!("mu-remote {remote} --resume {}", a.id),
         "attach": [exe, "connect", remote, a.id],
@@ -158,8 +160,18 @@ fn check_contract(offered: Option<&str>) -> Result<()> {
 }
 
 /// The line that says `mu-remote new NAME` can start an agent there (sources contract 2, "Starting an agent").
-fn target(remote: &str, exe: &Path) -> Value {
-    json!({"remote": remote, "new": [exe.to_string_lossy(), "new", remote]})
+/// `update` and `status` are the commands that bring `mu` there up to date and describe it (`status` appends
+/// nothing, `update` takes `--json`, `--no-restart` and `--upstream [TOOL]`), and `stale_agents` counts its agents
+/// that run an older build; none of them is looked up from the network.
+fn target(remote: &str, exe: &Path, stale_agents: usize) -> Value {
+    let exe = exe.to_string_lossy();
+    json!({
+        "remote": remote,
+        "new": [exe, "new", remote],
+        "update": [exe, "update", remote],
+        "status": [exe, "status", remote, "--json"],
+        "stale_agents": stale_agents,
+    })
 }
 
 /// The row for agent `id`, just started on remote `name`: what `mu-remote new` prints for mu to attach with.
@@ -178,7 +190,8 @@ fn lines_of(name: &str, r: &Remote, exe: &Path) -> Vec<Value> {
     }
     let Ok(found) = adapter.list(Some(ANSWER_TIMEOUT)) else { return Vec::new() };
     let key = r.state_key.is_some().then(|| adapter.state_key_path());
-    let mut out = vec![target(name, exe)];
+    let stale = found.iter().filter(|a| a.is_agent() && a.stale).count();
+    let mut out = vec![target(name, exe, stale)];
     out.extend(found.iter().filter(|a| a.is_agent()).map(|a| row(name, exe, a, key.as_deref())));
     out
 }
@@ -270,7 +283,16 @@ mod tests {
         let adapter = fake(&dir, 1);
         let exe = Path::new("/o pt/mu-remote");
         let lines = lines_of("far", &program(&adapter, true), exe);
-        assert_eq!(lines[0], json!({"remote": "far", "new": ["/o pt/mu-remote", "new", "far"]}));
+        assert_eq!(
+            lines[0],
+            json!({
+                "remote": "far",
+                "new": ["/o pt/mu-remote", "new", "far"],
+                "update": ["/o pt/mu-remote", "update", "far"],
+                "status": ["/o pt/mu-remote", "status", "far", "--json"],
+                "stale_agents": 1,
+            })
+        );
         let r = &lines[1..];
         assert_eq!(r.len(), 2);
         assert_eq!(r[0]["id"], "abc123");
@@ -287,6 +309,8 @@ mod tests {
         assert_eq!(r[0]["client"]["host"], "h");
         assert_eq!(r[0]["waiting"], true);
         assert_eq!(r[0]["running"], true, "whether a turn runs reaches the row");
+        assert_eq!((r[0]["version"].as_str(), r[0]["stale"].as_bool()), (Some("0.9.0"), Some(true)));
+        assert_eq!((r[1]["version"].as_str(), r[1]["stale"].as_bool()), (None, Some(false)));
         assert!(lines_of("far", &program(&adapter, false), exe).is_empty(), "untrusted: no rows, no new");
         assert!(lines_of("far", &program(&dir.join("nope"), true), exe).is_empty(), "unreachable: no rows, no new");
     }

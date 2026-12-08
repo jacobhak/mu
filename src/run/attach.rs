@@ -138,6 +138,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
             match connect(&link, &notice_tx, &who, join).await {
                 Ok(c) => break c,
                 Err(Refused::Failed(e)) => bail!("{e}"),
+                Err(Refused::Wire(m)) => bail!("{m}"),
                 Err(Refused::Busy { host, since }) => {
                     if join.take || !ask_key(&host, since)? {
                         return Ok(0);

@@ -131,6 +131,90 @@ fn the_daemon_serves_the_proxy_and_hands_out_its_token() {
     assert_eq!(stdout_json(&s.run(&["--backend", "pi", "endpoint", "--no-start"])), Value::Null);
 }
 
+fn pi_endpoint(s: &Scratch, client: &str) -> Value {
+    stdout_json(&s.run(&["--backend", "pi", "endpoint", "--client-pid", client]))
+}
+
+fn pi_status(s: &Scratch) -> Value {
+    stdout_json(&s.run(&["--backend", "pi", "status"]))
+}
+
+/// A new pi on disk: same script, different size and mtime.
+fn replace_pi(s: &Scratch) {
+    let mut body = std::fs::read_to_string(s.dir.join("pi")).unwrap();
+    body.push_str("# replaced\n");
+    std::fs::write(s.dir.join("pi"), body).unwrap();
+}
+
+#[test]
+fn state_records_the_binary_and_status_reports_it_stale_after_a_replacement() {
+    let s = Scratch::new("stale-status");
+    let me = std::process::id().to_string();
+    pi_endpoint(&s, &me);
+    let state: Value = serde_json::from_slice(&std::fs::read(s.dir.join("pi-gw/state.json")).unwrap()).unwrap();
+    let pi = std::fs::canonicalize(s.dir.join("pi")).unwrap();
+    assert_eq!(state["bin_path"], pi.to_str().unwrap());
+    assert_eq!(state["bin_size"], std::fs::metadata(&pi).unwrap().len());
+    assert!(state["bin_mtime"].as_u64().unwrap() > 0);
+
+    let st = pi_status(&s);
+    assert_eq!((st["stale"].as_bool(), st["binary"].as_str()), (Some(false), pi.to_str()));
+    replace_pi(&s);
+    assert_eq!(pi_status(&s)["stale"], true);
+}
+
+#[test]
+fn endpoint_recycles_a_stale_daemon_when_no_other_client_holds_it() {
+    let s = Scratch::new("stale-recycle");
+    let me = std::process::id().to_string();
+    pi_endpoint(&s, &me);
+    let old = pi_status(&s)["pid"].as_i64().unwrap();
+    replace_pi(&s);
+    pi_endpoint(&s, &me);
+    let st = pi_status(&s);
+    assert_ne!(st["pid"].as_i64().unwrap(), old, "a fresh daemon on the new binary");
+    assert_eq!(st["stale"], false);
+}
+
+#[test]
+fn endpoint_leaves_a_stale_daemon_alone_while_another_live_lease_holds_it() {
+    let s = Scratch::new("stale-held");
+    let me = std::process::id().to_string();
+    pi_endpoint(&s, &me);
+    let old = pi_status(&s)["pid"].as_i64().unwrap();
+    replace_pi(&s);
+    pi_endpoint(&s, "1");
+    let st = pi_status(&s);
+    assert_eq!(st["pid"].as_i64().unwrap(), old, "this test process still holds a lease");
+    assert_eq!(st["stale"], true);
+
+    std::fs::remove_file(s.dir.join("pi-gw/leases").join(&me)).unwrap();
+    pi_endpoint(&s, "1");
+    assert_ne!(pi_status(&s)["pid"].as_i64().unwrap(), old, "recycled once the other lease is gone");
+}
+
+#[test]
+fn the_daemon_exits_by_itself_when_its_binary_changes_and_its_leases_are_quiet() {
+    let s = Scratch::new("stale-tick");
+    let me = std::process::id().to_string();
+    let start = |s: &Scratch| {
+        let mut cmd = s.command(&["--backend", "pi", "endpoint", "--client-pid", &me]);
+        cmd.env("MU_GATEWAY_TICK_SECS", "0.1").env("MU_GATEWAY_STALE_GRACE_SECS", "0.5");
+        stdout_json(&cmd.output().unwrap())
+    };
+    start(&s);
+    let old = pi_status(&s)["pid"].as_i64().unwrap();
+    replace_pi(&s);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while pi_status(&s)["running"] == true {
+        assert!(std::time::Instant::now() < deadline, "the stale daemon never exited");
+    }
+    start(&s);
+    let st = pi_status(&s);
+    assert_ne!(st["pid"].as_i64().unwrap(), old);
+    assert_eq!(st["stale"], false);
+}
+
 #[test]
 fn the_backend_env_selects_pi_and_the_flag_overrides_it() {
     let s = Scratch::new("env");

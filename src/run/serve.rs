@@ -17,7 +17,10 @@ use mu_base::config::{MuAgent, MuNotify, NotifyKind, parse_duration};
 use mu_base::events::{AgentEvent, Command};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
-use mu_base::wire::{AgentLine, ClientLine, History, Role, WIRE, WireCommand, WireEvent, event_line, to_line};
+use mu_base::wire::{
+    AgentLine, ClientLine, Decoded, History, MIN_WIRE, Role, WIRE, WireCommand, WireEvent, decode_line, event_line,
+    hello_range, negotiate_wire, to_line,
+};
 use mu_common::paths;
 use mu_common::rpc::{Framed, Line};
 use mu_session::session::format;
@@ -64,6 +67,8 @@ pub struct Hosted {
 
 /// Who said hello (see `ClientLine::Hello`).
 struct Hello {
+    /// The wire both ends settled on.
+    wire: u32,
     client: String,
     host: String,
     take: bool,
@@ -612,7 +617,8 @@ impl Server {
             written,
         };
         let greeting = AgentLine::Hello {
-            wire: WIRE,
+            wire: hello.wire,
+            min_wire: Some(MIN_WIRE),
             version: env!("MU_VERSION").into(),
             host: serde_json::to_value(self.host.info()).unwrap_or_default(),
         };
@@ -797,27 +803,28 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
     let hello = tokio::time::timeout(limit, lines.next_line()).await;
     let Ok(Some(Line::Value(v))) = hello else { return };
     let hello = match serde_json::from_value::<ClientLine>(v) {
-        Ok(ClientLine::Hello { wire, host, client, take, role, attend, host_only: false, history, .. })
-            if wire == WIRE =>
-        {
-            Hello { client, host, take, role, attend, history }
-        }
-        Ok(ClientLine::Hello { wire, host_only, .. }) => {
-            let refusal = if wire == WIRE && host_only {
-                AgentLine::Error(
-                    "this is an agent, not a host process: connect to `mu host --stdio` for host calls".into(),
-                )
-            } else {
-                AgentLine::Error(format!("this agent speaks wire {WIRE}, the client wire {wire}"))
+        Ok(ClientLine::Hello { wire, min_wire, host, client, take, role, attend, host_only, history, .. }) => {
+            let (client_min, client_max) = hello_range(wire, min_wire);
+            let refusal = match negotiate_wire(MIN_WIRE, WIRE, client_min, client_max) {
+                Ok(wire) if !host_only => Ok(Hello { wire, client, host, take, role, attend, history }),
+                Ok(_) => {
+                    Err("this is an agent, not a host process: connect to `mu host --stdio` for host calls".to_string())
+                }
+                Err(e) => Err(e.to_string()),
             };
-            let _ = write.write_all(format!("{}\n", to_line(&refusal)).as_bytes()).await;
-            // Closing with the client's next bytes unread would reset the connection and could drop the answer.
-            let _ = write.shutdown().await;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while lines.next_line().await.is_some() {}
-            })
-            .await;
-            return;
+            match refusal {
+                Ok(hello) => hello,
+                Err(why) => {
+                    let _ = write.write_all(format!("{}\n", to_line(&AgentLine::Error(why))).as_bytes()).await;
+                    // Closing with the client's next bytes unread would reset the connection and could drop the answer.
+                    let _ = write.shutdown().await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        while lines.next_line().await.is_some() {}
+                    })
+                    .await;
+                    return;
+                }
+            }
         }
         _ => return,
     };
@@ -837,13 +844,14 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
     });
     while let Some(next) = lines.next_line().await {
         match next {
-            Line::Value(v) => match serde_json::from_value::<ClientLine>(v) {
-                Ok(line) => {
+            Line::Value(v) => match decode_line::<ClientLine>(v) {
+                Decoded::Line(line) => {
                     if inbox.send(Inbox::Line(id, line)).is_err() {
                         return;
                     }
                 }
-                Err(e) => eprintln!("mu agent: unreadable line from the client: {e}"),
+                Decoded::Unknown => {}
+                Decoded::Malformed(e) => eprintln!("mu agent: unreadable line from the client: {e}"),
             },
             Line::Bad(e) => eprintln!("mu agent: unreadable line from the client: {e}"),
         }
@@ -976,8 +984,11 @@ pub async fn run(init: Init) -> i32 {
     if let Some(socket) = &server.socket {
         let _ = std::fs::remove_file(socket);
     }
-    // The clients learn the agent ended: their last lines are written before the process goes.
-    server.broadcast(&event_line(WireEvent::Event(AgentEvent::Exit)));
+    // The clients learn the agent ended, unless a restart follows: they reconnect to the new agent then.
+    let restarting = owner::restart_marker(&session).is_some_and(|m| std::fs::remove_file(m).is_ok());
+    if !restarting {
+        server.broadcast(&event_line(WireEvent::Event(AgentEvent::Exit)));
+    }
     close(std::mem::take(&mut server.conns)).await;
     0
 }

@@ -179,6 +179,7 @@ fn a_different_wire_number_is_refused() {
         json!({"hello": {"wire": WIRE + 1, "version": "test", "host": "test", "client": "c", "host_only": true}}),
     );
     let answer = host.next().unwrap();
-    assert!(answer["error"].as_str().unwrap().contains("wire"), "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("wire") && error.contains("update mu on the remote"), "{answer}");
     assert_eq!(host.ends_within(Duration::from_secs(5)), Some(1));
 }
