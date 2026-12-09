@@ -2122,6 +2122,10 @@ fn idle_compaction_waits_for_its_config_and_min_tokens_and_works_across_provider
         let (_, delay) = a.idle_compact_due().expect("expired cache is still due");
         assert_eq!(delay, std::time::Duration::ZERO);
         assert!(a.autocompact_due_now().is_some());
+        assert!(
+            a.idle_compact_pending().is_none(),
+            "no timer compacts a cache that already expired, e.g. across a sleep"
+        );
 
         // Providers that omit cache metrics, subagents, claude-code and antigravity all schedule the same.
         let (mut a, _rx) = long_history_cached(

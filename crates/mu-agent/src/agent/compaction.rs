@@ -175,6 +175,13 @@ pub(crate) fn idle_compact_delay(at_ms: i64, now_ms: i64, lead: Duration) -> Dur
     Duration::from_millis(u64::try_from(due.saturating_sub(now_ms)).unwrap_or(0))
 }
 
+/// Whether a cache last written at `at_ms` has expired by wall-clock `now_ms`. Timers measure
+/// monotonic time, which stands still while the machine sleeps, so one that fires must re-check
+/// this: compacting an already expired cache saves nothing.
+pub(crate) fn cache_expired(at_ms: i64, now_ms: i64) -> bool {
+    now_ms >= at_ms + CACHE_TTL_MS
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompactMode {
     Auto,
@@ -362,6 +369,13 @@ impl Agent {
         Some((at_ms, delay))
     }
 
+    /// `idle_compact_due` for a timer that compacts while idle or during tool calls: `None` once the
+    /// cache has expired, since there is nothing left to save. The next request still compacts an
+    /// expired cache first (`autocompact_due_now`).
+    pub(super) fn idle_compact_pending(&self) -> Option<(i64, Duration)> {
+        self.idle_compact_due().filter(|(at_ms, _)| !cache_expired(*at_ms, mu_base::message::now_ms()))
+    }
+
     /// Whether `[autocompact]` is due right now (cache within `before_cache_expiry` or expired).
     pub(super) fn autocompact_due_now(&self) -> Option<i64> {
         let (at_ms, delay) = self.idle_compact_due()?;
@@ -416,7 +430,7 @@ impl Agent {
     /// Starts a timer that runs `[autocompact]` in the background if foreground tool calls or waits
     /// outlast `before_cache_expiry`. Cancelled with zero cost when the calls finish sooner.
     pub(super) fn start_bg_autocompact(&self, turn_cancel: &CancellationToken) -> Option<BgCompaction> {
-        let (at_ms, delay) = self.idle_compact_due()?;
+        let (at_ms, delay) = self.idle_compact_pending()?;
         if self.messages.len() < 2 {
             return None;
         }
@@ -446,6 +460,9 @@ impl Agent {
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 () = cancel_task.cancelled() => return Err("cancelled".into()),
+            }
+            if cache_expired(at_ms, mu_base::message::now_ms()) {
+                return Err("cache expired".into());
             }
             started_task.set(true);
             let _ = events.send(AgentEvent::Notice(format!(
@@ -767,6 +784,8 @@ mod tests {
         assert_eq!(idle_compact_delay(now - 100_000, now, lead), Duration::from_secs(140));
         assert_eq!(idle_compact_delay(now - 250_000, now, lead), Duration::ZERO, "expiry within the lead");
         assert_eq!(idle_compact_delay(now - CACHE_TTL_MS, now, lead), Duration::ZERO, "already expired");
+        assert!(!cache_expired(now - CACHE_TTL_MS + 1, now));
+        assert!(cache_expired(now - CACHE_TTL_MS, now));
     }
 
     #[test]
