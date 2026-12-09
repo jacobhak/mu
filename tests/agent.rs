@@ -648,6 +648,13 @@ impl Drop for Pid {
     }
 }
 
+/// The process has exited. An unreaped zombie still answers signal 0 (a container without init).
+fn exited(pid: i32) -> bool {
+    let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')));
+    zombie || unsafe { libc::kill(pid, 0) } != 0
+}
+
 fn pid_of(home: &Path, id: &str) -> Pid {
     let text = std::fs::read_to_string(home.join("run").join(format!("{id}.json"))).unwrap();
     let rec: Value = serde_json::from_str(&text).unwrap();
@@ -739,10 +746,7 @@ fn an_agent_started_with_sigterm_blocked_stops_within_a_second() {
     let o = mu(&home, &cwd).args(["agent", "stop", &id]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(started.elapsed() < Duration::from_secs(1), "stopping took {:?}", started.elapsed());
-    // An unreaped zombie still answers signal 0 (a container without init); it has exited.
-    let zombie = std::fs::read_to_string(format!("/proc/{}/stat", pid.0))
-        .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')));
-    assert!(zombie || unsafe { libc::kill(pid.0, 0) } != 0, "the agent is gone");
+    assert!(exited(pid.0), "the agent is gone");
 }
 
 /// A client that dies between starting an agent and recording it finds the agent again by its owner name.
@@ -785,10 +789,7 @@ fn an_agent_is_cancelled_and_stopped_by_id_prefix() {
     let o = mu(&home, &cwd).args(["agent", "stop", prefix]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(String::from_utf8_lossy(&o.stdout).contains("stopped agent"));
-    // An unreaped zombie still answers signal 0 (a container without init); it has exited.
-    let zombie = std::fs::read_to_string(format!("/proc/{}/stat", pid.0))
-        .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')));
-    assert!(zombie || unsafe { libc::kill(pid.0, 0) } != 0, "the agent is gone");
+    assert!(exited(pid.0), "the agent is gone");
     assert!(agent_list(&home, &cwd).is_empty());
 
     let o = mu(&home, &cwd).args(["agent", "stop", "nosuch"]).output().unwrap();
@@ -1043,7 +1044,7 @@ fn restarting_an_idle_agent_replaces_its_process_and_clients_see_no_exit() {
 
     let new = pid_of(&home, &id);
     assert_ne!(old, new.0, "a new process serves the session");
-    assert_ne!(unsafe { libc::kill(old, 0) }, 0, "the old one is gone");
+    assert!(exited(old), "the old one is gone");
     let after = agent_list(&home, &cwd);
     assert_eq!((after.len(), &after[0]["id"], &after[0]["cwd"]), (1, &before[0]["id"], &before[0]["cwd"]));
     let mut again = Client::connect(&home.join("run").join(format!("{id}.sock")));
