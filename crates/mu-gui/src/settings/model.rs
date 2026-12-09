@@ -66,6 +66,7 @@ impl Prefs {
             Switch::Notify(kind) => self.notify.wants(kind),
             Switch::StatusWrap => self.status.wrap,
             Switch::NumberHints => self.gui.number_hints,
+            Switch::ShortcutHints => self.gui.shortcut_hints,
         }
     }
 }
@@ -158,6 +159,7 @@ pub enum Switch {
     Notify(NotifyKind),
     StatusWrap,
     NumberHints,
+    ShortcutHints,
 }
 
 /// A number edited in place.

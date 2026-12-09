@@ -14,6 +14,7 @@ use gpui::{AnyElement, Div, ElementId, Hsla, SharedString, Stateful, div, px};
 use mu_base::events::{JobChanges, JobKind, SubagentState, SubagentStatus};
 use mu_front::agent_view::AgentView;
 use mu_front::host::results::{self, Applied, ResultArgs};
+use mu_front::keymap::{self, Bind};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -336,7 +337,7 @@ fn wide_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::Scroll
     if let Some(j) = jobs.get(st.at) {
         root = root.child(separator(t)).child(details(c, j, st, scroll));
     }
-    root = root.child(separator(t)).child(footer(t, jobs.get(st.at), running > 0));
+    root = root.child(separator(t)).child(footer(c, jobs.get(st.at), running > 0));
     dim(c, root).into_any_element()
 }
 
@@ -410,7 +411,13 @@ fn narrow_row(c: &ViewCtx, j: &Job, at: usize, selected: bool) -> Div {
 }
 
 /// The keys that apply to the selected job, in the platform's shortcuts.
-fn footer(t: &Theme, j: Option<&Job>, any_running: bool) -> Div {
+fn footer(c: &ViewCtx, j: Option<&Job>, any_running: bool) -> Div {
+    let t = c.t;
+    // With shortcut hints on, a key is the keymap's own (so `[keys.jobs]` shows); else the TUI's default.
+    let key = |b: &Bind, fallback: &str, what: &str| match c.hint_label(b) {
+        Some(label) => hint_row(t, super::key_hint_inline(t, &label), what),
+        None => key_hint(t, fallback, what),
+    };
     let running = j.is_some_and(Job::running);
     let result = j.is_some_and(|j| j.changes.is_some());
     let unapplied = j.is_some_and(|j| j.changes.as_ref().is_some_and(|c| !c.applied));
@@ -422,17 +429,21 @@ fn footer(t: &Theme, j: Option<&Job>, any_running: bool) -> Div {
         .gap(px(metrics::STACK))
         .px(px(metrics::PAD))
         .py(px(metrics::GRID))
-        .children(j.is_some().then(|| key_hint(t, "Enter", "Open")))
-        .children(running.then(|| key_hint(t, "x", "Cancel")))
-        .children(any_running.then(|| key_hint(t, "X", "Cancel all")))
-        .children(result.then(|| key_hint(t, "d", "Diff")))
-        .children(unapplied.then(|| key_hint(t, "a", "Apply")))
-        .children(j.is_some_and(|j| running && !j.ports.is_empty()).then(|| key_hint(t, "o", "Ports")))
+        .children(j.is_some().then(|| key(&keymap::JOBS_OPEN, "Enter", "Open")))
+        .children(running.then(|| key(&keymap::JOBS_KILL, "x", "Cancel")))
+        .children(any_running.then(|| key(&keymap::JOBS_KILL_ALL, "X", "Cancel all")))
+        .children(result.then(|| key(&keymap::JOBS_DIFF, "d", "Diff")))
+        .children(unapplied.then(|| key(&keymap::JOBS_APPLY, "a", "Apply")))
+        .children(j.is_some_and(|j| running && !j.ports.is_empty()).then(|| key(&keymap::JOBS_OPEN_PORT, "o", "Ports")))
 }
 
 /// A key and what it does, as the menus draw a shortcut, then its name in small print.
 fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
-    div().flex().items_center().gap(px(metrics::GRID)).child(shortcut(t, keys)).child(small(t).child(what.to_string()))
+    hint_row(t, shortcut(t, keys), what)
+}
+
+fn hint_row(t: &Theme, key: Div, what: &str) -> Div {
+    div().flex().items_center().gap(px(metrics::GRID)).child(key).child(small(t).child(what.to_string()))
 }
 
 fn head_row(t: &Theme, w: Widths) -> Div {

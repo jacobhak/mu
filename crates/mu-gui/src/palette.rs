@@ -13,8 +13,7 @@ use mu_front::host::complete::Entry as Command;
 use mu_front::host::completion::{COMPLETIONS, Completions};
 use mu_front::host::decode;
 use mu_front::host::sessions::RECENT_SESSIONS;
-use mu_front::keymap::{self, Keymap, Seq};
-use mu_front::keys::Mods;
+use mu_front::keymap::{self, Keymap};
 use mu_front::select::{Item as SelItem, Row as SelRow, Select, clean_paste};
 use mu_front::text::markdown;
 use mu_front::time::ago;
@@ -140,8 +139,6 @@ pub struct Palette {
     pub items: Vec<Item>,
     /// The highlighted row, an index into `rows()`.
     pub selected: usize,
-    /// Whether key labels are drawn with macOS glyphs (`mac`) or as the words Linux menus use.
-    pub mac: bool,
 }
 
 /// The views the shell opens in a tile: name, label and detail as the view picker shows them.
@@ -261,8 +258,8 @@ impl Section {
 }
 
 impl Palette {
-    pub fn new(mode: Mode, items: Vec<Item>, mac: bool) -> Self {
-        Self { mode, query: String::new(), items, selected: 0, mac }
+    pub fn new(mode: Mode, items: Vec<Item>) -> Self {
+        Self { mode, query: String::new(), items, selected: 0 }
     }
 
     /// The rows the list shows: the items the query matches, in the order they are listed, sectioned in the full
@@ -462,14 +459,6 @@ fn agent_label(row: &AgentRow) -> String {
     crate::watch::session_title(row.title.as_deref(), "").unwrap_or_else(|| crate::watch::NEW_SESSION.into())
 }
 
-/// The key a row shows for a bind's sequences. On macOS the first one held with Cmd, on Linux the first one
-/// without it (so Ctrl+Shift, not Cmd); a bind with neither takes its first sequence. Empty when unbound.
-pub fn key_label(seqs: &[Seq], mac: bool) -> String {
-    let own = |s: &&Seq| s.chords().first().is_some_and(|c| c.key().mods.contains(Mods::SUPER) == mac);
-    let Some(seq) = seqs.iter().find(own).or(seqs.first()) else { return String::new() };
-    if mac { seq.chords().iter().map(crate::keys::mac_chord).collect::<Vec<_>>().join(" ") } else { seq.label() }
-}
-
 fn action_label(name: &str) -> &'static str {
     ACTION_LABELS.iter().find(|(n, _)| *n == name).map_or("", |(_, l)| *l)
 }
@@ -484,7 +473,7 @@ pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
             ctx: b.ctx,
             name: b.name,
             label: action_label(b.name),
-            keys: key_label(&km.seqs(b), mac),
+            keys: crate::keys::primary_label(km, b, mac),
         })
         .collect()
 }
@@ -705,7 +694,7 @@ mod tests {
     }
 
     fn full(items: Vec<Item>) -> Palette {
-        Palette::new(Mode::Full, items, MAC)
+        Palette::new(Mode::Full, items)
     }
 
     fn labels(p: &Palette) -> Vec<String> {
@@ -760,7 +749,7 @@ mod tests {
         let p =
             full(vec![Item::Layout { name: "review".into(), detail: "3 tiles".into() }, Item::View { name: "jobs" }]);
         assert_eq!(labels(&p), ["Layout: review", "View: jobs"]);
-        let p = Palette::new(Mode::Agent, vec![Item::Layout { name: "review".into(), detail: String::new() }], MAC);
+        let p = Palette::new(Mode::Agent, vec![Item::Layout { name: "review".into(), detail: String::new() }]);
         assert_eq!(labels(&p), ["review"]);
     }
 
@@ -791,24 +780,24 @@ mod tests {
     #[test]
     fn key_labels_show_the_platforms_own_chord_and_the_user_bindings() {
         let km = km();
-        let split = km.seqs(&keymap::WINDOW_SPLIT_RIGHT);
-        assert_eq!(key_label(&split, true), "S-s-\\", "Apple's order: Shift, then Command");
-        assert_eq!(key_label(&split, false), "Ctrl+X 3");
-        let agent = km.seqs(&keymap::WINDOW_AGENT_PALETTE);
-        assert_eq!(key_label(&agent, true), "s-p");
-        assert_eq!(key_label(&agent, false), "Ctrl+Shift+P");
-        let next_tab = km.seqs(&keymap::WINDOW_NEXT_TAB);
-        assert_eq!(key_label(&next_tab, true), "S-s-]");
-        assert_eq!(key_label(&next_tab, false), "Ctrl+PageDown");
-        let zoom = km.seqs(&keymap::WINDOW_ZOOM);
-        assert_eq!(key_label(&zoom, true), "C-x 1", "a bind with no Cmd chord shows its first");
-        assert_eq!(key_label(&[], true), "");
+        let label = |b, mac| crate::keys::primary_label(&km, b, mac);
+        assert_eq!(label(&keymap::WINDOW_SPLIT_RIGHT, true), "⇧⌘\\", "Apple's order: Shift, then Command");
+        assert_eq!(label(&keymap::WINDOW_SPLIT_RIGHT, false), "Ctrl+X 3");
+        assert_eq!(label(&keymap::WINDOW_AGENT_PALETTE, true), "⌘P");
+        assert_eq!(label(&keymap::WINDOW_AGENT_PALETTE, false), "Ctrl+Shift+P");
+        assert_eq!(label(&keymap::WINDOW_NEXT_TAB, true), "⇧⌘]");
+        assert_eq!(label(&keymap::WINDOW_NEXT_TAB, false), "Ctrl+PageDown");
+        assert_eq!(label(&keymap::WINDOW_ZOOM, true), "⌃X 1", "a bind with no Cmd chord shows its first");
+        assert_eq!(label(&keymap::MODE_PICKER, true), "⌥⇧M", "shifted modified letter keeps Shift on macOS");
+        assert_eq!(label(&keymap::WINDOW_STOP_AGENT, true), "⇧⌘W", "Cmd+Shift+W keeps Shift on macOS");
         let km = Keymap::with_overrides(&[("window", "agent_palette", &["f6"])]);
-        let f6 = km.seqs(&keymap::WINDOW_AGENT_PALETTE);
-        assert_eq!(key_label(&f6, true), "F6");
-        assert_eq!(key_label(&f6, false), "F6");
+        let label = |b, mac| crate::keys::primary_label(&km, b, mac);
+        assert_eq!(label(&keymap::WINDOW_AGENT_PALETTE, true), "F6");
+        assert_eq!(label(&keymap::WINDOW_AGENT_PALETTE, false), "F6");
+        let km = Keymap::with_overrides(&[("window", "agent_palette", &[])]);
+        assert_eq!(crate::keys::primary_label(&km, &keymap::WINDOW_AGENT_PALETTE, true), "", "unbound");
         let items = actions(&km, false);
-        assert!(items.iter().any(|a| matches!(a, Item::Action { name: "agent_palette", keys, .. } if keys == "F6")));
+        assert!(items.iter().any(|a| matches!(a, Item::Action { name: "agent_palette", keys, .. } if keys.is_empty())));
     }
 
     #[test]
@@ -859,7 +848,6 @@ mod tests {
         let mut p = Palette::new(
             Mode::Narrow(Kind::SaveLayout),
             layouts(&[("review".into(), "3 tiles".into()), ("work".into(), "2 tiles".into())]),
-            MAC,
         );
         p.type_text("wo");
         assert_eq!(labels(&p), ["work"]);
@@ -870,13 +858,12 @@ mod tests {
 
     #[test]
     fn saving_a_layout_uses_the_typed_name_or_the_highlighted_one() {
-        let mut p = Palette::new(Mode::Narrow(Kind::SaveLayout), layouts(&[("review".into(), "3 tiles".into())]), MAC);
+        let mut p = Palette::new(Mode::Narrow(Kind::SaveLayout), layouts(&[("review".into(), "3 tiles".into())]));
         p.on_action("palette", "next");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::SaveLayout("review".into())));
         p.type_text("team");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::SaveLayout("team".into())));
-        let mut p =
-            Palette::new(Mode::Narrow(Kind::SwitchLayout), layouts(&[("review".into(), "3 tiles".into())]), MAC);
+        let mut p = Palette::new(Mode::Narrow(Kind::SwitchLayout), layouts(&[("review".into(), "3 tiles".into())]));
         p.type_text("team");
         assert_eq!(p.on_action("palette", "run"), None, "switching needs a row");
     }
@@ -900,13 +887,12 @@ mod tests {
                     modified: t,
                 },
             ]),
-            MAC,
         );
         assert_eq!(labels(&p), ["Desktop app design", "fix the attach test"]);
         assert_eq!(p.rows()[0].detail, "3m ago");
         p.on_action("palette", "next");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::Picked(Kind::Resume, "/s/two.jsonl".into())));
-        let p = Palette::new(Mode::Narrow(Kind::SwitchLayout), layouts(&[("review".into(), "3 tiles".into())]), MAC);
+        let p = Palette::new(Mode::Narrow(Kind::SwitchLayout), layouts(&[("review".into(), "3 tiles".into())]));
         assert_eq!(p.rows()[0].section, Some("Layouts"));
     }
 
@@ -915,7 +901,7 @@ mod tests {
         let n = now();
         let rows = [agent("old", "Old", n - 7200, false), agent("new", "New", n - 60, true)];
         let items = agents(&rows);
-        let p = Palette::new(Mode::Agent, items, MAC);
+        let p = Palette::new(Mode::Agent, items);
         let got = p.rows();
         assert_eq!(got.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["New", "Old"]);
         assert_eq!(got[0].state, Some(AgentState::NeedsYou));
@@ -949,7 +935,7 @@ mod tests {
     fn copy_offers_replies_code_blocks_then_commands_newest_first() {
         let replies = vec!["Older reply".to_string(), "The tests pass.\n\n```rust\nenum Pushed {}\n```".to_string()];
         let items = copy(&replies, &["cargo test".to_string()]);
-        let p = Palette::new(Mode::Narrow(Kind::Copy), items, MAC);
+        let p = Palette::new(Mode::Narrow(Kind::Copy), items);
         let got = p.rows();
         assert_eq!(
             got.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
@@ -969,7 +955,7 @@ mod tests {
             RewindPoint { id: "p1".into(), text: "run the attach tests".into(), reply: false },
             RewindPoint { id: "r1".into(), text: "\nThe tests pass.".into(), reply: true },
         ];
-        let p = Palette::new(Mode::Narrow(Kind::Rewind), rewind(&points), MAC);
+        let p = Palette::new(Mode::Narrow(Kind::Rewind), rewind(&points));
         let got = p.rows();
         assert_eq!(got[0].label, "agent: The tests pass.");
         assert_eq!(got[0].detail, "last");
@@ -995,7 +981,7 @@ mod tests {
             mode: mode.into(),
         };
         let items = plans(&[meta("b04e19", "edits"), meta("7f3a2c", "plan")], Kind::Plans);
-        let p = Palette::new(Mode::Narrow(Kind::Plans), items, MAC);
+        let p = Palette::new(Mode::Narrow(Kind::Plans), items);
         let got = p.rows();
         assert_eq!(got[0].detail, "b04e19 · 2026-11-20 · edits");
         assert_eq!(got[1].detail, "7f3a2c · 2026-11-20");
@@ -1003,7 +989,7 @@ mod tests {
 
     #[test]
     fn the_views_picker_opens_the_view_it_names() {
-        let mut p = Palette::new(Mode::Narrow(Kind::Views), views(), MAC);
+        let mut p = Palette::new(Mode::Narrow(Kind::Views), views());
         assert_eq!(labels(&p), ["Session", "Agent list", "Jobs", "Review", "Plan", "Files"]);
         p.on_action("palette", "next");
         p.on_action("palette", "next");
@@ -1012,7 +998,7 @@ mod tests {
 
     #[test]
     fn picking_a_row_by_index_selects_and_returns_its_outcome() {
-        let mut p = Palette::new(Mode::Narrow(Kind::Views), views(), MAC);
+        let mut p = Palette::new(Mode::Narrow(Kind::Views), views());
         assert_eq!(p.pick(3), Some(Outcome::OpenView("review")));
         assert_eq!(p.selected, 3);
         assert_eq!(p.pick(99), None);
@@ -1021,7 +1007,7 @@ mod tests {
     #[test]
     fn the_profile_picker_lists_default_and_named_profiles_and_allows_creating_a_new_one() {
         let items = profiles(&["work".into(), "alpha".into()], Some("ephemeral"));
-        let mut p = Palette::new(Mode::Narrow(Kind::Profile), items, MAC);
+        let mut p = Palette::new(Mode::Narrow(Kind::Profile), items);
         assert_eq!(labels(&p), ["default", "alpha", "ephemeral", "work"]);
         let rows = p.rows();
         assert_eq!(rows[0].section, Some("Profiles"));
@@ -1053,7 +1039,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&mu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let items = agents(&crate::launch::list_agents(&mu).unwrap());
-        let p = Palette::new(Mode::Agent, items, MAC);
+        let p = Palette::new(Mode::Agent, items);
         assert_eq!(p.rows()[0].label, "Deploy");
         assert_eq!(p.rows()[0].state, Some(AgentState::NeedsYou));
     }

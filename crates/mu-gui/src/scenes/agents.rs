@@ -150,7 +150,7 @@ fn scene(name: &'static str, width: f32, light: bool, build: Build) -> Scene {
 }
 
 fn ctx(t: &Theme) -> ViewCtx<'_> {
-    ViewCtx { t, focused: true, dimmed: false }
+    ViewCtx { t, focused: true, dimmed: false, hints: super::hints() }
 }
 
 #[allow(clippy::too_many_arguments)]

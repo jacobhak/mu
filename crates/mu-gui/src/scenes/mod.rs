@@ -22,6 +22,14 @@ pub mod views;
 use crate::theme::Theme;
 use gpui::{AnyElement, App, Window};
 
+/// The keymap scenes that build a `ViewCtx` by hand draw their shortcut hints from: the defaults, hints on.
+pub fn hints() -> Option<&'static mu_front::keymap::Keymap> {
+    thread_local! {
+        static KEYMAP: &'static mu_front::keymap::Keymap = Box::leak(Box::new(mu_front::keymap::Keymap::defaults()));
+    }
+    Some(KEYMAP.with(|k| *k))
+}
+
 pub type Build = fn(&Theme, &mut Window, &mut App) -> AnyElement;
 
 pub struct Scene {

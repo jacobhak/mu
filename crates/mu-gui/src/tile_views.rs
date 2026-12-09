@@ -68,6 +68,9 @@ pub struct TileView {
     kind: ViewKind,
     t: Theme,
     km: Rc<Keymap>,
+    /// `[gui] shortcut_hints`, and `[gui] jump_counts`, which says which rows the agent keys' hints go beside.
+    hints: bool,
+    jump_counts: JumpCount,
     /// The jobs view takes the keys while its tile has the focus.
     pub(crate) focus: FocusHandle,
     /// The session the view reads, as of the last sync.
@@ -163,12 +166,23 @@ impl TileView {
         self.km = km;
     }
 
+    /// `[gui] shortcut_hints` or `[gui] jump_counts` changed.
+    pub fn set_hints(&mut self, on: bool, counts: JumpCount, cx: &mut Context<Self>) {
+        if self.hints != on || self.jump_counts != counts {
+            self.hints = on;
+            self.jump_counts = counts;
+            cx.notify();
+        }
+    }
+
     /// A view of `kind`, drawn in `t`. The shell's `sync` gives it its session and focus.
     pub fn new(kind: ViewKind, t: Theme, km: Rc<Keymap>, cx: &mut Context<Self>) -> Self {
         Self {
             kind,
             t,
             km,
+            hints: true,
+            jump_counts: JumpCount::Shown,
             focus: cx.focus_handle(),
             session: None,
             focused: false,
@@ -879,7 +893,7 @@ impl TileView {
 
     /// What a view shows while it has nothing to show yet, in its tile's chrome.
     fn empty(&self, what: &str) -> AnyElement {
-        let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
+        let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed, hints: None };
         dim(
             &c,
             div()
@@ -924,7 +938,8 @@ impl TileView {
         }
         let session = self.session.clone();
         let agent = session.as_ref().map(|s| s.read(cx).agent());
-        let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
+        let c =
+            ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed, hints: self.hints.then_some(&*self.km) };
         match &self.kind {
             ViewKind::Jobs { .. } => {
                 let rows = self.job_rows(cx);
@@ -1086,7 +1101,14 @@ impl TileView {
                 let on_head: agents::OnHead = Rc::new(move |head, _, cx: &mut App| {
                     ux::gone::update(&weak, cx, |_, cx| cx.emit(TileEvent::Agents(AgentOutcome::Head(head))));
                 });
-                let extras = agents::Extras { head: Some(&on_head), numbers: &self.numbers };
+                // With hints on, rows 1-9 always carry their key; else the numbers show while the modifier is held.
+                let jumps: Vec<String> = if self.hints {
+                    self.jump_rows(self.jump_counts).into_iter().take(9).collect()
+                } else {
+                    Vec::new()
+                };
+                let numbers: &[String] = if self.hints { &jumps } else { &self.numbers };
+                let extras = agents::Extras { head: Some(&on_head), numbers };
                 div()
                     .size_full()
                     .min_h_0()

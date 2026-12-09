@@ -3,7 +3,8 @@
 //! is `crate::palette`.
 use super::line::Line;
 use super::{
-    Icon, ViewCtx, icon, meta, prose, row, row_fg, row_state_icon, scroll_list, separator, shortcut, small, ui,
+    Icon, ViewCtx, icon, key_hint_inline, meta, prose, row, row_fg, row_state_icon, scroll_list, separator, shortcut,
+    small, ui,
 };
 use crate::palette::{Item, Kind, Mode, Palette, Row, Tag};
 use crate::theme::{Theme, metrics, ty};
@@ -31,8 +32,7 @@ pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>, on_pick: Opti
     let t = c.t;
     match p.mode {
         Mode::Agent => {
-            let rows =
-                p.rows().iter().enumerate().map(|(i, r)| agent_row(t, p, r, i, i == p.selected, on_pick)).collect();
+            let rows = p.rows().iter().enumerate().map(|(i, r)| agent_row(t, r, i, i == p.selected, on_pick)).collect();
             shell(t)
                 .child(query_row(t, &p.query, "Find agent…", line))
                 .child(separator(t))
@@ -49,7 +49,7 @@ pub fn view(c: &ViewCtx, p: &Palette, line: Option<&Entity<Line>>, on_pick: Opti
                 if i == p.selected {
                     at = Some(rows.len());
                 }
-                rows.push(full_row(t, p, r, i, i == p.selected, on_pick));
+                rows.push(full_row(t, r, i, i == p.selected, on_pick));
             }
             shell(t)
                 .child(query_row(t, &p.query, "", line))
@@ -201,7 +201,7 @@ fn picker_icon(item: &Item) -> Option<Icon> {
 
 // ---------------------------------------------------------------- rows
 
-fn agent_row(t: &Theme, p: &Palette, r: &Row, at: usize, selected: bool, on_pick: Option<&Pick>) -> AnyElement {
+fn agent_row(t: &Theme, r: &Row, at: usize, selected: bool, on_pick: Option<&Pick>) -> AnyElement {
     let lead = match r.state {
         Some(s) => row_state_icon(t, s, ty::BODY, selected, true),
         None => icon(Icon::Clock, ty::BODY, row_fg(t, selected, true, t.tertiary)),
@@ -210,16 +210,16 @@ fn agent_row(t: &Theme, p: &Palette, r: &Row, at: usize, selected: bool, on_pick
         .child(lead)
         .child(div().flex_none().child(r.label.clone()))
         .child(detail(t, &r.detail, at, selected))
-        .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)));
+        .when(!r.keys.is_empty(), |d| d.child(keys(t, &r.keys, selected)));
     clickable_row(t, "palette-row", at, selected, body, on_pick)
 }
 
-fn full_row(t: &Theme, p: &Palette, r: &Row, at: usize, selected: bool, on_pick: Option<&Pick>) -> AnyElement {
+fn full_row(t: &Theme, r: &Row, at: usize, selected: bool, on_pick: Option<&Pick>) -> AnyElement {
     let body = row(t, selected, true)
         .when_some(r.state, |d, s| d.child(row_state_icon(t, s, ty::BODY, selected, true)))
         .child(div().flex_none().child(r.label.clone()))
         .child(detail(t, &r.detail, at, selected))
-        .when(!r.keys.is_empty(), |d| d.child(keys(t, p.mac, &r.keys, selected)));
+        .when(!r.keys.is_empty(), |d| d.child(keys(t, &r.keys, selected)));
     clickable_row(t, "palette-row", at, selected, body, on_pick)
 }
 
@@ -257,15 +257,10 @@ fn detail(t: &Theme, text: &str, at: usize, selected: bool) -> Stateful<Div> {
     )
 }
 
-/// A row's binding: macOS glyphs on macOS, the words Linux menus use elsewhere (`ux::copy::keys` would respell
-/// `Ctrl+X b` there).
-fn keys(t: &Theme, mac: bool, keys: &str, selected: bool) -> Div {
+/// A row's binding, already spelt for the platform by `keys::primary_label`.
+fn keys(t: &Theme, keys: &str, selected: bool) -> Div {
     let color: Hsla = row_fg(t, selected, true, t.secondary);
-    if mac {
-        shortcut(t, keys).text_color(color)
-    } else {
-        small(t).flex_none().whitespace_nowrap().text_color(color).child(keys.to_string())
-    }
+    key_hint_inline(t, keys).text_color(color)
 }
 
 // ---------------------------------------------------------------- shared

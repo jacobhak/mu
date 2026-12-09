@@ -6,8 +6,8 @@ use super::{Ask, Model, Pane, press, pressed};
 use crate::settings::model::{At, BASH_TAIL, Choice, DIFF_CUT, Field, Loaded, Msg, Row, Switch, TEXT_CUT};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::{
-    Icon, ViewCtx, button, card, form_group, icon, meta, popup_button, row, row_fg, scroll_list, separator, shortcut,
-    small, switch, text_field, titled_group, ui,
+    Icon, ViewCtx, button, card, form_group, icon, key_hint_inline, meta, popup_button, row, row_fg, scroll_list,
+    separator, shortcut, small, switch, text_field, titled_group, ui,
 };
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, Hsla, SharedString, div, px};
@@ -111,6 +111,7 @@ pub fn actions(m: &Model) -> Vec<Msg> {
                 Msg::Begin(Field::ProjectRows),
                 Msg::Cycle(Choice::JumpCounts),
                 Msg::Toggle(Switch::NumberHints),
+                Msg::Toggle(Switch::ShortcutHints),
                 Msg::Cycle(Choice::OpenSession),
                 Msg::Begin(Field::MinTileWidth),
             ]);
@@ -611,6 +612,15 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
                     ),
                     choice(t, ask, m, "Number keys count", Choice::JumpCounts, cur.next_selected()),
                     switch_row(ask, t, m, hints, p.gui.number_hints, Switch::NumberHints, cur.next_selected()),
+                    switch_row(
+                        ask,
+                        t,
+                        m,
+                        "Show shortcut hints",
+                        p.gui.shortcut_hints,
+                        Switch::ShortcutHints,
+                        cur.next_selected(),
+                    ),
                 ],
             ),
         ))
@@ -752,7 +762,7 @@ fn keys(t: &Theme, m: &Model, ask: &Ask) -> Div {
                 .flex()
                 .items_center()
                 .gap(px(metrics::GRID))
-                .child(shortcut(t, &r.label).text_color(fg(t.secondary)))
+                .child(key_hint_inline(t, &r.label).text_color(fg(t.secondary)))
                 .children(
                     r.overridden.then(|| small(t).text_color(fg(t.tertiary)).child(format!("default {}", r.default))),
                 )

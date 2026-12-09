@@ -80,7 +80,7 @@ const TILE_W: f32 = 400.0;
 /// connection's own dock, and B, a focused tile with a spinner in the header and nothing else.
 fn remote_opening(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let tile_of = |label: &'static str, focused: bool, host: &'static str, spinner: bool, dock: bool| {
-        let c = ViewCtx { t, focused, dimmed: !focused };
+        let c = ViewCtx { t, focused, dimmed: !focused, hints: super::hints() };
         let header = tile::header(&c, "New session", host, &tile::Menu::default(), None)
             .when(spinner, |h| h.child(icon(Icon::Loader, ty::BODY, t.accent)));
         let dock = dock.then(|| {

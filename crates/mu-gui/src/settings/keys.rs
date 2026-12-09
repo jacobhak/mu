@@ -56,8 +56,8 @@ impl Table {
             .map(|b| Row {
                 ctx: b.ctx,
                 name: b.name,
-                label: km.label(b),
-                default: defaults.label(b),
+                label: spelt(&km, b),
+                default: spelt(&defaults, b),
                 overridden: cfg.0.get(b.ctx).is_some_and(|t| t.contains_key(b.name)),
             })
             .collect();
@@ -165,6 +165,12 @@ impl Table {
         let r = self.rows.iter().find(|r| r.ctx == ctx && r.name == name)?;
         r.overridden.then_some(Change { ctx: r.ctx, name: r.name, chords: None })
     }
+}
+
+/// The binding a row shows, spelt for the platform as every other hint is (`⌘P`, `Ctrl+Shift+P`).
+fn spelt(km: &Keymap, b: &keymap::Bind) -> String {
+    let label = crate::keys::primary(km, b);
+    if label.is_empty() { "unbound".to_string() } else { label }
 }
 
 /// A chord in the syntax `[keys]` takes (docs/keys.md): the modifiers joined by `+`, then the key.
@@ -297,7 +303,8 @@ mod tests {
         let c = cfg(&[("chat", "toggle_thinking", &["ctrl+f"])]);
         t.apply(&c);
         let r = &t.rows()[index(&t, "chat", "toggle_thinking")];
-        assert_eq!((r.label.as_str(), r.overridden), ("Ctrl+F", true));
+        let ctrl_f = if cfg!(target_os = "macos") { "⌃F" } else { "Ctrl+F" };
+        assert_eq!((r.label.as_str(), r.overridden), (ctrl_f, true));
         assert_ne!(r.default, r.label);
     }
 

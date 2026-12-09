@@ -38,7 +38,7 @@ pub fn scenes() -> Vec<Scene> {
 // ---------------------------------------------------------------- states
 
 fn agent(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    frame(t, &Palette::new(Mode::Agent, palette::agents(&agent_rows()), palette::MAC))
+    frame(t, &Palette::new(Mode::Agent, palette::agents(&agent_rows())))
 }
 
 fn full_sections(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
@@ -51,7 +51,7 @@ fn full_sections(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     items.extend(palette::agents(&agent_rows()).into_iter().take(2));
     items.extend(palette::layouts(&layouts()));
     items.extend(palette::views());
-    frame(t, &Palette::new(Mode::Full, items, palette::MAC))
+    frame(t, &Palette::new(Mode::Full, items))
 }
 
 fn full_filtered(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
@@ -90,7 +90,7 @@ fn resume(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
             modified: ago(86400),
         },
     ];
-    frame(t, &Palette::new(Mode::Narrow(Kind::Resume), palette::sessions(&list), palette::MAC))
+    frame(t, &Palette::new(Mode::Narrow(Kind::Resume), palette::sessions(&list)))
 }
 
 fn copy(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
@@ -100,18 +100,18 @@ fn copy(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
             .to_string(),
     ];
     let commands = ["cargo clippy -p mu -- -D warnings".to_string()];
-    frame(t, &Palette::new(Mode::Narrow(Kind::Copy), palette::copy(&replies, &commands), palette::MAC))
+    frame(t, &Palette::new(Mode::Narrow(Kind::Copy), palette::copy(&replies, &commands)))
 }
 
 fn views(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    let mut p = Palette::new(Mode::Narrow(Kind::Views), palette::views(), palette::MAC);
+    let mut p = Palette::new(Mode::Narrow(Kind::Views), palette::views());
     p.on_action("palette", "next");
     p.on_action("palette", "next");
     frame(t, &p)
 }
 
 fn save_layout(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    let mut p = Palette::new(Mode::Narrow(Kind::SaveLayout), palette::layouts(&layouts()), palette::MAC);
+    let mut p = Palette::new(Mode::Narrow(Kind::SaveLayout), palette::layouts(&layouts()));
     p.type_text("work");
     frame(t, &p)
 }
@@ -125,12 +125,12 @@ fn full(km: &Keymap) -> Palette {
     items.extend(palette::agents(&agent_rows()));
     items.extend(palette::layouts(&layouts()));
     items.extend(palette::views());
-    Palette::new(Mode::Full, items, palette::MAC)
+    Palette::new(Mode::Full, items)
 }
 
 /// The palette where a window would put it: centred, near the top.
 fn frame(t: &Theme, p: &Palette) -> AnyElement {
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     div()
         .size_full()
         .bg(t.window)

@@ -13,6 +13,7 @@ use gpui::{
     TimedTransformation, Transformation, Window, canvas, div, fill, px, size, svg,
 };
 use mu_front::editor::Editor;
+use mu_front::keymap::{Bind, Keymap};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -52,6 +53,42 @@ pub struct ViewCtx<'a> {
     /// The tile is unfocused and other tiles share the tab: the view dims itself with `dim`, except a waiting
     /// request (the owner's decision: a request in an unfocused tile is not dimmed).
     pub dimmed: bool,
+    /// The keymap the shortcut hints read; `None` with `[gui] shortcut_hints` off.
+    pub hints: Option<&'a Keymap>,
+}
+
+impl ViewCtx<'_> {
+    /// The primary binding of `b` as a hint spells it; `None` when hints are off or `b` is unbound.
+    pub fn hint_label(&self, b: &Bind) -> Option<String> {
+        let label = crate::keys::primary(self.hints?, b);
+        (!label.is_empty()).then_some(label)
+    }
+
+    /// The quiet inline hint for `b`; `None` when hints are off or `b` is unbound.
+    pub fn hint(&self, b: &Bind) -> Option<Div> {
+        self.hint_label(b).map(|l| key_hint_inline(self.t, &l))
+    }
+
+    /// The quiet inline hint for a primitive key (`Esc`, `End`); `None` when hints are off.
+    pub fn hint_prim(&self, p: crate::keys::Prim) -> Option<Div> {
+        self.hints.map(|_| key_hint_inline(self.t, &crate::keys::prim_label(p)))
+    }
+
+    /// `label` with a primitive key after it, for a tooltip.
+    pub fn tip_prim(&self, label: &str, p: crate::keys::Prim) -> String {
+        match self.hints {
+            Some(_) => format!("{label}  {}", crate::keys::prim_label(p)),
+            None => label.to_string(),
+        }
+    }
+
+    /// `label` with its binding after it (`New Tab  ⌘T`), for a tooltip; `label` alone when there is no hint.
+    pub fn tip(&self, label: &str, b: &Bind) -> String {
+        match self.hint_label(b) {
+            Some(k) => format!("{label}  {k}"),
+            None => label.to_string(),
+        }
+    }
 }
 
 /// How far an unfocused tile's content fades (the owner's dimming).
@@ -625,6 +662,11 @@ pub fn dock_frame(t: &Theme, focused: bool) -> Div {
 /// on Linux/other platforms.
 pub fn shortcut(t: &Theme, keys: &str) -> Div {
     small(t).flex_none().whitespace_nowrap().child(platform_keys(keys))
+}
+
+/// A key hint whose label is already spelt for the platform (`keys::primary_label`): small print, no box.
+pub fn key_hint_inline(t: &Theme, label: &str) -> Div {
+    small(t).flex_none().whitespace_nowrap().child(label.to_string())
 }
 
 /// Formats Emacs-style key names for the current platform (`ux::copy::keys`).

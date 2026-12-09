@@ -3,6 +3,7 @@
 
 use super::transcript::picture_file;
 use super::{Icon, ViewCtx, icon, popover, separator, small, ui};
+use crate::keys::Prim;
 use crate::theme::{metrics, ty};
 use crate::ux::press;
 use gpui::prelude::*;
@@ -27,6 +28,7 @@ pub fn view(c: &ViewCtx, img: &ImageRef, n: usize, close: &Close) -> AnyElement 
             .text_color(t.tertiary)
             .child(small(t).child("Loading the picture…")),
     };
+    let esc = c.hint_prim(Prim::Cancel);
     let bar = ui(t)
         .flex()
         .flex_none()
@@ -42,15 +44,19 @@ pub fn view(c: &ViewCtx, img: &ImageRef, n: usize, close: &Close) -> AnyElement 
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(metrics::CONTROL_H_SM))
+                    .gap(px(metrics::GRID))
+                    .h(px(metrics::CONTROL_H_SM))
+                    .min_w(px(metrics::CONTROL_H_SM))
+                    .when(esc.is_some(), |d| d.px(px(metrics::GRID)))
                     .rounded(px(metrics::RADIUS))
                     .debug_selector(|| "quicklook-close".to_string())
-                    .child(icon(Icon::X, ty::BODY, t.secondary)),
+                    .child(icon(Icon::X, ty::BODY, t.secondary))
+                    .children(esc),
                 Some(t.fill),
                 press::KeyRoute::Nav("Esc"),
                 move |_, window, cx| x(window, cx),
             ),
-            "Close",
+            c.tip_prim("Close", Prim::Cancel),
         ))
         .child(press::truncated(
             "quicklook-title",

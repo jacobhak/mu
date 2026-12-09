@@ -65,7 +65,7 @@ fn scene(name: &'static str, width: f32, light: bool, build: Build) -> Scene {
 /// The transcript as a tile draws it, with no toggle to call (a scene has no app to fold in).
 fn draw(t: &Theme, v: &AgentView, st: &TranscriptState, focused: bool) -> AnyElement {
     let noop: Toggle = Rc::new(|_: BlockId, _: &mut Window, _: &mut App| {});
-    transcript::view(&ViewCtx { t, focused, dimmed: false }, v, st, &noop)
+    transcript::view(&ViewCtx { t, focused, dimmed: false, hints: super::hints() }, v, st, &noop)
 }
 
 /// A view fed `events`, with its streamed arguments computed as the frame loop computes them. `hidden_thinking`
