@@ -41,21 +41,6 @@ pub struct Row {
     pub recent: bool,
     /// A live agent that has had no message yet: the list says it is waiting for one, not "New session".
     pub fresh: bool,
-    /// Whether a tile shows the session, and whether it is the one in focus.
-    pub open: Open,
-}
-
-/// How a row's session is shown in the window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Open {
-    #[default]
-    Closed,
-    /// A tile of another tab shows it.
-    OtherTab,
-    /// A tile of the tab on show shows it.
-    InTab,
-    /// The tab's focused tile shows it, or showed it last while a bar has the focus.
-    Focused,
 }
 
 /// What a fresh agent's row says in place of its title.
@@ -71,6 +56,8 @@ fn shown_title(r: &Row) -> &str {
 pub struct Listing {
     pub rows: Vec<Row>,
     pub shape: Shape,
+    /// The row key of the session shown in the active tab's focused tile, if any.
+    pub focused: Option<String>,
     /// The remotes with agents on an older build, which the Updates card offers to mend.
     pub updates: Vec<Update>,
     /// Each project's folder name, by project.
@@ -175,7 +162,13 @@ impl Listing {
     pub fn of(mut rows: Vec<Row>) -> Listing {
         rows.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| a.key.cmp(&b.key)));
         let labels = folder_labels(&rows);
-        Listing { rows, shape: Shape::default(), updates: Vec::new(), labels }
+        Listing { rows, shape: Shape::default(), focused: None, updates: Vec::new(), labels }
+    }
+
+    /// The position of the focused session's row among the rows drawn for `st`, if it is shown.
+    pub fn focused_index(&self, st: &State) -> Option<usize> {
+        let key = self.focused.as_deref()?;
+        self.shown(query(&st.mode)).iter().position(|r| r.key == key)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -879,13 +872,18 @@ fn body(
     let mut out: Vec<AnyElement> = Vec::new();
     let mut shown = None;
     let mut at = 0;
-    let current = selected_at(st, listing.shown(query(&st.mode)).len());
+    let shown_rows = listing.shown(query(&st.mode));
+    let current = if c.focused {
+        (!shown_rows.is_empty()).then(|| selected_at(st, shown_rows.len()))
+    } else {
+        listing.focused_index(st)
+    };
     for (i, child) in children(listing, st).into_iter().enumerate() {
         let el = match child {
             Child::Item(h @ Item::Head { .. }) => heading(t, h, i, out.is_empty(), extras.head),
             Child::Item(Item::More { group, hidden }) => more_row(t, group, hidden, i, extras.head),
             Child::Item(Item::Row(r)) => {
-                let sel = at == current;
+                let sel = Some(at) == current;
                 if sel {
                     shown = Some(out.len());
                 }
@@ -958,7 +956,6 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
     if listing.shape.group == AgentGroup::Project {
         return card
             .gap(px(metrics::GRID))
-            .child(open_mark(t, r.open, on))
             .child(title("narrow-title").flex_1())
             .child(pill())
             .child(status(t, r, on))
@@ -980,13 +977,7 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
         .child(div().flex_1())
         .child(status(t, r, on))
         .children(number);
-    let line = div()
-        .flex()
-        .items_center()
-        .gap(px(metrics::GRID))
-        .child(open_mark(t, r.open, on))
-        .child(title("narrow-title").flex_1().min_w_0());
-    card.flex_col().items_stretch().gap(px(0.)).child(top).child(line)
+    card.flex_col().items_stretch().gap(px(0.)).child(top).child(title("narrow-title"))
 }
 
 /// The end of a card's first line: a running agent works, one that needs the user says so, the rest give their age
@@ -1001,20 +992,6 @@ fn status(t: &Theme, r: &Row, on_selection: bool) -> Div {
         }
         NeedsYou => slot.text_color(ink(t.warn)).child("Needs you"),
         _ => tabular(slot.text_color(ink(t.secondary)).child(facts(&r.ran, &r.cost))),
-    }
-}
-
-/// The gutter before a title: a filled accent dot for the session in focus, a quiet one for another tile of the
-/// tab, a ring for a tile of another tab, and room only for a session no tile shows, so titles line up.
-fn open_mark(t: &Theme, open: Open, on_selection: bool) -> Div {
-    const DOT: f32 = 6.0;
-    let ink = |c: Hsla| if on_selection { t.on_selection } else { c };
-    let slot = div().flex_none().w(px(DOT)).h(px(DOT)).rounded_full();
-    match open {
-        Open::Closed => slot,
-        Open::OtherTab => slot.border_1().border_color(ink(t.tertiary)),
-        Open::InTab => slot.bg(ink(t.secondary)),
-        Open::Focused => slot.bg(ink(t.accent)),
     }
 }
 
@@ -1151,7 +1128,7 @@ fn table_row(c: &ViewCtx, listing: &Listing, r: &Row, w: Widths, selected: bool,
     row(t, selected, c.focused)
         .gap(px(metrics::COLUMN))
         .child(
-            title_cell().child(open_mark(t, r.open, selected && c.focused)).child(lead(t, r)).child(press::truncated(
+            title_cell().child(lead(t, r)).child(press::truncated(
                 "row-title",
                 ui(t)
                     .text_color(row_fg(t, selected, c.focused, if r.fresh { t.tertiary } else { t.label }))
@@ -1230,7 +1207,6 @@ mod tests {
             waiting_since: None,
             recent: false,
             fresh: false,
-            open: Open::Closed,
         }
     }
 
@@ -1561,5 +1537,22 @@ mod tests {
         let mut st = State::default();
         assert_eq!(on_action(&mut st, &l, "jobs", "open"), None);
         assert_eq!(on_enter(&mut st, &l), None);
+    }
+
+    #[test]
+    fn focused_index_tracks_the_focused_row_across_order_and_filter() {
+        let mut l = Listing::of(vec![
+            row("a", "/p", AgentState::Idle, 30),
+            row("b", "/p", AgentState::Idle, 20),
+            row("c", "/p", AgentState::Idle, 10),
+        ]);
+        let st = State::default();
+        assert_eq!(l.focused_index(&st), None);
+        l.focused = Some("b".into());
+        assert_eq!(l.focused_index(&st), Some(1));
+        let filtered = State { at: 0, mode: Mode::Find("title c".into()) };
+        assert_eq!(l.focused_index(&filtered), None);
+        l.focused = Some("c".into());
+        assert_eq!(l.focused_index(&filtered), Some(0));
     }
 }

@@ -98,7 +98,7 @@ The agent list lists `mu agent list --json` (refreshed every 2 s and when the wi
 
 An untouched empty draft (no text, no attachments, nothing sent) is filled in place by `fit` and `split`, and by `tab` when it is its tab's only tile, rather than left beside the session; a draft with text is never overwritten. One-off overrides: Cmd-click (Ctrl-click on Linux) or `Cmd+Enter` / `Ctrl+Enter` opens in a new tab, Alt-click or `Alt+Enter` in a split, Shift-click or `Shift+Enter` in the focused tile (`jobs.open_tab`, `jobs.open_split`, `jobs.open_replace`). Both settings are in Settings under Appearance.
 
-A small dot before a row's title says whether a tile shows it: filled in the accent colour for the session in focus (the one focused last while the sidebar has the focus), filled and quiet for another tile of this tab, a ring for a tile of another tab, nothing when no tile shows it.
+While the sidebar is unfocused, its selection highlight follows the active tab's focused session (no row is highlighted when that session is not listed). Focusing the sidebar starts the keyboard cursor on that same row.
 
 The left sidebar belongs to the window: it is shown or hidden the same in every tab, a new tab shows it as the others do, and a focus on it stays on it when you switch tabs. The right sidebar is per tab. A `workspace.json` from an older version, which kept the left sidebar per tab, restores the active tab's.
 

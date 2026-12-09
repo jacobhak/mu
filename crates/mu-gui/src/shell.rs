@@ -877,8 +877,8 @@ impl Shell {
                 v.set_tile(on, dimmed, window, cx)
             });
         }
-        self.sync_views(window, cx);
         self.push_listing(cx);
+        self.sync_views(window, cx);
         self.focus_now(window, cx);
         self.sync_menus(cx);
         self.persist_workspace(window, cx);

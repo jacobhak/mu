@@ -177,7 +177,6 @@ fn row(
         waiting_since: None,
         recent: false,
         fresh: false,
-        open: agents::Open::Closed,
     }
 }
 

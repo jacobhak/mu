@@ -292,7 +292,17 @@ impl TileView {
     pub fn set_listing(&mut self, listing: Listing, cx: &mut Context<Self>) {
         if self.listing != listing {
             self.listing = listing;
+            if !self.focused {
+                self.sync_agent_selection();
+            }
             cx.notify();
+        }
+    }
+
+    /// Moves the agent list's cursor to the focused session's row, when it is shown.
+    fn sync_agent_selection(&mut self) {
+        if let Some(at) = self.listing.focused_index(&self.agents) {
+            self.agents.at = at;
         }
     }
 
@@ -307,11 +317,13 @@ impl TileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_focused = self.focused;
         self.session = session;
         self.focused = focused;
         self.dimmed = dimmed;
         self.wide = wide;
         match self.kind {
+            ViewKind::Agents if focused != was_focused => self.sync_agent_selection(),
             ViewKind::Plan { .. } => self.sync_plan(cx),
             ViewKind::Review { .. } | ViewKind::Files { .. } => self.sync_tree(cx),
             ViewKind::SubagentTranscript { .. } => self.sync_subagent(cx),
