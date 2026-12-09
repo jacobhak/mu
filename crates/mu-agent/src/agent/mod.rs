@@ -532,7 +532,7 @@ impl Agent {
             let cmd = if let Some(c) = q.backlog.pop_front() {
                 c
             } else {
-                let idle = self.idle_compact_due();
+                let idle = self.idle_compact_pending();
                 tokio::select! {
                 c = q.rx.recv() => match c { Some(c) => c, None => break },
                 Some((sid, t)) = title_rx.recv() => {
@@ -549,7 +549,11 @@ impl Agent {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let Some((at_ms, _)) = idle {
+                    // The timer is monotonic and stops while the machine sleeps: after a wake the
+                    // cache may be gone, and the next pass then sees no pending compaction.
+                    if let Some((at_ms, _)) = idle
+                        && !compaction::cache_expired(at_ms, mu_base::message::now_ms())
+                    {
                         let queued = drive(self.idle_compact(at_ms), &mut q).await;
                         for input in queued.into_iter().rev() {
                             q.backlog.push_front(Command::Prompt(input));
