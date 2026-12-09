@@ -1,28 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#353A47"/>
-      <stop offset="100%" stop-color="#191C24"/>
-    </linearGradient>
     <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#141820"/>
+      <stop offset="0%" stop-color="#181D27"/>
       <stop offset="100%" stop-color="#0D1016"/>
     </linearGradient>
     <radialGradient id="cursorGlow" cx="50%" cy="50%" r="50%">
       <stop offset="0%" stop-color="#36E2A5" stop-opacity="0.38"/>
       <stop offset="100%" stop-color="#36E2A5" stop-opacity="0"/>
     </radialGradient>
-    <filter id="shadow" x="-10%" y="-10%" width="125%" height="125%">
-      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.45"/>
-    </filter>
   </defs>
-  <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="url(#bezel)" filter="url(#shadow)"/>
-  <rect x="132" y="132" width="760" height="760" rx="154" ry="154" fill="url(#screen)" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="3"/>
-  <circle cx="716" cy="540" r="170" fill="url(#cursorGlow)"/>
-  <g fill="none" stroke="#F0F3F8" stroke-width="68" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M 304 334 L 304 724"/>
-    <path d="M 304 494 C 304 600, 366 634, 434 634 C 502 634, 550 588, 550 506 L 550 334"/>
-    <path d="M 550 506 L 550 626"/>
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#screen)"/>
+  <g transform="translate(512 512) scale(1.24) translate(-512 -512)">
+    <circle cx="716" cy="540" r="170" fill="url(#cursorGlow)"/>
+    <g fill="none" stroke="#F0F3F8" stroke-width="68" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 304 334 L 304 724"/>
+      <path d="M 304 494 C 304 600, 366 634, 434 634 C 502 634, 550 588, 550 506 L 550 334"/>
+      <path d="M 550 506 L 550 626"/>
+    </g>
+    <rect x="640" y="340" width="96" height="296" rx="22" fill="#36E2A5"/>
   </g>
-  <rect x="640" y="340" width="96" height="296" rx="22" fill="#36E2A5"/>
 </svg>
