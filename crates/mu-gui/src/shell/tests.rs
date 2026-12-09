@@ -214,7 +214,6 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
         waiting_since: None,
         recent: false,
         fresh: false,
-        open: Default::default(),
     };
     shell.update_in(vcx, |s, _, cx| {
         let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
@@ -537,7 +536,6 @@ fn list_row(key: &str, project: &str, recent: bool) -> crate::views::agents::Row
         waiting_since: None,
         recent,
         fresh: false,
-        open: Default::default(),
     }
 }
 
@@ -1590,25 +1588,68 @@ mod opening {
     }
 
     #[gpui::test]
-    fn rows_say_which_sessions_a_tile_shows_and_which_is_in_focus(cx: &mut TestAppContext) {
-        use crate::views::agents::Open;
+    fn sidebar_selection_tracks_the_focused_session_and_starts_there_on_focus(cx: &mut TestAppContext) {
+        use crate::launch::AgentRow;
         let (shell, vcx) = setup(cx);
         one_tile(&shell, vcx, OpenSession::Split, None);
         open(&shell, vcx, "b", None);
-        shell.update_in(vcx, |s, window, cx| {
+        let roster_row = |id: &str, started: i64| AgentRow {
+            id: id.into(),
+            cwd: "/tmp/mu".into(),
+            title: Some(format!("session {id}")),
+            owner: None,
+            client: None,
+            clients: Vec::new(),
+            running: false,
+            waiting: false,
+            locked: false,
+            started,
+        };
+        let list = shell.update_in(vcx, |s, window, cx| {
+            s.apply_config(&mu_base::config::Configs::default(), window, cx);
+            s.opts.gui.agent_list = mu_base::config::AgentScope::All;
             s.new_tab(window, cx);
             let t = agent(s, window, cx, "t");
             s.open_session(t, None, window, cx);
             s.window_action("tab_1", window, cx);
-            let states = s.open_states(cx);
-            assert_eq!(states.get("first"), Some(&Open::InTab));
-            assert_eq!(states.get("b"), Some(&Open::Focused));
-            assert_eq!(states.get("t"), Some(&Open::OtherTab));
-            assert_eq!(states.get("nobody"), None);
-            s.tab_mut().toggle_bar(Side::Left, ViewKind::Agents);
-            s.tab_mut().set_focus(Focus::Bar(Side::Left));
-            assert_eq!(s.open_states(cx).get("b"), Some(&Open::Focused), "the last tile stays marked");
+            s.roster.local = vec![roster_row("first", 300), roster_row("b", 200), roster_row("t", 100)];
+            s.toggle_bar(Side::Left);
+            let tile = s.tab().focused_tile().unwrap();
+            s.focus_view(Focus::Tile(tile), window, cx);
+            s.agent_list().unwrap()
         });
+        // Order by started desc: ["first", "b", "t"]; focused tile on tab 1 is "b" (index 1).
+        assert_eq!(vcx.read_entity(&list, |l, _| l.agents_state().at), 1);
+        assert_eq!(shell.read_with(vcx, |s, cx| s.listing(cx).focused), Some("b".into()));
+
+        // Focusing the sidebar starts the cursor on "b", and j moves to "t" without changing the focused tile.
+        shell.update_in(vcx, |s, window, cx| {
+            s.focus_view(Focus::Bar(Side::Left), window, cx);
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(vcx.read_entity(&list, |l, _| l.agents_state().at), 1);
+        vcx.simulate_keystrokes("j");
+        assert_eq!(vcx.read_entity(&list, |l, _| l.agents_state().at), 2);
+        assert_eq!(shell.read_with(vcx, |s, cx| s.listing(cx).focused), Some("b".into()));
+
+        // Leaving the sidebar back to tile "b" snaps the cursor back to "b".
+        shell.update_in(vcx, |s, window, cx| {
+            let tile = s.tab().last_focused_tile.unwrap();
+            s.focus_view(Focus::Tile(tile), window, cx);
+        });
+        assert_eq!(vcx.read_entity(&list, |l, _| l.agents_state().at), 1);
+
+        // Switching to tab 2 follows its focused session "t" (index 2).
+        shell.update_in(vcx, |s, window, cx| s.window_action("tab_2", window, cx));
+        assert_eq!(shell.read_with(vcx, |s, cx| s.listing(cx).focused), Some("t".into()));
+        assert_eq!(vcx.read_entity(&list, |l, _| l.agents_state().at), 2);
+
+        // Reordering rows (e.g. "t" becomes newest) keeps the selection on "t" at its new index 0.
+        shell.update_in(vcx, |s, _window, cx| {
+            s.roster.local = vec![roster_row("first", 300), roster_row("b", 200), roster_row("t", 400)];
+            s.push_listing(cx);
+        });
+        assert_eq!(vcx.read_entity(&list, |l, _| l.agents_state().at), 0);
     }
 
     #[gpui::test]

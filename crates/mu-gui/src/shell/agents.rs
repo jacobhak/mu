@@ -4,7 +4,7 @@ use super::*;
 use crate::settings::config;
 use crate::settings::model::Choice;
 use crate::ux::Confirmed;
-use crate::views::agents::{Head, Open, Row as ListRow, Update};
+use crate::views::agents::{Head, Row as ListRow, Update};
 use gpui::Task;
 use mu_base::config::Word;
 
@@ -202,29 +202,16 @@ impl Shell {
         self.sessions.values().filter_map(|v| v.read(cx).agent_id().map(str::to_string)).collect()
     }
 
-    /// Where a tile shows each row's session: in the focused tile's place (the session focused last, while a bar has
-    /// the focus), in the tab on show, or in another tab. A session no tile shows has no entry.
-    pub(super) fn open_states(&self, cx: &App) -> HashMap<String, Open> {
-        let mut out: HashMap<String, Open> = HashMap::new();
-        let focused = self.tab().last_session.filter(|k| self.tab().tiles.values().any(|v| v.session() == Some(*k)));
-        for (i, tab) in self.tabs.iter().enumerate() {
-            for key in tab.tiles.values().filter_map(ViewKind::session) {
-                let Some(view) = self.sessions.get(&key) else { continue };
-                let state = match (i == self.active, Some(key) == focused) {
-                    (false, _) => Open::OtherTab,
-                    (true, false) => Open::InTab,
-                    (true, true) => Open::Focused,
-                };
-                let s = view.read(cx);
-                let draft = s.is_draft().then(|| format!("{}{}", watch::DRAFT_KEY, key.0));
-                let rows = self.opened.get(&key).cloned().into_iter().chain(s.agent_id().map(str::to_string));
-                for row in rows.chain(draft) {
-                    let at = out.entry(row).or_default();
-                    *at = (*at).max(state);
-                }
-            }
-        }
-        out
+    /// The row key of the session shown in the active tab's focused tile (or the last focused tile while a bar has
+    /// the focus), if `rows` lists it.
+    pub(super) fn focused_row_key(&self, rows: &[ListRow], cx: &App) -> Option<String> {
+        let key = self.tab().last_session.filter(|k| self.tab().tiles.values().any(|v| v.session() == Some(*k)))?;
+        let view = self.sessions.get(&key)?;
+        let s = view.read(cx);
+        let draft = s.is_draft().then(|| format!("{}{}", watch::DRAFT_KEY, key.0));
+        let mut candidates =
+            self.opened.get(&key).cloned().into_iter().chain(s.agent_id().map(str::to_string)).chain(draft);
+        candidates.find_map(|c| rows.iter().find(|r| r.key == c).map(|r| r.key.clone()))
     }
 
     /// The rows the list shows now: the last poll's, with what each tile (else each observer) says of its agent.
@@ -257,10 +244,6 @@ impl Shell {
         // gate: allow(swallowed-error) an agent not observed yet has the blank status
         let facts = |id: &str| observers.status(id).unwrap_or_default();
         let mut all_rows = watch::rows(&self.roster, facts, &shown, &home, now);
-        let opens = self.open_states(cx);
-        for r in &mut all_rows {
-            r.open = opens.get(&r.key).map_or(Open::Closed, |o| *o);
-        }
         // Include parked draft sessions (displaced when switching sessions) so switching away from a draft never loses it.
         for &key in &self.parked_drafts {
             let Some(view) = self.sessions.get(&key) else { continue };
@@ -284,11 +267,12 @@ impl Shell {
                 waiting_since: None,
                 recent: false,
                 fresh: false,
-                open: Open::Closed,
             });
         }
         let rows = self.in_scope(all_rows, &home, cx);
+        let focused = self.focused_row_key(&rows, cx);
         let mut listing = Listing::of(rows);
+        listing.focused = focused;
         listing.updates = self.update_rows();
         listing.shape = AgentShape {
             scope: self.opts.gui.agent_list,

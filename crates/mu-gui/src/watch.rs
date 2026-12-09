@@ -11,7 +11,7 @@
 use crate::bridge::{Session, SessionOut};
 use crate::launch::{self, AgentRow};
 use crate::ux;
-use crate::views::agents::{Open, Row, state_of};
+use crate::views::agents::{Row, state_of};
 use gpui::{Context, EventEmitter, Task};
 use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::AgentEvent;
@@ -353,7 +353,6 @@ fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
             waiting_since: None,
             recent: true,
             fresh: false,
-            open: Open::Closed,
         });
     }
     out
@@ -410,7 +409,6 @@ pub fn rows(
             session_title(title, file.map_or("", |s| &s.first_prompt)).or_else(|| tile.and_then(|t| t.title.clone()));
         Row {
             key: a.id.clone(),
-            open: Open::Closed,
             fresh: named.is_none() && !running && tile.is_none_or(|t| t.fresh),
             title: named.unwrap_or_else(|| NEW_SESSION.into()),
             host: "here".into(),
@@ -439,7 +437,6 @@ pub fn rows(
         let named = session_title(r.title.as_deref(), "").or_else(|| tile.and_then(|t| t.title.clone()));
         Row {
             key: row_key(r),
-            open: Open::Closed,
             fresh: named.is_none() && tile.is_some_and(|t| t.fresh),
             title: named.unwrap_or_else(|| NEW_SESSION.into()),
             attached: r.live.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
