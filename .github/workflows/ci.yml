@@ -24,17 +24,30 @@ jobs:
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: check changed paths
+        if: github.event_name == 'pull_request'
+        id: paths
+        run: |
+          out=$(scripts/ci-paths.sh)
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
       - run: rustup toolchain install && rustup component add rustfmt clippy
-      - run: scripts/ci-checks.sh
+      - name: run ci checks
+        if: github.event_name == 'push' || steps.paths.outputs.core == 'true'
+        run: scripts/ci-checks.sh
+      - name: run fast checks (no non-GUI Rust changes)
+        if: github.event_name == 'pull_request' && steps.paths.outputs.core != 'true'
+        run: MU_CI_SKIP_RUST=1 scripts/ci-checks.sh
       - name: publish offload base
         if: github.event_name == 'push' && vars.OFFLOAD_PUBLISH == 'true'
         env:
           REGISTRY: ${{ secrets.OFFLOAD_REGISTRY }}
         run: scripts/publish-offload-base.sh
-      - run: sccache --show-stats || true
-        if: always()
-      - run: df -h / && du -sh target
-        if: always()
+      - if: always() && (github.event_name == 'push' || steps.paths.outputs.core == 'true')
+        run: sccache --show-stats || true
+      - if: always() && (github.event_name == 'push' || steps.paths.outputs.core == 'true')
+        run: df -h / && ([ -d target ] && du -sh target || true)
   check-arm64:
     # The same checks on arm64, and the arm64 half of offload's base image. Main only.
     # The registry address is a secret so Actions masks it in the (public) logs; the OFFLOAD_PUBLISH
@@ -87,7 +100,7 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 4
       # perf_budget exercises platform-independent GPUI TestAppContext layout/shaping and is enforced on real
-      # hardware by gui-macos; skipping the separate --release build here avoids ~17 min of cold compilation.
+      # hardware by the macos job; skipping the separate --release build here avoids ~17 min of cold compilation.
       MU_GUI_SKIP_PERF_BUDGET: "1"
     steps:
       - uses: actions/checkout@v4
@@ -96,27 +109,27 @@ jobs:
       - name: check changed paths
         id: paths
         run: |
-          run=$(scripts/ci-gui-paths.sh)
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          if [ "$run" != "true" ]; then
-            echo "No GUI-relevant files changed; skipping gui-linux."
-          fi
-      - if: steps.paths.outputs.run == 'true'
+          out=$(scripts/ci-paths.sh)
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.paths.outputs.gui == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy
-      - if: steps.paths.outputs.run == 'true'
+      - if: steps.paths.outputs.gui == 'true'
         run: scripts/gui-checks.sh
-      - if: always() && steps.paths.outputs.run == 'true'
+      - if: always() && steps.paths.outputs.gui == 'true'
         run: sccache --show-stats || true
       # The scenes the check rendered, for the reviewer to look at.
       - uses: actions/upload-artifact@v4
-        if: always() && steps.paths.outputs.run == 'true'
+        if: always() && steps.paths.outputs.gui == 'true'
         with:
           name: gui-scenes
           path: target/shots
           if-no-files-found: ignore
-  gui-macos:
-    # The desktop app on the self-hosted Mac. Same-repo PRs only (avoids re-running on main right after merge;
-    # release.yml still builds and checks macOS before shipping).
+  macos:
+    # Combined macOS core + desktop app checks on the self-hosted Mac. Running both in one job avoids
+    # contending for CPU across two checkouts on mu-ci and lets gui-checks.sh reuse target/ when both run.
+    # Same-repo PRs only: avoids re-running on main right after merge (release.yml checks macOS before shipping).
+    # A JIT-provisioned runner carries only the labels it was created with, so there is no implicit self-hosted
+    # or macOS label to match on.
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: mu-ci
     timeout-minutes: 60
@@ -127,32 +140,27 @@ jobs:
       - name: check changed paths
         id: paths
         run: |
-          run=$(scripts/ci-gui-paths.sh)
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          if [ "$run" != "true" ]; then
-            echo "No GUI-relevant files changed; skipping gui-macos."
-          fi
-      - if: steps.paths.outputs.run == 'true'
+          out=$(scripts/ci-paths.sh)
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true' || steps.paths.outputs.scripts == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy
-      - if: steps.paths.outputs.run == 'true'
+      - name: run ci checks
+        if: steps.paths.outputs.core == 'true'
+        run: scripts/ci-checks.sh
+      - name: run fast script checks
+        if: steps.paths.outputs.core != 'true' && steps.paths.outputs.scripts == 'true'
+        run: MU_CI_SKIP_RUST=1 scripts/ci-checks.sh
+      - name: run gui checks
+        if: steps.paths.outputs.gui == 'true'
         run: scripts/gui-checks.sh
-      # The app bundle builds and its signature holds (a debug build: the release one is the release job's).
-      - if: steps.paths.outputs.run == 'true'
+      # Verify the app bundle builds and its signature holds when packaging/bundle inputs change
+      # (a debug build: the release one is the release job's).
+      - name: check app bundle
+        if: steps.paths.outputs.bundle == 'true'
         run: |
           cargo build --workspace --locked
           MU_PACKAGE_PROFILE=debug scripts/build-mcp-http.sh build
           MU_PACKAGE_PROFILE=debug scripts/package-gui.sh
           codesign -v dist/mu.app
-  macos:
-    # macOS platform coverage on the self-hosted Mac. Branch protection is not
-    # enabled, so nothing here gates a merge.
-    # A JIT-provisioned runner carries only the labels it was created with, so
-    # there is no implicit self-hosted or macOS label to match on.
-    # Same-repo PRs only: avoids re-running on main right after merge (release.yml checks macOS before shipping).
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: mu-ci
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install && rustup component add rustfmt clippy
-      - run: scripts/ci-checks.sh
+      - if: always() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
+        run: sccache --show-stats || true
