@@ -133,11 +133,11 @@ impl Render for SessionView {
             ux::gone::update(&weak, cx, |s, cx| s.menu_press(press, window, cx));
         });
         self.menu.has_agent = self.draft.is_none() && self.agent_id.is_some();
-        let header = match self.place() {
+        let header = (!self.floating).then(|| match self.place() {
             // A draft's folder and host are its pop-up buttons, where the title and the host sit once it has a session.
             Some(place) => dim(&c, tile::draft_header(&c, &place, &self.menu, Some(&menu_pick))),
             None => dim(&c, tile::header(&c, &title, &self.host_name, &self.menu, Some(&menu_pick))),
-        };
+        });
         // The history is drawn once it is all read, not as each message arrives. The transcript is its own cached
         // region (`draw_transcript`): a frame the window draws for something else (a caret blink, another tile)
         // replays it.
@@ -268,8 +268,7 @@ impl Render for SessionView {
                     .flex()
                     .flex_col()
                     .min_h_0()
-                    .child(header)
-                    .child(separator(c.t))
+                    .when_some(header, |d, h| d.child(h).child(separator(c.t)))
                     .children(banner)
                     .child(body),
             )

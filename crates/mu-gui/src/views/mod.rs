@@ -649,10 +649,12 @@ pub fn titled_group(t: &Theme, title: &'static str, group: Div) -> Div {
 /// composer. Its border is the focus ring while it takes the keys; always drawn so focus never moves it.
 pub fn dock_frame(t: &Theme, focused: bool) -> Div {
     card(t)
+        .debug_selector(|| "dock-frame".into())
         .m(px(metrics::PAD))
         .p(px(metrics::PAD))
         .gap(px(metrics::STACK))
         .min_h_0()
+        .overflow_hidden()
         .rounded(px(metrics::concentric(metrics::RADIUS, metrics::PAD)))
         .border_1()
         .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })

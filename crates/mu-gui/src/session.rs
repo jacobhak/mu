@@ -277,6 +277,8 @@ pub struct SessionView {
     tile_focus: bool,
     /// The shell's tile is unfocused: the tile's content fades (`views::dim`), but not a waiting request.
     dimmed: bool,
+    /// True while shown inside the floating request panel, which draws its own header.
+    floating: bool,
     /// `$VISUAL` and `$EDITOR` as the window reads them (`child::run`).
     editors: Editors,
     /// The program the window runs for the agent, if any (`RunChild`); its exit comes back through `child_event`.
@@ -358,6 +360,7 @@ impl SessionView {
             drain_task: None,
             tile_focus: false,
             dimmed: false,
+            floating: false,
             editors: Editors::from_env(),
             child: None,
             dock_scroll: gpui::ScrollHandle::new(),
@@ -790,6 +793,15 @@ impl SessionView {
         self.tile_focus = focused;
         self.dimmed = dimmed;
         self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Whether this session is currently shown inside the floating request panel (which provides its own header).
+    pub fn set_floating(&mut self, floating: bool, cx: &mut Context<Self>) {
+        if self.floating == floating {
+            return;
+        }
+        self.floating = floating;
         cx.notify();
     }
 

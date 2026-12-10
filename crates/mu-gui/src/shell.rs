@@ -874,8 +874,10 @@ impl Shell {
             let on = Some(*key) == shown;
             let dimmed = dim_others && !on;
             let shown = visible.contains(key);
+            let floating = self.float == Some(*key);
             view.update(cx, |v, cx| {
                 v.set_visible(shown, window, cx);
+                v.set_floating(floating, cx);
                 v.set_tile(on, dimmed, window, cx)
             });
         }

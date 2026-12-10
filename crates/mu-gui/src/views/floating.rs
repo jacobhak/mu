@@ -45,6 +45,7 @@ pub fn view(c: &ViewCtx, panel: FloatingPanel) -> AnyElement {
         .child(div().flex_none().text_color(t.secondary).child(host))
         .child(actions(t, on_open, on_close));
     div()
+        .debug_selector(|| "floating-panel".into())
         .w(px(metrics::FLOAT_W))
         .h(px(metrics::FLOAT_H))
         .bg(t.window)

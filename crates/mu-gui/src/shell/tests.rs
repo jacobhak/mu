@@ -1668,4 +1668,109 @@ mod opening {
             assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(b)));
         });
     }
+
+    #[gpui::test]
+    fn floating_panel_hides_duplicate_tile_header_and_fits_tall_ask(cx: &mut TestAppContext) {
+        use mu_base::events::{AskOption, AskQuestion};
+        let (shell, vcx) = setup(cx);
+        let a = session_tab(&shell, vcx);
+        let _b = session_tab(&shell, vcx);
+        // Tab 2 (b) is active; tab 1 (a) is hidden in the background with a tall ask dialog.
+        let opt = |label: &str, desc: &str| AskOption {
+            label: label.into(),
+            description: Some(desc.into()),
+            preview: None,
+            kind: None,
+        };
+        let q = AskQuestion {
+            question: "Which layout should the ask dialog use for option images?".into(),
+            context: Some(
+                "Rendered contact sheets across floating-panel width 680 and dock width 560. \
+                 Every scene uses the same 3-option question, each option with a distinct mock screenshot, and B highlighted."
+                    .into(),
+            ),
+            header: Some("Image layout".into()),
+            options: vec![
+                opt(
+                    "A: Side preview card",
+                    "The highlighted option's image goes in the existing preview card beside the list. Smallest change to today's dialog. You see one image at a time and compare by moving the highlight.",
+                ),
+                opt(
+                    "B: Large image above list",
+                    "Biggest image. Too tall for the floating panel when there's transcript above it (it hits the 620px cap), so the panel sketch leaves the transcript out. Still one image at a time.",
+                ),
+                opt(
+                    "C: Gallery cards",
+                    "All options visible at once as thumbnails, so you can compare side by side. Thumbnails are small, descriptions wrap, and it doesn't scale well past 3 or 4 options.",
+                ),
+                opt(
+                    "D: Thumbnails + side preview",
+                    "A small thumbnail in each row for comparison, plus the highlighted option's larger image beside the list. Densest; in the 560 dock the text column gets narrow and descriptions wrap to two lines.",
+                ),
+            ],
+            multi: false,
+            recommended: Some(3),
+            confirm: false,
+            skippable: true,
+        };
+        let (reply, _rx) = oneshot::channel();
+        let view_a = session_of(&shell, vcx, a);
+        view_a.update_in(vcx, |v, window, cx| {
+            v.on_out(SessionOut::Event(AgentEvent::Ask { questions: vec![q], reply }), window, cx);
+        });
+        act(vcx, "window", "next_request");
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let panel = vcx.debug_bounds("floating-panel").expect("floating panel is drawn");
+        let frame = vcx.debug_bounds("dock-frame").expect("dock frame is drawn");
+        let row0 = vcx.debug_bounds("dock-row-0").expect("first option row is drawn");
+        let primary = vcx.debug_bounds("dock-primary").expect("Next button is drawn");
+        let composer = vcx.debug_bounds("composer-field").expect("composer is drawn");
+
+        // The floating panel draws its own header, so SessionView must not draw a second tile header inside it.
+        if let Some(menu) = vcx.debug_bounds("tile-menu") {
+            assert!(
+                !panel.contains(&menu.center()),
+                "floating panel must not contain a duplicate tile header (menu={menu:?}, panel={panel:?})"
+            );
+        }
+
+        // Options must remain visible (non-zero height) and the footer must stay inside dock-frame above composer.
+        assert!(row0.size.height > px(20.0), "first option row must not collapse (row0={row0:?})");
+        assert!(
+            row0.top() >= frame.top() && row0.top() < primary.top(),
+            "first option row must lie inside dock-frame above the footer (row0={row0:?}, frame={frame:?}, primary={primary:?})"
+        );
+        assert!(
+            primary.bottom() <= frame.bottom(),
+            "dock primary button must stay inside dock-frame (primary={primary:?}, frame={frame:?})"
+        );
+        assert!(
+            frame.bottom() <= composer.top(),
+            "dock-frame must not overlap composer (frame={frame:?}, composer={composer:?})"
+        );
+        assert!(
+            composer.bottom() <= panel.bottom(),
+            "composer must stay inside floating panel (composer={composer:?}, panel={panel:?})"
+        );
+
+        // Navigating from recommended (index 3) to Skip (index 5) keeps the footer inside dock-frame and scrolls it into view.
+        for _ in 0..2 {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        // scroll_to_item computes the new scroll offset during paint; the next frame lays out at that offset.
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let frame = vcx.debug_bounds("dock-frame").expect("dock frame is drawn");
+        let primary = vcx.debug_bounds("dock-primary").expect("Next button is drawn");
+        assert!(
+            primary.bottom() <= frame.bottom(),
+            "dock primary button stays inside dock-frame after navigating down (primary={primary:?}, frame={frame:?})"
+        );
+        let skip_row = vcx.debug_bounds("dock-row-5").expect("Skip row is drawn");
+        assert!(
+            skip_row.bottom() <= primary.top(),
+            "scrolled Skip row must sit above the footer (skip_row={skip_row:?}, primary={primary:?})"
+        );
+    }
 }
