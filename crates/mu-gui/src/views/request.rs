@@ -7,7 +7,7 @@
 use super::dock;
 #[cfg(feature = "shots")]
 use super::popover;
-use super::{Icon, ViewCtx, card, checkbox, dock_frame, icon, markdown, meta, mono, row, row_fg};
+use super::{Icon, ViewCtx, card, checkbox, dock_frame, icon, markdown, meta, mono, row, row_fg, scroll_list};
 use super::{caret_byte, shortcut, small, text, text_area, text_field, ui};
 use crate::keys;
 use crate::theme::{Theme, metrics, ty};
@@ -95,7 +95,7 @@ pub fn dock_with(
     // A request's keys, under its body; a connection's are its buttons.
     let keys = match shown {
         Dock::Connection(_) => None,
-        _ => hint_line(c.t, &hints(d, km)),
+        _ => hint_line(c.t, &hints(d, km)).map(|h| h.flex_none()),
     };
     // The border is always drawn so focus never shifts the layout.
     Some(dock_frame(c.t, c.focused && !dock::typing(shown)).child(body).children(keys).into_any_element())
@@ -328,7 +328,8 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
         (None, Some(h)) => h.to_string(),
         (None, None) => String::new(),
     };
-    let mut head = div().flex().flex_col().gap(px(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
+    let mut head =
+        div().flex().flex_col().flex_none().gap(px(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
     if let Some(ctx) = q.context.as_deref().filter(|s| !s.trim().is_empty()) {
         head = head.child(
             div()
@@ -348,7 +349,7 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
     } else {
         Kind::Single
     };
-    let mut rows = div().flex().flex_col().flex_1().min_w_0();
+    let mut rows = scroll_list("ask-rows", Some(sel.sel)).flex_shrink(1.0).min_w_0().min_h_0();
     for (i, o) in q.options.iter().enumerate() {
         let state = OptionState {
             selected: cur == Some(Row::Item(i)),
@@ -364,28 +365,44 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
         at += 1;
     }
     if let Some(label) = sel.skip.as_deref() {
-        let skip =
-            row(t, cur == Some(Row::Skip), c.focused).py(px(metrics::GRID)).child(ui(t).child(label.to_string()));
+        let skip = row(t, cur == Some(Row::Skip), c.focused).py(px(metrics::GRID)).child(label.to_string());
         rows = rows.child(pressable(skip, ("dock-row", at), Press::Row(at), click));
     }
-    // The highlighted option's preview sits beside the list.
+    // The highlighted option's preview sits beside the list. Without one, `rows` sits directly in the vertical
+    // column so flexbox shrinks its height along the main axis and scrolls it instead of overflowing.
     let preview = match cur {
         Some(Row::Item(i)) => q.options.get(i).and_then(|o| o.preview.as_deref().map(|p| (p, o.kind))),
         _ => None,
     };
-    let preview = preview.map(|(p, k)| preview_card(c, p, k).flex_1().min_w_0());
-    let body = div().flex().items_start().gap(px(metrics::STACK)).child(rows).children(preview);
+    let body: AnyElement = match preview {
+        Some((p, k)) => div()
+            .id("ask-body")
+            .flex()
+            .flex_shrink(1.0)
+            .min_h_0()
+            .overflow_y_scroll()
+            .items_start()
+            .gap(px(metrics::STACK))
+            .child(rows.flex_1())
+            .child(preview_card(c, p, k).flex_1().min_w_0())
+            .into_any_element(),
+        None => rows.into_any_element(),
+    };
 
     let note = sel.note.text();
     let note_on = sel.mode == Mode::Note;
-    let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on));
+    let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on).flex_none());
     let leading: &[&str] = if pos.is_some_and(|(k, _)| k > 1) { &["Back"] } else { &[] };
-    div().flex().flex_col().gap(px(metrics::STACK)).child(head).child(body).children(note).child(footer(
-        c,
-        leading,
-        Some("Next"),
-        click,
-    ))
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink(1.0)
+        .min_h_0()
+        .gap(px(metrics::STACK))
+        .child(head)
+        .child(body)
+        .children(note)
+        .child(footer(c, leading, Some("Next"), click))
 }
 
 struct OptionState {
@@ -423,7 +440,10 @@ fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) ->
     let sel = a.select();
     // The last item is the Submit row; the answers are the rows before it.
     let answers = sel.items.len().saturating_sub(1);
-    let mut list = div().flex().flex_col().gap(px(metrics::GRID));
+    let mut list = scroll_list("ask-review-rows", (sel.sel < answers).then_some(sel.sel))
+        .flex_shrink(1.0)
+        .min_h_0()
+        .gap(px(metrics::GRID));
     for (i, it) in sel.items.iter().take(answers).enumerate() {
         let selected = sel.sel == i;
         let fg = |normal| row_fg(t, selected, c.focused, normal);
@@ -440,8 +460,10 @@ fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) ->
     div()
         .flex()
         .flex_col()
+        .flex_shrink(1.0)
+        .min_h_0()
         .gap(px(metrics::STACK))
-        .child(top_line(c, queue, text(t, ty::HEADLINE).child(sel.title.clone())))
+        .child(top_line(c, queue, text(t, ty::HEADLINE).child(sel.title.clone())).flex_none())
         .child(list)
         .child(footer(
             &ViewCtx { t, focused: c.focused && submit_focused, dimmed: c.dimmed, hints: c.hints },
@@ -468,7 +490,7 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue, click: Option<&Click>) 
     }
     let cur = sel.highlighted();
     let items = &sel.items;
-    let mut head = div().flex().flex_col();
+    let mut head = div().flex().flex_col().flex_none();
     let mut command = None;
     let mut body = "";
     match step {
@@ -484,21 +506,31 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue, click: Option<&Click>) 
                 head = head.child(meta(t).child(format!("from {from}")));
             }
             head = head.child(meta(t).child(parts.why.to_string()));
-            command = Some(card(t).p(px(metrics::PAD)).child(code_lines(t, parts.body)));
+            command = Some(
+                card(t)
+                    .id("approval-command")
+                    .flex_shrink(1.0)
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(metrics::PAD))
+                    .child(code_lines(t, parts.body)),
+            );
         }
     }
-    let choices = div().flex().flex_col().children(items.iter().enumerate().map(|(i, it)| {
+    let choices = div().flex().flex_col().flex_none().children(items.iter().enumerate().map(|(i, it)| {
         let row = choice_row(c, body, cur == Some(i), &it.label, &it.detail, &(i + 1).to_string());
         pressable(row, ("dock-row", i), Press::Row(i), click)
     }));
     let note = sel.note.text();
     let note_on = sel.mode == Mode::Note;
-    let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on));
+    let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on).flex_none());
     let primary = cur.and_then(|i| items.get(i)).map(|it| it.label.as_str());
     let leading: &[&str] = if step == ApproveStep::Scope { &["Back"] } else { &[] };
     div()
         .flex()
         .flex_col()
+        .flex_shrink(1.0)
+        .min_h_0()
         .gap(px(metrics::STACK))
         .child(head)
         .children(command)
