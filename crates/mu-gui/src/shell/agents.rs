@@ -153,11 +153,18 @@ impl Shell {
         }
         self.polling = false;
         let (before, note) = (self.listing(cx), self.roster.note.clone());
+        let had_recent = recent.is_some();
         if let Some(recent) = recent {
             self.roster.recent = recent;
         }
         match local {
             Ok(rows) => {
+                // If a previously live local agent disappeared, refresh Recent on the next poll so it shows up
+                // promptly as resumable instead of waiting up to RECENT_EVERY (30 s).
+                let disappeared = self.roster.local.iter().any(|old| !rows.iter().any(|cur| cur.id == old.id));
+                if disappeared && !had_recent {
+                    self.recent_at = None;
+                }
                 self.roster.local = rows;
                 self.roster.note = None;
             }
@@ -188,11 +195,13 @@ impl Shell {
     /// The drafts' host and folder pop-ups offer what the last poll lists.
     pub(super) fn feed_places(&self, cx: &mut Context<Self>) {
         let places = crate::places::Places::of(&self.roster);
-        for view in self.sessions.values() {
+        for (key, view) in &self.sessions {
             let updatable = self.offers_update(view.read(cx).host_name());
+            let restartable = self.is_restartable_remote(*key);
             view.update(cx, |v, cx| {
                 v.set_places(places.clone(), cx);
                 v.set_updatable(updatable, cx);
+                v.set_restartable(restartable, cx);
             });
         }
     }
@@ -555,6 +564,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> SessionKey {
         let session = self.new_session(window, cx);
+        if let Some(view) = self.sessions.get(&session) {
+            view.update(cx, |v, _| v.set_resume_target(path.clone(), cwd.clone()));
+        }
         self.starting.insert(session, Instant::now());
         let mu = launch::mu_binary();
         cx.spawn_in(window, async move |this, cx| {

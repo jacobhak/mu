@@ -190,10 +190,11 @@ pub enum SessionEvent {
     Pushed(Pushed),
     /// The agent's host answered the first connection: its startup offers may be asked for.
     Connected,
-    /// The connection's button: close this tile, attach to the agent again (as its controller), or start a new draft
-    /// in place of an exited one.
+    /// The connection's button: close this tile, attach to the agent again (as its controller), restart an exited or
+    /// dead agent on its session, or start a new draft in place of an exited one.
     CloseTile,
     Reattach,
+    RestartAgent,
     /// A wire mismatch's `Update`: the window runs the update of the remote `host` and attaches again when it is done.
     UpdateHost(String),
     NewAgent,
@@ -224,6 +225,8 @@ pub struct SessionView {
     host_name: String,
     /// The id of the agent this tile attached to, when the app started it (`Started`).
     agent_id: Option<String>,
+    /// The session file this tile was asked to resume (kept even if the first resume attempt fails).
+    resume_session: Option<PathBuf>,
     /// The todo overlay shows its checklist (its header folds it).
     todo_open: bool,
     /// The next `PlanList` opens the `/deliver` picker rather than `/plans`.
@@ -246,6 +249,8 @@ pub struct SessionView {
     ended: bool,
     /// The tile's remote offers an update from here: what a wire mismatch with it can be mended by.
     updatable: bool,
+    /// The tile's remote offers `new` (with `--resume`) so an exited or dead agent there can be restarted in place.
+    restartable: bool,
     /// Queued messages the composer could not take back yet (it was in use).
     held_back: Vec<UserInput>,
     schedule: schedule::Schedule,
@@ -329,6 +334,7 @@ impl SessionView {
             host: None,
             host_name: host_name.clone(),
             agent_id: None,
+            resume_session: None,
             todo_open: true,
             pick_deliver: false,
             draft: None,
@@ -342,6 +348,7 @@ impl SessionView {
             conn: Some(ConnState::Attaching { host: host_name, messages: None }),
             ended: false,
             updatable: false,
+            restartable: false,
             held_back: Vec::new(),
             schedule: schedule::Schedule::default(),
             cursor: None,
@@ -494,6 +501,8 @@ impl SessionView {
                     tile::Item::Fork => {
                         self.send(Command::Fork);
                     }
+                    tile::Item::Restart => self.request_restart(window, cx),
+                    tile::Item::NewAgent => cx.emit(SessionEvent::NewAgent),
                     tile::Item::Detach => cx.emit(SessionEvent::CloseTile),
                     tile::Item::Stop => cx.emit(SessionEvent::StopAgent),
                 }
@@ -767,6 +776,75 @@ impl SessionView {
         self.agent_id = Some(id);
     }
 
+    /// Records the local session file and working directory this tile is resuming, so a failed resume can be retried.
+    pub fn set_resume_target(&mut self, path: PathBuf, cwd: Option<PathBuf>) {
+        self.resume_session = Some(path);
+        if let Some(cwd) = cwd.filter(|c| !c.as_os_str().is_empty()) {
+            self.cwd = cwd;
+        }
+    }
+
+    /// Sets the tile's working directory before the host reports it (used when restoring a remote tile).
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        if !cwd.as_os_str().is_empty() {
+            self.cwd = cwd;
+        }
+    }
+
+    /// Whether this tile knows a session it can restart in place when its agent dies.
+    pub fn can_restart(&self) -> bool {
+        self.draft.is_none() && (self.restartable || self.agent_id.is_some() || self.resume_session.is_some())
+    }
+
+    /// The local session (file path or agent id) and working directory to resume when restarting a local agent.
+    pub fn restart_target(&self) -> Option<(PathBuf, PathBuf)> {
+        let session = self
+            .agent
+            .status
+            .session_path
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| self.resume_session.clone())
+            .or_else(|| self.agent_id.as_ref().map(PathBuf::from))?;
+        Some((session, self.cwd.clone()))
+    }
+
+    /// Tells the shell to restart this tile's agent in place, dropping any stuck reconnect loop first.
+    pub(super) fn request_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_restart() {
+            return;
+        }
+        self.begin_restart(window, cx);
+        cx.emit(SessionEvent::RestartAgent);
+    }
+
+    /// Enters the restarting state while the shell spawns the replacement agent.
+    pub fn begin_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session = None;
+        self.drain_task = None;
+        self.ended = false;
+        self.agent.catching_up = false;
+        self.conn = Some(ConnState::Restarting { host: self.host_name.clone() });
+        self.settle(window, cx);
+    }
+
+    /// Cancels an in-flight restart and returns the dock to the exited state.
+    pub(super) fn cancel_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ended = true;
+        self.conn = Some(ConnState::Exited { host: self.host_name.clone(), can_restart: self.can_restart() });
+        self.notice("Restart cancelled");
+        cx.emit(SessionEvent::CancelStart);
+        self.settle(window, cx);
+    }
+
+    /// The restart failed: shows the error in the transcript and returns the dock to the exited state.
+    pub fn restart_failed(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent.local(Block::Error { text: why });
+        self.ended = true;
+        self.conn = Some(ConnState::Exited { host: self.host_name.clone(), can_restart: self.can_restart() });
+        self.settle(window, cx);
+    }
+
     pub fn agent_id(&self) -> Option<&str> {
         self.agent_id.as_deref()
     }
@@ -890,7 +968,7 @@ impl SessionView {
     /// The agent did not start: the reason is shown in the tile.
     pub fn start_failed(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
         self.agent.local(Block::Error { text: why });
-        self.conn = Some(ConnState::Exited { host: self.host_name.clone() });
+        self.conn = Some(ConnState::Exited { host: self.host_name.clone(), can_restart: self.can_restart() });
         self.ended = true;
         self.settle(window, cx);
     }
@@ -1398,6 +1476,24 @@ impl SessionView {
         if let Some(ConnState::WireMismatch { mismatch, can_update, .. }) = &mut self.conn {
             *can_update = updatable && mismatch.agent_behind();
         }
+        self.settle_dialogs();
+        cx.notify();
+    }
+
+    /// Whether the tile's remote offers `new` so an exited or dead agent there can be restarted in place.
+    pub fn set_restartable(&mut self, restartable: bool, cx: &mut Context<Self>) {
+        if self.restartable == restartable {
+            return;
+        }
+        self.restartable = restartable;
+        let can = self.can_restart();
+        match &mut self.conn {
+            Some(ConnState::Exited { can_restart, .. }) | Some(ConnState::Reconnecting { can_restart, .. }) => {
+                *can_restart = can;
+            }
+            _ => {}
+        }
+        self.settle_dialogs();
         cx.notify();
     }
 
@@ -2029,11 +2125,45 @@ impl SessionView {
     }
 }
 
-/// The seconds of a reconnect notice (`attach::RECONNECT_NOTICE`, the seconds, `s`): mu-front sends the notice as
-/// text only.
-fn retry_secs(text: &str) -> Option<u64> {
+/// What a reconnect notice from `mu_front::attach::drive` reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReconnectInfo {
+    pub secs: u64,
+    pub attempts: u32,
+    pub gone: bool,
+}
+
+fn parse_u64(s: &str) -> Option<u64> {
     // gate: allow(swallowed-error) text that is no countdown is None: it is not a reconnect notice
-    text.strip_prefix(mu_front::attach::RECONNECT_NOTICE)?.split('s').next()?.parse().ok()
+    s.parse().ok()
+}
+
+/// Parses a reconnect notice: either the initial `attach::RECONNECT_NOTICE` (`connection lost; reconnecting in Ns`)
+/// or a failed retry (`reconnecting failed (attempt K): <why>; trying again in Ns`).
+pub(super) fn reconnect_info(text: &str) -> Option<ReconnectInfo> {
+    if let Some(rest) = text.strip_prefix(mu_front::attach::RECONNECT_NOTICE) {
+        let secs = parse_u64(rest.split('s').next()?)?;
+        return Some(ReconnectInfo { secs, attempts: 0, gone: false });
+    }
+    let rest = text.strip_prefix("reconnecting failed (attempt ")?;
+    let (num, after) = rest.split_once("): ")?;
+    let attempts = u32::try_from(parse_u64(num)?).unwrap_or(u32::MAX);
+    let (why, tail) = after.rsplit_once("; trying again in ")?;
+    let secs = parse_u64(tail.split('s').next()?)?;
+    Some(ReconnectInfo { secs, attempts, gone: agent_is_gone(why) })
+}
+
+/// Whether a reconnect failure means the host answered that the agent does not exist (not a network blip).
+fn agent_is_gone(why: &str) -> bool {
+    let lower = why.to_ascii_lowercase();
+    why.contains("no agent with a session starting ")
+        || (lower.contains("cannot connect to ") && lower.contains("connection refused"))
+}
+
+/// The seconds of a reconnect notice (`attach::RECONNECT_NOTICE` or a failed retry).
+#[cfg(test)]
+fn retry_secs(text: &str) -> Option<u64> {
+    reconnect_info(text).map(|r| r.secs)
 }
 
 /// What a request effect asks, as the notification says it: the question, the approval's `<tool>: <summary>`.

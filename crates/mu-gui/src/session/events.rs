@@ -161,7 +161,9 @@ impl SessionView {
             }
             Ended::Failed(why) => {
                 self.agent.local(Block::Error { text: why });
-                self.conn = Some(ConnState::Exited { host });
+                self.agent.running = false;
+                self.agent.catching_up = false;
+                self.conn = Some(ConnState::Exited { host, can_restart: self.can_restart() });
             }
             Ended::Wire(mismatch) => {
                 let can_update = self.updatable && mismatch.agent_behind();
@@ -172,6 +174,8 @@ impl SessionView {
     }
 
     fn on_event(&mut self, e: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
+        /// Failed reconnect attempts with a "gone" error before giving up and offering Restart directly.
+        const GONE_ATTEMPTS: u32 = 3;
         let host = self.host_name.clone();
         let notice = match &e {
             AgentEvent::Notice(t) => Some(t.clone()),
@@ -187,7 +191,9 @@ impl SessionView {
             self.first_echoed();
         }
         if matches!(e, AgentEvent::Exit) {
-            self.conn = Some(ConnState::Exited { host: host.clone() });
+            self.agent.running = false;
+            self.agent.catching_up = false;
+            self.conn = Some(ConnState::Exited { host: host.clone(), can_restart: self.can_restart() });
         }
         // The turn's start is cleared by its end, so a finished turn's run time is read before the event.
         let started = self.agent.turn_started;
@@ -198,8 +204,18 @@ impl SessionView {
         self.emit_notices(&fx, started, cx);
         match notice.as_deref() {
             Some(text) => {
-                if let Some(secs) = retry_secs(text) {
-                    self.conn = Some(ConnState::Reconnecting { host, secs });
+                if let Some(info) = reconnect_info(text) {
+                    if info.gone && info.attempts >= GONE_ATTEMPTS && self.can_restart() {
+                        self.session = None;
+                        self.drain_task = None;
+                        self.ended = true;
+                        self.agent.running = false;
+                        self.agent.catching_up = false;
+                        self.conn = Some(ConnState::Exited { host, can_restart: self.can_restart() });
+                    } else {
+                        self.conn =
+                            Some(ConnState::Reconnecting { host, secs: info.secs, can_restart: self.can_restart() });
+                    }
                 }
             }
             None if !matches!(
@@ -208,6 +224,7 @@ impl SessionView {
                     ConnState::Exited { .. }
                         | ConnState::Detached { .. }
                         | ConnState::Starting { .. }
+                        | ConnState::Restarting { .. }
                         | ConnState::StartFailed { .. }
                 )
             ) =>

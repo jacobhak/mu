@@ -134,10 +134,13 @@ impl Shell {
     ) -> SessionKey {
         let key = self.new_session(window, cx);
         let Some(a) = &saved.attach else { return key };
-        if let Some(host) = a.host.clone()
-            && let Some(view) = self.sessions.get(&key)
-        {
-            view.update(cx, |v, _| v.set_host_name(host));
+        if let Some(view) = self.sessions.get(&key) {
+            view.update(cx, |v, _| {
+                if let Some(host) = a.host.clone() {
+                    v.set_host_name(host);
+                }
+                v.set_cwd(saved.cwd.clone());
+            });
         }
         self.opened.insert(key, id.to_string());
         self.remote_tiles.insert(key, saved.clone());

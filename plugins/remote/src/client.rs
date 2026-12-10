@@ -92,17 +92,30 @@ fn start(adapter: &Adapter, mut s: StartAgent) -> Result<String> {
     adapter.start(&Start::Agent(s), &mut |p| eprintln!("mu-remote: {p}…"))
 }
 
-/// `mu-remote new NAME [--model M] [--dir PATH]`: starts an agent on the remote, in `PATH` there when given
-/// (no repository is sent then), and prints a session-source row for it (sources contract 2: what
-/// `/remote new` attaches with). Progress goes to stderr.
-pub fn new_agent(name: &str, model: Option<String>, dir: Option<String>) -> Result<i32> {
+/// `mu-remote new NAME [--model M] [--dir PATH] [--resume ID]`: starts an agent on the remote, in `PATH` there when
+/// given (no repository is sent then), and prints a session-source row for it (sources contract 2: what `/remote new`
+/// attaches with). With `--resume ID`, joins the live agent that already holds `ID` if one runs, else starts one that
+/// resumes it. Progress goes to stderr.
+pub fn new_agent(name: &str, model: Option<String>, dir: Option<String>, resume: Option<String>) -> Result<i32> {
     let cfg = Config::load()?;
     let (name, remote) = cfg.pick(Some(name))?;
     let adapter = Adapter::from_config(name, remote)?;
     if !adapter.trusted() {
         return Err(adapter.untrusted_agent());
     }
-    let id = start(&adapter, StartAgent { model, dir, ..Default::default() })?;
+    let id = match resume {
+        Some(raw) => {
+            let found = agents(&adapter)?;
+            match plan(&Want::Resume(id_of(Path::new(&raw))), &found, model.as_deref())? {
+                Plan::Connect(id) => id,
+                Plan::Start(mut s) => {
+                    s.dir = dir;
+                    start(&adapter, s)?
+                }
+            }
+        }
+        None => start(&adapter, StartAgent { model, dir, ..Default::default() })?,
+    };
     println!("{}", crate::rows::started_row(name, remote, &adapter, &id)?);
     Ok(0)
 }

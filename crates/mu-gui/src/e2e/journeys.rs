@@ -922,3 +922,96 @@ fn an_ask_with_artifacts_shows_them_and_its_answer_reaches_the_agent(cx: &mut Te
         app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("the user picked Notes"))
     });
 }
+
+/// Stopping a local agent leaves the tile in `Exited` with `Restart`; pressing Return restarts it in place on the
+/// same session so the prior conversation returns and new prompts work.
+#[gpui::test]
+fn a_stopped_local_agent_can_be_restarted_in_place(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "first hello");
+    app.wait_for("the first reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = env.agents().remove(0).id;
+
+    crate::guard::background(|| crate::launch::stop_agent(&env.mu, &id)).expect("stop the agent");
+    app.wait_for("the exited dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("exited")));
+    assert!(app.bounds("dock-primary").is_some(), "Restart button is shown");
+
+    app.press("enter");
+    app.wait_for("the restarted agent to attach", |app| {
+        app.vcx.read_entity(&view, |v, _| v.ready() && v.transcript_text().contains("hello from the fake"))
+    });
+    assert_eq!(env.agents().len(), 1, "one resumed agent runs");
+    assert_eq!(env.agents()[0].id, id, "the same session id was resumed");
+    assert!(env.started().contains(&id), "the restarted agent stays tracked for quit");
+
+    send(&mut app, "second hello");
+    app.wait_for("the follow-up reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().matches("hello from the fake").count() >= 2)
+    });
+}
+
+/// Killing a local agent abruptly (`SIGKILL`) drops the pipe into `Reconnecting` with `Restart`; pressing Return
+/// stops the retry loop and restarts the agent in place on the same session.
+#[gpui::test]
+fn a_killed_local_agent_can_be_restarted_from_reconnecting(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "before crash");
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = env.agents().remove(0).id;
+    let rec: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(env.home.join("run").join(format!("{id}.json"))).expect("owner record"),
+    )
+    .expect("owner json");
+    let pid = rec["pid"].as_i64().expect("agent pid") as i32;
+    // SAFETY: kills the test's own detached agent process.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+
+    app.wait_for("reconnecting dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("reconnecting")));
+    app.press("enter");
+    app.wait_for("the restarted agent to attach", |app| {
+        app.vcx.read_entity(&view, |v, _| v.ready() && v.transcript_text().contains("hello from the fake"))
+    });
+    assert_eq!(env.agents().len(), 1, "one resumed agent runs after SIGKILL");
+    assert_eq!(env.agents()[0].id, id, "the same session id was resumed");
+    send(&mut app, "after crash");
+    app.wait_for("the reply after restart", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().matches("hello from the fake").count() >= 2)
+    });
+}
+
+/// Stopping a remote agent leaves the tile in `Exited` with `Restart`; pressing Return runs `new --resume <id>` on
+/// the remote and reattaches the same tile with its conversation intact.
+#[gpui::test]
+fn a_stopped_remote_agent_can_be_restarted_in_place(cx: &mut TestAppContext) {
+    let env = remote_env();
+    let mut app = App::launch(cx);
+    draft_on(&mut app, "here", env.work.path());
+    let view = app.session();
+    send(&mut app, "hi remote");
+    app.wait_for("the first remote reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = env.agents().remove(0).id;
+
+    crate::guard::background(|| crate::launch::stop_agent(&env.mu, &id)).expect("stop the remote agent");
+    app.wait_for("the remote exited dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("exited")));
+    app.press("enter");
+    app.wait_for("the remote agent to restart and replay", |app| {
+        app.vcx.read_entity(&view, |v, _| v.ready() && v.transcript_text().contains("hello from the fake"))
+    });
+    assert_eq!(env.agents().len(), 1, "one remote agent runs after restart");
+    assert_eq!(env.agents()[0].id, id, "the same remote session id was resumed");
+    assert!(env.started().ids().is_empty(), "a restarted remote agent is not tracked in local started.json");
+    send(&mut app, "still there");
+    app.wait_for("the follow-up remote reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().matches("hello from the fake").count() >= 2)
+    });
+}

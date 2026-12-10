@@ -77,9 +77,11 @@ pub enum ConnState {
     Reconnecting {
         host: String,
         secs: u64,
+        can_restart: bool,
     },
     Exited {
         host: String,
+        can_restart: bool,
     },
     /// The client let go; the agent keeps running on `host`.
     Detached {
@@ -87,6 +89,10 @@ pub enum ConnState {
     },
     /// A draft tile's first message was sent: an agent is being started on `host`.
     Starting {
+        host: String,
+    },
+    /// A dead or exited agent is being restarted on `host`, resuming its session.
+    Restarting {
         host: String,
     },
     /// The agent did not start; the message is back in the composer.
@@ -126,10 +132,13 @@ impl ConnState {
                 format!("Attaching to {host} and catching up on {}", crate::ux::copy::count(*n, "message", "messages"))
             }
             ConnState::Attaching { host, messages: None } => format!("Attaching to {host}"),
-            ConnState::Reconnecting { host, secs } => format!("Connection to {host} lost · reconnecting in {secs}s"),
-            ConnState::Exited { host } => format!("The agent on {host} exited"),
+            ConnState::Reconnecting { host, secs, .. } => {
+                format!("Connection to {host} lost · reconnecting in {secs}s")
+            }
+            ConnState::Exited { host, .. } => format!("The agent on {host} exited"),
             ConnState::Detached { host } => format!("Detached · the agent on {host} keeps running"),
             ConnState::Starting { host } => format!("Starting an agent on {host}…"),
+            ConnState::Restarting { host } => format!("Restarting the agent on {host}…"),
             ConnState::StartFailed { host, why } => format!("The agent did not start on {host}: {why}"),
             ConnState::WireMismatch { host, mismatch, can_update } => Self::mismatch_line(host, mismatch, *can_update),
         };
@@ -140,10 +149,12 @@ impl ConnState {
     pub fn buttons(&self) -> (&'static [&'static str], Option<&'static str>) {
         match self {
             ConnState::Attaching { .. } => (&["Cancel"], None),
-            ConnState::Reconnecting { .. } => (&["Cancel"], None),
-            ConnState::Exited { .. } => (&["Close Tile"], Some("New Agent")),
+            ConnState::Reconnecting { can_restart: true, .. } => (&["Cancel"], Some("Restart")),
+            ConnState::Reconnecting { can_restart: false, .. } => (&["Cancel"], None),
+            ConnState::Exited { can_restart: true, .. } => (&["Close Tile", "New Agent"], Some("Restart")),
+            ConnState::Exited { can_restart: false, .. } => (&["Close Tile"], Some("New Agent")),
             ConnState::Detached { .. } => (&["Close Tile"], Some("Attach")),
-            ConnState::Starting { .. } => (&["Cancel"], None),
+            ConnState::Starting { .. } | ConnState::Restarting { .. } => (&["Cancel"], None),
             ConnState::StartFailed { .. } => (&["Close Tile"], Some("Try Again")),
             ConnState::WireMismatch { can_update: true, .. } => (&["Retry"], Some("Update")),
             ConnState::WireMismatch { can_update: false, .. } => (&[], Some("Retry")),
@@ -277,6 +288,12 @@ pub fn hints(d: &Dock, km: &Keymap) -> Vec<(String, String)> {
             let enter = primary.map(|p| (chord("Enter"), p.to_string()));
             if *can_update { enter.into_iter().chain([retry]).collect() } else { enter.into_iter().collect() }
         }
+        Dock::Connection(s @ ConnState::Exited { can_restart: true, .. }) => {
+            let (leading, primary) = s.buttons();
+            let mut out = button_hints(leading, primary);
+            out.insert(1, (chord("N"), "New Agent".to_string()));
+            out
+        }
         Dock::Connection(s) => {
             let (leading, primary) = s.buttons();
             button_hints(leading, primary)
@@ -360,9 +377,18 @@ mod tests {
 
     #[test]
     fn connection_lines_and_buttons() {
-        let reconnecting = ConnState::Reconnecting { host: "test-cluster".into(), secs: 4 };
+        let reconnecting = ConnState::Reconnecting { host: "test-cluster".into(), secs: 4, can_restart: false };
         assert_eq!(reconnecting.line().as_str(), "Connection to test-cluster lost · reconnecting in 4s");
-        assert_eq!(reconnecting.buttons(), (&["Cancel"][..], None), "there is nothing to reconnect now with");
+        assert_eq!(reconnecting.buttons(), (&["Cancel"][..], None));
+        let reconnecting_restart = ConnState::Reconnecting { host: "test-cluster".into(), secs: 4, can_restart: true };
+        assert_eq!(reconnecting_restart.buttons(), (&["Cancel"][..], Some("Restart")));
+        let exited_restart = ConnState::Exited { host: "devbox".into(), can_restart: true };
+        assert_eq!(exited_restart.buttons(), (&["Close Tile", "New Agent"][..], Some("Restart")));
+        let exited_plain = ConnState::Exited { host: "devbox".into(), can_restart: false };
+        assert_eq!(exited_plain.buttons(), (&["Close Tile"][..], Some("New Agent")));
+        let restarting = ConnState::Restarting { host: "devbox".into() };
+        assert_eq!(restarting.line().as_str(), "Restarting the agent on devbox…");
+        assert_eq!(restarting.buttons(), (&["Cancel"][..], None));
         let attaching = |messages| ConnState::Attaching { host: "devbox".into(), messages };
         assert_eq!(attaching(Some(214)).line().as_str(), "Attaching to devbox and catching up on 214 messages");
         assert_eq!(attaching(None).line().as_str(), "Attaching to devbox");
@@ -455,8 +481,25 @@ mod tests {
 
     #[test]
     fn connection_hints_read_its_buttons() {
-        let d = Dock::Connection(ConnState::Reconnecting { host: "h".into(), secs: 1 });
+        let d = Dock::Connection(ConnState::Reconnecting { host: "h".into(), secs: 1, can_restart: false });
         let km = Keymap::defaults();
         assert_eq!(hints(&d, &km), [(crate::ux::copy::keys("Esc"), "Cancel".to_string())]);
+        let d = Dock::Connection(ConnState::Exited { host: "h".into(), can_restart: true });
+        assert_eq!(
+            hints(&d, &km),
+            [
+                (crate::ux::copy::keys("Enter"), "Restart".to_string()),
+                (crate::ux::copy::keys("N"), "New Agent".to_string()),
+                (crate::ux::copy::keys("Esc"), "Close Tile".to_string()),
+            ]
+        );
+        let d = Dock::Connection(ConnState::Reconnecting { host: "h".into(), secs: 1, can_restart: true });
+        assert_eq!(
+            hints(&d, &km),
+            [
+                (crate::ux::copy::keys("Enter"), "Restart".to_string()),
+                (crate::ux::copy::keys("Esc"), "Cancel".to_string()),
+            ]
+        );
     }
 }

@@ -157,7 +157,7 @@ fn every_pending_state_can_be_left_by_esc_and_by_its_button(cx: &mut TestAppCont
                         before: Vec::new(),
                     });
                 } else if state == "reconnecting" {
-                    v.conn = Some(ConnState::Reconnecting { host: host(v), secs: 3 });
+                    v.conn = Some(ConnState::Reconnecting { host: host(v), secs: 3, can_restart: false });
                 } else {
                     v.conn = Some(ConnState::Attaching { host: host(v), messages: None });
                 }
@@ -604,12 +604,102 @@ fn a_dropped_connection_shows_its_state_in_the_dock(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     event(vcx, &view, AgentEvent::Notice("connection lost; reconnecting in 2s (Ctrl-C quits)".into()));
     view.read_with(vcx, |v, _| {
-        assert_eq!(v.conn, Some(ConnState::Reconnecting { host: v.host_name.clone(), secs: 2 }));
+        assert_eq!(v.conn, Some(ConnState::Reconnecting { host: v.host_name.clone(), secs: 2, can_restart: false }));
         assert!(matches!(v.dialogs.shown, Some(Dock::Connection(_))), "the state is the dock");
         assert!(!v.request_docked(), "but no request");
     });
+    event(
+        vcx,
+        &view,
+        AgentEvent::Notice(
+            "reconnecting failed (attempt 1): ssh: timeout; trying again in 4s · /reconnect retries now, Ctrl-C quits"
+                .into(),
+        ),
+    );
+    view.read_with(vcx, |v, _| {
+        assert_eq!(
+            v.conn,
+            Some(ConnState::Reconnecting { host: v.host_name.clone(), secs: 4, can_restart: false }),
+            "failed retry updates the backoff countdown"
+        );
+    });
     event(vcx, &view, AgentEvent::Replay(false));
     view.read_with(vcx, |v, _| assert!(v.conn.is_none(), "live again"));
+}
+
+#[gpui::test]
+fn repeated_gone_reconnect_failures_give_up_and_offer_restart(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.update(vcx, |v, _| {
+        v.set_agent_id("dead-1".into());
+        v.agent.running = true;
+    });
+    for (attempt, secs) in [(1, 2), (2, 4)] {
+        event(
+            vcx,
+            &view,
+            AgentEvent::Notice(format!(
+                "reconnecting failed (attempt {attempt}): no agent with a session starting dead-1 is running; trying again in {secs}s · /reconnect retries now, Ctrl-C quits"
+            )),
+        );
+        view.read_with(vcx, |v, _| {
+            assert_eq!(
+                v.conn,
+                Some(ConnState::Reconnecting { host: v.host_name.clone(), secs, can_restart: true }),
+                "early attempts stay reconnecting with Restart offered"
+            );
+        });
+    }
+    event(
+        vcx,
+        &view,
+        AgentEvent::Notice(
+            "reconnecting failed (attempt 3): no agent with a session starting dead-1 is running; trying again in 8s · /reconnect retries now, Ctrl-C quits"
+                .into(),
+        ),
+    );
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.conn, Some(ConnState::Exited { host: v.host_name.clone(), can_restart: true }));
+        assert!(v.ended && !v.agent.running, "marks ended and stops showing a running turn");
+    });
+
+    // Pressing Enter requests a restart; Esc during Restarting cancels back to Exited.
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = events.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &SessionEvent, _| match ev {
+            SessionEvent::RestartAgent => seen.borrow_mut().push("restart"),
+            SessionEvent::CancelStart => seen.borrow_mut().push("cancel"),
+            _ => {}
+        })
+    });
+    view.update_in(vcx, |v, window, cx| v.dock_press(Press::Primary, window, cx));
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.conn, Some(ConnState::Restarting { host: v.host_name.clone() }));
+        assert_eq!(events.borrow().as_slice(), ["restart"]);
+    });
+    view.update_in(vcx, |v, window, cx| v.dock_press(Press::Cancel, window, cx));
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.conn, Some(ConnState::Exited { host: v.host_name.clone(), can_restart: true }));
+        assert_eq!(events.borrow().as_slice(), ["restart", "cancel"]);
+    });
+}
+
+#[gpui::test]
+fn a_tile_with_nothing_to_restart_keeps_retrying_when_the_agent_is_gone(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    for attempt in 1..=5 {
+        event(
+            vcx,
+            &view,
+            AgentEvent::Notice(format!(
+                "reconnecting failed (attempt {attempt}): no agent with a session starting x is running; trying again in 8s"
+            )),
+        );
+    }
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.conn, Some(ConnState::Reconnecting { host: v.host_name.clone(), secs: 8, can_restart: false }));
+    });
 }
 
 #[gpui::test]
@@ -671,6 +761,12 @@ fn a_retry_wait_reads_its_seconds_from_the_reconnect_notice() {
     assert_eq!(retry_secs("not connected: waiting to reconnect"), None);
     let sent = mu_front::attach::reconnect_notice(Duration::from_secs(7), "/reconnect retries now, Ctrl-C quits");
     assert_eq!(retry_secs(&sent), Some(7));
+    let failed = "reconnecting failed (attempt 2): no agent with a session starting abc is running; trying again in 4s · /reconnect retries now, Ctrl-C quits";
+    assert_eq!(reconnect_info(failed), Some(ReconnectInfo { secs: 4, attempts: 2, gone: true }));
+    let stale_sock = "reconnecting failed (attempt 3): cannot connect to /tmp/abc.sock: Connection refused (os error 111); trying again in 8s · /reconnect retries now, Ctrl-C quits";
+    assert_eq!(reconnect_info(stale_sock), Some(ReconnectInfo { secs: 8, attempts: 3, gone: true }));
+    let network = "reconnecting failed (attempt 3): ssh: connect to host devbox: Operation timed out; trying again in 8s · /reconnect retries now, Ctrl-C quits";
+    assert_eq!(reconnect_info(network), Some(ReconnectInfo { secs: 8, attempts: 3, gone: false }));
 }
 
 // ------------------------------------------------------------------ the script agent, as bridge/tests.rs has it
