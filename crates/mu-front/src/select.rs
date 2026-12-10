@@ -122,6 +122,9 @@ pub struct Select {
     pub described: bool,
     /// Left (with the filter empty) and Shift-Tab return `SelectResult::Back`.
     pub back: bool,
+    /// Left and Right (with the filter empty) move the highlight, as Up and Down do, for options laid out in a row:
+    /// Tab alone takes a note, and Shift-Tab goes back.
+    pub horizontal: bool,
 }
 
 impl Select {
@@ -154,7 +157,14 @@ impl Select {
             details: Vec::new(),
             described: false,
             back: false,
+            horizontal: false,
         }
+    }
+
+    /// Left and Right move the highlight (see `horizontal`).
+    pub fn horizontal(mut self) -> Self {
+        self.horizontal = true;
+        self
     }
 
     pub fn multi(mut self) -> Self {
@@ -340,6 +350,12 @@ impl Select {
         }
         if km.hit(&keymap::SELECT_CANCEL, &key) {
             SelectResult::Cancelled
+        } else if self.horizontal && self.filter.is_empty() && km.hit(&keymap::SELECT_BACK_EMPTY, &key) {
+            self.step(-1, n);
+            SelectResult::Pending
+        } else if self.horizontal && self.filter.is_empty() && km.hit(&keymap::SELECT_NOTE_EMPTY, &key) {
+            self.step(1, n);
+            SelectResult::Pending
         } else if self.back && km.hit(&keymap::SELECT_BACK, &key)
             || self.back && self.filter.is_empty() && km.hit(&keymap::SELECT_BACK_EMPTY, &key)
         {
@@ -601,6 +617,23 @@ mod tests {
         assert!(matches!(s.on_key(Key::new(KeyCode::BackTab, Mods::SHIFT), &km), SelectResult::Back));
         type_str(&mut s, "b", &km);
         assert!(matches!(s.on_key(key(KeyCode::Left), &km), SelectResult::Pending), "with a filter, Left moves");
+    }
+
+    #[test]
+    fn a_row_of_options_moves_on_left_and_right_and_takes_its_note_on_tab() {
+        let km = Keymap::defaults();
+        let mut s = Select::new("t", items(&["a", "b", "c"])).notes().back_keys(true).horizontal();
+        s.on_key(key(KeyCode::Right), &km);
+        s.on_key(key(KeyCode::Right), &km);
+        s.on_key(key(KeyCode::Left), &km);
+        assert_eq!(s.highlighted(), Some(1), "left and right move, where right alone would start a note");
+        assert!(!s.is_typing());
+        s.on_key(key(KeyCode::Tab), &km);
+        assert!(s.is_typing(), "tab starts the note");
+        type_str(&mut s, "x", &km);
+        assert!(matches!(s.on_key(key(KeyCode::Enter), &km), SelectResult::Noted(p, n) if p == vec![1] && n == "x"));
+        let mut s = Select::new("t", items(&["a", "b"])).back_keys(true).horizontal();
+        assert!(matches!(s.on_key(Key::new(KeyCode::BackTab, Mods::SHIFT), &km), SelectResult::Back));
     }
 
     #[test]

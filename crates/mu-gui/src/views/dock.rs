@@ -327,7 +327,7 @@ mod tests {
             header: Some("Header".into()),
             options: ["one", "two"]
                 .iter()
-                .map(|l| AskOption { label: (*l).into(), description: None, preview: None, kind: None })
+                .map(|l| AskOption { label: (*l).into(), description: None, preview: None, kind: None, artifact: None })
                 .collect(),
             multi: false,
             recommended: None,

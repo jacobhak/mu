@@ -78,7 +78,7 @@ fn question(q: &str, options: &[&str]) -> AskQuestion {
         header: None,
         options: options
             .iter()
-            .map(|o| AskOption { label: (*o).into(), description: None, preview: None, kind: None })
+            .map(|o| AskOption { label: (*o).into(), description: None, preview: None, kind: None, artifact: None })
             .collect(),
         multi: false,
         recommended: None,
@@ -2026,4 +2026,437 @@ fn read_tool_result_image_renders_thumbnail_and_opens_quicklook(cx: &mut TestApp
     view.update_in(vcx, |v, window, cx| v.touch(Touch::Image(block_id, 0), window, cx));
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(vcx.debug_bounds("quicklook").is_some(), "clicking the read thumbnail opens Quick Look");
+}
+
+// ---------------------------------------------------------------------------------------------------- ask artifacts
+
+mod artifacts {
+    use super::*;
+    use crate::pane;
+    use mu_base::config::AskLayout;
+    use mu_base::events::{Answer, Artifact};
+    use mu_front::host::images::{IMAGE_BYTES, ImageReply};
+    use mu_front::limits::ARTIFACT_PAGE_BYTES;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+
+    /// A directory of a test's files, and the shared turn on the environment that its blob store needs: the store is
+    /// under `MU_HOME`, which an end-to-end test moves.
+    struct Kept {
+        dir: mu_testutil::TempDir,
+        _turn: Rc<std::sync::RwLockReadGuard<'static, ()>>,
+    }
+
+    impl Kept {
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+    }
+
+    /// The turn of the test running on this thread: one for all its `artifact` calls, released when the last of them
+    /// is dropped, so no thread holds it past its test.
+    fn turn() -> Rc<std::sync::RwLockReadGuard<'static, ()>> {
+        thread_local! {
+            static HELD: std::cell::RefCell<std::rc::Weak<std::sync::RwLockReadGuard<'static, ()>>> =
+                const { std::cell::RefCell::new(std::rc::Weak::new()) };
+        }
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            held.upgrade().unwrap_or_else(|| {
+                let turn = Rc::new(crate::e2e::env_turn());
+                *held = Rc::downgrade(&turn);
+                turn
+            })
+        })
+    }
+
+    /// The artifact of `bytes` kept as `name` in a directory of its own, as the tool would load it.
+    fn artifact(name: &str, bytes: &[u8]) -> (Kept, Artifact) {
+        let turn = turn();
+        mu_testutil::home();
+        let dir = mu_testutil::tmp();
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+        let loaded = mu_base::artifact::load(name, |n| dir.path().join(n)).unwrap();
+        (Kept { dir, _turn: turn }, loaded)
+    }
+
+    fn url(target: &str) -> Artifact {
+        mu_base::artifact::load(target, |p| PathBuf::from(p)).unwrap()
+    }
+
+    fn ask(labels: &[&str], artifacts: Vec<Option<Artifact>>) -> (AgentEvent, oneshot::Receiver<Option<Vec<Answer>>>) {
+        let mut q = question("Which one?", labels);
+        for (o, a) in q.options.iter_mut().zip(artifacts) {
+            o.artifact = a;
+        }
+        let (reply, rx) = oneshot::channel();
+        (AgentEvent::Ask { questions: vec![q], reply }, rx)
+    }
+
+    /// What was handed to the system's app since the last call.
+    fn handed() -> Vec<PathBuf> {
+        super::super::artifacts::HANDED.with(|h| std::mem::take(&mut *h.borrow_mut()))
+    }
+
+    fn state(vcx: &mut VisualTestContext, view: &Entity<SessionView>) -> String {
+        view.read_with(vcx, |v, _| v.artifact_state())
+    }
+
+    fn press(vcx: &mut VisualTestContext, view: &Entity<SessionView>, code: KeyCode) {
+        assert!(key(vcx, view, Key::plain(code)), "{code:?} reaches the ask");
+        vcx.run_until_parked();
+    }
+
+    fn draw(vcx: &mut VisualTestContext) {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
+    fn three_images_fill_the_tile_and_the_arrows_follow_them_until_a_digit_answers(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let held: Vec<_> = (1..=3u8).map(|n| artifact(&format!("{n}.png"), &[PNG, &[n; 40]].concat())).collect();
+        let (event_, mut rx) = ask(&["One", "Two", "Three"], held.iter().map(|(_, a)| Some(a.clone())).collect());
+        event(vcx, &view, event_);
+        vcx.run_until_parked();
+        draw(vcx);
+        assert_eq!(state(vcx, &view), "One: image");
+        view.read_with(vcx, |v, _| {
+            assert!(v.ask_with_artifacts() && !v.artifact_pane_shown(), "layout A: no pane beside the tile");
+        });
+        assert!(vcx.debug_bounds("dock-row-2").is_some(), "the strip has its three options");
+        assert!(vcx.debug_bounds("artifact-surface").is_some(), "the artifact fills the tile's body");
+        press(vcx, &view, KeyCode::Right);
+        assert_eq!(state(vcx, &view), "Two: image", "→ shows the next option's artifact");
+        press(vcx, &view, KeyCode::Left);
+        press(vcx, &view, KeyCode::Left);
+        assert_eq!(state(vcx, &view), "One: image", "← from the first goes to Other, which keeps the artifact");
+        press(vcx, &view, KeyCode::Left);
+        assert_eq!(state(vcx, &view), "Three: image", "← wraps");
+        // The switcher highlights too.
+        view.update_in(vcx, |v, window, cx| v.highlight_option(1, window, cx));
+        assert_eq!(state(vcx, &view), "Two: image");
+        press(vcx, &view, KeyCode::Char('3'));
+        match rx.try_recv() {
+            Ok(Some(answers)) => assert!(matches!(&answers[0], Answer::Options(p) if p == &["Three"]), "{answers:?}"),
+            other => panic!("{other:?}"),
+        }
+        view.read_with(vcx, |v, _| assert_eq!(v.artifact_state(), "none", "the artifacts go with the ask"));
+    }
+
+    #[gpui::test]
+    fn the_strip_offers_other_and_skip_and_the_artifact_stays_while_they_are_highlighted(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let held: Vec<_> = (1..=2u8).map(|n| artifact(&format!("{n}.png"), &[PNG, &[n; 40]].concat())).collect();
+        let mut q = question("Which one?", &["One", "Two"]);
+        q.skippable = true;
+        for (o, (_, a)) in q.options.iter_mut().zip(&held) {
+            o.artifact = Some(a.clone());
+        }
+        let (reply, mut rx) = oneshot::channel();
+        event(vcx, &view, AgentEvent::Ask { questions: vec![q], reply });
+        vcx.run_until_parked();
+        draw(vcx);
+        assert!(vcx.debug_bounds("dock-row-2").is_some(), "Other is a row of the strip");
+        assert!(vcx.debug_bounds("dock-row-3").is_some(), "Skip is a row of the strip");
+        press(vcx, &view, KeyCode::Right);
+        press(vcx, &view, KeyCode::Right);
+        draw(vcx);
+        assert_eq!(state(vcx, &view), "Two: image", "the artifact stays while Other is highlighted");
+        assert!(vcx.debug_bounds("artifact-surface").is_some());
+        press(vcx, &view, KeyCode::Enter);
+        for c in "hi".chars() {
+            press(vcx, &view, KeyCode::Char(c));
+        }
+        press(vcx, &view, KeyCode::Enter);
+        match rx.try_recv() {
+            Ok(Some(answers)) => assert!(matches!(&answers[0], Answer::Custom(t) if t == "hi"), "{answers:?}"),
+            other => panic!("{other:?}"),
+        }
+        let (event_, mut rx) = ask(&["One", "Two"], held.iter().map(|(_, a)| Some(a.clone())).collect());
+        let AgentEvent::Ask { mut questions, reply } = event_ else { unreachable!() };
+        questions[0].skippable = true;
+        event(vcx, &view, AgentEvent::Ask { questions, reply });
+        for _ in 0..3 {
+            press(vcx, &view, KeyCode::Right);
+        }
+        press(vcx, &view, KeyCode::Enter);
+        match rx.try_recv() {
+            Ok(Some(answers)) => assert!(matches!(&answers[0], Answer::Skipped), "{answers:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn a_note_goes_with_tab_and_arrows_edit_it_instead_of_moving(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let (_dir, a) = artifact("a.png", PNG);
+        let (event_, mut rx) = ask(&["One", "Two"], vec![Some(a.clone()), Some(a)]);
+        event(vcx, &view, event_);
+        press(vcx, &view, KeyCode::Tab);
+        for c in "ok".chars() {
+            press(vcx, &view, KeyCode::Char(c));
+        }
+        press(vcx, &view, KeyCode::Enter);
+        match rx.try_recv() {
+            Ok(Some(answers)) => {
+                assert!(matches!(&answers[0], Answer::Noted { picks, note } if picks == &["One"] && note == "ok"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn a_document_is_read_a_part_at_a_time_and_space_goes_through_it(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let line = "word ".repeat(15) + "\n";
+        let text = line.repeat(ARTIFACT_PAGE_BYTES * 5 / line.len() / 2);
+        let (_dir, doc) = artifact("big.md", text.as_bytes());
+        let (_dir2, short) = artifact("short.txt", b"just\nthis");
+        let (event_, _rx) = ask(&["Long", "Short"], vec![Some(doc.clone()), Some(short)]);
+        event(vcx, &view, event_);
+        vcx.run_until_parked();
+        let size = text.len();
+        let first = state(vcx, &view);
+        assert!(first.starts_with("Long: document 0.."), "{first}");
+        assert!(first.ends_with(&format!("of {size}")), "{first}");
+        view.read_with(vcx, |v, _| {
+            let held = v.artifacts.doc.as_ref().and_then(|d| d.page.as_ref()).map(|(p, _)| p.text.len());
+            assert!(
+                held.is_some_and(|n| n <= ARTIFACT_PAGE_BYTES && n > ARTIFACT_PAGE_BYTES / 2),
+                "one part is held: {held:?}"
+            );
+        });
+        // Space scrolls a screenful and, at the end of the part, goes on to the next part; Shift+Space at the top of
+        // a part goes back.
+        let mut second = state(vcx, &view);
+        for _ in 0..200 {
+            if second != first {
+                break;
+            }
+            press(vcx, &view, KeyCode::Char(' '));
+            second = state(vcx, &view);
+        }
+        assert!(second.starts_with("Long: document ") && !second.starts_with("Long: document 0.."), "{second}");
+        assert!(key(vcx, &view, Key::new(KeyCode::Char(' '), mu_front::keys::Mods::SHIFT)));
+        vcx.run_until_parked();
+        assert_eq!(state(vcx, &view), first, "Shift+Space is back at the first part");
+        press(vcx, &view, KeyCode::Right);
+        assert_eq!(state(vcx, &view), "Short: document 0..9 of 9", "a short document is one part");
+        assert!(view.read_with(vcx, |v, _| v.artifacts.doc.as_ref().is_some_and(|d| d.before.is_empty())));
+    }
+
+    #[gpui::test]
+    fn a_page_is_a_card_that_opens_once_asked_and_says_so(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let (_dir, html) = artifact("page.html", b"<h1>hi</h1>");
+        let (event_, _rx) = ask(&["Site", "File"], vec![Some(url("https://example.com/a")), Some(html)]);
+        event(vcx, &view, event_);
+        vcx.run_until_parked();
+        draw(vcx);
+        assert_eq!(state(vcx, &view), "Site: link");
+        assert!(vcx.debug_bounds("artifact-open").is_some(), "the card has its button");
+        view.read_with(vcx, |v, _| assert!(v.artifacts.opened.is_empty()));
+        press(vcx, &view, KeyCode::Char('o'));
+        view.read_with(vcx, |v, _| assert!(v.artifacts.opened.contains("https://example.com/a"), "o opens it"));
+        assert_eq!(vcx.opened_url().as_deref(), Some("https://example.com/a"));
+        press(vcx, &view, KeyCode::Right);
+        view.read_with(vcx, |v, _| assert!(v.artifacts.opened.len() == 1, "the other card is not opened"));
+    }
+
+    #[gpui::test]
+    fn a_remote_agents_blob_is_asked_for_once_and_kept_in_the_local_store(cx: &mut TestAppContext) {
+        use crate::bridge::{HostProxy, SessionIn};
+        let (view, vcx) = setup(cx);
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        view.update(vcx, |v, _| {
+            v.host = Some(HostProxy::new(tx));
+            v.set_host_name("dev-vm".into());
+        });
+        let (_dir, a) = artifact("far.md", b"# from the other machine");
+        // This machine has no such blob: it is the agent's.
+        let file = mu_base::image::blob_path(&a.blob).expect("stored by the tool");
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let (event_, _rx) = ask(&["Far", "Plain"], vec![Some(a.clone()), None]);
+        event(vcx, &view, event_);
+        vcx.run_until_parked();
+        assert_eq!(state(vcx, &view), "Far: fetching");
+        match calls.try_recv() {
+            Ok(SessionIn::HostCall { name, args, reply }) if name == IMAGE_BYTES => {
+                assert_eq!(args["blob"], a.blob.as_str());
+                use base64::Engine as _;
+                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let _ = reply.send(Ok(serde_json::to_value(ImageReply { data_b64 }).unwrap()));
+            }
+            _ => panic!("expected an image_bytes call"),
+        }
+        vcx.run_until_parked();
+        assert_eq!(state(vcx, &view), "Far: document 0..24 of 24");
+        assert!(mu_base::image::blob_path(&a.blob).is_some(), "kept in the local blob store");
+        assert!(calls.try_recv().is_err(), "asked once");
+        press(vcx, &view, KeyCode::Right);
+        assert_eq!(state(vcx, &view), "Plain: nothing", "an option with no artifact says so");
+    }
+
+    #[gpui::test]
+    fn o_on_a_remote_file_opens_a_copy_as_the_cards_button_does(cx: &mut TestAppContext) {
+        use crate::bridge::{HostProxy, SessionIn};
+        use mu_front::host::files::{READ_BYTES, ReadReply};
+        let (view, vcx) = setup(cx);
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        view.update(vcx, |v, _| {
+            v.host = Some(HostProxy::new(tx));
+            v.set_host_name("dev-vm".into());
+        });
+        let (_dir, html) = artifact("page.html", b"<h1>hi</h1>");
+        let target = html.target.clone();
+        let (event_, _rx) = ask(&["File", "Site"], vec![Some(html), Some(url("https://example.com/"))]);
+        event(vcx, &view, event_);
+        draw(vcx);
+        handed();
+        press(vcx, &view, KeyCode::Char('o'));
+        match calls.try_recv() {
+            Ok(SessionIn::HostCall { name, args, reply }) if name == READ_BYTES => {
+                assert_eq!(args["path"], target.as_str(), "the agent's file is asked for");
+                use base64::Engine as _;
+                let data_b64 = base64::engine::general_purpose::STANDARD.encode(b"<h1>hi</h1>");
+                let _ = reply.send(Ok(serde_json::to_value(ReadReply { size: 11, data_b64 }).unwrap()));
+            }
+            _ => panic!("expected a read_bytes call"),
+        }
+        vcx.run_until_parked();
+        view.update(vcx, |v, _| {
+            assert!(v.artifacts.opened.contains(&target), "the copy is opened");
+            assert_eq!(v.opened.len(), 1, "in a directory of its own");
+            assert_eq!(handed(), [v.opened[0].join("page.html")], "the copy, not the agent's path, goes to the app");
+            for dir in v.opened.drain(..) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        });
+        press(vcx, &view, KeyCode::Right);
+        press(vcx, &view, KeyCode::Char('o'));
+        view.read_with(vcx, |v, _| assert_eq!(v.artifacts.opened.len(), 2, "a page opens from anywhere"));
+    }
+
+    #[gpui::test]
+    fn o_on_a_local_file_opens_it(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let (_dir, html) = artifact("page.html", b"<h1>hi</h1>");
+        let target = html.target.clone();
+        let (event_, _rx) = ask(&["File", "Site"], vec![Some(html), None]);
+        event(vcx, &view, event_);
+        handed();
+        press(vcx, &view, KeyCode::Char('o'));
+        view.read_with(vcx, |v, _| assert!(v.artifacts.opened.contains(&target)));
+        assert_eq!(handed(), [std::fs::canonicalize(&target).unwrap()]);
+    }
+
+    #[gpui::test]
+    fn a_file_that_would_run_is_refused_by_name_and_through_a_symlink(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let (dir, script) = artifact("run.sh", b"echo hi");
+        let link = dir.path().join("notes.txt");
+        std::os::unix::fs::symlink(&script.target, &link).unwrap();
+        let mut through = script.clone();
+        through.target = link.to_string_lossy().into_owned();
+        handed();
+        for x in [script, through] {
+            view.update(vcx, |v, cx| v.open_artifact(x, cx));
+            vcx.run_until_parked();
+        }
+        assert!(handed().is_empty(), "nothing was handed to the system");
+        view.read_with(vcx, |v, _| {
+            assert!(v.artifacts.opened.is_empty(), "nothing was handed to the system");
+            let refused = notices(v).iter().filter(|n| n.contains("Refusing to open a sh file")).count();
+            assert_eq!(refused, 2, "both say why: {:?}", notices(v));
+        });
+    }
+
+    #[gpui::test]
+    fn an_address_that_is_not_a_plain_web_page_is_refused(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let mut x = url("https://example.com/");
+        x.target = "https://example.com/a b".into();
+        handed();
+        view.update(vcx, |v, cx| v.open_artifact(x, cx));
+        vcx.run_until_parked();
+        assert_eq!(vcx.opened_url(), None);
+        assert!(handed().is_empty());
+        view.read_with(vcx, |v, _| {
+            assert!(v.artifacts.opened.is_empty());
+            assert!(notices(v).iter().any(|n| n.contains("Cannot open https://example.com/a b")), "{:?}", notices(v));
+        });
+    }
+
+    #[gpui::test]
+    fn layout_b_puts_the_artifact_in_a_pane_beside_the_tile_that_the_x_closes_until_the_highlight_moves(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, vcx) = setup(cx);
+        view.update(vcx, |v, cx| v.set_ask_layout(AskLayout::Beside, cx));
+        let held: Vec<_> = (1..=2u8).map(|n| artifact(&format!("{n}.png"), &[PNG, &[n; 40]].concat())).collect();
+        let (event_, _rx) = ask(&["One", "Two"], held.iter().map(|(_, a)| Some(a.clone())).collect());
+        event(vcx, &view, event_);
+        vcx.run_until_parked();
+        draw(vcx);
+        view.read_with(vcx, |v, _| assert!(v.artifact_pane_shown()));
+        assert!(vcx.debug_bounds("artifact-close").is_some(), "the pane has its X");
+        assert!(vcx.debug_bounds("dock-row-1").is_some(), "the options are in the session's dock");
+        let (pane, strip) = (vcx.debug_bounds("artifact-surface").unwrap(), vcx.debug_bounds("dock-row-0").unwrap());
+        assert!(pane.left() > strip.left(), "the artifact is beside the session, not over it");
+        view.update(vcx, |v, cx| v.close_artifact_pane(cx));
+        view.read_with(vcx, |v, _| assert!(!v.artifact_pane_shown()));
+        press(vcx, &view, KeyCode::Down);
+        view.read_with(vcx, |v, _| assert!(v.artifact_pane_shown(), "moving the highlight shows it again"));
+        assert_eq!(state(vcx, &view), "Two: image");
+    }
+
+    #[gpui::test]
+    fn the_layout_follows_the_preference_while_an_ask_is_up_and_a_plain_ask_keeps_its_dialog(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let (_dir, a) = artifact("a.png", PNG);
+        let (event_, _rx) = ask(&["One", "Two"], vec![Some(a), None]);
+        event(vcx, &view, event_);
+        view.read_with(vcx, |v, _| {
+            let Some(Dock::Ask(a)) = &v.dialogs.shown else { panic!("an ask") };
+            assert_eq!(a.strip(), Some(mu_front::ask::StripFlow::Row), "the default is A: options side by side");
+        });
+        view.update(vcx, |v, cx| v.set_ask_layout(AskLayout::Beside, cx));
+        view.read_with(vcx, |v, _| {
+            let Some(Dock::Ask(a)) = &v.dialogs.shown else { panic!("an ask") };
+            assert_eq!(a.strip(), Some(mu_front::ask::StripFlow::Column));
+        });
+        press(vcx, &view, KeyCode::Char('1'));
+        let (event_, _rx) = ask(&["One", "Two"], vec![None, None]);
+        event(vcx, &view, event_);
+        draw(vcx);
+        view.read_with(vcx, |v, _| assert!(!v.ask_with_artifacts() && !v.artifact_pane_shown()));
+        assert!(vcx.debug_bounds("artifact-surface").is_none(), "no artifact, no surface");
+        assert!(vcx.debug_bounds("dock-row-2").is_some(), "today's dialog also has its free-text row");
+    }
+
+    /// The surface is a region of its own: it costs a build, so the frames the window draws for other reasons (a
+    /// caret blinking) replay it, and only a change of what it shows builds it again.
+    #[gpui::test]
+    fn the_artifact_surface_is_not_built_again_while_only_the_caret_blinks(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let (_dir, a) = artifact("a.png", PNG);
+        let (_dir2, b) = artifact("b.md", b"# b");
+        let (event_, _rx) = ask(&["One", "Two"], vec![Some(a), Some(b)]);
+        event(vcx, &view, event_);
+        view.update_in(vcx, |v, window, cx| v.composer.update(cx, |c, cx| c.focus(window, cx)));
+        vcx.run_until_parked();
+        draw(vcx);
+        let built = pane::draws("artifact");
+        assert!(built > 0, "the first frame builds it");
+        for _ in 0..20 {
+            vcx.executor().advance_clock(Duration::from_millis(500));
+            vcx.run_until_parked();
+            draw(vcx);
+        }
+        assert_eq!(pane::draws("artifact"), built, "ten seconds of blinking built the surface again");
+        press(vcx, &view, KeyCode::Right);
+        draw(vcx);
+        assert!(pane::draws("artifact") > built, "a move of the highlight builds it");
+    }
 }

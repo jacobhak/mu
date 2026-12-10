@@ -4,6 +4,7 @@
 
 pub mod agent_view;
 pub mod approve;
+pub mod artifact;
 pub mod ask;
 pub mod attach;
 pub mod bell;

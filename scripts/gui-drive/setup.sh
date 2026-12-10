@@ -11,7 +11,7 @@ if [ -f "$R/fake.pid" ]; then kill "$(cat "$R/fake.pid")" 2>/dev/null || true; f
 rm -rf "$R"
 mkdir -p "$R/home/agent" "$R/mu/gui" "$R/work/proj" "$R/work/other" "$R/remote-state"
 unset OMP_PROFILE MU_PROFILE ANTHROPIC_API_KEY MU_GATEWAY_URL MU_GATEWAY_TOKEN
-python3 "$D/scripts/fake-anthropic.py" "$R/port" 0 "$R/req.log" 0 >/dev/null 2>&1 &
+FAKE_ASK="$R/ask.json" python3 "$D/scripts/fake-anthropic.py" "$R/port" 0 "$R/req.log" 0 >/dev/null 2>&1 &
 echo $! > "$R/fake.pid"
 for _ in $(seq 40); do [ -s "$R/port" ] && break; sleep 0.2; done
 URL=http://127.0.0.1:$(cat "$R/port")

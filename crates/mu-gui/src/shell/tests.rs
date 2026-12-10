@@ -171,7 +171,7 @@ fn tab_opens_a_questions_note_through_the_real_key_bindings(cx: &mut TestAppCont
     let key = session_tab(&shell, vcx);
     let view = session_of(&shell, vcx, key);
     let (reply, _answer) = oneshot::channel();
-    let option = |l: &str| AskOption { label: l.into(), description: None, preview: None, kind: None };
+    let option = |l: &str| AskOption { label: l.into(), description: None, preview: None, kind: None, artifact: None };
     let questions = vec![AskQuestion {
         question: "Which?".into(),
         context: None,
@@ -1681,6 +1681,7 @@ mod opening {
             description: Some(desc.into()),
             preview: None,
             kind: None,
+            artifact: None,
         };
         let q = AskQuestion {
             question: "Which layout should the ask dialog use for option images?".into(),

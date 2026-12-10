@@ -6,7 +6,7 @@ use super::{Icon, ViewCtx, icon, popover, row, row_fg, separator, text, text_fie
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::press;
 use gpui::prelude::*;
-use gpui::{App, Div, Window, deferred, div, px};
+use gpui::{AnyElement, App, Div, Window, deferred, div, px};
 use std::rc::Rc;
 
 /// What the `⋯` menu holds: Rename…, Fork, Detach and Close Tile,
@@ -77,6 +77,22 @@ pub fn header(c: &ViewCtx, title: &str, host: &str, menu: &Menu, pick: Option<&P
             title.to_string(),
         ))
         .child(div().flex_none().text_color(t.secondary).child(host.to_string()));
+    match pick {
+        Some(pick) => with_menu(c, row_, menu, pick),
+        None => row_,
+    }
+}
+
+/// The header while an ask shows an artifact in the tile: the highlighted option's name where the title sits, and in
+/// place of the host what the artifact is and the switch between the options.
+pub fn artifact_header(c: &ViewCtx, title: &str, trailing: AnyElement, menu: &Menu, pick: Option<&Pick>) -> Div {
+    let row_ = header_row(c.t)
+        .child(press::truncated(
+            "session-title",
+            div().flex_1().font_weight(ty::BODY.emphasized).child(title.to_string()),
+            title.to_string(),
+        ))
+        .child(trailing);
     match pick {
         Some(pick) => with_menu(c, row_, menu, pick),
         None => row_,

@@ -301,6 +301,53 @@ pub enum PreviewKind {
     Text,
 }
 
+/// What an option's artifact is, which says how a front end shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArtifactKind {
+    /// A picture the front end shows at full size; its bytes are in a blob.
+    Image,
+    /// A markdown or plain text file the front end renders and pages; its bytes are in a blob.
+    Document,
+    /// Anything else (a URL, an HTML page, another file): the front end shows where it is and hands it to the
+    /// system's opener.
+    Link,
+}
+
+/// Something the user inspects to choose an option, kept apart from the option's label and preview. The bytes of
+/// an image or document are not in it: they are in a blob of the agent's host (`mu_base::image`'s store), which a
+/// front end on another machine asks for (`image_bytes`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Artifact {
+    pub kind: ArtifactKind,
+    /// What the model named: an absolute path on the agent's host, or an `http(s)` URL.
+    pub target: String,
+    /// `Image` and `Document`: the hash of the blob that holds the bytes on the agent's host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
+    /// `Image` and `Document`: the size of the blob in bytes.
+    #[serde(default)]
+    pub bytes: u64,
+    /// `image/png` and the like, `text/markdown` or `text/plain`; empty for a `Link`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mime_type: String,
+}
+
+impl Artifact {
+    /// Whether `target` is a web address rather than a path.
+    pub fn is_url(&self) -> bool {
+        crate::artifact::is_url(&self.target)
+    }
+
+    /// The name the artifact goes by when the option has no better: the file's name, or the URL.
+    pub fn name(&self) -> &str {
+        if self.is_url() {
+            return &self.target;
+        }
+        std::path::Path::new(&self.target).file_name().and_then(|n| n.to_str()).unwrap_or(&self.target)
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AskOption {
     pub label: String,
@@ -310,6 +357,9 @@ pub struct AskOption {
     pub preview: Option<String>,
     /// Declared content of `preview`; frontends guess it when `None`.
     pub kind: Option<PreviewKind>,
+    /// A picture, document or page to inspect before choosing this option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<Artifact>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

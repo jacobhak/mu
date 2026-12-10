@@ -81,6 +81,64 @@ pub fn resolve(data: &str) -> Option<String> {
     Some(STANDARD.encode(bytes))
 }
 
+/// The file that holds blob `hash` (mu's store, then omp's), for a viewer that reads from disk. `None` for a hash that
+/// is not one or a blob that is gone.
+pub fn blob_path(hash: &str) -> Option<PathBuf> {
+    blob_file(&format!("{BLOB_PREFIX}{hash}"))
+}
+
+/// Copies the file at `path` into the blob store without holding it in memory, and returns its hash and size. Refuses
+/// anything that is not a regular file of at most `max` bytes, before copying and while copying (a file that grows).
+pub fn store_file(path: &Path, max: u64) -> Result<(String, u64), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let shown = path.display();
+    let mut src = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+    let meta = src.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown}: not a file"));
+    }
+    if meta.len() > max {
+        return Err(format!(
+            "{shown}: too large ({:.1} MB, max {} MB)",
+            meta.len() as f64 / 1_048_576.0,
+            max / 1_048_576
+        ));
+    }
+    std::fs::create_dir_all(blob_dir()).map_err(|e| format!("{shown}: cannot make the blob store: {e}"))?;
+    let tmp = blob_dir().join(format!(".tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut copy = || -> Result<(String, u64), String> {
+        let mut out = std::fs::File::create(&tmp).map_err(|e| format!("{shown}: {e}"))?;
+        let (mut hasher, mut total, mut buf) = (Sha256::new(), 0u64, vec![0u8; 64 * 1024]);
+        loop {
+            let n = src.read(&mut buf).map_err(|e| format!("{shown}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > max {
+                return Err(format!("{shown}: too large (max {} MB)", max / 1_048_576));
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n]).map_err(|e| format!("{shown}: {e}"))?;
+        }
+        out.flush().map_err(|e| format!("{shown}: {e}"))?;
+        Ok((hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(), total))
+    };
+    let result = copy().and_then(|(hash, total)| {
+        let dest = blob_dir().join(&hash);
+        if std::fs::metadata(&dest).is_ok_and(|m| m.len() == total) {
+            return Ok((hash, total));
+        }
+        std::fs::rename(&tmp, &dest).map(|()| (hash, total)).map_err(|e| format!("{shown}: {e}"))
+    });
+    // Whatever is left of the copy (it was refused, or the blob was already there).
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
 /// The file that holds the bytes of the blob `data` names (mu's store, then omp's), for a viewer that reads the
 /// picture from disk. `None` for inline base64 or a blob that is gone.
 pub fn blob_file(data: &str) -> Option<PathBuf> {

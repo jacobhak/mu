@@ -185,7 +185,8 @@ fn events_pushes_host_calls_and_answers_cross_the_bridge_and_an_exit_ends_it() {
         let dir = mu_testutil::tmp();
         let d = dir.path();
         write(d, "pong", line(&reply(1, Ok(json!("pong")))));
-        let option = |l: &str| AskOption { label: l.into(), description: None, preview: None, kind: None };
+        let option =
+            |l: &str| AskOption { label: l.into(), description: None, preview: None, kind: None, artifact: None };
         let ask = AskQuestion {
             question: "Go on?".into(),
             context: None,

@@ -168,6 +168,7 @@ select.context_up: PageUp
 select.context_down: PageDown
 overlay.approval_pattern: e
 overlay.memory_revert: r
+overlay.open_artifact: o
 window.agent_palette: Super+p, Ctrl+Shift+P, Ctrl+X b
 window.full_palette: Super+k, Ctrl+Shift+K, Alt+x
 window.next_request: Shift+Super+Enter, Ctrl+Shift+Enter, Ctrl+X a

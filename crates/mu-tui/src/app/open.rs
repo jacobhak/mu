@@ -4,18 +4,12 @@
 use super::child::{ChildThen, private_dir};
 use super::transfer::{HELPER_MAX, resolve_path, strip_line_suffix};
 use super::*;
-use mu_front::open::OpenUrl;
+use mu_front::open::{NEVER_OPEN, OpenUrl};
 use mu_provider::auth::chatgpt::browser::open_browser;
 use std::cell::RefCell;
 use std::path::Path;
 
-/// How much of a file decides whether it is text.
-const SNIFF: usize = 8 * 1024;
-/// Files the system opener would run rather than show.
-const NEVER_OPEN: [&str; 19] = [
-    "app", "command", "desktop", "terminal", "scpt", "workflow", "jar", "dmg", "pkg", "exe", "bat", "cmd", "com",
-    "msi", "ps1", "lnk", "url", "webloc", "inetloc",
-];
+use mu_base::artifact::SNIFF;
 
 /// An `/upload` in flight: the files still going out, the `local://` names that arrived, and the errors.
 #[derive(Default)]

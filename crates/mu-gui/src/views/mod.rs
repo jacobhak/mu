@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 pub mod agents;
+pub mod artifact;
 pub mod chart;
 pub mod composer;
 pub mod context;

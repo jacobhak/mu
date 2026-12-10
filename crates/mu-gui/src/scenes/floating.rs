@@ -123,7 +123,13 @@ fn question(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 fn option(label: &str, description: Option<&str>) -> AskOption {
-    AskOption { label: label.into(), description: description.map(Into::into), preview: None, kind: None }
+    AskOption {
+        label: label.into(),
+        description: description.map(Into::into),
+        preview: None,
+        kind: None,
+        artifact: None,
+    }
 }
 
 /// A tab with a request waiting, beside one without; a tile whose title carries the `⚑`.

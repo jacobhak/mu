@@ -51,7 +51,7 @@ delay(0.1);
   key)
     check
     case "$2" in
-      return) code=36 ;; escape) code=53 ;; tab) code=48 ;; down) code=125 ;; up) code=126 ;; delete) code=51 ;;
+      return) code=36 ;; escape) code=53 ;; tab) code=48 ;; down) code=125 ;; up) code=126 ;; left) code=123 ;; right) code=124 ;; space) code=49 ;; delete) code=51 ;;
       *) echo "unknown key $2" >&2; exit 2 ;;
     esac
     osascript -e "tell application \"System Events\" to key code $code" ;;

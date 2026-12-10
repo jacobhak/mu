@@ -296,7 +296,8 @@ impl SessionView {
                     return;
                 }
                 self.dialogs.set_aside_approval();
-                self.dialogs.open(Dock::Ask(Box::new(AskState::new(questions, reply))));
+                let ask = AskState::new(questions, reply).with_strip(artifacts::flow(self.ask_layout));
+                self.dialogs.open(Dock::Ask(Box::new(ask)));
             }
             Effect::Approve { request, reply } => self.dialogs.start_approve(request, reply),
             Effect::Review { request, reply } => {

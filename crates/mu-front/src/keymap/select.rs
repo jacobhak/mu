@@ -23,4 +23,6 @@ binds! {
     OVERLAY_PATTERN = "overlay", "approval_pattern", ["e"];
     /// In the memory history: revert to the highlighted version (filter empty).
     OVERLAY_REVERT = "overlay", "memory_revert", ["r"];
+    /// In an ask: open the highlighted option's artifact (a web page, or a file on this machine) in the system's app.
+    OVERLAY_OPEN_ARTIFACT = "overlay", "open_artifact", ["o"];
 }

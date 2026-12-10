@@ -145,6 +145,16 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// A size: `512 B`, `12 KB`, `3.4 MB`.
+pub fn bytes(n: u64) -> String {
+    const KB: u64 = 1024;
+    match n {
+        0..KB => format!("{n} B"),
+        KB..=0xF_FFFF => format!("{} KB", (n + KB / 2) / KB),
+        _ => format!("{:.1} MB", n as f64 / (KB * KB) as f64),
+    }
+}
+
 /// A time span: `38s`, `4m 12s`, `1h 2m`.
 pub fn duration(d: Duration) -> String {
     let s = d.as_secs();
@@ -168,6 +178,13 @@ mod tests {
         assert_eq!(keys_for(true, "Enter"), "↩");
         assert_eq!(keys_for(false, "Esc"), "Esc");
         assert!(!keys_for(false, "C-M-S-s-RET Esc Tab").chars().any(|c| "⌃⌥⇧⌘↩⎋⇥".contains(c)));
+    }
+
+    #[test]
+    fn sizes_read_in_the_unit_that_fits() {
+        assert_eq!(bytes(512), "512 B");
+        assert_eq!(bytes(12 * 1024), "12 KB");
+        assert_eq!(bytes(3 * 1024 * 1024 + 400 * 1024), "3.4 MB");
     }
 
     #[test]

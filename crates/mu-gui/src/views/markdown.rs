@@ -162,6 +162,7 @@ pub fn selected_text(md: &Markdown, linked: bool, range: TextRange) -> String {
         ev: &md.doc.0,
         pos: 0,
         linked,
+        web_only: false,
         look: Look::body(&t, false),
         key: key(&md.src),
         para: 0,
@@ -199,12 +200,23 @@ pub fn view(t: &Theme, md: &Markdown, style: Style) -> AnyElement {
     view_selectable(t, md, style, None)
 }
 
+/// A document that is not the transcript's, such as an artifact the agent named: only web pages are clickable, since a
+/// `file:` link would name a file of the agent's machine and open one here.
+pub fn view_web_only(t: &Theme, md: &Markdown) -> AnyElement {
+    build(t, md, Style { linked: true, muted: false }, None, true)
+}
+
 pub fn view_selectable(t: &Theme, md: &Markdown, style: Style, select: Option<TextSelect>) -> AnyElement {
+    build(t, md, style, select, false)
+}
+
+fn build(t: &Theme, md: &Markdown, style: Style, select: Option<TextSelect>, web_only: bool) -> AnyElement {
     let mut cur = Cur {
         t,
         ev: &md.doc.0,
         pos: 0,
         linked: style.linked,
+        web_only,
         look: Look::body(t, style.muted),
         key: key(&md.src),
         para: 0,
@@ -226,6 +238,8 @@ struct Cur<'a> {
     ev: &'a [(Ev, Range<usize>)],
     pos: usize,
     linked: bool,
+    /// Only `http(s)` links are clickable (`view_web_only`).
+    web_only: bool,
     /// How the text of the blocks being built looks.
     look: Look,
     /// Keys the ids of clickable texts, per document, so two texts never share a hit-test state.
@@ -498,7 +512,7 @@ impl<'a> Cur<'a> {
                     stack.push(sty);
                     sty.link = true;
                     if self.linked
-                        && let Some(u) = markdown_link(url)
+                        && let Some(u) = if self.web_only { web_link(url) } else { markdown_link(url) }
                     {
                         sty.url = out.intern(u);
                     }
@@ -976,6 +990,11 @@ fn markdown_link(url: &str) -> Option<Arc<str>> {
     file_url_path(url).map(|_| Arc::from(url))
 }
 
+/// A markdown link URL that is a web page.
+fn web_link(url: &str) -> Option<Arc<str>> {
+    (mu_front::open::web_page(url) && style::link_ok(url)).then(|| Arc::from(url))
+}
+
 /// The local path of a `file:///` or `file://localhost/` URL, refusing executable extensions.
 fn file_url_path(url: &str) -> Option<PathBuf> {
     let path = style::file_url_path(url)?;
@@ -1000,10 +1019,23 @@ mod tests {
 
     /// The inline run of the first paragraph of `src`.
     fn inline_of(src: &str, linked: bool) -> Inline {
+        inline_with(src, linked, false)
+    }
+
+    fn inline_with(src: &str, linked: bool, web_only: bool) -> Inline {
         let md = Markdown::new(src);
         let t = Theme::build(0);
-        let mut cur =
-            Cur { t: &t, ev: &md.doc.0, pos: 1, linked, look: Look::body(&t, false), key: 0, para: 0, select: None };
+        let mut cur = Cur {
+            t: &t,
+            ev: &md.doc.0,
+            pos: 1,
+            linked,
+            web_only,
+            look: Look::body(&t, false),
+            key: 0,
+            para: 0,
+            select: None,
+        };
         cur.inline()
     }
 
@@ -1054,6 +1086,13 @@ mod tests {
     fn a_link_text_that_is_its_url_is_clicked_once() {
         let p = inline_of("[https://a.b](https://a.b)", true);
         assert_eq!(urls(&p), ["https://a.b"]);
+    }
+
+    #[test]
+    fn an_artifact_document_clicks_only_web_pages() {
+        let src = "[a](https://x.y/z) [b](file:///etc/hosts.txt) [c](http://h/p) [d](javascript:alert(1))";
+        assert_eq!(urls(&inline_with(src, true, true)), ["https://x.y/z", "http://h/p"]);
+        assert_eq!(urls(&inline_with(src, true, false)).len(), 3, "the transcript still opens a local file");
     }
 
     #[test]

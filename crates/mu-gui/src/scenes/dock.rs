@@ -1,14 +1,18 @@
 //! Scenes of the dock area (`mu-gui --shots`): the requests (approvals, questions, plans and reports), the
 //! connection's states and the passphrase. Each state is a mu-front state the session would hold, with keys sent
 //! through the same methods the key layer uses.
-use super::{Build, Scene};
+use super::{Build, Scene, fixtures};
+use crate::session::SessionView;
 use crate::theme::{Theme, metrics};
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use crate::views::request::{self};
 use crate::views::{ViewCtx, dim, meta, ui};
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Window, div, px};
-use mu_base::events::{ActionInput, ActionSpec, AskOption, AskQuestion, PreviewKind, ReviewRequest};
+use mu_base::config::AskLayout;
+use mu_base::events::{
+    ActionInput, ActionSpec, AgentEvent, Artifact, AskOption, AskQuestion, PreviewKind, ReviewRequest,
+};
 use mu_base::permissions::{ApprovalRequest, Grant, GrantWidth, ModelChoice};
 use mu_front::approve::ApproveState;
 use mu_front::ask::AskState;
@@ -18,6 +22,8 @@ use mu_front::host::models::Tier;
 use mu_front::keymap::Keymap;
 use mu_front::keys::{Key, KeyCode};
 use mu_front::review::Review;
+use std::path::PathBuf;
+use std::rc::Rc;
 use tokio::sync::oneshot;
 
 const AREA: &str = "Dock";
@@ -64,7 +70,15 @@ pub fn scenes() -> Vec<Scene> {
             light: false,
             build: floating_panel,
         },
+        artifact_scene("ask artifact: A, a picture", artifact_a_picture),
+        artifact_scene("ask artifact: A, a document", artifact_a_document),
+        artifact_scene("ask artifact: A, a page opened", artifact_a_page),
+        artifact_scene("ask artifact: B, a picture", artifact_b_picture),
     ]
+}
+
+fn artifact_scene(name: &'static str, build: Build) -> Scene {
+    Scene { area: AREA, name, width: 1280.0, height: 800.0, light: false, build }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -158,6 +172,7 @@ fn opt(label: &str, desc: Option<&str>, preview: Option<&str>) -> AskOption {
         description: desc.map(Into::into),
         preview: preview.map(Into::into),
         kind: preview.map(|_| PreviewKind::Code),
+        artifact: None,
     }
 }
 
@@ -520,4 +535,196 @@ fn floating_panel(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let d = shown(Dock::Approve(Box::new(ApproveState::new(push_request(), tx))));
     let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     request::in_panel(&c, &d, &Keymap::defaults(), transcript(t)).unwrap_or_else(|| div().into_any_element())
+}
+
+// ---------------------------------------------------------------- a question whose options carry artifacts
+
+const CONTEXT: &str = "Each option is a rendered sketch of the same screen.";
+const QUESTION: &str = "Which sketch option should we build?";
+const LABELS: [&str; 3] = ["Sidebar and list", "Tile grid", "Chat and panel"];
+const URLS: [&str; 3] = [
+    "https://mu.example/sketches/ask-decision-strip/a",
+    "https://mu.example/sketches/ask-decision-strip/b",
+    "https://mu.example/sketches/ask-decision-strip/c",
+];
+/// A mock is drawn on a 480x300 grid, at this many pixels to a unit.
+const MOCK_SCALE: u32 = 3;
+
+fn paint(pic: &mut image::RgbaImage, x: u32, y: u32, w: u32, h: u32, c: [u8; 3]) {
+    let s = MOCK_SCALE;
+    for yy in y * s..((y + h) * s).min(pic.height()) {
+        for xx in x * s..((x + w) * s).min(pic.width()) {
+            pic.put_pixel(xx, yy, image::Rgba([c[0], c[1], c[2], 255]));
+        }
+    }
+}
+
+/// Where the scenes keep the files their artifacts name.
+fn files_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("mu-scenes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory for the scenes' files");
+        dir
+    })
+}
+
+/// A 1440x900 mock of an app window, a different layout for each `n`, as an image artifact.
+fn mock(n: usize) -> Artifact {
+    let mut p = image::RgbaImage::new(480 * MOCK_SCALE, 300 * MOCK_SCALE);
+    match n {
+        0 => {
+            paint(&mut p, 0, 0, 480, 300, [246, 246, 248]);
+            paint(&mut p, 0, 0, 480, 28, [226, 226, 230]);
+            for (i, c) in [[255, 95, 87], [254, 188, 46], [40, 200, 64]].into_iter().enumerate() {
+                paint(&mut p, 10 + i as u32 * 16, 10, 8, 8, c);
+            }
+            paint(&mut p, 0, 28, 120, 272, [232, 232, 237]);
+            for i in 0..7 {
+                let c = if i == 2 { [60, 120, 230] } else { [200, 200, 208] };
+                paint(&mut p, 12, 44 + i * 26, 96, 16, c);
+            }
+            paint(&mut p, 140, 44, 200, 14, [60, 60, 70]);
+            for i in 0..5 {
+                paint(&mut p, 140, 76 + i * 44, 324, 36, [255, 255, 255]);
+                paint(&mut p, 152, 88 + i * 44, 150 - i * 12, 10, [120, 120, 134]);
+                paint(&mut p, 420, 88 + i * 44, 32, 10, [60, 120, 230]);
+            }
+        }
+        1 => {
+            paint(&mut p, 0, 0, 480, 300, [28, 30, 36]);
+            paint(&mut p, 0, 0, 480, 28, [40, 43, 52]);
+            let accents = [[80, 200, 140], [240, 170, 60], [90, 150, 240], [220, 90, 110]];
+            for (i, a) in accents.into_iter().enumerate() {
+                let (x, y) = (16 + (i as u32 % 2) * 232, 44 + (i as u32 / 2) * 128);
+                paint(&mut p, x, y, 216, 116, [46, 50, 60]);
+                paint(&mut p, x + 10, y + 10, 70, 12, a);
+                for l in 0..4 {
+                    paint(&mut p, x + 10, y + 34 + l * 18, 196 - l * 40, 8, [84, 90, 106]);
+                }
+            }
+        }
+        _ => {
+            paint(&mut p, 0, 0, 480, 300, [252, 247, 240]);
+            paint(&mut p, 0, 0, 480, 28, [240, 232, 220]);
+            paint(&mut p, 130, 44, 150, 30, [235, 150, 70]);
+            for i in 0..6 {
+                paint(&mut p, 16, 90 + i * 24, 250 - (i % 3) * 50, 10, [200, 190, 180]);
+            }
+            paint(&mut p, 16, 252, 270, 32, [255, 255, 255]);
+            paint(&mut p, 300, 40, 164, 244, [255, 255, 255]);
+            paint(&mut p, 300, 40, 164, 22, [235, 150, 70]);
+            paint(&mut p, 312, 76, 140, 100, [240, 230, 215]);
+            for i in 0..4 {
+                paint(&mut p, 312, 190 + i * 20, 140 - i * 24, 8, [200, 190, 180]);
+            }
+        }
+    }
+    let path = files_dir().join(format!("sketch-{n}.png"));
+    p.save(&path).expect("write a mock");
+    mu_base::artifact::load(&path.to_string_lossy(), |p| PathBuf::from(p)).expect("a mock artifact")
+}
+
+const NOTES: &str = "# Sketch {n}\n\nA short read of what this layout does for the person using it.\n\n\
+## What it keeps\n\n- the sidebar of agents, as it is now\n- the transcript in the middle\n- the composer under it\n\n\
+## What changes\n\nThe request moves out of the transcript and into a **decision strip**: the question, the options \
+with their keys, and the two buttons. The artifact has the room the transcript had.\n\n\
+```text\n1 pick  ·  ←→ move  ·  Tab note  ·  Esc cancel\n```\n\n\
+## Trade-offs\n\n1. The transcript is out of sight while a question is up.\n2. A long document pages in parts.\n";
+
+/// A markdown document artifact for sketch `n`.
+fn notes(n: usize) -> Artifact {
+    let path = files_dir().join(format!("sketch-{n}.md"));
+    std::fs::write(&path, NOTES.replace("{n}", &(n + 1).to_string())).expect("write the notes");
+    mu_base::artifact::load(&path.to_string_lossy(), |p| PathBuf::from(p)).expect("a document artifact")
+}
+
+/// A page the app hands to the browser, for sketch `n`.
+fn page(n: usize) -> Artifact {
+    mu_base::artifact::load(URLS[n], |p| PathBuf::from(p)).expect("a link artifact")
+}
+
+/// What a scene of a question with artifacts shows: the preference, the artifact of each option, which option is
+/// highlighted, and the page the user already sent to the browser.
+#[derive(Clone, Copy)]
+struct Case {
+    id: &'static str,
+    layout: AskLayout,
+    artifacts: fn() -> Vec<Artifact>,
+    at: usize,
+    opened: Option<usize>,
+}
+
+/// A tile asking about the case's artifacts, one for each option: what the session builds from the question.
+fn ask_tile(t: &Theme, window: &mut Window, cx: &mut App, case: Case) -> AnyElement {
+    let t = t.clone();
+    // Made once: a scene is drawn again until it settles, and a new view each time would never settle.
+    let view = window.use_keyed_state(case.id, cx, move |window, cx| {
+        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, window, cx);
+        v.still = true;
+        v.set_ask_layout(case.layout, cx);
+        let artifacts = (case.artifacts)();
+        let options = LABELS
+            .iter()
+            .zip(&artifacts)
+            .map(|(label, a)| AskOption { artifact: Some(a.clone()), ..opt(label, None, None) })
+            .collect();
+        let mut q = question("Layout", QUESTION, Some(CONTEXT), options);
+        q.recommended = Some(0);
+        let (reply, answer) = oneshot::channel();
+        // The scene keeps the question open: a dropped answer would close the dock.
+        std::mem::forget(answer);
+        let events = [
+            AgentEvent::Status(super::session::status()),
+            AgentEvent::UserPrompt {
+                text: "Draw the ask dialog so an option can be a full-size image, a document or a page.".into(),
+                images: Vec::new(),
+                command: None,
+            },
+            AgentEvent::Text("I drew three layouts as scenes. Each option carries an artifact.".into()),
+            AgentEvent::BlockEnd,
+            AgentEvent::Ask { questions: vec![q], reply },
+        ];
+        for e in events {
+            v.on_out(crate::bridge::SessionOut::Event(e), window, cx);
+        }
+        v.highlight_option(case.at, window, cx);
+        if let Some(i) = case.opened {
+            v.scene_opened(&artifacts[i].target, cx);
+        }
+        v
+    });
+    div().size_full().child(view).into_any_element()
+}
+
+fn pictures() -> Vec<Artifact> {
+    (0..3).map(mock).collect()
+}
+
+fn documents() -> Vec<Artifact> {
+    (0..3).map(notes).collect()
+}
+
+fn pages() -> Vec<Artifact> {
+    (0..3).map(page).collect()
+}
+
+fn artifact_a_picture(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let case = Case { id: "scene-artifact-a", layout: AskLayout::Tile, artifacts: pictures, at: 1, opened: None };
+    ask_tile(t, window, cx, case)
+}
+
+fn artifact_a_document(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let case = Case { id: "scene-artifact-a-doc", layout: AskLayout::Tile, artifacts: documents, at: 1, opened: None };
+    ask_tile(t, window, cx, case)
+}
+
+fn artifact_a_page(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let case = Case { id: "scene-artifact-a-page", layout: AskLayout::Tile, artifacts: pages, at: 1, opened: Some(1) };
+    ask_tile(t, window, cx, case)
+}
+
+fn artifact_b_picture(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let case = Case { id: "scene-artifact-b", layout: AskLayout::Beside, artifacts: pictures, at: 1, opened: None };
+    ask_tile(t, window, cx, case)
 }

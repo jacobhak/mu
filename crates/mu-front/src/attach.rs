@@ -517,7 +517,13 @@ impl Terminal for UiTerminal {
         // The unlock flow's text ends in the terminal's `[y/N]`: the dialog has Yes and No.
         let question = question.trim_end().trim_end_matches("[y/N]").trim_end();
         let (reply, answer) = tokio::sync::oneshot::channel();
-        let option = |label: &str| AskOption { label: label.into(), description: None, preview: None, kind: None };
+        let option = |label: &str| AskOption {
+            label: label.into(),
+            description: None,
+            preview: None,
+            kind: None,
+            artifact: None,
+        };
         let question = AskQuestion {
             question: question.into(),
             context: None,
@@ -612,7 +618,8 @@ pub async fn ask_take_over(
     host: &str,
     since: i64,
 ) -> bool {
-    let option = |label: &str| AskOption { label: label.into(), description: None, preview: None, kind: None };
+    let option =
+        |label: &str| AskOption { label: label.into(), description: None, preview: None, kind: None, artifact: None };
     let question = AskQuestion {
         question: format!("{host} has this session since {}: take it over, or quit?", since_text(since)),
         context: None,
@@ -628,7 +635,8 @@ pub async fn ask_take_over(
 
 /// The question an observer is asked before it types: Cancel is the recommended answer.
 fn take_control_question(controller: &ClientInfo) -> AskQuestion {
-    let option = |label: &str| AskOption { label: label.into(), description: None, preview: None, kind: None };
+    let option =
+        |label: &str| AskOption { label: label.into(), description: None, preview: None, kind: None, artifact: None };
     AskQuestion {
         question: format!("Take control from {}?", controller.host),
         context: None,

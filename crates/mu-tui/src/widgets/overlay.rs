@@ -235,6 +235,8 @@ macro_rules! picker_select {
 pub enum OverlayEvent {
     /// An ask or an approval was answered here.
     Answered(Said),
+    /// The user asked to open an ask option's artifact in the system's app.
+    OpenArtifact(mu_base::events::Artifact),
     /// Switch this session to the model.
     SetModel(String),
     LoadRoleModels,
@@ -399,8 +401,15 @@ fn approve_outcome((a, said): (Option<ApproveState>, Option<Said>)) -> Outcome {
 
 impl Overlay {
     /// An ask: its questions, answered one by one, then the review (after two or more).
+    #[cfg(test)]
     pub fn new_ask(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>) -> Overlay {
         Overlay::Ask(Box::new(AskState::new(qs, reply)))
+    }
+
+    /// An ask: its questions, answered one by one, then the review (after two or more). Of an agent on another
+    /// machine when `remote`: its files are named but not opened from here.
+    pub fn new_ask_on(qs: Vec<AskQuestion>, reply: oneshot::Sender<Option<Vec<Answer>>>, remote: bool) -> Overlay {
+        Overlay::Ask(Box::new(AskState::new(qs, reply).with_remote(remote)))
     }
 
     /// A dialog whose request is gone: the agent answered it elsewhere or no longer has it.
@@ -657,10 +666,18 @@ impl Overlay {
                     (None, None)
                 }
             },
-            Overlay::Ask(a) => ask_outcome(match key_of(&k) {
-                Some(key) => a.key(key, km),
-                None => (Some(*a), None),
-            }),
+            Overlay::Ask(a) => {
+                let (mut rest, said) = match key_of(&k) {
+                    Some(key) => a.key(key, km),
+                    None => (Some(*a), None),
+                };
+                match rest.as_mut().and_then(AskState::take_open) {
+                    Some(artifact) => {
+                        (rest.map(|a| Overlay::Ask(Box::new(a))), Some(OverlayEvent::OpenArtifact(artifact)))
+                    }
+                    None => ask_outcome((rest, said)),
+                }
+            }
             Overlay::Approve(a) => approve_outcome(match key_of(&k) {
                 Some(key) => a.key(key, km),
                 None => (Some(*a), None),
@@ -830,6 +847,7 @@ mod tests {
             description: d.map(Into::into),
             preview: None,
             kind: None,
+            artifact: None,
         };
         let q = AskQuestion {
             question: "Which?".into(),
@@ -856,8 +874,8 @@ mod tests {
             context: None,
             header: None,
             options: vec![
-                AskOption { label: "Yes".into(), description: None, preview: None, kind: None },
-                AskOption { label: "No".into(), description: None, preview: None, kind: None },
+                AskOption { label: "Yes".into(), description: None, preview: None, kind: None, artifact: None },
+                AskOption { label: "No".into(), description: None, preview: None, kind: None, artifact: None },
             ],
             multi: false,
             recommended: None,
@@ -883,8 +901,8 @@ mod tests {
             context: Some("Three callers in `src/ui` still use `Foo::old`; removing it breaks the build.".into()),
             header: None,
             options: vec![
-                AskOption { label: "Keep".into(), description: None, preview: None, kind: None },
-                AskOption { label: "Remove".into(), description: None, preview: None, kind: None },
+                AskOption { label: "Keep".into(), description: None, preview: None, kind: None, artifact: None },
+                AskOption { label: "Remove".into(), description: None, preview: None, kind: None, artifact: None },
             ],
             multi: false,
             recommended: None,
@@ -939,8 +957,13 @@ mod tests {
     }
 
     fn ask_q(labels: &[&str], multi: bool, confirm: bool, recommended: Option<usize>) -> AskQuestion {
-        let options =
-            labels.iter().map(|l| AskOption { label: l.to_string(), description: None, preview: None, kind: None });
+        let options = labels.iter().map(|l| AskOption {
+            label: l.to_string(),
+            description: None,
+            preview: None,
+            kind: None,
+            artifact: None,
+        });
         AskQuestion {
             question: "Q?".into(),
             context: None,
@@ -951,6 +974,58 @@ mod tests {
             confirm,
             skippable: false,
         }
+    }
+
+    fn with_artifacts(remote: bool) -> Overlay {
+        use mu_base::events::{Artifact, ArtifactKind};
+        let mut q = ask_q(&["Shot", "Page", "Plain"], false, false, None);
+        let artifact = |kind, target: &str| Artifact {
+            kind,
+            target: target.into(),
+            blob: String::new(),
+            bytes: 0,
+            mime_type: String::new(),
+        };
+        q.options[0].artifact = Some(artifact(ArtifactKind::Image, "/work/shot.png"));
+        q.options[1].artifact = Some(artifact(ArtifactKind::Link, "https://example.com/page"));
+        let (tx, _rx) = oneshot::channel();
+        Overlay::new_ask_on(vec![q], tx, remote)
+    }
+
+    fn text_of(ov: &mut Overlay) -> String {
+        let (lines, _) = ov.render(70, 30, 0, &km());
+        lines.iter().map(crate::text::line::line_text).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_preview_names_the_artifact_and_o_opens_it_here() {
+        let mut ov = with_artifacts(false);
+        let text = text_of(&mut ov);
+        assert!(text.contains("Image: /work/shot.png") && text.contains("Page: https://example.com/page"), "{text}");
+        assert!(text.contains("o opens it") && text.contains("o open"), "{text}");
+        let (rest, event) = ov.on_key(key(KeyCode::Char('o')), &km());
+        assert!(matches!(&event, Some(OverlayEvent::OpenArtifact(a)) if a.target == "/work/shot.png"), "highlighted");
+        let ov = rest.expect("the ask stays open");
+        let (_, event) = press(ov, &[KeyCode::Down]).on_key(key(KeyCode::Char('o')), &km());
+        assert!(matches!(&event, Some(OverlayEvent::OpenArtifact(a)) if a.target == "https://example.com/page"));
+    }
+
+    #[test]
+    fn an_option_without_an_artifact_opens_nothing() {
+        let ov = press(with_artifacts(false), &[KeyCode::Down, KeyCode::Down]);
+        let (rest, event) = ov.on_key(key(KeyCode::Char('o')), &km());
+        assert!(event.is_none() && rest.is_some());
+    }
+
+    #[test]
+    fn in_a_remote_session_a_file_is_only_named_and_a_page_still_opens() {
+        let mut ov = with_artifacts(true);
+        let text = text_of(&mut ov);
+        assert!(text.contains("/work/shot.png") && text.contains("on the agent's machine"), "{text}");
+        let (rest, event) = ov.on_key(key(KeyCode::Char('o')), &km());
+        assert!(event.is_none(), "the file is not on this machine");
+        let (_, event) = press(rest.unwrap(), &[KeyCode::Down]).on_key(key(KeyCode::Char('o')), &km());
+        assert!(matches!(event, Some(OverlayEvent::OpenArtifact(_))), "a URL is the same anywhere");
     }
 
     #[test]

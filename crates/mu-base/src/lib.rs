@@ -1,6 +1,7 @@
 //! Protocol and foundation types for mu: messages, events, the tool contract and leaf helpers.
 //! Nothing here starts a model request, a tool or a session.
 
+pub mod artifact;
 pub mod ask_nudge;
 pub mod auth;
 pub mod catchup;

@@ -2,6 +2,7 @@
 //! cursor's, the terminal's), the bound actions, and a click in the dock, which presses the key the same control has.
 use super::*;
 use crate::keys::Prim;
+use mu_front::keys::Mods;
 
 impl SessionView {
     /// Keys the composer did not take: overlays, docks, external editors, cursor, and terminals, in priority order.
@@ -146,7 +147,18 @@ impl SessionView {
                 } else if keys::is(&key, Prim::PageDown) {
                     self.scroll_dock(-180.0);
                 }
-                let (rest, _said) = (*a).key(key, &self.km);
+                // Space pages a document through: a screenful, then the next part; with Shift, back.
+                let paging = a.strip().is_some()
+                    && !a.select().is_typing()
+                    && (keys::is(&key, Prim::Space) || keys::is_with(&key, Prim::Space, Mods::SHIFT));
+                if paging && self.page_document(keys::is(&key, Prim::Space), cx) {
+                    self.dialogs.shown = Some(Dock::Ask(a));
+                    return true;
+                }
+                let (mut rest, _said) = (*a).key(key, &self.km);
+                if let Some(artifact) = rest.as_mut().and_then(AskState::take_open) {
+                    self.open_artifact(artifact, cx);
+                }
                 self.dialogs.shown = rest.map(|r| Dock::Ask(Box::new(r)));
             }
             Dock::Approve(a) => {

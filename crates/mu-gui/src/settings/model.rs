@@ -4,8 +4,8 @@ use crate::setup::Start;
 use crate::views::memory::MemoryFile;
 use crate::views::settings::Pane;
 use mu_base::config::{
-    AgentGroup, AgentScope, Configs, DisplayFold, JumpCount, MuDisplay, MuGui, MuNotify, MuStatus, NotifyKind,
-    OpenSession, Word,
+    AgentGroup, AgentScope, AskLayout, Configs, DisplayFold, JumpCount, MuDisplay, MuGui, MuNotify, MuStatus,
+    NotifyKind, OpenSession, Word,
 };
 use mu_front::host::keys::KeyFacts;
 use mu_front::host::mcp::McpServers;
@@ -49,6 +49,7 @@ impl Prefs {
             Choice::AgentGroup => self.gui.agent_group.word(),
             Choice::JumpCounts => self.gui.jump_counts.word(),
             Choice::OpenSession => self.gui.open_session.word(),
+            Choice::AskLayout => self.gui.ask_layout.word(),
         }
     }
 
@@ -82,6 +83,8 @@ pub enum Choice {
     JumpCounts,
     /// `[gui] open_session`.
     OpenSession,
+    /// `[gui] ask_layout`.
+    AskLayout,
 }
 
 impl Choice {
@@ -91,6 +94,7 @@ impl Choice {
             Choice::AgentGroup => "agent_group",
             Choice::JumpCounts => "jump_counts",
             Choice::OpenSession => "open_session",
+            Choice::AskLayout => "ask_layout",
         }
     }
 
@@ -105,6 +109,7 @@ impl Choice {
             Choice::AgentGroup => after::<AgentGroup>(now),
             Choice::JumpCounts => after::<JumpCount>(now),
             Choice::OpenSession => after::<OpenSession>(now),
+            Choice::AskLayout => after::<AskLayout>(now),
         }
     }
 
@@ -118,6 +123,8 @@ impl Choice {
             (Choice::OpenSession, "replace") => "Replace the focused tile",
             (Choice::OpenSession, "split") => "Split the focused tile",
             (Choice::OpenSession, "tab") => "New tab",
+            (Choice::AskLayout, "tile") => "In the session's tile",
+            (Choice::AskLayout, "beside") => "In a pane beside it",
             (_, "all") => "All agents",
             (_, "live") => "Running and idle",
             (_, "tab") => "In this tab",
