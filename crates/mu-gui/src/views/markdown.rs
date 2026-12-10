@@ -1,13 +1,14 @@
 //! A markdown document as elements: the model's replies, thinking, a prompt, a document. Reads `Markdown.doc`'s
 //! events (`mu_front::text::doc`) and lays them out natively, so text reflows with the tile's width.
-use super::{Icon, card, icon, memo, meta, mono, prose, roles, separator, small, text};
+use super::{Icon, card, icon, memo, meta, mono, pr, prose, roles, separator, small, text};
 use crate::theme::{Theme, metrics, mono as mono_family, sans, ty};
 use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, Hsla, MouseButton, StrikethroughStyle, StyledText, TextLayout,
-    TextRun, UnderlineStyle, Window, div, font, px,
+    AnyElement, App, Div, ElementId, FontWeight, Hsla, MouseButton, Pixels, Point, StrikethroughStyle, StyledText,
+    TextLayout, TextRun, UnderlineStyle, Window, div, font, px,
 };
+use mu_front::github::{RefInfo, RefKind, RefSource, RefState, link_references};
 use mu_front::style::{self, Attrs, Span};
 use mu_front::text::doc::{Align, Close, Ev, Open};
 use mu_front::text::highlight::Syntax;
@@ -17,6 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 pub struct Style {
@@ -24,6 +26,52 @@ pub struct Style {
     pub linked: bool,
     /// Thinking: secondary text.
     pub muted: bool,
+    /// What the references (`#214`, a PR's URL, a commit) are checked against: those that exist are drawn as chips.
+    /// `None` leaves them as text.
+    pub refs: Option<Rc<Refs>>,
+}
+
+/// The source the references of a document are linked against, and whether a lookup since the last `take_waiting`
+/// found a reference whose answer has not come: the document is drawn again when it does.
+pub struct Refs {
+    src: Arc<dyn RefSource>,
+    waiting: AtomicBool,
+}
+
+impl Refs {
+    pub fn new(src: Arc<dyn RefSource>) -> Rc<Refs> {
+        Rc::new(Refs { src, waiting: AtomicBool::new(false) })
+    }
+
+    /// Whether a reference was waiting for an answer since this was last asked.
+    pub fn take_waiting(&self) -> bool {
+        self.waiting.swap(false, Ordering::Relaxed)
+    }
+}
+
+/// `Refs` as the linker reads it, noting the lookups that have no answer yet.
+struct Watching<'a>(&'a Refs);
+
+impl RefSource for Watching<'_> {
+    fn session_repo(&self) -> Option<mu_front::github::Repo> {
+        self.0.src.session_repo()
+    }
+
+    fn known_repos(&self) -> Vec<mu_front::github::Repo> {
+        self.0.src.known_repos()
+    }
+
+    fn dir(&self) -> Option<PathBuf> {
+        self.0.src.dir()
+    }
+
+    fn lookup(&self, key: &mu_front::github::RefKey) -> RefState {
+        let state = self.0.src.lookup(key);
+        if matches!(state, RefState::Unknown | RefState::Pending) {
+            self.0.waiting.store(true, Ordering::Relaxed);
+        }
+        state
+    }
 }
 
 /// A position inside one block's rendered markdown text: 1-based span id and UTF-8 byte offset.
@@ -153,7 +201,7 @@ fn apply_selection_bg(runs: Vec<TextRun>, range: Range<usize>, bg: Hsla) -> Vec<
 }
 
 /// Extracts the text covered by `range` from `md` using the exact same span numbering as `view_selectable`.
-pub fn selected_text(md: &Markdown, linked: bool, range: TextRange) -> String {
+pub fn selected_text(md: &Markdown, linked: bool, refs: Option<&Refs>, range: TextRange) -> String {
     if range.is_empty() {
         return String::new();
     }
@@ -164,6 +212,7 @@ pub fn selected_text(md: &Markdown, linked: bool, range: TextRange) -> String {
         pos: 0,
         linked,
         web_only: false,
+        refs: refs.map(|r| Refs::new(r.src.clone())),
         look: Look::body(&t, false),
         key: key(&md.src),
         para: 0,
@@ -175,12 +224,12 @@ pub fn selected_text(md: &Markdown, linked: bool, range: TextRange) -> String {
         cur.pos += 1;
     }
     let mut parts = Vec::new();
-    for (span, text) in spans {
-        if let Some(r) = range.span_range(span, text.len()) {
-            let lo = clamp_char_boundary(&text, r.start);
-            let hi = clamp_char_boundary(&text, r.end);
+    for (span, p) in spans {
+        if let Some(r) = range.span_range(span, p.text.len()) {
+            let lo = clamp_char_boundary(&p.text, r.start);
+            let hi = clamp_char_boundary(&p.text, r.end);
             if lo < hi {
-                parts.push(text[lo..hi].to_string());
+                parts.push(p.visible(lo..hi));
             }
         }
     }
@@ -204,7 +253,7 @@ pub fn view(t: &Theme, md: &Markdown, style: Style) -> AnyElement {
 /// A document that is not the transcript's, such as an artifact the agent named: only web pages are clickable, since a
 /// `file:` link would name a file of the agent's machine and open one here.
 pub fn view_web_only(t: &Theme, md: &Markdown) -> AnyElement {
-    build(t, md, Style { linked: true, muted: false }, None, true)
+    build(t, md, Style { linked: true, muted: false, refs: None }, None, true)
 }
 
 pub fn view_selectable(t: &Theme, md: &Markdown, style: Style, select: Option<TextSelect>) -> AnyElement {
@@ -218,6 +267,7 @@ fn build(t: &Theme, md: &Markdown, style: Style, select: Option<TextSelect>, web
         pos: 0,
         linked: style.linked,
         web_only,
+        refs: style.refs,
         look: Look::body(t, style.muted),
         key: key(&md.src),
         para: 0,
@@ -241,6 +291,7 @@ struct Cur<'a> {
     linked: bool,
     /// Only `http(s)` links are clickable (`view_web_only`).
     web_only: bool,
+    refs: Option<Rc<Refs>>,
     /// How the text of the blocks being built looks.
     look: Look,
     /// Keys the ids of clickable texts, per document, so two texts never share a hit-test state.
@@ -283,6 +334,8 @@ struct Sty {
     link: bool,
     /// The URL a click opens: 1 + an index into `Inline::urls`, 0 for none.
     url: u32,
+    /// A reference drawn as a chip: 1 + an index into `Inline::chips`, 0 for none.
+    chip: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,12 +344,22 @@ struct Seg {
     sty: Sty,
 }
 
-/// A paragraph's text as one string, its runs of one style each, and the URLs its clickable runs open.
+/// A reference that exists, as the linker found it: what it is, where a click goes, and the text it shows instead
+/// of the written one (`#12` for a PR's URL).
+struct Chip {
+    info: RefInfo,
+    link: String,
+    display: Option<String>,
+}
+
+/// A paragraph's text as one string, its runs of one style each, the URLs its clickable runs open, and the
+/// references drawn as chips.
 #[derive(Default)]
 struct Inline {
     text: String,
     segs: Vec<Seg>,
     urls: Vec<Arc<str>>,
+    chips: Vec<Chip>,
 }
 
 impl Inline {
@@ -333,8 +396,44 @@ impl Inline {
             }
         }
         if !marks.is_empty() {
-            self.segs = split(&self.segs, &marks);
+            self.segs = split(&self.segs, &marks, |sty, url| Sty { link: true, url, ..sty });
         }
+    }
+
+    /// The references that exist become chips, unless they are in code or in a link.
+    fn link_refs(&mut self, refs: &Refs) {
+        let mut marks = Vec::new();
+        for l in link_references(&self.text, &Watching(refs)) {
+            if covered(&self.segs, &l.range) {
+                continue;
+            }
+            self.chips.push(Chip { info: l.info, link: l.link, display: l.display });
+            marks.push((l.range, self.chips.len() as u32));
+        }
+        if !marks.is_empty() {
+            self.segs = split(&self.segs, &marks, |sty, chip| Sty { chip, ..sty });
+        }
+    }
+
+    /// The text of `r` as it reads on screen: a chip says its label (`#214`), not the URL written for it.
+    fn visible(&self, r: Range<usize>) -> String {
+        if self.chips.is_empty() {
+            return self.text[r].to_string();
+        }
+        let mut out = String::new();
+        let mut at = 0;
+        for s in &self.segs {
+            let seg = at..at + s.len;
+            at = seg.end;
+            if seg.end <= r.start || seg.start >= r.end {
+                continue;
+            }
+            match (s.sty.chip, s.sty.chip.checked_sub(1).and_then(|i| self.chips.get(i as usize))) {
+                (0, _) | (_, None) => out.push_str(&self.text[seg.start.max(r.start)..seg.end.min(r.end)]),
+                (_, Some(c)) => out.push_str(c.display.as_deref().unwrap_or(&self.text[seg])),
+            }
+        }
+        out
     }
 
     /// The clickable runs and the URL each opens, in order.
@@ -359,12 +458,12 @@ fn push_seg(segs: &mut Vec<Seg>, len: usize, sty: Sty) {
     }
 }
 
-/// Whether a code or link run overlaps `r`.
+/// Whether a code, link or chip run overlaps `r`.
 fn covered(segs: &[Seg], r: &Range<usize>) -> bool {
     let mut at = 0;
     for s in segs {
         let end = at + s.len;
-        if at < r.end && r.start < end && (s.sty.code || s.sty.link) {
+        if at < r.end && r.start < end && (s.sty.code || s.sty.link || s.sty.chip != 0) {
             return true;
         }
         at = end;
@@ -372,8 +471,9 @@ fn covered(segs: &[Seg], r: &Range<usize>) -> bool {
     false
 }
 
-/// `segs` cut where the marked ranges start and end; the text of a marked range takes its URL.
-fn split(segs: &[Seg], marks: &[(Range<usize>, u32)]) -> Vec<Seg> {
+/// `segs` cut where the marked ranges start and end; the style of a marked range's text is `mark`'s of the style it
+/// had and the number its range was marked with.
+fn split(segs: &[Seg], marks: &[(Range<usize>, u32)], mark: impl Fn(Sty, u32) -> Sty) -> Vec<Seg> {
     let mut out = Vec::new();
     let mut at = 0;
     for s in segs {
@@ -387,8 +487,8 @@ fn split(segs: &[Seg], marks: &[(Range<usize>, u32)]) -> Vec<Seg> {
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
             let mut sty = s.sty;
-            if let Some((_, url)) = marks.iter().find(|(r, _)| r.start <= a && a < r.end) {
-                sty = Sty { link: true, url: *url, ..sty };
+            if let Some((_, n)) = marks.iter().find(|(r, _)| r.start <= a && a < r.end) {
+                sty = mark(sty, *n);
             }
             push_seg(&mut out, b - a, sty);
         }
@@ -528,6 +628,9 @@ impl<'a> Cur<'a> {
             self.pos += 1;
         }
         if self.linked {
+            if let Some(refs) = self.refs.clone() {
+                out.link_refs(&refs);
+            }
             out.link_bare();
         }
         out
@@ -569,6 +672,9 @@ impl<'a> Cur<'a> {
         if p.text.is_empty() {
             return div().min_w_0().child(StyledText::new(" ")).into_any_element();
         }
+        if !p.chips.is_empty() {
+            return self.chip_text(&p, look);
+        }
         let t = self.t;
         self.para += 1;
         let span = self.para;
@@ -582,6 +688,7 @@ impl<'a> Cur<'a> {
         let raw_text: Rc<str> = Rc::from(p.text.as_str());
         let styled = StyledText::new(p.text).with_runs(runs);
         let layout = styled.layout().clone();
+        let at: OffsetAt = Rc::new(move |pos, _| index_in(&layout, pos));
         let wrap = if clicks.is_empty() {
             div().min_w_0().child(styled)
         } else {
@@ -590,11 +697,76 @@ impl<'a> Cur<'a> {
             let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, _, cx| open_link(&urls[i], cx));
             div().min_w_0().child(clickable)
         };
-        attach_text_select(wrap, span, raw_text, layout, self.select.as_ref()).into_any_element()
+        attach_text_select(wrap, span, raw_text, at, self.select.as_ref()).into_any_element()
     }
 
-    /// Walks the same block/span structure as `blocks` and records `(span, text)` for `selected_text`.
-    fn collect_spans(&mut self, out: &mut Vec<(u64, String)>) {
+    /// A text with chips in it: its words and its chips as the items of a wrapping row, so a chip sits in the line
+    /// as a word does. Selection offsets are bytes of the written text; a chip is selected whole.
+    fn chip_text(&mut self, p: &Inline, look: Look) -> AnyElement {
+        let t = self.t;
+        self.para += 1;
+        let span = self.para;
+        let selected = self.select.as_ref().and_then(|s| s.range).and_then(|r| r.span_range(span, p.text.len()));
+        let whole: Rc<str> = Rc::from(p.text.as_str());
+        let base = crate::ux::press::item_id2("md-chip", self.key as usize, span as usize);
+        let mut flow = div().min_w_0().flex().flex_wrap().items_center();
+        let (mut at, mut n) = (0, 0usize);
+        for seg in &p.segs {
+            let text = &p.text[at..at + seg.len];
+            let seg_at = at;
+            at += seg.len;
+            if seg.sty.chip != 0 {
+                n += 1;
+                let id = crate::ux::press::child_id(base.clone(), n.to_string());
+                let lit = item_selection(selected.as_ref(), &(seg_at..at)).is_some();
+                let chip = chip_el(t, id, &p.chips[seg.sty.chip as usize - 1], text, lit);
+                // A chip has no characters to point at: a press lands before it, a drag over it after it.
+                let seg_end = at;
+                let at_chip: OffsetAt = Rc::new(move |_, down| if down { seg_at } else { seg_end });
+                flow = flow.child(attach_text_select(
+                    div().flex_none().child(chip),
+                    span,
+                    whole.clone(),
+                    at_chip,
+                    self.select.as_ref(),
+                ));
+                continue;
+            }
+            let mut word_at = seg_at;
+            for word in words(text) {
+                n += 1;
+                let word_start = word_at;
+                word_at += word.len();
+                if word == "\n" {
+                    // A full-width row of no height: what follows starts a new line.
+                    flow = flow.child(div().w_full().h(pt(0.0)));
+                    continue;
+                }
+                let mut runs = vec![run(t, look, seg.sty, word.len())];
+                if let Some(r) = item_selection(selected.as_ref(), &(word_start..word_at)) {
+                    runs = apply_selection_bg(runs, r, t.text_selection);
+                }
+                let styled = StyledText::new(word.to_string()).with_runs(runs);
+                let layout = styled.layout().clone();
+                let el = match seg.sty.url {
+                    0 => div().flex_none().whitespace_nowrap().child(styled),
+                    u => {
+                        let id = crate::ux::press::child_id(base.clone(), n.to_string());
+                        let url = p.urls[u as usize - 1].clone();
+                        let whole = std::iter::once(0..word.len()).collect();
+                        let link = crate::ux::press::link_text(id, styled, whole, move |_, _, cx| open_link(&url, cx));
+                        div().flex_none().whitespace_nowrap().child(link)
+                    }
+                };
+                let at_word: OffsetAt = Rc::new(move |pos, _| word_start + index_in(&layout, pos));
+                flow = flow.child(attach_text_select(el, span, whole.clone(), at_word, self.select.as_ref()));
+            }
+        }
+        flow.into_any_element()
+    }
+
+    /// Walks the same block/span structure as `blocks` and records each text with its span for `selected_text`.
+    fn collect_spans(&mut self, out: &mut Vec<(u64, Inline)>) {
         while let Some(e) = self.cur() {
             let start = self.pos;
             match e {
@@ -605,7 +777,7 @@ impl<'a> Cur<'a> {
                     self.close();
                     if !p.text.is_empty() {
                         self.para += 1;
-                        out.push((self.para, p.text));
+                        out.push((self.para, p));
                     }
                 }
                 Ev::Start(Open::BlockQuote) | Ev::Start(Open::Container) => {
@@ -621,7 +793,7 @@ impl<'a> Cur<'a> {
                     for line in lines.iter() {
                         let full: String = line.iter().map(|s| s.text.as_str()).collect();
                         self.para += 1;
-                        out.push((self.para, full));
+                        out.push((self.para, Inline { text: full, ..Inline::default() }));
                     }
                 }
                 Ev::Start(Open::List(_)) => {
@@ -638,7 +810,7 @@ impl<'a> Cur<'a> {
                                         self.close();
                                         if !p.text.is_empty() {
                                             self.para += 1;
-                                            out.push((self.para, p.text));
+                                            out.push((self.para, p));
                                         }
                                     }
                                     _ => {}
@@ -662,7 +834,7 @@ impl<'a> Cur<'a> {
                                 self.close();
                                 if !p.text.is_empty() {
                                     self.para += 1;
-                                    out.push((self.para, p.text));
+                                    out.push((self.para, p));
                                 }
                             }
                             _ => {}
@@ -674,7 +846,7 @@ impl<'a> Cur<'a> {
                     let p = self.inline();
                     if !p.text.is_empty() {
                         self.para += 1;
-                        out.push((self.para, p.text));
+                        out.push((self.para, p));
                     }
                 }
             }
@@ -698,7 +870,8 @@ impl<'a> Cur<'a> {
             let styled = code_line(t, line, sel_range);
             let layout = styled.layout().clone();
             let raw_text: Rc<str> = Rc::from(full.as_str());
-            let row = attach_text_select(div().flex_none().child(styled), span, raw_text, layout, self.select.as_ref());
+            let at: OffsetAt = Rc::new(move |pos, _| index_in(&layout, pos));
+            let row = attach_text_select(div().flex_none().child(styled), span, raw_text, at, self.select.as_ref());
             code = code.child(crate::ux::press::truncated(
                 crate::ux::press::child_id(id.clone(), i.to_string()),
                 row,
@@ -865,6 +1038,82 @@ impl<'a> Cur<'a> {
     }
 }
 
+/// `s` as the pieces a line may break between: each word with the spaces after it, and each newline on its own.
+fn words(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut in_space) = (0, false);
+    for (i, c) in s.char_indices() {
+        if c == '\n' {
+            if start < i {
+                out.push(&s[start..i]);
+            }
+            out.push("\n");
+            (start, in_space) = (i + 1, false);
+        } else if c.is_whitespace() {
+            in_space = true;
+        } else if in_space {
+            out.push(&s[start..i]);
+            (start, in_space) = (i, false);
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// Where a reference's page is, for its tooltip: `acme/mu #214`, or `acme/mu @ a1b2c3d` for a commit.
+fn place_of(url: &str) -> Option<String> {
+    let path = url.split_once("://")?.1.split(['?', '#']).next()?;
+    let mut parts = path.split('/').skip(1);
+    let (owner, name, kind, what) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    Some(match kind {
+        "commit" => format!("{owner}/{name} @ {}", what.chars().take(7).collect::<String>()),
+        _ => format!("{owner}/{name} #{what}"),
+    })
+}
+
+/// What pointing at a chip says: the title, then where it is and what state it is in.
+fn chip_tip(c: &Chip) -> String {
+    let mut lines = Vec::new();
+    if !c.info.title.is_empty() {
+        lines.push(c.info.title.clone());
+    }
+    let place = place_of(&c.info.url).unwrap_or_else(|| c.info.url.clone());
+    lines.push(match c.info.kind {
+        RefKind::Commit => place,
+        kind => format!("{place} · {}", pr::ref_word(kind)),
+    });
+    lines.join("\n")
+}
+
+/// A reference in prose: its glyph and its label in the state's colour, no pill, underlined under the pointer. A
+/// click opens its page; the tooltip says what it is.
+fn chip_el(t: &Theme, id: ElementId, c: &Chip, written: &str, selected: bool) -> AnyElement {
+    let label = c.display.clone().unwrap_or_else(|| written.to_string());
+    let mut el = div()
+        .when(selected, |d| d.bg(t.text_selection))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(pt(metrics::GRID))
+        .whitespace_nowrap()
+        .text_color(pr::ref_colour(t, c.info.kind))
+        .child(pr::ref_glyph(t, c.info.kind, ty::PROSE));
+    el = match c.info.kind {
+        RefKind::Commit => el.font_family(mono_family()).child(label),
+        _ => el.child(label),
+    };
+    let link = c.link.clone();
+    let chip = crate::ux::press::pressable_link(
+        id,
+        el,
+        crate::ux::press::KeyRoute::Nav("none: a chip is a link, like the transcript's other links"),
+        move |_, _, cx| open_link(&link, cx),
+    );
+    crate::ux::press::tip(chip, chip_tip(c)).into_any_element()
+}
+
 /// The run of text `sty` makes, `len` bytes long.
 fn run(t: &Theme, look: Look, sty: Sty, len: usize) -> TextRun {
     let linked = sty.link || sty.url != 0;
@@ -900,27 +1149,39 @@ fn quote(t: &Theme, inner: Vec<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
-fn attach_text_select(el: Div, span: u64, text: Rc<str>, layout: TextLayout, select: Option<&TextSelect>) -> Div {
+/// Where in a text a pointer position is, as a byte offset of the whole text; whether the button went down.
+type OffsetAt = Rc<dyn Fn(Point<Pixels>, bool) -> usize>;
+
+/// The byte of the text `layout` holds nearest `pos`.
+fn index_in(layout: &TextLayout, pos: Point<Pixels>) -> usize {
+    match layout.index_for_position(pos) {
+        Ok(i) | Err(i) => i,
+    }
+}
+
+/// The part of `selected` (bytes of a text) that falls in `item`, as bytes of the item.
+fn item_selection(selected: Option<&Range<usize>>, item: &Range<usize>) -> Option<Range<usize>> {
+    let s = selected?;
+    let (lo, hi) = (s.start.max(item.start), s.end.min(item.end));
+    (lo < hi).then(|| lo - item.start..hi - item.start)
+}
+
+/// `el`, a part of the text `text` of `span`, reports presses and drags over it through `select`.
+fn attach_text_select(el: Div, span: u64, text: Rc<str>, at: OffsetAt, select: Option<&TextSelect>) -> Div {
     let Some(sel) = select else { return el };
     let on_down = sel.on_touch.clone();
     let on_move = sel.on_touch.clone();
-    let layout_down = layout.clone();
+    let at_down = at.clone();
     let text_down = text.clone();
     crate::ux::press::surface_down(el, move |ev, window, cx| {
-        let raw = match layout_down.index_for_position(ev.position) {
-            Ok(i) | Err(i) => i,
-        };
-        let offset = clamp_char_boundary(&text_down, raw);
+        let offset = clamp_char_boundary(&text_down, at_down(ev.position, true));
         let word = word_range(&text_down, offset);
         on_down(TextTouch::Down { span, offset, click_count: ev.click_count, word, len: text_down.len() }, window, cx);
         cx.stop_propagation();
     })
     .on_mouse_move(move |ev, window, cx| {
         if ev.pressed_button == Some(MouseButton::Left) {
-            let raw = match layout.index_for_position(ev.position) {
-                Ok(i) | Err(i) => i,
-            };
-            let offset = clamp_char_boundary(&text, raw);
+            let offset = clamp_char_boundary(&text, at(ev.position, false));
             let word = word_range(&text, offset);
             on_move(TextTouch::Over { span, offset, word, len: text.len() }, window, cx);
             cx.stop_propagation();
@@ -1020,10 +1281,10 @@ mod tests {
 
     /// The inline run of the first paragraph of `src`.
     fn inline_of(src: &str, linked: bool) -> Inline {
-        inline_with(src, linked, false)
+        inline_with(src, linked, false, None)
     }
 
-    fn inline_with(src: &str, linked: bool, web_only: bool) -> Inline {
+    fn inline_with(src: &str, linked: bool, web_only: bool, refs: Option<Rc<Refs>>) -> Inline {
         let md = Markdown::new(src);
         let t = Theme::build(0);
         let mut cur = Cur {
@@ -1032,12 +1293,107 @@ mod tests {
             pos: 1,
             linked,
             web_only,
+            refs,
             look: Look::body(&t, false),
             key: 0,
             para: 0,
             select: None,
         };
         cur.inline()
+    }
+
+    /// The references of `acme/mu` as a session has them: #214 an open PR, #7 nothing, #9 not asked about yet.
+    fn refs() -> (mu_front::github::PrService, Rc<Refs>) {
+        use mu_front::github::{PrService, PrState, RefKey, Repo};
+        let svc = PrService::fixed();
+        let repo = Repo::github("acme", "mu");
+        let pr = RefInfo {
+            kind: RefKind::Pr(PrState::Open),
+            title: "Draw chips".into(),
+            url: "https://github.com/acme/mu/pull/214".into(),
+        };
+        svc.set_ref(RefKey::number(&repo, 214), RefState::Resolved(pr));
+        svc.set_ref(RefKey::number(&repo, 7), RefState::Missing);
+        let scope = svc.scope(Some(repo), None);
+        (svc, Refs::new(scope))
+    }
+
+    #[test]
+    fn a_reference_that_exists_is_a_chip_and_one_that_does_not_stays_text() {
+        let (_svc, refs) = refs();
+        let p = inline_with("see #214, #7 and #9", true, false, Some(refs.clone()));
+        assert_eq!(p.chips.len(), 1);
+        assert_eq!(p.chips[0].info.title, "Draw chips");
+        let chipped: Vec<&str> = {
+            let mut at = 0;
+            let mut out = Vec::new();
+            for s in &p.segs {
+                if s.sty.chip != 0 {
+                    out.push(&p.text[at..at + s.len]);
+                }
+                at += s.len;
+            }
+            out
+        };
+        assert_eq!(chipped, ["#214"]);
+        assert!(refs.take_waiting(), "#9 has no answer yet, so the text is drawn again when it comes");
+        assert!(!refs.take_waiting(), "asked once");
+    }
+
+    #[test]
+    fn references_in_code_or_in_a_link_are_left_alone() {
+        let (_svc, refs) = refs();
+        assert!(inline_with("run `git show #214`", true, false, Some(refs.clone())).chips.is_empty());
+        assert!(inline_with("[#214](https://example.com)", true, false, Some(refs.clone())).chips.is_empty());
+        assert!(inline_with("see #214", false, false, Some(refs)).chips.is_empty(), "no chips where links are off");
+    }
+
+    #[test]
+    fn a_pr_url_is_a_chip_and_not_also_a_link() {
+        let (_svc, refs) = refs();
+        let p = inline_with("fixed in https://github.com/acme/mu/pull/214 today", true, false, Some(refs));
+        assert_eq!(p.chips.len(), 1);
+        assert_eq!(p.chips[0].display.as_deref(), Some("#214"));
+        assert_eq!(p.chips[0].link, "https://github.com/acme/mu/pull/214");
+        assert!(urls(&p).is_empty());
+    }
+
+    #[test]
+    fn a_selection_over_a_chip_copies_what_the_chip_says() {
+        let (_svc, refs) = refs();
+        let md = Markdown::new("fixed in https://github.com/acme/mu/pull/214 and #214 today");
+        let all = TextRange::ordered(TextPos { span: 1, offset: 0 }, TextPos { span: 1, offset: md.src.len() });
+        assert_eq!(selected_text(&md, true, Some(&*refs), all), "fixed in #214 and #214 today");
+        assert_eq!(selected_text(&md, true, None, all), md.src, "without references the URL is the text");
+        let inner = TextRange::ordered(TextPos { span: 1, offset: 9 }, TextPos { span: 1, offset: 44 });
+        assert_eq!(selected_text(&md, true, Some(&*refs), inner), "#214");
+        assert!(!refs.take_waiting(), "copying asks nothing of the document's own redraw");
+    }
+
+    #[test]
+    fn a_selection_is_cut_to_each_item_of_a_line_it_covers() {
+        assert_eq!(item_selection(Some(&(4..12)), &(0..6)), Some(4..6));
+        assert_eq!(item_selection(Some(&(4..12)), &(6..10)), Some(0..4));
+        assert_eq!(item_selection(Some(&(4..12)), &(12..14)), None);
+        assert_eq!(item_selection(None, &(0..6)), None);
+    }
+
+    #[test]
+    fn words_break_after_their_spaces_and_newlines_stand_alone() {
+        assert_eq!(words("a bc  d"), ["a ", "bc  ", "d"]);
+        assert_eq!(words(" x\ny "), [" ", "x", "\n", "y "]);
+        assert!(words("").is_empty());
+    }
+
+    #[test]
+    fn a_chip_tooltip_says_the_title_the_place_and_the_state() {
+        let (_svc, refs) = refs();
+        let p = inline_with("#214", true, false, Some(refs));
+        assert_eq!(chip_tip(&p.chips[0]), "Draw chips\nacme/mu #214 · Open");
+        assert_eq!(
+            place_of("https://github.com/acme/mu/commit/a1b2c3d4e5f6#diff").as_deref(),
+            Some("acme/mu @ a1b2c3d")
+        );
     }
 
     #[test]
@@ -1055,12 +1411,14 @@ mod tests {
         let one = selected_text(
             &md,
             true,
+            None,
             TextRange::ordered(TextPos { span: 1, offset: 6 }, TextPos { span: 1, offset: 15 }),
         );
         assert_eq!(one, "paragraph");
         let across = selected_text(
             &md,
             true,
+            None,
             TextRange::ordered(TextPos { span: 1, offset: 16 }, TextPos { span: 2, offset: 11 }),
         );
         assert_eq!(across, "here.\nSecond bold");
@@ -1092,8 +1450,8 @@ mod tests {
     #[test]
     fn an_artifact_document_clicks_only_web_pages() {
         let src = "[a](https://x.y/z) [b](file:///etc/hosts.txt) [c](http://h/p) [d](javascript:alert(1))";
-        assert_eq!(urls(&inline_with(src, true, true)), ["https://x.y/z", "http://h/p"]);
-        assert_eq!(urls(&inline_with(src, true, false)).len(), 3, "the transcript still opens a local file");
+        assert_eq!(urls(&inline_with(src, true, true, None)), ["https://x.y/z", "http://h/p"]);
+        assert_eq!(urls(&inline_with(src, true, false, None)).len(), 3, "the transcript still opens a local file");
     }
 
     #[test]

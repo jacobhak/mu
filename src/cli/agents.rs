@@ -1,6 +1,7 @@
 //! `mu agent list`, `stop`, `cancel` and `restart`: the agents running here, from their owner records.
 
 use anyhow::Result;
+use mu_base::prlink::PrMeta;
 use mu_session::session::owner::{Build, LiveSession};
 use mu_session::session::{control, list, owner};
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ fn row_of(
     owner: Option<String>,
     build: Option<&Build>,
     current: &str,
+    prs: &PrMeta,
 ) -> (i64, Value) {
     let started = s.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
     let row = json!({
@@ -29,6 +31,8 @@ fn row_of(
         "running": s.running,
         "waiting": s.waiting,
         "locked": s.locked,
+        "repo": prs.repo,
+        "prs": prs.links,
         "version": build.map(|b| &b.version),
         "wire": build.map(|b| b.wire),
         "min_wire": build.map(|b| b.min_wire),
@@ -43,8 +47,11 @@ fn agents() -> Vec<Value> {
         .into_iter()
         .filter(|s| s.kind.as_deref() == Some("agent"))
         .map(|s| {
-            let title = list::info(&s.path).and_then(|i| i.title);
-            row_of(&s, title, owner::record_owner(&s.path), owner::record_build(&s.path).as_ref(), env!("MU_VERSION"))
+            let info = list::info(&s.path);
+            let title = info.as_ref().and_then(|i| i.title.clone());
+            let prs = info.map(|i| i.prs).unwrap_or_default();
+            let (owner, build) = (owner::record_owner(&s.path), owner::record_build(&s.path));
+            row_of(&s, title, owner, build.as_ref(), env!("MU_VERSION"), &prs)
         })
         .collect();
     found.sort_by_key(|(started, _)| *started);
@@ -296,6 +303,7 @@ pub fn list(json: bool) -> Result<i32> {
 mod tests {
     use super::*;
     use mu_base::live::ClientInfo;
+    use mu_base::prlink::{GithubRepo, LinkSource, PrLink};
 
     /// The row of one agent with every field set, as the desktop app's `launch::AgentRow` reads it.
     #[test]
@@ -319,8 +327,20 @@ mod tests {
             clients: vec![laptop, phone],
             running: true,
         };
-        let build = Build { version: "1.2.3".into(), wire: 27, min_wire: 26 };
-        let (_, row) = row_of(&s, Some("A title".into()), Some("gui:4242".into()), Some(&build), "1.2.4");
+        let build = Build { version: "1.2.3".into(), wire: 30, min_wire: 26 };
+        let prs = PrMeta {
+            repo: Some(GithubRepo { host: "github.com".into(), owner: "acme".into(), name: "widget".into() }),
+            links: vec![PrLink {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                name: "widget".into(),
+                number: 42,
+                url: "https://github.com/acme/widget/pull/42".into(),
+                source: LinkSource::Created,
+                linked_at: "2026-11-30T10:05:00.000Z".into(),
+            }],
+        };
+        let (_, row) = row_of(&s, Some("A title".into()), Some("gui:4242".into()), Some(&build), "1.2.4", &prs);
         let golden: Value = serde_json::from_str(include_str!("../../tests/golden/agent-list-row.json")).unwrap();
         assert_eq!(row, golden, "the row changed: update tests/golden/agent-list-row.json and the app's `AgentRow`");
     }

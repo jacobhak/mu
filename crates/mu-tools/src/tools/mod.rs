@@ -13,6 +13,7 @@ mod job_status;
 mod job_wait;
 mod pathnote;
 mod plan;
+mod pr_link;
 pub(crate) mod read;
 pub mod relay;
 mod set_cwd;
@@ -470,6 +471,12 @@ pub static BUILTINS: &[Builtin] = &[
         call: dispatch!("todo", |t, a: todo::Args| t.todo(a)),
     },
     Builtin {
+        name: "pr_link",
+        access: Access::Read,
+        def: Some(|| tool_def("pr_link", pr_link::description(), pr_link::schema())),
+        call: dispatch!("pr_link", |t, a: pr_link::Args| t.pr_link(a)),
+    },
+    Builtin {
         name: "ask",
         access: Access::Read,
         def: Some(|| tool_def("ask", ask::description(), ask::schema())),
@@ -661,7 +668,20 @@ mod table_tests {
         let names: Vec<String> = Tools::definitions().into_iter().map(|d| d.name).collect();
         assert_eq!(
             names,
-            ["read", "write", "edit", "bash", "grep", "glob", "set_cwd", "todo", "ask", "chart", "name_session"]
+            [
+                "read",
+                "write",
+                "edit",
+                "bash",
+                "grep",
+                "glob",
+                "set_cwd",
+                "todo",
+                "pr_link",
+                "ask",
+                "chart",
+                "name_session"
+            ]
         );
         assert!(is_builtin("task") && is_builtin("enter_mode") && is_builtin("wait"));
         assert!(!is_builtin("propose_plan"), "an exit tool belongs to a mode, not the table");

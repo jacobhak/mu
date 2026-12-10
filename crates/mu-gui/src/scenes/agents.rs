@@ -1,15 +1,18 @@
 //! Scenes of the agent list (`mu-gui --shots`): the list as a tile and in a bar, flat and under project folders,
 //! with a row in each state, the find field, a message under a row, and the empty list.
 //! The rows go through `Listing::of`, as the app's do, so the order is the one the app shows.
+use super::pr_kit::mark;
 use super::{Build, Scene};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::AgentState;
 use crate::views::ViewCtx;
 use crate::views::agents::{self, Listing, Mode, Row, State};
-use crate::views::{Icon, icon, row as list_row, small, ui};
+use crate::views::pr::PrMark;
+use crate::views::{Icon, icon, popover, row as list_row, small, ui};
 use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Window, div};
+use mu_front::github::{ChecksRollup, PrState, ReviewDecision};
 use std::time::{Duration, Instant};
 
 const W: f32 = 760.0;
@@ -25,6 +28,14 @@ pub fn scenes() -> Vec<Scene> {
         scene("agents, find", W, false, find),
         scene("agents, a message under a row", W, false, message),
         scene("agents, empty", W, false, empty),
+        Scene {
+            area: "Agents",
+            name: "Agents: PR indicator",
+            width: NARROW,
+            height: 600.0,
+            light: true,
+            build: pr_list,
+        },
         scene("agents, updates available", W, true, updates),
         scene("agents, in a bar, updates available", NARROW, true, bar_updates),
         scene("agents, in a bar, an update running", NARROW, false, bar_updating),
@@ -103,6 +114,77 @@ fn new_remote(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         .into_any_element()
 }
 
+// ---------------------------------------------------------------- PR indicator
+
+/// A bar card says its session's pull request with a leading glyph in the state's colour, the stack as `+2` after
+/// the title; the cards of sessions with none keep the glyph's slot, so the titles line up. The selected card's
+/// glyph is the one the tooltip is drawn for.
+fn pr_listing() -> Listing {
+    use AgentState::Idle;
+    use ChecksRollup as C;
+    use PrState::{Draft, Merged, Open};
+    use ReviewDecision as R;
+    let mu = "~/code/private/mu";
+    let mut rows = Vec::new();
+    let mut card = |key: &str, title: &str, host: &str, ran: &str, cost: &str, pr: Option<PrMark>| {
+        let started = 9_000 - rows.len() as i64;
+        let mut r = row(key, title, mu, host, ran, cost, Idle, started);
+        r.pr = pr;
+        rows.push(r);
+    };
+    let (changes, none) = (R::ChangesRequested, R::None);
+    card("omp", "Bump omp to 0.46", "here", "3h", "$0.20", None);
+    card("flaky", "Fix flaky attach test", "here", "12m", "$1.20", Some(mark(219, Open, C::Failing, changes, &[219])));
+    let stack = mark(214, Open, C::Failing, changes, &[212, 214, 215]);
+    card("list", "Show a session's PRs in the sidebar", "here", "2m", "$3.10", Some(stack));
+    let draft = mark(222, Draft, C::Pending, R::ReviewRequired, &[222]);
+    card("panel", "Sketch the PR panel", "dev-vm", "40m", "$0.84", Some(draft));
+    card(
+        "retry",
+        "Retry the poll after a 403",
+        "here",
+        "1h",
+        "$0.62",
+        Some(mark(217, Open, C::Passing, R::Approved, &[217])),
+    );
+    let merged = mark(209, Merged, C::Passing, none, &[209]);
+    card("notes", "Release notes for 0.46", "here", "1d", "$2.31", Some(merged));
+    let mut l = Listing::of(rows);
+    l.shape.group = mu_base::config::AgentGroup::None;
+    l.shape.scope = mu_base::config::AgentScope::All;
+    l
+}
+
+pub fn pr_list(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let l = pr_listing();
+    let tip = match l.rows.iter().find_map(|r| r.pr.as_ref().filter(|m| m.extra() > 0)) {
+        Some(m) => m.tip(),
+        None => String::new(),
+    };
+    let mut lines = tip.lines();
+    let head = lines.next().map_or_else(String::new, str::to_string);
+    let tooltip = div()
+        .flex()
+        .flex_col()
+        .gap(pt(metrics::GRID))
+        .p(pt(metrics::PAD))
+        .child(small(t).text_color(t.tertiary).child("Hover on the glyph of a card"))
+        .child(
+            popover(t).w(pt(260.0)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(pt(metrics::GRID))
+                    .p(pt(metrics::GRID))
+                    .child(ui(t).font_weight(ty::BODY.emphasized).child(head))
+                    .children(lines.map(|line| small(t).child(line.to_string()))),
+            ),
+        );
+    let st = State { at: 2, ..State::default() };
+    let list = agents::view(&ctx(t), false, &l, &st, None, None, &agents::Extras::default());
+    div().size_full().flex().flex_col().child(div().flex_1().min_h_0().child(list)).child(tooltip).into_any_element()
+}
+
 fn facts(t: &Theme, text: &'static str) -> AnyElement {
     small(t).flex_none().whitespace_nowrap().text_color(t.secondary).child(text).into_any_element()
 }
@@ -178,6 +260,7 @@ fn row(
         waiting_since: None,
         recent: false,
         fresh: false,
+        pr: None,
     }
 }
 

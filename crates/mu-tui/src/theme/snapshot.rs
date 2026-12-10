@@ -39,6 +39,7 @@ const ROLES: [(Role, &str); Role::COUNT] = [
     (Role::AddedSpan, "added_span"),
     (Role::RemovedSpan, "removed_span"),
     (Role::Border, "border"),
+    (Role::Merged, "merged"),
 ];
 
 #[test]

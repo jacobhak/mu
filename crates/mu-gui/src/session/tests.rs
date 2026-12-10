@@ -1709,13 +1709,16 @@ fn the_window_lets_go_of_old_turns_as_soon_as_the_reader_is_back_at_the_end(cx: 
         event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
     };
     let draw = |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.draw(cx).clear(cx));
-    let scroll = |vcx: &mut VisualTestContext, dy: f32| {
+    let wheel = |vcx: &mut VisualTestContext, dy: f32| {
         let centre = vcx.update(|w, _| w.viewport_size()).center();
         vcx.simulate_event(gpui::ScrollEvent {
             position: centre,
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
             ..Default::default()
         });
+    };
+    let scroll = |vcx: &mut VisualTestContext, dy: f32| {
+        wheel(vcx, dy);
         draw(vcx);
     };
     for i in 0..3 {
@@ -1733,15 +1736,16 @@ fn the_window_lets_go_of_old_turns_as_soon_as_the_reader_is_back_at_the_end(cx: 
     draw(vcx);
     let held = view.read_with(vcx, |v, _| v.agent.held_bytes());
     assert!(held > CAP, "browsing holds more than the window's size: {held} of {CAP}");
-    // Back at the end: the one frame that sees it lets the extra turns go.
+    // Back at the end: the scroll that gets there lets the extra turns go, before this view draws again (in the
+    // window a tile draws only when it notifies; here it is the root, which every draw builds).
     for _ in 0..200 {
+        wheel(vcx, -4000.);
         if view.read_with(vcx, |v, _| v.list.is_following_tail()) {
             break;
         }
-        scroll(vcx, -4000.);
+        draw(vcx);
     }
     assert!(view.read_with(vcx, |v, _| v.list.is_following_tail()), "back at the end");
-    draw(vcx);
     let (browsing, held) = view.read_with(vcx, |v, _| (v.agent.browsing(), v.agent.held_bytes()));
     assert!(!browsing && held <= CAP, "back at the end the window holds {held} bytes of {CAP}");
 }
@@ -1855,6 +1859,132 @@ fn the_transcript_is_not_built_again_while_only_the_caret_blinks(cx: &mut TestAp
     event(vcx, &view, AgentEvent::Notice("a new note".into()));
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(pane::draws("transcript") > built, "a change to it builds it");
+}
+
+/// A reference in a reply is text until GitHub says it exists. The answer that comes later builds the transcript
+/// again only while some reply waited for it: a transcript with nothing waiting is left as it is.
+#[gpui::test]
+fn a_reference_that_resolves_later_builds_the_transcript_again_only_while_a_reply_waits_for_it(
+    cx: &mut TestAppContext,
+) {
+    use crate::pane;
+    use mu_front::github::{PrService, PrState, RefInfo, RefKey, RefKind, RefSource, RefState, Repo};
+    let (view, vcx) = setup(cx);
+    let svc = PrService::fixed();
+    let repo = Repo::github("acme", "mu");
+    let scope: std::sync::Arc<dyn RefSource> = svc.scope(Some(repo.clone()), None);
+    view.update(vcx, |v, cx| v.set_refs(Some(scope), cx));
+    event(vcx, &view, AgentEvent::Text("see #214 for the chips".into()));
+    event(vcx, &view, AgentEvent::BlockEnd);
+    let draw = |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.draw(cx).clear(cx));
+    draw(vcx);
+    let waiting = view.read_with(vcx, |v, _| v.transcript.pending.borrow().len());
+    assert_eq!(waiting, 1, "the reply asked about #214 and has no answer");
+
+    let before = pane::draws("transcript");
+    view.update(vcx, |v, cx| v.refs_changed(cx));
+    draw(vcx);
+    assert!(pane::draws("transcript") > before, "the reply that waits is built again");
+
+    let url = "https://github.com/acme/mu/pull/214".to_string();
+    let info = RefInfo { kind: RefKind::Pr(PrState::Open), title: "Chips".into(), url };
+    svc.set_ref(RefKey::number(&repo, 214), RefState::Resolved(info));
+    let before = pane::draws("transcript");
+    view.update(vcx, |v, cx| v.refs_changed(cx));
+    draw(vcx);
+    assert!(pane::draws("transcript") > before, "the answer builds it again");
+    assert_eq!(view.read_with(vcx, |v, _| v.transcript.pending.borrow().len()), 0, "nothing waits any more");
+
+    let settled = pane::draws("transcript");
+    view.update(vcx, |v, cx| v.refs_changed(cx));
+    draw(vcx);
+    assert_eq!(pane::draws("transcript"), settled, "another change finds nothing waiting: nothing is built");
+}
+
+/// A reply with a chip in it is selected by a drag like any other prose, and what it copies is what it shows.
+#[gpui::test]
+fn a_drag_over_a_reply_with_a_chip_selects_and_copies_the_visible_text(cx: &mut TestAppContext) {
+    use crate::views::markdown::{self, TextTouch};
+    use crate::views::transcript::Touch;
+    use mu_front::github::{PrService, PrState, RefInfo, RefKey, RefKind, RefSource, RefState, Repo};
+    let (view, vcx) = setup(cx);
+    let svc = PrService::fixed();
+    let repo = Repo::github("acme", "mu");
+    let url = "https://github.com/acme/mu/pull/214".to_string();
+    let info = RefInfo { kind: RefKind::Pr(PrState::Open), title: "Chips".into(), url: url.clone() };
+    svc.set_ref(RefKey::number(&repo, 214), RefState::Resolved(info));
+    let scope: std::sync::Arc<dyn RefSource> = svc.scope(Some(repo), None);
+    view.update(vcx, |v, cx| v.set_refs(Some(scope), cx));
+    let line = format!("fixed in {url} today");
+    event(vcx, &view, AgentEvent::Text(line.clone()));
+    event(vcx, &view, AgentEvent::BlockEnd);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let id = view.read_with(vcx, |v, _| v.agent.entries().last().expect("the reply").id);
+    let (from, to) = (9, 9 + url.len());
+    view.update_in(vcx, |v, window, cx| {
+        let down = TextTouch::Down {
+            span: 1,
+            offset: from,
+            click_count: 1,
+            word: markdown::word_range(&line, from),
+            len: line.len(),
+        };
+        v.touch(Touch::Text(id, down), window, cx);
+        let over = TextTouch::Over { span: 1, offset: to, word: markdown::word_range(&line, to), len: line.len() };
+        v.touch(Touch::Text(id, over), window, cx);
+        assert!(v.copy_selection(cx), "the drag selected the chip's text");
+    });
+    assert_eq!(vcx.read_from_clipboard().and_then(|c| c.text()), Some("#214".into()));
+}
+
+/// The session bar says a stack whole while its measured width has room for it, and collapsed (`#… › #214 › …`) when it
+/// has not; a bar that gets wide again says it whole.
+#[gpui::test]
+fn the_session_bar_collapses_a_stack_by_its_measured_width(cx: &mut TestAppContext) {
+    use crate::views::pr::PrMark;
+    use mu_front::github::{ChecksRollup, PrState, ReviewDecision};
+    let (view, vcx) = setup(cx);
+    let mark = PrMark {
+        number: 214,
+        state: PrState::Open,
+        badge: PrState::Open,
+        checks: ChecksRollup::Passing,
+        review: ReviewDecision::Approved,
+        title: "Chips".into(),
+        url: "https://github.com/acme/mu/pull/214".into(),
+        stack: vec![212, 214, 215],
+        at: 1,
+    };
+    view.update(vcx, |v, cx| v.set_pr(Some(mark), cx));
+    let settle = |vcx: &mut VisualTestContext| {
+        for _ in 0..4 {
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            vcx.run_until_parked();
+        }
+    };
+    let compact = |vcx: &mut VisualTestContext| view.read_with(vcx, |v, cx| v.composer.read(cx).compact());
+    settle(vcx);
+    assert!(!compact(vcx), "a wide window has room for the whole chain");
+    vcx.simulate_resize(gpui::size(gpui::px(60.0), gpui::px(600.0)));
+    settle(vcx);
+    assert!(compact(vcx), "a bar this short collapses the stack");
+    vcx.simulate_resize(gpui::size(gpui::px(1920.0), gpui::px(1080.0)));
+    settle(vcx);
+    assert!(!compact(vcx), "wide again: the whole chain");
+}
+
+/// A transcript that links no references is left alone when the references change.
+#[gpui::test]
+fn a_transcript_with_no_reference_scope_is_not_built_again_when_references_change(cx: &mut TestAppContext) {
+    use crate::pane;
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Text("see #214".into()));
+    event(vcx, &view, AgentEvent::BlockEnd);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let built = pane::draws("transcript");
+    view.update(vcx, |v, cx| v.refs_changed(cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(pane::draws("transcript"), built);
 }
 
 /// Esc while the reader is scrolled up from the end (the "new output" pill on show) goes back to the end; the turn

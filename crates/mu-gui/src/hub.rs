@@ -92,6 +92,11 @@ impl Hub {
         hub
     }
 
+    /// A window switched profiles but is still alive, so its weak reference would not expire.
+    pub(crate) fn leave(&mut self, shell: gpui::EntityId) {
+        self.members.retain(|m| m.upgrade().is_some_and(|m| m.entity_id() != shell));
+    }
+
     /// The hub of `home`'s profile, while one is alive.
     pub fn of(cx: &App, home: &Home) -> Option<Entity<Hub>> {
         cx.try_global::<Hubs>()?.0.get(&home.profile_home()).and_then(WeakEntity::upgrade)

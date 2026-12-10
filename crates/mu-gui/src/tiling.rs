@@ -583,6 +583,31 @@ impl Tab {
         }
     }
 
+    /// Shows the PR panel in the right bar (beside what the bar holds), or takes it out of the bar again.
+    pub fn toggle_pr(&mut self, session: SessionKey) {
+        let is_pr = |v: &ViewKind| matches!(v, ViewKind::Pr { .. });
+        if self.right_on && self.right.as_ref().is_some_and(|b| b.views.iter().any(is_pr)) {
+            if let Some(bar) = &mut self.right {
+                bar.views.retain(|v| !is_pr(v));
+                bar.selected = 0;
+            }
+            if self.right.as_ref().is_some_and(|b| b.views.is_empty()) {
+                self.right = None;
+                self.right_on = false;
+            }
+            if self.focus == Focus::Bar(Side::Right) && !(self.right_on && self.right.is_some()) {
+                self.set_focus(Focus::Tile(self.root.first_leaf()));
+            }
+            return;
+        }
+        let bar = self.right.get_or_insert_with(|| Bar::one(ViewKind::Pr { session }));
+        if !bar.views.iter().any(is_pr) {
+            bar.views.push(ViewKind::Pr { session });
+        }
+        bar.selected = bar.views.iter().position(is_pr).unwrap_or(0);
+        self.right_on = true;
+    }
+
     /// Shows the bar on `side`, or hides it. A bar that is shown for the first time holds `default`.
     pub fn toggle_bar(&mut self, side: Side, default: ViewKind) {
         let (bar, on) = match side {

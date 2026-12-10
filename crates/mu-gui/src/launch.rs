@@ -3,6 +3,7 @@
 //! the command ends (an agent takes a moment to start): run them off the UI thread.
 
 use mu_base::live::ClientInfo;
+use mu_base::prlink::{GithubRepo, PrLink};
 use mu_common::paths::Home;
 use mu_front::attach::Link;
 use serde::{Deserialize, Serialize};
@@ -204,6 +205,12 @@ pub struct AgentRow {
     /// A request waits for an answer.
     pub waiting: bool,
     pub locked: bool,
+    /// The GitHub repository the agent's `origin` names, when it has been read.
+    #[serde(default)]
+    pub repo: Option<GithubRepo>,
+    /// The PRs the agent's session is linked to.
+    #[serde(default)]
+    pub prs: Vec<PrLink>,
 }
 
 pub fn list_agents(mu: &Mu) -> Result<Vec<AgentRow>, String> {
@@ -484,6 +491,8 @@ mod tests {
                 running: true,
                 waiting: true,
                 locked: false,
+                repo: None,
+                prs: Vec::new(),
             }
         );
         assert_eq!((got[1].id.as_str(), got[1].title.as_deref(), got[1].client.as_ref()), ("b2", None, None));
@@ -505,6 +514,12 @@ mod tests {
         assert_eq!(row.client.as_ref().map(|c| c.host.as_str()), Some("laptop"));
         assert_eq!(row.clients.len(), 2);
         assert!(row.clients[1].observer && row.running && row.waiting && !row.locked);
+        assert_eq!(
+            row.repo,
+            Some(GithubRepo { host: "github.com".into(), owner: "acme".into(), name: "widget".into() })
+        );
+        assert_eq!(row.prs.len(), 1);
+        assert_eq!((row.prs[0].number, row.prs[0].url.as_str()), (42, "https://github.com/acme/widget/pull/42"));
     }
 
     #[test]

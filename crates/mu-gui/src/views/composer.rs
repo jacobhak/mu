@@ -7,6 +7,7 @@
 pub mod input;
 
 use self::input::{Input, TextField};
+use super::pr::{self, PrMark};
 use super::transcript::picture_file;
 use super::{
     Icon, ViewCtx, icon, key_hint_inline, popover, prose, row, row_fg, scroll_list, separator, small, tabular, ui,
@@ -15,7 +16,7 @@ use crate::history::Store;
 use crate::keys::{self, Prim};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{self, copy, press};
-use crate::zoom::pt;
+use crate::zoom::{self, pt};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Hsla, Keystroke, ObjectFit, SharedString,
@@ -36,6 +37,7 @@ use mu_front::host::complete::Entry;
 use mu_front::host::models::ModelRows;
 use mu_front::keymap::{self, Keymap};
 use mu_front::keys::{Key, Mods};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -109,6 +111,8 @@ pub enum ComposerEvent {
     Chose(Chip, String),
     /// The model chip was opened with no list: the session reads it again and opens the picker.
     ModelsWanted,
+    /// The session bar's PR badge was pressed: the window opens or closes the PR panel.
+    PrBadge,
 }
 
 /// The command a submitted route sends. `None` for the routes the app runs itself (commands, the wizard, no model).
@@ -159,6 +163,12 @@ pub struct ComposerView {
     chip_focus: FocusHandle,
     /// What each chip shows now (model id, thinking level, mode), which its picker opens on.
     current: [String; 3],
+    /// The session's PR, which the bar says after the branch (`views::pr`).
+    pr: Option<PrMark>,
+    /// The bar is too short for the PR's whole stack: the badge collapses it.
+    pr_compact: bool,
+    /// How much of the branch name the last frame cut off, for the badge's room.
+    branch_cut: Rc<Cell<f32>>,
     _subs: [Subscription; 2],
 }
 
@@ -222,8 +232,31 @@ impl ComposerView {
             chip_query: String::new(),
             chip_focus: cx.focus_handle(),
             current: Default::default(),
+            pr: None,
+            pr_compact: false,
+            branch_cut: Rc::new(Cell::new(0.0)),
             _subs: [change, keys],
         }
+    }
+
+    /// The session's PR for the bar's badge (`None` hides it).
+    pub fn set_pr(&mut self, pr: Option<PrMark>, cx: &mut Context<Self>) {
+        if self.pr != pr {
+            self.pr = pr;
+            cx.notify();
+        }
+    }
+
+    /// The badge draws its stack collapsed, whatever the bar's width (a scene draws no frames to measure it by).
+    #[cfg(feature = "shots")]
+    pub fn set_compact(&mut self, compact: bool) {
+        self.pr_compact = compact;
+    }
+
+    /// Whether the badge draws its stack collapsed: the bar measured itself too short for the whole of it.
+    #[cfg(test)]
+    pub fn compact(&self) -> bool {
+        self.pr_compact
     }
 
     /// The completion list of the `/` menu (the host's `completion` call).
@@ -1144,7 +1177,7 @@ fn editing_row(t: &Theme, app: &'static str) -> Div {
 
 /// The session bar in small text: the turn timer, then the model, thinking and mode chips and the branch with its
 /// git counts on the left; the context share, cost and the stop control on the right. Hue marks only the state.
-fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
+pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     let t = c.t;
     let f = bar_facts(agent, Instant::now());
     let mut left = div().flex().flex_wrap().items_center().gap_x(pt(metrics::GRID)).gap_y(pt(2.0)).min_w_0();
@@ -1169,8 +1202,25 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
                 .gap(pt(metrics::GRID))
                 .min_w_0()
                 .child(icon(Icon::Branch, ty::SUBHEADLINE, t.secondary))
-                .child(press::truncated("branch", div().child(f.branch.clone()), f.branch)),
+                .child(press::truncated("branch", div().child(f.branch.clone()), f.branch.clone())),
         );
+    let mut measure = None;
+    if let Some(m) = &view.pr {
+        let weak = view.weak.clone();
+        let open: pr::Open = Rc::new(move |_, cx| ux::gone::update(&weak, cx, |_, cx| cx.emit(ComposerEvent::PrBadge)));
+        left = left.child(pr::bar_badge(t, m, view.pr_compact, Some(open)));
+        measure = (m.stack.len() > 1).then(|| m.clone());
+        left = left.on_children_prepainted({
+            let (cut, branch, ink) = (view.branch_cut.clone(), f.branch.clone(), t.label);
+            move |kids, window, _| {
+                // The branch is the child before the badge.
+                if let Some(b) = kids.len().checked_sub(2).and_then(|i| kids.get(i)) {
+                    let natural = super::icon_size(ty::SUBHEADLINE) + metrics::GRID + text_width(window, &branch, ink);
+                    cut.set((natural - f32::from(b.size.width) / zoom::factor(window)).max(0.0));
+                }
+            }
+        });
+    }
     let size_label = window_label(f.size);
     let right = div()
         .flex()
@@ -1188,7 +1238,7 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
             }
         }))
         .when(!f.cost.is_empty(), |d| d.child(div().flex_none().whitespace_nowrap().child(f.cost)));
-    let bar = small(t)
+    let mut bar = small(t)
         .flex()
         .flex_wrap()
         .items_center()
@@ -1197,8 +1247,53 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
         .gap_y(pt(2.0))
         .child(left)
         .child(right);
+    // A stack is drawn whole while the bar has room for it, and collapsed (`#… › #214 › …`) when its width, measured
+    // as the frame lays it out, does not: the room is what lies between the two halves on their line (none when the
+    // right half has wrapped below) less what the branch did not give up.
+    if let Some(m) = measure {
+        let (weak, cut, compact, ink) = (view.weak.clone(), view.branch_cut.clone(), view.pr_compact, t.label);
+        bar = bar.on_children_prepainted(move |kids, window, cx| {
+            let (Some(l), Some(r)) = (kids.first(), kids.get(1)) else { return };
+            let slack = if r.origin.y >= l.origin.y + l.size.height {
+                -1.0
+            } else {
+                f32::from(r.origin.x - (l.origin.x + l.size.width)) / zoom::factor(window) - metrics::STACK - cut.get()
+            };
+            let saves = pr::collapse_saves(&m, |s| text_width(window, s, ink));
+            let next = pr::compact_next(compact, slack, saves);
+            if next != compact {
+                let weak = weak.clone();
+                window.defer(cx, move |_, cx| {
+                    ux::gone::update(&weak, cx, |this, cx| {
+                        this.pr_compact = next;
+                        cx.notify();
+                    });
+                });
+            }
+        });
+    }
     // The stop control is not drawn until it has a click (Phase 6); Esc stops the turn.
     bar
+}
+
+/// The width of `text` in the bar's small text, as the text system shapes it, in points at 100%.
+fn text_width(window: &Window, text: &str, ink: Hsla) -> f32 {
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: gpui::font(crate::theme::sans()),
+        color: ink,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let z = zoom::factor(window);
+    let line = window.text_system().shape_line(
+        text.to_string().into(),
+        zoom::px_in(window, ty::SUBHEADLINE.size),
+        &[run],
+        None,
+    );
+    f32::from(line.width()) / z
 }
 
 /// A session bar chip: a pop-up button (a click opens its picker). Its picker opens above it while the composer says

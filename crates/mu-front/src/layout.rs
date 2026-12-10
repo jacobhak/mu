@@ -1,4 +1,5 @@
 //! What laying a block out depends on besides the block.
+use crate::github::RefSource;
 use crate::style::Line;
 use crate::text::highlight::Syntax;
 use mu_base::chart::Chart;
@@ -59,6 +60,8 @@ pub struct LayoutCx<'a> {
     pub spin: char,
     pub chart: Option<ChartFn<'a>>,
     pub syntax: &'a Syntax,
+    /// What references (`#12`, a commit) in linked text resolve against; without it none is linked.
+    pub refs: Option<&'a dyn RefSource>,
 }
 
 impl<'a> LayoutCx<'a> {
@@ -72,6 +75,7 @@ impl<'a> LayoutCx<'a> {
             spin: ' ',
             chart: None,
             syntax,
+            refs: None,
         }
     }
 
@@ -97,5 +101,9 @@ impl<'a> LayoutCx<'a> {
 
     pub fn chart(self, chart: ChartFn<'a>) -> Self {
         LayoutCx { chart: Some(chart), ..self }
+    }
+
+    pub fn refs(self, refs: Option<&'a dyn RefSource>) -> Self {
+        LayoutCx { refs, ..self }
     }
 }

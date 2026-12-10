@@ -697,7 +697,7 @@ fn review(
                 .overflow_y_scroll()
                 .when_some(scroll, |d, h| d.track_scroll(h))
                 .p(pt(metrics::PAD))
-                .child(markdown::view(t, &r.doc, markdown::Style { linked: true, muted: false })),
+                .child(markdown::view(t, &r.doc, markdown::Style { linked: true, muted: false, refs: None })),
         );
     }
     let actions_focused = c.focused && rv.focus == Focus::Actions;

@@ -88,6 +88,13 @@ pub struct TranscriptState {
     pub(crate) live: RefCell<Option<(u64, Rc<Markdown>, bool)>>,
     /// Told the width of the live terminal card's screen, as each frame lays it out.
     pub pty_fit: Option<pty::Fit>,
+    /// What the replies' references are linked against; `None` draws them as text.
+    pub refs: Option<Rc<markdown::Refs>>,
+    /// The replies drawn with a reference still waiting for GitHub's answer: when one comes, only these are built
+    /// again.
+    pub pending: RefCell<HashSet<BlockId>>,
+    /// Counts the changes of `refs`' scope; every unit's key holds it.
+    pub refs_epoch: u64,
 }
 
 impl TranscriptState {
@@ -165,6 +172,8 @@ pub struct UnitKey {
     what: What,
     /// The space above the unit.
     top: f32,
+    /// The references' scope it was built in.
+    refs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,7 +218,7 @@ pub fn keys(v: &AgentView, st: &TranscriptState) -> Vec<UnitKey> {
                 Some(_) => metrics::PARA_GAP,
             };
             prev = Some(one);
-            UnitKey { what: u.what(), top }
+            UnitKey { what: u.what(), top, refs: st.refs_epoch }
         })
         .collect()
 }
@@ -640,7 +649,7 @@ fn thinking_rail(t: &Theme, md: &Markdown, select: Option<markdown::TextSelect>)
         .child(div().flex_1().min_w_0().child(markdown::view_selectable(
             t,
             md,
-            Style { linked: false, muted: true },
+            Style { linked: false, muted: true, refs: None },
             select,
         )))
 }
@@ -659,11 +668,20 @@ fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
 
 fn prose(cx: &Cx<'_>, id: Option<BlockId>, md: &Markdown, linked: bool) -> AnyElement {
     let select = id.and_then(|id| text_select(cx, id));
-    div()
-        .w_full()
-        .min_w_0()
-        .child(markdown::view_selectable(cx.t, md, Style { linked, muted: false }, select))
-        .into_any_element()
+    let refs = cx.st.refs.clone().filter(|_| linked);
+    let el = markdown::view_selectable(cx.t, md, Style { linked, muted: false, refs: refs.clone() }, select);
+    if let Some(refs) = refs {
+        let waiting = refs.take_waiting();
+        if let Some(id) = id {
+            let mut pending = cx.st.pending.borrow_mut();
+            if waiting {
+                pending.insert(id);
+            } else {
+                pending.remove(&id);
+            }
+        }
+    }
+    div().w_full().min_w_0().child(el).into_any_element()
 }
 
 fn thinking(cx: &Cx<'_>, e: &Entry, md: &Markdown, secs: Option<u64>, here: &Here) -> AnyElement {
@@ -845,7 +863,7 @@ fn md_div(t: &Theme, src: &str, muted: bool, linked: bool) -> Div {
 
 fn md_div_selectable(t: &Theme, src: &str, muted: bool, linked: bool, select: Option<markdown::TextSelect>) -> Div {
     let md = PARSED.with(|m| m.get(memo::key(&[&src]), src.len(), || Markdown::new(src)));
-    div().min_w_0().child(markdown::view_selectable(t, &md, Style { linked, muted }, select))
+    div().min_w_0().child(markdown::view_selectable(t, &md, Style { linked, muted, refs: None }, select))
 }
 
 thread_local! {

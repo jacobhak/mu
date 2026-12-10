@@ -462,6 +462,34 @@ fn remote_bin() -> PathBuf {
     built.canonicalize().expect("mu-remote's path")
 }
 
+/// Lets the window of `owner` run until `done` holds, at most `limit`: each look runs what is queued and draws a
+/// frame, and between looks real time passes (and the test executor's clock with it) for what other threads and
+/// timers answer. Panics saying `what` and `why` otherwise.
+pub fn poll<T>(
+    owner: &mut T,
+    window: fn(&mut T) -> &mut VisualTestContext,
+    limit: Duration,
+    what: &str,
+    mut done: impl FnMut(&mut T) -> bool,
+    why: impl Fn(&mut T) -> String,
+) {
+    let end = Instant::now() + limit;
+    let mut last = Instant::now();
+    loop {
+        let vcx = window(owner);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        if done(owner) {
+            return;
+        }
+        assert!(Instant::now() < end, "timed out after {limit:?} waiting for {what}\n{}", why(owner));
+        std::thread::sleep(Duration::from_millis(20));
+        let now = Instant::now();
+        window(owner).executor().advance_clock(now - last);
+        last = now;
+    }
+}
+
 /// The running app: its window, its shell, and the context to drive it.
 pub struct App {
     pub window: WindowHandle<Root>,
@@ -516,22 +544,8 @@ impl App {
     }
 
     /// Lets the window run until `done` holds, at most `WAIT`; panics saying `what` otherwise.
-    pub fn wait_for(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
-        let end = Instant::now() + WAIT;
-        let mut last = Instant::now();
-        loop {
-            self.vcx.run_until_parked();
-            self.vcx.update(|window, cx| window.draw(cx).clear(cx));
-            if done(self) {
-                return;
-            }
-            assert!(Instant::now() < end, "timed out after {WAIT:?} waiting for {what}\n{}", self.describe());
-            std::thread::sleep(Duration::from_millis(20));
-            // The test executor keeps its own clock: timers (the agent list's poll) fire as real time passes.
-            let now = Instant::now();
-            self.vcx.executor().advance_clock(now - last);
-            last = now;
-        }
+    pub fn wait_for(&mut self, what: &str, done: impl FnMut(&mut Self) -> bool) {
+        poll(self, |app| &mut app.vcx, WAIT, what, done, Self::describe);
     }
 
     /// What the first tile shows, for a failed wait.

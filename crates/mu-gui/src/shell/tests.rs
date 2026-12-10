@@ -226,6 +226,7 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
         waiting_since: None,
         recent: false,
         fresh: false,
+        pr: None,
     };
     shell.update_in(vcx, |s, _, cx| {
         let list = s.views.iter().find(|h| h.kind == ViewKind::Agents).expect("the agent list").view.clone();
@@ -548,6 +549,7 @@ fn list_row(key: &str, project: &str, recent: bool) -> crate::views::agents::Row
         waiting_since: None,
         recent,
         fresh: false,
+        pr: None,
     }
 }
 
@@ -1304,6 +1306,194 @@ fn a_poll_that_finds_nothing_new_does_not_redraw_the_window(cx: &mut TestAppCont
     assert!(poll(true) > seen, "an agent that starts running is a change");
 }
 
+/// The agent list's card carries the PR of its session while PR features are on (a ready service), and nothing
+/// otherwise (no token, or `[github] enabled = false`).
+#[gpui::test]
+fn a_row_carries_its_sessions_pr_only_while_pr_features_are_on(cx: &mut TestAppContext) {
+    use crate::launch::AgentRow;
+    use crate::views::pr::tests::summary;
+    use mu_base::prlink::{GithubRepo, LinkSource, PrLink};
+    use mu_front::github::{PrService, PrState, Repo, SessionPrInput};
+    let (shell, vcx) = setup(cx);
+    session_tab(&shell, vcx);
+    let link = PrLink {
+        host: "github.com".into(),
+        owner: "acme".into(),
+        name: "mu".into(),
+        number: 214,
+        url: "https://github.com/acme/mu/pull/214".into(),
+        source: LinkSource::Created,
+        linked_at: "2026-01-01T00:00:00.000Z".into(),
+    };
+    let row = AgentRow {
+        id: "a".into(),
+        cwd: "/w/mu".into(),
+        started: 1,
+        title: Some("one".into()),
+        owner: None,
+        client: None,
+        clients: Vec::new(),
+        running: false,
+        waiting: false,
+        locked: false,
+        repo: Some(GithubRepo { host: "github.com".into(), owner: "acme".into(), name: "mu".into() }),
+        prs: vec![link.clone()],
+    };
+    let service = PrService::fixed();
+    let input = SessionPrInput {
+        repo: Some(Repo::github("acme", "mu")),
+        branch: None,
+        ahead: None,
+        links: vec![link],
+        focused: false,
+    };
+    service.set_prs("a", input, vec![summary(214, "b", "main", PrState::Merged)]);
+    shell.update_in(vcx, |s, _, cx| {
+        s.opts.gui.agent_list = mu_base::config::AgentScope::All;
+        s.roster.local.push(row);
+        assert!(s.listing(cx).rows.iter().all(|r| r.pr.is_none()), "no PR features until the service is ready");
+    });
+    shell.update_in(vcx, |s, _, cx| {
+        s.use_prs(service, cx);
+        let listing = s.listing(cx);
+        let mark = listing.rows.iter().find(|r| r.key == "a").and_then(|r| r.pr.clone()).expect("the row's PR");
+        assert_eq!((mark.number, mark.state), (214, PrState::Merged));
+        assert!(listing.has_prs());
+    });
+    shell.update_in(vcx, |s, _, cx| {
+        s.use_prs(PrService::disabled(), cx);
+        assert!(s.listing(cx).rows.iter().all(|r| r.pr.is_none()), "a service that is off shows nothing");
+    });
+}
+
+/// The PR badge of a session opens the PR panel in the right bar and a second press closes it; the panel's column is
+/// built when the panel changes and not when the shell redraws.
+#[gpui::test]
+fn the_pr_badge_toggles_the_panel_in_the_right_bar_and_a_shell_redraw_does_not_build_it_again(cx: &mut TestAppContext) {
+    use crate::pane;
+    use mu_front::github::PrService;
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, _, cx| s.use_prs(PrService::fixed(), cx));
+    let session = session_of(&shell, vcx, key);
+    let open = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        shell.read_with(vcx, |s, _| {
+            s.tab().right_on && s.tab().right.as_ref().is_some_and(|b| b.views.contains(&ViewKind::Pr { session: key }))
+        })
+    };
+    assert!(!open(&shell, vcx));
+    session.update(vcx, |_, cx| cx.emit(SessionEvent::TogglePr));
+    assert!(open(&shell, vcx), "the badge opens the panel beside the tile");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let built = pane::draws("pr-panel");
+    assert!(built > 0, "the first frame builds it");
+    for _ in 0..5 {
+        shell.update(vcx, |_, cx| cx.notify());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert_eq!(pane::draws("pr-panel"), built, "a redraw of the shell built the panel again");
+    session.update(vcx, |_, cx| cx.emit(SessionEvent::TogglePr));
+    assert!(!open(&shell, vcx), "a second press closes it");
+}
+
+/// A prompt from the PR panel goes to an agent: a check or a comment to the session the panel follows, a stack's
+/// rebase to the session that owns the stack's lowest open PR, whichever tile it is in; the panel says who got it.
+#[gpui::test]
+fn the_panels_prompts_reach_the_agents_that_own_the_pr(cx: &mut TestAppContext) {
+    use crate::bridge::{Session, SessionIn};
+    use crate::pr_panel::PrEvent;
+    use mu_base::events::StatusSnapshot;
+    use mu_base::prlink::{GithubRepo, LinkSource, PrLink};
+    use mu_front::github::{PrService, Repo};
+    let (shell, vcx) = setup(cx);
+    let (a, b) = shell.update_in(vcx, |s, window, cx| {
+        let a = s.new_session(window, cx);
+        let b = s.new_session(window, cx);
+        let mut tab = Tab::new(ViewKind::Session(a));
+        tab.split(None, ViewKind::Session(b));
+        s.tabs.push(tab);
+        s.active = s.tabs.len() - 1;
+        s.after_change(window, cx);
+        (a, b)
+    });
+    let mut inboxes = Vec::new();
+    for (key, id, links) in [(a, "agent-a", vec![214u64]), (b, "agent-b", Vec::new())] {
+        let (session, rx) = Session::channel();
+        let view = session_of(&shell, vcx, key);
+        view.update_in(vcx, |v, window, cx| {
+            v.attach(session, window, cx);
+            v.set_agent_id(id.into());
+            let status = StatusSnapshot {
+                repo: Some(Box::new(GithubRepo { host: "github.com".into(), owner: "acme".into(), name: "mu".into() })),
+                pr_links: links
+                    .iter()
+                    .map(|n| PrLink {
+                        host: "github.com".into(),
+                        owner: "acme".into(),
+                        name: "mu".into(),
+                        number: *n,
+                        url: format!("https://github.com/acme/mu/pull/{n}"),
+                        source: LinkSource::Tool,
+                        linked_at: "2026-01-01T00:00:00.000Z".into(),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            v.on_out(SessionOut::Event(AgentEvent::Status(status)), window, cx);
+        });
+        inboxes.push(rx);
+    }
+    shell.update_in(vcx, |s, _, cx| s.use_prs(PrService::fixed(), cx));
+    // The panel of b.
+    session_of(&shell, vcx, b).update(vcx, |_, cx| cx.emit(SessionEvent::TogglePr));
+    let panel = shell
+        .read_with(vcx, |s, cx| {
+            s.views.iter().find(|h| h.kind == ViewKind::Pr { session: b }).and_then(|h| h.view.read(cx).pr_panel())
+        })
+        .expect("the panel's entity");
+
+    let prompt_of = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionIn>| match rx.try_recv() {
+        Ok(SessionIn::Command(mu_base::events::Command::Prompt(input) | mu_base::events::Command::FollowUp(input))) => {
+            Some(input.text)
+        }
+        _ => None,
+    };
+    shell.update_in(vcx, |s, window, cx| {
+        s.pr_event(b, PrEvent::Send("fix the check".into()), window, cx);
+    });
+    assert_eq!(prompt_of(&mut inboxes[1]).as_deref(), Some("fix the check"), "the followed session gets it");
+    assert_eq!(prompt_of(&mut inboxes[0]), None);
+    let told = panel.read_with(vcx, |p, _| p.note().cloned()).expect("the panel says who got it");
+    assert!(told.text.starts_with("Sent to "), "{told:?}");
+
+    shell.update_in(vcx, |s, window, cx| {
+        let ev = PrEvent::Rebase {
+            prompt: "rebase it".into(),
+            repo: Repo::github("acme", "mu"),
+            number: 214,
+            head: "jh/pr-chips".into(),
+        };
+        s.pr_event(b, ev, window, cx);
+    });
+    assert_eq!(
+        prompt_of(&mut inboxes[0]).as_deref(),
+        Some("rebase it"),
+        "the session linked to the PR gets the rebase"
+    );
+    assert_eq!(prompt_of(&mut inboxes[1]), None);
+
+    shell.update_in(vcx, |s, window, cx| {
+        let ev = PrEvent::Rebase {
+            prompt: "rebase the other".into(),
+            repo: Repo::github("acme", "mu"),
+            number: 999,
+            head: "nobody".into(),
+        };
+        s.pr_event(b, ev, window, cx);
+    });
+    assert_eq!(prompt_of(&mut inboxes[1]).as_deref(), Some("rebase the other"), "no owner: the followed session");
+}
+
 #[gpui::test]
 fn every_focus_action_leaves_one_visible_focus(cx: &mut TestAppContext) {
     use crate::launch::AgentRow;
@@ -1312,6 +1502,8 @@ fn every_focus_action_leaves_one_visible_focus(cx: &mut TestAppContext) {
     shell.update_in(vcx, |s, window, cx| {
         s.opts.gui.agent_list = mu_base::config::AgentScope::All;
         s.roster.local.push(AgentRow {
+            repo: None,
+            prs: Vec::new(),
             id: "a".into(),
             cwd: "/w/mu".into(),
             started: 1,
@@ -1768,6 +1960,8 @@ mod opening {
         one_tile(&shell, vcx, OpenSession::Split, None);
         open(&shell, vcx, "b", None);
         let roster_row = |id: &str, started: i64| AgentRow {
+            repo: None,
+            prs: Vec::new(),
             id: id.into(),
             cwd: "/tmp/mu".into(),
             title: Some(format!("session {id}")),

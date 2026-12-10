@@ -152,6 +152,8 @@ fn agent_rows() -> Vec<AgentRow> {
     vec![
         AgentRow {
             id: "a1".into(),
+            repo: None,
+            prs: Vec::new(),
             cwd: "/Users/me/code/private/mu".into(),
             started: n - 180,
             title: Some("Desktop app design".into()),
@@ -164,6 +166,8 @@ fn agent_rows() -> Vec<AgentRow> {
         },
         AgentRow {
             id: "a2".into(),
+            repo: None,
+            prs: Vec::new(),
             cwd: "/Users/me/code/pod-adapter".into(),
             started: n - 900,
             title: Some("Deploy pod adapter".into()),
@@ -176,6 +180,8 @@ fn agent_rows() -> Vec<AgentRow> {
         },
         AgentRow {
             id: "a3".into(),
+            repo: None,
+            prs: Vec::new(),
             cwd: "/Users/me/code/private/mu".into(),
             started: n - 3 * 3600,
             title: Some("Fix flaky attach test".into()),
@@ -188,6 +194,8 @@ fn agent_rows() -> Vec<AgentRow> {
         },
         AgentRow {
             id: "a4".into(),
+            repo: None,
+            prs: Vec::new(),
             cwd: "/Users/me/code/private/mu".into(),
             started: n - 86400,
             title: Some("Release notes".into()),

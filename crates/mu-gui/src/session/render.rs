@@ -4,6 +4,13 @@ use super::*;
 use crate::zoom::pt;
 use mu_base::config::AskLayout;
 
+#[cfg(test)]
+impl SessionView {
+    pub(crate) fn history_scroll_target(&self) -> (gpui::Point<gpui::Pixels>, gpui::Pixels) {
+        (self.list.viewport_bounds().center(), self.list.max_offset_for_scrollbar().y)
+    }
+}
+
 impl SessionView {
     /// Tells the list what the transcript's units are now: units that came, went or changed above or below what
     /// the reader sees are spliced in or out, so the reader's place holds (the list keeps it by unit, not by pixel).
@@ -40,12 +47,34 @@ impl SessionView {
     /// room for the pill. Drawn by the transcript's pane, when this view notifies.
     pub(super) fn draw_transcript(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let below = metrics::PAD + if self.transcript.new_output { metrics::CONTROL_H_SM + metrics::PAD } else { 0.0 };
-        list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_unit(ix, window, cx)))
-            .size_full()
-            .px(pt(metrics::PAD))
-            .pt(pt(metrics::PAD))
-            .pb(pt(below))
-            .into_any_element()
+        let units =
+            list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_unit(ix, window, cx)))
+                .size_full()
+                .px(pt(metrics::PAD))
+                .pt(pt(metrics::PAD))
+                .pb(pt(below))
+                .into_any_element();
+        // The list takes up the end again only in its layout, after the scroll that got there, and a scroll notifies
+        // the pane, not this view: once laid out, a reader who left or reached the end changes what the window holds.
+        let (state, browsing, weak) = (self.list.clone(), self.agent.browsing(), cx.weak_entity());
+        let settle = gpui::canvas(
+            move |_, window, cx| {
+                if state.is_following_tail() == browsing {
+                    window.defer(cx, move |_, cx| {
+                        ux::gone::update(&weak, cx, |this, cx| {
+                            if this.list.is_following_tail() == this.agent.browsing() {
+                                this.sync_history();
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
+        div().relative().size_full().child(units).child(settle).into_any_element()
     }
 
     /// The unit `ix` of the list, for the list to measure and paint.

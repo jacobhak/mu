@@ -76,7 +76,8 @@ impl Agent {
             v.push(Tools::yield_def(o));
         }
         let policy = self.policy();
-        v.retain(|d| policy.permits(&d.name));
+        let github = self.github_enabled();
+        v.retain(|d| policy.permits(&d.name) && (github || d.name != "pr_link"));
         if self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell) {
             mu_tools::tools::shell_arm_descriptions(&mut v);
         }
@@ -302,6 +303,9 @@ impl Agent {
         let mut out = self.tools.call("bash", &args, &ctx).await;
         let hits = self.redact_output(&mut out, false);
         self.log_redaction("user-bash", &hits);
+        if !out.is_error {
+            self.note_created_prs(&cmd, &out.text);
+        }
         if include {
             self.push(Message::user(&format!("I ran `{cmd}`:\n```\n{}\n```", out.text)));
             self.turn_msgs.clear(); // not a model turn: no `turn_end` hook for it
@@ -519,6 +523,12 @@ impl Agent {
         if name == "web_search" && !out.is_error {
             self.tools.permissions.note_search_result(&out.text);
         }
+        if name == "bash"
+            && !out.is_error
+            && let Some(command) = args["command"].as_str()
+        {
+            self.note_created_prs(command, &out.text);
+        }
         let sub = format!("tool_result:{name}");
         for (_, v) in self
             .ports
@@ -555,6 +565,9 @@ impl Agent {
                 self.set_cwd(PathBuf::from(dir), cwd::Why::Model).await;
             }
             self.apply_mode_action(d, &mut out).await;
+            if !out.is_error {
+                self.apply_pr_link(&d["prLink"]);
+            }
         }
         if name == "enter_mode" {
             self.plan.entry_model = None;

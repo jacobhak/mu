@@ -1,16 +1,21 @@
 //! Scenes of the composer area: the field's states, the `/` menu, the queue, the session bar and its pickers, and
 //! the states a request or an external editor puts it in. Each is the real `ComposerView` fed the way the session
 //! feeds it.
+use super::pr_kit::mark;
 use super::{Scene, fixtures};
-use crate::theme::Theme;
+use crate::theme::{Theme, metrics};
 use crate::views::ViewCtx;
-use crate::views::composer::{Chip, Choices, ComposerView, render_composer};
+use crate::views::composer::{Chip, Choices, ComposerView, render_composer, session_bar};
+use crate::views::pr::PrMark;
+use crate::views::small;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div};
+use gpui::{AnyElement, App, Div, Window, div};
 use mu_base::events::{GitInfo, QueueState};
 use mu_base::message::{Image, UserInput};
 use mu_base::permissions::PermissionMode;
 use mu_front::agent_view::AgentView;
+use mu_front::github::{ChecksRollup, PrState, ReviewDecision};
 use mu_front::host::complete::Entry;
 use mu_front::keymap::Keymap;
 use std::rc::Rc;
@@ -81,7 +86,53 @@ pub fn scenes() -> Vec<Scene> {
             build: model_picker,
         },
         Scene { area: "Composer", name: "mode picker", width: 480.0, height: 200.0, light: false, build: mode_picker },
+        Scene {
+            area: "Composer",
+            name: "Session bar PR badge",
+            width: 760.0,
+            height: 400.0,
+            light: false,
+            build: badge,
+        },
     ]
+}
+
+// ---------------------------------------------------------------- PR badge in the session bar
+
+/// The real session bar, on the branch `jh/pr-chips`, with `pr` after the branch. `compact` has a stack collapsed, as
+/// the app does when it measures the bar too short for it.
+fn bar_row(t: &Theme, w: &mut Window, cx: &mut App, label: &'static str, pr: Option<PrMark>, compact: bool) -> Div {
+    let mut agent = agent(&Spec::default());
+    agent.status.model_name = "Opus 5".into();
+    agent.status.git =
+        Some(GitInfo { branch: Some("jh/pr-chips".into()), dirty: 0, staged: 0, untracked: 0, ahead: 0, behind: 0 });
+    let view = cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), t, crate::history::Store::new(None), w, cx));
+    view.update(cx, |v, cx| {
+        v.sync(&agent, false, None, None, w, cx);
+        v.set_pr(pr, cx);
+        v.set_compact(compact);
+    });
+    let bar = session_bar(&ViewCtx { t, focused: true, dimmed: false, hints: super::hints() }, view.read(cx), &agent);
+    div().flex().flex_col().gap(pt(metrics::GRID)).child(small(t).text_color(t.tertiary).child(label)).child(bar)
+}
+
+/// The states of the badge, each in its own bar.
+fn badge(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    use ChecksRollup::{Failing, Passing, Pending};
+    let open = mark(214, PrState::Open, Failing, ReviewDecision::ChangesRequested, &[214]);
+    let draft = mark(215, PrState::Draft, Pending, ReviewDecision::ReviewRequired, &[215]);
+    let merged = mark(209, PrState::Merged, Passing, ReviewDecision::Approved, &[209]);
+    let stack = mark(214, PrState::Open, Failing, ReviewDecision::ChangesRequested, &[212, 214, 215]);
+    let rows = [
+        ("Open, checks failing, changes requested", Some(open), false, 560.0),
+        ("Draft, checks running", Some(draft), false, 560.0),
+        ("Merged", Some(merged), false, 560.0),
+        ("Stack of 3, this branch is the middle one", Some(stack.clone()), false, 720.0),
+        ("The same stack in a narrower tile: the other numbers collapse", Some(stack), true, 680.0),
+        ("No PR for the branch", None, false, 560.0),
+    ];
+    let bars = rows.into_iter().map(|(label, pr, compact, width)| bar_row(t, w, cx, label, pr, compact).w(pt(width)));
+    div().size_full().flex().flex_col().gap(pt(metrics::PAD)).p(pt(metrics::PAD)).children(bars).into_any_element()
 }
 
 fn empty(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {

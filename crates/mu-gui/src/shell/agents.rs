@@ -56,6 +56,7 @@ impl Shell {
     /// Sets the sidebar's scope filter (`All` / `Live` / `Tab` / `Project`).
     fn set_agent_scope(&mut self, scope: AgentScope, cx: &mut Context<Self>) {
         self.opts.gui.agent_list = scope;
+        self.push_listing(cx);
         self.save_choice(Choice::AgentList, scope.word(), cx);
     }
 
@@ -125,6 +126,7 @@ impl Shell {
         let (before, note) = (self.listing(cx), self.roster.note.clone());
         self.roster = self.hub.read(cx).roster().clone();
         self.feed_places(cx);
+        self.sync_prs(cx);
         if self.listing(cx) != before || self.roster.note != note {
             self.after_change(window, cx);
         }
@@ -191,6 +193,9 @@ impl Shell {
         // gate: allow(swallowed-error) an agent not observed yet has the blank status
         let facts = |id: &str| observers.status(id).unwrap_or_default();
         let mut all_rows = watch::rows(&self.roster, facts, &shown, &home, now);
+        for r in all_rows.iter_mut().filter(|r| !r.recent) {
+            r.pr = self.pr_mark(&r.key);
+        }
         // Include parked draft sessions (displaced when switching sessions) so switching away from a draft never loses it.
         for &key in &self.parked_drafts {
             let Some(view) = self.sessions.get(&key) else { continue };
@@ -214,6 +219,7 @@ impl Shell {
                 waiting_since: None,
                 recent: false,
                 fresh: false,
+                pr: None,
             });
         }
         let rows = self.in_scope(all_rows, &home, cx);
@@ -569,6 +575,7 @@ impl Shell {
                     | ViewKind::Plan { pinned: false, .. }
                     | ViewKind::Files { pinned: false, .. }
                     | ViewKind::Jobs { .. }
+                    | ViewKind::Pr { .. }
             )
         );
         let shown = tab.last_session.map(ViewKind::Session).and_then(|k| tab.tiles.iter().find(|(_, v)| **v == k));

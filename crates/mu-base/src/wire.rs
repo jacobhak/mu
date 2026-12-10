@@ -51,10 +51,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 28: an ask option may carry an `artifact` (an image or document kept as a blob on the agent's host, which a client
 /// asks for with `image_bytes`, or a link); a client that cannot show one ignores it.
 /// 29: `tail_read` replies include `context`, the latest assistant input tokens in the delta, including caches.
+/// 30: `StatusSnapshot` carries the session's GitHub `repo` and its linked PRs (`pr_links`).
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 29;
+pub const WIRE: u32 = 30;
 
 /// The oldest wire this build still speaks (see `WIRE`).
 pub const MIN_WIRE: u32 = 26;
@@ -1004,8 +1005,29 @@ mod tests {
                 changed: Some(CacheBreak::Tools),
             }),
             permissions: PermissionMode::Ask,
+            repo: Some(Box::new(crate::prlink::GithubRepo {
+                host: "github.com".into(),
+                owner: "o".into(),
+                name: "r".into(),
+            })),
+            pr_links: vec![
+                crate::prlink::parse_pr_target("o/r#3")
+                    .unwrap()
+                    .link(crate::prlink::LinkSource::Tool, "2026-12-10T10:00:00.000Z".into()),
+            ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_status_from_an_agent_before_wire_30_has_no_repo_or_links() {
+        let mut v = serde_json::to_value(status()).unwrap();
+        assert_eq!(v["pr_links"][0]["number"], 3);
+        for k in ["repo", "pr_links"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let back: StatusSnapshot = serde_json::from_value(v).unwrap();
+        assert!(back.repo.is_none() && back.pr_links.is_empty());
     }
 
     fn job() -> SubagentStatus {

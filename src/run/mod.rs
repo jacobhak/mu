@@ -646,6 +646,7 @@ async fn tui(
         display: ui.cfgs.mu.display,
         status_levels: ui.cfgs.mu.status,
         hyperlinks: ui.cfgs.mu.display.hyperlinks,
+        github: ui.cfgs.mu.github.enabled,
     })
     .await
 }

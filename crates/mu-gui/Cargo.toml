@@ -18,6 +18,7 @@ mu-antigravity.workspace = true
 mu-claude.workspace = true
 mu-common.workspace = true
 mu-front = { workspace = true, features = ["syntax"] }
+mu-github.workspace = true
 mu-session.workspace = true
 notify-rust = { version = "4.19", features = ["preview-macos-un"] }
 serde.workspace = true
@@ -50,6 +51,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features =
 
 [dev-dependencies]
 mu-testutil.workspace = true
+mu-github = { workspace = true, features = ["fake"] }
 # The session tile's tests run in GPUI's test context, which needs its test support (the `shots` feature has it too).
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
 

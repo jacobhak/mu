@@ -74,7 +74,7 @@ pub enum Item {
         needs_arg: bool,
     },
     Agent {
-        row: AgentRow,
+        row: Box<AgentRow>,
         detail: String,
     },
     Layout {
@@ -146,13 +146,14 @@ pub struct Palette {
 }
 
 /// The views the shell opens in a tile: name, label and detail as the view picker shows them.
-pub const VIEWS: [(&str, &str, &str); 6] = [
+pub const VIEWS: [(&str, &str, &str); 7] = [
     ("session", "Session", "the last session focused"),
     ("agents", "Agent list", "every session, grouped by project"),
     ("jobs", "Jobs", "background jobs and their results"),
     ("review", "Review", "the branch's diff"),
     ("plan", "Plan", "the plan document"),
     ("files", "Files", "touched and mentioned files, and the outline"),
+    ("pr", "Pull request", "the session's PR: checks, reviews, comments, stack"),
 ];
 
 /// The label of each `window` action, as the full palette shows it.
@@ -543,7 +544,7 @@ pub fn agents(rows: &[AgentRow]) -> Vec<Item> {
     rows.into_iter()
         .map(|row| {
             let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(row.started.max(0) as u64);
-            Item::Agent { row: row.clone(), detail: format!("here · {}", ago(since)) }
+            Item::Agent { row: Box::new(row.clone()), detail: format!("here · {}", ago(since)) }
         })
         .collect()
 }
@@ -708,6 +709,8 @@ mod tests {
 
     fn agent(id: &str, title: &str, started: i64, waiting: bool) -> AgentRow {
         AgentRow {
+            repo: None,
+            prs: Vec::new(),
             id: id.into(),
             cwd: "/w/mu".into(),
             started,
@@ -751,7 +754,7 @@ mod tests {
             slash("compact", "Compact the context"),
             Item::Layout { name: "review".into(), detail: "3 tiles".into() },
             action("split_right", "s-S-\\"),
-            Item::Agent { row: agent("a1", "Deploy", now(), false), detail: "here".into() },
+            Item::Agent { row: Box::new(agent("a1", "Deploy", now(), false)), detail: "here".into() },
             slash("roles", "Edit saved model roles"),
             action("split_down", "s-S--"),
         ];
@@ -853,7 +856,7 @@ mod tests {
     #[test]
     fn the_other_kinds_of_row_choose_their_own_outcome() {
         let mut p = full(vec![
-            Item::Agent { row: agent("a1", "Deploy", now(), true), detail: "here · 2m".into() },
+            Item::Agent { row: Box::new(agent("a1", "Deploy", now(), true)), detail: "here · 2m".into() },
             Item::Layout { name: "review".into(), detail: String::new() },
             Item::View { name: "jobs" },
         ]);
@@ -1022,7 +1025,7 @@ mod tests {
     #[test]
     fn the_views_picker_opens_the_view_it_names() {
         let mut p = Palette::new(Mode::Narrow(Kind::Views), views());
-        assert_eq!(labels(&p), ["Session", "Agent list", "Jobs", "Review", "Plan", "Files"]);
+        assert_eq!(labels(&p), ["Session", "Agent list", "Jobs", "Review", "Plan", "Files", "Pull request"]);
         p.on_action("palette", "next");
         p.on_action("palette", "next");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::OpenView("jobs")));

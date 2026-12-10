@@ -45,6 +45,10 @@ On a first launch the app opens one window with one tab (a later launch, with wi
 | `LIST_POLL` | 2 s | how often `mu agent list` is read |
 | `HANDOFF_WAIT` | 2 s | how long a second launch waits for the running app's answer, and the running app for a second launch's request |
 | `HANDOFF_LINE_BYTES` | 4 KB | the longest request line the running app reads from a second launch |
+| `PR_POLL_FOCUSED` / `PR_POLL_OTHER` | 30 s / 2 min | how often the focused session's pull requests, and every other session's that are still open, are read from GitHub; merged and closed ones are not polled |
+| `REF_CACHE` | 1024 | the most `#12`-style references and commits whose state a front end remembers; the least recently shown go first |
+| `REF_TTL` | 10 min | how long a resolved reference is trusted before it is read again |
+| `TOKEN_RETRY` | 1 min | the longest the app waits before it looks for a GitHub token again when it has none |
 
 Observers are slim: they ask for no history and keep only the agent's state, never prose or tool output. The prompt history (`history.jsonl`) is read once for the whole app, off the UI thread, and every composer shares it. The frame loop runs only while text is being revealed (30 Hz) or a clock moves (1 Hz); a tile that is not on screen runs no timer.
 
@@ -141,6 +145,31 @@ An agent and the app that share no wire (the ranges `min_wire..=wire` of the two
 An agent accepts any number of connections. Each has a role: **control** or **observe**. One connection controls; the others watch the transcript. The app joins as control when it starts or takes an agent, and as an observer otherwise. When an observer sends a prompt, a steer, a follow-up or any other command that changes the session (`/rename`, `/compact`, `/fork`, a model change…), the app asks "Take control from *host*?"; yes reconnects with take-over, and the previous controller stays attached as an observer, told that another connection controls. Any connection may answer a pending question or approval: the first answer counts. Plan reviews and `Decided` come from the controller only. Pushed results (a sign-in, for example) go to the connection that asked.
 
 The agent's `[notify]` command (`notify_command`) runs only while no connection is attending; the app's own connections attend.
+
+## Pull requests
+
+The app shows the pull requests of a session on GitHub. It needs a token (`GH_TOKEN`, `GITHUB_TOKEN` or `gh auth login`, looked for at start and, while there is none, again at most once a minute when the app asks for pull requests, so a login made later takes effect without a restart); without one, or with `[github] enabled = false` in [config.md](config.md), none of what follows is drawn and nothing is read from GitHub. A change of `[github] enabled` takes effect at the next start.
+
+A session's PR is the one it is linked to (a `gh pr create` it ran, or the agent's `pr_link` tool); with no link, it is the open PR of the session's branch. The PRs of a stack are derived from their branches: a PR whose base is another's head is stacked on it. The app reads them through one worker thread, never the window's, about every 30 s for the session in front and every 2 min for the others, and a push or a new branch refreshes at once; the views follow when a state changes and say nothing about it (no banner, no notification). An agent no tile shows has its branch known only while the app follows it (it runs a turn or waits), so an idle one shows the PRs it is linked to, and its branch's PR once a tile or a follower reads the branch.
+
+- **The agent list.** A card whose session has a PR leads its title with a glyph in the state's colour: open green, draft grey, merged violet, closed red; the shape differs too (a merged PR is a merge glyph). Once any card has one, every card keeps the glyph's slot, so the titles line up. A stack adds `+2` after the title. The glyph's tooltip says `#214 · Open`, the checks and the review, and `Stack of 3: #212, #214, #215`.
+- **The session bar.** After the branch the bar says `· #214` in the state's colour, then the checks and the review as glyphs (a merged PR says "merged" and has none, a draft says "draft"). A stack is its chain, `#212 › #214 › #215`, with the session's own PR coloured; when the bar, as it is laid out, is too short for the chain it collapses to `#… › #214 › …`. A click opens the PR panel (below); a second click closes it.
+- **References in replies.** `#214`, `repo#214`, `owner/repo#214`, a `github.com` pull, issue or commit URL, and a commit hash that exists in the session's repository are drawn as a chip when they resolve: a glyph and the label in the state's colour (a PR as above, an issue open green, closed violet or, closed as not planned, grey; a commit in the quiet colour), underlined under the pointer, with a tooltip of the title, the repository and number, and the state. A click opens the page on GitHub. A reference that does not resolve, or is not yet resolved, stays text, and so does anything in code or in a link; the chip appears when GitHub answers, and only the replies with a reference still waiting are drawn again. A paragraph with a chip in it wraps by word and is selected like any other text; a chip is selected whole, and copies its label (`#214`), not the URL written for it.
+
+### The PR panel
+
+The panel is a bar on the right of the tile, so the transcript stays in view, and one column that scrolls. It follows the session in front ("Pull request · following") and is opened by the session bar's badge or by **Pull request** in the view picker. It reads the PR from GitHub when it opens and again whenever the app learns the PR changed or an action of the panel ran. From the top:
+
+- **The header.** The PR's glyph and title, `#214`, its state, `head → base`, and, while it is open, whether it conflicts with its base, is behind it or is clean. The buttons: **Merge**, **Close**, **Ready for review** (a draft only), **Re-run failed checks** (when one failed) and **Open on GitHub**. While an action runs the buttons wait.
+- **Checks.** A count line (`1 failing · 1 running · 4 passing`), the failing and running checks first, each with a link to its log, and a failing one with its summary and **Send to agent**. The passing ones are one row, `4 passing`, that unfolds on a click.
+- **Reviews.** Each reviewer's latest verdict, with its date, and the reviewers whose review is requested.
+- **Comments.** The conversation and the review comments, oldest first, drawn as markdown and read-only, each with **Send to agent**.
+- **Commits.** The short hash and headline of each.
+- **Stack.** When the PR is in a stack: its PRs indented by depth with the state glyph, mergeability, checks, review and head branch, the PR shown highlighted, and **Merge stack** and **Rebase stack**.
+
+Merge uses the repository's allowed method, squash first, then merge commit, then rebase. A native alert asks first and names the method, the commit title and, when a check fails or changes are requested, says so. A merge is refused, with the reason under the heading, for a draft, and when the branch moved after the panel read it: the call carries the head the panel last read, and GitHub's answer for a moved head says "The branch changed since the panel read it. Nothing was merged." **Close** asks with an alert too. **Merge stack** asks once for the whole stack, listing its open PRs, then merges them bottom up: before each one after the first it points the PR at the stack's base when GitHub has not, reads it again, and stops at the first one that fails, saying what merged and where it stopped. A stack with a draft in it is refused.
+
+**Send to agent** sends a prompt to the agent of the session the panel follows: for a check, its name, what it says and the log's link; for a comment, its author, file and line, the text and the PR's link, each asking the agent to address it. An agent in the middle of a turn gets it as a follow-up. An agent that cannot take it (the tile has no agent yet, or this window only watches it) gets it as text in its composer, unsent, and the panel says so. **Rebase stack** sends the agent that owns the stack's lowest open PR, found by its linked PRs and then its branch among the open tiles and the agent list (else the session the panel follows), the ask to rebase the stack onto its base, force-push each branch with lease and report; the panel says which session got it. The app runs no git itself.
 
 ## Notifications
 

@@ -29,6 +29,8 @@ When the model asks for several tools in one message, calls that only read and n
 
 The model can draw a chart for you with the `chart` tool (`line`, `scatter`, `time`, `bar` or `spark`): it sends the data and you see a card in the transcript, drawn at the terminal's width when the result arrives (up to 100 columns) and not redrawn on resize. The model is told only that it was shown. A headless run, a subagent and an ACP client do not get the tool.
 
+The model links a pull request to the session with the `pr_link` tool (a PR URL or `owner/repo#N`; `unlink: true` removes it). A `gh pr create` that the session's shell runs links its PR on its own. A session keeps its 64 most recent links. The links are kept in a small file next to the session file (`<session>.prs.json`, with the repository `origin` points at) and shown in the status; the tool needs no approval and does no network call. `[github] enabled = false` turns this off, and `[github] draft = true` tells the model to open the PRs it creates as drafts (see [config](config.md)).
+
 A prompt can also be sent later, without staying at the keyboard: `/schedule 10m <prompt>` (see [Scheduled prompts](schedule.md)).
 
 Ctrl+C only exits: the first press says so and changes nothing else, and the second exits mu whatever is on screen (a running turn, a panel, a wizard, an embedded terminal). Esc is what backs out of those, one screen at a time, and in an embedded terminal it kills the command instead of being typed into it.

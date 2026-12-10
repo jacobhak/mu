@@ -151,12 +151,15 @@ impl Agent {
             usage: if self.quota_idle() { None } else { self.costs.quota.borrow().usage_for(&self.quota_key()) },
             permissions: self.tools.permissions.mode(),
             cache: self.cache_status(),
+            repo: self.costs.repo.borrow().clone().map(Box::new),
+            pr_links: self.costs.pr_links.borrow().clone(),
         }
     }
 
     /// Git state for the status line, read off the draw path.
     pub(super) async fn refresh_external(&mut self) {
         *self.costs.git.borrow_mut() = git::git_status(&self.cwd).await;
+        self.refresh_github().await;
         self.tick_quota();
         self.settle_prices();
     }
@@ -166,6 +169,7 @@ impl Agent {
             self.costs.quota.borrow_mut().force_refresh(&self.quota_key());
         }
         *self.costs.git.borrow_mut() = git::git_status(&self.cwd).await;
+        self.refresh_github().await;
         self.emit_status();
     }
 
@@ -179,6 +183,8 @@ impl Agent {
             self.costs.last_status.clone(),
             self.ports.events.clone(),
         );
+        let (repo, repo_key) = (self.costs.repo.clone(), self.costs.repo_key.clone());
+        let github = self.github_enabled();
         tokio::task::spawn_local(async move {
             let mut tick = tokio::time::interval(period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -192,13 +198,15 @@ impl Agent {
                 if *cwd.borrow() != dir {
                     continue;
                 }
-                if git.borrow().as_ref() == Some(&now) {
+                let repo_changed = github && prs::refresh_repo(&repo, &repo_key, &dir, now.branch.as_deref()).await;
+                if git.borrow().as_ref() == Some(&now) && !repo_changed {
                     continue;
                 }
                 let now = Some(now);
                 *git.borrow_mut() = now.clone();
                 let Some(mut s) = last.borrow().clone() else { continue };
                 s.git = now;
+                s.repo = repo.borrow().clone().map(Box::new);
                 *last.borrow_mut() = Some(s.clone());
                 let _ = events.send(AgentEvent::Status(s));
             }

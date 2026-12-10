@@ -252,7 +252,10 @@ pub fn open_main_window(
     let (Ok(handle), Some(shell)) = (handle, shell_view) else { return None };
     windows::register(cx, handle, &shell, home.clone(), workspace.as_ref().map(|(w, _)| w.clone()));
     let sources = cfg.mu.sessions.effective_sources();
-    shell.update(cx, |s, cx| s.set_sources(sources, cx));
+    shell.update(cx, |s, cx| {
+        s.set_sources(sources, cx);
+        s.start_prs(cfg.mu.github.enabled, cx);
+    });
     if let Some((_, Err(why))) = &workspace {
         warnings.push(format!("The window's last layout was not restored, as the agents cannot be listed: {why}"));
     }
@@ -459,7 +462,10 @@ fn open_settings(cx: &mut App) {
             for entry in windows::on_profile(cx, &at) {
                 if let Some(shell) = entry.shell() {
                     ux::gone::window(&entry.handle, cx, |_, window, cx| {
-                        shell.update(cx, |s, cx| s.apply_config(cfg, window, cx))
+                        shell.update(cx, |s, cx| {
+                            s.start_prs(cfg.mu.github.enabled, cx);
+                            s.apply_config(cfg, window, cx);
+                        });
                     });
                 }
             }

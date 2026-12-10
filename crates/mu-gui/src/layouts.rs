@@ -24,6 +24,7 @@ pub enum LayoutNode {
     },
     Agents,
     Jobs,
+    Pr,
     /// `agent` is kept only for a pinned view: an unpinned one follows the focus.
     Review {
         #[serde(default)]
@@ -93,6 +94,7 @@ pub fn leaf(kind: &ViewKind, agent_of: &dyn Fn(SessionKey) -> Option<String>) ->
         ViewKind::Session(s) => LayoutNode::Session { agent: agent_of(*s)? },
         ViewKind::Agents => LayoutNode::Agents,
         ViewKind::Jobs { .. } => LayoutNode::Jobs,
+        ViewKind::Pr { .. } => LayoutNode::Pr,
         ViewKind::Review { session, pinned } => {
             LayoutNode::Review { pinned: *pinned, agent: pinned_agent(*session, *pinned, agent_of)? }
         }
@@ -178,6 +180,7 @@ impl Builder<'_> {
             }
             LayoutNode::Agents => ViewKind::Agents,
             LayoutNode::Jobs => ViewKind::Jobs { session: self.last? },
+            LayoutNode::Pr => ViewKind::Pr { session: self.last? },
             LayoutNode::Review { pinned, agent } => {
                 let session = self.follow_or(*pinned, agent.as_deref())?;
                 ViewKind::Review { session, pinned: *pinned }

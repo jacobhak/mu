@@ -72,6 +72,8 @@ pub enum ViewKind {
     Agents,
     /// The jobs of the session the focus has reached.
     Jobs { session: SessionKey },
+    /// The session's pull request: its checks, reviews, comments and stack. It follows the last focused session.
+    Pr { session: SessionKey },
     /// A review of the session's branch. Unpinned, it follows the last focused session.
     Review { session: SessionKey, pinned: bool },
     /// The plan of the session. Unpinned, it follows the last focused session.
@@ -93,6 +95,7 @@ impl ViewKind {
             ViewKind::Agents => None,
             ViewKind::Session(s) => Some(*s),
             ViewKind::Jobs { session }
+            | ViewKind::Pr { session }
             | ViewKind::Review { session, .. }
             | ViewKind::Plan { session, .. }
             | ViewKind::Files { session, .. }
@@ -105,7 +108,7 @@ impl ViewKind {
     /// Whether the view shows the session the focus last reached (not a pinned one).
     pub fn follows_focus(&self) -> bool {
         match self {
-            ViewKind::Jobs { .. } => true,
+            ViewKind::Jobs { .. } | ViewKind::Pr { .. } => true,
             ViewKind::Review { pinned, .. } | ViewKind::Plan { pinned, .. } | ViewKind::Files { pinned, .. } => !pinned,
             _ => false,
         }
@@ -117,6 +120,7 @@ impl ViewKind {
         }
         match self {
             ViewKind::Jobs { session }
+            | ViewKind::Pr { session }
             | ViewKind::Review { session, .. }
             | ViewKind::Plan { session, .. }
             | ViewKind::Files { session, .. } => *session = s,
@@ -135,6 +139,7 @@ impl ViewKind {
             ViewKind::Session(_) => "Session",
             ViewKind::Agents => "Agent list",
             ViewKind::Jobs { .. } => "Jobs",
+            ViewKind::Pr { .. } => "Pull request",
             ViewKind::Review { .. } => "Review",
             ViewKind::Plan { .. } => "Plan",
             ViewKind::Files { .. } => "Files",
@@ -293,6 +298,8 @@ pub struct Shell {
     profile_generation: u64,
     /// The profile this window runs under: its config, state files and every child it starts.
     home: Home,
+    /// The pull requests of the sessions (`shell/prs.rs`).
+    prs: prs::Prs,
 }
 
 /// A split being resized: its place in the tile tree, its direction, and its bounds as the last frame drew them.
@@ -372,6 +379,7 @@ impl Shell {
             rename_before: None,
             profile_generation: 0,
             home,
+            prs: prs::Prs::off(),
         }
     }
 
@@ -387,6 +395,7 @@ impl Shell {
         let sub = cx.subscribe_in(&hub, window, |this, _, ev: &HubEvent, window, cx| match ev {
             HubEvent::Polled => this.on_polled(window, cx),
             HubEvent::Changed => {
+                this.sync_prs(cx);
                 this.push_listing(cx);
                 cx.notify();
             }
@@ -500,6 +509,7 @@ impl Shell {
             rename_before: None,
             profile_generation: 0,
             home: Home::from_env(),
+            prs: prs::Prs::off(),
         };
         s.after_change(window, cx);
         s
@@ -964,6 +974,7 @@ impl Shell {
                 v.set_tile(on, dimmed, window, cx)
             });
         }
+        self.sync_prs(cx);
         self.push_listing(cx);
         self.sync_views(window, cx);
         self.focus_now(window, cx);
@@ -1231,6 +1242,10 @@ impl Shell {
             SessionEvent::UpdateHost(host) => self.update_remotes(vec![host.clone()], Some(key), window, cx),
             SessionEvent::OpenView(name) => {
                 self.open_view(name, Some(key), cx);
+                self.after_change(window, cx);
+            }
+            SessionEvent::TogglePr => {
+                self.tab_mut().toggle_pr(key);
                 self.after_change(window, cx);
             }
             SessionEvent::HostFileWritten(path) => {
@@ -2056,6 +2071,7 @@ impl Shell {
                 self.refused(done);
             }
             TileEvent::Agents(outcome) => self.agents_action(outcome.clone(), window, cx),
+            TileEvent::Pr { session, ev } => self.pr_event(*session, ev.clone(), window, cx),
             TileEvent::Beside(kind) => {
                 if self.tab_mut().split(Some(Axis::Row), kind.clone()).is_none() {
                     self.note = Some("no tile is focused to open the view beside".into());
@@ -2075,6 +2091,7 @@ impl Shell {
             "session" => ViewKind::Session(session),
             "agents" => ViewKind::Agents,
             "jobs" => ViewKind::Jobs { session },
+            "pr" => ViewKind::Pr { session },
             "review" => ViewKind::Review { session, pinned: false },
             "plan" => ViewKind::Plan { session, pinned: false },
             "files" => ViewKind::Files { session, pinned: false },
@@ -2191,6 +2208,9 @@ impl Shell {
         let was_persisting = self.persist;
         self.persist = false;
         let left = self.home.clone();
+        self.start_prs(false, cx);
+        let me = cx.entity_id();
+        self.hub.update(cx, |h, _| h.leave(me));
 
         self.palette = None;
         self.float = None;
@@ -2225,7 +2245,6 @@ impl Shell {
         (self.hub, self._hub) = Self::join_hub(&self.home, self.opts.notify, window, cx);
         crate::windows::set_home(cx, window, &self.home);
         crate::settings::close_unused(cx, &left);
-        let me = cx.entity_id();
         let claim = crate::windows::claim(cx, &self.home, Some(me));
         let home = self.home.clone();
         let mu = self.mu();
@@ -2272,6 +2291,7 @@ impl Shell {
                     gui: cfg.mu.gui,
                 };
                 this.hub.update(cx, |h, cx| h.configure(sources, cfg.mu.notify, cx));
+                this.start_prs(cfg.mu.github.enabled, cx);
                 this.apply_config(&cfg, window, cx);
                 if crate::zoom::clamp(zoom_was) != crate::zoom::clamp(this.opts.gui.zoom) {
                     crate::zoom::refresh(cx);
@@ -2503,6 +2523,7 @@ fn layout_list(layouts: &Layouts) -> Vec<(String, String)> {
 
 mod agents;
 mod overlays;
+mod prs;
 mod render;
 mod restore;
 mod setup_panel;

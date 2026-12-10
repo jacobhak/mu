@@ -67,7 +67,7 @@ fn thinking_block(src: &str) -> Markdown {
 fn prose_scene(t: &Theme, src: &str) -> AnyElement {
     let blocks = prose_blocks(src)
         .iter()
-        .map(|(md, linked)| markdown::view(t, md, Style { linked: *linked, muted: false }))
+        .map(|(md, linked)| markdown::view(t, md, Style { linked: *linked, muted: false, refs: None }))
         .collect::<Vec<_>>();
     div().p(pt(metrics::PAD)).flex().flex_col().gap(pt(metrics::STACK)).children(blocks).into_any_element()
 }
@@ -82,7 +82,8 @@ fn prose_narrow(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 
 fn thinking(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let md = thinking_block(THINKING);
-    div().p(pt(metrics::PAD)).child(markdown::view(t, &md, Style { linked: false, muted: true })).into_any_element()
+    let style = Style { linked: false, muted: true, refs: None };
+    div().p(pt(metrics::PAD)).child(markdown::view(t, &md, style)).into_any_element()
 }
 
 fn diff_folded(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {

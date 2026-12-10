@@ -192,6 +192,7 @@ fn picker_icon(item: &Item) -> Option<Icon> {
             "jobs" => Icon::Hourglass,
             "review" => Icon::FileText,
             "plan" => Icon::Plan,
+            "pr" => Icon::PrOpen,
             _ => Icon::Folder,
         }),
         Item::Layout { .. } => Some(Icon::LayoutGrid),

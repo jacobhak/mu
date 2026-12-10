@@ -23,6 +23,7 @@ pub struct MuConfig {
     pub sessions: MuSessions,
     pub keys: MuKeys,
     pub cwd: MuCwd,
+    pub github: MuGithub,
     /// `[permissions]`, parsed by `load_permissions` rather than serde.
     #[serde(skip)]
     pub permissions: MuPermissions,
@@ -309,6 +310,21 @@ pub struct MuCwd {
 impl Default for MuCwd {
     fn default() -> Self {
         Self { restore: true }
+    }
+}
+
+/// `[github]`: the GitHub pull request features. `enabled = false` turns them all off; `draft = true` tells the agent
+/// to open the PRs it creates as drafts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MuGithub {
+    pub enabled: bool,
+    pub draft: bool,
+}
+
+impl Default for MuGithub {
+    fn default() -> Self {
+        Self { enabled: true, draft: false }
     }
 }
 
@@ -861,5 +877,18 @@ mod experiment_tests {
         for arm in [ToolArm::Control, ToolArm::Shell] {
             assert_eq!(ToolArm::parse(arm.as_str()), Some(arm));
         }
+    }
+}
+
+#[cfg(test)]
+mod github_tests {
+    use super::*;
+
+    #[test]
+    fn github_is_on_with_ready_prs_unless_the_config_says_otherwise() {
+        let read = |s: &str| toml::from_str::<MuConfig>(s).expect("parses").github;
+        assert_eq!(read(""), MuGithub { enabled: true, draft: false });
+        assert_eq!(read("[github]\ndraft = true"), MuGithub { enabled: true, draft: true });
+        assert_eq!(read("[github]\nenabled = false"), MuGithub { enabled: false, draft: false });
     }
 }

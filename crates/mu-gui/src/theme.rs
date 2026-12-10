@@ -118,6 +118,8 @@ pub mod metrics {
     pub const UPDATE_BUTTON_W: f32 = 96.0;
     pub const LEFT_BAR_W: f32 = 260.0;
     pub const RIGHT_BAR_W: f32 = 300.0;
+    /// The right bar while it shows the PR panel: wide enough for a check's name, its log link and `Send to agent`.
+    pub const PR_BAR_W: f32 = 380.0;
     /// The palette's width, which the setup panel shares (the owner's decision), and the jump panel's size, the
     /// setup panel's tallest.
     pub const PALETTE_W: f32 = 640.0;
@@ -204,6 +206,16 @@ const LIGHTNESS: &[(&str, &str, f32, Option<f32>)] = &[
     ("catppuccin-latte", "secondary", 0.139, None),
     ("catppuccin-latte", "tertiary", 0.55, Some(1.0)),
     ("flexoki-light", "tertiary", 0.52, Some(1.0)),
+];
+
+/// The `merged` hue of each palette: Apple's systemPurple at increased contrast (HIG color#Specifications), of the
+/// palette's appearance: dark `#DA8FFF`, light `#8944AB`.
+const MERGED: &[(&str, Rgb)] = &[
+    ("noir", (0xDA, 0x8F, 0xFF)),
+    ("catppuccin", (0xDA, 0x8F, 0xFF)),
+    ("tokyo-night", (0xDA, 0x8F, 0xFF)),
+    ("catppuccin-latte", (0x89, 0x44, 0xAB)),
+    ("flexoki-light", (0x89, 0x44, 0xAB)),
 ];
 
 fn lightened(palette: &str, role: &str, c: Hsla) -> Hsla {
@@ -326,6 +338,8 @@ pub struct Theme {
     pub ok: Hsla,
     pub warn: Hsla,
     pub err: Hsla,
+    /// A merged PR or a closed issue: violet, as GitHub draws it.
+    pub merged: Hsla,
     /// Diff bands: the whole line at `systemFill`'s alpha, the changed part at `tertiaryLabel`'s.
     pub add_line: Hsla,
     pub add_span: Hsla,
@@ -405,6 +419,10 @@ impl Theme {
             ok: h(green),
             warn: h(pal.get("yellow")),
             err: h(red),
+            merged: h(MERGED
+                .iter()
+                .find(|(p, _)| *p == name)
+                .map_or(if dark { (0xDA, 0x8F, 0xFF) } else { (0x89, 0x44, 0xAB) }, |(_, c)| *c)),
             add_line: alpha(green, s.fill),
             add_span: alpha(green, 0.25),
             del_line: alpha(red, s.fill),
