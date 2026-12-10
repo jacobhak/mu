@@ -32,6 +32,9 @@ const MAX_WRITE_FAILURES: u32 = 3;
 /// `customType` of the entry `record_cwd` writes.
 pub const CWD_CHANGE: &str = "cwd_change";
 
+/// `customType` of the entry that records a session's `[experiment] tools` arm: `{"arm": "shell"}`.
+pub const TOOL_ARM: &str = "tool_experiment";
+
 /// Takes an exclusive, non-blocking `flock` that lives as long as `file`.
 fn lock(file: &File, path: &Path) -> Result<()> {
     let deadline = std::time::Instant::now() + LOCK_RETRY;

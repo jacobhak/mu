@@ -116,6 +116,9 @@ max_cost = 5.0             # most a launched worker may spend (USD) on the model
 # state_key_file = "/run/secrets/state-key"  # unattended instead: a 32-byte key (raw or 64 hex characters) read at start; implies encryption, wins over the command
 # state_key_command = "cat /run/secrets/state-key"  # the same, printed by a command run under sh -c
 
+# [experiment]           # the tool-set A/B test (see tool-experiment.md)
+# tools = "off"          # "random": each new session gets the control or the shell arm; "control" or "shell": every new session gets that arm
+
 # [sessions]             # the Sessions tab, beside this machine's (see remote-contracts.md#d-session-sources-contract-2)
 # sources = [["mu-remote", "rows"]]  # commands that print other machines' agents as JSON lines: id, cwd, started, title, client, waiting, host, hint, attach, helper, state_key. Unset, it is `mu-remote rows` when a mu-remote sits beside mu or on the PATH; any list, `[]` included, replaces that
 

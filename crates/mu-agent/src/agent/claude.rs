@@ -267,6 +267,7 @@ impl Agent {
             hashline: mu_tools::tools::edit::is_hashline(),
             jobs: self.tools.jobs.is_some(),
             bash: self.policy().permits("bash"),
+            shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
         });
         secrets::redact(&prompt, &self.cwd).text
     }
@@ -1002,7 +1003,7 @@ impl Agent {
         args: Value,
         cancel: &CancellationToken,
     ) -> ToolOutput {
-        if let Err(e) = self.policy().check(name).and_then(|()| secrets::guard(name, &args)) {
+        if let Err(e) = self.policy().check_call(name, &args).and_then(|()| secrets::guard(name, &args)) {
             return ToolOutput::err(e);
         }
         let verdict = self.verdict_for(name, &args).await;
@@ -1059,6 +1060,7 @@ mod tests {
             hashline: true,
             jobs: true,
             bash: true,
+            shell_arm: false,
         };
         let p = prompt::system_prompt_claude(&input);
         let boundary = p.find(prompt::CLAUDE_DYNAMIC_BOUNDARY).expect("boundary marker");

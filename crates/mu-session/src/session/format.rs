@@ -80,6 +80,8 @@ pub struct Loaded {
     pub todo: Option<Value>,
     /// The role-selected model chain and its committed position on the active branch.
     pub model_chain: Option<Value>,
+    /// The `[experiment] tools` arm a `tool_experiment` entry recorded, e.g. `"shell"`.
+    pub tool_arm: Option<String>,
     /// Problems found (and repaired) while loading.
     pub warnings: Vec<String>,
 }
@@ -143,6 +145,7 @@ struct Index {
     /// A `cwd_change` custom entry.
     cwd_change: bool,
     model_chain: bool,
+    tool_arm: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -273,6 +276,7 @@ impl Scan {
             let (plugin_ctx, review_base) = (custom("plugin_context"), custom("review_base"));
             let (claude_runtime, antigravity_runtime) = (custom("claude_runtime_v1"), custom("antigravity_runtime_v1"));
             let (cwd_change, model_chain) = (custom(super::file::CWD_CHANGE), custom("model_chain"));
+            let tool_arm = custom(super::file::TOOL_ARM);
             self.by_id.insert(id.clone(), self.index.len());
             self.last = Some(self.index.len());
             self.index.push(Index {
@@ -287,6 +291,7 @@ impl Scan {
                 antigravity_runtime,
                 cwd_change,
                 model_chain,
+                tool_arm,
             });
         }
         self.end = offset;
@@ -512,6 +517,7 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                     || e.antigravity_runtime
                     || e.cwd_change
                     || e.model_chain
+                    || e.tool_arm
             }
             _ => false,
         };
@@ -575,6 +581,8 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                     loaded.claude_runtime = Some(v["data"].clone());
                 } else if e.antigravity_runtime {
                     loaded.antigravity_runtime = Some(v["data"].clone());
+                } else if e.tool_arm {
+                    loaded.tool_arm = v["data"]["arm"].as_str().map(String::from);
                 } else if e.cwd_change {
                     loaded.cwd = v["data"]["cwd"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
                 } else if let (Some(p), Some(c)) = (v["data"]["plugin"].as_str(), v["data"]["context"].as_str()) {
@@ -604,6 +612,18 @@ mod tests {
         let d = std::env::temp_dir().join(format!("mu-test-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_tool_experiment_entry_loads_its_arm() {
+        let d = tmp("tool-arm");
+        let p = d.join("s.jsonl");
+        let header = json!({"type":"session","version":3,"id":"a","timestamp":"t","cwd":"/"});
+        let arm =
+            json!({"type":"custom","id":"1","parentId":null,"customType":"tool_experiment","data":{"arm":"shell"}});
+        std::fs::write(&p, format!("{header}\n{arm}\n")).unwrap();
+        assert_eq!(load(&p).unwrap().tool_arm.as_deref(), Some("shell"));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

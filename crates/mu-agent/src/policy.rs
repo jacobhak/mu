@@ -16,6 +16,8 @@ pub struct ToolPolicy {
     pub mode: Option<ModePolicy>,
     /// Every mode's exit tool with the mode it belongs to.
     pub mode_tools: Vec<(String, String)>,
+    /// `bash` runs only read-only commands (a scout in the shell arm of the tool experiment).
+    pub readonly_bash: bool,
 }
 
 /// What the active mode lets through.
@@ -67,6 +69,15 @@ impl ToolPolicy {
 
     pub fn permits(&self, name: &str) -> bool {
         self.check(name).is_ok()
+    }
+
+    /// `check`, plus the limits that depend on a call's arguments.
+    pub fn check_call(&self, name: &str, args: &serde_json::Value) -> Result<(), String> {
+        self.check(name)?;
+        if self.readonly_bash && name == "bash" && !mu_tools::permissions::read_only_bash(args) {
+            return Err("This agent's `bash` runs only read-only commands (no `cd`, redirects, variable assignments, `pty` or `async`): run each command on paths directly.".into());
+        }
+        Ok(())
     }
 }
 

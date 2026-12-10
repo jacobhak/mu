@@ -38,6 +38,7 @@ const PAGES: &[(&str, &str)] = &[
     ("schedule.md", include_str!("../../../../docs/schedule.md")),
     ("secrets.md", include_str!("../../../../docs/secrets.md")),
     ("self-documentation.md", include_str!("../../../../docs/self-documentation.md")),
+    ("tool-experiment.md", include_str!("../../../../docs/tool-experiment.md")),
     ("usage.md", include_str!("../../../../docs/usage.md")),
     ("web.md", include_str!("../../../../docs/web.md")),
 ];

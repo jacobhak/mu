@@ -62,6 +62,8 @@ pub struct RunConfig {
     pub mirror_session: bool,
     /// A headless `mu plan` run: the active mode's headless note is added to its prompt.
     pub headless_modes: bool,
+    /// A subagent's tool-experiment arm, from its parent; `Some(None)` keeps it out of the test.
+    pub parent_arm: Option<Option<mu_base::config::ToolArm>>,
 }
 
 /// Messages queued while a turn runs, plus the turn's cancellation token. Only the agent loop touches it;

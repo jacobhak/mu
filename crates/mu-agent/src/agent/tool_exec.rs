@@ -77,6 +77,9 @@ impl Agent {
         }
         let policy = self.policy();
         v.retain(|d| policy.permits(&d.name));
+        if self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell) {
+            mu_tools::tools::shell_arm_descriptions(&mut v);
+        }
         v
     }
 
@@ -94,9 +97,24 @@ impl Agent {
 
     /// The tool limits for this run; enforced in `run_tool` and used to build the advertised list.
     pub fn policy(&self) -> ToolPolicy {
+        let mut allow = self.run.allow.clone();
+        let mut excluded = self.run.excluded.clone();
+        let mut readonly_bash = false;
+        if self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell) {
+            excluded.extend(mu_tools::tools::SHELL_ARM_DROPPED);
+            // An agent limited to file search (a scout) searches with a read-only shell instead.
+            if let Some(a) = allow.as_mut()
+                && a.iter().any(|t| t == "grep" || t == "glob")
+                && !a.iter().any(|t| t == "bash")
+            {
+                a.push("bash".into());
+                readonly_bash = true;
+            }
+        }
         ToolPolicy {
-            allow: self.run.allow.clone(),
-            excluded: self.run.excluded.clone(),
+            allow,
+            excluded,
+            readonly_bash,
             depth: mu_tools::tools::task::depth(),
             mode: self.active_mode().map(|m| crate::policy::ModePolicy {
                 name: m.name.clone(),
@@ -323,7 +341,7 @@ impl Agent {
         }
         let builtin = self.tools.runs_builtin(name);
         self.emit(AgentEvent::ToolStart { id: id.into(), name: name.into(), args: args.clone(), builtin });
-        let denied = self.policy().check(name).err().or_else(|| secrets::guard(name, &args).err());
+        let denied = self.policy().check_call(name, &args).err().or_else(|| secrets::guard(name, &args).err());
         (args, blocked.or(denied).map(ToolOutput::err))
     }
 

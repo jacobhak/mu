@@ -28,6 +28,8 @@ mod rewind;
 mod session;
 mod status;
 mod title;
+#[cfg(test)]
+mod tool_arm_tests;
 mod tool_exec;
 mod turn;
 use self::compaction::{Outcome, estimate_tokens};
@@ -316,6 +318,11 @@ fn model_chain(cfg: &mu_base::config::Configs, selector: &str, primary: &str) ->
     })
 }
 
+/// The tool-experiment arm of a new conversation: the parent's for a subagent, else `[experiment] tools`.
+pub(super) fn new_tool_arm(run: &RunConfig, cfg: &mu_base::config::Configs) -> Option<mu_base::config::ToolArm> {
+    run.parent_arm.unwrap_or_else(|| cfg.mu.experiment.tools.pick())
+}
+
 impl Agent {
     pub fn new(i: AgentInit) -> Self {
         let mut tools = Tools::new(i.cwd.clone(), i.plugins.clone());
@@ -332,6 +339,7 @@ impl Agent {
         tools.permissions = permissions;
         tools.launch = i.run.task_launch.clone();
         tools.mirror = i.run.mirror_session;
+        tools.tool_arm.set(new_tool_arm(&i.run, &i.providers.cfg));
         let budget = (i.run.subagent && (i.run.request_budget > 0 || i.run.cost_cap > 0.0))
             .then(|| budget::Budget::new(i.run.request_budget, i.run.budget_notice, i.run.cost_cap));
         let (title_tx, title_rx) = unbounded_channel();
@@ -499,6 +507,7 @@ impl Agent {
             hashline: mu_tools::tools::edit::is_hashline(),
             jobs: self.tools.jobs.is_some(),
             bash: self.policy().permits("bash"),
+            shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
         });
         secrets::redact(&prompt, &self.cwd).text
     }

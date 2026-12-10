@@ -34,6 +34,7 @@ pub struct MuConfig {
     pub antigravity: MuAntigravity,
     pub gui: MuGui,
     pub autocompact: MuAutocompact,
+    pub experiment: MuExperiment,
 }
 
 /// `[gui]`: the desktop app's agent list in the left bar, and what the agent number keys (`agent_N`) reach.
@@ -609,6 +610,62 @@ pub struct MuEdit {
     pub mode: String,
 }
 
+/// `[experiment]`: `tools` puts new sessions into the tool-set A/B test (docs/tool-experiment.md).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MuExperiment {
+    pub tools: ToolsExperiment,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolsExperiment {
+    #[default]
+    Off,
+    Control,
+    Shell,
+    Random,
+}
+
+/// The tool set a session runs with in the A/B test. `Shell` drops `grep`, `glob` and `write`
+/// and lets the model use the shell for them; `Control` is the usual set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolArm {
+    Control,
+    Shell,
+}
+
+impl ToolArm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Shell => "shell",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "control" => Some(Self::Control),
+            "shell" => Some(Self::Shell),
+            _ => None,
+        }
+    }
+}
+
+impl ToolsExperiment {
+    /// The arm of a new session; `None` when the experiment is off. `Random` is a fair coin per call.
+    pub fn pick(self) -> Option<ToolArm> {
+        match self {
+            Self::Off => None,
+            Self::Control => Some(ToolArm::Control),
+            Self::Shell => Some(ToolArm::Shell),
+            Self::Random => {
+                Some(if uuid::Uuid::new_v4().as_bytes()[0] & 1 == 0 { ToolArm::Control } else { ToolArm::Shell })
+            }
+        }
+    }
+}
+
 /// `[update]`: `check = false` turns off the daily release check at startup.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -781,5 +838,23 @@ mod sessions_tests {
         let _ = std::fs::remove_dir_all(&t);
         let empty = MuSessions { sources: Some(vec![]) };
         assert!(empty.effective_sources().is_empty(), "an explicit empty list turns the default off");
+    }
+}
+
+#[cfg(test)]
+mod experiment_tests {
+    use super::*;
+
+    #[test]
+    fn experiment_tools_parses_and_random_picks_both_arms() {
+        let e: MuExperiment = toml::from_str("tools = \"random\"").unwrap();
+        assert_eq!(e.tools, ToolsExperiment::Random);
+        assert_eq!(MuExperiment::default().tools.pick(), None, "off unless configured");
+        assert_eq!(ToolsExperiment::Shell.pick(), Some(ToolArm::Shell));
+        let picks: Vec<_> = (0..64).map(|_| ToolsExperiment::Random.pick().unwrap()).collect();
+        assert!(picks.contains(&ToolArm::Control) && picks.contains(&ToolArm::Shell), "{picks:?}");
+        for arm in [ToolArm::Control, ToolArm::Shell] {
+            assert_eq!(ToolArm::parse(arm.as_str()), Some(arm));
+        }
     }
 }
