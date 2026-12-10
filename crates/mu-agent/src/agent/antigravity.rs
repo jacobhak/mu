@@ -312,6 +312,7 @@ impl Agent {
             mcp_instructions: mcp.as_deref(),
             hashline: mu_tools::tools::edit::is_hashline(),
             bash: self.policy().permits("bash"),
+            shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
             jobs: self.tools.jobs.is_some(),
             ask: self.policy().permits("ask"),
             task: self.policy().permits("task"),

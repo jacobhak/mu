@@ -705,7 +705,7 @@ mod tests {
             scout.tools.as_deref(),
             Some(&["read".to_string(), "grep".into(), "glob".into(), "web_search".into(), "fetch".into()][..])
         );
-        assert!(scout.prompt.contains("no shell") && scout.prompt.contains("<output>"));
+        assert!(scout.prompt.contains("You are read-only") && scout.prompt.contains("<output>"));
         let worker = builtin_agent(TASK).unwrap();
         assert!(worker.tools.is_none(), "a worker gets every tool the run offers, MCP and plugin tools included");
         assert!(worker.prompt.contains("final message is the result"));

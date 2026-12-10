@@ -28,6 +28,75 @@ pub struct PromptInput<'a> {
     pub jobs: bool,
     /// The `bash` tool is offered to this run; the shell rules are only stated then.
     pub bash: bool,
+    /// The shell arm of the `[experiment] tools` test: no `grep`, `glob` or `write`.
+    pub shell_arm: bool,
+}
+
+const TOOL_RULES: &str = "MUST use the specialized tool over its shell equivalent. `bash` is for real binaries (builds, tests, git, package managers) and short fact pipelines such as counts or checksums.\n\
+- Read files and list directories with `read`, NEVER `cat`, `head`, `tail`, `sed -n`, `awk`, `ls` or Python. In large files, read the range you need.\n\
+- Search contents with `grep`, NEVER shell `grep`/`rg`. Find files with `glob`, NEVER `find`/`fd`.\n\
+- Change files with `edit` (surgical changes) or `write` (new files and complete rewrites).{edit_rule}";
+
+const SHELL_TOOL_RULES: &str = "Search, find and read files through `bash` (`rg`, `fd`, `ls`, `cat`, `sed -n`, `head`) or with `read`, whichever fits. In large files, read the range you need.\n\
+- `read` is the only way to see an image.{read_before_edit}\n\
+- Change existing files with `edit`.{edit_rule} Create a file, or replace one completely, with a quoted heredoc through `bash` (`cat > path <<'EOF'`).";
+
+const CHANGE_RULE: &str = "NEVER use `sed`, `perl`, `awk`, `python`, `node`, heredocs or `echo >` through `bash` to change files, singly or in bulk; MUST use `edit` or `write`.";
+
+const SHELL_CHANGE_RULE: &str = "NEVER use `sed`, `perl`, `awk`, `python`, `node` or `echo >` through `bash` to change existing files, singly or in bulk; MUST use `edit`.";
+
+const SCOUT_TOOLS: &str = "You have exactly `read`, `grep`, `glob`, `web_search` and `fetch`. Rules above that name `bash`, `edit`, `write` or `todo` do not apply to you. A question only a shell could answer (line counts, git history, build or test output): say so in one line instead of trying the command.";
+
+const SHELL_SCOUT_TOOLS: &str = "You have exactly `read`, `bash`, `web_search` and `fetch`. Your `bash` runs only read-only commands such as `rg`, `fd`, `ls`, `cat`, `head` and `wc`, with no `cd`, redirects or variable assignments: pass paths instead. Read line ranges with `read`. Rules above that name `edit`, `write` or `todo` do not apply to you. A question only a build or test run could answer: say so in one line instead of trying the command.";
+
+/// Fills the placeholders whose text depends on the tool set: in `system.md` and in the built-in
+/// agents' prompts (`scout.md`, `task.md`, `review-lead.md`).
+fn tool_text(text: &str, i: &PromptInput) -> String {
+    let edit_rule = if i.hashline {
+        " Every edit changes a file's `[path#TAG]`: put all changes to one file in a single `edit` call."
+    } else {
+        ""
+    };
+    let read_before_edit = if i.hashline {
+        " `edit` anchors on the `[path#TAG]` header and line numbers `read` prints: `read` the lines you change before editing them."
+    } else {
+        ""
+    };
+    let review_scouts = if i.shell_arm { "their shell runs only read-only commands" } else { "they have no shell" };
+    let (rules, change, docs, scout_shell, scout_tools, locate, investigate, task_change) = if i.shell_arm {
+        (
+            SHELL_TOOL_RULES,
+            SHELL_CHANGE_RULE,
+            "",
+            ", and your shell is read-only",
+            SHELL_SCOUT_TOOLS,
+            "Locate before reading: `rg` for names and behaviour, `fd` or `rg --files` for paths.",
+            "search and read",
+            "Change existing files with `edit` only; create a file or replace one completely with a quoted heredoc through `bash`. NEVER `sed`, `perl`, `awk`, `python` or `echo >` through `bash` to change a file.",
+        )
+    } else {
+        (
+            TOOL_RULES,
+            CHANGE_RULE,
+            " `grep` and `glob` search `mu://` too.",
+            ", and this run has no shell",
+            SCOUT_TOOLS,
+            "Locate before reading: `grep` for names and behaviour, `glob` for paths.",
+            "`grep`, `glob` and `read`",
+            "Change files with `edit` or `write` only. NEVER `sed`, `perl`, `awk`, `python`, a heredoc or `echo >` through `bash`.",
+        )
+    };
+    text.replace("{tool_rules}", rules)
+        .replace("{edit_rule}", edit_rule)
+        .replace("{read_before_edit}", read_before_edit)
+        .replace("{change_rule}", change)
+        .replace("{mu_docs_search}", docs)
+        .replace("{scout_shell}", scout_shell)
+        .replace("{scout_tools}", scout_tools)
+        .replace("{scout_locate}", locate)
+        .replace("{task_investigate}", investigate)
+        .replace("{task_change}", task_change)
+        .replace("{review_scouts}", review_scouts)
 }
 
 /// How a command that takes a while is run. Without background jobs the only way to wait is to end
@@ -96,12 +165,6 @@ pub(crate) fn system_prompt(i: &PromptInput) -> String {
     static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let os = OS.get_or_init(os_release);
     let date = jiff::Zoned::now().strftime("%Y-%m-%d");
-    // The edit tool's own description covers its format; this adds only the cross-call rule.
-    let edit_rule = if i.hashline {
-        " Every edit changes a file's `[path#TAG]`: put all changes to one file in a single `edit` call."
-    } else {
-        ""
-    };
     let bash_wait_rule = if !i.bash {
         NO_SHELL_RULE
     } else if i.jobs {
@@ -109,8 +172,7 @@ pub(crate) fn system_prompt(i: &PromptInput) -> String {
     } else {
         BASH_ASYNC_RULE
     };
-    let mut s = SYSTEM
-        .replace("{edit_rule}", edit_rule)
+    let mut s = tool_text(SYSTEM, i)
         .replace("{bash_wait_rule}", bash_wait_rule)
         .replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
         .replace("{arch}", std::env::consts::ARCH)
@@ -144,7 +206,7 @@ When the `task` tool is available, SHOULD use it instead of doing everything inl
         s.push_str("\nYou are a subagent. Your final message is returned verbatim to the parent agent as your result; make it complete and self-contained.\n");
     }
     if let Some(p) = i.agent_prompt {
-        s.push_str(p);
+        s.push_str(&tool_text(p, i));
     }
     if !i.ctx.files.is_empty() {
         s.push_str("\n<context-files>\nMUST follow these context files for all tasks:\n");
@@ -199,11 +261,6 @@ pub(crate) fn system_prompt_claude(i: &PromptInput) -> String {
     static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let os = OS.get_or_init(os_release);
     let date = jiff::Zoned::now().strftime("%Y-%m-%d");
-    let edit_rule = if i.hashline {
-        " Every edit changes a file's `[path#TAG]`: put all changes to one file in a single `edit` call."
-    } else {
-        ""
-    };
     let bash_wait_rule = if !i.bash {
         NO_SHELL_RULE
     } else if i.jobs {
@@ -215,7 +272,7 @@ pub(crate) fn system_prompt_claude(i: &PromptInput) -> String {
         Some(pos) => (&SYSTEM[..pos], &SYSTEM[pos..]),
         None => (SYSTEM, ""),
     };
-    let mut s = static_base.replace("{edit_rule}", edit_rule).replace("{bash_wait_rule}", bash_wait_rule);
+    let mut s = tool_text(static_base, i).replace("{bash_wait_rule}", bash_wait_rule);
     if i.ask {
         s.push_str(
             "\n# Decisions\n\
@@ -244,7 +301,7 @@ When the `task` tool is available, SHOULD use it instead of doing everything inl
         s.push_str("\nYou are a subagent. Your final message is returned verbatim to the parent agent as your result; make it complete and self-contained.\n");
     }
     if let Some(p) = i.agent_prompt {
-        s.push_str(p);
+        s.push_str(&tool_text(p, i));
     }
     if !i.ctx.files.is_empty() {
         s.push_str("\n<context-files>\nMUST follow these context files for all tasks:\n");
@@ -312,9 +369,14 @@ pub fn system_prompt_antigravity(i: &PromptInput<'_>) -> String {
     static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let os = OS.get_or_init(os_release);
     let date = jiff::Zoned::now().strftime("%Y-%m-%d");
-    let mut s = String::from(
+    let examples = if i.shell_arm {
+        "`mcp_mu_read`, `mcp_mu_edit`, `mcp_mu_bash`, `mcp_mu_task`, `mcp_mu_ask`"
+    } else {
+        "`mcp_mu_read`, `mcp_mu_edit`, `mcp_mu_write`, `mcp_mu_bash`, `mcp_mu_grep`, `mcp_mu_find`, `mcp_mu_task`, `mcp_mu_ask`"
+    };
+    let mut s = format!(
         "# mu Runtime\n\
-You are running inside `mu`. Prefer `mcp_mu_*` tools (such as `mcp_mu_read`, `mcp_mu_edit`, `mcp_mu_write`, `mcp_mu_bash`, `mcp_mu_grep`, `mcp_mu_find`, `mcp_mu_task`, `mcp_mu_ask`) over Antigravity's built-in tools; permission requests for non-`mcp_mu_*` tools are denied by `mu`.\n",
+You are running inside `mu`. Prefer `mcp_mu_*` tools (such as {examples}) over Antigravity's built-in tools; permission requests for non-`mcp_mu_*` tools are denied by `mu`.\n",
     );
     if i.ask {
         s.push_str(
@@ -327,7 +389,7 @@ A decision that belongs to the user (scope, design, trade-offs, anything ambiguo
     }
     if let Some(p) = i.agent_prompt {
         s.push('\n');
-        s.push_str(p.trim_end());
+        s.push_str(tool_text(p, i).trim_end());
         s.push('\n');
     }
     if !i.ctx.files.is_empty() {
@@ -425,6 +487,7 @@ mod tests {
             hashline: true,
             jobs: false,
             bash: true,
+            shell_arm: false,
             cwd: &proj,
             ctx: &ctx,
             mode: None,
@@ -458,6 +521,7 @@ mod tests {
             hashline: true,
             jobs: false,
             bash: true,
+            shell_arm: false,
             cwd: &proj,
             ctx: &ctx,
             mode: None,
@@ -481,6 +545,7 @@ mod tests {
             hashline,
             jobs: false,
             bash: true,
+            shell_arm: false,
             cwd: Path::new("/tmp"),
             ctx: &ctx,
             mode: None,
@@ -508,6 +573,7 @@ mod tests {
             hashline: true,
             jobs,
             bash: true,
+            shell_arm: false,
             cwd: Path::new("/tmp"),
             ctx: &ctx,
             mode: None,
@@ -539,6 +605,7 @@ mod tests {
             hashline: true,
             jobs: false,
             bash,
+            shell_arm: false,
             cwd: Path::new("/tmp"),
             ctx: &ctx,
             mode: None,
@@ -566,6 +633,7 @@ mod tests {
             hashline: true,
             jobs: false,
             bash: true,
+            shell_arm: false,
             cwd: Path::new("/tmp"),
             ctx: &ctx,
             mode: None,
@@ -592,6 +660,7 @@ mod tests {
             hashline: true,
             jobs: false,
             bash: true,
+            shell_arm: false,
             cwd: Path::new("/tmp"),
             ctx: &ctx,
             mode: None,
@@ -617,6 +686,7 @@ mod tests {
             hashline: true,
             jobs: false,
             bash: true,
+            shell_arm: false,
             cwd: Path::new("/tmp"),
             ctx: &ctx,
             mode: None,
@@ -654,6 +724,7 @@ mod tests {
             hashline: true,
             jobs: false,
             bash: true,
+            shell_arm: false,
             cwd: Path::new("/tmp"),
             ctx: &ctx,
             mode: None,
@@ -666,5 +737,33 @@ mod tests {
             roles: &[],
         });
         assert!(sp.contains("<agent name=\"x\">\nDo it.\n</agent>"));
+    }
+
+    #[test]
+    fn the_antigravity_prompt_names_only_tools_the_arm_offers() {
+        let ctx = Context::default();
+        let plugins = std::collections::BTreeMap::new();
+        let input = |shell_arm| PromptInput {
+            model: "m",
+            hashline: true,
+            jobs: false,
+            bash: true,
+            shell_arm,
+            cwd: Path::new("/tmp"),
+            ctx: &ctx,
+            mode: None,
+            subagent: false,
+            ask: false,
+            task: false,
+            agent_prompt: None,
+            plugin_ctx: &plugins,
+            mcp_instructions: None,
+            roles: &[],
+        };
+        let control = system_prompt_antigravity(&input(false));
+        assert!(control.contains("`mcp_mu_grep`") && control.contains("`mcp_mu_write`"), "{control}");
+        let shell = system_prompt_antigravity(&input(true));
+        assert!(!shell.contains("`mcp_mu_grep`") && !shell.contains("`mcp_mu_write`"), "{shell}");
+        assert!(shell.contains("`mcp_mu_bash`"), "{shell}");
     }
 }

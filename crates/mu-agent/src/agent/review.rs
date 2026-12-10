@@ -199,6 +199,7 @@ impl Agent {
             "outputSchema": review::report::report_schema(),
             "parentSession": self.session.as_ref().map(|s| s.path.clone()),
             "permissions": self.tools.permissions.inherit_json(),
+            "toolArm": mu_tools::tools::arm_payload(self.tools.tool_arm.get()),
         });
         // A job when the UI keeps them: listed in the jobs panel, which opens its transcript and
         // cancels it with `x`.

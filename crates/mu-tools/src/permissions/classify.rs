@@ -36,6 +36,19 @@ pub(super) fn classify(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> 
     Ok(Call { subjects: vec![subject], bash: None, bash_dir: tools.cwd.clone() })
 }
 
+/// Whether a `bash` call runs only read-only commands: no `cd`, assignment, redirect, `pty` or `async`.
+pub fn read_only_bash(args: &Value) -> bool {
+    if args["pty"].as_bool() == Some(true) || args["async"].as_bool() == Some(true) {
+        return false;
+    }
+    let Some(cmd) = args["command"].as_str() else { return false };
+    let a = analyze(cmd);
+    a.parsed
+        && !a.cmds.is_empty()
+        && a.unplaced_from.is_none()
+        && a.cmds.iter().all(|c| c.readonly && !c.assigns && c.writes.is_empty())
+}
+
 impl Permissions {
     /// Whether a call only reads and may run beside other such calls: the file readers, a bash line
     /// of read-only commands (no `cd`, assignment, redirect, `pty` or `async`), and a plugin tool
@@ -44,17 +57,7 @@ impl Permissions {
     pub fn runs_concurrently(&self, tools: &Tools, name: &str, args: &Value) -> bool {
         match name {
             "read" | "grep" | "glob" => true,
-            "bash" => {
-                if args["pty"].as_bool() == Some(true) || args["async"].as_bool() == Some(true) {
-                    return false;
-                }
-                let Some(cmd) = args["command"].as_str() else { return false };
-                let a = analyze(cmd);
-                a.parsed
-                    && !a.cmds.is_empty()
-                    && a.unplaced_from.is_none()
-                    && a.cmds.iter().all(|c| c.readonly && !c.assigns && c.writes.is_empty())
-            }
+            "bash" => read_only_bash(args),
             "web_search" => false,
             _ => !crate::tools::is_builtin(name) && !tools.is_mode_tool(name) && tools.access(name) == Access::Read,
         }
@@ -194,6 +197,25 @@ pub(super) fn word_outside(gate: &Gate, dir: &Path, a: &BashAnalysis, i: usize, 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_commands_a_shell_arm_scout_is_told_to_use_are_read_only() {
+        for command in [
+            "rg -n foo src",
+            "fd -e rs",
+            "rg --files",
+            "ls src",
+            "cat a b",
+            "head -50 a",
+            "wc -l a",
+            "rg foo | head -20",
+        ] {
+            assert!(read_only_bash(&json!({ "command": command })), "{command}");
+        }
+        for command in ["echo x > f", "cd src && rg foo", "sed -i s/a/b/ f", "rm f"] {
+            assert!(!read_only_bash(&json!({ "command": command })), "{command}");
+        }
+    }
 
     #[test]
     fn only_readers_run_concurrently() {

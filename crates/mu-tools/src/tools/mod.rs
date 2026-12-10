@@ -89,6 +89,8 @@ pub struct Tools {
     pub launch: Option<subagent::WorkerLaunch>,
     /// This process's session file is mirrored by its parent, so its children's lines go there too.
     pub mirror: bool,
+    /// This session's arm of the `[experiment] tools` A/B test; `None` when it is not in it.
+    pub tool_arm: std::cell::Cell<Option<mu_base::config::ToolArm>>,
     shell: shell::worker::ShellWorker,
     /// Where the persistent shell was after the last foreground bash call; see `pathnote`.
     shell_cwd: std::cell::RefCell<Option<PathBuf>>,
@@ -131,6 +133,7 @@ impl Tools {
             permissions: Rc::default(),
             launch: None,
             mirror: false,
+            tool_arm: Default::default(),
             shell: Default::default(),
             shell_cwd: Default::default(),
             shell_cd: Default::default(),
@@ -524,6 +527,39 @@ pub static BUILTINS: &[Builtin] = &[
     },
 ];
 
+/// The built-ins the shell arm of the tool experiment does not offer.
+pub const SHELL_ARM_DROPPED: [&str; 3] = ["grep", "glob", "write"];
+
+/// Text in the built-in tool descriptions that names `grep`, `glob` or `write`, and what the shell arm
+/// says instead. A test fails if a description stops containing its text.
+const SHELL_ARM_DESCRIPTIONS: [(&str, &str, &str); 4] = [
+    (
+        "bash",
+        "Run a shell command: builds, tests, git, real binaries. NEVER use it to read files (use `read`), search (use `grep`/`glob`) or change files (use `edit`/`write`; no `sed`, `perl`, `python` or heredoc edits).",
+        "Run a shell command: builds, tests, git, real binaries, and searching, finding and reading files (`rg`, `fd`, `cat`). Change existing files with `edit`, never `sed`, `perl` or `python`; create or replace a whole file with a quoted heredoc.",
+    ),
+    ("edit", "from latest `read`/`grep`", "from latest `read`"),
+    ("edit", "new files: `write`.", "new files: a quoted heredoc through `bash`."),
+    ("task", "(read, grep, glob, web)", "(read, a read-only `bash`, web)"),
+];
+
+/// Rewrites the tool descriptions that point at `grep`, `glob` or `write` for the shell arm.
+pub fn shell_arm_descriptions(defs: &mut [ToolDef]) {
+    for d in defs {
+        for (tool, from, to) in SHELL_ARM_DESCRIPTIONS {
+            if d.name == tool {
+                d.description = d.description.replace(from, to);
+            }
+        }
+    }
+}
+
+/// The `toolArm` a subagent payload carries: the child runs in its parent's arm, and `off` keeps a
+/// child of a session outside the test out of it even when the config picks one.
+pub fn arm_payload(arm: Option<mu_base::config::ToolArm>) -> &'static str {
+    arm.map_or("off", mu_base::config::ToolArm::as_str)
+}
+
 /// Whether `name` is a built-in tool.
 pub fn is_builtin(name: &str) -> bool {
     BUILTINS.iter().any(|b| b.name == name)
@@ -553,6 +589,23 @@ pub use mu_base::tool_summary::summary;
 
 #[cfg(test)]
 mod path_tests {
+    #[test]
+    fn shell_arm_descriptions_find_the_text_they_replace() {
+        let mut defs = Tools::definitions();
+        defs.push(Tools::bash_def(true));
+        defs.push(Tools::task_def(false, &[], &[]));
+        for (tool, from, _) in super::SHELL_ARM_DESCRIPTIONS {
+            let d = defs.iter().find(|d| d.name == tool).unwrap();
+            assert!(d.description.contains(from), "{tool}: {}", d.description);
+        }
+        super::shell_arm_descriptions(&mut defs);
+        for d in defs.iter().filter(|d| ["bash", "edit", "task"].contains(&d.name.as_str())) {
+            for gone in ["`grep`", "`glob`", "`write`", "grep, glob"] {
+                assert!(!d.description.contains(gone), "{} still names {gone}: {}", d.name, d.description);
+            }
+        }
+    }
+
     use super::*;
     use mu_common::paths::Home;
 

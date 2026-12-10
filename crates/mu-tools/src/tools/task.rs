@@ -305,7 +305,8 @@ impl Tools {
         let payload = |i: usize, agent: &str, task: &str, schema: Option<&Value>, model: Option<&str>| {
             let launched = remote(agent).is_some();
             let mut p = json!({
-                "task": task, "context": a.context, "agent": agent, "parentSession": parent, "muVersion": MU_VERSION
+                "task": task, "context": a.context, "agent": agent, "parentSession": parent, "muVersion": MU_VERSION,
+                "toolArm": super::arm_payload(self.tool_arm.get())
             });
             if relayed_here || launched {
                 p["relay"] = json!(true);

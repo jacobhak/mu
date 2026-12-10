@@ -217,6 +217,9 @@ impl Args {
     }
 }
 
+/// What the shell arm of the tool experiment says in place of omp-edit's "Use the write tool".
+pub const SHELL_ARM_NEW_FILE: &str = "Create a new file with a quoted heredoc through `bash`.";
+
 static MODE: std::sync::OnceLock<EditMode> = std::sync::OnceLock::new();
 
 /// Set the edit format once at startup from `[edit] mode` (`MU_EDIT_MODE` overrides). Only the
@@ -408,6 +411,15 @@ impl Tools {
     }
 
     pub async fn edit(&self, a: Args, plan: bool) -> ToolOutput {
+        let mut out = self.edit_files(a, plan).await;
+        if self.tool_arm.get() == Some(mu_base::config::ToolArm::Shell) {
+            // omp-edit's own message names a tool this arm does not offer.
+            out.text = out.text.replace("Use the write tool to create new files.", SHELL_ARM_NEW_FILE);
+        }
+        out
+    }
+
+    async fn edit_files(&self, a: Args, plan: bool) -> ToolOutput {
         if let Some(refusal) = refuse_malformed(mode(), &a.input) {
             return refusal;
         }

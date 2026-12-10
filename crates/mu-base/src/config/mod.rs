@@ -15,7 +15,7 @@ pub use mu::{
     Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
     NotifyKind,
 };
-pub use mu::{MuAgent, MuAutocompact, StateKey};
+pub use mu::{MuAgent, MuAutocompact, MuExperiment, StateKey, ToolArm, ToolsExperiment};
 use mu::{MuPredict, check_autocompact, check_predict, check_status, load_permissions};
 use retry::check_retry;
 #[cfg(test)]
@@ -333,6 +333,7 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
         display: parse(section("display"), "display", warn),
         update: parse(section("update"), "update", warn),
         edit: parse(section("edit"), "edit", warn),
+        experiment: parse(section("experiment"), "experiment", warn),
         retry,
         mcp: parse(section("mcp"), "mcp", warn),
         gateway: parse(section("gateway"), "gateway", warn),

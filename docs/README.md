@@ -23,6 +23,7 @@
 - [Tool permissions](permissions.md): modes (`ask`, `edits`, `yolo`), rules, and the approval prompt
 - [Desktop app](desktop-app.md): installing and using `mu-gui`: how it starts and quits agents, tiles and the palette, notifications, setup panels, the Settings window
 - [Config](config.md): `~/.mu/config.toml`
+- [Tool experiment](tool-experiment.md): the `[experiment] tools` A/B test of a smaller tool set in real sessions
 - [mu documents itself](self-documentation.md): `mu://`, these pages and generated references for the agent to read and search
 
 Design and measurements: [`DESIGN.md`](../DESIGN.md). mu-remote, the in-tree program built on the remote contracts: [`plugins/remote/`](../plugins/remote/README.md). Ghost-text evaluation record: [`ghost-text/`](ghost-text/README.md). Desktop app principles: [`DESIGN.md`](../DESIGN.md#desktop-app).

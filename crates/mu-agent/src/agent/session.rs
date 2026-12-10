@@ -29,6 +29,9 @@ impl Agent {
                 s.model_change(&self.model.model.id);
                 s.custom("model_chain", json!(self.model.chain));
                 s.thinking_change(self.model.thinking.as_str());
+                if let Some(arm) = self.tools.tool_arm.get() {
+                    s.custom(mu_session::session::file::TOOL_ARM, json!({"arm": arm.as_str()}));
+                }
                 self.session = Some(s);
                 self.tools.set_session(&self.session_id(), self.session.as_ref().map(|s| s.path.clone()));
                 self.sync_plugin_session();
@@ -118,6 +121,7 @@ impl Agent {
         self.plan.exec_plan = None;
         self.plan.stored_plan = None;
         self.resumed = false;
+        self.tools.tool_arm.set(new_tool_arm(&self.run, &self.ports.providers.cfg));
         self.tools.set_todo(Vec::new());
         self.emit(AgentEvent::Todo(self.tools.todo_json()));
     }
@@ -317,6 +321,10 @@ impl Agent {
             secrets::merge(&mut resume_hits, r.hits);
         }
         self.plan.review_base = loaded.review_base.and_then(|v| serde_json::from_value(v).ok());
+        // A resumed session keeps the arm it started in; one from before the test stays out of it.
+        let off = self.ports.providers.cfg.mu.experiment.tools == mu_base::config::ToolsExperiment::Off;
+        let stored = loaded.tool_arm.as_deref().and_then(mu_base::config::ToolArm::parse);
+        self.tools.tool_arm.set(self.run.parent_arm.unwrap_or(if off { None } else { stored }));
         self.claude_checkpoint = loaded.claude_runtime.and_then(|v| serde_json::from_value(v).ok());
         self.antigravity_checkpoint = loaded.antigravity_runtime.and_then(|v| serde_json::from_value(v).ok());
         let phases = loaded.todo.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();

@@ -7,7 +7,7 @@ Read the plan and the user messages first. Then gather enough of the diff (stat,
 <slicing>
 Slicing is your call.
 - Small change (rough guide: under ~400 changed lines or 3 files): review it yourself.
-- Otherwise make ONE `task` call with 2-8 `scout` tasks (read-only; they have no shell).
+- Otherwise make ONE `task` call with 2-8 `scout` tasks (read-only; {review_scouts}).
   - Group by cohesion: a feature or module together with its tests; a changed type, message or enum together with its consumers.
   - Balance roughly by changed lines. Assign every reviewable file to exactly one scout. Other files may be named as read-only context.
   - A scout cannot run `git`. For each slice, write its diff to a file with one `bash` call (`git diff <base> <cur> -- <files> > "$dir/<slice>.diff"` into a `mktemp -d` directory) and give the scout that path; never paste the diff into the task.

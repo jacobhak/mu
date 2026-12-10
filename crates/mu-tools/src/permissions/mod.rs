@@ -10,6 +10,7 @@ mod store;
 mod verdict;
 
 pub use bash::{BashAnalysis, SimpleCmd, analyze};
+pub use classify::read_only_bash;
 pub use glob::glob_match;
 pub use store::{GrantOutcome, add_global, add_project, load_project, project_file};
 pub use verdict::Gate;

@@ -468,6 +468,7 @@ fn apply_task(run: &mut agent::RunConfig, p: &Value, cfgs: &mu_base::config::Con
     run.cost_cap = p["maxCost"].as_f64().unwrap_or(0.0);
     run.budget_notice = cfgs.mu.task.budget_notice;
     run.mirror_session = mirrors_session(p);
+    run.parent_arm = p["toolArm"].as_str().map(mu_base::config::ToolArm::parse);
 }
 
 /// Whether the parent asked this run to send its model calls to it.
@@ -759,6 +760,20 @@ mod tests {
     }
 
     #[test]
+    fn a_task_runs_in_the_tool_arm_its_parent_sends() {
+        use mu_base::config::ToolArm;
+        let arm = |p: Value| {
+            let mut run = agent::RunConfig::default();
+            apply_task(&mut run, &p, &mu_base::config::Configs::default());
+            run.parent_arm
+        };
+        assert_eq!(arm(json!({"agent": "scout", "toolArm": "shell"})), Some(Some(ToolArm::Shell)));
+        assert_eq!(arm(json!({"agent": "scout", "toolArm": "control"})), Some(Some(ToolArm::Control)));
+        assert_eq!(arm(json!({"agent": "scout", "toolArm": "off"})), Some(None), "kept out of the test");
+        assert_eq!(arm(json!({"agent": "scout"})), None, "an older parent: the config decides");
+    }
+
+    #[test]
     fn task_output_schema_prefers_caller_then_agent() {
         let def = context::AgentDef {
             name: "x".into(),
@@ -789,7 +804,7 @@ mod tests {
             scout.tools.as_deref(),
             Some(&["read".to_string(), "grep".into(), "glob".into(), "web_search".into(), "fetch".into()][..])
         );
-        assert!(scout.prompt.contains("no shell") && !scout.prompt.is_empty());
+        assert!(scout.prompt.contains("You are read-only"), "{}", scout.prompt);
         let (_, def) = task_line(&ctx, "{\"task\":\"t\",\"agent\":\"task\"}\n").unwrap();
         assert!(def.expect("a worker").tools.is_none(), "a worker gets every tool the run offers");
         let (_, def) = task_line(&ctx, "{\"task\":\"t\"}\n").unwrap();
