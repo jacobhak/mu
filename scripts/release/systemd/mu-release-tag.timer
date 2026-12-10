@@ -1,0 +1,10 @@
+[Unit]
+Description=mu nightly release tagger timer
+
+[Timer]
+Unit=mu-release-tag.service
+OnCalendar=*-*-* 04:05:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
