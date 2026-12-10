@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: scripts/package-gui.sh   Packages the desktop app from an existing target/release (mu-gui, mu, and all first-party plugins).
-#   MU_PACKAGE_PROFILE=debug packages target/debug instead (the gui-macos job checks the bundle that way).
+#   MU_PACKAGE_PROFILE=debug packages target/debug instead (the macos job checks the bundle that way).
 #   macOS: dist/mu.app (Contents/MacOS/{mu-gui,mu,mu-*}, Info.plist, ad-hoc signed) and dist/mu-gui-darwin-arm64.tar.gz of it
 #   Linux: dist/mu-gui-linux-x64.tar.gz (mu-gui, mu, mu-*, mu-gui.desktop under mu-gui/)
 # An icon is optional: assets/mu.icns (macOS) and assets/mu.png (Linux) are used when present.

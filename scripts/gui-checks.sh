@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The desktop app's checks: clippy and tests for mu-gui. scripts/ci-checks.sh leaves the crate out (it needs
-# GPUI's system libraries and a long build); the gui-linux and gui-macos jobs in ci.yml run this instead.
+# GPUI's system libraries and a long build); the gui-linux and macos jobs in ci.yml run this instead.
 # On Linux the libraries are in .github/runner/Dockerfile.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,7 +17,7 @@ cargo clippy -p mu-gui --all-targets --features shots --locked -- -D warnings
 # Runs the full unit/e2e suite and the shots::check fixtures in one test binary (default features are checked by clippy above).
 cargo test -p mu-gui --features shots --locked
 # The frame-time budgets (crates/mu-gui/src/session/tests.rs) are asserted in a release build only.
-# Set MU_GUI_SKIP_PERF_BUDGET=1 to skip when another job (e.g. gui-macos) already enforces it.
+# Set MU_GUI_SKIP_PERF_BUDGET=1 to skip when another job (e.g. macos) already enforces it.
 if [ "${MU_GUI_SKIP_PERF_BUDGET:-0}" != "1" ]; then
   cargo test -p mu-gui --release --locked perf_budget
 fi
