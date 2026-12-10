@@ -1,6 +1,7 @@
 //! How a session draws: the transcript as a virtual list of units, the dock and the composer over it, the program's
 //! screen, and the layers of the pointer (the context menu, Quick Look).
 use super::*;
+use mu_base::config::AskLayout;
 
 impl SessionView {
     /// Tells the list what the transcript's units are now: units that came, went or changed above or below what
@@ -133,10 +134,18 @@ impl Render for SessionView {
             ux::gone::update(&weak, cx, |s, cx| s.menu_press(press, window, cx));
         });
         self.menu.has_agent = self.draft.is_none() && self.agent_id.is_some();
-        let header = (!self.floating).then(|| match self.place() {
+        // An ask whose options have artifacts: in layout A the artifact is the tile's body and the header names it;
+        // in layout B it is a pane beside the tile.
+        let in_tile = self.ask_with_artifacts() && self.ask_layout == AskLayout::Tile;
+        let beside = self.artifact_pane_open();
+        let artifact_head = if in_tile { self.artifact_header(cx) } else { None };
+        let header = (!self.floating).then(|| match (self.place(), artifact_head) {
+            (_, Some((name, trailing))) => {
+                dim(&c, tile::artifact_header(&c, &name, trailing, &self.menu, Some(&menu_pick)))
+            }
             // A draft's folder and host are its pop-up buttons, where the title and the host sit once it has a session.
-            Some(place) => dim(&c, tile::draft_header(&c, &place, &self.menu, Some(&menu_pick))),
-            None => dim(&c, tile::header(&c, &title, &self.host_name, &self.menu, Some(&menu_pick))),
+            (Some(place), None) => dim(&c, tile::draft_header(&c, &place, &self.menu, Some(&menu_pick))),
+            (None, None) => dim(&c, tile::header(&c, &title, &self.host_name, &self.menu, Some(&menu_pick))),
         });
         // The history is drawn once it is all read, not as each message arrives. The transcript is its own cached
         // region (`draw_transcript`): a frame the window draws for something else (a caret blink, another tile)
@@ -196,6 +205,14 @@ impl Render for SessionView {
             .min_h_0()
             .child(match self.child_screen() {
                 Some((rows, _)) => program_screen(&c, &rows),
+                None if in_tile => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(self.artifact_element())
+                    .into_any_element(),
                 None => dim(&still, transcript_area).into_any_element(),
             })
             .children(dock.map(|d| {
@@ -205,8 +222,8 @@ impl Render for SessionView {
                     .flex_shrink(1.0)
                     .min_h_0()
                     .w_full()
-                    .max_w(px(metrics::PROSE_MAX_W + 2.0 * metrics::PAD))
-                    .mx_auto()
+                    // A strip takes the tile's width; any other request sits in the prose column.
+                    .when(!in_tile && !beside, |d| d.max_w(px(metrics::PROSE_MAX_W + 2.0 * metrics::PAD)).mx_auto())
                     .child(d)
             }))
             .child(div().flex_none().child(floating));
@@ -225,6 +242,25 @@ impl Render for SessionView {
         });
         let quick = self.quick_image(cx).map(|(n, img)| quicklook::view(&c, &img, n, &close));
         let context_menu = self.pointer.menu.as_ref().map(|m| context::view(&c, &self.menu_items(), m.at, &pick));
+        let column = div()
+            .key_context(mode)
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .min_w_0()
+            .when_some(header, |d, h| d.child(h).child(separator(c.t)))
+            .children(banner)
+            .child(body);
+        let content = if beside {
+            div()
+                .size_full()
+                .flex()
+                .child(column.flex_1())
+                .child(div().flex_none().w(px(metrics::DIVIDER)).h_full().bg(c.t.separator))
+                .child(div().flex_1().min_w_0().h_full().child(self.artifact_element()))
+        } else {
+            column.size_full()
+        };
         div()
             .track_focus(&self.focus)
             .key_context("window")
@@ -261,17 +297,7 @@ impl Render for SessionView {
             }))
             .on_action(cx.listener(|this, run: &Run, window, cx| this.on_run(run, window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
-            .child(
-                div()
-                    .key_context(mode)
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .min_h_0()
-                    .when_some(header, |d, h| d.child(h).child(separator(c.t)))
-                    .children(banner)
-                    .child(body),
-            )
+            .child(content)
             .children(quick)
             .children(context_menu)
     }

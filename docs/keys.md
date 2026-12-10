@@ -239,6 +239,7 @@ Shortcuts on a dialog's rows (`y`, `n`, digits and the letters some pickers give
 |---|---|---|
 | `approval_pattern` | `e` | In a permission prompt, type a pattern instead of picking a width. |
 | `memory_revert` | `r` | In the memory history, revert to the highlighted version (while the filter is empty). |
+| `open_artifact` | `o` | In an ask whose option has an artifact, open the highlighted option's artifact in the system's app (`open` on macOS, `xdg-open` on Linux): a web page, or a file on the machine mu runs on (the desktop app also opens a copy of a remote agent's file; the terminal only shows its path). Files with the extensions listed in [the desktop app's questions section](desktop-app.md#questions-with-a-picture-a-document-or-a-page) (scripts, programs, installers) are refused. |
 
 ## review (the document review, the model roles editor, the Sessions tab, the embedded terminal)
 

@@ -719,6 +719,7 @@ impl Shell {
         let view = cx.new(|cx| SessionView::new(agent, km, t, window, cx));
         let hints = self.opts.gui.shortcut_hints;
         view.update(cx, |v, cx| v.set_hints(hints, cx));
+        view.update(cx, |v, cx| v.set_ask_layout(self.opts.gui.ask_layout, cx));
         let changed = cx.observe_in(&view, window, move |this, _, window, cx| this.on_session_changed(key, window, cx));
         let event = cx.subscribe_in(&view, window, move |this, _, ev: &SessionEvent, window, cx| {
             this.on_session_event(key, ev, window, cx)

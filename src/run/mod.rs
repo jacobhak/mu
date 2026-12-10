@@ -541,7 +541,18 @@ pub(crate) fn check_task_launch(
     if let Some(root) = find_git_root(cwd) {
         cmd.env("MU_TASK_ROOT", root);
     }
-    let Ok(mut child) = cmd.spawn() else {
+    // A concurrent fork can hold a just-written launcher open for writing until it execs (ETXTBSY).
+    let mut tries = 0;
+    let spawned = loop {
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            r => break r,
+        }
+    };
+    let Ok(mut child) = spawned else {
         return Some(format!("[task] launcher `{prog}` could not be started"));
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

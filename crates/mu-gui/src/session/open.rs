@@ -11,13 +11,8 @@ use mu_front::host::files::{READ_BYTES, ReadBytes, ReadReply, STREAM_FILE_MAX};
 use mu_front::host::{decode, encode};
 use std::path::{Path, PathBuf};
 
-/// How much of a file decides whether it is text.
-const SNIFF: usize = 8 * 1024;
-/// Files the system's app would run rather than show.
-pub(crate) const NEVER_OPEN: [&str; 19] = [
-    "app", "command", "desktop", "terminal", "scpt", "workflow", "jar", "dmg", "pkg", "exe", "bat", "cmd", "com",
-    "msi", "ps1", "lnk", "url", "webloc", "inetloc",
-];
+use mu_base::artifact::SNIFF;
+pub(crate) use mu_front::open::NEVER_OPEN;
 
 /// The first 8 KiB has no NUL and is UTF-8, allowing the cut to fall inside a character.
 fn is_text(bytes: &[u8]) -> bool {
@@ -44,13 +39,13 @@ fn without_line(arg: &str) -> &str {
 }
 
 /// A copy of the file in a private directory, and whether it is text.
-struct Copy {
-    dir: PathBuf,
-    file: PathBuf,
+pub(super) struct Copy {
+    pub(super) dir: PathBuf,
+    pub(super) file: PathBuf,
     text: bool,
 }
 
-fn make_copy(remote: &Path, bytes: &[u8]) -> Result<Copy, String> {
+pub(super) fn make_copy(remote: &Path, bytes: &[u8]) -> Result<Copy, String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     guard::blocking("writing the copy of a file");

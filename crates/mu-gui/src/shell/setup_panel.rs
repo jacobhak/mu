@@ -81,6 +81,7 @@ impl Shell {
         let hints = self.opts.gui.shortcut_hints;
         for s in self.sessions.values() {
             s.update(cx, |s, cx| s.set_hints(hints, cx));
+            s.update(cx, |s, cx| s.set_ask_layout(cfg.mu.gui.ask_layout, cx));
         }
         let counts = self.opts.gui.jump_counts;
         for h in &self.views {

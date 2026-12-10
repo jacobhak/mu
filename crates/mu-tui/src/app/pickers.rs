@@ -62,7 +62,7 @@ impl App {
             return;
         }
         self.set_aside_approval();
-        self.open_overlay(Overlay::new_ask(qs, reply));
+        self.open_overlay(Overlay::new_ask_on(qs, reply, self.host.is_remote()));
     }
 
     /// Opens `ov`, or queues it behind a pending approval, ask or plan review so the dialog
@@ -520,6 +520,22 @@ impl App {
                         host: mu_common::host::name(),
                         answer: said.answer,
                     });
+                }
+            }
+            OverlayEvent::OpenArtifact(artifact) => {
+                let target = if artifact.is_url() {
+                    Ok(artifact.target.clone())
+                } else {
+                    mu_front::open::resolve_for_open(&artifact.target).map(|p| p.to_string_lossy().into_owned())
+                };
+                match target {
+                    Ok(target) if mu_provider::auth::chatgpt::browser::open_browser(&target) => {
+                        self.notice(&format!("opened {}", artifact.name()));
+                    }
+                    Ok(_) => {
+                        self.error(&format!("cannot start the system opener; the artifact is at {}", artifact.target))
+                    }
+                    Err(e) => self.error(&e),
                 }
             }
             OverlayEvent::ModelSet(name) => self.switch_to(&name),

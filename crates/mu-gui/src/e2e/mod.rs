@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// The longest any wait lasts.
@@ -149,13 +149,20 @@ pub fn is_title_request(body: &str) -> bool {
     body.contains("3–7 word title")
 }
 
-static ENV: Mutex<()> = Mutex::new(());
+static ENV: RwLock<()> = RwLock::new(());
+
+/// A shared turn on the process's environment, for a test outside this module that reads `MU_HOME` (the blob store)
+/// and so must not run while an end-to-end test, which takes the turn alone, points it elsewhere. Held by a test for
+/// its whole run, never by a thread beyond it: a second call on a thread that holds one can wait on a writer.
+pub fn env_turn() -> RwLockReadGuard<'static, ()> {
+    ENV.read().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The process's environment for one end-to-end test: a private `MU_HOME` with a key for the fake model, a working
 /// directory, and the real `mu`. Held for the test's whole run (the tests take turns); dropping it stops every agent
 /// still listed and puts the environment back.
 pub struct Env {
-    _turn: MutexGuard<'static, ()>,
+    _turn: RwLockWriteGuard<'static, ()>,
     pub home: mu_testutil::TempDir,
     pub work: mu_testutil::TempDir,
     pub mu: PathBuf,
@@ -180,7 +187,7 @@ const VARS: [&str; 11] = [
 impl Env {
     /// `config` is the text of `config.toml`; `say` answers the fake model.
     pub fn new(config: &str, say: Say) -> Self {
-        let turn = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = ENV.write().unwrap_or_else(|e| e.into_inner());
         let mu = mu_bin();
         let home = mu_testutil::tmp();
         let work = mu_testutil::tmp();

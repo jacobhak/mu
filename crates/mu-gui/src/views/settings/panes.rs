@@ -114,6 +114,7 @@ pub fn actions(m: &Model) -> Vec<Msg> {
                 Msg::Toggle(Switch::ShortcutHints),
                 Msg::Cycle(Choice::OpenSession),
                 Msg::Begin(Field::MinTileWidth),
+                Msg::Cycle(Choice::AskLayout),
             ]);
         }
         Pane::Transcript => {
@@ -642,6 +643,11 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
                     ),
                 ],
             ),
+        ))
+        .child(titled_group(
+            t,
+            "Questions",
+            group(t, vec![choice(t, ask, m, "Show a picture or document", Choice::AskLayout, cur.next_selected())]),
         ))
 }
 

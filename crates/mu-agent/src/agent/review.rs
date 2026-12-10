@@ -18,7 +18,7 @@ struct ReviewScope {
 }
 
 fn ask_option(label: String, description: Option<String>) -> mu_base::events::AskOption {
-    mu_base::events::AskOption { label, description, preview: None, kind: None }
+    mu_base::events::AskOption { label, description, preview: None, kind: None, artifact: None }
 }
 
 fn action(id: &str, label: String, input: ActionInput, approves: bool) -> ActionSpec {

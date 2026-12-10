@@ -46,11 +46,13 @@ use tokio::sync::{mpsc, oneshot};
 /// turn and up to that many bytes of the stored conversation before the turn in progress, with `Earlier` saying
 /// where the rest is; 25: `history_page`, the host call that reads stored history by page; 26: `Command::ReloadContext`,
 /// the `context_trust`, `context_untrust` and `context_list` host calls, and the refused `@`-imports in `startup` and `set_cwd`;
-/// 27: a hello says its `min_wire`, the oldest wire it speaks, and the two ends settle on the highest wire both speak).
+/// 27: a hello says its `min_wire`, the oldest wire it speaks, and the two ends settle on the highest wire both speak;
+/// 28: an ask option may carry an `artifact` (an image or document kept as a blob on the agent's host, which a client
+/// asks for with `image_bytes`, or a link); a client that cannot show one ignores it.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 27;
+pub const WIRE: u32 = 28;
 
 /// The oldest wire this build still speaks (see `WIRE`).
 pub const MIN_WIRE: u32 = 26;
@@ -1148,6 +1150,56 @@ mod tests {
     async fn deliver(agent: &mut AgentAdapter, out: &mut mpsc::UnboundedReceiver<WireCommand>) {
         let reply: WireCommand = through(&out.recv().await.unwrap());
         assert!(agent.command(reply).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_options_artifact_crosses_the_wire_and_an_older_ask_still_reads() {
+        use crate::events::{Artifact, ArtifactKind, AskOption};
+        let (tx, _out) = mpsc::unbounded_channel();
+        let client = ClientAdapter::new(tx);
+        let mut agent = AgentAdapter::new();
+        let artifact = Artifact {
+            kind: ArtifactKind::Document,
+            target: "/work/plan.md".into(),
+            blob: "a".repeat(64),
+            bytes: 1234,
+            mime_type: "text/markdown".into(),
+        };
+        let option = |label: &str, artifact| AskOption {
+            label: label.into(),
+            description: None,
+            preview: None,
+            kind: None,
+            artifact,
+        };
+        let (reply, _rx) = oneshot::channel();
+        let AgentEvent::Ask { questions, .. } = exchange(
+            &mut agent,
+            &client,
+            AgentEvent::Ask {
+                questions: vec![AskQuestion {
+                    question: "q".into(),
+                    context: None,
+                    header: None,
+                    options: vec![option("A", Some(artifact.clone())), option("B", None)],
+                    multi: false,
+                    recommended: None,
+                    confirm: false,
+                    skippable: false,
+                }],
+                reply,
+            },
+        ) else {
+            panic!("not an Ask")
+        };
+        assert_eq!(questions[0].options[0].artifact.as_ref(), Some(&artifact));
+        assert!(questions[0].options[1].artifact.is_none());
+        let line = serde_json::to_string(&questions[0].options[1]).unwrap();
+        assert!(!line.contains("artifact"), "an option with none says nothing of it: {line}");
+        // A peer of wire 27 sends no field.
+        let old: AskOption =
+            serde_json::from_str(r#"{"label":"A","description":null,"preview":null,"kind":null}"#).unwrap();
+        assert!(old.artifact.is_none());
     }
 
     #[tokio::test]

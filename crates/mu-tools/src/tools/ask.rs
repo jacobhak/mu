@@ -1,5 +1,5 @@
 use super::{ToolCtx, Tools};
-use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, PreviewKind};
+use mu_base::events::{AgentEvent, Answer, Artifact, AskOption, AskQuestion, PreviewKind};
 use mu_base::tool::ToolOutput;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ struct O {
     description: Option<String>,
     preview: Option<String>,
     kind: Option<PreviewKind>,
+    artifact: Option<String>,
 }
 
 pub fn description() -> &'static str {
@@ -44,7 +45,8 @@ pub fn schema() -> Value {
         "context":{"type":"string","description":"the user may not have followed your work: say what you found or are doing, why this needs their decision, and what depends on it, in 1-4 sentences with concrete names (files, values, results); shown above the question"},
         "options":{"type":"array","minItems":2,"items":{"type":"object","properties":{
             "label":{"type":"string"},"description":{"type":"string"},"preview":{"type":"string"},
-            "kind":{"type":"string","enum":["code","diff","layout","text"],"description":"what preview holds; guessed when omitted"}},"required":["label"]}},
+            "kind":{"type":"string","enum":["code","diff","layout","text"],"description":"what preview holds; guessed when omitted"},
+            "artifact":{"type":"string","description":"something to inspect before choosing this option: the path of an image (png, jpeg, gif, webp), of a markdown or plain text file, or a URL; any other file or page is offered to open in the system's app"}},"required":["label"]}},
         "multi":{"type":"boolean"},
         "confirm":{"type":"boolean","description":"yes/no question: omit options, the picker offers Yes and No"},
         "recommended":{"type":"integer","description":"0-based default option index"}},
@@ -66,16 +68,28 @@ fn check(q: &Q) -> Result<(), String> {
     }
 }
 
-fn question(q: &Q) -> AskQuestion {
+/// Each option's artifact, loaded: a path that cannot be read fails the whole call, so the model hears of it.
+fn artifacts(tools: &Tools, qs: &[Q]) -> Result<Vec<Vec<Option<Artifact>>>, String> {
+    let load = |q: &Q, o: &O| -> Result<Option<Artifact>, String> {
+        let Some(arg) = o.artifact.as_deref().filter(|a| !a.trim().is_empty()) else { return Ok(None) };
+        let loaded = mu_base::artifact::load(arg, |p| tools.abs(p));
+        loaded.map(Some).map_err(|e| format!("{}: option {:?}: {e}", q.id, o.label))
+    };
+    qs.iter().map(|q| q.options.iter().flatten().map(|o| load(q, o)).collect()).collect()
+}
+
+fn question(q: &Q, artifacts: &[Option<Artifact>]) -> AskQuestion {
     let option = |label: &str, description: Option<String>, preview: Option<String>, kind: Option<PreviewKind>| {
-        AskOption { label: label.into(), description, preview, kind }
+        AskOption { label: label.into(), description, preview, kind, artifact: None }
     };
     let options = match &q.options {
         _ if q.confirm => vec![option("Yes", None, None, None), option("No", None, None, None)],
         Some(o) => o
             .iter()
-            .map(|o| {
-                option(&o.label, o.description.clone(), o.preview.clone().filter(|p| !p.trim().is_empty()), o.kind)
+            .enumerate()
+            .map(|(i, o)| AskOption {
+                artifact: artifacts.get(i).cloned().flatten(),
+                ..option(&o.label, o.description.clone(), o.preview.clone().filter(|p| !p.trim().is_empty()), o.kind)
             })
             .collect(),
         None => Vec::new(),
@@ -118,7 +132,11 @@ impl Tools {
         if let Err(e) = a.questions.iter().try_for_each(check) {
             return ToolOutput::err(e);
         }
-        let questions: Vec<AskQuestion> = a.questions.iter().map(question).collect();
+        let loaded = match artifacts(self, &a.questions) {
+            Ok(l) => l,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let questions: Vec<AskQuestion> = a.questions.iter().zip(&loaded).map(|(q, l)| question(q, l)).collect();
         let (tx, rx) = oneshot::channel();
         let _ = ctx.events.send(AgentEvent::Ask { questions, reply: tx });
         let answers = tokio::select! {
@@ -158,7 +176,7 @@ mod tests {
             {"id": "many", "question": "Which?", "options": opts(&["X", "Y"]), "multi": true}
         ]}));
         assert!(a.questions.iter().all(|q| check(q).is_ok()));
-        let qs: Vec<AskQuestion> = a.questions.iter().map(question).collect();
+        let qs: Vec<AskQuestion> = a.questions.iter().map(|q| question(q, &[])).collect();
         assert!(qs.iter().all(|q| !q.confirm && q.options.iter().all(|o| o.preview.is_none())));
         assert_eq!(format_answer(&a.questions[0], &Answer::Options(vec!["B".into()])), "pick: B");
         assert_eq!(format_answer(&a.questions[1], &Answer::Options(vec!["X".into(), "Y".into()])), "many: [X, Y]");
@@ -178,7 +196,7 @@ mod tests {
             {"id": "go", "question": "Ship it?", "confirm": true, "recommended": 1}
         ]}));
         assert!(a.questions.iter().all(|q| check(q).is_ok()));
-        let qs: Vec<AskQuestion> = a.questions.iter().map(question).collect();
+        let qs: Vec<AskQuestion> = a.questions.iter().map(|q| question(q, &[])).collect();
         assert_eq!(qs[0].options[0].preview.as_deref(), Some("┌──┐\n│  │\n└──┘"));
         assert!(qs[1].confirm);
         let labels: Vec<&str> = qs[1].options.iter().map(|o| o.label.as_str()).collect();
@@ -220,6 +238,53 @@ mod tests {
         assert_eq!(format_answer(&a.questions[2], &Answer::Custom("maybe".into())), "c: \"maybe\"");
     }
 
+    fn files(files: &[(&str, &[u8])]) -> Tools {
+        let dir = std::env::temp_dir().join(format!("mu-ask-artifact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let mut tools = Tools::for_test();
+        tools.cwd = dir;
+        tools
+    }
+
+    #[test]
+    fn an_artifact_is_loaded_per_option_and_reaches_the_event() {
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let tools = files(&[("a.png", png), ("n.md", b"# hi")]);
+        let a = parse(json!({"questions": [{"id": "q", "question": "?", "options": [
+            {"label": "A", "artifact": "a.png"},
+            {"label": "B", "artifact": "n.md"},
+            {"label": "C", "artifact": "https://example.com/x"},
+            {"label": "D"}
+        ]}]}));
+        let loaded = artifacts(&tools, &a.questions).unwrap();
+        let q = question(&a.questions[0], &loaded[0]);
+        let kinds: Vec<_> = q.options.iter().map(|o| o.artifact.as_ref().map(|a| a.kind)).collect();
+        use mu_base::events::ArtifactKind::{Document, Image, Link};
+        assert_eq!(kinds, [Some(Image), Some(Document), Some(Link), None]);
+        assert!(
+            schema()["properties"]["questions"]["items"]["properties"]["options"]["items"]["properties"]["artifact"]
+                .is_object()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_missing_artifact_fails_the_call_before_anything_is_asked() {
+        let tools = files(&[]);
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let a = parse(json!({"questions": [{"id": "pick", "question": "?", "options": [
+            {"label": "A", "artifact": "gone.png"}, {"label": "B"}
+        ]}]}));
+        let out = tools.ask(a, &ctx).await;
+        assert!(out.is_error, "{}", out.text);
+        let text = &out.text;
+        assert!(text.contains("pick") && text.contains("gone.png"), "{text}");
+        assert!(rx.try_recv().is_err(), "no dialog was opened");
+    }
+
     #[test]
     fn context_reaches_the_event_and_blank_context_is_dropped() {
         let a = parse(json!({"questions": [
@@ -227,7 +292,7 @@ mod tests {
             {"id": "b", "question": "?", "context": "  \n", "confirm": true},
             {"id": "c", "question": "?", "confirm": true}
         ]}));
-        let qs: Vec<AskQuestion> = a.questions.iter().map(question).collect();
+        let qs: Vec<AskQuestion> = a.questions.iter().map(|q| question(q, &[])).collect();
         assert_eq!(qs[0].context.as_deref(), Some("why it matters"));
         assert!(qs[1].context.is_none() && qs[2].context.is_none());
         assert!(schema()["properties"]["questions"]["items"]["properties"]["context"].is_object());

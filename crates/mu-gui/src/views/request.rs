@@ -18,7 +18,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Window, div, px};
 use mu_base::events::{AskOption, PreviewKind};
 use mu_front::approve::ApproveState;
-use mu_front::ask::AskState;
+use mu_front::ask::{AskState, StripFlow};
 use mu_front::dialogs::Dialogs;
 use mu_front::editor::Editor;
 use mu_front::keymap::Keymap;
@@ -317,6 +317,9 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
     if a.on_review() {
         return ask_review(c, a, queue, click);
     }
+    if let Some(flow) = a.strip() {
+        return ask_strip(c, a, flow, queue, click, scroll);
+    }
     let t = c.t;
     let q = a.question();
     let sel = a.select();
@@ -365,7 +368,10 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
         at += 1;
     }
     if let Some(label) = sel.skip.as_deref() {
-        let skip = row(t, cur == Some(Row::Skip), c.focused).py(px(metrics::GRID)).child(label.to_string());
+        let on_skip = cur == Some(Row::Skip);
+        let skip = row(t, on_skip, c.focused)
+            .py(px(metrics::GRID))
+            .child(ui(t).text_color(row_fg(t, on_skip, c.focused, t.label)).child(label.to_string()));
         rows = rows.child(pressable(skip, ("dock-row", at), Press::Row(at), click));
     }
     // The highlighted option's preview sits beside the list. Without one, `rows` sits directly in the vertical
@@ -403,6 +409,103 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
         .child(body)
         .children(note)
         .child(footer(c, leading, Some("Next"), click))
+}
+
+/// A question whose options have artifacts, as the decision strip: the question and its buttons, then the options with
+/// their keys, side by side or one under another. The artifact is not in it (`views::artifact`).
+fn ask_strip(
+    c: &ViewCtx,
+    a: &AskState,
+    flow: StripFlow,
+    queue: Queue,
+    click: Option<&Click>,
+    scroll: Option<&gpui::ScrollHandle>,
+) -> Div {
+    let t = c.t;
+    let q = a.question();
+    let sel = a.select();
+    let pos = dock::ask_place(a);
+    let heading = match (pos, q.header.as_deref()) {
+        (Some((k, n)), Some(h)) => format!("Question {k} of {n} · {h}"),
+        (Some((k, n)), None) => format!("Question {k} of {n}"),
+        (None, Some(h)) => h.to_string(),
+        (None, None) => String::new(),
+    };
+    let mut head = div().flex().flex_col().gap(px(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
+    if let Some(ctx) = q.context.as_deref().filter(|s| !s.trim().is_empty()) {
+        head = head.child(
+            div()
+                .id("ask-context")
+                .max_h(px(metrics::ROW_H * 4.0))
+                .overflow_y_scroll()
+                .when_some(scroll, |d, h| d.track_scroll(h))
+                .child(meta(t).child(ctx.to_string())),
+        );
+    }
+    head = head.child(text(t, ty::HEADLINE).child(q.question.clone()));
+    let leading: &[&str] = if pos.is_some_and(|(k, _)| k > 1) { &["Back"] } else { &[] };
+    let top = div()
+        .flex()
+        .items_start()
+        .gap(px(metrics::STACK))
+        .child(div().flex_1().min_w_0().child(head))
+        .child(div().flex_none().child(footer(c, leading, Some("Next"), click)));
+    let cell = |i: usize, o: &AskOption| {
+        let state = OptionState {
+            selected: sel.highlighted() == Some(i),
+            checked: false,
+            recommended: q.recommended == Some(i),
+        };
+        let fg = |normal| row_fg(t, state.selected, c.focused, normal);
+        let mut name = div().flex().items_center().gap(px(metrics::GRID)).min_w_0().child(press::truncated(
+            press::child_id("choice-label", keys::pick_hint(i)),
+            div().min_w_0().child(o.label.clone()),
+            o.label.clone(),
+        ));
+        if state.recommended {
+            name = name.child(small(t).flex_none().text_color(fg(t.secondary)).child("Recommended"));
+        }
+        let mut label = div().flex_1().min_w_0().flex().flex_col().child(name);
+        if let Some(d) = o.description.as_deref().filter(|d| !d.is_empty()) {
+            label = label.child(press::truncated(
+                press::child_id("choice-description", keys::pick_hint(i)),
+                small(t).min_w_0().text_color(fg(t.secondary)).child(d.to_string()),
+                d.to_string(),
+            ));
+        }
+        let r = row(t, state.selected, c.focused)
+            .py(px(metrics::GRID))
+            .when(flow == StripFlow::Row, |r| r.flex_1().min_w_0())
+            .child(label)
+            .child(shortcut(t, &keys::pick_hint(i)).text_color(fg(t.secondary)));
+        pressable(r, ("dock-row", i), Press::Row(i), click)
+    };
+    let mut options = div()
+        .flex()
+        .when(flow == StripFlow::Column, |d| d.flex_col())
+        .gap(px(metrics::GRID))
+        .children(q.options.iter().enumerate().map(|(i, o)| cell(i, o)));
+    // Other and Skip follow the options, as in the dialog.
+    let cur = sel.rows().get(sel.sel).copied();
+    let mut at = q.options.len();
+    if let Some(label) = sel.free.as_deref() {
+        let free = free_row(c, label, &sel.text, cur == Some(Row::Free), sel.mode == Mode::Text)
+            .when(flow == StripFlow::Row, |r| r.flex_1().min_w_0());
+        options = options.child(pressable(free, ("dock-row", at), Press::Row(at), click));
+        at += 1;
+    }
+    if let Some(label) = sel.skip.as_deref() {
+        let on_skip = cur == Some(Row::Skip);
+        let skip = row(t, on_skip, c.focused)
+            .py(px(metrics::GRID))
+            .when(flow == StripFlow::Row, |r| r.flex_none())
+            .child(ui(t).text_color(row_fg(t, on_skip, c.focused, t.label)).child(label.to_string()));
+        options = options.child(pressable(skip, ("dock-row", at), Press::Row(at), click));
+    }
+    let note = sel.note.text();
+    let note_on = sel.mode == Mode::Note;
+    let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on));
+    div().flex().flex_col().gap(px(metrics::STACK)).child(top).child(options).children(note)
 }
 
 struct OptionState {

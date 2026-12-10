@@ -488,6 +488,16 @@ fn a_long_session_shows_its_tail_and_pages_earlier_history_in_and_out_within_the
             break;
         }
     }
+    // A page is read by the host and comes back later than the wheel turns above, which wait only for a read that
+    // has already begun: keep reading back until the first page is in.
+    app.wait_for("an earlier page in front", |app| {
+        app.vcx.simulate_event(gpui::ScrollEvent {
+            position: centre,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(4000.))),
+            ..Default::default()
+        });
+        held_turns(app, &view).0 < oldest
+    });
     let (oldest_now, newest_now, held) = held_turns(&mut app, &view);
     assert!(oldest_now < oldest, "reading back brought earlier turns in: q{oldest_now} against q{oldest}");
     assert_eq!(newest_now, 1500, "the end is still held");
@@ -818,9 +828,8 @@ fn a_wire_mismatch_banner_retries_and_updates_the_remote(cx: &mut TestAppContext
     let view = app.newest_session();
     let log = env.home.join("old-attaches");
     let attaches = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
-    let banner = |app: &mut App| {
-        app.vcx.read_entity(&view, |v, _| v.dock_line().contains("is behind (wire 25; this mu speaks 26–27)"))
-    };
+    let behind = format!("is behind (wire 25; this mu speaks {}–{})", mu_base::wire::MIN_WIRE, mu_base::wire::WIRE);
+    let banner = |app: &mut App| app.vcx.read_entity(&view, |v, _| v.dock_line().contains(&behind));
     app.wait_for("the banner", banner);
     assert!(app.bounds("dock-primary").is_some() && app.bounds("dock-button-0").is_some(), "Update and Retry");
     assert_eq!(attaches(), ["25"]);
@@ -833,4 +842,83 @@ fn a_wire_mismatch_banner_retries_and_updates_the_remote(cx: &mut TestAppContext
     app.wait_for("the update to run", |_| env.home.join("old-updated").exists());
     app.wait_for("the attach on the new wire", |_| attaches().last().is_some_and(|w| w == "27"));
     app.wait_for("the banner to go", |app| app.vcx.read_entity(&view, |v, _| !v.dock_line().contains("is behind")));
+}
+
+/// The fake model for the artifact journeys: `show images` asks about three pictures, `show page` asks about a
+/// document, a page and a file; the user's answer is repeated back.
+fn artifact_model() -> Say {
+    Arc::new(|body: &str| {
+        let calls = body.matches("show images").count() + body.matches("show page").count();
+        let results = body.matches("\"type\":\"tool_result\"").count();
+        if is_title_request(body) {
+            text_reply("A title")
+        } else if results < calls {
+            let options = if body.rfind("show page") > body.rfind("show images") {
+                json!([
+                    {"label": "Notes", "artifact": "notes.md"},
+                    {"label": "Site", "artifact": "https://example.com/mockup"},
+                    {"label": "Mockup", "artifact": "mockup.html"}
+                ])
+            } else {
+                json!([
+                    {"label": "Red", "artifact": "red.png"},
+                    {"label": "Green", "artifact": "green.png"},
+                    {"label": "Blue", "artifact": "blue.png"}
+                ])
+            };
+            let ask = json!({"questions": [{"id": "pick", "question": "Which one?", "options": options}]});
+            tool_reply(&format!("a{calls}"), "ask", &ask)
+        } else {
+            let said: String =
+                body.rsplit("pick: ").next().unwrap_or("").chars().take_while(|c| c.is_alphanumeric()).collect();
+            text_reply(&format!("the user picked {said}"))
+        }
+    })
+}
+
+/// An ask whose options carry artifacts: the strip and the artifact come up, the arrows and the digits work, the
+/// answer reaches the agent, and the model hears which option was chosen.
+#[gpui::test]
+fn an_ask_with_artifacts_shows_them_and_its_answer_reaches_the_agent(cx: &mut TestAppContext) {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+    let env = Env::new("", artifact_model());
+    for name in ["red.png", "green.png", "blue.png"] {
+        std::fs::write(env.work.path().join(name), [PNG, name.as_bytes()].concat()).unwrap();
+    }
+    std::fs::write(env.work.path().join("notes.md"), "# Notes\n\nthe plan in words").unwrap();
+    std::fs::write(env.work.path().join("mockup.html"), "<h1>mockup</h1>").unwrap();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    let state = |app: &mut App| app.vcx.read_entity(&view, |v, _| v.artifact_state());
+
+    // layout A, the default: the artifact fills the tile, the strip is the dock
+    send(&mut app, "show images");
+    app.wait_for("the ask", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "ask"));
+    app.wait_for("the first picture", |app| state(app) == "Red: image");
+    assert!(app.bounds("artifact-surface").is_some() && app.bounds("dock-row-2").is_some());
+    app.press("right");
+    app.wait_for("the next picture", |app| state(app) == "Green: image");
+    app.press("3");
+    app.wait_for("the answer to reach the model", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("the user picked Blue"))
+    });
+    assert_eq!(state(&mut app), "none", "the ask is over and the artifacts are gone");
+
+    // layout B: a document, a page and a file, in a pane beside the session
+    view.update(&mut app.vcx, |v, cx| v.set_ask_layout(mu_base::config::AskLayout::Beside, cx));
+    send(&mut app, "show page");
+    app.wait_for("the second ask", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "ask"));
+    app.wait_for("the document", |app| state(app) == "Notes: document 0..26 of 26");
+    assert!(app.vcx.read_entity(&view, |v, _| v.artifact_pane_shown()));
+    app.press("down");
+    app.wait_for("the page", |app| state(app) == "Site: link");
+    app.wait_for("its card", |app| app.bounds("artifact-open").is_some());
+    app.click("artifact-open");
+    assert_eq!(app.vcx.opened_url().as_deref(), Some("https://example.com/mockup"), "the button opens the page");
+    app.press("down");
+    app.wait_for("the file", |app| state(app) == "Mockup: link");
+    app.press("1");
+    app.wait_for("the second answer", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("the user picked Notes"))
+    });
 }

@@ -25,5 +25,13 @@ pub const BROWSING_FACTOR: usize = 4;
 /// How long a follower stays after its agent shows neither a running turn nor a waiting request.
 pub const OBSERVER_LINGER: Duration = Duration::from_secs(60);
 
+/// How much of an ask artifact's document is held and drawn at once, in bytes: the rest is read from the blob on disk
+/// as the reader pages (`artifact::read_page`).
+pub const ARTIFACT_PAGE_BYTES: usize = 64 * 1024;
+
+/// The largest document an ask artifact may be, in bytes (checked by the tool, as it stores the file in the blob
+/// store). A remote front end is sent it once; it never holds more than a page.
+pub use mu_base::artifact::DOC_MAX_BYTES as ARTIFACT_DOC_MAX_BYTES;
+
 /// How often `mu agent list` is polled.
 pub const LIST_POLL: Duration = Duration::from_secs(2);

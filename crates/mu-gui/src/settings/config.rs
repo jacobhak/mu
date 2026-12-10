@@ -195,9 +195,12 @@ mod tests {
         write_switch(&path, Switch::NumberHints, false).unwrap();
         write_switch(&path, Switch::ShortcutHints, false).unwrap();
         write_choice(&path, Choice::OpenSession, Choice::OpenSession.next("fit")).unwrap();
+        write_choice(&path, Choice::AskLayout, Choice::AskLayout.next("tile")).unwrap();
         write_field(&path, Field::MinTileWidth, " 640 ").unwrap();
         let (_, cfg) = read(&path);
         assert_eq!((cfg.gui.open_session, cfg.gui.min_tile_width), (mu_base::config::OpenSession::Replace, 640));
+        assert_eq!(cfg.gui.ask_layout, mu_base::config::AskLayout::Beside);
+        assert_eq!(Choice::AskLayout.next("beside"), "tile", "the last word wraps to the first");
         assert!(write_field(&path, Field::MinTileWidth, "199").unwrap_err().contains("200"));
         assert!(write_field(&path, Field::MinTileWidth, "wide").unwrap_err().contains("not a whole number"));
         assert_eq!(cfg.gui.agent_list, AgentScope::Live);

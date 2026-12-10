@@ -33,7 +33,7 @@ use gpui::{
     ListAlignment, ListState, MouseButton, MouseDownEvent, PathPromptOptions, Render, StyleRefinement, Subscription,
     Task, WeakEntity, Window, div, list, px,
 };
-use mu_base::config::NotifyKind;
+use mu_base::config::{AskLayout, NotifyKind};
 use mu_base::events::{AgentEvent, Command};
 use mu_base::message::{Image, UserInput};
 use mu_base::models::Thinking;
@@ -261,6 +261,11 @@ pub struct SessionView {
     unit_keys: Vec<UnitKey>,
     /// The transcript as its own cached region: built when this view notifies, not on every frame of the window.
     transcript_pane: Entity<Pane<SessionView>>,
+    /// The ask on screen's artifacts, and the surface that shows the highlighted one (a cached region of its own).
+    artifacts: artifacts::State,
+    artifact_pane: Entity<Pane<SessionView>>,
+    /// Where an ask option's artifact is drawn (`[gui] ask_layout`).
+    ask_layout: AskLayout,
     /// A page of earlier history is being read (`history.rs`).
     paging: bool,
     /// The tile has the focus, as the last frame saw it.
@@ -351,6 +356,9 @@ impl SessionView {
             },
             unit_keys: Vec::new(),
             transcript_pane: Pane::new("transcript", &cx.entity(), Self::draw_transcript, cx),
+            artifacts: artifacts::State::default(),
+            artifact_pane: Pane::new("artifact", &cx.entity(), Self::draw_artifact, cx),
+            ask_layout: AskLayout::default(),
             paging: false,
             focused: false,
             animating: false,
@@ -1919,6 +1927,7 @@ impl SessionView {
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.deliver_scheduled();
         self.settle_dialogs();
+        self.sync_artifacts(cx);
         self.sync_history();
         self.sync_units();
         self.page_if_needed(cx);
@@ -2038,6 +2047,7 @@ fn request_text(f: &Effect) -> Option<String> {
     }
 }
 
+mod artifacts;
 mod commands;
 mod events;
 mod history;

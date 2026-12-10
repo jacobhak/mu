@@ -60,6 +60,9 @@ pub struct MuGui {
     pub open_session: OpenSession,
     /// With `open_session = "fit"`: the narrowest a tile may get, in logical pixels, before a new tab opens instead.
     pub min_tile_width: usize,
+    /// Where an ask option's artifact (an image, a document or a page) is shown.
+    #[serde(deserialize_with = "lenient")]
+    pub ask_layout: AskLayout,
 }
 
 impl Default for MuGui {
@@ -73,8 +76,19 @@ impl Default for MuGui {
             shortcut_hints: true,
             open_session: OpenSession::Fit,
             min_tile_width: 500,
+            ask_layout: AskLayout::Tile,
         }
     }
+}
+
+/// `[gui] ask_layout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AskLayout {
+    /// The artifact fills the session tile's body; the question's strip is in its dock.
+    #[default]
+    Tile,
+    /// The artifact is a pane beside the session tile and follows the highlighted option.
+    Beside,
 }
 
 /// `[gui] open_session`.
@@ -150,6 +164,10 @@ impl Word for JumpCount {
     const WORDS: &'static [(&'static str, Self)] = &[("shown", Self::Shown), ("on_screen", Self::OnScreen)];
 }
 
+impl Word for AskLayout {
+    const WORDS: &'static [(&'static str, Self)] = &[("tile", Self::Tile), ("beside", Self::Beside)];
+}
+
 impl Word for OpenSession {
     const WORDS: &'static [(&'static str, Self)] =
         &[("fit", Self::Fit), ("replace", Self::Replace), ("split", Self::Split), ("tab", Self::Tab)];
@@ -176,9 +194,12 @@ mod gui_tests {
                 number_hints: false,
                 shortcut_hints: false,
                 open_session: OpenSession::Split,
-                min_tile_width: 640
+                min_tile_width: 640,
+                ask_layout: AskLayout::Tile,
             }
         );
+        assert_eq!(read("[gui]\nask_layout = \"beside\"").ask_layout, AskLayout::Beside);
+        assert_eq!(read("[gui]\nask_layout = \"left\"").ask_layout, AskLayout::Tile);
         assert_eq!(read("[gui]\nagent_list = \"everything\"").agent_list, AgentScope::Tab);
         assert_eq!(read("[gui]\nagent_group = \"folders\"").agent_group, AgentGroup::State);
         assert_eq!(read("[gui]\nopen_session = \"bogus\"").open_session, OpenSession::Fit);
