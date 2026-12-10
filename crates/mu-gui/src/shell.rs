@@ -270,6 +270,8 @@ pub struct Shell {
     /// Sessions whose agent is being started (a resume), and since when: the workspace is not written until each
     /// has told its session file (or half a minute has passed), as its tile has no agent to be saved by before.
     starting: BTreeMap<SessionKey, Instant>,
+    /// Sessions whose dead agent is being restarted in place, stamped so Cancel drops the in-flight start.
+    restarting: BTreeMap<SessionKey, Instant>,
     /// The workspace is written as it changes (the app; not a scene or a test).
     persist: bool,
     /// The workspace last written or queued, the one waiting for the write in flight, and whether one is in flight.
@@ -358,6 +360,7 @@ impl Shell {
             polling: false,
             recent_at: None,
             starting: BTreeMap::new(),
+            restarting: BTreeMap::new(),
             persist: false,
             ws_last: None,
             ws_want: None,
@@ -438,6 +441,7 @@ impl Shell {
             polling: false,
             recent_at: None,
             starting: BTreeMap::new(),
+            restarting: BTreeMap::new(),
             persist: false,
             ws_last: None,
             ws_want: None,
@@ -796,6 +800,7 @@ impl Shell {
     ) -> bool {
         match started {
             Ok(session) => {
+                let restartable = self.is_restartable_remote(key);
                 if let Some(view) = self.sessions.get(&key).cloned() {
                     let updatable = self.offers_update(view.read(cx).host_name());
                     view.update(cx, |v, cx| {
@@ -803,6 +808,7 @@ impl Shell {
                             v.set_agent_id(id);
                         }
                         v.set_updatable(updatable, cx);
+                        v.set_restartable(restartable, cx);
                         v.attach(session, window, cx);
                     });
                 }
@@ -961,6 +967,7 @@ impl Shell {
         }
         self.sessions.retain(|k, _| live.contains(k));
         self.starting.retain(|k, _| live.contains(k));
+        self.restarting.retain(|k, _| live.contains(k));
         self.session_subs.retain(|k, _| live.contains(k));
         self.waiting.retain(|k, _| live.contains(k));
         self.opened.retain(|k, _| live.contains(k));
@@ -1103,6 +1110,7 @@ impl Shell {
             }
             SessionEvent::CancelStart => {
                 self.starting.remove(&key);
+                self.restarting.remove(&key);
             }
             SessionEvent::Picker { kind, items } => {
                 self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
@@ -1120,6 +1128,7 @@ impl Shell {
             SessionEvent::Connected => self.connected_session(key, window, cx),
             SessionEvent::CloseTile => self.close_session_tile(key, window, cx),
             SessionEvent::NewAgent => self.new_agent_in_tile(key, window, cx),
+            SessionEvent::RestartAgent => self.restart_agent(key, window, cx),
             SessionEvent::StopAgent => {
                 let done = self.stop_session_agent(key, cx);
                 self.refused(done);
@@ -1744,6 +1753,138 @@ impl Shell {
         self.after_change(window, cx);
     }
 
+    /// Whether the remote tile `key` can restart its dead agent via its remote's `new --resume` command.
+    pub(super) fn is_restartable_remote(&self, key: SessionKey) -> bool {
+        let Some(saved) = self.remote_tiles.get(&key) else { return false };
+        let has_id = saved.file.file_stem().is_some_and(|s| !s.is_empty());
+        let host = saved.attach.as_ref().and_then(|a| a.host.as_deref());
+        has_id && host.is_some_and(|h| self.roster.targets.contains_key(h))
+    }
+
+    /// Restarts an exited or dead agent in place for tile `key`, resuming its session locally or on its remote.
+    fn restart_agent(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let stamp = Instant::now();
+        self.restarting.insert(key, stamp);
+        if let Some(saved) = self.remote_tiles.get(&key).cloned() {
+            return self.restart_remote_agent(key, stamp, saved, window, cx);
+        }
+        let target = self.sessions.get(&key).and_then(|v| v.read(cx).restart_target());
+        let Some((session, cwd)) = target else {
+            self.restarting.remove(&key);
+            if let Some(view) = self.sessions.get(&key).cloned() {
+                view.update(cx, |v, cx| {
+                    v.restart_failed("Cannot restart: this tile has no session to resume.".into(), window, cx)
+                });
+            }
+            return;
+        };
+        let mu = launch::mu_binary();
+        let generation = self.profile_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let started = guard::spawn(cx.background_executor(), move || {
+                let cwd = if guard::is_dir(&cwd) { cwd } else { paths::home() };
+                match launch::session_holder(&mu, &session) {
+                    Some(id) => Ok((id, mu, false)),
+                    None => {
+                        start_recorded(mu, |mu| launch::resume_agent(mu, &cwd, &session)).map(|(id, mu)| (id, mu, true))
+                    }
+                }
+            })
+            .await;
+            ux::gone::update_in(&this, cx, |this, window, cx| {
+                if this.profile_generation != generation || this.restarting.get(&key) != Some(&stamp) {
+                    match started {
+                        // A newer restart of this tile may have attached to the same agent: it owns it now.
+                        Ok((id, mu, true)) if !this.restarting.contains_key(&key) => this.stop_unattached(mu, id, cx),
+                        Ok(_) => {}
+                        Err(why) => {
+                            this.note = Some(format!("Cancelled restart did not complete: {why}").into());
+                        }
+                    }
+                    return;
+                }
+                this.restarting.remove(&key);
+                match started {
+                    Ok((id, mu, newly_started)) => {
+                        let link = launch::link_to(&mu, &id);
+                        if !this.attach_link(key, Some(id.clone()), link, Role::Control, window, cx) && newly_started {
+                            this.stop_unattached(mu, id, cx);
+                        }
+                        this.poll(window, cx);
+                    }
+                    Err(why) => {
+                        if let Some(view) = this.sessions.get(&key).cloned() {
+                            view.update(cx, |v, cx| v.restart_failed(why, window, cx));
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Restarts an exited or dead agent on its remote via the remote's `new --resume <id>` command.
+    fn restart_remote_agent(
+        &mut self,
+        key: SessionKey,
+        stamp: Instant,
+        saved: SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remote_name = saved
+            .attach
+            .as_ref()
+            .and_then(|a| a.host.clone())
+            .or_else(|| self.sessions.get(&key).map(|v| v.read(cx).host_name().to_string()))
+            .filter(|s| !s.is_empty());
+        let remote_id = saved.file.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty());
+        let (Some(remote_name), Some(remote_id)) = (remote_name, remote_id) else {
+            self.restarting.remove(&key);
+            if let Some(view) = self.sessions.get(&key).cloned() {
+                view.update(cx, |v, cx| {
+                    v.restart_failed("Cannot restart: this remote session has no id.".into(), window, cx)
+                });
+            }
+            return;
+        };
+        let argv = self.roster.targets.get(&remote_name).cloned();
+        let dir = self
+            .sessions
+            .get(&key)
+            .map(|v| v.read(cx).cwd().to_path_buf())
+            .filter(|d| !d.as_os_str().is_empty())
+            .or_else(|| (!saved.cwd.as_os_str().is_empty()).then_some(saved.cwd));
+        let mut args = vec!["--resume".to_string(), remote_id];
+        if let Some(dir) = dir {
+            args.extend(["--dir".to_string(), dir.display().to_string()]);
+        }
+        let home = mu_common::paths::home();
+        let generation = self.profile_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let started = guard::spawn(cx.background_executor(), move || {
+                start_on_remote_blocking(argv, NewAgentArgs { remote: remote_name, args }, &home)
+            })
+            .await;
+            ux::gone::update_in(&this, cx, |this, window, cx| {
+                if this.profile_generation != generation || this.restarting.get(&key) != Some(&stamp) {
+                    return;
+                }
+                this.restarting.remove(&key);
+                let attached = started.and_then(|(row, actions)| this.attach_started(key, row, actions, window, cx));
+                match attached {
+                    Ok(()) => this.poll(window, cx),
+                    Err(why) => {
+                        if let Some(view) = this.sessions.get(&key).cloned() {
+                            view.update(cx, |v, cx| v.restart_failed(why, window, cx));
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The session `key` attaches to its agent again, as its controller (a detached tile's `Attach`).
     fn reattach(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(a) = self.remote_tiles.get(&key).and_then(|s| s.attach.as_ref()) {
@@ -1913,6 +2054,7 @@ impl Shell {
         self.parked_drafts.clear();
         self.composer_drafts.clear();
         self.starting.clear();
+        self.restarting.clear();
         self.views.clear();
         self.hosts.clear();
         self.roster = Roster::default();

@@ -57,6 +57,7 @@ pub fn scenes() -> Vec<Scene> {
         s("review report", 560.0, false, report),
         s("connection, reconnecting", 120.0, false, reconnecting),
         s("connection, starting an agent", 120.0, false, starting),
+        s("connection, restarting an agent", 120.0, false, restarting),
         s("connection, the agent did not start", 120.0, false, start_failed),
         s("connection, exited", 120.0, false, exited),
         s("connection, detached", 120.0, false, detached),
@@ -494,11 +495,15 @@ fn connection(t: &Theme, state: ConnState) -> AnyElement {
 }
 
 fn reconnecting(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    connection(t, ConnState::Reconnecting { host: "test-cluster".into(), secs: 8 })
+    connection(t, ConnState::Reconnecting { host: "test-cluster".into(), secs: 8, can_restart: true })
 }
 
 fn starting(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     connection(t, ConnState::Starting { host: "devbox".into() })
+}
+
+fn restarting(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    connection(t, ConnState::Restarting { host: "build-pod-3".into() })
 }
 
 fn start_failed(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
@@ -506,7 +511,7 @@ fn start_failed(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 fn exited(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    connection(t, ConnState::Exited { host: "build-pod-3".into() })
+    connection(t, ConnState::Exited { host: "build-pod-3".into(), can_restart: true })
 }
 
 fn detached(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {

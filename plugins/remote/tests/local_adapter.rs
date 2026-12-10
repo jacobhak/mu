@@ -115,6 +115,23 @@ fn the_local_adapter_stops_cancels_and_messages_an_agent() {
     let out = ok(&["stop", "here", &id]);
     assert!(out.contains("stopped"), "{out}");
     assert!(!listed(&id), "the agent is still listed after stop");
+
+    // `mu-remote new here --resume <id>` restarts the stopped agent on the same session id.
+    let resumed_line = ok(&["new", "here", "--resume", &id]);
+    let resumed: serde_json::Value = serde_json::from_str(resumed_line.trim()).unwrap();
+    assert_eq!(resumed["id"], id, "resumed row keeps the session id: {resumed}");
+    assert_eq!(resumed["host"], "here");
+    assert!(listed(&id), "the resumed agent is listed again");
+
+    // Calling `new --resume <id>` while the agent is already live returns it without starting a duplicate.
+    let again_line = ok(&["new", "here", "--resume", &id]);
+    let again: serde_json::Value = serde_json::from_str(again_line.trim()).unwrap();
+    assert_eq!(again["id"], id);
+    let count = ok(&["agents", "here", "--json"]).lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(count, 1, "still only one live agent");
+
+    ok(&["stop", "here", &id]);
+    assert!(!listed(&id), "the resumed agent stops cleanly");
 }
 
 #[test]

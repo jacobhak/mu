@@ -805,6 +805,55 @@ fn exited_tile_new_agent_replaces_it_in_place_with_a_fresh_draft(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn exited_restartable_tile_n_key_opens_a_fresh_draft(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let old_key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.sessions[&old_key].update(cx, |v, cx| {
+            v.set_agent_id("local-1".into());
+            v.on_out(crate::bridge::SessionOut::Event(mu_base::events::AgentEvent::Exit), window, cx);
+        });
+        s.after_change(window, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    vcx.simulate_keystrokes("n");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    shell.read_with(vcx, |s, cx| {
+        let new_key = s.tab().focused_view().and_then(ViewKind::session).expect("a session in tile 0");
+        assert_ne!(new_key, old_key);
+        assert!(s.sessions[&new_key].read(cx).is_draft(), "N replaces the exited tile with a draft");
+    });
+}
+
+#[gpui::test]
+fn exited_restartable_tile_new_agent_button_still_replaces_with_a_fresh_draft(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let old_key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.sessions[&old_key].update(cx, |v, cx| {
+            v.set_agent_id("local-1".into());
+            v.on_out(crate::bridge::SessionOut::Event(mu_base::events::AgentEvent::Exit), window, cx);
+        });
+        s.after_change(window, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // With a resumable agent, leading buttons are Close Tile (0) and New Agent (1), primary is Restart.
+    let at = vcx.debug_bounds("dock-button-1").expect("New Agent button in dock").center();
+    vcx.simulate_mouse_down(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.simulate_mouse_up(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    shell.read_with(vcx, |s, cx| {
+        let new_key = s.tab().focused_view().and_then(ViewKind::session).expect("a session in tile 0");
+        assert_ne!(new_key, old_key);
+        assert!(s.sessions[&new_key].read(cx).is_draft(), "New Agent button replaces the exited tile with a draft");
+    });
+}
+
+#[gpui::test]
 fn folder_picker_shortcut_opens_and_navigates_with_keyboard(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     vcx.update(|_, cx| {

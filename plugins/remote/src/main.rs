@@ -58,6 +58,9 @@ enum Cmd {
         /// The folder on the remote the agent runs in; no repository is sent when it is given.
         #[arg(long)]
         dir: Option<String>,
+        /// Resume the session with this id (or return the live agent already holding it).
+        #[arg(long, value_name = "ID")]
+        resume: Option<String>,
     },
     /// The stream to agent ID on remote NAME, for `mu --attach`: the adapter's `connect`, then the encrypted
     /// channel. Plain lines on stdin and stdout.
@@ -215,7 +218,7 @@ fn dispatch() -> Result<i32> {
     let cli = Cli::parse();
     match cli.command {
         None => client::run(cli.name, cli.resume, cli.continue_latest, cli.model),
-        Some(Cmd::New { name, model, dir }) => client::new_agent(&name, model, dir),
+        Some(Cmd::New { name, model, dir, resume }) => client::new_agent(&name, model, dir, resume),
         Some(Cmd::Connect { name, id }) => connect::connect(&name, &id),
         Some(Cmd::Bridge { id }) => connect::bridge(&id),
         Some(Cmd::Key) => connect::key(),

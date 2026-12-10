@@ -9,21 +9,26 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Window, deferred, div, px};
 use std::rc::Rc;
 
-/// What the `⋯` menu holds: Rename…, Fork, Detach and Close Tile,
+/// What the `⋯` menu holds: Rename…, Fork, Restart Agent, New Agent, Detach and Close Tile,
 /// Stop Agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Rename,
     Fork,
+    Restart,
+    NewAgent,
     Detach,
     Stop,
 }
 
 impl Item {
-    fn label(self) -> &'static str {
+    fn label(self, exited: bool) -> &'static str {
         match self {
             Item::Rename => "Rename…",
             Item::Fork => "Fork",
+            Item::Restart => "Restart Agent",
+            Item::NewAgent => "New Agent",
+            Item::Detach if exited => "Close Tile",
             Item::Detach => "Detach and Close Tile",
             Item::Stop => "Stop Agent",
         }
@@ -33,22 +38,35 @@ impl Item {
         match self {
             Item::Rename => "tile-menu-rename",
             Item::Fork => "tile-menu-fork",
+            Item::Restart => "tile-menu-restart",
+            Item::NewAgent => "tile-menu-new-agent",
             Item::Detach => "tile-menu-detach",
             Item::Stop => "tile-menu-stop",
         }
     }
 }
 
-/// The menu: whether it is open, and which items the tile has (a tile with no agent only closes).
+/// The menu: whether it is open, and which items the tile has (a tile with no agent only closes; an exited agent
+/// offers Restart Agent and New Agent instead of Rename/Fork/Stop).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Menu {
     pub open: bool,
     pub has_agent: bool,
+    pub exited: bool,
+    pub can_restart: bool,
 }
 
 impl Menu {
     pub fn items(&self) -> &'static [Item] {
-        if self.has_agent { &[Item::Rename, Item::Fork, Item::Detach, Item::Stop] } else { &[Item::Detach] }
+        if self.exited && self.can_restart {
+            &[Item::Restart, Item::NewAgent, Item::Detach]
+        } else if self.exited {
+            &[Item::NewAgent, Item::Detach]
+        } else if self.has_agent {
+            &[Item::Rename, Item::Fork, Item::Detach, Item::Stop]
+        } else {
+            &[Item::Detach]
+        }
     }
 }
 
@@ -331,20 +349,30 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                         let key = match item {
                             Item::Rename => press::KeyRoute::Command("/rename"),
                             Item::Fork => press::KeyRoute::Command("/fork"),
+                            Item::Restart => press::KeyRoute::Nav("Enter in the connection dock"),
+                            Item::NewAgent => press::KeyRoute::Nav("N or Enter in the connection dock"),
                             Item::Detach => press::KeyRoute::Bind(&mu_front::keymap::WINDOW_CLOSE_TILE),
                             Item::Stop => press::KeyRoute::Bind(&mu_front::keymap::WINDOW_STOP_AGENT),
                         };
                         let hint = match item {
                             Item::Rename => c.hints.map(|_| super::key_hint_inline(t, "/rename")),
                             Item::Fork => c.hints.map(|_| super::key_hint_inline(t, "/fork")),
+                            Item::Restart => c.hints.map(|_| super::key_hint_inline(t, &super::platform_keys("Enter"))),
+                            Item::NewAgent => c.hints.map(|_| {
+                                super::key_hint_inline(
+                                    t,
+                                    &super::platform_keys(if menu.can_restart { "N" } else { "Enter" }),
+                                )
+                            }),
                             Item::Detach => c.hint(&mu_front::keymap::WINDOW_CLOSE_TILE),
                             Item::Stop => c.hint(&mu_front::keymap::WINDOW_STOP_AGENT),
                         };
+                        let label = item.label(menu.exited);
                         let r = press::pressable_fill(
                             item.id(),
                             row(t, false, true)
                                 .debug_selector(move || item.id().to_string())
-                                .child(press::truncated("label", div().flex_1().child(item.label()), item.label()))
+                                .child(press::truncated("label", div().flex_1().child(label), label))
                                 .children(hint),
                             Some(t.fill),
                             key,

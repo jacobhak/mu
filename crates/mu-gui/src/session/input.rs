@@ -88,6 +88,9 @@ impl SessionView {
         } else if matches!(state, ConnState::WireMismatch { .. }) && keys::typed(&key) == Some('r') {
             self.connection_press(&state, Press::Other("Retry".into()), window, cx);
             true
+        } else if matches!(state, ConnState::Exited { can_restart: true, .. }) && keys::typed(&key) == Some('n') {
+            self.connection_press(&state, Press::Other("New Agent".into()), window, cx);
+            true
         } else {
             false
         }
@@ -349,11 +352,24 @@ impl SessionView {
                 self.ended = true;
                 self.agent.catching_up = false;
             }
+            (ConnState::Reconnecting { can_restart: true, .. }, Press::Primary) => {
+                self.request_restart(window, cx);
+            }
             (ConnState::Starting { .. }, Press::Cancel) => self.cancel_start(window, cx),
-            (_, Press::Cancel | Press::Other(_)) if state.buttons().0.contains(&"Close Tile") => {
+            (ConnState::Restarting { .. }, Press::Cancel) => self.cancel_restart(window, cx),
+            (_, Press::Cancel) if state.buttons().0.contains(&"Close Tile") => {
                 cx.emit(SessionEvent::CloseTile);
             }
-            (ConnState::Exited { .. }, Press::Primary) => {
+            (_, Press::Other(label)) if label == "Close Tile" => {
+                cx.emit(SessionEvent::CloseTile);
+            }
+            (_, Press::Other(label)) if label == "New Agent" => {
+                cx.emit(SessionEvent::NewAgent);
+            }
+            (ConnState::Exited { can_restart: true, .. }, Press::Primary) => {
+                self.request_restart(window, cx);
+            }
+            (ConnState::Exited { can_restart: false, .. }, Press::Primary) => {
                 cx.emit(SessionEvent::NewAgent);
             }
             (ConnState::Detached { .. }, Press::Primary) => {

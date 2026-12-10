@@ -133,7 +133,9 @@ impl Render for SessionView {
         let menu_pick: tile::Pick = Rc::new(move |press, window, cx: &mut App| {
             ux::gone::update(&weak, cx, |s, cx| s.menu_press(press, window, cx));
         });
-        self.menu.has_agent = self.draft.is_none() && self.agent_id.is_some();
+        self.menu.exited = matches!(self.conn, Some(ConnState::Exited { .. }));
+        self.menu.can_restart = self.can_restart();
+        self.menu.has_agent = self.draft.is_none() && self.agent_id.is_some() && !self.ended;
         // An ask whose options have artifacts: in layout A the artifact is the tile's body and the header names it;
         // in layout B it is a pane beside the tile.
         let in_tile = self.ask_with_artifacts() && self.ask_layout == AskLayout::Tile;

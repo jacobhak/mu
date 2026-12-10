@@ -78,6 +78,15 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
+    /// Writing a script and spawning it while another thread forks fails with "Text file busy": the fork holds the
+    /// script's write descriptor until it execs. One lock around each write-and-spawn keeps the two apart.
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn run_script(name: &str, body: &str, timeout: Duration) -> Option<Vec<(String, String)>> {
+        let _lock = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        run(&script(name, body), timeout)
+    }
+
     fn script(name: &str, body: &str) -> OsString {
         let dir: PathBuf = std::env::temp_dir().join(format!("mu-login-env-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -114,17 +123,18 @@ mod tests {
 
     #[test]
     fn run_reads_the_shells_environment() {
-        let shell = script("env-shell", &format!("printf 'rc noise\\n{MARKER}PATH=/a:/b\\0MU_PROFILE=work\\0'"));
-        assert_eq!(run(&shell, TIMEOUT), Some(vec![entry("PATH", "/a:/b"), entry("MU_PROFILE", "work")]));
+        let body = format!("printf 'rc noise\\n{MARKER}PATH=/a:/b\\0MU_PROFILE=work\\0'");
+        assert_eq!(
+            run_script("env-shell", &body, TIMEOUT),
+            Some(vec![entry("PATH", "/a:/b"), entry("MU_PROFILE", "work")])
+        );
     }
 
     #[test]
     fn run_gives_up_on_a_failing_or_hanging_shell() {
-        let failing = script("failing-shell", &format!("printf '{MARKER}A=1\\0'; exit 1"));
-        assert_eq!(run(&failing, TIMEOUT), None);
-        let hanging = script("hanging-shell", "exec sleep 60");
+        assert_eq!(run_script("failing-shell", &format!("printf '{MARKER}A=1\\0'; exit 1"), TIMEOUT), None);
         let started = std::time::Instant::now();
-        assert_eq!(run(&hanging, Duration::from_millis(200)), None);
+        assert_eq!(run_script("hanging-shell", "exec sleep 60", Duration::from_millis(200)), None);
         assert!(started.elapsed() < Duration::from_secs(30));
     }
 }
