@@ -214,6 +214,8 @@ impl EventEmitter<SessionEvent> for SessionView {}
 pub struct SessionView {
     t: Theme,
     km: Rc<Keymap>,
+    /// `[gui] shortcut_hints`: the tile draws the primary key beside its controls.
+    hints: bool,
     focus: FocusHandle,
     composer: Entity<ComposerView>,
     /// The bridge's end; `None` until the agent is started.
@@ -313,6 +315,7 @@ impl SessionView {
         let mut this = Self {
             t,
             km,
+            hints: true,
             focus,
             composer,
             session: None,
@@ -762,6 +765,14 @@ impl SessionView {
         self.composer.update(cx, |c, _| c.set_keymap(km.clone()));
         self.km = km;
         cx.notify();
+    }
+
+    /// `[gui] shortcut_hints` changed: the tile, its composer and the cached transcript draw (or drop) the hints.
+    pub fn set_hints(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.hints != on {
+            self.hints = on;
+            cx.notify();
+        }
     }
 
     /// The app's theme changed (`/theme`): the tile draws with it from the next frame.

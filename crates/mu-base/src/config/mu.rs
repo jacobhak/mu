@@ -53,6 +53,8 @@ pub struct MuGui {
     pub jump_counts: JumpCount,
     /// The numbers beside the agents while the number keys' modifier is held.
     pub number_hints: bool,
+    /// The primary keyboard shortcut beside each control that has one.
+    pub shortcut_hints: bool,
     /// Where a session opened from the agent list, the palette or the number keys goes.
     #[serde(deserialize_with = "lenient")]
     pub open_session: OpenSession,
@@ -68,6 +70,7 @@ impl Default for MuGui {
             project_rows: 5,
             jump_counts: JumpCount::Shown,
             number_hints: true,
+            shortcut_hints: true,
             open_session: OpenSession::Fit,
             min_tile_width: 500,
         }
@@ -161,7 +164,7 @@ mod gui_tests {
         let read = |s: &str| toml::from_str::<MuConfig>(s).expect("parses").gui;
         assert_eq!(read(""), MuGui::default());
         let g = read(
-            "[gui]\nagent_list = \"project\"\nagent_group = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false\nopen_session = \"split\"\nmin_tile_width = 640",
+            "[gui]\nagent_list = \"project\"\nagent_group = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false\nshortcut_hints = false\nopen_session = \"split\"\nmin_tile_width = 640",
         );
         assert_eq!(
             g,
@@ -171,6 +174,7 @@ mod gui_tests {
                 project_rows: 0,
                 jump_counts: JumpCount::OnScreen,
                 number_hints: false,
+                shortcut_hints: false,
                 open_session: OpenSession::Split,
                 min_tile_width: 640
             }
@@ -179,6 +183,7 @@ mod gui_tests {
         assert_eq!(read("[gui]\nagent_group = \"folders\"").agent_group, AgentGroup::State);
         assert_eq!(read("[gui]\nopen_session = \"bogus\"").open_session, OpenSession::Fit);
         assert_eq!(read("").min_tile_width, 500);
+        assert!(MuGui::default().shortcut_hints && read("").shortcut_hints);
         assert_eq!(AgentScope::Live.word(), "live");
     }
 }

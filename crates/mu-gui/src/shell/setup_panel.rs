@@ -78,6 +78,14 @@ impl Shell {
             h.view.update(cx, |v, _| v.set_keymap(km.clone()));
         }
         self.opts.gui = cfg.mu.gui;
+        let hints = self.opts.gui.shortcut_hints;
+        for s in self.sessions.values() {
+            s.update(cx, |s, cx| s.set_hints(hints, cx));
+        }
+        let counts = self.opts.gui.jump_counts;
+        for h in &self.views {
+            h.view.update(cx, |v, cx| v.set_hints(hints, counts, cx));
+        }
         self.after_change(window, cx);
     }
 

@@ -1638,12 +1638,23 @@ fn a_chip_opens_its_picker_and_a_choice_changes_the_drafts_settings(cx: &mut Tes
         assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.thinking.as_deref()), Some("high"));
         assert_eq!(v.agent.status.thinking, "high", "the chip shows the choice");
     });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("chip-mode").is_none(), "mode chip is hidden at the default permission mode");
+    view.update_in(vcx, |v, window, cx| {
+        v.composer.update(cx, |c, cx| c.toggle_chip(crate::views::composer::Chip::Mode, window, cx))
+    });
+    click(vcx, "chip-choice-0");
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.permissions.as_deref()), Some("ask"));
+    });
     click(vcx, "chip-mode");
     click(vcx, "chip-choice-1");
     view.read_with(vcx, |v, _| {
         assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.permissions.as_deref()), Some("yolo"));
     });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(vcx.debug_bounds("chip-choice-0").is_none(), "the picker closes once a row is chosen");
+    assert!(vcx.debug_bounds("chip-mode").is_none(), "mode chip hides again once returned to default");
 }
 
 /// Picking a `@role` from the model chip in a draft resolves to the role's configured model and thinking level at

@@ -78,7 +78,7 @@ fn shown(d: Dock) -> Dialogs<Dock> {
 
 /// A tile with the dock at its foot.
 fn frame(t: &Theme, d: &Dialogs<Dock>, focused: bool, dimmed: bool) -> AnyElement {
-    let c = ViewCtx { t, focused, dimmed };
+    let c = ViewCtx { t, focused, dimmed, hints: super::hints() };
     div().size_full().bg(t.window).children(request::dock(&c, d, &Keymap::defaults(), None)).into_any_element()
 }
 
@@ -233,7 +233,7 @@ fn approval_scope(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 fn approval_unfocused(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let (tx, _rx) = oneshot::channel();
     let a = ApproveState::new(push_request(), tx);
-    let c = ViewCtx { t, focused: false, dimmed: true };
+    let c = ViewCtx { t, focused: false, dimmed: true, hints: super::hints() };
     let d = shown(Dock::Approve(Box::new(a)));
     let km = Keymap::defaults();
     div()
@@ -518,6 +518,6 @@ fn passphrase_refused(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 fn floating_panel(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let (tx, _rx) = oneshot::channel();
     let d = shown(Dock::Approve(Box::new(ApproveState::new(push_request(), tx))));
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     request::in_panel(&c, &d, &Keymap::defaults(), transcript(t)).unwrap_or_else(|| div().into_any_element())
 }

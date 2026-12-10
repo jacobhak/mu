@@ -444,7 +444,7 @@ fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) ->
         .child(top_line(c, queue, text(t, ty::HEADLINE).child(sel.title.clone())))
         .child(list)
         .child(footer(
-            &ViewCtx { t, focused: c.focused && submit_focused, dimmed: c.dimmed },
+            &ViewCtx { t, focused: c.focused && submit_focused, dimmed: c.dimmed, hints: c.hints },
             &["Back"],
             Some("Submit"),
             click,

@@ -98,7 +98,7 @@ impl Shell {
         self.palette_generation += 1;
         let generation = self.palette_generation;
         let focus = cx.focus_handle();
-        let model = Palette::new(mode, items, palette::MAC);
+        let model = Palette::new(mode, items);
         let placeholder = crate::views::palette::placeholder(&model);
         let t = self.theme.clone();
         let line = cx.new(|cx| Line::new(&t, &placeholder, "", window, cx).bare());

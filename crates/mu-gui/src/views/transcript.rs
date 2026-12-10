@@ -5,6 +5,7 @@
 //! caller passes in; `toggle` does the folding on the view.
 use super::markdown::{self, Style};
 use super::{Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, roles, separator, small, ui};
+use crate::keys::Prim;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::Sentence;
 use crate::ux::press;
@@ -19,6 +20,7 @@ use mu_front::block::{
     ToolBlock,
 };
 use mu_front::composer::without_image_markers;
+use mu_front::keymap::Keymap;
 use mu_front::layout::Limits;
 use mu_front::stream::LiveThinking;
 use mu_front::text::markdown::Markdown;
@@ -131,7 +133,7 @@ pub fn toggle(v: &mut AgentView, id: BlockId) {
 /// session's own is a virtual list, `keys` and `render_unit`.)
 pub fn view(c: &ViewCtx, v: &AgentView, st: &TranscriptState, toggle: &Toggle) -> AnyElement {
     let cut = div().size_full().overflow_hidden().flex().flex_col().justify_end().child(content(c, v, st, toggle));
-    div().size_full().relative().child(cut).when(st.new_output, |d| d.child(pill(c.t))).into_any_element()
+    div().size_full().relative().child(cut).when(st.new_output, |d| d.child(pill(c))).into_any_element()
 }
 
 /// Which unit of `keys` holds the block `id`.
@@ -223,7 +225,7 @@ pub fn render_unit(
     let Some(unit) = Unit::of(&key.what, v, st) else { return div().into_any_element() };
     #[cfg(test)]
     BUILT.with(|n| n.set(n.get() + 1));
-    let cx = Cx { t: c.t, focused: c.focused, v, st, toggle };
+    let cx = Cx { t: c.t, focused: c.focused, hints: c.hints, v, st, toggle };
     let here = Here {
         group: format!("unit{ix}"),
         on: unit.ids().iter().any(|id| Some(*id) == st.hover || Some(*id) == st.cursor),
@@ -469,9 +471,16 @@ impl Here {
 struct Cx<'a> {
     t: &'a Theme,
     focused: bool,
+    hints: Option<&'a Keymap>,
     v: &'a AgentView,
     st: &'a TranscriptState,
     toggle: &'a Toggle,
+}
+
+impl Cx<'_> {
+    fn view_ctx(&self) -> ViewCtx<'_> {
+        ViewCtx { t: self.t, focused: self.focused, dimmed: false, hints: self.hints }
+    }
 }
 
 /// Whether a block's expanded form shows more than its folded one: the fold slot is drawn only for those.
@@ -889,7 +898,14 @@ fn thumb(cx: &Cx<'_>, id: BlockId, index: usize, img: &ImageRef) -> Div {
                 press::KeyRoute::Nav("cursor mode + o"),
                 move |_, window, app| p(Touch::Image(id, index), window, app),
             ),
-            "Open image",
+            match cx
+                .hints
+                .map(|km| crate::keys::primary(km, &mu_front::keymap::REPLY_OPEN_IN_TILE))
+                .filter(|k| !k.is_empty())
+            {
+                Some(k) => format!("Open image  {k}"),
+                None => "Open image".to_string(),
+            },
         )),
         None => div().flex().child(row.id(thumb_id)),
     }
@@ -899,16 +915,17 @@ fn thumb(cx: &Cx<'_>, id: BlockId, index: usize, img: &ImageRef) -> Div {
 pub type PillClick = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The "new output" pill, centred under the transcript.
-pub fn pill(t: &Theme) -> Div {
-    pill_with(t, None)
+pub fn pill(c: &ViewCtx) -> Div {
+    pill_with(c, None)
 }
 
 /// Clickable "new output" pill: clicking jumps to the bottom and resumes tail-following.
-pub fn pill_click(t: &Theme, on_click: PillClick) -> Div {
-    pill_with(t, Some(on_click))
+pub fn pill_click(c: &ViewCtx, on_click: PillClick) -> Div {
+    pill_with(c, Some(on_click))
 }
 
-fn pill_with(t: &Theme, on_click: Option<PillClick>) -> Div {
+fn pill_with(c: &ViewCtx, on_click: Option<PillClick>) -> Div {
+    let t = c.t;
     let badge = ui(t)
         .flex()
         .items_center()
@@ -919,7 +936,8 @@ fn pill_with(t: &Theme, on_click: Option<PillClick>) -> Div {
         .bg(t.raised)
         .shadow(t.overlay_shadow())
         .child(icon(Icon::ArrowDown, ty::BODY, t.label))
-        .child("new output");
+        .child("new output")
+        .children(c.hint_prim(Prim::End));
     let badge = match on_click {
         Some(cb) => press::pressable_fill(
             "new-output-pill",
@@ -1107,7 +1125,7 @@ fn pty_card(
     cursor: (usize, usize),
     fit: Option<&pty::Fit>,
 ) -> AnyElement {
-    let c = ViewCtx { t: cx.t, focused: cx.focused, dimmed: false };
+    let c = cx.view_ctx();
     pty::card(&c, command, elapsed, waiting, rows, cursor, fit)
 }
 
@@ -1173,7 +1191,8 @@ const TODO_ROWS: f32 = 10.0;
 /// The agent's todo list, over the top right of the tile: a header (the count, and a chevron that folds the list to
 /// it) and the checklist. The list is the agent's current one, not an entry that scrolls away with the transcript.
 /// `None` while the agent has no list. `toggle` folds or unfolds it.
-pub fn todo_overlay(t: &Theme, phases: &[Phase], open: bool, scroll: &ScrollHandle, toggle: TodoFold) -> Option<Div> {
+pub fn todo_overlay(c: &ViewCtx, phases: &[Phase], open: bool, scroll: &ScrollHandle, toggle: TodoFold) -> Option<Div> {
+    let t = c.t;
     let (done, total) = todo_counts(phases);
     if total == 0 {
         return None;
@@ -1204,6 +1223,7 @@ pub fn todo_overlay(t: &Theme, phases: &[Phase], open: bool, scroll: &ScrollHand
             .text_color(count_fg)
             .child(format!("{done}/{total}")),
     )
+    .children(c.hint(&mu_front::keymap::TOGGLE_TODO))
     .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, ty::SUBHEADLINE, t.tertiary));
     let body = open.then(|| {
         div()
@@ -1635,7 +1655,12 @@ fn lead(t: &Theme, here: &Here, fold: Option<Fold>, i: Icon, fg: Hsla) -> Div {
 
 /// `head` as the entry's fold head when `foldable`: a click on it folds the entry.
 fn fold_head(cx: &Cx<'_>, e: &Entry, foldable: bool, head: Div) -> AnyElement {
-    if foldable { click(head, ("fold", e.id.0), e.id, cx.toggle) } else { head.into_any_element() }
+    if foldable {
+        let hint = cx.view_ctx().hint(&mu_front::keymap::TOGGLE_EXPANDED).map(|h| h.ml_auto().pl(px(metrics::GRID)));
+        click(head.children(hint), ("fold", e.id.0), e.id, cx.toggle)
+    } else {
+        head.into_any_element()
+    }
 }
 
 /// `el` clickable: a click calls `toggle` with the block's id.

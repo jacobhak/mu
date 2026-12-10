@@ -5,6 +5,11 @@ use crate::ux::press;
 use crate::views::composer::{usage_facts, usage_row};
 
 impl Shell {
+    /// What the views the shell draws itself are given: the theme and, with `[gui] shortcut_hints`, the keymap.
+    fn view_ctx(&self, focused: bool, dimmed: bool) -> ViewCtx<'_> {
+        ViewCtx { t: &self.theme, focused, dimmed, hints: self.opts.gui.shortcut_hints.then_some(&*self.km) }
+    }
+
     /// The view a tile shows. A session tile draws its entity, the other views their own; a tile whose entity is gone
     /// (a session that ended) holds a placeholder.
     fn render_tile(&self, kind: &ViewKind, focused: bool) -> AnyElement {
@@ -21,7 +26,7 @@ impl Shell {
 
     fn placeholder(&self, kind: &ViewKind, focused: bool) -> AnyElement {
         let t = &self.theme;
-        let c = ViewCtx { t, focused, dimmed: !focused };
+        let c = self.view_ctx(focused, !focused);
         let label = kind.label();
         let header = ui(t)
             .flex()
@@ -240,6 +245,7 @@ impl Shell {
     /// The tab bar, in the title bar after the window controls: it drags the window like a title bar does.
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
+        let c = self.view_ctx(true, false);
         let bar = ui(t)
             .flex()
             .flex_none()
@@ -280,6 +286,7 @@ impl Shell {
                         .h(px(metrics::CONTROL_H))
                         .px(px(metrics::STACK))
                         .rounded(px(metrics::RADIUS))
+                        .gap(px(metrics::GRID))
                         .when(active && !tab.renaming, |d| d.bg(t.fill).text_color(t.label)),
                     None,
                     press::KeyRoute::Bind(&mu_front::keymap::WINDOW_NEXT_TAB),
@@ -289,16 +296,24 @@ impl Shell {
                         this.after_change(window, cx);
                     }),
                 )
-                .child(label),
+                .child(label)
+                .children(crate::keys::tab_bind(n).and_then(|b| c.hint(b)).filter(|_| !tab.renaming)),
             );
         }
+        let new_tab_hint = c.hint(&mu_front::keymap::WINDOW_NEW_TAB);
         bar = bar.child(press::tip(
             press::pressable_down(
-                div().id("new-tab").flex().items_center().justify_center().size(px(metrics::CONTROL_H)).child(icon(
-                    Icon::Plus,
-                    ty::BODY,
-                    t.tertiary,
-                )),
+                div()
+                    .id("new-tab")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(metrics::GRID))
+                    .h(px(metrics::CONTROL_H))
+                    .min_w(px(metrics::CONTROL_H))
+                    .when(new_tab_hint.is_some(), |d| d.px(px(metrics::GRID)))
+                    .child(icon(Icon::Plus, ty::BODY, t.tertiary))
+                    .children(new_tab_hint),
                 None,
                 press::KeyRoute::Bind(&mu_front::keymap::WINDOW_NEW_TAB),
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -306,7 +321,7 @@ impl Shell {
                     this.new_tab(window, cx)
                 }),
             ),
-            "New Tab",
+            c.tip("New Tab", &mu_front::keymap::WINDOW_NEW_TAB),
         ));
         // On macOS the menus are the platform's. Elsewhere there is no menu button until its menu is built (Phase 6).
         bar.into_any_element()
@@ -315,6 +330,7 @@ impl Shell {
     /// The status bar covers the whole app: the profile, how many sessions run or need you, and the last message.
     fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
+        let c = self.view_ctx(true, false);
         let running = self.sessions.values().filter(|v| v.read(cx).running()).count();
         let need = self.sessions.values().filter(|v| v.read(cx).needs_you()).count();
         let profile = paths::profile().map_or_else(|| "μ".to_string(), |p| format!("μ {p}"));
@@ -333,25 +349,29 @@ impl Shell {
             // gate: allow(swallowed-error) no focused session shows no usage: an empty list
             .unwrap_or_default();
         let item = || div().flex().items_center().gap(px(metrics::GRID));
-        let profile_button = press::pressable_down(
-            div()
-                .id("profile-selector")
-                .flex()
-                .items_center()
-                .gap(px(metrics::GRID / 2.0))
-                .px(px(metrics::GRID))
-                .py(px(2.0))
-                .rounded(px(metrics::RADIUS))
-                .text_color(t.label),
-            Some(t.fill),
-            press::KeyRoute::Bind(&mu_front::keymap::WINDOW_SWITCH_PROFILE),
-            cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                this.switch_profile_picker(window, cx);
-            }),
-        )
-        .child(profile)
-        .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary));
+        let profile_button = press::tip(
+            press::pressable_down(
+                div()
+                    .id("profile-selector")
+                    .flex()
+                    .items_center()
+                    .gap(px(metrics::GRID / 2.0))
+                    .px(px(metrics::GRID))
+                    .py(px(2.0))
+                    .rounded(px(metrics::RADIUS))
+                    .text_color(t.label),
+                Some(t.fill),
+                press::KeyRoute::Bind(&mu_front::keymap::WINDOW_SWITCH_PROFILE),
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.switch_profile_picker(window, cx);
+                }),
+            )
+            .child(profile)
+            .children(c.hint(&mu_front::keymap::WINDOW_SWITCH_PROFILE))
+            .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary)),
+            c.tip("Switch Profile", &mu_front::keymap::WINDOW_SWITCH_PROFILE),
+        );
         let left = div()
             .flex()
             .items_center()
@@ -366,9 +386,21 @@ impl Shell {
                     item()
                         .text_color(t.warn)
                         .child(icon(Icon::Flag, ty::SUBHEADLINE, t.warn))
-                        .child(format!("{need} need you")),
+                        .child(format!("{need} need you"))
+                        .children(c.hint(&mu_front::keymap::WINDOW_NEXT_REQUEST)),
                 )
             });
+        // With nothing else to say, the right of the bar names the three keys that open everything else.
+        let idle_keys = (self.note.is_none() && pending.is_empty())
+            .then(|| {
+                use mu_front::keymap::{WINDOW_AGENT_PALETTE, WINDOW_FULL_PALETTE, WINDOW_SPLIT};
+                [("Commands", &WINDOW_FULL_PALETTE), ("Agents", &WINDOW_AGENT_PALETTE), ("Split", &WINDOW_SPLIT)]
+                    .into_iter()
+                    .filter_map(|(what, b)| c.hint_label(b).map(|k| format!("{k} {what}")))
+                    .collect::<Vec<_>>()
+                    .join("  ·  ")
+            })
+            .filter(|s| !s.is_empty());
         small(t)
             .flex()
             .flex_none()
@@ -379,7 +411,15 @@ impl Shell {
             .child(left)
             .when(!pending.is_empty(), |d| d.child(div().text_color(t.accent).child(format!("{pending} …"))))
             .when_some(self.note.clone(), |d, n| d.child(div().child(n.to_string())))
-            .child(div().flex_1())
+            .child(match idle_keys {
+                Some(keys) => press::truncated(
+                    "status-keys",
+                    div().flex_1().whitespace_nowrap().text_right().child(keys.clone()),
+                    keys,
+                )
+                .into_any_element(),
+                None => div().flex_1().into_any_element(),
+            })
             .when(!usage.is_empty(), |d| d.child(usage_row(t, &usage)))
             .into_any_element()
     }
@@ -388,7 +428,7 @@ impl Shell {
     /// context's, and typed text goes to its query.
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
-        let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
+        let c = self.view_ctx(true, false);
         let shell = cx.entity();
         let pick: crate::views::palette::Pick =
             Rc::new(move |index, window, app| shell.update(app, |this, cx| this.palette_pick(index, window, cx)));
@@ -428,7 +468,7 @@ impl Shell {
     /// The setup panel over the window: the flow's screen, with the keys its context takes.
     fn render_setup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let panel = self.setup.panel()?;
-        let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
+        let c = self.view_ctx(true, false);
         let weak: WeakEntity<Self> = cx.weak_entity();
         let click: crate::views::setup::Click = Rc::new(move |hit, window, cx: &mut App| {
             ux::gone::update(&weak, cx, |this, cx| {
@@ -486,7 +526,7 @@ impl Shell {
         let on_close: Press = Rc::new(move |window: &mut Window, cx: &mut App| {
             ux::gone::update(&close_weak, cx, |this, cx| this.close_float(window, cx));
         });
-        let c = ViewCtx { t: &self.theme, focused: true, dimmed: false };
+        let c = self.view_ctx(true, false);
         let panel = FloatingPanel {
             title,
             host,

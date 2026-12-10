@@ -175,7 +175,8 @@ fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement 
         v.open_chip(spec.chip, cx);
     });
     // A tile gives the composer its height and its room above for the pickers: the scene does the same.
-    let el = render_composer(&ViewCtx { t, focused: true, dimmed: false }, view.read(cx), &agent);
+    let el =
+        render_composer(&ViewCtx { t, focused: true, dimmed: false, hints: super::hints() }, view.read(cx), &agent);
     div().size_full().flex().flex_col().justify_end().child(el).into_any_element()
 }
 

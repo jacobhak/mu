@@ -28,7 +28,7 @@ pub fn scenes() -> Vec<Scene> {
             build: default_layout,
         },
         Scene { area: "Shell", name: "tiles only", width: 960.0, height: 600.0, light: false, build: tiles_only },
-        Scene { area: "Shell", name: "stacked bar", width: 1100.0, height: 640.0, light: false, build: stacked_bar },
+        Scene { area: "Shell", name: "stacked bar", width: 1100.0, height: 700.0, light: false, build: stacked_bar },
         Scene { area: "Shell", name: "tabbed bar", width: 1100.0, height: 640.0, light: false, build: tabbed_bar },
         Scene { area: "Shell", name: "tabs and a request", width: 1100.0, height: 640.0, light: false, build: tabs },
         Scene { area: "Shell", name: "zoomed tile", width: 960.0, height: 600.0, light: false, build: zoomed },

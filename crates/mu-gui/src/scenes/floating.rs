@@ -43,7 +43,7 @@ pub fn scenes() -> Vec<Scene> {
 
 /// The session's transcript in a tile, with `dock` (if any) at its foot.
 fn body(t: &Theme, dock: Option<AnyElement>) -> AnyElement {
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     let agent = fixtures::view(turn());
     let toggle: Toggle = Rc::new(|_: BlockId, _: &mut Window, _: &mut App| {});
     let units = transcript::content(&c, &agent, &TranscriptState::default(), &toggle);
@@ -70,7 +70,7 @@ fn turn() -> Vec<AgentEvent> {
 
 /// The floating panel over the window, with the dialogs' request docked in the panel.
 fn over_window(t: &Theme, title: &str, dialogs: &Dialogs<Dock>) -> AnyElement {
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     let dock = request::dock(&c, dialogs, &Keymap::defaults(), None);
     let panel = floating::view(
         &c,
@@ -149,11 +149,11 @@ fn marks(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 fn editing_visual(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     body(t, Some(floating::editing(&c, "Editing in vim…", Mode::Visual, None)))
 }
 
 fn editing_default(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     body(t, Some(floating::editing(&c, "Editing in the default app", Mode::Default, None)))
 }

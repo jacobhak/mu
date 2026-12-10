@@ -8,7 +8,9 @@ pub mod input;
 
 use self::input::{Input, TextField};
 use super::transcript::picture_file;
-use super::{Icon, ViewCtx, icon, popover, prose, row, row_fg, scroll_list, separator, shortcut, small, tabular, ui};
+use super::{
+    Icon, ViewCtx, icon, key_hint_inline, popover, prose, row, row_fg, scroll_list, separator, small, tabular, ui,
+};
 use crate::history::Store;
 use crate::keys::{self, Prim};
 use crate::theme::{Theme, metrics, ty};
@@ -914,7 +916,7 @@ pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> A
         block = block.flex_1().min_h_0();
     }
     if !rows.is_empty() {
-        block = block.child(queue(t, &rows));
+        block = block.child(queue(t, &rows, crate::keys::primary(&view.km, &keymap::POP_QUEUE)));
     }
     block = block.child(input_card(c, view, agent));
     if let Some(m) = &view.composer.menu {
@@ -924,11 +926,16 @@ pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> A
 }
 
 /// One row per queued message. Indented by the card's padding, so the queued text lines up with the typed text.
-fn queue(t: &Theme, rows: &[QueueRow]) -> Div {
-    div().flex().flex_col().gap(px(metrics::GRID)).px(px(metrics::PAD)).children(rows.iter().map(|q| queue_row(t, q)))
+fn queue(t: &Theme, rows: &[QueueRow], edit_key: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(metrics::GRID))
+        .px(px(metrics::PAD))
+        .children(rows.iter().map(|q| queue_row(t, q, &edit_key)))
 }
 
-fn queue_row(t: &Theme, q: &QueueRow) -> Div {
+fn queue_row(t: &Theme, q: &QueueRow, edit_key: &str) -> Div {
     let mut r = div()
         .flex()
         .items_center()
@@ -936,7 +943,9 @@ fn queue_row(t: &Theme, q: &QueueRow) -> Div {
         .child(small(t).flex_none().font_weight(ty::SUBHEADLINE.emphasized).child(capitalised(q.kind)))
         .child(press::truncated("queue-text", ui(t).flex_1().child(q.text.clone()), q.text.clone()));
     if q.newest {
-        r = r.child(small(t).flex_none().child("Edit")).child(shortcut(t, "S-Up"));
+        r = r
+            .child(small(t).flex_none().child("Edit"))
+            .when(!edit_key.is_empty(), |d| d.child(key_hint_inline(t, edit_key)));
     }
     r
 }
@@ -970,14 +979,15 @@ fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
         .p(px(metrics::PAD))
         .gap(px(metrics::STACK))
         .when(view.grown, |d| d.flex_1().min_h_0())
-        .children((!images.is_empty()).then(|| attachments(t, view)))
+        .children((!images.is_empty()).then(|| attachments(c, view)))
         .child(content)
         .child(session_bar(c, view, agent))
 }
 
 /// The attached pictures as a row of tiles above the field. A click opens one (`ComposerEvent::Preview`); the ×
 /// on its corner, shown while the pointer is over it, takes it off the next submit.
-fn attachments(t: &Theme, view: &ComposerView) -> Div {
+fn attachments(c: &ViewCtx, view: &ComposerView) -> Div {
+    let t = c.t;
     let tile = |n: usize, img: &Image| {
         let group: SharedString = format!("attachment-{n}").into();
         let r = ImageRef::of(img);
@@ -1028,6 +1038,16 @@ fn attachments(t: &Theme, view: &ComposerView) -> Div {
             ),
             "Remove image",
         );
+        let hint = c.hint(&mu_front::keymap::PREVIEW_ATTACHMENT).map(|h| {
+            div()
+                .absolute()
+                .bottom(px(3.0))
+                .left(px(3.0))
+                .px(px(metrics::GRID / 2.0))
+                .rounded(px(metrics::RADIUS))
+                .bg(t.raised)
+                .child(h)
+        });
         press::pressable_fill(
             press::item_id("attachment", n),
             div().group(group).relative().flex_none().debug_selector(move || format!("attachment-{n}")),
@@ -1039,6 +1059,7 @@ fn attachments(t: &Theme, view: &ComposerView) -> Div {
         )
         .child(frame)
         .child(close)
+        .children(hint)
     };
     div()
         .flex()
@@ -1115,7 +1136,7 @@ fn editing_row(t: &Theme, app: &'static str) -> Div {
 fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     let t = c.t;
     let f = bar_facts(agent, Instant::now());
-    let mut left = div().flex().items_center().gap(px(metrics::STACK)).min_w_0();
+    let mut left = div().flex().flex_wrap().items_center().gap_x(px(metrics::GRID)).gap_y(px(2.0)).min_w_0();
     if let Some(timer) = f.timer {
         left = left.child(
             tabular(div().flex().flex_none().whitespace_nowrap().items_center().gap(px(metrics::GRID)))
@@ -1124,10 +1145,12 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
                 .child(timer),
         );
     }
+    let show_mode =
+        agent.status.permissions != mu_base::permissions::PermissionMode::default() || view.chip == Some(Chip::Mode);
     left = left
         .child(chip(c, view, Chip::Model, f.model, agent.status.model_id.clone()))
         .child(chip(c, view, Chip::Thinking, f.thinking.clone(), f.thinking))
-        .child(chip(c, view, Chip::Mode, f.mode.clone(), f.mode))
+        .when(show_mode, |d| d.child(chip(c, view, Chip::Mode, f.mode.clone(), f.mode)))
         .child(
             div()
                 .flex()
@@ -1138,12 +1161,11 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
                 .child(press::truncated("branch", div().child(f.branch.clone()), f.branch)),
         );
     let size_label = window_label(f.size);
-    let bar = small(t)
+    let right = div()
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(metrics::STACK))
-        .child(left)
-        .child(div().flex_1())
         // As the TUI's footer: the window alone before anything is used, and no cost before any is spent.
         .child(div().flex().flex_none().whitespace_nowrap().map(|d| {
             if f.used == 0 {
@@ -1155,6 +1177,15 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
             }
         }))
         .when(!f.cost.is_empty(), |d| d.child(div().flex_none().whitespace_nowrap().child(f.cost)));
+    let bar = small(t)
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x(px(metrics::STACK))
+        .gap_y(px(2.0))
+        .child(left)
+        .child(right);
     // The stop control is not drawn until it has a click (Phase 6); Esc stops the turn.
     bar
 }
@@ -1182,13 +1213,18 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(metrics::GRID))
+            .gap(px(if c.hints.is_some() { 4.0 } else { metrics::GRID }))
             .h(px(metrics::CONTROL_H_SM))
-            .px(px(metrics::GRID))
+            .px(px(if c.hints.is_some() { 4.0 } else { metrics::GRID }))
             .rounded(px(metrics::RADIUS))
             .when(open, |d| d.bg(t.fill))
             .debug_selector(move || name.to_string())
             .child(value)
+            .children(c.hint(match which {
+                Chip::Model => &mu_front::keymap::MODEL_PICKER,
+                Chip::Thinking => &mu_front::keymap::CYCLE_THINKING,
+                Chip::Mode => &mu_front::keymap::MODE_PICKER,
+            }))
             .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary)),
         Some(t.fill),
         key,
@@ -1504,7 +1540,11 @@ mod headless {
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            render_composer(&ViewCtx { t: &self.t, focused: true, dimmed: false }, self.view.read(cx), &self.agent)
+            render_composer(
+                &ViewCtx { t: &self.t, focused: true, dimmed: false, hints: None },
+                self.view.read(cx),
+                &self.agent,
+            )
         }
     }
 

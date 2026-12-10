@@ -305,6 +305,67 @@ pub fn hint(key: &Key) -> String {
     mac_chord(&Chord::of_key(key))
 }
 
+/// The binding a hint shows for `b`, as the keymap resolves it (so `[keys]` overrides show): on macOS the first
+/// sequence held with Cmd, as glyphs (`⌘T`, `⌃X P`); elsewhere the first one without it, as words (`Ctrl+Shift+T`).
+/// A bind with neither takes its first sequence. Empty when unbound.
+pub fn primary_label(km: &Keymap, b: &Bind, mac: bool) -> String {
+    let seqs = km.seqs(b);
+    let own = |s: &&Seq| s.chords().first().is_some_and(|c| c.key().mods.contains(Mods::SUPER) == mac);
+    let Some(seq) = seqs.iter().find(own).or(seqs.first()) else { return String::new() };
+    if mac {
+        let emacs = seq.chords().iter().map(mac_chord).collect::<Vec<_>>().join(" ");
+        crate::ux::copy::keys_for(true, &emacs)
+    } else {
+        seq.label()
+    }
+}
+
+/// The bind of `tab_N` for the tab at index `n` (the first nine have one).
+pub fn tab_bind(n: usize) -> Option<&'static Bind> {
+    use keymap::*;
+    [
+        &WINDOW_TAB_1,
+        &WINDOW_TAB_2,
+        &WINDOW_TAB_3,
+        &WINDOW_TAB_4,
+        &WINDOW_TAB_5,
+        &WINDOW_TAB_6,
+        &WINDOW_TAB_7,
+        &WINDOW_TAB_8,
+        &WINDOW_TAB_9,
+    ]
+    .get(n)
+    .copied()
+}
+
+/// The bind of `agent_N` for the agent row at index `n` (the first nine have one).
+pub fn agent_bind(n: usize) -> Option<&'static Bind> {
+    use keymap::*;
+    [
+        &WINDOW_AGENT_1,
+        &WINDOW_AGENT_2,
+        &WINDOW_AGENT_3,
+        &WINDOW_AGENT_4,
+        &WINDOW_AGENT_5,
+        &WINDOW_AGENT_6,
+        &WINDOW_AGENT_7,
+        &WINDOW_AGENT_8,
+        &WINDOW_AGENT_9,
+    ]
+    .get(n)
+    .copied()
+}
+
+/// `primary_label` for the platform the app runs on.
+pub fn primary(km: &Keymap, b: &Bind) -> String {
+    primary_label(km, b, cfg!(target_os = "macos"))
+}
+
+/// A primitive key spelt for the platform, as a hint shows it (`⎋`, `Esc`, `End`).
+pub fn prim_label(p: Prim) -> String {
+    crate::ux::copy::keys(&hint(&p.key()))
+}
+
 /// What a hint shows for the picker key of row `i`.
 pub fn pick_hint(i: usize) -> String {
     // gate: allow(swallowed-error) a row with no picker key shows no hint
@@ -380,7 +441,9 @@ pub fn motion(key: &Key, letters: bool) -> Option<Move> {
 /// A chord in the Emacs-style names `ux::copy::keys` draws for the platform (`s-p` is Cmd+P).
 pub fn mac_chord(c: &Chord) -> String {
     let Key { code, mods } = c.key();
-    let shift = mods.contains(Mods::SHIFT) || code == KeyCode::BackTab;
+    let shift = mods.contains(Mods::SHIFT)
+        || code == KeyCode::BackTab
+        || matches!(code, KeyCode::Char(ch) if ch.is_uppercase() && mods != Mods::NONE);
     let mut out = String::new();
     for (on, prefix) in [
         (mods.contains(Mods::CTRL), "C-"),

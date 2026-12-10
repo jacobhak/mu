@@ -596,23 +596,27 @@ pub fn view(
 }
 
 /// The scope filter pills (`Tab`, `Live`, `Proj`, `All`) and grouping toggle (`State` / `Proj` / `Flat`).
-fn filter_bar(t: &Theme, shape: &Shape, on_head: Option<&OnHead>) -> Div {
+fn filter_bar(c: &ViewCtx, shape: &Shape, on_head: Option<&OnHead>) -> Div {
+    let t = c.t;
     let scopes =
         [(AgentScope::Tab, "Tab"), (AgentScope::Live, "Live"), (AgentScope::Project, "Proj"), (AgentScope::All, "All")];
+    let pill_px = if c.hints.is_some() { 4. } else { 6. };
     let mut pills = div().flex().items_center().gap(px(2.));
     for (i, (scope, label)) in scopes.into_iter().enumerate() {
         let active = shape.scope == scope;
         let pill = small(t)
             .flex_none()
-            .px(px(6.))
+            .px(px(pill_px))
             .py(px(2.))
             .rounded(px(metrics::RADIUS))
             .when(active, |d| d.bg(t.fill).text_color(t.label).font_weight(ty::SUBHEADLINE.emphasized))
             .when(!active, |d| d.text_color(t.secondary))
             .child(label);
         let hover = (!active).then_some(t.fill_faint);
-        pills = pills.child(clickable(pill, ("agent-scope", i), hover, Head::Scope(scope), on_head));
+        let tip = c.tip(&format!("Show agents: {label}"), &mu_front::keymap::WINDOW_CYCLE_AGENT_SCOPE);
+        pills = pills.child(clickable(pill, ("agent-scope", i), hover, Head::Scope(scope), on_head, Some(tip)));
     }
+    let pills = pills.children(c.hint(&mu_front::keymap::WINDOW_CYCLE_AGENT_SCOPE));
     let (g_icon, g_label) = match shape.group {
         AgentGroup::State => (Icon::ListTodo, "State"),
         AgentGroup::Project => (Icon::Folder, "Proj"),
@@ -623,19 +627,30 @@ fn filter_bar(t: &Theme, shape: &Shape, on_head: Option<&OnHead>) -> Div {
         .flex_none()
         .items_center()
         .gap(px(3.))
-        .px(px(6.))
+        .px(px(pill_px))
         .py(px(2.))
         .rounded(px(metrics::RADIUS))
         .text_color(t.secondary)
         .child(icon(g_icon, ty::SUBHEADLINE, t.tertiary))
-        .child(g_label);
-    div().flex().flex_none().items_center().gap(px(metrics::GRID)).child(pills).child(div().flex_1()).child(clickable(
-        group_btn,
-        ("agent-group", 0),
-        Some(t.fill_faint),
-        Head::CycleGroup,
-        on_head,
-    ))
+        .child(g_label)
+        .children(c.hint(&mu_front::keymap::WINDOW_CYCLE_AGENT_GROUP));
+    div()
+        .flex()
+        .flex_wrap()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_x(px(metrics::GRID))
+        .gap_y(px(2.))
+        .child(pills)
+        .child(clickable(
+            group_btn,
+            ("agent-group", 0),
+            Some(t.fill_faint),
+            Head::CycleGroup,
+            on_head,
+            Some(c.tip(&format!("Group agents: {g_label}"), &mu_front::keymap::WINDOW_CYCLE_AGENT_GROUP)),
+        ))
 }
 
 fn div_col() -> Div {
@@ -739,7 +754,8 @@ fn scroll_rows(id: &'static str, selected: Option<usize>) -> gpui::Stateful<Div>
 
 /// A section or project folder line: its icon, name, row count, and fold chevron. Headings after the first are spaced
 /// from the group above.
-fn heading(t: &Theme, item: Item, at: usize, first: bool, on_head: Option<&OnHead>) -> AnyElement {
+fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, on_head: Option<&OnHead>) -> AnyElement {
+    let t = c.t;
     let Item::Head { key, label, kind, folded, count } = item else { return div().into_any_element() };
     let chevron = if folded { Icon::ChevronRight } else { Icon::ChevronDown };
     let (lead_icon, icon_color, label_color) = match kind {
@@ -766,15 +782,16 @@ fn heading(t: &Theme, item: Item, at: usize, first: bool, on_head: Option<&OnHea
         .child(press::truncated(("agent-head-label", at), div().child(label.to_string()), label.to_string()))
         .child(div().flex_1())
         .when(show_count, |d| d.child(small(t).text_color(t.tertiary).child(count.to_string())))
+        .children(c.hint(&mu_front::keymap::JOBS_FOLD))
         .child(icon(chevron, ty::SUBHEADLINE, t.tertiary));
-    clickable(line, ("agent-head", at), None, Head::Fold(key.to_string()), on_head)
+    clickable(line, ("agent-head", at), None, Head::Fold(key.to_string()), on_head, None)
 }
 
 /// The row under a group cut at its limit: how many more it holds, or that they show.
 fn more_row(t: &Theme, group: &str, hidden: usize, at: usize, on_head: Option<&OnHead>) -> AnyElement {
     let text = if hidden > 0 { format!("Show {hidden} more") } else { "Show fewer".to_string() };
     let row = small(t).flex().flex_none().items_center().px(px(metrics::STACK)).py(px(metrics::GRID)).child(text);
-    clickable(row, ("agent-more", at), None, Head::More(group.to_string()), on_head)
+    clickable(row, ("agent-more", at), None, Head::More(group.to_string()), on_head, None)
 }
 
 fn clickable(
@@ -783,24 +800,32 @@ fn clickable(
     hover: Option<Hsla>,
     head: Head,
     on_head: Option<&OnHead>,
+    tip: Option<String>,
 ) -> AnyElement {
     let Some(f) = on_head else { return d.into_any_element() };
     let f = f.clone();
-    press::swallow_down(press::pressable_fill(
+    let el = press::pressable_fill(
         id,
         d,
         hover,
         press::KeyRoute::Bind(&mu_front::keymap::JOBS_FOLD),
         move |_, window, cx| f(head.clone(), window, cx),
-    ))
-    .into_any_element()
+    );
+    match tip {
+        Some(tip) => press::swallow_down(press::tip(el, tip)).into_any_element(),
+        None => press::swallow_down(el).into_any_element(),
+    }
 }
 
-/// The number the agent keys reach a row by, drawn at its end while their modifier is held.
+/// The key the agent keys reach a row by, drawn at its end: with `shortcut_hints` the row's own key (`⌘1`), else the
+/// bare number while their modifier is held.
 fn number(c: &ViewCtx, numbers: &[String], r: &Row, selected: bool) -> Option<Div> {
     let n = numbers.iter().position(|k| *k == r.key)?;
     let fg = row_fg(c.t, selected, c.focused, c.t.secondary);
-    Some(shortcut(c.t, &(n + 1).to_string()).flex_none().text_color(fg))
+    match crate::keys::agent_bind(n).and_then(|b| c.hint_label(b)) {
+        Some(label) => Some(super::key_hint_inline(c.t, &label).text_color(fg)),
+        None => Some(shortcut(c.t, &(n + 1).to_string()).flex_none().text_color(fg)),
+    }
 }
 
 /// The field of the mode that has one: the live one when the view has made it, else (a scene) a drawn one.
@@ -880,7 +905,7 @@ fn body(
     };
     for (i, child) in children(listing, st).into_iter().enumerate() {
         let el = match child {
-            Child::Item(h @ Item::Head { .. }) => heading(t, h, i, out.is_empty(), extras.head),
+            Child::Item(h @ Item::Head { .. }) => heading(c, h, i, out.is_empty(), extras.head),
             Child::Item(Item::More { group, hidden }) => more_row(t, group, hidden, i, extras.head),
             Child::Item(Item::Row(r)) => {
                 let sel = Some(at) == current;
@@ -910,7 +935,7 @@ fn narrow_view(
     let t = c.t;
     let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n| narrow_row(c, listing, r, sel, n), pick);
     let find = find_field(t, st, line);
-    let filters = filter_bar(t, &listing.shape, extras.head);
+    let filters = filter_bar(c, &listing.shape, extras.head);
     let list_body = if rows.is_empty() {
         div()
             .flex_1()
@@ -975,9 +1000,15 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
             listing.label(&r.project).to_string(),
         ))
         .child(div().flex_1())
-        .child(status(t, r, on))
+        .child(status(t, r, on));
+    let bottom = div()
+        .flex()
+        .items_center()
+        .gap(px(metrics::GRID))
+        .min_w_0()
+        .child(title("narrow-title").flex_1())
         .children(number);
-    card.flex_col().items_stretch().gap(px(0.)).child(top).child(title("narrow-title"))
+    card.flex_col().items_stretch().gap(px(0.)).child(top).child(bottom)
 }
 
 /// The end of a card's first line: a running agent works, one that needs the user says so, the rest give their age
@@ -1072,7 +1103,7 @@ fn wide_view(
                 .child(div().flex_1().min_w_0().child(find_field(t, st, line)))
                 .child(small(t).flex_none().child(crate::ux::copy::count(listing.rows.len(), "agent", "agents"))),
         )
-        .child(filter_bar(t, &listing.shape, extras.head));
+        .child(filter_bar(c, &listing.shape, extras.head));
 
     let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n| table_row(c, listing, r, w, sel, n), pick);
     // The header row is the column's first child.
@@ -1303,7 +1334,7 @@ mod tests {
         r.title = long.into();
         let l = Listing::of(vec![r.clone()]);
         let t = crate::theme::Theme::build(0);
-        let c = ViewCtx { t: &t, focused: true, dimmed: false };
+        let c = ViewCtx { t: &t, focused: true, dimmed: false, hints: None };
         let wide = crate::ux::press::tests::tips_of(|| drop(table_row(&c, &l, &r, widths(&l), false, None)));
         assert!(wide.iter().any(|s| s == long), "table row: {wide:?}");
         let narrow = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &r, false, None)));

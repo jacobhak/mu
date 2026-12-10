@@ -226,7 +226,7 @@ fn render(t: &Theme, pane: Pane, st: &State) -> AnyElement {
         selected: None,
         scroll: None,
     };
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     div()
         .w(px(view::WIDTH))
         .h(px(view::HEIGHT))

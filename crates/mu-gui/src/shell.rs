@@ -717,6 +717,8 @@ impl Shell {
             .with_notify(self.opts.notify);
         let (km, t) = (self.km.clone(), self.theme.clone());
         let view = cx.new(|cx| SessionView::new(agent, km, t, window, cx));
+        let hints = self.opts.gui.shortcut_hints;
+        view.update(cx, |v, cx| v.set_hints(hints, cx));
         let changed = cx.observe_in(&view, window, move |this, _, window, cx| this.on_session_changed(key, window, cx));
         let event = cx.subscribe_in(&view, window, move |this, _, ev: &SessionEvent, window, cx| {
             this.on_session_event(key, ev, window, cx)
@@ -978,6 +980,8 @@ impl Shell {
             }
             let (t, km) = (self.theme.clone(), self.km.clone());
             let view = cx.new(|cx| TileView::new(kind.clone(), t, km, cx));
+            let (hints, counts) = (self.opts.gui.shortcut_hints, self.opts.gui.jump_counts);
+            view.update(cx, |v, cx| v.set_hints(hints, counts, cx));
             let sub = cx
                 .subscribe_in(&view, window, |this, _, ev: &TileEvent, window, cx| this.on_tile_event(ev, window, cx));
             self.views.push(Held { kind, view, _sub: sub });

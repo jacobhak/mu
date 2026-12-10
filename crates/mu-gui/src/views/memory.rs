@@ -84,6 +84,14 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
         ));
     let (external, save) = (press.clone(), press.clone());
     let save_key = if cfg!(target_os = "macos") { "s-s" } else { "C-s" };
+    let external_key = match c.hint_label(&mu_front::keymap::EDIT_EXTERNAL) {
+        Some(label) => super::key_hint_inline(t, &label),
+        None => super::shortcut(t, "C-g"),
+    };
+    let save_hint = match c.hint_label(&mu_front::keymap::MEMORY_SAVE) {
+        Some(label) => super::key_hint_inline(t, &label),
+        None => super::shortcut(t, save_key),
+    };
     let footer = div()
         .flex()
         .justify_end()
@@ -93,16 +101,14 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
         .pb(px(metrics::PAD))
         .child(press::pressable_fill(
             "memory-external",
-            button(t, "Open in External Editor", false).gap(px(metrics::GRID)).child(super::shortcut(t, "C-g")),
+            button(t, "Open in External Editor", false).gap(px(metrics::GRID)).child(external_key),
             None,
             press::KeyRoute::Bind(&mu_front::keymap::EDIT_EXTERNAL),
             move |_, w, cx| external(Outcome::OpenExternal, w, cx),
         ))
         .child(press::pressable_fill(
             "memory-save",
-            button(t, "Save", true)
-                .gap(px(metrics::GRID))
-                .child(super::shortcut(t, save_key).text_color(t.on_selection)),
+            button(t, "Save", true).gap(px(metrics::GRID)).child(save_hint.text_color(t.on_selection)),
             None,
             press::KeyRoute::Nav("Cmd+S / Ctrl+S"),
             move |_, w, cx| save(Outcome::Save, w, cx),

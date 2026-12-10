@@ -51,7 +51,8 @@ impl SessionView {
         let _frame = crate::guard::Render::begin();
         self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
         let toggle = Self::toggle_fn(cx);
-        let c = ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed };
+        let c =
+            ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed, hints: self.hints.then_some(&*self.km) };
         let unit = transcript::render_unit(&c, &self.agent, &self.transcript, &toggle, &self.unit_keys, ix);
         // The pictures the unit drew an icon for are asked for once the frame is done: images that are never shown
         // are never fetched.
@@ -125,7 +126,7 @@ impl Render for SessionView {
         let focused = self.focused;
         let mode = self.key_mode();
         let title = self.title();
-        let c = ViewCtx { t: &self.t, focused, dimmed: self.dimmed };
+        let c = ViewCtx { t: &self.t, focused, dimmed: self.dimmed, hints: self.hints.then_some(&*self.km) };
 
         let weak: WeakEntity<Self> = cx.weak_entity();
         let menu_pick: tile::Pick = Rc::new(move |press, window, cx: &mut App| {
@@ -150,7 +151,7 @@ impl Render for SessionView {
                     cx.notify();
                 });
             });
-            transcript_area = transcript_area.child(transcript::pill_click(c.t, jump));
+            transcript_area = transcript_area.child(transcript::pill_click(&c, jump));
         }
         let weak: WeakEntity<Self> = cx.weak_entity();
         let fold_todo: transcript::TodoFold = Rc::new(move |_, cx: &mut App| {
@@ -160,7 +161,7 @@ impl Render for SessionView {
             });
         });
         transcript_area = transcript_area.children(transcript::todo_overlay(
-            c.t,
+            &c,
             &self.agent.todo,
             self.todo_open,
             &self.todo_scroll,
@@ -223,7 +224,7 @@ impl Render for SessionView {
             });
         });
         let quick = self.quick_image(cx).map(|(n, img)| quicklook::view(&c, &img, n, &close));
-        let context_menu = self.pointer.menu.as_ref().map(|m| context::view(c.t, &self.menu_items(), m.at, &pick));
+        let context_menu = self.pointer.menu.as_ref().map(|m| context::view(&c, &self.menu_items(), m.at, &pick));
         div()
             .track_focus(&self.focus)
             .key_context("window")

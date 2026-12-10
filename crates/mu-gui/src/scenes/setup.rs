@@ -109,7 +109,7 @@ pub fn scenes() -> Vec<Scene> {
 
 /// The panel over the window, under its scrim.
 fn panel(t: &Theme, p: Panel) -> AnyElement {
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     let body = div().size_full().bg(t.chrome);
     div()
         .size_full()
@@ -121,7 +121,7 @@ fn panel(t: &Theme, p: Panel) -> AnyElement {
 
 /// The panel with no scrim over the window: the theme picker's preview stays true.
 fn unscrimmed(t: &Theme, p: Panel) -> AnyElement {
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     div()
         .size_full()
         .relative()
@@ -457,13 +457,13 @@ fn memory_diff() -> Panel {
 
 fn memory_editor(t: &Theme, cx: &mut App) -> AnyElement {
     let _ = cx;
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     div().size_full().bg(t.chrome).child(memory::editor(&c)).into_any_element()
 }
 
 fn memory_external(t: &Theme, cx: &mut App) -> AnyElement {
     let _ = cx;
-    let c = ViewCtx { t, focused: true, dimmed: false };
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     div().size_full().relative().bg(t.chrome).child(floating::layer(t, memory::external(&c))).into_any_element()
 }
 

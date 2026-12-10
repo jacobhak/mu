@@ -558,7 +558,7 @@ impl Render for Settings {
             selected: (self.pane != Pane::Keys).then_some(self.pane_at),
             scroll: Some(&self.pane_scroll),
         };
-        let c = ViewCtx { t: &t, focused: true, dimmed: false };
+        let c = ViewCtx { t: &t, focused: true, dimmed: false, hints: None };
         let body = view::window(&c, &model, &ask);
         div()
             .key_context("window settings")

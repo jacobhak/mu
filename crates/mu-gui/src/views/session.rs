@@ -112,7 +112,11 @@ pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>
             Open::Folder => "place-folder",
             Open::Host => "place-host",
         };
-        let el = place_button(t, i, value, emphasized, open);
+        let hint = match which {
+            Open::Folder => c.hint(&mu_front::keymap::FOLDER_PICKER),
+            Open::Host => c.hints.map(|_| super::key_hint_inline(t, "/remote")),
+        };
+        let el = place_button(t, i, value, emphasized, open, hint);
         match pick {
             Some(pick) => {
                 let choose = pick.clone();
@@ -167,7 +171,7 @@ fn dismissing(pop: Div, pick: Option<&Pick>) -> Div {
 
 /// A pop-up button (HIG pop-up buttons): icon, value, chevron on `fill`. `emphasized` for the folder, which stands
 /// where the title does.
-fn place_button(t: &Theme, i: Icon, value: &str, emphasized: bool, open: bool) -> Div {
+fn place_button(t: &Theme, i: Icon, value: &str, emphasized: bool, open: bool, hint: Option<Div>) -> Div {
     div()
         .flex()
         .flex_shrink(1.0)
@@ -187,6 +191,7 @@ fn place_button(t: &Theme, i: Icon, value: &str, emphasized: bool, open: bool) -
                 .child(value.to_string()),
             value.to_string(),
         ))
+        .children(hint)
         .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.tertiary))
 }
 
@@ -269,6 +274,7 @@ fn header_row(t: &Theme) -> Div {
 fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
     let t = c.t;
     let toggle = pick.clone();
+    let palette_hint = c.hint(&mu_front::keymap::WINDOW_FULL_PALETTE);
     row_ = row_.child(press::tip(
         press::pressable_fill(
             "tile-menu",
@@ -277,16 +283,20 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(metrics::CONTROL_H_SM))
+                .gap(px(metrics::GRID))
+                .h(px(metrics::CONTROL_H_SM))
+                .min_w(px(metrics::CONTROL_H_SM))
+                .when(palette_hint.is_some(), |d| d.px(px(metrics::GRID)))
                 .rounded(px(metrics::RADIUS))
                 .when(menu.open, |d| d.bg(t.fill))
                 .debug_selector(|| "tile-menu".to_string())
-                .child(icon(Icon::Ellipsis, ty::BODY, t.secondary)),
+                .child(icon(Icon::Ellipsis, ty::BODY, t.secondary))
+                .children(palette_hint),
             Some(t.fill),
             press::KeyRoute::Bind(&mu_front::keymap::WINDOW_FULL_PALETTE),
             move |_, window, cx| toggle(Press::Toggle, window, cx),
         ),
-        "Actions",
+        c.tip("Actions", &mu_front::keymap::WINDOW_FULL_PALETTE),
     ));
     if menu.open {
         let close = pick.clone();
@@ -308,16 +318,22 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                             Item::Detach => press::KeyRoute::Bind(&mu_front::keymap::WINDOW_CLOSE_TILE),
                             Item::Stop => press::KeyRoute::Bind(&mu_front::keymap::WINDOW_STOP_AGENT),
                         };
-                        let r =
-                            press::pressable_fill(
-                                item.id(),
-                                row(t, false, true)
-                                    .debug_selector(move || item.id().to_string())
-                                    .child(press::truncated("label", div().flex_1().child(item.label()), item.label())),
-                                Some(t.fill),
-                                key,
-                                move |_, window, cx| choose(Press::Item(item), window, cx),
-                            );
+                        let hint = match item {
+                            Item::Rename => c.hints.map(|_| super::key_hint_inline(t, "/rename")),
+                            Item::Fork => c.hints.map(|_| super::key_hint_inline(t, "/fork")),
+                            Item::Detach => c.hint(&mu_front::keymap::WINDOW_CLOSE_TILE),
+                            Item::Stop => c.hint(&mu_front::keymap::WINDOW_STOP_AGENT),
+                        };
+                        let r = press::pressable_fill(
+                            item.id(),
+                            row(t, false, true)
+                                .debug_selector(move || item.id().to_string())
+                                .child(press::truncated("label", div().flex_1().child(item.label()), item.label()))
+                                .children(hint),
+                            Some(t.fill),
+                            key,
+                            move |_, window, cx| choose(Press::Item(item), window, cx),
+                        );
                         sep.into_iter().chain(std::iter::once(r.into_any_element()))
                     })),
             )),
