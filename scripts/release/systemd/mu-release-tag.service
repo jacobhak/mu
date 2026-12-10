@@ -1,0 +1,15 @@
+[Unit]
+Description=mu nightly release tagger
+StartLimitIntervalSec=30m
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=GIT_CONFIG_GLOBAL=%h/.mu/release/gitconfig GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1
+Environment=GITHUB_REPOSITORY=jacobhak/mu
+WorkingDirectory=%h/.mu/release/mu
+ExecStart=/bin/bash -c 'set -euo pipefail; git fetch -q --prune --prune-tags origin && git reset -q --hard origin/main && exec scripts/release-nightly.sh tag "$(git rev-parse origin/main)"'
+TimeoutStartSec=10m
+Restart=on-failure
+RestartSec=5m

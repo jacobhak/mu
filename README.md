@@ -28,7 +28,7 @@ mu also adds a few things omp doesn't have:
 
 Early and experimental: started in October 2026 and changing quickly.
 
-- No stable version. GitHub Actions schedules releases independently of maintenance; releases are builds of `main`, tagged `mu-YYYYMMDD-<sha>` and published once the release checks pass. Config, flags and plugin interfaces can change without notice.
+- No stable version. Releases are scheduled independently of maintenance; each release is a build of `main`, tagged `mu-YYYYMMDD-<sha>` and published once the release checks pass. Config, flags and plugin interfaces can change without notice.
 - Providers: Anthropic, OpenAI and Baseten work with an API key you add in mu (`/login`, `mu auth add <provider>`), and OpenAI models also run on your ChatGPT plan (`/login`). Neither involves a gateway. Every other provider, and subscription logins, go through the `mu-gateway` plugin that ships with mu, which needs the omp CLI (`install.sh --with-omp`, about 300 MB; sign in from `/login`). Details in [Providers](docs/providers.md).
 - Prebuilt for Linux x86_64 and macOS arm64; other platforms are untested.
 - No support promised. Issues and PRs are welcome but may go unanswered.
@@ -74,7 +74,7 @@ Usage, configuration and the individual features are documented in [`docs/`](doc
 
 ### Maintenance bot
 
-A local systemd timer keeps mu current with oh-my-pi and publishes the releases; see [`scripts/maint`](scripts/maint/README.md).
+Local systemd timers keep mu current with oh-my-pi ([`scripts/maint`](scripts/maint/README.md)) and tag nightly releases (`scripts/release/setup.sh`).
 
 ## License
 
