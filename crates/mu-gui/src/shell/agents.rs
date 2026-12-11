@@ -625,7 +625,7 @@ impl Shell {
             OpenSession::Fit => {
                 let tab = self.tab();
                 let (left, right) = (tab.left_on && tab.left.is_some(), tab.right_on && tab.right.is_some());
-                let width = f32::from(window.viewport_size().width);
+                let width = f32::from(window.viewport_size().width) / crate::zoom::factor(window);
                 if fits(width, (left, right), tab.columns(), self.opts.gui.min_tile_width) {
                     self.tab_mut().fit(kind);
                 } else {

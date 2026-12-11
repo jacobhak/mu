@@ -9,8 +9,9 @@ use super::{
 use crate::bridge::HostProxy;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{self, Confirmed, Refusal, copy, press};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, ElementId, Hsla, SharedString, Stateful, div, px};
+use gpui::{AnyElement, Div, ElementId, Hsla, SharedString, Stateful, div};
 use mu_base::events::{JobChanges, JobKind, SubagentState, SubagentStatus};
 use mu_front::agent_view::AgentView;
 use mu_front::host::results::{self, Applied, ResultArgs};
@@ -271,11 +272,11 @@ fn port_list(ports: &[u16]) -> String {
 
 fn cell(id: impl Into<ElementId>, d: Div, w: f32, text: impl Into<SharedString>) -> Stateful<Div> {
     let text: SharedString = text.into();
-    press::truncated(id, d.w(px(w)).flex_none().child(text.clone()), text)
+    press::truncated(id, d.w(pt(w)).flex_none().child(text.clone()), text)
 }
 
 fn name_cell() -> Div {
-    div().flex().items_center().gap(px(metrics::GRID)).flex_1().min_w_0()
+    div().flex().items_center().gap(pt(metrics::GRID)).flex_1().min_w_0()
 }
 
 /// Each fixed column's width: its widest cell (or header) in characters, at the small style's size.
@@ -321,17 +322,17 @@ fn wide_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::Scroll
     let header = div()
         .flex()
         .items_center()
-        .gap(px(metrics::STACK))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::STACK))
+        .p(pt(metrics::PAD))
         .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Jobs"))
         .child(small(t).child(format!("{running} running · {finished} finished")));
 
     let w = widths(jobs);
     let rows = scroll_list("jobs-table", Some(st.at))
-        .max_h(px(metrics::ROW_H * TABLE_ROWS))
+        .max_h(pt(metrics::ROW_H * TABLE_ROWS))
         .children(jobs.iter().enumerate().map(|(i, j)| job_row(c, j, w, i, i == st.at)));
     let table =
-        div().flex().flex_col().flex_none().px(px(metrics::PAD)).pb(px(metrics::PAD)).child(head_row(t, w)).child(rows);
+        div().flex().flex_col().flex_none().px(pt(metrics::PAD)).pb(pt(metrics::PAD)).child(head_row(t, w)).child(rows);
 
     let mut root = div().flex().flex_col().size_full().child(header).child(table);
     if let Some(j) = jobs.get(st.at) {
@@ -348,8 +349,8 @@ fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::Scro
     let list = scroll_list("jobs-list", Some(st.at))
         .flex_1()
         .min_h_0()
-        .px(px(metrics::PAD))
-        .pb(px(metrics::GRID))
+        .px(pt(metrics::PAD))
+        .pb(pt(metrics::GRID))
         .children(jobs.iter().enumerate().map(|(i, j)| narrow_row(c, j, i, i == st.at)));
     let mut root = div()
         .flex()
@@ -360,8 +361,8 @@ fn narrow_view(c: &ViewCtx, jobs: &[Job], st: &State, scroll: Option<&gpui::Scro
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(metrics::STACK))
-                .p(px(metrics::PAD))
+                .gap(pt(metrics::STACK))
+                .p(pt(metrics::PAD))
                 .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Jobs"))
                 .child(press::truncated(
                     "jobs-count",
@@ -405,7 +406,7 @@ fn narrow_row(c: &ViewCtx, j: &Job, at: usize, selected: bool) -> Div {
         );
     row(t, sel, foc)
         .items_start()
-        .py(px(metrics::GRID))
+        .py(pt(metrics::GRID))
         .child(icon(i, ty::BODY, row_fg(t, sel, foc, color)))
         .child(div().flex_1().min_w_0().child(title).child(detail))
 }
@@ -426,9 +427,9 @@ fn footer(c: &ViewCtx, j: Option<&Job>, any_running: bool) -> Div {
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(metrics::STACK))
-        .px(px(metrics::PAD))
-        .py(px(metrics::GRID))
+        .gap(pt(metrics::STACK))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::GRID))
         .children(j.is_some().then(|| key(&keymap::JOBS_OPEN, "Enter", "Open")))
         .children(running.then(|| key(&keymap::JOBS_KILL, "x", "Cancel")))
         .children(any_running.then(|| key(&keymap::JOBS_KILL_ALL, "X", "Cancel all")))
@@ -443,17 +444,17 @@ fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
 }
 
 fn hint_row(t: &Theme, key: Div, what: &str) -> Div {
-    div().flex().items_center().gap(px(metrics::GRID)).child(key).child(small(t).child(what.to_string()))
+    div().flex().items_center().gap(pt(metrics::GRID)).child(key).child(small(t).child(what.to_string()))
 }
 
 fn head_row(t: &Theme, w: Widths) -> Div {
     small(t)
         .flex()
         .items_center()
-        .gap(px(metrics::COLUMN))
-        .min_h(px(metrics::ROW_H))
-        .px(px(metrics::GRID))
-        .child(name_cell().child(div().w(px(ty::BODY.line)).flex_none()).child(press::truncated(
+        .gap(pt(metrics::COLUMN))
+        .min_h(pt(metrics::ROW_H))
+        .px(pt(metrics::GRID))
+        .child(name_cell().child(div().w(pt(ty::BODY.line)).flex_none()).child(press::truncated(
             "head-name",
             small(t).child("Name"),
             "Name",
@@ -473,7 +474,7 @@ fn job_row(c: &ViewCtx, j: &Job, w: Widths, at: usize, selected: bool) -> Div {
     let muted = row_fg(t, selected, c.focused, t.secondary);
     let id = |col: &'static str| press::child_id(press::item_id("job", at), col);
     row(t, selected, c.focused)
-        .gap(px(metrics::COLUMN))
+        .gap(pt(metrics::COLUMN))
         .child(name_cell().child(icon(i, ty::BODY, row_fg(t, selected, c.focused, color))).child(press::truncated(
             id("name"),
             ui(t).text_color(label).child(j.name.clone()),
@@ -511,13 +512,13 @@ fn details(c: &ViewCtx, j: &Job, st: &State, scroll: Option<&gpui::ScrollHandle>
         pairs.push(("Ports", ports));
     }
     let label_w = pairs.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0) as f32 * ty::SUBHEADLINE.size;
-    let mut rows = div().flex().flex_col().gap(px(metrics::GRID));
+    let mut rows = div().flex().flex_col().gap(pt(metrics::GRID));
     for (i, (label, value)) in pairs.into_iter().enumerate() {
         rows = rows.child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
                 .child(cell(press::item_id("job-label", i), small(t), label_w, label).text_right())
                 .child(press::truncated(press::item_id("job-value", i), ui(t).flex_1().child(value.clone()), value)),
         );
@@ -526,7 +527,7 @@ fn details(c: &ViewCtx, j: &Job, st: &State, scroll: Option<&gpui::ScrollHandle>
     let name = text(t, ty::HEADLINE)
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .child(icon(i, ty::HEADLINE, color))
         .child(j.name.clone());
 
@@ -535,7 +536,7 @@ fn details(c: &ViewCtx, j: &Job, st: &State, scroll: Option<&gpui::ScrollHandle>
             meta(t)
                 .flex()
                 .items_center()
-                .gap(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
                 .child(icon(Icon::ExternalLink, ty::CALLOUT, t.secondary))
                 .child(format!("forwarded :{p} → localhost:{p}")),
         ),
@@ -555,8 +556,8 @@ fn details(c: &ViewCtx, j: &Job, st: &State, scroll: Option<&gpui::ScrollHandle>
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap(px(metrics::STACK))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::STACK))
+        .p(pt(metrics::PAD))
         .child(name)
         .child(rows)
         .children(forwarded)
@@ -585,7 +586,7 @@ fn output_card(
         .min_h_0()
         .overflow_y_scroll()
         .when_some(scroll, |d, h| d.track_scroll(h))
-        .p(px(metrics::PAD))
+        .p(pt(metrics::PAD))
         .child(body)
         .into_any_element()
 }

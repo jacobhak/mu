@@ -9,8 +9,9 @@ use crate::keys::Prim;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::Sentence;
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, ElementId, Hsla, MouseButton, Pixels, Point, ScrollHandle, Window, div, px};
+use gpui::{AnyElement, App, Div, ElementId, Hsla, MouseButton, Pixels, Point, ScrollHandle, Window, div};
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
 use mu_front::agent_view::AgentView;
@@ -144,14 +145,14 @@ pub fn unit_index(keys: &[UnitKey], id: BlockId) -> Option<usize> {
 /// The units as one column, every one of them built.
 pub fn content(c: &ViewCtx, v: &AgentView, st: &TranscriptState, toggle: &Toggle) -> Div {
     let t = c.t;
-    let mut col = ui(t).flex().flex_none().flex_col().w_full().px(px(metrics::PAD)).py(px(metrics::PAD));
+    let mut col = ui(t).flex().flex_none().flex_col().w_full().px(pt(metrics::PAD)).py(pt(metrics::PAD));
     let keys = keys(v, st);
     for i in 0..keys.len() {
         col = col.child(render_unit(c, v, st, toggle, &keys, i));
     }
     // Room under the last block so the pill never covers it.
     if st.new_output {
-        col = col.child(div().flex_none().h(px(metrics::CONTROL_H_SM + metrics::PAD)));
+        col = col.child(div().flex_none().h(pt(metrics::CONTROL_H_SM + metrics::PAD)));
     }
     col
 }
@@ -266,14 +267,14 @@ pub fn render_unit(
         _ => "block",
     };
     el.debug_selector(move || name.to_string())
-        .pt(px(key.top))
+        .pt(pt(key.top))
         .child(
             div()
                 .w_full()
-                .max_w(px(metrics::PROSE_MAX_W))
+                .max_w(pt(metrics::PROSE_MAX_W))
                 .mx_auto()
                 .min_w_0()
-                .when_some(tint, |d, bg| d.bg(bg).rounded(px(metrics::RADIUS)))
+                .when_some(tint, |d, bg| d.bg(bg).rounded(pt(metrics::RADIUS)))
                 .child(unit.render(&cx, &here)),
         )
         .into_any_element()
@@ -621,9 +622,9 @@ fn thinking_rail(t: &Theme, md: &Markdown, select: Option<markdown::TextSelect>)
         .flex()
         .w_full()
         .min_w_0()
-        .gap(px(metrics::PAD))
-        .pl(px(metrics::GRID))
-        .child(div().flex_none().w(px(2.0)).rounded(px(1.0)).bg(t.border))
+        .gap(pt(metrics::PAD))
+        .pl(pt(metrics::GRID))
+        .child(div().flex_none().w(pt(2.0)).rounded(pt(1.0)).bg(t.border))
         .child(div().flex_1().min_w_0().child(markdown::view_selectable(
             t,
             md,
@@ -637,7 +638,7 @@ fn thinking_rail(t: &Theme, md: &Markdown, select: Option<markdown::TextSelect>)
 /// the open text would sit below the committed paragraphs and jump down every time one is committed.
 fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
     let t = cx.t;
-    let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID));
+    let mut col = div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID));
     if let Some(md) = &l.md {
         col = col.child(thinking_rail(t, md, None));
     }
@@ -666,7 +667,7 @@ fn thinking(cx: &Cx<'_>, e: &Entry, md: &Markdown, secs: Option<u64>, here: &Her
     };
     let slot = lead(t, here, body.then_some(e.fold), Icon::Brain, t.tertiary);
     let head = row_of(t, slot, t.secondary, format!("Thought for {s}s"));
-    let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID)).child(fold_head(cx, e, body, head));
+    let mut col = div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID)).child(fold_head(cx, e, body, head));
     if body && e.fold.expanded() {
         col = col.child(thinking_rail(t, md, text_select(cx, e.id)));
     }
@@ -684,7 +685,7 @@ fn thoughts(cx: &Cx<'_>, rows: &[&Entry], shown: bool, here: &Here) -> AnyElemen
             }
             _ => None,
         });
-        div().flex().flex_col().w_full().min_w_0().gap(px(metrics::PARA_GAP)).children(text)
+        div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::PARA_GAP)).children(text)
     };
     if shown {
         return rails().into_any_element();
@@ -697,7 +698,7 @@ fn thoughts(cx: &Cx<'_>, rows: &[&Entry], shown: bool, here: &Here) -> AnyElemen
         .flex_col()
         .w_full()
         .min_w_0()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .child(fold_head(cx, first, true, head))
         .when(first.fold.expanded(), |c| c.child(rails()))
         .into_any_element()
@@ -755,7 +756,7 @@ fn error(cx: &Cx<'_>, text: Sentence) -> AnyElement {
     card(t)
         .w_full()
         .min_w_0()
-        .p(px(metrics::PAD))
+        .p(pt(metrics::PAD))
         .child(icon_row(t, Icon::CircleAlert, t.err, t.err, sentences(text)))
         .into_any_element()
 }
@@ -776,14 +777,14 @@ fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
             let head = ui(t)
                 .flex()
                 .items_center()
-                .gap(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
                 .child(div().flex_none().font_weight(ty::BODY.emphasized).child(format!("/skill:{}", call.name)))
                 .child(press::truncated(
                     press::item_id("skill-path", id.0 as usize),
                     small(t).child(format!("· {}", tilde(call.path, cx.v.home()))),
                     format!("· {}", tilde(call.path, cx.v.home())),
                 ));
-            let mut body = div().flex().flex_col().gap(px(metrics::GRID)).child(head);
+            let mut body = div().flex().flex_col().gap(pt(metrics::GRID)).child(head);
             if !call.args.is_empty() {
                 body = body.child(md_div_selectable(t, call.args, false, false, text_select(cx, id)));
             }
@@ -798,10 +799,10 @@ fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
         .min_w_0()
         .max_w(gpui::relative(0.82))
         .overflow_hidden()
-        .gap(px(metrics::STACK))
-        .px(px(14.0))
-        .py(px(9.0))
-        .rounded(px(14.0))
+        .gap(pt(metrics::STACK))
+        .px(pt(14.0))
+        .py(pt(9.0))
+        .rounded(pt(14.0))
         .bg(t.fill)
         .border_1()
         .border_color(t.border)
@@ -860,8 +861,8 @@ fn thumbs(cx: &Cx<'_>, id: BlockId, images: &[ImageRef], indent: f32) -> Div {
     div()
         .flex()
         .flex_wrap()
-        .gap(px(metrics::GRID))
-        .pl(px(indent))
+        .gap(pt(metrics::GRID))
+        .pl(pt(indent))
         .children(images.iter().enumerate().map(|(n, img)| thumb(cx, id, n, img)))
 }
 
@@ -871,8 +872,8 @@ fn thumb(cx: &Cx<'_>, id: BlockId, index: usize, img: &ImageRef) -> Div {
     let t = cx.t;
     let frame = div()
         .flex_none()
-        .size(px(metrics::THUMB))
-        .rounded(px(metrics::RADIUS))
+        .size(pt(metrics::THUMB))
+        .rounded(pt(metrics::RADIUS))
         .overflow_hidden()
         .bg(t.fill)
         .flex()
@@ -929,10 +930,10 @@ fn pill_with(c: &ViewCtx, on_click: Option<PillClick>) -> Div {
     let badge = ui(t)
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
-        .h(px(metrics::CONTROL_H_SM))
-        .px(px(metrics::PAD))
-        .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+        .gap(pt(metrics::GRID))
+        .h(pt(metrics::CONTROL_H_SM))
+        .px(pt(metrics::PAD))
+        .rounded(pt(metrics::capsule(metrics::CONTROL_H_SM)))
         .bg(t.raised)
         .shadow(t.overlay_shadow())
         .child(icon(Icon::ArrowDown, ty::BODY, t.label))
@@ -949,7 +950,7 @@ fn pill_with(c: &ViewCtx, on_click: Option<PillClick>) -> Div {
         .into_any_element(),
         None => badge.id("new-output-pill").into_any_element(),
     };
-    div().absolute().bottom(px(metrics::PAD)).left_0().right_0().flex().justify_center().child(badge)
+    div().absolute().bottom(pt(metrics::PAD)).left_0().right_0().flex().justify_center().child(badge)
 }
 
 /// A call's results under one head: the header's row, then what each of the call's blocks shows.
@@ -963,7 +964,7 @@ fn results(
 ) -> AnyElement {
     let facts = facts_of(blocks);
     let headed = blocks.iter().any(|b| matches!(b, ToolBlock::Header { .. }));
-    let mut col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID));
+    let mut col = div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID));
     for b in blocks {
         if let Some(el) = tool_block(cx, e, here, foldable, &facts, b) {
             col = col.child(el);
@@ -1003,7 +1004,7 @@ fn tool_block(
         | ToolBlock::Image { .. }
         | ToolBlock::Count { .. } => return None,
         ToolBlock::Diff { path, lang, diff: text, .. } => {
-            let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(metrics::GRID)).child(diff::view(
+            let mut col = div().w_full().min_w_0().flex().flex_col().gap(pt(metrics::GRID)).child(diff::view(
                 t,
                 here.id("diff"),
                 path,
@@ -1022,12 +1023,12 @@ fn tool_block(
             col.into_any_element()
         }
         ToolBlock::Review { md, needs_fixes: _ } => {
-            card(t).w_full().min_w_0().p(px(metrics::PAD)).child(md_div(t, md, false, true)).into_any_element()
+            card(t).w_full().min_w_0().p(pt(metrics::PAD)).child(md_div(t, md, false, true)).into_any_element()
         }
         ToolBlock::Ask { questions, answers } => ask(cx, questions, answers, indent),
         ToolBlock::Chart(c) => super::chart::view(t, c),
         ToolBlock::Todo { phases } => {
-            card(t).w_full().min_w_0().px(px(metrics::PAD)).py(px(10.0)).child(todo_rows(t, phases)).into_any_element()
+            card(t).w_full().min_w_0().px(pt(metrics::PAD)).py(pt(10.0)).child(todo_rows(t, phases)).into_any_element()
         }
         ToolBlock::Text { text, heading } => text_rows(cx, e, text, *heading, indent),
         ToolBlock::Error { text } => error_rows(cx, e, text, indent),
@@ -1089,9 +1090,9 @@ fn streaming(cx: &Cx<'_>, here: &Here, name: &str, args: &Value) -> AnyElement {
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .child(div().px(px(metrics::PAD)).py(px(8.0)).child(head))
+        .child(div().px(pt(metrics::PAD)).py(pt(8.0)).child(head))
         .child(separator(t))
-        .child(div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(rows))
+        .child(div().w_full().min_w_0().bg(t.well).px(pt(metrics::PAD)).py(pt(10.0)).child(rows))
         .into_any_element()
 }
 
@@ -1133,7 +1134,7 @@ fn text_rows(cx: &Cx<'_>, e: &Entry, text: &str, heading: bool, indent: f32) -> 
     let t = cx.t;
     let lines: Vec<&str> = text.lines().collect();
     let shown = if e.fold.expanded() { lines.len() } else { lines.len().min(cx.st.limits.text_cut) };
-    let mut col = div().pl(px(indent)).flex().flex_col();
+    let mut col = div().pl(pt(indent)).flex().flex_col();
     if heading {
         col = col.child(md_div(t, &lines[..shown].join("\n"), false, false));
     } else {
@@ -1152,7 +1153,7 @@ fn error_rows(cx: &Cx<'_>, e: &Entry, text: &str, indent: f32) -> AnyElement {
     let t = cx.t;
     let lines: Vec<&str> = text.lines().collect();
     let shown = if e.fold.expanded() { lines.len().min(cx.st.limits.error_lines) } else { lines.len().min(1) };
-    let mut col = div().pl(px(indent)).flex().flex_col();
+    let mut col = div().pl(pt(indent)).flex().flex_col();
     for (n, l) in lines[..shown].iter().enumerate() {
         let fg = if n == 0 { t.err } else { t.secondary };
         col = col.child(meta(t).text_color(fg).child(l.to_string()));
@@ -1165,7 +1166,7 @@ fn error_rows(cx: &Cx<'_>, e: &Entry, text: &str, indent: f32) -> AnyElement {
 
 fn ask(cx: &Cx<'_>, questions: &[AskQ], answers: &[Option<String>], indent: f32) -> AnyElement {
     let t = cx.t;
-    let mut col = div().pl(px(indent)).flex().flex_col().gap(px(metrics::GRID));
+    let mut col = div().pl(pt(indent)).flex().flex_col().gap(pt(metrics::GRID));
     for (q, a) in questions.iter().zip(answers) {
         let mut item = div().flex().flex_col().min_w_0();
         if let Some(c) = &q.context {
@@ -1204,9 +1205,9 @@ pub fn todo_overlay(c: &ViewCtx, phases: &[Phase], open: bool, scroll: &ScrollHa
         ui(t)
             .flex()
             .items_center()
-            .gap(px(metrics::GRID))
-            .px(px(metrics::STACK))
-            .h(px(metrics::ROW_H))
+            .gap(pt(metrics::GRID))
+            .px(pt(metrics::STACK))
+            .h(pt(metrics::ROW_H))
             .debug_selector(|| "todo-overlay-head".to_string()),
         None,
         press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_TODO),
@@ -1216,8 +1217,8 @@ pub fn todo_overlay(c: &ViewCtx, phases: &[Phase], open: bool, scroll: &ScrollHa
     .child(ui(t).flex_1().font_weight(ty::BODY.emphasized).child("Todo"))
     .child(
         small(t)
-            .px(px(6.0))
-            .py(px(1.0))
+            .px(pt(6.0))
+            .py(pt(1.0))
             .rounded_full()
             .bg(count_bg)
             .text_color(count_fg)
@@ -1233,26 +1234,26 @@ pub fn todo_overlay(c: &ViewCtx, phases: &[Phase], open: bool, scroll: &ScrollHa
             .flex_col()
             .overflow_y_scroll()
             .track_scroll(scroll)
-            .max_h(px(metrics::ROW_H * TODO_ROWS))
-            .px(px(metrics::GRID))
-            .pb(px(metrics::GRID))
+            .max_h(pt(metrics::ROW_H * TODO_ROWS))
+            .px(pt(metrics::GRID))
+            .pb(pt(metrics::GRID))
             .child(todo_rows(t, phases))
     });
     Some(
         div()
             .absolute()
-            .top(px(metrics::PAD))
-            .right(px(metrics::PAD))
-            .w(px(TODO_W))
+            .top(pt(metrics::PAD))
+            .right(pt(metrics::PAD))
+            .w(pt(TODO_W))
             .max_w_full()
-            .child(popover(t).p(px(0.0)).occlude().child(head).children(body)),
+            .child(popover(t).p(pt(0.0)).occlude().child(head).children(body)),
     )
 }
 
 /// The checklist: a row per task, the phase's name above each phase when there are several.
 fn todo_rows(t: &Theme, phases: &[Phase]) -> Div {
     let multi = phases.len() > 1;
-    let mut rows = div().flex().flex_col().gap(px(metrics::GRID));
+    let mut rows = div().flex().flex_col().gap(pt(metrics::GRID));
     for p in phases {
         if multi {
             rows = rows.child(small(t).child(p.name.clone()));
@@ -1277,7 +1278,7 @@ fn todo_row(t: &Theme, task: &Task) -> Div {
         _ => task.content.clone(),
     };
     let lead =
-        div().flex().flex_none().items_center().justify_center().size(px(ty::BODY.line)).child(icon(i, ty::BODY, fg));
+        div().flex().flex_none().items_center().justify_center().size(pt(ty::BODY.line)).child(icon(i, ty::BODY, fg));
     row_of(t, lead, tone, text)
 }
 
@@ -1320,7 +1321,7 @@ fn bash_card(
         .flex_grow(1.0)
         .items_center()
         .min_w_0()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .debug_selector(|| "bash-title".to_string())
         .child(slot)
         .children((!in_well).then(|| {
@@ -1334,9 +1335,9 @@ fn bash_card(
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_x(px(metrics::STACK))
-        .px(px(metrics::PAD))
-        .py(px(8.0))
+        .gap_x(pt(metrics::STACK))
+        .px(pt(metrics::PAD))
+        .py(pt(8.0))
         .child(title)
         .child(status.ml_auto());
     let head = match fold_of {
@@ -1355,15 +1356,15 @@ fn bash_card(
                 .w_full()
                 .min_w_0()
                 .bg(t.well)
-                .px(px(metrics::PAD))
-                .py(px(10.0))
+                .px(pt(metrics::PAD))
+                .py(pt(10.0))
                 .debug_selector(|| "bash-command".to_string())
                 .child(cmd_lines),
         );
     }
     if let Some(lines) = body {
         out = out.child(separator(t)).child(
-            div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(output_lines(
+            div().w_full().min_w_0().bg(t.well).px(pt(metrics::PAD)).py(pt(10.0)).child(output_lines(
                 t,
                 here.id("output"),
                 lines,
@@ -1377,7 +1378,7 @@ fn bash_card(
 /// every card's icon sits. A success has none, as no other finished tool row marks one.
 fn bash_status(cx: &Cx<'_>, mark: Option<(Icon, Hsla)>, facts: &[Fact]) -> Div {
     let t = cx.t;
-    let mut s = meta(t).flex().flex_none().items_center().gap(px(metrics::GRID));
+    let mut s = meta(t).flex().flex_none().items_center().gap(pt(metrics::GRID));
     for (k, f) in facts.iter().enumerate() {
         if k > 0 {
             s = s.child("·");
@@ -1388,7 +1389,7 @@ fn bash_status(cx: &Cx<'_>, mark: Option<(Icon, Hsla)>, facts: &[Fact]) -> Div {
 }
 
 fn running_status(t: &Theme, elapsed: u64) -> Div {
-    meta(t).flex().flex_none().items_center().gap(px(metrics::GRID)).child(format!("{elapsed}s")).child(icon(
+    meta(t).flex().flex_none().items_center().gap(pt(metrics::GRID)).child(format!("{elapsed}s")).child(icon(
         Icon::Loader,
         ty::CALLOUT,
         t.accent,
@@ -1468,7 +1469,7 @@ fn group(cx: &Cx<'_>, g: &Group<'_>, here: &Here) -> AnyElement {
     let head = ui(t)
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .whitespace_nowrap()
         .text_color(t.secondary)
         .child(slot)
@@ -1478,7 +1479,7 @@ fn group(cx: &Cx<'_>, g: &Group<'_>, here: &Here) -> AnyElement {
         Some(e) => fold_head(cx, e, true, head),
         None => head.into_any_element(),
     };
-    let col = div().flex().flex_col().w_full().min_w_0().gap(px(metrics::GRID)).child(head);
+    let col = div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID)).child(head);
     col.when(fold != Some(Fold::Folded), |c| c.child(sub_grid(cx, here, &jobs))).into_any_element()
 }
 
@@ -1495,10 +1496,10 @@ fn sub_grid(cx: &Cx<'_>, here: &Here, jobs: &[&JobBlock]) -> Div {
         .grid()
         .grid_cols_max_content(cols)
         .items_center()
-        .gap_x(px(metrics::COLUMN))
-        .gap_y(px(metrics::GRID))
+        .gap_x(pt(metrics::COLUMN))
+        .gap_y(pt(metrics::GRID))
         .min_w_0()
-        .pl(px(ty::BODY.line + metrics::GRID))
+        .pl(pt(ty::BODY.line + metrics::GRID))
         .children(cells)
 }
 
@@ -1541,7 +1542,7 @@ fn details(cx: &Cx<'_>, here: &Here, j: &JobBlock) -> AnyElement {
     let JobBlock::Details { task, agent, secs, cwd, last, output_tail } = j else {
         return div().into_any_element();
     };
-    let mut col = div().pl(px(ty::BODY.line + metrics::GRID)).flex().flex_col().min_w_0();
+    let mut col = div().pl(pt(ty::BODY.line + metrics::GRID)).flex().flex_col().min_w_0();
     for l in task {
         col = col.child(meta(t).child(l.clone()));
     }
@@ -1560,7 +1561,7 @@ fn head_row(t: &Theme, id: ElementId, slot: Div, verb: String, target: Option<St
     let mut row = ui(t)
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .whitespace_nowrap()
         .text_color(t.secondary)
         .child(slot)
@@ -1634,7 +1635,7 @@ fn command_of(args: &Value) -> &str {
 /// A block's leading slot. For a foldable block it is the fold chevron while the block is hovered or holds the
 /// cursor, and its icon otherwise; both layers sit in one box, so the slot never moves.
 fn lead(t: &Theme, here: &Here, fold: Option<Fold>, i: Icon, fg: Hsla) -> Div {
-    let slot = div().flex_none().relative().size(px(ty::BODY.line));
+    let slot = div().flex_none().relative().size(pt(ty::BODY.line));
     let Some(fold) = fold else {
         return slot.flex().items_center().justify_center().child(icon(i, ty::BODY, fg));
     };
@@ -1656,7 +1657,7 @@ fn lead(t: &Theme, here: &Here, fold: Option<Fold>, i: Icon, fg: Hsla) -> Div {
 /// `head` as the entry's fold head when `foldable`: a click on it folds the entry.
 fn fold_head(cx: &Cx<'_>, e: &Entry, foldable: bool, head: Div) -> AnyElement {
     if foldable {
-        let hint = cx.view_ctx().hint(&mu_front::keymap::TOGGLE_EXPANDED).map(|h| h.ml_auto().pl(px(metrics::GRID)));
+        let hint = cx.view_ctx().hint(&mu_front::keymap::TOGGLE_EXPANDED).map(|h| h.ml_auto().pl(pt(metrics::GRID)));
         click(head.children(hint), ("fold", e.id.0), e.id, cx.toggle)
     } else {
         head.into_any_element()
@@ -1681,14 +1682,14 @@ fn row_of(t: &Theme, lead: impl IntoElement, fg: Hsla, text: impl IntoElement) -
     ui(t)
         .flex()
         .items_start()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .text_color(fg)
         .child(lead)
         .child(div().flex_1().min_w_0().child(text))
 }
 
 fn icon_row(t: &Theme, i: Icon, icon_fg: Hsla, fg: Hsla, text: impl IntoElement) -> Div {
-    let lead = div().flex().flex_none().items_center().justify_center().size(px(ty::BODY.line)).child(icon(
+    let lead = div().flex().flex_none().items_center().justify_center().size(pt(ty::BODY.line)).child(icon(
         i,
         ty::BODY,
         icon_fg,

@@ -4,8 +4,9 @@
 use super::{Icon, ViewCtx, icon, meta, mono, separator, shortcut, small};
 use crate::theme::{metrics, ty};
 use crate::ux::press;
+use crate::zoom::{self, pt};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Pixels, Window, canvas, div, px};
+use gpui::{AnyElement, App, Pixels, Window, canvas, div};
 use std::rc::Rc;
 
 /// Told the width of the card's screen as each frame lays it out: the terminal is sized to the card, not to the window.
@@ -23,7 +24,7 @@ pub fn card(
     fit: Option<&Fit>,
 ) -> AnyElement {
     let t = c.t;
-    let mut status = meta(t).flex().flex_none().items_center().gap(px(metrics::GRID));
+    let mut status = meta(t).flex().flex_none().items_center().gap(pt(metrics::GRID));
     if waiting {
         status = status.child("waiting for input");
     }
@@ -31,9 +32,9 @@ pub fn card(
     let mut head = div()
         .flex()
         .items_center()
-        .gap(px(metrics::STACK))
-        .px(px(metrics::PAD))
-        .py(px(8.0))
+        .gap(pt(metrics::STACK))
+        .px(pt(metrics::PAD))
+        .py(pt(8.0))
         .child(icon(Icon::Terminal, ty::BODY, t.tertiary))
         .child(press::truncated("pty-command", mono(t).flex_1().child(command.to_string()), command.to_string()))
         .child(status);
@@ -47,21 +48,23 @@ pub fn card(
         .w_full()
         .min_w_0()
         .bg(t.well)
-        .px(px(metrics::PAD))
-        .py(px(10.0))
+        .px(pt(metrics::PAD))
+        .py(pt(10.0))
         .text_color(t.secondary);
     if let Some(fit) = fit {
         let fit = fit.clone();
         let inner = 2.0 * metrics::PAD;
-        let measure =
-            canvas(move |bounds, window, cx| fit(bounds.size.width - px(inner), window, cx), |_, (), _, _| {});
+        let measure = canvas(
+            move |bounds, window, cx| fit(bounds.size.width - zoom::px_in(window, inner), window, cx),
+            |_, (), _, _| {},
+        );
         screen = screen.child(measure.absolute().size_full());
     }
     for (n, row) in rows.iter().enumerate() {
         let line = div().flex_none().flex().items_center().whitespace_nowrap();
         let line = if c.focused && n == cursor.0 {
             let (before, after) = split_at_col(row, cursor.1);
-            let caret = div().flex_none().w(px(metrics::DIVIDER)).h(px(ty::CODE.line)).bg(t.accent);
+            let caret = div().flex_none().w(pt(metrics::DIVIDER)).h(pt(ty::CODE.line)).bg(t.accent);
             line.child(before).child(caret).child(after)
         } else {
             line.child(if row.is_empty() { " ".to_string() } else { row.clone() })

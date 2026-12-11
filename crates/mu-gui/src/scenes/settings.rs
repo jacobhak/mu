@@ -6,8 +6,9 @@ use crate::settings::model::{Editing, Facts, Field, Msg, Prefs};
 use crate::theme::{self, Theme};
 use crate::views::ViewCtx;
 use crate::views::settings::{self as view, Ask, Model, Pane};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, Window, div};
 use mu_base::config::{KeySpec, MuDisplay, MuKeys, MuNotify, MuStatus};
 use mu_base::custom::KeyState;
 use mu_base::roles::RoleView;
@@ -228,8 +229,8 @@ fn render(t: &Theme, pane: Pane, st: &State) -> AnyElement {
     };
     let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     div()
-        .w(px(view::WIDTH))
-        .h(px(view::HEIGHT))
+        .w(pt(view::WIDTH))
+        .h(pt(view::HEIGHT))
         .bg(t.window)
         .text_color(t.text)
         .child(view::window(&c, &model, &ask))

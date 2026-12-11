@@ -4,8 +4,9 @@ use super::fixtures;
 use crate::theme::{Theme, metrics};
 use crate::views::diff;
 use crate::views::markdown::{self, Style};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, Window, div};
 use mu_base::events::AgentEvent;
 use mu_front::block::Block;
 use mu_front::text::markdown::Markdown;
@@ -68,7 +69,7 @@ fn prose_scene(t: &Theme, src: &str) -> AnyElement {
         .iter()
         .map(|(md, linked)| markdown::view(t, md, Style { linked: *linked, muted: false }))
         .collect::<Vec<_>>();
-    div().p(px(metrics::PAD)).flex().flex_col().gap(px(metrics::STACK)).children(blocks).into_any_element()
+    div().p(pt(metrics::PAD)).flex().flex_col().gap(pt(metrics::STACK)).children(blocks).into_any_element()
 }
 
 fn prose_wide(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
@@ -81,20 +82,20 @@ fn prose_narrow(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 
 fn thinking(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let md = thinking_block(THINKING);
-    div().p(px(metrics::PAD)).child(markdown::view(t, &md, Style { linked: false, muted: true })).into_any_element()
+    div().p(pt(metrics::PAD)).child(markdown::view(t, &md, Style { linked: false, muted: true })).into_any_element()
 }
 
 fn diff_folded(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    div().p(px(metrics::PAD)).child(diff::view(t, "scene-diff".into(), SERVE, "rust", EDIT, false)).into_any_element()
+    div().p(pt(metrics::PAD)).child(diff::view(t, "scene-diff".into(), SERVE, "rust", EDIT, false)).into_any_element()
 }
 
 fn diff_expanded(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    div().p(px(metrics::PAD)).child(diff::view(t, "scene-diff".into(), SERVE, "rust", EDIT, true)).into_any_element()
+    div().p(pt(metrics::PAD)).child(diff::view(t, "scene-diff".into(), SERVE, "rust", EDIT, true)).into_any_element()
 }
 
 fn diff_new(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     div()
-        .p(px(metrics::PAD))
+        .p(pt(metrics::PAD))
         .child(diff::view(t, "scene-diff".into(), "src/run/takeover.rs", "rust", NEW_FILE, true))
         .into_any_element()
 }

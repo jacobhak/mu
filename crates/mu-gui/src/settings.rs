@@ -21,7 +21,7 @@ use crate::views::settings::{self as view, Ask, Model, Pane};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, Global, KeyDownEvent, Render, Task, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, px, size,
+    WindowBounds, WindowHandle, WindowOptions, div, size,
 };
 use keys::Table as Keys;
 use model::{Apply, At, Editing, Facts, Launch, Loaded, Msg, Note, Prefs};
@@ -614,22 +614,26 @@ pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Laun
 }
 
 /// A pane's form is `PALETTE_W` wide; the height keeps fifteen rows.
-fn min_size() -> gpui::Size<gpui::Pixels> {
-    size(px(crate::theme::metrics::PALETTE_W), px(crate::theme::metrics::ROW_H * 15.0))
+fn min_size(cx: &App) -> gpui::Size<gpui::Pixels> {
+    let z = |n| crate::zoom::px_now(cx, n);
+    size(z(crate::theme::metrics::PALETTE_W), z(crate::theme::metrics::ROW_H * 15.0))
 }
 
 /// The window, opened on `cfg`.
 fn open_with(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, apply: Apply, cfg: Configs) {
     let pane = cx.try_global::<LastPane>().map_or(Pane::Accounts, |p| p.0);
-    let bounds = Bounds::centered(None, size(px(view::WIDTH), px(view::HEIGHT)), cx);
+    let (w, h) = (crate::zoom::px_now(cx, view::WIDTH), crate::zoom::px_now(cx, view::HEIGHT));
+    let bounds = Bounds::centered(None, size(w, h), cx);
+    let min = min_size(cx);
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some(pane.title().into()), ..Default::default() }),
-            window_min_size: Some(min_size()),
+            window_min_size: Some(min),
             ..Default::default()
         },
         move |window, cx| {
+            crate::zoom::apply(window, cx);
             let view = cx.new(|cx| Settings::new(pane, hosts, launch, apply, cfg, cx));
             let focus = view.read(cx).focus.clone();
             window.focus(&focus, cx);

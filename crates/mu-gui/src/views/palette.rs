@@ -9,8 +9,9 @@ use super::{
 use crate::palette::{Item, Kind, Mode, Palette, Row, Tag};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Entity, Hsla, Stateful, Window, div, px};
+use gpui::{AnyElement, App, Div, Entity, Hsla, Stateful, Window, div};
 use std::rc::Rc;
 
 /// What a click on a palette row calls with the row's index in `Palette::rows()`.
@@ -93,9 +94,9 @@ pub fn picker(
             list_rows.push(
                 small(t)
                     .flex_none()
-                    .px(px(metrics::GRID))
-                    .pt(px(metrics::STACK))
-                    .pb(px(metrics::GRID))
+                    .px(pt(metrics::GRID))
+                    .pt(pt(metrics::STACK))
+                    .pb(pt(metrics::GRID))
                     .child(s)
                     .into_any_element(),
             );
@@ -116,7 +117,7 @@ pub fn picker(
         list_rows.push(clickable_row(t, "picker-row", i, on, body, on_pick));
     }
     let mut foot =
-        div().flex_none().flex().items_center().gap(px(metrics::STACK)).px(px(metrics::PAD)).py(px(metrics::PAD));
+        div().flex_none().flex().items_center().gap(pt(metrics::STACK)).px(pt(metrics::PAD)).py(pt(metrics::PAD));
     for (k, w) in hints {
         foot = foot.child(key_hint(t, k, w));
     }
@@ -134,7 +135,7 @@ pub fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .child(shortcut(t, keys).text_color(t.secondary))
         .child(small(t).text_color(t.secondary).child(what.to_string()))
 }
@@ -267,9 +268,9 @@ fn keys(t: &Theme, keys: &str, selected: bool) -> Div {
 
 fn shell(t: &Theme) -> Div {
     ui(t)
-        .w(px(PALETTE_W))
+        .w(pt(PALETTE_W))
         .bg(t.raised)
-        .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
+        .rounded(pt(metrics::concentric(metrics::RADIUS, metrics::GRID)))
         .shadow(t.overlay_shadow())
         .overflow_hidden()
         .flex()
@@ -281,8 +282,8 @@ fn shell(t: &Theme) -> Div {
 fn list(id: &'static str, rows: Vec<AnyElement>, at: Option<usize>) -> AnyElement {
     scroll_list(id, at)
         .min_h_0()
-        .max_h(px(metrics::ROW_H * LIST_ROWS))
-        .p(px(metrics::GRID))
+        .max_h(pt(metrics::ROW_H * LIST_ROWS))
+        .p(pt(metrics::GRID))
         .children(rows)
         .into_any_element()
 }
@@ -305,15 +306,15 @@ fn query_row(t: &Theme, query: &str, placeholder: &str, line: Option<&Entity<Lin
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
-        .px(px(metrics::PAD))
-        .py(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::PAD))
         .child(icon(Icon::Search, ty::BODY, t.tertiary))
         .child(field)
 }
 
 fn caret(t: &Theme) -> Div {
-    div().flex_none().w(px(1.)).h(px(ty::BODY.line)).bg(t.accent)
+    div().flex_none().w(pt(1.)).h(pt(ty::BODY.line)).bg(t.accent)
 }
 
 fn footer(t: &Theme) -> Div {
@@ -321,9 +322,9 @@ fn footer(t: &Theme) -> Div {
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(metrics::STACK))
-        .px(px(metrics::PAD))
-        .py(px(metrics::PAD))
+        .gap(pt(metrics::STACK))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::PAD))
         .child(key_hint(t, "RET", "Run"))
         .child(key_hint(t, "Esc", "Close"))
 }
@@ -331,9 +332,9 @@ fn footer(t: &Theme) -> Div {
 fn section(t: &Theme, title: &str) -> AnyElement {
     small(t)
         .flex_none()
-        .px(px(metrics::GRID))
-        .pt(px(metrics::STACK))
-        .pb(px(metrics::GRID))
+        .px(pt(metrics::GRID))
+        .pt(pt(metrics::STACK))
+        .pb(pt(metrics::GRID))
         .child(title.to_string())
         .into_any_element()
 }

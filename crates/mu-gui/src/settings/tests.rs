@@ -70,11 +70,20 @@ fn an_items_row_passes_its_label_on() {
     assert_eq!(seen.into_inner().as_deref(), Some("github"));
 }
 
-/// The window opens at a size no smaller than its minimum.
-#[test]
-fn the_window_opens_no_smaller_than_its_minimum() {
-    let min = super::min_size();
-    assert!(min.width <= gpui::px(super::view::WIDTH) && min.height <= gpui::px(super::view::HEIGHT));
+/// The window opens at a size no smaller than its minimum, and both follow the zoom.
+#[gpui::test]
+fn the_window_opens_no_smaller_than_its_minimum(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let at = |cx: &gpui::App| {
+            let min = super::min_size(cx);
+            let (w, h) = (crate::zoom::px_now(cx, super::view::WIDTH), crate::zoom::px_now(cx, super::view::HEIGHT));
+            assert!(min.width <= w && min.height <= h);
+            w
+        };
+        let natural = at(cx);
+        crate::zoom::set(cx, 200);
+        assert_eq!(at(cx), natural * 2.0, "the window opens twice as wide at 200%");
+    });
 }
 
 fn settings(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::Settings>, &mut gpui::VisualTestContext) {

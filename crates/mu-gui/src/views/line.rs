@@ -4,8 +4,9 @@
 
 use super::composer::input;
 use crate::theme::{Theme, metrics};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, EventEmitter, Focusable, Render, Subscription, Window, div, px};
+use gpui::{App, Context, Entity, EventEmitter, Focusable, Render, Subscription, Window, div};
 use gpui_component::input::{Input, InputEvent, InputState};
 
 pub enum LineEvent {
@@ -86,9 +87,9 @@ impl Render for Line {
             .flex()
             .items_center()
             .min_w_0()
-            .h(px(metrics::CONTROL_H))
-            .px(px(metrics::GRID))
-            .rounded(px(metrics::RADIUS))
+            .h(pt(metrics::CONTROL_H))
+            .px(pt(metrics::GRID))
+            .rounded(pt(metrics::RADIUS))
             .bg(t.fill)
             .border_1()
             .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })

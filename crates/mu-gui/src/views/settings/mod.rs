@@ -7,8 +7,9 @@ use crate::settings::keys::Table as Keys;
 use crate::settings::model::{Editing, Facts, Msg, Prefs};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::{Icon, ViewCtx, icon, separator, small};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{App, Div, MouseDownEvent, Window, div, px};
+use gpui::{App, Div, MouseDownEvent, Window, div};
 use std::rc::Rc;
 
 /// What a click asks the window to do (`settings.rs` runs it).
@@ -139,7 +140,7 @@ pub fn pressed(el: Div, ask: &Ask, msg: Msg) -> Div {
 
 /// The toolbar: one pane per item, icon above its label, the selected one on `fill`.
 fn toolbar(t: &Theme, selected: Pane, ask: &Ask) -> Div {
-    div().flex().flex_none().items_center().gap(px(metrics::GRID)).px(px(metrics::PAD)).py(px(metrics::GRID)).children(
+    div().flex().flex_none().items_center().gap(pt(metrics::GRID)).px(pt(metrics::PAD)).py(pt(metrics::GRID)).children(
         Pane::ALL.into_iter().map(|p| {
             let on = p == selected;
             pressed(
@@ -149,9 +150,9 @@ fn toolbar(t: &Theme, selected: Pane, ask: &Ask) -> Div {
                     .min_w_0()
                     .flex_col()
                     .items_center()
-                    .gap(px(metrics::GRID))
-                    .py(px(metrics::GRID))
-                    .rounded(px(metrics::RADIUS))
+                    .gap(pt(metrics::GRID))
+                    .py(pt(metrics::GRID))
+                    .rounded(pt(metrics::RADIUS))
                     .when(on, |d| d.bg(t.fill))
                     .child(icon(p.icon(), ty::TITLE2, if on { t.accent } else { t.secondary }))
                     .child(

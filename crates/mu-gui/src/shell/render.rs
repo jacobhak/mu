@@ -3,6 +3,7 @@
 use super::*;
 use crate::ux::press;
 use crate::views::composer::{usage_facts, usage_row};
+use crate::zoom::pt;
 
 impl Shell {
     /// What the views the shell draws itself are given: the theme and, with `[gui] shortcut_hints`, the keymap.
@@ -32,9 +33,9 @@ impl Shell {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(metrics::GRID))
-            .h(px(metrics::ROW_H))
-            .px(px(metrics::PAD))
+            .gap(pt(metrics::GRID))
+            .h(pt(metrics::ROW_H))
+            .px(pt(metrics::PAD))
             .child(press::truncated(
                 "placeholder-title",
                 div().flex_1().font_weight(ty::BODY.emphasized).child(label),
@@ -57,7 +58,7 @@ impl Shell {
             Node::Leaf(id) => self.render_leaf(*id, tab, rects, cx),
             Node::Split { axis, ratio, a, b } => {
                 let mut part = |n: &Node, side: bool, grow: f32, cx: &mut Context<Self>| {
-                    let c = div().flex_basis(px(0.)).flex_grow(grow).flex_shrink(1.0).min_w_0().min_h_0();
+                    let c = div().flex_basis(pt(0.)).flex_grow(grow).flex_shrink(1.0).min_w_0().min_h_0();
                     let c = match axis {
                         Axis::Row => c.h_full(),
                         Axis::Col => c.w_full(),
@@ -93,8 +94,8 @@ impl Shell {
         let line = divider(t, axis);
         let h = div().flex_none().relative().occlude();
         let h = match axis {
-            Axis::Row => h.w(px(GRAB)).ml(px(-(GRAB - metrics::DIVIDER))).h_full().cursor_col_resize(),
-            Axis::Col => h.h(px(GRAB)).mt(px(-(GRAB - metrics::DIVIDER))).w_full().cursor_row_resize(),
+            Axis::Row => h.w(pt(GRAB)).ml(pt(-(GRAB - metrics::DIVIDER))).h_full().cursor_col_resize(),
+            Axis::Col => h.h(pt(GRAB)).mt(pt(-(GRAB - metrics::DIVIDER))).w_full().cursor_row_resize(),
         };
         let line = match axis {
             Axis::Row => line.absolute().right_0().top_0(),
@@ -204,7 +205,7 @@ impl Shell {
                     .child(
                         div()
                             .flex_none()
-                            .p(px(metrics::PAD))
+                            .p(pt(metrics::PAD))
                             .child(crate::views::segmented_click(t, &labels, sel, on_seg).w_full()),
                     )
                     .child(section(sel, &bar.views[sel], cx))
@@ -213,7 +214,7 @@ impl Shell {
         };
         Some(
             panel()
-                .w(px(w))
+                .w(pt(w))
                 .h_full()
                 .flex_none()
                 .border_t_2()
@@ -230,7 +231,7 @@ impl Shell {
         let tab = &self.tabs[n];
         let waiting =
             tab.sessions().iter().filter(|s| self.sessions.get(s).is_some_and(|v| v.read(cx).needs_you())).count();
-        div().flex().items_center().gap(px(metrics::GRID)).child(self.tab_title(n, cx)).when(waiting > 0, |d| {
+        div().flex().items_center().gap(pt(metrics::GRID)).child(self.tab_title(n, cx)).when(waiting > 0, |d| {
             d.child(
                 small(t)
                     .flex()
@@ -250,10 +251,10 @@ impl Shell {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(metrics::TITLE_BAR_H))
-            .pl(px(metrics::TRAFFIC_LIGHTS_W))
-            .pr(px(metrics::PAD))
-            .gap(px(metrics::GRID))
+            .h(pt(metrics::TITLE_BAR_H))
+            .pl(pt(metrics::TRAFFIC_LIGHTS_W))
+            .pr(pt(metrics::PAD))
+            .gap(pt(metrics::GRID))
             .window_control_area(WindowControlArea::Drag)
             .text_color(t.secondary);
         // A double click on the bar, as on a title bar. The tabs and the plus stop their own presses.
@@ -283,10 +284,10 @@ impl Shell {
                     div()
                         .flex()
                         .items_center()
-                        .h(px(metrics::CONTROL_H))
-                        .px(px(metrics::STACK))
-                        .rounded(px(metrics::RADIUS))
-                        .gap(px(metrics::GRID))
+                        .h(pt(metrics::CONTROL_H))
+                        .px(pt(metrics::STACK))
+                        .rounded(pt(metrics::RADIUS))
+                        .gap(pt(metrics::GRID))
                         .when(active && !tab.renaming, |d| d.bg(t.fill).text_color(t.label)),
                     None,
                     press::KeyRoute::Bind(&mu_front::keymap::WINDOW_NEXT_TAB),
@@ -308,10 +309,10 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(metrics::GRID))
-                    .h(px(metrics::CONTROL_H))
-                    .min_w(px(metrics::CONTROL_H))
-                    .when(new_tab_hint.is_some(), |d| d.px(px(metrics::GRID)))
+                    .gap(pt(metrics::GRID))
+                    .h(pt(metrics::CONTROL_H))
+                    .min_w(pt(metrics::CONTROL_H))
+                    .when(new_tab_hint.is_some(), |d| d.px(pt(metrics::GRID)))
                     .child(icon(Icon::Plus, ty::BODY, t.tertiary))
                     .children(new_tab_hint),
                 None,
@@ -348,17 +349,17 @@ impl Shell {
             .map(|v| usage_facts(v.read(cx).agent()))
             // gate: allow(swallowed-error) no focused session shows no usage: an empty list
             .unwrap_or_default();
-        let item = || div().flex().items_center().gap(px(metrics::GRID));
+        let item = || div().flex().items_center().gap(pt(metrics::GRID));
         let profile_button = press::tip(
             press::pressable_down(
                 div()
                     .id("profile-selector")
                     .flex()
                     .items_center()
-                    .gap(px(metrics::GRID / 2.0))
-                    .px(px(metrics::GRID))
-                    .py(px(2.0))
-                    .rounded(px(metrics::RADIUS))
+                    .gap(pt(metrics::GRID / 2.0))
+                    .px(pt(metrics::GRID))
+                    .py(pt(2.0))
+                    .rounded(pt(metrics::RADIUS))
                     .text_color(t.label),
                 Some(t.fill),
                 press::KeyRoute::Bind(&mu_front::keymap::WINDOW_SWITCH_PROFILE),
@@ -375,7 +376,7 @@ impl Shell {
         let left = div()
             .flex()
             .items_center()
-            .gap(px(metrics::PAD))
+            .gap(pt(metrics::PAD))
             .child(profile_button)
             // Like the TUI's footer, a count that is zero is left out.
             .when(running > 0, |d| {
@@ -405,9 +406,9 @@ impl Shell {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(metrics::STACK))
-            .h(px(metrics::STATUS_BAR_H))
-            .px(px(metrics::PAD))
+            .gap(pt(metrics::STACK))
+            .h(pt(metrics::STATUS_BAR_H))
+            .px(pt(metrics::PAD))
             .child(left)
             .when(!pending.is_empty(), |d| d.child(div().text_color(t.accent).child(format!("{pending} …"))))
             .when_some(self.note.clone(), |d, n| d.child(div().child(n.to_string())))
@@ -443,7 +444,7 @@ impl Shell {
                     .flex()
                     .justify_center()
                     .items_start()
-                    .pt(px(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
+                    .pt(pt(metrics::TITLE_BAR_H + metrics::PAD_WIDE))
                     .bg(self.theme.scrim),
                 cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_palette(window, cx)),
             )

@@ -216,6 +216,9 @@ window.narrower: Ctrl+X {
 window.wider: Ctrl+X }
 window.zoom: Ctrl+X 1
 window.zoom_window: Ctrl+Super+M, Ctrl+Shift+M, Ctrl+X z
+window.zoom_in: Super+=, Super++, Ctrl+Shift+=, Ctrl+Shift++
+window.zoom_out: Super+-, Ctrl+Shift+-, Ctrl+Shift+_
+window.zoom_reset: Ctrl+X =
 window.toggle_left_bar: Super+b, Ctrl+Shift+B, Ctrl+X [
 window.toggle_right_bar: Ctrl+X ]
 window.focus_left_bar: Super+0, Ctrl+Shift+0, Ctrl+X s

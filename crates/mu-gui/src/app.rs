@@ -76,6 +76,7 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
     warnings.extend(keys::install(cx, &cfg.mu.keys));
     warnings.extend(workspace_error);
     menus::set_menus(cx, menus::Marks::default());
+    crate::zoom::set(cx, cfg.mu.gui.zoom);
     let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
     let t = Theme::build(palette_index(cfg.gui_theme_source()));
     let fold = match cfg.mu.display.fold {
@@ -103,8 +104,8 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
         titlebar: Some(TitlebarOptions { title: Some("mu".into()), appears_transparent: true, ..Default::default() }),
         // Both side bars and a transcript column the width of the palette.
         window_min_size: Some(size(
-            px(theme::metrics::LEFT_BAR_W + theme::metrics::PALETTE_W),
-            px(theme::metrics::FLOAT_H),
+            crate::zoom::px_now(cx, theme::metrics::LEFT_BAR_W + theme::metrics::PALETTE_W),
+            crate::zoom::px_now(cx, theme::metrics::FLOAT_H),
         )),
         ..Default::default()
     };
@@ -113,6 +114,7 @@ pub fn start(cx: &mut App, pre: Preload) -> Option<(WindowHandle<Root>, gpui::En
         if !cfg!(target_os = "macos") {
             window.on_window_should_close(cx, may_close);
         }
+        crate::zoom::apply(window, cx);
         let shell = cx.new(|cx| Shell::new(km.clone(), t.clone(), opts, layouts, cx));
         shell_view = Some(shell.clone());
         cx.new(|cx| Root::new(shell, window, cx))

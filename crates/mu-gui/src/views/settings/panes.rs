@@ -9,8 +9,9 @@ use crate::views::{
     Icon, ViewCtx, button, card, form_group, icon, key_hint_inline, meta, popup_button, row, row_fg, scroll_list,
     separator, shortcut, small, switch, text_field, titled_group, ui,
 };
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, Hsla, SharedString, div, px};
+use gpui::{AnyElement, Div, Hsla, SharedString, div};
 use mu_base::config::NotifyKind;
 use mu_base::custom::KeyState;
 use mu_base::web_search;
@@ -106,6 +107,7 @@ pub fn actions(m: &Model) -> Vec<Msg> {
                 out.push(Msg::Theme(name));
             }
             out.extend([
+                Msg::Begin(Field::Zoom),
                 Msg::Cycle(Choice::AgentList),
                 Msg::Cycle(Choice::AgentGroup),
                 Msg::Begin(Field::ProjectRows),
@@ -187,14 +189,14 @@ pub fn view(c: &ViewCtx, m: &Model, ask: &Ask) -> AnyElement {
     div()
         .flex()
         .justify_center()
-        .px(px(metrics::PAD_WIDE))
-        .py(px(metrics::PAD_WIDE))
-        .child(div().w(px(metrics::PALETTE_W)).flex_none().child(body))
+        .px(pt(metrics::PAD_WIDE))
+        .py(pt(metrics::PAD_WIDE))
+        .child(div().w(pt(metrics::PALETTE_W)).flex_none().child(body))
         .into_any_element()
 }
 
 fn column() -> Div {
-    div().flex().flex_col().gap(px(metrics::PAD))
+    div().flex().flex_col().gap(pt(metrics::PAD))
 }
 
 /// A grouped form's group, from rows.
@@ -207,12 +209,12 @@ fn row_of(t: &Theme, label: impl Into<SharedString>, control: impl IntoElement) 
     ui(t)
         .flex()
         .items_center()
-        .gap(px(metrics::STACK))
-        .min_h(px(metrics::CONTROL_H))
-        .px(px(metrics::PAD))
-        .py(px(metrics::GRID))
+        .gap(pt(metrics::STACK))
+        .min_h(pt(metrics::CONTROL_H))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::GRID))
         .child(div().flex_1().min_w_0().child(label.into()))
-        .child(div().flex_none().flex().items_center().gap(px(metrics::GRID)).child(control))
+        .child(div().flex_none().flex().items_center().gap(pt(metrics::GRID)).child(control))
 }
 
 /// A form row's trailing value: text in `secondary`, then the chevron of a row that opens a flow.
@@ -220,7 +222,7 @@ fn value(t: &Theme, v: &str, chevron: bool) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .child(ui(t).text_color(t.secondary).child(v.to_string()))
         .when(chevron, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, t.tertiary)))
 }
@@ -296,7 +298,7 @@ fn number(t: &Theme, ask: &Ask, m: &Model, label: &'static str, field: Field, sh
 }
 
 fn note(t: &Theme, s: &str) -> Div {
-    meta(t).px(px(metrics::PAD)).child(s.to_string())
+    meta(t).px(pt(metrics::PAD)).child(s.to_string())
 }
 
 /// One line with an icon in `color`: a refused value, a config warning.
@@ -304,8 +306,8 @@ fn alert(t: &Theme, i: Icon, color: Hsla, why: &str) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
-        .px(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .px(pt(metrics::PAD))
         .child(icon(i, ty::CALLOUT, color))
         .child(meta(t).flex_1().min_w_0().text_color(color).child(why.to_string()))
 }
@@ -324,18 +326,18 @@ fn buttons(
         .flex()
         .flex_none()
         .justify_end()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .child(action(t, ask, leading.0, leading.1, false, on_lead))
         .child(action(t, ask, primary.0, primary.1, true, on_prim))
 }
 
 /// Key hints under a list, as the palette's footer draws them.
 fn hints(t: &Theme, keys: &[(&'static str, &'static str)]) -> Div {
-    div().flex().flex_none().items_center().gap(px(metrics::STACK)).children(keys.iter().map(|(k, what)| {
+    div().flex().flex_none().items_center().gap(pt(metrics::STACK)).children(keys.iter().map(|(k, what)| {
         div()
             .flex()
             .items_center()
-            .gap(px(metrics::GRID))
+            .gap(pt(metrics::GRID))
             .child(shortcut(t, k).text_color(t.secondary))
             .child(small(t).text_color(t.secondary).child(*what))
     }))
@@ -596,6 +598,14 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
         .child(titled_group(t, "Theme", group(t, rows)))
         .child(titled_group(
             t,
+            "Size",
+            group(
+                t,
+                vec![number(t, ask, m, "Zoom (percent)", Field::Zoom, p.gui.zoom.to_string(), cur.next_selected())],
+            ),
+        ))
+        .child(titled_group(
+            t,
             "Agent List",
             group(
                 t,
@@ -739,21 +749,21 @@ fn keys(t: &Theme, m: &Model, ask: &Ask) -> Div {
     let rows = k.rows();
     let selected = k.selected();
     let recording = k.recording();
-    let context_w = px(metrics::PALETTE_W / 5.0);
-    let binding_w = px(metrics::PALETTE_W / 4.0);
+    let context_w = pt(metrics::PALETTE_W / 5.0);
+    let binding_w = pt(metrics::PALETTE_W / 4.0);
     let header = div()
         .flex()
         .items_center()
-        .gap(px(metrics::COLUMN))
-        .px(px(metrics::PAD))
+        .gap(pt(metrics::COLUMN))
+        .px(pt(metrics::PAD))
         .child(small(t).flex_1().min_w_0().child("Action"))
         .child(small(t).w(context_w).child("Context"))
         .child(small(t).w(binding_w).child("Binding"));
     let shown: Vec<usize> = k.shown().into_iter().collect();
     // The table scrolls to the selected row as the keys move it.
     let mut table = scroll_list("settings-keys", shown.iter().position(|i| selected == Some(*i)))
-        .max_h(px(metrics::ROW_H * 14.0))
-        .gap(px(metrics::GRID));
+        .max_h(pt(metrics::ROW_H * 14.0))
+        .gap(pt(metrics::GRID));
     if shown.is_empty() {
         table = table.child(note(t, "No action matches the search."));
     }
@@ -767,7 +777,7 @@ fn keys(t: &Theme, m: &Model, ask: &Ask) -> Div {
             div()
                 .flex()
                 .items_center()
-                .gap(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
                 .child(key_hint_inline(t, &r.label).text_color(fg(t.secondary)))
                 .children(
                     r.overridden.then(|| small(t).text_color(fg(t.tertiary)).child(format!("default {}", r.default))),
@@ -775,7 +785,7 @@ fn keys(t: &Theme, m: &Model, ask: &Ask) -> Div {
         };
         table = table.child(pressed(
             row(t, on, true)
-                .py(px(metrics::GRID))
+                .py(pt(metrics::GRID))
                 .child(crate::ux::press::truncated(
                     crate::ux::press::item_id("key-name", i),
                     div().flex_1().child(r.name.replace('_', " ")),
@@ -802,7 +812,7 @@ fn keys(t: &Theme, m: &Model, ask: &Ask) -> Div {
     });
     column()
         .child(search)
-        .child(card(t).py(px(metrics::GRID)).gap(px(metrics::GRID)).child(header).child(separator(t)).child(table))
+        .child(card(t).py(pt(metrics::GRID)).gap(pt(metrics::GRID)).child(header).child(separator(t)).child(table))
         .children(k.warnings.iter().map(|w| alert(t, Icon::TriangleAlert, t.warn, w)))
         .child(reset)
         .child(if recording {

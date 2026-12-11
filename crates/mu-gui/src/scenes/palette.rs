@@ -6,8 +6,9 @@ use crate::palette::{self, Item, Kind, Mode, Palette, RecentSession};
 use crate::theme::{Theme, metrics};
 use crate::views::ViewCtx;
 use crate::views::palette as palette_view;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, Window, div};
 use mu_base::live::ClientInfo;
 use mu_front::keymap::Keymap;
 use std::time::{Duration, SystemTime};
@@ -136,7 +137,7 @@ fn frame(t: &Theme, p: &Palette) -> AnyElement {
         .bg(t.window)
         .flex()
         .justify_center()
-        .pt(px(metrics::PAD_WIDE))
+        .pt(pt(metrics::PAD_WIDE))
         .child(palette_view::view(&c, p, None, None))
         .into_any_element()
 }

@@ -43,6 +43,7 @@ mod ux;
 mod views;
 mod watch;
 mod workspace;
+mod zoom;
 
 use gpui::App;
 

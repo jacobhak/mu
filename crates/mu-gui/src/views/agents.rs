@@ -10,8 +10,9 @@ use super::{
 };
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{self, Refusal, press};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Entity, Hsla, Modifiers, SharedString, Stateful, Window, div, px};
+use gpui::{AnyElement, App, Div, Entity, Hsla, Modifiers, SharedString, Stateful, Window, div};
 use mu_base::config::{AgentGroup, AgentScope, OpenSession};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -601,14 +602,14 @@ fn filter_bar(c: &ViewCtx, shape: &Shape, on_head: Option<&OnHead>) -> Div {
     let scopes =
         [(AgentScope::Tab, "Tab"), (AgentScope::Live, "Live"), (AgentScope::Project, "Proj"), (AgentScope::All, "All")];
     let pill_px = if c.hints.is_some() { 4. } else { 6. };
-    let mut pills = div().flex().items_center().gap(px(2.));
+    let mut pills = div().flex().items_center().gap(pt(2.));
     for (i, (scope, label)) in scopes.into_iter().enumerate() {
         let active = shape.scope == scope;
         let pill = small(t)
             .flex_none()
-            .px(px(pill_px))
-            .py(px(2.))
-            .rounded(px(metrics::RADIUS))
+            .px(pt(pill_px))
+            .py(pt(2.))
+            .rounded(pt(metrics::RADIUS))
             .when(active, |d| d.bg(t.fill).text_color(t.label).font_weight(ty::SUBHEADLINE.emphasized))
             .when(!active, |d| d.text_color(t.secondary))
             .child(label);
@@ -626,10 +627,10 @@ fn filter_bar(c: &ViewCtx, shape: &Shape, on_head: Option<&OnHead>) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(3.))
-        .px(px(pill_px))
-        .py(px(2.))
-        .rounded(px(metrics::RADIUS))
+        .gap(pt(3.))
+        .px(pt(pill_px))
+        .py(pt(2.))
+        .rounded(pt(metrics::RADIUS))
         .text_color(t.secondary)
         .child(icon(g_icon, ty::SUBHEADLINE, t.tertiary))
         .child(g_label)
@@ -640,8 +641,8 @@ fn filter_bar(c: &ViewCtx, shape: &Shape, on_head: Option<&OnHead>) -> Div {
         .flex_none()
         .items_center()
         .justify_between()
-        .gap_x(px(metrics::GRID))
-        .gap_y(px(2.))
+        .gap_x(pt(metrics::GRID))
+        .gap_y(pt(2.))
         .child(pills)
         .child(clickable(
             group_btn,
@@ -668,10 +669,10 @@ fn update_button(
     on_head: Option<&OnHead>,
 ) -> AnyElement {
     if running {
-        return press::disabled(t, id, button(t, "Updating…", false).w(px(metrics::UPDATE_BUTTON_W)))
+        return press::disabled(t, id, button(t, "Updating…", false).w(pt(metrics::UPDATE_BUTTON_W)))
             .into_any_element();
     }
-    let b = button(t, label, primary).w(px(metrics::UPDATE_BUTTON_W));
+    let b = button(t, label, primary).w(pt(metrics::UPDATE_BUTTON_W));
     let Some(f) = on_head else { return b.into_any_element() };
     let f = f.clone();
     press::swallow_down(press::pressable_fill(
@@ -705,12 +706,12 @@ fn updates_card(t: &Theme, updates: &[Update], on_head: Option<&OnHead>) -> Opti
     let header = div()
         .flex()
         .items_center()
-        .gap(px(metrics::PARA_GAP))
-        .px(px(metrics::PAD))
-        .min_h(px(row_h))
+        .gap(pt(metrics::PARA_GAP))
+        .px(pt(metrics::PAD))
+        .min_h(pt(row_h))
         .child(ui(t).flex_1().min_w_0().font_weight(ty::HEADLINE.weight).child("Updates"))
         .child(all);
-    let mut card = card(t).mx(px(metrics::PAD)).mb(px(metrics::PAD)).child(header);
+    let mut card = card(t).mx(pt(metrics::PAD)).mb(pt(metrics::PAD)).child(header);
     for (i, u) in updates.iter().enumerate() {
         let name = u.remote.clone();
         let text = div_col()
@@ -736,10 +737,10 @@ fn updates_card(t: &Theme, updates: &[Update], on_head: Option<&OnHead>) -> Opti
             div()
                 .flex()
                 .items_center()
-                .gap(px(metrics::PARA_GAP))
-                .px(px(metrics::PAD))
-                .py(px(metrics::GRID))
-                .min_h(px(row_h))
+                .gap(pt(metrics::PARA_GAP))
+                .px(pt(metrics::PAD))
+                .py(pt(metrics::GRID))
+                .min_h(pt(row_h))
                 .child(text)
                 .child(action),
         );
@@ -771,13 +772,13 @@ fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, on_head: Option<&OnH
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .font_weight(ty::SUBHEADLINE.emphasized)
         .text_color(label_color)
-        .px(px(metrics::STACK))
-        .when(is_recent && !first, |d| d.mt_auto().border_t_1().border_color(t.separator).pt(px(metrics::PARA_GAP)))
-        .when(!is_recent || first, |d| d.pt(px(if first { metrics::GRID } else { metrics::PARA_GAP })))
-        .pb(px(metrics::GRID))
+        .px(pt(metrics::STACK))
+        .when(is_recent && !first, |d| d.mt_auto().border_t_1().border_color(t.separator).pt(pt(metrics::PARA_GAP)))
+        .when(!is_recent || first, |d| d.pt(pt(if first { metrics::GRID } else { metrics::PARA_GAP })))
+        .pb(pt(metrics::GRID))
         .child(icon(lead_icon, ty::SUBHEADLINE, icon_color))
         .child(press::truncated(("agent-head-label", at), div().child(label.to_string()), label.to_string()))
         .child(div().flex_1())
@@ -790,7 +791,7 @@ fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, on_head: Option<&OnH
 /// The row under a group cut at its limit: how many more it holds, or that they show.
 fn more_row(t: &Theme, group: &str, hidden: usize, at: usize, on_head: Option<&OnHead>) -> AnyElement {
     let text = if hidden > 0 { format!("Show {hidden} more") } else { "Show fewer".to_string() };
-    let row = small(t).flex().flex_none().items_center().px(px(metrics::STACK)).py(px(metrics::GRID)).child(text);
+    let row = small(t).flex().flex_none().items_center().px(pt(metrics::STACK)).py(pt(metrics::GRID)).child(text);
     clickable(row, ("agent-more", at), None, Head::More(group.to_string()), on_head, None)
 }
 
@@ -843,15 +844,15 @@ fn under(c: &ViewCtx, st: &State, r: &Row, line: Option<&Entity<Line>>) -> Optio
         Mode::Message { key, text } if *key == r.key => Some(
             div_col()
                 .flex_none()
-                .gap(px(metrics::GRID))
-                .px(px(metrics::GRID))
-                .pb(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
+                .px(pt(metrics::GRID))
+                .pb(pt(metrics::GRID))
                 .child(field(t, line, text, &format!("Message {}…", r.title)))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(metrics::STACK))
+                        .gap(pt(metrics::STACK))
                         .child(key_hint(t, "Enter", "Send"))
                         .child(key_hint(t, "Esc", "Cancel")),
                 ),
@@ -867,7 +868,7 @@ pub(super) fn key_hint(t: &Theme, keys: &str, what: &str) -> Div {
         1 => small(t).flex_none().child(keys.to_string()),
         _ => shortcut(t, keys),
     };
-    div().flex().items_center().gap(px(metrics::GRID)).child(key).child(small(t).child(what.to_string()))
+    div().flex().items_center().gap(pt(metrics::GRID)).child(key).child(small(t).child(what.to_string()))
 }
 
 /// The row of `Listing::shown` that is selected: `State::at`, held to the list as the keys hold it.
@@ -942,15 +943,15 @@ fn narrow_view(
             .flex()
             .items_center()
             .justify_center()
-            .px(px(metrics::PAD))
+            .px(pt(metrics::PAD))
             .child(small(t).text_color(t.tertiary).child("No matching sessions"))
             .into_any_element()
     } else {
-        scroll_rows(NARROW_SCROLL, shown).px(px(metrics::PAD)).pb(px(metrics::PAD)).children(rows).into_any_element()
+        scroll_rows(NARROW_SCROLL, shown).px(pt(metrics::PAD)).pb(pt(metrics::PAD)).children(rows).into_any_element()
     };
     let root = div_col()
         .size_full()
-        .child(div_col().flex_none().gap(px(metrics::GRID)).p(px(metrics::PAD)).child(find).child(filters))
+        .child(div_col().flex_none().gap(pt(metrics::GRID)).p(pt(metrics::PAD)).child(find).child(filters))
         .children(updates_card(t, &listing.updates, extras.head))
         .child(list_body);
     dim(c, root).into_any_element()
@@ -966,8 +967,8 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
     let pill = || {
         small(t)
             .flex_none()
-            .px(px(metrics::GRID))
-            .rounded(px(metrics::RADIUS))
+            .px(pt(metrics::GRID))
+            .rounded(pt(metrics::RADIUS))
             .text_color(fg(t.secondary))
             .when(!on, |d| d.bg(t.fill))
             .child(r.host.clone())
@@ -976,11 +977,11 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
         let ink = if r.fresh { fg(t.tertiary) } else { fg(t.label) };
         press::truncated(id, ui(t).text_color(ink).child(shown_title(r).to_string()), shown_title(r).to_string())
     };
-    let card = row(t, selected, c.focused).px(px(metrics::STACK)).py(px(metrics::GRID));
+    let card = row(t, selected, c.focused).px(pt(metrics::STACK)).py(pt(metrics::GRID));
     // Under its project folder a row needs no project line: title and status share one line.
     if listing.shape.group == AgentGroup::Project {
         return card
-            .gap(px(metrics::GRID))
+            .gap(pt(metrics::GRID))
             .child(title("narrow-title").flex_1())
             .child(pill())
             .child(status(t, r, on))
@@ -989,7 +990,7 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
     let top = small(t)
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .min_w_0()
         .text_color(row_fg(t, selected, c.focused, t.secondary))
         .child(pill())
@@ -1004,18 +1005,18 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
     let bottom = div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .min_w_0()
         .child(title("narrow-title").flex_1())
         .children(number);
-    card.flex_col().items_stretch().gap(px(0.)).child(top).child(bottom)
+    card.flex_col().items_stretch().gap(pt(0.)).child(top).child(bottom)
 }
 
 /// The end of a card's first line: a running agent works, one that needs the user says so, the rest give their age
 /// and spend.
 fn status(t: &Theme, r: &Row, on_selection: bool) -> Div {
     use super::AgentState::*;
-    let slot = small(t).flex().flex_none().items_center().gap(px(metrics::GRID)).whitespace_nowrap();
+    let slot = small(t).flex().flex_none().items_center().gap(pt(metrics::GRID)).whitespace_nowrap();
     let ink = |c: Hsla| if on_selection { t.on_selection } else { c };
     match r.state {
         Running => {
@@ -1093,13 +1094,13 @@ fn wide_view(
     let w = widths(listing);
     let top = div_col()
         .flex_none()
-        .gap(px(metrics::GRID))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .p(pt(metrics::PAD))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(metrics::STACK))
+                .gap(pt(metrics::STACK))
                 .child(div().flex_1().min_w_0().child(find_field(t, st, line)))
                 .child(small(t).flex_none().child(crate::ux::copy::count(listing.rows.len(), "agent", "agents"))),
         )
@@ -1108,8 +1109,8 @@ fn wide_view(
     let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n| table_row(c, listing, r, w, sel, n), pick);
     // The header row is the column's first child.
     let body = scroll_rows(WIDE_SCROLL, shown.map(|s| s + 1))
-        .px(px(metrics::PAD))
-        .pb(px(metrics::PAD))
+        .px(pt(metrics::PAD))
+        .pb(pt(metrics::PAD))
         .child(header_row(t, w))
         .children(rows);
     let footer = div()
@@ -1117,9 +1118,9 @@ fn wide_view(
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(metrics::STACK))
-        .px(px(metrics::PAD))
-        .py(px(metrics::GRID))
+        .gap(pt(metrics::STACK))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::GRID))
         .child(key_hint(t, "Enter", "Open"))
         .child(key_hint(t, "n", "Message"))
         .child(key_hint(t, "s", "Stop"))
@@ -1138,10 +1139,10 @@ fn header_row(t: &Theme, w: Widths) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::COLUMN))
-        .min_h(px(metrics::ROW_H))
-        .px(px(metrics::GRID))
-        .child(title_cell().child(div().w(px(ty::BODY.line)).flex_none()).child(press::truncated(
+        .gap(pt(metrics::COLUMN))
+        .min_h(pt(metrics::ROW_H))
+        .px(pt(metrics::GRID))
+        .child(title_cell().child(div().w(pt(ty::BODY.line)).flex_none()).child(press::truncated(
             "head-title",
             small(t).child("Title"),
             "Title",
@@ -1157,7 +1158,7 @@ fn table_row(c: &ViewCtx, listing: &Listing, r: &Row, w: Widths, selected: bool,
     let t = c.t;
     let muted = row_fg(t, selected, c.focused, t.secondary);
     row(t, selected, c.focused)
-        .gap(px(metrics::COLUMN))
+        .gap(pt(metrics::COLUMN))
         .child(
             title_cell().child(lead(t, r)).child(press::truncated(
                 "row-title",
@@ -1183,18 +1184,18 @@ fn lead(t: &Theme, r: &Row) -> AnyElement {
     use super::AgentState::*;
     match r.state {
         Running | NeedsYou => state_icon(t, r.state, ty::BODY).into_any_element(),
-        _ => div().flex_none().size(px(ty::BODY.line)).into_any_element(),
+        _ => div().flex_none().size(pt(ty::BODY.line)).into_any_element(),
     }
 }
 
 /// The first column: the state icon, then the title, which takes the rest of the width.
 fn title_cell() -> Div {
-    div().flex().items_center().gap(px(metrics::GRID)).flex_1().min_w_0()
+    div().flex().items_center().gap(pt(metrics::GRID)).flex_1().min_w_0()
 }
 
 fn cell(id: &'static str, d: Div, w: f32, text: impl Into<SharedString>) -> Stateful<Div> {
     let text: SharedString = text.into();
-    press::truncated(id, d.w(px(w)).flex_none().child(text.clone()), text)
+    press::truncated(id, d.w(pt(w)).flex_none().child(text.clone()), text)
 }
 
 #[cfg(test)]

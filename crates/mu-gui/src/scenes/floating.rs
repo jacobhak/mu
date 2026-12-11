@@ -9,8 +9,9 @@ use crate::views::floating::{self, FloatingPanel};
 use crate::views::request;
 use crate::views::transcript::{self, Toggle, TranscriptState};
 use crate::views::{ViewCtx, text, ui};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, Window, div};
 use mu_base::events::{AgentEvent, AskOption, AskQuestion};
 use mu_base::permissions::ApprovalRequest;
 use mu_front::approve::ApproveState;
@@ -137,17 +138,17 @@ fn marks(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let tabs = ui(t)
         .flex()
         .items_center()
-        .gap(px(metrics::PAD))
-        .px(px(metrics::PAD))
-        .py(px(metrics::GRID))
+        .gap(pt(metrics::PAD))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::GRID))
         .child(floating::tab_title(t, "Design", 2))
         .child(floating::tab_title(t, "Release", 0));
     let tile = text(t, ty::BODY)
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
-        .h(px(metrics::ROW_H))
-        .px(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .h(pt(metrics::ROW_H))
+        .px(pt(metrics::PAD))
         .child(floating::flag(t))
         .child(div().font_weight(ty::BODY.emphasized).child("Deploy pod adapter"))
         .child(div().text_color(t.secondary).child("test-cluster"));

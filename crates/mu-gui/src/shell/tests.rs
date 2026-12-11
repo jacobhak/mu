@@ -712,6 +712,44 @@ fn settings_written_to_the_config_apply_to_the_window_now(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn the_zoom_keys_scale_the_window_and_stop_at_the_bounds(cx: &mut TestAppContext) {
+    let (shell, _seen, vcx) = app_window(cx);
+    session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.apply_config(&mu_base::config::Configs::default(), window, cx));
+    vcx.run_until_parked();
+    // The rem a frame is laid out with: the app's `Root` sets it as it draws.
+    let rem = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            f32::from(window.rem_size())
+        })
+    };
+    assert_eq!(rem(vcx), 16.0, "100% draws a point as a pixel");
+
+    vcx.simulate_keystrokes("ctrl-shift-=");
+    vcx.run_until_parked();
+    assert!((rem(vcx) - 17.6).abs() < 1e-3, "zoom in is 110%: {}", rem(vcx));
+    act(vcx, "window", "zoom_out");
+    act(vcx, "window", "zoom_out");
+    assert!((rem(vcx) - 14.4).abs() < 1e-3, "two steps out is 90%: {}", rem(vcx));
+
+    for _ in 0..40 {
+        act(vcx, "window", "zoom_in");
+    }
+    assert_eq!(rem(vcx), 16.0 * f32::from(crate::zoom::MAX) / 100.0, "zoom stops at its largest");
+    assert_eq!(shell.read_with(vcx, |s, _| s.opts.gui.zoom), crate::zoom::MAX);
+
+    act(vcx, "window", "zoom_reset");
+    assert_eq!(rem(vcx), 16.0, "actual size is 100% again");
+
+    let mut cfg = mu_base::config::Configs::default();
+    cfg.mu.gui.zoom = 150;
+    shell.update_in(vcx, |s, window, cx| s.apply_config(&cfg, window, cx));
+    vcx.run_until_parked();
+    assert_eq!(rem(vcx), 24.0, "a zoom written in Settings applies at once");
+}
+
+#[gpui::test]
 fn left_bar_keys_fire_once_even_after_config_reinstalls(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     session_tab(&shell, vcx);
@@ -1246,10 +1284,11 @@ fn window_state(s: &Shell) -> String {
         })
         .collect();
     format!(
-        "{tabs:?} {} {:?} {:?} {} {:?}",
+        "{tabs:?} {} {:?} {:?} {} {} {:?}",
         s.active,
         s.opts.gui.agent_list,
         s.opts.gui.agent_group,
+        s.opts.gui.zoom,
         s.palette.is_some(),
         s.float
     )
@@ -1786,7 +1825,7 @@ mod opening {
         }
 
         // Options must remain visible (non-zero height) and the footer must stay inside dock-frame above composer.
-        assert!(row0.size.height > px(20.0), "first option row must not collapse (row0={row0:?})");
+        assert!(row0.size.height > gpui::px(20.0), "first option row must not collapse (row0={row0:?})");
         assert!(
             row0.top() >= frame.top() && row0.top() < primary.top(),
             "first option row must lie inside dock-frame above the footer (row0={row0:?}, frame={frame:?}, primary={primary:?})"

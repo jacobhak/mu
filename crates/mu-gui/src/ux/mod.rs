@@ -12,7 +12,8 @@ pub use copy::Sentence;
 
 use crate::theme::{Theme, metrics};
 use crate::views::meta;
-use gpui::{App, Context, Div, Hsla, ParentElement, PromptButton, PromptLevel, Styled, Task, Window, px};
+use crate::zoom::pt;
+use gpui::{App, Context, Div, Hsla, ParentElement, PromptButton, PromptLevel, Styled, Task, Window};
 use std::fmt;
 use std::future::Future;
 
@@ -62,7 +63,7 @@ impl Note {
 
 /// The note line: the note's text in its tone, inset like a form row.
 pub fn note_line(t: &Theme, note: &Note) -> Div {
-    meta(t).px(px(metrics::PAD)).text_color(note.color(t)).child(note.text.clone())
+    meta(t).px(pt(metrics::PAD)).text_color(note.color(t)).child(note.text.clone())
 }
 
 /// Why an action did nothing. A handler whose precondition fails returns this (`Outcome`) instead of returning

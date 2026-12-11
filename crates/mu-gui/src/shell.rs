@@ -16,6 +16,7 @@ use crate::notify::{self, Event, Notifier, Seen};
 use crate::palette::{self, Item, Kind, Mode, Outcome, Palette};
 use crate::places::DraftHost;
 use crate::session::{DraftSettings, SessionEvent, SessionView};
+use crate::settings::config;
 use crate::setup::{self, Act, Delete, Setup};
 use crate::theme::{Theme, metrics, ty};
 use crate::tile_views::{TileEvent, TileView};
@@ -27,10 +28,11 @@ use crate::views::line::{Line, LineEvent};
 use crate::views::{Icon, ViewCtx, dim, icon, separator, small, text_field, ui};
 use crate::watch::{self, Roster, Watch, WatchEvent};
 use crate::workspace::{SavedAttach, SavedSession};
+use crate::zoom::{self, pt};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseDownEvent, Pixels, Point,
-    Render, Subscription, WeakEntity, Window, WindowControlArea, div, px,
+    Render, Subscription, WeakEntity, Window, WindowControlArea, div,
 };
 use mu_base::config::{AgentGroup, AgentScope, Configs, DisplayFold, MuGui, MuNotify, NotifyKind, OpenSession};
 use mu_base::events::Command;
@@ -179,8 +181,8 @@ fn panel() -> Div {
 fn divider(t: &Theme, axis: Axis) -> Div {
     let d = div().flex_none().bg(t.separator);
     match axis {
-        Axis::Row => d.w(px(metrics::DIVIDER)).h_full(),
-        Axis::Col => d.h(px(metrics::DIVIDER)).w_full(),
+        Axis::Row => d.w(pt(metrics::DIVIDER)).h_full(),
+        Axis::Col => d.h(pt(metrics::DIVIDER)).w_full(),
     }
 }
 
@@ -1503,6 +1505,9 @@ impl Shell {
                 window.zoom_window();
                 Ok(())
             }
+            "zoom_in" => self.zoom_app(zoom::step(zoom::current(cx), true), cx),
+            "zoom_out" => self.zoom_app(zoom::step(zoom::current(cx), false), cx),
+            "zoom_reset" => self.zoom_app(zoom::DEFAULT, cx),
             "toggle_left_bar" => {
                 self.toggle_bar(Side::Left);
                 Ok(())
@@ -1989,6 +1994,33 @@ impl Shell {
             Dir::Up => "up",
             Dir::Down => "down",
         }
+    }
+
+    /// Zooms every window to `percent` and writes it to `[gui] zoom`, so the next start keeps it.
+    fn zoom_app(&mut self, percent: u16, cx: &mut Context<Self>) -> ux::Outcome {
+        if percent == zoom::current(cx) {
+            return Err(Refusal::new(match percent {
+                zoom::MAX => format!("The app is at its largest, {}%.", zoom::MAX),
+                zoom::MIN => format!("The app is at its smallest, {}%.", zoom::MIN),
+                _ => "The app is already at its actual size.".to_string(),
+            }));
+        }
+        self.opts.gui.zoom = percent;
+        zoom::set(cx, percent);
+        if self.persist {
+            let path = paths::config_path();
+            let saved = guard::spawn(cx.background_executor(), move || config::write_zoom(&path, percent));
+            cx.spawn(async move |this, cx| {
+                if let Err(why) = saved.await {
+                    ux::gone::update(&this, cx, |this, cx| {
+                        this.note = Some(format!("The zoom was not saved: {why}").into());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        Ok(())
     }
 
     fn toggle_bar(&mut self, side: Side) {

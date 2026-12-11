@@ -11,9 +11,11 @@ use crate::theme::{Theme, metrics, ty};
 #[cfg(feature = "shots")]
 use crate::views::{Icon, ViewCtx, card, meta, prose, separator, ui};
 #[cfg(feature = "shots")]
+use crate::zoom::pt;
+#[cfg(feature = "shots")]
 use gpui::prelude::*;
 #[cfg(feature = "shots")]
-use gpui::{AnyElement, Div, px};
+use gpui::{AnyElement, Div};
 
 /// `/memory`: the entry files, the notes, and History, with the review state as the line above.
 pub fn picker(rows: Vec<Row>, review: &str, host: Option<String>) -> Panel {
@@ -62,15 +64,15 @@ pub fn editor(c: &ViewCtx) -> AnyElement {
     let heading = div_row()
         .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Memory"))
         .child(ui(t).min_w_0().truncate().child("gui-design-decisions.md"));
-    let header = div_col().p(px(metrics::PAD)).child(heading).child(meta(t).child("~/.mu/memory · 1204/8000"));
+    let header = div_col().p(pt(metrics::PAD)).child(heading).child(meta(t).child("~/.mu/memory · 1204/8000"));
     let page = card(t)
         .id("memory-editor")
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .m(px(metrics::PAD))
-        .p(px(metrics::PAD))
-        .gap(px(metrics::STACK))
+        .m(pt(metrics::PAD))
+        .p(pt(metrics::PAD))
+        .gap(pt(metrics::STACK))
         .child(prose(t).child("The desktop app is designed before it is built; every screen is sketched first."))
         .child(
             prose(t).child("Visuals are the owner's call. Apple's HIG is the reference; the TUI only for behaviour."),
@@ -79,9 +81,9 @@ pub fn editor(c: &ViewCtx) -> AnyElement {
         .child(div_row().child(prose(t).child("Keep one line per decision.")).child(div_caret(t)));
     let footer = div_row()
         .justify_end()
-        .gap(px(metrics::STACK))
-        .px(px(metrics::PAD))
-        .pb(px(metrics::PAD))
+        .gap(pt(metrics::STACK))
+        .px(pt(metrics::PAD))
+        .pb(pt(metrics::PAD))
         .child(crate::views::button(t, "Open in External Editor", false))
         .child(crate::views::button(t, "Save", true));
     div_col().size_full().child(header).child(separator(t)).child(page).child(footer).into_any_element()
@@ -110,7 +112,7 @@ pub fn external(c: &ViewCtx) -> AnyElement {
 
 #[cfg(feature = "shots")]
 fn div_row() -> Div {
-    gpui::div().flex().items_center().gap(px(metrics::GRID))
+    gpui::div().flex().items_center().gap(pt(metrics::GRID))
 }
 
 #[cfg(feature = "shots")]
@@ -121,5 +123,5 @@ fn div_col() -> Div {
 /// The text caret after the last line, in the accent.
 #[cfg(feature = "shots")]
 fn div_caret(t: &Theme) -> Div {
-    gpui::div().flex_none().w(px(1.)).h(px(ty::BODY.line)).bg(t.accent)
+    gpui::div().flex_none().w(pt(1.)).h(pt(ty::BODY.line)).bg(t.accent)
 }

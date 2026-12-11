@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::views::artifact::{self, Card, Handlers, Part, Shown};
+use crate::zoom::pt;
 use base64::Engine as _;
 use mu_base::config::AskLayout;
 use mu_base::events::{Artifact, ArtifactKind};
@@ -419,7 +420,7 @@ impl SessionView {
         let weak: WeakEntity<Self> = cx.weak_entity();
         let close = ux::press::pressable_fill(
             "artifact-close",
-            div().flex().items_center().justify_center().size(px(metrics::CONTROL_H)),
+            div().flex().items_center().justify_center().size(pt(metrics::CONTROL_H)),
             None,
             ux::press::KeyRoute::Nav("Esc cancels the question"),
             move |_, _, cx: &mut App| ux::gone::update(&weak, cx, |this, cx| this.close_artifact_pane(cx)),
@@ -429,7 +430,7 @@ impl SessionView {
         let trailing = div()
             .flex()
             .items_center()
-            .gap(px(metrics::STACK))
+            .gap(pt(metrics::STACK))
             .child(crate::views::small(&t).child(caption))
             .child(close);
         div()
@@ -461,7 +462,7 @@ impl SessionView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(metrics::STACK))
+                .gap(pt(metrics::STACK))
                 .child(crate::views::small(&self.t).child(caption))
                 .child(artifact::switcher(&self.t, a.question().options.len(), at, on_select))
                 .into_any_element(),

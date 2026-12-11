@@ -15,10 +15,11 @@ use crate::history::Store;
 use crate::keys::{self, Prim};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{self, copy, press};
+use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Hsla, Keystroke, ObjectFit, SharedString,
-    Subscription, WeakEntity, Window, deferred, div, px,
+    Subscription, WeakEntity, Window, deferred, div,
 };
 use gpui_component::input::InputEvent;
 #[cfg(test)]
@@ -872,13 +873,13 @@ pub fn usage_facts(agent: &AgentView) -> Vec<UsageFact> {
 
 /// The quota windows as the TUI's footer writes them: warn from half used, err from 80%.
 pub fn usage_row(t: &Theme, usage: &[UsageFact]) -> Div {
-    div().flex().flex_none().whitespace_nowrap().gap(px(metrics::STACK)).children(usage.iter().map(|u| {
+    div().flex().flex_none().whitespace_nowrap().gap(pt(metrics::STACK)).children(usage.iter().map(|u| {
         let level = match u.percent {
             80.. => t.err,
             50.. => t.warn,
             _ => t.secondary,
         };
-        tabular(div().flex().gap(px(metrics::GRID)))
+        tabular(div().flex().gap(pt(metrics::GRID)))
             .child(div().text_color(t.tertiary).child(u.label.clone()))
             .child(div().text_color(level).child(format!("{}%", u.percent)))
             .child(div().text_color(t.tertiary).child(u.resets.clone()))
@@ -908,10 +909,10 @@ pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> A
         .flex()
         .flex_col()
         .w_full()
-        .max_w(px(metrics::PROSE_MAX_W + 2.0 * metrics::PAD))
+        .max_w(pt(metrics::PROSE_MAX_W + 2.0 * metrics::PAD))
         .mx_auto()
-        .gap(px(metrics::STACK))
-        .p(px(metrics::PAD));
+        .gap(pt(metrics::STACK))
+        .p(pt(metrics::PAD));
     if view.grown {
         block = block.flex_1().min_h_0();
     }
@@ -930,8 +931,8 @@ fn queue(t: &Theme, rows: &[QueueRow], edit_key: String) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(metrics::GRID))
-        .px(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .px(pt(metrics::PAD))
         .children(rows.iter().map(|q| queue_row(t, q, &edit_key)))
 }
 
@@ -939,7 +940,7 @@ fn queue_row(t: &Theme, q: &QueueRow, edit_key: &str) -> Div {
     let mut r = div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .child(small(t).flex_none().font_weight(ty::SUBHEADLINE.emphasized).child(capitalised(q.kind)))
         .child(press::truncated("queue-text", ui(t).flex_1().child(q.text.clone()), q.text.clone()));
     if q.newest {
@@ -971,13 +972,13 @@ fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     div()
         .flex()
         .flex_col()
-        .rounded(px(metrics::CARD_RADIUS))
+        .rounded(pt(metrics::CARD_RADIUS))
         .bg(t.raised)
         .border_1()
         .border_color(if keys { t.focus_ring } else { t.border })
         .shadow(t.overlay_shadow())
-        .p(px(metrics::PAD))
-        .gap(px(metrics::STACK))
+        .p(pt(metrics::PAD))
+        .gap(pt(metrics::STACK))
         .when(view.grown, |d| d.flex_1().min_h_0())
         .children((!images.is_empty()).then(|| attachments(c, view)))
         .child(content)
@@ -993,8 +994,8 @@ fn attachments(c: &ViewCtx, view: &ComposerView) -> Div {
         let r = ImageRef::of(img);
         let frame = div()
             .flex_none()
-            .size(px(metrics::THUMB))
-            .rounded(px(metrics::RADIUS))
+            .size(pt(metrics::THUMB))
+            .rounded(pt(metrics::RADIUS))
             .overflow_hidden()
             .bg(t.fill)
             .flex()
@@ -1008,13 +1009,13 @@ fn attachments(c: &ViewCtx, view: &ComposerView) -> Div {
         let drop = view.weak.clone();
         let close = div()
             .absolute()
-            .top(px(3.0))
-            .right(px(3.0))
+            .top(pt(3.0))
+            .right(pt(3.0))
             .flex()
             .items_center()
             .justify_center()
-            .size(px(metrics::CONTROL_H_SM))
-            .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+            .size(pt(metrics::CONTROL_H_SM))
+            .rounded(pt(metrics::capsule(metrics::CONTROL_H_SM)))
             .bg(t.raised)
             .border_1()
             .border_color(t.border)
@@ -1041,10 +1042,10 @@ fn attachments(c: &ViewCtx, view: &ComposerView) -> Div {
         let hint = c.hint(&mu_front::keymap::PREVIEW_ATTACHMENT).map(|h| {
             div()
                 .absolute()
-                .bottom(px(3.0))
-                .left(px(3.0))
-                .px(px(metrics::GRID / 2.0))
-                .rounded(px(metrics::RADIUS))
+                .bottom(pt(3.0))
+                .left(pt(3.0))
+                .px(pt(metrics::GRID / 2.0))
+                .rounded(pt(metrics::RADIUS))
                 .bg(t.raised)
                 .child(h)
         });
@@ -1064,7 +1065,7 @@ fn attachments(c: &ViewCtx, view: &ComposerView) -> Div {
     div()
         .flex()
         .flex_wrap()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .children(view.composer.held_images().iter().enumerate().map(|(n, img)| tile(n, img)))
 }
 
@@ -1109,9 +1110,9 @@ fn token_chip(t: &Theme, label: &str) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .h(px(metrics::CONTROL_H_SM))
-        .px(px(metrics::GRID))
-        .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+        .h(pt(metrics::CONTROL_H_SM))
+        .px(pt(metrics::GRID))
+        .rounded(pt(metrics::capsule(metrics::CONTROL_H_SM)))
         .bg(t.fill)
         .child(small(t).text_color(t.label).child(label.to_string()))
 }
@@ -1121,8 +1122,8 @@ fn editing_row(t: &Theme, app: &'static str) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
-        .min_h(px(metrics::CONTROL_H))
+        .gap(pt(metrics::GRID))
+        .min_h(pt(metrics::CONTROL_H))
         .child(icon(Icon::Loader, ty::BODY, t.accent))
         .child(press::truncated(
             "editing-in",
@@ -1136,10 +1137,10 @@ fn editing_row(t: &Theme, app: &'static str) -> Div {
 fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     let t = c.t;
     let f = bar_facts(agent, Instant::now());
-    let mut left = div().flex().flex_wrap().items_center().gap_x(px(metrics::GRID)).gap_y(px(2.0)).min_w_0();
+    let mut left = div().flex().flex_wrap().items_center().gap_x(pt(metrics::GRID)).gap_y(pt(2.0)).min_w_0();
     if let Some(timer) = f.timer {
         left = left.child(
-            tabular(div().flex().flex_none().whitespace_nowrap().items_center().gap(px(metrics::GRID)))
+            tabular(div().flex().flex_none().whitespace_nowrap().items_center().gap(pt(metrics::GRID)))
                 .text_color(t.accent)
                 .child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent))
                 .child(timer),
@@ -1155,7 +1156,7 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
             div()
                 .flex()
                 .items_center()
-                .gap(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
                 .min_w_0()
                 .child(icon(Icon::Branch, ty::SUBHEADLINE, t.secondary))
                 .child(press::truncated("branch", div().child(f.branch.clone()), f.branch)),
@@ -1165,7 +1166,7 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         // As the TUI's footer: the window alone before anything is used, and no cost before any is spent.
         .child(div().flex().flex_none().whitespace_nowrap().map(|d| {
             if f.used == 0 {
@@ -1182,8 +1183,8 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_x(px(metrics::STACK))
-        .gap_y(px(2.0))
+        .gap_x(pt(metrics::STACK))
+        .gap_y(pt(2.0))
         .child(left)
         .child(right);
     // The stop control is not drawn until it has a click (Phase 6); Esc stops the turn.
@@ -1213,10 +1214,10 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(if c.hints.is_some() { 4.0 } else { metrics::GRID }))
-            .h(px(metrics::CONTROL_H_SM))
-            .px(px(if c.hints.is_some() { 4.0 } else { metrics::GRID }))
-            .rounded(px(metrics::RADIUS))
+            .gap(pt(if c.hints.is_some() { 4.0 } else { metrics::GRID }))
+            .h(pt(metrics::CONTROL_H_SM))
+            .px(pt(if c.hints.is_some() { 4.0 } else { metrics::GRID }))
+            .rounded(pt(metrics::RADIUS))
             .when(open, |d| d.bg(t.fill))
             .debug_selector(move || name.to_string())
             .child(value)
@@ -1242,7 +1243,7 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
                 .absolute()
                 .bottom_full()
                 .left_0()
-                .pb(px(metrics::GRID))
+                .pb(pt(metrics::GRID))
                 .child(picker(t, &items, query, which, &view.chip_focus, weak).occlude()),
         ))
     })
@@ -1262,7 +1263,7 @@ fn picker(
     let selected =
         items.iter().position(|m| m.selected).map(|i| i + items[..=i].iter().filter(|m| m.separator).count());
     let rows = items.iter().enumerate().flat_map(move |(i, m)| {
-        let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+        let sep = m.separator.then(|| div().py(pt(metrics::GRID)).child(separator(t)).into_any_element());
         let fg = |c| row_fg(t, m.selected, true, c);
         let (weak, label) = (weak.clone(), m.label.clone());
         let r = press::pressable_fill(
@@ -1272,7 +1273,7 @@ fn picker(
                 .child(
                     div()
                         .flex_none()
-                        .size(px(ty::BODY.line))
+                        .size(pt(ty::BODY.line))
                         .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
                 )
                 .child(press::truncated("chip-label", div().flex_1().child(m.label.clone()), m.label.clone())),
@@ -1286,7 +1287,7 @@ fn picker(
     });
     popover(t)
         .track_focus(focus)
-        .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+        .min_w(pt(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
         .on_mouse_down_out(move |_, window, cx| {
             ux::gone::update(&close, cx, |this, cx| this.close_chip(window, cx));
         })
@@ -1295,8 +1296,8 @@ fn picker(
             let colour = if query.is_empty() { t.tertiary } else { t.label };
             d.child(
                 div()
-                    .px(px(metrics::PAD))
-                    .py(px(metrics::GRID))
+                    .px(pt(metrics::PAD))
+                    .py(pt(metrics::GRID))
                     .border_b_1()
                     .border_color(t.separator)
                     .child(small(t).text_color(colour).child(text)),
@@ -1304,13 +1305,13 @@ fn picker(
         })
         .child(if items.is_empty() && !query.is_empty() {
             div()
-                .px(px(metrics::PAD))
-                .py(px(metrics::PAD))
+                .px(pt(metrics::PAD))
+                .py(pt(metrics::PAD))
                 .child(small(t).text_color(t.tertiary).child("No matching models"))
                 .into_any_element()
         } else {
             scroll_list("chip-picker", selected)
-                .max_h(px(metrics::ROW_H * PICKER_ROWS))
+                .max_h(pt(metrics::ROW_H * PICKER_ROWS))
                 .children(rows)
                 .into_any_element()
         })
@@ -1328,22 +1329,22 @@ fn slash_menu(c: &ViewCtx, m: &Menu) -> Div {
         };
         // gate: allow(swallowed-error) an item without a description shows none: an empty string
         let desc = m.descs.get(i).cloned().unwrap_or_default();
-        row(t, on, c.focused).gap(px(metrics::COLUMN)).child(div().flex_none().child(label)).child(press::truncated(
+        row(t, on, c.focused).gap(pt(metrics::COLUMN)).child(div().flex_none().child(label)).child(press::truncated(
             "slash-desc",
             small(t).flex_1().text_color(row_fg(t, on, c.focused, t.secondary)).child(desc.clone()),
             desc,
         ))
     });
-    div().absolute().bottom_full().left(px(metrics::PAD)).right(px(metrics::PAD)).pb(px(metrics::GRID)).child(deferred(
+    div().absolute().bottom_full().left(pt(metrics::PAD)).right(pt(metrics::PAD)).pb(pt(metrics::GRID)).child(deferred(
         div()
             .flex()
             .flex_col()
-            .p(px(metrics::GRID))
-            .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
+            .p(pt(metrics::GRID))
+            .rounded(pt(metrics::concentric(metrics::RADIUS, metrics::GRID)))
             .bg(t.raised)
             .shadow(t.overlay_shadow())
             .occlude()
-            .child(scroll_list("slash-menu", Some(m.sel)).max_h(px(metrics::ROW_H * PICKER_ROWS)).children(rows)),
+            .child(scroll_list("slash-menu", Some(m.sel)).max_h(pt(metrics::ROW_H * PICKER_ROWS)).children(rows)),
     ))
 }
 

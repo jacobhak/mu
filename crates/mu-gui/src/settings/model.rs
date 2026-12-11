@@ -181,6 +181,7 @@ pub enum Field {
     ErrTokens,
     ProjectRows,
     MinTileWidth,
+    Zoom,
 }
 
 impl Field {
@@ -196,6 +197,7 @@ impl Field {
             Field::ErrTokens => p.status.err_tokens.to_string(),
             Field::ProjectRows => p.gui.project_rows.to_string(),
             Field::MinTileWidth => p.gui.min_tile_width.to_string(),
+            Field::Zoom => p.gui.zoom.to_string(),
         }
     }
 }

@@ -70,6 +70,12 @@ binds! {
     WINDOW_ZOOM = "window", "zoom", ["ctrl+x 1"];
     /// Maximize the window, or restore it.
     WINDOW_ZOOM_WINDOW = "window", "zoom_window", ["cmd+ctrl+m", "ctrl+shift+m", "ctrl+x z"];
+    /// Make everything in the app bigger (`[gui] zoom`). A shifted `=` arrives as `=` or `+` by platform.
+    WINDOW_ZOOM_IN = "window", "zoom_in", ["cmd+=", "cmd++", "ctrl+shift+=", "ctrl+shift++"];
+    /// Make everything in the app smaller.
+    WINDOW_ZOOM_OUT = "window", "zoom_out", ["cmd+-", "ctrl+shift+-", "ctrl+shift+_"];
+    /// Back to the app's natural size.
+    WINDOW_ZOOM_RESET = "window", "zoom_reset", ["ctrl+x ="];
 
     // Bars.
     WINDOW_TOGGLE_LEFT_BAR = "window", "toggle_left_bar", ["cmd+b", "ctrl+shift+b", "ctrl+x ["];

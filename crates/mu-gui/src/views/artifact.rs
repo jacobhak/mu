@@ -6,8 +6,9 @@ use super::markdown;
 use super::{Icon, button, card, icon, meta, mono, segmented_click, small, text, ui};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{copy, press};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{App, Div, ObjectFit, ScrollHandle, Window, div, img, px};
+use gpui::{App, Div, ObjectFit, ScrollHandle, Window, div, img};
 use mu_base::events::{Artifact, ArtifactKind};
 use mu_front::text::markdown::Markdown;
 use std::path::Path;
@@ -99,10 +100,10 @@ pub fn pane_header(t: &Theme, title: impl Into<gpui::SharedString>, trailing: im
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::STACK))
-        .min_h(px(metrics::CONTROL_H + metrics::STACK))
-        .px(px(metrics::PAD))
-        .py(px(metrics::GRID))
+        .gap(pt(metrics::STACK))
+        .min_h(pt(metrics::CONTROL_H + metrics::STACK))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::GRID))
         .border_b_1()
         .border_color(t.separator)
         .child(ui(t).flex_1().min_w_0().font_weight(ty::BODY.emphasized).child(title.into()))
@@ -116,8 +117,8 @@ fn well(t: &Theme) -> Div {
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .m(px(metrics::PAD))
-        .rounded(px(metrics::RADIUS))
+        .m(pt(metrics::PAD))
+        .rounded(pt(metrics::RADIUS))
         .bg(t.well)
         .debug_selector(|| "artifact-surface".to_string())
 }
@@ -132,7 +133,7 @@ pub fn surface(t: &Theme, shown: &Shown<'_>, handlers: Option<&Handlers>) -> Div
         Shown::Nothing => centred(t, "This option has nothing to look at"),
         Shown::Loading(what) => centred(t, what),
         Shown::Failed(why) => centred(t, why),
-        Shown::Image(file) => well(t).p(px(metrics::PAD)).child(
+        Shown::Image(file) => well(t).p(pt(metrics::PAD)).child(
             div()
                 .relative()
                 .flex_1()
@@ -152,8 +153,8 @@ fn document(t: &Theme, md: &Markdown, part: Part, scroll: &ScrollHandle, handler
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .p(px(metrics::PAD_WIDE))
-        .child(div().w_full().max_w(px(metrics::PROSE_MAX_W)).mx_auto().child(markdown::view_web_only(t, md)));
+        .p(pt(metrics::PAD_WIDE))
+        .child(div().w_full().max_w(pt(metrics::PROSE_MAX_W)).mx_auto().child(markdown::view_web_only(t, md)));
     let mut surface = well(t).child(body);
     if !(part.first() && part.last()) {
         let step = |label: &'static str, id: &'static str, enabled: bool, on: Option<Act>| {
@@ -176,9 +177,9 @@ fn document(t: &Theme, md: &Markdown, part: Part, scroll: &ScrollHandle, handler
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(metrics::STACK))
-                .px(px(metrics::PAD))
-                .py(px(metrics::GRID))
+                .gap(pt(metrics::STACK))
+                .px(pt(metrics::PAD))
+                .py(pt(metrics::GRID))
                 .border_t_1()
                 .border_color(t.separator)
                 .child(small(t).flex_1().child(format!(
@@ -218,7 +219,7 @@ fn open_card(t: &Theme, a: &Artifact, state: Card<'_>, handlers: Option<&Handler
             small(t)
                 .flex()
                 .items_center()
-                .gap(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
                 .child(icon(Icon::Check, ty::SUBHEADLINE, t.ok))
                 .child(if a.is_url() { "Opened in browser" } else { "Opened" }),
         ),
@@ -230,17 +231,17 @@ fn open_card(t: &Theme, a: &Artifact, state: Card<'_>, handlers: Option<&Handler
             .flex()
             .flex_col()
             .items_center()
-            .w(px(metrics::PALETTE_W - 120.0))
+            .w(pt(metrics::PALETTE_W - 120.0))
             .max_w_full()
-            .p(px(metrics::PAD_WIDE))
-            .gap(px(metrics::PAD))
+            .p(pt(metrics::PAD_WIDE))
+            .gap(pt(metrics::PAD))
             .child(icon(if a.is_url() { Icon::ExternalLink } else { Icon::FileText }, ty::TITLE2, t.secondary))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(metrics::GRID))
+                    .gap(pt(metrics::GRID))
                     .max_w_full()
                     .child(text(t, ty::TITLE3).child(a.name().to_string()))
                     .children((a.name() != a.target).then(|| mono(t).text_color(t.secondary).child(a.target.clone()))),

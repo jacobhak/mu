@@ -7,6 +7,7 @@ mod check;
 
 use crate::scenes::{self, Scene};
 use crate::theme::{Theme, metrics, ty};
+use crate::zoom::pt;
 use anyhow::{Context as _, Result};
 use gpui::prelude::*;
 use gpui::{AnyWindowHandle, App, Entity, HeadlessAppContext, SharedString, Window, div, px, size};
@@ -335,10 +336,10 @@ impl Render for Label {
         let [r, g, b, _] = SHEET_BG.0;
         div()
             .size_full()
-            .px(px(metrics::GRID))
+            .px(pt(metrics::GRID))
             .bg(gpui::rgb(u32::from_be_bytes([0, r, g, b])))
             .text_color(gpui::white())
-            .text_size(px(ty::HEADLINE.size))
+            .text_size(pt(ty::HEADLINE.size))
             .font_weight(ty::HEADLINE.emphasized)
             .child(self.0.clone())
     }

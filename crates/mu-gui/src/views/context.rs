@@ -4,6 +4,7 @@
 use super::{ViewCtx, popover, row, text};
 use crate::theme::{metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Pixels, Point, Window, anchored, deferred, div, px};
 use std::rc::Rc;
@@ -51,7 +52,7 @@ pub fn view(c: &ViewCtx, items: &[Item], at: Point<Pixels>, pick: &Pick) -> AnyE
     let t = c.t;
     let close = pick.clone();
     let menu = popover(t)
-        .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+        .min_w(pt(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
         .occlude()
         .on_mouse_down_out(move |_, window, cx| close(Press::Close, window, cx))
         .children(items.iter().map(|item| {
@@ -68,6 +69,7 @@ pub fn view(c: &ViewCtx, items: &[Item], at: Point<Pixels>, pick: &Pick) -> AnyE
                 move |_, window, cx| choose(Press::Item(item), window, cx),
             )
         }));
+    // gate: allow(fixed-size) a margin from the window's edge, which the zoom does not move
     deferred(anchored().position(at).snap_to_window_with_margin(px(metrics::GRID)).child(text(t, ty::BODY).child(menu)))
         .with_priority(1)
         .into_any_element()
