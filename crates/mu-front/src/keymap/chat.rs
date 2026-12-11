@@ -12,6 +12,8 @@ binds! {
     MODE_PICKER = "chat", "mode_picker", ["alt+shift+m"];
     /// The desktop app's draft tile: open the folder picker.
     FOLDER_PICKER = "chat", "folder_picker", ["cmd+o", "ctrl+shift+o"];
+    /// The desktop app's draft tile: open the host picker.
+    HOST_PICKER = "chat", "host_picker", ["cmd+shift+o", "ctrl+alt+o"];
     /// The desktop app: fold or unfold the todo checklist overlay.
     TOGGLE_TODO = "chat", "toggle_todo", ["alt+t"];
     /// The desktop app: preview the composer's attached image in Quick Look.

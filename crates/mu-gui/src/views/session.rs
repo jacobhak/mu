@@ -149,7 +149,7 @@ pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>
         };
         let hint = match which {
             Open::Folder => c.hint(&mu_front::keymap::FOLDER_PICKER),
-            Open::Host => c.hints.map(|_| super::key_hint_inline(t, "/remote")),
+            Open::Host => c.hint(&mu_front::keymap::HOST_PICKER),
         };
         let el = place_button(t, i, value, emphasized, open, hint);
         match pick {
@@ -157,7 +157,7 @@ pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>
                 let choose = pick.clone();
                 let key = match which {
                     Open::Folder => press::KeyRoute::Bind(&mu_front::keymap::FOLDER_PICKER),
-                    Open::Host => press::KeyRoute::Command("/remote"),
+                    Open::Host => press::KeyRoute::Bind(&mu_front::keymap::HOST_PICKER),
                 };
                 press::pressable_fill(id, el, Some(t.border), key, move |_, window, cx| {
                     choose(Press::Place(which), window, cx)

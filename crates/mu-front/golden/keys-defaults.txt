@@ -8,6 +8,7 @@ chat.toggle_expanded: Ctrl+O
 chat.model_picker: Alt+m
 chat.mode_picker: Alt+Shift+M
 chat.folder_picker: Super+o, Ctrl+Shift+O
+chat.host_picker: Super+Shift+O, Ctrl+Alt+O
 chat.toggle_todo: Alt+t
 chat.preview_attachment: Alt+p
 chat.toggle_grow: Ctrl+Shift+G

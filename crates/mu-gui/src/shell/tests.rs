@@ -965,6 +965,43 @@ fn folder_picker_shortcut_opens_and_navigates_with_keyboard(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn host_picker_shortcut_opens_and_navigates_with_keyboard(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    vcx.update(|_, cx| {
+        crate::keys::install(cx, &mu_base::config::MuKeys::default());
+    });
+    let dir = std::path::PathBuf::from("/tmp/proj-a");
+    let key = shell.update_in(vcx, |s, window, cx| {
+        let k = s.new_draft_tab(window, cx);
+        let places = crate::places::Places::stamped(vec!["dev-vm".into()], vec![(20, dir.clone())], Vec::new());
+        s.sessions[&k].update(cx, |v, cx| {
+            v.set_places(places, cx);
+            v.set_draft_host(crate::places::DraftHost::Local, Some(dir.clone()), cx);
+        });
+        s.after_change(window, cx);
+        k
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let view = shell.read_with(vcx, |s, _| s.sessions[&key].clone());
+    assert!(vcx.read_entity(&view, |v, _| v.place_rows().is_empty()));
+
+    vcx.simulate_keystrokes("cmd-shift-o");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(!vcx.read_entity(&view, |v, _| v.place_rows().is_empty()), "Cmd+Shift+O opens the host picker");
+
+    vcx.simulate_keystrokes("down");
+    vcx.simulate_keystrokes("enter");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.read_entity(&view, |v, _| v.place_rows().is_empty()), "Enter picks and closes the popup");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.draft_place().map(|(host, _)| host)),
+        Some(crate::places::DraftHost::Remote("dev-vm".into())),
+        "Down + Enter selected the remote"
+    );
+}
+
+#[gpui::test]
 fn switching_from_a_draft_tile_parks_it_and_preserves_its_composer_text(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     // Create a tab with a draft session and type unsent text in its composer.

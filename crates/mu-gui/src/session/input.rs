@@ -134,6 +134,7 @@ impl SessionView {
             ("chat", "toggle_thinking") => self.toggle_thinking(),
             ("chat", "toggle_expanded") => self.toggle_expanded(),
             ("chat", "folder_picker") => self.toggle_place(tile::Open::Folder, window, cx),
+            ("chat", "host_picker") => self.toggle_place(tile::Open::Host, window, cx),
             ("chat", "toggle_todo") => {
                 if !self.agent.todo.is_empty() {
                     self.todo_open = !self.todo_open;

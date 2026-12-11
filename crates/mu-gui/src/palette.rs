@@ -222,6 +222,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("toggle_thinking", "Session: toggle thinking blocks"),
     ("toggle_expanded", "Session: toggle tool output"),
     ("folder_picker", "Session: choose folder"),
+    ("host_picker", "Session: choose host"),
     ("toggle_todo", "Session: toggle todo list"),
     ("preview_attachment", "Session: preview attached image"),
     ("reply", "Session: transcript cursor"),
