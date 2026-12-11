@@ -13,6 +13,7 @@ pub fn link(title: &str, url: &str, paste: &str, host: Option<String>) -> Panel 
         url: url.into(),
         waiting: "signing in with ChatGPT…".into(),
         paste: paste.into(),
+        ..Link::default()
     })
 }
 
@@ -29,7 +30,7 @@ pub fn risk(title: &str, typed: &str, host: Option<String>) -> Panel {
         label: "Type \"yes\" to accept the risk and continue".into(),
         value: crate::ux::secret::Entry::plain(typed),
         placeholder: "yes".into(),
-        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Continue") },
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Continue"), ..Buttons::default() },
     })
 }
 
@@ -45,7 +46,7 @@ pub fn done(title: &str, account: &str, host: Option<String>) -> Panel {
         },
         blocks: Vec::new(),
         rows: Vec::new(),
-        buttons: Buttons { leading: Vec::new(), primary: Some("Done") },
+        buttons: Buttons { leading: Vec::new(), primary: Some("Done"), ..Buttons::default() },
     })
 }
 
@@ -64,7 +65,7 @@ pub fn nothing_stored(title: &str, provider: &str, host: Option<String>) -> Pane
         },
         blocks: Vec::new(),
         rows: Vec::new(),
-        buttons: Buttons { leading: Vec::new(), primary: Some("Done") },
+        buttons: Buttons { leading: Vec::new(), primary: Some("Done"), ..Buttons::default() },
     })
 }
 
@@ -80,7 +81,7 @@ pub fn error(title: &str, why: &str, host: Option<String>) -> Panel {
         },
         blocks: Vec::new(),
         rows: Vec::new(),
-        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Try Again") },
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Try Again"), ..Buttons::default() },
     })
 }
 

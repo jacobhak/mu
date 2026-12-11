@@ -17,6 +17,7 @@ use mu_front::text::markdown::Markdown;
 use tokio::sync::oneshot;
 
 use crate::ux::Sentence;
+use crate::ux::buttons::ButtonFocus;
 use crate::ux::copy::keys as chord;
 use crate::ux::secret::Secret;
 
@@ -31,8 +32,8 @@ pub enum Dock {
     Review(Box<ReviewDock>),
     /// The passphrase for a locked agent's state.
     Secret(Box<SecretState>),
-    /// The connection's state, in the dock's place.
-    Connection(ConnState),
+    /// The connection's state, in the dock's place, and which of its buttons is active.
+    Connection(ConnState, ButtonFocus),
 }
 
 /// A document review: the review, its document parsed once, and the reply that its choice answers.
@@ -57,6 +58,7 @@ pub struct SecretState {
     pub ask: SecretAsk,
     pub text: Secret,
     pub status: SecretStatus,
+    pub buttons: ButtonFocus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +166,7 @@ impl ConnState {
 
 impl Dialog for Dock {
     fn holds_screen(&self) -> bool {
-        !matches!(self, Dock::Connection(_))
+        !matches!(self, Dock::Connection(..))
     }
 
     fn holds_reply(&self) -> bool {
@@ -181,7 +183,7 @@ impl Dialog for Dock {
             Dock::Approve(a) => a.reply_closed(),
             Dock::Review(r) => r.reply.as_ref().is_some_and(|r| r.is_closed()),
             Dock::Secret(s) => s.ask.reply.is_closed(),
-            Dock::Connection(_) => false,
+            Dock::Connection(..) => false,
         }
     }
 
@@ -218,7 +220,7 @@ pub fn typing(d: &Dock) -> bool {
         Dock::Approve(a) => a.select().is_typing(),
         Dock::Review(r) => r.review.editing,
         Dock::Secret(_) => true,
-        Dock::Connection(_) => false,
+        Dock::Connection(..) => false,
     }
 }
 
@@ -282,19 +284,19 @@ pub fn hints(d: &Dock, km: &Keymap) -> Vec<(String, String)> {
         Dock::Approve(a) => select_hints(a.select(), km),
         Dock::Review(r) => resolve(&r.review.help(), km),
         Dock::Secret(_) => button_hints(&["Leave Locked"], Some("Unlock")),
-        Dock::Connection(s @ ConnState::WireMismatch { can_update, .. }) => {
+        Dock::Connection(s @ ConnState::WireMismatch { can_update, .. }, _) => {
             let (_, primary) = s.buttons();
             let retry = (chord("R"), "Retry".to_string());
             let enter = primary.map(|p| (chord("Enter"), p.to_string()));
             if *can_update { enter.into_iter().chain([retry]).collect() } else { enter.into_iter().collect() }
         }
-        Dock::Connection(s @ ConnState::Exited { can_restart: true, .. }) => {
+        Dock::Connection(s @ ConnState::Exited { can_restart: true, .. }, _) => {
             let (leading, primary) = s.buttons();
             let mut out = button_hints(leading, primary);
             out.insert(1, (chord("N"), "New Agent".to_string()));
             out
         }
-        Dock::Connection(s) => {
+        Dock::Connection(s, _) => {
             let (leading, primary) = s.buttons();
             button_hints(leading, primary)
         }
@@ -481,10 +483,13 @@ mod tests {
 
     #[test]
     fn connection_hints_read_its_buttons() {
-        let d = Dock::Connection(ConnState::Reconnecting { host: "h".into(), secs: 1, can_restart: false });
+        let d = Dock::Connection(
+            ConnState::Reconnecting { host: "h".into(), secs: 1, can_restart: false },
+            ButtonFocus::default(),
+        );
         let km = Keymap::defaults();
         assert_eq!(hints(&d, &km), [(crate::ux::copy::keys("Esc"), "Cancel".to_string())]);
-        let d = Dock::Connection(ConnState::Exited { host: "h".into(), can_restart: true });
+        let d = Dock::Connection(ConnState::Exited { host: "h".into(), can_restart: true }, ButtonFocus::default());
         assert_eq!(
             hints(&d, &km),
             [
@@ -493,7 +498,10 @@ mod tests {
                 (crate::ux::copy::keys("Esc"), "Close Tile".to_string()),
             ]
         );
-        let d = Dock::Connection(ConnState::Reconnecting { host: "h".into(), secs: 1, can_restart: true });
+        let d = Dock::Connection(
+            ConnState::Reconnecting { host: "h".into(), secs: 1, can_restart: true },
+            ButtonFocus::default(),
+        );
         assert_eq!(
             hints(&d, &km),
             [

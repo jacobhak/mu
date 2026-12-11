@@ -669,9 +669,11 @@ fn update_button(
     on_head: Option<&OnHead>,
 ) -> AnyElement {
     if running {
+        // gate: allow(raw-button) lone inline Update button on a host row
         return press::disabled(t, id, button(t, "Updating…", false).w(pt(metrics::UPDATE_BUTTON_W)))
             .into_any_element();
     }
+    // gate: allow(raw-button) lone inline Update button on a host row
     let b = button(t, label, primary).w(pt(metrics::UPDATE_BUTTON_W));
     let Some(f) = on_head else { return b.into_any_element() };
     let f = f.clone();

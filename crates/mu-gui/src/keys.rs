@@ -253,6 +253,12 @@ pub fn is_any(key: &Key, p: Prim) -> bool {
     key.code == p.code()
 }
 
+/// Whether `key` is Shift+Tab, however it is reported: Tab with Shift held, or the terminals' back-tab.
+pub fn is_back_tab(key: &Key) -> bool {
+    is_with(key, Prim::Tab, Mods::SHIFT)
+        || (key.code == KeyCode::BackTab && matches!(key.mods, Mods::NONE | Mods::SHIFT))
+}
+
 /// Whether a keystroke is `p` with no modifier held.
 pub fn stroke_is(ks: &Keystroke, p: Prim) -> bool {
     key_of(ks).is_some_and(|k| is(&k, p))

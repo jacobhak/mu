@@ -492,7 +492,7 @@ fn report(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 // ---------------------------------------------------------------- connection and passphrase
 
 fn connection(t: &Theme, state: ConnState) -> AnyElement {
-    frame(t, &shown(Dock::Connection(state)), true, false)
+    frame(t, &shown(Dock::Connection(state, crate::ux::buttons::ButtonFocus::default())), true, false)
 }
 
 fn reconnecting(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
@@ -522,7 +522,12 @@ fn detached(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 fn passphrase(t: &Theme, status: SecretStatus) -> AnyElement {
     let (tx, _rx) = oneshot::channel();
     let ask = SecretAsk { prompt: "passphrase for ~/.ssh/id_ed25519:".into(), reply: tx };
-    let secret = SecretState { ask, text: crate::ux::secret::Secret::default(), status };
+    let secret = SecretState {
+        ask,
+        text: crate::ux::secret::Secret::default(),
+        status,
+        buttons: crate::ux::buttons::ButtonFocus::default(),
+    };
     frame(t, &shown(Dock::Secret(Box::new(secret))), true, false)
 }
 

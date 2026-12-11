@@ -3,6 +3,7 @@
 //! to make an element clickable (`press`). `copy` holds the wording and formats every surface shares. `gates/` scans
 //! the rest of the crate for what the types cannot express.
 
+pub mod buttons;
 pub mod copy;
 pub mod gone;
 pub mod press;

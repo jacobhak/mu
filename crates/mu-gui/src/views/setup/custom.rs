@@ -16,7 +16,7 @@ pub fn form(title: &str, context: &str, fields: Vec<(String, String)>, selected:
         common: Common { title: title.into(), host, status: None, notes: context.lines().map(String::from).collect() },
         groups: vec![Group { title: None, rows }],
         selected,
-        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Save") },
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Save"), ..Buttons::default() },
     })
 }
 
@@ -48,7 +48,7 @@ pub fn text(title: &str, label: &str, typed: &Entry, host: Option<String>) -> Pa
         label: label.into(),
         value: typed.clone(),
         placeholder: String::new(),
-        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Done") },
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Done"), ..Buttons::default() },
     })
 }
 

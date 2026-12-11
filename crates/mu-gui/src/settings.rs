@@ -420,6 +420,20 @@ impl Settings {
                 window.remove_window();
                 return;
             }
+            if kb::is(&key, Prim::Tab) {
+                if len > 0 {
+                    self.pane_at = (self.pane_at + 1) % len;
+                    self.scroll_pane(-40.0);
+                }
+                return cx.notify();
+            }
+            if kb::is_back_tab(&key) {
+                if len > 0 {
+                    self.pane_at = (self.pane_at + len - 1) % len;
+                    self.scroll_pane(40.0);
+                }
+                return cx.notify();
+            }
             match motion {
                 Some(Move::Left) => return self.on_msg(Msg::Pane(Pane::ALL[step(pos, -1)]), window, cx),
                 Some(Move::Right) => return self.on_msg(Msg::Pane(Pane::ALL[step(pos, 1)]), window, cx),

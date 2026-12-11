@@ -4,11 +4,11 @@
 //! content (the scenes pick it) and the mapping from a flow's data to the panel's rows, fields and notes.
 use super::line::Line;
 use super::{
-    Icon, ViewCtx, button, form_group, form_row, icon, meta, popup_button, scroll_list, separator, shortcut, small,
-    text, ui,
+    Icon, ViewCtx, form_group, form_row, icon, meta, popup_button, scroll_list, separator, shortcut, small, text, ui,
 };
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::Sentence;
+use crate::ux::buttons::{ButtonFocus, ButtonItem};
 use crate::ux::secret::Entry;
 use crate::zoom::pt;
 use gpui::prelude::*;
@@ -167,6 +167,8 @@ impl List {
 pub struct Buttons {
     pub leading: Vec<&'static str>,
     pub primary: Option<&'static str>,
+    /// The active button: the primary one until Tab moves it.
+    pub focus: ButtonFocus,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -187,6 +189,8 @@ pub struct Link {
     pub waiting: Sentence,
     /// The redirect URL typed so far, as the fallback.
     pub paste: String,
+    /// The active button of Cancel and Continue.
+    pub focus: ButtonFocus,
 }
 
 #[cfg(feature = "shots")]
@@ -310,8 +314,9 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
         Panel::Loading(common) => {
             let mut shown = common.clone();
             shown.status.get_or_insert(Status { tone: Tone::Working, line: "Working…".into() });
-            let b =
-                head_of(t, &shown).child(buttons(t, &["Cancel"], None, click)).child(hints(t, &[("Esc", "Cancel")]));
+            let b = head_of(t, &shown)
+                .child(buttons(t, &["Cancel"], None, ButtonFocus::default(), click))
+                .child(hints(t, &[("Esc", "Cancel")]));
             panel(c, common, b)
         }
         Panel::List(l) => {
@@ -343,7 +348,13 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                 Some(line) if !f.value.is_hidden() => live_field(t, &f.label, line),
                 _ => entry_field(t, &f.label, &f.value, &f.placeholder, true),
             };
-            let b = head_of(t, &f.common).child(shown).child(buttons(t, &f.buttons.leading, f.buttons.primary, click));
+            let b = head_of(t, &f.common).child(shown).child(buttons(
+                t,
+                &f.buttons.leading,
+                f.buttons.primary,
+                f.buttons.focus,
+                click,
+            ));
             panel(c, &f.common, b)
         }
         Panel::Link(l) => {
@@ -359,7 +370,7 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                     Some(line) => live_field(t, "Redirect URL", line),
                     None => field(t, "Redirect URL", &l.paste, "Paste the redirect URL", true),
                 })
-                .child(buttons(t, &["Cancel"], Some("Continue"), click));
+                .child(buttons(t, &["Cancel"], Some("Continue"), l.focus, click));
             panel(c, &l.common, b)
         }
         #[cfg(feature = "shots")]
@@ -373,6 +384,7 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                 t,
                 &f.buttons.leading,
                 f.buttons.primary,
+                f.buttons.focus,
                 click,
             ));
             panel(c, &f.common, b)
@@ -409,8 +421,9 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                     .gap(pt(metrics::STACK))
                     .children(groups.into_iter().map(|g| g.flex_none())),
             );
-            let focus = f.selected.checked_sub(at);
-            panel(c, &f.common, b.child(focused_buttons(t, &f.buttons, focus, click)))
+            // The highlight runs on past the rows to the buttons; on a row, the primary button is the default.
+            let focus = f.selected.checked_sub(at).map_or_else(ButtonFocus::default, ButtonFocus::at);
+            panel(c, &f.common, b.child(buttons(t, &f.buttons.leading, f.buttons.primary, focus, click)))
         }
         Panel::Diff(d) => {
             let b = head_of(t, &d.common).child(note(t, &d.stat)).child(
@@ -427,7 +440,7 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                     *label = "Revert (r)";
                 }
             }
-            panel(c, &d.common, b.child(buttons(t, &leading, d.buttons.primary, click)))
+            panel(c, &d.common, b.child(buttons(t, &leading, d.buttons.primary, d.buttons.focus, click)))
         }
     }
 }
@@ -452,15 +465,36 @@ fn head_of(t: &Theme, common: &Common) -> Div {
     b
 }
 
-/// The buttons of a dialog, trailing: the leading ones (Cancel), then the primary one (accent, Return).
-pub fn buttons(t: &Theme, leading: &[&'static str], primary: Option<&'static str>, click: Option<&Click>) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .justify_end()
-        .gap(pt(metrics::STACK))
-        .children(leading.iter().enumerate().map(|(i, l)| pressable(button(t, *l, false), Hit::Leading(i), click)))
-        .children(primary.map(|p| pressable(button(t, p, true), Hit::Primary, click)))
+/// The buttons of a dialog, trailing: the leading ones (Cancel), then the primary one (accent, Return), the active
+/// one `focus` says.
+pub fn buttons(
+    t: &Theme,
+    leading: &[&'static str],
+    primary: Option<&'static str>,
+    focus: ButtonFocus,
+    click: Option<&Click>,
+) -> Div {
+    let item = |label: &'static str, hit: Hit| {
+        let (id, selector) = match hit {
+            Hit::Row(i) => (("setup-row", i), format!("setup-row-{i}")),
+            Hit::Leading(i) => (("setup-leading", i), format!("setup-leading-{i}")),
+            Hit::Primary => (("setup-primary", 0), "setup-primary".to_string()),
+        };
+        ButtonItem {
+            label: label.into(),
+            action: hit,
+            id,
+            selector: Some(selector),
+            key: crate::ux::press::KeyRoute::Nav("Tab + arrows + Enter + Esc"),
+        }
+    };
+    let items = leading
+        .iter()
+        .enumerate()
+        .map(|(i, l)| item(l, Hit::Leading(i)))
+        .chain(primary.map(|p| item(p, Hit::Primary)))
+        .collect();
+    crate::ux::buttons::row(t, true, focus, items, click)
 }
 
 /// A form row, with the list rows' highlight when it is the one the keys are on.
@@ -487,23 +521,6 @@ fn form_line(t: &Theme, r: &FormRow, selected: bool) -> Div {
     };
     form_row(t, r.label.clone(), control)
         .when(selected, |d| d.bg(t.selection).text_color(t.on_selection).rounded(pt(metrics::RADIUS)))
-}
-
-/// The form's buttons, the one the keys are on (a stop past the rows) drawn as the primary one is.
-fn focused_buttons(t: &Theme, b: &Buttons, focus: Option<usize>, click: Option<&Click>) -> Div {
-    let lit = |d: Div| d.bg(t.selection).text_color(t.on_selection);
-    div()
-        .flex()
-        .flex_none()
-        .justify_end()
-        .gap(pt(metrics::STACK))
-        .children(b.leading.iter().enumerate().map(|(i, l)| {
-            let on = focus == Some(i);
-            pressable(button(t, *l, false).when(on, lit), Hit::Leading(i), click)
-        }))
-        .children(
-            b.primary.map(|p| pressable(button(t, p, focus.is_none_or(|f| f == b.leading.len())), Hit::Primary, click)),
-        )
 }
 
 /// Key hints under a list, as the palette's footer draws them: a key glyph, then what it does.

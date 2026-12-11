@@ -86,6 +86,7 @@ fn actions(t: &Theme, on_open: Option<Press>, on_close: Option<Press>) -> Div {
 
 /// A dialog-style action: a button with its key inside. A button with no handler draws without one.
 fn action(t: &Theme, label: &'static str, keys: &str, on: Option<Press>) -> AnyElement {
+    // gate: allow(raw-button) floating strip action with explicit shortcut key glyph
     let b = button(t, label, false).gap(pt(metrics::GRID)).child(shortcut(t, keys));
     match on {
         Some(f) => {
@@ -125,6 +126,7 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
             d.child(match cancel {
                 Some(f) => press::pressable_fill(
                     "program-cancel",
+                    // gate: allow(raw-button) lone button in Visual editing dock (only Cancel or Done shows)
                     button(t, "Cancel", false).gap(pt(metrics::GRID)).child(shortcut(t, &cancel_key)),
                     None,
                     press::KeyRoute::Nav("Esc"),
@@ -132,6 +134,7 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
                 )
                 .into_any_element(),
                 None => {
+                    // gate: allow(raw-button) lone button in Visual editing dock (only Cancel or Done shows)
                     button(t, "Cancel", false).gap(pt(metrics::GRID)).child(shortcut(t, &cancel_key)).into_any_element()
                 }
             })
@@ -140,6 +143,7 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
             d.child(match done {
                 Some(f) => press::pressable_fill(
                     "program-done",
+                    // gate: allow(raw-button) lone button in Default editing dock (only Cancel or Done shows)
                     button(t, "Done", c.focused)
                         .gap(pt(metrics::GRID))
                         .child(shortcut(t, &submit_key).when(c.focused, |d| d.text_color(t.on_selection))),
@@ -148,6 +152,7 @@ pub fn editing(c: &ViewCtx, line: &str, mode: Mode, act: Option<Act>) -> AnyElem
                     move |_, w, cx| f(false, w, cx),
                 )
                 .into_any_element(),
+                // gate: allow(raw-button) lone button in Default editing dock (only Cancel or Done shows)
                 None => button(t, "Done", c.focused)
                     .gap(pt(metrics::GRID))
                     .child(shortcut(t, &submit_key).when(c.focused, |d| d.text_color(t.on_selection)))

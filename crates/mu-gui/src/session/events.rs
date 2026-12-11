@@ -17,7 +17,12 @@ impl SessionView {
             SessionOut::Connected(info) => self.connected(info, window, cx),
             SessionOut::Event(e) => self.on_event(e, window, cx),
             SessionOut::Secret(ask) => {
-                let state = SecretState { ask, text: Secret::default(), status: SecretStatus::First };
+                let state = SecretState {
+                    ask,
+                    text: Secret::default(),
+                    status: SecretStatus::First,
+                    buttons: crate::ux::buttons::ButtonFocus::default(),
+                };
                 self.dialogs.open(Dock::Secret(Box::new(state)));
             }
             SessionOut::Notice(text) => self.notice(&text),

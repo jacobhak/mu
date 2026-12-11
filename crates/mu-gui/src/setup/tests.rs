@@ -453,6 +453,24 @@ fn mcp_environment_values_are_masked_while_typed_and_unmasked_after() {
 }
 
 #[test]
+fn tab_moves_focus_to_cancel_on_a_field_panel() {
+    let mut s = driver();
+    let acts = s.start(Start::McpAdd, Some("laptop".into()), Path::new("/w"));
+    let acts = answer(&mut s, &acts, json!({ "servers": [], "warnings": [], "found": [] }));
+    answer(&mut s, &acts, json!([]));
+    let custom = picker_rows(&s).iter().position(|r| r.starts_with("Custom command")).unwrap();
+    s.choose(Some(custom));
+    let Some(Panel::Field(f)) = s.panel() else { panic!("expected field panel, got {:?}", s.panel()) };
+    assert_eq!(f.buttons.focus.active(2), Some(1), "primary button is active by default");
+    let tab = mu_front::keys::Key::plain(mu_front::keys::KeyCode::Tab);
+    assert!(s.button_key(&tab).is_some(), "Tab is consumed by the button row");
+    let Some(Panel::Field(f)) = s.panel() else { panic!("still on field panel") };
+    assert_eq!(f.buttons.focus.active(2), Some(0), "Tab moves focus to Cancel");
+    let _ = s.choose(None);
+    assert!(matches!(s.panel(), None | Some(Panel::List(_))), "Return on Cancel leaves the field");
+}
+
+#[test]
 fn a_panel_with_no_flow_is_closed_and_steps_wrap() {
     let mut s = driver();
     assert!(!s.open() && s.panel().is_none());

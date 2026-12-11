@@ -1884,7 +1884,7 @@ impl SessionView {
     #[cfg(test)]
     pub(crate) fn dock_line(&self) -> String {
         match &self.dialogs.shown {
-            Some(Dock::Connection(c)) => c.line().to_string(),
+            Some(Dock::Connection(c, _)) => c.line().to_string(),
             _ => String::new(),
         }
     }
@@ -1913,7 +1913,7 @@ impl SessionView {
             Some(Dock::Approve(_)) => "approve",
             Some(Dock::Review(_)) => "review",
             Some(Dock::Secret(_)) => "secret",
-            Some(Dock::Connection(_)) => "connection",
+            Some(Dock::Connection(..)) => "connection",
         }
     }
 
@@ -1953,14 +1953,14 @@ impl SessionView {
 
     /// A request is docked above the composer (not a connection's state).
     fn request_docked(&self) -> bool {
-        matches!(&self.dialogs.shown, Some(d) if !matches!(d, Dock::Connection(_)))
+        matches!(&self.dialogs.shown, Some(d) if !matches!(d, Dock::Connection(..)))
     }
 
     /// The composer takes the keys unless a request, a connection's dock (attaching leaves it the keys: a message can
     /// be typed meanwhile, and Esc still reaches the dock), overlay, cursor or terminal has them.
     pub fn wants_composer(&self) -> bool {
         !self.request_docked()
-            && !matches!(&self.dialogs.shown, Some(Dock::Connection(c)) if !matches!(c, ConnState::Attaching { .. }))
+            && !matches!(&self.dialogs.shown, Some(Dock::Connection(c, _)) if !matches!(c, ConnState::Attaching { .. }))
             && self.cursor.is_none()
             && self.agent.pty.is_none()
             && self.child.is_none()
@@ -1973,19 +1973,28 @@ impl SessionView {
     /// shows when no request does (it never holds a request back).
     fn settle_dialogs(&mut self) {
         self.dialogs.close_stale();
-        if matches!(self.dialogs.shown, Some(Dock::Connection(_))) {
-            self.dialogs.shown = None;
-        }
+        let prev_conn = match self.dialogs.shown.take() {
+            Some(Dock::Connection(c, focus)) => Some((std::mem::discriminant(&c), focus)),
+            other => {
+                self.dialogs.shown = other;
+                None
+            }
+        };
         self.dialogs.open_next();
         if self.dialogs.shown.is_none() {
             // Attaching to this machine takes no time worth a box; to another one it may, and the box says what is
             // happening and can give up.
             let here = mu_common::host::name();
-            self.dialogs.shown = self
-                .conn
-                .clone()
-                .filter(|c| !matches!(c, ConnState::Attaching { host, .. } if *host == here))
-                .map(Dock::Connection);
+            self.dialogs.shown =
+                self.conn.clone().filter(|c| !matches!(c, ConnState::Attaching { host, .. } if *host == here)).map(
+                    |c| {
+                        let focus = match prev_conn {
+                            Some((d, f)) if d == std::mem::discriminant(&c) => f,
+                            _ => crate::ux::buttons::ButtonFocus::default(),
+                        };
+                        Dock::Connection(c, focus)
+                    },
+                );
         }
     }
 
