@@ -53,7 +53,7 @@ An import that lies outside those directories is skipped, and mu offers to trust
 - `/context trust [DIR]` trusts `DIR`; without one it trusts the directories of the imports refused now. The session reads its context files again, so the import takes effect at once.
 - `/context untrust DIR` removes a directory.
 
-The list is `<profile home>/context/trusted.json`, an array of canonical directory paths. An entry whose directory no longer exists is ignored. `/`, your home directory and any directory that contains it (which would take in `~/.ssh`) cannot be trusted; trust a narrower directory such as `~/code/notes`. The desktop app offers the trust at start; `/context` is the terminal UI's ([desktop app](desktop-app.md)).
+The list is `<profile home>/context/trusted.json`, an array of canonical directory paths. An entry whose directory no longer exists is ignored. `/`, your home directory and any directory that contains it (which would take in `~/.ssh`) cannot be trusted; trust a narrower directory such as `~/code/notes`. The desktop app offers the trust at start and has the same `/context` ([desktop app](desktop-app.md)).
 
 `/refresh` (or `/refresh status`) refreshes Git status and requests a fresh gateway quota reading (or `agy usage` for an `antigravity/*` model) without starting a model turn. Quota updates arrive asynchronously; native models do not use gateway quota. During a turn the refresh is queued until the turn finishes.
 
