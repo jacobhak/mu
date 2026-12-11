@@ -158,6 +158,7 @@ fn document(t: &Theme, md: &Markdown, part: Part, scroll: &ScrollHandle, handler
     let mut surface = well(t).child(body);
     if !(part.first() && part.last()) {
         let step = |label: &'static str, id: &'static str, enabled: bool, on: Option<Act>| {
+            // gate: allow(raw-button) part navigation is Space/Shift+Space, and the buttons are not a choice
             let el = button(t, label, false);
             match on.filter(|_| enabled) {
                 Some(on) => press::pressable_fill(
@@ -202,6 +203,7 @@ fn open_card(t: &Theme, a: &Artifact, state: Card<'_>, handlers: Option<&Handler
         (false, Card::OnHost(_)) => "Open a Copy",
         (false, Card::Ready | Card::Opened) => "Open",
     };
+    // gate: allow(raw-button) a lone button, opened by `o`
     let button = button(t, label, false);
     let button = match handlers {
         Some(h) => {

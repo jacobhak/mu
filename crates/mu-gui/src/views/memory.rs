@@ -102,6 +102,7 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
         .pb(pt(metrics::PAD))
         .child(press::pressable_fill(
             "memory-external",
+            // gate: allow(raw-button) full-page text editor footer where Tab edits text; buttons carry explicit shortcuts
             button(t, "Open in External Editor", false).gap(pt(metrics::GRID)).child(external_key),
             None,
             press::KeyRoute::Bind(&mu_front::keymap::EDIT_EXTERNAL),
@@ -109,6 +110,7 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
         ))
         .child(press::pressable_fill(
             "memory-save",
+            // gate: allow(raw-button) full-page text editor footer where Tab edits text; buttons carry explicit shortcuts
             button(t, "Save", true).gap(pt(metrics::GRID)).child(save_hint.text_color(t.on_selection)),
             None,
             press::KeyRoute::Nav("Cmd+S / Ctrl+S"),

@@ -544,6 +544,19 @@ const FIXED_SIZE: Rule = Rule {
     },
 };
 
+const RAW_BUTTON: Rule = Rule {
+    name: "raw-button",
+    intent: "a row of buttons is `ux::buttons::row`, which moves the active button with Tab and the arrows; a raw \
+             `button(` call allows the line with the reason its keys differ (a list picker, a lone button)",
+    reason_names: &[],
+    scan: |src| {
+        if is_file(src, &["ux/buttons.rs", "views/mod.rs"]) {
+            return Vec::new();
+        }
+        hits_of(src, &[("button(", true)])
+    },
+};
+
 /// Every rule an allow may name.
 const RULE_NAMES: &[&str] = &[
     "dead-code",
@@ -566,6 +579,7 @@ const RULE_NAMES: &[&str] = &[
     "fixed-size",
     "destructive-without-confirmed",
     "secret-bullets",
+    "raw-button",
 ];
 
 const ALLOW_SYNTAX: Rule = Rule {
@@ -614,6 +628,7 @@ gate! {
     whole_window_redraw => WHOLE_WINDOW_REDRAW,
     fixed_size => FIXED_SIZE,
     secret_bullets => SECRET_BULLETS,
+    raw_button => RAW_BUTTON,
     allow_syntax => ALLOW_SYNTAX,
 }
 
@@ -847,6 +862,7 @@ fn every_rule_is_named_for_allows() {
         &FIXED_SIZE,
         &DESTRUCTIVE_WITHOUT_CONFIRMED,
         &SECRET_BULLETS,
+        &RAW_BUTTON,
     ] {
         assert!(RULE_NAMES.contains(&r.name), "{} is missing from RULE_NAMES", r.name);
     }
@@ -898,6 +914,9 @@ fn the_rules_catch_what_they_name() {
     assert_eq!(lines(RAW_POINTER_HANDLER.scan), [2]);
     assert_eq!(lines(DESTRUCTIVE_WITHOUT_CONFIRMED.scan), [6, 6, 6]);
     assert_eq!(lines(SECRET_BULLETS.scan), [4, 4]);
+    let raw = Source::parse("src/views/x.rs", "fn a() { d.child(button(t, \"Save\", true)); let b = rebutton(1); }\n");
+    assert_eq!((RAW_BUTTON.scan)(&raw).len(), 1);
+    assert!((RAW_BUTTON.scan)(&Source::parse("src/ux/buttons.rs", "fn a() { button(t, \"x\", true); }\n")).is_empty());
     assert_eq!(exposures(&src), [("src/x.rs".to_string(), "text_field".to_string())]);
 }
 

@@ -12,6 +12,7 @@ use super::{caret_byte, shortcut, small, text, text_area, text_field, ui};
 use crate::keys;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::Sentence;
+use crate::ux::buttons::{ButtonFocus, ButtonItem};
 use crate::ux::press;
 use crate::zoom::pt;
 use dock::{ApproveStep, ConnState, Dock, ReviewDock, SecretState, SecretStatus};
@@ -90,12 +91,12 @@ pub fn dock_with(
         Dock::Review(r) => review(c, r, queue, click, scroll),
         Dock::Secret(s) => secret(c, s, queue, click),
         // A wire mismatch is the tile's banner (`banner`), not the dock.
-        Dock::Connection(ConnState::WireMismatch { .. }) => return None,
-        Dock::Connection(s) => connection(c, s, click),
+        Dock::Connection(ConnState::WireMismatch { .. }, _) => return None,
+        Dock::Connection(s, focus) => connection(c, s, *focus, click),
     };
     // A request's keys, under its body; a connection's are its buttons.
     let keys = match shown {
-        Dock::Connection(_) => None,
+        Dock::Connection(..) => None,
         _ => hint_line(c.t, &hints(d, km)).map(|h| h.flex_none()),
     };
     // The border is always drawn so focus never shifts the layout.
@@ -105,7 +106,7 @@ pub fn dock_with(
 /// The banner of a wire mismatch, under the tile's header: what is behind, and `Update <host>` (when the remote can be
 /// updated from here) and `Retry`. Keys and clicks are the connection's (`Enter`, `R`).
 pub fn banner(c: &ViewCtx, d: &Dialogs<Dock>, click: Option<&Click>) -> Option<AnyElement> {
-    let Some(Dock::Connection(ConnState::WireMismatch { host, mismatch, can_update })) = d.shown.as_ref() else {
+    let Some(Dock::Connection(ConnState::WireMismatch { host, mismatch, can_update }, focus)) = d.shown.as_ref() else {
         return None;
     };
     let t = c.t;
@@ -129,7 +130,7 @@ pub fn banner(c: &ViewCtx, d: &Dialogs<Dock>, click: Option<&Click>) -> Option<A
                 mismatch,
                 *can_update,
             )))
-            .child(buttons(c, leading, Some(primary), false, click))
+            .child(button_row(c, leading, Some(primary), false, *focus, click))
             .into_any_element(),
     )
 }
@@ -172,26 +173,43 @@ fn top_line(c: &ViewCtx, queue: Queue, heading: Div) -> Div {
         .children(queue.map(|(k, n)| small(c.t).flex_none().child(format!("{k} of {n}"))))
 }
 
-/// A push button as `views::button` draws it, for a label a request brings (the labels of a review, of an
-/// approval's choice) rather than a `'static` one. Its look is `button`'s.
-fn button_of(t: &Theme, label: &str, primary: bool) -> Div {
-    ui(t)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .h(pt(metrics::CONTROL_H))
-        .px(pt(metrics::PAD))
-        .rounded(pt(metrics::RADIUS))
-        .when(primary, |d| d.bg(t.selection).text_color(t.on_selection))
-        .when(!primary, |d| d.bg(t.fill))
-        .child(label.to_string())
+/// Focusable buttons for a non-list dock (`Dock::Connection`, `Dock::Secret`, `banner`).
+fn button_row(
+    c: &ViewCtx,
+    leading: &[&str],
+    primary: Option<&str>,
+    first_cancels: bool,
+    focus: ButtonFocus,
+    click: Option<&Click>,
+) -> Div {
+    let key = press::KeyRoute::Nav("Tab + arrows + Enter + Esc");
+    let items = leading
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let action = if i == 0 && first_cancels { Press::Cancel } else { Press::Other((*l).to_string()) };
+            let id = ("dock-button", i);
+            ButtonItem { label: (*l).to_string().into(), action, id, selector: Some(selector(id)), key }
+        })
+        .chain(primary.map(|p| ButtonItem {
+            label: p.to_string().into(),
+            action: Press::Primary,
+            id: ("dock-primary", 0),
+            selector: Some(selector(("dock-primary", 0))),
+            key,
+        }))
+        .collect();
+    crate::ux::buttons::row(c.t, c.focused, focus, items, click)
 }
 
-/// The buttons, trailing: the leading ones, then the primary. In an unfocused tile the primary is drawn as a plain
-/// button, as macOS draws the default button of an inactive window. The first leading button is Esc's, when it names
-/// a way out (`first_cancels`), as the key hints say.
-fn buttons(c: &ViewCtx, leading: &[&str], primary: Option<&str>, first_cancels: bool, click: Option<&Click>) -> Div {
+/// List-picker buttons (Ask, Approve, Review): Tab opens the note/free-text field, so these stay fixed to Enter/Esc.
+fn picker_buttons(
+    c: &ViewCtx,
+    leading: &[&str],
+    primary: Option<&str>,
+    first_cancels: bool,
+    click: Option<&Click>,
+) -> Div {
     let t = c.t;
     div()
         .flex()
@@ -200,23 +218,28 @@ fn buttons(c: &ViewCtx, leading: &[&str], primary: Option<&str>, first_cancels: 
         .gap(pt(metrics::STACK))
         .children(leading.iter().enumerate().map(|(i, l)| {
             let press = if i == 0 && first_cancels { Press::Cancel } else { Press::Other((*l).to_string()) };
-            pressable(button_of(t, l, false), ("dock-button", i), press, click)
+            // gate: allow(raw-button) list picker footer; Tab opens the free-text or note field
+            pressable(super::button(t, (*l).to_string(), false), ("dock-button", i), press, click)
         }))
-        .children(primary.map(|p| pressable(button_of(t, p, c.focused), ("dock-primary", 0), Press::Primary, click)))
+        .children(primary.map(|p| {
+            // gate: allow(raw-button) list picker footer; Tab opens the free-text or note field
+            pressable(super::button(t, p.to_string(), c.focused), ("dock-primary", 0), Press::Primary, click)
+        }))
 }
 
 /// A dialog's buttons: Cancel, then the primary. With a third button (Back, Open in Tile), Cancel moves to the
 /// leading edge and the third sits beside the primary (the owner's decision).
 fn footer(c: &ViewCtx, leading: &[&str], primary: Option<&str>, click: Option<&Click>) -> Div {
     if leading.is_empty() {
-        return buttons(c, &["Cancel"], primary, true, click);
+        return picker_buttons(c, &["Cancel"], primary, true, click);
     }
     div()
         .flex()
         .flex_none()
         .justify_between()
-        .child(pressable(button_of(c.t, "Cancel", false), ("dock-cancel", 0), Press::Cancel, click))
-        .child(buttons(c, leading, primary, false, click))
+        // gate: allow(raw-button) list picker footer; Tab opens the free-text or note field
+        .child(pressable(super::button(c.t, "Cancel", false), ("dock-cancel", 0), Press::Cancel, click))
+        .child(picker_buttons(c, leading, primary, false, click))
 }
 
 /// A pattern or a path reads as code (`git push *`, `~/code/mu`); prose ("until it ends") does not.
@@ -750,10 +773,10 @@ fn secret(c: &ViewCtx, s: &SecretState, queue: Queue, click: Option<&Click>) -> 
                 .child(small(t).child("Passphrase"))
                 .child(text_field(t, "", "", focused)),
         )
-        .child(buttons(c, &["Leave Locked"], Some("Unlock"), true, click))
+        .child(button_row(c, &["Leave Locked"], Some("Unlock"), true, s.buttons, click))
 }
 
-fn connection(c: &ViewCtx, s: &ConnState, click: Option<&Click>) -> Div {
+fn connection(c: &ViewCtx, s: &ConnState, focus: ButtonFocus, click: Option<&Click>) -> Div {
     let t = c.t;
     let (i, color) = match s {
         ConnState::Attaching { .. } | ConnState::Starting { .. } | ConnState::Restarting { .. } => {
@@ -776,5 +799,5 @@ fn connection(c: &ViewCtx, s: &ConnState, click: Option<&Click>) -> Div {
             ui(t).flex_1().child(line.clone()),
             line,
         )))
-        .child(buttons(c, leading, primary, true, click))
+        .child(button_row(c, leading, primary, true, focus, click))
 }

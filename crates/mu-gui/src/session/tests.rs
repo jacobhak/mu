@@ -605,7 +605,7 @@ fn a_dropped_connection_shows_its_state_in_the_dock(cx: &mut TestAppContext) {
     event(vcx, &view, AgentEvent::Notice("connection lost; reconnecting in 2s (Ctrl-C quits)".into()));
     view.read_with(vcx, |v, _| {
         assert_eq!(v.conn, Some(ConnState::Reconnecting { host: v.host_name.clone(), secs: 2, can_restart: false }));
-        assert!(matches!(v.dialogs.shown, Some(Dock::Connection(_))), "the state is the dock");
+        assert!(matches!(v.dialogs.shown, Some(Dock::Connection(..))), "the state is the dock");
         assert!(!v.request_docked(), "but no request");
     });
     event(

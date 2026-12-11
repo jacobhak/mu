@@ -72,7 +72,7 @@ pub fn done(line: &str, host: Option<String>) -> Panel {
         },
         blocks: Vec::new(),
         rows: Vec::new(),
-        buttons: Buttons { leading: Vec::new(), primary: Some("Done") },
+        buttons: Buttons { leading: Vec::new(), primary: Some("Done"), ..Buttons::default() },
     })
 }
 

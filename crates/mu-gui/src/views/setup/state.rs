@@ -17,7 +17,7 @@ pub fn passphrase(status: Option<Status>, host: Option<String>) -> Panel {
         label: "Passphrase".into(),
         value: Entry::blank(true),
         placeholder: String::new(),
-        buttons: Buttons { leading: vec!["Leave Locked"], primary: Some("Unlock") },
+        buttons: Buttons { leading: vec!["Leave Locked"], primary: Some("Unlock"), ..Buttons::default() },
     })
 }
 
@@ -41,7 +41,7 @@ pub fn offer(public_key: &str, host: Option<String>) -> Panel {
         },
         blocks: vec![vec![public_key.into()]],
         rows: Vec::new(),
-        buttons: Buttons { leading: vec!["Leave Unencrypted"], primary: Some("Encrypt") },
+        buttons: Buttons { leading: vec!["Leave Unencrypted"], primary: Some("Encrypt"), ..Buttons::default() },
     })
 }
 

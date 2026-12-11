@@ -39,6 +39,7 @@ pub fn login(name: &str, url: &str, paste: &str, host: Option<String>) -> Panel 
         url: url.into(),
         waiting: format!("Signing in to {}…", mcp_server(name)).into(),
         paste: paste.into(),
+        ..Link::default()
     })
 }
 
@@ -67,7 +68,7 @@ pub fn text(title: &str, prompt: &str, typed: &Entry, default: &str, host: Optio
         label: prompt.into(),
         value: typed.clone(),
         placeholder: default.into(),
-        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Next") },
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Next"), ..Buttons::default() },
     })
 }
 
@@ -78,6 +79,6 @@ pub fn summary(rows: Vec<(&'static str, String)>, host: Option<String>) -> Panel
         common: Common { title: "Add this server?".into(), host, status: None, notes: Vec::new() },
         blocks: Vec::new(),
         rows,
-        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Add and Connect") },
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Add and Connect"), ..Buttons::default() },
     })
 }

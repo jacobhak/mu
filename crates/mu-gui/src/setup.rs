@@ -4,6 +4,7 @@
 //! and pushed values come back through `reply` and `pushed`. Typed text is kept here, zeroized, and leaves only in
 //! the argument of the call that sends it.
 use crate::ux::Confirmed;
+use crate::ux::buttons::{ButtonFocus, ButtonKey};
 use crate::ux::secret::Entry;
 use crate::views::setup::login;
 use crate::views::setup::{Common, Hit, Panel, Row, Status, Tone, custom, mcp, offers, signin, web};
@@ -316,6 +317,8 @@ pub struct Setup {
     aim: Option<String>,
     /// Generation counter for background `/model` source refreshes; stale replies are dropped.
     models_refresh: u64,
+    /// Active button of a non-list button row (`Field`, `Link`, `Diff`).
+    button_focus: ButtonFocus,
 }
 
 impl Setup {
@@ -341,6 +344,7 @@ impl Setup {
             asking: None,
             aim: None,
             models_refresh: 0,
+            button_focus: ButtonFocus::default(),
         }
     }
 
@@ -463,6 +467,15 @@ impl Setup {
         if self.asking.is_some() {
             return Vec::new();
         }
+        if row.is_none()
+            && let Some((leading, has_primary, _)) = self.button_row_info()
+            && let Some(i) = self.button_focus.active(leading + usize::from(has_primary))
+            && i < leading
+        {
+            self.button_focus.reset();
+            return self.press(Hit::Leading(i));
+        }
+        self.button_focus.reset();
         if self.typed.is_some() || self.slot.chatgpt().is_some() || self.slot.mcp_login().is_some() {
             return self.submit();
         }
@@ -614,6 +627,7 @@ impl Setup {
         if self.asking.is_some() {
             return Vec::new();
         }
+        self.button_focus.reset();
         if self.typed.is_none()
             && let Some(Panel::List(l)) = &mut self.screen
             && !l.filter.is_empty()
@@ -813,9 +827,46 @@ impl Setup {
         }
     }
 
+    fn button_row_info(&self) -> Option<(usize, bool, bool)> {
+        match self.panel()? {
+            Panel::Field(f) => Some((f.buttons.leading.len(), f.buttons.primary.is_some(), true)),
+            Panel::Link(_) => Some((1, true, true)),
+            Panel::Diff(d) => Some((d.buttons.leading.len(), d.buttons.primary.is_some(), false)),
+            _ => None,
+        }
+    }
+
+    /// Tab, Shift+Tab and (outside a text field) the arrows/Space/Return on a panel's button row.
+    pub fn button_key(&mut self, key: &mu_front::keys::Key) -> Option<Vec<Act>> {
+        if self.asking.is_some() {
+            return None;
+        }
+        if matches!(self.screen, Some(Panel::Form(_))) {
+            if crate::keys::is(key, crate::keys::Prim::Tab) {
+                return Some(self.step(1));
+            }
+            if crate::keys::is_back_tab(key) {
+                return Some(self.step(-1));
+            }
+            return None;
+        }
+        let (leading, has_primary, typing) = self.button_row_info()?;
+        let count = leading + usize::from(has_primary);
+        match self.button_focus.key(key, count, typing)? {
+            ButtonKey::Moved => Some(Vec::new()),
+            ButtonKey::Activate(i) => {
+                self.button_focus.reset();
+                let hit = if i < leading { Hit::Leading(i) } else { Hit::Primary };
+                Some(self.press(hit))
+            }
+            ButtonKey::Cancel => Some(self.cancel()),
+        }
+    }
+
     /// A click on the panel: a row is chosen; a button does what its key does (Return for the primary one, Esc for
     /// Cancel, and `r` for a memory diff's Revert). A form's buttons are stops after its rows.
     pub fn press(&mut self, hit: Hit) -> Vec<Act> {
+        self.button_focus.reset();
         let form = match &self.screen {
             Some(Panel::Form(f)) => {
                 let leading = f.buttons.leading.len();
@@ -1459,12 +1510,21 @@ impl Setup {
         let (common, host) = match &mut p {
             Panel::Loading(c) => (c, self.host.clone()),
             Panel::List(l) => (&mut l.common, self.host.clone()),
-            Panel::Field(f) => (&mut f.common, self.host.clone()),
-            Panel::Link(l) => (&mut l.common, self.host.clone()),
+            Panel::Field(f) => {
+                f.buttons.focus = self.button_focus;
+                (&mut f.common, self.host.clone())
+            }
+            Panel::Link(l) => {
+                l.focus = self.button_focus;
+                (&mut l.common, self.host.clone())
+            }
             #[cfg(feature = "shots")]
             Panel::Facts(f) => (&mut f.common, self.host.clone()),
             Panel::Form(f) => (&mut f.common, self.host.clone()),
-            Panel::Diff(f) => (&mut f.common, self.host.clone()),
+            Panel::Diff(f) => {
+                f.buttons.focus = self.button_focus;
+                (&mut f.common, self.host.clone())
+            }
         };
         if common.host.is_none() {
             common.host = host;

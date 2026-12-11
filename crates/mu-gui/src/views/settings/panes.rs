@@ -5,6 +5,8 @@
 use super::{Ask, Model, Pane, press, pressed};
 use crate::settings::model::{At, BASH_TAIL, Choice, DIFF_CUT, Field, Loaded, Msg, Row, Switch, TEXT_CUT};
 use crate::theme::{Theme, metrics, ty};
+use crate::ux::buttons::{ButtonFocus, ButtonItem};
+use crate::ux::press::KeyRoute;
 use crate::views::{
     Icon, ViewCtx, button, card, form_group, icon, key_hint_inline, meta, popup_button, row, row_fg, scroll_list,
     separator, shortcut, small, switch, text_field, titled_group, ui,
@@ -262,11 +264,6 @@ fn open_item(
     noted(t, m, at, line)
 }
 
-/// A push button that starts a flow on a click.
-fn action(t: &Theme, ask: &Ask, row: Row, label: &'static str, primary: bool, on: bool) -> Div {
-    pressed(button(t, label, primary).when(on, |d| d.border_2().border_color(t.accent)), ask, Msg::Open(row))
-}
-
 /// A row with a value and no chevron: a fact.
 fn fact(t: &Theme, label: impl Into<SharedString>, v: &str) -> Div {
     row_of(t, label, value(t, v, false))
@@ -312,7 +309,7 @@ fn alert(t: &Theme, i: Icon, color: Hsla, why: &str) -> Div {
         .child(meta(t).flex_1().min_w_0().text_color(color).child(why.to_string()))
 }
 
-/// The dialog's buttons, trailing: the leading ones, then the primary one.
+/// The dialog's buttons, trailing: the leading one, then the primary one.
 fn buttons(
     t: &Theme,
     ask: &Ask,
@@ -321,14 +318,26 @@ fn buttons(
     cur: &mut RowCursor,
 ) -> Div {
     let on_lead = cur.next_selected();
-    let on_prim = cur.next_selected();
-    div()
-        .flex()
-        .flex_none()
-        .justify_end()
-        .gap(pt(metrics::STACK))
-        .child(action(t, ask, leading.0, leading.1, false, on_lead))
-        .child(action(t, ask, primary.0, primary.1, true, on_prim))
+    let _on_prim = cur.next_selected();
+    let focus = if on_lead { ButtonFocus::at(0) } else { ButtonFocus::default() };
+    let key = KeyRoute::Nav("Tab + arrows + Enter in Settings");
+    let items = vec![
+        ButtonItem {
+            label: leading.1.into(),
+            action: Msg::Open(leading.0),
+            id: ("settings-button", 0),
+            selector: None,
+            key,
+        },
+        ButtonItem {
+            label: primary.1.into(),
+            action: Msg::Open(primary.0),
+            id: ("settings-button", 1),
+            selector: None,
+            key,
+        },
+    ];
+    crate::ux::buttons::row(t, true, focus, items, Some(ask))
 }
 
 /// Key hints under a list, as the palette's footer draws them.
@@ -804,8 +813,10 @@ fn keys(t: &Theme, m: &Model, ask: &Ask) -> Div {
         m.searching,
     ));
     let reset = div().flex().justify_end().child(match k.resettable() {
+        // gate: allow(raw-button) lone reset button in the Keys pane
         Ok(r) => pressed(button(t, format!("Reset {} to Default", r.name.replace('_', " ")), false), ask, Msg::Reset),
         Err(why) => div().child(crate::ux::press::tip(
+            // gate: allow(raw-button) lone reset button in the Keys pane (disabled)
             crate::ux::press::disabled(t, "settings-keys-reset", button(t, "Reset to Default", false)),
             why.reason().to_string(),
         )),

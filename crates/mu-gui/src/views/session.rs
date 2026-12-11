@@ -142,7 +142,7 @@ pub struct Place {
 pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>) -> Div {
     let t = c.t;
     let folder_open = place.open == Some(Open::Folder);
-    let button = |which: Open, i: Icon, value: &str, emphasized: bool, open: bool| {
+    let pill = |which: Open, i: Icon, value: &str, emphasized: bool, open: bool| {
         let id = match which {
             Open::Folder => "place-folder",
             Open::Host => "place-host",
@@ -168,9 +168,9 @@ pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>
         }
     };
     let mut row_ = header_row(t)
-        .child(button(Open::Folder, Icon::Folder, &place.folder, true, folder_open))
+        .child(pill(Open::Folder, Icon::Folder, &place.folder, true, folder_open))
         .child(div().flex_1())
-        .child(button(Open::Host, Icon::Server, &place.host, false, place.open == Some(Open::Host)));
+        .child(pill(Open::Host, Icon::Server, &place.host, false, place.open == Some(Open::Host)));
     row_ = match pick {
         Some(pick) => with_menu(c, row_, menu, pick),
         None => row_,

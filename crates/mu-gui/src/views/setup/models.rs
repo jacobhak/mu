@@ -76,6 +76,6 @@ pub fn edit(role: &str, groups: Vec<Group>, selected: usize, status: Option<Stat
         common: Common { title: format!("Edit {role}"), host, status, notes: Vec::new() },
         groups,
         selected,
-        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Save") },
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Save"), ..Buttons::default() },
     })
 }

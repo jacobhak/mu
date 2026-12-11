@@ -72,7 +72,7 @@ pub fn paste(label: &str, typed: &Entry, host: Option<String>) -> Panel {
         label: "Key".into(),
         value: typed.hide(),
         placeholder: "sk-…".into(),
-        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Continue") },
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Continue"), ..Buttons::default() },
     })
 }
 
@@ -88,7 +88,7 @@ pub fn command(label: &str, typed: &Entry, host: Option<String>) -> Panel {
         label: "Command".into(),
         value: typed.clone(),
         placeholder: "a command".into(),
-        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Continue") },
+        buttons: Buttons { leading: vec!["Cancel"], primary: Some("Continue"), ..Buttons::default() },
     })
 }
 

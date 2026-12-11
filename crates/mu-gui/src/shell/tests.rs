@@ -892,6 +892,40 @@ fn exited_restartable_tile_new_agent_button_still_replaces_with_a_fresh_draft(cx
 }
 
 #[gpui::test]
+fn exited_tile_tab_switches_active_button_to_close_tile(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let _first = session_tab(&shell, vcx);
+    let exited_key = shell.update_in(vcx, |s, window, cx| {
+        s.window_action("split_right", window, cx);
+        let k = s.tab().focused_view().and_then(ViewKind::session).expect("second tile");
+        s.sessions[&k].update(cx, |v, cx| {
+            v.on_out(crate::bridge::SessionOut::Event(mu_base::events::AgentEvent::Exit), window, cx);
+        });
+        s.after_change(window, cx);
+        k
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab().tiles.len()), 2);
+
+    // Tab moves focus from "New Agent" to "Close Tile"; Shift+Tab moves it back; Left moves it to "Close Tile".
+    vcx.simulate_keystrokes("tab");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.simulate_keystrokes("shift-tab");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.simulate_keystrokes("left");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Pressing Return now activates "Close Tile" instead of "New Agent".
+    vcx.simulate_keystrokes("enter");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.tab().tiles.len(), 1, "Tab + Return closed the exited tile");
+        assert!(!s.sessions.contains_key(&exited_key), "the closed exited session is pruned");
+    });
+}
+
+#[gpui::test]
 fn folder_picker_shortcut_opens_and_navigates_with_keyboard(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     vcx.update(|_, cx| {

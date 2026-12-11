@@ -2,6 +2,7 @@
 //! cursor's, the terminal's), the bound actions, and a click in the dock, which presses the key the same control has.
 use super::*;
 use crate::keys::Prim;
+use crate::ux::buttons::ButtonKey;
 use mu_front::keys::Mods;
 
 impl SessionView {
@@ -24,7 +25,7 @@ impl SessionView {
             }
         } else if self.request_docked() {
             if is_paste { self.paste_into_dock(cx) } else { self.dock_key(key, window, cx) }
-        } else if matches!(&self.dialogs.shown, Some(Dock::Connection(c)) if !matches!(c, ConnState::Attaching { .. }))
+        } else if matches!(&self.dialogs.shown, Some(Dock::Connection(c, _)) if !matches!(c, ConnState::Attaching { .. }))
         {
             self.connection_key(key, window, cx)
         } else if let Some(c) = self.child.as_ref() {
@@ -45,7 +46,7 @@ impl SessionView {
         } else if let Some(p) = self.agent.pty.as_ref() {
             p.key(key, &self.km);
             true
-        } else if matches!(self.dialogs.shown, Some(Dock::Connection(_))) {
+        } else if matches!(self.dialogs.shown, Some(Dock::Connection(..))) {
             self.connection_key(key, window, cx)
         } else {
             false
@@ -77,18 +78,35 @@ impl SessionView {
     }
 
     fn connection_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(Dock::Connection(state)) = &self.dialogs.shown else { return false };
-        let state = state.clone();
-        if keys::is(&key, Prim::Submit) {
-            self.connection_press(&state, Press::Primary, window, cx);
-            true
-        } else if keys::is(&key, Prim::Cancel) {
-            self.connection_press(&state, Press::Cancel, window, cx);
-            true
-        } else if matches!(state, ConnState::WireMismatch { .. }) && keys::typed(&key) == Some('r') {
+        let Some(Dock::Connection(state, focus)) = &mut self.dialogs.shown else { return false };
+        let (leading, primary) = state.buttons();
+        let count = leading.len() + usize::from(primary.is_some());
+        if let Some(action) = focus.key(&key, count, false) {
+            let state = state.clone();
+            match action {
+                ButtonKey::Moved => {}
+                ButtonKey::Activate(i) => {
+                    let press = if i < leading.len() {
+                        if i == 0 && !matches!(state, ConnState::WireMismatch { .. }) {
+                            Press::Cancel
+                        } else {
+                            Press::Other(leading[i].to_string())
+                        }
+                    } else {
+                        Press::Primary
+                    };
+                    self.connection_press(&state, press, window, cx);
+                }
+                ButtonKey::Cancel => self.connection_press(&state, Press::Cancel, window, cx),
+            }
+            return true;
+        }
+        if matches!(state, ConnState::WireMismatch { .. }) && keys::typed(&key) == Some('r') {
+            let state = state.clone();
             self.connection_press(&state, Press::Other("Retry".into()), window, cx);
             true
         } else if matches!(state, ConnState::Exited { can_restart: true, .. }) && keys::typed(&key) == Some('n') {
+            let state = state.clone();
             self.connection_press(&state, Press::Other("New Agent".into()), window, cx);
             true
         } else {
@@ -237,16 +255,21 @@ impl SessionView {
                     }
                 }
             }
-            Dock::Secret(mut s) => {
-                if keys::is(&key, Prim::Submit) {
+            Dock::Secret(mut s) => match s.buttons.key(&key, 2, true) {
+                Some(ButtonKey::Moved) => {
+                    self.dialogs.shown = Some(Dock::Secret(s));
+                }
+                Some(ButtonKey::Activate(1)) => {
                     let SecretState { ask, text, .. } = *s;
                     // The agent gave up waiting (its receiver is gone) when this fails.
                     ux::gone::reply(ask.reply.send(Some(Zeroizing::new(text.expose_for_send().to_string()))));
-                } else if keys::is(&key, Prim::Cancel) {
+                }
+                Some(ButtonKey::Activate(0) | ButtonKey::Cancel) => {
                     let SecretState { ask, .. } = *s;
                     // The agent gave up waiting (its receiver is gone) when this fails.
                     ux::gone::reply(ask.reply.send(None));
-                } else {
+                }
+                Some(ButtonKey::Activate(_)) | None => {
                     if keys::is(&key, Prim::Backspace) {
                         s.text.pop();
                     } else if keys::text_edit(&key) == Some(keys::Text::KillLine) {
@@ -256,9 +279,9 @@ impl SessionView {
                     }
                     self.dialogs.shown = Some(Dock::Secret(s));
                 }
-            }
-            Dock::Connection(c) => {
-                self.dialogs.shown = Some(Dock::Connection(c));
+            },
+            Dock::Connection(c, focus) => {
+                self.dialogs.shown = Some(Dock::Connection(c, focus));
                 return false;
             }
         }
@@ -268,7 +291,7 @@ impl SessionView {
     /// What a click in the dock stands for: the key the same control has (a row's number, the choose key, the
     /// cancel key), pressed as a key would be, so a click and a key can never differ.
     pub(super) fn dock_press(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Dock::Connection(state)) = &self.dialogs.shown {
+        if let Some(Dock::Connection(state, _)) = &self.dialogs.shown {
             let state = state.clone();
             return self.connection_press(&state, press, window, cx);
         }

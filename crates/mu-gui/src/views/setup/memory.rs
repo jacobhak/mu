@@ -53,7 +53,7 @@ pub fn commit(title: &str, stat: &str, name: &str, diff: &str, host: Option<Stri
         stat: stat.into(),
         name: name.into(),
         diff: diff.into(),
-        buttons: Buttons { leading: vec!["Revert"], primary: Some("Done") },
+        buttons: Buttons { leading: vec!["Revert"], primary: Some("Done"), ..Buttons::default() },
     })
 }
 
@@ -105,6 +105,7 @@ pub fn external(c: &ViewCtx) -> AnyElement {
             t,
             &["Cancel"],
             None,
+            crate::ux::buttons::ButtonFocus::default(),
             None,
         )),
     )

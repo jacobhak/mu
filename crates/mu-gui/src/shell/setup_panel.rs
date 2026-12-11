@@ -384,12 +384,23 @@ impl Shell {
 
     /// Typed text and Backspace go to the panel's field; the panel keeps the keys while it is open.
     pub(super) fn setup_typed(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // A screen with a live field edits its own text.
-        if self.setup_line.is_some() {
-            return;
-        }
         let ks = &ev.keystroke;
         let Some(key) = keys::key_of(ks) else { return };
+        // A screen with a live field edits its own text, but Tab / Shift+Tab still moves the button row.
+        if self.setup_line.is_some() {
+            if (keys::is(&key, Prim::Tab) || keys::is_back_tab(&key))
+                && let Some(acts) = self.setup.button_key(&key)
+            {
+                cx.stop_propagation();
+                self.run_setup(acts, window, cx);
+            }
+            return;
+        }
+        if let Some(acts) = self.setup.button_key(&key) {
+            cx.stop_propagation();
+            self.run_setup(acts, window, cx);
+            return;
+        }
         let edit = keys::text_edit(&key);
         let paste = edit == Some(keys::Text::Paste);
         let acts = if !self.setup.has_field() {
