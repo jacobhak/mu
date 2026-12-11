@@ -192,6 +192,37 @@ fn a_finished_quota_fetch_reaches_the_status_with_no_reply() {
 }
 
 #[test]
+fn an_antigravity_model_shows_the_windows_of_its_own_group() {
+    use mu_base::events::{ProviderUsage, QuotaWindow};
+    run(async {
+        let (mut a, mut events) = crate::testing::agent(vec![]);
+        a.model.model = mu_base::models::ModelSpec::antigravity("claude-opus-5-5-high");
+        a.costs.quota.borrow_mut().enabled = true;
+        a.sync_model_state();
+        assert!(!a.costs.quota.borrow().is_paused(), "Antigravity reports its quota");
+        a.emit_status();
+        drain(&mut events);
+        a.watch_quota();
+        let window = QuotaWindow { label: "5h".into(), used_percent: 7.0, resets_in: Duration::from_secs(60) };
+        a.costs.quota.borrow_mut().deliver(ProviderUsage { provider: "antigravity/3p".into(), windows: vec![window] });
+        let seen = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(AgentEvent::Status(s)) if s.usage.is_some() => break s,
+                    Some(_) => {}
+                    None => panic!("the event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("the driver applies the fetch and reports it");
+        assert_eq!(seen.usage.unwrap().provider, "antigravity/3p");
+        a.model.model = mu_base::models::ModelSpec::antigravity("gemini-4-neon-low");
+        assert!(a.snapshot().usage.is_none(), "the Gemini group has not been read");
+    });
+}
+
+#[test]
 fn refresh_status_waits_in_the_backlog_during_a_turn() {
     run(async {
         let (tx, rx) = unbounded_channel();

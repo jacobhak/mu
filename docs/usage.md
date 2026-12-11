@@ -55,7 +55,7 @@ An import that lies outside those directories is skipped, and mu offers to trust
 
 The list is `<profile home>/context/trusted.json`, an array of canonical directory paths. An entry whose directory no longer exists is ignored. `/`, your home directory and any directory that contains it (which would take in `~/.ssh`) cannot be trusted; trust a narrower directory such as `~/code/notes`. The desktop app offers the trust at start; `/context` is the terminal UI's ([desktop app](desktop-app.md)).
 
-`/refresh` (or `/refresh status`) refreshes Git status and requests a fresh gateway quota reading without starting a model turn. Quota updates arrive asynchronously; native models do not use gateway quota. During a turn the refresh is queued until the turn finishes.
+`/refresh` (or `/refresh status`) refreshes Git status and requests a fresh gateway quota reading (or `agy usage` for an `antigravity/*` model) without starting a model turn. Quota updates arrive asynchronously; native models do not use gateway quota. During a turn the refresh is queued until the turn finishes.
 
 `/copy` opens a picker of recent replies, code blocks and bash commands; `/copy code`, `/copy cmd` and `/copy link` copy the latest one directly. `/copy local` copies the path of the session's `local://` directory (creating it first, so you can `cd` there before anything is written); `/session` prints that path too. Under tmux the text goes through `tmux load-buffer -w`; otherwise via OSC 52, plus `wl-copy`/`xclip` when a local display exists.
 

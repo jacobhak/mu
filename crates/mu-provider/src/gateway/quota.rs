@@ -8,6 +8,8 @@ use crate::provider::endpoint::PeekFn;
 use mu_base::events::{ProviderUsage, QuotaWindow};
 use serde_json::Value;
 use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
@@ -48,6 +50,10 @@ pub fn parse_usage(body: &str, provider: &str, now_ms: i64) -> Option<ProviderUs
     (!windows.is_empty()).then(|| ProviderUsage { provider: provider.into(), windows })
 }
 
+/// Reads the usage of a key (`antigravity/gemini`) from a local program instead of the gateway. `None`: the
+/// read failed.
+pub type LocalFn = Rc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<ProviderUsage>>>>>;
+
 pub enum Fetch {
     Got(ProviderUsage),
     /// No gateway is running; checking again is a plugin call.
@@ -81,6 +87,9 @@ pub async fn fetch(peek: Option<PeekFn>, provider: &str) -> Fetch {
         None => Fetch::Failed,
     }
 }
+
+/// How often a local program is asked: it spawns a process and queries the account upstream.
+const LOCAL_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Quota refresh cadence: a minute after success; 5s, 10s, 20s, 40s, then a minute after failures.
 fn interval(failures: u32) -> Duration {
@@ -116,6 +125,8 @@ pub struct QuotaTracker {
     pub enabled: bool,
     /// Looks up a running gateway; without one there is nothing to fetch.
     peek: Option<PeekFn>,
+    /// Keys starting with the prefix are read by the function, not from the gateway.
+    local: Option<(String, LocalFn)>,
     /// The background fetch writes its result here and pings `wake`.
     slot: Slot,
     wake: UnboundedSender<()>,
@@ -136,6 +147,7 @@ impl Default for QuotaTracker {
             paused: false,
             enabled: false,
             peek: None,
+            local: None,
             slot: Rc::new(RefCell::new(None)),
             wake,
             wake_rx: Some(wake_rx),
@@ -146,6 +158,15 @@ impl Default for QuotaTracker {
 impl QuotaTracker {
     pub fn set_peek(&mut self, p: PeekFn) {
         self.peek = Some(p);
+    }
+
+    /// Reads the keys that start with the source's prefix through its function instead of the gateway.
+    pub fn set_local(&mut self, source: Option<(String, LocalFn)>) {
+        self.local = source;
+    }
+
+    fn local_for(&self, key: &str) -> Option<LocalFn> {
+        self.local.as_ref().filter(|(prefix, _)| key.starts_with(prefix.as_str())).map(|(_, f)| f.clone())
     }
 
     /// The receiver that is pinged when a fetch finishes; taken once by the run loop.
@@ -219,7 +240,13 @@ impl QuotaTracker {
             return Duration::from_secs(3600);
         }
         let Some(at) = self.at else { return Duration::ZERO };
-        let every = if self.no_gateway { NO_GATEWAY_INTERVAL } else { interval(self.failures) };
+        let every = if self.no_gateway {
+            NO_GATEWAY_INTERVAL
+        } else if self.failures == 0 && self.local_for(&self.provider).is_some() {
+            LOCAL_INTERVAL
+        } else {
+            interval(self.failures)
+        };
         every.saturating_sub(at.elapsed())
     }
 
@@ -253,10 +280,13 @@ impl QuotaTracker {
             return;
         }
         self.inflight = true;
-        let (provider, slot, wake, peek) =
-            (provider.to_string(), self.slot.clone(), self.wake.clone(), self.peek.clone());
+        let (provider, slot, wake, peek, local) =
+            (provider.to_string(), self.slot.clone(), self.wake.clone(), self.peek.clone(), self.local_for(provider));
         tokio::task::spawn_local(async move {
-            let got = fetch(peek, &provider).await;
+            let got = match local {
+                Some(read) => read(provider.clone()).await.map_or(Fetch::Failed, Fetch::Got),
+                None => fetch(peek, &provider).await,
+            };
             *slot.borrow_mut() = Some((provider, got));
             let _ = wake.send(());
         });
@@ -387,6 +417,32 @@ mod tests {
                 wake.recv().await.unwrap();
                 q.tick("anthropic");
                 assert!(q.no_gateway && q.failures == 0, "no gateway is not a failed fetch");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_local_key_is_read_by_its_program_and_not_the_gateway() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut q = QuotaTracker { enabled: true, ..Default::default() };
+                q.set_local(Some((
+                    "antigravity/".into(),
+                    Rc::new(|key: String| {
+                        Box::pin(async move {
+                            let w = QuotaWindow { label: "5h".into(), used_percent: 10.0, resets_in: Duration::ZERO };
+                            Some(ProviderUsage { provider: key, windows: vec![w] })
+                        })
+                    }),
+                )));
+                let mut wake = q.take_wake().unwrap();
+                q.set_provider("antigravity/gemini");
+                q.tick("antigravity/gemini");
+                wake.recv().await.unwrap();
+                q.tick("antigravity/gemini");
+                assert_eq!(q.usage_for("antigravity/gemini").unwrap().windows.len(), 1);
+                assert!(q.wait() > Duration::from_secs(60), "a local read is paced slower than the gateway's");
+                assert!(q.local_for("anthropic").is_none());
             })
             .await;
     }

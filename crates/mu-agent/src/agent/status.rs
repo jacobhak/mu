@@ -90,6 +90,17 @@ impl Agent {
         self.model.model.native || self.model.model.is_external_runtime() || self.model.model.is_unselected()
     }
 
+    /// No quota is fetched: the model is native, unselected, or runs in an external runtime that reports none.
+    /// Antigravity reports its account's limits through `agy usage`.
+    fn quota_idle(&self) -> bool {
+        self.gateway_idle() && !self.model.model.is_antigravity()
+    }
+
+    /// What the quota tracker follows for the current model.
+    fn quota_key(&self) -> String {
+        antigravity::quota_key(&self.model.model)
+    }
+
     /// A native model's reasoning support is what its spec says; unknown-price catalogue heuristics
     /// are for gateway models only.
     fn reasoning_capable(&self) -> bool {
@@ -123,7 +134,7 @@ impl Agent {
             reasoning: !none && self.reasoning_capable(),
             thinking: self.model.live_thinking.get().as_str().into(),
             subscription: self.on_chatgpt_plan()
-                || (!self.gateway_idle() && self.costs.quota.borrow().is_subscription(&self.model.model.provider)),
+                || (!self.quota_idle() && self.costs.quota.borrow().is_subscription(&self.quota_key())),
             native: self.model.model.native,
             native_keyless: self.native_keyless(),
             chatgpt_plan: self.on_chatgpt_plan(),
@@ -137,11 +148,7 @@ impl Agent {
             session_path: self.session.as_ref().map(|s| s.path.to_string_lossy().into_owned()),
             local_dir: self.session.as_ref().map(|_| self.tools.local_root().to_string_lossy().into_owned()),
             git: self.costs.git.borrow().clone(),
-            usage: if self.gateway_idle() {
-                None
-            } else {
-                self.costs.quota.borrow().usage_for(&self.model.model.provider)
-            },
+            usage: if self.quota_idle() { None } else { self.costs.quota.borrow().usage_for(&self.quota_key()) },
             permissions: self.tools.permissions.mode(),
             cache: self.cache_status(),
         }
@@ -155,8 +162,8 @@ impl Agent {
     }
 
     pub(super) async fn refresh_status(&mut self) {
-        if !self.gateway_idle() {
-            self.costs.quota.borrow_mut().force_refresh(&self.model.model.provider);
+        if !self.quota_idle() {
+            self.costs.quota.borrow_mut().force_refresh(&self.quota_key());
         }
         *self.costs.git.borrow_mut() = git::git_status(&self.cwd).await;
         self.emit_status();
@@ -202,7 +209,7 @@ impl Agent {
     /// sends the last status again with the new windows. Without this a fetch finished mid-turn
     /// waited for the next reply to be applied or to start the following one.
     pub(crate) fn watch_quota(&self) {
-        self.costs.quota.borrow_mut().set_provider(&self.model.model.provider);
+        self.costs.quota.borrow_mut().set_provider(&self.quota_key());
         let (quota, last, events) =
             (self.costs.quota.clone(), self.costs.last_status.clone(), self.ports.events.clone());
         let mut wake = quota.borrow_mut().take_wake();
@@ -239,11 +246,11 @@ impl Agent {
 
     /// Native models have no gateway quota to poll.
     pub(super) fn tick_quota(&mut self) {
-        if self.gateway_idle() {
+        if self.quota_idle() {
             return;
         }
-        let provider = self.model.model.provider.clone();
-        self.costs.quota.borrow_mut().tick(&provider);
+        let key = self.quota_key();
+        self.costs.quota.borrow_mut().tick(&key);
     }
 
     /// Prices usage recorded before the table knew its model. A model the table does not list forces
@@ -277,7 +284,11 @@ impl Agent {
     /// Native models pause quota polling. The gateway plugin's price list is read only once a gateway model
     /// is in use, so a native-only session never starts the gateway.
     pub(super) fn sync_model_state(&mut self) {
-        self.costs.quota.borrow_mut().set_paused(self.gateway_idle());
+        {
+            let mut quota = self.costs.quota.borrow_mut();
+            quota.set_paused(self.quota_idle());
+            quota.set_provider(&self.quota_key());
+        }
         if !self.gateway_idle() && !self.model.pricing_checked && !self.ports.providers.is_relayed() {
             self.model.pricing_checked = true;
             tokio::task::spawn_local(pricing::refresh(self.ports.providers.gateway_prices()));
@@ -286,7 +297,7 @@ impl Agent {
 
     pub(crate) fn emit_status(&self) {
         let s = self.snapshot();
-        self.costs.quota.borrow_mut().set_provider(&self.model.model.provider);
+        self.costs.quota.borrow_mut().set_provider(&self.quota_key());
         *self.costs.last_status.borrow_mut() = Some(s.clone());
         self.emit(AgentEvent::Status(s));
     }
@@ -364,7 +375,7 @@ impl Agent {
                     s.model_change(&spec.id);
                     s.custom("model_chain", json!(self.model.chain));
                 }
-                if self.model.model.provider != spec.provider {
+                if self.quota_key() != antigravity::quota_key(&spec) {
                     self.costs.quota.borrow_mut().provider_changed();
                 }
                 if !spec.is_claude_code() {
