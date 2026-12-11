@@ -45,6 +45,7 @@ The defaults below are what mu does without any `[keys]` section.
 | `model_picker` | `alt+m` | |
 | `mode_picker` | `alt+shift+m` | The desktop app's permission mode picker. |
 | `folder_picker` | `cmd+o`, `ctrl+shift+o` | The desktop app's draft tile folder picker. |
+| `host_picker` | `cmd+shift+o`, `ctrl+alt+o` | The desktop app's draft tile host picker. |
 | `toggle_todo` | `alt+t` | The desktop app: fold or unfold the todo checklist overlay. |
 | `preview_attachment` | `alt+p` | The desktop app: preview the composer's attached image. |
 | `toggle_grow` | `ctrl+shift+g` | The desktop app's composer: grow or shrink the field. |

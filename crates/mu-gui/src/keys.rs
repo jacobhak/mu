@@ -109,6 +109,7 @@ pub const CHAT_ACTIONS: &[&str] = &[
     "toggle_thinking",
     "toggle_expanded",
     "folder_picker",
+    "host_picker",
     "toggle_todo",
     "preview_attachment",
     "reply",

@@ -211,6 +211,7 @@ pub const MENUS: &[Menu] = &[
             i("Rename Session…", Target::Slash("rename")),
             i("Fork Session", Target::Slash("fork")),
             i("Choose Folder…", k("chat", "folder_picker")),
+            i("Choose Host…", k("chat", "host_picker")),
             i("Quote from Transcript", k("chat", "reply")),
             s("Cycle Thinking Level", k("chat", "cycle_thinking")),
             s("Jump to Next Request", k("window", "next_request")),
