@@ -552,6 +552,54 @@ fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppC
     assert!(row.running && row.clients.iter().any(|c| c.observer), "the follower is an observer: {row:?}");
 }
 
+/// Another connection takes the agent from the app's tile; a command the tile then sends (not only a message) asks
+/// to take control back, and an answer of Take Control makes the tile the controller again.
+#[gpui::test]
+fn a_tile_another_connection_took_the_agent_from_asks_before_any_command_takes_it_back(cx: &mut TestAppContext) {
+    use mu_base::wire::{ClientLine, History, Role, WIRE, to_line};
+    use std::process::Stdio;
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "hi");
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = env.agents()[0].id.clone();
+
+    // the other connection takes control and holds it while its stdin stays open
+    let mut other = std::process::Command::new(&env.mu)
+        .args(["attach", "--stdio", &id])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("mu attach");
+    let hello = ClientLine::Hello {
+        wire: WIRE,
+        min_wire: None,
+        version: "test".into(),
+        reconnect: false,
+        host: "other".into(),
+        client: "other-client".into(),
+        take: true,
+        role: Role::Control,
+        attend: true,
+        host_only: false,
+        history: History::None,
+    };
+    let line = to_line(&hello) + "\n";
+    other.stdin.as_mut().expect("its stdin").write_all(line.as_bytes()).expect("the hello");
+    app.wait_for("the tile to be demoted", |app| app.vcx.read_entity(&view, |v, _| v.is_observing()));
+
+    // `/rename` is no message: it used to be refused with a notice, with no way to take control
+    send(&mut app, "/rename taken back");
+    app.wait_for("the question", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "ask"));
+    app.press("y enter");
+    app.wait_for("the tile to control again", |app| app.vcx.read_entity(&view, |v, _| !v.is_observing()));
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
 #[gpui::test]
 fn a_click_on_an_agent_row_opens_that_agent(cx: &mut TestAppContext) {
     let env = env();

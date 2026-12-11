@@ -294,10 +294,23 @@ pub enum End {
 
 /// The commands that act on the session, which an observer may only send after taking control.
 fn takes_control(c: &Command) -> bool {
-    matches!(c, Command::Prompt(_) | Command::Steer(_) | Command::Interrupt(_) | Command::FollowUp(_))
+    !matches!(
+        c,
+        Command::Cancel
+            | Command::Stop
+            | Command::Exit
+            | Command::EnsureSession
+            | Command::RefreshModel
+            | Command::RefreshStatus
+            | Command::RefreshTools
+            | Command::ReloadContext
+            | Command::ListPlans
+            | Command::ListRewind
+            | Command::OpenPlan(_)
+    )
 }
 
-const OBSERVING: &str = "another connection controls this session";
+const OBSERVING: &str = "another connection controls this session; send a message or a command to take control";
 const TAKE_CONTROL: &str = "Take Control";
 
 pub struct Wires {
@@ -1084,6 +1097,22 @@ mod tests {
             reply.send(Some(vec![Answer::Options(vec![TAKE_CONTROL.into()])])).unwrap();
             let end = within_long(driven).await;
             assert!(matches!(end, End::Take { take: true, next: Some(Command::Prompt(_)) }));
+        });
+    }
+
+    #[test]
+    fn an_observer_is_offered_control_for_a_command_that_is_no_prompt() {
+        local(async {
+            let (mut conn, mut w, mut rig) = rig();
+            conn.role = Role::Observe;
+            conn.controller = Some(ClientInfo { host: "laptop".into(), since: 7, observer: false });
+            rig.commands.send(Command::NewSession).unwrap();
+            let driven = tokio::task::spawn_local(async move { session(&mut conn, &mut w).await });
+            let (questions, reply) = asked(&mut rig.events).await;
+            assert_eq!(questions[0].question, "Take control from laptop?");
+            reply.send(Some(vec![Answer::Options(vec![TAKE_CONTROL.into()])])).unwrap();
+            let end = within_long(driven).await;
+            assert!(matches!(end, End::Take { take: true, next: Some(Command::NewSession) }));
         });
     }
 

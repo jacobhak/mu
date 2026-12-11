@@ -749,6 +749,27 @@ fn an_agent_started_with_sigterm_blocked_stops_within_a_second() {
     assert!(exited(pid.0), "the agent is gone");
 }
 
+#[test]
+fn an_agent_stays_listed_and_reachable_after_new_gives_it_a_fresh_session() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut c = Client::connect(&agent.socket);
+    c.hello();
+    c.until(caught_up);
+    c.command(AgentCommand::NewSession);
+    c.until(|v| v["event"]["Event"].get("Notice").is_some_and(|n| n == "new session"));
+    wait_until("the agent is listed under its new session", || {
+        let rows = agent_list(&home, &cwd);
+        rows.len() == 1 && rows[0]["id"] != agent.session.as_str()
+    });
+    let id = agent_list(&home, &cwd)[0]["id"].as_str().unwrap().to_string();
+    assert!(home.join("run").join(format!("{id}.sock")).exists(), "its socket moved to the new id");
+    assert!(!agent.socket.exists(), "the old session's socket is gone");
+    let mut again = Client::connect(&home.join("run").join(format!("{id}.sock")));
+    again.hello();
+    again.until(caught_up);
+}
+
 /// A client that dies between starting an agent and recording it finds the agent again by its owner name.
 #[test]
 fn a_detached_agent_lists_who_started_it() {
