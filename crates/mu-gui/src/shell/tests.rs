@@ -13,7 +13,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use mu_base::config::MuNotify;
 use mu_base::events::AgentEvent;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
-use mu_front::host::sessions::SourceRow;
+use mu_front::host::sessions::{Remote, SourceRow};
 use mu_front::keymap::Keymap;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -31,9 +31,16 @@ fn options() -> AgentOptions {
 
 /// A shell whose local host answers nothing: a real host process would wake the test's tasks from the shared I/O
 /// thread, which the test scheduler rejects.
-fn shell_without_host(opts: AgentOptions, cx: &mut Context<Shell>) -> Shell {
-    let mut shell =
-        Shell::new(Rc::new(Keymap::defaults()), Theme::build(0), opts, crate::layouts::Layouts::empty(), cx);
+fn shell_without_host(opts: AgentOptions, window: &mut Window, cx: &mut Context<Shell>) -> Shell {
+    let mut shell = Shell::new(
+        Rc::new(Keymap::defaults()),
+        Theme::build(0),
+        opts,
+        crate::layouts::Layouts::empty(),
+        mu_common::paths::Home::from_env(),
+        window,
+        cx,
+    );
     shell.hosts.insert(mu_common::host::name(), HostConn::closed());
     shell
 }
@@ -52,7 +59,7 @@ fn init_components(cx: &mut TestAppContext) {
 
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     init_components(cx);
-    cx.add_window_view(|_, cx| shell_without_host(options(), cx))
+    cx.add_window_view(|window, cx| shell_without_host(options(), window, cx))
 }
 
 /// Runs the action `ctx`/`name` on the focused element, as the key bound to it would.
@@ -123,19 +130,24 @@ fn app_window(cx: &mut TestAppContext) -> (Entity<Shell>, Seen, &mut VisualTestC
         crate::keys::install(cx, &mu_base::config::MuKeys::default());
     });
     let seen: Seen = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let (quits, opens) = (seen.clone(), seen.clone());
+    let (quits, opens, closes) = (seen.clone(), seen.clone(), seen.clone());
     cx.update(|cx| {
         crate::app::on_window_actions(
             cx,
             move |_| quits.borrow_mut().push(("window", "quit-or-close")),
             move |_| opens.borrow_mut().push(("window", "settings")),
+            move |name, _| {
+                if name == "close_tile" {
+                    closes.borrow_mut().push(("window", "quit-or-close"));
+                }
+            },
         );
     });
     let made = Rc::new(std::cell::RefCell::new(None));
     let slot = made.clone();
     let (_root, vcx) = cx.add_window_view(move |window, cx| {
         let opts = options();
-        let shell = cx.new(|cx| shell_without_host(opts, cx));
+        let shell = cx.new(|cx| shell_without_host(opts, window, cx));
         *slot.borrow_mut() = Some(shell.clone());
         gpui_component::Root::new(shell, window, cx)
     });
@@ -641,11 +653,12 @@ fn a_remote_rows_attach_line_runs_with_its_helper_and_its_state_key() {
     .unwrap()
     .row("far")
     .0;
-    let link = remote_link(&row).unwrap();
+    let home = mu_common::paths::Home::from_env();
+    let link = remote_link(&home, &row).unwrap();
     assert_eq!(link.command, "MU_ATTACH_HELPER='h --flag' 'x' 'r 1'");
     assert_eq!(link.state_key, PathBuf::from("/k/id"));
     let bare = serde_json::from_str::<SourceRow>(r#"{"id":"r2","host":"far"}"#).unwrap().row("far").0;
-    let why = remote_link(&bare).err().expect("a row with no attach command has no link");
+    let why = remote_link(&home, &bare).err().expect("a row with no attach command has no link");
     assert!(why.contains("no way to open it"), "{why}");
 }
 
@@ -671,7 +684,7 @@ fn every_window_action_is_carried_out(cx: &mut TestAppContext) {
     // The test platform's window cannot be zoomed (it panics).
     let needs_a_real_window = ["zoom_window"];
     for name in crate::keys::WINDOW_ACTIONS.iter().filter(|n| {
-        !matches!(**n, "quit" | "settings") && !starts_an_agent.contains(n) && !needs_a_real_window.contains(n)
+        !crate::keys::APP_ACTIONS.contains(n) && !starts_an_agent.contains(n) && !needs_a_real_window.contains(n)
     }) {
         let done = shell.update_in(vcx, |s, window, cx| s.window_action(name, window, cx));
         assert!(done, "window.{name} is offered but the shell has no arm for it");
@@ -1276,12 +1289,12 @@ fn a_poll_that_finds_nothing_new_does_not_redraw_the_window(cx: &mut TestAppCont
         actions: Vec::new(),
     };
     let mut poll = |running: bool| {
-        shell.update_in(vcx, |s, window, cx| {
+        let hub = shell.update_in(vcx, |s, _, _| {
             s.opts.gui.agent_list = mu_base::config::AgentScope::All;
-            let generation = s.profile_generation;
-            let remote = Remote { rows: vec![row(running)], ..Remote::default() };
-            s.polled(generation, (Ok(Vec::new()), remote, None), window, cx);
+            s.hub.clone()
         });
+        let remote = Remote { rows: vec![row(running)], ..Remote::default() };
+        hub.update(vcx, |h, cx| h.polled((Ok(Vec::new()), remote, None), cx));
         vcx.run_until_parked();
         redraws.get()
     };
@@ -1388,7 +1401,7 @@ fn a_window_action_that_cannot_apply_changes_something_or_says_why(cx: &mut Test
     // New Tab and the splits start a draft: where they apply they change the window, and the journeys run them.
     let applies_always = ["new_tab"];
     let needs_a_real_window = ["zoom_window"];
-    let app_owned = ["quit", "settings"];
+    let app_owned = crate::keys::APP_ACTIONS;
     for (state, make, bar_focused) in states {
         for name in crate::keys::WINDOW_ACTIONS.iter().copied().filter(|n| {
             !app_owned.contains(n)
@@ -1453,7 +1466,9 @@ fn the_refusals_of_the_window_actions_name_their_reason(cx: &mut TestAppContext)
 fn the_menu_marks_follow_the_sidebars_and_the_rename_item_needs_a_session(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     let key = session_tab(&shell, vcx);
-    let marks = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| shell.read_with(vcx, |s, _| s.menu_marks);
+    let marks = |_: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| crate::menus::shown(cx)).expect("the menu bar is set")
+    };
     shell.update_in(vcx, |s, window, cx| s.window_action("toggle_left_bar", window, cx));
     assert!(marks(&shell, vcx).left_bar && !marks(&shell, vcx).right_bar);
     shell.update_in(vcx, |s, window, cx| s.window_action("toggle_left_bar", window, cx));
@@ -1712,7 +1727,7 @@ mod opening {
             s.window_action("toggle_left_bar", window, cx);
             s.new_tab(window, cx);
             assert!(s.tab().left_on && s.tab().left.is_some(), "a new tab shows the bar");
-            assert!(s.menu_marks.left_bar);
+            assert!(s.menu_marks(cx).left_bar);
             s.window_action("toggle_left_bar", window, cx);
             s.window_action("tab_1", window, cx);
             assert!(!s.tab().left_on, "hiding it in one tab hides it in all");

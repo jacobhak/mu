@@ -44,6 +44,18 @@ impl std::ops::Deref for Pty {
 }
 
 pub fn spawn(command: &str, cwd: &Path, cols: u16, rows: u16, env: &[(&str, String)]) -> io::Result<Pty> {
+    spawn_without(command, cwd, cols, rows, env, &[])
+}
+
+/// `spawn` with the variables in `remove` taken out of the inherited environment first (`env` is set after).
+pub fn spawn_without(
+    command: &str,
+    cwd: &Path,
+    cols: u16,
+    rows: u16,
+    env: &[(&str, String)],
+    remove: &[&str],
+) -> io::Result<Pty> {
     let (mut m, mut s) = (-1 as c_int, -1 as c_int);
     let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: valid out-pointers; name and termios are null. macOS declares the winsize pointer
@@ -76,6 +88,9 @@ pub fn spawn(command: &str, cwd: &Path, cols: u16, rows: u16, env: &[(&str, Stri
     }
     let mut cmd = tokio::process::Command::new(login_shell());
     cmd.arg("-lc").arg(command).current_dir(cwd).env("TERM", "xterm-256color");
+    for k in remove {
+        cmd.env_remove(k);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }

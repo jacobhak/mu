@@ -48,17 +48,32 @@ pub enum Choice {
     Cancel,
 }
 
+/// One profile's line of the quit alert: what quitting stops under it. `None` when it has nothing to stop.
+pub fn summary(profile: Option<&str>, plan: &Plan) -> Option<String> {
+    if plan.stop.is_empty() {
+        return None;
+    }
+    let agents = |n: usize| crate::ux::copy::count(n, "agent", "agents");
+    let busy = if plan.busy == 0 { String::new() } else { format!(", {} busy", plan.busy) };
+    Some(format!("{}: {}{busy}", profile.unwrap_or("default"), agents(plan.stop.len())))
+}
+
 /// The quit alert, as GPUI's native prompt. NSAlert lays its buttons out right to left with the first one the
 /// default, so the list runs trailing to leading: the primary button is trailing, Cancel leading (HIG alerts).
-pub fn ask(window: &mut Window, cx: &mut App, busy: usize) -> gpui::Task<Choice> {
+/// `lines` list what quitting stops under each open profile (see `summary`); they are shown when there are several.
+pub fn ask(window: &mut Window, cx: &mut App, busy: usize, lines: &[String]) -> gpui::Task<Choice> {
     let answers =
         [PromptButton::ok("Stop Agents and Quit"), PromptButton::new("Leave Running"), PromptButton::cancel("Cancel")];
-    let detail = if busy == 1 {
+    let mut detail = if busy == 1 {
         "An agent is busy. Leave Running quits and keeps it going. Stop Agents and Quit ends the agents this app started."
     } else {
         "Some agents are busy. Leave Running quits and keeps them going. Stop Agents and Quit ends the agents this app started."
-    };
-    let answer = window.prompt(PromptLevel::Warning, "Quit mu with agents running?", Some(detail), &answers, cx);
+    }
+    .to_string();
+    if lines.len() > 1 {
+        detail = format!("{detail}\n\n{}", lines.join("\n"));
+    }
+    let answer = window.prompt(PromptLevel::Warning, "Quit mu with agents running?", Some(&detail), &answers, cx);
     cx.spawn(async move |_| match answer.await {
         Ok(0) => Choice::StopAndQuit,
         Ok(1) => Choice::LeaveRunning,
@@ -70,7 +85,7 @@ pub fn ask(window: &mut Window, cx: &mut App, busy: usize) -> gpui::Task<Choice>
 /// once its `mu agent stop` has exited 0, which it does when the agent is gone; one that did not stop in time stays
 /// listed, so the next start retries it (`mu agent stop` itself runs on, up to 15 s). Failures are returned, and the
 /// rest are still tried: the app is quitting and has nowhere to show them, so the caller prints them.
-pub fn stop_all(mu: &Path, started: &Path, ids: &[String], wait: Duration) -> Vec<String> {
+pub fn stop_all(mu: &launch::Mu, started: &Path, ids: &[String], wait: Duration) -> Vec<String> {
     let mut failed = Vec::new();
     let mut running = Vec::new();
     for agent in ids {
@@ -161,7 +176,8 @@ mod tests {
         let dir = mu_testutil::tmp();
         let file = dir.path().join("started.json");
         Started::add(&file, "a").unwrap();
-        let failed = stop_all(&dir.path().join("no-such-mu"), &file, &["a".into()], Duration::from_millis(200));
+        let missing = launch::Mu::with_bin(dir.path().join("no-such-mu"), &mu_common::paths::Home::from_env());
+        let failed = stop_all(&missing, &file, &["a".into()], Duration::from_millis(200));
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(failed[0].starts_with("a: cannot run "), "{failed:?}");
         assert!(Started::load(&file).contains("a"), "still listed, so the next quit tries again");
@@ -182,6 +198,7 @@ mod tests {
         for id in ["a", "b"] {
             Started::add(&file, id).unwrap();
         }
+        let mu = launch::Mu::with_bin(mu, &mu_common::paths::Home::from_env());
         let failed = stop_all(&mu, &file, &["a".into(), "b".into()], Duration::from_millis(300));
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(failed[0].starts_with("b: still running"), "{failed:?}");

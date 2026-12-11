@@ -162,7 +162,8 @@ fn draft(
     let (t, dir) = (t.clone(), dir.to_string());
     // Made once: a scene is drawn again until it settles, and a new view each time would never settle.
     let view = window.use_keyed_state("scene-draft", cx, move |window, cx| {
-        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, window, cx);
+        let home = mu_common::paths::Home::from_env();
+        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, home, window, cx);
         v.still = true;
         v.make_draft(DraftSettings::default(), None, window, cx);
         v.scene_place(host, dir.into(), places(), Some(open), typing, cx);
@@ -209,7 +210,8 @@ fn tile(t: &Theme, window: &mut Window, cx: &mut App, events: Vec<AgentEvent>) -
     let t = t.clone();
     // Made once: a scene is drawn again until it settles, and a new view each time would never settle.
     let view = window.use_keyed_state("scene-tile", cx, move |window, cx| {
-        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, window, cx);
+        let home = mu_common::paths::Home::from_env();
+        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, home, window, cx);
         v.still = true;
         for e in events {
             v.on_out(crate::bridge::SessionOut::Event(e), window, cx);
@@ -248,7 +250,8 @@ fn mismatched(
 ) -> AnyElement {
     let t = t.clone();
     let view = window.use_keyed_state(id, cx, move |window, cx| {
-        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, window, cx);
+        let home = mu_common::paths::Home::from_env();
+        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, home, window, cx);
         v.still = true;
         v.set_host_name("devbox".into());
         v.set_updatable(updatable, cx);

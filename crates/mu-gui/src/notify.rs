@@ -147,6 +147,11 @@ impl Notifier {
         Self { switches, poster, clicks }
     }
 
+    /// The `[notify]` switches changed.
+    pub fn set_switches(&mut self, switches: MuNotify) {
+        self.switches = switches;
+    }
+
     /// A notifier that posts nothing and whose clicks go nowhere.
     #[cfg(any(test, feature = "shots"))]
     pub fn quiet() -> Self {

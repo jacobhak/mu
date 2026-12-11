@@ -22,6 +22,7 @@ use mu_base::message::UserInput;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::todo::Phase;
 use mu_base::tool::ToolOutput;
+use mu_common::paths::Home;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -234,9 +235,17 @@ pub struct AgentView {
     home: Option<String>,
     /// The UI's screen (columns, rows), set on resize: a pty is opened to fit it.
     term_size: (usize, usize),
+    /// Whose blob store the images are read from and kept in.
+    blobs: Home,
 }
 
 impl AgentView {
+    /// Keeps the view's images in `home`'s profile's blob store (the process's own, without this).
+    pub fn with_blobs(mut self, home: Home) -> Self {
+        self.blobs = home;
+        self
+    }
+
     pub fn with_home(mut self, home: Option<String>) -> Self {
         self.home = home;
         self
@@ -319,6 +328,7 @@ impl AgentView {
             fresh: (show_thinking, smooth),
             home: None,
             term_size: (80, 24),
+            blobs: Home::from_env(),
         }
     }
 
@@ -596,6 +606,7 @@ impl AgentView {
     pub fn prepend(&mut self, events: Vec<AgentEvent>, earlier: Option<String>) {
         let mut page = AgentView::new(self.stream.show_thinking(), self.fresh.1)
             .with_fold(self.default_fold)
+            .with_blobs(self.blobs.clone())
             .with_home(self.home.clone());
         for e in events {
             page.on_event(e);
@@ -708,7 +719,7 @@ impl AgentView {
     /// as it was.
     pub fn local_image(&mut self, id: BlockId, index: usize, image: Option<mu_base::message::Image>) {
         let Some(image) = image else { return };
-        let image = mu_base::image::externalize(image);
+        let image = mu_base::image::externalize_in(&self.blobs, image);
         let Some((i, images)) = self.images_mut(id) else { return };
         if let Some(slot) = images.get_mut(index) {
             slot.data = image.data;
@@ -769,6 +780,7 @@ impl AgentView {
                 let (size, fold, retention, browsing) =
                     (self.term_size, self.start_fold, self.retention, self.browsing);
                 *self = AgentView::new(show, smooth)
+                    .with_blobs(self.blobs.clone())
                     .with_notify(notify_cfg)
                     .with_fold(fold)
                     .with_retention(retention)
@@ -791,7 +803,7 @@ impl AgentView {
                 self.push_block(Block::Woken { jobs, notify });
             }
             AgentEvent::UserPrompt { text, images, command } => {
-                let images = images.iter().map(ImageRef::of).collect();
+                let images = images.iter().map(|i| ImageRef::of(&self.blobs, i)).collect();
                 self.push_block(Block::UserPrompt { text, command, images });
             }
             AgentEvent::Text(s) => {
@@ -1132,7 +1144,7 @@ impl AgentView {
             note_recent(&mut self.recent_files, &f.path);
         }
         let kind = ToolKind::from_call(name, builtin, args).from_result(args, output);
-        let images = output.images.iter().map(ImageRef::of).collect();
+        let images = output.images.iter().map(|i| ImageRef::of(&self.blobs, i)).collect();
         let block = Block::Result { blocks: kind.blocks(name, args, output), kind, images };
         let fold = self.default_fold;
         match open {
@@ -1385,8 +1397,9 @@ mod tests {
     #[test]
     fn the_bytes_of_an_older_image_are_asked_for_once_and_filled_in_when_they_come() {
         mu_testutil::home();
-        let real = mu_base::image::from_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec()).unwrap();
-        let thin = mu_base::image::metadata(&real);
+        let blobs = Home::from_env();
+        let real = mu_base::image::from_bytes_in(&blobs, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec()).unwrap();
+        let thin = mu_base::image::metadata_in(&blobs, &real);
         assert!(thin.data.is_empty() && !thin.blob.is_empty());
         let mut v = view();
         v.on_event(AgentEvent::UserPrompt { text: "old".into(), images: vec![thin], command: None });
@@ -1396,7 +1409,7 @@ mod tests {
         assert!(v.want_image(id, 0).is_none(), "once");
         assert!(v.want_image(id, 1).is_none(), "no such image");
         v.take_changes();
-        let b64 = mu_base::image::blob_bytes(&blob).unwrap();
+        let b64 = mu_base::image::blob_bytes_in(&blobs, &blob).unwrap();
         let mime = "image/png".to_string();
         v.local_image(id, 0, Some(mu_base::message::Image { data: b64, mime_type: mime, ..Default::default() }));
         assert_eq!(v.take_changes(), [Change::Image(id)]);

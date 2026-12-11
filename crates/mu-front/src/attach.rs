@@ -19,6 +19,7 @@ use mu_base::wire::{
     AgentLine, ClientAdapter, ClientLine, Decoded, History, Incoming, MIN_WIRE, Role, WIRE, WireCommand, WireMismatch,
     decode_line, hello_range, negotiate_wire, to_line,
 };
+use mu_common::paths::Home;
 use mu_common::rpc::{Framed, Line};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -95,12 +96,14 @@ pub fn since_text(since: i64) -> String {
 pub struct Link {
     pub command: String,
     pub state_key: PathBuf,
+    /// The profile the command runs under, whatever the process's environment says.
+    pub home: Home,
 }
 
 impl Link {
-    pub fn new(command: String, state_key: Option<PathBuf>) -> Self {
+    pub fn new(home: &Home, command: String, state_key: Option<PathBuf>) -> Self {
         let state_key = state_key.unwrap_or_else(|| mu_common::paths::home().join(".ssh/id_ed25519"));
-        Self { command, state_key }
+        Self { command, state_key, home: home.clone() }
     }
 
     fn describe(&self) -> String {
@@ -108,7 +111,7 @@ impl Link {
     }
 
     fn process(&self) -> Process {
-        let mut p = mu_common::paths::tokio_command("/bin/sh");
+        let mut p = self.home.tokio_command("/bin/sh");
         p.arg("-c")
             .arg(&self.command)
             .stdin(std::process::Stdio::piped())
@@ -938,6 +941,10 @@ mod tests {
         Who { host: "h".into(), client: "c".into(), version: "9.9.9-test".into() }
     }
 
+    fn home() -> Home {
+        Home::from_env()
+    }
+
     fn hello(wire: u32) -> AgentLine {
         let host = json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"});
         AgentLine::Hello { wire, min_wire: None, version: "x".into(), host }
@@ -945,7 +952,7 @@ mod tests {
 
     /// A link that reads the client's hello, then prints `answer` (a line of JSON) and `then`.
     fn link(answer: &AgentLine, then: &str) -> Link {
-        Link::new(format!("read _l; printf '%s\\n' '{}'; {then}", to_line(answer)), None)
+        Link::new(&home(), format!("read _l; printf '%s\\n' '{}'; {then}", to_line(answer)), None)
     }
 
     fn notice_line(text: &str) -> AgentLine {
@@ -1017,7 +1024,7 @@ mod tests {
 
     /// A connection whose far end is the test, with `script` as the (unused) command.
     fn rig_with(script: &str) -> (Conn, Wires, Rig) {
-        let child = Link::new(script.into(), None).process().spawn().unwrap();
+        let child = Link::new(&home(), script.into(), None).process().spawn().unwrap();
         let (lines_tx, lines) = unbounded_channel();
         let (out, sent) = unbounded_channel();
         let conn = Conn {
@@ -1156,7 +1163,7 @@ mod tests {
                 host_only: false,
                 history: History::All,
             };
-            let Ok((_conn, info)) = connect(&Link::new(script, None), &tx, &who(), join).await else {
+            let Ok((_conn, info)) = connect(&Link::new(&home(), script, None), &tx, &who(), join).await else {
                 panic!("refused")
             };
             assert_eq!((info.home, info.cwd), (PathBuf::from("/h"), PathBuf::from("/work")));
@@ -1189,7 +1196,7 @@ mod tests {
             for wire in MIN_WIRE..=WIRE {
                 let answer = to_line(&hello(wire));
                 let script = format!("read _l; printf '%s\\n' '{answer}'; exec sleep 30");
-                let Ok((conn, _)) = connect(&Link::new(script, None), &tx, &who(), join()).await else {
+                let Ok((conn, _)) = connect(&Link::new(&home(), script, None), &tx, &who(), join()).await else {
                     panic!("wire {wire} refused")
                 };
                 assert_eq!(conn.wire, wire);
@@ -1214,7 +1221,7 @@ mod tests {
                 to_line(&hello(WIRE)),
                 to_line(&notice_line("after"))
             );
-            let Ok((mut conn, _)) = connect(&Link::new(script, None), &tx, &who(), join).await else {
+            let Ok((mut conn, _)) = connect(&Link::new(&home(), script, None), &tx, &who(), join).await else {
                 panic!("refused")
             };
             let line = within(conn.lines.recv()).await;
@@ -1260,14 +1267,16 @@ mod tests {
     #[test]
     fn a_link_that_ends_without_an_agents_answer_fails_with_its_stderr_or_a_fallback() {
         local(async {
-            let e = failed(refused(&Link::new("read _l; echo 'no agent here' >&2; exit 3".into(), None)).await);
+            let e =
+                failed(refused(&Link::new(&home(), "read _l; echo 'no agent here' >&2; exit 3".into(), None)).await);
             assert_eq!(e, "no agent here");
 
-            let e = failed(refused(&Link::new("read _l; echo one >&2; echo two >&2; exit 3".into(), None)).await);
+            let e =
+                failed(refused(&Link::new(&home(), "read _l; echo one >&2; echo two >&2; exit 3".into(), None)).await);
             assert_eq!(e, "one\ntwo");
 
             for script in ["read _l; exit 0", "read _l; echo not-json"] {
-                let e = failed(refused(&Link::new(script.into(), None)).await);
+                let e = failed(refused(&Link::new(&home(), script.into(), None)).await);
                 assert_eq!(e, format!("`{script}` ended without an answer from an agent"));
             }
         });
@@ -1449,7 +1458,8 @@ mod tests {
             drop(rig.lines);
             let (notices, _kept) = unbounded_channel();
             let command = "read _l; echo boom >&2; exit 3";
-            let driven = tokio::task::spawn_local(drive(Link::new(command.into(), None), who(), conn, w, notices));
+            let driven =
+                tokio::task::spawn_local(drive(Link::new(&home(), command.into(), None), who(), conn, w, notices));
 
             assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
             assert_eq!(
@@ -1481,7 +1491,7 @@ mod tests {
             let (conn, w, mut rig) = rig();
             drop(rig.lines);
             let (notices, _kept) = unbounded_channel();
-            let driven = tokio::task::spawn_local(drive(Link::new(script, None), who(), conn, w, notices));
+            let driven = tokio::task::spawn_local(drive(Link::new(&home(), script, None), who(), conn, w, notices));
 
             let (questions, reply) = asked(&mut rig.events).await;
             let q = &questions[0];

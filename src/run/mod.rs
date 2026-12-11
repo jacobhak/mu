@@ -134,7 +134,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
         return acp::run(cli.model.clone(), cli_thinking, permissions);
     }
     if let Some(command) = &cli.attach {
-        return attach::run(attach::Link::new(command.clone(), cli.state_key.clone()), false);
+        return attach::run(attach::Link::new(&paths::Home::from_env(), command.clone(), cli.state_key.clone()), false);
     }
     // `terminal`: the TUI. `interactive`: someone can answer a question or an approval, here or
     // through a client (the TUI and `mu agent`).

@@ -149,7 +149,8 @@ fn mode_picker(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
 /// The composer in the state `spec` describes, as the session shows it in a tile.
 fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement {
     let agent = agent(&spec);
-    let view = cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), t, window, cx));
+    let view =
+        cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), t, crate::history::Store::new(None), window, cx));
     view.update(cx, |v, cx| {
         v.set_choices(choices());
         v.set_commands(commands(&spec), window, cx);
@@ -242,5 +243,5 @@ fn image(n: usize) -> Image {
     });
     let mut png = std::io::Cursor::new(Vec::new());
     pic.write_to(&mut png, image::ImageFormat::Png).expect("encode a picture");
-    mu_base::image::from_bytes(png.into_inner()).expect("a picture")
+    mu_base::image::from_bytes_in(&mu_common::paths::Home::from_env(), png.into_inner()).expect("a picture")
 }

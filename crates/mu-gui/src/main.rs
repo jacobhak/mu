@@ -1,5 +1,5 @@
-//! mu's desktop app: one window, and the tiles in it (DESIGN.md, Desktop app). The views draw mu-front's state; the
-//! session tile (`session.rs`) is the one the first window opens, attached to an agent the app starts.
+//! mu's desktop app: one process with any number of windows, each on a profile, and the tiles in them. A second
+//! launch hands off to the running app (`handoff.rs`). The views draw mu-front's state.
 
 // The tests start `mu` and helpers with an environment of their own, not the app's profile.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
@@ -14,8 +14,10 @@ mod e2e;
 #[cfg(test)]
 mod gates;
 mod guard;
+mod handoff;
 mod history;
 mod hosts;
+mod hub;
 mod io;
 mod keys;
 mod launch;
@@ -42,6 +44,7 @@ mod tiling;
 mod ux;
 mod views;
 mod watch;
+mod windows;
 mod workspace;
 mod zoom;
 
@@ -84,21 +87,54 @@ fn main() {
         }
     }
     // `--profile <name>` / `--profile=<name>`: start under that profile.
-    if let Some(name) = parse_profile_arg(std::env::args().skip(1)) {
+    let mut home = mu_common::paths::Home::from_env();
+    let chosen = parse_profile_arg(std::env::args().skip(1));
+    let chosen_profile = chosen.is_some();
+    if let Some(name) = chosen {
         match name {
-            Ok(p) => mu_common::paths::set_profile(Some(p)),
+            Ok(p) => home = home.with_profile(Some(p)),
             Err(why) => {
                 eprintln!("mu-gui: {why}");
                 std::process::exit(2);
             }
         }
     }
+    // An app already running takes this launch: it opens or brings forward the window of the profile asked for (the
+    // front one when none was) and this process ends. The environment is imported first, as `MU_HOME` and
+    // `MU_PROFILE` may come from the shell's startup files, and they decide which app and which profile this is.
+    let socket = home.gui_socket();
+    let request = handoff::Request::open(chosen_profile.then(|| home.profile().map(str::to_string)).flatten());
+    let launches = match handoff::start(&socket, &request, mu_front::limits::HANDOFF_WAIT) {
+        Ok(handoff::Start::Handed) => return,
+        Ok(handoff::Start::Serving(bound)) => {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            handoff::serve(bound, tx);
+            Some(rx)
+        }
+        Ok(handoff::Start::Alone(why)) => {
+            eprintln!(
+                "mu-gui: a second launch will open another app, as {} cannot be listened on: {why}",
+                socket.display()
+            );
+            None
+        }
+        Err(why) => {
+            eprintln!("mu-gui: {why}");
+            std::process::exit(1);
+        }
+    };
     // What the app reads from disk is read here, before the window exists: the UI thread reads nothing after.
-    let pre = app::Preload::read();
-    gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
+    let launch = app::Launch::read(home, chosen_profile);
+    let application = gpui_platform::application().with_assets(assets::Assets);
+    // macOS: the Dock icon clicked while no window is open.
+    application.on_reopen(app::reopen);
+    application.run(move |cx: &mut App| {
         gpui_component::init(cx);
         theme::resolve_fonts(&cx.text_system().all_font_names());
-        app::start(cx, pre);
+        app::start(cx, launch);
+        if let Some(launches) = launches {
+            app::listen_for_launches(cx, socket, launches);
+        }
     });
 }
 

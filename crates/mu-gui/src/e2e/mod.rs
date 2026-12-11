@@ -324,20 +324,53 @@ impl Env {
         unsafe { std::env::set_var("MU_BIN", &script) };
     }
 
+    /// The profile the window runs on: the process's, which is the test's private one.
+    pub fn home(&self) -> mu_common::paths::Home {
+        mu_common::paths::Home::from_env()
+    }
+
+    /// The real `mu` under that profile, as the app runs it.
+    pub fn mu(&self) -> launch::Mu {
+        launch::Mu::with_bin(&self.mu, &self.home())
+    }
+
     /// The agents `mu agent list` shows now.
     pub fn agents(&self) -> Vec<AgentRow> {
-        crate::guard::background(|| launch::list_agents(&self.mu)).expect("mu agent list")
+        crate::guard::background(|| launch::list_agents(&self.mu())).expect("mu agent list")
     }
 
     /// An agent started here as the app would, with `start`'s settings: its id. The test's thread is the window's, so
     /// the blocking call says it is background work.
     pub fn start_agent(&self, start: &launch::AgentStart) -> String {
-        crate::guard::background(|| launch::start_agent(&self.mu, self.work.path(), start)).expect("an agent")
+        crate::guard::background(|| launch::start_agent(&self.mu(), self.work.path(), start)).expect("an agent")
     }
 
     /// The ids `started.json` holds.
     pub fn started(&self) -> launch::Started {
-        crate::guard::background(|| launch::Started::load(&launch::Started::path()))
+        crate::guard::background(|| launch::Started::load(&launch::Started::path(&self.home())))
+    }
+
+    /// The profile `name`, with the key store, models and config of the private home: a window on it can start an
+    /// agent the fake model answers.
+    pub fn profile(&self, name: &str) -> mu_common::paths::Home {
+        let other = self.home().with_profile(Some(name.to_string()));
+        std::fs::create_dir_all(other.profile_home()).expect("the profile's folder");
+        for file in ["auth.json", "models.toml", "config.toml"] {
+            std::fs::copy(self.home.join(file), other.profile_home().join(file)).expect("a profile file");
+        }
+        other
+    }
+
+    /// The agents `mu agent list` shows under `home`'s profile.
+    pub fn agents_in(&self, home: &mu_common::paths::Home) -> Vec<AgentRow> {
+        let mu = launch::Mu::with_bin(&self.mu, home);
+        crate::guard::background(|| launch::list_agents(&mu)).expect("mu agent list")
+    }
+
+    /// An agent started under `home`'s profile: its id.
+    pub fn start_agent_in(&self, home: &mu_common::paths::Home, start: &launch::AgentStart) -> String {
+        let mu = launch::Mu::with_bin(&self.mu, home);
+        crate::guard::background(|| launch::start_agent(&mu, self.work.path(), start)).expect("an agent")
     }
 
     /// A stored session of `turns` turns (a prompt `q<n>`, a `bash` call, its result and a reply, the result and the
@@ -391,7 +424,7 @@ impl Drop for Env {
         // First: a panic below must not leave the process in `work`, which is deleted, for the next test.
         let _ = std::env::set_current_dir(&self.cwd);
         for row in self.agents() {
-            let _ = crate::guard::background(|| launch::stop_agent(&self.mu, &row.id));
+            let _ = crate::guard::background(|| launch::stop_agent(&self.mu(), &row.id));
         }
         // SAFETY: see `new`.
         unsafe {
@@ -439,15 +472,37 @@ pub struct App {
 impl App {
     /// `app::start` in a test window.
     pub fn launch(cx: &mut TestAppContext) -> Self {
+        Self::launch_as(cx, false)
+    }
+
+    /// `launch`, with `chosen` as `--profile` on the command line makes it (see `app::Launch::read`).
+    pub fn launch_as(cx: &mut TestAppContext, chosen: bool) -> Self {
         cx.update(gpui_component::init);
         cx.executor().allow_parking();
         // The real app reads before its window exists; a second launch in one test runs after the first marked the
         // thread, so the read says it is background work.
-        let pre = crate::guard::background(crate::app::Preload::read);
-        let started = cx.update(|cx| crate::app::start(cx, pre));
+        let launch = crate::guard::background(|| crate::app::Launch::read(mu_common::paths::Home::from_env(), chosen));
+        let started = cx.update(|cx| crate::app::start(cx, launch));
         let (window, shell) = started.expect("the window opens");
         let vcx = VisualTestContext::from_window(window.into(), cx);
         Self { window, shell, vcx }
+    }
+
+    /// A new window on `profile` (`None`: the default), opened as New Window does, once it is there.
+    pub fn open_window(&mut self, cx: &mut TestAppContext, profile: Option<&str>) -> App {
+        let before = self.vcx.update(|_, cx| crate::windows::all(cx).len());
+        let home = mu_common::paths::Home::from_env().with_profile(profile.map(str::to_string));
+        self.vcx.update(|_, cx| crate::app::new_window(cx, home));
+        self.wait_for("the new window", |app| app.vcx.update(|_, cx| crate::windows::all(cx).len()) == before + 1);
+        self.nth_window(cx, before)
+    }
+
+    /// The `n`th main window, in the order they opened.
+    pub fn nth_window(&mut self, cx: &mut TestAppContext, n: usize) -> App {
+        let entry = self.vcx.update(|_, cx| crate::windows::all(cx).into_iter().nth(n).expect("that window"));
+        let (window, shell) = (entry.handle, entry.shell().expect("its shell"));
+        let vcx = VisualTestContext::from_window(window.into(), cx);
+        App { window, shell, vcx }
     }
 
     /// The first session tile.

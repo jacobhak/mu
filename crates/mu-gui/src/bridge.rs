@@ -215,7 +215,7 @@ async fn serve(
     let wires = Wires {
         secrets: Some(secrets),
         host: host.clone(),
-        adapter: ClientAdapter::new(replies_tx),
+        adapter: ClientAdapter::with_home(replies_tx, link.home.clone()),
         replies,
         commands,
         events,

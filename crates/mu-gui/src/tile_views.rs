@@ -390,14 +390,14 @@ impl TileView {
             return;
         }
         self.sub_stamp = Some(stamp);
-        let host_name = s.host_name().to_string();
+        let (host_name, blobs) = (s.host_name().to_string(), s.home().clone());
         let title = if job.is_empty() { subagent::title_of(&path) } else { job };
         let Some(host) = s.host() else { return };
         let task = cx.spawn(async move |this, cx| {
             let events = subagent::load(&host, path).await;
             ux::gone::update(&this, cx, |this, cx| {
                 match events {
-                    Ok(e) => this.sub = Some(Sub::from_events(&title, &host_name, e, true)),
+                    Ok(e) => this.sub = Some(Sub::from_events(&title, &host_name, blobs, e, true)),
                     Err(e) => {
                         this.sub = None;
                         this.tell(Note::error(format!("The subagent's transcript cannot be read: {e}")), cx);

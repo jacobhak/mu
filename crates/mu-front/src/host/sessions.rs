@@ -4,6 +4,7 @@
 
 use mu_base::live::{ClientInfo, LiveSession, id_of};
 use mu_base::message::Message;
+use mu_common::paths::Home;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -427,11 +428,12 @@ pub struct Remote {
 }
 
 /// Runs every source at once and collects what they print. A source that fails or is slow adds none.
-pub async fn remote_rows(sources: &[Vec<String>]) -> Remote {
+pub async fn remote_rows(home: &Home, sources: &[Vec<String>]) -> Remote {
     let mut runs = tokio::task::JoinSet::new();
     for argv in sources.iter().filter(|s| !s.is_empty()).cloned() {
+        let home = home.clone();
         runs.spawn(async move {
-            let mut cmd = mu_common::paths::tokio_command(&argv[0]);
+            let mut cmd = home.tokio_command(&argv[0]);
             cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
             let out = mu_base::process::run_capture(cmd, SOURCE_WAIT).await.unwrap_or_default();
             (source_rows(&argv[0], &out), source_targets(&out), source_maintain(&out))
@@ -456,12 +458,13 @@ pub async fn remote_rows(sources: &[Vec<String>]) -> Remote {
 /// Runs a row action's command in `dir` (else mu's own); `stdin` is fed to it (else it reads nothing). Ok is
 /// the first line it prints, Err the first line it complains with.
 pub async fn run_action(
+    home: &Home,
     argv: &[String],
     stdin: Option<String>,
     dir: Option<&Path>,
     wait: Duration,
 ) -> Result<String, String> {
-    let ran = run_command(argv, stdin, dir, wait).await?;
+    let ran = run_command(home, argv, stdin, dir, wait).await?;
     if ran.ok { Ok(ran.stdout.unwrap_or_else(|| "done".into())) } else { Err(ran.error()) }
 }
 
@@ -480,6 +483,7 @@ impl Ran {
 }
 
 async fn run_command(
+    home: &Home,
     argv: &[String],
     stdin: Option<String>,
     dir: Option<&Path>,
@@ -487,7 +491,7 @@ async fn run_command(
 ) -> Result<Ran, String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
-    let mut cmd = mu_common::paths::tokio_command(&argv[0]);
+    let mut cmd = home.tokio_command(&argv[0]);
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
@@ -580,7 +584,11 @@ pub fn describe_maintain(verb: &str, line: &str) -> String {
 
 /// Runs the `update` or `status` command of remote `a.remote` (every remote that offers it, in parallel, for
 /// `None`) with `a.args` and `--json` appended, and describes what each printed.
-pub async fn maintain(known: HashMap<String, Maintain>, a: MaintainArgs) -> Result<Vec<MaintainResult>, String> {
+pub async fn maintain(
+    home: &Home,
+    known: HashMap<String, Maintain>,
+    a: MaintainArgs,
+) -> Result<Vec<MaintainResult>, String> {
     let mut names: Vec<String> = match &a.remote {
         Some(r) => vec![r.clone()],
         None => known.iter().filter(|(_, m)| m.argv(&a.verb).is_some()).map(|(n, _)| n.clone()).collect(),
@@ -593,6 +601,7 @@ pub async fn maintain(known: HashMap<String, Maintain>, a: MaintainArgs) -> Resu
     for name in names {
         let argv = known.get(&name).and_then(|m| m.argv(&a.verb)).cloned();
         let (verb, args) = (a.verb.clone(), a.args.clone());
+        let home = home.clone();
         runs.spawn(async move {
             let Some(mut argv) = argv else {
                 let text = format!("{name} offers no `{verb}`; the list may be out of date");
@@ -602,7 +611,7 @@ pub async fn maintain(known: HashMap<String, Maintain>, a: MaintainArgs) -> Resu
             if !argv.iter().any(|w| w == "--json") {
                 argv.push("--json".into());
             }
-            let (ok, text) = match run_command(&argv, None, None, MAINTAIN_WAIT).await {
+            let (ok, text) = match run_command(&home, &argv, None, None, MAINTAIN_WAIT).await {
                 Ok(ran) => (ran.ok, ran.stdout.as_deref().map_or_else(|| ran.error(), |l| describe_maintain(&verb, l))),
                 Err(e) => (false, e),
             };
@@ -621,6 +630,7 @@ pub async fn maintain(known: HashMap<String, Maintain>, a: MaintainArgs) -> Resu
 /// appended). The first line it prints is a source row for the new agent: the row comes back with the
 /// commands for acting on it.
 pub async fn start_on_remote(
+    home: &Home,
     argv: Option<Vec<String>>,
     a: NewAgentArgs,
     cwd: &Path,
@@ -629,7 +639,7 @@ pub async fn start_on_remote(
         return Err(format!("{} does not offer to start agents; the list may be out of date", a.remote));
     };
     argv.extend(a.args);
-    let line = run_action(&argv, None, Some(cwd), NEW_WAIT).await?;
+    let line = run_action(home, &argv, None, Some(cwd), NEW_WAIT).await?;
     let row =
         serde_json::from_str::<SourceRow>(&line).map_err(|_| format!("{} printed no agent row: {line}", argv[0]))?;
     Ok(row.row(&a.remote))
@@ -638,6 +648,10 @@ pub async fn start_on_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn home() -> Home {
+        Home::from_env()
+    }
 
     /// A script in `dir`, run with `sh`.
     fn script(dir: &Path, body: &str) -> PathBuf {
@@ -729,7 +743,7 @@ mod tests {
         let argv: Vec<String> =
             ["/bin/sh", &s.display().to_string(), "new", "far", "--model", "p/m"].map(String::from).into();
         let args = NewAgentArgs { remote: "far".into(), args: Vec::new() };
-        let (row, actions) = start_on_remote(Some(argv), args, &work).await.unwrap();
+        let (row, actions) = start_on_remote(&home(), Some(argv), args, &work).await.unwrap();
         assert_eq!((row.host.as_deref(), row.attach.as_deref()), (Some("far"), Some("'x' 'n1'")));
         assert_eq!(actions.names(), ["stop"]);
         assert_eq!(std::fs::read_to_string(d.join("args")).unwrap(), "new far --model p/m\n");
@@ -753,7 +767,7 @@ mod tests {
             .chain([("c".to_string(), Maintain { update: None, status: cmd("c"), stale_agents: 0 })])
             .collect();
         let all = MaintainArgs { verb: "update".into(), remote: None, args: vec!["--no-restart".into()] };
-        let r = maintain(known.clone(), all).await.unwrap();
+        let r = maintain(&home(), known.clone(), all).await.unwrap();
         let shown: Vec<_> = r.iter().map(|m| (m.remote.as_str(), m.ok, m.text.as_str())).collect();
         assert_eq!(shown, [("a", true, "a: updated"), ("b", false, "b: updated")]);
         let mut args: Vec<String> =
@@ -761,10 +775,10 @@ mod tests {
         args.sort();
         assert_eq!(args, ["update a --no-restart --json", "update b --no-restart --json"]);
         let one = MaintainArgs { verb: "status".into(), remote: Some("a".into()), args: vec![] };
-        let r = maintain(known.clone(), one).await.unwrap();
+        let r = maintain(&home(), known.clone(), one).await.unwrap();
         assert!(!r[0].ok && r[0].text.contains("offers no `status`"), "{r:?}");
         let none = MaintainArgs { verb: "restart".into(), remote: None, args: vec![] };
-        assert!(maintain(known, none).await.unwrap_err().contains("no remote offers"));
+        assert!(maintain(&home(), known, none).await.unwrap_err().contains("no remote offers"));
     }
 
     #[test]
@@ -806,11 +820,11 @@ mod tests {
     async fn starting_on_a_remote_without_a_target_or_a_row_says_why() {
         let dir = mu_testutil::tmp();
         let args = NewAgentArgs { remote: "far".into(), args: Vec::new() };
-        let err = start_on_remote(None, args.clone(), dir.path()).await.unwrap_err();
+        let err = start_on_remote(&home(), None, args.clone(), dir.path()).await.unwrap_err();
         assert_eq!(err, "far does not offer to start agents; the list may be out of date");
         let s = script(dir.path(), "echo not a row");
         let argv = vec!["/bin/sh".to_string(), s.display().to_string()];
-        let err = start_on_remote(Some(argv.clone()), args, dir.path()).await.unwrap_err();
+        let err = start_on_remote(&home(), Some(argv.clone()), args, dir.path()).await.unwrap_err();
         assert_eq!(err, "/bin/sh printed no agent row: not a row");
     }
 
@@ -820,7 +834,7 @@ mod tests {
         let d = dir.path();
         let s = script(d, "d=$(dirname \"$0\"); echo \"$1|$2\" > \"$d/args\"; cat > \"$d/in\"; echo queued; echo more");
         let argv: Vec<String> = ["/bin/sh", &s.display().to_string(), "/o pt/x", "a b"].map(String::from).into();
-        let line = run_action(&argv, Some("hello there".into()), None, ACTION_WAIT).await;
+        let line = run_action(&home(), &argv, Some("hello there".into()), None, ACTION_WAIT).await;
         assert_eq!(line, Ok("queued".to_string()));
         assert_eq!(std::fs::read_to_string(d.join("args")).unwrap(), "/o pt/x|a b\n");
         assert_eq!(std::fs::read_to_string(d.join("in")).unwrap(), "hello there\n");
@@ -828,7 +842,7 @@ mod tests {
         let bad_dir = d.join("bad");
         std::fs::create_dir_all(&bad_dir).unwrap();
         let bad = script(&bad_dir, "echo ' '; echo 'no such agent' >&2; echo again >&2; exit 3");
-        let err = run_action(&["/bin/sh".into(), bad.display().to_string()], None, None, ACTION_WAIT).await;
+        let err = run_action(&home(), &["/bin/sh".into(), bad.display().to_string()], None, None, ACTION_WAIT).await;
         assert_eq!(err, Err("no such agent".to_string()));
 
         let slow_dir = d.join("slow");
@@ -836,7 +850,7 @@ mod tests {
         let slow = script(&slow_dir, "sleep 5");
         let t = std::time::Instant::now();
         let argv = ["/bin/sh".to_string(), slow.display().to_string()];
-        let err = run_action(&argv, None, None, Duration::from_millis(200)).await.unwrap_err();
+        let err = run_action(&home(), &argv, None, None, Duration::from_millis(200)).await.unwrap_err();
         assert!(err.contains("did not finish"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(4));
     }

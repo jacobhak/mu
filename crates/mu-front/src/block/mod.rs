@@ -194,10 +194,10 @@ pub struct ImageRef {
 }
 
 impl ImageRef {
-    /// The reference an image on the wire makes. Its size is read from the store when the image
+    /// The reference an image on the wire makes. Its size is read from `home`'s blob store when the image
     /// does not say.
-    pub fn of(img: &mu_base::message::Image) -> ImageRef {
-        let meta = mu_base::image::metadata(img);
+    pub fn of(home: &mu_common::paths::Home, img: &mu_base::message::Image) -> ImageRef {
+        let meta = mu_base::image::metadata_in(home, img);
         ImageRef {
             mime: img.mime_type.clone(),
             bytes: if img.bytes > 0 { img.bytes } else { meta.bytes },

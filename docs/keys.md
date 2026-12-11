@@ -182,7 +182,11 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `rename_tab` | `ctrl+x t r` | |
 | `tab_1`, `tab_2`, `tab_3`, `tab_4`, `tab_5`, `tab_6`, `tab_7`, `tab_8`, `tab_9` | `macos:ctrl+N`, `linux:alt+N`, `ctrl+x t N` | Go to tab N (`tab_2` has no `ctrl+x t 2`: that opens a tab). Option+digit is left to typing on macOS. |
 | `agent_1`, `agent_2`, `agent_3`, `agent_4`, `agent_5`, `agent_6`, `agent_7`, `agent_8`, `agent_9` | `cmd+N`, `ctrl+shift+N` | Go to the Nth agent of the agent list in the left bar: the rows it draws (folded projects and rows behind "Show more" are not counted), or only those on screen with `[gui] jump_counts = "on_screen"`. Holding the modifier shows the numbers. |
-| `split` | `cmd+n`, `ctrl+shift+n`, `ctrl+x enter` | Split the tile in the spiral order. |
+| `new_window` | `cmd+n`, `ctrl+shift+n`, `ctrl+x 5 2` | Open a window on the focused window's profile, with a new tab. |
+| `new_window_profile` | none | Open a window on a profile you pick (the palette's "New Window with Profile…"). |
+| `next_window` | `ctrl+x 5 o` | Bring the next window forward, wrapping. |
+| `close_window` | `ctrl+x 5 0` | Close the window; its agents keep running. Closing the last window quits on Linux and not on macOS (see the desktop app's Quit). |
+| `split` | `cmd+d`, `ctrl+shift+d`, `ctrl+x enter` | Split the tile in the spiral order. |
 | `split_right`, `split_down` | `cmd+shift+\`, `ctrl+x 3` / `cmd+shift+-`, `ctrl+x 2` | |
 | `close_tile` | `cmd+w`, `ctrl+shift+w`, `ctrl+x 0` | |
 | `stop_agent` | `cmd+shift+w`, `ctrl+x S` | Stop the focused tile's agent (asks first; its conversation stays on disk). |

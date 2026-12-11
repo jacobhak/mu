@@ -66,7 +66,10 @@ fn quit_with_mu(vcx: &mut VisualTestContext, dir: &Path, mu: PathBuf, started: &
     let ended = Rc::new(Cell::new(0));
     let count = ended.clone();
     vcx.executor().allow_parking();
-    vcx.update(|_, cx| quit_with(cx, mu, file, WAIT, Rc::new(move |_| count.set(count.get() + 1))));
+    let mu = launch::Mu::with_bin(mu, &Home::from_env());
+    vcx.update(|_, cx| {
+        quit_with(cx, vec![Target { mu, path: file }], WAIT, Rc::new(move |_| count.set(count.get() + 1)))
+    });
     vcx.run_until_parked();
     if let Some(button) = answer {
         assert!(vcx.has_pending_prompt(), "the alert is asked");
@@ -150,6 +153,45 @@ fn an_agent_that_ignores_the_stop_stays_listed_when_the_app_ends(cx: &mut TestAp
     let mu = fake_mu(dir.path(), &rows, &["stubborn"]);
     assert_eq!(quit_with_mu(vcx, dir.path(), mu, &["stubborn", "polite"], None), 1);
     assert_eq!(started_ids(dir.path()), ["stubborn"]);
+}
+
+/// Runs `stop_and_quit` over no agents with `done`; returns whether the windows' files were being written while `done`
+/// ran and once everything had settled.
+fn writes_around_a_quit(vcx: &mut VisualTestContext, done: impl Fn(&mut App) + 'static) -> (Option<bool>, bool) {
+    let dir = mu_testutil::tmp();
+    let file = dir.path().join("started.json");
+    let mu = launch::Mu::with_bin(fake_mu(dir.path(), "", &[]), &Home::from_env());
+    let during = Rc::new(Cell::new(None));
+    let record = during.clone();
+    vcx.executor().allow_parking();
+    vcx.update(|_, cx| {
+        windows::started(cx);
+        let plan = quit::plan(&Started::load(&file), &[]);
+        let done: Done = Rc::new(move |cx| {
+            record.set(Some(windows::writing(cx)));
+            done(cx);
+        });
+        stop_and_quit(cx, vec![(Target { mu, path: file }, plan)], WAIT, done);
+        assert!(!windows::writing(cx), "nothing is written while the agents stop");
+    });
+    vcx.run_until_parked();
+    (during.get(), vcx.update(|_, cx| windows::writing(cx)))
+}
+
+#[gpui::test]
+fn a_quit_that_does_not_end_the_app_lets_the_windows_files_follow_the_windows_again(cx: &mut TestAppContext) {
+    let vcx = window(cx);
+    let (during, after) = writes_around_a_quit(vcx, |_| {});
+    assert_eq!(during, Some(false), "nothing is written while the quit is deciding the app's end");
+    assert!(after, "the app is still there: the files follow its windows again");
+}
+
+#[gpui::test]
+fn a_quit_that_ends_the_app_writes_nothing_more(cx: &mut TestAppContext) {
+    let vcx = window(cx);
+    let (during, after) = writes_around_a_quit(vcx, windows::quitting);
+    assert_eq!(during, Some(false));
+    assert!(!after, "the app is ending: what stopping the agents leaves is not written");
 }
 
 #[gpui::test]

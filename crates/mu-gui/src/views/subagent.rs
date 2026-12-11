@@ -39,8 +39,14 @@ impl Sub {
     }
 
     /// The conversation `events` (a page of a session's history) as a view.
-    pub fn from_events(title: &str, host: &str, events: Vec<AgentEvent>, show_thinking: bool) -> Sub {
-        let mut view = AgentView::new(show_thinking, false);
+    pub fn from_events(
+        title: &str,
+        host: &str,
+        blobs: mu_common::paths::Home,
+        events: Vec<AgentEvent>,
+        show_thinking: bool,
+    ) -> Sub {
+        let mut view = AgentView::new(show_thinking, false).with_blobs(blobs);
         for e in events {
             // gate: allow(swallowed-error) replaying a stored history: the effects (notifications, requests) are not wanted
             let _ = view.on_event(e);

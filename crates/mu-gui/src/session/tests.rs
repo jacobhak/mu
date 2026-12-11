@@ -9,6 +9,7 @@ use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, AskOption, AskQuestion, PtyInput};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
 use mu_base::wire::{AgentLine, WIRE, WireEvent, to_line};
+use mu_common::paths::Home;
 use mu_front::attach::Link;
 use mu_front::host::Reply;
 use mu_front::keys::KeyCode;
@@ -21,9 +22,11 @@ use tokio::sync::oneshot;
 
 fn setup(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
     cx.update(gpui_component::init);
+    // The view's home is read from the environment: a test's state belongs in the test home.
+    mu_testutil::home();
     let (view, vcx) = cx.add_window_view(|window, cx| {
         let agent = AgentView::new(true, false).with_home(Some("/Users/me".into()));
-        SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+        SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), Home::from_env(), window, cx)
     });
     // The shell gives the focus to a tile; a lone view here is the focused tile, so it takes the keys.
     view.update_in(vcx, |v, window, cx| v.set_tile(true, false, window, cx));
@@ -119,7 +122,7 @@ fn esc_while_attaching_lets_go_of_the_session(cx: &mut TestAppContext) {
     // The session's own thread wakes the window's task when it ends: the scheduler must allow a wake from outside.
     vcx.executor().allow_parking();
     // A command that never answers the hello: the session stays attaching.
-    let session = Session::start(Link::new("exec sleep 30".into(), None)).unwrap();
+    let session = Session::start(Link::new(&Home::from_env(), "exec sleep 30".into(), None)).unwrap();
     view.update_in(vcx, |v, window, cx| {
         v.attach(session, window, cx);
         v.settle(window, cx);
@@ -800,7 +803,7 @@ fn script(dir: &Path, rest: &str) -> Link {
     let settle: Reply = Err("no such call".into());
     write(dir, "settle", line(&AgentLine::HostReply { id: SETTLE_ID, result: settle }));
     let body = format!("cd '{}'; read _h; cat hello; read _s; cat settle; {rest}", dir.display());
-    Link::new(body, None)
+    Link::new(&Home::from_env(), body, None)
 }
 
 /// The next message the session sends that `pick` takes, within a bounded wait.
@@ -1183,7 +1186,14 @@ fn the_frame_loop_runs_only_while_something_moves(cx: &mut TestAppContext) {
 fn text_being_revealed_runs_the_frame_loop_at_the_frame_rate(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);
     let (view, vcx) = cx.add_window_view(|window, cx| {
-        SessionView::new(AgentView::new(true, true), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+        SessionView::new(
+            AgentView::new(true, true),
+            Rc::new(Keymap::defaults()),
+            Theme::build(0),
+            Home::from_env(),
+            window,
+            cx,
+        )
     });
     event(vcx, &view, AgentEvent::TurnStart);
     event(vcx, &view, AgentEvent::Text("a long reply that is revealed a few characters at a time".into()));
@@ -1207,7 +1217,14 @@ fn text_before_a_tool_call_stays_when_thinking_is_hidden(cx: &mut TestAppContext
 fn a_reply_that_thinks_says_something_and_calls_a_tool(cx: &mut TestAppContext, show_thinking: bool) {
     cx.update(gpui_component::init);
     let (view, vcx) = cx.add_window_view(|window, cx| {
-        SessionView::new(AgentView::new(show_thinking, true), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+        SessionView::new(
+            AgentView::new(show_thinking, true),
+            Rc::new(Keymap::defaults()),
+            Theme::build(0),
+            Home::from_env(),
+            window,
+            cx,
+        )
     });
     let said = "One job, bg_372: a loop that runs the failing test twelve times.";
     event(vcx, &view, AgentEvent::TurnStart);
@@ -1479,7 +1496,7 @@ fn the_window_lets_go_of_old_turns_as_soon_as_the_reader_is_back_at_the_end(cx: 
     cx.update(gpui_component::init);
     let (view, vcx) = cx.add_window_view(|window, cx| {
         let agent = AgentView::new(true, false).with_retention(mu_front::agent_view::Retention::Window { cap: CAP });
-        SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+        SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), Home::from_env(), window, cx)
     });
     let turn = |vcx: &mut VisualTestContext, i: usize| {
         event(vcx, &view, AgentEvent::TurnMark { leaf: Some(format!("leaf{i}")) });
@@ -1548,7 +1565,14 @@ fn perf_budget_in_a_long_session(cx: &mut TestAppContext) {
                      ```rust\nfn main() {\n    let n = 1;\n    println!(\"{n}\");\n}\n```";
     cx.update(gpui_component::init);
     let (view, vcx) = cx.add_window_view(|window, cx| {
-        SessionView::new(AgentView::new(true, true), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+        SessionView::new(
+            AgentView::new(true, true),
+            Rc::new(Keymap::defaults()),
+            Theme::build(0),
+            Home::from_env(),
+            window,
+            cx,
+        )
     });
     event(vcx, &view, AgentEvent::Replay(true));
     for i in 0..400 {
@@ -1657,7 +1681,7 @@ fn esc_away_from_the_end_jumps_to_it_instead_of_stopping_the_turn(cx: &mut TestA
 fn the_composer_reads_and_adds_to_the_apps_prompt_history(cx: &mut TestAppContext) {
     let store = crate::history::Store::new(None);
     store.fill(vec!["an earlier prompt".into()]);
-    cx.update(|cx| cx.set_global(store.clone()));
+    cx.update(|cx| crate::history::Store::set(cx, &mu_common::paths::Home::from_env(), store.clone()));
     let (view, vcx) = setup(cx);
     // Attached: Esc is the composer's, not the attach's cancel.
     view.update_in(vcx, |v, window, cx| {
@@ -1909,7 +1933,14 @@ fn a_long_todo_list_scrolls_independently_per_tile(cx: &mut TestAppContext) {
     let (root, vcx) = cx.add_window_view(|window, cx| {
         let mk = |window: &mut Window, cx: &mut Context<Two>| {
             cx.new(|cx| {
-                SessionView::new(AgentView::new(true, false), Rc::new(Keymap::defaults()), Theme::build(0), window, cx)
+                SessionView::new(
+                    AgentView::new(true, false),
+                    Rc::new(Keymap::defaults()),
+                    Theme::build(0),
+                    Home::from_env(),
+                    window,
+                    cx,
+                )
             })
         };
         Two { short: mk(window, cx), long: mk(window, cx) }
@@ -2137,6 +2168,12 @@ mod artifacts {
     use mu_base::events::{Answer, Artifact};
     use mu_front::host::images::{IMAGE_BYTES, ImageReply};
     use mu_front::limits::ARTIFACT_PAGE_BYTES;
+
+    /// `super::event`, once the test holds its turn on the environment: the view's home is the one the blobs are in.
+    fn event(vcx: &mut VisualTestContext, view: &Entity<SessionView>, ev: AgentEvent) {
+        view.update(vcx, |v, _| v.home = Home::from_env());
+        super::event(vcx, view, ev)
+    }
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
 
@@ -2374,7 +2411,7 @@ mod artifacts {
         });
         let (_dir, a) = artifact("far.md", b"# from the other machine");
         // This machine has no such blob: it is the agent's.
-        let file = mu_base::image::blob_path(&a.blob).expect("stored by the tool");
+        let file = mu_base::image::blob_path_in(&Home::from_env(), &a.blob).expect("stored by the tool");
         let bytes = std::fs::read(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
         let (event_, _rx) = ask(&["Far", "Plain"], vec![Some(a.clone()), None]);
@@ -2392,7 +2429,7 @@ mod artifacts {
         }
         vcx.run_until_parked();
         assert_eq!(state(vcx, &view), "Far: document 0..24 of 24");
-        assert!(mu_base::image::blob_path(&a.blob).is_some(), "kept in the local blob store");
+        assert!(mu_base::image::blob_path_in(&Home::from_env(), &a.blob).is_some(), "kept in the local blob store");
         assert!(calls.try_recv().is_err(), "asked once");
         press(vcx, &view, KeyCode::Right);
         assert_eq!(state(vcx, &view), "Plain: nothing", "an option with no artifact says so");

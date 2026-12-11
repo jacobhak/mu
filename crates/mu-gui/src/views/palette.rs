@@ -177,6 +177,9 @@ fn narrowed_head(p: &Palette, kind: Kind) -> (String, &'static [(&'static str, &
         Kind::Profile => {
             ("Switch or create profile".into(), &[("Up Down", "Move"), ("RET", "Switch"), ("Esc", "Close")])
         }
+        Kind::WindowProfile => {
+            ("New window on a profile".into(), &[("Up Down", "Move"), ("RET", "Open"), ("Esc", "Close")])
+        }
     }
 }
 

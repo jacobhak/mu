@@ -170,9 +170,14 @@ impl ComposerView {
         self.km = km;
     }
 
-    /// The prompt history is the app's (`history::Store`), shared by every composer. `km` is the keymap the
-    /// composer's keys are read with: the app's, with the user's `[keys]`.
-    pub fn new(km: Rc<Keymap>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Keeps the images pasted into the composer in `home`'s profile's blob store.
+    pub fn set_blobs(&mut self, home: mu_common::paths::Home) {
+        self.composer.set_blobs(home);
+    }
+
+    /// The prompt history is the profile's (`history::Store`), shared by every composer of it. `km` is the keymap
+    /// the composer's keys are read with: the app's, with the user's `[keys]`.
+    pub fn new(km: Rc<Keymap>, t: &Theme, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = Input::new(window, cx);
         input::sync_theme(t, cx);
         let mut composer = Composer::with_history(Vec::new(), None);
@@ -194,7 +199,7 @@ impl ComposerView {
         input.set_placeholder(&placeholder, window, cx);
         Self {
             composer,
-            store: Store::of(cx),
+            store,
             seen: u64::MAX,
             input,
             commands: vec![],
@@ -991,7 +996,8 @@ fn attachments(c: &ViewCtx, view: &ComposerView) -> Div {
     let t = c.t;
     let tile = |n: usize, img: &Image| {
         let group: SharedString = format!("attachment-{n}").into();
-        let r = ImageRef::of(img);
+        // Only the picture's file is looked up, by its blob reference: no store is read for a size.
+        let r = ImageRef { mime: img.mime_type.clone(), bytes: img.bytes, data: img.data.clone(), blob: String::new() };
         let frame = div()
             .flex_none()
             .size(pt(metrics::THUMB))
@@ -1554,7 +1560,8 @@ mod headless {
         let t = Theme::build(0);
         let host_theme = t.clone();
         let (host, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), &host_theme, window, cx));
+            let view =
+                cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), &host_theme, Store::new(None), window, cx));
             let mut agent = AgentView::new(true, false);
             agent.status.model_id = "anthropic/haiku-5.5".into();
             Host { view, agent, t: host_theme }

@@ -182,9 +182,14 @@ pub fn last_cwd(path: &Path) -> Option<PathBuf> {
 /// File names start with a timestamp, so they are sorted without opening anything; only the
 /// files that make the cut are read.
 pub fn list_recent(cwd: &Path, only_cwd: Option<&Path>, limit: usize) -> Vec<SessionInfo> {
-    let own = paths::session_dir(cwd);
+    list_recent_in(&paths::Home::from_env(), cwd, only_cwd, limit)
+}
+
+/// `list_recent` over `home`'s profile's sessions.
+pub fn list_recent_in(home: &paths::Home, cwd: &Path, only_cwd: Option<&Path>, limit: usize) -> Vec<SessionInfo> {
+    let own = home.session_dir(cwd);
     let dirs: Vec<PathBuf> = match only_cwd {
-        Some(c) => vec![paths::session_dir(c)],
+        Some(c) => vec![home.session_dir(c)],
         None => match own.parent().and_then(|r| std::fs::read_dir(r).ok()) {
             Some(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect(),
             None => return vec![],

@@ -42,9 +42,19 @@ binds! {
     WINDOW_AGENT_8 = "window", "agent_8", ["cmd+8", "ctrl+shift+8"];
     WINDOW_AGENT_9 = "window", "agent_9", ["cmd+9", "ctrl+shift+9"];
 
+    // Windows.
+    /// A new window on the focused window's profile.
+    WINDOW_NEW_WINDOW = "window", "new_window", ["cmd+n", "ctrl+shift+n", "ctrl+x 5 2"];
+    /// A new window on a profile you pick.
+    WINDOW_NEW_WINDOW_PROFILE = "window", "new_window_profile", [];
+    /// The next window, wrapping.
+    WINDOW_NEXT_WINDOW = "window", "next_window", ["ctrl+x 5 o"];
+    /// Close the window (its agents keep running).
+    WINDOW_CLOSE_WINDOW = "window", "close_window", ["ctrl+x 5 0"];
+
     // Tiles.
     /// Split in the spiral order.
-    WINDOW_SPLIT = "window", "split", ["cmd+n", "ctrl+shift+n", "ctrl+x enter"];
+    WINDOW_SPLIT = "window", "split", ["cmd+d", "ctrl+shift+d", "ctrl+x enter"];
     WINDOW_SPLIT_RIGHT = "window", "split_right", ["cmd+shift+\\", "ctrl+x 3"];
     WINDOW_SPLIT_DOWN = "window", "split_down", ["cmd+shift+-", "ctrl+x 2"];
     WINDOW_CLOSE_TILE = "window", "close_tile", ["cmd+w", "ctrl+shift+w", "ctrl+x 0"];

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use mu_base::image;
 use mu_base::message::{Image, UserInput};
+use mu_common::paths::Home;
 use mu_common::secret::Secret;
 
 use super::history::{self, HISTORY_MAX, slash_usage, withheld};
@@ -142,9 +143,16 @@ pub struct Composer {
     closed: bool,
     /// A secret is being typed (see `set_masked`).
     masked: bool,
+    /// Whose blob store a pasted image file is kept in.
+    blobs: Home,
 }
 
 impl Composer {
+    /// Keeps pasted image files in `home`'s profile's blob store (the process's own, without this).
+    pub fn set_blobs(&mut self, home: Home) {
+        self.blobs = home;
+    }
+
     pub fn new(history_path: Option<PathBuf>) -> Self {
         let history = history::read(history_path.as_deref());
         Self::with_history(history, history_path)
@@ -173,6 +181,7 @@ impl Composer {
             private: false,
             closed: false,
             masked: false,
+            blobs: Home::from_env(),
         }
     }
 
@@ -504,7 +513,7 @@ impl Composer {
         }
         if let Some(paths) = image::paths_in_paste(s) {
             // Load everything first: a failure part-way must not leave some of the paste attached.
-            let imgs = paths.iter().map(|p| image::load(p)).collect::<Result<Vec<_>, _>>()?;
+            let imgs = paths.iter().map(|p| image::load_in(&self.blobs, p)).collect::<Result<Vec<_>, _>>()?;
             for img in imgs {
                 self.attach_image(img, f);
                 if !self.detached {

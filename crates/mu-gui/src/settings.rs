@@ -1,9 +1,11 @@
-//! The Settings window: a second window, opened by Cmd+, (Ctrl+Shift+, on Linux) or the App
-//! menu's Settings item, for settings that belong to no session. It reads the client's `config.toml` and the
+//! The Settings window: one per profile, opened by Cmd+, (Ctrl+Shift+, on Linux) or the App menu's Settings item from
+//! a window on that profile, for settings that belong to no session. It reads the profile's `config.toml` and the
 //! selected host's data, and writes the config one key group at a time. The panes are drawn by `views/settings`.
 pub mod config;
 pub mod keys;
 pub mod model;
+#[cfg(test)]
+mod profiles;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +20,8 @@ use crate::views::ViewCtx;
 use crate::views::memory;
 use crate::views::plan::call;
 use crate::views::settings::{self as view, Ask, Model, Pane};
+use crate::windows;
+use crate::zoom;
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, Global, KeyDownEvent, Render, Task, TitlebarOptions, Window,
@@ -26,13 +30,14 @@ use gpui::{
 use keys::Table as Keys;
 use model::{Apply, At, Editing, Facts, Launch, Loaded, Msg, Note, Prefs};
 use mu_base::config::Configs;
-use mu_common::paths;
+use mu_common::paths::Home;
 use mu_front::host::keys::{KEY_ROWS, KeyFacts};
 use mu_front::host::mcp::{MCP_SERVERS, McpServers};
 use mu_front::host::models::{ROLE_TABLE, RoleTable, SET_TABLE, SetTable};
 use mu_front::host::startup::{self, Startup};
 use mu_front::host::web::{WEB_STATE, WebState};
 use mu_front::keys::Mods;
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -53,8 +58,10 @@ pub fn host_changed(cx: &mut App) {
     cx.set_global(HostChanged(n + 1));
 }
 
-/// The open window, so that Cmd+, brings it forward instead of opening a second one.
-struct Open(WindowHandle<Settings>);
+/// The open windows, by profile folder, so that Cmd+, brings a profile's window forward instead of opening a second
+/// one for it.
+#[derive(Default)]
+struct Open(HashMap<PathBuf, WindowHandle<Settings>>);
 
 impl Global for Open {}
 
@@ -82,6 +89,10 @@ pub struct Settings {
     pane_at: usize,
     /// Scroll handle for the active pane.
     pane_scroll: gpui::ScrollHandle,
+    /// The profile whose config the window edits.
+    home: Home,
+    /// The profile's zoom, in percent.
+    zoom: u16,
 }
 
 impl Focusable for Settings {
@@ -97,6 +108,7 @@ impl Settings {
         launch: Launch,
         apply: Apply,
         cfg: Configs,
+        home: Home,
         cx: &mut Context<Self>,
     ) -> Self {
         let local = mu_common::host::name();
@@ -119,6 +131,8 @@ impl Settings {
             focus: cx.focus_handle(),
             pane_at: 0,
             pane_scroll: gpui::ScrollHandle::new(),
+            home,
+            zoom: cfg.mu.gui.zoom,
         };
         s.read_host(cx);
         cx.observe_global::<HostChanged>(|s, cx| s.read_host(cx)).detach();
@@ -132,6 +146,7 @@ impl Settings {
         hosts: Vec<(String, HostProxy, PathBuf)>,
         launch: Launch,
         apply: Apply,
+        home: Home,
         cx: &mut Context<Self>,
     ) {
         let name = self.hosts.get(self.host).map(|(n, _, _)| n.clone());
@@ -141,11 +156,13 @@ impl Settings {
         self.apply = apply;
         self.editing = None;
         self.note = None;
-        let path_read = guard::spawn(cx.background_executor(), Configs::load);
+        self.home = home.clone();
+        let path_read = guard::spawn(cx.background_executor(), move || Configs::load_in(&home));
         cx.spawn(async move |this, cx| {
             let cfg = path_read.await;
             ux::gone::update(&this, cx, |s, cx| {
                 s.prefs = Prefs::of(&cfg);
+                s.zoom = cfg.mu.gui.zoom;
                 s.keys.apply(&cfg.mu.keys);
                 s.read_host(cx);
                 cx.notify();
@@ -207,7 +224,7 @@ impl Settings {
     }
 
     fn path(&self) -> PathBuf {
-        paths::config_path()
+        self.home.config_path()
     }
 
     /// The window's title follows the pane, and the key focus stays on the window.
@@ -215,7 +232,7 @@ impl Settings {
         if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
-        window.set_window_title(self.pane.title());
+        window.set_window_title(&windows::settings_title(&self.home));
     }
 
     /// A number is being typed and differs from what is saved.
@@ -320,13 +337,16 @@ impl Settings {
         write: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
     ) {
         let path = self.path();
+        let home = self.home.clone();
         cx.spawn(async move |this, cx| {
-            let done = guard::spawn(cx.background_executor(), move || write(&path).map(|()| Configs::load())).await;
+            let done =
+                guard::spawn(cx.background_executor(), move || write(&path).map(|()| Configs::load_in(&home))).await;
             ux::gone::update(&this, cx, |this, cx| {
                 match done {
                     Ok(cfg) => {
                         (this.apply)(&cfg, cx);
                         this.prefs = Prefs::of(&cfg);
+                        this.zoom = cfg.mu.gui.zoom;
                         this.keys.apply(&cfg.mu.keys);
                         this.editing = None;
                         this.note = Some(Note { at, note: UxNote::info("Saved to config.toml.") });
@@ -549,7 +569,8 @@ impl Settings {
 }
 
 impl Render for Settings {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        zoom::apply(window, self.zoom);
         let t = self.theme.clone();
         let weak = cx.entity().downgrade();
         let ask: Ask = Rc::new(move |msg, window, cx| {
@@ -598,57 +619,74 @@ impl Render for Settings {
     }
 }
 
-/// Closes the Settings window if it is open (e.g. when switching profiles).
-pub fn close(cx: &mut App) {
-    if let Some(handle) = cx.try_global::<Open>().map(|o| o.0) {
+/// Closes `home`'s Settings window when no main window is left on that profile (the last one switched away).
+pub fn close_unused(cx: &mut App, home: &Home) {
+    if !windows::on_profile(cx, home).is_empty() {
+        return;
+    }
+    let key = home.profile_home();
+    if let Some(handle) = cx.default_global::<Open>().0.remove(&key) {
         ux::gone::window(&handle, cx, |_, window, _| window.remove_window());
     }
 }
 
-/// Opens the window on the pane it last showed, or brings the open one forward. `hosts` are the open sessions' hosts.
-pub fn open(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, apply: Apply) {
+/// Opens `home`'s window on the pane it last showed, or brings the open one forward. `hosts` are the open sessions'
+/// hosts.
+pub fn open(cx: &mut App, home: Home, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, apply: Apply) {
     // An open window is brought forward and reads the config and the hosts' data again.
-    if let Some(handle) = cx.try_global::<Open>().map(|o| o.0)
+    if let Some(handle) = cx.default_global::<Open>().0.get(&home.profile_home()).copied()
         && handle
             .update(cx, |s, window, cx| {
                 window.activate_window();
-                s.reopen(hosts.clone(), launch.clone(), apply.clone(), cx);
+                s.reopen(hosts.clone(), launch.clone(), apply.clone(), home.clone(), cx);
             })
             .is_ok()
     {
         return;
     }
     // The config is read in the background, and the window opens on it.
-    let read = guard::spawn(cx.background_executor(), Configs::load);
+    let read = guard::spawn(cx.background_executor(), {
+        let home = home.clone();
+        move || Configs::load_in(&home)
+    });
     cx.spawn(async move |cx| {
         let cfg = read.await;
-        cx.update(|cx| open_with(cx, hosts, launch, apply, cfg));
+        cx.update(|cx| open_with(cx, home, hosts, launch, apply, cfg));
     })
     .detach();
 }
 
 /// A pane's form is `PALETTE_W` wide; the height keeps fifteen rows.
-fn min_size(cx: &App) -> gpui::Size<gpui::Pixels> {
-    let z = |n| crate::zoom::px_now(cx, n);
+fn min_size(percent: u16) -> gpui::Size<gpui::Pixels> {
+    let z = |n| zoom::px_at(percent, n);
     size(z(crate::theme::metrics::PALETTE_W), z(crate::theme::metrics::ROW_H * 15.0))
 }
 
 /// The window, opened on `cfg`.
-fn open_with(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Launch, apply: Apply, cfg: Configs) {
+fn open_with(
+    cx: &mut App,
+    home: Home,
+    hosts: Vec<(String, HostProxy, PathBuf)>,
+    launch: Launch,
+    apply: Apply,
+    cfg: Configs,
+) {
     let pane = cx.try_global::<LastPane>().map_or(Pane::Accounts, |p| p.0);
-    let (w, h) = (crate::zoom::px_now(cx, view::WIDTH), crate::zoom::px_now(cx, view::HEIGHT));
+    let percent = cfg.mu.gui.zoom;
+    let (w, h) = (zoom::px_at(percent, view::WIDTH), zoom::px_at(percent, view::HEIGHT));
     let bounds = Bounds::centered(None, size(w, h), cx);
-    let min = min_size(cx);
+    let min = min_size(percent);
+    let key = home.profile_home();
+    let title = windows::settings_title(&home);
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some(pane.title().into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
             window_min_size: Some(min),
             ..Default::default()
         },
         move |window, cx| {
-            crate::zoom::apply(window, cx);
-            let view = cx.new(|cx| Settings::new(pane, hosts, launch, apply, cfg, cx));
+            let view = cx.new(|cx| Settings::new(pane, hosts, launch, apply, cfg, home, cx));
             let focus = view.read(cx).focus.clone();
             window.focus(&focus, cx);
             view
@@ -656,7 +694,7 @@ fn open_with(cx: &mut App, hosts: Vec<(String, HostProxy, PathBuf)>, launch: Lau
     );
     // gate: allow(swallowed-error) the window system refused any window; the main window, opened the same way, quits on that
     if let Ok(handle) = opened {
-        cx.set_global(Open(handle));
+        cx.default_global::<Open>().0.insert(key, handle);
     }
 }
 

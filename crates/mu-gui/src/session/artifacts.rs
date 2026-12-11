@@ -143,13 +143,15 @@ impl SessionView {
         self.artifacts.held.insert(blob.clone(), Held::Fetching);
         let host = self.host.clone();
         let executor = cx.background_executor().clone();
+        let home = self.home.clone();
         cx.spawn(async move |this, cx| {
             let hash = blob.clone();
-            let have = guard::spawn(&executor, move || mu_base::image::blob_path(&hash)).await;
+            let looked = home.clone();
+            let have = guard::spawn(&executor, move || mu_base::image::blob_path_in(&looked, &hash)).await;
             let got = match (have, host) {
                 (Some(file), _) => Ok(file),
                 (None, None) => Err("Not connected, so the file cannot be fetched".to_string()),
-                (None, Some(host)) => fetch_from(&host, &blob, &executor).await,
+                (None, Some(host)) => fetch_from(&home, &host, &blob, &executor).await,
             };
             ux::gone::update(&this, cx, |this, cx| {
                 if matches!(this.artifacts.held.get(&blob), Some(Held::Fetching)) {
@@ -513,15 +515,20 @@ fn hand_to_system(file: &Path, _cx: &mut App) {
 }
 
 /// The bytes of blob `blob` from the agent's host into this machine's store: its file.
-async fn fetch_from(host: &HostProxy, blob: &str, executor: &gpui::BackgroundExecutor) -> Result<PathBuf, String> {
+async fn fetch_from(
+    home: &Home,
+    host: &HostProxy,
+    blob: &str,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<PathBuf, String> {
     let args = serde_json::to_value(ImageBytes { blob: blob.to_string() }).map_err(|e| e.to_string())?;
     let reply = host.call(IMAGE_BYTES, args).await?;
     let reply: ImageReply = serde_json::from_value(reply).map_err(|e| e.to_string())?;
-    let hash = blob.to_string();
+    let (hash, home) = (blob.to_string(), home.clone());
     guard::spawn(executor, move || {
         let bytes = base64::engine::general_purpose::STANDARD.decode(reply.data_b64).map_err(|e| e.to_string())?;
-        mu_base::image::store_blob(&hash, &bytes).map_err(|e| format!("cannot keep the file: {e}"))?;
-        mu_base::image::blob_path(&hash).ok_or_else(|| "the file was not kept".to_string())
+        mu_base::image::store_blob_in(&home, &hash, &bytes).map_err(|e| format!("cannot keep the file: {e}"))?;
+        mu_base::image::blob_path_in(&home, &hash).ok_or_else(|| "the file was not kept".to_string())
     })
     .await
 }

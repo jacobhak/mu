@@ -163,8 +163,8 @@ pub fn models_path() -> PathBuf {
 }
 
 /// mu's old `[compaction.model_thresholds]` in `config.toml`, which an import carries over.
-fn old_mu_thresholds() -> BTreeMap<String, toml::Value> {
-    paths::load_config()
+fn old_mu_thresholds(home: &paths::Home) -> BTreeMap<String, toml::Value> {
+    mu_common::config::load(&home.config_files())
         .0
         .get("compaction")
         .and_then(|c| c.get("model_thresholds"))
@@ -175,17 +175,27 @@ fn old_mu_thresholds() -> BTreeMap<String, toml::Value> {
 
 /// What copying omp's model config (and mu's old thresholds) into `models.toml` would write.
 pub fn omp_import() -> Option<Import> {
+    omp_import_in(&paths::Home::from_env())
+}
+
+/// `omp_import` for the profile `home` names.
+pub fn omp_import_in(home: &paths::Home) -> Option<Import> {
     let mut ignored = Vec::new();
-    let config = yaml_doc("config.yml", &mut ignored);
-    let models = yaml_doc("models.yml", &mut ignored);
-    model_config::build_import(&config, &models, &old_mu_thresholds())
+    let config = yaml_doc(home, "config.yml", &mut ignored);
+    let models = yaml_doc(home, "models.yml", &mut ignored);
+    model_config::build_import(&config, &models, &old_mu_thresholds(home))
 }
 
 /// What importing pi's setup would copy; `None` when pi has nothing mu can use, or when pi's agent
 /// dir is omp's (`PI_CODING_AGENT_DIR` points both at one place).
 pub fn pi_import() -> Option<PiPlan> {
-    let dir = paths::pi_agent_dir();
-    if dir == paths::omp_agent_dir() {
+    pi_import_in(&paths::Home::from_env())
+}
+
+/// `pi_import` for the profile `home` names.
+pub fn pi_import_in(home: &paths::Home) -> Option<PiPlan> {
+    let dir = paths::pi_agent_dir_in(home.dir());
+    if dir == home.omp_agent_dir() {
         return None;
     }
     Some(pi_import::plan(&dir)).filter(PiPlan::has_content)
@@ -207,8 +217,8 @@ fn yaml_section<T: Default + for<'de> Deserialize<'de>>(
     }
 }
 
-fn yaml_doc(name: &str, warn: &mut Vec<String>) -> serde_yaml_ng::Mapping {
-    let p = paths::omp_agent_dir().join(name);
+fn yaml_doc(home: &paths::Home, name: &str, warn: &mut Vec<String>) -> serde_yaml_ng::Mapping {
+    let p = home.omp_agent_dir().join(name);
     let Ok(text) = std::fs::read_to_string(&p) else { return Default::default() };
     match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text) {
         Ok(serde_yaml_ng::Value::Mapping(m)) => m,
@@ -224,8 +234,8 @@ fn yaml_doc(name: &str, warn: &mut Vec<String>) -> serde_yaml_ng::Mapping {
     }
 }
 
-fn load_omp(warn: &mut Vec<String>) -> OmpConfig {
-    let d = yaml_doc("config.yml", warn);
+fn load_omp(home: &paths::Home, warn: &mut Vec<String>) -> OmpConfig {
+    let d = yaml_doc(home, "config.yml", warn);
     let f = "config.yml";
     OmpConfig {
         skills: yaml_section(&d, "skills", f, warn),
@@ -239,7 +249,12 @@ fn load_omp(warn: &mut Vec<String>) -> OmpConfig {
 
 /// Sets `[theme] source` in `config.toml`, keeping comments, other keys and other sections.
 pub fn save_theme_source(source: &str) -> Result<(), String> {
-    set_theme_source(&paths::config_path(), source)
+    save_theme_source_in(&paths::Home::from_env(), source)
+}
+
+/// `save_theme_source` for the profile `home` names.
+pub fn save_theme_source_in(home: &paths::Home, source: &str) -> Result<(), String> {
+    set_theme_source(&home.config_path(), source)
 }
 
 fn set_theme_source(path: &std::path::Path, source: &str) -> Result<(), String> {
@@ -248,7 +263,12 @@ fn set_theme_source(path: &std::path::Path, source: &str) -> Result<(), String> 
 
 /// Sets `[display] hide_thinking_block` in `config.toml`, keeping comments, other keys and sections.
 pub fn save_hide_thinking_block(hide: bool) -> Result<(), String> {
-    set_config_value(&paths::config_path(), "display", "hide_thinking_block", toml_edit::Value::from(hide))
+    save_hide_thinking_block_in(&paths::Home::from_env(), hide)
+}
+
+/// `save_hide_thinking_block` for the profile `home` names.
+pub fn save_hide_thinking_block_in(home: &paths::Home, hide: bool) -> Result<(), String> {
+    set_config_value(&home.config_path(), "display", "hide_thinking_block", toml_edit::Value::from(hide))
 }
 
 /// Whether `config.toml` (this profile's, over the shared one) sets `[table] key`; a file that cannot be
@@ -289,8 +309,8 @@ fn notify_switches(table: &toml::Table, bell: MuBell, warn: &mut Vec<String>) ->
     })
 }
 
-fn load_mu(warn: &mut Vec<String>) -> MuConfig {
-    let (table, problems) = paths::load_config();
+fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
+    let (table, problems) = mu_common::config::load(&home.config_files());
     warn.extend(problems);
     let section =
         |key: &str| -> toml::Value { table.get(key).cloned().unwrap_or(toml::Value::Table(Default::default())) };
@@ -303,7 +323,7 @@ fn load_mu(warn: &mut Vec<String>) -> MuConfig {
     if table.contains_key("compaction") {
         warn.push(format!(
             "config.toml: [compaction] is no longer read; thresholds now live in [compaction.thresholds] of {}",
-            models_path().display()
+            home.profile_home().join("models.toml").display()
         ));
     }
     if table.contains_key("bash") {
@@ -700,15 +720,20 @@ impl Configs {
     }
 
     pub fn load() -> Self {
+        Self::load_in(&paths::Home::from_env())
+    }
+
+    /// `load` for the profile `home` names: its config files, omp's files and `models.toml`.
+    pub fn load_in(home: &paths::Home) -> Self {
         let mut warnings = Vec::new();
-        let mut mu = load_mu(&mut warnings);
+        let mut mu = load_mu(home, &mut warnings);
         // `--theme` (via MU_THEME) overrides `[theme] source` for this run.
         if let Some(t) = std::env::var("MU_THEME").ok().filter(|t| !t.is_empty()) {
             mu.theme.source = t;
             mu.theme.source_explicit = true;
         }
-        let omp = load_omp(&mut warnings);
-        let path = models_path();
+        let omp = load_omp(home, &mut warnings);
+        let path = home.profile_home().join("models.toml");
         let mut models = ModelConfig::default();
         let mut import_offer = None;
         let mut pi_import_offer = None;
@@ -719,8 +744,8 @@ impl Configs {
                 warnings.extend(w);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                import_offer = omp_import();
-                pi_import_offer = pi_import();
+                import_offer = omp_import_in(home);
+                pi_import_offer = pi_import_in(home);
             }
             Err(e) => warnings.push(format!("{}: {e}", path.display())),
         }
@@ -1076,7 +1101,7 @@ mod tests {
                     [ask]\nnudge = false\n[bell]\nattention = false\n";
         std::fs::write(&path, text).unwrap();
         let mut warnings = Vec::new();
-        let config = load_mu(&mut warnings);
+        let config = load_mu(&paths::Home::from_env(), &mut warnings);
         assert!(!config.ask.nudge && !config.bell.attention, "other sections still load");
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("[bash] is no longer read")), "{warnings:?}");

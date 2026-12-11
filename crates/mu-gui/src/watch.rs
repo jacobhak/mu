@@ -21,7 +21,6 @@ use mu_front::bell::{self, WokenBell};
 use mu_front::host::sessions::{Actions, LiveRow, Maintain};
 use mu_session::session::list::SessionInfo;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long a follower stays after its agent shows neither a running turn nor a waiting request.
@@ -174,9 +173,8 @@ impl Watch {
         Self { watched: BTreeMap::new(), notify }
     }
 
-    /// Drops every follower (e.g. when switching profiles) and updates the notification switches.
-    pub fn clear(&mut self, notify: MuNotify) {
-        self.watched.clear();
+    /// The `[notify]` policy the followers made from now on follow.
+    pub fn set_notify(&mut self, notify: MuNotify) {
         self.notify = notify;
     }
 
@@ -193,7 +191,7 @@ impl Watch {
 
     /// Brings the followers in line with the last poll: `listed` is every agent the list shows that no tile does,
     /// with whether it runs a turn or waits on the user. `now` is the poll's time (see `plan`).
-    pub fn sync(&mut self, listed: &[(String, bool)], mu: &Path, now: Instant, cx: &mut Context<Self>) {
+    pub fn sync(&mut self, listed: &[(String, bool)], mu: &launch::Mu, now: Instant, cx: &mut Context<Self>) {
         let watched: Vec<(String, Option<Instant>)> =
             self.watched.iter().map(|(id, w)| (id.clone(), w.quiet_since)).collect();
         let Plan { drop, start, quiet } = plan(&watched, listed, now);
@@ -210,7 +208,7 @@ impl Watch {
         }
     }
 
-    fn start(&mut self, id: &str, mu: &Path, cx: &mut Context<Self>) {
+    fn start(&mut self, id: &str, mu: &launch::Mu, cx: &mut Context<Self>) {
         let Ok(mut session) = Session::start_with(launch::link_to(mu, id), Role::Observe, History::None) else {
             return;
         };
@@ -297,7 +295,7 @@ pub fn plan(watched: &[(String, Option<Instant>)], listed: &[(String, bool)], no
 }
 
 /// The agents the last polls listed: `mu agent list` for this machine, and the `[sessions] sources` rows.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Roster {
     pub local: Vec<AgentRow>,
     pub remote: Vec<LiveRow>,

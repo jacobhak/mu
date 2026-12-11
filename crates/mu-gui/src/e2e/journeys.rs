@@ -644,6 +644,46 @@ fn a_click_on_an_agent_row_opens_that_agent(cx: &mut TestAppContext) {
     });
 }
 
+/// The window closes as it does when the app quits: what it holds stays in `windows.json` for the next start.
+fn close_as_quit(app: &mut App) {
+    app.vcx.update(|_, cx| crate::windows::quitting(cx));
+    app.window.update(&mut app.vcx, |_, window, _| window.remove_window()).expect("the window closes");
+}
+
+/// What `windows.json` holds.
+fn open_windows(env: &Env) -> Option<crate::workspace::OpenWindows> {
+    crate::guard::background(|| crate::workspace::OpenWindows::load(&env.home())).expect("windows.json reads")
+}
+
+/// The layout parked for `home`'s profile, as its file holds it.
+fn parked(home: &mu_common::paths::Home) -> Option<crate::workspace::Workspace> {
+    let text = std::fs::read_to_string(crate::workspace::path(home)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The agents the window shows a tile of.
+fn shown_agents(app: &mut App) -> Vec<String> {
+    let views = app.shell.read_with(&app.vcx, |s, _| s.session_views());
+    views.iter().filter_map(|v| app.vcx.read_entity(v, |v, _| v.agent_id().map(str::to_string))).collect()
+}
+
+/// A window whose tabs are named `names` and show nothing saved, at the place `at` (x, y, w, h).
+fn saved_window(profile: Option<&str>, names: &[&str], at: (f32, f32, f32, f32)) -> crate::workspace::SavedWindow {
+    use crate::workspace::{Mode, SavedTab, WindowState, Workspace};
+    let tabs = names
+        .iter()
+        .map(|n| SavedTab { name: Some(n.to_string()), root: None, left: None, right: None, focus: None, zoom: None })
+        .collect();
+    crate::workspace::SavedWindow {
+        profile: profile.map(str::to_string),
+        workspace: Workspace {
+            window: Some(WindowState { mode: Mode::Windowed, x: at.0, y: at.1, w: at.2, h: at.3 }),
+            tabs,
+            ..Workspace::default()
+        },
+    }
+}
+
 /// The window as it was left comes back: a session whose agent stopped (what quitting does) is resumed on its file,
 /// in the tile it was in, with its conversation.
 #[gpui::test]
@@ -658,11 +698,11 @@ fn the_window_comes_back_as_it_was_left(cx: &mut TestAppContext) {
     let first = env.agents().remove(0).id;
     // The workspace names the session once its agent has said where the file is.
     app.wait_for("the workspace to be saved", |_| {
-        std::fs::read_to_string(crate::workspace::path()).is_ok_and(|t| t.contains(&first) && t.contains(".jsonl"))
+        std::fs::read_to_string(env.home().windows_file()).is_ok_and(|t| t.contains(&first) && t.contains(".jsonl"))
     });
     // The first start's agent goes, as quitting stops it, and its window with it.
-    crate::guard::background(|| launch::stop_agent(&env.mu, &first)).expect("the agent stops");
-    app.window.update(&mut app.vcx, |_, window, _| window.remove_window()).expect("the window closes");
+    crate::guard::background(|| launch::stop_agent(&env.mu(), &first)).expect("the agent stops");
+    close_as_quit(&mut app);
     assert!(env.agents().is_empty(), "no agent runs between the two starts");
 
     let mut app = App::launch(cx);
@@ -778,10 +818,10 @@ fn a_remote_tile_is_restored_after_a_restart(cx: &mut TestAppContext) {
     });
     let id = env.agents().remove(0).id;
     app.wait_for("the workspace to be saved", |_| {
-        std::fs::read_to_string(crate::workspace::path()).is_ok_and(|t| t.contains("here/") && t.contains("attach"))
+        std::fs::read_to_string(env.home().windows_file()).is_ok_and(|t| t.contains("here/") && t.contains("attach"))
     });
-    // Closing the window leaves the remote's agent running: it is not the app's.
-    app.window.update(&mut app.vcx, |_, window, _| window.remove_window()).expect("the window closes");
+    // Quitting leaves the remote's agent running: it is not the app's.
+    close_as_quit(&mut app);
     assert_eq!(env.agents().len(), 1, "the remote agent outlives the window");
 
     let mut app = App::launch(cx);
@@ -1011,7 +1051,7 @@ fn a_stopped_local_agent_can_be_restarted_in_place(cx: &mut TestAppContext) {
     });
     let id = env.agents().remove(0).id;
 
-    crate::guard::background(|| crate::launch::stop_agent(&env.mu, &id)).expect("stop the agent");
+    crate::guard::background(|| crate::launch::stop_agent(&env.mu(), &id)).expect("stop the agent");
     app.wait_for("the exited dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("exited")));
     assert!(app.bounds("dock-primary").is_some(), "Restart button is shown");
 
@@ -1076,7 +1116,7 @@ fn a_stopped_remote_agent_can_be_restarted_in_place(cx: &mut TestAppContext) {
     });
     let id = env.agents().remove(0).id;
 
-    crate::guard::background(|| crate::launch::stop_agent(&env.mu, &id)).expect("stop the remote agent");
+    crate::guard::background(|| crate::launch::stop_agent(&env.mu(), &id)).expect("stop the remote agent");
     app.wait_for("the remote exited dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("exited")));
     app.press("enter");
     app.wait_for("the remote agent to restart and replay", |app| {
@@ -1088,5 +1128,516 @@ fn a_stopped_remote_agent_can_be_restarted_in_place(cx: &mut TestAppContext) {
     send(&mut app, "still there");
     app.wait_for("the follow-up remote reply", |app| {
         app.vcx.read_entity(&view, |v, _| v.transcript_text().matches("hello from the fake").count() >= 2)
+    });
+}
+
+/// A window's profile is its own value: the agents it starts and lists belong to that profile whatever profile the
+/// process's environment names, and the default profile reads no profile from the environment at all.
+#[test]
+fn a_windows_agents_belong_to_its_profile_whatever_the_process_says() {
+    let env = env();
+    // SAFETY: `Env` holds the turn on the process's environment, and puts `MU_PROFILE` back when it is dropped.
+    unsafe { std::env::set_var("MU_PROFILE", "elsewhere") };
+    let under =
+        |profile: Option<&str>| launch::Mu::with_bin(&env.mu, &env.home().with_profile(profile.map(Into::into)));
+    let (work, default, elsewhere) = (under(Some("work")), under(None), under(Some("elsewhere")));
+    let start = |mu: &launch::Mu| {
+        crate::guard::background(|| launch::start_agent(mu, env.work.path(), &launch::AgentStart::default()))
+            .expect("an agent")
+    };
+    let listed = |mu: &launch::Mu| -> Vec<String> {
+        crate::guard::background(|| launch::list_agents(mu)).expect("mu agent list").into_iter().map(|a| a.id).collect()
+    };
+    let (in_work, in_default) = (start(&work), start(&default));
+    assert_eq!(listed(&work), std::slice::from_ref(&in_work), "a window on `work` has the agent it started");
+    assert_eq!(
+        listed(&default),
+        std::slice::from_ref(&in_default),
+        "the default profile ignores the profile the environment names"
+    );
+    assert!(listed(&elsewhere).is_empty(), "the environment's profile is no window's");
+    for (mu, id) in [(&work, &in_work), (&default, &in_default)] {
+        crate::guard::background(|| launch::stop_agent(mu, id)).expect("the agent stops");
+    }
+}
+
+fn count_windows(app: &mut App) -> usize {
+    app.vcx.update(|_, cx| crate::windows::all(cx).len())
+}
+
+/// The agent list of `app`'s window, showing every agent.
+fn list_of_all(app: &mut App) -> Entity<crate::tile_views::TileView> {
+    app.shell.update(&mut app.vcx, |s, cx| s.set_agent_scope(mu_base::config::AgentScope::All, cx));
+    app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list")
+}
+
+/// A second launch hands its request to the running app over the socket in the `MU_HOME`: a profile with no window
+/// gets one, and one that has a window gets it brought forward, with no second window.
+#[gpui::test]
+fn a_second_launch_opens_or_brings_forward_the_window_of_its_profile(cx: &mut TestAppContext) {
+    use crate::handoff::{self, Offer, Request};
+    let env = env();
+    let mut app = App::launch(cx);
+    let socket = mu_common::paths::Home::from_env().gui_socket();
+    assert!(socket.starts_with(env.home.path()), "the socket follows the test's MU_HOME");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    crate::guard::background(|| handoff::serve(handoff::listen(&socket).expect("the socket"), tx));
+    app.vcx.update(|_, cx| crate::app::listen_for_launches(cx, socket.clone(), rx));
+    let launch_with = |app: &mut App, profile: Option<&str>| {
+        let (socket, request) = (socket.clone(), Request::open(profile.map(str::to_string)));
+        let client = std::thread::spawn(move || handoff::offer(&socket, &request, Duration::from_secs(5)));
+        app.wait_for("the running app to answer the second launch", |_| client.is_finished());
+        assert_eq!(client.join().expect("the client"), Ok(Offer::Handed));
+    };
+    let windows = |app: &mut App| app.vcx.update(|_, cx| crate::windows::all(cx).len());
+    let front_profile = |app: &mut App| {
+        app.vcx.update(|_, cx| crate::windows::active(cx).and_then(|e| e.home.profile().map(str::to_string)))
+    };
+
+    launch_with(&mut app, None);
+    app.vcx.run_until_parked();
+    assert_eq!(windows(&mut app), 1, "no profile named: the front window comes forward, no window opens");
+
+    launch_with(&mut app, Some("other"));
+    app.wait_for("the window of the profile asked for", |app| windows(app) == 2);
+    let opened = app.vcx.update(|_, cx| crate::windows::all(cx)[1].home.profile().map(str::to_string));
+    assert_eq!(opened.as_deref(), Some("other"));
+
+    app.vcx.update(|window, _| window.activate_window());
+    assert_eq!(front_profile(&mut app), None, "the first window is in front");
+    launch_with(&mut app, Some("other"));
+    app.wait_for("the window of that profile to come forward", |app| front_profile(app).as_deref() == Some("other"));
+    assert_eq!(windows(&mut app), 2, "a profile that has a window gets no second one");
+}
+
+/// A window on another profile lists that profile's agents and no other: each window is its own profile's.
+#[gpui::test]
+fn a_window_on_another_profile_lists_only_that_profiles_agents(cx: &mut TestAppContext) {
+    let env = env();
+    let other = env.profile("other");
+    let mut app = App::launch(cx);
+    let here = env.start_agent(&launch::AgentStart::default());
+    let there = env.start_agent_in(&other, &launch::AgentStart::default());
+    let mut second = app.open_window(cx, Some("other"));
+    let (first_list, second_list) = (list_of_all(&mut app), list_of_all(&mut second));
+    app.wait_for("each window to list its own profile's agent", |app| {
+        second.vcx.update(|window, cx| window.draw(cx).clear(cx));
+        app.vcx.read_entity(&first_list, |l, _| l.agents_shown() == [here.clone()])
+            && second.vcx.read_entity(&second_list, |l, _| l.agents_shown() == [there.clone()])
+    });
+    let profile = second.shell.read_with(&second.vcx, |s, _| s.home().profile().map(str::to_string));
+    assert_eq!(profile.as_deref(), Some("other"));
+    let mu = launch::Mu::with_bin(&env.mu, &other);
+    crate::guard::background(|| launch::stop_agent(&mu, &there)).expect("the agent stops");
+}
+
+/// Two windows on one profile are one hub: one poll loop, and one notification for an event of an agent no window
+/// shows.
+#[gpui::test]
+fn windows_on_one_profile_share_one_hub_and_notify_once(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let second = app.open_window(cx, None);
+    let hub = app.shell.read_with(&app.vcx, |s, _| s.hub());
+    let same = second.shell.read_with(&second.vcx, |s, _| s.hub());
+    assert_eq!(hub.entity_id(), same.entity_id(), "the windows of a profile share its hub");
+    assert_eq!(app.vcx.read_entity(&hub, |h, _| h.windows()), 2);
+    let other = app.open_window(cx, Some("other"));
+    let apart = other.shell.read_with(&other.vcx, |s, _| s.hub());
+    assert_ne!(hub.entity_id(), apart.entity_id(), "another profile has a hub of its own");
+    let posted = hub.update(&mut app.vcx, |h, _| h.record_posts());
+    let watch = hub.read_with(&app.vcx, |h, _| h.watch().clone());
+    watch.update(&mut app.vcx, |_, cx| {
+        cx.emit(crate::watch::WatchEvent::Notify { agent: "a1".into(), kind: mu_base::config::NotifyKind::TurnEnd })
+    });
+    app.wait_for("the turn's end to be notified", |_| !posted.borrow().is_empty());
+    app.wait_for("the windows to settle", |_| true);
+    assert_eq!(posted.borrow().len(), 1, "one finished turn, one notification: {:?}", posted.borrow());
+}
+
+/// New Window opens a window on the focused window's profile; Close Window closes one and leaves the others.
+#[gpui::test]
+fn the_window_keys_open_next_and_close_windows(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    app.press("cmd-n");
+    app.wait_for("a second window", |app| count_windows(app) == 2);
+    app.press("ctrl-x 5 2");
+    app.wait_for("a third window", |app| count_windows(app) == 3);
+    app.press("ctrl-x 5 0");
+    app.wait_for("a window closed", |app| count_windows(app) == 2);
+}
+
+/// An agent a window shows is not attached a second time: opening it from another window of the profile brings
+/// that window forward on its tile.
+#[gpui::test]
+fn opening_an_agent_shown_in_another_window_brings_that_window_forward(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "hi");
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = env.agents().remove(0).id;
+    let mut second = app.open_window(cx, None);
+    list_of_all(&mut second);
+    second.wait_for("the agent's row in the second window", |second| second.bounds("agent-row-0").is_some());
+    second.click("agent-row-0");
+    for _ in 0..3 {
+        second.wait_for("a poll", |_| true);
+    }
+    let shown = second.shell.read_with(&second.vcx, |s, _| s.session_views());
+    assert!(
+        shown.iter().all(|v| second.vcx.read_entity(v, |v, _| v.agent_id() != Some(id.as_str()))),
+        "the second window attached nothing"
+    );
+    let at_first = app.shell.read_with(&app.vcx, |s, _| s.session_views());
+    assert_eq!(at_first.len(), 1, "the first window still shows the one tile");
+    app.wait_for("the first window to come forward", |app| app.vcx.update(|window, _| window.is_window_active()));
+}
+
+/// Quit stops the agents the app started under every profile a window is open on, each under its own.
+#[gpui::test]
+fn quit_stops_the_agents_of_every_open_profile(cx: &mut TestAppContext) {
+    let env = env();
+    let other = env.profile("other");
+    let mut app = App::launch(cx);
+    let mut second = app.open_window(cx, Some("other"));
+    let (first_view, second_view) = (app.session(), second.session());
+    second.wait_for("the second window's draft", |second| second.vcx.read_entity(&second_view, |v, _| v.is_draft()));
+    send(&mut app, "hi");
+    send(&mut second, "hi");
+    app.wait_for("an agent under each profile", |_| !env.agents().is_empty() && !env.agents_in(&other).is_empty());
+    app.wait_for("both replies", |app| {
+        second.vcx.update(|window, cx| window.draw(cx).clear(cx));
+        app.vcx.read_entity(&first_view, |v, _| v.transcript_text().contains("hello from the fake"))
+            && second.vcx.read_entity(&second_view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    app.press("cmd-q");
+    app.wait_for("both profiles' agents to be stopped", |_| {
+        env.agents().is_empty() && env.agents_in(&other).is_empty()
+    });
+    let (here, there) =
+        (env.started(), crate::guard::background(|| launch::Started::load(&launch::Started::path(&other))));
+    assert!(here.ids().is_empty() && there.ids().is_empty(), "{:?} {:?}", here.ids(), there.ids());
+}
+
+/// Every window open at quit comes back with its profile, its tabs and its session.
+#[gpui::test]
+fn two_windows_on_two_profiles_come_back_after_a_quit(cx: &mut TestAppContext) {
+    let env = env();
+    let other = env.profile("other");
+    let mut app = App::launch(cx);
+    let mut second = app.open_window(cx, Some("other"));
+    let (first_view, second_view) = (app.session(), second.session());
+    second.wait_for("the second window's draft", |second| second.vcx.read_entity(&second_view, |v, _| v.is_draft()));
+    send(&mut app, "hi");
+    send(&mut second, "hi");
+    app.wait_for("an agent under each profile", |_| !env.agents().is_empty() && !env.agents_in(&other).is_empty());
+    app.wait_for("both replies", |app| {
+        second.vcx.update(|window, cx| window.draw(cx).clear(cx));
+        app.vcx.read_entity(&first_view, |v, _| v.transcript_text().contains("hello from the fake"))
+            && second.vcx.read_entity(&second_view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let (here, there) = (env.agents().remove(0).id, env.agents_in(&other).remove(0).id);
+    app.wait_for("both windows in windows.json", |_| {
+        open_windows(&env).is_some_and(|f| {
+            f.windows.len() == 2
+                && f.windows[0].workspace.sessions.contains_key(&here)
+                && f.windows[1].workspace.sessions.contains_key(&there)
+        })
+    });
+    let saved = open_windows(&env).expect("windows.json");
+    assert_eq!(saved.windows.iter().map(|w| w.profile.as_deref()).collect::<Vec<_>>(), [None, Some("other")]);
+
+    // The agents stop as quitting stops them, and the windows go with the app.
+    crate::guard::background(|| launch::stop_agent(&env.mu(), &here)).expect("the agent stops");
+    crate::guard::background(|| launch::stop_agent(&launch::Mu::with_bin(&env.mu, &other), &there))
+        .expect("the agent stops");
+    second.vcx.update(|_, cx| crate::windows::quitting(cx));
+    second.window.update(&mut second.vcx, |_, window, _| window.remove_window()).expect("the window closes");
+    close_as_quit(&mut app);
+    assert!(env.agents().is_empty() && env.agents_in(&other).is_empty(), "no agent runs between the two starts");
+
+    let mut app = App::launch(cx);
+    let profiles = app.vcx.update(|_, cx| {
+        crate::windows::all(cx).iter().map(|e| e.home.profile().map(str::to_string)).collect::<Vec<_>>()
+    });
+    assert_eq!(profiles, [None, Some("other".to_string())], "both windows are back, each on its profile");
+    let mut second = app.nth_window(cx, 1);
+    let (first_view, second_view) = (app.session(), second.session());
+    app.wait_for("both conversations to come back", |app| {
+        second.vcx.update(|window, cx| window.draw(cx).clear(cx));
+        app.vcx.read_entity(&first_view, |v, _| v.transcript_text().contains("hello from the fake"))
+            && second.vcx.read_entity(&second_view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    assert_eq!(env.agents().into_iter().map(|a| a.id).collect::<Vec<_>>(), [here]);
+    assert_eq!(env.agents_in(&other).into_iter().map(|a| a.id).collect::<Vec<_>>(), [there]);
+}
+
+/// Each window of `windows.json` opens at its saved place with its saved tabs, and the saved front window is the
+/// one in front.
+#[gpui::test]
+fn the_windows_of_windows_json_reopen_with_their_profiles_tabs_and_bounds(cx: &mut TestAppContext) {
+    use crate::workspace::OpenWindows;
+    let env = env();
+    env.profile("other");
+    let file = OpenWindows::new(
+        0,
+        vec![
+            saved_window(None, &["one", "two"], (100., 80., 900., 600.)),
+            saved_window(Some("other"), &["solo"], (300., 200., 800., 500.)),
+        ],
+    );
+    crate::guard::background(|| file.save_to(&env.home().windows_file())).expect("windows.json is written");
+    let mut app = App::launch(cx);
+    let mut second = app.nth_window(cx, 1);
+    assert_eq!(count_windows(&mut app), 2);
+    let names = |app: &mut App| app.shell.read_with(&app.vcx, |s, _| s.tab_names());
+    assert_eq!(names(&mut app), [Some("one".into()), Some("two".into())]);
+    assert_eq!(names(&mut second), [Some("solo".into())]);
+    let place = |app: &mut App| {
+        app.vcx.update(|window, _| match window.window_bounds() {
+            gpui::WindowBounds::Windowed(b) => {
+                Some((f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)))
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(place(&mut app), Some((100., 80., 900., 600.)));
+    assert_eq!(place(&mut second), Some((300., 200., 800., 500.)));
+    let profile = |app: &mut App| app.shell.read_with(&app.vcx, |s, _| s.home().profile().map(str::to_string));
+    assert_eq!((profile(&mut app), profile(&mut second)), (None, Some("other".to_string())));
+    let front = app.vcx.update(|_, cx| crate::windows::active(cx).map(|e| e.home.profile().map(str::to_string)));
+    assert_eq!(front, Some(None), "the front window of the file is in front");
+}
+
+/// A run from before `windows.json` left a workspace and nothing else: one window, as it was.
+#[gpui::test]
+fn a_workspace_with_no_windows_file_comes_back_as_one_window(cx: &mut TestAppContext) {
+    let env = env();
+    let old = saved_window(None, &["old one", "old two"], (100., 80., 900., 600.)).workspace;
+    crate::guard::background(|| old.save_to(&crate::workspace::path(&env.home()))).expect("workspace.json is written");
+    let mut app = App::launch(cx);
+    assert_eq!(count_windows(&mut app), 1);
+    let names = app.shell.read_with(&app.vcx, |s, _| s.tab_names());
+    assert_eq!(names, [Some("old one".into()), Some("old two".into())]);
+    app.wait_for("windows.json to list the window", |_| {
+        open_windows(&env).is_some_and(|f| f.windows.len() == 1 && f.windows[0].workspace.tabs.len() == 2)
+    });
+    assert!(!crate::workspace::path(&env.home()).exists(), "the layout moved to windows.json");
+}
+
+/// The profiles the open windows run under, in the order they opened.
+fn window_profiles(cx: &mut TestAppContext) -> Vec<Option<String>> {
+    cx.update(|cx| crate::windows::all(cx).iter().map(|e| e.home.profile().map(str::to_string)).collect())
+}
+
+/// Lets the app run until `done` holds, at most `WAIT`; for when no window is left to wait with.
+fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    let end = Instant::now() + WAIT;
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A file that lists windows only on other profiles restores them and adds none for the profile the environment names.
+#[gpui::test]
+fn a_launch_restores_the_windows_of_the_file_and_adds_none_for_the_environments_profile(cx: &mut TestAppContext) {
+    use crate::workspace::OpenWindows;
+    let env = env();
+    env.profile("other");
+    let file = OpenWindows::new(0, vec![saved_window(Some("other"), &["solo"], (300., 200., 800., 500.))]);
+    crate::guard::background(|| file.save_to(&env.home().windows_file())).expect("windows.json is written");
+    let _app = App::launch(cx);
+    assert_eq!(window_profiles(cx), [Some("other".to_string())]);
+}
+
+/// `--profile` on the command line adds a window on that profile beside the restored ones, and brings it forward.
+#[gpui::test]
+fn a_profile_asked_for_on_the_command_line_gets_a_window_beside_the_restored_ones(cx: &mut TestAppContext) {
+    use crate::workspace::OpenWindows;
+    let env = env();
+    env.profile("other");
+    let file = OpenWindows::new(0, vec![saved_window(Some("other"), &["solo"], (300., 200., 800., 500.))]);
+    crate::guard::background(|| file.save_to(&env.home().windows_file())).expect("windows.json is written");
+    let mut app = App::launch_as(cx, true);
+    assert_eq!(window_profiles(cx), [Some("other".to_string()), None]);
+    let front = app.vcx.update(|_, cx| crate::windows::active(cx).map(|e| e.home.profile().map(str::to_string)));
+    assert_eq!(front, Some(None), "the profile asked for is in front");
+}
+
+/// Every window runs under an explicit profile, the default one included: its children do not inherit the app's.
+#[gpui::test]
+fn every_windows_profile_is_explicit(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let _second = app.open_window(cx, Some("other"));
+    let _third = app.open_window(cx, None);
+    let explicit = cx.update(|cx| crate::windows::all(cx).iter().all(|e| e.home.is_explicit()));
+    assert!(explicit);
+}
+
+/// Closing one of two windows through the should-close path closes it, as the registry has both while the closing
+/// window is being updated and `cx` lists only the other.
+#[gpui::test]
+fn closing_one_of_two_windows_does_not_quit(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let second = app.open_window(cx, None);
+    for mut window in [app, second] {
+        let closes = window.window.update(&mut window.vcx, |_, _, cx| crate::app::may_close(cx)).expect("update");
+        assert!(closes, "with two windows open, closing one only closes it");
+    }
+}
+
+/// The last window closing (macOS) leaves its profile in `windows.json`, and the Dock icon opens a window on it. The
+/// profile's hub outlives the window meanwhile, so its notifications still arrive, and the new window joins it.
+#[gpui::test]
+fn the_dock_icon_opens_a_window_on_the_profile_the_last_one_had(cx: &mut TestAppContext) {
+    let env = env();
+    env.profile("other");
+    let mut app = App::launch(cx);
+    let mut second = app.open_window(cx, Some("other"));
+    let hub = second.shell.read_with(&second.vcx, |s, _| s.hub()).downgrade();
+    app.window.update(&mut app.vcx, |_, window, _| window.remove_window()).expect("the window closes");
+    second.wait_for("the first window to go", |second| count_windows(second) == 1);
+    second.window.update(&mut second.vcx, |_, window, _| window.remove_window()).expect("the window closes");
+    settle(cx, "windows.json to name the profile of the last window", |_| {
+        open_windows(&env).is_some_and(|f| f.windows.is_empty() && f.last() == Some(Some("other".to_string())))
+    });
+    assert!(window_profiles(cx).is_empty());
+    assert!(hub.upgrade().is_some(), "the profile of the last window keeps its hub with no window open");
+
+    cx.update(crate::app::reopen);
+    settle(cx, "the window of the Dock icon", |cx| window_profiles(cx).len() == 1);
+    assert_eq!(window_profiles(cx), [Some("other".to_string())]);
+    let joined = cx.update(|cx| crate::windows::all(cx)[0].shell().map(|s| s.read(cx).hub().entity_id()));
+    assert_eq!(joined, hub.upgrade().map(|h| h.entity_id()), "the new window joins the hub that stayed");
+}
+
+/// A start that finds no window in `windows.json` but the profile of the last one opens a window on it, with the
+/// layout parked there.
+#[gpui::test]
+fn a_launch_after_the_last_window_closed_opens_that_profile_with_its_parked_layout(cx: &mut TestAppContext) {
+    use crate::workspace::OpenWindows;
+    let env = env();
+    let other = env.profile("other");
+    let file = OpenWindows::new(0, Vec::new()).with_last(Some(Some("other".into())));
+    crate::guard::background(|| file.save_to(&env.home().windows_file())).expect("windows.json is written");
+    let parked = saved_window(Some("other"), &["parked one"], (100., 80., 900., 600.)).workspace;
+    crate::guard::background(|| parked.save_to(&crate::workspace::path(&other))).expect("workspace.json is written");
+    let app = App::launch(cx);
+    assert_eq!(window_profiles(cx), [Some("other".to_string())]);
+    assert_eq!(app.shell.read_with(&app.vcx, |s, _| s.tab_names()), [Some("parked one".into())]);
+}
+
+/// A window that closes while others stay leaves its agents running and parks its layout; the next window on its
+/// profile opens it once, and the one after opens a new tab.
+#[gpui::test]
+fn a_closed_window_is_parked_and_the_next_window_on_its_profile_picks_it_up_once(cx: &mut TestAppContext) {
+    let env = env();
+    let other = env.profile("other");
+    let mut app = App::launch(cx);
+    let mut second = app.open_window(cx, Some("other"));
+    let view = second.session();
+    second.wait_for("the second window's draft", |second| second.vcx.read_entity(&view, |v, _| v.is_draft()));
+    send(&mut second, "hi");
+    second.wait_for("the reply", |second| {
+        second.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = env.agents_in(&other).remove(0).id;
+    app.wait_for("the window in windows.json", |_| {
+        open_windows(&env).is_some_and(|f| f.windows.iter().any(|w| w.workspace.sessions.contains_key(&id)))
+    });
+
+    second.window.update(&mut second.vcx, |_, window, _| window.remove_window()).expect("the window closes");
+    app.wait_for("the layout to be parked", |_| parked(&other).is_some_and(|w| w.sessions.contains_key(&id)));
+    app.wait_for("the window to leave windows.json", |_| open_windows(&env).is_some_and(|f| f.windows.len() == 1));
+    assert_eq!(count_windows(&mut app), 1);
+    assert_eq!(env.agents_in(&other).len(), 1, "closing a window leaves its agent running");
+
+    let mut third = app.open_window(cx, Some("other"));
+    third.wait_for("the parked tile", |third| shown_agents(third) == [id.clone()]);
+    app.wait_for("the parked layout to be used up", |_| parked(&other).is_none());
+
+    let mut fourth = app.open_window(cx, Some("other"));
+    fourth.wait_for("a settled window", |_| true);
+    assert!(shown_agents(&mut fourth).is_empty(), "the second window on the profile opens a new tab");
+    assert_eq!(fourth.shell.read_with(&fourth.vcx, |s, _| s.tab_count()), 1);
+}
+
+/// Switching one window to another profile parks its layout under the profile it leaves and opens the other's;
+/// the window beside it is not touched. Switching back picks the parked layout up.
+#[gpui::test]
+fn switching_a_windows_profile_leaves_the_other_windows_alone(cx: &mut TestAppContext) {
+    let env = env();
+    env.profile("other");
+    let mut app = App::launch(cx);
+    let mut second = app.open_window(cx, None);
+    let (first_view, second_view) = (app.session(), second.session());
+    second.wait_for("the second window's draft", |second| second.vcx.read_entity(&second_view, |v, _| v.is_draft()));
+    send(&mut app, "hi");
+    send(&mut second, "hi");
+    app.wait_for("both replies", |app| {
+        second.vcx.update(|window, cx| window.draw(cx).clear(cx));
+        app.vcx.read_entity(&first_view, |v, _| v.transcript_text().contains("hello from the fake"))
+            && second.vcx.read_entity(&second_view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let (mine, theirs) = (shown_agents(&mut app), shown_agents(&mut second));
+    assert_eq!((mine.len(), theirs.len()), (1, 1));
+    app.wait_for("both windows in windows.json", |_| {
+        open_windows(&env).is_some_and(|f| {
+            f.windows.len() == 2
+                && f.windows[0].workspace.sessions.contains_key(&mine[0])
+                && f.windows[1].workspace.sessions.contains_key(&theirs[0])
+        })
+    });
+
+    let switch = |window: &mut App, to: Option<&str>| {
+        let (shell, to) = (window.shell.clone(), to.map(str::to_string));
+        window
+            .window
+            .update(&mut window.vcx, |_, w, cx| shell.update(cx, |s, cx| s.switch_profile(to, w, cx)))
+            .expect("the window switches");
+    };
+    let profile = |app: &mut App| app.shell.read_with(&app.vcx, |s, _| s.home().profile().map(str::to_string));
+    switch(&mut second, Some("other"));
+    second.wait_for("the switch", |second| profile(second).as_deref() == Some("other"));
+    second.wait_for("a new tab on the other profile", |second| {
+        second
+            .shell
+            .read_with(&second.vcx, |s, _| s.note_text().to_lowercase().starts_with("switched to profile other"))
+    });
+    assert!(shown_agents(&mut second).is_empty(), "the other profile has nothing parked: a new tab");
+    app.wait_for("the old layout to be parked", |_| {
+        parked(&env.home()).is_some_and(|w| w.sessions.contains_key(&theirs[0]))
+    });
+    assert_eq!(shown_agents(&mut app), mine, "the other window keeps its tile");
+    assert_eq!(profile(&mut app), None);
+
+    switch(&mut second, None);
+    second.wait_for("the parked layout to come back", |second| shown_agents(second) == theirs);
+    assert_eq!(shown_agents(&mut app), mine, "the other window still keeps its tile");
+}
+
+/// Next Window brings the window after the active one forward, and wraps from the last to the first.
+#[gpui::test]
+fn next_window_brings_the_following_window_forward_and_wraps(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut first = App::launch(cx);
+    let mut second = first.open_window(cx, None);
+    let mut third = first.open_window(cx, None);
+    third.press("ctrl-x 5 o");
+    first.wait_for("the first window to come forward", |first| first.vcx.update(|window, _| window.is_window_active()));
+    first.press("ctrl-x 5 o");
+    second.wait_for("the second window to come forward", |second| {
+        second.vcx.update(|window, _| window.is_window_active())
     });
 }

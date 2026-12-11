@@ -1,6 +1,7 @@
-//! The app's zoom, `[gui] zoom`: views write every size in points at 100% through `pt`, a length in rems, so a
-//! window's rem size scales all of it. Code that measures or paints in pixels scales by `factor`.
-use gpui::{App, Global, Pixels, Rems, Window, px, rems};
+//! A profile's zoom, `[gui] zoom`: views write every size in points at 100% through `pt`, a length in rems, so a
+//! window's rem size scales all of it. A window holds its profile's zoom (`Shell`, `Settings`) and sets its rem size
+//! from it as it draws. Code that measures or paints in pixels scales by `factor`.
+use gpui::{App, Pixels, Rems, Window, px, rems};
 
 /// GPUI's default rem size, the rem at 100%.
 const BASE_REM: f32 = 16.0;
@@ -31,46 +32,37 @@ pub fn step(percent: u16, in_: bool) -> u16 {
     next.clamp(MIN, MAX)
 }
 
-struct Zoom(u16);
-
-impl Global for Zoom {}
-
-/// The zoom in effect, in percent.
-pub fn current(cx: &App) -> u16 {
-    cx.try_global::<Zoom>().map_or(DEFAULT, |z| z.0)
+/// `percent` within `MIN..=MAX`.
+pub fn clamp(percent: u16) -> u16 {
+    percent.clamp(MIN, MAX)
 }
 
-/// `n` points at the zoom in effect, in pixels: for sizes fixed before a window draws, such as its bounds.
-pub fn px_now(cx: &App, n: f32) -> Pixels {
-    px(n * f32::from(current(cx)) / 100.0)
+/// `n` points at `percent`, in pixels: for sizes fixed before a window draws, such as its bounds.
+pub fn px_at(percent: u16, n: f32) -> Pixels {
+    px(n * f32::from(clamp(percent)) / 100.0)
 }
 
 fn rem(percent: u16) -> Pixels {
-    px(BASE_REM * f32::from(percent) / 100.0)
+    px(BASE_REM * f32::from(clamp(percent)) / 100.0)
 }
 
-/// Gives a window that has no gpui-component `Root` the zoom in effect. A `Root` sets its window's rem from the
-/// component theme's `font_size` each frame, which `set` keeps at the zoom.
-pub fn apply(window: &mut Window, cx: &App) {
-    window.set_rem_size(rem(current(cx)));
+/// Gives `window` the zoom `percent`. A window does it on every frame: a gpui-component `Root` sets its window's rem
+/// from the component theme's `font_size` as it draws, and the view under it sets its own after.
+pub fn apply(window: &mut Window, percent: u16) {
+    window.set_rem_size(rem(percent));
 }
 
-/// Zooms every window to `percent`, kept within `MIN..=MAX`. Deferred, as a caller inside a window's update could
-/// not update that window again.
-pub fn set(cx: &mut App, percent: u16) {
-    let p = percent.clamp(MIN, MAX);
-    if cx.try_global::<Zoom>().is_some_and(|z| z.0 == p) {
-        return;
-    }
-    cx.set_global(Zoom(p));
+/// The component theme, which a `Root` and the widgets read, takes the zoom of the window the user is in.
+pub fn follow(cx: &mut App, percent: u16) {
     if cx.has_global::<gpui_component::Theme>() {
-        gpui_component::Theme::global_mut(cx).font_size = rem(p);
+        gpui_component::Theme::global_mut(cx).font_size = rem(percent);
     }
+}
+
+/// Lays every window out again after a zoom changed. Deferred, as a caller inside a window's update could not update
+/// that window again.
+pub fn refresh(cx: &mut App) {
     cx.defer(|cx| {
-        for w in cx.windows() {
-            // A window that closed meanwhile has nothing to zoom.
-            crate::ux::best_effort(w.update(cx, |_, window, cx| apply(window, cx)));
-        }
         // gate: allow(whole-window-redraw) a zoom changes every size, so every cached region is laid out again
         cx.refresh_windows();
     });

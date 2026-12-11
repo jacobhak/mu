@@ -29,8 +29,9 @@ pub(super) fn fits(width: f32, bars: (bool, bool), columns: usize, min: usize) -
 
 impl Shell {
     /// The session sources `[sessions] sources` names: each poll reads their rows. Call it before `start_polling`.
-    pub fn set_sources(&mut self, sources: Vec<Vec<String>>) {
-        self.sources = sources;
+    pub fn set_sources(&mut self, sources: Vec<Vec<String>>, cx: &mut Context<Self>) {
+        let notify = self.opts.notify;
+        self.hub.update(cx, |h, cx| h.configure(sources, notify, cx));
     }
 
     /// Shows the agent list in the left bar, beside the session (the first window's layout).
@@ -85,7 +86,7 @@ impl Shell {
         if !self.persist {
             return;
         }
-        let path = paths::config_path();
+        let path = self.home.config_path();
         let saved = guard::spawn(cx.background_executor(), move || config::write_choice(&path, c, word));
         cx.spawn(async move |this, cx| {
             if let Err(why) = saved.await {
@@ -101,92 +102,29 @@ impl Shell {
     /// Starts the list's polls: `mu agent list` and the session sources, every `POLL` and on each activation of the
     /// window. A poll runs off the UI thread, and none starts while another runs.
     pub fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.activation = Some(cx.observe_window_activation(window, |this, window, cx| {
+        self.activation = Some(cx.observe_window_activation(window, move |this, window, cx| {
             if window.is_window_active() {
-                this.poll(window, cx);
+                windows::touch(cx, window.window_handle().window_id());
+                this.take_app(cx);
+                this.poll(cx);
                 this.focus_default(window, cx);
             }
         }));
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(POLL).await;
-                if this.update_in(cx, |this, window, cx| this.poll(window, cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-        self.poll(window, cx);
+        self.hub.update(cx, |h, cx| h.start(cx));
     }
 
-    /// Starts a poll, unless one runs. Its result comes back to `polled`.
-    pub(super) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.polling {
-            return;
-        }
-        self.polling = true;
-        let generation = self.profile_generation;
-        let mu = launch::mu_binary();
-        let sources = self.sources.clone();
-        let scan = self.recent_at.is_none_or(|t| t.elapsed() >= RECENT_EVERY);
-        if scan {
-            self.recent_at = Some(Instant::now());
-        }
-        cx.spawn_in(window, async move |this, cx| {
-            let polled = guard::spawn(cx.background_executor(), move || fetch(&mu, &sources, scan)).await;
-            ux::gone::update_in(&this, cx, |this, window, cx| this.polled(generation, polled, window, cx));
-        })
-        .detach();
+    /// Asks the profile's hub for a poll now, unless one runs.
+    pub(super) fn poll(&mut self, cx: &mut Context<Self>) {
+        self.hub.update(cx, |h, cx| h.poll(cx));
     }
 
-    /// A poll's result: the rows are replaced (a failed `mu agent list` keeps the last ones), and the observers
-    /// follow the listed agents that no tile shows.
-    pub(super) fn polled(
-        &mut self,
-        generation: u64,
-        (local, remote, recent): Polled,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if generation != self.profile_generation {
-            return;
-        }
-        self.polling = false;
+    /// The hub's poll came back: the window takes in the roster, and the list shows it when it changed anything. A
+    /// poll that finds what it found before leaves the window as it is: it comes every 2 s, and a redraw of a
+    /// long transcript each time is most of an idle window's CPU.
+    pub(super) fn on_polled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (before, note) = (self.listing(cx), self.roster.note.clone());
-        let had_recent = recent.is_some();
-        if let Some(recent) = recent {
-            self.roster.recent = recent;
-        }
-        match local {
-            Ok(rows) => {
-                // If a previously live local agent disappeared, refresh Recent on the next poll so it shows up
-                // promptly as resumable instead of waiting up to RECENT_EVERY (30 s).
-                let disappeared = self.roster.local.iter().any(|old| !rows.iter().any(|cur| cur.id == old.id));
-                if disappeared && !had_recent {
-                    self.recent_at = None;
-                }
-                self.roster.local = rows;
-                self.roster.note = None;
-            }
-            Err(why) => self.roster.note = Some(why),
-        }
-        self.roster.remote = remote.rows;
-        self.roster.actions = remote.actions;
-        self.roster.targets = remote.targets;
-        self.roster.maintain = remote.maintain;
+        self.roster = self.hub.read(cx).roster().clone();
         self.feed_places(cx);
-        let tiled = self.tiled_agents(cx);
-        let listed: Vec<(String, bool)> = self
-            .roster
-            .local
-            .iter()
-            .filter(|r| !tiled.contains(&r.id))
-            .map(|r| (r.id.clone(), r.running || r.waiting))
-            .collect();
-        let mu = launch::mu_binary();
-        self.watch.update(cx, |w, cx| w.sync(&listed, &mu, Instant::now(), cx));
-        // A poll that finds what it found before leaves the window as it is: it comes every 2 s, and a redraw of a
-        // long transcript each time is most of an idle window's CPU.
         if self.listing(cx) != before || self.roster.note != note {
             self.after_change(window, cx);
         }
@@ -207,7 +145,7 @@ impl Shell {
     }
 
     /// The agents the session tiles show, by id.
-    fn tiled_agents(&self, cx: &App) -> Vec<String> {
+    pub(crate) fn tiled_agents(&self, cx: &App) -> Vec<String> {
         self.sessions.values().filter_map(|v| v.read(cx).agent_id().map(str::to_string)).collect()
     }
 
@@ -247,7 +185,7 @@ impl Shell {
                 shown.insert(id.to_string(), tile);
             }
         }
-        let observers = self.watch.read(cx);
+        let observers = self.hub.read(cx).watch().read(cx);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let home = paths::home().display().to_string();
         // gate: allow(swallowed-error) an agent not observed yet has the blank status
@@ -374,43 +312,6 @@ impl Shell {
         }
     }
 
-    /// An observer's facts changed: the list reads them again. A notification of a watched agent goes to the
-    /// notifier, as a session's would, under the agent's own key.
-    pub(super) fn on_watch(&mut self, ev: &WatchEvent, cx: &mut Context<Self>) {
-        match ev {
-            WatchEvent::Changed => {
-                self.push_listing(cx);
-                cx.notify();
-            }
-            WatchEvent::Notify { agent, kind } => {
-                let key = match self.watch_keys.get(agent) {
-                    Some(k) => *k,
-                    None => {
-                        let k = SessionKey(self.next_key);
-                        self.next_key += 1;
-                        self.watch_keys.insert(agent.clone(), k);
-                        k
-                    }
-                };
-                let title = self
-                    .roster
-                    .local
-                    .iter()
-                    .find(|r| &r.id == agent)
-                    .and_then(|r| crate::watch::session_title(r.title.as_deref(), ""));
-                let event = Event {
-                    kind: *kind,
-                    title: title.unwrap_or_else(|| crate::watch::NEW_SESSION.into()),
-                    host: "here".into(),
-                    detail: String::new(),
-                };
-                // No tile shows a watched agent: the notification is the only sign of it.
-                let seen = Seen { focused: false, visible: false, catching_up: false };
-                self.notifier.handle(key, &event, seen);
-            }
-        }
-    }
-
     /// The list's row `key` opens in a session: the one that shows it, else a new one in the focused tile (or the
     /// tab's first tile when a bar has the focus). `take` takes control, asked first when another connection has it;
     /// `draft` puts text in the session's composer, unsent.
@@ -442,10 +343,15 @@ impl Shell {
                 }
                 s
             }
-            None => match self.attach_row(key, take, window, cx) {
-                Some(s) => s,
-                None => return,
-            },
+            None => {
+                if !take && draft.is_none() && self.bring_forward_elsewhere(key, cx) {
+                    return;
+                }
+                match self.attach_row(key, take, window, cx) {
+                    Some(s) => s,
+                    None => return,
+                }
+            }
         };
         if let Some(text) = draft
             && let Some(view) = self.sessions.get(&session).cloned()
@@ -466,9 +372,9 @@ impl Shell {
             .map(|r| r.id.clone())
             .or_else(|| self.sessions.get(&session).and_then(|v| v.read(cx).agent_id().map(str::to_string)));
         let (link, id) = if let Some(id) = local_id {
-            (launch::link_to(&launch::mu_binary(), &id), Some(id))
+            (launch::link_to(&self.mu(), &id), Some(id))
         } else if let Some(row) = self.roster.remote.iter().find(|r| watch::row_key(r) == key) {
-            match remote_link(row) {
+            match remote_link(&self.home, row) {
                 Ok(link) => (link, None),
                 Err(why) => {
                     self.note = Some(why.into());
@@ -476,7 +382,7 @@ impl Shell {
                 }
             }
         } else if let Some(a) = self.remote_tiles.get(&session).and_then(|s| s.attach.as_ref()) {
-            (attach_link_of(&a.command, a.helper.as_deref(), a.state_key.as_deref()), None)
+            (attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref()), None)
         } else {
             self.note = Some(format!("{key} is not listed any more").into());
             return;
@@ -485,7 +391,7 @@ impl Shell {
     }
 
     /// The session that shows the row `key`: a draft by its key, one the list opened, or one attached to that agent.
-    pub(super) fn session_of_row(&self, key: &str, cx: &App) -> Option<SessionKey> {
+    pub(crate) fn session_of_row(&self, key: &str, cx: &App) -> Option<SessionKey> {
         // gate: allow(swallowed-error) a key that is not a draft's number is another row's: it is looked up below
         if let Some(id) = key.strip_prefix(watch::DRAFT_KEY).and_then(|s| s.parse::<u64>().ok()) {
             let k = SessionKey(id);
@@ -513,11 +419,11 @@ impl Shell {
         let mut machine = None;
         let mut saved = None;
         let (link, id) = if let Some(id) = local {
-            (launch::link_to(&launch::mu_binary(), &id), Some(id))
+            (launch::link_to(&self.mu(), &id), Some(id))
         } else if let Some(row) = remote {
             machine = Some(row.host_label().to_string());
             saved = saved_remote(row);
-            match remote_link(row) {
+            match remote_link(&self.home, row) {
                 Ok(link) => (link, None),
                 Err(why) => {
                     self.note = Some(why.into());
@@ -568,7 +474,7 @@ impl Shell {
             view.update(cx, |v, _| v.set_resume_target(path.clone(), cwd.clone()));
         }
         self.starting.insert(session, Instant::now());
-        let mu = launch::mu_binary();
+        let mu = self.mu();
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
                 let cwd = cwd.filter(|c| guard::is_dir(c)).unwrap_or_else(paths::home);
@@ -973,8 +879,9 @@ impl Shell {
             let known = self.roster.maintain.clone();
             let args = MaintainArgs { verb: "update".into(), remote: Some(name.clone()), args: Vec::new() };
             let generation = self.profile_generation;
+            let home = self.home.clone();
             cx.spawn_in(window, async move |this, cx| {
-                let done = guard::spawn(cx.background_executor(), move || maintain_blocking(known, args)).await;
+                let done = guard::spawn(cx.background_executor(), move || maintain_blocking(&home, known, args)).await;
                 ux::gone::update_in(&this, cx, |this, window, cx| {
                     if this.profile_generation != generation {
                         return;
@@ -1010,7 +917,7 @@ impl Shell {
             }
         }
         self.push_listing(cx);
-        self.poll(window, cx);
+        self.poll(cx);
         self.after_change(window, cx);
     }
 
@@ -1077,7 +984,8 @@ impl Shell {
         let Some(argv) = self.roster.actions.get(&name).and_then(|a| a.argv("notify").cloned()) else {
             return self.tell(key, &format!("{} offers no notify for its agents.", name.0), cx);
         };
-        let job = guard::spawn(cx.background_executor(), move || run_blocking_with(&argv, Some(text)));
+        let home = self.home.clone();
+        let job = guard::spawn(cx.background_executor(), move || run_blocking_with(&home, &argv, Some(text)));
         cx.spawn(async move |this, cx| {
             let said = match job.await {
                 Ok(line) => line,
@@ -1092,14 +1000,15 @@ impl Shell {
     fn stop_agent_of(&mut self, key: &str, cx: &mut Context<Self>) -> ux::Outcome {
         let job = match self.agent_target(key)? {
             AgentTarget::Local(id) => {
-                let mu = launch::mu_binary();
+                let mu = self.mu();
                 // gate: allow(destructive-without-confirmed) stopping an agent is routine and its conversation stays on disk
                 guard::spawn(cx.background_executor(), move || launch::stop_agent(&mu, &id))
             }
             AgentTarget::Remote(name) => {
                 let argv = self.remote_action(&name, "stop")?;
+                let home = self.home.clone();
                 // gate: allow(destructive-without-confirmed) stopping an agent is routine and its conversation stays on disk
-                guard::spawn(cx.background_executor(), move || run_blocking(&argv).map(drop))
+                guard::spawn(cx.background_executor(), move || run_blocking(&home, &argv).map(drop))
             }
         };
         self.report_job(job, cx);
@@ -1111,14 +1020,15 @@ impl Shell {
     fn cancel_turn_of(&mut self, key: &str, cx: &mut Context<Self>) -> ux::Outcome {
         let job = match self.agent_target(key)? {
             AgentTarget::Local(id) => {
-                let mu = launch::mu_binary();
+                let mu = self.mu();
                 // gate: allow(destructive-without-confirmed) the callers ask when a turn runs; an idle agent has no turn to lose
                 guard::spawn(cx.background_executor(), move || launch::cancel_agent(&mu, &id))
             }
             AgentTarget::Remote(name) => {
                 let argv = self.remote_action(&name, "cancel")?;
+                let home = self.home.clone();
                 // gate: allow(destructive-without-confirmed) the callers ask when a turn runs; an idle agent has no turn to lose
-                guard::spawn(cx.background_executor(), move || run_blocking(&argv).map(drop))
+                guard::spawn(cx.background_executor(), move || run_blocking(&home, &argv).map(drop))
             }
         };
         self.report_job(job, cx);

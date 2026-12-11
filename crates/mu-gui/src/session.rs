@@ -38,6 +38,7 @@ use mu_base::events::{AgentEvent, Command};
 use mu_base::message::{Image, UserInput};
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
+use mu_common::paths::Home;
 use mu_front::agent_view::{AgentView, Effect};
 use mu_front::ask::AskState;
 use mu_front::block::{Block, BlockId, CallState, Fold, NoticeTone};
@@ -291,6 +292,8 @@ pub struct SessionView {
     floating: bool,
     /// `$VISUAL` and `$EDITOR` as the window reads them (`child::run`).
     editors: Editors,
+    /// The profile the programs this tile runs belong to.
+    home: Home,
     /// The program the window runs for the agent, if any (`RunChild`); its exit comes back through `child_event`.
     child: Option<Running>,
     /// Scroll handle for the active request dock's document or context card.
@@ -308,10 +311,21 @@ impl Focusable for SessionView {
 
 impl SessionView {
     /// A tile with no agent yet: `attach` gives it one. `agent` is the view the agent's events go to.
-    pub fn new(agent: AgentView, km: Rc<Keymap>, t: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        agent: AgentView,
+        km: Rc<Keymap>,
+        t: Theme,
+        home: Home,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let host_name = mu_common::host::name();
-        let composer = cx.new(|cx| ComposerView::new(km.clone(), &t, window, cx));
-        composer.update(cx, |c, _| c.set_choices(Choices::default()));
+        let store = crate::history::Store::of(cx, &home);
+        let composer = cx.new(|cx| ComposerView::new(km.clone(), &t, store, window, cx));
+        composer.update(cx, |c, _| {
+            c.set_choices(Choices::default());
+            c.set_blobs(home.clone());
+        });
         let sub = cx.subscribe_in(&composer, window, |this, _, ev: &ComposerEvent, window, cx| {
             this.on_composer(ev, window, cx)
         });
@@ -377,6 +391,7 @@ impl SessionView {
             dimmed: false,
             floating: false,
             editors: Editors::from_env(),
+            home,
             child: None,
             dock_scroll: gpui::ScrollHandle::new(),
             todo_scroll: gpui::ScrollHandle::new(),
@@ -463,7 +478,7 @@ impl SessionView {
 
     /// The prompt as the transcript shows it while the agent has not echoed it.
     fn show_sending(&mut self, input: &UserInput) -> BlockId {
-        let images = input.images.iter().map(mu_front::block::ImageRef::of).collect();
+        let images = input.images.iter().map(|i| mu_front::block::ImageRef::of(&self.home, i)).collect();
         self.agent.local(Block::UserPrompt { text: input.text.clone(), command: None, images })
     }
 
@@ -1059,7 +1074,7 @@ impl SessionView {
             return cx.emit(SessionEvent::Attach(command));
         }
         let size = self.size(window);
-        match child::run(run, &self.editors, size) {
+        match child::run(&self.home, run, &self.editors, size) {
             // A session taken over is a native tile: the agent list takes it (`t`) and attaches the tile.
             Started::Native => cx.emit(SessionEvent::OpenView("agents")),
             Started::Failed(fx) => self.child_effects(fx, window, cx),
@@ -1439,7 +1454,7 @@ impl SessionView {
                 self.notice("Copied");
             }
             Kind::Open => self.open_file(value, window, cx),
-            Kind::Views | Kind::SwitchLayout | Kind::SaveLayout | Kind::Profile => {}
+            Kind::Views | Kind::SwitchLayout | Kind::SaveLayout | Kind::Profile | Kind::WindowProfile => {}
         }
     }
 
@@ -1501,6 +1516,11 @@ impl SessionView {
 
     pub fn host_name(&self) -> &str {
         &self.host_name
+    }
+
+    /// The profile the window this tile is in runs under.
+    pub fn home(&self) -> &Home {
+        &self.home
     }
 
     /// What a draft's header shows and its open pop-up offers.
