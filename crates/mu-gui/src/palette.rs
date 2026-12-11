@@ -486,9 +486,9 @@ pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
 /// for is not offered (the full palette and the composer's `/` menu) until it has one (Phase 7). A command that is
 /// not a built-in (a skill, a user command) is the host's to expand, and is offered.
 pub const APP_COMMANDS: &[&str] = &[
-    "login", "logout", "web", "mcp", "model", "modelset", "theme", "memory", "resume", "plans", "deliver", "rewind",
-    "retry", "review", "cd", "refresh", "session", "skills", "plugins", "copy", "rename", "fork", "compact", "image",
-    "upload", "open", "remote", "schedule",
+    "login", "logout", "web", "mcp", "context", "model", "modelset", "theme", "memory", "resume", "plans", "deliver",
+    "rewind", "retry", "review", "cd", "refresh", "session", "skills", "plugins", "copy", "rename", "fork", "compact",
+    "image", "upload", "open", "remote", "schedule",
 ];
 
 /// The entries of the host's completion list that the app runs.

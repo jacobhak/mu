@@ -1,9 +1,11 @@
 //! Argument forms of setup commands.
 use super::{Act, Pending, Setup, Start, Then, mcp_panel, models_panel};
+use mu_front::context_cmd::{self, ContextCmd};
+use mu_front::host::context::{CONTEXT_LIST, CONTEXT_TRUST, CONTEXT_UNTRUST};
 use mu_front::host::models::{IMPORT_MODELS, IMPORT_OFFERS, NEW_SET, RENAME_SET, Rename, SWITCH_SET};
 use mu_front::mcp::cmd::{self, McpCmd};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Setup {
     /// Starts an argument-bearing command on the same host as a setup picker.
@@ -99,8 +101,31 @@ impl Setup {
                     Err(e) => self.fail(e),
                 }
             }
+            "context" => match context_cmd::parse(arg) {
+                Ok(ContextCmd::Help) => vec![Act::Say(context_cmd::USAGE.into())],
+                Ok(ContextCmd::List) => self.ask(Pending::ContextList, CONTEXT_LIST, json!(null)),
+                Ok(ContextCmd::Trust(dir)) => match dir.map(|d| self.context_dir(&d)).transpose() {
+                    Ok(dir) => self.ask(Pending::ContextTrust, CONTEXT_TRUST, json!(dir.map(|d| vec![d]))),
+                    Err(e) => self.fail(e),
+                },
+                Ok(ContextCmd::Untrust(dir)) => match self.context_dir(&dir) {
+                    Ok(path) => self.ask(Pending::ContextUntrust(path.clone()), CONTEXT_UNTRUST, json!(path)),
+                    Err(e) => self.fail(e),
+                },
+                Err(e) => self.fail(e),
+            },
             _ => self.fail(format!("Unknown setup command /{name}")),
         }
+    }
+
+    /// A directory as typed after `/context trust`: `~` is the home directory, a relative one is the session's.
+    /// Another machine's home is not known here, so a directory on one is given in full.
+    fn context_dir(&self, dir: &str) -> Result<PathBuf, String> {
+        let local = self.host.as_deref().is_none_or(|h| h == mu_common::host::name());
+        if !local && !Path::new(dir).is_absolute() {
+            return Err(format!("give the full path of {dir}: the agent is on {}", self.host.as_deref().unwrap_or("")));
+        }
+        Ok(mu_common::paths::expand_tilde(dir, &mu_common::paths::home()).unwrap_or_else(|| self.cwd.join(dir)))
     }
 }
 
@@ -161,6 +186,49 @@ mod tests {
         let acts = s.confirmed(Some(crate::ux::Confirmed::yes()));
         assert_eq!(only_call(&acts).1, MCP_UNTRUST);
         assert_eq!(only_call(&answer(&mut s, &acts, json!(null))).1, MCP_APPLY);
+    }
+
+    #[test]
+    fn context_command_lists_trusts_and_untrusts_on_the_session_host() {
+        use mu_front::host::context::{CONTEXT_LIST, CONTEXT_TRUST, CONTEXT_UNTRUST};
+        let mut s = driver();
+        let cwd = Path::new("/w");
+        let acts = s.start_command("context", "", Some("remote".into()), cwd);
+        assert_eq!(only_call(&acts).1, CONTEXT_LIST);
+        let said = answer(&mut s, &acts, json!(["/a", "/b"]));
+        assert!(matches!(said.as_slice(), [Act::Say(t)] if t.contains("/a") && t.contains("/b")), "{said:?}");
+        let acts = s.start_command("context", "list", None, cwd);
+        assert!(matches!(answer(&mut s, &acts, json!([])).as_slice(), [Act::Say(t)] if t.contains("/context trust")));
+
+        let acts = s.start_command("context", "trust", None, cwd);
+        let (_, name, args) = only_call(&acts);
+        assert_eq!((name, args), (CONTEXT_TRUST, json!(null)));
+        let done = answer(&mut s, &acts, json!({"dirs": ["/a"], "refused": []}));
+        assert!(done.iter().any(|a| matches!(a, Act::ReloadContext)), "{done:?}");
+        let acts = s.start_command("context", "trust notes", None, cwd);
+        assert_eq!(only_call(&acts).2, json!(["/w/notes"]));
+        let acts = s.start_command("context", "trust", None, cwd);
+        let (tag, _, _) = only_call(&acts);
+        let failed = s.reply(tag, Err("no @-import is waiting for trust".into()));
+        assert!(matches!(failed.as_slice(), [Act::Fail(t)] if t.contains("waiting")), "{failed:?}");
+
+        let acts = s.start_command("context", "untrust /a", None, cwd);
+        let (_, name, args) = only_call(&acts);
+        assert_eq!((name, args), (CONTEXT_UNTRUST, json!("/a")));
+        let done = answer(&mut s, &acts, json!(true));
+        assert!(done.iter().any(|a| matches!(a, Act::ReloadContext)), "{done:?}");
+        let acts = s.start_command("context", "untrust /a", None, cwd);
+        assert!(
+            matches!(answer(&mut s, &acts, json!(false)).as_slice(), [Act::Fail(t)] if t.contains("not a trusted"))
+        );
+
+        let acts = s.start_command("context", "frob", None, cwd);
+        assert!(matches!(acts.as_slice(), [Act::Fail(_)]));
+
+        let acts = s.start_command("context", "trust ~/notes", Some("remote".into()), cwd);
+        assert!(matches!(acts.as_slice(), [Act::Fail(t)] if t.contains("full path")), "{acts:?}");
+        let acts = s.start_command("context", "trust /srv/notes", Some("remote".into()), cwd);
+        assert_eq!(only_call(&acts).2, json!(["/srv/notes"]));
     }
 
     #[test]

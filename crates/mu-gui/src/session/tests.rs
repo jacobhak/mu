@@ -914,6 +914,8 @@ fn slash_arguments_reach_setup_and_remote_busy_commands_are_refused(cx: &mut Tes
         "login chatgpt",
         "logout provider",
         "mcp enable server",
+        "context",
+        "context trust ~/notes",
     ] {
         view.update_in(vcx, |v, window, cx| v.slash(line, window, cx));
     }
@@ -925,7 +927,9 @@ fn slash_arguments_reach_setup_and_remote_busy_commands_are_refused(cx: &mut Tes
             ("modelset", "work"),
             ("login", "chatgpt"),
             ("logout", "provider"),
-            ("mcp", "enable server")
+            ("mcp", "enable server"),
+            ("context", ""),
+            ("context", "trust ~/notes")
         ]
         .map(|(name, arg)| (name.to_string(), arg.to_string()))
     );
@@ -936,7 +940,7 @@ fn slash_arguments_reach_setup_and_remote_busy_commands_are_refused(cx: &mut Tes
     for line in ["model other", "login provider", "logout provider", "mcp test server"] {
         view.update_in(vcx, |v, window, cx| v.slash(line, window, cx));
     }
-    assert_eq!(commands.borrow().len(), 6);
+    assert_eq!(commands.borrow().len(), 8);
     view.read_with(vcx, |v, _| {
         assert_eq!(notices(v).iter().filter(|n| n.as_str() == mu_front::commands::BUSY).count(), 4);
     });

@@ -435,6 +435,33 @@ fn a_setup_flow_opens_in_a_draft_through_the_host_process_and_leaves_no_agent(cx
     assert!(env.agents().is_empty(), "a flow on a draft starts no agent");
 }
 
+#[gpui::test]
+fn context_lists_and_trusts_the_directory_an_import_was_refused_from(cx: &mut TestAppContext) {
+    let env = env();
+    let outside = mu_testutil::tmp();
+    std::fs::write(outside.join("notes.md"), "imported notes\n").unwrap();
+    let agent_dir = env.home.join(".omp/agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("AGENTS.md"), format!("@{}\n", outside.join("notes.md").display())).unwrap();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    let said = |app: &mut App, text: &'static str| {
+        app.wait_for(text, |app| app.vcx.read_entity(&view, |v, _| v.transcript_text().contains(text)))
+    };
+    send(&mut app, "/context");
+    said(&mut app, "no directories are trusted for @-imports");
+    send(&mut app, "/context trust");
+    said(&mut app, "context files may @-import from");
+    let canon = std::fs::canonicalize(&outside).unwrap();
+    let stored = std::fs::read_to_string(env.home.join("context/trusted.json")).unwrap();
+    assert!(stored.contains(&canon.display().to_string()), "the directory is stored: {stored}");
+    send(&mut app, "/context");
+    said(&mut app, "context files may @-import from:");
+    send(&mut app, &format!("/context untrust {}", outside.display()));
+    said(&mut app, "no longer trusting");
+    assert!(env.agents().is_empty(), "a command on a draft starts no agent");
+}
+
 /// The number of the prompt `q<n>` that begins the oldest turn a tile holds, and of the newest.
 fn held_turns(app: &mut App, view: &Entity<SessionView>) -> (usize, usize, usize) {
     app.vcx.read_entity(view, |v, _| {

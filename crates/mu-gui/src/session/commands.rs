@@ -6,7 +6,9 @@ use mu_front::text::markdown;
 impl SessionView {
     /// Handles the argument forms before the ordinary slash-command match.
     pub(super) fn slash_arguments(&mut self, name: &str, arg: &str, cx: &mut Context<Self>) -> bool {
-        if arg.is_empty() || !matches!(name, "theme" | "model" | "modelset" | "copy" | "login" | "logout" | "mcp") {
+        if arg.is_empty()
+            || !matches!(name, "theme" | "model" | "modelset" | "copy" | "login" | "logout" | "mcp" | "context")
+        {
             return false;
         }
         if matches!(name, "login" | "logout" | "mcp" | "model")

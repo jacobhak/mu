@@ -246,8 +246,12 @@ enum Pending {
     Import(String),
     /// Trusting the offered project files.
     Trust,
-    /// Trusting the offered import directories.
+    /// Trusting import directories: the offer's, or `/context trust`'s.
     ContextTrust,
+    /// `/context`: the trusted directories.
+    ContextList,
+    /// `/context untrust DIR`.
+    ContextUntrust(PathBuf),
     /// A key's target, for the picker's row, a menu's choice or the `/web` setup.
     Target(Then),
     /// The `/web` setup's state.
@@ -1140,12 +1144,41 @@ impl Setup {
             Pending::ContextTrust => match decode::<Trusted>(r) {
                 Ok(t) => {
                     let dirs: Vec<String> = t.dirs.iter().map(|d| d.display().to_string()).collect();
-                    vec![
+                    let mut acts = vec![
                         Act::Say(format!("context files may @-import from {}", dirs.join(", "))),
+                        Act::ReloadContext,
+                        Act::RefreshCommands,
+                    ];
+                    let still: Vec<String> = dirs_of(&t.refused).iter().map(|d| d.display().to_string()).collect();
+                    if !still.is_empty() {
+                        acts.push(Act::Say(format!(
+                            "imports from outside the project and mu's directories are still skipped: {}\n/context trust allows them",
+                            still.join(", ")
+                        )));
+                    }
+                    acts
+                }
+                Err(e) => self.fail(e),
+            },
+            Pending::ContextList => match decode::<Vec<PathBuf>>(r) {
+                Ok(dirs) if dirs.is_empty() => {
+                    vec![Act::Say("no directories are trusted for @-imports; /context trust DIR adds one".into())]
+                }
+                Ok(dirs) => {
+                    let rows: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+                    vec![Act::Say(format!("context files may @-import from:\n{}", rows.join("\n")))]
+                }
+                Err(e) => self.fail(e),
+            },
+            Pending::ContextUntrust(dir) => match decode::<bool>(r) {
+                Ok(true) => {
+                    vec![
+                        Act::Say(format!("no longer trusting {}", dir.display())),
                         Act::ReloadContext,
                         Act::RefreshCommands,
                     ]
                 }
+                Ok(false) => self.fail(format!("{} is not a trusted directory; see /context list", dir.display())),
                 Err(e) => self.fail(e),
             },
             Pending::Trust => match decode::<usize>(r) {
