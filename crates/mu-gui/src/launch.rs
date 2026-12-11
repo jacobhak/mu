@@ -3,6 +3,7 @@
 //! the command ends (an agent takes a moment to start): run them off the UI thread.
 
 use mu_base::live::ClientInfo;
+use mu_common::paths::Home;
 use mu_front::attach::Link;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
@@ -16,6 +17,34 @@ use std::process::{Command, Stdio};
 /// never does. Another thread looks it up each time.
 pub fn mu_binary() -> PathBuf {
     MU_BINARY.with(|c| c.get_or_init(find_mu_binary).clone())
+}
+
+/// The `mu` binary together with the profile its children run under: a window's commands are made from this, so
+/// two windows on different profiles never share a setting that lives in the process.
+#[derive(Clone, Debug)]
+pub struct Mu {
+    bin: PathBuf,
+    home: Home,
+}
+
+impl Mu {
+    /// The `mu` binary (`mu_binary`) under the profile `home` names.
+    pub fn new(home: &Home) -> Self {
+        Self::with_bin(mu_binary(), home)
+    }
+
+    pub fn with_bin(bin: impl Into<PathBuf>, home: &Home) -> Self {
+        Self { bin: bin.into(), home: home.clone() }
+    }
+
+    pub fn home(&self) -> &Home {
+        &self.home
+    }
+
+    /// A command that runs the binary under the profile.
+    fn command(&self) -> Command {
+        command(&self.home, &self.bin)
+    }
 }
 
 thread_local! {
@@ -56,10 +85,11 @@ pub fn init() {
 }
 
 /// A command whose child starts with no blocked signals. GPUI's executor threads on macOS block SIGTERM, and
-/// a child that inherits that mask cannot be stopped. It also sees the profile the app switched to
-/// (`mu_common::paths::command`). Every `Command` the app runs is made here, or by `mu_common::paths::tokio_command`.
-pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = mu_common::paths::command(program);
+/// a child that inherits that mask cannot be stopped. It also runs under the profile `home` names, whatever the
+/// process's environment says (`Home::command`). Every `Command` the app runs is made here, or by
+/// `Home::tokio_command`.
+pub fn command(home: &Home, program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = home.command(program);
     unmask(&mut command);
     command
 }
@@ -71,14 +101,14 @@ pub fn unmask(command: &mut Command) {
     unsafe { command.pre_exec(mu_base::process::clear_signal_mask) };
 }
 
-fn run(mu: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+fn run(mu: &Mu, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
     crate::guard::blocking("running mu");
-    let mut command = command(mu);
+    let mut command = mu.command();
     command.args(args).stdin(Stdio::null());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let out = command.output().map_err(|e| format!("cannot run {}: {e}", mu.display()))?;
+    let out = command.output().map_err(|e| format!("cannot run {}: {e}", mu.bin.display()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let err = err.trim();
@@ -112,18 +142,18 @@ impl AgentStart {
 }
 
 /// Starts a new detached agent in `cwd` with `start`'s settings and returns its session id.
-pub fn start_agent(mu: &Path, cwd: &Path, start: &AgentStart) -> Result<String, String> {
+pub fn start_agent(mu: &Mu, cwd: &Path, start: &AgentStart) -> Result<String, String> {
     detach_agent(mu, cwd, start.args())
 }
 
 /// Starts a detached agent in `cwd` that resumes the session file `session`, and returns its session id.
-pub fn resume_agent(mu: &Path, cwd: &Path, session: &Path) -> Result<String, String> {
+pub fn resume_agent(mu: &Mu, cwd: &Path, session: &Path) -> Result<String, String> {
     detach_agent(mu, cwd, vec!["--resume".into(), session.display().to_string()])
 }
 
 /// The id of the listed agent that holds the session file `session`: a second agent cannot open it, so a caller
 /// attaches to this one. `None` when none does, or when the agents cannot be listed (the start then says why).
-pub fn session_holder(mu: &Path, session: &Path) -> Option<String> {
+pub fn session_holder(mu: &Mu, session: &Path) -> Option<String> {
     // gate: allow(swallowed-error) when the agents cannot be listed, the start that follows fails with the reason
     holder_in(&list_agents(mu).ok()?, session)
 }
@@ -133,7 +163,7 @@ fn holder_in(rows: &[AgentRow], session: &Path) -> Option<String> {
     rows.iter().find(|r| r.id == id).map(|r| r.id.clone())
 }
 
-fn detach_agent(mu: &Path, cwd: &Path, extra: Vec<String>) -> Result<String, String> {
+fn detach_agent(mu: &Mu, cwd: &Path, extra: Vec<String>) -> Result<String, String> {
     let owner = format!("gui:{}", std::process::id());
     let mut args: Vec<String> = ["agent", "--detach", "--owner", &owner].map(String::from).to_vec();
     args.extend(extra);
@@ -176,7 +206,7 @@ pub struct AgentRow {
     pub locked: bool,
 }
 
-pub fn list_agents(mu: &Path) -> Result<Vec<AgentRow>, String> {
+pub fn list_agents(mu: &Mu) -> Result<Vec<AgentRow>, String> {
     let out = run(mu, &["agent", "list", "--json"], None)?;
     out.lines()
         .filter(|l| !l.trim().is_empty())
@@ -184,7 +214,7 @@ pub fn list_agents(mu: &Path) -> Result<Vec<AgentRow>, String> {
             serde_json::from_str(l).map_err(|e| {
                 format!(
                     "`mu agent list` printed a row this app cannot read ({e}); the mu at {} is not this app's version",
-                    mu.display()
+                    mu.bin.display()
                 )
             })
         })
@@ -192,25 +222,25 @@ pub fn list_agents(mu: &Path) -> Result<Vec<AgentRow>, String> {
 }
 
 /// Stops the agent `id` (`mu agent stop`): it exits.
-pub fn stop_agent(mu: &Path, id: &str) -> Result<(), String> {
+pub fn stop_agent(mu: &Mu, id: &str) -> Result<(), String> {
     run(mu, &["agent", "stop", id], None).map(drop)
 }
 
 /// Starts `mu agent stop` for the agent `id` and returns without waiting: the command signals the agent at once, then
 /// waits up to 15 s for it to go, and exits 0 once it has. The caller decides how long to wait; a command left
 /// running carries on after the app is gone.
-pub fn stop_agent_spawned(mu: &Path, id: &str) -> Result<std::process::Child, String> {
+pub fn stop_agent_spawned(mu: &Mu, id: &str) -> Result<std::process::Child, String> {
     crate::guard::blocking("starting mu agent stop");
-    let mut cmd = command(mu);
+    let mut cmd = mu.command();
     cmd.args(["agent", "stop", id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
-        .map_err(|e| format!("cannot run {}: {e}", mu.display()))
+        .map_err(|e| format!("cannot run {}: {e}", mu.bin.display()))
 }
 
 /// Cancels the turn the agent `id` runs (`mu agent cancel`); the agent stays.
-pub fn cancel_agent(mu: &Path, id: &str) -> Result<(), String> {
+pub fn cancel_agent(mu: &Mu, id: &str) -> Result<(), String> {
     run(mu, &["agent", "cancel", id], None).map(drop)
 }
 
@@ -234,7 +264,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 /// Adopts the orphans among the listed agents into `started` and returns their ids. Blocks: run it off the UI thread.
-pub fn adopt_orphans(mu: &Path, started: &Path) -> Result<Vec<String>, String> {
+pub fn adopt_orphans(mu: &Mu, started: &Path) -> Result<Vec<String>, String> {
     let ids = orphans(&list_agents(mu)?, std::process::id());
     for agent in &ids {
         Started::add(started, agent).map_err(|e| format!("cannot record {agent} in {}: {e}", started.display()))?;
@@ -243,16 +273,16 @@ pub fn adopt_orphans(mu: &Path, started: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The link to this machine's host process: `mu host --stdio`, a raw pipe to it.
-pub fn host_link(mu: &Path) -> Link {
+pub fn host_link(mu: &Mu) -> Link {
     // In the directory a draft starts agents in: a program started from the Dock has `/`, which the host would
     // scan for nested AGENTS.md files until that times out.
     let dir = shell_quote(&start_dir().to_string_lossy());
-    Link::new(format!("cd {dir} && {} host --stdio", shell_quote(&mu.to_string_lossy())), None)
+    Link::new(&mu.home, format!("cd {dir} && {} host --stdio", shell_quote(&mu.bin.to_string_lossy())), None)
 }
 
 /// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.
-pub fn link_to(mu: &Path, id: &str) -> Link {
-    Link::new(format!("{} attach --stdio {}", shell_quote(&mu.to_string_lossy()), shell_quote(id)), None)
+pub fn link_to(mu: &Mu, id: &str) -> Link {
+    Link::new(&mu.home, format!("{} attach --stdio {}", shell_quote(&mu.bin.to_string_lossy()), shell_quote(id)), None)
 }
 
 fn shell_quote(s: &str) -> String {
@@ -271,8 +301,8 @@ pub struct Started {
 }
 
 impl Started {
-    pub fn path() -> PathBuf {
-        mu_common::paths::profile_home().join("gui").join("started.json")
+    pub fn path(home: &Home) -> PathBuf {
+        home.profile_home().join("gui").join("started.json")
     }
 
     /// The file's ids; none when it is missing. A file that does not parse is read for whatever ids it holds.
@@ -355,11 +385,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// A `mu` that is a shell script: `body` runs with the arguments of the call.
-    fn fake_mu(dir: &Path, body: &str) -> PathBuf {
+    fn fake_mu(dir: &Path, body: &str) -> Mu {
         let path = dir.join("mu");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        Mu::with_bin(path, &Home::from_env())
     }
 
     #[test]
@@ -382,7 +412,8 @@ mod tests {
         assert_eq!(start_agent(&mu, dir.path(), &none), Err("cannot create the session file".to_string()));
         let mu = fake_mu(dir.path(), "echo not-json");
         assert!(start_agent(&mu, dir.path(), &none).unwrap_err().contains("did not print an id"));
-        assert!(start_agent(&dir.path().join("missing"), dir.path(), &none).unwrap_err().contains("cannot run"));
+        let missing = Mu::with_bin(dir.path().join("missing"), &Home::from_env());
+        assert!(start_agent(&missing, dir.path(), &none).unwrap_err().contains("cannot run"));
     }
 
     #[test]
@@ -486,9 +517,10 @@ mod tests {
 
     #[test]
     fn the_link_quotes_a_binary_path_with_spaces_and_runs_attach_stdio() {
-        let l = link_to(Path::new("/Applications/Mu App/mu"), "abc");
+        let home = Home::from_env();
+        let l = link_to(&Mu::with_bin("/Applications/Mu App/mu", &home), "abc");
         assert_eq!(l.command, "'/Applications/Mu App/mu' attach --stdio abc");
-        assert_eq!(link_to(Path::new("mu"), "abc").command, "mu attach --stdio abc");
+        assert_eq!(link_to(&Mu::with_bin("mu", &home), "abc").command, "mu attach --stdio abc");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 

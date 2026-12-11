@@ -70,20 +70,17 @@ fn an_items_row_passes_its_label_on() {
     assert_eq!(seen.into_inner().as_deref(), Some("github"));
 }
 
-/// The window opens at a size no smaller than its minimum, and both follow the zoom.
-#[gpui::test]
-fn the_window_opens_no_smaller_than_its_minimum(cx: &mut gpui::TestAppContext) {
-    cx.update(|cx| {
-        let at = |cx: &gpui::App| {
-            let min = super::min_size(cx);
-            let (w, h) = (crate::zoom::px_now(cx, super::view::WIDTH), crate::zoom::px_now(cx, super::view::HEIGHT));
-            assert!(min.width <= w && min.height <= h);
-            w
-        };
-        let natural = at(cx);
-        crate::zoom::set(cx, 200);
-        assert_eq!(at(cx), natural * 2.0, "the window opens twice as wide at 200%");
-    });
+/// The window opens at a size no smaller than its minimum, and both follow the profile's zoom.
+#[test]
+fn the_window_opens_no_smaller_than_its_minimum() {
+    let at = |percent| {
+        let min = super::min_size(percent);
+        let (w, h) =
+            (crate::zoom::px_at(percent, super::view::WIDTH), crate::zoom::px_at(percent, super::view::HEIGHT));
+        assert!(min.width <= w && min.height <= h);
+        w
+    };
+    assert_eq!(at(200), at(100) * 2.0, "the window opens twice as wide at 200%");
 }
 
 fn settings(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::Settings>, &mut gpui::VisualTestContext) {
@@ -92,7 +89,16 @@ fn settings(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::Settings>, &m
     let launch: super::Launch = Rc::new(|_, _, _, _| Ok(()));
     let apply: super::Apply = Rc::new(|_, _| {});
     cx.add_window_view(|_, cx| {
-        super::Settings::new(super::Pane::Accounts, Vec::new(), launch, apply, mu_base::config::Configs::default(), cx)
+        let home = mu_common::paths::Home::from_env();
+        super::Settings::new(
+            super::Pane::Accounts,
+            Vec::new(),
+            launch,
+            apply,
+            mu_base::config::Configs::default(),
+            home,
+            cx,
+        )
     })
 }
 
@@ -169,7 +175,8 @@ fn close_closes_the_settings_window_and_not_the_app(cx: &mut gpui::TestAppContex
     let launch: super::Launch = Rc::new(|_, _, _, _| Ok(()));
     let apply: super::Apply = Rc::new(|_, _| {});
     let (view, vcx) = cx.add_window_view(|_, cx| {
-        Settings::new(Pane::Accounts, Vec::new(), launch, apply, mu_base::config::Configs::default(), cx)
+        let home = mu_common::paths::Home::from_env();
+        Settings::new(Pane::Accounts, Vec::new(), launch, apply, mu_base::config::Configs::default(), home, cx)
     });
     // `open_with` focuses the view as the window opens.
     vcx.update(|window, cx| window.focus(&view.read(cx).focus.clone(), cx));

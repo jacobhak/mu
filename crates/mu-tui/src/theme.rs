@@ -2,6 +2,7 @@
 use crate::term::probe;
 use crossterm::style::{Attribute, Color, ContentStyle};
 use mu_base::config::{Cards, MuTheme};
+use mu_common::paths::Home;
 use mu_front::palette::{PALETTES, Paint, Paints, Palette, omarchy_file, user_theme};
 use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -9,7 +10,7 @@ use std::time::Duration;
 pub use mu_front::style::Role;
 
 fn load_palette(source: &str) -> Result<Palette, String> {
-    mu_front::palette::load_palette(source, || probe::query(Duration::from_millis(1000)))
+    mu_front::palette::load_palette(&Home::from_env(), source, || probe::query(Duration::from_millis(1000)))
 }
 
 /// Where a theme in the picker comes from.
@@ -148,7 +149,8 @@ pub fn restore(a: &Active) {
 /// What a source costs to build again: the bundled palettes and the terminal's answer do not change
 /// during a run, a file may.
 fn cacheable(source: &str) -> bool {
-    source == "terminal" || (PALETTES.iter().any(|(k, _)| *k == source) && !user_theme(source).exists())
+    source == "terminal"
+        || (PALETTES.iter().any(|(k, _)| *k == source) && !user_theme(&Home::from_env(), source).exists())
 }
 
 fn install(source: &str, theme: Theme) -> Active {

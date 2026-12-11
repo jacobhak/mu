@@ -256,14 +256,18 @@ pub fn omarchy_file() -> PathBuf {
 }
 
 /// The theme file `name` names: the profile's own, else the shared one (which need not exist).
-pub fn user_theme(name: &str) -> PathBuf {
-    let dirs = mu_common::paths::theme_dirs();
+pub fn user_theme(home: &mu_common::paths::Home, name: &str) -> PathBuf {
+    let dirs = home.theme_dirs();
     let file = |d: &PathBuf| d.join(format!("{name}.toml"));
     dirs.iter().map(file).find(|p| p.exists()).unwrap_or_else(|| file(&dirs[dirs.len() - 1]))
 }
 
 /// Loads the palette `source` names. `probe` asks the terminal and runs only for `terminal`.
-pub fn load_palette(source: &str, probe: impl FnOnce() -> Answers) -> Result<Palette, String> {
+pub fn load_palette(
+    home: &mu_common::paths::Home,
+    source: &str,
+    probe: impl FnOnce() -> Answers,
+) -> Result<Palette, String> {
     let err = |e: String| format!("theme: {source}: {e}");
     let file = |p: &std::path::Path| -> Result<Palette, String> {
         let text = std::fs::read_to_string(p).map_err(|e| err(format!("{}: {e}", p.display())))?;
@@ -279,7 +283,7 @@ pub fn load_palette(source: &str, probe: impl FnOnce() -> Answers) -> Result<Pal
         let p = mu_common::paths::expand_tilde(source, &mu_common::paths::home()).unwrap_or_else(|| source.into());
         return file(&p);
     }
-    let user = user_theme(source);
+    let user = user_theme(home, source);
     if user.exists() {
         return file(&user);
     }
@@ -480,12 +484,13 @@ mod tests {
     #[test]
     fn bad_sources_are_errors_and_names_do_not_probe() {
         let never = || -> Answers { panic!("a name lookup must not probe the terminal") };
-        let err = load_palette("no-such-palette", never).err().expect("unknown palette is an error");
+        let home = mu_common::paths::Home::from_env();
+        let err = load_palette(&home, "no-such-palette", never).err().expect("unknown palette is an error");
         assert!(err.contains("unknown palette"));
-        assert!(load_palette("/nonexistent/colors.toml", never).is_err());
+        assert!(load_palette(&home, "/nonexistent/colors.toml", never).is_err());
         assert!(Palette::from_toml("foreground = \"#ffffff\"").is_err());
-        assert!(load_palette("tokyo-night", never).is_ok());
-        assert!(load_palette("terminal", Answers::default).is_ok());
+        assert!(load_palette(&home, "tokyo-night", never).is_ok());
+        assert!(load_palette(&home, "terminal", Answers::default).is_ok());
     }
 
     #[test]

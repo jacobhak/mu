@@ -69,7 +69,7 @@ impl HostConn {
     }
 
     /// This machine's host process.
-    pub fn local(mu: &std::path::Path) -> std::io::Result<(Self, UnboundedReceiver<HostOut>)> {
+    pub fn local(mu: &launch::Mu) -> std::io::Result<(Self, UnboundedReceiver<HostOut>)> {
         Self::start(launch::host_link(mu))
     }
 
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn a_host_connection_answers_calls_and_is_started_by_the_real_mu() {
         let env = Env::new("", std::sync::Arc::new(|_: &str| String::new()));
-        let (conn, mut out) = HostConn::local(&env.mu).unwrap();
+        let (conn, mut out) = HostConn::local(&env.mu()).unwrap();
         let info = wait_for(&mut out, |o| if let HostOut::Connected(i) = o { Some(i) } else { None });
         assert!(!info.home.as_os_str().is_empty());
         let reply = block(conn.proxy.call(mu_front::host::completion::COMPLETIONS, serde_json::Value::Null));
@@ -269,7 +269,7 @@ mod tests {
             m = marker.display(),
             mu = env.mu.display()
         );
-        let (_conn, mut out) = HostConn::start(Link::new(command, None)).unwrap();
+        let (_conn, mut out) = HostConn::start(Link::new(&env.home(), command, None)).unwrap();
         let (why, retry) =
             wait_for(&mut out, |o| if let HostOut::Lost { why, retry } = o { Some((why, retry)) } else { None });
         assert!(!why.is_empty(), "the reason is given");

@@ -12,6 +12,7 @@ use crate::image;
 use crate::message::Image;
 use crate::message::UserInput;
 use crate::permissions::{ApprovalDecision, ApprovalRequest};
+use mu_common::paths::Home;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -388,56 +389,57 @@ pub fn decode_line<T: DeserializeOwned>(v: serde_json::Value) -> Decoded<T> {
 }
 
 /// What happens to the images a prompt, a queued input or a tool result carries as they cross the wire.
-struct Carry {
-    input: fn(&mut UserInput),
-    image: fn(&mut Image),
+struct Carry<'a> {
+    /// The blob store the images are read from or kept in.
+    home: &'a Home,
+    keep: bool,
 }
 
-/// Sending: an image crosses with its bytes inline, since a blob reference names a file on the
-/// machine that attached it.
-const INLINE: Carry = Carry { input: inline, image: inline_image };
-
-/// Receiving: inline images go into the receiver's own blob store.
-const KEEP: Carry = Carry { input: keep, image: keep_image };
-
-fn inline_image(img: &mut Image) {
-    if let Some(data) = image::resolve(&img.data) {
-        img.data = data;
+impl<'a> Carry<'a> {
+    /// Sending: an image crosses with its bytes inline, since a blob reference names a file on the
+    /// machine that attached it.
+    fn inline(home: &'a Home) -> Self {
+        Self { home, keep: false }
     }
-}
 
-fn keep_image(img: &mut Image) {
-    *img = image::externalize(std::mem::take(img));
-}
+    /// Receiving: inline images go into the receiver's own blob store.
+    fn keep(home: &'a Home) -> Self {
+        Self { home, keep: true }
+    }
 
-fn inline(input: &mut UserInput) {
-    input.images.iter_mut().for_each(inline_image);
-}
+    fn image(&self, img: &mut Image) {
+        if self.keep {
+            *img = image::externalize_in(self.home, std::mem::take(img));
+        } else if let Some(data) = image::resolve_in(self.home, &img.data) {
+            img.data = data;
+        }
+    }
 
-fn keep(input: &mut UserInput) {
-    input.images.iter_mut().for_each(keep_image);
-}
+    fn input(&self, input: &mut UserInput) {
+        input.images.iter_mut().for_each(|i| self.image(i));
+    }
 
-fn map_inputs(inputs: &mut [UserInput], f: fn(&mut UserInput)) {
-    inputs.iter_mut().for_each(f);
+    fn inputs(&self, inputs: &mut [UserInput]) {
+        inputs.iter_mut().for_each(|i| self.input(i));
+    }
 }
 
 fn command_inputs(c: &mut Command, carry: &Carry) {
     if let Command::Prompt(i) | Command::Steer(i) | Command::Interrupt(i) | Command::FollowUp(i) = c {
-        (carry.input)(i);
+        carry.input(i);
     }
 }
 
 fn event_inputs(e: &mut AgentEvent, carry: &Carry) {
     match e {
         AgentEvent::Queue(QueueState { steer, follow_up }) => {
-            map_inputs(steer, carry.input);
-            map_inputs(follow_up, carry.input);
+            carry.inputs(steer);
+            carry.inputs(follow_up);
         }
-        AgentEvent::QueuePopped(i) => (carry.input)(i),
-        AgentEvent::QueuedDropped(v) => map_inputs(v, carry.input),
-        AgentEvent::UserPrompt { images, .. } => images.iter_mut().for_each(carry.image),
-        AgentEvent::ToolEnd { output, .. } => output.images.iter_mut().for_each(carry.image),
+        AgentEvent::QueuePopped(i) => carry.input(i),
+        AgentEvent::QueuedDropped(v) => carry.inputs(v),
+        AgentEvent::UserPrompt { images, .. } => images.iter_mut().for_each(|i| carry.image(i)),
+        AgentEvent::ToolEnd { output, .. } => output.images.iter_mut().for_each(|i| carry.image(i)),
         _ => {}
     }
 }
@@ -512,7 +514,7 @@ impl AgentAdapter {
                 if let AgentEvent::ToolEnd { id, .. } = &ev {
                     self.parked.retain(|_, p| !matches!(p, Parked::Pty { tool, .. } if tool == id));
                 }
-                event_inputs(&mut ev, &INLINE);
+                event_inputs(&mut ev, &Carry::inline(&Home::from_env()));
                 WireEvent::Event(ev)
             }
         }
@@ -522,7 +524,7 @@ impl AgentAdapter {
     pub fn command(&mut self, c: WireCommand) -> Option<Command> {
         match c {
             WireCommand::Command(mut c) => {
-                command_inputs(&mut c, &KEEP);
+                command_inputs(&mut c, &Carry::keep(&Home::from_env()));
                 return Some(c);
             }
             WireCommand::Answer { id, answers } => {
@@ -593,15 +595,23 @@ pub struct ClientAdapter {
     out: mpsc::UnboundedSender<WireCommand>,
     /// The requests shown and not yet answered, by id: the task that waits for each reply handle.
     live: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>>,
+    /// Whose blob store the images that cross go from and to.
+    home: Home,
 }
 
 impl ClientAdapter {
+    /// An adapter for the process's own profile.
     pub fn new(out: mpsc::UnboundedSender<WireCommand>) -> Self {
-        Self { out, live: Arc::default() }
+        Self::with_home(out, Home::from_env())
+    }
+
+    /// An adapter whose images are kept in `home`'s profile's blob store.
+    pub fn with_home(out: mpsc::UnboundedSender<WireCommand>, home: Home) -> Self {
+        Self { out, live: Arc::default(), home }
     }
 
     pub fn command(&self, mut c: Command) -> WireCommand {
-        command_inputs(&mut c, &INLINE);
+        command_inputs(&mut c, &Carry::inline(&self.home));
         WireCommand::Command(c)
     }
 
@@ -689,7 +699,7 @@ impl ClientAdapter {
                 AgentEvent::Answered { approval, summary, host, answer }
             }
             WireEvent::Event(mut ev) => {
-                event_inputs(&mut ev, &KEEP);
+                event_inputs(&mut ev, &Carry::keep(&self.home));
                 ev
             }
             WireEvent::Ask { id, questions } => {
@@ -762,7 +772,7 @@ pub fn roundtrip_event(e: AgentEvent) -> AgentEvent {
     let line = to_line(&AgentAdapter::new().event(e));
     match from_line::<WireEvent>(&line) {
         Ok(WireEvent::Event(mut ev)) => {
-            event_inputs(&mut ev, &KEEP);
+            event_inputs(&mut ev, &Carry::keep(&Home::from_env()));
             ev
         }
         _ => unreachable!("an event line decodes to an event"),

@@ -1,9 +1,45 @@
 # Replaces the workspace clippy.toml for this crate, so its settings are repeated here.
 allow-unwrap-in-tests = true
 
-# The app switches profile at runtime, which no child sees through the environment: children start through
-# `mu_common::paths::command` / `tokio_command`, which pass the override on.
+# Every window runs under its own profile, held as a `mu_common::paths::Home` value, and no child sees it through
+# the environment: children start through `Home::command` / `Home::tokio_command` (or `launch::command`), and
+# the profile's files and config are read through the `Home` the window holds. The helpers that read the process's
+# profile are banned.
 disallowed-methods = [
-    { path = "std::process::Command::new", reason = "use mu_common::paths::command, which passes the app's profile to the child" },
-    { path = "tokio::process::Command::new", reason = "use mu_common::paths::tokio_command, which passes the app's profile to the child" },
+    { path = "std::process::Command::new", reason = "use launch::command or Home::command, which pass the window's profile to the child" },
+    { path = "tokio::process::Command::new", reason = "use Home::tokio_command, which passes the window's profile to the child" },
+    { path = "mu_common::paths::profile", reason = "use Home::profile on the window's Home" },
+    { path = "mu_common::paths::safe_profile", reason = "use Home::profile on the window's Home" },
+    { path = "mu_common::paths::profile_home", reason = "use Home::profile_home on the window's Home" },
+    { path = "mu_common::paths::config_path", reason = "use Home::config_path on the window's Home" },
+    { path = "mu_common::paths::load_config", reason = "use Configs::load_in with the window's Home" },
+    { path = "mu_common::paths::theme_dirs", reason = "use Home::theme_dirs on the window's Home" },
+    { path = "mu_common::paths::session_dir", reason = "use Home::session_dir on the window's Home" },
+    { path = "mu_common::paths::list_profiles", reason = "use Home::list_profiles" },
+    { path = "mu_common::paths::omp_config_root", reason = "use Home::omp_agent_dir on the window's Home" },
+    { path = "mu_common::paths::omp_agent_dir", reason = "use Home::omp_agent_dir on the window's Home" },
+    { path = "mu_base::config::Configs::load", reason = "use Configs::load_in with the window's Home" },
+    { path = "mu_base::config::save_theme_source", reason = "use save_theme_source_in with the window's Home" },
+    { path = "mu_base::config::save_hide_thinking_block", reason = "use save_hide_thinking_block_in with the window's Home" },
+    { path = "mu_base::config::omp_import", reason = "use omp_import_in with the window's Home" },
+    { path = "mu_base::config::pi_import", reason = "use pi_import_in with the window's Home" },
+    { path = "mu_base::config::models_path", reason = "use Home::profile_home on the window's Home" },
+    { path = "mu_base::config::mu_config_sets", reason = "read the window's Configs instead" },
+    { path = "mu_base::image::from_bytes", reason = "use from_bytes_in with the window's Home" },
+    { path = "mu_base::image::load", reason = "use load_in with the window's Home" },
+    { path = "mu_base::image::store_blob", reason = "use store_blob_in with the window's Home" },
+    { path = "mu_base::image::blob_path", reason = "use blob_path_in with the window's Home" },
+    { path = "mu_base::image::blob_file", reason = "use blob_file_in with the window's Home" },
+    { path = "mu_base::image::resolve", reason = "the blob store is the window's profile's: use the *_in variants" },
+    { path = "mu_base::image::store_file", reason = "the blob store is the window's profile's: use the *_in variants" },
+    { path = "mu_base::image::externalize", reason = "use externalize_in with the window's Home" },
+    { path = "mu_base::image::metadata", reason = "use metadata_in with the window's Home" },
+    { path = "mu_base::image::blob_bytes", reason = "use blob_bytes_in with the window's Home" },
+    { path = "mu_base::image::prune_blobs_now", reason = "prune the window's profile with prune_blobs" },
+    { path = "mu_base::pty::spawn", reason = "use pty::spawn_without, which takes the inherited profile variables out" },
+    { path = "mu_session::session::list::list_recent", reason = "use list_recent_in with the window's Home" },
+    { path = "mu_session::session::list::latest_for", reason = "the session files are the window's profile's" },
+    { path = "mu_session::session::list::find", reason = "the session files are the window's profile's" },
+    { path = "mu_session::session::list::find_id", reason = "the session files are the window's profile's" },
+    { path = "mu_session::session::list::profile_flag", reason = "read the profile from the window's Home" },
 ]

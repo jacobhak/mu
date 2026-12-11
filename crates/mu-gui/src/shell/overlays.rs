@@ -65,14 +65,20 @@ impl Shell {
 
     /// `C-x P` or clicking the status bar's profile: the profiles, narrowed, to switch to one (or type a new name).
     pub(super) fn switch_profile_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = paths::safe_profile();
-        let initial = palette::profiles(&[], current.as_deref());
-        let generation = self.open_palette(Mode::Narrow(Kind::Profile), initial, None, window, cx);
+        self.profile_picker(Kind::Profile, window, cx);
+    }
+
+    /// The profiles, narrowed: `Kind::Profile` switches this window to the one chosen, `Kind::WindowProfile` opens a
+    /// window on it.
+    pub(crate) fn profile_picker(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = palette::profiles(&[], self.home.profile());
+        let generation = self.open_palette(Mode::Narrow(kind), initial, None, window, cx);
+        let home = self.home.clone();
         cx.spawn(async move |this, cx| {
-            let names = guard::spawn(cx.background_executor(), paths::list_profiles).await;
+            let names = guard::spawn(cx.background_executor(), move || home.list_profiles()).await;
             ux::gone::update(&this, cx, |this, cx| {
                 if let Some(p) = this.palette.as_mut().filter(|p| p.generation == generation) {
-                    p.model.items = palette::profiles(&names, paths::safe_profile().as_deref());
+                    p.model.items = palette::profiles(&names, this.home.profile());
                     let count = p.model.rows().len();
                     if count == 0 {
                         p.model.selected = 0;
@@ -136,7 +142,7 @@ impl Shell {
 
     /// The agents `mu agent list` shows, into the open palette of `generation`.
     fn load_agents(&mut self, generation: u64, cx: &mut Context<Self>) {
-        let mu = launch::mu_binary();
+        let mu = self.mu();
         cx.spawn(async move |this, cx| {
             let rows = guard::spawn(cx.background_executor(), move || launch::list_agents(&mu)).await;
             let items = rows.map(|rows| palette::agents(&rows));
@@ -213,6 +219,10 @@ impl Shell {
                 }
             }
             Outcome::SwitchProfile(target) => self.switch_profile(target, window, cx),
+            Outcome::OpenWindow(target) => {
+                let home = self.home.clone().with_profile(target);
+                crate::app::new_window(cx, home);
+            }
             Outcome::OpenView(name) => {
                 self.open_view(name, target, cx);
                 self.after_change(window, cx);

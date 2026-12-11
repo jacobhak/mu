@@ -35,7 +35,7 @@ pub fn live(km: &Keymap, b: &Bind) -> bool {
 }
 
 /// The `window` actions the app carries out: the shell's `window_action`, and the app's own (`app.rs`: quit,
-/// settings, closing the last tile). A test runs each through the shell.
+/// settings, closing the last tile, and the windows' own: `APP_ACTIONS`). A test runs each through the shell.
 pub const WINDOW_ACTIONS: &[&str] = &[
     "agent_palette",
     "full_palette",
@@ -63,6 +63,10 @@ pub const WINDOW_ACTIONS: &[&str] = &[
     "agent_7",
     "agent_8",
     "agent_9",
+    "new_window",
+    "new_window_profile",
+    "next_window",
+    "close_window",
     "split",
     "split_right",
     "split_down",
@@ -100,6 +104,10 @@ pub const WINDOW_ACTIONS: &[&str] = &[
     "settings",
     "quit",
 ];
+
+/// The `window` actions the app takes itself (`app.rs`), as they are about the windows, not what one shows.
+pub const APP_ACTIONS: &[&str] =
+    &["quit", "settings", "new_window", "new_window_profile", "next_window", "close_window"];
 
 /// The `chat` actions a session carries out on top of the composer's own keys (`session.rs` `on_run`).
 pub const CHAT_ACTIONS: &[&str] = &[
@@ -588,9 +596,23 @@ pub fn plain_warnings(warnings: Vec<String>) -> Vec<String> {
 /// that the new plan no longer has is bound to `NoAction` first (the new bindings come after it and win).
 pub fn install(cx: &mut App, cfg: &MuKeys) -> Vec<String> {
     let (km, warnings) = Keymap::build(cfg);
-    let mut warnings = plain_warnings(warnings);
+    bind(cx, &km, plain_warnings(warnings))
+}
+
+/// The window the user is in has its own `[keys]` (its profile's): its keymap's bindings are the ones in effect.
+/// Binds them only when they differ from the ones in effect; returns whether they did.
+pub fn follow(cx: &mut App, km: &Keymap) -> bool {
+    let planned = plan(km);
+    if cx.try_global::<Installed>().is_some_and(|i| i.0 == planned) {
+        return false;
+    }
+    bind(cx, km, Vec::new());
+    true
+}
+
+fn bind(cx: &mut App, km: &Keymap, mut warnings: Vec<String>) -> Vec<String> {
     let mut bindings = Vec::new();
-    let planned = plan(&km);
+    let planned = plan(km);
     // gate: allow(swallowed-error) no earlier install: nothing to unbind
     let before = cx.try_global::<Installed>().map(|i| i.0.clone()).unwrap_or_default();
     let first = before.is_empty();
@@ -863,8 +885,9 @@ mod pressed {
     fn golden() -> Vec<(String, String)> {
         let text = include_str!("../../mu-front/golden/keys-defaults.txt");
         text.lines()
-            .filter_map(|l| l.split_once(": ").map(|(id, _)| id))
-            .filter_map(|id| id.split_once('.'))
+            .filter_map(|l| l.split_once(": "))
+            .filter(|(_, keys)| !keys.trim().is_empty())
+            .filter_map(|(id, _)| id.split_once('.'))
             .filter(|(ctx, _)| ROUTED.contains(ctx))
             .map(|(c, n)| (c.to_string(), n.to_string()))
             .collect()

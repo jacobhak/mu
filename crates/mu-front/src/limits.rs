@@ -33,5 +33,12 @@ pub const ARTIFACT_PAGE_BYTES: usize = 64 * 1024;
 /// store). A remote front end is sent it once; it never holds more than a page.
 pub use mu_base::artifact::DOC_MAX_BYTES as ARTIFACT_DOC_MAX_BYTES;
 
+/// How long a second launch of the desktop app waits for the running app's answer, and the running app waits for a
+/// second launch's request.
+pub const HANDOFF_WAIT: Duration = Duration::from_secs(2);
+
+/// The longest request line the running desktop app reads from a second launch, in bytes.
+pub const HANDOFF_LINE_BYTES: u64 = 4096;
+
 /// How often `mu agent list` is polled.
 pub const LIST_POLL: Duration = Duration::from_secs(2);

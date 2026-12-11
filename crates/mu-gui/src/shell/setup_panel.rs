@@ -62,13 +62,13 @@ impl Shell {
         self.run_setup(acts, window, cx);
     }
 
-    /// Settings wrote the config: the window takes its theme and its keys now, as `/theme` does, not at the next start.
+    /// Settings wrote the config of this window's profile: the window takes its theme, zoom and keys now, as `/theme`
+    /// does, not at the next start. The app's keys and menus change with it only when this is the window the user is
+    /// in; another window takes them when it comes forward.
     pub fn apply_config(&mut self, cfg: &Configs, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_theme(cfg.gui_theme_source(), window, cx);
-        crate::zoom::set(cx, cfg.mu.gui.zoom);
+        let zoomed = crate::zoom::clamp(cfg.mu.gui.zoom) != crate::zoom::clamp(self.opts.gui.zoom);
         // The warnings (an unknown action, a clash) are Settings' own to show: its Keys pane lists them.
-        // gate: allow(swallowed-error) the Keys pane lists these warnings
-        let _ = crate::keys::install(cx, &cfg.mu.keys);
         let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
         self.km = km.clone();
         self.setup.keys_are(km.clone());
@@ -79,6 +79,8 @@ impl Shell {
             h.view.update(cx, |v, _| v.set_keymap(km.clone()));
         }
         self.opts.gui = cfg.mu.gui;
+        let notify = cfg.mu.notify;
+        self.hub.update(cx, |h, cx| h.set_notify(notify, cx));
         let hints = self.opts.gui.shortcut_hints;
         for s in self.sessions.values() {
             s.update(cx, |s, cx| s.set_hints(hints, cx));
@@ -87,6 +89,12 @@ impl Shell {
         let counts = self.opts.gui.jump_counts;
         for h in &self.views {
             h.view.update(cx, |v, cx| v.set_hints(hints, counts, cx));
+        }
+        if zoomed {
+            crate::zoom::refresh(cx);
+        }
+        if crate::windows::is_front(cx, window) {
+            self.take_app(cx);
         }
         self.after_change(window, cx);
     }
@@ -236,7 +244,7 @@ impl Shell {
                 Act::WebDone(ready) => self.web_done(ready),
                 Act::SaveTheme(name) => {
                     if let Some(v) = view {
-                        let saved = mu_base::config::save_theme_source(name);
+                        let saved = mu_base::config::save_theme_source_in(&self.home, name);
                         v.update(cx, |s, _| match saved {
                             Ok(()) => s.say(&format!("Theme {name}, saved to config.toml")),
                             Err(e) => s.error(&format!("Theme {name} is on for this session, but not saved: {e}")),

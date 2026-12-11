@@ -3,6 +3,7 @@
 
 use crate::shell::{SessionKey, ViewKind};
 use crate::tiling::{Axis, Node, TileId};
+use mu_common::paths::Home;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -215,8 +216,8 @@ struct File {
 }
 
 /// The layouts file: `<profile home>/gui/layouts.toml`.
-pub fn path() -> PathBuf {
-    mu_common::paths::profile_home().join("gui").join("layouts.toml")
+pub fn path(home: &Home) -> PathBuf {
+    home.profile_home().join("gui").join("layouts.toml")
 }
 
 /// The layouts of a file. A missing or unreadable file holds none.
@@ -241,14 +242,14 @@ fn read_map(path: &Path) -> io::Result<BTreeMap<String, LayoutNode>> {
 
 impl Layouts {
     /// Reads the layouts file: before the window exists, or off the UI thread.
-    pub fn load() -> Self {
-        Self::load_from(&path())
+    pub fn load(home: &Home) -> Self {
+        Self::load_from(&path(home))
     }
 
     /// No layouts, with the default file as where they would be saved: a scene's.
     #[cfg(any(test, feature = "shots"))]
     pub fn empty() -> Self {
-        Self { path: path(), map: BTreeMap::new() }
+        Self { path: path(&Home::from_env()), map: BTreeMap::new() }
     }
 
     pub fn load_from(path: &Path) -> Self {

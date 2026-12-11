@@ -1,9 +1,38 @@
 # Replaces the workspace clippy.toml for this crate, so its settings are repeated here.
 allow-unwrap-in-tests = true
 
-# The app switches profile at runtime, which no child sees through the environment: children start through
-# `mu_common::paths::command` / `tokio_command`, which pass the override on.
+# `mu-gui` runs every window under its own profile, held as a `mu_common::paths::Home` value, and `mu-front` serves
+# it: children start through `Home::command` / `Home::tokio_command`, and the profile's files and config are read
+# through the `Home` the caller passes. The helpers that read the process's profile are banned.
 disallowed-methods = [
-    { path = "std::process::Command::new", reason = "use mu_common::paths::command, which passes the app's profile to the child" },
-    { path = "tokio::process::Command::new", reason = "use mu_common::paths::tokio_command, which passes the app's profile to the child" },
+    { path = "std::process::Command::new", reason = "use Home::command, which passes the caller's profile to the child" },
+    { path = "tokio::process::Command::new", reason = "use Home::tokio_command, which passes the caller's profile to the child" },
+    { path = "mu_common::paths::profile", reason = "use Home::profile on the caller's Home" },
+    { path = "mu_common::paths::safe_profile", reason = "use Home::profile on the caller's Home" },
+    { path = "mu_common::paths::profile_home", reason = "use Home::profile_home on the caller's Home" },
+    { path = "mu_common::paths::config_path", reason = "use Home::config_path on the caller's Home" },
+    { path = "mu_common::paths::load_config", reason = "use Configs::load_in with the caller's Home" },
+    { path = "mu_common::paths::theme_dirs", reason = "use Home::theme_dirs on the caller's Home" },
+    { path = "mu_common::paths::session_dir", reason = "use Home::session_dir on the caller's Home" },
+    { path = "mu_common::paths::list_profiles", reason = "use Home::list_profiles" },
+    { path = "mu_common::paths::omp_config_root", reason = "use Home::omp_agent_dir on the caller's Home" },
+    { path = "mu_common::paths::omp_agent_dir", reason = "use Home::omp_agent_dir on the caller's Home" },
+    { path = "mu_base::config::Configs::load", reason = "use Configs::load_in with the caller's Home" },
+    { path = "mu_base::config::save_theme_source", reason = "use save_theme_source_in with the caller's Home" },
+    { path = "mu_base::config::save_hide_thinking_block", reason = "use save_hide_thinking_block_in with the caller's Home" },
+    { path = "mu_base::config::omp_import", reason = "use omp_import_in with the caller's Home" },
+    { path = "mu_base::config::pi_import", reason = "use pi_import_in with the caller's Home" },
+    { path = "mu_base::config::models_path", reason = "use Home::profile_home on the caller's Home" },
+    { path = "mu_base::config::mu_config_sets", reason = "read the caller's Configs instead" },
+    { path = "mu_base::image::from_bytes", reason = "use from_bytes_in with the caller's Home" },
+    { path = "mu_base::image::load", reason = "use load_in with the caller's Home" },
+    { path = "mu_base::image::store_blob", reason = "use store_blob_in with the caller's Home" },
+    { path = "mu_base::image::blob_path", reason = "use blob_path_in with the caller's Home" },
+    { path = "mu_base::image::blob_file", reason = "use blob_file_in with the caller's Home" },
+    { path = "mu_base::image::resolve", reason = "the blob store is the caller's profile's: use resolve_in" },
+    { path = "mu_base::image::store_file", reason = "the blob store is the caller's profile's: use store_file_in" },
+    { path = "mu_base::image::externalize", reason = "use externalize_in with the caller's Home" },
+    { path = "mu_base::image::metadata", reason = "use metadata_in with the caller's Home" },
+    { path = "mu_base::image::blob_bytes", reason = "use blob_bytes_in with the caller's Home" },
+    { path = "mu_base::image::prune_blobs_now", reason = "prune the caller's profile with prune_blobs" },
 ]

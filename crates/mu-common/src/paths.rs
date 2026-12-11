@@ -1,17 +1,23 @@
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 
-/// Process-local profile override set when the GUI switches profiles in place (avoids `std::env::set_var` UB).
-/// `None` means read from the environment (`PROFILE_VARS`); `Some(p)` means `p` is the active profile.
-static PROFILE_OVERRIDE: RwLock<Option<Option<String>>> = RwLock::new(None);
+/// The longest path a unix socket address takes with margin: `sun_path` holds 104 bytes on macOS and 108 on Linux,
+/// the terminating NUL included.
+const SOCKET_PATH_MAX: usize = 100;
+
+/// FNV-1a: a hash that is the same in every build, as two mu versions must name one socket alike.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
 
 /// The roots mu derives its paths from. Production reads them from the environment (`Home::from_env`);
 /// code that takes a `Home` is tested with `Home::at`, without touching process-wide variables.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Home {
     home: PathBuf,
     mu_home: PathBuf,
     profile: Option<String>,
+    /// The profile was chosen with `with_profile`, not read from the environment: children then get it explicitly.
+    explicit: bool,
 }
 
 impl Home {
@@ -22,13 +28,66 @@ impl Home {
             Some(d) if !d.is_empty() => PathBuf::from(d),
             _ => home.join(".mu"),
         };
-        Self { home, mu_home, profile: profile() }
+        Self { home, mu_home, profile: profile(), explicit: false }
     }
 
     /// `home` as the user's home with mu's state under `<home>/.mu` and no profile.
     pub fn at(home: impl Into<PathBuf>) -> Self {
         let home = home.into();
-        Self { mu_home: home.join(".mu"), home, profile: None }
+        Self { mu_home: home.join(".mu"), home, profile: None, explicit: false }
+    }
+
+    /// The same roots under `profile` (an empty name is no profile). The profile is then explicit: children of
+    /// `command` run under it whatever the environment says.
+    pub fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile.filter(|s| !s.is_empty());
+        self.explicit = true;
+        self
+    }
+
+    /// Whether the profile was chosen with `with_profile` (see `command`).
+    pub fn is_explicit(&self) -> bool {
+        self.explicit
+    }
+
+    /// The profile's name when it is safe as a path component, else `None` (the default profile).
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref().filter(|p| valid_profile_name(p))
+    }
+
+    /// A command whose child runs under this profile when it was chosen with `with_profile`, whatever the process
+    /// environment says: the profile is set as `MU_PROFILE`, or the profile variables are removed for the default
+    /// profile. Without that the child inherits the environment as it is.
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        if self.explicit {
+            for k in PROFILE_VARS {
+                command.env_remove(k);
+            }
+            if let Some(p) = &self.profile {
+                command.env("MU_PROFILE", p);
+            }
+        }
+        command
+    }
+
+    /// `command` for tokio.
+    pub fn tokio_command(&self, program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+        tokio::process::Command::from(self.command(program))
+    }
+
+    /// omp's agent directory under this profile (see `omp_agent_dir`).
+    pub fn omp_agent_dir(&self) -> PathBuf {
+        if self.profile.is_some() {
+            return match self.profile() {
+                Some(p) => self.home.join(".omp/profiles").join(p).join("agent"),
+                None => self.home.join(".omp/agent"),
+            };
+        }
+        match std::env::var_os("PI_CODING_AGENT_DIR") {
+            Some(d) if !d.is_empty() => PathBuf::from(d),
+            _ => self.home.join(".omp/agent"),
+        }
     }
 
     /// Keeps the home directory but keeps mu's state in `mu_home` (what `MU_HOME` does).
@@ -49,6 +108,29 @@ impl Home {
     /// See `profile_home`.
     pub fn profile_home(&self) -> PathBuf {
         profile_subdir(self.mu_home.clone(), self.profile.as_deref())
+    }
+
+    /// The file listing the desktop app's open windows: one for the install, whatever the profile.
+    pub fn windows_file(&self) -> PathBuf {
+        self.mu_home.join("gui").join("windows.json")
+    }
+
+    /// The unix socket a running desktop app listens on for a second launch: one for the install, whatever the
+    /// profile, `<mu home>/gui/app.sock`. When that path is too long for a socket address (`SOCKET_PATH_MAX`) it is
+    /// `mu-gui-<hash of the mu home>.sock` in the runtime directory (`$XDG_RUNTIME_DIR`), else in
+    /// `<temp dir>/mu-gui-<uid>/`, a folder of the user's own (the caller makes it 0700 and refuses one that is
+    /// somebody else's), so one install always has one socket.
+    pub fn gui_socket(&self) -> PathBuf {
+        let path = self.mu_home.join("gui").join("app.sock");
+        if path.to_string_lossy().len() <= SOCKET_PATH_MAX {
+            return path;
+        }
+        let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
+            Some(d) if !d.is_empty() => PathBuf::from(d),
+            // SAFETY: `geteuid` reads the process's credentials and cannot fail.
+            _ => std::env::temp_dir().join(format!("mu-gui-{}", unsafe { libc::geteuid() })),
+        };
+        dir.join(format!("mu-gui-{:016x}.sock", fnv1a(self.mu_home.to_string_lossy().as_bytes())))
     }
 
     /// The files `config.toml` is read from: the shared one, then this profile's own over it.
@@ -119,53 +201,8 @@ pub fn expand_tilde(p: &str, home: &Path) -> Option<PathBuf> {
 /// The environment variables that name the profile, in order: mu's own, then omp's and pi's.
 pub const PROFILE_VARS: [&str; 3] = ["MU_PROFILE", "OMP_PROFILE", "PI_PROFILE"];
 
-/// Sets the active profile for this process without mutating environment variables.
-pub fn set_profile(profile: Option<String>) {
-    let profile = profile.filter(|s| !s.is_empty());
-    *PROFILE_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = Some(profile);
-}
-
-/// Clears any runtime profile override so `profile()` reads from the environment again.
-pub fn clear_profile_override() {
-    *PROFILE_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-/// The runtime profile override, if one has been set via `set_profile`.
-pub fn profile_override() -> Option<Option<String>> {
-    PROFILE_OVERRIDE.read().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// A command whose child sees this process's runtime profile override. The override is not an environment variable,
-/// so a child that reads its profile from the environment (`mu`, `mu-remote`) would have none; without an override
-/// the child inherits the environment as it is. The apps that switch profile at runtime (`mu-gui`, and `mu-front`
-/// for it) start every child through this or `tokio_command`: their clippy.toml bans `Command::new`.
-pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut command = std::process::Command::new(program);
-    apply_override(&mut command, profile_override());
-    command
-}
-
-/// `command` for tokio.
-pub fn tokio_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
-    tokio::process::Command::from(command(program))
-}
-
-fn apply_override(command: &mut std::process::Command, overridden: Option<Option<String>>) {
-    let Some(profile) = overridden else { return };
-    for k in PROFILE_VARS {
-        command.env_remove(k);
-    }
-    if let Some(p) = profile {
-        command.env("MU_PROFILE", p);
-    }
-}
-
-/// The active profile name (runtime override if set, else `MU_PROFILE`, else `OMP_PROFILE`, else `PI_PROFILE`;
-/// an empty one is unset), if any.
+/// The active profile name (`MU_PROFILE`, else `OMP_PROFILE`, else `PI_PROFILE`; an empty one is unset), if any.
 pub fn profile() -> Option<String> {
-    if let Some(overridden) = profile_override() {
-        return overridden;
-    }
     PROFILE_VARS.iter().find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
 }
 
@@ -307,20 +344,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_child_sees_the_profile_the_app_switched_to_and_inherits_the_environment_without_one() {
-        let envs = |over| {
-            let mut c = std::process::Command::new("x");
-            apply_override(&mut c, over);
-            c.get_envs()
+    fn the_gui_socket_is_in_the_mu_home_unless_that_path_is_too_long_for_an_address() {
+        let short = Home::at("/h").with_mu_home("/h/.mu");
+        assert_eq!(short.gui_socket(), PathBuf::from("/h/.mu/gui/app.sock"));
+        let long = Home::at("/h").with_mu_home(format!("/h/{}", "d".repeat(120)));
+        let socket = long.gui_socket();
+        assert!(socket.to_string_lossy().len() <= SOCKET_PATH_MAX, "{socket:?}");
+        assert_eq!(socket, long.clone().with_profile(Some("work".into())).gui_socket(), "one socket per install");
+        assert_ne!(socket, Home::at("/h").with_mu_home(format!("/h/{}", "e".repeat(120))).gui_socket());
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn a_home_runs_its_children_under_its_own_profile_whatever_the_environment_says() {
+        let envs = |home: &Home| {
+            home.command("x")
+                .get_envs()
                 .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
                 .collect::<Vec<_>>()
         };
-        assert!(envs(None).is_empty());
-        let set = envs(Some(Some("private".into())));
-        assert!(set.contains(&("MU_PROFILE".into(), Some("private".into()))));
-        assert!(set.contains(&("OMP_PROFILE".into(), None)), "the other profile variables are cleared: {set:?}");
-        let none = envs(Some(None));
-        assert!(none.contains(&("MU_PROFILE".into(), None)), "{none:?}");
+        let work = Home::at("/h").with_profile(Some("work".into()));
+        let set = |k: &str, v: Option<&str>| (k.to_string(), v.map(String::from));
+        assert_eq!(
+            envs(&work),
+            [set("MU_PROFILE", Some("work")), set("OMP_PROFILE", None), set("PI_PROFILE", None)],
+            "the profile is set, and the ones omp and pi name are removed"
+        );
+        let default = Home::at("/h").with_profile(None);
+        assert_eq!(
+            envs(&default),
+            [set("MU_PROFILE", None), set("OMP_PROFILE", None), set("PI_PROFILE", None)],
+            "the default profile removes every profile variable"
+        );
+        assert_eq!(work.profile(), Some("work"));
+        assert_eq!(default.with_profile(Some(String::new())).profile(), None);
+    }
+
+    #[test]
+    fn a_home_without_an_explicit_profile_leaves_its_children_the_environment_as_it_is() {
+        let envs = |c: &std::process::Command| c.get_envs().count();
+        assert_eq!(envs(&Home::at("/h").command("x")), 0);
+        assert_eq!(envs(&Home::from_env().command("x")), 0);
+        assert_eq!(Home::at("/h").tokio_command("x").as_std().get_envs().count(), 0);
+        assert_eq!(envs(&Home::at("/h").with_profile(None).command("x")), PROFILE_VARS.len(), "explicit default");
     }
 
     #[test]
@@ -385,32 +451,5 @@ mod tests {
         let home = Home::at(&base).with_mu_home(&base);
         assert_eq!(home.list_profiles(), ["alpha", "work"]);
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn profile_override_controls_active_profile_and_can_be_cleared() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                clear_profile_override();
-            }
-        }
-        let _reset = Reset;
-        set_profile(Some("work".into()));
-        assert_eq!(profile().as_deref(), Some("work"));
-        assert_eq!(profile_override(), Some(Some("work".into())));
-        let said = command("sh").args(["-c", "printf %s \"$MU_PROFILE\""]).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&said.stdout), "work", "a child of `command` sees the override");
-        let has = |c: &tokio::process::Command| {
-            c.as_std().get_envs().any(|(k, v)| k == "MU_PROFILE" && v.is_some_and(|v| v == "work"))
-        };
-        assert!(has(&tokio_command("sh")), "a child of `tokio_command` sees it too");
-        set_profile(None);
-        assert_eq!(profile(), None);
-        assert_eq!(profile_override(), Some(None));
-        set_profile(Some(String::new()));
-        assert_eq!(profile(), None);
-        clear_profile_override();
-        assert_eq!(profile_override(), None);
     }
 }

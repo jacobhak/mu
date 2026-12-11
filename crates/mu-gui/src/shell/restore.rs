@@ -1,13 +1,14 @@
-//! The workspace: the window's tabs as data (`workspace.rs`), written as they change, and tabs built back from it at
-//! start. A session comes back by its agent when that still runs, else by an agent started on its session file.
+//! The workspace: the window's tabs as data (`workspace.rs`), handed to the window registry as they change (which
+//! writes `windows.json`), and tabs built back from it. A session comes back by its agent when that still runs, else
+//! by an agent started on its session file.
 use super::*;
 use crate::tiling::Focus;
-use crate::workspace::{self, Mode, SavedAgents, SavedBar, SavedFocus, SavedSession, SavedTab, WindowState, Workspace};
+use crate::workspace::{Mode, SavedAgents, SavedBar, SavedFocus, SavedSession, SavedTab, WindowState, Workspace};
 use gpui::WindowBounds;
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-/// How long a started agent is waited for before the workspace is written without it.
+/// How long a started agent is waited for before the workspace is recorded without it.
 const STARTING_WAIT: Duration = Duration::from_secs(30);
 
 impl Shell {
@@ -74,10 +75,9 @@ impl Shell {
         Workspace { active: self.active, window: Some(window), left, tabs, sessions: files.into_inner(), agents }
     }
 
-    /// Queues the workspace for writing when it differs from the last one. One write runs at a time, so the file is
-    /// always a whole workspace and the last one queued is the last written.
+    /// Hands the workspace to the window registry when it differs from the last one.
     pub(super) fn persist_workspace(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.persist || workspace::frozen() || self.tabs.is_empty() {
+        if !self.persist || self.tabs.is_empty() {
             return;
         }
         // A restored session whose agent has not said its file yet would be left out: wait for it.
@@ -94,33 +94,21 @@ impl Shell {
             return;
         }
         self.ws_last = Some(snapshot.clone());
-        self.ws_want = Some(snapshot);
-        self.write_workspace(cx);
+        crate::windows::record(cx, window.window_handle().window_id(), snapshot);
     }
 
-    fn write_workspace(&mut self, cx: &mut Context<Self>) {
-        if self.ws_writing {
-            return;
-        }
-        let Some(workspace) = self.ws_want.take() else { return };
-        let path = workspace::path();
-        let generation = self.profile_generation;
-        self.ws_writing = true;
-        cx.spawn(async move |this, cx| {
-            let saved = guard::spawn(cx.background_executor(), move || workspace.save_to(&path)).await;
-            ux::gone::update(&this, cx, |this, cx| {
-                if this.profile_generation != generation {
-                    return;
-                }
-                this.ws_writing = false;
-                if let Err(e) = saved {
-                    this.note = Some(format!("cannot save the window's layout: {e}").into());
-                    cx.notify();
-                }
-                this.write_workspace(cx);
-            });
-        })
-        .detach();
+    /// The agents this window has a tile or a session on: what another window opening the same layout leaves out.
+    pub(crate) fn shown_agents(&self, cx: &App) -> BTreeSet<String> {
+        self.sessions
+            .iter()
+            .filter_map(|(k, v)| self.opened.get(k).cloned().or_else(|| v.read(cx).agent_id().map(str::to_string)))
+            .collect()
+    }
+
+    /// Says `text` in the status bar.
+    pub(crate) fn show_note(&mut self, text: String, cx: &mut Context<Self>) {
+        self.note = Some(text.into());
+        cx.notify();
     }
 
     /// A tile on an agent of a remote, attached again from what the workspace saved of it, as an observer and
@@ -144,7 +132,7 @@ impl Shell {
         }
         self.opened.insert(key, id.to_string());
         self.remote_tiles.insert(key, saved.clone());
-        let link = attach_link_of(&a.command, a.helper.as_deref(), a.state_key.as_deref());
+        let link = attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref());
         self.attach_link(key, None, link, Role::Observe, window, cx);
         key
     }

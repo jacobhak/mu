@@ -41,7 +41,8 @@ impl SessionView {
         }) else {
             return false;
         };
-        let stored = guard::spawn(cx.background_executor(), move || mu_base::image::from_bytes(bytes));
+        let home = self.home.clone();
+        let stored = guard::spawn(cx.background_executor(), move || mu_base::image::from_bytes_in(&home, bytes));
         cx.spawn_in(window, async move |this, cx| {
             let stored = stored.await;
             ux::gone::update_in(&this, cx, |this, window, cx| match stored {
@@ -60,12 +61,13 @@ impl SessionView {
             return;
         }
         let remote = self.host_name != mu_common::host::name();
+        let home = self.home.clone();
         let taken = guard::spawn(cx.background_executor(), move || {
             paths
                 .into_iter()
                 .map(|p| {
                     if is_picture(&p) {
-                        match mu_base::image::load(&p) {
+                        match mu_base::image::load_in(&home, &p) {
                             Ok(img) => Taken::Image(img),
                             Err(e) => Taken::Failed(format!("{}: {e}", p.display())),
                         }

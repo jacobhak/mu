@@ -6,6 +6,7 @@ use crate::ux;
 use mu_base::events::PtyInput;
 use mu_base::process::terminate_group;
 use mu_base::pty;
+use mu_common::paths::Home;
 use mu_common::text::sh_quote;
 use mu_front::child::{ChildThen, Effect, RunChild, child_done};
 use mu_front::terminal::Terminal;
@@ -151,7 +152,7 @@ impl Running {
 }
 
 /// Starts `run` for a window of `area` cells (width, height). A program that cannot start is reported as `Failed`.
-pub fn run(run: RunChild, editors: &Editors, area: (usize, usize)) -> Started {
+pub fn run(home: &Home, run: RunChild, editors: &Editors, area: (usize, usize)) -> Started {
     let RunChild { argv, env, cwd, then } = run;
     if matches!(then, ChildThen::Take | ChildThen::Attach) {
         return Started::Native;
@@ -165,17 +166,19 @@ pub fn run(run: RunChild, editors: &Editors, area: (usize, usize)) -> Started {
     let (input_tx, input_rx) = unbounded_channel();
     let (line, mode, job, terminal) = match plan {
         Plan::Visual { program, argv } => {
-            let job = Job::Command { argv, env, cwd, report: true };
+            let job = Job::Command { home: home.clone(), argv, env, cwd, report: true };
             (format!("Editing in {program}…"), Mode::Visual, job, None)
         }
         Plan::Default { argv, waits } => {
-            let job = Job::Command { argv, env, cwd, report: waits };
+            let job = Job::Command { home: home.clone(), argv, env, cwd, report: waits };
             ("Editing in the default app".to_string(), Mode::Default, job, None)
         }
         Plan::Terminal { program, argv } => {
             let command = argv.iter().map(|a| sh_quote(&a.to_string_lossy())).collect::<Vec<_>>().join(" ");
             let size = Terminal::size_for(area.0, area.1);
             let term = Terminal::new(program.clone(), input_tx.clone(), size);
+            let env =
+                env.into_iter().chain(home.profile().map(|p| ("MU_PROFILE".to_string(), p.to_string()))).collect();
             let job = Job::Pty { command, env, cwd, size };
             (format!("Editing in {program}…"), Mode::Terminal, job, Some(term))
         }
@@ -195,7 +198,7 @@ fn tell(out: &UnboundedSender<ChildEvent>, event: ChildEvent) {
 
 enum Job {
     /// Run with no terminal. `report` sends the exit; without it the exit comes from `Running::done`.
-    Command { argv: Vec<OsString>, env: Vec<(String, String)>, cwd: PathBuf, report: bool },
+    Command { home: Home, argv: Vec<OsString>, env: Vec<(String, String)>, cwd: PathBuf, report: bool },
     /// Run in a pty with its screen (`size`: columns, rows) reported as output.
     Pty { command: String, env: Vec<(String, String)>, cwd: PathBuf, size: (u16, u16) },
 }
@@ -213,13 +216,16 @@ fn work(job: Job, input: UnboundedReceiver<PtyInput>, out: UnboundedSender<Child
     let mut input = input;
     rt.block_on(async move {
         match job {
-            Job::Command { argv, env, cwd, report } => command(argv, env, cwd, report, &mut input, &out).await,
+            Job::Command { home, argv, env, cwd, report } => {
+                command(&home, argv, env, cwd, report, &mut input, &out).await
+            }
             Job::Pty { command: line, env, cwd, size } => pty_run(&line, env, cwd, size, &mut input, &out).await,
         }
     });
 }
 
 async fn command(
+    home: &Home,
     argv: Vec<OsString>,
     env: Vec<(String, String)>,
     cwd: PathBuf,
@@ -231,7 +237,7 @@ async fn command(
         tell(out, ChildEvent::Exited(Err("no program to run".into())));
         return;
     };
-    let mut cmd = mu_common::paths::tokio_command(program);
+    let mut cmd = home.tokio_command(program);
     // The window has no terminal to give the program: its streams go nowhere.
     // Its own group, so Cancel reaches what the shell started too.
     crate::launch::unmask(cmd.as_std_mut());
@@ -290,7 +296,9 @@ async fn pty_run(
     out: &UnboundedSender<ChildEvent>,
 ) {
     let env: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let pty::Pty { io, mut child } = match pty::spawn(command, &cwd, size.0, size.1, &env) {
+    // The window's profile is in `env` when it has one; the app's own (an inherited variable) is not the child's.
+    let scrub = mu_common::paths::PROFILE_VARS;
+    let pty::Pty { io, mut child } = match pty::spawn_without(command, &cwd, size.0, size.1, &env, &scrub) {
         Ok(p) => p,
         Err(e) => {
             tell(out, ChildEvent::Exited(Err(format!("cannot start the program: {e}"))));
@@ -478,7 +486,12 @@ mod tests {
 
     #[test]
     fn take_and_attach_are_sessions_for_the_shell() {
-        let started = run(RunChild::take(Path::new("/mu"), Path::new("/s/a.jsonl")), &Editors::default(), (80, 24));
+        let started = run(
+            &Home::from_env(),
+            RunChild::take(Path::new("/mu"), Path::new("/s/a.jsonl")),
+            &Editors::default(),
+            (80, 24),
+        );
         assert!(matches!(started, Started::Native));
     }
 
@@ -488,6 +501,7 @@ mod tests {
         let file = dir.join("draft.md");
         std::fs::write(&file, "x").unwrap();
         let started = run(
+            &Home::from_env(),
             RunChild { argv: Vec::new(), env: Vec::new(), cwd: None, then: composer(&file) },
             &Editors::default(),
             (80, 24),
@@ -506,6 +520,7 @@ mod tests {
         let visual = script(&dir, "printf edited > \"$1\"");
         let argv = RunChild::editor("vi", &file, composer(&file)).argv;
         let Started::Running(mut run) = run(
+            &Home::from_env(),
             RunChild { argv, env: Vec::new(), cwd: None, then: composer(&file) },
             &editors(Some(&visual), None),
             (80, 24),
@@ -528,6 +543,7 @@ mod tests {
         let visual = script(&dir, "sleep 20");
         let argv = RunChild::editor("vi", &file, composer(&file)).argv;
         let Started::Running(mut run) = run(
+            &Home::from_env(),
             RunChild { argv, env: Vec::new(), cwd: None, then: composer(&file) },
             &editors(Some(&visual), None),
             (80, 24),
@@ -549,6 +565,7 @@ mod tests {
         let editor = script(&dir, "echo opened-in-pty");
         let argv = RunChild::editor("vi", &file, composer(&file)).argv;
         let Started::Running(mut run) = run(
+            &Home::from_env(),
             RunChild { argv, env: Vec::new(), cwd: None, then: composer(&file) },
             &editors(None, Some(&editor)),
             (80, 24),

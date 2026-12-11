@@ -146,7 +146,7 @@ fn live_sessions(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |a: LiveArgs| {
         let mut live = local(a);
         async move {
-            let remote = remote_rows(&l.sessions.sources).await;
+            let remote = remote_rows(&mu_common::paths::Home::from_env(), &l.sessions.sources).await;
             let mut names: Vec<String> = remote.targets.keys().cloned().collect();
             names.sort();
             live.rows.extend(remote.rows);
@@ -238,7 +238,7 @@ fn remote_action(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 return Err(format!("this row offers no {}; the list may be out of date", a.action));
             };
             let stdin = (a.action == "notify").then(|| a.text.unwrap_or_default());
-            run_action(&argv, stdin, None, ACTION_WAIT).await
+            run_action(&mu_common::paths::Home::from_env(), &argv, stdin, None, ACTION_WAIT).await
         }
     })
 }
@@ -252,7 +252,7 @@ fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let dir = l.cwd();
         let l = l.clone();
         async move {
-            let (row, actions) = start_on_remote(argv, a, &dir).await?;
+            let (row, actions) = start_on_remote(&mu_common::paths::Home::from_env(), argv, a, &dir).await?;
             if let Some(host) = row.host.clone() {
                 let id = row.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 l.sessions.actions.borrow_mut().insert((host, id), actions);
@@ -266,7 +266,7 @@ fn new_agent(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 fn remote_maintain(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |a: MaintainArgs| {
         let known = l.sessions.maintain.borrow().clone();
-        async move { maintain(known, a).await }
+        async move { maintain(&mu_common::paths::Home::from_env(), known, a).await }
     })
 }
 

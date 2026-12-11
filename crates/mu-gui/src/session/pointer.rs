@@ -224,7 +224,7 @@ impl SessionView {
     /// The image the Quick Look panel shows.
     pub(super) fn quick_image(&self, cx: &App) -> Option<(usize, ImageRef)> {
         if let Some(n) = self.pointer.quick_draft {
-            return self.composer.read(cx).images().get(n).map(|i| (n + 1, ImageRef::of(i)));
+            return self.composer.read(cx).images().get(n).map(|i| (n + 1, ImageRef::of(&self.home, i)));
         }
         let (id, index) = self.pointer.quick?;
         let images = match &self.agent.entry(id)?.block {

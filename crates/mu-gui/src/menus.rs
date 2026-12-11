@@ -8,7 +8,7 @@
 
 use crate::keys::Run;
 use crate::ux::copy::term;
-use gpui::{Action, App, Menu as NativeMenu, MenuItem as NativeItem, OsAction};
+use gpui::{Action, App, Global, Menu as NativeMenu, MenuItem as NativeItem, OsAction};
 use gpui_component::input;
 
 #[derive(Clone, Copy, Debug)]
@@ -168,9 +168,12 @@ pub const MENUS: &[Menu] = &[
     Menu {
         title: "File",
         items: &[
-            i("New Tab", k("window", "new_tab")),
+            i("New Window", k("window", "new_window")),
+            i("New Window with Profile…", k("window", "new_window_profile")),
+            s("New Tab", k("window", "new_tab")),
             s("Close Tile", k("window", "close_tile")),
             i("Close Tab", k("window", "close_tab")),
+            i("Close Window", k("window", "close_window")),
         ],
     },
     Menu {
@@ -222,6 +225,7 @@ pub const MENUS: &[Menu] = &[
         items: &[
             i("Minimize", Target::System(System::Minimize)),
             i("Zoom", k("window", "zoom_window")),
+            s("Next Window", k("window", "next_window")),
             s("Split", k("window", "split")),
             i("Split Right", k("window", "split_right")),
             i("Split Down", k("window", "split_down")),
@@ -240,9 +244,28 @@ pub const MENUS: &[Menu] = &[
 /// shows the first binding of each action, and GPUI matches an action against the bindings made so far. Call it
 /// again when the marks change.
 pub fn set_menus(cx: &mut App, marks: Marks) {
+    cx.set_global(Shown(marks));
     cx.set_menus(
         MENUS.iter().map(|m| NativeMenu::new(m.title).items(m.items.iter().flat_map(|i| native_item(i, &marks)))),
     );
+}
+
+/// Sets the menu bar when it does not show `marks` already: every window says what its menus should show, and the
+/// bar is the app's one.
+pub fn show(cx: &mut App, marks: Marks) {
+    if cx.try_global::<Shown>().is_none_or(|s| s.0 != marks) {
+        set_menus(cx, marks);
+    }
+}
+
+/// The check marks the menu bar shows now.
+struct Shown(Marks);
+
+impl Global for Shown {}
+
+#[cfg(test)]
+pub fn shown(cx: &App) -> Option<Marks> {
+    cx.try_global::<Shown>().map(|s| s.0)
 }
 
 /// The slash command a `menu` action named `name` sends, as typed: one that takes an argument ends with a space.

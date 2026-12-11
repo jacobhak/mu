@@ -1,22 +1,28 @@
-//! The prompt history, once per app: `history.jsonl` is read in the background when the app starts into one store that
-//! every tile's composer reads from and appends to, so tiles never diverge and no tile reads the file itself.
-//! Appends are written in the background, in order.
+//! The prompt history, once per profile: `history.jsonl` is read in the background when the profile's first window
+//! opens into one store that every tile's composer of that profile reads from and appends to, so tiles never diverge
+//! and no tile reads the file itself. Appends are written in the background, in order.
 
 use crate::guard;
 use crate::ux;
 use gpui::{App, BackgroundExecutor, Global};
+use mu_common::paths::Home;
 use mu_front::composer::history::{self, HISTORY_MAX};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-/// The store, shared by the composers: a global the app sets at start (`install`).
+/// The store of one profile, shared by its composers.
 #[derive(Clone)]
 pub struct Store(Rc<RefCell<Inner>>);
 
-impl Global for Store {}
+/// The open profiles' stores, by the profile's `history.jsonl`.
+#[derive(Default)]
+struct Stores(BTreeMap<PathBuf, Store>);
+
+impl Global for Stores {}
 
 struct Inner {
     path: Option<PathBuf>,
@@ -41,25 +47,42 @@ impl Store {
         })))
     }
 
-    /// The app's store: the one `install` set, else one that keeps nothing.
-    pub fn of(cx: &App) -> Self {
-        cx.try_global::<Store>().cloned().unwrap_or_else(|| Store::new(None))
+    /// The profile's store: the one `open` made, else one that keeps nothing.
+    pub fn of(cx: &App, home: &Home) -> Self {
+        cx.try_global::<Stores>().and_then(|s| s.0.get(&file(home))).cloned().unwrap_or_else(|| Store::new(None))
     }
 
-    /// Sets the store and starts reading the file in the background.
-    pub fn install(cx: &mut App, path: PathBuf) {
+    /// The profile's store, made (and its file read in the background) when no window of the profile has opened it.
+    pub fn open(cx: &mut App, home: &Home) -> Self {
+        let path = file(home);
+        if let Some(store) = cx.default_global::<Stores>().0.get(&path) {
+            return store.clone();
+        }
         let store = Store::new(Some(path.clone()));
-        cx.set_global(store.clone());
+        cx.default_global::<Stores>().0.insert(path.clone(), store.clone());
+        let filled = store.clone();
         let read = guard::spawn(cx.background_executor(), move || history::read(Some(&path)));
         cx.spawn(async move |cx| {
             let prompts = read.await;
             cx.update(|cx| {
-                store.fill(prompts);
+                filled.fill(prompts);
                 // gate: allow(whole-window-redraw) once, when the history file has been read, so every composer sees it
                 cx.refresh_windows();
             });
         })
         .detach();
+        store
+    }
+
+    /// Makes `store` the profile's (a test's).
+    #[cfg(test)]
+    pub fn set(cx: &mut App, home: &Home, store: Store) {
+        cx.default_global::<Stores>().0.insert(file(home), store);
+    }
+
+    /// The profile has no window left: its store is dropped.
+    pub fn close(cx: &mut App, home: &Home) {
+        cx.default_global::<Stores>().0.remove(&file(home));
     }
 
     /// The file's prompts arrived: what was written meanwhile goes after them.
@@ -107,6 +130,11 @@ impl Store {
         })
         .detach();
     }
+}
+
+/// The profile's history file.
+fn file(home: &Home) -> PathBuf {
+    home.profile_home().join("history.jsonl")
 }
 
 /// One row, best effort: history must not get in the way of the prompt. Prompts are private text.

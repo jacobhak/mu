@@ -6,6 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
 use crate::message::Image;
+use mu_common::paths::Home;
 
 const MAX_BYTES: usize = 5 * 1024 * 1024;
 
@@ -27,8 +28,13 @@ pub fn sniff(b: &[u8]) -> Option<&'static str> {
 /// `data` of an image whose bytes live in a blob file, in omp's form: `blob:sha256:<hex>`.
 const BLOB_PREFIX: &str = "blob:sha256:";
 
-fn blob_dir() -> PathBuf {
-    mu_common::paths::profile_home().join("blobs")
+fn blob_dir_in(home: &Home) -> PathBuf {
+    home.profile_home().join("blobs")
+}
+
+/// The stores a blob is looked up in: `home`'s profile's, then omp's.
+fn blob_dirs(home: &Home) -> [PathBuf; 2] {
+    [blob_dir_in(home), home.omp_agent_dir().join("blobs")]
 }
 
 /// Whether `data` is a blob reference rather than inline base64.
@@ -47,10 +53,11 @@ fn hash_of(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn write_blob(hash: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let path = blob_dir().join(hash);
+fn write_blob(home: &Home, hash: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = blob_dir_in(home);
+    let path = dir.join(hash);
     if !std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
-        std::fs::create_dir_all(blob_dir())?;
+        std::fs::create_dir_all(&dir)?;
         mu_common::fs::write_atomic(&path, bytes)?;
     }
     Ok(())
@@ -58,25 +65,35 @@ fn write_blob(hash: &str, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Writes `bytes` to the content-addressed blob store (idempotent: the file is named by its hash,
 /// so the same image is stored once) and returns its reference. Messages keep only the reference.
-fn store(bytes: &[u8]) -> std::io::Result<String> {
+fn store(home: &Home, bytes: &[u8]) -> std::io::Result<String> {
     let hash = hash_of(bytes);
-    write_blob(&hash, bytes)?;
+    write_blob(home, &hash, bytes)?;
     Ok(format!("{BLOB_PREFIX}{hash}"))
 }
 
 /// Stores bytes that arrived under `hash` (a relayed image). Refuses bytes that do not hash to it.
 pub fn store_blob(hash: &str, bytes: &[u8]) -> std::io::Result<()> {
+    store_blob_in(&Home::from_env(), hash, bytes)
+}
+
+/// `store_blob` into `home`'s profile's store.
+pub fn store_blob_in(home: &Home, hash: &str, bytes: &[u8]) -> std::io::Result<()> {
     if hash_of(bytes) != hash {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "blob bytes do not match their hash"));
     }
-    write_blob(hash, bytes)
+    write_blob(home, hash, bytes)
 }
 
 /// The base64 an API request needs for `data`: inline data as is, a reference read back from the
 /// blob store (mu's own, then omp's, which writes the same references). `None` if the blob is gone.
 pub fn resolve(data: &str) -> Option<String> {
+    resolve_in(&Home::from_env(), data)
+}
+
+/// `resolve` in `home`'s profile's store.
+pub fn resolve_in(home: &Home, data: &str) -> Option<String> {
     let Some(hash) = blob_hash(data) else { return Some(data.to_string()) };
-    let dirs = [blob_dir(), mu_common::paths::omp_agent_dir().join("blobs")];
+    let dirs = blob_dirs(home);
     let bytes = dirs.iter().find_map(|d| std::fs::read(d.join(hash)).ok())?;
     Some(STANDARD.encode(bytes))
 }
@@ -84,12 +101,22 @@ pub fn resolve(data: &str) -> Option<String> {
 /// The file that holds blob `hash` (mu's store, then omp's), for a viewer that reads from disk. `None` for a hash that
 /// is not one or a blob that is gone.
 pub fn blob_path(hash: &str) -> Option<PathBuf> {
-    blob_file(&format!("{BLOB_PREFIX}{hash}"))
+    blob_path_in(&Home::from_env(), hash)
+}
+
+/// `blob_path` in `home`'s profile's store.
+pub fn blob_path_in(home: &Home, hash: &str) -> Option<PathBuf> {
+    blob_file_in(home, &format!("{BLOB_PREFIX}{hash}"))
 }
 
 /// Copies the file at `path` into the blob store without holding it in memory, and returns its hash and size. Refuses
 /// anything that is not a regular file of at most `max` bytes, before copying and while copying (a file that grows).
 pub fn store_file(path: &Path, max: u64) -> Result<(String, u64), String> {
+    store_file_in(&Home::from_env(), path, max)
+}
+
+/// `store_file` into `home`'s profile's store.
+pub fn store_file_in(home: &Home, path: &Path, max: u64) -> Result<(String, u64), String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,8 +134,9 @@ pub fn store_file(path: &Path, max: u64) -> Result<(String, u64), String> {
             max / 1_048_576
         ));
     }
-    std::fs::create_dir_all(blob_dir()).map_err(|e| format!("{shown}: cannot make the blob store: {e}"))?;
-    let tmp = blob_dir().join(format!(".tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let blobs = blob_dir_in(home);
+    std::fs::create_dir_all(&blobs).map_err(|e| format!("{shown}: cannot make the blob store: {e}"))?;
+    let tmp = blobs.join(format!(".tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let mut copy = || -> Result<(String, u64), String> {
         let mut out = std::fs::File::create(&tmp).map_err(|e| format!("{shown}: {e}"))?;
         let (mut hasher, mut total, mut buf) = (Sha256::new(), 0u64, vec![0u8; 64 * 1024]);
@@ -128,7 +156,7 @@ pub fn store_file(path: &Path, max: u64) -> Result<(String, u64), String> {
         Ok((hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(), total))
     };
     let result = copy().and_then(|(hash, total)| {
-        let dest = blob_dir().join(&hash);
+        let dest = blobs.join(&hash);
         if std::fs::metadata(&dest).is_ok_and(|m| m.len() == total) {
             return Ok((hash, total));
         }
@@ -142,11 +170,13 @@ pub fn store_file(path: &Path, max: u64) -> Result<(String, u64), String> {
 /// The file that holds the bytes of the blob `data` names (mu's store, then omp's), for a viewer that reads the
 /// picture from disk. `None` for inline base64 or a blob that is gone.
 pub fn blob_file(data: &str) -> Option<PathBuf> {
+    blob_file_in(&Home::from_env(), data)
+}
+
+/// `blob_file` in `home`'s profile's store.
+pub fn blob_file_in(home: &Home, data: &str) -> Option<PathBuf> {
     let hash = blob_hash(data)?;
-    [blob_dir(), mu_common::paths::omp_agent_dir().join("blobs")]
-        .into_iter()
-        .map(|d| d.join(hash))
-        .find(|p| p.is_file())
+    blob_dirs(home).into_iter().map(|d| d.join(hash)).find(|p| p.is_file())
 }
 
 const BLOB_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
@@ -220,11 +250,16 @@ pub fn prune_blobs_now() -> usize {
 /// Moves an image's inline base64 into the blob store, so what stays in memory (and in the session
 /// file) is a short reference. An image that cannot be stored stays inline: attaching never fails for it.
 pub fn externalize(img: Image) -> Image {
+    externalize_in(&Home::from_env(), img)
+}
+
+/// `externalize` into `home`'s profile's store.
+pub fn externalize_in(home: &Home, img: Image) -> Image {
     // A reference, or an image sent as metadata only: there are no bytes to keep.
     if is_ref(&img.data) || img.data.is_empty() {
         return img;
     }
-    match STANDARD.decode(&img.data).ok().and_then(|b| store(&b).ok()) {
+    match STANDARD.decode(&img.data).ok().and_then(|b| store(home, &b).ok()) {
         Some(data) => Image { data, ..img },
         None => img,
     }
@@ -233,12 +268,14 @@ pub fn externalize(img: Image) -> Image {
 /// The image without its data: its type, its size in bytes (0 when the blob is gone) and the blob
 /// that holds its bytes, for a client to ask for.
 pub fn metadata(img: &Image) -> Image {
+    metadata_in(&Home::from_env(), img)
+}
+
+/// `metadata` reading `home`'s profile's store.
+pub fn metadata_in(home: &Home, img: &Image) -> Image {
     let (bytes, blob) = match blob_hash(&img.data) {
         Some(hash) => (
-            [blob_dir(), mu_common::paths::omp_agent_dir().join("blobs")]
-                .iter()
-                .find_map(|d| std::fs::metadata(d.join(hash)).ok())
-                .map_or(0, |m| m.len()),
+            blob_dirs(home).iter().find_map(|d| std::fs::metadata(d.join(hash)).ok()).map_or(0, |m| m.len()),
             hash.to_string(),
         ),
         None if img.data.is_empty() => (img.bytes, img.blob.clone()),
@@ -249,27 +286,42 @@ pub fn metadata(img: &Image) -> Image {
 
 /// The base64 bytes of the blob `hash` on this host, for a client that holds only the metadata.
 pub fn blob_bytes(hash: &str) -> Option<String> {
-    resolve(&format!("{BLOB_PREFIX}{hash}")).filter(|_| is_ref(&format!("{BLOB_PREFIX}{hash}")))
+    blob_bytes_in(&Home::from_env(), hash)
+}
+
+/// `blob_bytes` in `home`'s profile's store.
+pub fn blob_bytes_in(home: &Home, hash: &str) -> Option<String> {
+    resolve_in(home, &format!("{BLOB_PREFIX}{hash}")).filter(|_| is_ref(&format!("{BLOB_PREFIX}{hash}")))
 }
 
 /// Validates size and type, then stores the bytes. No resizing.
 pub fn from_bytes(bytes: Vec<u8>) -> Result<Image, String> {
+    from_bytes_in(&Home::from_env(), bytes)
+}
+
+/// `from_bytes`, stored in `home`'s profile's store.
+pub fn from_bytes_in(home: &Home, bytes: Vec<u8>) -> Result<Image, String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!("image too large ({:.1} MB, max 5 MB)", bytes.len() as f64 / (1024.0 * 1024.0)));
     }
     let mime = sniff(&bytes).ok_or("not a png, jpeg, gif or webp image")?;
-    let data = store(&bytes).unwrap_or_else(|_| STANDARD.encode(&bytes));
+    let data = store(home, &bytes).unwrap_or_else(|_| STANDARD.encode(&bytes));
     Ok(Image { data, mime_type: mime.into(), ..Default::default() })
 }
 
 pub fn load(path: &Path) -> Result<Image, String> {
+    load_in(&Home::from_env(), path)
+}
+
+/// `load`, stored in `home`'s profile's store.
+pub fn load_in(home: &Home, path: &Path) -> Result<Image, String> {
     // Refuse before reading: a huge file must not be pulled into memory just to be rejected.
     let len = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
     if len > MAX_BYTES as u64 {
         return Err(format!("image too large ({:.1} MB, max 5 MB)", len as f64 / (1024.0 * 1024.0)));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    from_bytes(bytes)
+    from_bytes_in(home, bytes)
 }
 
 fn percent_decode(s: &str) -> String {

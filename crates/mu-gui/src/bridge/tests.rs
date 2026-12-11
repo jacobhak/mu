@@ -4,6 +4,7 @@
 use super::*;
 use mu_base::events::{Answer, AskOption, AskQuestion};
 use mu_base::wire::{AgentLine, WIRE, WireEvent, to_line};
+use mu_common::paths::Home;
 use mu_front::host::startup::DETACH;
 use serde_json::json;
 use std::future::Future;
@@ -50,7 +51,7 @@ fn script_settling(dir: &Path, settle: AgentLine, key: Option<&Path>, rest: &str
     write(dir, "hello", line(&hello()));
     write(dir, "settle", line(&settle));
     let body = format!("cd '{}'; read _h; cat hello; read _s; cat settle; {rest}", dir.display());
-    Link::new(body, key.map(Path::to_path_buf))
+    Link::new(&Home::from_env(), body, key.map(Path::to_path_buf))
 }
 
 /// A link whose first run is answered `Busy` (and the hello it got kept in `first`), and whose later runs
@@ -64,7 +65,7 @@ fn busy_first(dir: &Path, rest: &str) -> Link {
          else echo \"$h\" > first; touch taken; cat busy; fi",
         dir.display()
     );
-    Link::new(body, None)
+    Link::new(&Home::from_env(), body, None)
 }
 
 async fn next(session: &mut Session) -> SessionOut {
@@ -173,7 +174,8 @@ fn read(dir: &Path, name: &str) -> String {
 #[test]
 fn a_link_that_is_no_agent_fails_the_session_with_why() {
     block(async {
-        let mut session = Session::start(Link::new("echo 'no route to the host' >&2; exit 1".into(), None)).unwrap();
+        let link = Link::new(&Home::from_env(), "echo 'no route to the host' >&2; exit 1".into(), None);
+        let mut session = Session::start(link).unwrap();
         let SessionOut::Ended(Ended::Failed(why)) = next(&mut session).await else { panic!("not a failure") };
         assert!(why.contains("no route to the host"), "{why}");
     });
@@ -283,7 +285,7 @@ fn an_observer_says_so_in_its_hello_sees_the_events_and_ends_when_the_agent_exit
         write(d, "events", events);
         let body =
             format!("cd '{}'; read h; echo \"$h\" > seen; cat hello; read _s; cat settle; cat events", d.display());
-        let mut session = Session::start_as(Link::new(body, None), Role::Observe).unwrap();
+        let mut session = Session::start_as(Link::new(&Home::from_env(), body, None), Role::Observe).unwrap();
         until(&mut session, connected).await;
         let notice = until(&mut session, |m| match m {
             SessionOut::Event(AgentEvent::Notice(text)) => Some(text),
@@ -305,7 +307,7 @@ fn an_observer_says_so_in_its_hello_sees_the_events_and_ends_when_the_agent_exit
 #[test]
 fn a_host_call_after_the_session_ended_fails_at_once() {
     block(async {
-        let mut session = Session::start(Link::new("exit 1".into(), None)).unwrap();
+        let mut session = Session::start(Link::new(&Home::from_env(), "exit 1".into(), None)).unwrap();
         let host = session.host();
         assert!(matches!(next(&mut session).await, SessionOut::Ended(Ended::Failed(_))));
         assert_eq!(host.call("x", json!(null)).await, Err(GONE.to_string()));

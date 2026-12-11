@@ -8,6 +8,7 @@
 use crate::bridge::{HostProxy, Session};
 use crate::guard;
 use crate::hosts::{HostConn, HostOut};
+use crate::hub::{Hub, HubEvent};
 use crate::keys::{self, Prim, Run};
 use crate::launch::{self, AgentRow, Started};
 use crate::layouts::{self, LayoutNode, Layouts};
@@ -26,7 +27,8 @@ use crate::views::agents::{Listing, Outcome as AgentOutcome, Shape as AgentShape
 use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
 use crate::views::line::{Line, LineEvent};
 use crate::views::{Icon, ViewCtx, dim, icon, separator, small, text_field, ui};
-use crate::watch::{self, Roster, Watch, WatchEvent};
+use crate::watch::{self, Roster};
+use crate::windows;
 use crate::workspace::{SavedAttach, SavedSession};
 use crate::zoom::{self, pt};
 use gpui::prelude::*;
@@ -37,19 +39,18 @@ use gpui::{
 use mu_base::config::{AgentGroup, AgentScope, Configs, DisplayFold, MuGui, MuNotify, NotifyKind, OpenSession};
 use mu_base::events::Command;
 use mu_base::wire::Role;
-use mu_common::paths;
+use mu_common::paths::{self, Home};
 use mu_front::agent_view::{AgentView, Retention};
 use mu_front::attach::Link;
 use mu_front::block::{BlockId, Fold};
 use mu_front::flow::Tag;
 use mu_front::host::sessions::{
-    ACTION_WAIT, Actions, LiveRow, Maintain, MaintainArgs, MaintainResult, NewAgentArgs, Remote, maintain, remote_rows,
-    run_action, start_on_remote,
+    ACTION_WAIT, Actions, LiveRow, Maintain, MaintainArgs, MaintainResult, NewAgentArgs, maintain, run_action,
+    start_on_remote,
 };
 use mu_front::host::startup::{self, ImportOffer, Startup};
 use mu_front::host::{Pushed, decode};
 use mu_front::keymap::{self, Keymap};
-use mu_session::session::list::{SessionInfo, list_recent};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -224,8 +225,6 @@ pub struct Shell {
     focus: FocusHandle,
     /// A message for the status bar, until the next action.
     note: Option<Sentence>,
-    /// The check marks the menu bar shows now.
-    menu_marks: menus::Marks,
     palette: Option<Overlay>,
     palette_generation: u64,
     /// The session the floating panel shows.
@@ -243,8 +242,9 @@ pub struct Shell {
     fixed_rows: Option<Listing>,
     /// The agent list's folded projects and opened "Show more" rows (its `project_rows` is `[gui]`'s).
     agent_shape: AgentShape,
-    watch: Entity<Watch>,
-    _watch: Subscription,
+    /// What this profile's windows share (the poll, the followers and their notifications, the history).
+    hub: Entity<Hub>,
+    _hub: Subscription,
     /// The connections to the hosts' processes (`mu host --stdio`), by host name; started on first use.
     hosts: BTreeMap<String, HostConn>,
     /// The sessions the list opened, by the row they were opened on (a remote row has no agent id here).
@@ -258,28 +258,17 @@ pub struct Shell {
     /// Unsent composer text saved when a live session is detached from all tiles, keyed by its row key, and restored
     /// when the session is opened again.
     composer_drafts: HashMap<String, String>,
-    /// The notifications of the observers name a session by key, and an agent with no tile has none: one is made
-    /// for each such agent, the first time it notifies.
-    watch_keys: BTreeMap<String, SessionKey>,
-    /// `[sessions] sources`, which each poll reads.
-    sources: Vec<Vec<String>>,
     /// The remotes whose update runs now.
     updating: BTreeSet<String>,
-    polling: bool,
-    /// When the session files were last scanned for the list's "Recent" (a scan reads every project's directory, so
-    /// it runs less often than the poll).
-    recent_at: Option<Instant>,
     /// Sessions whose agent is being started (a resume), and since when: the workspace is not written until each
     /// has told its session file (or half a minute has passed), as its tile has no agent to be saved by before.
     starting: BTreeMap<SessionKey, Instant>,
     /// Sessions whose dead agent is being restarted in place, stamped so Cancel drops the in-flight start.
     restarting: BTreeMap<SessionKey, Instant>,
-    /// The workspace is written as it changes (the app; not a scene or a test).
+    /// The workspace is recorded as it changes (the app; not a scene or a test).
     persist: bool,
-    /// The workspace last written or queued, the one waiting for the write in flight, and whether one is in flight.
+    /// The workspace last recorded.
     ws_last: Option<crate::workspace::Workspace>,
-    ws_want: Option<crate::workspace::Workspace>,
-    ws_writing: bool,
     activation: Option<Subscription>,
     /// The setup flows, and the panel's focus, which takes the keys while it is open.
     setup: Setup,
@@ -302,6 +291,8 @@ pub struct Shell {
     rename_before: Option<Option<String>>,
     /// Incremented on every profile switch so stale background polls/writes/loads are ignored.
     profile_generation: u64,
+    /// The profile this window runs under: its config, state files and every child it starts.
+    home: Home,
 }
 
 /// A split being resized: its place in the tile tree, its direction, and its bounds as the last frame drew them.
@@ -319,12 +310,19 @@ impl Focusable for Shell {
 
 impl Shell {
     /// A shell with no tab yet: `new_tab` opens the first one.
-    pub fn new(km: Rc<Keymap>, theme: Theme, opts: AgentOptions, layouts: Layouts, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        km: Rc<Keymap>,
+        theme: Theme,
+        opts: AgentOptions,
+        layouts: Layouts,
+        home: Home,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (clicks_tx, clicks) = unbounded_channel();
         let setup = Setup::new(km.clone());
         let notify_switches = opts.notify;
-        let watch = cx.new(|_| Watch::new(notify_switches));
-        let _watch = cx.subscribe(&watch, |this, _, ev: &WatchEvent, cx| this.on_watch(ev, cx));
+        let (hub, _hub) = Self::join_hub(&home, notify_switches, window, cx);
         Self {
             km,
             theme,
@@ -338,7 +336,6 @@ impl Shell {
             next_key: 0,
             focus: cx.focus_handle(),
             note: None,
-            menu_marks: menus::Marks::default(),
             palette: None,
             palette_generation: 0,
             float: None,
@@ -349,24 +346,18 @@ impl Shell {
             roster: Roster::default(),
             fixed_rows: None,
             agent_shape: AgentShape::default(),
-            watch,
-            _watch,
+            hub,
+            _hub,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
             remote_tiles: BTreeMap::new(),
             parked_drafts: BTreeSet::new(),
             composer_drafts: HashMap::new(),
-            watch_keys: BTreeMap::new(),
-            sources: Vec::new(),
             updating: BTreeSet::new(),
-            polling: false,
-            recent_at: None,
             starting: BTreeMap::new(),
             restarting: BTreeMap::new(),
             persist: false,
             ws_last: None,
-            ws_want: None,
-            ws_writing: false,
             activation: None,
             setup,
             setup_focus: cx.focus_handle(),
@@ -380,7 +371,62 @@ impl Shell {
             _setup_line_sub: None,
             rename_before: None,
             profile_generation: 0,
+            home,
         }
+    }
+
+    /// The profile's hub, joined as a member; its events reach the window.
+    fn join_hub(
+        home: &Home,
+        notify: MuNotify,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<Hub>, Subscription) {
+        let weak = cx.weak_entity();
+        let hub = Hub::join(cx, home, notify, weak);
+        let sub = cx.subscribe_in(&hub, window, |this, _, ev: &HubEvent, window, cx| match ev {
+            HubEvent::Polled => this.on_polled(window, cx),
+            HubEvent::Changed => {
+                this.push_listing(cx);
+                cx.notify();
+            }
+        });
+        (hub, sub)
+    }
+
+    /// The hub this window shares with the others on its profile (the tests).
+    #[cfg(test)]
+    pub(crate) fn hub(&self) -> Entity<Hub> {
+        self.hub.clone()
+    }
+
+    /// The palette this window draws with (the tests).
+    #[cfg(test)]
+    pub(crate) fn theme_name(&self) -> &'static str {
+        self.theme.name
+    }
+
+    /// The zoom this window draws at, in percent (the tests).
+    #[cfg(test)]
+    pub(crate) fn zoom_percent(&self) -> u16 {
+        self.opts.gui.zoom
+    }
+
+    /// The keymap this window's keys are bound from (the tests).
+    #[cfg(test)]
+    pub(crate) fn keymap(&self) -> Rc<Keymap> {
+        self.km.clone()
+    }
+
+    /// The profile this window runs under (the tests).
+    #[cfg(test)]
+    pub fn home(&self) -> &Home {
+        &self.home
+    }
+
+    /// The `mu` binary under this window's profile.
+    fn mu(&self) -> launch::Mu {
+        launch::Mu::new(&self.home)
     }
 
     /// The shell the scenes draw: `tabs` over `sessions` (the views the session tiles show), with the focus the tabs
@@ -404,8 +450,7 @@ impl Shell {
             draft: DraftSettings::default(),
             gui: MuGui::default(),
         };
-        let watch = cx.new(|_| Watch::new(opts.notify));
-        let _watch = cx.subscribe(&watch, |this, _, ev: &WatchEvent, cx| this.on_watch(ev, cx));
+        let (hub, _hub) = Self::join_hub(&Home::from_env(), opts.notify, window, cx);
         let mut s = Self {
             km,
             theme,
@@ -419,7 +464,6 @@ impl Shell {
             next_key,
             focus: cx.focus_handle(),
             note: None,
-            menu_marks: menus::Marks::default(),
             palette: None,
             palette_generation: 0,
             float: None,
@@ -430,24 +474,18 @@ impl Shell {
             roster: Roster::default(),
             fixed_rows: None,
             agent_shape: AgentShape::default(),
-            watch,
-            _watch,
+            hub,
+            _hub,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
             remote_tiles: BTreeMap::new(),
             parked_drafts: BTreeSet::new(),
             composer_drafts: HashMap::new(),
-            watch_keys: BTreeMap::new(),
-            sources: Vec::new(),
             updating: BTreeSet::new(),
-            polling: false,
-            recent_at: None,
             starting: BTreeMap::new(),
             restarting: BTreeMap::new(),
             persist: false,
             ws_last: None,
-            ws_want: None,
-            ws_writing: false,
             activation: None,
             setup: Setup::new(scene_km),
             setup_focus: cx.focus_handle(),
@@ -461,6 +499,7 @@ impl Shell {
             _setup_line_sub: None,
             rename_before: None,
             profile_generation: 0,
+            home: Home::from_env(),
         };
         s.after_change(window, cx);
         s
@@ -529,7 +568,7 @@ impl Shell {
         if let Some(conn) = self.hosts.get(&name) {
             return conn.proxy.clone();
         }
-        match HostConn::local(&launch::mu_binary()) {
+        match HostConn::local(&self.mu()) {
             Ok((conn, mut output)) => {
                 let proxy = conn.proxy.clone();
                 self.hosts.insert(name.clone(), conn);
@@ -593,7 +632,7 @@ impl Shell {
         if let DraftHost::Remote(name) = host {
             return self.start_remote_draft(key, stamp, name, start, cwd, window, cx);
         }
-        let mu = launch::mu_binary();
+        let mu = self.mu();
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
                 start_recorded(mu, |mu| launch::start_agent(mu, &cwd, &start))
@@ -642,9 +681,10 @@ impl Shell {
             args.extend(["--model".to_string(), model]);
         }
         let home = mu_common::paths::home();
+        let profile = self.home.clone();
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
-                start_on_remote_blocking(argv, NewAgentArgs { remote: name, args }, &home)
+                start_on_remote_blocking(&profile, argv, NewAgentArgs { remote: name, args }, &home)
             })
             .await;
             ux::gone::update_in(&this, cx, |this, window, cx| {
@@ -673,7 +713,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let link = remote_link(&row)?;
+        let link = remote_link(&self.home, &row)?;
         let row_key = watch::row_key(&row);
         let saved = saved_remote(&row);
         self.roster.actions.insert(watch::remote_key(&row), actions);
@@ -701,14 +741,38 @@ impl Shell {
             return key;
         }
         let key = self.new_session(window, cx);
-        let mu = launch::mu_binary();
+        let mu = self.mu();
         self.attach(key, id.clone(), false, &mu, window, cx);
         self.restore_composer_draft(key, &id, window, cx);
         key
     }
 
+    /// A session of this window shows the agent `id`.
+    fn shows_agent(&self, id: &str, cx: &App) -> bool {
+        self.sessions.values().any(|v| v.read(cx).agent_id() == Some(id))
+    }
+
+    /// Another window of this profile shows the row `key`: that window comes forward on its tile, and nothing is
+    /// attached here. A draft is only ever its own window's.
+    pub(crate) fn bring_forward_elsewhere(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if key.starts_with(watch::DRAFT_KEY) {
+            return false;
+        }
+        let Some((entry, session)) = crate::windows::showing(cx, &self.home, key, cx.entity_id()) else {
+            return false;
+        };
+        let Some(shell) = entry.shell() else { return false };
+        ux::gone::window(&entry.handle, cx, |_, window, cx| {
+            shell.update(cx, |s, cx| s.focus_session(session, window, cx));
+        });
+        true
+    }
+
     /// Opens the agent `id` (from the palette or the agent list), attaching one first if needed.
     pub fn show_agent(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_agent(&id, cx) && self.bring_forward_elsewhere(&id, cx) {
+            return;
+        }
         let key = self.attach_agent(id, window, cx);
         self.open_session(key, None, window, cx);
         self.after_change(window, cx);
@@ -718,11 +782,13 @@ impl Shell {
         let key = SessionKey(self.next_key);
         self.next_key += 1;
         let agent = AgentView::new(self.opts.show_thinking, self.opts.smooth)
+            .with_blobs(self.home.clone())
             .with_fold(self.opts.fold)
             .with_retention(Retention::Window { cap: mu_front::limits::WINDOW_CAP_BYTES })
             .with_notify(self.opts.notify);
         let (km, t) = (self.km.clone(), self.theme.clone());
-        let view = cx.new(|cx| SessionView::new(agent, km, t, window, cx));
+        let home = self.home.clone();
+        let view = cx.new(|cx| SessionView::new(agent, km, t, home, window, cx));
         let hints = self.opts.gui.shortcut_hints;
         view.update(cx, |v, cx| v.set_hints(hints, cx));
         view.update(cx, |v, cx| v.set_ask_layout(self.opts.gui.ask_layout, cx));
@@ -742,26 +808,26 @@ impl Shell {
         key: SessionKey,
         id: String,
         started: bool,
-        mu: &Path,
+        mu: &launch::Mu,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let link = launch::link_to(mu, &id);
         let role = if started { Role::Control } else { Role::Observe };
         if !self.attach_link(key, Some(id.clone()), link, role, window, cx) && started {
-            self.stop_unattached(mu.to_path_buf(), id, cx);
+            self.stop_unattached(mu.clone(), id, cx);
         }
     }
 
     /// No tile will ever show this agent: it is stopped and forgotten, not left running.
-    fn stop_unattached(&mut self, mu: PathBuf, id: String, cx: &mut Context<Self>) {
+    fn stop_unattached(&mut self, mu: launch::Mu, id: String, cx: &mut Context<Self>) {
         guard::spawn(cx.background_executor(), move || {
             // gate: allow(destructive-without-confirmed) cleans up an agent this app just started that no tile shows
             if launch::stop_agent(&mu, &id).is_ok() {
                 // Best effort: an id left in the file names an agent that is stopped, which quitting finds
                 // nothing to stop.
                 // gate: allow(destructive-without-confirmed) forgets an agent this app just stopped itself
-                ux::best_effort(Started::remove(&Started::path(), &id));
+                ux::best_effort(Started::remove(&Started::path(mu.home()), &id));
             }
         })
         .detach();
@@ -893,22 +959,39 @@ impl Shell {
         self.push_listing(cx);
         self.sync_views(window, cx);
         self.focus_now(window, cx);
-        self.sync_menus(cx);
+        self.sync_menus(window, cx);
         self.persist_workspace(window, cx);
     }
 
-    /// The menu bar's check marks follow the active tab's sidebars and the shown session's display switches.
-    fn sync_menus(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+    /// The check marks of the menu bar for this window: the active tab's sidebars and the shown session's display
+    /// switches; none while the window has no tab.
+    fn menu_marks(&self, cx: &App) -> menus::Marks {
+        let Some(tab) = self.tabs.get(self.active) else { return menus::Marks::default() };
         let shown = self.shown_session().or(tab.last_session).and_then(|k| self.sessions.get(&k));
         let (thinking, expanded) = shown.map_or((false, false), |v| {
             let agent = v.read(cx).agent();
             (agent.thinking_default(), agent.default_fold.expanded())
         });
-        let marks = menus::Marks { left_bar: tab.left_on, right_bar: tab.right_on, thinking, expanded };
-        if marks != self.menu_marks {
-            self.menu_marks = marks;
+        menus::Marks { left_bar: tab.left_on, right_bar: tab.right_on, thinking, expanded }
+    }
+
+    /// The menu bar's check marks follow the window the user is in: another window's changes leave it alone.
+    fn sync_menus(&self, window: &Window, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() && windows::is_front(cx, window) {
+            let marks = self.menu_marks(cx);
+            menus::show(cx, marks);
+        }
+    }
+
+    /// This window is the one the user is in: the app's keys, menus and zoom are its profile's. The keys are bound
+    /// again only when this window's differ from the ones in effect.
+    pub(super) fn take_app(&self, cx: &mut Context<Self>) {
+        crate::zoom::follow(cx, self.opts.gui.zoom);
+        let marks = self.menu_marks(cx);
+        if crate::keys::follow(cx, &self.km) {
             menus::set_menus(cx, marks);
+        } else {
+            menus::show(cx, marks);
         }
     }
 
@@ -1251,7 +1334,7 @@ impl Shell {
     /// `mu --attach COMMAND` as a session tile in the focused tile: the link is the command itself.
     fn attach_command(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.new_session(window, cx);
-        self.attach_link(key, None, Link::new(command, None), Role::Observe, window, cx);
+        self.attach_link(key, None, Link::new(&self.home, command, None), Role::Observe, window, cx);
         self.put_focused(ViewKind::Session(key), cx);
         self.after_change(window, cx);
     }
@@ -1261,7 +1344,7 @@ impl Shell {
     /// How many followers the app holds, and what the one of agent `id` has seen (the tests).
     #[cfg(test)]
     pub(crate) fn followers(&self, id: &str, cx: &App) -> (usize, Option<watch::AgentStatus>) {
-        let w = self.watch.read(cx);
+        let w = self.hub.read(cx).watch().read(cx);
         (w.len(), w.status(id))
     }
 
@@ -1302,6 +1385,18 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn tab_count(&self) -> usize {
         self.tabs.len()
+    }
+
+    /// The status bar's note (the tests).
+    #[cfg(test)]
+    pub(crate) fn note_text(&self) -> String {
+        self.note.as_ref().map(ToString::to_string).unwrap_or_default()
+    }
+
+    /// The names of the window's tabs, `None` for one without a name (the tests).
+    #[cfg(test)]
+    pub(crate) fn tab_names(&self) -> Vec<Option<String>> {
+        self.tabs.iter().map(|t| t.name.clone()).collect()
     }
 
     /// The agent list's view, when a tab shows it (the tests).
@@ -1505,8 +1600,8 @@ impl Shell {
                 window.zoom_window();
                 Ok(())
             }
-            "zoom_in" => self.zoom_app(zoom::step(zoom::current(cx), true), cx),
-            "zoom_out" => self.zoom_app(zoom::step(zoom::current(cx), false), cx),
+            "zoom_in" => self.zoom_app(zoom::step(self.opts.gui.zoom, true), cx),
+            "zoom_out" => self.zoom_app(zoom::step(self.opts.gui.zoom, false), cx),
             "zoom_reset" => self.zoom_app(zoom::DEFAULT, cx),
             "toggle_left_bar" => {
                 self.toggle_bar(Side::Left);
@@ -1783,7 +1878,7 @@ impl Shell {
             }
             return;
         };
-        let mu = launch::mu_binary();
+        let mu = self.mu();
         let generation = self.profile_generation;
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
@@ -1815,7 +1910,7 @@ impl Shell {
                         if !this.attach_link(key, Some(id.clone()), link, Role::Control, window, cx) && newly_started {
                             this.stop_unattached(mu, id, cx);
                         }
-                        this.poll(window, cx);
+                        this.poll(cx);
                     }
                     Err(why) => {
                         if let Some(view) = this.sessions.get(&key).cloned() {
@@ -1865,10 +1960,11 @@ impl Shell {
             args.extend(["--dir".to_string(), dir.display().to_string()]);
         }
         let home = mu_common::paths::home();
+        let profile = self.home.clone();
         let generation = self.profile_generation;
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
-                start_on_remote_blocking(argv, NewAgentArgs { remote: remote_name, args }, &home)
+                start_on_remote_blocking(&profile, argv, NewAgentArgs { remote: remote_name, args }, &home)
             })
             .await;
             ux::gone::update_in(&this, cx, |this, window, cx| {
@@ -1878,7 +1974,7 @@ impl Shell {
                 this.restarting.remove(&key);
                 let attached = started.and_then(|(row, actions)| this.attach_started(key, row, actions, window, cx));
                 match attached {
-                    Ok(()) => this.poll(window, cx),
+                    Ok(()) => this.poll(cx),
                     Err(why) => {
                         if let Some(view) = this.sessions.get(&key).cloned() {
                             view.update(cx, |v, cx| v.restart_failed(why, window, cx));
@@ -1893,12 +1989,12 @@ impl Shell {
     /// The session `key` attaches to its agent again, as its controller (a detached tile's `Attach`).
     fn reattach(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(a) = self.remote_tiles.get(&key).and_then(|s| s.attach.as_ref()) {
-            let link = attach_link_of(&a.command, a.helper.as_deref(), a.state_key.as_deref());
+            let link = attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref());
             self.attach_link(key, None, link, Role::Observe, window, cx);
             return;
         }
         let Some(id) = self.sessions.get(&key).and_then(|v| v.read(cx).agent_id().map(str::to_string)) else { return };
-        let link = launch::link_to(&launch::mu_binary(), &id);
+        let link = launch::link_to(&self.mu(), &id);
         self.attach_link(key, Some(id), link, Role::Control, window, cx);
     }
 
@@ -1996,9 +2092,15 @@ impl Shell {
         }
     }
 
-    /// Zooms every window to `percent` and writes it to `[gui] zoom`, so the next start keeps it.
+    /// Another window on this profile zoomed: this one follows (the zoom is the profile's).
+    fn set_zoom(&mut self, percent: u16, cx: &mut Context<Self>) {
+        self.opts.gui.zoom = percent;
+        cx.notify();
+    }
+
+    /// Zooms the windows on this profile to `percent` and writes it to `[gui] zoom`, so the next start keeps it.
     fn zoom_app(&mut self, percent: u16, cx: &mut Context<Self>) -> ux::Outcome {
-        if percent == zoom::current(cx) {
+        if percent == zoom::clamp(self.opts.gui.zoom) {
             return Err(Refusal::new(match percent {
                 zoom::MAX => format!("The app is at its largest, {}%.", zoom::MAX),
                 zoom::MIN => format!("The app is at its smallest, {}%.", zoom::MIN),
@@ -2006,9 +2108,19 @@ impl Shell {
             }));
         }
         self.opts.gui.zoom = percent;
-        zoom::set(cx, percent);
+        zoom::follow(cx, percent);
+        let (me, home) = (cx.entity_id(), self.home.clone());
+        cx.defer(move |cx| {
+            for shell in windows::on_profile(cx, &home).iter().filter_map(windows::Entry::shell) {
+                if shell.entity_id() != me {
+                    shell.update(cx, |s, cx| s.set_zoom(percent, cx));
+                }
+            }
+        });
+        zoom::refresh(cx);
+        cx.notify();
         if self.persist {
-            let path = paths::config_path();
+            let path = self.home.config_path();
             let saved = guard::spawn(cx.background_executor(), move || config::write_zoom(&path, percent));
             cx.spawn(async move |this, cx| {
                 if let Err(why) = saved.await {
@@ -2041,9 +2153,11 @@ impl Shell {
         layouts::snapshot(&tab.root, &tab.tiles, &agent_of)
     }
 
-    /// Switches this window in place to `target` (`None` = default profile): saves the current profile's workspace,
-    /// closes Settings, detaches sessions/hosts/watchers (leaving agents running), switches `mu_common::paths`'s
-    /// active profile, and loads the new profile's config, layouts, history, and workspace.
+    /// Switches this window in place to `target` (`None` = default profile), and no other window: parks this
+    /// window's layout under the profile it leaves, closes Settings, detaches sessions/hosts/watchers (leaving
+    /// agents running), takes the new profile as this window's own, and loads its config and layouts. The window
+    /// opens the new profile's parked layout, which it claims (the tiles of agents another window shows are left
+    /// out), else a new tab.
     pub fn switch_profile(&mut self, target: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let target = target.filter(|s| !s.is_empty());
         if let Some(ref name) = target
@@ -2054,7 +2168,7 @@ impl Shell {
             return;
         }
         let label = target.as_deref().unwrap_or("default").to_string();
-        if target == paths::safe_profile() {
+        if target.as_deref() == self.home.profile() {
             self.note = Some(format!("already on profile {label}").into());
             cx.notify();
             return;
@@ -2062,11 +2176,13 @@ impl Shell {
 
         self.profile_generation += 1;
         let generation = self.profile_generation;
-        let old_ws = (self.persist && !self.tabs.is_empty())
-            .then(|| (crate::workspace::path(), self.workspace_snapshot(window, cx)));
+        if self.persist && !self.tabs.is_empty() {
+            let left = self.workspace_snapshot(window, cx);
+            crate::windows::park(cx, &self.home, left);
+        }
         let was_persisting = self.persist;
         self.persist = false;
-        crate::settings::close(cx);
+        let left = self.home.clone();
 
         self.palette = None;
         self.float = None;
@@ -2090,43 +2206,38 @@ impl Shell {
         self.views.clear();
         self.hosts.clear();
         self.roster = Roster::default();
-        self.watch_keys.clear();
-        self.recent_at = None;
         self.agent_shape = AgentShape::default();
-        self.polling = false;
         self.ws_last = None;
-        self.ws_want = None;
-        self.ws_writing = false;
-        self.watch.update(cx, |w, _| w.clear(self.opts.notify));
         self.tabs = vec![Tab::new(ViewKind::Agents)];
         self.active = 0;
         self.note = Some(format!("switching to profile {label}…").into());
         cx.notify();
 
-        paths::set_profile(target.clone());
-        let mu = launch::mu_binary();
+        self.home = self.home.clone().with_profile(target.clone());
+        (self.hub, self._hub) = Self::join_hub(&self.home, self.opts.notify, window, cx);
+        crate::windows::set_home(cx, window, &self.home);
+        crate::settings::close_unused(cx, &left);
+        let me = cx.entity_id();
+        let claim = crate::windows::claim(cx, &self.home, Some(me));
+        let home = self.home.clone();
+        let mu = self.mu();
         let create_dir = target.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let loaded = guard::spawn(cx.background_executor(), move || {
                 let mut problems = Vec::new();
-                if let Some((old_path, old_ws)) = old_ws
-                    && let Err(e) = old_ws.save_to(&old_path)
-                {
-                    problems.push(format!("the window's layout could not be saved: {e}"));
-                }
-                if create_dir && let Err(e) = std::fs::create_dir_all(paths::profile_home()) {
+                if create_dir && let Err(e) = std::fs::create_dir_all(home.profile_home()) {
                     problems.push(format!("the profile's folder could not be created: {e}"));
                 }
-                let cfg = Configs::load();
-                let layouts = Layouts::load();
-                let workspace = match crate::workspace::Workspace::load() {
+                let cfg = Configs::load_in(&home);
+                let layouts = Layouts::load(&home);
+                let workspace = match claim.read() {
                     Ok(w) => w.map(|w| (w, launch::list_agents(&mu))),
                     Err(why) => {
                         problems.push(why);
                         None
                     }
                 };
-                if let Err(e) = launch::adopt_orphans(&mu, &Started::path()) {
+                if let Err(e) = launch::adopt_orphans(&mu, &Started::path(&home)) {
                     problems.push(format!("agents of an earlier run could not be looked for: {e}"));
                 }
                 (cfg, layouts, workspace, problems)
@@ -2137,13 +2248,13 @@ impl Shell {
                     return;
                 }
                 let (cfg, layouts, workspace, mut problems) = loaded;
-                crate::history::Store::install(cx, paths::profile_home().join("history.jsonl"));
                 this.layouts = layouts;
-                this.sources = cfg.mu.sessions.effective_sources();
+                let sources = cfg.mu.sessions.effective_sources();
                 let fold = match cfg.mu.display.fold {
                     Some(DisplayFold::Expanded) => Fold::Expanded,
                     _ => Fold::Folded,
                 };
+                let zoom_was = this.opts.gui.zoom;
                 this.opts = AgentOptions {
                     show_thinking: !cfg.gui_hides_thinking(),
                     smooth: cfg.smooth_streaming(),
@@ -2152,8 +2263,11 @@ impl Shell {
                     draft: DraftSettings::from_config(&cfg),
                     gui: cfg.mu.gui,
                 };
-                this.watch.update(cx, |w, _| w.clear(cfg.mu.notify));
+                this.hub.update(cx, |h, cx| h.configure(sources, cfg.mu.notify, cx));
                 this.apply_config(&cfg, window, cx);
+                if crate::zoom::clamp(zoom_was) != crate::zoom::clamp(this.opts.gui.zoom) {
+                    crate::zoom::refresh(cx);
+                }
                 let restored = match &workspace {
                     Some((saved, Ok(live))) => this.restore_workspace(saved, live, window, cx),
                     Some((_, Err(why))) => {
@@ -2177,7 +2291,7 @@ impl Shell {
                     }
                     .into(),
                 );
-                this.poll(window, cx);
+                this.hub.update(cx, |h, cx| h.start(cx));
                 this.focus_default(window, cx);
                 this.after_change(window, cx);
             });
@@ -2264,40 +2378,14 @@ impl Shell {
     }
 }
 
-/// The agent list's poll interval.
-const POLL: Duration = Duration::from_secs(2);
-
-/// What one poll read: this machine's agents (or why they could not be listed), the session sources' rows, and the
-/// newest session files when the poll scanned for them.
-type Polled = (Result<Vec<AgentRow>, String>, Remote, Option<Vec<SessionInfo>>);
-
-/// How often the session files are scanned for "Recent".
-const RECENT_EVERY: Duration = Duration::from_secs(30);
-
-/// One poll, on a background thread: `mu agent list`, the sources' rows when there are sources, and (when `scan`)
-/// the newest session files of every project.
-fn fetch(mu: &Path, sources: &[Vec<String>], scan: bool) -> Polled {
-    let local = launch::list_agents(mu);
-    let remote = match sources.is_empty() {
-        true => Remote::default(),
-        false => mu_base::runtime::current_thread_runtime()
-            .map_or_else(|_| Remote::default(), |rt| rt.block_on(remote_rows(sources))),
-    };
-    let recent = scan.then(|| {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| paths::home());
-        list_recent(&cwd, None, watch::RECENT_SCAN)
-    });
-    (local, remote, recent)
-}
-
-/// Runs `start` (which makes a detached agent with the `mu` at `mu`) and records the agent as this app's, so that
-/// quitting stops it whatever happens next; a start that cannot be recorded is stopped.
+/// Runs `start` (which makes a detached agent with `mu`) and records the agent as this app's, so that quitting stops
+/// it whatever happens next; a start that cannot be recorded is stopped.
 fn start_recorded(
-    mu: PathBuf,
-    start: impl FnOnce(&Path) -> Result<String, String>,
-) -> Result<(String, PathBuf), String> {
+    mu: launch::Mu,
+    start: impl FnOnce(&launch::Mu) -> Result<String, String>,
+) -> Result<(String, launch::Mu), String> {
     let id = start(&mu)?;
-    let file = Started::path();
+    let file = Started::path(mu.home());
     if let Err(e) = Started::add(&file, &id) {
         // Best effort: the start is reported as failed either way, and a stop that fails leaves what `mu agent list`
         // shows as an orphan.
@@ -2314,47 +2402,52 @@ fn start_recorded(
 
 /// `start_on_remote` run to its end on a runtime of its own (on a background thread).
 fn start_on_remote_blocking(
+    home: &Home,
     argv: Option<Vec<String>>,
     args: NewAgentArgs,
     cwd: &Path,
 ) -> Result<(LiveRow, Actions), String> {
     let rt = mu_base::runtime::current_thread_runtime().map_err(|e| e.to_string())?;
-    rt.block_on(start_on_remote(argv, args, cwd))
+    rt.block_on(start_on_remote(home, argv, args, cwd))
 }
 
 /// `maintain` run to its end on a runtime of its own (on a background thread).
-fn maintain_blocking(known: HashMap<String, Maintain>, args: MaintainArgs) -> Result<Vec<MaintainResult>, String> {
+fn maintain_blocking(
+    home: &Home,
+    known: HashMap<String, Maintain>,
+    args: MaintainArgs,
+) -> Result<Vec<MaintainResult>, String> {
     let rt = mu_base::runtime::current_thread_runtime().map_err(|e| e.to_string())?;
-    rt.block_on(maintain(known, args))
+    rt.block_on(maintain(home, known, args))
 }
 
 /// A row action's command, run to its end on a runtime of its own (on a background thread).
-fn run_blocking(argv: &[String]) -> Result<String, String> {
-    run_blocking_with(argv, None)
+fn run_blocking(home: &Home, argv: &[String]) -> Result<String, String> {
+    run_blocking_with(home, argv, None)
 }
 
 /// `run_blocking` with `input` on the command's stdin.
-fn run_blocking_with(argv: &[String], input: Option<String>) -> Result<String, String> {
+fn run_blocking_with(home: &Home, argv: &[String], input: Option<String>) -> Result<String, String> {
     match mu_base::runtime::current_thread_runtime() {
-        Ok(rt) => rt.block_on(run_action(argv, input, None, ACTION_WAIT)),
+        Ok(rt) => rt.block_on(run_action(home, argv, input, None, ACTION_WAIT)),
         Err(e) => Err(e.to_string()),
     }
 }
 
 /// The link that opens a row of another machine: its attach command, with its helper in `MU_ATTACH_HELPER` as
 /// `mu --attach` takes it, and the row's state key.
-fn remote_link(row: &LiveRow) -> Result<Link, String> {
+fn remote_link(home: &Home, row: &LiveRow) -> Result<Link, String> {
     let line = row.attach.as_deref().ok_or_else(|| format!("{} offers no way to open it here", watch::row_key(row)))?;
-    Ok(attach_link_of(line, row.helper.as_deref(), row.state_key.as_deref()))
+    Ok(attach_link_of(home, line, row.helper.as_deref(), row.state_key.as_deref()))
 }
 
 /// The link of an attach command, its helper and its state key.
-fn attach_link_of(command: &str, helper: Option<&str>, state_key: Option<&str>) -> Link {
+fn attach_link_of(home: &Home, command: &str, helper: Option<&str>, state_key: Option<&str>) -> Link {
     let line = match helper {
         Some(helper) => format!("MU_ATTACH_HELPER={} {command}", mu_common::text::sh_quote(helper)),
         None => command.to_string(),
     };
-    Link::new(line, state_key.map(PathBuf::from))
+    Link::new(home, line, state_key.map(PathBuf::from))
 }
 
 /// What the workspace keeps of a tile that shows `row`: how to attach to it again. `None` when the row has no attach.

@@ -196,7 +196,11 @@ window.agent_6: Super+6, Ctrl+Shift+6
 window.agent_7: Super+7, Ctrl+Shift+7
 window.agent_8: Super+8, Ctrl+Shift+8
 window.agent_9: Super+9, Ctrl+Shift+9
-window.split: Super+n, Ctrl+Shift+N, Ctrl+X Enter
+window.new_window: Super+n, Ctrl+Shift+N, Ctrl+X 5 2
+window.new_window_profile: 
+window.next_window: Ctrl+X 5 o
+window.close_window: Ctrl+X 5 0
+window.split: Super+d, Ctrl+Shift+D, Ctrl+X Enter
 window.split_right: Shift+Super+\, Ctrl+X 3
 window.split_down: Shift+Super+-, Ctrl+X 2
 window.close_tile: Super+w, Ctrl+Shift+W, Ctrl+X 0

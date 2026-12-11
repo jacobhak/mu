@@ -671,7 +671,8 @@ fn ask_tile(t: &Theme, window: &mut Window, cx: &mut App, case: Case) -> AnyElem
     let t = t.clone();
     // Made once: a scene is drawn again until it settles, and a new view each time would never settle.
     let view = window.use_keyed_state(case.id, cx, move |window, cx| {
-        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, window, cx);
+        let home = mu_common::paths::Home::from_env();
+        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, home, window, cx);
         v.still = true;
         v.set_ask_layout(case.layout, cx);
         let artifacts = (case.artifacts)();

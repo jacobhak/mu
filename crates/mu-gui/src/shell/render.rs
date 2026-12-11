@@ -334,7 +334,7 @@ impl Shell {
         let c = self.view_ctx(true, false);
         let running = self.sessions.values().filter(|v| v.read(cx).running()).count();
         let need = self.sessions.values().filter(|v| v.read(cx).needs_you()).count();
-        let profile = paths::profile().map_or_else(|| "μ".to_string(), |p| format!("μ {p}"));
+        let profile = self.home.profile().map_or_else(|| "μ".to_string(), |p| format!("μ {p}"));
         let pending = window
             .pending_input_keystrokes()
             .map(|k| k.iter().map(|k| k.unparse(HOST_OS)).collect::<Vec<_>>().join(" "))
@@ -541,6 +541,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::zoom::apply(window, self.opts.gui.zoom);
         let t = self.theme.clone();
         let Some(tab) = self.tabs.get(self.active) else {
             return div().size_full().bg(t.chrome).into_any_element();
@@ -574,7 +575,7 @@ impl Render for Shell {
                 // Quit and Settings are the app's, handled past the window (`app.rs`): an action stops at its
                 // first listener unless it propagates.
                 let app_owned =
-                    matches!(run.name, "quit" | "settings") || (run.name == "close_tile" && this.closes_window());
+                    crate::keys::APP_ACTIONS.contains(&run.name) || (run.name == "close_tile" && this.closes_window());
                 // Modal overlays block background tile/tab mutations (next_request still cycles waiting floats).
                 let modal =
                     this.palette.is_some() || this.setup.open() || (this.float.is_some() && run.name != "next_request");

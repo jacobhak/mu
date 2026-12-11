@@ -62,7 +62,9 @@ impl<'a> Sessions<'a> {
             let mut map: BTreeMap<SessionKey, Entity<SessionView>> = BTreeMap::new();
             for (i, events) in shown.into_iter().enumerate() {
                 let (km, t) = (km.clone(), t.clone());
-                let view = cx.new(|cx| SessionView::new(fixtures::view(Vec::<AgentEvent>::new()), km, t, window, cx));
+                let home = mu_common::paths::Home::from_env();
+                let view =
+                    cx.new(|cx| SessionView::new(fixtures::view(Vec::<AgentEvent>::new()), km, t, home, window, cx));
                 view.update(cx, |v, cx| {
                     v.still = true;
                     for e in events {

@@ -14,6 +14,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, ElementId, Hsla, MouseButton, Pixels, Point, ScrollHandle, Window, div};
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
+use mu_common::paths::Home;
 use mu_front::agent_view::AgentView;
 use mu_front::block::parts::{Fact, end_quotes, run_time, skill_call, summary, tilde, timeout_part, todo_counts};
 use mu_front::block::{
@@ -839,6 +840,14 @@ fn md_div_selectable(t: &Theme, src: &str, muted: bool, linked: bool, select: Op
 thread_local! {
     /// The files that hold the pictures drawn, by the blob reference: looked up once, not for each frame.
     static PICTURES: RefCell<HashMap<String, PathBuf>> = RefCell::new(HashMap::new());
+    /// The profiles the open windows run under. A blob is named by the hash of its bytes, so any of their stores
+    /// answers for a picture whichever window draws it.
+    static PICTURE_HOMES: RefCell<Vec<Home>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Sets the profiles whose blob stores the pictures are looked up in.
+pub fn set_picture_homes(homes: Vec<Home>) {
+    PICTURE_HOMES.with(|h| *h.borrow_mut() = homes);
 }
 
 /// The file of an image whose bytes this machine holds.
@@ -850,7 +859,13 @@ pub fn picture_file(img: &ImageRef) -> Option<PathBuf> {
         if let Some(f) = p.borrow().get(&img.data) {
             return Some(f.clone());
         }
-        let file = mu_base::image::blob_file(&img.data)?;
+        let file = PICTURE_HOMES.with(|h| {
+            let homes = h.borrow();
+            match homes.is_empty() {
+                true => mu_base::image::blob_file_in(&Home::from_env(), &img.data),
+                false => homes.iter().find_map(|home| mu_base::image::blob_file_in(home, &img.data)),
+            }
+        })?;
         p.borrow_mut().insert(img.data.clone(), file.clone());
         Some(file)
     })

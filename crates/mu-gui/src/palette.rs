@@ -45,6 +45,8 @@ pub enum Kind {
     SwitchLayout,
     SaveLayout,
     Profile,
+    /// The profiles, to open a new window on one.
+    WindowProfile,
 }
 
 /// What a copyable row holds, which picks its icon.
@@ -114,6 +116,8 @@ pub enum Outcome {
     SwitchLayout(String),
     SaveLayout(String),
     SwitchProfile(Option<String>),
+    /// A new window on the profile (`None` is the default one).
+    OpenWindow(Option<String>),
     OpenView(&'static str),
     Picked(Kind, String),
 }
@@ -179,6 +183,10 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("agent_7", "Agent list: go to 7"),
     ("agent_8", "Agent list: go to 8"),
     ("agent_9", "Agent list: go to 9"),
+    ("new_window", "Window: new"),
+    ("new_window_profile", "New Window with Profile…"),
+    ("next_window", "Window: next"),
+    ("close_window", "Window: close"),
     ("split", "Tile: split"),
     ("split_right", "Tile: split right"),
     ("split_down", "Tile: split down"),
@@ -282,7 +290,7 @@ impl Palette {
             order.sort_by_key(|&i| Section::of(&self.items[i]));
         }
         let layouts_titled = matches!(self.mode, Mode::Narrow(Kind::SwitchLayout | Kind::SaveLayout));
-        let profiles_titled = self.mode == Mode::Narrow(Kind::Profile);
+        let profiles_titled = matches!(self.mode, Mode::Narrow(Kind::Profile | Kind::WindowProfile));
         let mut last: Option<Section> = None;
         let mut rows = Vec::with_capacity(order.len());
         for (n, i) in order.into_iter().enumerate() {
@@ -388,14 +396,18 @@ impl Palette {
                 return Some(Outcome::SaveLayout(name.to_string()));
             }
         }
-        if self.mode == Mode::Narrow(Kind::Profile) {
+        if let Mode::Narrow(kind @ (Kind::Profile | Kind::WindowProfile)) = self.mode {
+            let outcome = |name| match kind {
+                Kind::WindowProfile => Outcome::OpenWindow(name),
+                _ => Outcome::SwitchProfile(name),
+            };
             if let Some(Item::Profile { name, .. }) = self.highlighted() {
-                return Some(Outcome::SwitchProfile(name.clone()));
+                return Some(outcome(name.clone()));
             }
             let name = self.query.trim();
             if !name.is_empty() {
                 let target = if name == "default" { None } else { Some(name.to_string()) };
-                return Some(Outcome::SwitchProfile(target));
+                return Some(outcome(target));
             }
             return None;
         }
@@ -414,6 +426,9 @@ impl Palette {
                 Outcome::SaveLayout(name.clone())
             }
             Item::Layout { name, .. } => Outcome::SwitchLayout(name.clone()),
+            Item::Profile { name, .. } if self.mode == Mode::Narrow(Kind::WindowProfile) => {
+                Outcome::OpenWindow(name.clone())
+            }
             Item::Profile { name, .. } => Outcome::SwitchProfile(name.clone()),
             Item::View { name } => Outcome::OpenView(name),
             Item::Pick { kind, value, .. } => Outcome::Picked(*kind, value.clone()),
@@ -1042,6 +1057,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&mu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mu = crate::launch::Mu::with_bin(mu, &mu_common::paths::Home::from_env());
         let items = agents(&crate::launch::list_agents(&mu).unwrap());
         let p = Palette::new(Mode::Agent, items);
         assert_eq!(p.rows()[0].label, "Deploy");
