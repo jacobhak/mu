@@ -5,8 +5,9 @@ use super::composer::PickItem;
 use super::{Icon, ViewCtx, icon, popover, row, row_fg, separator, text, text_field};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Window, deferred, div, px};
+use gpui::{AnyElement, App, Div, Window, deferred, div};
 use std::rc::Rc;
 
 /// What the `⋯` menu holds: Rename…, Fork, Restart Agent, New Agent, Detach and Close Tile,
@@ -175,16 +176,16 @@ pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>
         None => row_,
     };
     if let Some(open) = place.open {
-        let hang = div().absolute().top_full().pt(px(metrics::GRID));
+        let hang = div().absolute().top_full().pt(pt(metrics::GRID));
         let body = match (open, &place.typing) {
             (Open::Folder, Some(text)) => {
-                hang.left(px(metrics::PAD)).child(deferred(dismissing(folder_field(t, text), pick)))
+                hang.left(pt(metrics::PAD)).child(deferred(dismissing(folder_field(t, text), pick)))
             }
             (Open::Folder, None) => {
-                hang.left(px(metrics::PAD)).child(deferred(dismissing(items_menu(t, &place.items, pick), pick)))
+                hang.left(pt(metrics::PAD)).child(deferred(dismissing(items_menu(t, &place.items, pick), pick)))
             }
             (Open::Host, _) => {
-                hang.right(px(metrics::PAD)).child(deferred(dismissing(items_menu(t, &place.items, pick), pick)))
+                hang.right(pt(metrics::PAD)).child(deferred(dismissing(items_menu(t, &place.items, pick), pick)))
             }
         };
         row_ = row_.child(body);
@@ -211,10 +212,10 @@ fn place_button(t: &Theme, i: Icon, value: &str, emphasized: bool, open: bool, h
         .flex_shrink(1.0)
         .min_w_0()
         .items_center()
-        .gap(px(metrics::GRID))
-        .h(px(metrics::CONTROL_H_SM))
-        .px(px(metrics::GRID))
-        .rounded(px(metrics::RADIUS))
+        .gap(pt(metrics::GRID))
+        .h(pt(metrics::CONTROL_H_SM))
+        .px(pt(metrics::GRID))
+        .rounded(pt(metrics::RADIUS))
         .bg(if open { t.border } else { t.fill })
         .child(icon(i, ty::BODY, t.secondary))
         .child(press::truncated(
@@ -250,14 +251,14 @@ pub fn row_id(n: usize) -> &'static str {
 
 /// A pop-up's rows: the checkmark on the current value, a hairline above a row that asks for one.
 fn items_menu(t: &Theme, items: &[PickItem], pick: Option<&Pick>) -> Div {
-    popover(t).min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).max_w(px(metrics::LEFT_BAR_W * 2.0)).children(
+    popover(t).min_w(pt(metrics::LEFT_BAR_W - 2.0 * metrics::PAD)).max_w(pt(metrics::LEFT_BAR_W * 2.0)).children(
         items.iter().enumerate().flat_map(|(n, m)| {
-            let sep = m.separator.then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+            let sep = m.separator.then(|| div().py(pt(metrics::GRID)).child(separator(t)).into_any_element());
             let body = row(t, m.selected, true)
                 .child(
                     div()
                         .flex_none()
-                        .size(px(ty::BODY.line))
+                        .size(pt(ty::BODY.line))
                         .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, row_fg(t, m.selected, true, t.label)))),
                 )
                 .child(press::truncated(
@@ -287,9 +288,9 @@ fn items_menu(t: &Theme, items: &[PickItem], pick: Option<&Pick>) -> Div {
 /// "Other Folder…": a path typed on the draft's host, under the folder button.
 fn folder_field(t: &Theme, typed: &str) -> Div {
     popover(t)
-        .w(px(metrics::LEFT_BAR_W * 1.5))
-        .gap(px(metrics::GRID))
-        .child(div().px(px(metrics::GRID)).child(super::small(t).child("Folder on this host · Return to start there")))
+        .w(pt(metrics::LEFT_BAR_W * 1.5))
+        .gap(pt(metrics::GRID))
+        .child(div().px(pt(metrics::GRID)).child(super::small(t).child("Folder on this host · Return to start there")))
         .child(text_field(t, typed, "/path/to/folder", true))
 }
 
@@ -299,9 +300,9 @@ fn header_row(t: &Theme) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::GRID))
-        .h(px(metrics::ROW_H + 4.0))
-        .px(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .h(pt(metrics::ROW_H + 4.0))
+        .px(pt(metrics::PAD))
 }
 
 /// `row_` with the `⋯` button at its end, and the menu under it while it is open.
@@ -317,11 +318,11 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .gap(px(metrics::GRID))
-                .h(px(metrics::CONTROL_H_SM))
-                .min_w(px(metrics::CONTROL_H_SM))
-                .when(palette_hint.is_some(), |d| d.px(px(metrics::GRID)))
-                .rounded(px(metrics::RADIUS))
+                .gap(pt(metrics::GRID))
+                .h(pt(metrics::CONTROL_H_SM))
+                .min_w(pt(metrics::CONTROL_H_SM))
+                .when(palette_hint.is_some(), |d| d.px(pt(metrics::GRID)))
+                .rounded(pt(metrics::RADIUS))
                 .when(menu.open, |d| d.bg(t.fill))
                 .debug_selector(|| "tile-menu".to_string())
                 .child(icon(Icon::Ellipsis, ty::BODY, t.secondary))
@@ -335,9 +336,9 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
     if menu.open {
         let close = pick.clone();
         row_ = row_.child(
-            div().absolute().top_full().right(px(metrics::PAD)).child(deferred(
+            div().absolute().top_full().right(pt(metrics::PAD)).child(deferred(
                 popover(t)
-                    .min_w(px(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+                    .min_w(pt(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
                     .occlude()
                     .on_mouse_down_out(move |_, window, cx| close(Press::Close, window, cx))
                     .children(menu.items().iter().enumerate().flat_map(|(n, item)| {
@@ -345,7 +346,7 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                         let item = *item;
                         // Stopping the agent is set apart from the rest by a hairline.
                         let sep = (item == Item::Stop && n > 0)
-                            .then(|| div().py(px(metrics::GRID)).child(separator(t)).into_any_element());
+                            .then(|| div().py(pt(metrics::GRID)).child(separator(t)).into_any_element());
                         let key = match item {
                             Item::Rename => press::KeyRoute::Command("/rename"),
                             Item::Fork => press::KeyRoute::Command("/fork"),

@@ -22,6 +22,7 @@ pub fn write_field(path: &Path, field: Field, text: &str) -> Result<(), String> 
         Field::ErrTokens => ("status", "err_tokens", Setting::Int(tokens(text)?)),
         Field::ProjectRows => ("gui", "project_rows", Setting::Int(rows(text)?)),
         Field::MinTileWidth => ("gui", "min_tile_width", Setting::Int(tile_width(text)?)),
+        Field::Zoom => ("gui", "zoom", Setting::Int(zoom(text)?)),
     };
     write(path, &[Edit { table: &[table], key, value: Some(value) }])
 }
@@ -102,6 +103,11 @@ pub fn write_choice(path: &Path, c: Choice, word: &'static str) -> Result<(), St
     write(path, &[Edit { table: &["gui"], key: c.key(), value: Some(Setting::Str(word)) }])
 }
 
+/// Sets `[gui] zoom`, in percent.
+pub fn write_zoom(path: &Path, percent: u16) -> Result<(), String> {
+    write(path, &[Edit { table: &["gui"], key: "zoom", value: Some(Setting::Int(i64::from(percent))) }])
+}
+
 /// Sets `[theme] source`, which the app reads at its next start.
 pub fn write_theme(path: &Path, name: &str) -> Result<(), String> {
     write(path, &[Edit { table: &["theme"], key: "source", value: Some(Setting::Str(name)) }])
@@ -133,6 +139,15 @@ pub fn tile_width(text: &str) -> Result<i64, String> {
         return Ok(n);
     }
     Err(format!("Enter at least {}.", crate::ux::copy::count(MIN_TILE_WIDTH as usize, "point", "points")))
+}
+
+/// The app's zoom: a whole percentage within `zoom::MIN..=zoom::MAX`.
+pub fn zoom(text: &str) -> Result<i64, String> {
+    let Ok(n) = text.trim_end_matches('%').trim().parse::<i64>() else {
+        return Err(format!("\"{text}\" is not a whole percentage."));
+    };
+    let (min, max) = (i64::from(crate::zoom::MIN), i64::from(crate::zoom::MAX));
+    if (min..=max).contains(&n) { Ok(n) } else { Err(format!("Enter {min} to {max}.")) }
 }
 
 /// A level as a percentage of the context window: above 0 and up to 100.
@@ -203,6 +218,10 @@ mod tests {
         assert_eq!(Choice::AskLayout.next("beside"), "tile", "the last word wraps to the first");
         assert!(write_field(&path, Field::MinTileWidth, "199").unwrap_err().contains("200"));
         assert!(write_field(&path, Field::MinTileWidth, "wide").unwrap_err().contains("not a whole number"));
+        write_field(&path, Field::Zoom, " 125% ").unwrap();
+        assert_eq!(read(&path).1.gui.zoom, 125);
+        assert!(write_field(&path, Field::Zoom, "20").unwrap_err().contains("50 to 300"));
+        assert!(write_field(&path, Field::Zoom, "big").unwrap_err().contains("not a whole percentage"));
         assert_eq!(cfg.gui.agent_list, AgentScope::Live);
         assert_eq!(cfg.gui.agent_group, AgentGroup::Project);
         assert_eq!(cfg.gui.jump_counts, JumpCount::OnScreen);

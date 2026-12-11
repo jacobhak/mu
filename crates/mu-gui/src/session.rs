@@ -1162,8 +1162,9 @@ impl SessionView {
     /// The window's size in terminal cells, as a child's terminal is drawn.
     fn size(&self, window: &Window) -> (usize, usize) {
         let s = window.viewport_size();
-        let cell_w = ty::CODE.size * 0.6;
-        ((f32::from(s.width) / cell_w).max(0.0) as usize, (f32::from(s.height) / ty::CODE.line).max(0.0) as usize)
+        let z = crate::zoom::factor(window);
+        let cell_w = ty::CODE.size * 0.6 * z;
+        ((f32::from(s.width) / cell_w).max(0.0) as usize, (f32::from(s.height) / (ty::CODE.line * z)).max(0.0) as usize)
     }
 
     // ------------------------------------------------------------------ slash commands and the palette's lists

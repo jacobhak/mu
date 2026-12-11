@@ -7,8 +7,9 @@ use super::{ViewCtx, button, card, dim, meta, separator, ui};
 use crate::bridge::HostProxy;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, Window, div};
 use mu_front::host::memory::{PLUGIN_REQUEST, PluginRequest};
 use mu_front::host::plans::{READ_FILE, ReadFile, WRITE_FILE, WriteFile};
 use serde::Deserialize;
@@ -65,19 +66,19 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
     let heading = div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .min_w_0()
         .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child("Memory"))
         .child(press::truncated("memory-name", ui(t).child(doc.name.clone()), doc.name.clone()));
     let header = div()
         .flex()
         .flex_col()
-        .gap(px(metrics::GRID))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .p(pt(metrics::PAD))
         .child(heading)
         .child(meta(t).child(doc.place.clone()));
     let page =
-        card(t).id("memory-editor").flex_1().min_h_0().m(px(metrics::PAD)).p(px(metrics::PAD)).child(input.element(
+        card(t).id("memory-editor").flex_1().min_h_0().m(pt(metrics::PAD)).p(pt(metrics::PAD)).child(input.element(
             true,
             |_| div(),
             |_, _, _| false,
@@ -96,19 +97,19 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
         .flex()
         .justify_end()
         .items_center()
-        .gap(px(metrics::STACK))
-        .px(px(metrics::PAD))
-        .pb(px(metrics::PAD))
+        .gap(pt(metrics::STACK))
+        .px(pt(metrics::PAD))
+        .pb(pt(metrics::PAD))
         .child(press::pressable_fill(
             "memory-external",
-            button(t, "Open in External Editor", false).gap(px(metrics::GRID)).child(external_key),
+            button(t, "Open in External Editor", false).gap(pt(metrics::GRID)).child(external_key),
             None,
             press::KeyRoute::Bind(&mu_front::keymap::EDIT_EXTERNAL),
             move |_, w, cx| external(Outcome::OpenExternal, w, cx),
         ))
         .child(press::pressable_fill(
             "memory-save",
-            button(t, "Save", true).gap(px(metrics::GRID)).child(save_hint.text_color(t.on_selection)),
+            button(t, "Save", true).gap(pt(metrics::GRID)).child(save_hint.text_color(t.on_selection)),
             None,
             press::KeyRoute::Nav("Cmd+S / Ctrl+S"),
             move |_, w, cx| save(Outcome::Save, w, cx),

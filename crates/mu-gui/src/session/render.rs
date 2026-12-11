@@ -1,6 +1,7 @@
 //! How a session draws: the transcript as a virtual list of units, the dock and the composer over it, the program's
 //! screen, and the layers of the pointer (the context menu, Quick Look).
 use super::*;
+use crate::zoom::pt;
 use mu_base::config::AskLayout;
 
 impl SessionView {
@@ -41,9 +42,9 @@ impl SessionView {
         let below = metrics::PAD + if self.transcript.new_output { metrics::CONTROL_H_SM + metrics::PAD } else { 0.0 };
         list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_unit(ix, window, cx)))
             .size_full()
-            .px(px(metrics::PAD))
-            .pt(px(metrics::PAD))
-            .pb(px(below))
+            .px(pt(metrics::PAD))
+            .pt(pt(metrics::PAD))
+            .pb(pt(below))
             .into_any_element()
     }
 
@@ -74,15 +75,15 @@ impl SessionView {
     /// from its first frame (`fit_pty`).
     pub(super) fn fit_pty_to_window(&mut self, window: &Window) {
         let s = window.viewport_size();
-        self.fit_pty(s.width, s.height);
+        self.fit_pty(s.width, s.height, crate::zoom::factor(window));
     }
 
     /// The terminal's size follows its card: its columns from the card's width, its rows from how much of the list
     /// the card can have, in the cells the terminal uses (its own text metrics). The terminal hears of a change only.
-    fn fit_pty(&mut self, width: gpui::Pixels, height: gpui::Pixels) {
-        let cell_w = ty::CODE.size * 0.6;
+    fn fit_pty(&mut self, width: gpui::Pixels, height: gpui::Pixels, zoom: f32) {
+        let cell_w = ty::CODE.size * 0.6 * zoom;
         let cols = (f32::from(width) / cell_w).max(0.0) as usize;
-        let rows = (f32::from(height) / ty::CODE.line).max(0.0) as usize;
+        let rows = (f32::from(height) / (ty::CODE.line * zoom)).max(0.0) as usize;
         self.agent.set_size(cols, rows);
     }
 
@@ -91,10 +92,11 @@ impl SessionView {
         let weak: WeakEntity<Self> = cx.weak_entity();
         Rc::new(move |width, window, cx: &mut App| {
             let weak = weak.clone();
+            let zoom = crate::zoom::factor(window);
             window.defer(cx, move |_, cx| {
                 ux::gone::update(&weak, cx, |this, _| {
                     let height = this.list.viewport_bounds().size.height;
-                    this.fit_pty(width, height);
+                    this.fit_pty(width, height, zoom);
                 });
             });
         })
@@ -225,7 +227,7 @@ impl Render for SessionView {
                     .min_h_0()
                     .w_full()
                     // A strip takes the tile's width; any other request sits in the prose column.
-                    .when(!in_tile && !beside, |d| d.max_w(px(metrics::PROSE_MAX_W + 2.0 * metrics::PAD)).mx_auto())
+                    .when(!in_tile && !beside, |d| d.max_w(pt(metrics::PROSE_MAX_W + 2.0 * metrics::PAD)).mx_auto())
                     .child(d)
             }))
             .child(div().flex_none().child(floating));
@@ -258,7 +260,7 @@ impl Render for SessionView {
                 .size_full()
                 .flex()
                 .child(column.flex_1())
-                .child(div().flex_none().w(px(metrics::DIVIDER)).h_full().bg(c.t.separator))
+                .child(div().flex_none().w(pt(metrics::DIVIDER)).h_full().bg(c.t.separator))
                 .child(div().flex_1().min_w_0().h_full().child(self.artifact_element()))
         } else {
             column.size_full()
@@ -313,8 +315,8 @@ fn program_screen(c: &ViewCtx, rows: &[String]) -> AnyElement {
         .flex_1()
         .min_h_0()
         .overflow_hidden()
-        .px(px(metrics::PAD))
-        .py(px(metrics::PAD))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::PAD))
         .text_color(c.t.secondary);
     for row in rows {
         let line = if row.is_empty() { " ".to_string() } else { row.clone() };

@@ -7,6 +7,7 @@
 use crate::theme::{TextStyle, Theme, metrics, mono as mono_family, sans, ty};
 use crate::ux::press;
 use crate::ux::secret::Entry;
+use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Div, Global, Hsla, RenderOnce, ScrollHandle, SharedString, Stateful, StyledText, Svg,
@@ -114,7 +115,7 @@ pub enum AgentState {
 
 /// Text in the system UI font, in a HIG text style, in `label`.
 pub fn text(t: &Theme, s: TextStyle) -> Div {
-    div().font_family(sans()).text_size(px(s.size)).line_height(px(s.line)).font_weight(s.weight).text_color(t.label)
+    div().font_family(sans()).text_size(pt(s.size)).line_height(pt(s.line)).font_weight(s.weight).text_color(t.label)
 }
 
 /// Interface text: Body in `label`.
@@ -141,8 +142,8 @@ pub fn small(t: &Theme) -> Div {
 pub fn mono(t: &Theme) -> Div {
     div()
         .font_family(mono_family())
-        .text_size(px(ty::CODE.size))
-        .line_height(px(ty::CODE.line))
+        .text_size(pt(ty::CODE.size))
+        .line_height(pt(ty::CODE.line))
         .font_weight(ty::CODE.weight)
         .text_color(t.text)
 }
@@ -362,7 +363,7 @@ impl RenderOnce for Glyph {
 /// An icon sized proportionally to the text beside it (never oversized by a tall editorial line height).
 pub fn icon(i: Icon, s: TextStyle, color: Hsla) -> Glyph {
     let dim = (s.size + 2.0).min(s.line);
-    let svg = svg().path(format!("icons/{}.svg", i.file())).flex_none().size(px(dim)).text_color(color);
+    let svg = svg().path(format!("icons/{}.svg", i.file())).flex_none().size(pt(dim)).text_color(color);
     Glyph { svg, spin: i == Icon::Loader }
 }
 
@@ -388,12 +389,12 @@ pub fn row_state_icon(t: &Theme, state: AgentState, s: TextStyle, selected: bool
 
 /// A card on a surface: lifted `surface` fill, hairline `border`, card corner radius.
 pub fn card(t: &Theme) -> Div {
-    div().flex().flex_col().rounded(px(metrics::CARD_RADIUS)).bg(t.surface).border_1().border_color(t.border)
+    div().flex().flex_col().rounded(pt(metrics::CARD_RADIUS)).bg(t.surface).border_1().border_color(t.border)
 }
 
 /// A horizontal hairline.
 pub fn separator(t: &Theme) -> Div {
-    div().flex_none().w_full().h(px(metrics::DIVIDER)).bg(t.separator)
+    div().flex_none().w_full().h(pt(metrics::DIVIDER)).bg(t.separator)
 }
 
 /// A list row: `ROW_H` tall, the control radius, a selection highlight when `selected`, accent when the list has
@@ -408,10 +409,10 @@ pub fn row(t: &Theme, selected: bool, focused: bool) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::GRID))
-        .min_h(px(metrics::ROW_H))
-        .px(px(metrics::GRID))
-        .rounded(px(metrics::RADIUS))
+        .gap(pt(metrics::GRID))
+        .min_h(pt(metrics::ROW_H))
+        .px(pt(metrics::GRID))
+        .rounded(pt(metrics::RADIUS))
         .when_some(bg, |d, c| d.bg(c))
         .when(selected && focused, |d| d.text_color(t.on_selection))
 }
@@ -428,9 +429,9 @@ pub fn button(t: &Theme, label: impl Into<SharedString>, primary: bool) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(metrics::CONTROL_H))
-        .px(px(metrics::PAD))
-        .rounded(px(metrics::RADIUS))
+        .h(pt(metrics::CONTROL_H))
+        .px(pt(metrics::PAD))
+        .rounded(pt(metrics::RADIUS))
         .when(primary, |d| d.bg(t.selection).text_color(t.on_selection))
         .when(!primary, |d| d.bg(t.fill))
         .child(label.into())
@@ -450,7 +451,7 @@ pub fn entry_field(t: &Theme, value: &Entry, placeholder: &str, focused: bool) -
 }
 
 fn shell(t: &Theme, shown: String, placeholder: &str, focused: bool) -> Div {
-    let caret = || div().flex_none().w(px(metrics::DIVIDER)).h(px(ty::BODY.line)).bg(t.accent);
+    let caret = || div().flex_none().w(pt(metrics::DIVIDER)).h(pt(ty::BODY.line)).bg(t.accent);
     let inner = if shown.is_empty() {
         div()
             .flex()
@@ -473,9 +474,9 @@ fn shell(t: &Theme, shown: String, placeholder: &str, focused: bool) -> Div {
         .flex()
         .items_center()
         .min_w_0()
-        .h(px(metrics::CONTROL_H))
-        .px(px(metrics::GRID))
-        .rounded(px(metrics::RADIUS))
+        .h(pt(metrics::CONTROL_H))
+        .px(pt(metrics::GRID))
+        .rounded(pt(metrics::RADIUS))
         .bg(t.fill)
         .border_1()
         .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })
@@ -507,10 +508,10 @@ pub fn text_area(t: &Theme, value: &str, caret: usize, placeholder: &str, focuse
     div()
         .flex()
         .min_w_0()
-        .min_h(px(metrics::CONTROL_H))
-        .px(px(metrics::GRID))
-        .py(px(pad))
-        .rounded(px(metrics::RADIUS))
+        .min_h(pt(metrics::CONTROL_H))
+        .px(pt(metrics::GRID))
+        .py(pt(pad))
+        .rounded(pt(metrics::RADIUS))
         .bg(t.fill)
         .border_1()
         .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })
@@ -528,21 +529,21 @@ pub fn caret_byte(ed: &Editor) -> usize {
 pub fn checkbox(t: &Theme, checked: bool, on_selection: bool) -> Svg {
     let (i, c) = if checked { (Icon::SquareCheck, t.accent) } else { (Icon::Square, t.secondary) };
     let c = if on_selection { t.on_selection } else { c };
-    svg().path(format!("icons/{}.svg", i.file())).flex_none().size(px(metrics::CHECKBOX)).text_color(c)
+    svg().path(format!("icons/{}.svg", i.file())).flex_none().size(pt(metrics::CHECKBOX)).text_color(c)
 }
 
 /// An `NSSwitch` at its regular size: a capsule track (accent when on, `fill` when off) and a round knob.
 pub fn switch(t: &Theme, on: bool) -> Div {
-    let knob = div().flex_none().size(px(metrics::CONTROL_H_SM)).rounded_full().bg(t.switch_knob).shadow_sm();
+    let knob = div().flex_none().size(pt(metrics::CONTROL_H_SM)).rounded_full().bg(t.switch_knob).shadow_sm();
     div()
         .flex()
         .flex_none()
         .items_center()
         .when(on, |d| d.justify_end())
-        .w(px(metrics::SWITCH_W))
-        .h(px(metrics::SWITCH_H))
-        .px(px((metrics::SWITCH_H - metrics::CONTROL_H_SM) / 2.0))
-        .rounded(px(metrics::capsule(metrics::SWITCH_H)))
+        .w(pt(metrics::SWITCH_W))
+        .h(pt(metrics::SWITCH_H))
+        .px(pt((metrics::SWITCH_H - metrics::CONTROL_H_SM) / 2.0))
+        .rounded(pt(metrics::capsule(metrics::SWITCH_H)))
         .bg(if on { t.accent } else { t.fill })
         .child(knob)
 }
@@ -557,9 +558,9 @@ pub fn segmented_click(t: &Theme, labels: &[&'static str], selected: usize, on_s
         .flex()
         .flex_none()
         .items_center()
-        .h(px(metrics::CONTROL_H))
-        .px(px(inset))
-        .rounded(px(metrics::capsule(metrics::CONTROL_H)))
+        .h(pt(metrics::CONTROL_H))
+        .px(pt(inset))
+        .rounded(pt(metrics::capsule(metrics::CONTROL_H)))
         .bg(t.fill)
         .children(labels.iter().enumerate().map(|(i, l)| {
             let on_select = on_select.clone();
@@ -570,9 +571,9 @@ pub fn segmented_click(t: &Theme, labels: &[&'static str], selected: usize, on_s
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .h(px(metrics::CONTROL_H_SM))
-                    .px(px(metrics::PAD))
-                    .rounded(px(metrics::capsule(metrics::CONTROL_H_SM)))
+                    .h(pt(metrics::CONTROL_H_SM))
+                    .px(pt(metrics::PAD))
+                    .rounded(pt(metrics::capsule(metrics::CONTROL_H_SM)))
                     .when(i == selected, |d| d.bg(t.raised).text_color(t.label).shadow_sm())
                     .child(*l),
                 None,
@@ -588,10 +589,10 @@ pub fn popup_button(t: &Theme, value: &str) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::GRID))
-        .h(px(metrics::CONTROL_H))
-        .px(px(metrics::STACK))
-        .rounded(px(metrics::RADIUS))
+        .gap(pt(metrics::GRID))
+        .h(pt(metrics::CONTROL_H))
+        .px(pt(metrics::STACK))
+        .rounded(pt(metrics::RADIUS))
         .bg(t.fill)
         .child(ui(t).child(value.to_string()))
         .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, t.secondary))
@@ -602,8 +603,8 @@ pub fn popover(t: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
-        .p(px(metrics::GRID))
-        .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
+        .p(pt(metrics::GRID))
+        .rounded(pt(metrics::concentric(metrics::RADIUS, metrics::GRID)))
         .bg(t.raised)
         .border_1()
         .border_color(t.border)
@@ -617,7 +618,7 @@ pub fn form_group(t: &Theme, rows: Vec<AnyElement>) -> Div {
     for (i, r) in rows.into_iter().enumerate() {
         g = g.child(r);
         if i + 1 < n {
-            g = g.child(div().px(px(metrics::PAD)).child(separator(t)));
+            g = g.child(div().px(pt(metrics::PAD)).child(separator(t)));
         }
     }
     g
@@ -628,17 +629,17 @@ pub fn form_row(t: &Theme, label: impl IntoElement, control: impl IntoElement) -
     ui(t)
         .flex()
         .items_center()
-        .gap(px(metrics::STACK))
-        .min_h(px(metrics::CONTROL_H))
-        .px(px(metrics::PAD))
-        .py(px(metrics::GRID))
+        .gap(pt(metrics::STACK))
+        .min_h(pt(metrics::CONTROL_H))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::GRID))
         .child(div().flex_1().min_w_0().child(label))
-        .child(div().flex_none().flex().items_center().gap(px(metrics::GRID)).child(control))
+        .child(div().flex_none().flex().items_center().gap(pt(metrics::GRID)).child(control))
 }
 
 /// A form group's title, above the group.
 pub fn form_title(t: &Theme, title: &'static str) -> Div {
-    small(t).font_weight(ty::SUBHEADLINE.emphasized).px(px(metrics::PAD)).pb(px(metrics::GRID)).child(title)
+    small(t).font_weight(ty::SUBHEADLINE.emphasized).px(pt(metrics::PAD)).pb(pt(metrics::GRID)).child(title)
 }
 
 /// A group under its title, as one block, so the column's gap falls above the title and not between the two.
@@ -651,12 +652,12 @@ pub fn titled_group(t: &Theme, title: &'static str, group: Div) -> Div {
 pub fn dock_frame(t: &Theme, focused: bool) -> Div {
     card(t)
         .debug_selector(|| "dock-frame".into())
-        .m(px(metrics::PAD))
-        .p(px(metrics::PAD))
-        .gap(px(metrics::STACK))
+        .m(pt(metrics::PAD))
+        .p(pt(metrics::PAD))
+        .gap(pt(metrics::STACK))
         .min_h_0()
         .overflow_hidden()
-        .rounded(px(metrics::concentric(metrics::RADIUS, metrics::PAD)))
+        .rounded(pt(metrics::concentric(metrics::RADIUS, metrics::PAD)))
         .border_1()
         .border_color(if focused { t.focus_ring } else { gpui::transparent_black() })
 }

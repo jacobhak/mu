@@ -65,6 +65,7 @@ impl Shell {
     /// Settings wrote the config: the window takes its theme and its keys now, as `/theme` does, not at the next start.
     pub fn apply_config(&mut self, cfg: &Configs, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_theme(cfg.gui_theme_source(), window, cx);
+        crate::zoom::set(cx, cfg.mu.gui.zoom);
         // The warnings (an unknown action, a clash) are Settings' own to show: its Keys pane lists them.
         // gate: allow(swallowed-error) the Keys pane lists these warnings
         let _ = crate::keys::install(cx, &cfg.mu.keys);

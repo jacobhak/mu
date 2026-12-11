@@ -8,8 +8,9 @@ use super::{ViewCtx, dim, separator, text};
 use crate::bridge::HostProxy;
 use crate::theme::{metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, div, px};
+use gpui::{AnyElement, div};
 use mu_base::events::AgentEvent;
 #[cfg(any(test, feature = "shots"))]
 use mu_base::message::{Message, history_events};
@@ -78,9 +79,9 @@ pub fn view_with(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::GRID))
-        .h(px(metrics::ROW_H))
-        .px(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .h(pt(metrics::ROW_H))
+        .px(pt(metrics::PAD))
         .child(press::truncated(
             "subagent-title",
             div().flex_1().font_weight(ty::BODY.emphasized).child(sub.title.clone()),

@@ -7,8 +7,9 @@ use crate::session::{DraftSettings, SessionView};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::session::{self as tile, Open};
 use crate::views::{Icon, ViewCtx, button, dock_frame, icon, separator, text_field, ui};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, Window, div};
 use mu_base::events::{AgentEvent, GitInfo, StatusSnapshot};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, PermissionMode};
 use mu_base::wire::WireMismatch;
@@ -89,7 +90,7 @@ fn remote_opening(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(metrics::GRID))
+                        .gap(pt(metrics::GRID))
                         .child(icon(Icon::Loader, ty::BODY, t.accent))
                         .child(ui(t).child("Attaching to dev-vm")),
                 )
@@ -99,8 +100,8 @@ fn remote_opening(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         div()
             .flex()
             .flex_col()
-            .w(px(TILE_W))
-            .child(ui(t).px(px(metrics::PAD)).pb(px(metrics::GRID)).child(label))
+            .w(pt(TILE_W))
+            .child(ui(t).px(pt(metrics::PAD)).pb(pt(metrics::GRID)).child(label))
             .child(
                 div()
                     .flex()
@@ -110,22 +111,22 @@ fn remote_opening(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
                     .bg(t.window)
                     .border_1()
                     .border_color(if focused { t.focus_ring } else { t.border })
-                    .rounded(px(metrics::RADIUS))
+                    .rounded(pt(metrics::RADIUS))
                     .child(crate::views::dim(&c, header))
                     .child(separator(t))
                     .child(div().flex_1())
                     .children(dock)
                     .child(crate::views::dim(
                         &c,
-                        div().p(px(metrics::PAD)).child(text_field(t, "", &placeholder, false)),
+                        div().p(pt(metrics::PAD)).child(text_field(t, "", &placeholder, false)),
                     )),
             )
     };
     div()
         .size_full()
         .flex()
-        .gap(px(metrics::PAD))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::PAD))
+        .p(pt(metrics::PAD))
         .child(tile_of("Today", false, "Mac.home", false, false))
         .child(tile_of("A: focused, with the connection dock", true, "dev-vm", false, true))
         .child(tile_of("B: focused, a spinner in the header", true, "dev-vm", true, false))

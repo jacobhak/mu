@@ -193,6 +193,9 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `narrower`, `wider` | `ctrl+x {` / `ctrl+x }` | |
 | `zoom` | `ctrl+x 1` | Zoom the tile, or zoom back. |
 | `zoom_window` | `cmd+ctrl+m`, `ctrl+shift+m`, `ctrl+x z` | Maximize the window, or restore it. A double click on the tab bar does the same. |
+| `zoom_in` | `cmd+=`, `cmd++`, `ctrl+shift+=`, `ctrl+shift++` | Make everything in the app bigger, in steps of 10% up to 300% (`[gui] zoom`). |
+| `zoom_out` | `cmd+-`, `ctrl+shift+-`, `ctrl+shift+_` | Make everything in the app smaller, down to 50%. |
+| `zoom_reset` | `ctrl+x =` | Back to the app's actual size, 100%. |
 | `toggle_left_bar`, `toggle_right_bar` | `cmd+b`, `ctrl+shift+b`, `ctrl+x [` / `ctrl+x ]` | |
 | `focus_left_bar` | `cmd+0`, `ctrl+shift+0`, `ctrl+x s` | Open (if hidden) and focus the left sidebar directly. |
 | `cycle_agent_scope`, `cycle_agent_group` | `ctrl+x f` / `ctrl+x g` | Cycle the sidebar filter or grouping from anywhere in the window. |

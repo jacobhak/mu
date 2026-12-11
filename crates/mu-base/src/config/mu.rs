@@ -64,6 +64,8 @@ pub struct MuGui {
     /// Where an ask option's artifact (an image, a document or a page) is shown.
     #[serde(deserialize_with = "lenient")]
     pub ask_layout: AskLayout,
+    /// The desktop app's size, as a percentage of its natural size (Cmd/Ctrl +, − and 0).
+    pub zoom: u16,
 }
 
 impl Default for MuGui {
@@ -78,6 +80,7 @@ impl Default for MuGui {
             open_session: OpenSession::Fit,
             min_tile_width: 500,
             ask_layout: AskLayout::Tile,
+            zoom: 100,
         }
     }
 }
@@ -183,7 +186,7 @@ mod gui_tests {
         let read = |s: &str| toml::from_str::<MuConfig>(s).expect("parses").gui;
         assert_eq!(read(""), MuGui::default());
         let g = read(
-            "[gui]\nagent_list = \"project\"\nagent_group = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false\nshortcut_hints = false\nopen_session = \"split\"\nmin_tile_width = 640",
+            "[gui]\nagent_list = \"project\"\nagent_group = \"project\"\nproject_rows = 0\njump_counts = \"on_screen\"\nnumber_hints = false\nshortcut_hints = false\nopen_session = \"split\"\nmin_tile_width = 640\nzoom = 125",
         );
         assert_eq!(
             g,
@@ -197,6 +200,7 @@ mod gui_tests {
                 open_session: OpenSession::Split,
                 min_tile_width: 640,
                 ask_layout: AskLayout::Tile,
+                zoom: 125,
             }
         );
         assert_eq!(read("[gui]\nask_layout = \"beside\"").ask_layout, AskLayout::Beside);
@@ -205,6 +209,7 @@ mod gui_tests {
         assert_eq!(read("[gui]\nagent_group = \"folders\"").agent_group, AgentGroup::State);
         assert_eq!(read("[gui]\nopen_session = \"bogus\"").open_session, OpenSession::Fit);
         assert_eq!(read("").min_tile_width, 500);
+        assert_eq!(read("").zoom, 100);
         assert!(MuGui::default().shortcut_hints && read("").shortcut_hints);
         assert_eq!(AgentScope::Live.word(), "live");
     }

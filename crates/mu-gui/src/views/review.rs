@@ -5,8 +5,9 @@ use super::plan::{Scope, heading};
 use super::{Icon, ViewCtx, diff, dim, icon, meta, mono, row, separator, small};
 use crate::theme::{metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, ScrollHandle, Window, div, px};
+use gpui::{AnyElement, App, Div, ScrollHandle, Window, div};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -47,8 +48,8 @@ pub fn view_with(
     let header = div()
         .flex()
         .flex_col()
-        .gap(px(metrics::GRID))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .p(pt(metrics::PAD))
         .child(heading(t, "Review", scope))
         .child(counts(t, &branch.scope, branch.plus, branch.minus));
     let mut body = div()
@@ -59,8 +60,8 @@ pub fn view_with(
         .min_h_0()
         .overflow_y_scroll()
         .when_some(scroll, |d, h| d.track_scroll(h))
-        .px(px(metrics::PAD))
-        .pb(px(metrics::PAD));
+        .px(pt(metrics::PAD))
+        .pb(pt(metrics::PAD));
     for (n, f) in branch.files.iter().enumerate() {
         body = body.child(file(c, f, n, selected == Some(n), toggle).flex_none());
     }
@@ -73,7 +74,7 @@ fn counts(t: &crate::theme::Theme, scope: &str, plus: usize, minus: usize) -> Di
     meta(t)
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .child(press::truncated("review-scope", div().child(scope.to_string()), scope.to_string()))
         .child(div().flex_none().text_color(t.ok).child(format!("+{plus}")))
         .child(div().flex_none().text_color(t.err).child(format!("−{minus}")))
@@ -98,10 +99,10 @@ fn file(c: &ViewCtx, f: &FileDiff, n: usize, selected: bool, toggle: Option<&Tog
     if f.expanded {
         // gate: allow(swallowed-error) a file without an extension has no language: plain text
         let lang = Path::new(&f.path).extension().and_then(|e| e.to_str()).unwrap_or_default();
-        return div().flex().flex_col().pb(px(metrics::GRID)).child(click(
+        return div().flex().flex_col().pb(pt(metrics::GRID)).child(click(
             div()
                 .debug_selector(|| "review-file-open".to_string())
-                .when(selected && c.focused, |d| d.rounded(px(metrics::RADIUS)).border_1().border_color(t.accent))
+                .when(selected && c.focused, |d| d.rounded(pt(metrics::RADIUS)).border_1().border_color(t.accent))
                 .child(diff::view(t, ("review-diff", n).into(), &f.path, lang, &f.diff, true)),
             None,
         ));
@@ -113,7 +114,7 @@ fn file(c: &ViewCtx, f: &FileDiff, n: usize, selected: bool, toggle: Option<&Tog
             small(t)
                 .flex()
                 .items_center()
-                .gap(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
                 .flex_none()
                 .child(div().text_color(t.ok).child(format!("+{}", f.plus)))
                 .child(div().text_color(t.err).child(format!("−{}", f.minus))),

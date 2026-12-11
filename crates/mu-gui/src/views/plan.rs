@@ -6,8 +6,9 @@ use super::{Icon, ViewCtx, dim, icon, meta, separator, small, ui};
 use crate::bridge::HostProxy;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, ScrollHandle, div, px};
+use gpui::{AnyElement, Div, ScrollHandle, div};
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -25,7 +26,7 @@ pub fn heading(t: &Theme, name: &str, scope: &Scope) -> Div {
     let h = div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .min_w_0()
         .child(ui(t).flex_none().font_weight(ty::BODY.emphasized).child(name.to_string()));
     match scope {
@@ -46,8 +47,8 @@ pub fn view_with(c: &ViewCtx, scope: &Scope, plan: Option<&Doc>, scroll: Option<
     let header = div()
         .flex()
         .flex_col()
-        .gap(px(metrics::GRID))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .p(pt(metrics::PAD))
         .child(heading(t, "Plan", scope))
         .when_some(plan, |h, d| {
             h.child(press::truncated("plan-title", meta(t).child(d.title.clone()), d.title.clone()))

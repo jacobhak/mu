@@ -2,8 +2,9 @@
 
 use super::Scene;
 use crate::theme::Theme;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, Window, div};
 use mu_base::events::AgentEvent;
 use mu_front::agent_view::AgentView;
 
@@ -26,7 +27,7 @@ pub fn scenes() -> Vec<Scene> {
 fn empty(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let v = view([AgentEvent::Notice("hello".into())]);
     div()
-        .p(px(12.0))
+        .p(pt(12.0))
         .text_color(t.label)
         .child(crate::ux::copy::count(v.entries().len(), "entry", "entries"))
         .into_any_element()

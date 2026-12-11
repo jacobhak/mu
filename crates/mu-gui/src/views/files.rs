@@ -5,8 +5,9 @@ use super::plan::{Scope, heading};
 use super::{Icon, ViewCtx, dim, icon, mono, row, separator, small, ui};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, ScrollHandle, div, px};
+use gpui::{AnyElement, Div, ScrollHandle, div};
 use mu_front::agent_view::AgentView;
 
 /// What the files view lists: the recent paths, newest first, and the outline of the working directory.
@@ -36,7 +37,7 @@ pub fn view(c: &ViewCtx, scope: &Scope, files: &Files) -> AnyElement {
 
 pub fn view_with(c: &ViewCtx, scope: &Scope, files: &Files, scroll: Option<&ScrollHandle>) -> AnyElement {
     let t = c.t;
-    let header = div().flex().flex_col().gap(px(metrics::GRID)).p(px(metrics::PAD)).child(heading(t, "Files", scope));
+    let header = div().flex().flex_col().gap(pt(metrics::GRID)).p(pt(metrics::PAD)).child(heading(t, "Files", scope));
     let mut body = div()
         .id("files-scroll")
         .flex_1()
@@ -45,8 +46,8 @@ pub fn view_with(c: &ViewCtx, scope: &Scope, files: &Files, scroll: Option<&Scro
         .when_some(scroll, |d, h| d.track_scroll(h))
         .flex()
         .flex_col()
-        .px(px(metrics::PAD))
-        .pb(px(metrics::PAD));
+        .px(pt(metrics::PAD))
+        .pb(pt(metrics::PAD));
     if !files.recent.is_empty() {
         body = body.child(group_label(t, "Recent"));
         for p in &files.recent {
@@ -65,9 +66,9 @@ pub fn view_with(c: &ViewCtx, scope: &Scope, files: &Files, scroll: Option<&Scro
 fn group_label(t: &Theme, text: &'static str) -> Div {
     small(t)
         .font_weight(ty::SUBHEADLINE.emphasized)
-        .px(px(metrics::GRID))
-        .pt(px(metrics::STACK))
-        .pb(px(metrics::GRID))
+        .px(pt(metrics::GRID))
+        .pt(pt(metrics::STACK))
+        .pb(pt(metrics::GRID))
         .child(text)
 }
 
@@ -84,7 +85,7 @@ fn recent_row(t: &Theme, path: &str) -> Div {
 fn outline_row(t: &Theme, o: &Outline) -> Div {
     let i = if o.dir { Icon::Folder } else { Icon::File };
     row(t, false, false)
-        .pl(px(metrics::GRID + metrics::INDENT * o.depth as f32))
+        .pl(pt(metrics::GRID + metrics::INDENT * o.depth as f32))
         .child(icon(i, ty::BODY, t.secondary))
         .child(press::truncated("outline-name", ui(t).flex_1().child(o.name.clone()), o.name.clone()))
 }

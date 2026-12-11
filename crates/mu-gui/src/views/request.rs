@@ -13,9 +13,10 @@ use crate::keys;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::Sentence;
 use crate::ux::press;
+use crate::zoom::pt;
 use dock::{ApproveStep, ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Window, div, px};
+use gpui::{AnyElement, App, Div, Window, div};
 use mu_base::events::{AskOption, PreviewKind};
 use mu_front::approve::ApproveState;
 use mu_front::ask::{AskState, StripFlow};
@@ -116,14 +117,14 @@ pub fn banner(c: &ViewCtx, d: &Dialogs<Dock>, click: Option<&Click>) -> Option<A
             .flex_none()
             .flex_wrap()
             .items_center()
-            .gap(px(metrics::STACK))
-            .px(px(metrics::PAD))
-            .py(px(metrics::STACK))
+            .gap(pt(metrics::STACK))
+            .px(pt(metrics::PAD))
+            .py(pt(metrics::STACK))
             .bg(t.surface)
             .border_b_1()
             .border_color(t.separator)
             .child(icon(Icon::TriangleAlert, ty::BODY, t.warn))
-            .child(ui(t).flex_1().min_w(px(metrics::BANNER_TEXT_MIN_W)).child(ConnState::mismatch_line(
+            .child(ui(t).flex_1().min_w(pt(metrics::BANNER_TEXT_MIN_W)).child(ConnState::mismatch_line(
                 host,
                 mismatch,
                 *can_update,
@@ -151,8 +152,8 @@ pub fn in_panel(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, transcript: impl In
     let dock = dock(c, d, km, None)?;
     Some(
         popover(c.t)
-            .w(px(metrics::PALETTE_W))
-            .max_h(px(metrics::FLOAT_H))
+            .w(pt(metrics::PALETTE_W))
+            .max_h(pt(metrics::FLOAT_H))
             .overflow_hidden()
             .child(div().flex_1().min_h_0().overflow_hidden().child(transcript))
             .child(dock)
@@ -166,7 +167,7 @@ fn top_line(c: &ViewCtx, queue: Queue, heading: Div) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .child(div().flex_1().min_w_0().child(heading))
         .children(queue.map(|(k, n)| small(c.t).flex_none().child(format!("{k} of {n}"))))
 }
@@ -179,9 +180,9 @@ fn button_of(t: &Theme, label: &str, primary: bool) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(metrics::CONTROL_H))
-        .px(px(metrics::PAD))
-        .rounded(px(metrics::RADIUS))
+        .h(pt(metrics::CONTROL_H))
+        .px(pt(metrics::PAD))
+        .rounded(pt(metrics::RADIUS))
         .when(primary, |d| d.bg(t.selection).text_color(t.on_selection))
         .when(!primary, |d| d.bg(t.fill))
         .child(label.to_string())
@@ -196,7 +197,7 @@ fn buttons(c: &ViewCtx, leading: &[&str], primary: Option<&str>, first_cancels: 
         .flex()
         .flex_none()
         .justify_end()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .children(leading.iter().enumerate().map(|(i, l)| {
             let press = if i == 0 && first_cancels { Press::Cancel } else { Press::Other((*l).to_string()) };
             pressable(button_of(t, l, false), ("dock-button", i), press, click)
@@ -250,8 +251,8 @@ fn preview_card(c: &ViewCtx, p: &str, kind: Option<PreviewKind>) -> Div {
         div().w_full().when_some(band, |d, col| d.bg(col)).child(l.to_string())
     });
     card(t)
-        .p(px(metrics::PAD))
-        .gap(px(metrics::GRID))
+        .p(pt(metrics::PAD))
+        .gap(pt(metrics::GRID))
         .child(small(t).child("Preview"))
         .child(mono(t).flex().flex_col().children(lines))
 }
@@ -265,7 +266,7 @@ fn note_field(c: &ViewCtx, note: &str, caret: usize, editing: bool) -> Div {
 fn choice_row(c: &ViewCtx, body: &str, selected: bool, label: &str, detail: &str, key: &str) -> Div {
     let t = c.t;
     let fg = |normal| row_fg(t, selected, c.focused, normal);
-    let mut r = row(t, selected, c.focused).py(px(metrics::GRID)).child(press::truncated(
+    let mut r = row(t, selected, c.focused).py(pt(metrics::GRID)).child(press::truncated(
         press::child_id("choice-label", key.to_string()),
         div().flex_1().child(label.to_string()),
         label.to_string(),
@@ -284,9 +285,9 @@ fn free_row(c: &ViewCtx, label: &str, ed: &Editor, selected: bool, editing: bool
     let t = c.t;
     let typed = ed.text();
     if selected {
-        return div().py(px(metrics::GRID)).child(text_area(t, &typed, caret_byte(ed), label, c.focused && editing));
+        return div().py(pt(metrics::GRID)).child(text_area(t, &typed, caret_byte(ed), label, c.focused && editing));
     }
-    let r = row(t, false, false).py(px(metrics::GRID));
+    let r = row(t, false, false).py(pt(metrics::GRID));
     if typed.is_empty() {
         r.child(ui(t).text_color(t.tertiary).child(label.to_string()))
     } else {
@@ -299,7 +300,7 @@ fn status_line(t: &Theme, i: Icon, color: gpui::Hsla, line: Sentence) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .child(icon(i, ty::BODY, color))
         .child(ui(t).flex_1().min_w_0().child(line.to_string()))
 }
@@ -332,12 +333,12 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
         (None, None) => String::new(),
     };
     let mut head =
-        div().flex().flex_col().flex_none().gap(px(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
+        div().flex().flex_col().flex_none().gap(pt(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
     if let Some(ctx) = q.context.as_deref().filter(|s| !s.trim().is_empty()) {
         head = head.child(
             div()
                 .id("ask-context")
-                .max_h(px(metrics::ROW_H * 4.0))
+                .max_h(pt(metrics::ROW_H * 4.0))
                 .overflow_y_scroll()
                 .when_some(scroll, |d, h| d.track_scroll(h))
                 .child(meta(t).child(ctx.to_string())),
@@ -370,7 +371,7 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
     if let Some(label) = sel.skip.as_deref() {
         let on_skip = cur == Some(Row::Skip);
         let skip = row(t, on_skip, c.focused)
-            .py(px(metrics::GRID))
+            .py(pt(metrics::GRID))
             .child(ui(t).text_color(row_fg(t, on_skip, c.focused, t.label)).child(label.to_string()));
         rows = rows.child(pressable(skip, ("dock-row", at), Press::Row(at), click));
     }
@@ -388,7 +389,7 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
             .min_h_0()
             .overflow_y_scroll()
             .items_start()
-            .gap(px(metrics::STACK))
+            .gap(pt(metrics::STACK))
             .child(rows.flex_1())
             .child(preview_card(c, p, k).flex_1().min_w_0())
             .into_any_element(),
@@ -404,7 +405,7 @@ fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: O
         .flex_col()
         .flex_shrink(1.0)
         .min_h_0()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .child(head)
         .child(body)
         .children(note)
@@ -431,12 +432,12 @@ fn ask_strip(
         (None, Some(h)) => h.to_string(),
         (None, None) => String::new(),
     };
-    let mut head = div().flex().flex_col().gap(px(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
+    let mut head = div().flex().flex_col().gap(pt(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
     if let Some(ctx) = q.context.as_deref().filter(|s| !s.trim().is_empty()) {
         head = head.child(
             div()
                 .id("ask-context")
-                .max_h(px(metrics::ROW_H * 4.0))
+                .max_h(pt(metrics::ROW_H * 4.0))
                 .overflow_y_scroll()
                 .when_some(scroll, |d, h| d.track_scroll(h))
                 .child(meta(t).child(ctx.to_string())),
@@ -447,7 +448,7 @@ fn ask_strip(
     let top = div()
         .flex()
         .items_start()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .child(div().flex_1().min_w_0().child(head))
         .child(div().flex_none().child(footer(c, leading, Some("Next"), click)));
     let cell = |i: usize, o: &AskOption| {
@@ -457,7 +458,7 @@ fn ask_strip(
             recommended: q.recommended == Some(i),
         };
         let fg = |normal| row_fg(t, state.selected, c.focused, normal);
-        let mut name = div().flex().items_center().gap(px(metrics::GRID)).min_w_0().child(press::truncated(
+        let mut name = div().flex().items_center().gap(pt(metrics::GRID)).min_w_0().child(press::truncated(
             press::child_id("choice-label", keys::pick_hint(i)),
             div().min_w_0().child(o.label.clone()),
             o.label.clone(),
@@ -474,7 +475,7 @@ fn ask_strip(
             ));
         }
         let r = row(t, state.selected, c.focused)
-            .py(px(metrics::GRID))
+            .py(pt(metrics::GRID))
             .when(flow == StripFlow::Row, |r| r.flex_1().min_w_0())
             .child(label)
             .child(shortcut(t, &keys::pick_hint(i)).text_color(fg(t.secondary)));
@@ -483,7 +484,7 @@ fn ask_strip(
     let mut options = div()
         .flex()
         .when(flow == StripFlow::Column, |d| d.flex_col())
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .children(q.options.iter().enumerate().map(|(i, o)| cell(i, o)));
     // Other and Skip follow the options, as in the dialog.
     let cur = sel.rows().get(sel.sel).copied();
@@ -497,7 +498,7 @@ fn ask_strip(
     if let Some(label) = sel.skip.as_deref() {
         let on_skip = cur == Some(Row::Skip);
         let skip = row(t, on_skip, c.focused)
-            .py(px(metrics::GRID))
+            .py(pt(metrics::GRID))
             .when(flow == StripFlow::Row, |r| r.flex_none())
             .child(ui(t).text_color(row_fg(t, on_skip, c.focused, t.label)).child(label.to_string()));
         options = options.child(pressable(skip, ("dock-row", at), Press::Row(at), click));
@@ -505,7 +506,7 @@ fn ask_strip(
     let note = sel.note.text();
     let note_on = sel.mode == Mode::Note;
     let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on));
-    div().flex().flex_col().gap(px(metrics::STACK)).child(top).child(options).children(note)
+    div().flex().flex_col().gap(pt(metrics::STACK)).child(top).child(options).children(note)
 }
 
 struct OptionState {
@@ -518,7 +519,7 @@ fn option_row(c: &ViewCtx, kind: Kind, i: usize, o: &AskOption, state: OptionSta
     let t = c.t;
     let selected = state.selected;
     let fg = |normal| row_fg(t, selected, c.focused, normal);
-    let mut name = div().flex().items_center().gap(px(metrics::GRID)).child(div().child(o.label.clone()));
+    let mut name = div().flex().items_center().gap(pt(metrics::GRID)).child(div().child(o.label.clone()));
     if state.recommended {
         name = name.child(small(t).text_color(fg(t.secondary)).child("Recommended"));
     }
@@ -526,7 +527,7 @@ fn option_row(c: &ViewCtx, kind: Kind, i: usize, o: &AskOption, state: OptionSta
     if let Some(d) = o.description.as_deref().filter(|d| !d.is_empty()) {
         label = label.child(small(t).text_color(fg(t.secondary)).child(d.to_string()));
     }
-    let mut r = row(t, selected, c.focused).py(px(metrics::GRID));
+    let mut r = row(t, selected, c.focused).py(pt(metrics::GRID));
     if kind == Kind::Multi {
         r = r.child(checkbox(t, state.checked, selected && c.focused));
     }
@@ -546,15 +547,15 @@ fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) ->
     let mut list = scroll_list("ask-review-rows", (sel.sel < answers).then_some(sel.sel))
         .flex_shrink(1.0)
         .min_h_0()
-        .gap(px(metrics::GRID));
+        .gap(pt(metrics::GRID));
     for (i, it) in sel.items.iter().take(answers).enumerate() {
         let selected = sel.sel == i;
         let fg = |normal| row_fg(t, selected, c.focused, normal);
         let item_row = row(t, selected, c.focused)
             .flex_col()
             .items_start()
-            .py(px(metrics::GRID))
-            .gap(px(metrics::GRID / 2.0))
+            .py(pt(metrics::GRID))
+            .gap(pt(metrics::GRID / 2.0))
             .child(meta(t).text_color(fg(t.secondary)).child(it.label.clone()))
             .child(ui(t).text_color(fg(t.label)).child(it.detail.clone()));
         list = list.child(pressable(item_row, ("dock-row", i), Press::Row(i), click));
@@ -565,7 +566,7 @@ fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) ->
         .flex_col()
         .flex_shrink(1.0)
         .min_h_0()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .child(top_line(c, queue, text(t, ty::HEADLINE).child(sel.title.clone())).flex_none())
         .child(list)
         .child(footer(
@@ -586,7 +587,7 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue, click: Option<&Click>) 
         return div()
             .flex()
             .flex_col()
-            .gap(px(metrics::STACK))
+            .gap(pt(metrics::STACK))
             .child(top_line(c, queue, text(t, ty::HEADLINE).child(sel.title.clone())))
             .child(text_area(t, &sel.text.text(), caret_byte(&sel.text), "pattern", c.focused))
             .child(footer(c, &["Back"], Some("Next"), click));
@@ -615,7 +616,7 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue, click: Option<&Click>) 
                     .flex_shrink(1.0)
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(metrics::PAD))
+                    .p(pt(metrics::PAD))
                     .child(code_lines(t, parts.body)),
             );
         }
@@ -634,7 +635,7 @@ fn approval(c: &ViewCtx, a: &ApproveState, queue: Queue, click: Option<&Click>) 
         .flex_col()
         .flex_shrink(1.0)
         .min_h_0()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .child(head)
         .children(command)
         .child(choices)
@@ -653,7 +654,7 @@ fn review(
 ) -> Div {
     let t = c.t;
     let rv: &Review = &r.review;
-    let mut body = div().flex_1().min_h_0().flex().flex_col().gap(px(metrics::STACK)).child(top_line(
+    let mut body = div().flex_1().min_h_0().flex().flex_col().gap(pt(metrics::STACK)).child(top_line(
         c,
         queue,
         text(t, ty::HEADLINE).child(format!("{} · {}", rv.header, rv.title)),
@@ -672,7 +673,7 @@ fn review(
                 .min_h_0()
                 .overflow_y_scroll()
                 .when_some(scroll, |d, h| d.track_scroll(h))
-                .p(px(metrics::PAD))
+                .p(pt(metrics::PAD))
                 .child(markdown::view(t, &r.doc, markdown::Style { linked: true, muted: false })),
         );
     }
@@ -681,7 +682,7 @@ fn review(
         let selected = i == rv.sel;
         let fg = |normal| row_fg(t, selected, actions_focused, normal);
         let action = row(t, selected, actions_focused)
-            .py(px(metrics::GRID))
+            .py(pt(metrics::GRID))
             .child(press::truncated(
                 press::item_id("action-label", i),
                 div().flex_1().when(a.off, |d| d.text_color(t.tertiary)).child(a.label.clone()),
@@ -703,15 +704,15 @@ fn review(
 fn model_control(t: &Theme, rv: &Review) -> Div {
     // gate: allow(swallowed-error) a review with no tiers names no model: an empty string
     let name = rv.tiers.get(rv.tier).map(|tier| tier.role.clone()).unwrap_or_default();
-    div().flex().items_center().gap(px(metrics::GRID)).child(small(t).child("Continue with")).child(
+    div().flex().items_center().gap(pt(metrics::GRID)).child(small(t).child("Continue with")).child(
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(metrics::GRID))
-            .h(px(metrics::CONTROL_H))
-            .px(px(metrics::PAD))
-            .rounded(px(metrics::RADIUS))
+            .gap(pt(metrics::GRID))
+            .h(pt(metrics::CONTROL_H))
+            .px(pt(metrics::PAD))
+            .rounded(pt(metrics::RADIUS))
             .bg(t.fill)
             .child(ui(t).child(name))
             .child(icon(Icon::ChevronDown, ty::BODY, t.secondary)),
@@ -722,7 +723,7 @@ fn model_control(t: &Theme, rv: &Review) -> Div {
 
 fn secret(c: &ViewCtx, s: &SecretState, queue: Queue, click: Option<&Click>) -> Div {
     let t = c.t;
-    let mut body = div().flex().flex_col().gap(px(metrics::STACK)).child(top_line(
+    let mut body = div().flex().flex_col().gap(pt(metrics::STACK)).child(top_line(
         c,
         queue,
         text(t, ty::HEADLINE).child("The agent's state is locked"),
@@ -745,7 +746,7 @@ fn secret(c: &ViewCtx, s: &SecretState, queue: Queue, click: Option<&Click>) -> 
             div()
                 .flex()
                 .flex_col()
-                .gap(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
                 .child(small(t).child("Passphrase"))
                 .child(text_field(t, "", "", focused)),
         )
@@ -769,8 +770,8 @@ fn connection(c: &ViewCtx, s: &ConnState, click: Option<&Click>) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(metrics::STACK))
-        .child(div().flex().items_center().gap(px(metrics::GRID)).child(lead).child(press::truncated(
+        .gap(pt(metrics::STACK))
+        .child(div().flex().items_center().gap(pt(metrics::GRID)).child(lead).child(press::truncated(
             "conn-line",
             ui(t).flex_1().child(line.clone()),
             line,

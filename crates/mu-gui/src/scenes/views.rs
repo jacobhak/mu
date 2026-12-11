@@ -16,8 +16,9 @@ use crate::views::subagent::{self, Sub};
 use crate::views::transcript::{Toggle, TranscriptState};
 use crate::views::{ViewCtx, files as files_view};
 use crate::views::{dim, meta, separator};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, Window, div};
 use mu_base::events::{AgentEvent, JobChanges, JobKind, SubagentState, SubagentStatus};
 use mu_base::message::Message;
 use mu_front::block::parts::Fact;
@@ -117,8 +118,8 @@ fn document(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let header = div()
         .flex()
         .flex_col()
-        .gap(px(metrics::GRID))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .p(pt(metrics::PAD))
         .child(plan::heading(t, "Plan review", &scope))
         .child(meta(t).truncate().child(doc.title.clone()));
     let body = document::body_with(&c, "document-scroll", &doc.body, None);

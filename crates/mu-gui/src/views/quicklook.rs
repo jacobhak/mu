@@ -6,8 +6,9 @@ use super::{Icon, ViewCtx, icon, popover, separator, small, ui};
 use crate::keys::Prim;
 use crate::theme::{metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ObjectFit, Window, div, px, relative};
+use gpui::{AnyElement, App, ObjectFit, Window, div, relative};
 use mu_front::block::ImageRef;
 use std::rc::Rc;
 
@@ -33,9 +34,9 @@ pub fn view(c: &ViewCtx, img: &ImageRef, n: usize, close: &Close) -> AnyElement 
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::GRID))
-        .h(px(metrics::ROW_H))
-        .px(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
+        .h(pt(metrics::ROW_H))
+        .px(pt(metrics::GRID))
         .child(press::tip(
             press::pressable_fill(
                 "quicklook-close",
@@ -44,11 +45,11 @@ pub fn view(c: &ViewCtx, img: &ImageRef, n: usize, close: &Close) -> AnyElement 
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .gap(px(metrics::GRID))
-                    .h(px(metrics::CONTROL_H_SM))
-                    .min_w(px(metrics::CONTROL_H_SM))
-                    .when(esc.is_some(), |d| d.px(px(metrics::GRID)))
-                    .rounded(px(metrics::RADIUS))
+                    .gap(pt(metrics::GRID))
+                    .h(pt(metrics::CONTROL_H_SM))
+                    .min_w(pt(metrics::CONTROL_H_SM))
+                    .when(esc.is_some(), |d| d.px(pt(metrics::GRID)))
+                    .rounded(pt(metrics::RADIUS))
                     .debug_selector(|| "quicklook-close".to_string())
                     .child(icon(Icon::X, ty::BODY, t.secondary))
                     .children(esc),

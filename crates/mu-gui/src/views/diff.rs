@@ -4,8 +4,9 @@ use super::{card, memo, mono, separator, small, ui};
 use super::{markdown, roles};
 use crate::theme::{Theme, metrics, mono as mono_family};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, ElementId, Hsla, StyledText, TextRun, div, font, px};
+use gpui::{AnyElement, ElementId, Hsla, StyledText, TextRun, div, font};
 use mu_front::layout::LayoutCx;
 use mu_front::style::{Attrs, Role, Span};
 use mu_front::text::diffview;
@@ -44,9 +45,9 @@ pub fn view(t: &Theme, key: ElementId, path: &str, lang: &str, diff: &str, expan
     let header = ui(t)
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
-        .px(px(metrics::PAD))
-        .py(px(8.0))
+        .gap(pt(metrics::GRID))
+        .px(pt(metrics::PAD))
+        .py(pt(8.0))
         .child(press::truncated(
             press::child_id(key.clone(), "path"),
             mono(t).flex_1().child(path.to_string()),
@@ -56,7 +57,7 @@ pub fn view(t: &Theme, key: ElementId, path: &str, lang: &str, diff: &str, expan
         .child(ui(t).flex_none().text_color(t.err).child(format!("−{dels}")));
     let mut out = card(t).w_full().min_w_0().overflow_hidden().child(header);
     if !rows.is_empty() {
-        out = out.child(separator(t)).child(div().w_full().min_w_0().bg(t.well).py(px(8.0)).child(body));
+        out = out.child(separator(t)).child(div().w_full().min_w_0().bg(t.well).py(pt(8.0)).child(body));
     }
     out.into_any_element()
 }
@@ -121,7 +122,7 @@ fn is_number(s: &str) -> bool {
 fn row_el(t: &Theme, key: &ElementId, r: &Row, at: usize) -> AnyElement {
     match r {
         Row::Note(s) if s.starts_with('…') => {
-            small(t).text_color(t.tertiary).px(px(metrics::PAD)).child(s.clone()).into_any_element()
+            small(t).text_color(t.tertiary).px(pt(metrics::PAD)).child(s.clone()).into_any_element()
         }
         Row::Note(s) => {
             mono(t).flex_none().w_full().whitespace_nowrap().text_color(t.tertiary).child(s.clone()).into_any_element()
@@ -144,7 +145,7 @@ fn row_el(t: &Theme, key: &ElementId, r: &Row, at: usize) -> AnyElement {
                 .w_full()
                 .whitespace_nowrap()
                 .when_some(band, |d, c| d.bg(c))
-                .child(div().flex_none().px(px(metrics::GRID)).text_color(gutter_fg).child(gutter.clone()))
+                .child(div().flex_none().px(pt(metrics::GRID)).text_color(gutter_fg).child(gutter.clone()))
                 .child(press::truncated(
                     press::child_id(key.clone(), format!("code{at}")),
                     div().flex_1().child(code_text(t, code, span)),

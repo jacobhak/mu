@@ -1,6 +1,7 @@
 //! Native GPUI chart view for `mu_base::chart::Chart` (`line`, `scatter`, `time`, `bar`, `spark`).
 use super::{card, small, ui};
 use crate::theme::{Theme, metrics, ty};
+use crate::zoom::{self, pt};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, Corners, Hsla, PathBuilder, Pixels, Point, canvas, div, fill, point, px, relative, size,
@@ -72,28 +73,31 @@ pub(crate) fn format_time(secs: f64, span: f64) -> String {
         .unwrap_or_else(|_| format_num(secs))
 }
 
-fn map_point(b: Bounds<Pixels>, x: f64, y: f64, xb: [f64; 2], yb: [f64; 2]) -> Point<Pixels> {
-    let inner_w = (f32::from(b.size.width) - PLOT_PAD * 2.0).max(1.0);
-    let inner_h = (f32::from(b.size.height) - PLOT_PAD * 2.0).max(1.0);
+fn map_point(b: Bounds<Pixels>, z: f32, x: f64, y: f64, xb: [f64; 2], yb: [f64; 2]) -> Point<Pixels> {
+    let pad = PLOT_PAD * z;
+    let inner_w = (f32::from(b.size.width) - pad * 2.0).max(1.0);
+    let inner_h = (f32::from(b.size.height) - pad * 2.0).max(1.0);
     let tx = ((x - xb[0]) / (xb[1] - xb[0])).clamp(0.0, 1.0) as f32;
     let ty = ((y - yb[0]) / (yb[1] - yb[0])).clamp(0.0, 1.0) as f32;
-    point(b.origin.x + px(PLOT_PAD + tx * inner_w), b.origin.y + px(PLOT_PAD + (1.0 - ty) * inner_h))
+    point(b.origin.x + px(pad + tx * inner_w), b.origin.y + px(pad + (1.0 - ty) * inner_h))
 }
 
 fn paint_dot(window: &mut gpui::Window, center: Point<Pixels>, color: Hsla) {
-    let half = DOT_SIZE * 0.5;
-    let rect = Bounds::new(point(center.x - px(half), center.y - px(half)), size(px(DOT_SIZE), px(DOT_SIZE)));
+    let dot = DOT_SIZE * zoom::factor(window);
+    let half = dot * 0.5;
+    let rect = Bounds::new(point(center.x - px(half), center.y - px(half)), size(px(dot), px(dot)));
     let mut q = fill(rect, color);
     q.corner_radii = Corners::all(px(half));
     window.paint_quad(q);
 }
 
 fn paint_grid(window: &mut gpui::Window, b: Bounds<Pixels>, color: Hsla) {
-    let inner_w = (f32::from(b.size.width) - PLOT_PAD * 2.0).max(0.0);
-    let inner_h = (f32::from(b.size.height) - PLOT_PAD * 2.0).max(0.0);
+    let pad = PLOT_PAD * zoom::factor(window);
+    let inner_w = (f32::from(b.size.width) - pad * 2.0).max(0.0);
+    let inner_h = (f32::from(b.size.height) - pad * 2.0).max(0.0);
     for frac in [0.0_f32, 0.5, 1.0] {
-        let y = b.origin.y + px(PLOT_PAD + frac * inner_h);
-        window.paint_quad(fill(Bounds::new(point(b.origin.x + px(PLOT_PAD), y), size(px(inner_w), px(1.0))), color));
+        let y = b.origin.y + px(pad + frac * inner_h);
+        window.paint_quad(fill(Bounds::new(point(b.origin.x + px(pad), y), size(px(inner_w), px(1.0))), color));
     }
 }
 
@@ -102,19 +106,19 @@ fn chart_header(t: &Theme, title: Option<&str>, series: &[Series]) -> Option<gpu
     if title.is_none() && !show_legend {
         return None;
     }
-    let mut head = div().flex().flex_wrap().items_center().justify_between().gap(px(metrics::STACK));
+    let mut head = div().flex().flex_wrap().items_center().justify_between().gap(pt(metrics::STACK));
     if let Some(title) = title {
         head = head.child(ui(t).font_weight(ty::BODY.emphasized).child(title.to_string()));
     }
     if show_legend {
-        let mut legend = div().flex().flex_wrap().items_center().gap(px(metrics::STACK));
+        let mut legend = div().flex().flex_wrap().items_center().gap(pt(metrics::STACK));
         for (i, s) in series.iter().enumerate() {
             legend = legend.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(div().size(px(8.0)).rounded_full().bg(series_color(t, i)))
+                    .gap(pt(4.0))
+                    .child(div().size(pt(8.0)).rounded_full().bg(series_color(t, i)))
                     .child(small(t).text_color(t.secondary).child(s.name.clone())),
             );
         }
@@ -146,6 +150,7 @@ fn xy_view(t: &Theme, c: &Chart) -> AnyElement {
     let plot = canvas(
         |_, _, _| {},
         move |b, (), window, _cx| {
+            let z = zoom::factor(window);
             paint_grid(window, b, grid_color);
             for (color, pts) in &series_data {
                 if pts.is_empty() {
@@ -154,25 +159,25 @@ fn xy_view(t: &Theme, c: &Chart) -> AnyElement {
                 match kind {
                     Kind::Scatter => {
                         for &(x, y) in pts {
-                            paint_dot(window, map_point(b, x, y, xb, yb), *color);
+                            paint_dot(window, map_point(b, z, x, y, xb, yb), *color);
                         }
                     }
                     Kind::Line | Kind::Time => {
                         if pts.len() >= 2 {
-                            let mut builder = PathBuilder::stroke(px(1.75));
-                            builder.move_to(map_point(b, pts[0].0, pts[0].1, xb, yb));
+                            let mut builder = PathBuilder::stroke(px(1.75 * z));
+                            builder.move_to(map_point(b, z, pts[0].0, pts[0].1, xb, yb));
                             for &(x, y) in &pts[1..] {
-                                builder.line_to(map_point(b, x, y, xb, yb));
+                                builder.line_to(map_point(b, z, x, y, xb, yb));
                             }
                             if let Ok(path) = builder.build() {
                                 window.paint_path(path, *color);
                             } else {
-                                paint_dot(window, map_point(b, pts[0].0, pts[0].1, xb, yb), *color);
+                                paint_dot(window, map_point(b, z, pts[0].0, pts[0].1, xb, yb), *color);
                             }
                         }
                         if pts.len() <= MAX_LINE_DOTS {
                             for &(x, y) in pts {
-                                paint_dot(window, map_point(b, x, y, xb, yb), *color);
+                                paint_dot(window, map_point(b, z, x, y, xb, yb), *color);
                             }
                         }
                     }
@@ -184,14 +189,14 @@ fn xy_view(t: &Theme, c: &Chart) -> AnyElement {
     .size_full();
 
     let mut y_col = div()
-        .w(px(Y_AXIS_W))
+        .w(pt(Y_AXIS_W))
         .flex_none()
-        .h(px(plot_h))
+        .h(pt(plot_h))
         .flex()
         .flex_col()
         .justify_between()
         .items_end()
-        .pr(px(metrics::GRID));
+        .pr(pt(metrics::GRID));
     for label in y_labels {
         y_col = y_col.child(small(t).text_color(t.tertiary).child(label));
     }
@@ -199,20 +204,20 @@ fn xy_view(t: &Theme, c: &Chart) -> AnyElement {
     let plot_box = div()
         .flex_1()
         .min_w_0()
-        .h(px(plot_h))
+        .h(pt(plot_h))
         .bg(t.well)
         .border_1()
         .border_color(t.border)
-        .rounded(px(metrics::RADIUS))
+        .rounded(pt(metrics::RADIUS))
         .overflow_hidden()
         .child(plot);
 
-    let mut x_row = div().pl(px(Y_AXIS_W)).flex().items_center().justify_between();
+    let mut x_row = div().pl(pt(Y_AXIS_W)).flex().items_center().justify_between();
     for label in x_labels {
         x_row = x_row.child(small(t).text_color(t.tertiary).child(label));
     }
 
-    let mut box_col = card(t).w_full().min_w_0().p(px(metrics::PAD)).flex().flex_col().gap(px(metrics::STACK));
+    let mut box_col = card(t).w_full().min_w_0().p(pt(metrics::PAD)).flex().flex_col().gap(pt(metrics::STACK));
     if let Some(header) = chart_header(t, c.title.as_deref(), &c.series) {
         box_col = box_col.child(header);
     }
@@ -221,24 +226,24 @@ fn xy_view(t: &Theme, c: &Chart) -> AnyElement {
 
 fn bar_view(t: &Theme, c: &Chart) -> AnyElement {
     let max = c.bars.iter().map(|b| b.1).fold(0.0_f64, f64::max);
-    let mut box_col = card(t).w_full().min_w_0().p(px(metrics::PAD)).flex().flex_col().gap(px(metrics::STACK));
+    let mut box_col = card(t).w_full().min_w_0().p(pt(metrics::PAD)).flex().flex_col().gap(pt(metrics::STACK));
     if let Some(title) = &c.title {
         box_col = box_col.child(ui(t).font_weight(ty::BODY.emphasized).child(title.clone()));
     }
-    let mut rows = div().flex().flex_col().gap(px(metrics::GRID));
+    let mut rows = div().flex().flex_col().gap(pt(metrics::GRID));
     for (i, (label, v)) in c.bars.iter().enumerate() {
         let frac = if max > 0.0 { (*v / max).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let color = series_color(t, i);
-        let fill_bar = div().h_full().w(relative(frac)).when(*v > 0.0, |d| d.min_w(px(2.0))).rounded(px(3.0)).bg(color);
-        let track = div().flex_1().min_w_0().h(px(14.0)).rounded(px(3.0)).bg(t.well).overflow_hidden().child(fill_bar);
+        let fill_bar = div().h_full().w(relative(frac)).when(*v > 0.0, |d| d.min_w(pt(2.0))).rounded(pt(3.0)).bg(color);
+        let track = div().flex_1().min_w_0().h(pt(14.0)).rounded(pt(3.0)).bg(t.well).overflow_hidden().child(fill_bar);
         let row = div()
             .flex()
             .items_center()
-            .gap(px(metrics::STACK))
+            .gap(pt(metrics::STACK))
             .min_w_0()
             .child(
                 div()
-                    .w(px(110.0))
+                    .w(pt(110.0))
                     .flex_none()
                     .flex()
                     .justify_end()
@@ -247,7 +252,7 @@ fn bar_view(t: &Theme, c: &Chart) -> AnyElement {
             .child(track)
             .child(
                 div()
-                    .min_w(px(44.0))
+                    .min_w(pt(44.0))
                     .flex_none()
                     .flex()
                     .justify_end()
@@ -276,29 +281,30 @@ fn spark_view(t: &Theme, c: &Chart) -> AnyElement {
             if values.is_empty() {
                 return;
             }
+            let z = zoom::factor(window);
             let xb = [0.0, (values.len().saturating_sub(1)).max(1) as f64];
             if values.len() == 1 {
-                paint_dot(window, map_point(b, 0.5, values[0], [0.0, 1.0], yb), color);
+                paint_dot(window, map_point(b, z, 0.5, values[0], [0.0, 1.0], yb), color);
                 return;
             }
-            let mut builder = PathBuilder::stroke(px(1.5));
-            builder.move_to(map_point(b, 0.0, values[0], xb, yb));
+            let mut builder = PathBuilder::stroke(px(1.5 * z));
+            builder.move_to(map_point(b, z, 0.0, values[0], xb, yb));
             for (i, &v) in values.iter().enumerate().skip(1) {
-                builder.line_to(map_point(b, i as f64, v, xb, yb));
+                builder.line_to(map_point(b, z, i as f64, v, xb, yb));
             }
             if let Ok(path) = builder.build() {
                 window.paint_path(path, color);
             } else {
-                paint_dot(window, map_point(b, 0.0, values[0], xb, yb), color);
+                paint_dot(window, map_point(b, z, 0.0, values[0], xb, yb), color);
             }
         },
     )
     .flex_1()
-    .min_w(px(64.0))
-    .h(px(SPARK_H));
+    .min_w(pt(64.0))
+    .h(pt(SPARK_H));
 
     let mut row =
-        card(t).w_full().min_w_0().px(px(metrics::PAD)).py(px(8.0)).flex().items_center().gap(px(metrics::STACK));
+        card(t).w_full().min_w_0().px(pt(metrics::PAD)).py(pt(8.0)).flex().items_center().gap(pt(metrics::STACK));
     if let Some(title) = &c.title {
         row = row.child(
             small(t).font_weight(ty::SUBHEADLINE.emphasized).text_color(t.label).flex_none().child(title.clone()),
@@ -332,7 +338,7 @@ mod tests {
 
     impl Render for Host {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            div().w(px(600.0)).p(px(16.0)).bg(self.theme.window).child(view(&self.theme, &self.chart))
+            div().w(pt(600.0)).p(pt(16.0)).bg(self.theme.window).child(view(&self.theme, &self.chart))
         }
     }
 

@@ -7,8 +7,9 @@ use crate::theme::{Theme, metrics};
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use crate::views::request::{self};
 use crate::views::{ViewCtx, dim, meta, ui};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Window, div, px};
+use gpui::{AnyElement, App, Div, Window, div};
 use mu_base::config::AskLayout;
 use mu_base::events::{
     ActionInput, ActionSpec, AgentEvent, Artifact, AskOption, AskQuestion, PreviewKind, ReviewRequest,
@@ -102,8 +103,8 @@ fn transcript(t: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(metrics::STACK))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::STACK))
+        .p(pt(metrics::PAD))
         .child(ui(t).child("$ cargo test -p mu --test agent reconnect"))
         .child(meta(t).child("✓ 0 · 41s"))
         .child(ui(t).child("The reconnect tests pass on Linux; the Mac job is next."))

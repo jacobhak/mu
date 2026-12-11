@@ -3,8 +3,9 @@
 //! actions.
 use super::{ViewCtx, markdown};
 use crate::theme::metrics;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{Div, ScrollHandle, Stateful, div, px};
+use gpui::{Div, ScrollHandle, Stateful, div};
 use mu_front::text::markdown::Markdown;
 
 /// A document: its title and its markdown.
@@ -23,7 +24,7 @@ pub fn body_with(c: &ViewCtx, id: &'static str, md: &Markdown, scroll: Option<&S
         .min_h_0()
         .overflow_y_scroll()
         .when_some(scroll, |d, h| d.track_scroll(h))
-        .px(px(metrics::PAD))
-        .pb(px(metrics::PAD))
+        .px(pt(metrics::PAD))
+        .pb(pt(metrics::PAD))
         .child(markdown::view(c.t, md, markdown::Style { linked: true, muted: false }))
 }

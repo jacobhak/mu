@@ -7,8 +7,9 @@ use crate::views::AgentState;
 use crate::views::ViewCtx;
 use crate::views::agents::{self, Listing, Mode, Row, State};
 use crate::views::{Icon, icon, row as list_row, small, ui};
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Window, div, px};
+use gpui::{AnyElement, App, Div, Window, div};
 use std::time::{Duration, Instant};
 
 const W: f32 = 760.0;
@@ -63,9 +64,9 @@ fn new_remote(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         div()
             .flex()
             .flex_col()
-            .w(px(NARROW))
-            .gap(px(metrics::GRID))
-            .child(small(t).px(px(metrics::PAD)).child(label))
+            .w(pt(NARROW))
+            .gap(pt(metrics::GRID))
+            .child(small(t).px(pt(metrics::PAD)).child(label))
             .child(div().flex_1().min_h_0().child(body))
     };
     let option = |pill: bool, fresh_title: &'static str, fresh_status: AnyElement| {
@@ -73,7 +74,7 @@ fn new_remote(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         div()
             .flex()
             .flex_col()
-            .p(px(metrics::PAD))
+            .p(pt(metrics::PAD))
             .child(fresh_row)
             .child(card(t, "mu", "dev-vm", pill, facts(t, "12m · $1.20"), "Fix flaky attach test", false))
             .child(card(t, "mu", "here", pill, facts(t, "3h · $0.20"), "Bump omp to 0.46", false))
@@ -83,7 +84,7 @@ fn new_remote(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .whitespace_nowrap()
         .child(icon(Icon::CircleDashed, ty::SUBHEADLINE, t.tertiary))
         .child("Ready")
@@ -91,8 +92,8 @@ fn new_remote(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     div()
         .size_full()
         .flex()
-        .gap(px(metrics::PAD))
-        .p(px(metrics::PAD))
+        .gap(pt(metrics::PAD))
+        .p(pt(metrics::PAD))
         .child(titled("Today", today))
         .child(titled("A: state in the status slot", option(false, "New session", ready)))
         .child(titled(
@@ -118,7 +119,7 @@ fn card(
     fresh: bool,
 ) -> Div {
     let host_label = if pill {
-        small(t).flex_none().px(px(metrics::GRID)).rounded(px(metrics::RADIUS)).bg(t.fill).child(host)
+        small(t).flex_none().px(pt(metrics::GRID)).rounded(pt(metrics::RADIUS)).bg(t.fill).child(host)
     } else {
         small(t).flex_none().text_color(t.tertiary).child(host)
     };
@@ -126,7 +127,7 @@ fn card(
     let top = small(t)
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .min_w_0()
         .children(leading)
         .child(icon(Icon::Folder, ty::SUBHEADLINE, t.tertiary))
@@ -136,11 +137,11 @@ fn card(
         .child(status);
     let title = ui(t).truncate().when(fresh && pill, |d| d.text_color(t.tertiary)).child(title);
     list_row(t, false, true)
-        .px(px(metrics::STACK))
-        .py(px(metrics::GRID))
+        .px(pt(metrics::STACK))
+        .py(pt(metrics::GRID))
         .flex_col()
         .items_stretch()
-        .gap(px(0.))
+        .gap(pt(0.))
         .child(top)
         .child(title)
 }

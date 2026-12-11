@@ -2,6 +2,7 @@
 //! events (`mu_front::text::doc`) and lays them out natively, so text reflows with the tile's width.
 use super::{Icon, card, icon, memo, meta, mono, prose, roles, separator, small, text};
 use crate::theme::{Theme, metrics, mono as mono_family, sans, ty};
+use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, Hsla, MouseButton, StrikethroughStyle, StyledText, TextLayout,
@@ -229,7 +230,7 @@ fn build(t: &Theme, md: &Markdown, style: Style, select: Option<TextSelect>, web
     }
     let gap = if style.muted { metrics::STACK } else { metrics::PARA_GAP };
     let base = if style.muted { meta(t) } else { prose(t) };
-    base.flex().flex_col().w_full().min_w_0().gap(px(gap)).children(blocks).into_any_element()
+    base.flex().flex_col().w_full().min_w_0().gap(pt(gap)).children(blocks).into_any_element()
 }
 
 /// Walks a document's events and builds its elements, each container consuming its own events.
@@ -556,7 +557,7 @@ impl<'a> Cur<'a> {
             text(self.t, s)
                 .text_color(self.t.text)
                 .font_weight(weight)
-                .pt(px(metrics::GRID))
+                .pt(pt(metrics::GRID))
                 .min_w_0()
                 .child(self.text_el(p, look))
                 .into_any_element(),
@@ -704,12 +705,12 @@ impl<'a> Cur<'a> {
                 full,
             ));
         }
-        let well = div().w_full().min_w_0().bg(t.well).px(px(metrics::PAD)).py(px(10.0)).child(code);
+        let well = div().w_full().min_w_0().bg(t.well).px(pt(metrics::PAD)).py(pt(10.0)).child(code);
         let mut out = card(t).w_full().min_w_0().overflow_hidden();
         if !lang.is_empty() {
             out = out
                 .child(
-                    small(t).text_color(t.tertiary).px(px(metrics::PAD)).py(px(metrics::GRID)).child(lang.to_string()),
+                    small(t).text_color(t.tertiary).px(pt(metrics::PAD)).py(pt(metrics::GRID)).child(lang.to_string()),
                 )
                 .child(separator(t));
         }
@@ -777,7 +778,7 @@ impl<'a> Cur<'a> {
         self.close();
 
         let t = self.t;
-        let width = px(ty::PROSE.size
+        let width = pt(ty::PROSE.size
             * match (task, marker) {
                 (None, Marker::Number(_)) => NUMBER_CH,
                 _ => BULLET_CH,
@@ -787,9 +788,9 @@ impl<'a> Cur<'a> {
             .flex_none()
             .items_center()
             .justify_end()
-            .h(px(ty::PROSE.line))
+            .h(pt(ty::PROSE.line))
             .w(width)
-            .pr(px(metrics::STACK))
+            .pr(pt(metrics::STACK))
             .text_color(t.tertiary);
         let mark = match (task, marker) {
             (Some(done), _) => {
@@ -848,7 +849,7 @@ impl<'a> Cur<'a> {
                 col = col.child(separator(t));
             }
             let look = if is_head { head } else { body };
-            let mut r = div().flex().w_full().min_w_0().gap(px(metrics::COLUMN)).py(px(metrics::GRID));
+            let mut r = div().flex().w_full().min_w_0().gap(pt(metrics::COLUMN)).py(pt(metrics::GRID));
             for (k, cell) in cells.into_iter().enumerate() {
                 let c = div().flex_1().min_w_0();
                 let c = match aligns.get(k) {
@@ -893,8 +894,8 @@ fn quote(t: &Theme, inner: Vec<AnyElement>) -> AnyElement {
         .flex()
         .w_full()
         .min_w_0()
-        .gap(px(metrics::PAD))
-        .child(div().flex_none().w(px(2.0)).rounded(px(1.0)).bg(t.border))
+        .gap(pt(metrics::PAD))
+        .child(div().flex_none().w(pt(2.0)).rounded(pt(1.0)).bg(t.border))
         .child(div().flex_1().min_w_0().child(stack(inner, metrics::STACK)))
         .into_any_element()
 }
@@ -973,7 +974,7 @@ fn code_line(t: &Theme, spans: &[Span], sel: Option<Range<usize>>) -> StyledText
 
 /// Blocks in a column, `gap` apart.
 fn stack(kids: Vec<AnyElement>, gap: f32) -> Div {
-    div().flex().flex_col().gap(px(gap)).w_full().min_w_0().children(kids)
+    div().flex().flex_col().gap(pt(gap)).w_full().min_w_0().children(kids)
 }
 
 fn key(src: &str) -> u64 {

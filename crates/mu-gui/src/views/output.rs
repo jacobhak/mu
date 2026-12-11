@@ -3,8 +3,9 @@
 use super::{ViewCtx, dim, mono, separator, text};
 use crate::theme::{metrics, ty};
 use crate::ux::press;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, ScrollHandle, div, px};
+use gpui::{AnyElement, ScrollHandle, div};
 use mu_front::block::parts::Fact;
 use mu_front::block::parts::{summary, tilde};
 use mu_front::block::{Block, Call, Entry, JobBlock, ToolBlock};
@@ -62,13 +63,13 @@ pub fn view_with(c: &ViewCtx, out: &Output, scroll: Option<&ScrollHandle>) -> An
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::GRID))
-        .h(px(metrics::ROW_H))
-        .px(px(metrics::PAD))
+        .gap(pt(metrics::GRID))
+        .h(pt(metrics::ROW_H))
+        .px(pt(metrics::PAD))
         .child(div().flex_none().font_weight(ty::BODY.emphasized).child(out.verb.clone()))
         .child(press::truncated("output-target", mono(t).flex_1().child(out.target.clone()), out.target.clone()))
         .child(div().flex_none().text_color(t.tertiary).child(out.facts.clone()));
-    let mut lines = mono(t).flex().flex_col().px(px(metrics::PAD)).py(px(metrics::PAD)).text_color(t.secondary);
+    let mut lines = mono(t).flex().flex_col().px(pt(metrics::PAD)).py(pt(metrics::PAD)).text_color(t.secondary);
     for l in &out.lines {
         lines = lines.child(div().flex_none().child(if l.is_empty() { " ".to_string() } else { l.clone() }));
     }

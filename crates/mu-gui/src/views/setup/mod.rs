@@ -10,8 +10,9 @@ use super::{
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::Sentence;
 use crate::ux::secret::Entry;
+use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, Entity, Hsla, Window, div, px};
+use gpui::{AnyElement, App, Div, Entity, Hsla, Window, div};
 use std::rc::Rc;
 
 pub mod custom;
@@ -260,9 +261,9 @@ pub fn panel(c: &ViewCtx, common: &Common, body: Div) -> AnyElement {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(metrics::GRID))
-        .px(px(metrics::PAD))
-        .py(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::GRID))
         .child(crate::ux::press::truncated(
             "panel-title",
             text(t, ty::HEADLINE).flex_1().child(common.title.clone()),
@@ -273,30 +274,30 @@ pub fn panel(c: &ViewCtx, common: &Common, body: Div) -> AnyElement {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(metrics::GRID))
+                .gap(pt(metrics::GRID))
                 .child(icon(Icon::Server, ty::SUBHEADLINE, t.tertiary))
                 .child(h.clone())
         }));
     div()
-        .w(px(metrics::PALETTE_W))
-        .max_h(px(metrics::FLOAT_H))
+        .w(pt(metrics::PALETTE_W))
+        .max_h(pt(metrics::FLOAT_H))
         .flex()
         .flex_col()
         .overflow_hidden()
         .bg(t.raised)
-        .rounded(px(metrics::concentric(metrics::RADIUS, metrics::GRID)))
+        .rounded(pt(metrics::concentric(metrics::RADIUS, metrics::GRID)))
         .shadow(t.overlay_shadow())
         .child(head)
         .child(separator(t))
         .child(
-            div().flex().flex_col().gap(px(metrics::STACK)).p(px(metrics::PAD)).min_h_0().overflow_hidden().child(body),
+            div().flex().flex_col().gap(pt(metrics::STACK)).p(pt(metrics::PAD)).min_h_0().overflow_hidden().child(body),
         )
         .into_any_element()
 }
 
 /// The panel's body column.
 pub fn body() -> Div {
-    div().flex().flex_col().min_h_0().gap(px(metrics::STACK))
+    div().flex().flex_col().min_h_0().gap(pt(metrics::STACK))
 }
 
 /// How tall a list or a form is before it scrolls.
@@ -328,7 +329,7 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
                 pressable(row, Hit::Row(i), click)
             });
             let at = shown.iter().position(|&i| i == l.selected);
-            b = b.child(scroll_list("setup-list", at).min_h_0().max_h(px(LIST_H)).children(rows));
+            b = b.child(scroll_list("setup-list", at).min_h_0().max_h(pt(LIST_H)).children(rows));
             if shown.is_empty() {
                 b = b.child(note(t, "No row holds what was typed."));
             }
@@ -404,8 +405,8 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
             b = b.child(
                 scroll_list("setup-form", shown)
                     .min_h_0()
-                    .max_h(px(LIST_H * 2.0))
-                    .gap(px(metrics::STACK))
+                    .max_h(pt(LIST_H * 2.0))
+                    .gap(pt(metrics::STACK))
                     .children(groups.into_iter().map(|g| g.flex_none())),
             );
             let focus = f.selected.checked_sub(at);
@@ -415,9 +416,9 @@ pub fn view(c: &ViewCtx, p: &Panel, click: Option<&Click>, line: Option<&Entity<
             let b = head_of(t, &d.common).child(note(t, &d.stat)).child(
                 super::card(t)
                     .id("memory-diff")
-                    .max_h(px(metrics::ROW_H * 10.0))
+                    .max_h(pt(metrics::ROW_H * 10.0))
                     .overflow_y_scroll()
-                    .py(px(metrics::PAD))
+                    .py(pt(metrics::PAD))
                     .child(super::diff::view(t, "setup-diff".into(), &d.name, "md", &d.diff, true)),
             );
             let mut leading = d.buttons.leading.clone();
@@ -457,7 +458,7 @@ pub fn buttons(t: &Theme, leading: &[&'static str], primary: Option<&'static str
         .flex()
         .flex_none()
         .justify_end()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .children(leading.iter().enumerate().map(|(i, l)| pressable(button(t, *l, false), Hit::Leading(i), click)))
         .children(primary.map(|p| pressable(button(t, p, true), Hit::Primary, click)))
 }
@@ -469,7 +470,7 @@ fn form_line(t: &Theme, r: &FormRow, selected: bool) -> Div {
         Control::Value { text, chevron } => div()
             .flex()
             .items_center()
-            .gap(px(metrics::GRID))
+            .gap(pt(metrics::GRID))
             .child(ui(t).text_color(fg(t.secondary)).child(text.clone()))
             .when(*chevron, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, fg(t.tertiary))))
             .into_any_element(),
@@ -477,7 +478,7 @@ fn form_line(t: &Theme, r: &FormRow, selected: bool) -> Div {
         Control::Popup(v) if selected => div()
             .flex()
             .items_center()
-            .gap(px(metrics::GRID))
+            .gap(pt(metrics::GRID))
             .child(ui(t).text_color(fg(t.secondary)).child(v.clone()))
             .child(icon(Icon::ChevronDown, ty::SUBHEADLINE, fg(t.secondary)))
             .into_any_element(),
@@ -485,7 +486,7 @@ fn form_line(t: &Theme, r: &FormRow, selected: bool) -> Div {
         Control::Switch(on) => super::switch(t, *on).into_any_element(),
     };
     form_row(t, r.label.clone(), control)
-        .when(selected, |d| d.bg(t.selection).text_color(t.on_selection).rounded(px(metrics::RADIUS)))
+        .when(selected, |d| d.bg(t.selection).text_color(t.on_selection).rounded(pt(metrics::RADIUS)))
 }
 
 /// The form's buttons, the one the keys are on (a stop past the rows) drawn as the primary one is.
@@ -495,7 +496,7 @@ fn focused_buttons(t: &Theme, b: &Buttons, focus: Option<usize>, click: Option<&
         .flex()
         .flex_none()
         .justify_end()
-        .gap(px(metrics::STACK))
+        .gap(pt(metrics::STACK))
         .children(b.leading.iter().enumerate().map(|(i, l)| {
             let on = focus == Some(i);
             pressable(button(t, *l, false).when(on, lit), Hit::Leading(i), click)
@@ -507,11 +508,11 @@ fn focused_buttons(t: &Theme, b: &Buttons, focus: Option<usize>, click: Option<&
 
 /// Key hints under a list, as the palette's footer draws them: a key glyph, then what it does.
 pub fn hints(t: &Theme, keys: &[(&'static str, &'static str)]) -> Div {
-    div().flex().flex_none().items_center().gap(px(metrics::STACK)).children(keys.iter().map(|(k, what)| {
+    div().flex().flex_none().items_center().gap(pt(metrics::STACK)).children(keys.iter().map(|(k, what)| {
         div()
             .flex()
             .items_center()
-            .gap(px(metrics::GRID))
+            .gap(pt(metrics::GRID))
             .child(shortcut(t, k).text_color(t.secondary))
             .child(small(t).text_color(t.secondary).child(*what))
     }))
@@ -522,11 +523,11 @@ pub fn hints(t: &Theme, keys: &[(&'static str, &'static str)]) -> Div {
 pub fn choice(t: &Theme, selected: bool, check: bool, label: &str, detail: &str) -> Div {
     let fg = |c: Hsla| crate::views::row_fg(t, selected, true, c);
     super::row(t, selected, true)
-        .py(px(metrics::GRID))
+        .py(pt(metrics::GRID))
         .child(
             div()
                 .flex_none()
-                .size(px(ty::BODY.line))
+                .size(pt(ty::BODY.line))
                 .when(check, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
         )
         .child(div().flex_none().child(label.to_string()))
@@ -554,12 +555,12 @@ pub fn entry_field(t: &Theme, label: &str, value: &Entry, placeholder: &str, foc
 }
 
 fn labelled(t: &Theme, label: &str, input: Div) -> Div {
-    div().flex().flex_col().gap(px(metrics::GRID)).child(small(t).child(label.to_string())).child(input)
+    div().flex().flex_col().gap(pt(metrics::GRID)).child(small(t).child(label.to_string())).child(input)
 }
 
 /// A labelled field whose text the live `line` edits (a scene, or a secret, which the panel keeps itself, draws it).
 fn live_field(t: &Theme, label: &str, line: &Entity<Line>) -> Div {
-    div().flex().flex_col().gap(px(metrics::GRID)).child(small(t).child(label.to_string())).child(line.clone())
+    div().flex().flex_col().gap(pt(metrics::GRID)).child(small(t).child(label.to_string())).child(line.clone())
 }
 
 /// A form row's trailing value: text in `secondary`, then the chevron of a row that opens something.
@@ -568,7 +569,7 @@ pub fn value(t: &Theme, v: &str, chevron: bool) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .child(ui(t).text_color(t.secondary).child(v.to_string()))
         .when(chevron, |d| d.child(icon(Icon::ChevronRight, ty::SUBHEADLINE, t.tertiary)))
 }
@@ -578,7 +579,7 @@ pub fn status(t: &Theme, i: Icon, color: Hsla, line: &Sentence) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(metrics::GRID))
+        .gap(pt(metrics::GRID))
         .child(icon(i, ty::BODY, color))
         .child(ui(t).flex_1().min_w_0().child(line.to_string()))
 }
@@ -590,7 +591,7 @@ pub fn note(t: &Theme, line: &str) -> Div {
 
 /// A URL the user can open: a link icon and the address in mono, in the accent (it is an interaction).
 pub fn link(t: &Theme, url: &str) -> Div {
-    div().flex().items_center().gap(px(metrics::GRID)).child(icon(Icon::Link, ty::BODY, t.accent)).child(
+    div().flex().items_center().gap(pt(metrics::GRID)).child(icon(Icon::Link, ty::BODY, t.accent)).child(
         crate::ux::press::truncated(
             "link-url",
             super::mono(t).flex_1().text_color(t.accent).child(url.to_string()),
@@ -601,7 +602,7 @@ pub fn link(t: &Theme, url: &str) -> Div {
 
 /// A mono block in a card: a path, a command, a public key.
 pub fn code(t: &Theme, lines: &[&str]) -> Div {
-    super::card(t).p(px(metrics::PAD)).gap(px(metrics::GRID)).children(lines.iter().enumerate().map(|(i, l)| {
+    super::card(t).p(pt(metrics::PAD)).gap(pt(metrics::GRID)).children(lines.iter().enumerate().map(|(i, l)| {
         crate::ux::press::truncated(
             crate::ux::press::item_id("code-line", i),
             super::mono(t).child(l.to_string()),
