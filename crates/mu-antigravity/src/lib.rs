@@ -4,6 +4,7 @@
 pub mod client;
 pub mod probe;
 pub mod protocol;
+pub mod usage;
 
 pub use client::{Client, ClientHandle, RpcCallError, SpawnOpts, complete_once};
 pub use probe::{Readiness, probe_readiness, resolve_command};

@@ -518,6 +518,7 @@ impl Agent {
             quota.enabled = !self.ports.providers.is_relayed();
             quota.set_peek(self.ports.providers.gateway_peek_fn());
         }
+        self.install_antigravity_quota();
         self.sync_model_state();
         let providers = self.ports.providers.clone();
         tokio::task::spawn_local(async move {

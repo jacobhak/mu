@@ -12,12 +12,15 @@
 
 use super::mcp_http_loopback::{LoopbackMcpServer, McpHttpEvent};
 use super::*;
+use mu_antigravity::usage;
 use mu_antigravity::{
     Client, ClientHandle, ConfigOption, ContentBlock, Inbound, McpServerConfig, PermissionDecision, PermissionRequest,
     RpcCallError, SessionUpdate, SpawnOpts, is_auth_error, resolve_command,
 };
+use mu_base::events::{ProviderUsage, QuotaWindow};
 use mu_base::message::Usage;
 use mu_base::models::Thinking;
+use mu_provider::gateway::quota::LocalFn as LocalQuotaFn;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -42,6 +45,63 @@ fn clip(s: &str, max: usize) -> String {
         Some((end, _)) => format!("{}…[cut]", &s[..end]),
         None => s.to_string(),
     }
+}
+
+/// The quota key of an Antigravity model: the account's limits are per model group, not per provider.
+const QUOTA_KEY_PREFIX: &str = "antigravity/";
+const QUOTA_KEY_GEMINI: &str = "antigravity/gemini";
+const QUOTA_KEY_THIRD_PARTY: &str = "antigravity/3p";
+
+/// The key `QuotaTracker` follows for `model`: its provider, except for Antigravity, whose Gemini and
+/// Claude/GPT models draw on different limits.
+pub(super) fn quota_key(model: &ModelSpec) -> String {
+    if !model.is_antigravity() {
+        return model.provider.clone();
+    }
+    match usage::Group::of_model(&model.wire_id) {
+        usage::Group::Gemini => QUOTA_KEY_GEMINI,
+        usage::Group::ThirdParty => QUOTA_KEY_THIRD_PARTY,
+    }
+    .into()
+}
+
+/// `5h` and `7d` windows of `buckets` as the status line shows them, at `now_secs` (Unix).
+fn usage_windows(buckets: &[usage::Bucket], now_secs: i64) -> Vec<QuotaWindow> {
+    let mut windows: Vec<QuotaWindow> = buckets
+        .iter()
+        .filter_map(|b| {
+            let label = match b.window.as_str() {
+                "5h" => "5h",
+                "weekly" => "7d",
+                _ => return None,
+            };
+            let resets_in = b
+                .resets_at
+                .map_or(std::time::Duration::ZERO, |t| std::time::Duration::from_secs((t - now_secs).max(0) as u64));
+            Some(QuotaWindow { label: label.into(), used_percent: usage::used_percent(b), resets_in })
+        })
+        .collect();
+    windows.sort_by_key(|w| w.label != "5h");
+    windows
+}
+
+/// Reads the account quota through `agy usage`, for the keys `quota_key` makes.
+pub(super) fn quota_source(command: Option<String>, base_dir: PathBuf, enabled: bool) -> (String, LocalQuotaFn) {
+    let read: LocalQuotaFn = Rc::new(move |key: String| {
+        let command = command.clone();
+        let base_dir = base_dir.clone();
+        Box::pin(async move {
+            if !enabled {
+                return None;
+            }
+            let path = resolve_command(command.as_deref(), &base_dir)?;
+            let group = if key == QUOTA_KEY_THIRD_PARTY { usage::Group::ThirdParty } else { usage::Group::Gemini };
+            let buckets = usage::fetch(&path, group).await.ok()?;
+            let windows = usage_windows(&buckets, jiff::Timestamp::now().as_second());
+            (!windows.is_empty()).then_some(ProviderUsage { provider: key, windows })
+        })
+    });
+    (QUOTA_KEY_PREFIX.to_string(), read)
 }
 
 /// Persisted via `SessionFile::custom("antigravity_runtime_v1", ...)` at settled turn boundaries.
@@ -276,6 +336,15 @@ fn extract_mu_mcp_tool_name(req: &PermissionRequest) -> Option<&str> {
 }
 
 impl Agent {
+    /// Lets the quota tracker read Antigravity's limits through `agy usage`. The program is found at
+    /// each read, so installing it mid-session works.
+    pub(super) fn install_antigravity_quota(&self) {
+        let cfg = &self.ports.providers.cfg.mu.antigravity;
+        let base_dir = mu_common::paths::Home::from_env().profile_home();
+        let source = quota_source(cfg.command.clone(), base_dir, cfg.enabled);
+        self.costs.quota.borrow_mut().set_local(Some(source));
+    }
+
     /// Tear down any live Antigravity ACP subprocess and loopback HTTP MCP server.
     pub(super) async fn shutdown_antigravity(&mut self) {
         if let Some(rt) = self.antigravity.take() {
@@ -1132,6 +1201,55 @@ mod tests {
     use mu_base::config::Configs;
     use mu_testutil::block_on_local as run;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn quota_is_followed_per_model_group() {
+        assert_eq!(quota_key(&ModelSpec::antigravity("gemini-4-neon-low")), "antigravity/gemini");
+        assert_eq!(quota_key(&ModelSpec::antigravity("claude-opus-5-5-high")), "antigravity/3p");
+    }
+
+    #[test]
+    fn usage_windows_read_as_five_hour_then_seven_day() {
+        let bucket = |window: &str, remaining_fraction, resets_at| usage::Bucket {
+            window: window.into(),
+            remaining_fraction,
+            resets_at,
+        };
+        let w = usage_windows(
+            &[bucket("weekly", 0.25, Some(10_000)), bucket("5h", 1.0, None), bucket("monthly", 0.5, None)],
+            4_000,
+        );
+        assert_eq!(w.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["5h", "7d"]);
+        assert_eq!(w[0].used_percent, 0.0);
+        assert_eq!(w[0].resets_in, std::time::Duration::ZERO);
+        assert!((w[1].used_percent - 75.0).abs() < 1e-9);
+        assert_eq!(w[1].resets_in, std::time::Duration::from_secs(6_000));
+    }
+
+    #[test]
+    fn the_quota_source_runs_agy_usage_for_the_model_group() {
+        let dir = tmp_dir();
+        let agy = dir.join("agy");
+        let report = r#"{"command":{"data":{"groups":[
+            {"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.4,"reset_time":"2999-01-01T00:00:00Z"}]},
+            {"buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.9,"reset_time":"2999-01-01T00:00:00Z"}]}]}}}"#;
+        let script = format!("#!/bin/sh\n[ \"$1 $2\" = \"usage --json\" ] || exit 2\ncat <<'EOF'\n{report}\nEOF\n");
+        std::fs::write(&agy, script).unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (prefix, read) = quota_source(Some(agy.to_string_lossy().into_owned()), dir.clone(), true);
+        assert_eq!(prefix, "antigravity/");
+        let third = run(read("antigravity/3p".into())).unwrap();
+        assert_eq!(third.provider, "antigravity/3p");
+        assert!((third.windows[0].used_percent - 10.0).abs() < 1e-9);
+        let gemini = run(read("antigravity/gemini".into())).unwrap();
+        assert!((gemini.windows[0].used_percent - 60.0).abs() < 1e-9);
+        assert!(gemini.windows[0].resets_in > std::time::Duration::from_secs(3600));
+
+        let (_, off) = quota_source(Some(agy.to_string_lossy().into_owned()), dir.clone(), false);
+        assert!(run(off("antigravity/gemini".into())).is_none(), "disabled: agy is not run");
+        let (_, missing) = quota_source(Some("/nonexistent/agy".into()), dir, true);
+        assert!(run(missing("antigravity/gemini".into())).is_none());
+    }
 
     #[test]
     fn maps_thought_levels_to_offered_options() {

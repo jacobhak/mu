@@ -3,6 +3,7 @@
 //! Run explicitly with:
 //! `cargo test -p mu-antigravity --test live_probe -- --ignored --nocapture`
 
+use mu_antigravity::usage::{self, Group};
 use mu_antigravity::{Readiness, SpawnOpts, complete_once, probe_readiness, resolve_command};
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
@@ -18,6 +19,18 @@ async fn live_probe_readiness_and_models() {
             assert!(!models.is_empty());
         }
         other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local antigravity CLI (1.5.22+) and Google OAuth login"]
+async fn live_usage_reports_both_groups() {
+    let cmd = std::env::var("MU_ANTIGRAVITY_COMMAND").ok();
+    let bin = resolve_command(cmd.as_deref(), &std::env::temp_dir()).expect("antigravity binary");
+    for group in [Group::Gemini, Group::ThirdParty] {
+        let buckets = usage::fetch(&bin, group).await.expect("agy usage");
+        println!("{group:?}: {buckets:?}");
+        assert!(!buckets.is_empty());
     }
 }
 
