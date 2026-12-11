@@ -130,7 +130,7 @@ An agent and the app that share no wire (the ranges `min_wire..=wire` of the two
 
 ### Several connections to one agent
 
-An agent accepts any number of connections. Each has a role: **control** or **observe**. One connection controls; the others watch the transcript. The app joins as control when it starts or takes an agent, and as an observer otherwise. When an observer sends a prompt, a steer or a follow-up, the app asks "Take control from *host*?"; yes reconnects with take-over, and the previous controller stays attached as an observer, told that another connection controls. Any connection may answer a pending question or approval: the first answer counts. Plan reviews and `Decided` come from the controller only. Pushed results (a sign-in, for example) go to the connection that asked.
+An agent accepts any number of connections. Each has a role: **control** or **observe**. One connection controls; the others watch the transcript. The app joins as control when it starts or takes an agent, and as an observer otherwise. When an observer sends a prompt, a steer, a follow-up or any other command that changes the session (`/rename`, `/compact`, `/fork`, a model change…), the app asks "Take control from *host*?"; yes reconnects with take-over, and the previous controller stays attached as an observer, told that another connection controls. Any connection may answer a pending question or approval: the first answer counts. Plan reviews and `Decided` come from the controller only. Pushed results (a sign-in, for example) go to the connection that asked.
 
 The agent's `[notify]` command (`notify_command`) runs only while no connection is attending; the app's own connections attend.
 

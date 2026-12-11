@@ -923,6 +923,11 @@ pub async fn run(init: Init) -> i32 {
             e = ev.recv() => match e {
                 Some(AgentEvent::Exit) | None => break,
                 Some(e) => {
+                    // `/new` leaves the agent with no session until the first turn. An agent is found, attached to
+                    // and stopped by its session's id, so it makes the new one at once.
+                    if matches!(&e, AgentEvent::Status(s) if s.session_path.is_none()) && server.session.is_some() {
+                        let _ = server.cmd.send(Command::EnsureSession);
+                    }
                     if let Some(path) = server.on_event(e)
                         && let Err(err) = server.bind(&path)
                     {
