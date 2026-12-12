@@ -243,9 +243,9 @@ fn saved_reply(note: &str, r: Result<Value, String>) -> Vec<Effect> {
         Ok(Outcome::Saved) => {
             let mut fx = vec![Effect::Notice(
                 if note == EDITED {
-                    "Endpoint updated; use /switch to try it or /model to save a role."
+                    "Endpoint updated; use /model to try it or /roles to save a role."
                 } else {
-                    "Provider configured; use /switch to try it or /model to save a role."
+                    "Provider configured; use /model to try it or /roles to save a role."
                 }
                 .into(),
             )];
@@ -400,7 +400,7 @@ mod tests {
         assert_eq!(
             slot.reply(tag.clone(), Ok(encode(&Outcome::Saved))),
             [
-                Effect::Notice("Provider configured; use /switch to try it or /model to save a role.".into()),
+                Effect::Notice("Provider configured; use /model to try it or /roles to save a role.".into()),
                 Effect::RefreshCommands,
                 Effect::RefreshModel
             ]

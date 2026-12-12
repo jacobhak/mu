@@ -195,7 +195,7 @@ mod tests {
             ("élan", "Élan"),
             ("Already a sentence", "Already a sentence"),
             ("mu: not found", "mu: not found"),
-            ("/model takes a name", "/model takes a name"),
+            ("/roles takes a role name", "/roles takes a role name"),
             ("config.toml is invalid", "config.toml is invalid"),
             ("src/main.rs failed", "src/main.rs failed"),
             ("~/.mu is missing", "~/.mu is missing"),

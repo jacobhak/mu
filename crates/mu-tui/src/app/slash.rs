@@ -17,7 +17,7 @@ use mu_tools::tools::todo::Status;
 
 pub(super) const HOTKEYS: &str = "Enter  submit (steer while a turn runs)      Ctrl+Q  queue follow-up      Shift+↑  edit last queued
 Shift+Enter / Ctrl+Enter / Ctrl+J / Alt+Enter  newline      Esc  abort turn · leave a pty command (kills it)      Ctrl+C  twice exits mu, from any state
-Shift+Tab  cycle thinking      Ctrl+T  toggle thinking      Ctrl+O  expand jobs and output      Alt+M  model roles      Alt+J  background jobs      Alt+↓/↑  mark a running job (then k cancels it, Esc unmarks)      Alt+K  cancel the marked or only job      Ctrl+R  quote parts of a reply
+Shift+Tab  cycle thinking      Ctrl+T  toggle thinking      Ctrl+O  expand jobs and output      Alt+M  edit saved roles      Alt+J  background jobs      Alt+↓/↑  mark a running job (then k cancels it, Esc unmarks)      Alt+K  cancel the marked or only job      Ctrl+R  quote parts of a reply
 Ctrl+G  edit in $EDITOR      Ctrl+V  paste clipboard image      Tab  accept suggestion / complete /command      →  accept suggestion      ↑/↓  history      Ctrl+A/E/K/U/W  line editing
 !cmd  run shell command and send output      !!cmd  run without sending";
 
@@ -53,7 +53,7 @@ impl App {
             Route::Wizard(line) => self.mcp_wizard_line(&line),
             Route::Nothing => {}
             Route::NoModel(input) => {
-                self.notice("no model chosen: sign in with /login if you have not, then pick one with /switch");
+                self.notice("no model chosen: sign in with /login if you have not, then pick one with /model");
                 self.restore_queued(vec![input]);
             }
             Route::Bash { cmd, include } => self.user_bash(&cmd, include),
@@ -67,7 +67,7 @@ impl App {
         }
     }
 
-    pub(super) fn model_cmd(&mut self, arg: &str) {
+    pub(super) fn cmd_roles(&mut self, arg: &str) {
         if self.agent.running {
             return self.notice("busy — Esc to abort first");
         }
@@ -79,7 +79,7 @@ impl App {
         {
             self.open_model_roles(Some(role.to_string()));
         } else {
-            self.error("usage: /model [@role]; use /switch <provider/model or @role> to change this session");
+            self.error("usage: /roles [@role]; use /model <provider/model or @role> to change this session");
         }
     }
 
@@ -147,7 +147,7 @@ impl App {
         self.commit(vec![styled("── new session".to_string(), |_| dim())]);
     }
 
-    pub(super) fn cmd_switch(&mut self, arg: &str) {
+    pub(super) fn cmd_model(&mut self, arg: &str) {
         if arg.is_empty() {
             self.request_models();
         } else {

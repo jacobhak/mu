@@ -780,7 +780,7 @@ mod tests {
         }
     }
 
-    /// A custom role, as `/model` lists one that a set assigns but nothing refers to.
+    /// A custom role, as `/roles` lists one that a set assigns but nothing refers to.
     fn custom(name: &str, value: Option<&str>) -> RoleView {
         RoleView {
             name: name.into(),

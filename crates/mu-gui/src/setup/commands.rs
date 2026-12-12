@@ -19,7 +19,7 @@ impl Setup {
                 Some(name) => vec![Act::Theme(name), Act::SaveTheme(name)],
                 None => self.fail(format!("Unknown theme: {arg}")),
             },
-            "model" => match arg.strip_prefix('@') {
+            "roles" => match arg.strip_prefix('@') {
                 Some(role)
                     if !role.is_empty()
                         && !role.contains(char::is_whitespace)
@@ -29,7 +29,7 @@ impl Setup {
                     self.start_at(Start::Models, self.host.clone(), cwd, Some(arg.to_string()))
                 }
                 _ => self
-                    .fail("Usage: /model [@role]; use /switch <provider/model or @role> to change this session".into()),
+                    .fail("Usage: /roles [@role]; use /model <provider/model or @role> to change this session".into()),
             },
             "login" if arg == "chatgpt" => self.begin_chatgpt(),
             "login" => self.target_call(arg.to_string(), Then::CommandLogin(arg.to_string())),
@@ -232,10 +232,10 @@ mod tests {
     }
 
     #[test]
-    fn model_role_command_opens_an_exact_or_new_role() {
+    fn roles_command_opens_an_exact_or_new_role() {
         use mu_front::host::models::ROLE_TABLE;
         let mut s = driver();
-        let acts = s.start_command("model", "@writer", None, Path::new("/w"));
+        let acts = s.start_command("roles", "@writer", None, Path::new("/w"));
         assert_eq!(only_call(&acts).1, ROLE_TABLE);
         let table =
             json!({"set": "main", "path": "/models.toml", "roles": [], "failover": {}, "wait_threshold": "30s"});
@@ -244,13 +244,13 @@ mod tests {
     }
 
     #[test]
-    fn theme_is_saved_and_invalid_model_is_rejected() {
+    fn theme_is_saved_and_invalid_roles_argument_is_rejected() {
         let mut setup = driver();
         let cwd = Path::new("/w");
         let theme = crate::theme::palette_names()[0];
         let acts = setup.start_command("theme", theme, None, cwd);
         assert!(matches!(acts.as_slice(), [Act::Theme(a), Act::SaveTheme(b)] if *a == theme && *b == theme));
-        let acts = setup.start_command("model", "provider/model", None, cwd);
-        assert!(matches!(acts.as_slice(), [Act::Fail(_)]));
+        let acts = setup.start_command("roles", "provider/model", None, cwd);
+        assert!(matches!(acts.as_slice(), [Act::Fail(t)] if t.contains("Usage: /roles") && t.contains("use /model")));
     }
 }

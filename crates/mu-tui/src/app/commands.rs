@@ -47,7 +47,7 @@ fn names(items: impl IntoIterator<Item = String>) -> (Vec<String>, Vec<String>) 
     (items.into_iter().collect(), vec![])
 }
 
-fn complete_model(c: &CompleteCtx) -> (Vec<String>, Vec<String>) {
+fn complete_roles(c: &CompleteCtx) -> (Vec<String>, Vec<String>) {
     crate::host::models::role_views(c.cfg, c.ctx).into_iter().map(|r| (format!("@{}", r.name), r.row())).unzip()
 }
 
@@ -137,8 +137,8 @@ pub(super) static HANDLERS: [Handler; 42] = [
     cmd("fork", |a, _| a.send(Command::Fork)),
     cmd("rewind", |a, _| a.send(Command::ListRewind)),
     cmd("retry", App::cmd_retry),
-    cmd("model", App::model_cmd).complete(complete_model),
-    cmd("switch", App::cmd_switch),
+    cmd("roles", App::cmd_roles).complete(complete_roles),
+    cmd("model", App::cmd_model),
     cmd("modelset", App::modelset_cmd).complete(complete_modelset),
     cmd("login", App::login).complete(complete_login),
     cmd("logout", App::logout_cmd).complete(complete_logout),
@@ -269,5 +269,7 @@ mod tests {
         for c in &COMMANDS {
             assert!(r.contains(&format!("`/{}", c.name)), "/{} is missing", c.name);
         }
+        assert!(!r.contains("`/switch"));
+        assert!(find("switch").is_none());
     }
 }

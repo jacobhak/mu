@@ -37,7 +37,7 @@ mod models_panel;
 /// The step of the driver's own calls (`Tag::unowned(OWN)`), told apart from the flows' by their `note`, which holds
 /// the sequence number the call was made under.
 const OWN: u32 = 900;
-/// Background model-source refreshes while `/model`'s model picker is open; `note` holds `models_refresh`.
+/// Background model-source refreshes while the `/roles` model picker is open; `note` holds `models_refresh`.
 const REFRESH_SOURCES_STEP: u32 = 901;
 const REFRESH_SOURCE_STEP: u32 = 902;
 const REFRESH_ROWS_STEP: u32 = 903;
@@ -53,7 +53,7 @@ pub enum Start {
     Web,
     /// `/memory`: the memory files, notes and history.
     Memory,
-    /// `/model`: the roles of the active model set.
+    /// `/roles`: the roles of the active model set.
     Models,
     /// `/modelset`: the model sets.
     ModelSets,
@@ -311,7 +311,7 @@ pub struct Setup {
     cwd: PathBuf,
     /// The window's theme, which `/theme` marks and restores.
     theme_now: &'static str,
-    /// The roles of the active model set, while `/model` is open.
+    /// The roles of the active model set, while `/roles` is open.
     roles: Option<models_panel::Roles>,
     /// The session's mode, which a model set switch is made for.
     mode: Option<String>,
@@ -319,7 +319,7 @@ pub struct Setup {
     asking: Option<Ask>,
     /// The label of the row to choose in the first picker (`start_at`).
     aim: Option<String>,
-    /// Generation counter for background `/model` source refreshes; stale replies are dropped.
+    /// Generation counter for background `/roles` source refreshes; stale replies are dropped.
     models_refresh: u64,
     /// Active button of a non-list button row (`Field`, `Link`, `Diff`).
     button_focus: ButtonFocus,

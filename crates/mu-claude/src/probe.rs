@@ -28,7 +28,7 @@ impl Readiness {
             Self::Ready { path, version, config_dir, auth_method, models } => {
                 let cfg_note = config_dir.as_ref().map(|d| format!(" · config {}", d.display())).unwrap_or_default();
                 Ok(format!(
-                    "Claude Code ready ({version} at {}, auth: {auth_method}{cfg_note}, {} models). Pick a `claude-code/…` model in /switch.",
+                    "Claude Code ready ({version} at {}, auth: {auth_method}{cfg_note}, {} models). Pick a `claude-code/…` model in /model.",
                     path.display(),
                     models.len()
                 ))
@@ -214,7 +214,7 @@ mod tests {
         };
         assert_eq!(
             ready.report(),
-            Ok("Claude Code ready (2.1.0 at /bin/claude, auth: claude.ai · config /cfg, 0 models). Pick a `claude-code/…` model in /switch.".into())
+            Ok("Claude Code ready (2.1.0 at /bin/claude, auth: claude.ai · config /cfg, 0 models). Pick a `claude-code/…` model in /model.".into())
         );
         assert_eq!(
             Readiness::NotInstalled { command: "claude".into() }.report(),

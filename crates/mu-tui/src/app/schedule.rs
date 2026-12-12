@@ -162,7 +162,7 @@ impl App {
     fn deliver_schedule(&mut self, e: Entry) {
         if self.agent.status.model_id.is_empty() {
             return self.error(
-                "scheduled prompt dropped: no model chosen: sign in with /login if you have not, then pick one with /switch",
+                "scheduled prompt dropped: no model chosen: sign in with /login if you have not, then pick one with /model",
             );
         }
         // A follow-up only when a turn already runs: another due prompt started one just now, and

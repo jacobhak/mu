@@ -56,7 +56,7 @@ pub enum Chip {
     Mode,
 }
 
-/// What the chip pickers list: `/switch` rows (roles first), `/thinking` levels, `/permissions` modes.
+/// What the chip pickers list: `/model` rows (roles first), `/thinking` levels, `/permissions` modes.
 #[derive(Clone, Debug, Default)]
 pub struct Choices {
     pub models: Vec<String>,
@@ -67,19 +67,19 @@ pub struct Choices {
 }
 
 impl Choices {
-    /// The choices the host's completion list holds: the arguments of `/switch` (roles, `@name`, first),
+    /// The choices the host's completion list holds: the arguments of `/model` (roles, `@name`, first),
     /// `/thinking` and `/permissions`.
     pub fn of(entries: &[Entry]) -> Choices {
         // gate: allow(swallowed-error) a command the host did not list has no arguments to offer: an empty list
         let args = |name: &str| entries.iter().find(|e| e.name == name).map(|e| e.args.clone()).unwrap_or_default();
-        let mut models = args("switch");
-        // Roles first, as `/switch` lists them.
+        let mut models = args("model");
+        // Roles first, as `/model` lists them.
         models.sort_by_key(|m| !m.starts_with('@'));
         let roles = models.iter().take_while(|m| m.starts_with('@')).count();
         Choices { models, roles, thinking: args("thinking"), modes: args("permissions") }
     }
 
-    /// The model chip's rows as `/switch` lists them: the roles that are set (`@name`), then the models.
+    /// The model chip's rows as `/model` lists them: the roles that are set (`@name`), then the models.
     pub fn models_of(rows: &ModelRows) -> (Vec<String>, usize) {
         let mut models: Vec<String> =
             rows.roles.iter().filter(|r| r.value.is_some()).map(|r| format!("@{}", r.name)).collect();
@@ -246,7 +246,7 @@ impl ComposerView {
         }
     }
 
-    /// The completion list's choices. The model list does not come with it (the host has no `/switch` argument
+    /// The completion list's choices. The model list does not come with it (the host has no `/model` argument
     /// list, `set_models` fills it), so it is kept when the new choices have none.
     pub fn set_choices(&mut self, mut choices: Choices) {
         if choices.models.is_empty() {
@@ -311,6 +311,10 @@ impl ComposerView {
 
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.input.focused(window, cx)
+    }
+
+    pub fn picker_has_focus(&self, window: &Window) -> bool {
+        self.chip.is_some() && self.chip_focus.is_focused(window)
     }
 
     /// The field's focus handle, for a view that redraws when the keyboard moves into or out of it.
@@ -737,7 +741,7 @@ pub struct PickItem {
     pub separator: bool,
 }
 
-/// The rows of a chip's picker. The model list is `/switch`'s (roles first, with a hairline after them). `at` is the
+/// The rows of a chip's picker. The model list is `/model`'s (roles first, with a hairline after them). `at` is the
 /// row the keys are on.
 #[cfg(test)]
 pub fn chip_items(choices: &Choices, which: Chip, current: &str, at: usize) -> Vec<PickItem> {
@@ -1198,7 +1202,7 @@ fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
 }
 
 /// A session bar chip: a pop-up button (a click opens its picker). Its picker opens above it while the composer says
-/// it is open, marking `current` (the model's id: `/switch` lists ids, the chip shows the name).
+/// it is open, marking `current` (the model's id: `/model` lists ids, the chip shows the name).
 fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: String) -> Div {
     let t = c.t;
     let open = view.chip == Some(which);
@@ -1418,7 +1422,9 @@ mod tests {
             sent(&route::route(user("!ls"), &rc)),
             Some(Command::Bash { cmd, include: true }) if cmd == "ls"
         ));
-        assert!(sent(&route::route(user("/model"), &rc)).is_none(), "commands run in the app");
+        for command in ["/roles", "/model"] {
+            assert!(sent(&route::route(user(command), &rc)).is_none(), "commands run in the app");
+        }
     }
 
     #[test]

@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn ranking() {
-        let es: Vec<Entry> = ["model", "switch", "skill:modal", "compact"].map(e).to_vec();
+        let es: Vec<Entry> = ["model", "roles", "skill:modal", "compact"].map(e).to_vec();
         let none = HashMap::new();
         assert_eq!(names(&es, rank(&es, "mo", &none)), ["model", "skill:modal"]);
         assert_eq!(names(&es, rank(&es, "cmp", &none)), ["compact"]);

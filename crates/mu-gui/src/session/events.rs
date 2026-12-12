@@ -139,8 +139,10 @@ impl SessionView {
                         if let Some(e) = c.error {
                             this.error(&e);
                         }
-                        let choices = Choices::of(&c.entries);
-                        let entries = palette::offered(c.entries);
+                        let mut entries = c.entries;
+                        palette::normalize_model_commands(&mut entries);
+                        let choices = Choices::of(&entries);
+                        let entries = palette::offered(entries);
                         this.composer.update(cx, |composer, cx| {
                             composer.set_choices(choices);
                             composer.set_commands(entries, window, cx);

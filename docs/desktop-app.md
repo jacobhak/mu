@@ -165,7 +165,7 @@ These run in a panel over the session and use the same host calls as the termina
 - `/login`: ChatGPT sign-in, API keys, custom endpoints, and the gateway plugin's sign-ins (steps drawn natively; against a remote agent the OAuth redirect is pasted into the panel). `/login PROVIDER` opens a provider's flow. `/logout` picks a sign-in to remove; `/logout PROVIDER` selects it directly.
 - `/mcp`: the servers with their state, "Add a server…", "Import from other tools…", and per server Enable, Log in, Test, Reconnect, Disable, Remove. Typed subcommands such as `/mcp enable NAME` and `/mcp login NAME` work too; `/mcp help` shows the syntax.
 - `/web`: the web search setup.
-- `/model` and `/modelset`: the model roles (model, thinking level, fallbacks) and model sets; changes apply on Save. `/model @role` opens a role directly. `/modelset NAME` switches sets; `new NAME`, `delete NAME`, `rename OLD NEW` and `import [omp|pi]` are also accepted. Use the model chip to change the session's model.
+- `/roles` and `/modelset`: the model roles (model, thinking level, fallbacks) and model sets; changes apply on Save. `/roles @role` opens a role directly. `/modelset NAME` switches sets; `new NAME`, `delete NAME`, `rename OLD NEW` and `import [omp|pi]` are also accepted. Use the model chip or `/model` to pick the session's model; `/model <provider/model or @role>` switches directly.
 - `/memory`: memory files, notes and history, with revert (after an alert); a file opens in an editor tile.
 - Removing a stored key, signing out of ChatGPT, removing an MCP server, stopping trust in a project's MCP servers, deleting a role and reverting memory each ask with a native alert first; so do cancelling a job (`k`, `X` for all) and applying its result (`a`) in the jobs view.
 - `/theme`: picks a palette, previewing as the highlight moves; Enter keeps it and writes `[theme] source`. `/theme NAME` selects one directly.
@@ -197,7 +197,7 @@ The app reaches a remote agent as any attach client does: through a row from a `
 - A signed or notarised bundle; an icon.
 - Ghost text (the prediction after the cursor) is not in the app: its text engine draws nothing after the cursor, and the owner chose to leave it to the terminal.
 - Where an agent runs is shown by the host pill on its list card and the host name in its tile's header; a tool-call card does not repeat it (every call in a tile runs on that tile's host).
-- Slash commands the app does not run (`/switch`, `/jobs` as a command, and the other built-ins outside the lists above) are not offered and say "not available in the desktop app" when typed. Skills and user commands are expanded by the host and run.
+- Slash commands the app does not run (such as `/jobs`) are not offered and say "not available in the desktop app" when typed. Skills and user commands are expanded by the host and run.
 - The Linux menu button is not drawn until its menu is built.
 - Menu items for About and Find are not in the menus until they are built.
 - Agent list: no subagent rows, no branch column, no finished state.

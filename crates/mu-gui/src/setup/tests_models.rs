@@ -1,4 +1,4 @@
-//! `/model` (the roles editor) and `/modelset` over a fake host.
+//! `/roles` (the roles editor) and `/modelset` over a fake host.
 use super::tests::{answer, calls, driver, only_call};
 use super::*;
 use crate::views::setup::{Control, Panel};

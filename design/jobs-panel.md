@@ -26,7 +26,7 @@ a web or non-TTY UI; cross-host sessions (owner records are same-host, same-pid-
 
 | Entry | Behaviour |
 |---|---|
-| `Alt+J` | Opens the panel. Same Alt convention as `Alt+M` (model picker); where Option does not act as Meta, `/jobs` is the route, as `/model` is for `Alt+M`. `Ctrl+J` is newline, so no Ctrl binding. |
+| `Alt+J` | Opens the panel. Same Alt convention as `Alt+M` (saved role editor); where Option does not act as Meta, `/jobs` is the route, as `/roles` is for `Alt+M`. `Ctrl+J` is newline, so no Ctrl binding. |
 | `/jobs` | Opens the panel. `/jobs kill <id\|all>` stays as the scripted form. |
 | `subagents` status segment | `◌2 ✓1 ✗1`; zero parts hidden, whole segment hidden when no jobs; `✗` in `err`. omp already has the id, mu currently skips it. |
 

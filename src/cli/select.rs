@@ -6,7 +6,7 @@ use mu_provider::provider::client::Providers;
 use mu_tools::context;
 
 const NO_MODEL: &str =
-    "no model chosen: pass --model provider/model, or set the `default` role (with /model, or in models.toml)";
+    "no model chosen: pass --model provider/model, or set the `default` role (with /roles, or in models.toml)";
 
 pub(crate) fn selector_provenance(cfgs: &config::Configs, sel: Option<&str>) -> Option<String> {
     sel.map(str::to_string).or_else(|| cfgs.role("default").map(|_| "@default".into()))
