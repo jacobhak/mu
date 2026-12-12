@@ -15,7 +15,7 @@ impl SessionView {
             true
         } else if (is_paste && self.paste_into_place(cx)) || self.place_key(key, window, cx) {
             true
-        } else if self.pointer.is_active() {
+        } else if self.pointer.takes_keys() || self.cursor.is_none() && self.pointer.is_active() {
             let cancel = keys::is(&key, Prim::Cancel);
             if cancel {
                 self.clear_pointer(cx);
@@ -147,6 +147,7 @@ impl SessionView {
                 }
             }
             ("chat", "reply") => self.open_reply(None, window, cx),
+            ("chat", "browse_transcript") => self.enter_cursor(),
             ("chat", "edit_external") => self.edit_composer(window, cx),
             ("reply", name) if self.reply.is_some() => return self.reply_action(name, window, cx),
             ("reply", name) => self.cursor_run(name, window, cx),
@@ -414,7 +415,7 @@ impl SessionView {
 
     fn cursor_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(c) = self.cursor.as_mut() else { return false };
-        let out = c.key(&key, &self.agent, &self.km);
+        let out = c.key(&key, &self.agent, &self.transcript, &self.unit_keys, &self.km);
         self.cursor_out(out, window, cx);
         true
     }
@@ -422,7 +423,7 @@ impl SessionView {
     /// A `reply` bind the keymap ran while the transcript cursor is on.
     fn cursor_run(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.cursor.as_mut() else { return };
-        let out = c.run(name, &self.agent);
+        let out = c.run(name, &self.agent, &self.transcript, &self.unit_keys);
         self.cursor_out(out, window, cx);
     }
 
@@ -440,16 +441,26 @@ impl SessionView {
                 self.quote_transcript(&texts, window, cx);
             }
             CursorOut::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            CursorOut::Fold(id) => transcript::toggle(&mut self.agent, id),
-            CursorOut::Open(id) => cx.emit(SessionEvent::OpenBlock(id)),
+            CursorOut::Fold(row, open) => self.fold_row(row, open),
+            CursorOut::Reveal(id) => {
+                if let Some(row) = self.reveal_source(id)
+                    && let Some(cursor) = &mut self.cursor
+                {
+                    cursor.point(row);
+                }
+            }
+            CursorOut::Open(id) => {
+                if self
+                    .agent
+                    .entry(id)
+                    .is_some_and(|entry| crate::views::output::Output::of(entry, self.agent.home()).is_some())
+                {
+                    cx.emit(SessionEvent::OpenBlock(id));
+                }
+            }
             CursorOut::QuickLook(id) => self.preview_transcript_image(id, 0, window, cx),
         }
-        if let Some(c) = &self.cursor
-            && c.at == self.agent.entries().last().map(|e| e.id)
-        {
-            self.list.set_follow_mode(FollowMode::Tail);
-            self.transcript.new_output = false;
-        }
+        self.sync_cursor_style();
         self.reveal_cursor();
     }
 
@@ -468,10 +479,12 @@ impl SessionView {
     }
 
     pub(super) fn enter_cursor(&mut self) {
-        if self.cursor.is_none() && !self.request_docked() {
+        if self.cursor.is_none() && !self.request_docked() && self.agent.pty.is_none() && !self.agent.catching_up {
+            self.sync_units();
             let mut c = Cursor::default();
-            c.init_last(&self.agent);
+            c.init_last(&self.unit_keys);
             self.cursor = Some(c);
+            self.sync_cursor_style();
             self.reveal_cursor();
         }
     }

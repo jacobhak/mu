@@ -73,6 +73,7 @@ pub fn scenes() -> Vec<Scene> {
             light: true,
             build: workers,
         },
+        Scene { height: 480., ..scene("Outline", W, false, outline) },
         scene("turn at rest", W, true, at_rest),
         scene("turn at rest, narrow", 330.0, false, at_rest),
         scene("turn at rest, expanded", W, false, expanded_turn),
@@ -173,11 +174,40 @@ fn scene(name: &'static str, width: f32, light: bool, build: Build) -> Scene {
     Scene { area: "Transcript", name, width, height: H, light, build }
 }
 
+fn outline(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let v = build(
+        true,
+        vec![
+            prompt("Where does the transcript draw tool calls?"),
+            start("r1", "read", json!({"path":"src/views/transcript.rs"})),
+            end("r1", "read", ToolOutput::ok(lines(12, "render"))),
+            start("g1", "grep", json!({"pattern":"ToolBlock"})),
+            end("g1", "grep", ToolOutput::ok(lines(3, "ToolBlock"))),
+            AgentEvent::Text("The desktop app draws tool calls in views/transcript.rs.".into()),
+            AgentEvent::BlockEnd,
+            prompt("Check the keyboard changes on the Mac."),
+            AgentEvent::Text("I’ll check the bindings first, then run the desktop app.".into()),
+            AgentEvent::BlockEnd,
+            start("r2", "read", json!({"path":"src/cursor.rs"})),
+            end("r2", "read", ToolOutput::ok(lines(42, "cursor"))),
+            start("g2", "grep", json!({"pattern":"reply"})),
+            end("g2", "grep", ToolOutput::ok(lines(2, "reply"))),
+            start("b1", "bash", json!({"command":"git fetch origin --prune"})),
+            end("b1", "bash", bash_out("Already up to date", Some(0), Some(1.7))),
+            start("s", "job_status", json!({"id":"Drive"})),
+            end("s", "job_status", ToolOutput::ok("Job Drive (task) — running")),
+            start("w", "wait", json!({"ids":["Drive"]})),
+        ],
+    );
+    let st = TranscriptState { cursor: first_bash(&v).map(transcript::RowId::block), ..Default::default() };
+    draw(t, &v, &st, true)
+}
+
 // ---------------------------------------------------------------- drawing and state
 
 /// The transcript as a tile draws it, with no toggle to call (a scene has no app to fold in).
 fn draw(t: &Theme, v: &AgentView, st: &TranscriptState, focused: bool) -> AnyElement {
-    let noop: Toggle = Rc::new(|_: BlockId, _: &mut Window, _: &mut App| {});
+    let noop: Toggle = Rc::new(|_, _, _| {});
     transcript::view(&ViewCtx { t, focused, dimmed: false, hints: super::hints() }, v, st, &noop)
 }
 

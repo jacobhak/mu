@@ -16,7 +16,6 @@ use mu_base::events::{AgentEvent, AskOption, AskQuestion};
 use mu_base::permissions::ApprovalRequest;
 use mu_front::approve::ApproveState;
 use mu_front::ask::AskState;
-use mu_front::block::BlockId;
 use mu_front::dialogs::Dialogs;
 use mu_front::keymap::Keymap;
 use std::rc::Rc;
@@ -66,7 +65,7 @@ fn quick_look(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
 fn body(t: &Theme, dock: Option<AnyElement>) -> AnyElement {
     let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
     let agent = fixtures::view(turn());
-    let toggle: Toggle = Rc::new(|_: BlockId, _: &mut Window, _: &mut App| {});
+    let toggle: Toggle = Rc::new(|_, _, _| {});
     let units = transcript::content(&c, &agent, &TranscriptState::default(), &toggle);
     div()
         .size_full()

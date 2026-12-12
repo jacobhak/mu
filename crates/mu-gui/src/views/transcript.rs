@@ -1,10 +1,10 @@
-//! The transcript: every entry of an `AgentView`, and the open text and thinking still streaming, drawn as blocks
-//! The column is anchored to the bottom, so a short transcript sits beside the
-//! composer and a long one shows its live end. A foldable block folds on its own: its leading slot shows a chevron
-//! in place of its icon while the pointer or the cursor rests on it, and a click on its head calls the `Toggle` the
-//! caller passes in; `toggle` does the folding on the view.
+//! The bottom-anchored transcript. Outline keys describe the virtual list; the visible rows draw their
+//! content from AgentView.
+mod outline;
+pub mod presentation;
+
 use super::markdown::{self, Style};
-use super::{Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, roles, separator, small, ui};
+use super::{Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, small, ui};
 use crate::keys::Prim;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::Sentence;
@@ -16,16 +16,18 @@ use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
 use mu_common::paths::Home;
 use mu_front::agent_view::AgentView;
-use mu_front::block::parts::{Fact, end_quotes, run_time, skill_call, summary, tilde, timeout_part, todo_counts};
+use mu_front::block::parts::{Fact, end_quotes, run_time, skill_call, tilde, todo_counts};
 use mu_front::block::{
-    AskQ, Block, BlockId, Call, CallState, Compaction, CostState, Entry, Fold, ImageRef, JobBlock, NoticeTone, Tone,
-    ToolBlock,
+    AskQ, Block, BlockId, Call, Compaction, CostState, Entry, Fold, ImageRef, JobBlock, NoticeTone, ToolBlock,
 };
 use mu_front::composer::without_image_markers;
 use mu_front::keymap::Keymap;
 use mu_front::layout::Limits;
 use mu_front::stream::LiveThinking;
 use mu_front::text::markdown::Markdown;
+use outline::{Heading, LiveJob};
+pub use outline::{RowId, RowKind};
+use presentation::{Activity, Presentation};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -33,8 +35,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// What a click on a foldable block's head calls: the caller folds the block with `toggle` and redraws.
-pub type Toggle = Rc<dyn Fn(BlockId, &mut Window, &mut App)>;
+/// Applies a disclosure from a row's header and redraws.
+pub type Toggle = Rc<dyn Fn(RowId, &mut Window, &mut App)>;
 
 /// An active character/word selection inside one transcript block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub enum Touch {
     Menu(Vec<BlockId>, Point<Pixels>),
     /// A thumbnail was clicked: the entry's image by index.
     Image(BlockId, usize),
+    /// The pointer hit an outline row (including synthetic headings).
+    Row(RowId),
 }
 
 /// What the caller does with the pointer's touches.
@@ -67,14 +71,17 @@ pub struct TranscriptState {
     /// A block drawn as hovered. The app's pointer shows the chevron through GPUI's own hover; this forces it, for
     /// scenes.
     pub hover: Option<BlockId>,
-    /// The transcript cursor's block. Its fold slot shows the chevron, as hover does.
-    pub cursor: Option<BlockId>,
+    pub cursor: Option<RowId>,
+    /// A visible row being held in place by the virtual list while the reader is scrolled back.
+    pub scroll_anchor: Option<RowId>,
+    /// Explicit outline overrides; an absent group follows its automatic policy.
+    pub folds: HashMap<RowId, bool>,
     /// The blocks the pointer selected, in the selected-text tint.
-    pub selected: Rc<HashSet<BlockId>>,
+    pub selected: Rc<HashSet<RowId>>,
     /// Character/word selection inside one block (drawn inline instead of tinting the whole block).
     pub text_selection: Option<BlockTextSelection>,
     /// The blocks the cursor marked, in the unfocused tint.
-    pub marked: Rc<HashSet<BlockId>>,
+    pub marked: Rc<HashSet<RowId>>,
     /// Where the pointer's touches go; a scene draws none.
     pub pointer: Option<Pointer>,
     /// The pictures drawn whose bytes the view does not hold yet: the caller asks for them.
@@ -120,6 +127,7 @@ impl TranscriptState {
 }
 
 /// Folds or expands the block `id`. A subagent row folds with its call's rows, so they stay in one state.
+#[cfg(test)]
 pub fn toggle(v: &mut AgentView, id: BlockId) {
     let Some(e) = v.entry(id) else { return };
     let to = if e.fold.expanded() { Fold::Folded } else { Fold::Expanded };
@@ -137,6 +145,34 @@ pub fn toggle(v: &mut AgentView, id: BlockId) {
     }
 }
 
+/// Apply a disclosure at the outline level. Opening retained detail also reveals its path.
+pub fn set_open(v: &mut AgentView, st: &mut TranscriptState, row: RowId, open: bool) {
+    let keys = all_keys(v, st);
+    let Some(key) = keys.iter().find(|k| k.row() == Some(row)) else { return };
+    if key.expanded().is_none() || (!open && key.required) {
+        return;
+    }
+    if row.kind == RowKind::Block {
+        v.set_fold(row.anchor, Fold::from(open));
+        if matches!(&key.what, What::Tool(..)) {
+            st.folds.insert(row, open);
+        }
+    } else {
+        st.folds.insert(row, open);
+    }
+    if open {
+        st.folds.extend(key.ancestors.iter().map(|&parent| (parent, true)));
+    } else {
+        let within = |id| keys.iter().find(|k| k.row() == Some(id)).is_some_and(|k| k.ancestors.contains(&row));
+        if st.cursor.is_some_and(within) {
+            st.cursor = Some(row);
+        }
+        if st.scroll_anchor.is_some_and(within) {
+            st.scroll_anchor = Some(row);
+        }
+    }
+}
+
 /// The session's transcript in a box of its own size: the blocks bottom-anchored, cut at the top when taller, with
 /// the "new output" pill over the bottom. (A short transcript, drawn whole: a scene or a subagent's tail. The
 /// session's own is a virtual list, `keys` and `render_unit`.)
@@ -147,7 +183,7 @@ pub fn view(c: &ViewCtx, v: &AgentView, st: &TranscriptState, toggle: &Toggle) -
 
 /// Which unit of `keys` holds the block `id`.
 pub fn unit_index(keys: &[UnitKey], id: BlockId) -> Option<usize> {
-    keys.iter().position(|k| k.ids().contains(&id))
+    keys.iter().position(|k| k.own.contains(&id)).or_else(|| keys.iter().rposition(|k| k.sources.contains(&id)))
 }
 
 /// The units as one column, every one of them built.
@@ -170,57 +206,63 @@ pub fn content(c: &ViewCtx, v: &AgentView, st: &TranscriptState, toggle: &Toggle
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnitKey {
     what: What,
-    /// The space above the unit.
     top: f32,
-    /// The references' scope it was built in.
     refs: u64,
+    row: Option<RowId>,
+    own: Rc<[BlockId]>,
+    sources: Rc<[BlockId]>,
+    ancestors: Rc<[RowId]>,
+    expanded: Option<bool>,
+    required: bool,
+    summary: Option<Rc<str>>,
+    hidden: Rc<[RowId]>,
+    live: Rc<[LiveJob]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum What {
-    /// An entry, and the generation of its content (which a fold bumps too).
     Entry(BlockId, u64),
-    /// Activity and usage can wrap, so a change to either must remeasure the card.
-    Subagents { rows: Vec<(BlockId, u64)>, running: Vec<JobBlock> },
-    /// A bash job still running.
-    Job(String),
-    /// The chunks of one thinking that streamed while it was shown, and whether thinking is shown now.
+    Tool(BlockId, u64, Rc<Presentation>),
+    Group(Rc<Heading>, u64),
+    Job(LiveJob),
     Thoughts { rows: Vec<(BlockId, u64)>, shown: bool },
-    /// Thinking in progress, and how much of it is shown.
-    Thinking(usize),
-    /// The text streaming, at this generation of the stream.
+    Thinking(u64, bool),
     Prose(u64),
 }
 
 impl UnitKey {
-    /// The entries the unit holds.
+    /// Source IDs for the legacy pointer API. Synthetic headings have no entry of their own.
     pub fn ids(&self) -> Vec<BlockId> {
-        match &self.what {
-            What::Entry(id, _) => vec![*id],
-            What::Subagents { rows, .. } | What::Thoughts { rows, .. } => rows.iter().map(|(id, _)| *id).collect(),
-            What::Job(_) | What::Thinking(_) | What::Prose(_) => Vec::new(),
-        }
+        if self.own.is_empty() { self.sources.to_vec() } else { self.own.to_vec() }
+    }
+    pub fn row(&self) -> Option<RowId> {
+        self.row
+    }
+    pub fn parent(&self) -> Option<RowId> {
+        self.ancestors.last().copied()
+    }
+    pub fn expanded(&self) -> Option<bool> {
+        self.expanded
+    }
+    pub fn sources(&self) -> Vec<BlockId> {
+        self.sources.to_vec()
+    }
+    pub fn summary(&self) -> Option<&str> {
+        self.summary.as_deref()
+    }
+    pub fn ancestors(&self) -> Vec<RowId> {
+        self.ancestors.to_vec()
     }
 }
 
-/// The keys of the column's units, in order.
+/// The visible rows of the virtual list and Browse Transcript.
 pub fn keys(v: &AgentView, st: &TranscriptState) -> Vec<UnitKey> {
-    let mut prev: Option<bool> = None;
-    units(v, st)
-        .iter()
-        .map(|u| {
-            let one = u.one_line();
-            let is_user = matches!(u, Unit::Entry(e) if matches!(e.block, Block::UserPrompt { .. }));
-            let top = match prev {
-                None => 0.0,
-                Some(_) if is_user => metrics::TURN_GAP,
-                Some(true) if one => metrics::GRID,
-                Some(_) => metrics::PARA_GAP,
-            };
-            prev = Some(one);
-            UnitKey { what: u.what(), top, refs: st.refs_epoch }
-        })
-        .collect()
+    outline::project(v, st, false)
+}
+
+/// Every row in transcript order, even under a closed ancestor. Used for mark copy and reveal.
+pub fn all_keys(v: &AgentView, st: &TranscriptState) -> Vec<UnitKey> {
+    outline::project(v, st, true)
 }
 
 /// The unit `ix` of `keys`, drawn: only the units a scroll view shows are built.
@@ -233,40 +275,56 @@ pub fn render_unit(
     ix: usize,
 ) -> AnyElement {
     let Some(key) = keys.get(ix) else { return div().into_any_element() };
-    let Some(unit) = Unit::of(&key.what, v, st) else { return div().into_any_element() };
+    let entry = match &key.what {
+        What::Entry(id, _) | What::Tool(id, ..) => v.entry(*id),
+        What::Group(..) => key.row.filter(|r| r.kind == RowKind::Turn).and_then(|r| v.entry(r.anchor)),
+        _ => None,
+    };
     #[cfg(test)]
     BUILT.with(|n| n.set(n.get() + 1));
     let cx = Cx { t: c.t, focused: c.focused, hints: c.hints, v, st, toggle };
     let here = Here {
-        group: format!("unit{ix}"),
-        on: unit.ids().iter().any(|id| Some(*id) == st.hover || Some(*id) == st.cursor),
+        group: key.row.map_or_else(|| format!("live{ix}"), |row| format!("{:?}-{}", row.kind, row.anchor.0)),
+        on: key.row.is_some_and(|row| st.hover == Some(row.anchor) || st.cursor == Some(row)),
     };
-    let ids = unit.ids();
-    let tint = if ids.iter().any(|i| st.selected.contains(i) || Some(*i) == st.cursor) {
+    let ids = &key.own;
+    let cursor = key.row.is_some_and(|r| st.cursor == Some(r));
+    let marked = key.row.is_some_and(|r| st.marked.contains(&r));
+    let hidden_marks = key.hidden.iter().any(|r| st.marked.contains(r));
+    let header = matches!(key.what, What::Tool(..))
+        || matches!(key.what, What::Group(..)) && (entry.is_none() || key.expanded == Some(false));
+    let tint = if cursor {
+        Some(if header { c.t.selection } else { c.t.text_selection })
+    } else if key.row.is_some_and(|r| st.selected.contains(&r)) || key.hidden.iter().any(|r| st.selected.contains(r)) {
         Some(c.t.text_selection)
-    } else if ids.iter().any(|i| st.marked.contains(i)) {
+    } else if marked {
         Some(c.t.text_selection_unfocused)
     } else {
         None
     };
     // Padding, not a margin: the space above belongs to the unit's own height, which the list measures.
     let mut el = div().flex_none().w_full().min_w_0().group(here.group.clone());
-    el = match st.pointer.as_ref().filter(|_| !ids.is_empty()) {
-        Some(p) => {
+    if let Some(p) = &st.pointer {
+        let hit = key.ids();
+        if !hit.is_empty() {
             let (down, over, menu) = (p.clone(), p.clone(), p.clone());
-            let (a, b, m) = (ids.clone(), ids.clone(), ids);
-            let el = press::surface_down(el, move |_, window, cx| down(Touch::Down(a.clone()), window, cx))
-                .on_mouse_move(move |ev, window, cx| {
+            let (a, b) = (hit.clone(), hit);
+            let m = if ids.is_empty() { key.row.iter().map(|r| r.anchor).collect() } else { ids.to_vec() };
+            el = press::surface_down(el, move |_, window, cx| down(Touch::Down(a.clone()), window, cx)).on_mouse_move(
+                move |ev, window, cx| {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         over(Touch::Over(b.clone()), window, cx);
                     }
-                });
-            press::secondary_down(el, move |ev, window, cx| menu(Touch::Menu(m.clone(), ev.position), window, cx))
+                },
+            );
+            el = press::secondary_down(el, move |ev, window, cx| menu(Touch::Menu(m.clone(), ev.position), window, cx));
+        } else if let Some(row) = key.row {
+            let pointer = p.clone();
+            el = press::surface_down(el, move |_, w, cx| pointer(Touch::Row(row), w, cx));
         }
-        None => el,
-    };
-    let name = match &unit {
-        Unit::Entry(e) => match &e.block {
+    }
+    let name = match entry {
+        Some(e) => match &e.block {
             Block::UserPrompt { .. } => "block-prompt",
             Block::Prose { .. } => "block-reply",
             Block::Tool(ToolBlock::Bash { .. }) => "block-bash",
@@ -285,7 +343,8 @@ pub fn render_unit(
                 .mx_auto()
                 .min_w_0()
                 .when_some(tint, |d, bg| d.bg(bg).rounded(pt(metrics::RADIUS)))
-                .child(unit.render(&cx, &here)),
+                .pl(pt(key.ancestors.iter().filter(|r| r.kind != RowKind::Turn).count() as f32 * metrics::COLUMN))
+                .child(draw_unit(&cx, &here, key, entry, cursor, hidden_marks)),
         )
         .into_any_element()
 }
@@ -296,185 +355,358 @@ thread_local! {
     pub static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The units the column draws, in order.
-enum Unit<'a> {
-    Entry(&'a Entry),
-    Subagents(Group<'a>),
-    /// A bash job still running (not yet an entry).
-    Job(JobBlock),
-    /// The chunks of one thinking that streamed while it was shown; `shown` is whether thinking is shown now.
-    Thoughts {
-        rows: Vec<&'a Entry>,
-        shown: bool,
-    },
-    Thinking(LiveThinking),
-    Prose {
-        md: Rc<Markdown>,
-        linked: bool,
-        gen_: u64,
-    },
-}
-
-/// The subagent rows of one parent call: finished ones are entries, running ones come from the job list.
-struct Group<'a> {
-    rows: Vec<&'a Entry>,
-    running: Vec<JobBlock>,
-}
-
-impl<'a> Unit<'a> {
-    /// The unit a key names, as the view holds it now.
-    fn of(what: &What, v: &'a AgentView, st: &TranscriptState) -> Option<Unit<'a>> {
-        let now = SystemTime::now();
-        match what {
-            What::Entry(id, _) => v.entry(*id).map(Unit::Entry),
-            What::Subagents { rows, running } => {
-                let rows: Vec<&Entry> = rows.iter().filter_map(|(id, _)| v.entry(*id)).collect();
-                let running = running
-                    .iter()
-                    .filter_map(|r| {
-                        let JobBlock::Row { name, .. } = r else { return None };
-                        v.jobs.iter().find(|j| &j.name == name && j.state.is_active())
-                    })
-                    .map(|j| v.job_row(j, now))
-                    .collect();
-                Some(Unit::Subagents(Group { rows, running }))
-            }
-            What::Thoughts { rows, shown } => {
-                let rows: Vec<&Entry> = rows.iter().filter_map(|(id, _)| v.entry(*id)).collect();
-                (!rows.is_empty()).then_some(Unit::Thoughts { rows, shown: *shown })
-            }
-            What::Job(name) => v
-                .jobs
-                .iter()
-                .find(|j| &j.name == name && j.kind == JobKind::Bash && j.state.is_active())
-                .map(|j| Unit::Job(v.job_row(j, now))),
-            What::Thinking(_) => v.stream.live_thinking().map(Unit::Thinking),
-            What::Prose(_) => {
-                st.live_prose(v).map(|(md, linked)| Unit::Prose { md, linked, gen_: v.stream.live_gen() })
-            }
+fn draw_unit(
+    cx: &Cx<'_>,
+    here: &Here,
+    key: &UnitKey,
+    e: Option<&Entry>,
+    cursor: bool,
+    hidden_marks: bool,
+) -> AnyElement {
+    match &key.what {
+        What::Entry(..) => e.map_or_else(|| div().into_any_element(), |e| entry(cx, e, here)),
+        What::Tool(_, _, p) => e.map_or_else(|| div().into_any_element(), |e| tool_row(cx, here, key, e, p, cursor)),
+        What::Group(h, _) => group_row(cx, here, key, e, h, cursor, hidden_marks),
+        What::Job(job) => job_row(cx, here, job, false),
+        What::Thoughts { rows, shown } => {
+            let rows: Vec<_> = rows.iter().filter_map(|(id, _)| cx.v.entry(*id)).collect();
+            thoughts(cx, &rows, *shown, here)
         }
-    }
-
-    fn what(&self) -> What {
-        match self {
-            Unit::Entry(e) => What::Entry(e.id, e.generation),
-            Unit::Subagents(g) => What::Subagents {
-                rows: g.rows.iter().map(|e| (e.id, e.generation)).collect(),
-                running: g
-                    .running
-                    .iter()
-                    .cloned()
-                    .map(|mut row| {
-                        // The running clock is repainted independently of the list's layout.
-                        if let JobBlock::Row { secs, .. } = &mut row {
-                            *secs = 0.0;
-                        }
-                        row
-                    })
-                    .collect(),
-            },
-            Unit::Thoughts { rows, shown } => {
-                What::Thoughts { rows: rows.iter().map(|e| (e.id, e.generation)).collect(), shown: *shown }
-            }
-            Unit::Job(JobBlock::Row { name, .. }) => What::Job(name.clone()),
-            Unit::Job(_) => What::Job(String::new()),
-            Unit::Thinking(l) => What::Thinking(l.md.as_ref().map_or(0, |m| m.src.len())),
-            Unit::Prose { gen_, .. } => What::Prose(*gen_),
+        What::Thinking(..) => {
+            cx.v.stream.live_thinking().map_or_else(|| div().into_any_element(), |l| live_thinking(cx, &l))
+        }
+        What::Prose(_) => {
+            cx.st.live_prose(cx.v).map_or_else(|| div().into_any_element(), |(md, linked)| prose(cx, None, &md, linked))
         }
     }
 }
 
-/// The column's units: each entry, with the subagent rows of one call gathered under the first of them; then the
-/// jobs running now and the text streaming.
-fn units<'a>(v: &'a AgentView, st: &TranscriptState) -> Vec<Unit<'a>> {
-    let mut out: Vec<Unit> = Vec::new();
-    let mut by_call: HashMap<&str, usize> = HashMap::new();
-    for e in v.entries() {
-        match &e.block {
-            Block::Job(JobBlock::Row { call, .. }) => match call.as_deref() {
-                Some(c) => match by_call.get(c) {
-                    Some(&i) => {
-                        if let Unit::Subagents(g) = &mut out[i] {
-                            g.rows.push(e);
-                        }
-                    }
-                    None => {
-                        by_call.insert(c, out.len());
-                        out.push(Unit::Subagents(Group { rows: vec![e], running: Vec::new() }));
-                    }
-                },
-                None => out.push(Unit::Subagents(Group { rows: vec![e], running: Vec::new() })),
-            },
-            Block::Todo { .. } => {}
-            // The chunks of one thinking are one unit, so Ctrl+T hides them together behind one marker.
-            Block::Thinking { secs: None, .. } => match out.last_mut() {
-                Some(Unit::Thoughts { rows, .. }) => rows.push(e),
-                _ => out.push(Unit::Thoughts { rows: vec![e], shown: v.thinking_default() }),
-            },
-            _ => out.push(Unit::Entry(e)),
+fn disclosure(cx: &Cx<'_>, here: &Here, key: &UnitKey) -> AnyElement {
+    let t = cx.t;
+    let slot = div().flex_none().w(pt(ty::BODY.line)).h(pt(metrics::ROW_H)).flex().items_center().justify_center();
+    let Some((id, open)) = key.row.zip(key.expanded).filter(|_| !key.required) else {
+        return slot.into_any_element();
+    };
+    let toggle = cx.toggle.clone();
+    let glyph = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+    let control = press::pressable_fill(
+        here.id("disclosure"),
+        slot.child(icon(glyph, ty::SUBHEADLINE, t.secondary)),
+        None,
+        press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
+        move |_, window, cx| toggle(id, window, cx),
+    )
+    .debug_selector(move || if open { "outline-collapse".to_string() } else { "outline-expand".to_string() });
+    press::tip(control, if open { "Collapse row" } else { "Expand row" }).into_any_element()
+}
+
+fn outline_head(
+    cx: &Cx<'_>,
+    here: &Here,
+    key: Option<&UnitKey>,
+    heading: &Heading,
+    glyph: Icon,
+    cursor: bool,
+    hidden_marks: bool,
+) -> Div {
+    let t = cx.t;
+    let ink = if cursor { t.on_selection } else { t.label };
+    let muted = if cursor { ink } else { t.secondary };
+    let (state_glyph, state_ink) = if heading.failed {
+        (Icon::CircleAlert, if cursor { ink } else { t.err })
+    } else if heading.running {
+        (Icon::Loader, if cursor { ink } else { t.accent })
+    } else {
+        (glyph, muted)
+    };
+    let mut row = div()
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .h(pt(metrics::ROW_H))
+        .gap(pt(metrics::STACK))
+        .px(pt(metrics::GRID))
+        .children(key.map(|key| disclosure(cx, here, key)))
+        .child(div().flex_none().child(icon(state_glyph, ty::BODY, state_ink)))
+        .when(heading.running && heading.failed, |row| {
+            row.child(div().flex_none().child(icon(Icon::Loader, ty::BODY, if cursor { ink } else { t.accent })))
+        });
+    if heading.subject.is_empty() {
+        row = row.child(press::truncated(
+            here.id("label"),
+            ui(t).flex_1().text_color(ink).child(heading.label.clone()),
+            heading.summary(),
+        ));
+    } else {
+        let subject = mono(t).flex_1().text_color(ink).child(heading.subject.clone());
+        let subject = if matches!(key.map(|k| &k.what), Some(What::Tool(_, _, p)) if p.activity == Activity::Command) {
+            subject.debug_selector(|| "bash-summary".to_string())
+        } else {
+            subject
+        };
+        row = row
+            .child(press::truncated(
+                here.id("label"),
+                ui(t).flex_none().max_w(gpui::relative(0.35)).text_color(ink).child(heading.label.clone()),
+                heading.summary(),
+            ))
+            .child(press::truncated(here.id("subject"), subject, heading.summary()));
+    }
+    if hidden_marks {
+        row = row.child(press::tip(
+            div().id(here.id("marks")).flex_none().child(icon(Icon::Check, ty::SUBHEADLINE, muted)),
+            "Hidden marks",
+        ));
+    }
+    if !heading.facts.is_empty() {
+        row = row.child(press::truncated(
+            here.id("facts"),
+            meta(t).max_w(gpui::relative(0.45)).text_color(state_ink).child(heading.facts.clone()),
+            heading.summary(),
+        ));
+    }
+    row
+}
+
+fn group_row(
+    cx: &Cx<'_>,
+    here: &Here,
+    key: &UnitKey,
+    e: Option<&Entry>,
+    heading: &Heading,
+    cursor: bool,
+    hidden_marks: bool,
+) -> AnyElement {
+    let Some(row) = key.row else { return div().into_any_element() };
+    if key.expanded != Some(false)
+        && let Some(e) = e
+    {
+        return div()
+            .flex()
+            .items_start()
+            .min_w_0()
+            .gap(pt(metrics::STACK))
+            .child(disclosure(cx, here, key))
+            .child(div().flex_1().min_w_0().child(entry(cx, e, here)))
+            .into_any_element();
+    }
+    let glyph = match row.kind {
+        RowKind::Explore => Icon::Search,
+        RowKind::Agent => Icon::Bot,
+        _ => Icon::Clock,
+    };
+    outline_head(cx, here, Some(key), heading, glyph, cursor, hidden_marks).into_any_element()
+}
+
+fn tool_row(cx: &Cx<'_>, here: &Here, key: &UnitKey, e: &Entry, p: &Presentation, cursor: bool) -> AnyElement {
+    let glyph = match p.activity {
+        Activity::Read => Icon::FileText,
+        Activity::Search => Icon::Search,
+        Activity::Change if p.label == "Write" => Icon::FilePlus,
+        Activity::Change => Icon::Pencil,
+        Activity::Command => Icon::Terminal,
+        Activity::Delegate => Icon::Bot,
+        Activity::Wait => Icon::Clock,
+        Activity::Status | Activity::Other => Icon::Info,
+    };
+    let active = key.live.first();
+    let facts = active.map_or_else(
+        || p.facts.clone(),
+        |job| {
+            let current = format!("{} · {}", job.status(), job.seconds);
+            if p.facts.is_empty() { current } else { format!("{current} · {}", p.facts) }
+        },
+    );
+    let command_in_well = key.expanded == Some(true) && p.activity == Activity::Command && has_command_well(&e.block);
+    let heading = Heading {
+        label: p.label.clone(),
+        subject: if command_in_well { String::new() } else { p.subject.clone() },
+        facts,
+        failed: p.failed,
+        running: p.running || active.is_some(),
+    };
+    let head = outline_head(cx, here, Some(key), &heading, glyph, cursor, false);
+    let head = if p.activity == Activity::Command { head.debug_selector(|| "bash-title".to_string()) } else { head };
+    let mut col = div().flex().flex_col().min_w_0().w_full().child(head);
+    if let Block::Result { images, .. } = &e.block
+        && !images.is_empty()
+    {
+        col = col.child(thumbs(cx, e.id, images, ty::BODY.line + metrics::STACK));
+    }
+    if key.expanded == Some(true) {
+        let body = tool_detail(cx, here, e);
+        col = col.child(div().pl(pt(ty::BODY.line + metrics::STACK)).min_w_0().child(body).children(
+            key.live.iter().enumerate().map(|(i, job)| {
+                let card = Here { group: format!("{}-job-{i}", here.group), on: here.on };
+                job_row(cx, &card, job, true)
+            }),
+        ));
+    }
+    col.into_any_element()
+}
+
+fn has_command_well(block: &Block) -> bool {
+    fn tool(b: &ToolBlock) -> bool {
+        match b {
+            ToolBlock::Bash { command, .. } => !command.is_empty(),
+            ToolBlock::Streaming { name, args } | ToolBlock::Running { name, args, .. } => {
+                name == "bash" && !command_of(args).is_empty()
+            }
+            _ => false,
         }
     }
+    match block {
+        Block::Call(c) => c.name == "bash" && !command_of(&c.args).is_empty(),
+        Block::Result { blocks, .. } => blocks.iter().any(tool),
+        Block::Tool(b) => tool(b),
+        Block::Job(JobBlock::BashResult { command, .. }) => !command.is_empty(),
+        _ => false,
+    }
+}
+
+fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob, show_detail: bool) -> AnyElement {
+    let status = cx.v.jobs.iter().find(|j| j.name == job.name && j.state.is_active());
     let now = SystemTime::now();
-    for j in v.jobs.iter().filter(|j| j.state.is_active()) {
-        let row = v.job_row(j, now);
-        let at = j.call.as_deref().and_then(|c| by_call.get(c).copied());
-        match (&j.kind, at) {
-            (JobKind::Subagent, Some(i)) => {
-                if let Unit::Subagents(g) = &mut out[i] {
-                    g.running.push(row);
-                }
-            }
-            (JobKind::Subagent, None) => {
-                if let Some(c) = j.call.as_deref() {
-                    by_call.insert(c, out.len());
-                }
-                out.push(Unit::Subagents(Group { rows: Vec::new(), running: vec![row] }));
-            }
-            (JobKind::Bash, _) => out.push(Unit::Job(row)),
+    if job.kind == JobKind::Subagent {
+        let row = status.map(|j| cx.v.job_row(j, now));
+        if let Some(card) = sub_card(cx.t, row.as_ref().unwrap_or(job.snapshot.as_ref())) {
+            return card.into_any_element();
         }
     }
-    if let Some(l) = v.stream.live_thinking() {
-        out.push(Unit::Thinking(l));
-    }
-    if let Some((md, linked)) = st.live_prose(v) {
-        out.push(Unit::Prose { md, linked, gen_: v.stream.live_gen() });
-    }
-    out
+    let facts = match job.snapshot.as_ref() {
+        JobBlock::Row { last, .. } if !last.is_empty() => {
+            format!("{} · {} · {}", job.status(), job.seconds, outline::single_line(last))
+        }
+        _ => format!("{} · {}", job.status(), job.seconds),
+    };
+    let heading = Heading {
+        label: "Command".to_string(),
+        subject: outline::single_line(&job.name),
+        facts,
+        failed: false,
+        running: true,
+    };
+    let head = outline_head(cx, here, None, &heading, Icon::Terminal, false, false);
+    let body = status.filter(|_| show_detail).map(|j| {
+        let out = cx.v.job_out.get(&j.name).map(String::as_str);
+        let d = JobBlock::details(j, now, out, cx.st.limits.bash_tail);
+        details(cx, here, &d)
+    });
+    div().flex().flex_col().min_w_0().child(head).children(body).into_any_element()
 }
 
-impl Unit<'_> {
-    fn one_line(&self) -> bool {
-        match self {
-            Unit::Entry(e) => one_line(e),
-            Unit::Thoughts { rows, shown } => !shown && rows.first().is_none_or(|e| !e.fold.expanded()),
-            Unit::Subagents(_) | Unit::Job(_) | Unit::Thinking(_) | Unit::Prose { .. } => false,
-        }
-    }
-
-    /// The entries this unit holds, for the cursor and the hover.
-    fn ids(&self) -> Vec<BlockId> {
-        match self {
-            Unit::Entry(e) => vec![e.id],
-            Unit::Subagents(g) => g.rows.iter().map(|e| e.id).collect(),
-            Unit::Thoughts { rows, .. } => rows.iter().map(|e| e.id).collect(),
-            Unit::Job(_) | Unit::Thinking(_) | Unit::Prose { .. } => Vec::new(),
-        }
-    }
-
-    fn render(&self, cx: &Cx<'_>, here: &Here) -> AnyElement {
-        match self {
-            Unit::Entry(e) => entry(cx, e, here),
-            Unit::Subagents(g) => group(cx, g, here),
-            Unit::Job(JobBlock::Row { name, secs, last, .. }) => {
-                icon_row(cx.t, Icon::Loader, cx.t.accent, cx.t.text, format!("{name} · {} · {last}", run_time(*secs)))
-                    .into_any_element()
+fn tool_detail(cx: &Cx<'_>, here: &Here, e: &Entry) -> Div {
+    let mut body = div().flex().flex_col().min_w_0().gap(pt(metrics::GRID));
+    match &e.block {
+        Block::Call(c) => {
+            let tail = c.live.tail(cx.st.limits.bash_tail);
+            let command = if c.name == "bash" { command_of(&c.args) } else { "" };
+            if !command.is_empty() || !tail.is_empty() {
+                body = body.child(command_detail(cx, here, command, &tail, &[]));
             }
-            Unit::Job(_) => div().into_any_element(),
-            Unit::Thoughts { rows, shown } => thoughts(cx, rows, *shown, here),
-            Unit::Thinking(l) => live_thinking(cx, l),
-            Unit::Prose { md, linked, .. } => prose(cx, None, md, *linked),
+            if let Some(text) = argument_preview(&c.name, &c.args) {
+                body = body.child(stream_preview(cx, here, &c.name, text));
+            }
         }
+        Block::Tool(b) => body = body.children(detail_block(cx, here, e.id, b)),
+        Block::Result { blocks, .. } => {
+            body = body.children(blocks.iter().enumerate().filter_map(|(i, b)| {
+                let detail = Here { group: format!("{}-detail-{i}", here.group), on: here.on };
+                detail_block(cx, &detail, e.id, b)
+            }));
+        }
+        Block::Job(JobBlock::BashResult { command, output, facts, .. }) => {
+            body = body.child(command_detail(cx, here, command, output, facts));
+        }
+        Block::Job(job @ JobBlock::Row { .. }) => {
+            body = body.children(sub_card(cx.t, job));
+        }
+        _ => {}
     }
+    body
+}
+
+fn argument_preview<'a>(name: &str, args: &'a Value) -> Option<&'a str> {
+    let field = match name {
+        "write" => "content",
+        "edit" => "input",
+        _ => return None,
+    };
+    args[field].as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn detail_block(cx: &Cx<'_>, here: &Here, id: BlockId, b: &ToolBlock) -> Option<AnyElement> {
+    let t = cx.t;
+    Some(match b {
+        ToolBlock::Bash { command, output, facts, .. } => {
+            command_detail(cx, here, command, output, facts).into_any_element()
+        }
+        ToolBlock::Diff { path, lang, diff: text, .. } => diff::view(t, here.id("diff"), path, lang, text, true),
+        ToolBlock::Review { md, .. } => md_div_selectable(t, md, false, true, text_select(cx, id)).into_any_element(),
+        ToolBlock::Ask { questions, answers } => ask(cx, questions, answers, 0.0),
+        ToolBlock::Chart(chart) => super::chart::view(t, chart),
+        ToolBlock::Todo { phases } => todo_rows(t, phases).into_any_element(),
+        ToolBlock::Text { heading: true, text } => {
+            md_div_selectable(t, text, false, false, text_select(cx, id)).into_any_element()
+        }
+        ToolBlock::Text { text, .. } => meta(t).child(stacked(text)).into_any_element(),
+        ToolBlock::Error { text } => {
+            let mut lines = text.lines();
+            let mut col =
+                meta(t).flex().flex_col().children(lines.by_ref().take(cx.st.limits.error_lines).map(str::to_string));
+            let more = lines.count();
+            if more > 0 {
+                col = col.child(small(t).child(format!("… {} omitted", crate::ux::copy::count(more, "line", "lines"))));
+            }
+            col.into_any_element()
+        }
+        ToolBlock::Streaming { name, args } => {
+            if name == "bash" {
+                command_detail(cx, here, command_of(args), &[], &[]).into_any_element()
+            } else {
+                stream_preview(cx, here, name, argument_preview(name, args)?).into_any_element()
+            }
+        }
+        ToolBlock::Running { name, args, tail, .. } => {
+            command_detail(cx, here, if name == "bash" { command_of(args) } else { "" }, tail, &[]).into_any_element()
+        }
+        ToolBlock::Pty { args, rows, cursor, elapsed, waiting } => {
+            pty_card(cx, command_of(args), *elapsed, *waiting, rows, *cursor, None)
+        }
+        ToolBlock::Header { .. }
+        | ToolBlock::BashBackground { .. }
+        | ToolBlock::Read { .. }
+        | ToolBlock::Image { .. }
+        | ToolBlock::Count { .. }
+        | ToolBlock::Plan { .. } => return None,
+    })
+}
+
+fn command_detail(cx: &Cx<'_>, here: &Here, command: &str, lines: &[String], facts: &[Fact]) -> Div {
+    let t = cx.t;
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .bg(t.well)
+        .rounded(pt(metrics::RADIUS))
+        .children((!command.is_empty()).then(|| {
+            mono(t)
+                .px(pt(metrics::PAD))
+                .py(pt(metrics::STACK))
+                .child(stacked(command))
+                .debug_selector(|| "bash-command".to_string())
+        }))
+        .children((!lines.is_empty()).then(|| {
+            div().px(pt(metrics::PAD)).py(pt(metrics::STACK)).child(output_lines(t, here.id("output"), lines))
+        }))
+        .children(
+            facts.iter().filter(|f| matches!(f, Fact::Artifact(_) | Fact::Note(_))).map(|f| meta(t).child(f.label())),
+        )
 }
 
 /// A unit's group name (the hover that shows a fold slot's chevron) and whether the cursor is on it.
@@ -505,99 +737,25 @@ impl Cx<'_> {
     }
 }
 
-/// Whether a block's expanded form shows more than its folded one: the fold slot is drawn only for those.
-fn folds(b: &Block, lim: &Limits) -> bool {
-    match b {
-        Block::Result { blocks, .. } => blocks.iter().any(|b| tool_folds(b, lim)),
-        Block::Tool(tl) => tool_folds(tl, lim),
-        Block::Thinking { md, secs } => secs.is_some() && !md.src.trim().is_empty(),
-        Block::Job(JobBlock::BashResult { .. }) => true,
-        Block::UserPrompt { .. }
-        | Block::Prose { .. }
-        | Block::Notice { .. }
-        | Block::Woken { .. }
-        | Block::Retry { .. }
-        | Block::Compaction(_)
-        | Block::Todo { .. }
-        | Block::ParkedPlan { .. }
-        | Block::Error { .. }
-        | Block::Answered { .. }
-        | Block::Call(_)
-        | Block::Job(JobBlock::Row { .. })
-        | Block::Job(JobBlock::Details { .. })
-        | Block::Terminal { .. } => false,
-    }
+/// Whether a non-tool entry has expandable detail.
+fn folds(b: &Block) -> bool {
+    matches!(b, Block::Thinking { md, secs: Some(_) } if !md.src.trim().is_empty())
 }
 
-fn tool_folds(b: &ToolBlock, lim: &Limits) -> bool {
-    match b {
-        ToolBlock::Bash { .. } => true,
-        ToolBlock::Diff { diff, .. } => diff.lines().count() > lim.diff_cut,
-        ToolBlock::Text { text, .. } => text.lines().count() > lim.text_cut,
-        ToolBlock::Error { text } => text.lines().count() > 1,
-        ToolBlock::Header { .. }
-        | ToolBlock::BashBackground { .. }
-        | ToolBlock::Plan { .. }
-        | ToolBlock::Read { .. }
-        | ToolBlock::Image { .. }
-        | ToolBlock::Count { .. }
-        | ToolBlock::Review { .. }
-        | ToolBlock::Ask { .. }
-        | ToolBlock::Chart(_)
-        | ToolBlock::Todo { .. }
-        | ToolBlock::Streaming { .. }
-        | ToolBlock::Running { .. }
-        | ToolBlock::Pty { .. } => false,
-    }
-}
-
-/// A block that is one line when it is folded: the spacing between two such blocks is a `GRID`, not a `STACK`.
+/// The smaller spacing used between compact non-tool entries.
 fn one_line(e: &Entry) -> bool {
     match &e.block {
-        Block::Thinking { md, secs } => !(!md.src.trim().is_empty() && (secs.is_none() || e.fold.expanded())),
+        Block::Thinking { md, secs } => md.src.trim().is_empty() || secs.is_some() && !e.fold.expanded(),
         // gate: allow(shared-text) measures the text to size the row and draws nothing
         Block::Notice { text, .. } => !text.contains('\n'),
         Block::Retry { .. } | Block::Compaction(_) => true,
         Block::Answered { answer, .. } => !answer.contains('\n'),
-        Block::Tool(tl) => tool_one_line(std::slice::from_ref(tl)),
-        Block::Result { blocks, images, .. } => images.is_empty() && tool_one_line(blocks),
-        Block::Call(c) => c.name != "bash" && c.name != "write" && c.name != "edit",
-        Block::UserPrompt { .. }
-        | Block::Prose { .. }
-        | Block::Woken { .. }
-        | Block::Todo { .. }
-        | Block::ParkedPlan { .. }
-        | Block::Error { .. }
-        | Block::Job(_)
-        | Block::Terminal { .. } => false,
+        _ => false,
     }
-}
-
-fn tool_one_line(blocks: &[ToolBlock]) -> bool {
-    blocks.iter().all(|b| match b {
-        ToolBlock::Header { .. }
-        | ToolBlock::Plan { .. }
-        | ToolBlock::Read { .. }
-        | ToolBlock::Count { .. }
-        | ToolBlock::Image { .. }
-        | ToolBlock::BashBackground { .. } => true,
-        ToolBlock::Bash { .. }
-        | ToolBlock::Diff { .. }
-        | ToolBlock::Review { .. }
-        | ToolBlock::Ask { .. }
-        | ToolBlock::Chart(_)
-        | ToolBlock::Todo { .. }
-        | ToolBlock::Text { .. }
-        | ToolBlock::Error { .. }
-        | ToolBlock::Streaming { .. }
-        | ToolBlock::Running { .. }
-        | ToolBlock::Pty { .. } => false,
-    })
 }
 
 /// One entry, drawn as its kind shows.
 fn entry(cx: &Cx<'_>, e: &Entry, here: &Here) -> AnyElement {
-    let foldable = folds(&e.block, &cx.st.limits);
     match &e.block {
         Block::UserPrompt { text, images, .. } => user(cx, e.id, text, images).into_any_element(),
         Block::Prose { md, linked } => prose(cx, Some(e.id), md, *linked),
@@ -611,14 +769,9 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here) -> AnyElement {
         Block::ParkedPlan { path, .. } => parked(cx, path),
         Block::Error { text } => error(cx, Sentence::new(text)),
         Block::Answered { summary: what, host, answer, .. } => answered(cx, what, host, answer),
-        Block::Tool(tl) => results(cx, e, here, foldable, std::slice::from_ref(tl), &[]),
-        Block::Call(c) => call(cx, here, c),
-        Block::Result { blocks, images, .. } => results(cx, e, here, foldable, blocks, images),
-        Block::Job(JobBlock::BashResult { command, output, tone, facts }) => {
-            bash_job(cx, e, here, command, output, *tone, facts)
-        }
-        Block::Job(JobBlock::Row { .. }) => group(cx, &Group { rows: vec![e], running: Vec::new() }, here),
+        Block::Call(c) => live_terminal(cx, c),
         Block::Job(d @ JobBlock::Details { .. }) => details(cx, here, d),
+        Block::Tool(_) | Block::Result { .. } | Block::Job(_) => div().into_any_element(),
         // The live pty is drawn at its call (`call`); the entry marks where the terminal is in the transcript.
         Block::Terminal { .. } => div().into_any_element(),
     }
@@ -857,10 +1010,6 @@ pub(crate) fn user_prompt_markdown(text: &str, has_images: bool) -> Option<Strin
 }
 
 /// Markdown source as a block of its own. A prompt or a review is parsed once, not for each frame that draws it.
-fn md_div(t: &Theme, src: &str, muted: bool, linked: bool) -> Div {
-    md_div_selectable(t, src, muted, linked, None)
-}
-
 fn md_div_selectable(t: &Theme, src: &str, muted: bool, linked: bool, select: Option<markdown::TextSelect>) -> Div {
     let md = PARSED.with(|m| m.get(memo::key(&[&src]), src.len(), || Markdown::new(src)));
     div().min_w_0().child(markdown::view_selectable(t, &md, Style { linked, muted, refs: None }, select))
@@ -997,129 +1146,33 @@ fn pill_with(c: &ViewCtx, on_click: Option<PillClick>) -> Div {
     div().absolute().bottom(pt(metrics::PAD)).left_0().right_0().flex().justify_center().child(badge)
 }
 
-/// A call's results under one head: the header's row, then what each of the call's blocks shows.
-fn results(
-    cx: &Cx<'_>,
-    e: &Entry,
-    here: &Here,
-    foldable: bool,
-    blocks: &[ToolBlock],
-    images: &[ImageRef],
-) -> AnyElement {
-    let facts = facts_of(blocks);
-    let headed = blocks.iter().any(|b| matches!(b, ToolBlock::Header { .. }));
-    let mut col = div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID));
-    for b in blocks {
-        if let Some(el) = tool_block(cx, e, here, foldable, &facts, b) {
-            col = col.child(el);
-        }
-    }
-    let indent = if headed { ty::BODY.line + metrics::GRID } else { 0.0 };
-    col.when(!images.is_empty(), |c| c.child(thumbs(cx, e.id, images, indent))).into_any_element()
-}
-
-/// One block of a call's results. `None` for a block that shows only in the header's facts.
-fn tool_block(
-    cx: &Cx<'_>,
-    e: &Entry,
-    here: &Here,
-    foldable: bool,
-    facts: &[String],
-    b: &ToolBlock,
-) -> Option<AnyElement> {
-    let t = cx.t;
-    let indent = ty::BODY.line + metrics::GRID;
-    let expanded = e.fold.expanded();
-    let el = match b {
-        ToolBlock::Header { name, args, meta: m, failed } => {
-            let (i, fg) = if *failed { (Icon::CircleAlert, t.err) } else { (verb_icon(name), t.tertiary) };
-            let slot = lead(t, here, foldable.then_some(e.fold), i, fg);
-            let head =
-                head_row(t, here.id("target"), slot, capitalize(name), Some(summary(name, args, m.as_ref())), facts);
-            fold_head(cx, e, foldable, head)
-        }
-        ToolBlock::Bash { command, output, tone, facts: fs, timeout } => {
-            let status = bash_status(cx, tone_icon(t, *tone), &with_timeout(fs, *timeout));
-            bash_card(cx, here, foldable.then_some(e), command, status, expanded, bash_body(e, output))
-        }
-        ToolBlock::BashBackground { .. }
-        | ToolBlock::Plan { .. }
-        | ToolBlock::Read { .. }
-        | ToolBlock::Image { .. }
-        | ToolBlock::Count { .. } => return None,
-        ToolBlock::Diff { path, lang, diff: text, .. } => {
-            let mut col = div().w_full().min_w_0().flex().flex_col().gap(pt(metrics::GRID)).child(diff::view(
-                t,
-                here.id("diff"),
-                path,
-                lang,
-                text,
-                expanded,
-            ));
-            let rows = text.lines().count();
-            if rows > cx.st.limits.diff_cut {
-                let more =
-                    if expanded { String::new() } else { format!("{} more lines", rows - cx.st.limits.diff_cut) };
-                let slot = lead(t, here, Some(e.fold), Icon::Ellipsis, t.tertiary);
-                let row = row_of(t, slot, t.secondary, more);
-                col = col.child(click(row, ("diff", e.id.0), e.id, cx.toggle));
-            }
-            col.into_any_element()
-        }
-        ToolBlock::Review { md, needs_fixes: _ } => {
-            card(t).w_full().min_w_0().p(pt(metrics::PAD)).child(md_div(t, md, false, true)).into_any_element()
-        }
-        ToolBlock::Ask { questions, answers } => ask(cx, questions, answers, indent),
-        ToolBlock::Chart(c) => super::chart::view(t, c),
-        ToolBlock::Todo { phases } => {
-            card(t).w_full().min_w_0().px(pt(metrics::PAD)).py(pt(10.0)).child(todo_rows(t, phases)).into_any_element()
-        }
-        ToolBlock::Text { text, heading } => text_rows(cx, e, text, *heading, indent),
-        ToolBlock::Error { text } => error_rows(cx, e, text, indent),
-        ToolBlock::Streaming { name, args } => streaming(cx, here, name, args),
-        ToolBlock::Running { name, args, tail, elapsed } => running(cx, here, name, args, tail, *elapsed),
-        ToolBlock::Pty { args, rows, cursor, elapsed, waiting } => {
-            pty_card(cx, command_of(args), *elapsed, *waiting, rows, *cursor, None)
-        }
+fn live_terminal(cx: &Cx<'_>, c: &Call) -> AnyElement {
+    let Some(p) = cx.v.pty.as_ref().filter(|p| p.id == c.id) else {
+        return div().into_any_element();
     };
-    Some(el)
+    let s = p.screen();
+    pty_card(
+        cx,
+        command_of(&c.args),
+        c.started.elapsed().as_secs(),
+        p.waiting,
+        &s.text_rows(),
+        s.cursor,
+        cx.st.pty_fit.as_ref(),
+    )
 }
 
-/// A call as it stands: its arguments streaming, its bash card with the live tail, or its spinner header.
-fn call(cx: &Cx<'_>, here: &Here, c: &Call) -> AnyElement {
-    let secs = c.started.elapsed().as_secs();
-    match c.state {
-        CallState::Streaming => streaming(cx, here, &c.name, &c.args),
-        CallState::Running => match cx.v.pty.as_ref().filter(|p| p.id == c.id) {
-            Some(p) => {
-                let s = p.screen();
-                pty_card(cx, command_of(&c.args), secs, p.waiting, &s.text_rows(), s.cursor, cx.st.pty_fit.as_ref())
-            }
-            None => running(cx, here, &c.name, &c.args, &c.live.tail(cx.st.limits.bash_tail), secs),
-        },
-    }
-}
-
-fn streaming(cx: &Cx<'_>, here: &Here, name: &str, args: &Value) -> AnyElement {
+fn stream_preview(cx: &Cx<'_>, here: &Here, name: &str, body: &str) -> Div {
     let t = cx.t;
-    if name == "bash" {
-        let status = status_icon(t, Icon::Loader, t.accent);
-        return bash_card(cx, here, None, command_of(args), status, true, None);
-    }
-    let slot = lead(t, here, None, verb_icon(name), t.tertiary);
-    let head =
-        head_row(t, here.id("target"), slot, capitalize(name), Some(summary(name, args, None)), &["…".to_string()]);
-    let body = match name {
-        "write" => args["content"].as_str(),
-        "edit" => args["input"].as_str(),
-        _ => None,
-    };
-    let Some(body) = body.filter(|b| !b.is_empty()) else { return head.into_any_element() };
     let lines: Vec<&str> = body.lines().collect();
     let cut = lines.len().saturating_sub(cx.st.limits.stream_tail);
     let mut rows = mono(t).flex().flex_col().text_color(t.secondary);
     if cut > 0 {
-        rows = rows.child(small(t).text_color(t.tertiary).child(format!("… {cut} more lines")));
+        rows = rows.child(
+            small(t)
+                .text_color(t.tertiary)
+                .child(format!("… {} omitted", crate::ux::copy::count(cut, "line", "lines"))),
+        );
     }
     for (i, l) in lines[cut..].iter().enumerate() {
         let fg = if name == "edit" { edit_line_color(t, l) } else { t.secondary };
@@ -1130,14 +1183,7 @@ fn streaming(cx: &Cx<'_>, here: &Here, name: &str, args: &Value) -> AnyElement {
             shown,
         ));
     }
-    card(t)
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .child(div().px(pt(metrics::PAD)).py(pt(8.0)).child(head))
-        .child(separator(t))
-        .child(div().w_full().min_w_0().bg(t.well).px(pt(metrics::PAD)).py(pt(10.0)).child(rows))
-        .into_any_element()
+    div().w_full().min_w_0().bg(t.well).px(pt(metrics::PAD)).py(pt(metrics::STACK)).child(rows)
 }
 
 /// A line of an edit's input as it streams: additions in `ok`, the patch's markers in `label`, the rest muted.
@@ -1149,16 +1195,6 @@ fn edit_line_color(t: &Theme, l: &str) -> Hsla {
     } else {
         t.secondary
     }
-}
-
-fn running(cx: &Cx<'_>, here: &Here, name: &str, args: &Value, tail: &[String], elapsed: u64) -> AnyElement {
-    let t = cx.t;
-    if name == "bash" {
-        let status = running_status(t, elapsed);
-        return bash_card(cx, here, None, command_of(args), status, true, (!tail.is_empty()).then_some(tail));
-    }
-    let slot = lead(t, here, None, Icon::Loader, t.accent);
-    head_row(t, here.id("target"), slot, capitalize(name), Some(summary(name, args, None)), &[]).into_any_element()
 }
 
 fn pty_card(
@@ -1174,50 +1210,16 @@ fn pty_card(
     pty::card(&c, command, elapsed, waiting, rows, cursor, fit)
 }
 
-fn text_rows(cx: &Cx<'_>, e: &Entry, text: &str, heading: bool, indent: f32) -> AnyElement {
-    let t = cx.t;
-    let lines: Vec<&str> = text.lines().collect();
-    let shown = if e.fold.expanded() { lines.len() } else { lines.len().min(cx.st.limits.text_cut) };
-    let mut col = div().pl(pt(indent)).flex().flex_col();
-    if heading {
-        col = col.child(md_div(t, &lines[..shown].join("\n"), false, false));
-    } else {
-        for l in &lines[..shown] {
-            col = col.child(meta(t).child(l.to_string()));
-        }
-    }
-    if shown < lines.len() {
-        col = col.child(small(t).text_color(t.tertiary).child(format!("… {} more lines", lines.len() - shown)));
-    }
-    col.into_any_element()
-}
-
-/// An error's first line when folded, its lines (up to the limit) when expanded.
-fn error_rows(cx: &Cx<'_>, e: &Entry, text: &str, indent: f32) -> AnyElement {
-    let t = cx.t;
-    let lines: Vec<&str> = text.lines().collect();
-    let shown = if e.fold.expanded() { lines.len().min(cx.st.limits.error_lines) } else { lines.len().min(1) };
-    let mut col = div().pl(pt(indent)).flex().flex_col();
-    for (n, l) in lines[..shown].iter().enumerate() {
-        let fg = if n == 0 { t.err } else { t.secondary };
-        col = col.child(meta(t).text_color(fg).child(l.to_string()));
-    }
-    if lines.len() > shown {
-        col = col.child(small(t).text_color(t.tertiary).child(format!("… {} more lines", lines.len() - shown)));
-    }
-    col.into_any_element()
-}
-
 fn ask(cx: &Cx<'_>, questions: &[AskQ], answers: &[Option<String>], indent: f32) -> AnyElement {
     let t = cx.t;
     let mut col = div().pl(pt(indent)).flex().flex_col().gap(pt(metrics::GRID));
-    for (q, a) in questions.iter().zip(answers) {
+    for (i, q) in questions.iter().enumerate() {
         let mut item = div().flex().flex_col().min_w_0();
         if let Some(c) = &q.context {
             item = item.child(meta(t).child(stacked(c)));
         }
         item = item.child(ui(t).font_weight(ty::BODY.emphasized).child(q.title()));
-        if let Some(a) = a {
+        if let Some(Some(a)) = answers.get(i) {
             item = item.child(meta(t).child(stacked(a)));
         }
         col = col.child(item);
@@ -1326,205 +1328,11 @@ fn todo_row(t: &Theme, task: &Task) -> Div {
     row_of(t, lead, tone, text)
 }
 
-fn bash_job(
-    cx: &Cx<'_>,
-    e: &Entry,
-    here: &Here,
-    command: &str,
-    output: &[String],
-    tone: Tone,
-    facts: &[Fact],
-) -> AnyElement {
-    let status = bash_status(cx, tone_icon(cx.t, tone), facts);
-    bash_card(cx, here, Some(e), command, status, e.fold.expanded(), bash_body(e, output))
-}
-
-/// The output of a bash card: shown under its hairline when the entry is expanded.
-fn bash_body<'a>(e: &Entry, output: &'a [String]) -> Option<&'a [String]> {
-    (e.fold.expanded() && !output.is_empty()).then_some(output)
-}
-
-/// A bash card with a compact header, an expanded command well, and optional output. The header names the
-/// command only while the well is closed: open, the well holds it once.
-fn bash_card(
-    cx: &Cx<'_>,
-    here: &Here,
-    fold_of: Option<&Entry>,
-    command: &str,
-    status: Div,
-    show_command: bool,
-    body: Option<&[String]>,
-) -> AnyElement {
-    let t = cx.t;
-    let trimmed = command.trim_end();
-    let summary = trimmed.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-    let slot = lead(t, here, fold_of.map(|e| e.fold), Icon::Terminal, t.tertiary);
-    let in_well = show_command && !command.is_empty();
-    let title = div()
-        .flex()
-        .flex_grow(1.0)
-        .items_center()
-        .min_w_0()
-        .gap(pt(metrics::STACK))
-        .debug_selector(|| "bash-title".to_string())
-        .child(slot)
-        .children((!in_well).then(|| {
-            div().flex().flex_1().min_w_0().debug_selector(|| "bash-summary".to_string()).child(press::truncated(
-                here.id("summary"),
-                mono(t).flex_1().child(summary.to_string()),
-                summary.to_string(),
-            ))
-        }));
-    let head = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x(pt(metrics::STACK))
-        .px(pt(metrics::PAD))
-        .py(pt(8.0))
-        .child(title)
-        .child(status.ml_auto());
-    let head = match fold_of {
-        Some(e) => click(head, ("fold", e.id.0), e.id, cx.toggle),
-        None => head.into_any_element(),
-    };
-    let mut out = card(t).w_full().min_w_0().overflow_hidden().child(head);
-    if in_well {
-        let cmd_lines = mono(t).flex().flex_col().min_w_0().text_color(t.text).children(
-            command
-                .split('\n')
-                .map(|l| div().w_full().min_w_0().child(if l.is_empty() { " ".to_string() } else { l.to_string() })),
-        );
-        out = out.child(separator(t)).child(
-            div()
-                .w_full()
-                .min_w_0()
-                .bg(t.well)
-                .px(pt(metrics::PAD))
-                .py(pt(10.0))
-                .debug_selector(|| "bash-command".to_string())
-                .child(cmd_lines),
-        );
-    }
-    if let Some(lines) = body {
-        out = out.child(separator(t)).child(
-            div().w_full().min_w_0().bg(t.well).px(pt(metrics::PAD)).py(pt(10.0)).child(output_lines(
-                t,
-                here.id("output"),
-                lines,
-            )),
-        );
-    }
-    out.into_any_element()
-}
-
-/// The status of a finished call: its facts (a failure's in its colour), then its icon at the card's edge, where
-/// every card's icon sits. A success has none, as no other finished tool row marks one.
-fn bash_status(cx: &Cx<'_>, mark: Option<(Icon, Hsla)>, facts: &[Fact]) -> Div {
-    let t = cx.t;
-    let mut s = meta(t).flex().flex_none().items_center().gap(pt(metrics::GRID));
-    for (k, f) in facts.iter().enumerate() {
-        if k > 0 {
-            s = s.child("·");
-        }
-        s = s.child(div().text_color(roles::color(cx.t, f.role())).child(f.label()));
-    }
-    s.children(mark.map(|(i, fg)| icon(i, ty::CALLOUT, fg)))
-}
-
-fn running_status(t: &Theme, elapsed: u64) -> Div {
-    meta(t).flex().flex_none().items_center().gap(pt(metrics::GRID)).child(format!("{elapsed}s")).child(icon(
-        Icon::Loader,
-        ty::CALLOUT,
-        t.accent,
-    ))
-}
-
-fn status_icon(t: &Theme, i: Icon, fg: Hsla) -> Div {
-    meta(t).flex().flex_none().items_center().child(icon(i, ty::CALLOUT, fg))
-}
-
-/// A finished call's mark: none for a success.
-fn tone_icon(t: &Theme, tone: Tone) -> Option<(Icon, Hsla)> {
-    match tone {
-        Tone::Pending => Some((Icon::Loader, t.accent)),
-        Tone::Success => None,
-        Tone::Error => Some((Icon::CircleX, t.err)),
-    }
-}
-
-/// Footer facts with the call's timeout placed after the wall time, as the TUI's footer places it.
-fn with_timeout(facts: &[Fact], timeout: Option<f64>) -> Vec<Fact> {
-    let mut out = facts.to_vec();
-    if let Some(t) = timeout_part(timeout) {
-        let at = out.iter().position(|f| matches!(f, Fact::Wall(_) | Fact::Running(_))).map_or(0, |i| i + 1);
-        out.insert(at, t);
-    }
-    out
-}
-
 fn output_lines(t: &Theme, id: ElementId, lines: &[String]) -> Div {
     mono(t).flex().flex_col().text_color(t.secondary).children(lines.iter().enumerate().map(|(i, l)| {
         let shown = if l.is_empty() { " ".to_string() } else { l.clone() };
         press::truncated(press::child_id(id.clone(), i.to_string()), div().flex_none().child(shown.clone()), shown)
     }))
-}
-
-/// The head's counts: finished first, then only the states some row is in.
-fn tally(jobs: &[&JobBlock]) -> Vec<String> {
-    let (mut done, mut failed, mut running, mut queued, mut reading) = (0, 0, 0, 0, 0);
-    for j in jobs {
-        if let JobBlock::Row { state, cost, .. } = j {
-            match (state, cost) {
-                (_, CostState::Pending) => reading += 1,
-                (SubagentState::Queued, _) => queued += 1,
-                (SubagentState::Running, _) => running += 1,
-                (SubagentState::Done, _) => done += 1,
-                (SubagentState::Failed, _) => failed += 1,
-            }
-        }
-    }
-    let mut parts = vec![format!("{done} done")];
-    for (n, word) in [(failed, "failed"), (running, "running"), (queued, "queued"), (reading, "reading cost")] {
-        if n > 0 {
-            parts.push(format!("{n} {word}"));
-        }
-    }
-    parts
-}
-
-/// A subagent's group: a head that counts the rows, the rows under it when the group is expanded. The head folds
-/// the group, through its first row's entry.
-fn group(cx: &Cx<'_>, g: &Group<'_>, here: &Here) -> AnyElement {
-    let t = cx.t;
-    let jobs: Vec<&JobBlock> = g
-        .rows
-        .iter()
-        .filter_map(|e| match &e.block {
-            Block::Job(j) => Some(j),
-            _ => None,
-        })
-        .chain(g.running.iter())
-        .collect();
-    let parts = tally(&jobs);
-    let first = g.rows.first().copied();
-    let fold = first.map(|e| e.fold);
-    let slot = lead(t, here, fold, Icon::Bot, t.tertiary);
-    let head = ui(t)
-        .flex()
-        .items_center()
-        .gap(pt(metrics::GRID))
-        .whitespace_nowrap()
-        .text_color(t.secondary)
-        .child(slot)
-        .child(div().flex_none().child("Subagents"))
-        .child(div().flex_none().text_color(t.tertiary).child(parts.join(" · ")));
-    let head = match first {
-        Some(e) => fold_head(cx, e, true, head),
-        None => head.into_any_element(),
-    };
-    let col = div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID)).child(head);
-    col.when(fold != Some(Fold::Folded), |c| c.children(jobs.iter().filter_map(|j| sub_card(t, j)))).into_any_element()
 }
 
 fn token_count(n: u64) -> String {
@@ -1616,78 +1424,6 @@ fn details(cx: &Cx<'_>, here: &Here, j: &JobBlock) -> AnyElement {
     col.into_any_element()
 }
 
-/// A tool's one-line head: the leading slot, the verb, the target in code, and the facts in tertiary.
-fn head_row(t: &Theme, id: ElementId, slot: Div, verb: String, target: Option<String>, facts: &[String]) -> Div {
-    let mut row = ui(t)
-        .flex()
-        .items_center()
-        .gap(pt(metrics::GRID))
-        .whitespace_nowrap()
-        .text_color(t.secondary)
-        .child(slot)
-        .child(div().flex_none().child(verb));
-    if let Some(target) = target {
-        row = row.child(press::truncated(id, mono(t).text_color(t.secondary).child(target.clone()), target));
-    }
-    if !facts.is_empty() {
-        row = row.child(div().flex_none().text_color(t.tertiary).child(facts.join(" · ")));
-    }
-    row
-}
-
-/// What a call's header adds to its row: the sizes and counts its blocks report.
-fn facts_of(blocks: &[ToolBlock]) -> Vec<String> {
-    blocks
-        .iter()
-        .filter_map(|b| match b {
-            ToolBlock::Read { lines } | ToolBlock::Plan { lines } => {
-                Some(crate::ux::copy::count(*lines, "line", "lines"))
-            }
-            ToolBlock::Count { what, n } => Some(format!("{n} {}", what.label())),
-            ToolBlock::Todo { phases } => {
-                let (done, total) = todo_counts(phases);
-                Some(format!("{done}/{total}"))
-            }
-            ToolBlock::Image { mime, bytes } => Some(format!("{mime}, {}", mu_front::units::format_bytes(*bytes))),
-            ToolBlock::BashBackground { .. } => Some("started job".to_string()),
-            ToolBlock::Header { .. }
-            | ToolBlock::Bash { .. }
-            | ToolBlock::Diff { .. }
-            | ToolBlock::Review { .. }
-            | ToolBlock::Ask { .. }
-            | ToolBlock::Chart(_)
-            | ToolBlock::Text { .. }
-            | ToolBlock::Error { .. }
-            | ToolBlock::Streaming { .. }
-            | ToolBlock::Running { .. }
-            | ToolBlock::Pty { .. } => None,
-        })
-        .collect()
-}
-
-/// The icon that names a tool's verb.
-fn verb_icon(verb: &str) -> Icon {
-    match verb {
-        "read" => Icon::FileText,
-        "write" => Icon::FilePlus,
-        "glob" => Icon::File,
-        "grep" => Icon::Search,
-        "edit" => Icon::Pencil,
-        "bash" => Icon::Terminal,
-        "task" => Icon::Bot,
-        "todo" => Icon::ListTodo,
-        _ => Icon::Info,
-    }
-}
-
-fn capitalize(name: &str) -> String {
-    let mut cs = name.chars();
-    match cs.next() {
-        Some(f) => f.to_uppercase().chain(cs).collect(),
-        None => String::new(),
-    }
-}
-
 fn command_of(args: &Value) -> &str {
     args["command"].as_str().unwrap_or("")
 }
@@ -1732,7 +1468,7 @@ fn click(el: Div, key: (&'static str, u64), id: BlockId, toggle: &Toggle) -> Any
         el,
         None,
         press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
-        move |_, w, cx| toggle(id, w, cx),
+        move |_, w, cx| toggle(RowId::block(id), w, cx),
     )
     .into_any_element()
 }
@@ -1770,204 +1506,42 @@ fn sentences(text: impl Into<Sentence>) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
-    use mu_base::tool::ToolOutput;
-    use mu_front::block::Tone;
-    use serde_json::json;
-    use std::path::PathBuf;
+    use mu_base::events::AgentEvent;
 
-    fn view(events: Vec<AgentEvent>) -> AgentView {
+    #[test]
+    fn thinking_shown_as_it_streamed_stays_one_cursor_stop() {
         let mut v = AgentView::new(true, false);
-        for e in events {
-            v.on_event(e);
-        }
-        v
-    }
-
-    fn job(name: &str, state: SubagentState, call: Option<&str>) -> SubagentStatus {
-        SubagentStatus {
-            name: name.into(),
-            agent: "task".into(),
-            tools: 0,
-            last: String::new(),
-            state,
-            kind: JobKind::Subagent,
-            cwd: PathBuf::from("/"),
-            task: "do it".into(),
-            started: SystemTime::now(),
-            ended: None,
-            delivered: false,
-            note: None,
-            session: None,
-            model: None,
-            changes: None,
-            progress: None,
-            ports: Vec::new(),
-            call: call.map(str::to_string),
-            result_line: None,
-        }
-    }
-
-    fn bash_lines(n: usize) -> ToolBlock {
-        ToolBlock::Bash {
-            command: "ls".into(),
-            output: (0..n).map(|i| format!("l{i}")).collect(),
-            tone: Tone::Success,
-            facts: Vec::new(),
-            timeout: None,
-        }
-    }
-
-    #[test]
-    fn a_block_folds_only_when_its_expanded_form_shows_more() {
-        let lim = Limits::default();
-        assert!(folds(&Block::Tool(bash_lines(1)), &lim));
-        assert!(folds(&Block::Tool(bash_lines(0)), &lim));
-        let lines = |n: usize| (0..n).map(|i| format!("{i}")).collect::<Vec<_>>().join("\n");
-        let text = |n| Block::Tool(ToolBlock::Text { text: lines(n), heading: false });
-        assert!(!folds(&text(lim.text_cut), &lim));
-        assert!(folds(&text(lim.text_cut + 1), &lim));
-        let error = |s: &str| Block::Tool(ToolBlock::Error { text: s.into() });
-        assert!(!folds(&error("one"), &lim));
-        assert!(folds(&error("one\ntwo"), &lim));
-        assert!(folds(&Block::thinking("hm", Some(3)), &lim));
-        assert!(!folds(&Block::thinking("hm", None), &lim), "a streamed chunk has no marker to fold");
-        assert!(!folds(&Block::thinking("  ", Some(3)), &lim));
-        assert!(!folds(&Block::Tool(ToolBlock::Plan { lines: 3 }), &lim));
-        assert!(!folds(&Block::Terminal { id: "t".into() }, &lim));
-    }
-
-    #[test]
-    fn one_line_blocks_sit_a_grid_apart_and_prose_does_not() {
-        let mut v = view(vec![
-            AgentEvent::Notice("hello".into()),
-            AgentEvent::ToolStart { id: "r".into(), name: "read".into(), args: json!({"path": "x"}), builtin: true },
-            AgentEvent::ToolEnd { id: "r".into(), name: "read".into(), output: ToolOutput::ok("a\nb") },
-            AgentEvent::Text("body".into()),
-            AgentEvent::BlockEnd,
-        ]);
-        let ones: Vec<bool> = v.entries().iter().map(one_line).collect();
-        assert_eq!(ones, [true, true, false]);
-        v.set_fold(v.entries()[1].id, Fold::Expanded);
-        assert!(one_line(&v.entries()[1]), "a read has no body to expand");
-    }
-
-    #[test]
-    fn async_task_result_is_one_line_without_agent_instructions() {
-        let mut v = view(vec![
-            AgentEvent::ToolStart {
-                id: "t1".into(),
-                name: "task".into(),
-                args: json!({"tasks": [{"name": "Phase3RemoteFleet", "task": "audit"}]}),
-                builtin: true,
-            },
-            AgentEvent::ToolEnd {
-                id: "t1".into(),
-                name: "task".into(),
-                output: ToolOutput::ok(
-                    "Started 1 background job(s): Phase3RemoteFleet (task)\nWhen each finishes, mu automatically starts your next turn with its result.",
-                )
-                .with_display(""),
-            },
-        ]);
-        assert_eq!(v.entries().len(), 1);
-        assert!(one_line(&v.entries()[0]), "async task renders as a single header line");
-        v.set_fold(v.entries()[0].id, Fold::Expanded);
-        assert!(one_line(&v.entries()[0]), "no agent-facing body even when expanded");
-    }
-
-    #[test]
-    fn thinking_shown_as_it_streamed_is_one_unit_that_ctrl_t_hides_behind_a_marker() {
-        let mut v = view(vec![
+        for event in [
             AgentEvent::Thinking("first thought\n\nsecond thought\n\n".into()),
             AgentEvent::Thinking("third".into()),
             AgentEvent::Text("reply".into()),
             AgentEvent::BlockEnd,
-        ]);
-        let chunks = v.entries().iter().filter(|e| matches!(e.block, Block::Thinking { secs: None, .. })).count();
-        assert!(chunks > 1, "the thinking streamed in chunks");
-        let st = TranscriptState::default();
-        let thoughts = |v: &AgentView| match units(v, &st).into_iter().next() {
-            Some(Unit::Thoughts { rows, shown }) => Some((rows.len(), shown, rows.iter().all(|e| !e.fold.expanded()))),
-            _ => None,
-        };
-        assert_eq!(thoughts(&v).map(|(n, shown, _)| (n, shown)), Some((chunks, true)), "every chunk in one unit");
-        let shown_key = keys(&v, &st)[0].what.clone();
+        ] {
+            v.on_event(event);
+        }
+        let chunks: Vec<_> = v
+            .entries()
+            .iter()
+            .filter(|e| matches!(e.block, Block::Thinking { secs: None, .. }))
+            .map(|e| e.id)
+            .collect();
+        assert!(chunks.len() > 1);
+        let mut st = TranscriptState::default();
+        let shown = keys(&v, &st);
+        assert_eq!(shown[0].sources(), chunks);
+        assert_eq!(shown[0].expanded(), None);
 
         v.set_thinking_default(false);
-        assert_eq!(thoughts(&v), Some((chunks, false, true)), "hidden and folded together");
-        assert!(units(&v, &st)[0].one_line(), "one marker row");
-        assert_ne!(keys(&v, &st)[0].what, shown_key, "the unit is drawn again");
-
-        // A click unfolds the marker; Ctrl+T then folds it back with the rest.
-        let first = v.entries()[0].id;
-        v.set_fold(first, Fold::Expanded);
-        assert!(!units(&v, &st)[0].one_line());
+        let hidden = keys(&v, &st);
+        assert_eq!(hidden[0].row(), shown[0].row());
+        assert_eq!(hidden[0].expanded(), Some(false));
+        assert_eq!(hidden[0].sources(), chunks);
+        let marker = hidden[0].row().unwrap();
+        set_open(&mut v, &mut st, marker, true);
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(true));
         v.set_thinking_default(true);
         v.set_thinking_default(false);
-        assert_eq!(thoughts(&v), Some((chunks, false, true)));
-    }
-
-    #[test]
-    fn subagent_rows_gather_under_their_call_and_their_running_jobs_join_them() {
-        let v = view(vec![AgentEvent::Jobs(vec![
-            job("a", SubagentState::Done, Some("t1")),
-            job("b", SubagentState::Done, Some("t1")),
-            job("c", SubagentState::Done, None),
-            job("d", SubagentState::Running, Some("t1")),
-        ])]);
-        let st = TranscriptState::default();
-        let u = units(&v, &st);
-        assert_eq!(u.len(), 2, "one group for t1 and one for the row with no call");
-        assert!(matches!(&u[0], Unit::Subagents(g) if g.rows.len() == 2 && g.running.len() == 1));
-        assert!(matches!(&u[1], Unit::Subagents(g) if g.rows.len() == 1 && g.running.is_empty()));
-    }
-
-    #[test]
-    fn queued_subagents_show_queued_and_turn_running_when_they_start() {
-        let call = Some("t1");
-        let batch = |first: SubagentState, rest: SubagentState| {
-            let mut jobs = vec![job("Foundation", first, call)];
-            jobs.extend(["a", "b", "c", "d"].map(|n| job(n, rest.clone(), call)));
-            AgentEvent::Jobs(jobs)
-        };
-        let st = TranscriptState::default();
-        let counts = |v: &AgentView| -> Vec<String> {
-            let u = units(v, &st);
-            let Some(Unit::Subagents(g)) = u.first() else { panic!("no subagent group") };
-            let rows: Vec<&JobBlock> = g
-                .rows
-                .iter()
-                .filter_map(|e| match &e.block {
-                    Block::Job(j) => Some(j),
-                    _ => None,
-                })
-                .chain(g.running.iter())
-                .collect();
-            tally(&rows)
-        };
-        let mut v = view(vec![batch(SubagentState::Running, SubagentState::Queued)]);
-        assert_eq!(counts(&v), ["0 done", "1 running", "4 queued"]);
-        let keyed = keys(&v, &st)[0].what.clone();
-
-        v.on_event(batch(SubagentState::Done, SubagentState::Running));
-        assert_eq!(counts(&v), ["1 done", "4 running"], "the finished one is a row, the started four run");
-        assert_ne!(keys(&v, &st)[0].what, keyed, "the group is drawn again");
-    }
-
-    #[test]
-    fn toggling_a_row_folds_its_whole_call() {
-        let mut v = view(vec![AgentEvent::Jobs(vec![
-            job("a", SubagentState::Done, Some("t1")),
-            job("b", SubagentState::Done, Some("t1")),
-            job("c", SubagentState::Done, None),
-        ])]);
-        let (a, b, c) = (v.entries()[0].id, v.entries()[1].id, v.entries()[2].id);
-        let folds_of = |v: &AgentView| [a, b, c].map(|id| v.entry(id).map(|e| e.fold));
-        toggle(&mut v, a);
-        assert_eq!(folds_of(&v), [Some(Fold::Expanded), Some(Fold::Expanded), Some(Fold::Folded)]);
-        toggle(&mut v, b);
-        assert_eq!(folds_of(&v), [Some(Fold::Folded), Some(Fold::Folded), Some(Fold::Folded)]);
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(false));
     }
 
     #[test]

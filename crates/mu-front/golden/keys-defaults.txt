@@ -14,6 +14,7 @@ chat.preview_attachment: Alt+p
 chat.toggle_grow: Ctrl+Shift+G
 chat.edit_external: Ctrl+G
 chat.reply: Ctrl+R
+chat.browse_transcript: Ctrl+Shift+R
 chat.jobs: Alt+j
 chat.job_cancel: Alt+k
 chat.job_next: Alt+Down

@@ -120,6 +120,7 @@ pub const CHAT_ACTIONS: &[&str] = &[
     "host_picker",
     "toggle_todo",
     "preview_attachment",
+    "browse_transcript",
     "reply",
     "edit_external",
 ];

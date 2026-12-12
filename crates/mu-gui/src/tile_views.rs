@@ -24,7 +24,7 @@ use crate::views::output::{self, Output};
 use crate::views::plan::{self, Scope};
 use crate::views::review::{self, Branch, FileDiff};
 use crate::views::subagent::{self, Sub};
-use crate::views::transcript::{Toggle, TranscriptState};
+use crate::views::transcript::{self, RowId, Toggle, TranscriptState, UnitKey};
 use crate::views::{ViewCtx, dim, text};
 use gpui::prelude::*;
 use gpui::{
@@ -33,7 +33,7 @@ use gpui::{
 };
 use mu_base::config::{JumpCount, OpenSession};
 use mu_base::events::Command;
-use mu_front::block::{Block, BlockId};
+use mu_front::block::Block;
 use mu_front::child::ChildThen;
 use mu_front::composer::Field;
 use mu_front::host::results::{Applied, ResultArgs};
@@ -1094,11 +1094,17 @@ impl TileView {
                 let inner = match &self.sub {
                     Some(sub) => {
                         let weak: WeakEntity<Self> = cx.weak_entity();
-                        let toggle: Toggle = Rc::new(move |id: BlockId, _, cx: &mut App| {
+                        let toggle: Toggle = Rc::new(move |row: RowId, _, cx: &mut App| {
                             ux::gone::update(&weak, cx, |this, cx| {
                                 if let Some(sub) = &mut this.sub {
-                                    crate::views::transcript::toggle(&mut sub.view, id);
-                                    cx.notify();
+                                    let open = transcript::keys(&sub.view, &this.sub_transcript)
+                                        .iter()
+                                        .find(|k| k.row() == Some(row))
+                                        .and_then(UnitKey::expanded);
+                                    if let Some(open) = open {
+                                        transcript::set_open(&mut sub.view, &mut this.sub_transcript, row, !open);
+                                        cx.notify();
+                                    }
                                 }
                             });
                         });
