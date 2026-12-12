@@ -99,6 +99,9 @@ impl Agent {
     pub fn policy(&self) -> ToolPolicy {
         let mut allow = self.run.allow.clone();
         let mut excluded = self.run.excluded.clone();
+        if self.run.subagent {
+            excluded.push("name_session");
+        }
         let mut readonly_bash = false;
         if self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell) {
             excluded.extend(mu_tools::tools::SHELL_ARM_DROPPED);
@@ -530,6 +533,16 @@ impl Agent {
         }
         let details = out.details.clone();
         if let Some(d) = details.as_ref() {
+            if name == "name_session"
+                && !out.is_error
+                && let Some(title) = d["title"].as_str()
+            {
+                if self.title.text.is_some() {
+                    out = ToolOutput::err("Session already has a title.");
+                } else {
+                    self.apply_title(&self.session_id(), title.to_owned());
+                }
+            }
             if let Some(name) = d["enterMode"].as_str()
                 && !out.is_error
                 && self.plan.mode.is_none()

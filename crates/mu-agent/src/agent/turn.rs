@@ -653,8 +653,13 @@ impl Agent {
     /// Stores an assistant reply and refreshes the status line. Context, cost and quota move with
     /// every response, not just at turn end.
     pub(super) fn record_reply(&mut self, msg: Message, stop: StopReason) {
+        let naming = stop == StopReason::ToolUse
+            && matches!(&msg, Message::Assistant { content, .. }
+            if content.iter().any(|b| matches!(b, Block::ToolCall { name, .. } if name == "name_session")));
         self.push(msg);
-        self.request_title();
+        if !naming {
+            self.request_title();
+        }
         self.refresh_model_meta();
         self.tick_quota();
         self.settle_prices();
