@@ -91,6 +91,8 @@ The composer is the same editor as the terminal's (the `editor` and `chat` keys 
 
 ### In a transcript
 
+- **Live jobs.** Active subagents and background commands stay at the end of the transcript, even if you collapse the tools that started them. When a job finishes, its live card disappears and its result stays in history.
+
 - **Bash commands.** A running command is shown in full above its live output. Expand a finished bash card to see its complete command and output; long command lines wrap.
 
 - **Selecting and copying.** Dragging inside a text block selects characters (double-click selects a word, triple-click selects the paragraph or code line), and dragging across blocks selects whole blocks (tinted); the platform's copy key (Cmd+C) copies the selection. With nothing selected, Cmd+C is the composer's. There is no copy button.

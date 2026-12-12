@@ -73,6 +73,7 @@ pub fn scenes() -> Vec<Scene> {
             light: true,
             build: workers,
         },
+        Scene { height: 620., ..scene("Live jobs", W, false, live_jobs) },
         Scene { height: 480., ..scene("Outline", W, false, outline) },
         scene("turn at rest", W, true, at_rest),
         scene("turn at rest, narrow", 330.0, false, at_rest),
@@ -540,6 +541,27 @@ fn retry_and_compaction(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     draw(t, &v, &TranscriptState::default(), false)
 }
 
+fn live_jobs(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let mut server = bash_job("vite dev");
+    server.state = SubagentState::Running;
+    server.ended = None;
+    server.note = None;
+    let v = build(
+        false,
+        vec![
+            start("task-1", "task", json!({"tasks":[{"name":"CheckMacOS","task":"Check the build"}]})),
+            end("task-1", "task", ToolOutput::ok("Started CheckMacOS")),
+            start("b5", "bash", json!({"command":"npm run dev", "async":true})),
+            end("b5", "bash", bash_background("vite dev")),
+            AgentEvent::Jobs(vec![sub("CheckMacOS", SubagentState::Running, Some("task-1"), None), server]),
+            AgentEvent::JobOutput { id: "vite dev".into(), tail: "Local: http://localhost:5173/".into() },
+            start("r1", "read", json!({"path":"package.json"})),
+            end("r1", "read", ToolOutput::ok("{}")),
+            AgentEvent::Text("The server is ready. I’ll check the page while the Mac build runs.".into()),
+        ],
+    );
+    draw(t, &v, &TranscriptState::default(), false)
+}
 fn jobs(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let mut bash_done = bash_job("vite dev");
     bash_done.started = SystemTime::now() - Duration::from_secs(160);
