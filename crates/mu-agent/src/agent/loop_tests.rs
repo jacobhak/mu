@@ -2678,30 +2678,90 @@ fn read_only_calls_run_together_and_results_keep_call_order() {
 fn a_write_between_reads_is_a_barrier() {
     run(async {
         let dir = tmp_dir();
-        let (f1, f2) = (fifo(&dir, "f1"), fifo(&dir, "f2"));
+        let f1 = fifo(&dir, "f1");
         let marker = dir.join("marker");
-        let write = bash_call("t2", json!({"command": format!("touch {}", marker.display())}));
+        let write = Block::ToolCall {
+            id: "t2".into(),
+            name: "write".into(),
+            arguments: json!({"path": "marker", "content": "written by t2"}),
+        };
         let script = vec![
-            Ok(assistant(vec![cat_call("t1", &f1), write, cat_call("t3", &f2)], StopReason::ToolUse)),
+            Ok(assistant(vec![cat_call("t1", &f1), write, cat_call("t3", &marker)], StopReason::ToolUse)),
             Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
         ];
         let (mut a, mut rx) = agent_in(script, Configs::default(), RunConfig::default(), dir);
         a.enable_jobs();
-        let feeder = async {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let early = marker.exists();
-            feed(&f1, "one").await;
-            // t3 reads f2 only once the write has run.
-            mu_testutil::wait_until("the write", || marker.exists()).await;
-            feed(&f2, "three").await;
-            early
-        };
-        let ((), early) = within(futures_util::future::join(a.turn(Some("go".to_string().into())), feeder)).await;
-        assert!(!early, "the write waited for the read before it");
+        within(futures_util::future::join(a.turn(Some("go".into())), feed(&f1, "one"))).await;
         let r = results(&a);
         assert_eq!(r.len(), 3, "{r:?}");
-        assert!(r[0].1.contains("one") && r[2].1.contains("three"), "{r:?}");
+        assert!(r.iter().all(|(err, _)| !err), "{r:?}");
+        assert!(r[0].1.contains("one") && r[2].1.contains("written by t2"), "{r:?}");
         assert_eq!(call_events(drain(&mut rx)), ["start t1", "end t1", "start t2", "end t2", "start t3", "end t3"]);
+    });
+}
+
+#[test]
+fn an_exec_can_run_beside_an_earlier_read() {
+    run(async {
+        let dir = tmp_dir();
+        fifo(&dir, "gate");
+        let script = vec![
+            Ok(assistant(
+                vec![
+                    bash_call("t1", json!({"command": "cat gate"})),
+                    bash_call("t2", json!({"command": "printf 'first output' > gate && printf 'second output'"})),
+                ],
+                StopReason::ToolUse,
+            )),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ];
+        let (mut a, mut rx) = agent_in(script, Configs::default(), RunConfig::default(), dir);
+        a.enable_jobs();
+        // t1 cannot finish until t2 opens the other end of the FIFO.
+        within(a.turn(Some("go".into()))).await;
+        let r = results(&a);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(!r[0].0 && r[0].1.contains("first output"), "{r:?}");
+        assert!(!r[1].0 && r[1].1.contains("second output"), "{r:?}");
+        assert_eq!(call_events(drain(&mut rx)), ["start t1", "start t2", "end t1", "end t2"]);
+    });
+}
+
+#[test]
+fn a_later_exec_can_bypass_a_read_waiting_for_an_earlier_exec() {
+    run(async {
+        let dir = tmp_dir();
+        fifo(&dir, "exec_gate");
+        fifo(&dir, "read_gate");
+        let script = vec![
+            Ok(assistant(
+                vec![
+                    bash_call("t1", json!({"command": "cat exec_gate > marker"})),
+                    bash_call("t2", json!({"command": "cat marker read_gate"})),
+                    bash_call(
+                        "t3",
+                        json!({"command": concat!(
+                            "printf 'from t1' > exec_gate && ",
+                            "printf 'for t2' > read_gate && printf 'from t3'"
+                        )}),
+                    ),
+                ],
+                StopReason::ToolUse,
+            )),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ];
+        let (mut a, mut rx) = agent_in(script, Configs::default(), RunConfig::default(), dir);
+        a.enable_jobs();
+        // t3 releases t1, then needs t2 to open read_gate. t2 must see t1's finished marker
+        // without waiting for t3 to finish.
+        within(a.turn(Some("go".into()))).await;
+        let r = results(&a);
+        assert_eq!(r.len(), 3, "{r:?}");
+        assert!(r.iter().all(|(err, _)| !err), "{r:?}");
+        assert!(r[1].1.contains("from t1") && r[1].1.contains("for t2"), "{r:?}");
+        assert!(r[2].1.contains("from t3"), "{r:?}");
+        assert!(mu_base::message::check_tool_pairs(&a.messages.to_vec()).is_ok());
+        assert_eq!(call_events(drain(&mut rx)), ["start t1", "start t2", "start t3", "end t1", "end t2", "end t3"]);
     });
 }
 

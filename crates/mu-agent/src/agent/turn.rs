@@ -1,5 +1,5 @@
 use super::*;
-use mu_tools::permissions::Verdict;
+use mu_tools::permissions::{ToolEffect, Verdict};
 
 /// Whether the loop compacts before its next request.
 #[derive(Clone, Copy, PartialEq)]
@@ -704,8 +704,7 @@ impl Agent {
         Some(Flow::Done)
     }
 
-    /// Runs a reply's tool calls in order. Calls that only read and need no approval run together,
-    /// up to `MAX_CONCURRENT_CALLS`; any other call waits for the ones before it and runs alone.
+    /// Writes and approvals separate batches of reads and execs.
     /// Results land in call order. Once the run is cancelled, stopped, steered or a `yield`
     /// succeeded, the rest are skipped with a result. Returns whether a `yield` succeeded.
     async fn run_calls(&mut self, calls: Vec<(String, String, Value)>, cancel: &CancellationToken) -> bool {
@@ -723,21 +722,22 @@ impl Agent {
                 && !self.ports.inbox.borrow().stop
                 && !self.ports.inbox.borrow().urgent
                 && !self.budget.as_ref().is_some_and(|b| b.stopped());
-            let together = runnable && self.tools.permissions.runs_concurrently(&self.tools, &name, &args);
-            if !together {
+            if !runnable || self.tools.tool_effect(&name, &args) == ToolEffect::Write {
                 self.run_batch(&mut batch, cancel, &mut pass).await;
                 self.run_alone(i, id, name, args, cancel, &mut pass).await;
                 continue;
             }
             let (args, stop) = self.open_tool(&id, &name, args).await;
-            if stop.is_some() {
+            // A hook can change a shell command or make it interactive.
+            let effect = self.tools.tool_effect(&name, &args);
+            if stop.is_some() || effect == ToolEffect::Write {
                 self.run_batch(&mut batch, cancel, &mut pass).await;
                 let out = self.run_opened(&id, &name, args, stop, None, cancel).await;
                 self.after_call(i, &id, &name, out, &mut pass);
                 continue;
             }
             match self.verdict_for(&name, &args).await {
-                Verdict::Allow => batch.push(Pending { i, id, name, args }),
+                Verdict::Allow => batch.push(Pending { i, id, name, args, effect }),
                 verdict => {
                     self.run_batch(&mut batch, cancel, &mut pass).await;
                     let out = self.run_opened(&id, &name, args, None, Some(verdict), cancel).await;
@@ -791,20 +791,35 @@ impl Agent {
         let guard = items.iter().find_map(|p| self.wait_guard(&p.name, &p.args));
         let wait = guard.as_ref().map(|g| g.token());
         let call = self.call_token(cancel);
-        let mut outs: Vec<ToolOutput> = {
-            use futures_util::StreamExt;
-            let this = &*self;
-            futures_util::stream::iter(&items)
-                .map(|p| this.exec_tool(&p.id, &p.name, &p.args, &call, wait.clone()))
-                .buffered(MAX_CONCURRENT_CALLS)
-                .collect()
-                .await
-        };
-        drop(guard);
-        for out in &mut outs {
-            Self::mark_interrupted(&call, cancel, out);
+        let mut outs: Vec<Option<ToolOutput>> = (0..items.len()).map(|_| None).collect();
+        {
+            use futures_util::{StreamExt, stream::FuturesUnordered};
+            let mut reads = (0..items.len()).filter(|&i| items[i].effect == ToolEffect::Read).peekable();
+            let mut execs = (0..items.len()).filter(|&i| items[i].effect == ToolEffect::Exec).peekable();
+            let mut unsettled = execs.clone();
+            let mut running = FuturesUnordered::new();
+            loop {
+                // A blocked read must not hold up a later exec. Only earlier execs block it.
+                while unsettled.next_if(|&i| outs[i].is_some()).is_some() {}
+                let barrier = unsettled.peek().copied().unwrap_or(items.len());
+                while !call.is_cancelled()
+                    && !wait.as_ref().is_some_and(CancellationToken::is_cancelled)
+                    && running.len() < MAX_CONCURRENT_CALLS
+                {
+                    let Some(i) = reads.next_if(|&i| i < barrier).or_else(|| execs.next()) else { break };
+                    let p = &items[i];
+                    let fut = self.exec_tool(&p.id, &p.name, &p.args, &call, wait.clone());
+                    running.push(async move { (i, fut.await) });
+                }
+                let Some((i, out)) = running.next().await else { break };
+                outs[i] = Some(out);
+            }
         }
+        drop(guard);
         for (p, out) in items.into_iter().zip(outs) {
+            let mut out =
+                out.unwrap_or_else(|| ToolOutput::err(if cancel.is_cancelled() { SKIP_ABORTED } else { SKIP_STEER }));
+            Self::mark_interrupted(&call, cancel, &mut out);
             let out = self.end_tool(&p.id, &p.name, p.args, None, out).await;
             self.after_call(p.i, &p.id, &p.name, out, pass);
         }
@@ -832,7 +847,7 @@ impl Agent {
     }
 }
 
-/// The most read-only calls of one message that run at the same time.
+/// The most calls of one message that run at the same time.
 const MAX_CONCURRENT_CALLS: usize = 8;
 
 /// How far a message's calls have got.
@@ -846,6 +861,7 @@ struct CallPass {
 
 /// A call that has started and passed the gate, waiting for its group to run.
 struct Pending {
+    effect: ToolEffect,
     i: usize,
     id: String,
     name: String,

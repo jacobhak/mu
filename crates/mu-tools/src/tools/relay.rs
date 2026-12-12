@@ -1250,6 +1250,7 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
         assert_eq!(defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["web_search"]);
         let tools = crate::tools::Tools::new(std::env::temp_dir(), rig.plugins.clone());
         assert_eq!(tools.access("web_search"), Access::Read);
+        assert_eq!(tools.tool_effect("web_search", &serde_json::Value::Null), crate::permissions::ToolEffect::Read);
         // A relayed process passes what it was given on to its own children.
         assert_eq!(rig.plugins.relay_tools_payload(), payload.as_array().unwrap().clone());
         rig.plugins.set_relay_tools(None);
