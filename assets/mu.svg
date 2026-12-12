@@ -1,22 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#181D27"/>
-      <stop offset="100%" stop-color="#0D1016"/>
-    </linearGradient>
-    <radialGradient id="cursorGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#36E2A5" stop-opacity="0.38"/>
-      <stop offset="100%" stop-color="#36E2A5" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect x="0" y="0" width="1024" height="1024" fill="url(#screen)"/>
-  <g transform="translate(512 512) scale(1.24) translate(-512 -512)">
-    <circle cx="716" cy="540" r="170" fill="url(#cursorGlow)"/>
-    <g fill="none" stroke="#F0F3F8" stroke-width="68" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M 304 334 L 304 724"/>
-      <path d="M 304 494 C 304 600, 366 634, 434 634 C 502 634, 550 588, 550 506 L 550 334"/>
-      <path d="M 550 506 L 550 626"/>
-    </g>
-    <rect x="640" y="340" width="96" height="296" rx="22" fill="#36E2A5"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 192 192">
+  <rect width="192" height="192" rx="40" fill="#161A22"/>
+  <!-- Menlo Regular, Greek small letter mu (U+03BC), in font units. -->
+  <path fill="#F7F7F7" transform="translate(36.855 123.693) scale(.06847545 -.06847545)"
+        d="M195 -428 V1120 H379 V424
+           Q379 282 439 206.5 T610 131
+           Q737 131 801.5 216 T866 467
+           V1120 H1051 V256
+           Q1051 197 1067 169 T1116 141
+           Q1125 141 1139.5 146 T1182 164
+           V16 Q1144 -7 1110 -18 T1042 -29
+           Q980 -29 942.5 10.5 T893 129
+           Q847 49 780.5 10 T625 -29
+           Q533 -29 469.5 9 T362 127
+           V-428 Z"/>
+  <rect x="131.793" y="51.693" width="10" height="72" fill="#36E0AB"/>
 </svg>
