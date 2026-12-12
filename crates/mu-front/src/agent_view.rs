@@ -210,6 +210,9 @@ pub struct AgentView {
     /// Files the tools touched or replies mentioned, newest first, for `/open`.
     pub recent_files: VecDeque<String>,
     reply_text: String,
+    reply_start: u64,
+    /// A single reply can commit several prose blocks as it streams.
+    reply_blocks: VecDeque<std::ops::Range<u64>>,
     /// Embedded terminal of a running `bash` call with `pty: true`.
     pub pty: Option<Terminal>,
     pub running: bool,
@@ -318,6 +321,8 @@ impl AgentView {
             bash_cmds: Vec::new(),
             recent_files: Default::default(),
             reply_text: String::new(),
+            reply_start: FIRST_ID,
+            reply_blocks: VecDeque::new(),
             pty: None,
             running: false,
             observing: false,
@@ -834,6 +839,9 @@ impl AgentView {
                 self.push_block(Block::UserPrompt { text, command, images });
             }
             AgentEvent::Text(s) => {
+                if self.reply_text.is_empty() {
+                    self.reply_start = self.next_id;
+                }
                 self.reply_text.push_str(&s);
                 self.stream.queue_reveal(Kind::Text, s);
                 self.drain();
@@ -1118,9 +1126,20 @@ impl AgentView {
     /// before a tool call is committed when the call starts, above the call's entry, not when the message ends.
     fn end_text_block(&mut self) {
         note_mentioned(&mut self.recent_files, &self.reply_text);
-        self.reply_text.clear();
         self.stream.end_block();
         self.drain();
+        if !self.reply_text.trim().is_empty() {
+            self.reply_blocks.push_back(self.reply_start..self.next_id);
+            while self.reply_blocks.len() > self.stream.replies.len() {
+                self.reply_blocks.pop_front();
+            }
+        }
+        self.reply_text.clear();
+    }
+
+    /// Index in `replies` for a prose block, unless it is still live or outside the retained history.
+    pub fn reply_index(&self, block: BlockId) -> Option<usize> {
+        self.reply_blocks.iter().position(|ids| ids.contains(&block.0))
     }
 
     /// Builds a live job row from its status and the latest session usage read by the client.

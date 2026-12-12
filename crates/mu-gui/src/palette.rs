@@ -233,7 +233,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("host_picker", "Session: choose host"),
     ("toggle_todo", "Session: toggle todo list"),
     ("preview_attachment", "Session: preview attached image"),
-    ("reply", "Session: transcript cursor"),
+    ("reply", "Session: pick a reply to quote"),
     ("edit_external", "Session: edit prompt in external editor"),
 ];
 

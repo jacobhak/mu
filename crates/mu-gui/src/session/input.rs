@@ -41,6 +41,9 @@ impl SessionView {
             } else {
                 false
             }
+        } else if self.reply.is_some() {
+            self.reply_key(key, window, cx);
+            true
         } else if self.cursor.is_some() {
             self.cursor_key(key, window, cx)
         } else if let Some(p) = self.agent.pty.as_ref() {
@@ -147,8 +150,9 @@ impl SessionView {
                     self.pointer.quick_draft = Some(last);
                 }
             }
-            ("chat", "reply") => self.enter_cursor(),
+            ("chat", "reply") => self.open_reply(None, window, cx),
             ("chat", "edit_external") => self.edit_composer(window, cx),
+            ("reply", name) if self.reply.is_some() => return self.reply_action(name, window, cx),
             ("reply", name) => self.cursor_run(name, window, cx),
             // Queue, history and completion are the composer's own keys (`on_composer`). The window's actions are the
             // shell's, which sees the same key (`shell.rs`).
@@ -437,7 +441,7 @@ impl SessionView {
             }
             CursorOut::Quote(texts) => {
                 self.cursor = None;
-                self.composer.update(cx, |c, cx| c.quote(&texts, window, cx));
+                self.quote_transcript(&texts, window, cx);
             }
             CursorOut::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             CursorOut::Fold(id) => transcript::toggle(&mut self.agent, id),
@@ -453,6 +457,20 @@ impl SessionView {
             self.transcript.new_output = false;
         }
         self.reveal_cursor();
+    }
+
+    /// The composer expects formatted quotes; transcript selections contain plain text or raw Markdown.
+    pub(super) fn quote_transcript(&mut self, texts: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let quotes: Vec<_> = texts
+            .iter()
+            .map(|text| {
+                text.lines()
+                    .map(|line| if line.is_empty() { ">".to_string() } else { format!("> {line}") })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        self.composer.update(cx, |c, cx| c.quote(&quotes, window, cx));
     }
 
     pub(super) fn enter_cursor(&mut self) {

@@ -304,6 +304,12 @@ impl Render for SessionView {
             .child(content)
             .children(quick)
             .children(context_menu)
+            .children(
+                self.reply
+                    .as_ref()
+                    .filter(|_| !self.request_docked())
+                    .map(|s| crate::views::reply::render(s, &self.t, cx)),
+            )
     }
 }
 

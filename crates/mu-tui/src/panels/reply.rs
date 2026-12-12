@@ -1,824 +1,76 @@
-//! The reply picker (Ctrl+R, `/reply`): choose sentences, list items, table rows, code lines or
-//! word ranges of an assistant reply and quote them into the composer as markdown blockquotes.
-//!
-//! A reply becomes a list of units. Every word of every unit has one global index, and a marked
-//! or selected span is a half-open range of those indices, so a selection can start and end
-//! anywhere, including inside a sentence, and merging adjacent marks is plain interval merging.
+//! Terminal layout and event adapter for the shared reply picker.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyEvent, KeyEventKind};
 use crossterm::style::{Attribute, ContentStyle};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use mu_front::reply::{CELL_SEP, Kind, ReplyPicker as Picker, runs};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::keymap::{self, Keymap, KeymapExt as _};
+pub use mu_front::reply::ReplyResult;
+
+use crate::keymap::{self, Keymap};
+use crate::term::input::key_of;
 use crate::text::accent;
 use crate::text::line::{self, Line, dim, span};
 use crate::theme::{self, Role};
 use crate::widgets::frame::Frame;
 
-/// Columns the marker gutter takes at the left of every body row.
 const GUTTER: usize = 2;
-/// List items longer than this (bytes) are split into sentences too.
-const LONG_ITEM: usize = 120;
-/// Words that end in a period without ending a sentence (compared lowercased).
-const ABBREVIATIONS: &[&str] =
-    &["vs", "etc", "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "no", "cf", "al", "approx", "fig", "vol"];
-/// Separates the cells of a table row in the unit text (and the quoted text).
-const CELL_SEP: &str = "·";
-const OPTS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Para,
-    Item,
-    Heading,
-    Row,
-    Code,
-}
-
-/// One logical piece of a reply: a sentence, a list item, a heading, a table row or a code line.
-#[derive(Debug, PartialEq)]
-pub struct Unit {
-    /// Plain projection: no markup, inline code keeps its backticks, whitespace is single spaces
-    /// (code lines keep their indentation).
-    pub text: String,
-    pub kind: Kind,
-    /// Prefix of the first display row (bullet, number, indentation) and of the others.
-    pub lead: String,
-    pub cont: String,
-    /// Units with the same block are one paragraph or item: they join with a space when quoted.
-    block: usize,
-    /// Byte ranges of the words in `text`.
-    words: Vec<(usize, usize)>,
-}
-
-/// Byte ranges of the whitespace-separated runs of `s`.
-fn runs(s: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut start = None;
-    for (i, c) in s.char_indices() {
-        match (c.is_whitespace(), start) {
-            (true, Some(a)) => {
-                out.push((a, i));
-                start = None;
-            }
-            (false, None) => start = Some(i),
-            _ => {}
-        }
-    }
-    if let Some(a) = start {
-        out.push((a, s.len()));
-    }
-    out
-}
-
-fn normalise(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-impl Unit {
-    fn new(text: String, kind: Kind, lead: String, cont: String, block: usize) -> Unit {
-        let words = runs(&text).into_iter().filter(|&(a, b)| kind != Kind::Row || &text[a..b] != CELL_SEP).collect();
-        Unit { text, kind, lead, cont, block, words }
-    }
-}
-
-fn starts_sentence(c: char) -> bool {
-    c.is_uppercase() || c.is_ascii_digit() || matches!(c, '"' | '\'' | '“' | '‘' | '`')
-}
-
-/// Whether the word before a terminator lets a sentence end there. Dotted words (`e.g`, `v1.2`,
-/// `Cargo.toml`), paths and URLs never end a sentence; a lone initial or a list number does not
-/// either.
-fn may_end(word: &str, single_dot: bool) -> bool {
-    if word.is_empty() || word.contains(['.', '/', '\\', '@']) {
-        return false;
-    }
-    let lower = word.to_lowercase();
-    if lower.starts_with("www") {
-        return false;
-    }
-    if single_dot {
-        if ABBREVIATIONS.contains(&lower.as_str()) {
-            return false;
-        }
-        if word.chars().count() == 1 && word.chars().all(char::is_alphabetic) {
-            return false;
-        }
-        if word.len() <= 2 && word.chars().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Byte offsets where a sentence after the first one starts in `s` (whitespace already normalised).
-/// A terminator (`.` `!` `?`, optionally followed by closing brackets or quotes) splits only when
-/// whitespace and then an uppercase letter, digit, quote or backtick follow, and it is not inside
-/// a code span.
-fn sentence_starts(s: &str) -> Vec<usize> {
-    let cs: Vec<(usize, char)> = s.char_indices().collect();
-    let mut starts = Vec::new();
-    let mut code = false;
-    let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i].1;
-        if c == '`' {
-            code = !code;
-            i += 1;
-            continue;
-        }
-        if code || !matches!(c, '.' | '!' | '?') {
-            i += 1;
-            continue;
-        }
-        let first = i;
-        let mut j = i;
-        while j + 1 < cs.len() && matches!(cs[j + 1].1, '.' | '!' | '?') {
-            j += 1;
-        }
-        i = j + 1;
-        let mut k = i;
-        while k < cs.len() && matches!(cs[k].1, ')' | ']' | '"' | '\'' | '”' | '’') {
-            k += 1;
-        }
-        if k >= cs.len() || !cs[k].1.is_whitespace() {
-            continue;
-        }
-        let mut m = k;
-        while m < cs.len() && cs[m].1.is_whitespace() {
-            m += 1;
-        }
-        if m >= cs.len() || !starts_sentence(cs[m].1) {
-            continue;
-        }
-        let before = &s[..cs[first].0];
-        let word = before.rsplit(char::is_whitespace).next().unwrap_or("");
-        let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
-        if may_end(word, c == '.' && j == first) {
-            starts.push(cs[m].0);
-            i = m;
-        }
-    }
-    starts
-}
-
-/// The sentences of a whitespace-normalised paragraph.
-pub fn split_sentences(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut prev = 0;
-    for st in sentence_starts(s) {
-        out.push(s[prev..st].trim().to_string());
-        prev = st;
-    }
-    out.push(s[prev..].trim().to_string());
-    out.retain(|x| !x.is_empty());
-    out
-}
-
-/// Turns the raw markdown of one reply into its units, in document order.
-pub fn parse(md: &str) -> Vec<Unit> {
-    let mut b = Builder::default();
-    for ev in Parser::new_ext(md, OPTS) {
-        b.event(ev);
-    }
-    b.finish()
-}
-
-/// A block still being collected. Inline text goes here until the block closes.
-struct Pend {
-    kind: Kind,
-    lead: String,
-    cont: String,
-    text: String,
-    cells: Vec<String>,
-}
-
-#[derive(Default)]
-struct Builder {
-    units: Vec<Unit>,
-    cur: Option<Pend>,
-    /// Continuation prefix of each open list item, innermost last.
-    items: Vec<String>,
-    /// One entry per open list: its next number, or `None` for a bullet list.
-    lists: Vec<Option<u64>>,
-    block: usize,
-    /// Text of the open code block.
-    code: Option<String>,
-}
-
-impl Builder {
-    fn base(&self) -> String {
-        self.items.last().cloned().unwrap_or_default()
-    }
-
-    fn open(&mut self, kind: Kind, lead: String, cont: String) {
-        self.flush();
-        self.cur = Some(Pend { kind, lead, cont, text: String::new(), cells: Vec::new() });
-    }
-
-    fn flush(&mut self) {
-        let Some(p) = self.cur.take() else { return };
-        let text = match p.kind {
-            Kind::Row => {
-                p.cells.iter().filter(|c| !c.is_empty()).cloned().collect::<Vec<_>>().join(&format!(" {CELL_SEP} "))
-            }
-            _ => normalise(&p.text),
-        };
-        if text.is_empty() {
-            return;
-        }
-        self.block += 1;
-        let pieces = match p.kind {
-            Kind::Para => split_sentences(&text),
-            Kind::Item if text.len() > LONG_ITEM => split_sentences(&text),
-            _ => vec![text],
-        };
-        for (i, t) in pieces.into_iter().enumerate() {
-            let lead = if i == 0 { p.lead.clone() } else { p.cont.clone() };
-            self.units.push(Unit::new(t, p.kind, lead, p.cont.clone(), self.block));
-        }
-    }
-
-    fn event(&mut self, ev: Event<'_>) {
-        match ev {
-            Event::Start(tag) => self.start(tag),
-            Event::End(end) => self.end(end),
-            Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) | Event::FootnoteReference(t) => self.text(&t),
-            Event::Code(t) => self.text(&format!("`{t}`")),
-            Event::SoftBreak | Event::HardBreak => self.text(" "),
-            Event::TaskListMarker(done) => {
-                let parent = self.items.len().checked_sub(2).map(|i| self.items[i].clone()).unwrap_or_default();
-                if let Some(p) = self.cur.as_mut()
-                    && p.kind == Kind::Item
-                {
-                    p.lead = format!("{parent}{} ", if done { "☑" } else { "☐" });
-                }
-            }
-            Event::Rule => self.flush(),
-            _ => {}
-        }
-    }
-
-    fn start(&mut self, tag: Tag<'_>) {
-        match tag {
-            Tag::Paragraph => {
-                // A loose item's first paragraph continues the item, so it keeps the bullet.
-                let in_item = matches!(&self.cur, Some(p) if p.kind == Kind::Item && p.text.is_empty());
-                if !in_item {
-                    let b = self.base();
-                    self.open(Kind::Para, b.clone(), b);
-                }
-            }
-            Tag::Heading { .. } => self.open(Kind::Heading, String::new(), String::new()),
-            Tag::CodeBlock(_) => {
-                self.flush();
-                self.code = Some(String::new());
-            }
-            Tag::List(start) => {
-                self.flush();
-                self.lists.push(start);
-            }
-            Tag::Item => {
-                let parent = self.base();
-                let marker = match self.lists.last_mut() {
-                    Some(Some(n)) => {
-                        let m = format!("{n}. ");
-                        *n += 1;
-                        m
-                    }
-                    _ => "• ".to_string(),
-                };
-                let cont = format!("{parent}{}", " ".repeat(UnicodeWidthStr::width(marker.as_str())));
-                self.open(Kind::Item, format!("{parent}{marker}"), cont.clone());
-                self.items.push(cont);
-            }
-            Tag::BlockQuote(_) | Tag::Table(_) => self.flush(),
-            Tag::TableHead | Tag::TableRow => {
-                let b = self.base();
-                self.open(Kind::Row, b.clone(), b);
-            }
-            Tag::TableCell => {
-                if let Some(p) = self.cur.as_mut() {
-                    p.text.clear();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn end(&mut self, end: TagEnd) {
-        match end {
-            TagEnd::Paragraph
-            | TagEnd::Heading(_)
-            | TagEnd::BlockQuote(_)
-            | TagEnd::Table
-            | TagEnd::TableHead
-            | TagEnd::TableRow => self.flush(),
-            TagEnd::Item => {
-                self.flush();
-                self.items.pop();
-            }
-            TagEnd::List(_) => {
-                self.flush();
-                self.lists.pop();
-            }
-            TagEnd::CodeBlock => {
-                if let Some(body) = self.code.take() {
-                    self.code_units(&body);
-                }
-            }
-            TagEnd::TableCell => {
-                if let Some(p) = self.cur.as_mut() {
-                    let c = normalise(&p.text);
-                    p.text.clear();
-                    p.cells.push(c);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn text(&mut self, t: &str) {
-        if let Some(code) = self.code.as_mut() {
-            code.push_str(t);
-            return;
-        }
-        if self.cur.is_none() {
-            let b = self.base();
-            self.open(Kind::Para, b.clone(), b);
-        }
-        if let Some(p) = self.cur.as_mut() {
-            p.text.push_str(t);
-        }
-    }
-
-    /// Each non-blank line of a code block is a unit; the fence lines are not.
-    fn code_units(&mut self, body: &str) {
-        self.block += 1;
-        let base = self.base();
-        for line in body.lines() {
-            let t = line.trim_end().replace('\t', "    ");
-            if t.trim().is_empty() {
-                continue;
-            }
-            self.units.push(Unit::new(t, Kind::Code, base.clone(), base.clone(), self.block));
-        }
-    }
-
-    fn finish(mut self) -> Vec<Unit> {
-        self.flush();
-        self.units.retain(|u| !u.words.is_empty());
-        self.units
-    }
-}
-
-/// The units of one reply with the global word numbering the picker works in.
-pub struct Doc {
-    units: Vec<Unit>,
-    /// Unit of each word.
-    word_unit: Vec<usize>,
-    /// Global word range `[first, end)` of each unit.
-    unit_span: Vec<(usize, usize)>,
-}
-
-impl Doc {
-    fn new(units: Vec<Unit>) -> Doc {
-        let mut word_unit = Vec::new();
-        let mut unit_span = Vec::new();
-        for (u, unit) in units.iter().enumerate() {
-            let s = word_unit.len();
-            word_unit.extend(std::iter::repeat_n(u, unit.words.len()));
-            unit_span.push((s, word_unit.len()));
-        }
-        Doc { units, word_unit, unit_span }
-    }
-
-    /// The markdown of words `[lo, hi)`. Pieces of one paragraph join with a space; list items
-    /// keep their marker and break lines; other blocks are separated by a blank line and
-    /// consecutive code lines sit in one fence, so the quote renders with its structure.
-    fn quote_text(&self, lo: usize, hi: usize) -> String {
-        let mut out = String::new();
-        let mut prev: Option<&Unit> = None;
-        for u in self.word_unit[lo]..=self.word_unit[hi - 1] {
-            let unit = &self.units[u];
-            let (ws, we) = self.unit_span[u];
-            let (a, b) = (lo.max(ws), hi.min(we));
-            let start = if a == ws { 0 } else { unit.words[a - ws].0 };
-            let end = if b == we { unit.text.len() } else { unit.words[b - ws - 1].1 };
-            let code = unit.kind == Kind::Code;
-            match prev {
-                None if code => out.push_str("```\n"),
-                None => {}
-                Some(p) => {
-                    let pc = p.kind == Kind::Code;
-                    out.push_str(match (pc, code) {
-                        (true, true) => "\n",
-                        (true, false) => "\n```\n\n",
-                        (false, true) => "\n\n```\n",
-                        (false, false) if p.block == unit.block => " ",
-                        (false, false) if p.kind == Kind::Item && unit.kind == Kind::Item => "\n",
-                        (false, false) => "\n\n",
-                    });
-                }
-            }
-            if unit.kind == Kind::Item && a == ws && !unit.lead.trim().is_empty() {
-                out.push_str(&unit.lead.replace('•', "-").replace('☑', "- [x]").replace('☐', "- [ ]"));
-            }
-            out.push_str(&unit.text[start..end]);
-            prev = Some(unit);
-        }
-        if prev.is_some_and(|p| p.kind == Kind::Code) {
-            out.push_str("\n```");
-        }
-        out
-    }
-
-    /// The blockquote for words `[lo, hi)`: every line prefixed `> `.
-    fn block(&self, lo: usize, hi: usize) -> String {
-        let lines = self.quote_text(lo, hi);
-        lines
-            .lines()
-            .map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
-/// Merges overlapping and touching ranges.
-fn merge(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    v.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for (a, b) in v {
-        match out.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => out.push((a, b)),
-        }
-    }
-    out
-}
-
-fn add(v: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
-    v.push((lo, hi));
-    *v = merge(std::mem::take(v));
-}
-
-fn remove(v: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
-    let mut out = Vec::new();
-    for (a, b) in v.drain(..) {
-        if b <= lo || a >= hi {
-            out.push((a, b));
-        } else {
-            if a < lo {
-                out.push((a, lo));
-            }
-            if b > hi {
-                out.push((hi, b));
-            }
-        }
-    }
-    *v = out;
-}
-
-fn covered(v: &[(usize, usize)], lo: usize, hi: usize) -> bool {
-    v.iter().any(|&(a, b)| a <= lo && hi <= b)
-}
-
-fn touches(v: &[(usize, usize)], lo: usize, hi: usize) -> bool {
-    v.iter().any(|&(a, b)| a < hi && lo < b)
-}
-
-/// One reply with its own marks, cursor and scroll position.
-struct View {
-    doc: Doc,
-    /// Marked word ranges, sorted and merged.
-    marks: Vec<(usize, usize)>,
-    /// Cursor word.
-    cur: usize,
-    /// Selection anchor; the selection runs between it and the cursor word, both included.
-    anchor: Option<usize>,
-    /// Whether the cursor word is shown: only after a left/right move, so plain sentence
-    /// navigation highlights the unit, not a word.
-    word_mode: bool,
-    /// First body row shown.
+struct Layout {
     top: usize,
-    /// Body rows of each unit and the row of each word, from the last render.
-    unit_rows: Vec<(usize, usize)>,
-    word_row: Vec<usize>,
-    /// Body rows of the last render.
+    unit_starts: Vec<usize>,
     body_h: usize,
-    /// Vim count typed so far (`3j`); 0 when none.
-    count: usize,
-    /// A `g` was just pressed (`gg`).
-    pending_g: bool,
 }
 
-/// A cursor move; the `bool` extends the selection.
-#[derive(Clone, Copy)]
-enum Mv {
-    Up(bool),
-    Down(bool),
-    Left(bool),
-    Right(bool),
-    Page(isize, bool),
-    Half(isize),
-    Top(bool),
-    Bottom(bool),
-    UnitStart,
-    UnitEnd,
-    Block(isize),
+pub struct ReplyPicker {
+    core: Picker,
+    layouts: Vec<Layout>,
 }
 
-/// The cursor move a key stands for.
-fn motion(k: &KeyEvent, km: &Keymap) -> Option<Mv> {
-    let table: [(&keymap::Bind, Mv); 22] = [
-        (&keymap::REPLY_UP, Mv::Up(false)),
-        (&keymap::REPLY_DOWN, Mv::Down(false)),
-        (&keymap::REPLY_LEFT, Mv::Left(false)),
-        (&keymap::REPLY_RIGHT, Mv::Right(false)),
-        (&keymap::REPLY_EXTEND_UP, Mv::Up(true)),
-        (&keymap::REPLY_EXTEND_DOWN, Mv::Down(true)),
-        (&keymap::REPLY_EXTEND_LEFT, Mv::Left(true)),
-        (&keymap::REPLY_EXTEND_RIGHT, Mv::Right(true)),
-        (&keymap::REPLY_PAGE_UP, Mv::Page(-1, false)),
-        (&keymap::REPLY_PAGE_DOWN, Mv::Page(1, false)),
-        (&keymap::REPLY_EXTEND_PAGE_UP, Mv::Page(-1, true)),
-        (&keymap::REPLY_EXTEND_PAGE_DOWN, Mv::Page(1, true)),
-        (&keymap::REPLY_HALF_UP, Mv::Half(-1)),
-        (&keymap::REPLY_HALF_DOWN, Mv::Half(1)),
-        (&keymap::REPLY_TOP, Mv::Top(false)),
-        (&keymap::REPLY_BOTTOM, Mv::Bottom(false)),
-        (&keymap::REPLY_EXTEND_TOP, Mv::Top(true)),
-        (&keymap::REPLY_EXTEND_BOTTOM, Mv::Bottom(true)),
-        (&keymap::REPLY_UNIT_START, Mv::UnitStart),
-        (&keymap::REPLY_UNIT_END, Mv::UnitEnd),
-        (&keymap::REPLY_BLOCK_PREV, Mv::Block(-1)),
-        (&keymap::REPLY_BLOCK_NEXT, Mv::Block(1)),
-    ];
-    table.into_iter().find(|(b, _)| km.hit_event(b, k)).map(|(_, mv)| mv)
-}
-
-/// What a key did to the picker.
-#[derive(Debug, PartialEq)]
-pub enum ReplyResult {
-    Pending,
-    /// Close without a change.
-    Close,
-    /// Insert these blockquotes into the composer.
-    Quote(Vec<String>),
-}
-
-impl View {
-    fn new(units: Vec<Unit>) -> View {
-        View {
-            doc: Doc::new(units),
-            marks: Vec::new(),
-            cur: 0,
-            anchor: None,
-            word_mode: false,
-            top: 0,
-            unit_rows: Vec::new(),
-            word_row: Vec::new(),
-            body_h: 1,
-            count: 0,
-            pending_g: false,
-        }
+impl ReplyPicker {
+    pub fn open(replies: &[String]) -> Option<Self> {
+        let core = Picker::open(replies)?;
+        let layouts = (0..core.len()).map(|_| Layout { top: 0, unit_starts: Vec::new(), body_h: 1 }).collect();
+        Some(Self { core, layouts })
     }
 
-    fn words(&self) -> usize {
-        self.doc.word_unit.len()
-    }
-
-    fn unit(&self, g: usize) -> usize {
-        self.doc.word_unit[g]
-    }
-
-    fn span(&self, u: usize) -> (usize, usize) {
-        self.doc.unit_span[u]
-    }
-
-    fn key(&mut self, k: KeyEvent, km: &Keymap) -> ReplyResult {
-        let pending_g = std::mem::take(&mut self.pending_g);
-        if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            && let KeyCode::Char(d @ '0'..='9') = k.code
-            && (d != '0' || self.count > 0)
-        {
-            self.count = (self.count * 10 + (d as usize - '0' as usize)).min(999);
+    pub fn on_key(&mut self, k: KeyEvent, km: &Keymap) -> ReplyResult {
+        if k.kind == KeyEventKind::Release {
             return ReplyResult::Pending;
         }
-        let had_count = self.count > 0;
-        let n = std::mem::take(&mut self.count).max(1);
-        if km.hit_event(&keymap::REPLY_CANCEL, &k) {
-            // Cancel first drops a pending count or selection, then closes.
-            return if self.anchor.take().is_none() && !had_count { ReplyResult::Close } else { ReplyResult::Pending };
-        }
-        if km.hit_event(&keymap::REPLY_QUOTE, &k) {
-            self.take_selection();
-            return ReplyResult::Quote(self.quotes());
-        }
-        if km.hit_event(&keymap::REPLY_GOTO_PREFIX, &k) && !pending_g {
-            self.pending_g = true;
-            return ReplyResult::Pending;
-        }
-        if km.hit_event(&keymap::REPLY_MARK, &k) {
-            if !self.take_selection() {
-                self.toggle_unit();
-            }
-            return ReplyResult::Pending;
-        }
-        if km.hit_event(&keymap::REPLY_CLEAR, &k) {
-            self.marks.clear();
-            self.anchor = None;
-            return ReplyResult::Pending;
-        }
-        if km.hit_event(&keymap::REPLY_CLOSE, &k) {
-            return ReplyResult::Close;
-        }
-        let mv = if km.hit_event(&keymap::REPLY_GOTO_PREFIX, &k) {
-            Mv::Top(false)
-        } else if let Some(mv) = motion(&k, km) {
-            mv
+        let layout = &self.layouts[self.core.index()];
+        if let Some(key) = key_of(&k) {
+            self.core.on_key(&key, km, layout.body_h, &layout.unit_starts)
         } else {
-            return ReplyResult::Pending;
-        };
-        // A counted word move moves at once instead of first revealing the cursor word.
-        if n > 1 && matches!(mv, Mv::Left(false) | Mv::Right(false)) {
-            self.word_mode = true;
-        }
-        for _ in 0..n {
-            self.step(mv);
-        }
-        ReplyResult::Pending
-    }
-
-    fn step(&mut self, mv: Mv) {
-        match mv {
-            Mv::Up(x) => self.up(x),
-            Mv::Down(x) => self.down(x),
-            Mv::Left(x) => self.left(x),
-            Mv::Right(x) => self.right(x),
-            Mv::Page(d, x) => self.page(d, self.body_h, x),
-            Mv::Half(d) => self.page(d, (self.body_h / 2).max(1), false),
-            Mv::Top(x) => self.go(0, x),
-            Mv::Bottom(x) => self.go(self.words() - 1, x),
-            Mv::UnitStart => {
-                self.go(self.span(self.unit(self.cur)).0, false);
-                self.word_mode = true;
-            }
-            Mv::UnitEnd => {
-                self.go(self.span(self.unit(self.cur)).1 - 1, false);
-                self.word_mode = true;
-            }
-            Mv::Block(d) => self.block(d),
+            self.core.run("", layout.body_h)
         }
     }
 
-    /// The selected words `[start, end)`, if a selection is active.
-    fn sel(&self) -> Option<(usize, usize)> {
-        self.anchor.map(|a| (a.min(self.cur), a.max(self.cur) + 1))
-    }
-
-    /// Moves the cursor; `extend` keeps or starts a selection, otherwise it is dropped.
-    fn go(&mut self, to: usize, extend: bool) {
-        self.anchor = if extend { Some(self.anchor.unwrap_or(self.cur)) } else { None };
-        self.cur = to;
-        self.word_mode = false;
-    }
-
-    /// Turns the selection into a mark. Returns whether there was one.
-    fn take_selection(&mut self) -> bool {
-        let Some((s, e)) = self.sel() else { return false };
-        self.anchor = None;
-        add(&mut self.marks, s, e);
-        true
-    }
-
-    /// Up and Down go to the neighbouring unit. Extending first goes to the edge of the current
-    /// unit, then on by whole units.
-    fn up(&mut self, extend: bool) {
-        let u = self.unit(self.cur);
-        let (s, _) = self.span(u);
-        if extend && self.cur != s {
-            self.go(s, true);
-        } else if u > 0 {
-            self.go(self.span(u - 1).0, extend);
-        } else {
-            self.go(self.cur, extend);
-        }
-    }
-
-    fn down(&mut self, extend: bool) {
-        let u = self.unit(self.cur);
-        let (_, e) = self.span(u);
-        if extend && self.cur != e - 1 {
-            self.go(e - 1, true);
-        } else if u + 1 < self.doc.units.len() {
-            let (s, e) = self.span(u + 1);
-            self.go(if extend { e - 1 } else { s }, extend);
-        } else {
-            self.go(self.cur, extend);
-        }
-    }
-
-    /// The first plain Left/Right only reveals the cursor word; later ones move it.
-    fn left(&mut self, extend: bool) {
-        let reveal = !extend && !self.word_mode;
-        self.go(if reveal { self.cur } else { self.cur.saturating_sub(1) }, extend);
-        self.word_mode = true;
-    }
-
-    fn right(&mut self, extend: bool) {
-        let reveal = !extend && !self.word_mode;
-        self.go(if reveal { self.cur } else { (self.cur + 1).min(self.words() - 1) }, extend);
-        self.word_mode = true;
-    }
-
-    /// Moves about `rows` body rows. Before the first render (no row map) it moves one unit.
-    fn page(&mut self, dir: isize, rows: usize, extend: bool) {
-        let units = self.doc.units.len();
-        let from = self.unit(self.cur);
-        let mut t = if self.unit_rows.len() == units {
-            let row = self.unit_rows[from].0 as isize + dir * rows as isize;
-            let row = row.max(0) as usize;
-            self.unit_rows.partition_point(|r| r.0 <= row).saturating_sub(1)
-        } else {
-            (from as isize + dir).clamp(0, units as isize - 1) as usize
-        };
-        if dir > 0 && t <= from {
-            t = (from + 1).min(units - 1);
-        }
-        if dir < 0 && t >= from {
-            t = from.saturating_sub(1);
-        }
-        let (s, e) = self.span(t);
-        self.go(if extend && dir > 0 { e - 1 } else { s }, extend);
-    }
-
-    /// The first unit of the block that unit `u` belongs to.
-    fn block_start(&self, u: usize) -> usize {
-        let b = self.doc.units[u].block;
-        (0..=u).find(|&i| self.doc.units[i].block == b).unwrap_or(u)
-    }
-
-    /// `{` and `}`: to the start of the block (the first unit when already there, for `{`), or of
-    /// the next one.
-    fn block(&mut self, dir: isize) {
-        let u = self.unit(self.cur);
-        let first = self.block_start(u);
-        let t = if dir > 0 {
-            let b = self.doc.units[u].block;
-            (u + 1..self.doc.units.len()).find(|&i| self.doc.units[i].block != b)
-        } else if self.cur > self.span(first).0 {
-            Some(first)
-        } else {
-            first.checked_sub(1).map(|p| self.block_start(p))
-        };
-        if let Some(t) = t {
-            self.go(self.span(t).0, false);
-        }
-    }
-
-    fn toggle_unit(&mut self) {
-        let (s, e) = self.span(self.unit(self.cur));
-        if covered(&self.marks, s, e) {
-            remove(&mut self.marks, s, e);
-        } else {
-            add(&mut self.marks, s, e);
-        }
-    }
-
-    /// Marks if any exist, else the current unit.
-    fn quotes(&self) -> Vec<String> {
-        if self.marks.is_empty() {
-            let (s, e) = self.span(self.unit(self.cur));
-            vec![self.doc.block(s, e)]
-        } else {
-            self.marks.iter().map(|&(a, b)| self.doc.block(a, b)).collect()
-        }
-    }
-
-    fn word_style(&self, g: usize, base: ContentStyle) -> ContentStyle {
+    fn word_style(&self, u: usize, k: usize, base: ContentStyle) -> ContentStyle {
         let mut s = base;
-        if self.marks.iter().any(|&(a, b)| a <= g && g < b) {
+        if self.core.marked(u, k) {
             s = theme::get().fg(Role::Accent);
             s.attributes.set(Attribute::Underlined);
         }
-        if self.sel().is_some_and(|(a, b)| a <= g && g < b) {
+        if self.core.selected(u, k) {
             s.attributes.set(Attribute::Reverse);
         }
-        if self.word_mode && g == self.cur {
-            s.attributes.set(Attribute::Reverse);
-            s.attributes.set(Attribute::Bold);
-        } else if !self.word_mode && self.unit(g) == self.unit(self.cur) {
-            s.attributes.set(Attribute::Bold);
+        if u == self.core.current_unit() {
+            if self.core.word_mode() {
+                if k == self.core.current_word() {
+                    s.attributes.set(Attribute::Reverse);
+                    s.attributes.set(Attribute::Bold);
+                }
+            } else {
+                s.attributes.set(Attribute::Bold);
+            }
         }
         s
     }
 
     /// The styled words of a unit, with spaces between them and cell separators shown as `│`.
     fn pieces(&self, u: usize) -> Vec<Piece> {
-        let unit = &self.doc.units[u];
-        let ws = self.span(u).0;
+        let unit = &self.core.units()[u];
         let base = match unit.kind {
             Kind::Heading => {
                 let mut s = theme::get().fg(Role::Strong);
@@ -845,9 +97,8 @@ impl View {
             if unit.kind == Kind::Row && t == CELL_SEP {
                 out.push(Piece { text: "│".into(), style: dim(), word: None, gap: false });
             } else {
-                let g = ws + k;
+                out.push(Piece { text: t.to_string(), style: self.word_style(u, k, base), word: Some(k), gap: false });
                 k += 1;
-                out.push(Piece { text: t.to_string(), style: self.word_style(g, base), word: Some(g), gap: false });
             }
         }
         out
@@ -855,7 +106,7 @@ impl View {
 
     /// Wraps unit `u` to `w` columns. Returns its rows and the row of each word (offset in the unit).
     fn layout(&self, u: usize, w: usize) -> (Vec<Line>, Vec<(usize, usize)>) {
-        let unit = &self.doc.units[u];
+        let unit = &self.core.units()[u];
         let mut wr = Wrap {
             cont: &unit.cont,
             cont_w: UnicodeWidthStr::width(unit.cont.as_str()),
@@ -916,20 +167,15 @@ impl View {
     }
 
     /// Renders the reply: a titled rule, the window of body rows that keeps the cursor's unit
-    /// visible, a closing rule and a two-row footer when there is room. `which` is
-    /// `(index, count)` for the title.
-    fn render(
-        &mut self,
-        width: usize,
-        max_rows: usize,
-        which: (usize, usize),
-        km: &Keymap,
-    ) -> (Vec<Line>, (usize, usize)) {
+    /// visible, a closing rule and a two-row footer when there is room.
+    pub fn render(&mut self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize)) {
+        let at = self.core.index();
         let mut frame = Frame::default();
         if max_rows >= 3 {
-            let selecting = if self.anchor.is_some() { " · selecting" } else { "" };
-            let switch = if which.1 > 1 { " · [ ] Tab replies" } else { "" };
-            let title = format!("reply {}/{} · {} marked{selecting}{switch}", which.0, which.1, self.marks.len());
+            let selecting = if self.core.selecting() { " · selecting" } else { "" };
+            let n = self.core.len();
+            let switch = if n > 1 { " · [ ] Tab replies" } else { "" };
+            let title = format!("reply {}/{n} · {} marked{selecting}{switch}", at + 1, self.core.mark_count());
             frame.header.push(rule(Some(&title), width));
         }
         if max_rows >= 5 {
@@ -939,7 +185,7 @@ impl View {
             let mark = km.label(&keymap::REPLY_MARK);
             let quote = km.label(&keymap::REPLY_QUOTE);
             let cancel = km.label(&keymap::REPLY_CANCEL);
-            let (a, b) = if self.anchor.is_some() {
+            let (a, b) = if self.core.selecting() {
                 (
                     format!("Shift+←→ word · Shift+↑↓ unit · {mark} mark"),
                     format!("{quote} quote · {cancel} drop selection · Ctrl+G close"),
@@ -958,71 +204,59 @@ impl View {
         }
         let h = frame.body_rows(max_rows, 1);
         let w = width.saturating_sub(GUTTER).max(1);
-        let n = self.doc.units.len();
-
+        let units = self.core.units();
+        let cu = self.core.current_unit();
+        let cw = self.core.current_word();
+        let mut cr = 0;
+        let mut current_rows = (0, 0);
         let mut all: Vec<Line> = Vec::new();
-        // The unit each row belongs to; `usize::MAX` for the blank rows between blocks.
-        let mut row_unit: Vec<usize> = Vec::new();
-        let mut unit_rows = vec![(0, 0); n];
-        let mut word_row = vec![0; self.words()];
+        let mut unit_starts = Vec::with_capacity(units.len());
         let mut prev_block = None;
-        for u in 0..n {
-            let block = self.doc.units[u].block;
+        for (u, unit) in units.iter().enumerate() {
+            let block = unit.block;
             if prev_block.is_some_and(|b| b != block) {
                 all.push(Vec::new());
-                row_unit.push(usize::MAX);
             }
             prev_block = Some(block);
             let (rows, words) = self.layout(u, w);
             let start = all.len();
-            unit_rows[u] = (start, start + rows.len());
-            for (g, r) in words {
-                word_row[g] = start + r;
-            }
-            for r in rows {
-                all.push(r);
-                row_unit.push(u);
-            }
-        }
-
-        let cu = self.unit(self.cur);
-        for (line, &u) in all.iter_mut().zip(&row_unit) {
-            if u == usize::MAX {
-                continue;
-            }
-            let (s, e) = self.span(u);
+            unit_starts.push(start);
             let gutter = if u == cu {
+                current_rows = (start, start + rows.len());
+                cr = start + words.iter().find(|&&(k, _)| k == cw).map_or(0, |&(_, row)| row);
                 span("❯ ", accent())
-            } else if touches(&self.marks, s, e) {
+            } else if (0..unit.words.len()).any(|k| self.core.marked(u, k)) {
                 span("▌ ", accent())
-            } else if self.sel().is_some_and(|(a, b)| a < e && s < b) {
+            } else if (0..unit.words.len()).any(|k| self.core.selected(u, k)) {
                 span("┃ ", dim())
             } else {
                 span("  ", ContentStyle::default())
             };
-            line.insert(0, gutter);
+            for mut row in rows {
+                row.insert(0, gutter.clone());
+                all.push(row);
+            }
         }
 
         let total = all.len();
-        let cr = word_row[self.cur];
-        let (s, e) = unit_rows[cu];
+        let (s, e) = current_rows;
         // A unit that fits the window is kept whole; a taller one keeps its cursor row.
         let (lo, hi) = if e - s <= h { (s, e) } else { (cr, cr + 1) };
-        if lo < self.top {
-            self.top = lo;
+        let layout = &mut self.layouts[at];
+        if lo < layout.top {
+            layout.top = lo;
         }
-        if hi > self.top + h {
-            self.top = hi - h;
+        if hi > layout.top + h {
+            layout.top = hi - h;
         }
-        self.top = self.top.min(total.saturating_sub(h));
-        self.body_h = h;
-        self.unit_rows = unit_rows;
-        self.word_row = word_row;
+        layout.top = layout.top.min(total.saturating_sub(h));
+        layout.body_h = h;
+        layout.unit_starts = unit_starts;
 
         let header = frame.header.len();
-        let end = (self.top + h).min(total);
-        let body = all[self.top..end].to_vec();
-        let cursor_row = if cr >= self.top && cr < self.top + h { header + cr - self.top } else { header };
+        let end = (layout.top + h).min(total);
+        let body = all[layout.top..end].to_vec();
+        let cursor_row = if cr >= layout.top && cr < layout.top + h { header + cr - layout.top } else { header };
         (frame.finish(body, width), (cursor_row, 0))
     }
 }
@@ -1056,7 +290,7 @@ struct Wrap<'a> {
     /// Width of the current row, and of its prefix.
     cw: usize,
     pw: usize,
-    /// `(global word, row within the unit)` of each word placed.
+    /// `(word within the unit, row within the unit)` of each word placed.
     words: Vec<(usize, usize)>,
 }
 
@@ -1069,55 +303,12 @@ impl Wrap<'_> {
     }
 }
 
-/// The reply picker overlay: one view per reply that has any units, the newest selected first.
-pub struct ReplyPicker {
-    views: Vec<View>,
-    at: usize,
-}
-
-impl ReplyPicker {
-    /// Opens on the newest reply that has text. `None` when there is nothing to quote.
-    pub fn open(replies: &[String]) -> Option<ReplyPicker> {
-        let views: Vec<View> = replies.iter().map(|md| parse(md)).filter(|u| !u.is_empty()).map(View::new).collect();
-        if views.is_empty() {
-            return None;
-        }
-        let at = views.len() - 1;
-        Some(ReplyPicker { views, at })
-    }
-
-    pub fn on_key(&mut self, k: KeyEvent, km: &Keymap) -> ReplyResult {
-        if k.kind == KeyEventKind::Release {
-            return ReplyResult::Pending;
-        }
-        let dir: isize = if km.hit_event(&keymap::REPLY_PREV_REPLY, &k) {
-            -1
-        } else if km.hit_event(&keymap::REPLY_NEXT_REPLY, &k) {
-            1
-        } else {
-            return self.views[self.at].key(k, km);
-        };
-        let view = &mut self.views[self.at];
-        // A count (`3[`) jumps that many replies.
-        let n = std::mem::take(&mut view.count).max(1) as isize;
-        view.anchor = None;
-        view.pending_g = false;
-        self.at = (self.at as isize + dir * n).clamp(0, self.views.len() as isize - 1) as usize;
-        ReplyResult::Pending
-    }
-
-    pub fn render(&mut self, width: usize, max_rows: usize, km: &Keymap) -> (Vec<Line>, (usize, usize)) {
-        let n = self.views.len();
-        let at = self.at;
-        self.views[at].render(width, max_rows, (at + 1, n), km)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::text::line::line_text;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use mu_front::reply::{parse, split_sentences};
     use mu_testutil::key;
 
     fn press(p: &mut ReplyPicker, c: KeyCode) -> ReplyResult {
@@ -1132,8 +323,50 @@ mod tests {
         ReplyPicker::open(&[md.to_string()]).expect("has units")
     }
 
-    fn view(p: &ReplyPicker) -> &View {
-        &p.views[p.at]
+    struct View<'a> {
+        core: &'a Picker,
+        cur: usize,
+        word_mode: bool,
+        marks: Vec<(usize, usize)>,
+    }
+
+    impl View<'_> {
+        fn span(&self, unit: usize) -> (usize, usize) {
+            let start: usize = self.core.units()[..unit].iter().map(|u| u.words.len()).sum();
+            (start, start + self.core.units()[unit].words.len())
+        }
+
+        fn words(&self) -> usize {
+            self.core.units().iter().map(|u| u.words.len()).sum()
+        }
+
+        fn sel(&self) -> Option<(usize, usize)> {
+            ranges(self.core, Picker::selected).into_iter().next()
+        }
+    }
+
+    fn ranges(core: &Picker, contains: fn(&Picker, usize, usize) -> bool) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut g = 0;
+        for (u, unit) in core.units().iter().enumerate() {
+            for k in 0..unit.words.len() {
+                if contains(core, u, k) {
+                    match out.last_mut() {
+                        Some(last) if g == last.1 => last.1 += 1,
+                        _ => out.push((g, g + 1)),
+                    }
+                }
+                g += 1;
+            }
+        }
+        out
+    }
+
+    fn view(p: &ReplyPicker) -> View<'_> {
+        let core = &p.core;
+        let mut view = View { core, cur: 0, word_mode: core.word_mode(), marks: ranges(core, Picker::marked) };
+        view.cur = view.span(core.current_unit()).0 + core.current_word();
+        view
     }
 
     const ALPHA: &str = "Alpha one. Beta two.\n\nGamma three.";
@@ -1421,8 +654,8 @@ mod tests {
         assert!(ReplyPicker::open(&[]).is_none());
         assert!(ReplyPicker::open(&["```\n```".into(), "   ".into()]).is_none());
         let p = ReplyPicker::open(&["first one.".into(), "second one.".into(), String::new()]).unwrap();
-        assert_eq!(p.at, 1);
-        assert_eq!(view(&p).doc.units[0].text, "second one.");
+        assert_eq!(p.core.index(), 1);
+        assert_eq!(p.core.units()[0].text, "second one.");
     }
 
     #[test]
@@ -1430,14 +663,14 @@ mod tests {
         let mut p = ReplyPicker::open(&["first one.".into(), "second one. more.".into()]).unwrap();
         press(&mut p, KeyCode::Char(' '));
         assert_eq!(press(&mut p, KeyCode::Char('[')), ReplyResult::Pending);
-        assert_eq!(p.at, 0);
+        assert_eq!(p.core.index(), 0);
         let (lines, _) = p.render(60, 10, &Keymap::defaults());
         assert!(line_text(&lines[0]).starts_with("── reply 1/2 · 0 marked"), "{:?}", line_text(&lines[0]));
         press(&mut p, KeyCode::Char('['));
-        assert_eq!(p.at, 0, "stops at the oldest");
+        assert_eq!(p.core.index(), 0, "stops at the oldest");
         press(&mut p, KeyCode::Char(']'));
         press(&mut p, KeyCode::Char(']'));
-        assert_eq!(p.at, 1, "stops at the newest");
+        assert_eq!(p.core.index(), 1, "stops at the newest");
         let (lines, _) = p.render(60, 10, &Keymap::defaults());
         assert!(line_text(&lines[0]).starts_with("── reply 2/2 · 1 marked"), "{:?}", line_text(&lines[0]));
         assert!(lines.iter().any(|l| line_text(l).contains("Enter quote")));
@@ -1462,9 +695,9 @@ mod tests {
         let mut p = five();
         press(&mut p, KeyCode::Char('['));
         press(&mut p, KeyCode::Tab);
-        assert_eq!(p.at, 3, "Tab no longer switches");
+        assert_eq!(p.core.index(), 3, "Tab no longer switches");
         press(&mut p, KeyCode::F(6));
-        assert_eq!(p.at, 4);
+        assert_eq!(p.core.index(), 4);
         let (lines, _) = p.render(80, 10, &km);
         assert!(lines.iter().any(|l| line_text(l).contains("F7 quote")));
     }
@@ -1477,13 +710,13 @@ mod tests {
     #[test]
     fn tab_and_shift_tab_switch_replies() {
         let mut p = five();
-        assert_eq!(p.at, 4);
+        assert_eq!(p.core.index(), 4);
         press(&mut p, KeyCode::BackTab);
-        assert_eq!(p.at, 3);
+        assert_eq!(p.core.index(), 3);
         shift(&mut p, KeyCode::Tab);
-        assert_eq!(p.at, 2);
+        assert_eq!(p.core.index(), 2);
         press(&mut p, KeyCode::Tab);
-        assert_eq!(p.at, 3);
+        assert_eq!(p.core.index(), 3);
     }
 
     #[test]
@@ -1491,14 +724,14 @@ mod tests {
         let mut p = five();
         press(&mut p, KeyCode::Char('3'));
         press(&mut p, KeyCode::Char('['));
-        assert_eq!(p.at, 1);
+        assert_eq!(p.core.index(), 1);
         press(&mut p, KeyCode::Char('9'));
         press(&mut p, KeyCode::Char('['));
-        assert_eq!(p.at, 0, "stops at the oldest");
+        assert_eq!(p.core.index(), 0, "stops at the oldest");
         press(&mut p, KeyCode::Char('2'));
         press(&mut p, KeyCode::Char(']'));
-        assert_eq!(p.at, 2);
-        assert_eq!(view(&p).count, 0, "the count is spent");
+        assert_eq!(p.core.index(), 2);
+        assert_eq!(press(&mut p, KeyCode::Esc), ReplyResult::Close, "the count is spent");
     }
 
     #[test]
@@ -1507,10 +740,10 @@ mod tests {
         let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let km = Keymap::defaults();
         p.on_key(KeyEvent::new(KeyCode::Char('['), both), &km);
-        assert_eq!(p.at, 3);
+        assert_eq!(p.core.index(), 3);
         p.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::ALT), &km);
         p.on_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL), &km);
-        assert_eq!(p.at, 3);
+        assert_eq!(p.core.index(), 3);
     }
 
     #[test]
@@ -1539,7 +772,7 @@ mod tests {
     }
 
     fn at_unit(p: &ReplyPicker) -> usize {
-        view(p).unit(view(p).cur)
+        p.core.current_unit()
     }
 
     #[test]
