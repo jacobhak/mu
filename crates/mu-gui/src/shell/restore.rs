@@ -122,16 +122,8 @@ impl Shell {
     ) -> SessionKey {
         let key = self.new_session(window, cx);
         let Some(a) = &saved.attach else { return key };
-        if let Some(view) = self.sessions.get(&key) {
-            view.update(cx, |v, _| {
-                if let Some(host) = a.host.clone() {
-                    v.set_host_name(host);
-                }
-                v.set_cwd(saved.cwd.clone());
-            });
-        }
         self.opened.insert(key, id.to_string());
-        self.remote_tiles.insert(key, saved.clone());
+        self.bind_remote(key, saved.clone(), cx);
         let link = attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref());
         self.attach_link(key, None, link, Role::Observe, window, cx);
         key

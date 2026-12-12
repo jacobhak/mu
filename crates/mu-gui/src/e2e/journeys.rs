@@ -103,8 +103,7 @@ fn the_agent_list_filters_and_terminates(cx: &mut TestAppContext) {
     app.wait_for("the tile to attach to its agent", |app| app.vcx.read_entity(&view, |v, _| v.ready()));
     // a second agent, started as the app starts one
     env.start_agent(&launch::AgentStart::default());
-    app.shell.update(&mut app.vcx, |s, cx| s.set_agent_scope(mu_base::config::AgentScope::All, cx));
-    let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list is in the first tab");
+    let list = list_of_all(&mut app);
     app.wait_for("both agents in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown().len() == 2));
 
     // the list takes the keys: Ctrl+X Left moves the focus from the session to the bar on its left
@@ -558,8 +557,7 @@ fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppC
         permissions: Some("ask".into()),
     };
     let id = env.start_agent(&start);
-    app.shell.update(&mut app.vcx, |s, cx| s.set_agent_scope(mu_base::config::AgentScope::All, cx));
-    let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list");
+    let list = list_of_all(&mut app);
     app.wait_for("the agent in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown() == [id.clone()]));
     // idle: the app holds no connection to it, however long the list shows it
     for _ in 0..5 {
@@ -635,8 +633,7 @@ fn a_click_on_an_agent_row_opens_that_agent(cx: &mut TestAppContext) {
     let mut app = App::launch(cx);
     // an agent the app has no tile for
     let id = env.start_agent(&launch::AgentStart::default());
-    app.shell.update(&mut app.vcx, |s, cx| s.set_agent_scope(mu_base::config::AgentScope::All, cx));
-    let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list");
+    let list = list_of_all(&mut app);
     app.wait_for("the agent in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown() == [id.clone()]));
     app.wait_for("its row to be laid out", |app| app.bounds("agent-row-0").is_some());
     app.click("agent-row-0");
@@ -1133,6 +1130,44 @@ fn a_stopped_remote_agent_can_be_restarted_in_place(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn new_agent_on_an_exited_remote_tile_keeps_its_folder(cx: &mut TestAppContext) {
+    let env = remote_env();
+    let remote = remote_bin();
+    let run_remote = |args: &[&str]| {
+        let output = std::process::Command::new(&remote).args(args).output().expect("mu-remote");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    run_remote(&["new", "here", "--dir", "remote-project"]);
+    let agent = env.agents().remove(0);
+    let dir = PathBuf::from(agent.cwd);
+
+    // Keep the last listing so the agent exits between discovery and the first attach, before it reports its cwd.
+    let listing = env.home.join("last-remote-listing");
+    std::fs::write(&listing, run_remote(&["rows", "here"])).expect("the last remote listing");
+    crate::launch::stop_agent(&env.mu(), &agent.id).expect("stop the remote agent");
+    let sources = json!([["/bin/cat", listing]]);
+    std::fs::write(env.home.join("config.toml"), format!("[sessions]\nsources = {sources}\n")).expect("config.toml");
+
+    let mut app = App::launch(cx);
+    assert_ne!(dir, crate::launch::start_dir(), "the remote folder differs from the app's start dir");
+    app.wait_for("the remote agent to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_agent_ids().contains(&agent.id))
+    });
+    send(&mut app, &format!("/remote attach {}", agent.id));
+    let view = app.newest_session();
+    app.wait_for("the remote exited dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("exited")));
+    app.press("n");
+
+    let draft = app.newest_session();
+    assert_eq!(
+        app.vcx.read_entity(&draft, |v, _| v.draft_place()),
+        Some((crate::places::DraftHost::Remote("here".into()), dir)),
+        "New Agent must use the exited agent's actual remote folder"
+    );
+}
+
 /// A window's profile is its own value: the agents it starts and lists belong to that profile whatever profile the
 /// process's environment names, and the default profile reads no profile from the environment at all.
 #[test]
@@ -1169,8 +1204,12 @@ fn count_windows(app: &mut App) -> usize {
 
 /// The agent list of `app`'s window, showing every agent.
 fn list_of_all(app: &mut App) -> Entity<crate::tile_views::TileView> {
-    app.shell.update(&mut app.vcx, |s, cx| s.set_agent_scope(mu_base::config::AgentScope::All, cx));
-    app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list")
+    use crate::tile_views::TileEvent;
+    use crate::views::agents::{Head, Outcome};
+    let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).expect("the agent list");
+    let all = Head::Scope(mu_base::config::AgentScope::All);
+    list.update(&mut app.vcx, |_, cx| cx.emit(TileEvent::Agents(Outcome::Head(all))));
+    list
 }
 
 /// A second launch hands its request to the running app over the socket in the `MU_HOME`: a profile with no window

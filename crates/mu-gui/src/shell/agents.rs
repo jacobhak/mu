@@ -54,7 +54,7 @@ impl Shell {
     }
 
     /// Sets the sidebar's scope filter (`All` / `Live` / `Tab` / `Project`).
-    pub(crate) fn set_agent_scope(&mut self, scope: AgentScope, cx: &mut Context<Self>) {
+    fn set_agent_scope(&mut self, scope: AgentScope, cx: &mut Context<Self>) {
         self.opts.gui.agent_list = scope;
         self.save_choice(Choice::AgentList, scope.word(), cx);
     }
@@ -416,12 +416,10 @@ impl Shell {
         }
         let local = self.roster.local.iter().find(|r| r.id == key).map(|r| r.id.clone());
         let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key);
-        let mut machine = None;
         let mut saved = None;
         let (link, id) = if let Some(id) = local {
             (launch::link_to(&self.mu(), &id), Some(id))
         } else if let Some(row) = remote {
-            machine = Some(row.host_label().to_string());
             saved = saved_remote(row);
             match remote_link(&self.home, row) {
                 Ok(link) => (link, None),
@@ -435,12 +433,9 @@ impl Shell {
             return None;
         };
         let session = self.new_session(window, cx);
-        if let (Some(name), Some(view)) = (machine, self.sessions.get(&session)) {
-            view.update(cx, |v, _| v.set_host_name(name));
-        }
         self.opened.insert(session, key.to_string());
         if let Some(saved) = saved {
-            self.remote_tiles.insert(session, saved);
+            self.bind_remote(session, saved, cx);
         }
         if take {
             self.attach_link_taking(session, id, link, window, cx);
