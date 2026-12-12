@@ -59,7 +59,7 @@ mod tests {
     fn the_json_line_is_stable() {
         assert_eq!(
             json().to_string(),
-            r#"{"wire":30,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}"#
+            r#"{"wire":31,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}"#
         );
     }
 }

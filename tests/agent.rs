@@ -680,7 +680,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":30,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":31,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -874,9 +874,30 @@ fn the_listing_says_who_is_attached_and_whether_a_request_waits() {
     wait_until("the client in the listing", || agent_list(&home, &cwd)[0]["client"]["host"] == "laptop");
     let client = &agent_list(&home, &cwd)[0]["client"];
     assert!(client["since"].as_i64().unwrap() > 1_000_000_000, "{client}");
+    assert_eq!(client["client_id"], "client-of-laptop");
+
+    let mut observer = Client::connect(&agent.socket);
+    let mut hello = hello_as(WIRE, "laptop", false, Role::Observe, true);
+    let ClientLine::Hello { client, .. } = &mut hello else { unreachable!() };
+    *client = "second-client-of-laptop".into();
+    observer.send(&hello);
+    observer.next().unwrap();
+    observer.until(caught_up);
+    wait_until("both connections to be listed", || {
+        agent_list(&home, &cwd)[0]["clients"].as_array().unwrap().len() == 2
+    });
+    let rows = agent_list(&home, &cwd);
+    let clients = rows[0]["clients"].as_array().unwrap();
+    assert_eq!(clients[0]["host"], clients[1]["host"]);
+    assert_eq!(clients[0]["client_id"], "client-of-laptop");
+    assert_eq!(clients[1]["client_id"], "second-client-of-laptop");
 
     c.send(&ClientLine::Detach);
-    wait_until("the client to leave the listing", || agent_list(&home, &cwd)[0]["client"].is_null());
+    wait_until("the controller to leave the listing", || agent_list(&home, &cwd)[0]["client"].is_null());
+    let rows = agent_list(&home, &cwd);
+    let clients = rows[0]["clients"].as_array().unwrap();
+    assert_eq!(clients.len(), 1);
+    assert_eq!(clients[0]["client_id"], "second-client-of-laptop");
     let human = mu(&home, &cwd).args(["agent", "list"]).output().unwrap();
     assert!(String::from_utf8_lossy(&human.stdout).contains(&agent.session));
 }

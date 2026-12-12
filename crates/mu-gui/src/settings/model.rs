@@ -4,8 +4,8 @@ use crate::setup::Start;
 use crate::views::memory::MemoryFile;
 use crate::views::settings::Pane;
 use mu_base::config::{
-    AgentGroup, AgentScope, AskLayout, Configs, DisplayFold, JumpCount, MuDisplay, MuGui, MuNotify, MuStatus,
-    NotifyKind, OpenSession, Word,
+    AgentGroup, AgentScope, AskLayout, CloseAgent, Configs, DisplayFold, JumpCount, MuDisplay, MuGui, MuNotify,
+    MuStatus, NotifyKind, OpenSession, Word,
 };
 use mu_front::host::keys::KeyFacts;
 use mu_front::host::mcp::McpServers;
@@ -50,6 +50,7 @@ impl Prefs {
             Choice::JumpCounts => self.gui.jump_counts.word(),
             Choice::OpenSession => self.gui.open_session.word(),
             Choice::AskLayout => self.gui.ask_layout.word(),
+            Choice::CloseAgent => self.gui.close_agent.word(),
         }
     }
 
@@ -85,6 +86,8 @@ pub enum Choice {
     OpenSession,
     /// `[gui] ask_layout`.
     AskLayout,
+    /// `[gui] close_agent`.
+    CloseAgent,
 }
 
 impl Choice {
@@ -95,6 +98,7 @@ impl Choice {
             Choice::JumpCounts => "jump_counts",
             Choice::OpenSession => "open_session",
             Choice::AskLayout => "ask_layout",
+            Choice::CloseAgent => "close_agent",
         }
     }
 
@@ -110,6 +114,7 @@ impl Choice {
             Choice::JumpCounts => after::<JumpCount>(now),
             Choice::OpenSession => after::<OpenSession>(now),
             Choice::AskLayout => after::<AskLayout>(now),
+            Choice::CloseAgent => after::<CloseAgent>(now),
         }
     }
 
@@ -125,6 +130,9 @@ impl Choice {
             (Choice::OpenSession, "tab") => "New tab",
             (Choice::AskLayout, "tile") => "In the session's tile",
             (Choice::AskLayout, "beside") => "In a pane beside it",
+            (Choice::CloseAgent, "ask") => "Ask whether to stop it",
+            (Choice::CloseAgent, "keep") => "Keep it running",
+            (Choice::CloseAgent, "stop") => "Stop it",
             (_, "all") => "All agents",
             (_, "live") => "Running and idle",
             (_, "tab") => "In this tab",

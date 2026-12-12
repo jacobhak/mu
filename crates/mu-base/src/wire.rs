@@ -52,10 +52,11 @@ use tokio::sync::{mpsc, oneshot};
 /// asks for with `image_bytes`, or a link); a client that cannot show one ignores it.
 /// 29: `tail_read` replies include `context`, the latest assistant input tokens in the delta, including caches.
 /// 30: `StatusSnapshot` carries the session's GitHub `repo` and its linked PRs (`pr_links`).
+/// 31: connection records in `Role` and live session rows may include their handshake `client_id`.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 30;
+pub const WIRE: u32 = 31;
 
 /// The oldest wire this build still speaks (see `WIRE`).
 pub const MIN_WIRE: u32 = 26;
@@ -669,7 +670,7 @@ impl ClientAdapter {
             WireEvent::CaughtUp => Incoming::CaughtUp,
             WireEvent::Detached { reason } => Incoming::Detached(reason),
             WireEvent::Demoted { host, since } => {
-                Incoming::Demoted(crate::live::ClientInfo { host, since, observer: false })
+                Incoming::Demoted(crate::live::ClientInfo { host, since, client_id: None, observer: false })
             }
             WireEvent::Pending { ids } => {
                 self.settle(&ids);
@@ -1065,7 +1066,12 @@ mod tests {
             AgentEvent::Woken { jobs: true, notify: false },
             AgentEvent::Role {
                 control: false,
-                controller: Some(crate::live::ClientInfo { host: "h".into(), since: 5, observer: false }),
+                controller: Some(crate::live::ClientInfo {
+                    host: "h".into(),
+                    since: 5,
+                    client_id: None,
+                    observer: false,
+                }),
             },
             AgentEvent::Thought { secs: 7 },
             AgentEvent::user_prompt("u"),

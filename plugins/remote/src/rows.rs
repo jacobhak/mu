@@ -1,6 +1,6 @@
 //! `list`, `check` and `rows`.
 
-use crate::adapter::{Adapter, AgentInfo};
+use crate::adapter::{Adapter, AgentInfo, ClientInfo};
 use crate::config::{Config, Remote};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -119,6 +119,17 @@ pub fn check(name: &str, full: bool, agent: Option<&str>) -> Result<i32> {
 /// The sources contract this program speaks (docs/remote-contracts.md, D).
 const SOURCES_CONTRACT: u32 = 2;
 
+fn connection(c: &ClientInfo, list: bool) -> Value {
+    let mut v = json!({"host": c.host, "since": c.since});
+    if list {
+        v["observer"] = json!(c.observer);
+    }
+    if let Some(id) = &c.client_id {
+        v["client_id"] = json!(id);
+    }
+    v
+}
+
 /// One session-source row (sources contract 2): the agent's fields plus `host`, `hint`, and `attach`, `helper`,
 /// `stop`, `cancel` and `notify` as argument vectors, which mu runs without a shell, so an id never reaches one.
 /// `state_key` is the key file `mu --attach` unlocks the agent with, only when the remote's config names one.
@@ -129,7 +140,8 @@ fn row(remote: &str, exe: &Path, a: &AgentInfo, state_key: Option<&Path>) -> Val
         "cwd": a.cwd,
         "started": a.started,
         "title": a.title,
-        "client": a.client.as_ref().map(|c| json!({"host": c.host, "since": c.since})),
+        "client": a.client.as_ref().map(|c| connection(c, false)),
+        "clients": a.clients.as_ref().map(|cs| cs.iter().map(|c| connection(c, true)).collect::<Vec<_>>()),
         "waiting": a.waiting,
         "locked": a.locked,
         "running": a.running,
@@ -159,10 +171,7 @@ fn check_contract(offered: Option<&str>) -> Result<()> {
     }
 }
 
-/// The line that says `mu-remote new NAME` can start an agent there (sources contract 2, "Starting an agent").
-/// `update` and `status` are the commands that bring `mu` there up to date and describe it (`status` appends
-/// nothing, `update` takes `--json`, `--no-restart` and `--upstream [TOOL]`), and `stale_agents` counts its agents
-/// that run an older build; none of them is looked up from the network.
+/// Publish this capability line only after a successful listing: consumers use `list_complete` to infer absence.
 fn target(remote: &str, exe: &Path, stale_agents: usize) -> Value {
     let exe = exe.to_string_lossy();
     json!({
@@ -171,6 +180,7 @@ fn target(remote: &str, exe: &Path, stale_agents: usize) -> Value {
         "update": [exe, "update", remote],
         "status": [exe, "status", remote, "--json"],
         "stale_agents": stale_agents,
+        "list_complete": true,
     })
 }
 
@@ -181,8 +191,6 @@ pub(crate) fn started_row(name: &str, r: &Remote, adapter: &Adapter, id: &str) -
     Ok(row(name, &exe, &AgentInfo { id: id.to_string(), ..Default::default() }, key.as_deref()))
 }
 
-/// What a remote adds to the output: the `new` line, then a row per agent. Nothing for one that is not
-/// trusted or does not answer.
 fn lines_of(name: &str, r: &Remote, exe: &Path) -> Vec<Value> {
     let Ok(adapter) = Adapter::from_config(name, r) else { return Vec::new() };
     if !adapter.trusted() {
@@ -291,6 +299,7 @@ mod tests {
                 "update": ["/o pt/mu-remote", "update", "far"],
                 "status": ["/o pt/mu-remote", "status", "far", "--json"],
                 "stale_agents": 1,
+                "list_complete": true,
             })
         );
         let r = &lines[1..];
@@ -313,5 +322,38 @@ mod tests {
         assert_eq!((r[1]["version"].as_str(), r[1]["stale"].as_bool()), (None, Some(false)));
         assert!(lines_of("far", &program(&adapter, false), exe).is_empty(), "untrusted: no rows, no new");
         assert!(lines_of("far", &program(&dir.join("nope"), true), exe).is_empty(), "unreachable: no rows, no new");
+        assert!(r[0]["clients"].is_null(), "an agent list that does not say who is connected says nothing");
+    }
+
+    #[test]
+    fn an_empty_successful_list_marks_the_host_complete_but_a_failed_list_does_not() {
+        let exe = Path::new("/m");
+        let lines = lines_of("far", &program(Path::new("/usr/bin/true"), true), exe);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["remote"], "far");
+        assert_eq!(lines[0]["list_complete"], true);
+        assert!(lines[0].get("id").is_none());
+        assert!(lines_of("far", &program(Path::new("/usr/bin/false"), true), exe).is_empty());
+    }
+
+    #[test]
+    fn a_row_passes_on_every_connection_the_agent_lists() {
+        let line = json!({
+            "id": "x",
+            "client": {"host": "laptop", "since": 6, "client_id": "aec079de-bbeb-44a7-a5c9-222302358bea"},
+            "clients": [
+                {"host": "laptop", "since": 6, "client_id": "aec079de-bbeb-44a7-a5c9-222302358bea"},
+                {"host": "laptop", "since": 7, "observer": true, "client_id": "9914d06b-13b6-4871-9c6c-459adf893569"},
+                {"host": "laptop", "since": 8, "observer": true},
+            ],
+        });
+        let found = crate::adapter::parse_list(&line.to_string()).unwrap();
+        let v = row("far", Path::new("/m"), &found[0], None);
+        assert_eq!(v["client"], line["client"]);
+        let mut clients = line["clients"].clone();
+        clients[0]["observer"] = json!(false);
+        assert_eq!(v["clients"], clients);
+        let none = AgentInfo { id: "y".into(), clients: Some(Vec::new()), ..Default::default() };
+        assert_eq!(row("far", Path::new("/m"), &none, None)["clients"], json!([]), "nobody connected is said");
     }
 }

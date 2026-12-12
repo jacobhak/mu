@@ -80,6 +80,7 @@ const GONE: &str = "the session has ended";
 /// The app's end of a session. Dropping it closes the session: the thread leaves the agent's
 /// connection, and the agent keeps running unless it was told to exit.
 pub struct Session {
+    client_id: Option<String>,
     input: UnboundedSender<SessionIn>,
     output: UnboundedReceiver<SessionOut>,
 }
@@ -96,7 +97,7 @@ impl Session {
     pub(crate) fn channel() -> (Self, UnboundedReceiver<SessionIn>) {
         let (input, in_rx) = unbounded_channel();
         let (_out, output) = unbounded_channel();
-        (Self { input, output }, in_rx)
+        (Self { client_id: None, input, output }, in_rx)
     }
 
     /// `start` with the role the connection asks for: an agent the app started or took is controlled, one it
@@ -118,8 +119,19 @@ impl Session {
     fn start_with_take(link: Link, role: Role, history: History, take: bool) -> std::io::Result<Self> {
         let (input, in_rx) = unbounded_channel();
         let (out, output) = unbounded_channel();
-        crate::io::connect(move || run(link, role, history, take, in_rx, out))?;
-        Ok(Self { input, output })
+        let who = Who {
+            host: mu_common::host::name(),
+            client: uuid::Uuid::new_v4().to_string(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let client_id = Some(who.client.clone());
+        crate::io::connect(move || run(link, who, role, history, take, in_rx, out))?;
+        Ok(Self { client_id, input, output })
+    }
+
+    /// The id the bridge sends in its first hello and on every reconnect.
+    pub fn client_id(&self) -> Option<&str> {
+        self.client_id.as_deref()
     }
 
     pub fn send(&self, c: Command) -> bool {
@@ -139,29 +151,26 @@ impl Session {
 
 async fn run(
     link: Link,
+    who: Who,
     role: Role,
     history: History,
     take: bool,
     mut input: UnboundedReceiver<SessionIn>,
     out: UnboundedSender<SessionOut>,
 ) {
-    let ended = serve(link, role, history, take, &mut input, &out).await;
+    let ended = serve(link, who, role, history, take, &mut input, &out).await;
     ux::gone::send(out.send(SessionOut::Ended(ended)));
 }
 
 async fn serve(
     link: Link,
+    who: Who,
     role: Role,
     history: History,
     take: bool,
     input: &mut UnboundedReceiver<SessionIn>,
     out: &UnboundedSender<SessionOut>,
 ) -> Ended {
-    let who = Who {
-        host: mu_common::host::name(),
-        client: uuid::Uuid::new_v4().to_string(),
-        version: env!("CARGO_PKG_VERSION").into(),
-    };
     let (notice_tx, mut notices) = unbounded_channel::<String>();
     let (cmd_tx, mut commands) = unbounded_channel();
     let (events, mut ev_rx) = unbounded_channel();

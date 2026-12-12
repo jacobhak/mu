@@ -82,8 +82,23 @@ pub fn set_attention(change: impl FnOnce(&mut Attention)) {
     }
 }
 
-/// Rewrites `waiting`, `locked` and `client` of our own record in place. The new text is padded to the old
-/// length and written in one call, so a reader never sees a torn or empty file.
+/// The record's own flock proves liveness and must never be released during an update.
+/// Coordinate in-place writes with readers on the directory instead: even a single
+/// write can land between two reads of the same JSON document.
+fn contents_lock(path: &Path, mode: libc::c_int) -> Option<File> {
+    let dir = File::open(path.parent()?).ok()?;
+    let deadline = std::time::Instant::now() + LOCK_RETRY;
+    loop {
+        match try_flock(&dir, mode) {
+            Ok(()) => return Some(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn rewrite(path: &Path, a: &Attention) {
     rewrite_with(path, |v| set_attention_fields(v, a));
 }
@@ -93,6 +108,7 @@ fn rewrite_with(path: &Path, change: impl FnOnce(&mut Value)) {
     use std::io::Read;
     use std::os::unix::fs::FileExt;
     let Ok(mut f) = OpenOptions::new().read(true).write(true).open(path) else { return };
+    let Some(_contents) = contents_lock(path, libc::LOCK_EX) else { return };
     let mut text = String::new();
     if f.read_to_string(&mut text).is_err() {
         return;
@@ -274,7 +290,14 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         _ => return None,
     }
-    let v: Value = serde_json::from_reader(&f).ok()?;
+    let bytes = {
+        use std::io::Read;
+        let _contents = contents_lock(rec, libc::LOCK_SH)?;
+        let mut bytes = Vec::new();
+        (&f).read_to_end(&mut bytes).ok()?;
+        bytes
+    };
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
     let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
     Some(LiveRecord {
         pid: u32::try_from(v["pid"].as_u64()?).ok()?,
@@ -576,6 +599,27 @@ mod tests {
     }
 
     #[test]
+    fn attention_updates_keep_the_owner_visible() {
+        home();
+        let s = SessionFile::create(Path::new("/opt/owner-updates"), None).unwrap();
+        let path = record_of(&s.path);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for waiting in [true, false].into_iter().cycle().take(64) {
+                    rewrite(&path, &Attention { waiting, locked: waiting, running: waiting, ..Default::default() });
+                }
+            });
+            start.wait();
+            for _ in 0..64 {
+                let record = live_record(&s.path).expect("owner stays visible during a rewrite");
+                assert_eq!(record.pid, std::process::id());
+            }
+        });
+    }
+
+    #[test]
     fn the_owner_is_recorded_while_a_session_is_open() {
         home();
         let s = SessionFile::create(Path::new("/opt/owner"), None).unwrap();
@@ -698,16 +742,16 @@ mod tests {
         set_attention(|a| {
             a.waiting = true;
             a.locked = true;
-            a.client = Some(ClientInfo { host: "laptop".into(), since: 100, observer: false });
-            a.clients = vec![
-                ClientInfo { host: "laptop".into(), since: 100, observer: false },
-                ClientInfo { host: "tab".into(), since: 101, observer: true },
-            ];
+            let client =
+                ClientInfo { host: "laptop".into(), since: 100, client_id: Some("first".into()), observer: false };
+            a.client = Some(client.clone());
+            a.clients = vec![client, ClientInfo { host: "tab".into(), since: 101, client_id: None, observer: true }];
             a.running = true;
         });
         let l = listed(&s.path).unwrap();
         assert!(l.waiting && l.locked && l.running);
-        assert_eq!(l.client, Some(ClientInfo { host: "laptop".into(), since: 100, observer: false }));
+        assert_eq!(l.client.as_ref().and_then(|c| c.client_id.as_deref()), Some("first"));
+        assert_eq!(l.client.as_ref(), l.clients.first());
         assert_eq!(l.clients.len(), 2, "every connection is listed");
         assert!(l.clients[1].observer);
         // A record claimed later starts with what is set now.

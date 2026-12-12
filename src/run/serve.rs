@@ -106,7 +106,12 @@ struct Conn {
 
 impl Conn {
     fn info(&self) -> ClientInfo {
-        ClientInfo { host: self.host.clone(), since: self.since, observer: self.role == Role::Observe }
+        ClientInfo {
+            host: self.host.clone(),
+            since: self.since,
+            client_id: (!self.who.is_empty()).then(|| self.who.clone()),
+            observer: self.role == Role::Observe,
+        }
     }
 
     /// A connection that only follows the agent and does not notify its user: it keeps nothing alive (`idle_stop`).
@@ -738,8 +743,12 @@ impl Server {
 pub async fn observe(h: Hosted) {
     let (replies_tx, mut replies) = unbounded_channel::<(u64, String)>();
     let mut server = Server::new(h.host, h.cmd, MuAgent::default(), MuNotify::default(), replies_tx);
-    server.hosted =
-        Some(ClientInfo { host: mu_common::host::name(), since: jiff::Timestamp::now().as_second(), observer: false });
+    server.hosted = Some(ClientInfo {
+        host: mu_common::host::name(),
+        since: jiff::Timestamp::now().as_second(),
+        client_id: None,
+        observer: false,
+    });
     let mut events = h.events;
     let (inbox_tx, mut inbox) = unbounded_channel::<Inbox>();
     let mut next_id = 0u64;

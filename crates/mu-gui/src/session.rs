@@ -6,6 +6,7 @@
 //! `let _ = this.update(..)` in a task, here and in the other files of the app: the error is the entity or its window
 //! having closed while the task waited, and then there is nothing left to update.
 
+use crate::binding::{Act, Binding, Phase, Seen, Target};
 use crate::bridge::{Ended, HostProxy, Session, SessionOut};
 use crate::child::{self, ChildEvent, Editors, Running, Started};
 use crate::cursor::{Cursor, Out as CursorOut};
@@ -230,8 +231,7 @@ pub struct SessionView {
     session: Option<Session>,
     host: Option<HostProxy>,
     host_name: String,
-    /// The id of the agent this tile attached to, when the app started it (`Started`).
-    agent_id: Option<String>,
+    binding: Option<Binding>,
     /// The session file this tile was asked to resume (kept even if the first resume attempt fails).
     resume_session: Option<PathBuf>,
     /// The todo overlay shows its checklist (its header folds it).
@@ -355,7 +355,7 @@ impl SessionView {
             session: None,
             host: None,
             host_name: host_name.clone(),
-            agent_id: None,
+            binding: None,
             resume_session: None,
             todo_open: true,
             pick_deliver: false,
@@ -808,9 +808,73 @@ impl SessionView {
         }
     }
 
-    /// Records the agent this tile is attached to, so quitting knows whether the app started it.
     pub fn set_agent_id(&mut self, id: String) {
-        self.agent_id = Some(id);
+        self.bind(Target::Local { id });
+    }
+
+    /// Preserve the poll streak when rebinding to the same target.
+    pub fn bind(&mut self, target: Target) {
+        if self.binding.as_ref().is_none_or(|b| b.target != target) {
+            self.binding = Some(Binding::new(target));
+        }
+    }
+
+    pub fn target(&self) -> Option<&Target> {
+        self.binding.as_ref().map(|b| &b.target)
+    }
+
+    /// The active bridge's handshake id, not the tile's saved agent or the machine's name.
+    pub fn client_id(&self) -> Option<&str> {
+        if self.ended { None } else { self.session.as_ref().and_then(Session::client_id) }
+    }
+
+    pub fn row_key(&self) -> Option<String> {
+        self.target().map(Target::row_key)
+    }
+
+    pub fn phase(&self) -> Phase {
+        match &self.conn {
+            None if self.draft.is_some() => Phase::Draft,
+            None => Phase::Live,
+            Some(ConnState::Attaching { .. }) => Phase::Attaching,
+            Some(ConnState::Reconnecting { .. }) => Phase::Reconnecting,
+            Some(ConnState::Detached { .. }) => Phase::Detached,
+            Some(ConnState::Exited { .. }) => Phase::Exited,
+            Some(ConnState::Starting { .. } | ConnState::Restarting { .. }) => Phase::Starting,
+            Some(ConnState::StartFailed { .. } | ConnState::WireMismatch { .. }) => Phase::Failed,
+        }
+    }
+
+    pub fn observe(&mut self, seen: Seen, asked: Instant) -> Act {
+        let phase = self.phase();
+        self.binding.as_mut().map_or(Act::Keep, |b| b.observe(phase, seen, asked, Instant::now()))
+    }
+
+    pub fn agent_gone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session = None;
+        self.host = None;
+        self.drain_task = None;
+        self.ended = true;
+        self.agent.running = false;
+        self.agent.catching_up = false;
+        let host = self.host_name.clone();
+        self.notice(&format!("The agent on {host} is no longer running"));
+        self.conn = Some(ConnState::Exited { host, can_restart: self.can_restart() });
+        self.settle(window, cx);
+    }
+
+    /// Use the same reconnect path as `/reconnect` even if the transport still looks open.
+    pub fn reconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(e) = host.call(mu_front::host::startup::RECONNECT, serde_json::Value::Null).await {
+                ux::gone::update(&this, cx, |this, cx| {
+                    this.error(&format!("Cannot reconnect: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Records the local session file and working directory this tile is resuming, so a failed resume can be retried.
@@ -828,7 +892,7 @@ impl SessionView {
 
     /// Whether this tile knows a session it can restart in place when its agent dies.
     pub fn can_restart(&self) -> bool {
-        self.draft.is_none() && (self.restartable || self.agent_id.is_some() || self.resume_session.is_some())
+        self.draft.is_none() && (self.restartable || self.agent_id().is_some() || self.resume_session.is_some())
     }
 
     /// The local session (file path or agent id) and working directory to resume when restarting a local agent.
@@ -840,7 +904,7 @@ impl SessionView {
             .as_ref()
             .map(PathBuf::from)
             .or_else(|| self.resume_session.clone())
-            .or_else(|| self.agent_id.as_ref().map(PathBuf::from))?;
+            .or_else(|| self.agent_id().map(PathBuf::from))?;
         Some((session, self.cwd.clone()))
     }
 
@@ -881,8 +945,9 @@ impl SessionView {
         self.settle(window, cx);
     }
 
+    /// The id of the tile's agent, when it is this machine's.
     pub fn agent_id(&self) -> Option<&str> {
-        self.agent_id.as_deref()
+        self.target().and_then(Target::local_id)
     }
 
     /// Settings changed a key: the tile and its composer read keys with the new keymap.

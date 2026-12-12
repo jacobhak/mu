@@ -6,7 +6,8 @@ use mu_base::live::{ClientInfo, LiveSession, id_of};
 use mu_base::message::Message;
 use mu_common::paths::Home;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -288,6 +289,9 @@ pub struct SourceRow {
     title: Option<String>,
     #[serde(default)]
     client: Option<ClientInfo>,
+    /// `None` means unknown; an empty array reports no connections.
+    #[serde(default)]
+    clients: Option<Vec<ClientInfo>>,
     #[serde(default)]
     waiting: bool,
     #[serde(default)]
@@ -367,7 +371,7 @@ impl SourceRow {
                 waiting: self.waiting,
                 locked: self.locked,
                 client: self.client,
-                clients: Vec::new(),
+                clients: self.clients.unwrap_or_default(),
                 running: self.running,
             },
             parent: None,
@@ -384,9 +388,40 @@ impl SourceRow {
     }
 }
 
-/// The rows a session source's output holds; a line that is not one is skipped.
-fn source_rows(source: &str, out: &str) -> Vec<(LiveRow, Actions)> {
-    out.lines().filter_map(|l| serde_json::from_str::<SourceRow>(l).ok()).map(|r| r.row(source)).collect()
+#[derive(Default)]
+struct SourceListing {
+    rows: Vec<(LiveRow, Actions, bool)>,
+    complete_hosts: HashSet<String>,
+}
+
+fn source_listing(source: &str, out: &str) -> SourceListing {
+    let mut listing = SourceListing::default();
+    let mut rejected = false;
+    for line in out.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line.starts_with('{')
+            && let Ok(row) = serde_json::from_str::<SourceRow>(line)
+        {
+            let listed = row.clients.is_some();
+            let (row, actions) = row.row(source);
+            listing.rows.push((row, actions, listed));
+        } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+            && v.get("id").is_none()
+            && let Some(remote) = v.get("remote")
+        {
+            if v.get("list_complete").and_then(serde_json::Value::as_bool) == Some(true)
+                && let Some(host) = remote.as_str().filter(|host| !host.trim().is_empty())
+            {
+                listing.complete_hosts.insert(host.to_string());
+            }
+        } else {
+            rejected = true;
+        }
+    }
+    // A skipped record could be an agent covered by any marker from this source.
+    if rejected {
+        listing.complete_hosts.clear();
+    }
+    listing
 }
 
 /// The remotes a source's output says can start an agent, with the command that does.
@@ -421,14 +456,58 @@ fn source_maintain(out: &str) -> Vec<(String, Maintain)> {
         .collect()
 }
 
-/// What `remote_rows` found: the rows, their actions by (host, id), the remotes that can start an agent
-/// with the command that does, and the commands that update or describe a remote's `mu`.
+/// The combined connection evidence of the source rows for one agent.
+#[derive(Clone, Debug)]
+pub struct ClientEvidence {
+    ids: HashSet<String>,
+    complete: bool,
+}
+
+impl ClientEvidence {
+    fn of(row: &LiveRow, listed: bool) -> Self {
+        let mut evidence = Self { ids: HashSet::new(), complete: listed };
+        for client in &row.live.clients {
+            match client.client_id.as_deref() {
+                Some(id) if !id.is_empty() => {
+                    evidence.ids.insert(id.to_string());
+                }
+                _ => evidence.complete = false,
+            }
+        }
+        if let Some(client) = &row.live.client {
+            match client.client_id.as_deref() {
+                Some(id) if !id.is_empty() => {
+                    // A complete list includes the controller as well as observers.
+                    evidence.complete &= !evidence.ids.insert(id.to_string());
+                }
+                _ => evidence.complete = false,
+            }
+        }
+        evidence
+    }
+
+    fn merge(&mut self, other: Self) {
+        // Missing IDs are negative evidence only when every row supplies the same complete set.
+        self.complete &= other.complete && self.ids == other.ids;
+        self.ids.extend(other.ids);
+    }
+
+    /// Whether this exact ID was reported, or can reliably be ruled out.
+    pub fn contains(&self, id: &str) -> Option<bool> {
+        if self.ids.contains(id) { Some(true) } else { self.complete.then_some(false) }
+    }
+}
+
 #[derive(Default)]
 pub struct Remote {
     pub rows: Vec<LiveRow>,
     pub actions: HashMap<(String, String), Actions>,
     pub targets: HashMap<String, Vec<String>>,
     pub maintain: HashMap<String, Maintain>,
+    /// Connection evidence from all rows for each (host, id).
+    pub client_evidence: HashMap<(String, String), ClientEvidence>,
+    /// Remotes whose complete listing was explicitly marked this poll.
+    pub complete_hosts: HashSet<String>,
 }
 
 /// Runs every source at once and collects what they print. A source that fails or is slow adds none.
@@ -440,17 +519,26 @@ pub async fn remote_rows(home: &Home, sources: &[Vec<String>]) -> Remote {
             let mut cmd = home.tokio_command(&argv[0]);
             cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
             let out = mu_base::process::run_capture(cmd, SOURCE_WAIT).await.unwrap_or_default();
-            (source_rows(&argv[0], &out), source_targets(&out), source_maintain(&out))
+            (source_listing(&argv[0], &out), source_targets(&out), source_maintain(&out))
         });
     }
     let mut remote = Remote::default();
     while let Some(done) = runs.join_next().await {
-        let (found, news, maintain) = done.unwrap_or_default();
+        let (listing, news, maintain) = done.unwrap_or_default();
         remote.maintain.extend(maintain);
-        for (row, a) in found {
+        remote.complete_hosts.extend(listing.complete_hosts);
+        for (row, a, listed) in listing.rows {
             if let Some(host) = &row.host {
                 let id = row.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                remote.actions.insert((host.clone(), id), a);
+                let key = (host.clone(), id);
+                let evidence = ClientEvidence::of(&row, listed);
+                match remote.client_evidence.entry(key.clone()) {
+                    Entry::Occupied(mut entry) => entry.get_mut().merge(evidence),
+                    Entry::Vacant(entry) => {
+                        entry.insert(evidence);
+                    }
+                }
+                remote.actions.insert(key, a);
             }
             remote.rows.push(row);
         }
@@ -674,7 +762,7 @@ mod tests {
             "not json\n",
             "{\"id\":\"def\"}\n",
         );
-        let rows: Vec<LiveRow> = source_rows("prog", out).into_iter().map(|r| r.0).collect();
+        let rows: Vec<LiveRow> = source_listing("prog", out).rows.into_iter().map(|r| r.0).collect();
         assert_eq!(rows.len(), 2);
         let first = &rows[0];
         assert_eq!(first.host.as_deref(), Some("far"));
@@ -687,13 +775,103 @@ mod tests {
     }
 
     #[test]
+    fn a_row_says_whether_its_source_listed_the_connections() {
+        let out = concat!(
+            "{\"id\":\"a\",\"clients\":[{\"host\":\"laptop\",\"since\":5,\"observer\":true}]}\n",
+            "{\"id\":\"b\",\"clients\":[]}\n",
+            "{\"id\":\"c\"}\n",
+        );
+        let rows = source_listing("prog", out).rows;
+        let listed: Vec<bool> = rows.iter().map(|r| r.2).collect();
+        assert_eq!(listed, [true, true, false], "an empty list is a listing; a missing one is not");
+        assert!(rows[0].0.live.clients[0].observer && rows[0].0.live.clients[0].host == "laptop");
+    }
+
+    fn printing_source(out: &str) -> Vec<String> {
+        vec!["/usr/bin/printf".into(), "%s\n".into(), out.into()]
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_marker_from_a_successful_source_counts_as_a_complete_host() {
+        let out = r#"{"remote":"empty","new":["new"],"list_complete":true}
+{"remote":"legacy","new":["new"]}
+{"remote":"maintenance","status":["status"]}
+{"host":"partial","id":"a"}
+{"remote":"not-complete","list_complete":false}
+{"remote":"not-a-boolean","list_complete":"true"}
+{"remote":" ","list_complete":true}
+{"remote":"not-a-marker","id":"b","list_complete":true}"#;
+        let failing = r#"echo '{"remote":"failed","list_complete":true}'; exit 1"#;
+        let sources = vec![printing_source(out), vec!["/bin/sh".into(), "-c".into(), failing.into()]];
+        let found = remote_rows(&home(), &sources).await;
+        assert_eq!(found.complete_hosts, HashSet::from(["empty".to_string()]));
+        assert_eq!(found.rows.len(), 2);
+        assert!(found.targets.contains_key("legacy"));
+        assert!(found.maintain.contains_key("maintenance"));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_agent_row_cancels_only_its_sources_markers() {
+        let bad = concat!(
+            "{\"remote\":\"far\",\"new\":[\"new\"],\"list_complete\":true}\n",
+            "{\"host\":\"far\",\"id\":\"bad\",\"clients\":[{\"host\":\"laptop\"}]}\n",
+            "{\"host\":\"far\",\"id\":\"good\"}\n",
+            "{\"remote\":\"also-far\",\"list_complete\":true}\n",
+        );
+        let clean = "{\"remote\":\"elsewhere\",\"list_complete\":true}\n \n";
+        let found = remote_rows(&home(), &[printing_source(bad), printing_source(clean)]).await;
+        assert_eq!(found.complete_hosts, HashSet::from(["elsewhere".to_string()]));
+        assert_eq!(found.rows.len(), 1);
+        assert_eq!(found.rows[0].agent_id(), "good");
+        assert!(found.targets.contains_key("far"));
+    }
+
+    #[test]
+    fn a_malformed_record_cannot_leave_a_source_marked_complete() {
+        for malformed in
+            [r#"{"host":"far","id":"truncated""#, r#"{"host":"far","id":null}"#, r#"{"host":"far","cwd":"/work"}"#]
+        {
+            let out = format!("{malformed}\n{{\"remote\":\"far\",\"list_complete\":true}}");
+            assert!(source_listing("prog", &out).complete_hosts.is_empty(), "{malformed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_agent_rows_require_consistent_complete_identity_lists_to_rule_out_a_client() {
+        let first = r#"{"host":"far","id":"partial","clients":[]}
+{"host":"far","id":"conflict","clients":[]}
+{"host":"far","id":"equal","clients":[{"host":"same","since":1,"client_id":"first"},{"host":"same","since":2,"client_id":"second"}]}
+{"host":"far","id":"unidentified","clients":[]}
+{"host":"far","id":"controller-only","clients":[{"host":"same","since":1,"client_id":"controller"}]}
+{"host":"far","id":"empty","clients":[]}"#;
+        let second = r#"{"host":"far","id":"partial","client":{"host":"same","since":1,"client_id":"controller"}}
+{"host":"far","id":"conflict","clients":[{"host":"same","since":1,"client_id":"observer","observer":true}]}
+{"host":"far","id":"equal","clients":[{"host":"same","since":2,"client_id":"second"},{"host":"same","since":1,"client_id":"first"}]}
+{"host":"far","id":"unidentified","clients":[{"host":"same","since":1}]}
+{"host":"far","id":"controller-only","client":{"host":"same","since":1,"client_id":"controller"},"clients":[]}
+{"host":"far","id":"empty","clients":[]}"#;
+        let found = remote_rows(&home(), &[printing_source(first), printing_source(second)]).await;
+        let evidence = |id: &str| &found.client_evidence[&("far".into(), id.into())];
+        assert_eq!(evidence("partial").contains("controller"), Some(true));
+        assert_eq!(evidence("conflict").contains("observer"), Some(true));
+        assert_eq!(evidence("equal").contains("second"), Some(true));
+        assert_eq!(evidence("controller-only").contains("controller"), Some(true));
+        for id in ["partial", "conflict", "unidentified", "controller-only"] {
+            assert_eq!(evidence(id).contains("missing"), None, "{id}");
+        }
+        for id in ["equal", "empty"] {
+            assert_eq!(evidence(id).contains("missing"), Some(false), "{id}");
+        }
+    }
+
+    #[test]
     fn an_argv_attach_is_quoted_and_helper_and_state_key_reach_the_row() {
         let out = concat!(
             "{\"id\":\"a\",\"attach\":[\"/o pt/x\",\"a'b\"],\"helper\":[\"h\",\"1 2\"],\"state_key\":\"/k/id\"}\n",
             "{\"id\":\"b\",\"attach\":[],\"helper\":\"  \",\"state_key\":\" \"}\n",
             "{\"id\":\"c\",\"attach\":\"x $HOME\",\"helper\":\"h --flag\"}\n",
         );
-        let rows: Vec<LiveRow> = source_rows("prog", out).into_iter().map(|r| r.0).collect();
+        let rows: Vec<LiveRow> = source_listing("prog", out).rows.into_iter().map(|r| r.0).collect();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].attach.as_deref(), Some(r"'/o pt/x' 'a'\''b'"));
         assert_eq!(rows[0].helper.as_deref(), Some("'h' '1 2'"));
@@ -708,7 +886,7 @@ mod tests {
             "{\"id\":\"a\",\"stop\":[\"x\",\"stop\",\"a\"],\"cancel\":[\"x\",\"cancel\"],\"notify\":[\"x\",\"n\",\"-\"]}\n",
             "{\"id\":\"b\",\"stop\":[],\"cancel\":\"x\",\"notify\":[\" \"]}\n",
         );
-        let rows = source_rows("prog", out);
+        let rows = source_listing("prog", out).rows;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0.actions, ["stop", "cancel", "notify"]);
         assert_eq!(rows[0].1.argv("cancel"), Some(&vec!["x".to_string(), "cancel".to_string()]));
@@ -728,7 +906,7 @@ mod tests {
             "not json\n",
         );
         assert_eq!(source_targets(out), [("far".to_string(), vec!["x".to_string(), "new".into(), "far".into()])]);
-        let rows = source_rows("prog", out);
+        let rows = source_listing("prog", out).rows;
         assert_eq!(rows.len(), 1, "a target line is not a row");
         assert_eq!(rows[0].0.host.as_deref(), Some("prog"));
     }

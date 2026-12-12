@@ -78,7 +78,7 @@ impl Shell {
     /// The key the service knows a session's agent by: the same as its list row's.
     fn pr_key(&self, key: SessionKey, cx: &App) -> Option<String> {
         let view = self.sessions.get(&key)?;
-        view.read(cx).agent_id().map(str::to_string).or_else(|| self.opened.get(&key).cloned())
+        view.read(cx).row_key().or_else(|| self.opened.get(&key).cloned())
     }
 
     /// The session's PR as the list says it, once PR features are on and it has one.

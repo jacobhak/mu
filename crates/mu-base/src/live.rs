@@ -14,6 +14,9 @@ pub fn id_of(path: &Path) -> String {
 pub struct ClientInfo {
     pub host: String,
     pub since: i64,
+    /// The client's handshake id, stable across reconnects; absent when it was not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observer: bool,
 }
@@ -47,4 +50,24 @@ pub struct LiveSession {
     /// A turn runs in the agent.
     #[serde(default)]
     pub running: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn client_identity_is_optional_in_existing_records() {
+        let old = json!({"host": "laptop", "since": 12});
+        let mut info: ClientInfo = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(info.client_id, None);
+        assert_eq!(serde_json::to_value(&info).unwrap(), old);
+
+        let id = "aec079de-bbeb-44a7-a5c9-222302358bea";
+        info.client_id = Some(id.into());
+        let encoded = serde_json::to_value(&info).unwrap();
+        assert_eq!(encoded["client_id"], id);
+        assert_eq!(serde_json::from_value::<ClientInfo>(encoded).unwrap(), info);
+    }
 }

@@ -127,17 +127,20 @@ find_pod() {
 verb_version() { echo '{"contract":2}'; }
 
 verb_list() {
-  local seen=" " ns name
+  local seen=" " ns name out listed rows=''
   for ns in "$WORKER_NS" "$AGENT_NS"; do
     case $seen in *" $ns "*) continue ;; esac
     seen="$seen$ns "
     NS=$ns
+    out=$(pods 2> /dev/null) || die "could not list pods in namespace $ns"
     while IFS='|' read -r name _; do
       [ -n "$name" ] || continue
-      kc exec "$name" -- mu agent list --json < /dev/null 2> /dev/null |
-        jq -c '. + {kind: (.kind // "agent")}' || true
-    done < <(pods)
+      listed=$(kc exec "$name" -- mu agent list --json < /dev/null 2> /dev/null |
+        jq -c '. + {kind: (.kind // "agent")}') || die "could not list agents in pod $name (namespace $ns)"
+      if [ -n "$listed" ]; then rows+="$listed"$'\n'; fi
+    done <<< "$out"
   done
+  printf '%s' "$rows"
 }
 
 verb_connect() {

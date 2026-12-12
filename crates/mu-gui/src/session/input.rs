@@ -371,8 +371,11 @@ impl SessionView {
     fn connection_press(&mut self, state: &ConnState, press: Press, window: &mut Window, cx: &mut Context<Self>) {
         match (state, press) {
             (ConnState::Attaching { .. } | ConnState::Reconnecting { .. }, Press::Cancel) => {
-                // Gives up: the bridge ends when its session is dropped, and the tile shows it detached.
+                // Drop all three handles so the bridge can end without stopping the agent.
                 self.session = None;
+                self.host = None;
+                self.drain_task = None;
+                self.agent.running = false;
                 self.conn = Some(ConnState::Detached { host: self.host_name.clone() });
                 self.ended = true;
                 self.agent.catching_up = false;

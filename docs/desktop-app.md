@@ -52,7 +52,7 @@ On a first launch the app opens one window with one tab (a later launch, with wi
 
 Observers are slim: they ask for no history and keep only the agent's state, never prose or tool output. The prompt history (`history.jsonl`) is read once for the whole app, off the UI thread, and every composer shares it. The frame loop runs only while text is being revealed (30 Hz) or a clock moves (1 Hz); a tile that is not on screen runs no timer.
 
-Agents are ordinary `mu agent` processes. They keep running when the app lets go of them, and any `mu --attach` can join them (see [Remote use](remote.md)). Closing a tile detaches the app from its agent; it does not stop it.
+Closing a tile detaches it from the agent. If it was the last tile showing an agent listed as idle, the app asks whether to stop it. **Stop Agent** leaves the conversation on disk to resume; **Keep Running** leaves the agent available to [attach to](remote.md). Closing several such tiles together produces one prompt. In Settings > Appearance > Opening Sessions, `[gui] close_agent` can be `ask` (default), `keep`, or `stop`. The setting does not stop agents missing from the latest listing or known to be busy. Closing a window and quitting follow the separate rules below.
 
 **Quit** is Cmd+Q, the menu's Quit or `ctrl+x ctrl+c`. On Linux, closing the last window quits the same way. On macOS, closing the last window does not quit: the app stays in the Dock with its agents running, and the Dock icon opens a window again, on the profile the last one had, with its layout. The profile of the window used last keeps its agent list's polls and observers, so its notifications still arrive; another profile's stop with its last window. Quit reads `mu agent list` under every profile a window is open on, and:
 
@@ -63,6 +63,8 @@ Agents are ordinary `mu agent` processes. They keep running when the app lets go
 - stops and forgets nothing when the listing fails: an alert says so (**Quit Anyway** or **Cancel**).
 
 An agent the app started carries `--owner gui:<pid>` in its owner record. If the app dies between starting an agent and recording it, the next start adopts every agent whose owner pid is gone, so quitting stops it. An agent whose tile cannot attach is stopped at once rather than left running.
+
+If two consecutive complete agent listings omit a tile's agent, the tile marks it exited and stops retrying. A live tile reconnects if two consecutive polls list the agent but can rule out the tile's client ID. A hostname is not a client ID. Failed or incomplete listings do not establish absence; see the [source contract](remote-contracts.md#d-session-sources-contract-2) for remote evidence. Polls requested before the app first observed the tile's connection state do not count.
 
 An agent that has [`[agent] idle_stop`](config.md) set ends itself after that long with no turn, no waiting request and no connection. While the app watches an agent (see below) that agent has a connection, so it does not idle-stop.
 
@@ -128,7 +130,7 @@ The left sidebar belongs to the window: it is shown or hidden the same in every 
 
 `[gui] agent_group = "project"` groups the cards under one folder line per project (folder name, a chevron that folds it, and the row count while folded); the cards then leave the project name out, and `project_rows` cuts a folder at "Show more". As a tile the list is a table with a Project column (not when grouped).
 
-The app keeps an **observer** connection to each listed local agent that no tile shows, so the list can show running, waiting and cost, and so notifications fire for agents in no tile. An observer sees the transcript, not what you would approve. In the list: Enter opens the row in the focused tile (as an observer), `n` writes a message that goes unsent into that session's composer, `s` stops its turn, `S` stops the agent, `t` takes it over, `/` filters. The list's scope (Tab, Live, Proj, All) and grouping are written to `[gui] agent_list` and `agent_group` when changed, so they are the same at the next start. Rows from a source get no observer: their state is what the source reports, with no running state or cost. A failed listing keeps the last rows.
+For status and notifications, the app opens a status-only **observer** for a listed local agent that is running or waiting for input and has no tile. It disconnects after the `OBSERVER_LINGER` interval above once the listing shows the agent is idle. Remote rows use the source's reported status. A failed local listing keeps the last rows on screen. In the list: Enter opens the row in the focused tile (as an observer), `n` writes a message that goes unsent into that session's composer, `s` stops its turn, `S` stops the agent, `t` takes it over, `/` filters. The list's scope (Tab, Live, Proj, All) and grouping are written to `[gui] agent_list` and `agent_group` when changed, so they are the same at the next start.
 
 Opening a remote row runs that row's `attach` command, with the source's attach helper when it has one. Everything in [remote.md](remote.md) applies; the app is one more attach client.
 

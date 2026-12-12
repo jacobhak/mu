@@ -1,12 +1,13 @@
 //! The agent list: the poll of `mu agent list` and the session sources, the rows it shows, the observers behind them,
 //! and what its rows ask of the window (open, take over, message, stop). Opening a row makes or finds a session.
 use super::*;
+use crate::binding::{self, Phase};
 use crate::settings::config;
 use crate::settings::model::Choice;
 use crate::ux::Confirmed;
 use crate::views::agents::{Head, Row as ListRow, Update};
 use gpui::Task;
-use mu_base::config::Word;
+use mu_base::config::{CloseAgent, Word};
 
 /// What a row key names.
 enum AgentTarget {
@@ -124,12 +125,118 @@ impl Shell {
     /// long transcript each time is most of an idle window's CPU.
     pub(super) fn on_polled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (before, note) = (self.listing(cx), self.roster.note.clone());
-        self.roster = self.hub.read(cx).roster().clone();
+        let hub = self.hub.read(cx);
+        let asked = hub.poll_asked();
+        self.roster = hub.roster().clone();
         self.feed_places(cx);
+        self.reconcile(asked, window, cx);
         self.sync_prs(cx);
         if self.listing(cx) != before || self.roster.note != note {
             self.after_change(window, cx);
         }
+    }
+
+    fn reconcile(&mut self, asked: Instant, window: &mut Window, cx: &mut Context<Self>) {
+        let views: Vec<Entity<SessionView>> = self.sessions.values().cloned().collect();
+        for view in views {
+            let seen = {
+                let v = view.read(cx);
+                v.target().map_or(binding::Seen::Unknown, |t| self.roster.seen(t, v.client_id()))
+            };
+            view.update(cx, |v, cx| match v.observe(seen, asked) {
+                binding::Act::Keep => {}
+                binding::Act::Reconnect => v.reconnect_now(window, cx),
+                binding::Act::Gone => v.agent_gone(window, cx),
+            });
+        }
+    }
+
+    /// Require a fresh listing; a connected tile can veto idleness with newer state, including active jobs.
+    pub(super) fn idle_agent_of(&self, s: &SessionView) -> Option<Closed> {
+        let target = s.target()?;
+        if !matches!(s.phase(), Phase::Live | Phase::Attaching | Phase::Reconnecting | Phase::Detached) {
+            return None;
+        }
+        let row = target.row_key();
+        let tile_busy = s.phase().connected() && (s.running() || s.jobs_active() || s.needs_you());
+        if tile_busy || !self.listed_idle(&row) {
+            return None;
+        }
+        let title = s.named_title().unwrap_or_else(|| watch::NEW_SESSION.into());
+        Some(Closed { row, title, host: s.host_name().to_string() })
+    }
+
+    /// A failed local poll keeps the old rows for display, but they no longer establish idleness.
+    fn listed_idle(&self, row: &str) -> bool {
+        let busy = if row.contains('/') {
+            self.roster
+                .remote
+                .iter()
+                .filter(|r| watch::row_key(r) == row)
+                .map(|r| r.live.running || r.live.waiting)
+                .reduce(|a, b| a || b)
+        } else if self.roster.local_listed {
+            self.roster.local.iter().filter(|a| a.id == row).map(|a| a.running || a.waiting).reduce(|a, b| a || b)
+        } else {
+            None
+        };
+        busy == Some(false)
+    }
+
+    fn stop_closed(&mut self, closed: &[Closed], cx: &mut Context<Self>) {
+        for c in closed {
+            if self.listed_idle(&c.row) && !self.agent_shown(&c.row, cx) {
+                let done = self.stop_agent_of(&c.row, cx);
+                self.refused(done);
+            }
+        }
+    }
+
+    /// Ask once per batch of closed tiles, not once per agent.
+    pub(super) fn settle_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closed: Vec<_> =
+            std::mem::take(&mut self.closed).into_iter().filter(|c| !self.agent_shown(&c.row, cx)).collect();
+        if closed.is_empty() {
+            return;
+        }
+        match self.opts.gui.close_agent {
+            CloseAgent::Keep => {}
+            CloseAgent::Stop => self.stop_closed(&closed, cx),
+            CloseAgent::Ask => {
+                let (title, detail, ok) = match closed.as_slice() {
+                    [one] => (
+                        "Stop the agent too?".to_string(),
+                        format!(
+                            "“{}” on {} is idle, and no tile shows it now. Stopping it ends it; its conversation stays \
+                             on disk to resume later.",
+                            one.title, one.host
+                        ),
+                        "Stop Agent",
+                    ),
+                    many => (
+                        format!("Stop {} too?", ux::copy::count(many.len(), "idle agent", "idle agents")),
+                        format!(
+                            "No tile shows {} now. Stopping them ends them; their conversations stay on disk to \
+                             resume later.",
+                            many.iter().map(|c| format!("“{}”", c.title)).collect::<Vec<_>>().join(", ")
+                        ),
+                        "Stop Agents",
+                    ),
+                };
+                let alert = crate::ux::Alert::new(title, detail, ok).cancel("Keep Running");
+                let generation = self.profile_generation;
+                crate::ux::confirm(window, cx, alert, move |this, _, window, cx| {
+                    if this.profile_generation == generation {
+                        this.stop_closed(&closed, cx);
+                        this.after_change(window, cx);
+                    }
+                });
+            }
+        }
+    }
+
+    fn agent_shown(&self, row: &str, cx: &Context<Self>) -> bool {
+        self.session_of_row(row, cx).is_some() || crate::windows::showing(cx, &self.home, row, cx.entity_id()).is_some()
     }
 
     /// The drafts' host and folder pop-ups offer what the last poll lists.
@@ -137,7 +244,7 @@ impl Shell {
         let places = crate::places::Places::of(&self.roster);
         for (key, view) in &self.sessions {
             let updatable = self.offers_update(view.read(cx).host_name());
-            let restartable = self.is_restartable_remote(*key);
+            let restartable = self.is_restartable_remote(*key, cx);
             view.update(cx, |v, cx| {
                 v.set_places(places.clone(), cx);
                 v.set_updatable(updatable, cx);
@@ -158,8 +265,7 @@ impl Shell {
         let view = self.sessions.get(&key)?;
         let s = view.read(cx);
         let draft = s.is_draft().then(|| format!("{}{}", watch::DRAFT_KEY, key.0));
-        let mut candidates =
-            self.opened.get(&key).cloned().into_iter().chain(s.agent_id().map(str::to_string)).chain(draft);
+        let mut candidates = self.opened.get(&key).cloned().into_iter().chain(s.row_key()).chain(draft);
         candidates.find_map(|c| rows.iter().find(|r| r.key == c).map(|r| r.key.clone()))
     }
 
@@ -171,20 +277,21 @@ impl Shell {
         let mut shown = HashMap::new();
         for (key, view) in &self.sessions {
             let s = view.read(cx);
+            // A disconnected tile's last turn state must not override the listing.
+            let connected = s.phase().connected();
             let tile = watch::Shown {
-                running: s.running() || s.jobs_active(),
-                waiting: s.needs_you(),
+                running: connected && (s.running() || s.jobs_active()),
+                waiting: connected && s.needs_you(),
                 waiting_since: self.waiting.get(key).copied(),
                 cost: s.agent().status.cost,
                 title: s.named_title(),
                 fresh: s.awaiting_first_message(),
             };
-            // A remote agent's tile has no agent id of its own: it is known by the row that opened it.
             if let Some(row) = self.opened.get(key) {
                 shown.insert(row.clone(), tile.clone());
             }
-            if let Some(id) = s.agent_id() {
-                shown.insert(id.to_string(), tile);
+            if let Some(row) = s.row_key() {
+                shown.insert(row, tile);
             }
         }
         let observers = self.hub.read(cx).watch().read(cx);
@@ -251,11 +358,7 @@ impl Shell {
                         let opened = self.opened.get(&k).cloned();
                         opened.or_else(|| {
                             let s = self.sessions.get(&k)?.read(cx);
-                            if s.is_draft() {
-                                Some(format!("{}{}", watch::DRAFT_KEY, k.0))
-                            } else {
-                                s.agent_id().map(str::to_string)
-                            }
+                            if s.is_draft() { Some(format!("{}{}", watch::DRAFT_KEY, k.0)) } else { s.row_key() }
                         })
                     })
                     .collect();
@@ -387,7 +490,7 @@ impl Shell {
                     return;
                 }
             }
-        } else if let Some(a) = self.remote_tiles.get(&session).and_then(|s| s.attach.as_ref()) {
+        } else if let Some(a) = self.saved_remote_of(session, cx).and_then(|s| s.attach) {
             (attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref()), None)
         } else {
             self.note = Some(format!("{key} is not listed any more").into());
@@ -405,7 +508,9 @@ impl Shell {
         }
         self.sessions
             .iter()
-            .find(|(k, v)| self.opened.get(k).map(String::as_str) == Some(key) || v.read(cx).agent_id() == Some(key))
+            .find(|(k, v)| {
+                self.opened.get(k).map(String::as_str) == Some(key) || v.read(cx).row_key().as_deref() == Some(key)
+            })
             .map(|(k, _)| *k)
     }
 
@@ -439,9 +544,8 @@ impl Shell {
             return None;
         };
         let session = self.new_session(window, cx);
-        self.opened.insert(session, key.to_string());
         if let Some(saved) = saved {
-            self.bind_remote(session, saved, cx);
+            self.bind_remote(session, key, saved, cx);
         }
         if take {
             self.attach_link_taking(session, id, link, window, cx);
@@ -723,16 +827,33 @@ impl Shell {
 
     /// The tile menu's `Stop Agent`: the agent of the session `key` exits.
     pub(super) fn stop_session_agent(&mut self, key: SessionKey, cx: &mut Context<Self>) -> ux::Outcome {
-        let Some(id) = self.sessions.get(&key).and_then(|v| v.read(cx).agent_id().map(str::to_string)) else {
+        let Some(view) = self.sessions.get(&key) else {
             return Err(Refusal::new("This session has no agent to stop."));
         };
-        self.stop_agent_of(&id, cx)
+        let s = view.read(cx);
+        let Some(target) = s.target().cloned() else {
+            return Err(Refusal::new("This session has no agent to stop."));
+        };
+        if s.phase() == Phase::Exited {
+            return Err(Refusal::new("This session's agent is not running."));
+        }
+        self.stop_agent_of(&target.row_key(), cx)
     }
 
     /// The agent `key` names: this machine's, by id (an agent no row lists yet, one a tile just started, is still
     /// this machine's), or a row of another machine, by its remote name.
-    fn agent_target(&self, key: &str) -> ux::Outcome<AgentTarget> {
+    fn agent_target(&self, key: &str, cx: &App) -> ux::Outcome<AgentTarget> {
         let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key).map(watch::remote_key);
+        // A remote binding persists without a listing, but actionable commands come from the row.
+        let bound = self.sessions.values().find_map(|v| match v.read(cx).target() {
+            Some(Target::Remote { host, id, .. }) if format!("{host}/{id}") == key => Some(host.clone()),
+            _ => None,
+        });
+        if let (None, Some(host)) = (&remote, bound) {
+            return Err(Refusal::new(format!(
+                "{host} does not list this agent now: it is not running there, or {host} does not answer."
+            )));
+        }
         let local = self
             .roster
             .local
@@ -1000,7 +1121,7 @@ impl Shell {
 
     /// `S`: the agent exits, for a local agent, or the row's own stop on another machine.
     fn stop_agent_of(&mut self, key: &str, cx: &mut Context<Self>) -> ux::Outcome {
-        let job = match self.agent_target(key)? {
+        let job = match self.agent_target(key, cx)? {
             AgentTarget::Local(id) => {
                 let mu = self.mu();
                 // gate: allow(destructive-without-confirmed) stopping an agent is routine and its conversation stays on disk
@@ -1020,7 +1141,7 @@ impl Shell {
     /// `s`: the turn stops, for a local agent, or the row's own cancel on another machine. Asked first only when a
     /// turn runs (`AgentOutcome::Cancel`).
     fn cancel_turn_of(&mut self, key: &str, cx: &mut Context<Self>) -> ux::Outcome {
-        let job = match self.agent_target(key)? {
+        let job = match self.agent_target(key, cx)? {
             AgentTarget::Local(id) => {
                 let mu = self.mu();
                 // gate: allow(destructive-without-confirmed) the callers ask when a turn runs; an idle agent has no turn to lose

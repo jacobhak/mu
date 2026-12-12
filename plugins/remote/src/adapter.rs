@@ -101,6 +101,8 @@ pub struct AgentInfo {
     pub started: i64,
     pub title: Option<String>,
     pub client: Option<ClientInfo>,
+    /// `None` means the adapter did not report a complete connection list.
+    pub clients: Option<Vec<ClientInfo>>,
     pub waiting: bool,
     pub locked: bool,
     /// A turn runs in the agent (`mu agent list` prints it): the list shows the agent as running.
@@ -124,6 +126,8 @@ impl AgentInfo {
 pub struct ClientInfo {
     pub host: String,
     pub since: i64,
+    pub client_id: Option<String>,
+    pub observer: bool,
 }
 
 /// The options of `update`, as the verb's arguments (`mu update`'s own flags).
@@ -574,12 +578,20 @@ impl Adapter {
 
     fn forwarding(&self, verb: &str, id: &str, port: u16, local: u16, timeout: Option<Duration>) -> Result<()> {
         if let Kind::Ssh { host, program } = &self.kind {
-            let argvs = if verb == "forward" {
-                ssh::forward(host, port, local)?
-            } else {
-                vec![ssh::unforward(host, port, local)?]
-            };
-            for argv in argvs {
+            if verb == "unforward" {
+                let started = Instant::now();
+                return ssh::unforward(host, port, local, |argv| {
+                    let mut c = Command::new(program);
+                    c.args(argv);
+                    let c = self.finish(c);
+                    let remaining = timeout.map(|budget| budget.saturating_sub(started.elapsed()));
+                    if remaining == Some(Duration::ZERO) {
+                        bail!("`{verb}` timed out before the next ssh command");
+                    }
+                    self.capture(verb, c, remaining, &mut |_| {})
+                });
+            }
+            for argv in ssh::forward(host, port, local)? {
                 let mut c = Command::new(program);
                 c.args(argv);
                 self.capture(verb, self.finish(c), timeout, &mut |_| {})?;
@@ -827,7 +839,8 @@ esac
                 cwd: "/w".into(),
                 started: 100,
                 title: None,
-                client: Some(ClientInfo { host: "h".into(), since: 150 }),
+                client: Some(ClientInfo { host: "h".into(), since: 150, ..Default::default() }),
+                clients: None,
                 waiting: true,
                 locked: false,
                 running: true,
@@ -1067,6 +1080,16 @@ esac
         assert!(a.start(&w, &mut |_| {}).unwrap_err().to_string().contains("cannot run workers"));
     }
 
+    #[test]
+    fn ssh_unforward_does_not_spawn_when_its_budget_is_exhausted() {
+        let dir = crate::testutil::tmp();
+        let ssh = fake_ssh(&dir, "exit 1");
+        let trusted = Remote { trusted: true, ..devbox() };
+        let a = Adapter::from_config("devbox", &trusted).unwrap().with_ssh_program(&ssh);
+        let err = a.unforward("a", 3000, 4001, Some(Duration::ZERO)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(!dir.join("argv").exists(), "ssh ran after the timeout expired");
+    }
     #[test]
     fn ssh_password_hosts_fail_with_an_agent_hint() {
         let dir = crate::testutil::tmp();

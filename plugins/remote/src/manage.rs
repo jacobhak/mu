@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn the_table_pads_columns_and_names_state_client_and_kind() {
         let mut a = agent("abc");
-        a.client = Some(ClientInfo { host: "laptop".into(), since: 1 });
+        a.client = Some(ClientInfo { host: "laptop".into(), since: 1, ..Default::default() });
         a.locked = true;
         a.title = Some("fix it".into());
         let mut w = agent("w1");

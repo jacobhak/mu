@@ -1085,7 +1085,7 @@ mod tests {
         local(async {
             let (mut conn, mut w, mut rig) = rig();
             conn.role = Role::Observe;
-            conn.controller = Some(ClientInfo { host: "laptop".into(), since: 7, observer: false });
+            conn.controller = Some(ClientInfo { host: "laptop".into(), since: 7, client_id: None, observer: false });
             // A cancel is not sent (the observer's notice says so); a prompt asks first.
             rig.commands.send(Command::Cancel).unwrap();
             rig.commands.send(Command::Prompt("hi".into())).unwrap();
@@ -1112,7 +1112,7 @@ mod tests {
         local(async {
             let (mut conn, mut w, mut rig) = rig();
             conn.role = Role::Observe;
-            conn.controller = Some(ClientInfo { host: "laptop".into(), since: 7, observer: false });
+            conn.controller = Some(ClientInfo { host: "laptop".into(), since: 7, client_id: None, observer: false });
             rig.commands.send(Command::NewSession).unwrap();
             let driven = tokio::task::spawn_local(async move { session(&mut conn, &mut w).await });
             let (questions, reply) = asked(&mut rig.events).await;
