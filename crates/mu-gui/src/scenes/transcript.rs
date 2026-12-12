@@ -40,8 +40,34 @@ const DIFF: &str = concat!(
     " 373|            self.take_over(hello);",
 );
 
+fn workers(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let mut running = sub("FifoTests", SubagentState::Running, Some("task-1"), None);
+    running.model = Some("task · openai-chatgpt/gpt-6.2-high".into());
+    running.last = "bash rg -n 'Read.*Exec|Exec.*Read' crates/mu-front/src crates/mu-gui/src/views".into();
+    let done = sub(
+        "ReviewDiff",
+        SubagentState::Done,
+        Some("task-1"),
+        Some("The queue preserves insertion order across retries."),
+    );
+    let mut v = build(false, vec![AgentEvent::Jobs(vec![running, done])]);
+    v.subagent_usage("ReviewDiff", Some(0.08), Some(21000), Some(9000));
+    v.subagent_usage("FifoTests", Some(0.32), Some(48000), Some(18000));
+    v.set_default_fold(Fold::Expanded);
+    draw(t, &v, &TranscriptState::default(), false)
+}
+
 pub fn scenes() -> Vec<Scene> {
     vec![
+        Scene { area: "Transcript", name: "Subagent cards", width: 560., height: 440., light: false, build: workers },
+        Scene {
+            area: "Transcript",
+            name: "Subagent cards, narrow",
+            width: 330.,
+            height: 560.,
+            light: true,
+            build: workers,
+        },
         scene("turn at rest", W, true, at_rest),
         scene("turn at rest, narrow", 330.0, false, at_rest),
         scene("turn at rest, expanded", W, false, expanded_turn),

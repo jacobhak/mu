@@ -112,7 +112,7 @@ pub struct TailArgs {
     pub path: PathBuf,
     pub offset: u64,
     pub caught_up: bool,
-    /// False when only the totals are wanted.
+    /// False when only usage is wanted.
     pub messages: bool,
 }
 
@@ -128,6 +128,10 @@ pub struct TailDelta {
     pub offset: u64,
     pub cost: f64,
     pub tokens: u64,
+    /// Input tokens, including cache reads and writes, of the latest assistant message in this delta.
+    /// None when the read saw no assistant message; independent of whether messages were requested.
+    #[serde(default)]
+    pub context: Option<u64>,
     pub caught_up: bool,
 }
 

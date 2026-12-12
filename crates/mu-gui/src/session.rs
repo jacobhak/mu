@@ -50,7 +50,6 @@ use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded, PLU
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
 use mu_front::host::models::{MODEL_ROWS, ModelRows, PLAN_TIERS, REFRESH_SOURCE, REFRESH_SOURCES, Tier, plan_tiers};
 use mu_front::host::plans::{READ_FILE, ReadFile};
-use mu_front::host::sessions::SESSION_COST;
 use mu_front::host::{HostInfo, Pushed};
 use mu_front::keymap::{self, Keymap};
 use mu_front::keys::Key;
@@ -243,6 +242,7 @@ pub struct SessionView {
     menu_closed: Option<Instant>,
     cwd: PathBuf,
     agent: AgentView,
+    child_usage: std::collections::HashMap<String, events::UsageRead>,
     dialogs: Dialogs<Dock>,
     /// The connection's state while it is not live; `None` when it is.
     conn: Option<ConnState>,
@@ -358,6 +358,7 @@ impl SessionView {
             menu_closed: None,
             cwd: crate::launch::start_dir(),
             agent,
+            child_usage: Default::default(),
             dialogs: Dialogs::default(),
             conn: Some(ConnState::Attaching { host: host_name, messages: None }),
             ended: false,
@@ -431,6 +432,7 @@ impl SessionView {
         status.thinking = settings.thinking_label.clone();
         status.permissions = settings.permissions;
         self.conn = None;
+        self.child_usage.clear();
         self.host = host;
         self.draft = Some(Draft {
             settings,
@@ -835,6 +837,7 @@ impl SessionView {
 
     /// Enters the restarting state while the shell spawns the replacement agent.
     pub fn begin_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.child_usage.clear();
         self.session = None;
         self.drain_task = None;
         self.ended = false;
@@ -947,6 +950,7 @@ impl SessionView {
         self.ended = false;
         self.conn = Some(ConnState::Attaching { host: self.host_name.clone(), messages: None });
         let mut output = session.take_output();
+        self.child_usage.clear();
         self.host = Some(session.host());
         self.session = Some(session);
         self.drain_task = Some(cx.spawn_in(window, async move |this, cx| {

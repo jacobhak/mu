@@ -170,6 +170,7 @@ pub(crate) fn read_tail(a: TailArgs) -> TailDelta {
         offset: t.offset(),
         cost: t.cost(),
         tokens: t.tokens(),
+        context: t.context(),
         caught_up: t.caught_up(),
     }
 }
@@ -325,11 +326,60 @@ mod tests {
             notice: Some("n".into()),
             targets: vec!["cluster".into()],
         });
-        round(TailDelta { from: 3, reset: true, messages: vec![], offset: 9, cost: 0.5, tokens: 12, caught_up: true });
+        round(TailDelta {
+            from: 3,
+            reset: true,
+            messages: vec![],
+            offset: 9,
+            cost: 0.5,
+            tokens: 12,
+            context: Some(10),
+            caught_up: true,
+        });
         round(Spend { total: 0.75, costs: vec![("/s/k.jsonl".into(), 0.75)] });
         round(TreeArgs { root: None, children: vec![SubagentRef { path: "/s/k.jsonl".into(), running: true }] });
         round(Owner::Live { pid: 1, print_run: true, inbox: false, started: "s".into() });
         round(Owner::Unknown);
+    }
+
+    #[test]
+    fn a_tail_delta_from_an_older_host_has_no_context() {
+        let delta: TailDelta = serde_json::from_value(json!({
+            "from": 0, "reset": false, "messages": [], "offset": 9, "cost": 0.5, "tokens": 12, "caught_up": true
+        }))
+        .unwrap();
+        assert_eq!(delta.context, None);
+    }
+
+    #[test]
+    fn a_tail_delta_reports_latest_context_without_messages() {
+        let p = std::env::temp_dir().join(format!("mu-host-tail-{}.jsonl", uuid::Uuid::new_v4()));
+        let assistant = |input, cache_read, cache_write, output| {
+            json!({
+                "type": "message",
+                "message": {
+                    "role": "assistant", "api": "a", "provider": "p", "model": "m", "timestamp": 1,
+                    "content": [], "stopReason": "stop",
+                    "usage": {"input": input, "cacheRead": cache_read, "cacheWrite": cache_write, "output": output}
+                }
+            })
+        };
+        let log = format!("{}\n{}\n", assistant(200, 0, 0, 10), assistant(5, 30, 50, 20));
+        let args = |offset, messages| TailArgs { path: p.clone(), offset, caught_up: offset > 0, messages };
+        std::fs::write(&p, &log).unwrap();
+        let usage = read_tail(args(0, false));
+        assert!(usage.messages.is_empty());
+        assert_eq!((usage.context, usage.tokens), (Some(85), 315));
+        let with_messages = read_tail(args(0, true));
+        assert_eq!(with_messages.messages.len(), 2);
+        assert_eq!(with_messages.context, usage.context);
+
+        let user = r#"{"type":"message","message":{"role":"user","content":"hi","timestamp":2}}"#;
+        std::fs::write(&p, format!("{log}{user}\n")).unwrap();
+        let next = read_tail(args(usage.offset, false));
+        assert!(next.offset > usage.offset && !next.reset);
+        assert_eq!((next.context, next.tokens), (None, 0));
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]

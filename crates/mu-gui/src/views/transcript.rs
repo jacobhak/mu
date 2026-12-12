@@ -171,8 +171,8 @@ pub struct UnitKey {
 enum What {
     /// An entry, and the generation of its content (which a fold bumps too).
     Entry(BlockId, u64),
-    /// The subagent rows of one call, and the names of its running jobs.
-    Subagents { rows: Vec<(BlockId, u64)>, running: Vec<String> },
+    /// Activity and usage can wrap, so a change to either must remeasure the card.
+    Subagents { rows: Vec<(BlockId, u64)>, running: Vec<JobBlock> },
     /// A bash job still running.
     Job(String),
     /// The chunks of one thinking that streamed while it was shown, and whether thinking is shown now.
@@ -322,8 +322,11 @@ impl<'a> Unit<'a> {
                 let rows: Vec<&Entry> = rows.iter().filter_map(|(id, _)| v.entry(*id)).collect();
                 let running = running
                     .iter()
-                    .filter_map(|n| v.jobs.iter().find(|j| &j.name == n && j.state.is_active()))
-                    .map(|j| JobBlock::row(j, now, None))
+                    .filter_map(|r| {
+                        let JobBlock::Row { name, .. } = r else { return None };
+                        v.jobs.iter().find(|j| &j.name == name && j.state.is_active())
+                    })
+                    .map(|j| v.job_row(j, now))
                     .collect();
                 Some(Unit::Subagents(Group { rows, running }))
             }
@@ -335,7 +338,7 @@ impl<'a> Unit<'a> {
                 .jobs
                 .iter()
                 .find(|j| &j.name == name && j.kind == JobKind::Bash && j.state.is_active())
-                .map(|j| Unit::Job(JobBlock::row(j, now, None))),
+                .map(|j| Unit::Job(v.job_row(j, now))),
             What::Thinking(_) => v.stream.live_thinking().map(Unit::Thinking),
             What::Prose(_) => {
                 st.live_prose(v).map(|(md, linked)| Unit::Prose { md, linked, gen_: v.stream.live_gen() })
@@ -351,9 +354,13 @@ impl<'a> Unit<'a> {
                 running: g
                     .running
                     .iter()
-                    .filter_map(|r| match r {
-                        JobBlock::Row { name, .. } => Some(name.clone()),
-                        _ => None,
+                    .cloned()
+                    .map(|mut row| {
+                        // The running clock is repainted independently of the list's layout.
+                        if let JobBlock::Row { secs, .. } = &mut row {
+                            *secs = 0.0;
+                        }
+                        row
                     })
                     .collect(),
             },
@@ -400,7 +407,7 @@ fn units<'a>(v: &'a AgentView, st: &TranscriptState) -> Vec<Unit<'a>> {
     }
     let now = SystemTime::now();
     for j in v.jobs.iter().filter(|j| j.state.is_active()) {
-        let row = JobBlock::row(j, now, None);
+        let row = v.job_row(j, now);
         let at = j.call.as_deref().and_then(|c| by_call.get(c).copied());
         match (&j.kind, at) {
             (JobKind::Subagent, Some(i)) => {
@@ -449,7 +456,11 @@ impl Unit<'_> {
         match self {
             Unit::Entry(e) => entry(cx, e, here),
             Unit::Subagents(g) => group(cx, g, here),
-            Unit::Job(row) => sub_grid(cx, here, &[row]).into_any_element(),
+            Unit::Job(JobBlock::Row { name, secs, last, .. }) => {
+                icon_row(cx.t, Icon::Loader, cx.t.accent, cx.t.text, format!("{name} · {} · {last}", run_time(*secs)))
+                    .into_any_element()
+            }
+            Unit::Job(_) => div().into_any_element(),
             Unit::Thoughts { rows, shown } => thoughts(cx, rows, *shown, here),
             Unit::Thinking(l) => live_thinking(cx, l),
             Unit::Prose { md, linked, .. } => prose(cx, None, md, *linked),
@@ -1495,60 +1506,76 @@ fn group(cx: &Cx<'_>, g: &Group<'_>, here: &Here) -> AnyElement {
         None => head.into_any_element(),
     };
     let col = div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID)).child(head);
-    col.when(fold != Some(Fold::Folded), |c| c.child(sub_grid(cx, here, &jobs))).into_any_element()
+    col.when(fold != Some(Fold::Folded), |c| c.children(jobs.iter().filter_map(|j| sub_card(t, j)))).into_any_element()
 }
 
-/// Subagent and job rows as one grid: state, name, model, run time, cost and the first line of the result (or the last
-/// activity). A bash job has no model and no cost.
-fn sub_grid(cx: &Cx<'_>, here: &Here, jobs: &[&JobBlock]) -> Div {
-    let model = jobs.iter().any(|j| matches!(j, JobBlock::Row { model: Some(m), .. } if !m.is_empty()));
-    let cost = jobs.iter().any(|j| matches!(j, JobBlock::Row { cost: CostState::Known(_) | CostState::Pending, .. }));
-    // Each column is as wide as its widest cell, so the rows line up without padding a short one out; a column no
-    // row fills is left out.
-    let cols = 4 + u16::from(model) + u16::from(cost);
-    let cells = jobs.iter().enumerate().flat_map(|(row, j)| sub_cells(cx, here, row, j, model, cost));
-    div()
-        .grid()
-        .grid_cols_max_content(cols)
-        .items_center()
+fn token_count(n: u64) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    let (unit, suffix) = if n >= 1_000_000 { (1_000_000., "M") } else { (1000., "k") };
+    let value = format!("{:.1}", n as f64 / unit);
+    format!("{}{suffix}", value.trim_end_matches(".0"))
+}
+
+fn sub_card(t: &Theme, job: &JobBlock) -> Option<Div> {
+    let JobBlock::Row { name, state, secs, model, cost, last, result_line, tools, tokens, context, .. } = job else {
+        return None;
+    };
+    let (mark, color, label) = match state {
+        SubagentState::Queued => (Icon::Loader, t.secondary, "Queued"),
+        SubagentState::Running => (Icon::Loader, t.accent, "Running"),
+        SubagentState::Done => (Icon::CircleCheck, t.ok, "Done"),
+        SubagentState::Failed => (Icon::CircleX, t.err, "Failed"),
+    };
+    let price = match cost {
+        CostState::Known(c) if *c > 0.0 && *c < 0.005 => Some("<$0.01".into()),
+        CostState::Known(c) if *c > 0.0 => Some(format!("${c:.2}")),
+        CostState::Pending => Some("…".into()),
+        _ => None,
+    };
+    let row = || div().flex().flex_wrap().items_center().gap(pt(metrics::STACK));
+    let title = row()
+        .child(icon(mark, ty::BODY, color))
+        .child(ui(t).min_w_0().font_weight(ty::BODY.emphasized).child(name.clone()))
+        .child(
+            small(t)
+                .bg(color.opacity(0.12))
+                .rounded(pt(metrics::RADIUS))
+                .px(pt(metrics::GRID))
+                .text_color(t.text)
+                .child(label),
+        )
+        .child(div().flex_1())
+        .child(meta(t).child(run_time(*secs)))
+        .children(price.map(|s| ui(t).child(s)));
+    let activity = result_line.as_ref().unwrap_or(last);
+    let activity_style = if result_line.is_some() { ui(t) } else { mono(t) };
+    let usage = row()
+        .border_t_1()
+        .border_color(t.separator)
+        .pt(pt(metrics::GRID))
         .gap_x(pt(metrics::COLUMN))
-        .gap_y(pt(metrics::GRID))
-        .min_w_0()
-        .pl(pt(ty::BODY.line + metrics::GRID))
-        .children(cells)
-}
-
-/// One row's cells of `sub_grid`: state, name, then model and cost when the grid has those columns, run time, and
-/// the first line of its result (or its last activity).
-fn sub_cells(cx: &Cx<'_>, here: &Here, row: usize, j: &JobBlock, model_col: bool, cost_col: bool) -> Vec<AnyElement> {
-    let t = cx.t;
-    let JobBlock::Row { name, state, secs, model, cost, last, result_line, .. } = j else { return Vec::new() };
-    let (i, fg) = match (state, cost) {
-        (_, CostState::Pending) => (Icon::Loader, t.tertiary),
-        (SubagentState::Queued, _) => (Icon::Loader, t.tertiary),
-        (SubagentState::Running, _) => (Icon::Loader, t.accent),
-        (SubagentState::Done, _) => (Icon::CircleCheck, t.ok),
-        (SubagentState::Failed, _) => (Icon::CircleX, t.err),
-    };
-    let cost_text = match cost {
-        CostState::Known(c) => format!("${c:.2}"),
-        CostState::Pending => "…".to_string(),
-        CostState::Unknown => String::new(),
-    };
-    let cell = |col: &str, d: Div, s: String| {
-        press::truncated(here.id(format!("sub{row}-{col}")), d.child(s.clone()), s).into_any_element()
-    };
-    let mut cells = vec![icon(i, ty::BODY, fg).into_any_element(), cell("name", ui(t), name.clone())];
-    if model_col {
-        // gate: allow(swallowed-error) a row without a model shows an empty cell
-        cells.push(cell("model", meta(t), model.clone().unwrap_or_default()));
-    }
-    cells.push(cell("time", meta(t), run_time(*secs)));
-    if cost_col {
-        cells.push(cell("cost", meta(t), cost_text));
-    }
-    cells.push(cell("last", meta(t), result_line.clone().unwrap_or_else(|| last.clone())));
-    cells
+        .child(meta(t).child(crate::ux::copy::count(*tools as usize, "tool", "tools")))
+        .children(tokens.map(|n| {
+            let unit = if n == 1 { "token" } else { "tokens" };
+            meta(t).child(format!("{} {unit}", token_count(n)))
+        }))
+        .children(context.map(|n| meta(t).child(format!("{} context", token_count(n)))));
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap(pt(metrics::GRID))
+            .bg(t.fill_faint)
+            .rounded(pt(metrics::CARD_RADIUS))
+            .p(pt(metrics::INDENT))
+            .child(title)
+            .children(model.as_ref().map(|m| meta(t).child(m.clone())))
+            .when(!activity.is_empty(), |d| d.child(activity_style.child(activity.clone())))
+            .child(usage),
+    )
 }
 
 /// A job's detail rows under it: its task, agent, run time and directory, the last activity and the output's tail.

@@ -437,6 +437,12 @@ pub enum JobBlock {
         secs: f64,
         model: Option<String>,
         tools: u32,
+        /// Cumulative tokens across the job's model requests.
+        #[serde(default)]
+        tokens: Option<u64>,
+        /// Input tokens, including cache reads and writes, for the latest request.
+        #[serde(default)]
+        context: Option<u64>,
         /// What the job's session has spent.
         cost: CostState,
         last: String,
@@ -555,11 +561,21 @@ impl JobBlock {
             secs: job_secs(r, now),
             model: r.model.clone(),
             tools: r.tools,
+            tokens: None,
+            context: None,
             cost,
             last: r.last.clone(),
             call: r.call.clone(),
             result_line: r.result_line.clone(),
         }
+    }
+
+    pub(crate) fn with_usage(mut self, tokens: Option<u64>, context: Option<u64>) -> Self {
+        if let JobBlock::Row { tokens: row_tokens, context: row_context, .. } = &mut self {
+            *row_tokens = tokens;
+            *row_context = context;
+        }
+        self
     }
 
     /// The rows under a job: `tail` is how many of a bash job's newest output lines it keeps.
@@ -783,6 +799,7 @@ mod tests {
         assert_eq!((secs, cost), (95.0, CostState::Unknown));
         let row = JobBlock::row(&job(JobKind::Subagent, SubagentState::Done), now, Some(1.5));
         assert!(matches!(&row, JobBlock::Row { cost: CostState::Known(c), .. } if *c == 1.5));
+        roundtrip(&row.clone().with_usage(Some(1_000), Some(250)));
         roundtrip(&row);
         roundtrip(&JobBlock::pending_row(&job(JobKind::Subagent, SubagentState::Done), now));
         let out: String = (0..20).map(|i| format!("l{i}\n")).collect();

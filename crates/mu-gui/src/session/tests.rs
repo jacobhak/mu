@@ -90,6 +90,160 @@ fn question(q: &str, options: &[&str]) -> AskQuestion {
     }
 }
 
+fn subagent_on_host() -> mu_base::events::SubagentStatus {
+    mu_base::events::SubagentStatus {
+        name: "review".into(),
+        agent: "task".into(),
+        tools: 0,
+        last: String::new(),
+        state: mu_base::events::SubagentState::Running,
+        kind: mu_base::events::JobKind::Subagent,
+        cwd: PathBuf::from("/remote"),
+        task: "review the diff".into(),
+        started: std::time::SystemTime::now(),
+        ended: None,
+        delivered: false,
+        note: None,
+        session: Some(PathBuf::from("/remote/child.jsonl")),
+        model: None,
+        changes: None,
+        progress: None,
+        ports: Vec::new(),
+        call: None,
+        result_line: None,
+    }
+}
+
+#[gpui::test]
+fn a_subagents_host_usage_updates_while_running_and_is_read_again_at_finish(cx: &mut TestAppContext) {
+    use crate::bridge::SessionIn;
+    use mu_base::events::SubagentState;
+    use mu_front::block::{CostState, JobBlock, State};
+    use mu_front::host::sessions::{TAIL_READ, TailArgs, TailDelta};
+
+    let (view, vcx) = setup(cx);
+    let (tx, mut calls) = unbounded_channel();
+    view.update(vcx, |v, _| v.host = Some(HostProxy::new(tx)));
+    let mut row = subagent_on_host();
+    let path = row.session.clone().unwrap();
+
+    let mut next_read = |offset, caught_up| {
+        let SessionIn::HostCall { name, args, reply } = calls.try_recv().expect("host read") else {
+            panic!("expected a host call");
+        };
+        assert_eq!(name, TAIL_READ);
+        assert_eq!(
+            serde_json::from_value::<TailArgs>(args).unwrap(),
+            TailArgs { path: path.clone(), offset, caught_up, messages: false }
+        );
+        reply
+    };
+
+    event(vcx, &view, AgentEvent::Jobs(vec![row.clone()]));
+    vcx.run_until_parked();
+    next_read(0, false)
+        .send(Ok(json!(TailDelta {
+            offset: 100,
+            caught_up: true,
+            cost: 0.25,
+            context: Some(90),
+            tokens: 100,
+            ..Default::default()
+        })))
+        .unwrap();
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert!(matches!(
+            v.agent.job_row(&row, std::time::SystemTime::now()),
+            JobBlock::Row { tokens: Some(100), context: Some(90), cost: CostState::Known(0.25), .. }
+        ));
+    });
+
+    vcx.executor().advance_clock(mu_front::limits::CHILD_USAGE_POLL);
+    vcx.run_until_parked();
+    let unfinished_read = next_read(100, true);
+    row.state = SubagentState::Done;
+    event(vcx, &view, AgentEvent::Jobs(vec![row]));
+    vcx.run_until_parked();
+    let first_final = next_read(100, false);
+    // A reply to a poll started while the job was running must not close or overwrite the finished row.
+    let _ = unfinished_read.send(Ok(json!(TailDelta {
+        from: 100,
+        offset: 200,
+        tokens: 999,
+        context: None,
+        ..Default::default()
+    })));
+    first_final
+        .send(Ok(json!(TailDelta {
+            from: 100,
+            offset: 200,
+            cost: 0.125,
+            context: Some(60),
+            tokens: 80,
+            ..Default::default()
+        })))
+        .unwrap();
+    vcx.run_until_parked();
+    next_read(200, false)
+        .send(Ok(json!(TailDelta {
+            from: 200,
+            offset: 250,
+            caught_up: true,
+            cost: 0.125,
+            context: Some(30),
+            tokens: 45,
+            ..Default::default()
+        })))
+        .unwrap();
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        let entry = v.agent.entries().last().expect("finished job row");
+        assert_eq!(entry.state, State::Closed);
+        assert!(matches!(
+            &entry.block,
+            Block::Job(JobBlock::Row { tokens: Some(225), context: Some(30), cost: CostState::Known(0.5), .. })
+        ));
+    });
+}
+
+#[gpui::test]
+fn a_finished_subagent_can_still_show_cost_when_the_usage_read_fails(cx: &mut TestAppContext) {
+    use crate::bridge::SessionIn;
+    use mu_base::events::SubagentState;
+    use mu_front::block::{CostState, JobBlock, State};
+    use mu_front::host::sessions::{SESSION_COST, TAIL_READ};
+
+    let (view, vcx) = setup(cx);
+    let (tx, mut calls) = unbounded_channel();
+    view.update(vcx, |v, _| v.host = Some(HostProxy::new(tx)));
+    let mut row = subagent_on_host();
+    row.state = SubagentState::Done;
+    let path = row.session.clone().unwrap();
+    event(vcx, &view, AgentEvent::Jobs(vec![row]));
+    vcx.run_until_parked();
+    let SessionIn::HostCall { name, reply, .. } = calls.try_recv().expect("usage read") else {
+        panic!("expected a host call");
+    };
+    assert_eq!(name, TAIL_READ);
+    reply.send(Err("tail unavailable".into())).unwrap();
+    vcx.run_until_parked();
+    let SessionIn::HostCall { name, args, reply } = calls.try_recv().expect("cost fallback") else {
+        panic!("expected a host call");
+    };
+    assert_eq!(name, SESSION_COST);
+    assert_eq!(args, json!(path));
+    reply.send(Ok(json!(0.25))).unwrap();
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        let entry = v.agent.entries().last().expect("finished job row");
+        assert_eq!(entry.state, State::Closed);
+        assert!(matches!(
+            &entry.block,
+            Block::Job(JobBlock::Row { tokens: None, context: None, cost: CostState::Known(0.25), .. })
+        ));
+    });
+}
 #[gpui::test]
 fn attaching_shows_its_state_with_a_cancel_and_the_replay_is_drawn_once_read(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);

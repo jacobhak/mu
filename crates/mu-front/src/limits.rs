@@ -42,3 +42,8 @@ pub const HANDOFF_LINE_BYTES: u64 = 4096;
 
 /// How often `mu agent list` is polled.
 pub const LIST_POLL: Duration = Duration::from_secs(2);
+
+/// How often the desktop reads new usage from a running child's session.
+pub const CHILD_USAGE_POLL: Duration = Duration::from_secs(1);
+/// Maximum tail chunks to read after a child finishes.
+pub const CHILD_USAGE_FINAL_READS: usize = 16;
