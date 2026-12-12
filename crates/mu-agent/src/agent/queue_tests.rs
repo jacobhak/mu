@@ -535,14 +535,18 @@ fn interruptible_wait_case(cmd: fn() -> Command) {
             "printf 'started\\n'; while [ ! -f '{}' ]; do sleep 0.02; done; printf 'finished\\n'",
             release.display()
         );
-        let touch = format!("touch '{}'", unwanted.display());
+        let write = Block::ToolCall {
+            id: "b3".into(),
+            name: "write".into(),
+            arguments: json!({"path": unwanted, "content": "unexpected"}),
+        };
         let bash = |id: &str, command: String| Block::ToolCall {
             id: id.into(),
             name: "bash".into(),
             arguments: json!({"command": command, "cwd": dir.clone()}),
         };
         let script = vec![
-            Ok(assistant(vec![bash("b1", wait), bash("b2", touch)], StopReason::ToolUse)),
+            Ok(assistant(vec![bash("b1", wait), bash("b2", "ls".into()), write], StopReason::ToolUse)),
             Ok(assistant(vec![Block::text("handled next")], StopReason::Stop)),
             Ok(assistant(vec![Block::text("job finished")], StopReason::Stop)),
         ];
@@ -565,7 +569,8 @@ fn interruptible_wait_case(cmd: fn() -> Command) {
         let r = crate::testing::results(&a);
         assert!(!r[0].0 && r[0].1.contains("Command continues as background job bg_"), "{:?}", r[0]);
         assert!(r[1].0 && r[1].1.contains("the user sent a new message"), "{:?}", r[1]);
-        assert!(!unwanted.exists(), "the second call of the batch did not run");
+        assert!(r[2].0 && r[2].1.contains("the user sent a new message"), "{:?}", r[2]);
+        assert!(!unwanted.exists(), "the write did not run");
         assert_eq!(
             a.messages
                 .iter()

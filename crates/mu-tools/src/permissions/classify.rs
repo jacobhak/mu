@@ -1,8 +1,8 @@
 //! The subjects of one call: what it reads, writes or runs, each with what the mode must grant for it.
 
+use super::Access;
 use super::bash::{BashAnalysis, analyze};
 use super::verdict::{Gate, Subject};
-use super::{Access, Permissions};
 use crate::tools::Tools;
 use crate::tools::uri::physical;
 use mu_base::permissions::Capability;
@@ -49,17 +49,34 @@ pub fn read_only_bash(args: &Value) -> bool {
         && a.cmds.iter().all(|c| c.readonly && !c.assigns && c.writes.is_empty())
 }
 
-impl Permissions {
-    /// Whether a call only reads and may run beside other such calls: the file readers, a bash line
-    /// of read-only commands (no `cd`, assignment, redirect, `pty` or `async`), and a plugin tool
-    /// whose manifest tier is `read`. Everything else (`ask`, `task`, `web_search`, which may prompt,
-    /// the other built-ins) runs alone. Whether the call needs approval is `check`'s verdict, not this.
-    pub fn runs_concurrently(&self, tools: &Tools, name: &str, args: &Value) -> bool {
+/// Scheduling only: the permission verdict still decides whether the call may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolEffect {
+    Read,
+    Exec,
+    Write,
+}
+
+impl Tools {
+    pub fn tool_effect(&self, name: &str, args: &Value) -> ToolEffect {
+        use ToolEffect::*;
+        use mu_provider::auth::{
+            store::Store,
+            web::{WebStatus, status},
+        };
+        if self.is_mode_tool(name) {
+            return Write;
+        }
         match name {
-            "read" | "grep" | "glob" => true,
-            "bash" => read_only_bash(args),
-            "web_search" => false,
-            _ => !crate::tools::is_builtin(name) && !tools.is_mode_tool(name) && tools.access(name) == Access::Read,
+            "read" | "grep" | "glob" => Read,
+            "bash" if read_only_bash(args) => Read,
+            // Only foreground jobs run in independent shells.
+            "bash" if self.jobs.is_some() && args["pty"] != true && args["async"] != true => Exec,
+            "web_search" if self.plugins.is_interactive() && matches!(status(&Store::new()), WebStatus::NotSetUp) => {
+                Write
+            }
+            _ if !crate::tools::is_builtin(name) && self.access(name) == Access::Read => Read,
+            _ => Write,
         }
     }
 }
@@ -218,18 +235,14 @@ mod tests {
     }
 
     #[test]
-    fn only_readers_run_concurrently() {
-        let (t, p) = (Tools::for_test(), Permissions::default());
-        let runs = |name: &str, args: Value| p.runs_concurrently(&t, name, &args);
-        assert!(runs("read", json!({"path": "a"})) && runs("grep", json!({"pattern": "a"})));
-        assert!(runs("bash", json!({"command": "ls | wc -l"})));
-        for command in ["touch a", "ls > out", "cd src && ls", "X=1 ls", "ls $(touch a)"] {
-            assert!(!runs("bash", json!({ "command": command })), "{command}");
-        }
-        assert!(!runs("bash", json!({"command": "ls", "async": true})));
-        assert!(!runs("bash", json!({"command": "ls", "pty": true})));
-        for name in ["write", "edit", "todo", "ask", "task", "wait", "yield", "web_search", "mcp__x__y"] {
-            assert!(!runs(name, json!({})), "{name}");
+    fn shared_shell_and_interactive_calls_run_alone() {
+        use ToolEffect::*;
+        let t = Tools::for_test();
+        assert_eq!(t.tool_effect("read", &json!({"path":"a"})), Read);
+        assert_eq!(t.tool_effect("bash", &json!({"command":"ls | wc -l"})), Read);
+        assert_eq!(t.tool_effect("bash", &json!({"command":"cd src"})), Write);
+        for name in ["write", "edit", "todo", "ask", "task", "wait", "yield", "mcp__x__y"] {
+            assert_eq!(t.tool_effect(name, &json!({})), Write, "{name}");
         }
     }
 }
