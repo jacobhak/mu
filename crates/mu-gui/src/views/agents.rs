@@ -6,8 +6,8 @@
 use super::line::Line;
 use super::pr::{self, PrMark};
 use super::{
-    Icon, ViewCtx, button, card, dim, icon, row, row_fg, scroll_list, separator, shortcut, small, state_icon, tabular,
-    text_field, ui,
+    Icon, ViewCtx, button, card, dim, form_row, icon, row, row_fg, scroll_list, separator, shortcut, small, state_icon,
+    tabular, text_field, ui,
 };
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{self, Refusal, press};
@@ -64,6 +64,7 @@ pub struct Listing {
     pub focused: Option<String>,
     /// The remotes with agents on an older build, which the Updates card offers to mend.
     pub updates: Vec<Update>,
+    pub software: usize,
     /// Each project's folder name, by project.
     labels: BTreeMap<String, String>,
 }
@@ -119,6 +120,7 @@ pub enum Head {
     CycleGroup,
     /// A button of the Updates card: update the remote, or every one the card lists (`None`).
     Update(Option<String>),
+    Software,
 }
 
 /// A remote with agents on an older build, as the Updates card lists it.
@@ -166,7 +168,7 @@ impl Listing {
     pub fn of(mut rows: Vec<Row>) -> Listing {
         rows.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| a.key.cmp(&b.key)));
         let labels = folder_labels(&rows);
-        Listing { rows, shape: Shape::default(), focused: None, updates: Vec::new(), labels }
+        Listing { rows, shape: Shape::default(), focused: None, updates: Vec::new(), software: 0, labels }
     }
 
     /// The position of the focused session's row among the rows drawn for `st`, if it is shown.
@@ -689,11 +691,22 @@ fn update_button(
         id,
         b,
         None,
-        press::KeyRoute::Command("/remote update"),
+        press::KeyRoute::Command(if head == Head::Software { "/remote updates" } else { "/remote update" }),
         move |_, window, cx| f(head.clone(), window, cx),
     ))
     .debug_selector(move || selector.clone())
     .into_any_element()
+}
+
+fn software(t: &Theme, listing: &Listing, on_head: Option<&OnHead>) -> Option<Div> {
+    let n = listing.software;
+    (n > 0).then(|| {
+        form_row(
+            t,
+            format!("{n} {} available", if n == 1 { "update" } else { "updates" }),
+            update_button(t, ("software", 0), "software".into(), ("Review…", false, false), Head::Software, on_head),
+        )
+    })
 }
 
 /// The Updates card above the list: its header with `Update All`, then a row per remote with what is outdated there
@@ -962,6 +975,7 @@ fn narrow_view(
     let root = div_col()
         .size_full()
         .child(div_col().flex_none().gap(pt(metrics::GRID)).p(pt(metrics::PAD)).child(find).child(filters))
+        .children(software(t, listing, extras.head))
         .children(updates_card(t, &listing.updates, extras.head))
         .child(list_body);
     dim(c, root).into_any_element()
@@ -1160,8 +1174,18 @@ fn wide_view(
         .child(key_hint(t, "Tab", "Filter"))
         .child(key_hint(t, "v", "Group"));
     let card = updates_card(t, &listing.updates, extras.head);
-    dim(c, div_col().size_full().child(top).children(card).child(body).child(separator(t)).child(footer))
-        .into_any_element()
+    dim(
+        c,
+        div_col()
+            .size_full()
+            .child(top)
+            .children(software(t, listing, extras.head))
+            .children(card)
+            .child(body)
+            .child(separator(t))
+            .child(footer),
+    )
+    .into_any_element()
 }
 
 fn header_row(t: &Theme, w: Widths) -> Div {

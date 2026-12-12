@@ -65,6 +65,7 @@ pub enum Text {
 /// What the application and window menus ask of the system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum System {
+    Updates,
     Hide,
     HideOthers,
     ShowAll,
@@ -77,6 +78,7 @@ impl System {
     /// The name its `Run` carries, in the `menu` context.
     const fn name(self) -> &'static str {
         match self {
+            System::Updates => "updates",
             System::Hide => "hide",
             System::HideOthers => "hide_others",
             System::ShowAll => "show_all",
@@ -88,15 +90,28 @@ impl System {
 
     /// The operation a `menu` action names.
     pub fn of(name: &str) -> Option<System> {
-        [System::Hide, System::HideOthers, System::ShowAll, System::Minimize, System::Zoom, System::FullScreen]
-            .into_iter()
-            .find(|s| s.name() == name)
+        [
+            System::Updates,
+            System::Hide,
+            System::HideOthers,
+            System::ShowAll,
+            System::Minimize,
+            System::Zoom,
+            System::FullScreen,
+        ]
+        .into_iter()
+        .find(|s| s.name() == name)
     }
 }
 
 /// Carries out a system operation: the app's windows and the application itself.
 pub fn run_system(op: System, cx: &mut App) {
     match op {
+        System::Updates => cx.defer(|cx| {
+            if let Some(shell) = crate::windows::active(cx).and_then(|entry| entry.shell()) {
+                shell.update(cx, |s, cx| s.software_updates(cx));
+            }
+        }),
         System::Hide => cx.hide(),
         System::HideOthers => cx.hide_other_apps(),
         System::ShowAll => cx.unhide_other_apps(),
@@ -158,6 +173,7 @@ pub const MENUS: &[Menu] = &[
         title: "mu",
         items: &[
             i("Settings…", k("window", "settings")),
+            i("Software Updates…", Target::System(System::Updates)),
             i("Switch Profile…", k("window", "switch_profile")),
             s("Hide mu", Target::System(System::Hide)),
             i("Hide Others", Target::System(System::HideOthers)),

@@ -35,6 +35,17 @@ impl Shell {
         self.hub.update(cx, |h, cx| h.configure(sources, notify, cx));
     }
 
+    pub fn enable_updates(&self, enabled: bool, cx: &mut Context<Self>) {
+        self.hub.update(cx, |h, _| h.software.automatic = enabled);
+    }
+
+    pub(crate) fn software_updates(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = crate::updates::open(self.hub.clone(), self.theme.clone(), self.opts.gui.zoom, cx) {
+            self.note = Some(format!("Cannot open Software Updates: {e}").into());
+            cx.notify();
+        }
+    }
+
     /// Shows the agent list in the left bar, beside the session (the first window's layout).
     pub fn show_agent_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_mut().toggle_bar(Side::Left, ViewKind::Agents);
@@ -334,6 +345,7 @@ impl Shell {
         let mut listing = Listing::of(rows);
         listing.focused = focused;
         listing.updates = self.update_rows();
+        listing.software = self.hub.read(cx).software.count();
         listing.shape = AgentShape {
             scope: self.opts.gui.agent_list,
             group: self.opts.gui.agent_group,
@@ -737,6 +749,7 @@ impl Shell {
                 }
                 Head::Scope(scope) => self.set_agent_scope(scope, cx),
                 Head::CycleGroup => self.cycle_agent_group(cx),
+                Head::Software => self.software_updates(cx),
                 Head::Update(remote) => {
                     let names = match remote {
                         Some(name) => vec![name],
@@ -903,6 +916,7 @@ impl Shell {
                 self.after_change(window, cx);
             }
             "new" => self.remote_new(key, rest, window, cx),
+            "updates" => self.software_updates(cx),
             "update" => self.remote_update(key, rest, window, cx),
             "stop" | "cancel" => match self.remote_row(rest) {
                 Ok(row) if verb == "cancel" => {

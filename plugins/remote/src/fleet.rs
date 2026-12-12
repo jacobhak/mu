@@ -181,11 +181,14 @@ fn update_one(name: &str, r: &Remote, opts: &UpdateOpts, restart: Option<u64>, n
         let why = Some("not trusted to update mu (set trusted = true on a remote you control)".to_string());
         return Outcome::new(name, if named { "failed" } else { "skipped" }, why);
     }
-    let before = a.status(Some(STATUS_WAIT)).ok();
+    let before = opts.runtime.is_none().then(|| a.status(Some(STATUS_WAIT)).ok()).flatten();
     let mut progress = |p: &str| eprintln!("{name}: {p}");
     if let Err(e) = a.update(opts, Some(UPDATE_WAIT), &mut progress) {
         let status = if e.downcast_ref::<Unsupported>().is_some() { "unsupported" } else { "failed" };
         return Outcome::new(name, status, Some(first_line(&e)));
+    }
+    if opts.runtime.is_some() {
+        return Outcome::new(name, "updated", None);
     }
     let mut out = Outcome::new(name, "upstream", None);
     out.from = before.as_ref().and_then(build_of);

@@ -41,7 +41,8 @@ pub enum HubEvent {
 pub type Polled = (Result<Vec<AgentRow>, String>, Remote, Option<Vec<SessionInfo>>);
 
 pub struct Hub {
-    home: Home,
+    pub(crate) home: Home,
+    pub(crate) software: crate::updates::Software,
     roster: Roster,
     /// `[sessions] sources`, which each poll reads.
     sources: Vec<Vec<String>>,
@@ -111,6 +112,7 @@ impl Hub {
         Self {
             home,
             roster: Roster::default(),
+            software: Default::default(),
             sources: Vec::new(),
             polling: false,
             poll_asked: None,
@@ -252,6 +254,7 @@ impl Hub {
         self.roster.actions = remote.actions;
         self.roster.targets = remote.targets;
         self.roster.maintain = remote.maintain;
+        self.check_software(cx);
         let tiled: Vec<String> =
             self.members.iter().filter_map(WeakEntity::upgrade).flat_map(|s| s.read(cx).tiled_agents(cx)).collect();
         let listed: Vec<(String, bool)> = self

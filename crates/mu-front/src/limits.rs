@@ -74,3 +74,5 @@ pub const REF_QUEUE: usize = 240;
 
 /// The most repositories remembered as places `repo#12` may name.
 pub const KNOWN_REPOS_MAX: usize = 64;
+
+pub const UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);

@@ -2398,6 +2398,7 @@ impl Shell {
                     gui: cfg.mu.gui,
                 };
                 this.hub.update(cx, |h, cx| h.configure(sources, cfg.mu.notify, cx));
+                this.enable_updates(cfg.mu.update.check, cx);
                 this.start_prs(cfg.mu.github.enabled, cx);
                 this.apply_config(&cfg, window, cx);
                 if crate::zoom::clamp(zoom_was) != crate::zoom::clamp(this.opts.gui.zoom) {
