@@ -33,6 +33,7 @@ removed      fg=#f38ba8
 added_span   fg=#a6e3a1
 removed_span fg=#f38ba8
 border       fg=#45465a
+merged       fg=#f5c2e7
 [catppuccin 256]
 strong       fg=ansi15
 muted        dim
@@ -68,6 +69,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [catppuccin-latte truecolor]
 strong       fg=#4c4f69
 muted        fg=#85889a
@@ -103,6 +105,7 @@ removed      fg=#d20f39
 added_span   fg=#40a02b
 removed_span fg=#d20f39
 border       fg=#cbcdd6
+merged       fg=#8839ef
 [catppuccin-latte 256]
 strong       fg=ansi15
 muted        dim
@@ -138,6 +141,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [ethereal truecolor]
 strong       fg=#ffcead
 muted        fg=#a88a7b
@@ -173,6 +177,7 @@ removed      fg=#ed5b5a
 added_span   fg=#92a593
 removed_span fg=#ed5b5a
 border       fg=#3d363d
+merged       fg=#c89dc1
 [ethereal 256]
 strong       fg=ansi15
 muted        dim
@@ -208,6 +213,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [everforest truecolor]
 strong       fg=#d3c6aa
 muted        fg=#999383
@@ -243,6 +249,7 @@ removed      fg=#e67e80
 added_span   fg=#a7c080
 removed_span fg=#e67e80
 border       fg=#525553
+merged       fg=#d699b6
 [everforest 256]
 strong       fg=ansi15
 muted        dim
@@ -278,6 +285,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [flexoki-light truecolor]
 strong       fg=#100f0f
 muted        fg=#64625e
@@ -313,6 +321,7 @@ removed      fg=#d14d41
 added_span   fg=#879a39
 removed_span fg=#d14d41
 border       fg=#cac8bf
+merged       fg=#ce5d97
 [flexoki-light 256]
 strong       fg=ansi15
 muted        dim
@@ -348,6 +357,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [gruvbox truecolor]
 strong       fg=#d4be98
 muted        fg=#988a71
@@ -383,6 +393,7 @@ removed      fg=#ea6962
 added_span   fg=#a9b665
 removed_span fg=#ea6962
 border       fg=#4e4941
+merged       fg=#d3869b
 [gruvbox 256]
 strong       fg=ansi15
 muted        dim
@@ -418,6 +429,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [hackerman truecolor]
 strong       fg=#ddf7ff
 muted        fg=#94a5ad
@@ -453,6 +465,7 @@ removed      fg=#50f872
 added_span   fg=#4fe88f
 removed_span fg=#50f872
 border       fg=#394049
+merged       fg=#86a7df
 [hackerman 256]
 strong       fg=ansi15
 muted        dim
@@ -488,6 +501,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [jade-horse truecolor]
 strong       fg=#f0faf4
 muted        fg=#98a7a0
@@ -523,6 +537,7 @@ removed      fg=#d88d91
 added_span   fg=#8bcbb1
 removed_span fg=#d88d91
 border       fg=#41524b
+merged       fg=#b7a1c8
 [jade-horse 256]
 strong       fg=ansi15
 muted        dim
@@ -558,6 +573,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [kanagawa truecolor]
 strong       fg=#dcd7ba
 muted        fg=#9a9787
@@ -593,6 +609,7 @@ removed      fg=#c34043
 added_span   fg=#76946a
 removed_span fg=#c34043
 border       fg=#494748
+merged       fg=#957fb8
 [kanagawa 256]
 strong       fg=ansi15
 muted        dim
@@ -628,6 +645,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [last-horizon truecolor]
 strong       fg=#e2dddc
 muted        fg=#a7a8a7
@@ -663,6 +681,7 @@ removed      fg=#c38b7b
 added_span   fg=#87a9b0
 removed_span fg=#c38b7b
 border       fg=#404041
+merged       fg=#c4d8e2
 [last-horizon 256]
 strong       fg=ansi15
 muted        dim
@@ -698,6 +717,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [lumon truecolor]
 strong       fg=#f2fcff
 muted        fg=#93a0aa
@@ -733,6 +753,7 @@ removed      fg=#4d86b0
 added_span   fg=#5e95bc
 removed_span fg=#4d86b0
 border       fg=#404e57
+merged       fg=#8bc9eb
 [lumon 256]
 strong       fg=ansi15
 muted        dim
@@ -768,6 +789,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [lupine truecolor]
 strong       fg=#000000
 muted        fg=#6d6d6d
@@ -803,6 +825,7 @@ removed      fg=#c900c4
 added_span   fg=#4a2fd0
 removed_span fg=#c900c4
 border       fg=#cacaca
+merged       fg=#8a4ad7
 [lupine 256]
 strong       fg=ansi15
 muted        dim
@@ -838,6 +861,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [matte-black truecolor]
 strong       fg=#bebebe
 muted        fg=#828282
@@ -873,6 +897,7 @@ removed      fg=#d35f5f
 added_span   fg=#ffc107
 removed_span fg=#d35f5f
 border       fg=#383838
+merged       fg=#d35f5f
 [matte-black 256]
 strong       fg=ansi15
 muted        dim
@@ -908,6 +933,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [miasma truecolor]
 strong       fg=#c2c2b0
 muted        fg=#8a8a7e
@@ -943,6 +969,7 @@ removed      fg=#685742
 added_span   fg=#5f875f
 removed_span fg=#685742
 border       fg=#454541
+merged       fg=#bb7744
 [miasma 256]
 strong       fg=ansi15
 muted        dim
@@ -978,6 +1005,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [noir truecolor]
 strong       fg=#e4e4e7
 muted        fg=#8a8a8c
@@ -1013,6 +1041,7 @@ removed      fg=#f87171
 added_span   fg=#4ade80
 removed_span fg=#f87171
 border       fg=#2f2f30
+merged       fg=#c084fc
 [noir 256]
 strong       fg=ansi15
 muted        dim
@@ -1048,6 +1077,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [nord truecolor]
 strong       fg=#d8dee9
 muted        fg=#9da3ae
@@ -1083,6 +1113,7 @@ removed      fg=#bf616a
 added_span   fg=#a3be8c
 removed_span fg=#bf616a
 border       fg=#535965
+merged       fg=#b48ead
 [nord 256]
 strong       fg=ansi15
 muted        dim
@@ -1118,6 +1149,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [retro-82 truecolor]
 strong       fg=#f6dcac
 muted        fg=#a29780
@@ -1153,6 +1185,7 @@ removed      fg=#f85525
 added_span   fg=#028391
 removed_span fg=#f85525
 border       fg=#3a434a
+merged       fg=#3f8f8a
 [retro-82 256]
 strong       fg=ansi15
 muted        dim
@@ -1188,6 +1221,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [ristretto truecolor]
 strong       fg=#e6d9db
 muted        fg=#a59a9b
@@ -1223,6 +1257,7 @@ removed      fg=#fd6883
 added_span   fg=#adda78
 removed_span fg=#fd6883
 border       fg=#554d4d
+merged       fg=#a8a9eb
 [ristretto 256]
 strong       fg=ansi15
 muted        dim
@@ -1258,6 +1293,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [rose-pine truecolor]
 strong       fg=#575279
 muted        fg=#908ba2
@@ -1293,6 +1329,7 @@ removed      fg=#b4637a
 added_span   fg=#286983
 removed_span fg=#b4637a
 border       fg=#d6d0d3
+merged       fg=#907aa9
 [rose-pine 256]
 strong       fg=ansi15
 muted        dim
@@ -1328,6 +1365,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [solitude truecolor]
 strong       fg=#a5aeb4
 muted        fg=#898b8c
@@ -1363,6 +1401,7 @@ removed      fg=#565d60
 added_span   fg=#9fa5a9
 removed_span fg=#565d60
 border       fg=#393c3d
+merged       fg=#aeaeae
 [solitude 256]
 strong       fg=ansi15
 muted        dim
@@ -1398,6 +1437,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [starship truecolor]
 strong       fg=#ffffff
 muted        fg=#a9a9ab
@@ -1433,6 +1473,7 @@ removed      fg=#ff5f4a
 added_span   fg=#ff9f0a
 removed_span fg=#ff5f4a
 border       fg=#4c4c4e
+merged       fg=#ff8fa3
 [starship 256]
 strong       fg=ansi15
 muted        dim
@@ -1468,6 +1509,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [tokyo-night truecolor]
 strong       fg=#c0caf5
 muted        fg=#777d98
@@ -1503,6 +1545,7 @@ removed      fg=#f7768e
 added_span   fg=#9ece6a
 removed_span fg=#f7768e
 border       fg=#393c4d
+merged       fg=#ad8ee6
 [tokyo-night 256]
 strong       fg=ansi15
 muted        dim
@@ -1538,6 +1581,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [vantablack truecolor]
 strong       fg=#ffffff
 muted        fg=#a6a6a6
@@ -1573,6 +1617,7 @@ removed      fg=#a4a4a4
 added_span   fg=#b6b6b6
 removed_span fg=#a4a4a4
 border       fg=#383838
+merged       fg=#9b9b9b
 [vantablack 256]
 strong       fg=ansi15
 muted        dim
@@ -1608,6 +1653,7 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5
 [white truecolor]
 strong       fg=#000000
 muted        fg=#595959
@@ -1643,6 +1689,7 @@ removed      fg=#2a2a2a
 added_span   fg=#3a3a3a
 removed_span fg=#2a2a2a
 border       fg=#c7c7c7
+merged       fg=#2e2e2e
 [white 256]
 strong       fg=ansi15
 muted        dim
@@ -1678,3 +1725,4 @@ removed      fg=ansi1
 added_span   fg=ansi2
 removed_span fg=ansi1
 border       fg=ansi8
+merged       fg=ansi5

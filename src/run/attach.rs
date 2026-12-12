@@ -181,6 +181,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
             display: cfgs.mu.display,
             status_levels: cfgs.mu.status,
             hyperlinks: cfgs.mu.display.hyperlinks,
+            github: cfgs.mu.github.enabled,
         })
         .await)
     })

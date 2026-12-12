@@ -481,7 +481,7 @@ fn held_turns(app: &mut App, view: &Entity<SessionView>) -> (usize, usize, usize
 
 #[gpui::test]
 fn a_long_session_shows_its_tail_and_pages_earlier_history_in_and_out_within_the_window(cx: &mut TestAppContext) {
-    use mu_front::limits::{BROWSING_FACTOR, WINDOW_CAP_BYTES};
+    use mu_front::limits::{BROWSING_FACTOR, PAGE_BYTES, WINDOW_CAP_BYTES};
     let env = env();
     // 1,500 turns, 6,000 messages, 30 MB on disk
     let id = env.long_session(1500, 10);
@@ -498,51 +498,45 @@ fn a_long_session_shows_its_tail_and_pages_earlier_history_in_and_out_within_the
     assert!(oldest > 1000, "attaching holds a tail of the turns, not all: from q{oldest}");
     assert!(app.vcx.read_entity(&view, |v, _| v.agent().earlier().is_some()), "the rest is on disk");
 
-    // reading back: wheel up over the transcript until it stops reading (a page at a time, in front)
-    let centre = app.vcx.update(|w, _| w.viewport_size()).center();
-    let mut before = oldest;
-    for _ in 0..200 {
+    // reading back: wheel up over the transcript, a page at a time in front, until the window holds what browsing
+    // allows. A page is read once the reader is near the top and the tile's host answers, so each page is waited for
+    // by its effect (an older first turn) while the wheel keeps turning.
+    let wheel = |app: &mut App, toward_end: bool| {
+        // The transcript can be one of several tiles. Its measured extent changes as pages arrive.
+        let (position, extent) = app.vcx.read_entity(&view, |v, _| v.history_scroll_target());
+        let dy = if toward_end { -extent } else { extent };
         app.vcx.simulate_event(gpui::ScrollEvent {
-            position: centre,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(4000.))),
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), dy)),
             ..Default::default()
         });
-        app.wait_for("earlier page", |app| !app.vcx.read_entity(&view, |v, _| v.paging()));
-        let (now, _, _) = held_turns(&mut app, &view);
-        if now < before {
-            before = now;
-        }
-        if app.vcx.read_entity(&view, |v, _| v.agent().held_bytes()) >= WINDOW_CAP_BYTES * BROWSING_FACTOR {
+    };
+    // The last page that fits is smaller than a page, so the window is full once less than a page of room is left.
+    let full = |app: &mut App| {
+        app.vcx.read_entity(&view, |v, _| v.agent().held_bytes() + PAGE_BYTES >= WINDOW_CAP_BYTES * BROWSING_FACTOR)
+    };
+    let mut before = oldest;
+    for _ in 0..200 {
+        app.wait_for("an earlier page", |app| {
+            wheel(app, false);
+            held_turns(app, &view).0 < before
+        });
+        before = held_turns(&mut app, &view).0;
+        if full(&mut app) {
             break;
         }
     }
-    // A page is read by the host and comes back later than the wheel turns above, which wait only for a read that
-    // has already begun: keep reading back until the first page is in.
-    app.wait_for("an earlier page in front", |app| {
-        app.vcx.simulate_event(gpui::ScrollEvent {
-            position: centre,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(4000.))),
-            ..Default::default()
-        });
-        held_turns(app, &view).0 < oldest
-    });
+    assert!(full(&mut app), "reading back reached the browsing window");
     let (oldest_now, newest_now, held) = held_turns(&mut app, &view);
     assert!(oldest_now < oldest, "reading back brought earlier turns in: q{oldest_now} against q{oldest}");
     assert_eq!(newest_now, 1500, "the end is still held");
     assert!(held <= WINDOW_CAP_BYTES * BROWSING_FACTOR + 256 * 1024, "browsing holds {held} bytes");
 
     // back to the end: the window shrinks to its size again
-    for _ in 0..200 {
-        app.vcx.simulate_event(gpui::ScrollEvent {
-            position: centre,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-4000.))),
-            ..Default::default()
-        });
-        app.wait_for("a frame", |_| true);
-        if app.vcx.read_entity(&view, |v, _| !v.agent().browsing()) {
-            break;
-        }
-    }
+    app.wait_for("the reader back at the end", |app| {
+        wheel(app, true);
+        app.vcx.read_entity(&view, |v, _| !v.agent().browsing())
+    });
     app.wait_for("the window back to its size", |app| held_turns(app, &view).2 <= WINDOW_CAP_BYTES);
 }
 
@@ -1680,5 +1674,41 @@ fn next_window_brings_the_following_window_forward_and_wraps(cx: &mut TestAppCon
     first.press("ctrl-x 5 o");
     second.wait_for("the second window to come forward", |second| {
         second.vcx.update(|window, _| window.is_window_active())
+    });
+}
+
+/// A failing check from a local GitHub fixture reaches the real agent as a user message.
+#[gpui::test]
+fn the_pr_panel_sends_a_failing_check_to_the_agent_as_a_message(cx: &mut TestAppContext) {
+    use crate::pr_panel::tests_github::{World, serve, snapshot_of};
+    use crate::session::SessionEvent;
+    use mu_front::github::{PrService, SessionPrInput};
+    let _env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "hi");
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = app.vcx.read_entity(&view, |v, _| v.agent_id().map(str::to_string)).expect("the attached agent's id");
+
+    let world = World::new(&[(214, "jh/pr-chips", "main")]);
+    let github = serve(world.clone());
+    let client = mu_github::Client::with_api(mu_github::Token::new("tok").unwrap(), &github.url).unwrap();
+    let service = PrService::fixed_with(client);
+    // What the window tells the service of this agent (it works in no repository), so that it keeps the PR.
+    let input = SessionPrInput { focused: true, ..Default::default() };
+    service.set_prs(&id, input, vec![snapshot_of(&world, 214)]);
+    app.shell.update(&mut app.vcx, |s, cx| s.use_prs(service, cx));
+
+    view.update(&mut app.vcx, |_, cx| cx.emit(SessionEvent::TogglePr));
+    app.wait_for("the panel to read the PR", |app| app.bounds("pr-send-check-0").is_some());
+    app.click("pr-send-check-0");
+    app.wait_for("the ask in the transcript", |app| {
+        app.vcx.read_entity(&view, |v, _| {
+            let said = v.transcript_text();
+            said.contains("The check \"CI / build\" is failing on pull request #214")
+                && said.contains("Log: https://ci/1")
+        })
     });
 }

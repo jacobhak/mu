@@ -16,6 +16,7 @@ use gpui::{Context, EventEmitter, Task};
 use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::AgentEvent;
 use mu_base::live::id_of;
+use mu_base::prlink::{GithubRepo, PrLink};
 use mu_base::wire::{History, Role};
 use mu_front::bell::{self, WokenBell};
 use mu_front::host::sessions::{Actions, LiveRow, Maintain};
@@ -52,6 +53,12 @@ pub struct AgentStatus {
     pub last_error: Option<String>,
     /// The agent's connection ended; the list keeps its last status until the agent leaves the list.
     pub ended: bool,
+    /// What the agent's PRs are looked up by: its repository, its branch and how far ahead of its upstream that is,
+    /// and the PRs it is linked to.
+    pub repo: Option<Box<GithubRepo>>,
+    pub branch: Option<String>,
+    pub ahead: Option<u32>,
+    pub pr_links: Vec<PrLink>,
 }
 
 /// The reducer of a follower: the events that come to a follower (see `mu_base::wire::follows`) into an
@@ -113,6 +120,10 @@ impl Follower {
             AgentEvent::Status(s) => {
                 self.status.cost = s.cost;
                 self.status.title = s.title.filter(|t| !t.trim().is_empty());
+                self.status.repo = s.repo;
+                self.status.branch = s.git.as_ref().and_then(|g| g.branch.clone());
+                self.status.ahead = s.git.as_ref().map(|g| g.ahead);
+                self.status.pr_links = s.pr_links;
             }
             AgentEvent::Jobs(jobs) => {
                 if jobs.is_empty() {
@@ -351,6 +362,7 @@ fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
             waiting_since: None,
             recent: true,
             fresh: false,
+            pr: None,
         });
     }
     out
@@ -407,6 +419,7 @@ pub fn rows(
             session_title(title, file.map_or("", |s| &s.first_prompt)).or_else(|| tile.and_then(|t| t.title.clone()));
         Row {
             key: a.id.clone(),
+            pr: None,
             fresh: named.is_none() && !running && tile.is_none_or(|t| t.fresh),
             title: named.unwrap_or_else(|| NEW_SESSION.into()),
             host: "here".into(),
@@ -435,6 +448,7 @@ pub fn rows(
         let named = session_title(r.title.as_deref(), "").or_else(|| tile.and_then(|t| t.title.clone()));
         Row {
             key: row_key(r),
+            pr: None,
             fresh: named.is_none() && tile.is_some_and(|t| t.fresh),
             title: named.unwrap_or_else(|| NEW_SESSION.into()),
             attached: r.live.client.as_ref().map_or_else(|| "—".into(), |c| c.host.clone()),
@@ -627,6 +641,8 @@ mod tests {
 
     fn local(id: &str, title: Option<&str>, waiting: bool, running: bool) -> AgentRow {
         AgentRow {
+            repo: None,
+            prs: Vec::new(),
             id: id.into(),
             cwd: "/home/me/code/mu".into(),
             started: 1_000,
@@ -690,6 +706,7 @@ mod tests {
             first_prompt: prompt.into(),
             modified: std::time::UNIX_EPOCH + Duration::from_secs(at),
             cwd: Some("/home/me/code/mu".into()),
+            prs: Default::default(),
         };
         let roster = Roster {
             local: vec![local("busy", None, false, true), local("quiet", Some("Quiet"), false, false)],
@@ -713,6 +730,7 @@ mod tests {
             first_prompt: prompt.into(),
             modified: std::time::UNIX_EPOCH + Duration::from_secs((now - age_secs) as u64),
             cwd: Some(cwd.into()),
+            prs: Default::default(),
         };
         let mut recent = vec![
             info("live", Some("Running now"), "p", 60, "/home/me/code/mu"),

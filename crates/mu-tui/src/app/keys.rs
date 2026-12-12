@@ -791,6 +791,7 @@ pub(super) mod tests {
             ctrl_c_armed: false,
             opened: Default::default(),
             forwards: Default::default(),
+            github: super::github::Github::off(),
         };
         (app, cmd_rx)
     }

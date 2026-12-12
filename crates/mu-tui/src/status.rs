@@ -7,10 +7,12 @@ use mu_base::events::{GitInfo, ProviderUsage, StatusSnapshot, SubagentState, Sub
 use mu_base::permissions::PermissionMode;
 use mu_front::cache::{cache_cold, hit_percent};
 pub(crate) use mu_front::cache::{cache_expires_in, cache_summary};
+use mu_front::github::{ChecksRollup, RefKind, ReviewDecision, SessionPrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const DEFAULT_LEFT: &[&str] = &["pi", "model", "mode", "path", "git", "context_pct", "cost", "cache", "subagents"];
+const DEFAULT_LEFT: &[&str] =
+    &["pi", "model", "mode", "path", "git", "pr", "context_pct", "cost", "cache", "subagents"];
 const DEFAULT_RIGHT: &[&str] = &["session_name"];
 const ACTIVITY_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_ADVANCE_MS: u128 = 80;
@@ -41,6 +43,8 @@ pub struct StatusEnv<'a> {
     pub subagent_cost: f64,
     /// When the context share turns warning and error colour.
     pub levels: MuStatus,
+    /// The session's pull requests, for the `pr` segment; `None` hides it.
+    pub prs: Option<SessionPrs>,
 }
 
 /// How many background jobs are running, done and failed.
@@ -76,6 +80,7 @@ impl<'a> StatusEnv<'a> {
             jobs: JobCounts::default(),
             subagent_cost: 0.0,
             levels: MuStatus::default(),
+            prs: None,
         }
     }
 }
@@ -270,6 +275,7 @@ static SEGMENTS: &[Segment] = &[
     Segment { id: "mode", render: seg_mode },
     Segment { id: "path", render: seg_path },
     Segment { id: "git", render: seg_git },
+    Segment { id: "pr", render: seg_pr },
     Segment { id: "context_pct", render: seg_context_pct },
     Segment { id: "context_total", render: seg_context_total },
     Segment { id: "cost", render: seg_cost },
@@ -348,6 +354,36 @@ fn seg_path(_: &StatusSnapshot, env: &StatusEnv, path_max: usize) -> Option<Line
 
 fn seg_git(s: &StatusSnapshot, _: &StatusEnv, _: usize) -> Option<Line> {
     git_line(s.git.as_ref()?)
+}
+
+/// `#214 ✓ ● +2`: the PR in its state's colour, then its checks, its review and how many others it is stacked with.
+fn seg_pr(_: &StatusSnapshot, env: &StatusEnv, _: usize) -> Option<Line> {
+    let prs = env.prs.as_ref()?;
+    let pr = prs.current()?;
+    let t = theme::get();
+    let mut head = span(format!("#{}", pr.number), t.fg(RefKind::Pr(pr.state).role()));
+    head.link = mu_front::style::link(&pr.url);
+    let mut line: Line = vec![head];
+    let mut push = |text: &str, role: Role| {
+        line.push(span(" ", ContentStyle::default()));
+        line.push(span(text, t.fg(role)));
+    };
+    match pr.checks {
+        ChecksRollup::Failing => push("✗", Role::Err),
+        ChecksRollup::Pending => push("◌", Role::Warn),
+        ChecksRollup::Passing => push("✓", Role::Ok),
+        ChecksRollup::None => {}
+    }
+    match pr.review {
+        ReviewDecision::Approved => push("●", Role::Ok),
+        ReviewDecision::ChangesRequested => push("●", Role::Err),
+        ReviewDecision::ReviewRequired => push("○", Role::Muted),
+        ReviewDecision::None => {}
+    }
+    if prs.stack_extra() > 0 {
+        push(&format!("+{}", prs.stack_extra()), Role::Muted);
+    }
+    Some(line)
 }
 
 fn seg_context_pct(s: &StatusSnapshot, env: &StatusEnv, _: usize) -> Option<Line> {
@@ -623,6 +659,7 @@ mod tests {
             jobs: JobCounts::default(),
             subagent_cost: 0.0,
             levels: MuStatus::default(),
+            prs: None,
         }
     }
 
@@ -906,5 +943,68 @@ mod tests {
         assert!(t.ends_with("Next message: not cached — context was compacted"), "{t}");
         let t = cache_summary(&cache(100, 900, now, None), now);
         assert!(t.ends_with("Next message: likely cached"), "{t}");
+    }
+
+    mod pr {
+        use super::*;
+        use mu_front::github::{ChecksRollup, Mergeable, PrState, PrSummary, Repo, ReviewDecision, SessionPrs};
+
+        fn pr(n: u64, head: &str, base: &str, state: PrState) -> PrSummary {
+            PrSummary {
+                repo: Repo::github("acme", "mu"),
+                number: n,
+                title: String::new(),
+                url: format!("https://github.com/acme/mu/pull/{n}"),
+                state,
+                head_ref: head.into(),
+                base_ref: base.into(),
+                head_sha: String::new(),
+                checks: ChecksRollup::Failing,
+                review: ReviewDecision::Approved,
+                mergeable: Mergeable::Clean,
+                updated_at: format!("2026-01-{n:02}"),
+            }
+        }
+
+        fn segment(prs: Option<SessionPrs>) -> Option<Line> {
+            let mut e = env(&["pr"], &[], Path::new("/home/u/x"));
+            e.prs = prs;
+            let l = render(&StatusSnapshot { usage: None, ..snap() }, &e, 80).remove(0);
+            (!line_text(&l).trim().is_empty()).then_some(l)
+        }
+
+        #[test]
+        fn shows_the_number_checks_review_and_the_stack() {
+            let prs = SessionPrs::new(vec![pr(214, "b", "a", PrState::Open), pr(213, "a", "main", PrState::Open)]);
+            let l = segment(Some(prs)).unwrap();
+            assert_eq!(line_text(&l).trim(), "#214 ✗ ● +1");
+            let t = theme::get();
+            let (num, checks) = (&l[1], &l[3]);
+            assert_eq!(
+                (num.style, num.link.as_deref(), checks.style),
+                (t.fg(Role::Ok), Some("https://github.com/acme/mu/pull/214"), t.fg(Role::Err))
+            );
+        }
+
+        #[test]
+        fn colours_the_number_by_state_and_leaves_out_what_is_unknown() {
+            let t = theme::get();
+            for (state, role) in
+                [(PrState::Draft, Role::Faint), (PrState::Merged, Role::Merged), (PrState::Closed, Role::Err)]
+            {
+                let mut p = pr(5, "x", "main", state);
+                p.checks = ChecksRollup::None;
+                p.review = ReviewDecision::None;
+                let l = segment(Some(SessionPrs::new(vec![p]))).unwrap();
+                assert_eq!(line_text(&l).trim(), "#5");
+                assert_eq!(l[1].style, t.fg(role), "{state:?}");
+            }
+        }
+
+        #[test]
+        fn is_hidden_without_a_pull_request() {
+            assert!(segment(None).is_none());
+            assert!(segment(Some(SessionPrs::new(vec![]))).is_none());
+        }
     }
 }

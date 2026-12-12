@@ -2,15 +2,20 @@
 //! arguments streaming; retry and compaction; jobs, a parked plan and an abort; images; the terminal; and every block
 //! kind. The states are built from `AgentEvent`s the way the agent sends them (`fixtures::view`).
 use super::{Build, Scene, fixtures};
-use crate::theme::Theme;
-use crate::views::ViewCtx;
+use crate::theme::{Theme, metrics, ty};
+use crate::views::markdown::{self, Refs, Style};
 use crate::views::transcript::{self, Toggle, TranscriptState};
+use crate::views::{ViewCtx, popover, small, ui};
+use crate::zoom::pt;
+use gpui::prelude::*;
 use gpui::{AnyElement, App, Window};
+use gpui::{Div, div};
 use mu_base::events::{AgentEvent, JobKind, PtyInput, SubagentState, SubagentStatus};
 use mu_base::message::Image;
 use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
 use mu_front::agent_view::AgentView;
 use mu_front::block::{Block, BlockId, Fold, JobBlock, NoticeTone, ToolBlock};
+use mu_front::text::markdown::Markdown;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -79,7 +84,89 @@ pub fn scenes() -> Vec<Scene> {
         scene("terminal running", W, false, terminal),
         scene("terminal taking keys", W, false, terminal_keys),
         scene("every block kind", W, false, every_kind),
+        Scene { area: "Transcript", name: "PR chips", width: 620.0, height: 600.0, light: false, build: chips },
     ]
+}
+
+// ---------------------------------------------------------------- PR reference chips
+
+/// The prose the chips are drawn in: one paragraph for each kind of reference. What exists is what `chip_refs` says.
+const CHIP_PROSE: &str = "I split the change into a stack: mu#211 is merged, mu#214 waits on review, mu#215 is still a \
+draft, and mu#198 was closed in favour of it. The agent-side half is in bstack#7.\n\n\
+This closes mu#190, follows up mu#176 and leaves mu#163, which was marked not planned.\n\n\
+The fix is a1b2c3d (https://github.com/jacobhak/mu/pull/214 as a full URL) and the older attempt is 9f3e2d1. The \
+plan's step #2 and the hash deadbee match nothing in the repo, so they stay text.";
+
+/// The references of `jacobhak/mu` as the PR service would have resolved them: every state of a PR and an issue, a
+/// commit, and `#2` and `deadbee`, which are not there.
+fn chip_refs() -> Rc<Refs> {
+    use mu_front::github::{IssueState, PrService, PrState, RefInfo, RefKey, RefKind, RefState, Repo};
+    let svc = PrService::fixed();
+    let repo = Repo::github("jacobhak", "mu");
+    let dir = PathBuf::from("/work/mu");
+    let page = |kind: &str, n: u64| format!("https://github.com/jacobhak/mu/{kind}/{n}");
+    let set = |n: u64, kind: RefKind, title: &str, page: String| {
+        let info = RefInfo { kind, title: title.into(), url: page };
+        svc.set_ref(RefKey::number(&repo, n), RefState::Resolved(info));
+    };
+    set(211, RefKind::Pr(PrState::Merged), "Poll GitHub for a session's PRs", page("pull", 211));
+    set(214, RefKind::Pr(PrState::Open), "Draw PR and issue references as chips", page("pull", 214));
+    set(215, RefKind::Pr(PrState::Draft), "Show a session's PRs on its card", page("pull", 215));
+    set(198, RefKind::Pr(PrState::Closed), "Chips, first try", page("pull", 198));
+    set(190, RefKind::Issue(IssueState::Open), "Link references in replies", page("issues", 190));
+    set(176, RefKind::Issue(IssueState::Completed), "Show the PR of a branch", page("issues", 176));
+    set(163, RefKind::Issue(IssueState::NotPlanned), "Create PRs from the app", page("issues", 163));
+    svc.set_ref(
+        RefKey::number(&Repo::github("jacobhak", "bstack"), 7),
+        RefState::Resolved(RefInfo {
+            kind: RefKind::Pr(PrState::Open),
+            title: "Share the PR skill".into(),
+            url: "https://github.com/jacobhak/bstack/pull/7".into(),
+        }),
+    );
+    svc.set_ref(RefKey::number(&repo, 2), RefState::Missing);
+    for (sha, known) in [("a1b2c3d", true), ("9f3e2d1", true), ("deadbee", false)] {
+        let state = if known {
+            RefState::Resolved(RefInfo {
+                kind: RefKind::Commit,
+                title: String::new(),
+                url: format!("https://github.com/jacobhak/mu/commit/{sha}"),
+            })
+        } else {
+            RefState::Missing
+        };
+        svc.set_ref(RefKey::sha(dir.clone(), &repo, sha), state);
+    }
+    Refs::new(svc.scope(Some(repo), Some(dir)))
+}
+
+fn caption(t: &Theme, s: &'static str) -> Div {
+    small(t).text_color(t.tertiary).child(s)
+}
+
+/// The replies' references as the transcript draws them: a chip for each that exists, in its state's colour, and the
+/// tooltip a chip shows under the pointer (drawn here, as a scene has no pointer).
+fn chips(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let style = Style { linked: true, muted: false, refs: Some(chip_refs()) };
+    let tip = popover(t).w(pt(340.0)).child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(pt(metrics::GRID))
+            .p(pt(metrics::GRID))
+            .child(ui(t).font_weight(ty::BODY.emphasized).child("Draw PR and issue references as chips"))
+            .child(small(t).child("jacobhak/mu #214 · Open")),
+    );
+    div()
+        .p(pt(metrics::PAD))
+        .flex()
+        .flex_col()
+        .gap(pt(metrics::PARA_GAP))
+        .child(caption(t, "Pull requests, issues, commits, a collapsed URL, and text that is not a reference"))
+        .child(markdown::view(t, &Markdown::new(CHIP_PROSE), style))
+        .child(caption(t, "Pointing at a chip shows its title"))
+        .child(tip)
+        .into_any_element()
 }
 
 fn scene(name: &'static str, width: f32, light: bool, build: Build) -> Scene {

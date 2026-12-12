@@ -26,5 +26,5 @@ pub fn body_with(c: &ViewCtx, id: &'static str, md: &Markdown, scroll: Option<&S
         .when_some(scroll, |d, h| d.track_scroll(h))
         .px(pt(metrics::PAD))
         .pb(pt(metrics::PAD))
-        .child(markdown::view(c.t, md, markdown::Style { linked: true, muted: false }))
+        .child(markdown::view(c.t, md, markdown::Style { linked: true, muted: false, refs: None }))
 }

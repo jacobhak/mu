@@ -160,6 +160,7 @@ impl Shell {
         let bar_focused = tab.focus == Focus::Bar(side);
         let w = match side {
             Side::Left => metrics::LEFT_BAR_W,
+            Side::Right if bar.views.iter().any(|v| matches!(v, ViewKind::Pr { .. })) => metrics::PR_BAR_W,
             Side::Right => metrics::RIGHT_BAR_W,
         };
         let section = |i: usize, kind: &ViewKind, cx: &mut Context<Self>| {

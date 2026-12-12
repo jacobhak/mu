@@ -24,6 +24,7 @@ pub fn color(t: &Theme, role: Role) -> Hsla {
         Role::SynString => t.syn_string,
         Role::SynNumber => t.syn_number,
         Role::SynComment => t.syn_comment,
+        Role::Merged => t.merged,
     }
 }
 
@@ -68,6 +69,7 @@ mod tests {
             Role::AddedSpan,
             Role::RemovedSpan,
             Role::Border,
+            Role::Merged,
         ];
         let mut seen = [false; Role::COUNT];
         for r in all {

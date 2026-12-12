@@ -171,6 +171,12 @@ pub struct StatusSnapshot {
     pub permissions: PermissionMode,
     /// The provider prompt cache as of the last reply; `None` until some reply reports a cache hit.
     pub cache: Option<CacheStatus>,
+    /// The GitHub repository `origin` points at, read when the agent starts and when the branch changes.
+    #[serde(default)]
+    pub repo: Option<Box<crate::prlink::GithubRepo>>,
+    /// The PRs this session is linked to.
+    #[serde(default)]
+    pub pr_links: Vec<crate::prlink::PrLink>,
 }
 
 /// The provider prompt cache as of the last reply: what it read, and what changed since the request.

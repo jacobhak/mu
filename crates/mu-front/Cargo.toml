@@ -10,6 +10,7 @@ jiff.workspace = true
 libc.workspace = true
 mu-base.workspace = true
 mu-common.workspace = true
+mu-github.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true

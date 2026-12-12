@@ -12,6 +12,7 @@ use mu_base::events::SubagentStatus;
 use mu_base::tool::ToolOutput;
 use mu_front::block::layout::{self, FOCUSED_JOB_HINTS};
 use mu_front::block::{Block, Entry, JobBlock, ToolBlock};
+use mu_front::github::{RefScope, RefSource};
 use mu_front::layout::{LayoutCx, Limits};
 use serde_json::Value;
 
@@ -31,12 +32,20 @@ pub fn limits() -> Limits {
     LIMITS.get().copied().unwrap_or_default()
 }
 
-/// The layout context of the TUI: its syntax cache, whether cards are filled, charts and cut-offs.
+static REFS: std::sync::OnceLock<std::sync::Arc<RefScope>> = std::sync::OnceLock::new();
+
+/// Where references (`#12`, a commit) in the assistant's text are resolved, once at start-up; later calls change nothing.
+pub fn set_refs(scope: std::sync::Arc<RefScope>) {
+    let _ = REFS.set(scope);
+}
+
+/// The layout context of the TUI: its syntax cache, whether cards are filled, charts, cut-offs and references.
 fn cx<'a>(width: usize) -> LayoutCx<'a> {
     LayoutCx::new(width, syntax())
         .limits(limits())
         .filled_cards(theme::get().cards() == Cards::Filled)
         .chart(&draw_chart)
+        .refs(REFS.get().map(|r| &**r as &dyn RefSource))
 }
 
 fn styled(lines: &[mu_front::style::Line]) -> Vec<Line> {

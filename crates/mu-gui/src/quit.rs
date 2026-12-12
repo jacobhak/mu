@@ -135,6 +135,8 @@ mod tests {
 
     fn row(id: &str, running: bool, waiting: bool) -> AgentRow {
         AgentRow {
+            repo: None,
+            prs: Vec::new(),
             id: id.into(),
             cwd: String::new(),
             started: 0,

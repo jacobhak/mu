@@ -164,6 +164,11 @@ pub(super) struct Costs {
     pub(super) watch_cwd: Rc<RefCell<std::path::PathBuf>>,
     /// The snapshot last sent: the watcher sends it again with new git state.
     pub(super) last_status: Rc<RefCell<Option<StatusSnapshot>>>,
+    /// The GitHub repository of `origin`, shared with the watcher; read again when the directory or branch changes.
+    pub(super) repo: Rc<RefCell<Option<mu_base::prlink::GithubRepo>>>,
+    pub(super) repo_key: Rc<RefCell<super::prs::RepoKey>>,
+    /// The session's linked PRs, as its PR file says.
+    pub(super) pr_links: Rc<RefCell<Vec<mu_base::prlink::PrLink>>>,
 }
 
 pub(super) struct CompactionFlow {

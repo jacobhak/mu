@@ -6,6 +6,7 @@ use std::sync::Arc;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use unicode_width::UnicodeWidthChar;
 
+use crate::github::{RefSource, link_references};
 use crate::layout::LayoutCx;
 use crate::style::{self, Attrs, Line, Role, Span, line_text, wrap};
 use crate::text::doc::{Doc, Ev};
@@ -106,7 +107,7 @@ fn render_with(md: &str, cx: &LayoutCx, linked: bool) -> Vec<Line> {
 }
 
 fn layout(md: &str, doc: &Doc, cx: &LayoutCx, linked: bool) -> Vec<Line> {
-    let mut r = R { ev: &doc.0, pos: 0, src: md, linked, links: Vec::new(), syntax: cx.syntax };
+    let mut r = R { ev: &doc.0, pos: 0, src: md, linked, links: Vec::new(), syntax: cx.syntax, refs: cx.refs };
     let w = cx.width.max(1);
     let mut out: Vec<Vec<Ch>> = Vec::new();
     while r.pos < r.ev.len() {
@@ -256,6 +257,8 @@ struct R<'a> {
     /// The URLs the `Link` ids of the characters point into.
     links: Vec<Arc<str>>,
     syntax: &'a Syntax,
+    /// What references are resolved against (`LayoutCx::refs`); only used when `linked`.
+    refs: Option<&'a dyn RefSource>,
 }
 
 impl<'a> R<'a> {
@@ -279,6 +282,34 @@ impl<'a> R<'a> {
                 let id = self.intern(url);
                 out[a..b].iter_mut().for_each(|c| c.2 = id);
             }
+        }
+    }
+
+    /// Turns the references in `out` that exist (`#12`, a commit, a PR URL) into links led by a glyph of their state.
+    /// Skips inline code (`skip`, char ranges) and the text of markdown links; a bare URL already linked is replaced.
+    fn link_refs(&mut self, out: &mut Vec<Ch>, skip: &[Range<usize>]) {
+        let Some(src) = self.refs else { return };
+        let text: String = out.iter().map(|c| c.0).collect();
+        for l in link_references(&text, src).into_iter().rev() {
+            let (a, b) = (text[..l.range.start].chars().count(), text[..l.range.end].chars().count());
+            if skip.iter().any(|s| s.start < b && a < s.end) {
+                continue;
+            }
+            let id = out[a].2;
+            let bare =
+                id != 0 && out[a..b].iter().all(|c| c.2 == id) && *self.links[id as usize - 1] == text[l.range.clone()];
+            if out[a..b].iter().any(|c| c.2 != 0) && !bare {
+                continue;
+            }
+            let Some(url) = style::link(&l.link) else { continue };
+            let id = self.intern(url);
+            let role = l.info.kind.role();
+            let shown = l.display.as_deref().unwrap_or(&text[l.range.clone()]);
+            let st = Sty { fg: Some(role), attrs: out[a].1.attrs.with(Attrs::UNDERLINE) };
+            let glyph = Sty { fg: Some(role), attrs: Attrs::default() };
+            let mut chip: Vec<Ch> = vec![(l.info.kind.glyph(), glyph, id), ('\u{a0}', glyph, id)];
+            chip.extend(shown.chars().map(|c| (c, st, id)));
+            out.splice(a..b, chip);
         }
     }
 
@@ -472,6 +503,7 @@ impl<'a> R<'a> {
         }
         if self.linked {
             self.link_bare(&mut out, &code);
+            self.link_refs(&mut out, &code);
         }
         out
     }
@@ -1093,5 +1125,93 @@ mod tests {
     #[test]
     fn list_markers_have_their_own_role() {
         assert_eq!(render("- a\n- b", 20)[0][0].fg, Some(Role::Marker));
+    }
+
+    mod references {
+        use super::*;
+        use crate::github::linker::tests::{Table, pr};
+        use crate::github::{PrState, RefKey, Repo};
+
+        fn table() -> Table {
+            let repo = Repo::github("acme", "mu");
+            let mut t = Table { session: Some(repo.clone()), ..Table::default() };
+            t.states.insert(RefKey::number(&repo, 7), pr(PrState::Open, "https://github.com/acme/mu/pull/7"));
+            t.states.insert(RefKey::number(&repo, 8), pr(PrState::Merged, "https://github.com/acme/mu/pull/8"));
+            t
+        }
+
+        fn lines(md: &str, t: &Table) -> Vec<Line> {
+            let cx = LayoutCx::new(60, &SYNTAX).refs(Some(t));
+            super::super::render_linked(md, &cx)
+        }
+
+        /// `(text, role, link)` of the spans that link.
+        fn chips(md: &str, t: &Table) -> Vec<(String, Option<Role>, String)> {
+            lines(md, t)
+                .iter()
+                .flatten()
+                .filter_map(|s| s.link.as_ref().map(|u| (s.text.clone(), s.fg, u.to_string())))
+                .collect()
+        }
+
+        #[test]
+        fn a_resolved_reference_is_a_link_led_by_its_state_glyph() {
+            let t = table();
+            let rows = lines("fixes #7 and #8.", &t);
+            assert_eq!(line_text(&rows[0]), "fixes ●\u{a0}#7 and ◆\u{a0}#8.");
+            let got = chips("fixes #7 and #8.", &t);
+            let (u7, u8) = ("https://github.com/acme/mu/pull/7", "https://github.com/acme/mu/pull/8");
+            let want = [
+                ("●\u{a0}", Role::Ok, u7),
+                ("#7", Role::Ok, u7),
+                ("◆\u{a0}", Role::Merged, u8),
+                ("#8", Role::Merged, u8),
+            ];
+            assert_eq!(got, want.map(|(t, r, u)| (t.to_string(), Some(r), u.to_string())));
+        }
+
+        #[test]
+        fn unresolved_references_stay_plain_and_are_asked_for() {
+            let t = table();
+            let rows = lines("see #9", &t);
+            assert_eq!(line_text(&rows[0]), "see #9");
+            assert!(rows[0].iter().all(|s| s.link.is_none()));
+            assert!(t.asked.lock().unwrap().contains(&RefKey::number(&Repo::github("acme", "mu"), 9)));
+        }
+
+        #[test]
+        fn code_and_existing_links_are_left_alone() {
+            let t = table();
+            for md in ["`#7`", "```\n#7\n```", "[#7](https://x.test/a)"] {
+                let shown = line_text(&lines(md, &t)[0]);
+                assert!(!shown.contains('●'), "{md}: {shown}");
+            }
+            assert_eq!(
+                chips("[#7](https://x.test/a)", &t).iter().map(|c| c.2.as_str()).collect::<Vec<_>>(),
+                ["https://x.test/a", "https://x.test/a"]
+            );
+        }
+
+        #[test]
+        fn a_pr_url_becomes_the_short_form_with_the_url_kept() {
+            let t = table();
+            let md = "https://github.com/acme/mu/pull/7#issuecomment-1";
+            assert_eq!(line_text(&lines(md, &t)[0]), "●\u{a0}#7");
+            assert_eq!(chips(md, &t).last().unwrap().2, md);
+        }
+
+        #[test]
+        fn without_a_source_nothing_is_linked() {
+            let rows = render_linked("fix #7", 40);
+            assert_eq!(line_text(&rows[0]), "fix #7");
+        }
+
+        #[test]
+        fn a_chip_does_not_break_across_lines() {
+            let t = table();
+            let rows = lines("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa #7", &t);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(line_text(&rows[1]), "●\u{a0}#7");
+        }
     }
 }

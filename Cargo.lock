@@ -6847,6 +6847,7 @@ dependencies = [
  "mu-base",
  "mu-claude",
  "mu-common",
+ "mu-github",
  "mu-provider",
  "mu-session",
  "mu-testutil",
@@ -6948,6 +6949,7 @@ dependencies = [
  "libc",
  "mu-base",
  "mu-common",
+ "mu-github",
  "mu-testutil",
  "pulldown-cmark",
  "serde",
@@ -6996,6 +6998,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mu-github"
+version = "0.1.0"
+dependencies = [
+ "mu-base",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mu-gui"
 version = "0.1.0"
 dependencies = [
@@ -7012,6 +7026,7 @@ dependencies = [
  "mu-claude",
  "mu-common",
  "mu-front",
+ "mu-github",
  "mu-session",
  "mu-testutil",
  "notify-rust",

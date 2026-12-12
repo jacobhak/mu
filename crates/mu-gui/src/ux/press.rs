@@ -46,6 +46,18 @@ pub fn pressable_fill(
     el.id(id).cursor_pointer().when_some(hover, |d, c| d.hover(move |s| s.bg(c))).on_click(on_press)
 }
 
+/// `el` as a link drawn in running text: the pointer cursor, an underline under the pointer, `key` naming its keyboard
+/// equivalent, and `on_press` on a click. It has no fill, so it sits in a line of text like a word.
+pub fn pressable_link(
+    id: impl Into<ElementId>,
+    el: Div,
+    key: KeyRoute,
+    on_press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    key.assert_valid();
+    el.id(id).cursor_pointer().hover(|s| s.underline()).on_click(on_press)
+}
+
 /// A control that acts when the left button goes down: the pointer cursor, `hover` under the pointer if any, `key`
 /// naming its keyboard equivalent, and `on_down`.
 pub fn pressable_down<E: InteractiveElement + Styled>(

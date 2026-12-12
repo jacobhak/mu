@@ -19,6 +19,9 @@ pub struct SessionInfo {
     pub modified: std::time::SystemTime,
     /// Working directory recorded in the session header.
     pub cwd: Option<PathBuf>,
+    /// The PRs the session is linked to and its GitHub origin, from the small file next to it.
+    #[serde(default)]
+    pub prs: mu_base::prlink::PrMeta,
 }
 
 pub use mu_base::live::id_of;
@@ -163,7 +166,8 @@ fn read_info(path: PathBuf) -> Option<SessionInfo> {
             break;
         }
     }
-    Some(SessionInfo { path, title, first_prompt, modified, cwd })
+    let prs = super::prs::read(&path);
+    Some(SessionInfo { path, title, first_prompt, modified, cwd, prs })
 }
 
 /// Working directory recorded in a session's header.

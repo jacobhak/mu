@@ -200,6 +200,8 @@ pub enum SessionEvent {
     NewAgent,
     /// A view of this session in the focused tile (`Open in Tile`).
     OpenView(&'static str),
+    /// The session bar's PR badge: the window opens the PR panel for this session, or closes it.
+    TogglePr,
     /// The tile menu's `Stop Agent`: stops the agent.
     StopAgent,
     /// A block of this session in a tile of its own (the context menu's `Open Block in Tile`, the cursor's `o`).
@@ -938,11 +940,6 @@ impl SessionView {
         self.agent.observing
     }
 
-    #[cfg(test)]
-    pub fn paging(&self) -> bool {
-        self.paging
-    }
-
     /// The agent's session from the bridge: its events come in through `on_out`, which `drain` feeds.
     pub fn attach(&mut self, mut session: Session, window: &mut Window, cx: &mut Context<Self>) {
         self.draft = None;
@@ -1472,6 +1469,19 @@ impl SessionView {
         self.notice(text);
     }
 
+    /// Sends `text` to the agent as the user's message: a prompt while it is idle, a follow-up while it runs. A
+    /// session this window only watches, or that has no agent, refuses.
+    pub fn send_prompt(&mut self, text: &str) -> Outcome {
+        if self.agent.observing {
+            return Err(Refusal::new("This window only watches the agent: take control to message it"));
+        }
+        let input = UserInput::from(text.to_string());
+        let idle = !self.agent.running;
+        self.try_send(if idle { Command::Prompt(input) } else { Command::FollowUp(input) })?;
+        self.agent.running = true;
+        Ok(())
+    }
+
     /// Sends `c` to the agent. `false` when the session is not connected (the tile says so).
     pub fn command(&mut self, c: Command) -> bool {
         self.send(c)
@@ -1518,6 +1528,42 @@ impl SessionView {
             _ => {}
         }
         self.settle_dialogs();
+        cx.notify();
+    }
+
+    /// The session's PR for the session bar's badge (`None` hides it).
+    pub fn set_pr(&mut self, pr: Option<crate::views::pr::PrMark>, cx: &mut Context<Self>) {
+        self.composer.update(cx, |c, cx| c.set_pr(pr, cx));
+    }
+
+    /// Links the references in the replies against `scope` (the session's repository and directory), or stops
+    /// (`None`).
+    pub fn set_refs(&mut self, scope: Option<std::sync::Arc<dyn mu_front::github::RefSource>>, cx: &mut Context<Self>) {
+        self.transcript.refs = scope.map(crate::views::markdown::Refs::new);
+        self.rescoped(cx);
+    }
+
+    /// The scope's repository or directory changed: every unit is built again, as a reference that was plain text
+    /// may be a chip now.
+    pub fn rescoped(&mut self, cx: &mut Context<Self>) {
+        self.transcript.pending.borrow_mut().clear();
+        self.transcript.refs_epoch += 1;
+        cx.notify();
+    }
+
+    /// What the references resolved to has changed: the units that held one still waiting for an answer are built
+    /// again, and no other.
+    pub fn refs_changed(&mut self, cx: &mut Context<Self>) {
+        let waiting: Vec<mu_front::block::BlockId> = self.transcript.pending.borrow().iter().copied().collect();
+        if waiting.is_empty() {
+            return;
+        }
+        self.sync_units();
+        for id in waiting {
+            if let Some(i) = transcript::unit_index(&self.unit_keys, id) {
+                self.list.remeasure_items(i..i + 1);
+            }
+        }
         cx.notify();
     }
 
@@ -1691,6 +1737,7 @@ impl SessionView {
             }
             ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
             ComposerEvent::ModelsWanted => self.load_models(true, window, cx),
+            ComposerEvent::PrBadge => cx.emit(SessionEvent::TogglePr),
         }
         self.settle(window, cx);
     }

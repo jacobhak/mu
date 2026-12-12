@@ -34,6 +34,7 @@ impl Agent {
                 }
                 self.session = Some(s);
                 self.tools.set_session(&self.session_id(), self.session.as_ref().map(|s| s.path.clone()));
+                self.sync_pr_meta();
                 self.sync_plugin_session();
                 let res = self.ports.plugins.hook("session_start", json!({"resumed": self.resumed})).await;
                 self.apply_plugin_context(res);
@@ -102,6 +103,7 @@ impl Agent {
         self.drop_antigravity();
         self.antigravity_checkpoint = None;
         self.session = None;
+        self.sync_pr_meta();
         self.messages.clear();
         self.mail.seen.clear();
         self.mail.announced.clear();
@@ -224,6 +226,7 @@ impl Agent {
         self.session = Some(s);
         self.log_redaction("resume", &resume_hits);
         self.tools.set_session(&self.session_id(), self.session.as_ref().map(|s| s.path.clone()));
+        self.sync_pr_meta();
         // Before the stored mode, which is looked up in the context of the directory it worked in.
         if matches!(how, Reopen::Resume)
             && !self.tools.mirror

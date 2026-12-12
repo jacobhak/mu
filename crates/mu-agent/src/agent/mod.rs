@@ -21,6 +21,7 @@ mod loop_tests;
 #[cfg(test)]
 mod permissions_tests;
 mod plan;
+mod prs;
 #[cfg(test)]
 mod queue_tests;
 mod review;
@@ -393,6 +394,9 @@ impl Agent {
                 git: Rc::default(),
                 watch_cwd: Rc::new(std::cell::RefCell::new(i.cwd.clone())),
                 last_status: Rc::default(),
+                repo: Rc::default(),
+                repo_key: Rc::default(),
+                pr_links: Rc::default(),
             },
             compaction: CompactionFlow { state: None, fresh_from: 0, since: 0, failed_at: None, idle_done: None },
             memo: Memo::default(),
@@ -509,6 +513,12 @@ impl Agent {
             bash: self.policy().permits("bash"),
             shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
         });
+        let gh = self.ports.providers.cfg.mu.github;
+        let prompt = if gh.enabled && gh.draft && self.policy().permits("bash") {
+            format!("{prompt}\n\nOpen every pull request you create (`gh pr create`) as a draft (`--draft`).")
+        } else {
+            prompt
+        };
         secrets::redact(&prompt, &self.cwd).text
     }
 

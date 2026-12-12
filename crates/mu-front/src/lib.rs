@@ -17,6 +17,7 @@ pub mod context_cmd;
 pub mod dialogs;
 pub mod editor;
 pub mod flow;
+pub mod github;
 #[cfg(test)]
 mod golden;
 pub mod host;

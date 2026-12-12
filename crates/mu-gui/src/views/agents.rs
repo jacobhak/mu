@@ -4,6 +4,7 @@
 //! read `jobs_input`. `on_action` and `on_enter` turn keys into an `Outcome` for the shell, which owns the
 //! connections; the list itself holds only the selection and the field.
 use super::line::Line;
+use super::pr::{self, PrMark};
 use super::{
     Icon, ViewCtx, button, card, dim, icon, row, row_fg, scroll_list, separator, shortcut, small, state_icon, tabular,
     text_field, ui,
@@ -42,6 +43,8 @@ pub struct Row {
     pub recent: bool,
     /// A live agent that has had no message yet: the list says it is waiting for one, not "New session".
     pub fresh: bool,
+    /// The session's pull request, when PR features are on and it has one: a glyph before the title.
+    pub pr: Option<PrMark>,
 }
 
 /// What a fresh agent's row says in place of its title.
@@ -174,6 +177,11 @@ impl Listing {
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// Whether any row has a PR: the cards then keep a slot for its glyph, so the titles line up.
+    pub fn has_prs(&self) -> bool {
+        self.rows.iter().any(|r| r.pr.is_some())
     }
 
     /// A project's folder name.
@@ -979,12 +987,37 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
         let ink = if r.fresh { fg(t.tertiary) } else { fg(t.label) };
         press::truncated(id, ui(t).text_color(ink).child(shown_title(r).to_string()), shown_title(r).to_string())
     };
+    // The PR's glyph leads the title, in a slot every card has once any card has a glyph, so the titles line up;
+    // a stack adds `+N` after it.
+    let title_line = || {
+        let lead = match (&r.pr, listing.has_prs()) {
+            (Some(m), _) => {
+                let g = pr::pr_glyph(t, m.badge, ty::BODY);
+                let g = if on { g.text_color(t.on_selection) } else { g };
+                let id = press::child_id("pr-glyph", r.key.clone());
+                Some(press::tip(div().id(id).flex_none().child(g), m.tip()).into_any_element())
+            }
+            (None, true) => Some(div().flex_none().size(pt(super::icon_size(ty::BODY))).into_any_element()),
+            (None, false) => None,
+        };
+        let more = r.pr.as_ref().filter(|m| m.extra() > 0).map(|m| {
+            small(t).flex_none().whitespace_nowrap().text_color(fg(t.tertiary)).child(format!("+{}", m.extra()))
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(pt(metrics::GRID))
+            .min_w_0()
+            .children(lead)
+            .child(title("narrow-title").flex_1())
+            .children(more)
+    };
     let card = row(t, selected, c.focused).px(pt(metrics::STACK)).py(pt(metrics::GRID));
     // Under its project folder a row needs no project line: title and status share one line.
     if listing.shape.group == AgentGroup::Project {
         return card
             .gap(pt(metrics::GRID))
-            .child(title("narrow-title").flex_1())
+            .child(title_line().flex_1())
             .child(pill())
             .child(status(t, r, on))
             .children(number);
@@ -1004,13 +1037,8 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
         ))
         .child(div().flex_1())
         .child(status(t, r, on));
-    let bottom = div()
-        .flex()
-        .items_center()
-        .gap(pt(metrics::GRID))
-        .min_w_0()
-        .child(title("narrow-title").flex_1())
-        .children(number);
+    let bottom =
+        div().flex().items_center().gap(pt(metrics::GRID)).min_w_0().child(title_line().flex_1()).children(number);
     card.flex_col().items_stretch().gap(pt(0.)).child(top).child(bottom)
 }
 
@@ -1241,6 +1269,7 @@ mod tests {
             waiting_since: None,
             recent: false,
             fresh: false,
+            pr: None,
         }
     }
 
@@ -1342,6 +1371,36 @@ mod tests {
         assert!(wide.iter().any(|s| s == long), "table row: {wide:?}");
         let narrow = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &r, false, None)));
         assert!(narrow.iter().any(|s| s == long), "narrow row: {narrow:?}");
+    }
+
+    /// A session's PR set as the service reads it: a stack of three whose middle PR is the session's own.
+    fn stack_mark() -> PrMark {
+        use crate::views::pr::tests::summary;
+        use mu_front::github::{PrState, SessionPrs};
+        let prs = vec![
+            summary(212, "a", "main", PrState::Open),
+            summary(214, "b", "a", PrState::Open),
+            summary(215, "c", "b", PrState::Draft),
+        ];
+        PrMark::of(&SessionPrs::new(prs)).expect("a mark")
+    }
+
+    #[test]
+    fn a_card_says_its_pr_in_the_glyphs_tooltip_and_the_cards_without_one_keep_the_slot() {
+        let mut with = row("a", "/b", AgentState::Idle, 2);
+        with.pr = Some(stack_mark());
+        let without = row("b", "/b", AgentState::Idle, 1);
+        let l = Listing::of(vec![with.clone(), without.clone()]);
+        assert!(l.has_prs());
+        assert!(!Listing::of(vec![without.clone()]).has_prs(), "no card has a glyph: no slot");
+        let t = crate::theme::Theme::build(0);
+        let c = ViewCtx { t: &t, focused: true, dimmed: false, hints: None };
+        let tips = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &with, false, None)));
+        let tip = tips.iter().find(|s| s.contains("Stack of")).expect("the glyph has a tooltip");
+        assert!(tip.starts_with("#"), "{tip}");
+        assert!(tip.contains("Stack of 3: #212, #214, #215"), "{tip}");
+        let bare = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &without, false, None)));
+        assert!(bare.iter().all(|s| !s.contains("Stack of")), "{bare:?}");
     }
 
     #[test]

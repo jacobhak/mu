@@ -23,6 +23,7 @@ pub mod model_config;
 pub mod models;
 pub mod permissions;
 pub mod pi_import;
+pub mod prlink;
 pub mod process;
 pub mod pty;
 pub mod roles;

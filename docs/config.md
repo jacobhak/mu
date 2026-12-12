@@ -126,6 +126,10 @@ max_cost = 5.0             # most a launched worker may spend (USD) on the model
 [cwd]
 restore = true        # /new goes back to the directory mu started in after /cd or the model's set_cwd, and quitting records it as the session's last directory (so `--resume` from there starts where the run began); false leaves both where they were
 
+[github]
+enabled = true        # GitHub pull request features (needs GH_TOKEN, GITHUB_TOKEN or `gh auth login`); false turns them all off, and the model no longer gets `pr_link`
+draft = false         # true tells the agent to open the PRs it creates as drafts
+
 [update]
 check = true          # daily release check at startup
 

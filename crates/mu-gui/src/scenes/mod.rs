@@ -12,6 +12,8 @@ pub mod fixtures;
 pub mod floating;
 pub mod markdown;
 pub mod palette;
+pub mod pr_kit;
+pub mod pr_panel;
 pub mod session;
 pub mod settings;
 pub mod setup;
@@ -49,6 +51,7 @@ pub fn all() -> Vec<Scene> {
     all.extend(markdown::scenes());
     all.extend(transcript::scenes());
     all.extend(dock::scenes());
+    all.extend(pr_panel::scenes());
     all.extend(composer::scenes());
     all.extend(session::scenes());
     all.extend(shell::scenes());

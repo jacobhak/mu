@@ -17,6 +17,7 @@ mod custom_providers;
 #[cfg(test)]
 mod flow_pins;
 mod gateway_login;
+mod github;
 mod hostcall;
 mod keys;
 mod mcp;
@@ -110,6 +111,8 @@ pub struct AppInit {
     pub status_levels: mu_base::config::MuStatus,
     /// `[display] hyperlinks`: write URLs as OSC 8 links.
     pub hyperlinks: bool,
+    /// `[github] enabled`: read pull requests and link references in the transcript.
+    pub github: bool,
 }
 
 struct App {
@@ -142,6 +145,7 @@ struct App {
     opened: open::Opened,
     /// Ports forwarded here for the jobs that listen on them; removed with the job or at exit.
     forwards: transfer::Forwards,
+    github: github::Github,
 }
 
 /// `run` is never called by a test, which builds its `App` and the handles itself.
@@ -271,6 +275,7 @@ pub async fn run(init: AppInit) -> i32 {
         display,
         status_levels,
         hyperlinks,
+        github,
     } = init;
     crate::text::line::set_hyperlinks(hyperlinks);
     crate::chat::blocks::set_limits(mu_front::layout::Limits::of(&display));
@@ -352,6 +357,7 @@ pub async fn run(init: AppInit) -> i32 {
         ctrl_c_armed: false,
         opened: Default::default(),
         forwards: Default::default(),
+        github: github::Github::new(github),
     };
     let (cols, rows) = app.screen.renderer.size();
     app.agent.set_size(cols, rows);
@@ -395,6 +401,7 @@ pub async fn run(init: AppInit) -> i32 {
         }
     };
     let mut pushed = app.host.pushed();
+    let mut gh_changes = app.github.subscribe();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     // The countdown above the composer while a prompt waits for its time.
     let mut clock = tokio::time::interval(Duration::from_secs(1));
@@ -447,6 +454,7 @@ pub async fn run(init: AppInit) -> i32 {
             Some(p) = async { match pushed.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => app.on_pushed(p),
             _ = tick.tick(), if app.busy() => app.on_tick(),
             _ = clock.tick(), if app.schedule_pending() => app.screen.dirty = true,
+            Ok(()) = gh_changes.changed() => app.screen.dirty = true,
             // The footer turns `cache cold` when the cache's TTL passes, with nothing else to redraw it.
             () = async { match cache_expiry { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => app.screen.dirty = true,
             _ = tokio::time::sleep_until(due.into()), if app.screen.wants_draw() => {}
@@ -581,7 +589,9 @@ impl App {
         vp.extend(self.agent.todo_hud(w));
         vp.extend(self.queue_bar(w));
         vp.extend(self.schedule_bar(w));
+        self.github.sync(&self.agent.status, &self.cwd);
         let mut env = status::StatusEnv::new(&self.cwd, self.host.info());
+        env.prs = self.github.prs();
         env.expanded = self.agent.default_fold.expanded();
         env.turn_elapsed = self.agent.turn_started.map(|t| t.elapsed());
         env.jobs = status::JobCounts::of(&self.agent.jobs);

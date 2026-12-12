@@ -51,10 +51,12 @@ pub enum Role {
     RemovedSpan,
     /// A card's border when nothing is pending or wrong.
     Border,
+    /// A merged pull request, or an issue closed as done.
+    Merged,
 }
 
 impl Role {
-    pub const COUNT: usize = Role::Border as usize + 1;
+    pub const COUNT: usize = Role::Merged as usize + 1;
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]

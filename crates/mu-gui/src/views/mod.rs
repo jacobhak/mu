@@ -36,6 +36,8 @@ pub mod memory;
 pub mod output;
 pub mod palette;
 pub mod plan;
+pub mod pr;
+pub mod pr_panel;
 pub mod pty;
 pub mod quicklook;
 pub mod reply;
@@ -210,6 +212,11 @@ pub enum Icon {
     Bell,
     Keyboard,
     Gauge,
+    PrOpen,
+    PrDraft,
+    PrClosed,
+    Merge,
+    Commit,
 }
 
 impl Icon {
@@ -271,6 +278,11 @@ impl Icon {
             Icon::Bell => "bell",
             Icon::Keyboard => "keyboard",
             Icon::Gauge => "gauge",
+            Icon::PrOpen => "git-pull-request-arrow",
+            Icon::PrDraft => "git-pull-request-draft",
+            Icon::PrClosed => "git-pull-request-closed",
+            Icon::Merge => "git-merge",
+            Icon::Commit => "git-commit-horizontal",
         }
     }
 }
@@ -361,10 +373,14 @@ impl RenderOnce for Glyph {
     }
 }
 
+/// The size of an icon beside text of style `s`: proportional to the text, never oversized by a tall line height.
+pub fn icon_size(s: TextStyle) -> f32 {
+    (s.size + 2.0).min(s.line)
+}
+
 /// An icon sized proportionally to the text beside it (never oversized by a tall editorial line height).
 pub fn icon(i: Icon, s: TextStyle, color: Hsla) -> Glyph {
-    let dim = (s.size + 2.0).min(s.line);
-    let svg = svg().path(format!("icons/{}.svg", i.file())).flex_none().size(pt(dim)).text_color(color);
+    let svg = svg().path(format!("icons/{}.svg", i.file())).flex_none().size(pt(icon_size(s))).text_color(color);
     Glyph { svg, spin: i == Icon::Loader }
 }
 

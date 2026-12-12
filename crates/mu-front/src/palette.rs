@@ -95,6 +95,7 @@ const DEFS: [Def; Role::COUNT] = [
     Key("green", Slot(2)),                         // AddedSpan: Ok
     Key("red", Slot(1)),                           // RemovedSpan: Err
     Mix("background", "foreground", 22, Slot(8)),  // Border: Line
+    Key("magenta", Slot(5)),                       // Merged: Tool
 ];
 
 /// Palette keys the terminal answers by slot. `muted` (slot 8) is read but not emitted by slot:
@@ -433,6 +434,7 @@ mod tests {
             (Role::Removed, Role::Err),
             (Role::RemovedSpan, Role::Err),
             (Role::Border, Role::Line),
+            (Role::Merged, Role::Tool),
         ];
         for (name, _) in PALETTES {
             let p = Palette::bundled(name).unwrap().unwrap();

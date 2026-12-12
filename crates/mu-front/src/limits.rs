@@ -47,3 +47,30 @@ pub const LIST_POLL: Duration = Duration::from_secs(2);
 pub const CHILD_USAGE_POLL: Duration = Duration::from_secs(1);
 /// Maximum tail chunks to read after a child finishes.
 pub const CHILD_USAGE_FINAL_READS: usize = 16;
+/// How often the focused session's pull requests are refreshed, and how often every other session's that can still
+/// change. Merged and closed ones are never polled.
+pub const PR_POLL_FOCUSED: Duration = Duration::from_secs(30);
+pub const PR_POLL_OTHER: Duration = Duration::from_secs(120);
+
+/// How long the PR service waits before it looks for a GitHub token again after finding none (or one GitHub
+/// refused), when it is asked for work.
+pub const TOKEN_RETRY: Duration = Duration::from_secs(60);
+
+/// The most sessions whose pull requests are watched at once.
+pub const PR_WATCHED_MAX: usize = 256;
+
+/// The most references (`#12`, a commit) whose state is remembered per process, least recently shown first out.
+pub const REF_CACHE: usize = 1024;
+
+/// How long a resolved reference is trusted before it is asked for again (an open PR gets merged).
+pub const REF_TTL: Duration = Duration::from_secs(600);
+
+/// How long after a failed lookup a reference is asked for again.
+pub const REF_RETRY: Duration = Duration::from_secs(60);
+
+/// The most references asked for in one round, and waiting to be asked for.
+pub const REF_BATCH: usize = 60;
+pub const REF_QUEUE: usize = 240;
+
+/// The most repositories remembered as places `repo#12` may name.
+pub const KNOWN_REPOS_MAX: usize = 64;

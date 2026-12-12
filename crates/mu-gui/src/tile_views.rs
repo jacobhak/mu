@@ -8,8 +8,9 @@
 
 use crate::bridge::HostProxy;
 use crate::keys::{self, Prim, Run};
+use crate::pr_panel::{PrEvent, PrPanel, Source};
 use crate::session::SessionView;
-use crate::shell::ViewKind;
+use crate::shell::{SessionKey, ViewKind};
 use crate::theme::{Theme, ty};
 use crate::ux::{self, Confirmed, Note, note_line};
 use crate::views::agents::{self, Listing, Outcome as AgentOutcome};
@@ -52,6 +53,9 @@ pub enum TileEvent {
     Beside(ViewKind),
     /// The agent list asks the window to act on a row (open it, take it over, stop it, send it a message).
     Agents(AgentOutcome),
+    /// The PR panel asks for a prompt to go to an agent of `session`'s window (a check or a comment to address, a
+    /// stack to rebase).
+    Pr { session: SessionKey, ev: PrEvent },
 }
 
 impl EventEmitter<TileEvent> for TileView {}
@@ -115,6 +119,9 @@ pub struct TileView {
     /// Selected file index in Review view.
     review_at: usize,
     tasks: Vec<Task<()>>,
+    /// The PR panel, for a `ViewKind::Pr` view, and its events.
+    pr: Option<Entity<PrPanel>>,
+    _pr_sub: Option<Subscription>,
 }
 
 impl TileView {
@@ -157,6 +164,9 @@ impl TileView {
         if let Some(line) = &self.line {
             line.update(cx, |l, cx| l.set_theme(t.clone(), cx));
         }
+        if let Some(pr) = &self.pr {
+            pr.update(cx, |p, cx| p.set_theme(t.clone(), cx));
+        }
         self.t = t;
         cx.notify();
     }
@@ -177,6 +187,15 @@ impl TileView {
 
     /// A view of `kind`, drawn in `t`. The shell's `sync` gives it its session and focus.
     pub fn new(kind: ViewKind, t: Theme, km: Rc<Keymap>, cx: &mut Context<Self>) -> Self {
+        let scroll = gpui::ScrollHandle::new();
+        let pr = matches!(kind, ViewKind::Pr { .. }).then(|| {
+            let (t, scroll) = (t.clone(), scroll.clone());
+            cx.new(|cx| PrPanel::new(t, scroll, cx))
+        });
+        let session = kind.session();
+        let pr_sub = pr.as_ref().zip(session).map(|(p, session)| {
+            cx.subscribe(p, move |_, _, ev: &PrEvent, cx| cx.emit(TileEvent::Pr { session, ev: ev.clone() }))
+        });
         Self {
             kind,
             t,
@@ -207,11 +226,33 @@ impl TileView {
             mode_key: false,
             line: None,
             _line_sub: None,
-            scroll: gpui::ScrollHandle::new(),
+            scroll,
             jobs_scroll: gpui::ScrollHandle::new(),
             review_at: 0,
             tasks: Vec::new(),
+            pr,
+            _pr_sub: pr_sub,
         }
+    }
+
+    /// Where the PR panel reads its PR from (`None`: PR features are off).
+    pub fn set_pr_source(&mut self, source: Option<Source>, cx: &mut Context<Self>) {
+        if let Some(pr) = &self.pr {
+            pr.update(cx, |p, cx| p.set_source(source, cx));
+        }
+    }
+
+    /// What the window did with the PR panel's prompt: the panel says it.
+    pub fn pr_told(&mut self, note: Note, cx: &mut Context<Self>) {
+        if let Some(pr) = &self.pr {
+            pr.update(cx, |p, cx| p.told(note, cx));
+        }
+    }
+
+    /// The PR panel, for the tests.
+    #[cfg(test)]
+    pub(crate) fn pr_panel(&self) -> Option<Entity<PrPanel>> {
+        self.pr.clone()
     }
 
     /// Gives GPUI keyboard focus to this tile view (its editor/line input when active, else its own focus handle).
@@ -339,6 +380,11 @@ impl TileView {
         match self.kind {
             ViewKind::Agents if focused != was_focused => self.sync_agent_selection(),
             ViewKind::Plan { .. } => self.sync_plan(cx),
+            ViewKind::Pr { .. } => {
+                if let Some(pr) = &self.pr {
+                    pr.update(cx, |p, cx| p.set_tile(focused, dimmed, cx));
+                }
+            }
             ViewKind::Review { .. } | ViewKind::Files { .. } => self.sync_tree(cx),
             ViewKind::SubagentTranscript { .. } => self.sync_subagent(cx),
             ViewKind::Memory { .. } => self.sync_memory(window, cx),
@@ -953,6 +999,16 @@ impl TileView {
                     .child(jobs::view_with(&c, self.wide, &rows, &self.jobs, Some(&self.jobs_scroll)))
                     .into_any_element()
             }
+            ViewKind::Pr { .. } => match &self.pr {
+                Some(pr) => div()
+                    .size_full()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_scroll_key(ev, cx)))
+                    .child(pr.clone())
+                    .into_any_element(),
+                None => self.empty("No pull request"),
+            },
             ViewKind::Review { .. } => {
                 let inner = match &self.changes {
                     Some(Ok(changes)) => {

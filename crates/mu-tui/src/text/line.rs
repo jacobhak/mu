@@ -252,6 +252,47 @@ mod tests {
         assert_eq!(to_ansi_with(&l, true), "x");
     }
 
+    /// A source that knows `#7` is an open PR of acme/mu.
+    struct Known;
+
+    impl mu_front::github::RefSource for Known {
+        fn session_repo(&self) -> Option<mu_front::github::Repo> {
+            Some(mu_front::github::Repo::github("acme", "mu"))
+        }
+        fn known_repos(&self) -> Vec<mu_front::github::Repo> {
+            vec![]
+        }
+        fn dir(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn lookup(&self, key: &mu_front::github::RefKey) -> mu_front::github::RefState {
+            use mu_front::github::{PrState, RefInfo, RefKey, RefKind, RefState, Repo};
+            if *key == RefKey::number(&Repo::github("acme", "mu"), 7) {
+                RefState::Resolved(RefInfo {
+                    kind: RefKind::Pr(PrState::Open),
+                    title: String::new(),
+                    url: "https://github.com/acme/mu/pull/7".into(),
+                })
+            } else {
+                RefState::Missing
+            }
+        }
+    }
+
+    #[test]
+    fn a_resolved_reference_is_written_as_an_osc_8_link_after_its_glyph() {
+        let md = mu_front::text::markdown::Markdown::new("see #7 and #8");
+        let cx = mu_front::layout::LayoutCx::new(40, crate::text::highlight::syntax()).refs(Some(&Known));
+        let rows = to_lines(&md.render(&cx, true), crate::theme::get());
+        assert_eq!(line_text(&rows[0]), "see ●\u{a0}#7 and #8");
+        let on = to_ansi_with(&rows[0], true);
+        let link = "https://github.com/acme/mu/pull/7";
+        assert!(on.contains(&format!("\x1b]8;;{link}\x1b\\")), "{on:?}");
+        assert_eq!(on.matches("\x1b]8;;\x1b\\").count(), 1, "one link, closed once: {on:?}");
+        assert!(on.find("●").unwrap() > on.find("\x1b]8;;http").unwrap(), "the glyph is inside the link: {on:?}");
+        assert!(!to_ansi_with(&rows[0], false).contains("\x1b]8"), "[display] hyperlinks = false writes no link");
+    }
+
     #[test]
     fn controls_become_glyphs_and_tabs_have_width() {
         let l = plain("a\x1b]52;c;aGk=\x07b\x1b[2Jc\u{9b}d\te");

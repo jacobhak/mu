@@ -262,10 +262,12 @@ impl SessionView {
             && let Some(entry) = self.agent.entry(sel.block)
         {
             let text = match &entry.block {
-                Block::Prose { md, linked } => markdown::selected_text(md, *linked, sel.range),
-                Block::Thinking { md, .. } => markdown::selected_text(md, false, sel.range),
+                Block::Prose { md, linked } => {
+                    markdown::selected_text(md, *linked, self.transcript.refs.as_deref(), sel.range)
+                }
+                Block::Thinking { md, .. } => markdown::selected_text(md, false, None, sel.range),
                 Block::UserPrompt { text, images, .. } => match user_prompt_markdown(text, !images.is_empty()) {
-                    Some(src) => markdown::selected_text(&Markdown::new(&src), false, sel.range),
+                    Some(src) => markdown::selected_text(&Markdown::new(&src), false, None, sel.range),
                     None => String::new(),
                 },
                 _ => String::new(),
