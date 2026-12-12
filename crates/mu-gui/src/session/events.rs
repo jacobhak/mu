@@ -357,6 +357,7 @@ impl SessionView {
             Effect::JobsChanged => self.follow_child_usage(window, cx),
             Effect::Restarted => {
                 self.cursor = None;
+                self.reply = None;
                 self.child_usage.clear();
             }
             Effect::ImageBytes { block, index, blob } => {

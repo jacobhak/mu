@@ -256,6 +256,7 @@ pub struct SessionView {
     held_back: Vec<UserInput>,
     schedule: schedule::Schedule,
     cursor: Option<Cursor>,
+    reply: Option<crate::views::reply::State>,
     /// The pointer's selection in the transcript, and its context menu.
     pointer: pointer::Pointer,
     /// The private directories holding the copies `/open` made for the system's app; they go with the tile.
@@ -367,6 +368,7 @@ impl SessionView {
             held_back: Vec::new(),
             schedule: schedule::Schedule::default(),
             cursor: None,
+            reply: None,
             pointer: pointer::Pointer::default(),
             opened: Vec::new(),
             transcript: TranscriptState::default(),
@@ -1803,7 +1805,7 @@ impl SessionView {
 
     fn composer_key(&mut self, action: &Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
-            Action::Reply => self.enter_cursor(),
+            Action::Reply => self.open_reply(None, window, cx),
             Action::ToggleThinking => self.toggle_thinking(),
             Action::ToggleExpanded => self.toggle_expanded(),
             Action::EditExternal => self.edit_composer(window, cx),
@@ -1987,6 +1989,7 @@ impl SessionView {
         !self.request_docked()
             && !matches!(&self.dialogs.shown, Some(Dock::Connection(c, _)) if !matches!(c, ConnState::Attaching { .. }))
             && self.cursor.is_none()
+            && self.reply.is_none()
             && self.agent.pty.is_none()
             && self.child.is_none()
             && !self.pointer.takes_keys()
@@ -2150,7 +2153,7 @@ impl SessionView {
     fn key_mode(&self) -> &'static str {
         if self.request_docked() {
             "dock"
-        } else if self.cursor.is_some() {
+        } else if self.reply.is_some() || self.cursor.is_some() {
             "reply"
         } else if self.agent.pty.is_some() {
             "pty"
@@ -2221,6 +2224,7 @@ mod input;
 pub(crate) mod open;
 mod pointer;
 mod render;
+mod reply;
 mod schedule;
 
 #[cfg(test)]

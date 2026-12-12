@@ -3,6 +3,8 @@
 use super::*;
 use gpui::{TestAppContext, px};
 
+mod transcript_context;
+
 /// The fake model: a prompt that says `run it` calls `bash` (which asks), the result of a call is answered, and
 /// anything else gets a greeting.
 fn model() -> Say {

@@ -1,5 +1,4 @@
-//! The transcript's context menu (the owner's decision: copy is the menu and Cmd+C, with no copy
-//! button): Copy, Copy Block, Quote in Reply and Open Block in Tile, at the point of the right click.
+//! The transcript's context menu, anchored at the right click.
 
 use super::{ViewCtx, popover, row, text};
 use crate::theme::{metrics, ty};
@@ -14,8 +13,11 @@ pub enum Item {
     /// The selection, or the block when nothing is selected.
     Copy,
     CopyBlock,
+    QuoteSelection,
     Quote,
+    PickReply,
     Open,
+    BrowseTranscript,
 }
 
 impl Item {
@@ -23,8 +25,11 @@ impl Item {
         match self {
             Item::Copy => "Copy",
             Item::CopyBlock => "Copy Block",
+            Item::QuoteSelection => "Quote Selection",
             Item::Quote => "Quote in Reply",
+            Item::PickReply => "Pick Reply…",
             Item::Open => "Open Block in Tile",
+            Item::BrowseTranscript => "Browse Transcript",
         }
     }
 
@@ -32,8 +37,11 @@ impl Item {
         match self {
             Item::Copy => "context-copy",
             Item::CopyBlock => "context-copy-block",
+            Item::QuoteSelection => "context-quote-selection",
             Item::Quote => "context-quote",
+            Item::PickReply => "context-pick-reply",
             Item::Open => "context-open",
+            Item::BrowseTranscript => "context-browse-transcript",
         }
     }
 }
@@ -63,7 +71,7 @@ pub fn view(c: &ViewCtx, items: &[Item], at: Point<Pixels>, pick: &Pick) -> AnyE
                 row(t, false, true)
                     .debug_selector(move || item.id().to_string())
                     .child(press::truncated("label", div().flex_1().child(item.label()), item.label()))
-                    .children((item == Item::Quote).then(|| c.hint(&mu_front::keymap::REPLY)).flatten()),
+                    .children((item == Item::PickReply).then(|| c.hint(&mu_front::keymap::REPLY)).flatten()),
                 Some(t.fill),
                 press::KeyRoute::Bind(&mu_front::keymap::REPLY),
                 move |_, window, cx| choose(Press::Item(item), window, cx),

@@ -30,6 +30,7 @@ pub mod palette;
 pub mod partial_json;
 pub mod plans;
 pub mod recent;
+pub mod reply;
 pub mod review;
 pub mod select;
 pub mod stream;

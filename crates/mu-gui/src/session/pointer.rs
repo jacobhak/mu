@@ -148,8 +148,8 @@ impl SessionView {
                 if !keep_text && !self.transcript.selected.contains(&block) {
                     self.pointer.text_anchor = None;
                     self.pointer.text_head = None;
-                    self.pointer.anchor = Some(ids.clone());
-                    self.pointer.head = Some(ids);
+                    self.pointer.anchor = None;
+                    self.pointer.head = None;
                 }
                 self.pointer.menu = Some(Menu { at, block });
             }
@@ -293,46 +293,68 @@ impl SessionView {
     pub(super) fn menu_items(&self) -> Vec<Item> {
         let Some(menu) = &self.pointer.menu else { return Vec::new() };
         let entry = self.agent.entry(menu.block);
+        let has_selection = !self.selected_texts().is_empty();
+        let has_block_text = entry.is_some_and(|e| text_of(&e.block).is_some());
         let mut items = Vec::new();
-        if !self.selected_texts().is_empty() {
+        if has_selection || has_block_text {
             items.push(Item::Copy);
         }
-        if entry.is_some_and(|e| text_of(&e.block).is_some()) {
+        if has_block_text {
             items.push(Item::CopyBlock);
+        }
+        if has_selection {
+            items.push(Item::QuoteSelection);
+        }
+        if has_block_text {
             items.push(Item::Quote);
+        }
+        if entry.is_some_and(|e| matches!(&e.block, Block::Prose { md, .. } if !md.src.trim().is_empty()))
+            && !self.request_docked()
+        {
+            items.push(Item::PickReply);
         }
         if entry.is_some_and(|e| Output::of(e, self.agent.home()).is_some()) {
             items.push(Item::Open);
+        }
+        if !self.request_docked() {
+            items.push(Item::BrowseTranscript);
         }
         items
     }
 
     pub(super) fn context_press(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(block) = self.pointer.menu.as_ref().map(|m| m.block) else { return };
-        self.pointer.menu = None;
+        let Some(menu) = self.pointer.menu.take() else { return };
+        let block = menu.block;
         match press {
             Press::Close => {}
-            Press::Item(Item::Copy) => {
-                self.copy_selection(cx);
-            }
-            Press::Item(Item::CopyBlock) => {
+            Press::Item(Item::Copy) if self.copy_selection(cx) => {}
+            Press::Item(Item::Copy | Item::CopyBlock) => {
                 if let Some(text) = self.agent.entry(block).and_then(|e| text_of(&e.block)) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
-            Press::Item(Item::Quote) => {
-                // The selected text or blocks, or the one the menu is about when it is not among them.
-                let mut texts = self.selected_texts();
-                let in_sel = self.transcript.selected.contains(&block)
-                    || self.transcript.text_selection.is_some_and(|s| s.block == block);
-                if texts.is_empty() || !in_sel {
-                    texts = self.agent.entry(block).and_then(|e| text_of(&e.block)).into_iter().collect();
-                }
+            Press::Item(Item::QuoteSelection) => {
+                let texts = self.selected_texts();
                 if !texts.is_empty() {
-                    self.composer.update(cx, |c, cx| c.quote(&texts, window, cx));
+                    self.clear_pointer(cx);
+                    self.quote_transcript(&texts, window, cx);
                 }
             }
+            Press::Item(Item::Quote) => {
+                if let Some(text) = self.agent.entry(block).and_then(|e| text_of(&e.block)) {
+                    self.clear_pointer(cx);
+                    self.quote_transcript(&[text], window, cx);
+                }
+            }
+            Press::Item(Item::PickReply) => {
+                self.open_reply(Some(block), window, cx);
+            }
             Press::Item(Item::Open) => cx.emit(SessionEvent::OpenBlock(block)),
+            Press::Item(Item::BrowseTranscript) => {
+                self.clear_pointer(cx);
+                self.enter_cursor();
+                self.sync_focus(window, cx);
+            }
         }
         cx.notify();
     }

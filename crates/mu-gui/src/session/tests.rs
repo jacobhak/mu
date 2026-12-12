@@ -902,6 +902,37 @@ fn a_terminal_takes_the_keys_while_it_is_open(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn reply_picker_quotes_one_sentence_and_skips_trailing_notices(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::keys::install(cx, &mu_base::config::MuKeys::default());
+    });
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::Text("First sentence. Second sentence.".into()));
+    event(vcx, &view, AgentEvent::BlockEnd);
+    event(vcx, &view, AgentEvent::Notice("done".into()));
+    vcx.simulate_keystrokes("ctrl-r home enter");
+    view.read_with(vcx, |v, cx| {
+        assert_eq!(v.composer.read(cx).text(cx).trim(), "> First sentence.");
+        assert!(v.wants_composer());
+    });
+}
+
+#[gpui::test]
+fn reply_picker_opens_the_clicked_reply_even_when_a_paragraph_repeats(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    for first in ["Original.", "Later."] {
+        event(vcx, &view, AgentEvent::Text(format!("{first}\n\nSame ending.")));
+        event(vcx, &view, AgentEvent::BlockEnd);
+    }
+    view.update_in(vcx, |v, window, cx| {
+        let id = v.agent.entries()[1].id;
+        v.open_reply(Some(id), window, cx);
+    });
+    vcx.simulate_keystrokes("home enter");
+    view.read_with(vcx, |v, cx| assert_eq!(v.composer.read(cx).text(cx).trim(), "> Original."));
+}
+
+#[gpui::test]
 fn ctrl_r_enters_the_transcript_cursor_and_escape_leaves_it(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     event(vcx, &view, AgentEvent::Notice("one".into()));
