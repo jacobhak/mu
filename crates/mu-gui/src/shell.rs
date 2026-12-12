@@ -717,20 +717,28 @@ impl Shell {
         let row_key = watch::row_key(&row);
         let saved = saved_remote(&row);
         self.roster.actions.insert(watch::remote_key(&row), actions);
-        let host = row.host_label().to_string();
         if !self.roster.remote.iter().any(|r| watch::row_key(r) == row_key) {
             self.roster.remote.push(row);
         }
-        if let Some(view) = self.sessions.get(&key) {
-            view.update(cx, |v, _| v.set_host_name(host));
-        }
         self.opened.insert(key, row_key);
         if let Some(saved) = saved {
-            self.remote_tiles.insert(key, saved);
+            self.bind_remote(key, saved, cx);
         }
         self.attach_link(key, None, link, Role::Control, window, cx);
         self.push_listing(cx);
         Ok(())
+    }
+
+    fn bind_remote(&mut self, key: SessionKey, saved: SavedSession, cx: &mut Context<Self>) {
+        if let Some(view) = self.sessions.get(&key) {
+            view.update(cx, |v, _| {
+                if let Some(host) = saved.attach.as_ref().and_then(|a| a.host.clone()) {
+                    v.set_host_name(host);
+                }
+                v.set_cwd(saved.cwd.clone());
+            });
+        }
+        self.remote_tiles.insert(key, saved);
     }
 
     /// The agent `id` in a session tile, attaching one first unless a session already has it. The caller puts the key

@@ -803,11 +803,9 @@ impl SessionView {
         }
     }
 
-    /// Sets the tile's working directory before the host reports it (used when restoring a remote tile).
+    /// Even an unknown remote folder (empty) must replace the local start directory if the attach fails.
     pub fn set_cwd(&mut self, cwd: PathBuf) {
-        if !cwd.as_os_str().is_empty() {
-            self.cwd = cwd;
-        }
+        self.cwd = cwd;
     }
 
     /// Whether this tile knows a session it can restart in place when its agent dies.
