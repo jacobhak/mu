@@ -8,7 +8,7 @@ use crate::views::context::{Item, Press};
 use crate::views::markdown::{self, TextPos, TextRange, TextTouch};
 use crate::views::output::Output;
 use crate::views::transcript::{BlockTextSelection, Touch, user_prompt_markdown};
-use gpui::{App, ClipboardItem, Context, Pixels, Point, Window};
+use gpui::{ClipboardItem, Context, Pixels, Point, Window};
 use mu_front::block::{Block, BlockId, ImageRef};
 use mu_front::text::markdown::Markdown;
 use std::collections::HashSet;
@@ -49,10 +49,6 @@ pub(super) struct Pointer {
     /// Character/word selection head inside the same block.
     text_head: Option<TextHead>,
     pub(super) menu: Option<Menu>,
-    /// The thumbnail open in the Quick Look panel: the entry and the image's index.
-    pub(super) quick: Option<(BlockId, usize)>,
-    /// The picture attached in the composer open in the panel: its index among the attachments.
-    pub(super) quick_draft: Option<usize>,
 }
 
 /// A context menu: where it opened and the block it is about.
@@ -63,16 +59,12 @@ pub(super) struct Menu {
 
 impl Pointer {
     pub(super) fn is_active(&self) -> bool {
-        self.anchor.is_some()
-            || self.text_anchor.is_some()
-            || self.menu.is_some()
-            || self.quick.is_some()
-            || self.quick_draft.is_some()
+        self.anchor.is_some() || self.text_anchor.is_some() || self.menu.is_some()
     }
 
     /// Something drawn over the transcript holds the keys. A selection alone does not: typing goes on in the composer.
     pub(super) fn takes_keys(&self) -> bool {
-        self.menu.is_some() || self.quick.is_some() || self.quick_draft.is_some()
+        self.menu.is_some()
     }
 }
 
@@ -134,12 +126,7 @@ impl SessionView {
                 }
             },
             Touch::Image(id, index) => {
-                self.pointer.quick = Some((id, index));
-                self.pointer.quick_draft = None;
-                if let Some(f) = self.agent.want_image(id, index) {
-                    self.apply(f, window, cx);
-                }
-                cx.notify();
+                self.preview_transcript_image(id, index, window, cx);
                 return;
             }
             Touch::Menu(ids, at) => {
@@ -221,25 +208,31 @@ impl SessionView {
         }
     }
 
-    /// The image the Quick Look panel shows.
-    pub(super) fn quick_image(&self, cx: &App) -> Option<(usize, ImageRef)> {
-        if let Some(n) = self.pointer.quick_draft {
-            return self.composer.read(cx).images().get(n).map(|i| (n + 1, ImageRef::of(&self.home, i)));
+    pub(super) fn preview_attachment(&self, index: usize, cx: &mut Context<Self>) {
+        if let Some(image) = self.composer.read(cx).images().get(index) {
+            let image = ImageRef::of(&self.home, image);
+            cx.emit(SessionEvent::QuickLook { image, number: index + 1, block: None });
         }
-        let (id, index) = self.pointer.quick?;
-        let images = match &self.agent.entry(id)?.block {
-            Block::UserPrompt { images, .. } | Block::Result { images, .. } => images,
-            _ => return None,
-        };
-        images.get(index).map(|i| (index + 1, i.clone()))
     }
 
-    /// Esc: the picture closes, or the selection and the menu let go.
-    pub(super) fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if self.pointer.quick_draft.take().is_some() | self.pointer.quick.take().is_some() {
-            cx.notify();
-        } else {
-            self.clear_pointer(cx);
+    pub(super) fn preview_transcript_image(
+        &mut self,
+        block: BlockId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(image) = self.transcript_image(block, index).cloned() else { return };
+        if let Some(effect) = self.agent.want_image(block, index) {
+            self.apply(effect, window, cx);
+        }
+        cx.emit(SessionEvent::QuickLook { image, number: index + 1, block: Some(block) });
+    }
+
+    pub(crate) fn transcript_image(&self, block: BlockId, index: usize) -> Option<&ImageRef> {
+        match &self.agent.entry(block)?.block {
+            Block::UserPrompt { images, .. } | Block::Result { images, .. } => images.get(index),
+            _ => None,
         }
     }
 
@@ -248,10 +241,7 @@ impl SessionView {
         if self.pointer.anchor.is_none() && self.pointer.text_anchor.is_none() && self.pointer.menu.is_none() {
             return;
         }
-        let (quick, draft) = (self.pointer.quick, self.pointer.quick_draft);
         self.pointer = Default::default();
-        self.pointer.quick = quick;
-        self.pointer.quick_draft = draft;
         self.sync_selection();
         cx.notify();
     }

@@ -30,13 +30,13 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 jiff.workspace = true
 libc.workspace = true
 anyhow = { workspace = true, optional = true }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 zeroize.workspace = true
 
 [features]
 # `mu-gui --shots <dir>`: scenes rendered headless (GPUI's offscreen renderer: no window, no focus taken) into PNGs
 # for review. Test-support only, so it is off in the app.
-shots = ["dep:anyhow", "dep:image", "gpui/test-support", "gpui_platform/test-support"]
+shots = ["dep:anyhow", "gpui/test-support", "gpui_platform/test-support"]
 
 # macOS needs both features (the sketch's finding, still true for gpui-pre):
 # - `runtime_shaders` compiles GPUI's Metal shaders at run time, so building needs only the Command Line Tools:
