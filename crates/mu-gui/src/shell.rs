@@ -26,6 +26,7 @@ use crate::ux::{self, Refusal, Sentence};
 use crate::views::agents::{Listing, Outcome as AgentOutcome, Shape as AgentShape};
 use crate::views::floating::{self, FloatingPanel, Press, WaitingRef};
 use crate::views::line::{Line, LineEvent};
+use crate::views::quicklook;
 use crate::views::{Icon, ViewCtx, dim, icon, separator, small, text_field, ui};
 use crate::watch::{self, Roster};
 use crate::windows;
@@ -42,7 +43,7 @@ use mu_base::wire::Role;
 use mu_common::paths::{self, Home};
 use mu_front::agent_view::{AgentView, Retention};
 use mu_front::attach::Link;
-use mu_front::block::{BlockId, Fold};
+use mu_front::block::{BlockId, Fold, ImageRef};
 use mu_front::flow::Tag;
 use mu_front::host::sessions::{
     ACTION_WAIT, Actions, LiveRow, Maintain, MaintainArgs, MaintainResult, NewAgentArgs, maintain, run_action,
@@ -211,6 +212,15 @@ struct Overlay {
     generation: u64,
 }
 
+struct QuickLook {
+    viewer: Entity<quicklook::Viewer>,
+    focus: FocusHandle,
+    /// A remote transcript image: keep its source until the bytes arrive.
+    loading: Option<(SessionKey, BlockId, usize)>,
+    _viewer_sub: Subscription,
+    _keys: Subscription,
+}
+
 pub struct Shell {
     km: Rc<Keymap>,
     theme: Theme,
@@ -232,6 +242,7 @@ pub struct Shell {
     note: Option<Sentence>,
     palette: Option<Overlay>,
     palette_generation: u64,
+    quick_look: Option<QuickLook>,
     /// The session the floating panel shows.
     float: Option<SessionKey>,
     /// The panel's session has had a request since it was opened: once it has none, the panel closes itself.
@@ -345,6 +356,7 @@ impl Shell {
             note: None,
             palette: None,
             palette_generation: 0,
+            quick_look: None,
             float: None,
             float_saw_request: false,
             notifier: Notifier::new(notify_switches, Box::new(notify::Os), clicks_tx),
@@ -475,6 +487,7 @@ impl Shell {
             note: None,
             palette: None,
             palette_generation: 0,
+            quick_look: None,
             float: None,
             float_saw_request: false,
             notifier: Notifier::quiet(),
@@ -971,7 +984,7 @@ impl Shell {
             view.update(cx, |v, cx| {
                 v.set_visible(shown, window, cx);
                 v.set_floating(floating, cx);
-                v.set_tile(on, dimmed, window, cx)
+                v.set_tile(on && self.quick_look.is_none(), dimmed, window, cx)
             });
         }
         self.sync_prs(cx);
@@ -1105,11 +1118,12 @@ impl Shell {
     /// Tells each view its session, its focus and whether it is a tile.
     fn sync_views(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else { return };
-        let focused = if self.palette.is_some() || self.float.is_some() || self.setup.open() {
-            None
-        } else {
-            tab.focused_view().cloned()
-        };
+        let focused =
+            if self.quick_look.is_some() || self.palette.is_some() || self.float.is_some() || self.setup.open() {
+                None
+            } else {
+                tab.focused_view().cloned()
+            };
         let tiles: Vec<ViewKind> = tab.tiles.values().cloned().collect();
         for h in &self.views {
             let is_focused = focused.as_ref() == Some(&h.kind);
@@ -1124,6 +1138,12 @@ impl Shell {
     /// The keyboard goes where the focus is: the palette's field, the setup panel, the floating session, the focused
     /// tile's view, or the shell's own keys when no session has them.
     fn focus_now(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(quick) = &self.quick_look {
+            if !quick.focus.contains_focused(window, cx) {
+                window.focus(&quick.focus, cx);
+            }
+            return;
+        }
         // A field inside a handle holds the keys the handle's view takes: the focus stays there.
         if let Some(p) = &self.palette {
             let line_focus = p.line.read(cx).focus_handle(cx);
@@ -1163,6 +1183,9 @@ impl Shell {
     /// Nothing has the keys (no focus, or only the shell's own handle, as after a click on blank space): the shown
     /// session's composer takes them, else the view the focus belongs to.
     pub fn focus_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_look.is_some() {
+            return self.focus_now(window, cx);
+        }
         let idle = window.focused(cx).is_none_or(|h| h == self.focus);
         if !idle {
             return;
@@ -1182,6 +1205,7 @@ impl Shell {
     /// A session changed: its request, if it waits, is timed for the jump; the panel closes once its request is
     /// answered; and the views follow.
     fn on_session_changed(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_quick_look(key, cx);
         let needs = self.sessions.get(&key).is_some_and(|v| v.read(cx).needs_you());
         match (needs, self.waiting.contains_key(&key)) {
             (true, false) => {
@@ -1204,6 +1228,71 @@ impl Shell {
         cx.notify();
     }
 
+    fn open_quick_look(
+        &mut self,
+        image: ImageRef,
+        number: usize,
+        loading: Option<(SessionKey, BlockId, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quick_look.is_some() {
+            return;
+        }
+        let weak = cx.weak_entity();
+        let id = window.window_handle().window_id();
+        // Raw keystrokes go to Quick Look before the window keymap can dispatch app zoom or a tile command.
+        let keys = cx.intercept_keystrokes(move |ev, window, cx| {
+            if id != window.window_handle().window_id() {
+                return;
+            }
+            ux::gone::update(&weak, cx, |this, cx| {
+                let Some(quick) = &this.quick_look else { return };
+                if keys::key_of(&ev.keystroke).is_some_and(|key| keys::is(&key, Prim::Cancel)) {
+                    this.close_quick_look(window, cx);
+                    cx.stop_propagation();
+                } else if quick.viewer.update(cx, |viewer, cx| viewer.key(&ev.keystroke, window, cx)) {
+                    cx.stop_propagation();
+                }
+            });
+        });
+        let (viewer, viewer_sub) = Self::quick_viewer(image, number, cx);
+        let focus = cx.focus_handle();
+        self.quick_look = Some(QuickLook { viewer, focus, loading, _viewer_sub: viewer_sub, _keys: keys });
+        self.drag = None;
+        self.after_change(window, cx);
+    }
+
+    fn close_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_look.take().is_some() {
+            window.focus(&self.focus, cx);
+            self.after_change(window, cx);
+        }
+    }
+
+    fn refresh_quick_look(&mut self, key: SessionKey, cx: &mut Context<Self>) {
+        let Some(quick) = &mut self.quick_look else { return };
+        let Some((source, block, index)) = quick.loading else { return };
+        if source != key {
+            return;
+        }
+        let image = self.sessions.get(&key).and_then(|v| v.read(cx).transcript_image(block, index));
+        if let Some(image) = image.filter(|image| image.held()) {
+            (quick.viewer, quick._viewer_sub) = Self::quick_viewer(image.clone(), index + 1, cx);
+            quick.loading = None;
+        }
+    }
+
+    fn quick_viewer(
+        image: ImageRef,
+        number: usize,
+        cx: &mut Context<Self>,
+    ) -> (Entity<quicklook::Viewer>, Subscription) {
+        let viewer = cx.new(|cx| quicklook::Viewer::new(image, number, cx));
+        let changed = cx.observe(&viewer, |_, _, cx| cx.notify());
+        (viewer, changed)
+    }
+
     /// What a session asks of the window: a list for the palette, or a native attach.
     fn on_session_event(&mut self, key: SessionKey, ev: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
@@ -1218,6 +1307,11 @@ impl Shell {
             }
             SessionEvent::Picker { kind, items } => {
                 self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
+            }
+            SessionEvent::QuickLook { image, number, block } => {
+                let loading = block.filter(|_| !image.held()).map(|block| (key, block, *number - 1));
+                self.open_quick_look(image.clone(), *number, loading, window, cx);
+                self.refresh_quick_look(key, cx);
             }
             SessionEvent::Attach(command) => self.attach_command(command.clone(), window, cx),
             SessionEvent::Notify { kind, detail } => self.on_notify(key, *kind, detail, window, cx),
@@ -2213,6 +2307,7 @@ impl Shell {
         self.hub.update(cx, |h, _| h.leave(me));
 
         self.palette = None;
+        self.quick_look = None;
         self.float = None;
         self.float_saw_request = false;
         self.setup_key = None;

@@ -16,13 +16,11 @@ impl SessionView {
         } else if (is_paste && self.paste_into_place(cx)) || self.place_key(key, window, cx) {
             true
         } else if self.pointer.is_active() {
-            if keys::is(&key, Prim::Cancel) {
-                self.dismiss(cx);
-                true
-            } else {
-                // While Quick Look is open, trap non-window keys so typing doesn't leak behind it.
-                self.pointer.quick.is_some()
+            let cancel = keys::is(&key, Prim::Cancel);
+            if cancel {
+                self.clear_pointer(cx);
             }
+            cancel
         } else if self.request_docked() {
             if is_paste { self.paste_into_dock(cx) } else { self.dock_key(key, window, cx) }
         } else if matches!(&self.dialogs.shown, Some(Dock::Connection(c, _)) if !matches!(c, ConnState::Attaching { .. }))
@@ -144,10 +142,8 @@ impl SessionView {
                 }
             }
             ("chat", "preview_attachment") => {
-                let n = self.composer.read(cx).images().len();
-                if let Some(last) = n.checked_sub(1) {
-                    self.pointer.quick = None;
-                    self.pointer.quick_draft = Some(last);
+                if let Some(last) = self.composer.read(cx).images().len().checked_sub(1) {
+                    self.preview_attachment(last, cx);
                 }
             }
             ("chat", "reply") => self.open_reply(None, window, cx),
@@ -446,9 +442,7 @@ impl SessionView {
             CursorOut::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             CursorOut::Fold(id) => transcript::toggle(&mut self.agent, id),
             CursorOut::Open(id) => cx.emit(SessionEvent::OpenBlock(id)),
-            CursorOut::QuickLook(id) => {
-                self.pointer.quick = Some((id, 0));
-            }
+            CursorOut::QuickLook(id) => self.preview_transcript_image(id, 0, window, cx),
         }
         if let Some(c) = &self.cursor
             && c.at == self.agent.entries().last().map(|e| e.id)

@@ -22,7 +22,6 @@ use crate::views::composer::{Chip, Choices, ComposerEvent, ComposerView, render_
 use crate::views::context;
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use crate::views::floating;
-use crate::views::quicklook;
 use crate::views::request::{self, Click, Press};
 use crate::views::session as tile;
 use crate::views::transcript::{self, Toggle, TranscriptState, UnitKey};
@@ -41,7 +40,7 @@ use mu_base::permissions::PermissionMode;
 use mu_common::paths::Home;
 use mu_front::agent_view::{AgentView, Effect};
 use mu_front::ask::AskState;
-use mu_front::block::{Block, BlockId, CallState, Fold, NoticeTone};
+use mu_front::block::{Block, BlockId, CallState, Fold, ImageRef, NoticeTone};
 use mu_front::child::{ChildThen, Effect as ChildEffect, HostEdit, RunChild, child_done, reply as child_reply};
 use mu_front::composer::Action;
 use mu_front::composer::route::{Delivery, Route};
@@ -206,6 +205,12 @@ pub enum SessionEvent {
     StopAgent,
     /// A block of this session in a tile of its own (the context menu's `Open Block in Tile`, the cursor's `o`).
     OpenBlock(BlockId),
+    /// Open an image in the window. `block` identifies a transcript image whose bytes may still be arriving.
+    QuickLook {
+        image: ImageRef,
+        number: usize,
+        block: Option<BlockId>,
+    },
     /// A file of the agent's host was written back after an external edit: views of it read it again.
     HostFileWritten(PathBuf),
     /// `/remote` and its arguments: the window lists, starts, opens and acts on agents of the remotes.
@@ -1730,11 +1735,7 @@ impl SessionView {
             }
             ComposerEvent::Key(action) => self.composer_key(action, window, cx),
             ComposerEvent::Error(e) => self.error(e),
-            ComposerEvent::Preview(n) => {
-                self.pointer.quick = None;
-                self.pointer.quick_draft = Some(*n);
-                cx.notify();
-            }
+            ComposerEvent::Preview(n) => self.preview_attachment(*n, cx),
             ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
             ComposerEvent::ModelsWanted => self.load_models(true, window, cx),
             ComposerEvent::PrBadge => cx.emit(SessionEvent::TogglePr),

@@ -2467,7 +2467,7 @@ fn pointer_text_selection_copies_characters_words_and_transitions_across_blocks(
 }
 
 #[gpui::test]
-fn read_tool_result_image_renders_thumbnail_and_opens_quicklook(cx: &mut TestAppContext) {
+fn read_tool_result_image_renders_thumbnail_and_requests_quicklook(cx: &mut TestAppContext) {
     use crate::views::transcript::Touch;
     const PNG: &[u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
@@ -2489,9 +2489,20 @@ fn read_tool_result_image_renders_thumbnail_and_opens_quicklook(cx: &mut TestApp
 
     assert!(vcx.debug_bounds("thumbnail").is_some(), "read tool result should render an inline image thumbnail");
     let block_id = view.read_with(vcx, |v, _| v.agent.entries().last().expect("result entry").id);
+    let preview = Rc::new(RefCell::new(None));
+    let seen = preview.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev, _| {
+            if let SessionEvent::QuickLook { image, number, block } = ev {
+                *seen.borrow_mut() = Some((image.clone(), *number, *block));
+            }
+        })
+    });
     view.update_in(vcx, |v, window, cx| v.touch(Touch::Image(block_id, 0), window, cx));
-    vcx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(vcx.debug_bounds("quicklook").is_some(), "clicking the read thumbnail opens Quick Look");
+    let (image, number, block) = preview.borrow_mut().take().expect("the thumbnail asks the window to open Quick Look");
+    assert_eq!((number, block), (1, Some(block_id)));
+    assert!(image.held(), "the read image is available locally");
+    assert_eq!(image.mime, "image/png");
 }
 
 // ---------------------------------------------------------------------------------------------------- ask artifacts

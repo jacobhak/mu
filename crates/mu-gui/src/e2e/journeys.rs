@@ -249,20 +249,29 @@ fn the_context_menu_copies_a_block_and_quotes_it_in_the_reply(cx: &mut TestAppCo
     });
 }
 
-/// A one-pixel PNG.
-const PNG: &[u8] = &[
-    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
-    0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49,
-    0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xFC, 0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xA7, 0x35, 0x81, 0x84,
-    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-];
+// Taller than the test window even at 2× display scale, so Fit differs from Actual Size.
+const PICTURE_WIDTH: u32 = 2400;
+const PICTURE_HEIGHT: u32 = 2000;
+
+fn picture_png() -> Vec<u8> {
+    use image::ImageEncoder as _;
+
+    let picture = image::GrayImage::from_fn(PICTURE_WIDTH, PICTURE_HEIGHT, |x, y| {
+        image::Luma([if (x / 100 + y / 100) % 2 == 0 { 64 } else { 192 }])
+    });
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(picture.as_raw(), PICTURE_WIDTH, PICTURE_HEIGHT, image::ExtendedColorType::L8)
+        .unwrap();
+    png
+}
 
 #[gpui::test]
 fn a_pasted_picture_is_sent_shown_as_a_thumbnail_and_opens_like_quick_look(cx: &mut TestAppContext) {
     let _env = env();
     let mut app = App::launch(cx);
     let view = app.session();
-    let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, PNG.to_vec());
+    let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, picture_png());
     app.vcx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(png)] });
     app.press("secondary-v");
     app.wait_for("the picture in the composer", |app| app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 1));
@@ -289,9 +298,9 @@ fn a_pasted_picture_is_sent_shown_as_a_thumbnail_and_opens_like_quick_look(cx: &
 }
 
 #[gpui::test]
-fn the_image_command_attaches_a_file_by_path(cx: &mut TestAppContext) {
+fn an_image_attached_by_path_opens_in_full_window_quick_look(cx: &mut TestAppContext) {
     let env = env();
-    std::fs::write(env.work.path().join("pic.png"), PNG).unwrap();
+    std::fs::write(env.work.path().join("pic.png"), picture_png()).unwrap();
     let mut app = App::launch(cx);
     let view = app.session();
     send(&mut app, "/image pic.png");
@@ -299,11 +308,63 @@ fn the_image_command_attaches_a_file_by_path(cx: &mut TestAppContext) {
     app.vcx.read_entity(&view, |v, cx| assert_eq!(v.composer_text(cx), "", "the text holds no marker"));
     app.wait_for("its tile", |app| app.bounds("attachment-0").is_some());
 
-    // a click on the tile opens the picture in the Quick Look panel
     app.click("attachment-0");
-    app.wait_for("the panel", |app| app.bounds("quicklook").is_some());
+    app.wait_for("the fitted picture in Quick Look", |app| app.bounds("quicklook-image").is_some());
+    let (viewport, scale) = app.vcx.update(|w, _| (w.viewport_size(), w.scale_factor()));
+    let modal = app.bounds("quicklook").unwrap();
+    assert_eq!(modal.origin, gpui::point(px(0.), px(0.)));
+    assert_eq!(modal.size, viewport, "Quick Look covers the window, not just the tile");
+
+    let picture = |app: &mut App| app.bounds("quicklook-image").expect("the picture is drawn");
+    let fit = picture(&mut app);
+    let actual = gpui::size(px(PICTURE_WIDTH as f32 / scale), px(PICTURE_HEIGHT as f32 / scale));
+    assert!(fit.size.width < actual.width, "the large picture opens at Fit, not Actual Size");
+    assert!(fit.origin.x >= px(0.) && fit.origin.x + fit.size.width <= viewport.width + px(1.));
+    assert!(fit.origin.y > px(0.) && fit.origin.y + fit.size.height <= viewport.height + px(1.));
+    for selector in ["quicklook-close", "quicklook-in", "quicklook-out", "quicklook-fit", "quicklook-actual"] {
+        let control = app.bounds(selector).expect("Quick Look has header controls");
+        assert!(control.origin.y + control.size.height <= fit.origin.y, "{selector} is above the image");
+    }
+    let is_actual = |app: &mut App| {
+        let size = picture(app).size;
+        f32::from(size.width - actual.width).abs() < 1. && f32::from(size.height - actual.height).abs() < 1.
+    };
+
+    app.click("quicklook-in");
+    app.wait_for("the Zoom In button to enlarge the picture", |app| picture(app).size.width > fit.size.width);
+    let zoomed = picture(&mut app);
+    app.click("quicklook-out");
+    app.wait_for("the Zoom Out button to shrink the picture", |app| picture(app).size.width < zoomed.size.width);
+    app.click("quicklook-actual");
+    app.wait_for("the Actual Size button to show one screen pixel per image pixel", is_actual);
+    app.click("quicklook-fit");
+    app.wait_for("the Fit button to restore the fitted bounds", |app| picture(app) == fit);
+
+    app.press("+");
+    app.wait_for("+ to enlarge the picture", |app| picture(app).size.width > fit.size.width);
+    let zoomed = picture(&mut app);
+    app.press("-");
+    app.wait_for("- to shrink the picture", |app| picture(app).size.width < zoomed.size.width);
+    app.press("1");
+    app.wait_for("1 to show the actual size", is_actual);
+
+    let before_scroll = picture(&mut app);
+    app.vcx.simulate_event(gpui::ScrollEvent {
+        position: before_scroll.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(150.))),
+        ..Default::default()
+    });
+    app.wait_for("scrolling up to zoom in", |app| picture(app).size.width > before_scroll.size.width);
+    let before_drag = picture(&mut app);
+    let from = before_drag.center();
+    app.drag(from, from + gpui::point(px(0.), px(32.)));
+    app.wait_for("dragging to pan the zoomed picture", |app| picture(app).origin.y > before_drag.origin.y);
+    assert_eq!(picture(&mut app).size, before_drag.size, "panning does not zoom");
+
+    app.press("0");
+    app.wait_for("0 to restore the fitted bounds after panning", |app| picture(app) == fit);
     app.press("escape");
-    app.wait_for("the panel to close", |app| app.bounds("quicklook").is_none());
+    app.wait_for("Esc to close Quick Look", |app| app.bounds("quicklook").is_none());
 
     // the × shows while the pointer is over the tile, and takes the picture off
     let at = app.bounds("attachment-0").unwrap().center();

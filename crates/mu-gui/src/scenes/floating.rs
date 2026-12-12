@@ -34,12 +34,32 @@ pub fn scenes() -> Vec<Scene> {
         build,
     };
     vec![
+        s("Quick Look", 800., 590., true, quick_look),
         s("approval waiting", 960.0, 720.0, true, approval),
         s("question waiting", 960.0, 720.0, false, question),
         s("tab and tile marks", 560.0, 120.0, false, marks),
         s("editing in $VISUAL", 560.0, 300.0, false, editing_visual),
         s("editing in the default app", 560.0, 300.0, false, editing_default),
     ]
+}
+
+fn quick_look(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let c = ViewCtx { t, focused: true, dimmed: false, hints: super::hints() };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(t.well)
+        .child(crate::views::quicklook::scene_header(&c, window, cx))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .child(div().bg(t.window).p(pt(metrics::PAD)).child(body(t, None))),
+        )
+        .into_any_element()
 }
 
 /// The session's transcript in a tile, with `dock` (if any) at its foot.

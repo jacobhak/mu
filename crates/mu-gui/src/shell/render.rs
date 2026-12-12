@@ -538,6 +538,17 @@ impl Shell {
         };
         Some(floating::layer(&self.theme, floating::view(&c, panel)).into_any_element())
     }
+
+    fn render_quick_look(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let quick = self.quick_look.as_ref()?;
+        let weak = cx.weak_entity();
+        let close: quicklook::Close = Rc::new(move |window, cx| {
+            ux::gone::update(&weak, cx, |this, cx| this.close_quick_look(window, cx));
+        });
+        let view = quicklook::view(&self.view_ctx(true, false), &quick.viewer, &close, window, cx);
+        let layer = div().absolute().inset_0().flex().flex_col().track_focus(&quick.focus).occlude().child(view);
+        Some(gpui::deferred(layer).with_priority(2).into_any_element())
+    }
 }
 
 impl Render for Shell {
@@ -573,6 +584,12 @@ impl Render for Shell {
             .bg(t.chrome)
             .text_color(t.text)
             .on_action(cx.listener(|this, run: &Run, window, cx| {
+                if this.quick_look.is_some() {
+                    if crate::keys::APP_ACTIONS.contains(&run.name) || menus::System::of(run.name).is_some() {
+                        cx.propagate();
+                    }
+                    return;
+                }
                 // Quit and Settings are the app's, handled past the window (`app.rs`): an action stops at its
                 // first listener unless it propagates.
                 let app_owned =
@@ -630,6 +647,7 @@ impl Render for Shell {
         .when_some(self.render_float(cx), |d, f| d.child(f))
         .when_some(self.render_palette(cx), |d, p| d.child(p))
         .when_some(self.render_setup(cx), |d, p| d.child(p))
+        .children(self.render_quick_look(window, cx))
         .into_any_element()
     }
 }

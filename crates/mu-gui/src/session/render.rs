@@ -265,15 +265,6 @@ impl Render for SessionView {
         let pick: context::Pick = Rc::new(move |press, window, cx: &mut App| {
             ux::gone::update(&weak, cx, |s, cx| s.context_press(press, window, cx));
         });
-        let weak: WeakEntity<Self> = cx.weak_entity();
-        let close: quicklook::Close = Rc::new(move |_, cx: &mut App| {
-            ux::gone::update(&weak, cx, |s, cx| {
-                s.pointer.quick = None;
-                s.pointer.quick_draft = None;
-                cx.notify();
-            });
-        });
-        let quick = self.quick_image(cx).map(|(n, img)| quicklook::view(&c, &img, n, &close));
         let context_menu = self.pointer.menu.as_ref().map(|m| context::view(&c, &self.menu_items(), m.at, &pick));
         let column = div()
             .key_context(mode)
@@ -331,7 +322,6 @@ impl Render for SessionView {
             .on_action(cx.listener(|this, run: &Run, window, cx| this.on_run(run, window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
             .child(content)
-            .children(quick)
             .children(context_menu)
             .children(
                 self.reply
