@@ -50,10 +50,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 27: a hello says its `min_wire`, the oldest wire it speaks, and the two ends settle on the highest wire both speak;
 /// 28: an ask option may carry an `artifact` (an image or document kept as a blob on the agent's host, which a client
 /// asks for with `image_bytes`, or a link); a client that cannot show one ignores it.
+/// 29: `tail_read` replies include `context`, the latest assistant input tokens in the delta, including caches.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 28;
+pub const WIRE: u32 = 29;
 
 /// The oldest wire this build still speaks (see `WIRE`).
 pub const MIN_WIRE: u32 = 26;

@@ -42,6 +42,13 @@ struct StreamingArgs {
     stale: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct JobUsage {
+    cost: Option<f64>,
+    tokens: Option<u64>,
+    context: Option<u64>,
+}
+
 /// What the reducer leaves for the UI: the parts that need an overlay, the inbox or the bell.
 pub enum Effect {
     /// A notice for the user, of a kind whose `[notify]` switch is on (`bell::gate`).
@@ -77,7 +84,7 @@ pub enum Effect {
     PlanList(Vec<PlanMeta>),
     /// The prompts `/rewind` can go back to.
     RewindPoints(Vec<RewindPoint>),
-    /// A subagent finished: read what its session cost, then print its row.
+    /// A subagent finished: read its final session usage, then print its row.
     SubagentCost(SubagentStatus),
     /// The job snapshot changed: an open jobs panel takes it.
     JobsChanged,
@@ -189,6 +196,7 @@ pub struct AgentView {
     pub subagent_cost: f64,
     /// What each subagent session has cost by itself, as the last read found it, for the running rows.
     pub child_costs: HashMap<PathBuf, f64>,
+    child_usage: HashMap<String, JobUsage>,
     jobs_committed: HashSet<String>,
     /// Newest output of each background bash job, for the jobs panel.
     pub job_out: HashMap<String, String>,
@@ -300,6 +308,7 @@ impl AgentView {
             spend: SpendRead::default(),
             subagent_cost: 0.0,
             child_costs: HashMap::new(),
+            child_usage: HashMap::new(),
             jobs_committed: HashSet::new(),
             job_out: HashMap::new(),
             job_focus: None,
@@ -431,16 +440,34 @@ impl AgentView {
         self.push_folded(block, Fold::Folded)
     }
 
-    /// What a finished subagent's session cost (`None` when that is unknown): its row closes with it.
-    /// A row that is not waiting for it (the view started afresh meanwhile) is left alone.
+    /// Closes a finished subagent's row with its session cost when only cost was read.
     pub fn subagent_cost(&mut self, name: &str, cost: Option<f64>) {
+        self.subagent_usage(name, cost, None, None);
+    }
+
+    /// Replaces a subagent's usage snapshot, including clearing fields that are now unknown.
+    /// A finished row waiting for its final read closes with it.
+    pub fn subagent_usage(&mut self, name: &str, cost: Option<f64>, tokens: Option<u64>, context: Option<u64>) {
+        if self.jobs.iter().any(|j| j.name == name && j.kind == JobKind::Subagent && j.state.is_active()) {
+            self.child_usage.insert(name.to_string(), JobUsage { cost, tokens, context });
+            return;
+        }
         let key = Key::Job(name.to_string());
-        let Some(i) = self.entries.iter().position(|e| e.state == State::Open && e.key.as_ref() == Some(&key)) else {
+        let Some(e) = self.entries.iter_mut().find(|e| e.state == State::Open && e.key.as_ref() == Some(&key)) else {
             return;
         };
-        let e = &mut self.entries[i];
-        let Block::Job(JobBlock::Row { cost: state @ CostState::Pending, .. }) = &mut e.block else { return };
+        let Block::Job(JobBlock::Row {
+            cost: state @ CostState::Pending,
+            tokens: row_tokens,
+            context: row_context,
+            ..
+        }) = &mut e.block
+        else {
+            return;
+        };
         *state = cost.filter(|c| *c > 0.0).map_or(CostState::Unknown, CostState::Known);
+        *row_tokens = tokens;
+        *row_context = context;
         e.state = State::Closed;
         e.generation += 1;
         self.changes.push(Change::Closed(e.id));
@@ -958,15 +985,27 @@ impl AgentView {
                 if v.is_empty() {
                     self.jobs_committed.clear();
                 }
+                self.child_usage.retain(|name, _| {
+                    v.iter().any(|r| {
+                        &r.name == name
+                            && r.kind == JobKind::Subagent
+                            && self.jobs.iter().any(|old| {
+                                old.name == r.name
+                                    && old.started == r.started
+                                    && (old.session.is_none() || old.session == r.session)
+                            })
+                    })
+                });
                 for r in v.iter().filter(|r| !r.state.is_active()) {
                     if self.jobs_committed.insert(r.name.clone()) {
                         self.notify(&mut fx, NotifyKind::JobDone);
-                        // Its file is final now, and the periodic read may not have seen the end of it:
-                        // the app reads it on a blocking thread and commits the row when it has the cost.
+                        // The periodic read may not have seen the end of the session.
                         let key = Some(Key::Job(r.name.clone()));
                         if r.kind == JobKind::Subagent && r.session.is_some() {
-                            // The row opens now, with the run time as of this finish, and closes with its cost.
-                            let block = Block::Job(JobBlock::pending_row(r, SystemTime::now()));
+                            let usage = self.child_usage.get(&r.name).copied().unwrap_or_default();
+                            let block = Block::Job(
+                                JobBlock::pending_row(r, SystemTime::now()).with_usage(usage.tokens, usage.context),
+                            );
                             self.next_entry(key, State::Open, Fold::Folded, block);
                             fx.push(Effect::SubagentCost(r.clone()));
                             continue;
@@ -977,7 +1016,7 @@ impl AgentView {
                                 let out = self.job_out.get(&r.name).map(String::as_str);
                                 (Block::Job(JobBlock::bash_result(r, out, SystemTime::now())), self.default_fold)
                             }
-                            JobKind::Subagent => (Block::Job(JobBlock::row(r, SystemTime::now(), None)), Fold::Folded),
+                            JobKind::Subagent => (Block::Job(self.job_row(r, SystemTime::now())), Fold::Folded),
                         };
                         // A bash job's card takes the place of the row that launched it.
                         let launch = (r.kind == JobKind::Bash).then(|| self.launch_row(&r.name)).flatten();
@@ -994,6 +1033,7 @@ impl AgentView {
                         self.changes.push(Change::Closed(id));
                     }
                 }
+                self.child_usage.retain(|name, _| v.iter().any(|j| &j.name == name && j.state.is_active()));
                 self.job_out.retain(|id, _| v.iter().any(|j| &j.name == id));
                 self.jobs = v;
                 if !self.job_focus.as_ref().is_some_and(|f| self.running_names().contains(f)) {
@@ -1083,6 +1123,12 @@ impl AgentView {
         self.drain();
     }
 
+    /// Builds a live job row from its status and the latest session usage read by the client.
+    pub fn job_row(&self, job: &SubagentStatus, now: SystemTime) -> JobBlock {
+        let usage = self.child_usage.get(&job.name).copied().unwrap_or_default();
+        let cost = usage.cost.or_else(|| self.child_costs.get(job.session.as_ref()?).copied());
+        JobBlock::row(job, now, cost).with_usage(usage.tokens, usage.context)
+    }
     pub fn running_names(&self) -> Vec<String> {
         self.jobs.iter().filter(|j| j.state.is_active()).map(|j| j.name.clone()).collect()
     }
@@ -1925,6 +1971,82 @@ mod tests {
         v.on_event(AgentEvent::PlanParked { id: "p1".into(), path: PathBuf::from("/plans/p1.md") });
         assert!(matches!(&v.entries()[0].block, Block::ParkedPlan { id, .. } if id == "p1"));
         assert_eq!(pending(&v), "plan parked: p1 · /plans/p1.md");
+    }
+
+    #[test]
+    fn subagent_rows_keep_full_labels_and_take_the_latest_usage() {
+        let mut v = view();
+        let mut row = job("j1", SubagentState::Running, JobKind::Subagent);
+        row.session = Some(PathBuf::from("/x/s.jsonl"));
+        row.model = Some(format!("task · provider/{}", "model-".repeat(16)));
+        row.last = format!("read {}", "directory/".repeat(12));
+        row.tools = 7;
+        v.on_event(AgentEvent::Jobs(vec![row.clone()]));
+        v.subagent_usage("j1", Some(0.25), Some(200), Some(100));
+        v.subagent_usage("j1", Some(0.50), Some(300), Some(80));
+        let JobBlock::Row { cost, tokens, context, tools, model, last, .. } = v.job_row(&v.jobs[0], row.started) else {
+            panic!()
+        };
+        assert_eq!((cost, tokens, context, tools), (CostState::Known(0.50), Some(300), Some(80), 7));
+        assert_eq!((model, last), (row.model.clone(), row.last.clone()));
+        assert!(v.entries().is_empty());
+
+        row.state = SubagentState::Done;
+        row.tools = 9;
+        v.on_event(AgentEvent::Jobs(vec![row.clone()]));
+        assert!(matches!(
+            &v.entries()[0].block,
+            Block::Job(JobBlock::Row { cost: CostState::Pending, tokens: Some(300), context: Some(80), .. })
+        ));
+        v.subagent_usage("j1", Some(0.75), Some(400), Some(0));
+        v.subagent_usage("j1", Some(1.0), Some(500), Some(100));
+        let e = &v.entries()[0];
+        assert_eq!(e.state, State::Closed);
+        let Block::Job(JobBlock::Row { cost, tokens, context, tools, model, last, .. }) = &e.block else { panic!() };
+        assert_eq!((*cost, *tokens, *context, *tools), (CostState::Known(0.75), Some(400), Some(0), 9));
+        assert_eq!((model, last), (&row.model, &row.last));
+        assert!(pending(&v).contains(row.last.as_str()));
+        assert_eq!(v.take_changes().last(), Some(&Change::Closed(id(0))));
+    }
+
+    #[test]
+    fn subagent_snapshots_clear_unknown_live_and_final_counts() {
+        let mut v = view();
+        let mut row = job("j1", SubagentState::Running, JobKind::Subagent);
+        row.session = Some(PathBuf::from("/x/s.jsonl"));
+        v.on_event(AgentEvent::Jobs(vec![row.clone()]));
+        v.subagent_usage("j1", Some(0.25), Some(200), Some(100));
+        v.subagent_usage("j1", None, None, None);
+        assert!(matches!(
+            v.job_row(&row, row.started),
+            JobBlock::Row { cost: CostState::Unknown, tokens: None, context: None, .. }
+        ));
+
+        v.subagent_usage("j1", Some(0.25), Some(200), Some(100));
+        row.state = SubagentState::Done;
+        v.on_event(AgentEvent::Jobs(vec![row]));
+        v.subagent_usage("j1", Some(0.5), None, None);
+        let entry = &v.entries()[0];
+        assert_eq!(entry.state, State::Closed);
+        assert!(matches!(
+            &entry.block,
+            Block::Job(JobBlock::Row { cost: CostState::Known(0.5), tokens: None, context: None, .. })
+        ));
+    }
+
+    #[test]
+    fn live_usage_does_not_follow_a_name_to_another_session() {
+        let mut v = view();
+        let mut row = job("j1", SubagentState::Running, JobKind::Subagent);
+        row.session = Some(PathBuf::from("/x/old.jsonl"));
+        v.on_event(AgentEvent::Jobs(vec![row.clone()]));
+        v.subagent_usage("j1", Some(0.50), Some(300), Some(80));
+        row.session = Some(PathBuf::from("/x/new.jsonl"));
+        v.on_event(AgentEvent::Jobs(vec![row.clone()]));
+        assert!(matches!(
+            v.job_row(&row, row.started),
+            JobBlock::Row { cost: CostState::Unknown, tokens: None, context: None, .. }
+        ));
     }
 
     #[test]

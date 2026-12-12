@@ -18,13 +18,14 @@ const MAX_READ: u64 = 1 << 20;
 pub struct Tail {
     path: PathBuf,
     offset: u64,
-    /// Messages to keep (the newest); 0 keeps none and only totals.
+    /// Messages to keep (the newest); 0 keeps none and only tracks usage.
     keep: usize,
     messages: Vec<Message>,
     /// Messages parsed but no longer kept.
     dropped: usize,
     cost: f64,
     tokens: u64,
+    context: Option<u64>,
     /// The last poll reached the end of the file.
     caught_up: bool,
     /// The last poll found the file shorter than what was read and started over.
@@ -41,6 +42,7 @@ impl Tail {
             dropped: 0,
             cost: 0.0,
             tokens: 0,
+            context: None,
             caught_up: false,
             reset: false,
         }
@@ -69,6 +71,11 @@ impl Tail {
     /// Input plus output tokens of every assistant message read so far.
     pub fn tokens(&self) -> u64 {
         self.tokens
+    }
+
+    /// Input tokens, including cache reads and writes, of the latest assistant message read.
+    pub fn context(&self) -> Option<u64> {
+        self.context
     }
 
     /// Whether the last poll started over because the file shrank.
@@ -130,8 +137,10 @@ impl Tail {
         if m["role"] == "assistant" {
             let u = &m["usage"];
             self.cost += u["cost"]["total"].as_f64().unwrap_or(0.0);
-            self.tokens +=
-                ["input", "cacheRead", "cacheWrite", "output"].iter().map(|k| u[*k].as_u64().unwrap_or(0)).sum::<u64>();
+            let tokens = |key: &str| u[key].as_u64().unwrap_or(0);
+            let input = tokens("input").saturating_add(tokens("cacheRead")).saturating_add(tokens("cacheWrite"));
+            self.context = Some(input);
+            self.tokens = self.tokens.saturating_add(input).saturating_add(tokens("output"));
         }
         if self.keep > 0
             && let Ok(msg) = Message::deserialize(m)
@@ -203,11 +212,13 @@ mod tests {
         append(&p, a);
         assert!(t.poll());
         assert_eq!(t.messages().len(), 1, "a half line waits");
+        assert_eq!(t.context(), None);
         assert!(!t.poll(), "and polling again changes nothing");
         append(&p, b);
         assert!(t.poll());
         assert_eq!(t.messages().len(), 2);
         assert_eq!((t.cost(), t.tokens()), (0.25, 120));
+        assert_eq!(t.context(), Some(100));
         assert!(!t.poll());
         assert_eq!((t.cost(), t.tokens()), (0.25, 120));
     }
@@ -263,6 +274,7 @@ mod tests {
         assert!(t.poll());
         assert!(t.was_reset());
         assert_eq!((t.messages().len(), t.cost()), (1, 0.0));
+        assert_eq!(t.context(), None);
     }
 
     #[test]

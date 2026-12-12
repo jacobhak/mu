@@ -2,6 +2,78 @@
 //! reducer, and what the reducer leaves for the window (requests, images, the working directory, lists).
 use super::*;
 use crate::ux::secret::Secret;
+use mu_base::events::{JobKind, SubagentState, SubagentStatus};
+use mu_front::host::sessions::{SESSION_COST, TAIL_READ, TailArgs, TailDelta};
+use mu_front::limits::{CHILD_USAGE_FINAL_READS, CHILD_USAGE_POLL};
+
+#[derive(Clone, Copy, Default)]
+struct UsageTail {
+    offset: u64,
+    caught_up: bool,
+    usage: ChildUsage,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct ChildUsage {
+    cost: Option<f64>,
+    tokens: Option<u64>,
+    context: Option<u64>,
+}
+
+impl ChildUsage {
+    fn apply(self, agent: &mut AgentView, name: &str) {
+        agent.subagent_usage(name, self.cost, self.tokens, self.context);
+    }
+}
+
+impl UsageTail {
+    fn append(&mut self, delta: TailDelta) {
+        if delta.reset {
+            self.usage = ChildUsage::default();
+        }
+        self.offset = delta.offset;
+        self.caught_up = delta.caught_up;
+        self.usage.context = delta.context.or(self.usage.context);
+        if self.usage.context.is_some() || delta.tokens != 0 || delta.cost != 0.0 {
+            self.usage.cost = Some(self.usage.cost.unwrap_or(0.0) + delta.cost);
+            self.usage.tokens = Some(self.usage.tokens.unwrap_or(0).saturating_add(delta.tokens));
+        }
+    }
+
+    /// Whether the offset advanced or reset, or `None` when the host call fails.
+    async fn read(&mut self, host: &HostProxy, path: &Path) -> Option<bool> {
+        let args =
+            json!(TailArgs { path: path.to_owned(), offset: self.offset, caught_up: self.caught_up, messages: false });
+        // gate: allow(swallowed-error) a child's session may not exist yet; keep the last known usage
+        let delta: TailDelta = host.call(TAIL_READ, args).await.ok().and_then(|v| serde_json::from_value(v).ok())?;
+        let progressed = delta.reset || self.offset != delta.offset;
+        self.append(delta);
+        Some(progressed)
+    }
+
+    async fn finish(&mut self, host: &HostProxy, path: &Path) -> ChildUsage {
+        // An unreadable file echoes the requested caught_up flag. Require a fresh EOF.
+        self.caught_up = false;
+        for _ in 0..CHILD_USAGE_FINAL_READS {
+            match self.read(host, path).await {
+                Some(_) if self.caught_up => return self.usage,
+                Some(true) => continue,
+                _ => break,
+            }
+        }
+        let reply = host.call(SESSION_COST, json!(path)).await;
+        // gate: allow(swallowed-error) an incomplete tail can only show the host's cost estimate, if available
+        let cost = reply.ok().and_then(|v| serde_json::from_value(v).ok());
+        ChildUsage { cost, ..ChildUsage::default() }
+    }
+}
+
+pub(super) struct UsageRead {
+    path: PathBuf,
+    tail: UsageTail,
+    final_read: bool,
+    _task: Task<()>,
+}
 
 impl SessionView {
     #[cfg(any(test, feature = "shots"))]
@@ -176,6 +248,7 @@ impl SessionView {
             }
         }
         self.ended = true;
+        self.child_usage.retain(|_, read| read.final_read);
     }
 
     fn on_event(&mut self, e: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -214,6 +287,7 @@ impl SessionView {
                         self.session = None;
                         self.drain_task = None;
                         self.ended = true;
+                        self.child_usage.retain(|_, read| read.final_read);
                         self.agent.running = false;
                         self.agent.catching_up = false;
                         self.conn = Some(ConnState::Exited { host, can_restart: self.can_restart() });
@@ -242,6 +316,7 @@ impl SessionView {
             self.apply(f, window, cx);
         }
         if caught_up {
+            self.follow_child_usage(window, cx);
             self.send_first(window, cx);
         }
         if streams && !self.list.is_following_tail() {
@@ -278,8 +353,12 @@ impl SessionView {
     pub(super) fn apply(&mut self, effect: Effect, window: &mut Window, cx: &mut Context<Self>) {
         match effect {
             // The notices went out as `SessionEvent::Notify` (`emit_notices`).
-            Effect::Notify(_) | Effect::JobsChanged | Effect::JobOutput(_) => {}
-            Effect::Restarted => self.cursor = None,
+            Effect::Notify(_) | Effect::JobOutput(_) => {}
+            Effect::JobsChanged => self.follow_child_usage(window, cx),
+            Effect::Restarted => {
+                self.cursor = None;
+                self.child_usage.clear();
+            }
             Effect::ImageBytes { block, index, blob } => {
                 let Some(host) = self.host.clone() else { return };
                 let args = match serde_json::to_value(ImageBytes { blob }) {
@@ -351,25 +430,7 @@ impl SessionView {
                 let items = palette::rewind(&points);
                 self.list(Kind::Rewind, items, "no prompt or reply to go back to", cx);
             }
-            Effect::SubagentCost(row) => {
-                let name = row.name.clone();
-                match (row.session.clone(), self.host.clone()) {
-                    (Some(path), Some(host)) => {
-                        let args = json!(path);
-                        cx.spawn_in(window, async move |this, cx| {
-                            let cost =
-                                // gate: allow(swallowed-error) a cost that cannot be read shows as none, as for a subagent without one
-                                host.call(SESSION_COST, args).await.ok().and_then(|v| serde_json::from_value(v).ok());
-                            ux::gone::update(&this, cx, |this, cx| {
-                                this.agent.subagent_cost(&name, cost);
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    }
-                    _ => self.agent.subagent_cost(&name, None),
-                }
-            }
+            Effect::SubagentCost(row) => self.finish_child_usage(row, window, cx),
             Effect::TurnEnded { aborted } => self.agent.turn_aborted = aborted,
             Effect::Restore { queued } => {
                 if !self.agent.turn_aborted {
@@ -381,6 +442,71 @@ impl SessionView {
         }
     }
 
+    fn follow_child_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let running: Vec<_> = self
+            .agent
+            .jobs
+            .iter()
+            .filter(|row| row.kind == JobKind::Subagent && row.state == SubagentState::Running)
+            .filter_map(|row| Some((row.name.clone(), row.session.clone()?)))
+            .collect();
+        self.child_usage
+            .retain(|name, read| read.final_read || running.iter().any(|(n, path)| n == name && path == &read.path));
+        let Some(host) = self.host.clone().filter(|_| !self.ended && !self.agent.catching_up) else { return };
+        for (name, path) in running {
+            if self.child_usage.contains_key(&name) {
+                continue;
+            }
+            let (job, session, host) = (name.clone(), path.clone(), host.clone());
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let mut tail = UsageTail::default();
+                loop {
+                    let before = tail.usage;
+                    if tail.read(&host, &session).await.is_some() {
+                        let alive = this.update_in(cx, |this, _, cx| {
+                            let Some(read) = this.child_usage.get_mut(&job) else { return false };
+                            read.tail = tail;
+                            if before != tail.usage {
+                                tail.usage.apply(&mut this.agent, &job);
+                                this.sync_units();
+                                cx.notify();
+                            }
+                            true
+                        });
+                        if !matches!(alive, Ok(true)) {
+                            break;
+                        }
+                    }
+                    cx.background_executor().timer(CHILD_USAGE_POLL).await;
+                }
+            });
+            self.child_usage
+                .insert(name, UsageRead { path, tail: UsageTail::default(), final_read: false, _task: task });
+        }
+    }
+
+    fn finish_child_usage(&mut self, row: SubagentStatus, window: &mut Window, cx: &mut Context<Self>) {
+        let name = row.name;
+        let running = self.child_usage.remove(&name);
+        let (Some(path), Some(host)) = (row.session, self.host.clone()) else {
+            ChildUsage::default().apply(&mut self.agent, &name);
+            return;
+        };
+        // Drop the running task before the final read, so its reply cannot race the finished row.
+        let mut tail = running.filter(|read| read.path == path).map_or_else(UsageTail::default, |read| read.tail);
+        let (job, session) = (name.clone(), path.clone());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let usage = tail.finish(&host, &session).await;
+            ux::gone::update(&this, cx, |this, cx| {
+                this.child_usage.remove(&job);
+                usage.apply(&mut this.agent, &job);
+                this.sync_units();
+                cx.notify();
+            });
+        });
+        self.child_usage.insert(name, UsageRead { path, tail, final_read: true, _task: task });
+    }
+
     pub(super) fn restore(&mut self, items: Vec<UserInput>, window: &mut Window, cx: &mut Context<Self>) {
         if items.is_empty() {
             return;
@@ -388,5 +514,71 @@ impl SessionView {
         if let Err(back) = self.composer.update(cx, |c, cx| c.restore(items, window, cx)) {
             self.held_back.extend(back);
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::SessionIn;
+
+    #[test]
+    fn tail_reset_clears_usage_until_the_new_file_reports_it() {
+        let mut tail = UsageTail::default();
+        tail.append(TailDelta { cost: 0.25, tokens: 100, context: Some(90), ..TailDelta::default() });
+        tail.append(TailDelta { tokens: 20, ..TailDelta::default() });
+        assert_eq!(tail.usage.tokens, Some(120));
+        assert_eq!(tail.usage.context, Some(90));
+        tail.append(TailDelta { reset: true, ..TailDelta::default() });
+        assert_eq!((tail.usage.cost, tail.usage.tokens, tail.usage.context), (None, None, None));
+    }
+
+    #[test]
+    fn capped_or_failed_final_reads_use_only_the_fallback_cost() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            for reads in [1, CHILD_USAGE_FINAL_READS] {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    let (tx, mut calls) = unbounded_channel();
+                    let path = PathBuf::from("/remote/child.jsonl");
+                    let session = path.clone();
+                    let final_read = tokio::spawn(async move {
+                        let mut tail = UsageTail {
+                            offset: 100,
+                            caught_up: true,
+                            usage: ChildUsage { cost: Some(0.25), tokens: Some(100), context: Some(90) },
+                        };
+                        tail.finish(&HostProxy::new(tx), &session).await
+                    });
+                    for i in 0..reads {
+                        let SessionIn::HostCall { name, args, reply } = calls.recv().await.unwrap() else { panic!() };
+                        assert_eq!(name, TAIL_READ);
+                        let offset = 100 + i as u64;
+                        assert_eq!(
+                            serde_json::from_value::<TailArgs>(args).unwrap(),
+                            TailArgs { path: path.clone(), offset, caught_up: false, messages: false }
+                        );
+                        let result = if reads == 1 {
+                            Err("tail unavailable".into())
+                        } else {
+                            Ok(json!(TailDelta {
+                                from: offset,
+                                offset: offset + 1,
+                                tokens: 20,
+                                ..TailDelta::default()
+                            }))
+                        };
+                        reply.send(result).unwrap();
+                    }
+                    let SessionIn::HostCall { name, args, reply } = calls.recv().await.unwrap() else { panic!() };
+                    assert_eq!(name, SESSION_COST);
+                    assert_eq!(args, json!(path));
+                    reply.send(Ok(json!(0.5))).unwrap();
+                    let usage = final_read.await.unwrap();
+                    assert_eq!((usage.cost, usage.tokens, usage.context), (Some(0.5), None, None));
+                })
+                .await
+                .expect("finished usage read");
+            }
+        });
     }
 }

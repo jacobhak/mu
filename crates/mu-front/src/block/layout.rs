@@ -368,7 +368,7 @@ pub fn job_row(b: &JobBlock, cx: &LayoutCx, with_last: bool) -> Line {
         row.push(fg(format!("${c:.2}"), Role::Cost));
     }
     if with_last {
-        row.push(fg(format!(" · {}", trunc(last, 80)), Role::Muted));
+        row.push(fg(format!(" · {last}"), Role::Muted));
     }
     row
 }
