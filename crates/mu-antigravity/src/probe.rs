@@ -24,7 +24,7 @@ impl Readiness {
             Self::Ready { path, version, tier, models } => {
                 let tier_note = tier.as_ref().map(|t| format!(" · {}", t.name)).unwrap_or_default();
                 Ok(format!(
-                    "Antigravity ready ({version} at {}{tier_note}, {} models). Pick an `antigravity/…` model in /switch.",
+                    "Antigravity ready ({version} at {}{tier_note}, {} models). Pick an `antigravity/…` model in /model.",
                     path.display(),
                     models.len()
                 ))
@@ -143,12 +143,12 @@ mod tests {
             Readiness::Ready { path: path.clone(), version: "1.2".into(), tier: Some(tier), models: Vec::new() };
         assert_eq!(
             ready.report(),
-            Ok("Antigravity ready (1.2 at /bin/agy · Pro, 0 models). Pick an `antigravity/…` model in /switch.".into())
+            Ok("Antigravity ready (1.2 at /bin/agy · Pro, 0 models). Pick an `antigravity/…` model in /model.".into())
         );
         let plain = Readiness::Ready { path: path.clone(), version: "1.2".into(), tier: None, models: Vec::new() };
         assert_eq!(
             plain.report(),
-            Ok("Antigravity ready (1.2 at /bin/agy, 0 models). Pick an `antigravity/…` model in /switch.".into())
+            Ok("Antigravity ready (1.2 at /bin/agy, 0 models). Pick an `antigravity/…` model in /model.".into())
         );
         assert_eq!(
             Readiness::NotInstalled { command: "antigravity".into() }.report(),

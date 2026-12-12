@@ -1,4 +1,4 @@
-//! `/model` (the roles editor) and `/modelset`, as the TUI does them: its host calls, its drafts and its lines. A role is
+//! `/roles` (the roles editor) and `/modelset`, as the TUI does them: its host calls, its drafts and its lines. A role is
 //! edited as a draft (its model, thinking level and, for a custom role, fallbacks, description and delegation) that is
 //! written only by Save.
 use super::{
@@ -105,7 +105,7 @@ impl Setup {
         self.mode = mode;
     }
 
-    /// `/model`: the roles of the active set.
+    /// `/roles`: the roles of the active set.
     pub(super) fn models_start(&mut self) -> Vec<Act> {
         self.roles = None;
         self.ask(Pending::Models(Call::Table), ROLE_TABLE, Value::Null)
@@ -217,7 +217,7 @@ impl Setup {
             Call::NewSet(name) => match decode::<Option<String>>(r) {
                 Ok(from) => vec![
                     Act::Say(format!(
-                        "model set {name} created from {} and active; /model edits its roles",
+                        "model set {name} created from {} and active; /roles edits its roles",
                         from.as_deref().unwrap_or("nothing")
                     )),
                     Act::RefreshCommands,

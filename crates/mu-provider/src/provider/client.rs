@@ -384,7 +384,7 @@ impl Providers {
             };
         }
         if req.model.is_unselected() {
-            return Err(ProviderError::Fatal("no model chosen: pick one with /switch".into()));
+            return Err(ProviderError::Fatal("no model chosen: pick one with /model".into()));
         }
         if !req.model.native && !self.gw_fresh.get() {
             tokio::select! {

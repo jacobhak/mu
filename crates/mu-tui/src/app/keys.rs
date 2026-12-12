@@ -246,7 +246,7 @@ impl App {
                 let f = Fold::from(!self.agent.default_fold.expanded());
                 self.agent.set_default_fold(f);
             }
-            Action::ModelPicker => self.model_cmd(""),
+            Action::ModelPicker => self.cmd_roles(""),
             Action::EditExternal => self.edit_external(),
             Action::PasteImage => {
                 let tx = self.ui_tx.clone();
@@ -1450,30 +1450,30 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn model_editor_is_independent_of_session_switching_and_discovery() {
+    fn roles_editor_is_independent_of_session_switching_and_discovery() {
         use mu_base::config::Configs;
         let (mut app, mut commands) = test_app_with_commands(std::env::temp_dir().join("mu-unused-history.jsonl"));
         let cfg = Rc::new(Configs::from_models_toml("[sets.main]\ndefault = \"a/old:high\"\n"));
         let gateway = mu_provider::provider::endpoint::GatewaySource::new(app.plugins.gateway_start());
         app.use_providers(Rc::new(test_providers(cfg.clone(), gateway)));
 
-        app.model_cmd("");
+        app.submit(UserInput::from("/roles"), false);
         assert!(matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. })));
         assert_eq!(app.flows.model_request_seq, 0, "listing roles does not discover models");
-        app.model_cmd("@task");
+        app.submit(UserInput::from("/roles @task"), false);
         assert!(matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. })));
-        app.model_cmd("provider/model");
-        app.model_cmd("@1bad");
+        app.submit(UserInput::from("/roles provider/model"), false);
+        app.submit(UserInput::from("/roles @1bad"), false);
         assert!(transcript_text(&app).contains("role names are a letter"));
-        app.model_cmd("@task:high");
-        assert!(transcript_text(&app).contains("usage: /model [@role]"));
+        app.submit(UserInput::from("/roles @task:high"), false);
+        assert!(transcript_text(&app).contains("usage: /roles [@role]"));
         assert_eq!(cfg.role("default").as_deref(), Some("a/old:high"));
         assert!(commands.try_recv().is_err());
 
         app.dialogs.shown = None;
         app.on_terminal(press(KeyCode::Char('m'), KeyModifiers::ALT));
         assert!(matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. })), "Alt+M opens saved roles");
-        app.submit(UserInput::from("/switch @default"), false);
+        app.submit(UserInput::from("/model @default"), false);
         assert!(matches!(commands.try_recv(), Ok(Command::SetModel(id)) if id == "@default"));
         assert_eq!(cfg.role("default").as_deref(), Some("a/old:high"));
     }
@@ -1490,8 +1490,9 @@ pub(super) mod tests {
         };
         app.services.providers.custom_registry().add("modal", modal.validated("modal").unwrap()).unwrap();
         in_local(async {
-            app.request_models();
+            app.submit(UserInput::from("/model"), false);
             let a = app.flows.model_request_seq;
+            assert!(matches!(app.dialogs.shown, Some(Overlay::Model { .. })));
             app.dialogs.shown = None;
             app.on_models_refreshed(a, None);
             assert!(app.dialogs.shown.is_none(), "a cancelled picker is not reopened");

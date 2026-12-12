@@ -1201,7 +1201,7 @@ impl SessionView {
         match (name, arg.is_empty()) {
             // A flow on another machine's agent runs through the session, which a turn keeps busy; one on this
             // machine runs through the host process, which no turn touches.
-            ("login" | "logout" | "web" | "mcp" | "model", _)
+            ("login" | "logout" | "web" | "mcp" | "roles", _)
                 if self.agent.running && self.host_name != mu_common::host::name() =>
             {
                 self.notice(mu_front::commands::BUSY)
@@ -1218,7 +1218,10 @@ impl SessionView {
             ("web", true) => cx.emit(SessionEvent::Setup(setup::Start::Web)),
             ("logout", true) => cx.emit(SessionEvent::Setup(setup::Start::Logout)),
             ("memory", true) => cx.emit(SessionEvent::Setup(setup::Start::Memory)),
-            ("model", true) => cx.emit(SessionEvent::Setup(setup::Start::Models)),
+            ("roles", true) => cx.emit(SessionEvent::Setup(setup::Start::Models)),
+            ("model", _) if self.agent.running => self.notice(mu_front::commands::BUSY),
+            ("model", true) => self.composer.update(cx, |c, cx| c.toggle_chip(Chip::Model, window, cx)),
+            ("model", false) => self.chose(Chip::Model, arg, window, cx),
             ("modelset", true) => cx.emit(SessionEvent::Setup(setup::Start::ModelSets)),
             ("theme", true) => cx.emit(SessionEvent::Setup(setup::Start::Theme)),
             ("mcp", false) if arg == "add" => cx.emit(SessionEvent::Setup(setup::Start::McpAdd)),
@@ -1742,10 +1745,10 @@ impl SessionView {
             }
             return self.composer.update(cx, |c, cx| c.sync(&self.agent, false, None, None, window, cx));
         }
-        // A chip is the command it stands for (`/switch`, `/thinking`, `/permissions`) and is refused when that
+        // A chip is the command it stands for (`/model`, `/thinking`, `/permissions`) and is refused when that
         // command is, as the terminal does: the agent would otherwise queue the switch behind the turn unseen.
         let name = match chip {
-            Chip::Model => "switch",
+            Chip::Model => "model",
             Chip::Thinking => "thinking",
             Chip::Mode => "permissions",
         };
@@ -2036,7 +2039,8 @@ impl SessionView {
         if !self.tile_focus {
             return;
         }
-        let composer_focused = self.composer.read(cx).has_focus(window, cx);
+        let composer = self.composer.read(cx);
+        let composer_focused = composer.has_focus(window, cx) || composer.picker_has_focus(window);
         if self.wants_composer() {
             if !composer_focused {
                 self.composer.update(cx, |c, cx| c.focus(window, cx));

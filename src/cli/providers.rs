@@ -404,11 +404,11 @@ fn add(
     if listed_count.is_none() && provider.models.is_empty() {
         writeln!(
             out,
-            "notice: no model is listed for `{id}`; select one with /switch {id}/<exact model id>, spelled exactly as the server names it",
+            "notice: no model is listed for `{id}`; select one with /model {id}/<exact model id>, spelled exactly as the server names it",
             id = args.id
         )?;
     }
-    writeln!(out, "use /switch {}/<model> to try it, or /model to save a role; mu changed no model", args.id)?;
+    writeln!(out, "use /model {}/<model> to try it, or /roles to save a role; mu changed no model", args.id)?;
     Ok(())
 }
 
@@ -809,7 +809,7 @@ mod tests {
         let mut out = Vec::new();
         add(&reg, &store, &a, &refuse_prompt, &mut out).unwrap();
         let t = String::from_utf8(out).unwrap();
-        assert!(t.contains("/switch modal/<exact model id>"), "{t}");
+        assert!(t.contains("/model modal/<exact model id>"), "{t}");
         assert!(t.contains("sends no key"), "{t}");
         let _ = std::fs::remove_dir_all(d);
     }

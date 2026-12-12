@@ -7,11 +7,11 @@ impl SessionView {
     /// Handles the argument forms before the ordinary slash-command match.
     pub(super) fn slash_arguments(&mut self, name: &str, arg: &str, cx: &mut Context<Self>) -> bool {
         if arg.is_empty()
-            || !matches!(name, "theme" | "model" | "modelset" | "copy" | "login" | "logout" | "mcp" | "context")
+            || !matches!(name, "theme" | "roles" | "modelset" | "copy" | "login" | "logout" | "mcp" | "context")
         {
             return false;
         }
-        if matches!(name, "login" | "logout" | "mcp" | "model")
+        if matches!(name, "login" | "logout" | "mcp" | "roles")
             && self.agent.running
             && self.host_name != mu_common::host::name()
         {

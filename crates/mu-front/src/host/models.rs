@@ -1,4 +1,4 @@
-//! Models: `/switch`, the `/model` role editor, model sets and plan tiers (table row "/switch, /model
+//! Models: `/model`, the `/roles` role editor, model sets and plan tiers (table row "/model, /roles
 //! editor, model sets").
 
 use mu_base::custom::KeyState;

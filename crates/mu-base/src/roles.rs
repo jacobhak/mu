@@ -156,7 +156,7 @@ pub fn first_set(chain: &[String], value: impl Fn(&str) -> Option<String>) -> Op
 }
 
 /// Shown for a custom role that nothing refers to yet.
-const NOT_REFERENCED: &str = "nothing refers to it yet: /switch @<name>, --model @<name> or an agent's `model:`";
+const NOT_REFERENCED: &str = "nothing refers to it yet: /model @<name>, --model @<name> or an agent's `model:`";
 
 /// The roles mu uses, then every other role in `models.toml`, your agents or `cycle_order`.
 pub fn views(cfg: &Configs, agents: &[(&str, &[String])]) -> Vec<RoleView> {

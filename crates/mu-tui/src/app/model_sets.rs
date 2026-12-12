@@ -22,7 +22,7 @@ impl App {
                 self.host_call(models_host::NEW_SET, &name.clone(), move |app, r: Result<Option<String>, String>| {
                     app.set_changed(r.map(|from| {
                         format!(
-                            "model set {name} created from {} and active; /model edits its roles",
+                            "model set {name} created from {} and active; /roles edits its roles",
                             from.as_deref().unwrap_or("nothing")
                         )
                     }))
@@ -63,7 +63,7 @@ impl App {
             };
             if table.sets.is_empty() {
                 let mut msg =
-                    "no model sets yet: roles you save with /model go into set main; /modelset new <name> adds another"
+                    "no model sets yet: roles you save with /roles go into set main; /modelset new <name> adds another"
                         .to_string();
                 if table.import_offer {
                     msg.push_str("\n/modelset import copies omp's or pi's setup");

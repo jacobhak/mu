@@ -283,7 +283,7 @@ mod tests {
                 "an added model gets the effort ladder"
             );
             assert!(
-                transcript_text(&app).contains("Provider configured; use /switch to try it or /model to save a role.")
+                transcript_text(&app).contains("Provider configured; use /model to try it or /roles to save a role.")
             );
             assert!(matches!(cmds.try_recv(), Ok(Command::RefreshModel)));
             assert!(cmds.try_recv().is_err(), "nothing selects a model or edits a role");

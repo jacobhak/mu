@@ -214,7 +214,7 @@ fn commands() -> Vec<mu_front::host::complete::Entry> {
     vec![
         entry("compact", "Compact the conversation", false),
         entry("rename", "Rename this session", true),
-        entry("model", "Edit saved model roles [@role]", false),
+        entry("roles", "Edit saved model roles [@role]", false),
     ]
 }
 

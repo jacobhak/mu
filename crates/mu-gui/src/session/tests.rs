@@ -617,7 +617,7 @@ fn a_long_plan_in_the_dock_scrolls(cx: &mut TestAppContext) {
     assert_eq!(focus(vcx), mu_front::review::Focus::Actions, "Down at the end of the document moves to the actions");
 }
 
-/// A model picked from its chip during a turn is refused, as `/switch` is in the terminal; thinking is not.
+/// A model picked from its chip during a turn is refused, as `/model` is in the terminal; thinking is not.
 #[gpui::test]
 fn the_model_chip_is_refused_during_a_turn_as_the_slash_command_is(cx: &mut TestAppContext) {
     use crate::views::composer::Chip;
@@ -1074,9 +1074,18 @@ fn commands_the_app_does_not_run_are_not_offered(cx: &mut TestAppContext) {
     };
     let names = |v: Vec<mu_front::host::complete::Entry>| v.into_iter().map(|e| e.name).collect::<Vec<_>>();
     assert_eq!(
-        names(palette::offered(vec![entry("login"), entry("skill:deploy"), entry("hotkeys")])),
-        ["login", "skill:deploy"]
+        names(palette::offered(vec![
+            entry("roles"),
+            entry("model"),
+            entry("modelset"),
+            entry("skill:deploy"),
+            entry("hotkeys"),
+        ])),
+        ["roles", "model", "modelset", "skill:deploy"]
     );
+    let mut legacy = vec![entry("model"), entry("switch")];
+    palette::normalize_model_commands(&mut legacy);
+    assert_eq!(names(palette::offered(legacy)), ["roles", "model"]);
     let (view, vcx) = setup(cx);
     view.update_in(vcx, |v, window, cx| v.slash("hotkeys", window, cx));
     let said = view.read_with(vcx, |v, _| notices(v));
@@ -1088,16 +1097,20 @@ fn slash_arguments_reach_setup_and_remote_busy_commands_are_refused(cx: &mut Tes
     let (view, vcx) = setup(cx);
     let commands = Rc::new(RefCell::new(Vec::new()));
     let seen = commands.clone();
+    let role_editors = Rc::new(RefCell::new(0));
+    let opened = role_editors.clone();
     let _sub = vcx.update(|_, cx| {
-        cx.subscribe(&view, move |_, event: &SessionEvent, _| {
-            if let SessionEvent::SetupCommand { name, arg } = event {
-                seen.borrow_mut().push((name.clone(), arg.clone()));
-            }
+        cx.subscribe(&view, move |_, event: &SessionEvent, _| match event {
+            SessionEvent::SetupCommand { name, arg } => seen.borrow_mut().push((name.clone(), arg.clone())),
+            SessionEvent::Setup(setup::Start::Models) => *opened.borrow_mut() += 1,
+            _ => {}
         })
     });
+    view.update_in(vcx, |v, window, cx| v.slash("roles", window, cx));
+    assert_eq!(*role_editors.borrow(), 1, "/roles opens the role editor");
     for line in [
         "/theme  dark",
-        "model provider/model",
+        "roles @writer",
         "modelset work",
         "login chatgpt",
         "logout provider",
@@ -1111,7 +1124,7 @@ fn slash_arguments_reach_setup_and_remote_busy_commands_are_refused(cx: &mut Tes
         *commands.borrow(),
         [
             ("theme", "dark"),
-            ("model", "provider/model"),
+            ("roles", "@writer"),
             ("modelset", "work"),
             ("login", "chatgpt"),
             ("logout", "provider"),
@@ -1125,7 +1138,7 @@ fn slash_arguments_reach_setup_and_remote_busy_commands_are_refused(cx: &mut Tes
         v.host_name = "a-remote-host".into();
         v.agent.running = true;
     });
-    for line in ["model other", "login provider", "logout provider", "mcp test server"] {
+    for line in ["roles @writer", "login provider", "logout provider", "mcp test server"] {
         view.update_in(vcx, |v, window, cx| v.slash(line, window, cx));
     }
     assert_eq!(commands.borrow().len(), 8);
@@ -1194,7 +1207,7 @@ fn scheduled_prompt_waits_for_turn_end_then_is_sent_once(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn retry_review_deliver_cd_and_refresh_send_their_commands(cx: &mut TestAppContext) {
+fn model_retry_review_deliver_cd_and_refresh_send_their_commands(cx: &mut TestAppContext) {
     use crate::bridge::SessionIn;
     use mu_base::events::{PlanMeta, Status};
 
@@ -1212,6 +1225,9 @@ fn retry_review_deliver_cd_and_refresh_send_their_commands(cx: &mut TestAppConte
         _ => panic!("expected command"),
     };
 
+    view.update_in(vcx, |v, window, cx| v.slash("model @writer", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::SetModel(id) if id == "@writer"));
+
     view.update_in(vcx, |v, window, cx| v.slash("retry", window, cx));
     assert!(matches!(next_cmd(&mut rx), Command::Retry));
 
@@ -1220,7 +1236,7 @@ fn retry_review_deliver_cd_and_refresh_send_their_commands(cx: &mut TestAppConte
     view.read_with(vcx, |v, _| assert!(v.agent.running, "/review starts a turn"));
 
     // Non-busy_ok commands are refused while a turn runs; /refresh queues with a notice.
-    for cmd in ["retry", "review", "deliver p1", "cd /tmp"] {
+    for cmd in ["model", "model @writer", "retry", "review", "deliver p1", "cd /tmp"] {
         let before = view.read_with(vcx, |v, _| notices(v).len());
         view.update_in(vcx, |v, window, cx| v.slash(cmd, window, cx));
         let said = view.read_with(vcx, |v, _| notices(v).split_off(before));
@@ -2020,12 +2036,10 @@ fn picking_a_model_role_in_a_draft_resolves_immediately(cx: &mut TestAppContext)
     });
 }
 
-/// A model list that failed to load is read again when the chip is opened, and the picker opens once the list is
-/// there; a read that fails again says why.
+/// `/model` retries a failed model list and opens the picker once the list is there; if it fails again it says why.
 #[gpui::test]
-fn the_model_chip_reads_a_list_that_failed_to_load_when_it_is_opened(cx: &mut TestAppContext) {
+fn bare_model_command_retries_the_model_list_and_opens_the_picker(cx: &mut TestAppContext) {
     use crate::bridge::{HostProxy, SessionIn};
-    use crate::views::composer::Chip;
     use mu_front::host::models::{MODEL_ROWS, ModelKind, ModelRow, ModelRows};
     let (view, vcx) = setup(cx);
     let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
@@ -2050,7 +2064,7 @@ fn the_model_chip_reads_a_list_that_failed_to_load_when_it_is_opened(cx: &mut Te
     let lost = || Err::<serde_json::Value, String>("the connection to the agent was lost".into());
     assert_eq!(answer(vcx, &mut calls, lost()), 1, "read at start");
     let open = |vcx: &mut VisualTestContext| {
-        view.update_in(vcx, |v, window, cx| v.composer.update(cx, |c, cx| c.toggle_chip(Chip::Model, window, cx)));
+        view.update_in(vcx, |v, window, cx| v.slash("model", window, cx));
         vcx.update(|window, cx| window.draw(cx).clear(cx));
     };
 
@@ -2071,6 +2085,12 @@ fn the_model_chip_reads_a_list_that_failed_to_load_when_it_is_opened(cx: &mut Te
     assert_eq!(answer(vcx, &mut calls, Ok(serde_json::to_value(&rows).unwrap())), 1);
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(vcx.debug_bounds("chip-choice-0").is_some(), "the picker opens with the list");
+
+    vcx.simulate_keystrokes("escape");
+    view.update_in(vcx, |v, window, cx| {
+        v.on_composer(&ComposerEvent::Submitted(Route::Slash("model".into())), window, cx);
+        assert!(v.composer.read(cx).picker_has_focus(window), "the cached picker keeps keyboard focus");
+    });
 }
 
 /// The agent's todo list is drawn over the tile, not in the transcript, and its header folds it.

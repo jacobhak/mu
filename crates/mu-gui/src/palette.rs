@@ -501,10 +501,23 @@ pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
 /// for is not offered (the full palette and the composer's `/` menu) until it has one (Phase 7). A command that is
 /// not a built-in (a skill, a user command) is the host's to expand, and is offered.
 pub const APP_COMMANDS: &[&str] = &[
-    "login", "logout", "web", "mcp", "context", "model", "modelset", "theme", "memory", "resume", "plans", "deliver",
-    "rewind", "retry", "review", "cd", "refresh", "session", "skills", "plugins", "copy", "rename", "fork", "compact",
-    "image", "upload", "open", "remote", "schedule",
+    "login", "logout", "web", "mcp", "context", "roles", "model", "modelset", "theme", "memory", "resume", "plans",
+    "deliver", "rewind", "retry", "review", "cd", "refresh", "session", "skills", "plugins", "copy", "rename", "fork",
+    "compact", "image", "upload", "open", "remote", "schedule",
 ];
+
+pub fn normalize_model_commands(entries: &mut [Command]) {
+    // Older remote hosts advertise the role editor as model and session selection as switch.
+    if !entries.iter().any(|e| e.name == "roles") && entries.iter().any(|e| e.name == "switch") {
+        for entry in entries {
+            match entry.name.as_str() {
+                "model" => entry.name = "roles".into(),
+                "switch" => entry.name = "model".into(),
+                _ => {}
+            }
+        }
+    }
+}
 
 /// The entries of the host's completion list that the app runs.
 pub fn offered(entries: Vec<Command>) -> Vec<Command> {
@@ -739,7 +752,7 @@ mod tests {
             Item::Layout { name: "review".into(), detail: "3 tiles".into() },
             action("split_right", "s-S-\\"),
             Item::Agent { row: agent("a1", "Deploy", now(), false), detail: "here".into() },
-            slash("model", "Edit saved model roles"),
+            slash("roles", "Edit saved model roles"),
             action("split_down", "s-S--"),
         ];
         let p = full(items);
