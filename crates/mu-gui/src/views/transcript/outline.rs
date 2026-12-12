@@ -1,0 +1,760 @@
+//! Project retained entries into an ordered outline. Only the flattened keys escape this module;
+//! payloads still belong to AgentView.
+use super::presentation::{Activity, Presentation, present};
+use super::{TranscriptState, UnitKey, What, folds, one_line};
+use crate::theme::metrics;
+use crate::ux::copy::count;
+use mu_base::events::{JobKind, SubagentState};
+use mu_front::agent_view::AgentView;
+use mu_front::block::parts::{job_secs, run_time, skill_call};
+use mu_front::block::{Block, BlockId, Entry, JobBlock, Key, NoticeTone, ToolBlock};
+use mu_front::composer::without_image_markers;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::SystemTime;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum RowKind {
+    Block,
+    Turn,
+    Work,
+    Explore,
+    Agent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RowId {
+    pub anchor: BlockId,
+    pub kind: RowKind,
+}
+
+impl RowId {
+    pub fn block(anchor: BlockId) -> Self {
+        Self { anchor, kind: RowKind::Block }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Heading {
+    pub label: String,
+    pub subject: String,
+    pub facts: String,
+    pub failed: bool,
+    pub running: bool,
+}
+
+impl Heading {
+    pub fn summary(&self) -> String {
+        let title = [self.label.as_str(), self.subject.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if self.facts.is_empty() { title } else { format!("{title} · {}", self.facts) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LiveJob {
+    pub name: String,
+    pub seconds: String,
+    pub state: SubagentState,
+    pub kind: JobKind,
+    pub snapshot: Rc<JobBlock>,
+    output_rows: usize,
+}
+
+impl LiveJob {
+    pub fn status(&self) -> &str {
+        match self.state {
+            SubagentState::Queued => "Queued",
+            SubagentState::Running => "Running",
+            SubagentState::Done => "Done",
+            SubagentState::Failed => "Failed",
+        }
+    }
+}
+
+struct Node {
+    row: Option<RowId>,
+    what: What,
+    own: Vec<BlockId>,
+    children: Vec<Node>,
+    detail: Option<bool>,
+    compact: bool,
+    required: bool,
+    has_open_detail: bool,
+    barrier: bool,
+    calls: usize,
+    failed: bool,
+    running: bool,
+    live: Vec<LiveJob>,
+}
+
+impl Node {
+    fn new(what: What) -> Self {
+        Self {
+            row: None,
+            what,
+            own: Vec::new(),
+            children: Vec::new(),
+            detail: None,
+            compact: false,
+            required: false,
+            has_open_detail: false,
+            barrier: false,
+            calls: 0,
+            failed: false,
+            running: false,
+            live: Vec::new(),
+        }
+    }
+
+    fn p(&self) -> Option<&Presentation> {
+        match &self.what {
+            What::Tool(_, _, p) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn work(&self) -> bool {
+        !self.barrier && self.p().is_some()
+    }
+
+    fn explore(&self) -> bool {
+        self.p().is_some_and(|p| matches!(p.activity, Activity::Read | Activity::Search))
+    }
+
+    fn job(&self) -> Option<&str> {
+        self.p()?.job.as_deref()
+    }
+
+    fn entry(
+        v: &AgentView,
+        st: &TranscriptState,
+        e: &Entry,
+        live: Vec<LiveJob>,
+        linked_job: Option<&str>,
+        failed_job: bool,
+    ) -> Self {
+        let id = e.id;
+        let row = RowId::block(id);
+        let terminal = matches!(&e.block, Block::Call(c) if v.pty.as_ref().is_some_and(|pty| pty.id == c.id));
+        let required = terminal
+            || match &e.block {
+                Block::Call(c) => c.name == "ask",
+                Block::Result { blocks, .. } => blocks.iter().any(|b| matches!(b, ToolBlock::Pty { .. })),
+                Block::Tool(ToolBlock::Pty { .. }) => true,
+                _ => false,
+            };
+        let barrier = required
+            || match &e.block {
+                Block::Result { blocks, .. } => blocks.iter().any(|b| matches!(b, ToolBlock::Ask { .. })),
+                Block::Tool(ToolBlock::Ask { .. }) => true,
+                _ => false,
+            };
+        let p = if terminal { None } else { present(&e.block) };
+        let mut node = Self::new(What::Entry(id, e.generation));
+        node.row = Some(row);
+        node.own.push(id);
+        node.required = required;
+        node.barrier = barrier;
+        node.live = live;
+        node.calls = usize::from(matches!(&e.block, Block::Call(_) | Block::Result { .. } | Block::Tool(_)));
+        node.failed =
+            failed_job || matches!(&e.block, Block::Error { .. } | Block::Notice { tone: NoticeTone::Error, .. });
+        node.running = matches!(&e.block, Block::Call(_)) || !node.live.is_empty();
+        if let Some(mut p) = p {
+            node.failed |= p.failed;
+            if p.activity == Activity::Delegate
+                && let Some(job) = linked_job
+            {
+                p.job = Some(job.to_string());
+            }
+            p.detail |= match &e.block {
+                Block::Call(c) => super::argument_preview(&c.name, &c.args).is_some(),
+                Block::Tool(ToolBlock::Streaming { name, args }) => {
+                    super::argument_preview(name, args).is_some()
+                        || name == "bash" && !super::command_of(args).trim().is_empty()
+                }
+                _ => false,
+            };
+            let is_call = matches!(&e.block, Block::Call(_));
+            let default = e.fold.expanded() || is_call || p.running || !node.live.is_empty();
+            node.running |= matches!(&e.block, Block::Tool(_)) && p.running;
+            node.has_open_detail = p.detail && e.fold.expanded();
+            let open = st.folds.get(&row).copied().unwrap_or(default);
+            node.detail = (p.detail || !node.live.is_empty()).then_some(open || required);
+            node.compact =
+                node.detail != Some(true) && !matches!(&e.block, Block::Result { images, .. } if !images.is_empty());
+            node.what = What::Tool(id, e.generation, Rc::new(p));
+        } else {
+            node.detail = folds(&e.block).then_some(e.fold.expanded());
+            node.compact = one_line(e);
+        }
+        node
+    }
+
+    fn group(row: RowId, label: String, subject: String, own: Vec<BlockId>, children: Vec<Node>) -> Self {
+        let calls = children.iter().map(|n| n.calls).sum();
+        let failed = children.iter().any(|n| n.failed);
+        let running = children.iter().any(|n| n.running);
+        let required = children.iter().any(|n| n.required);
+        let has_open_detail = children.iter().any(|n| n.has_open_detail);
+        let mut live = Vec::new();
+        for job in children.iter().flat_map(|n| &n.live) {
+            if !live.iter().any(|j: &LiveJob| j.name == job.name) {
+                live.push(job.clone());
+            }
+        }
+        let activity = match live.as_slice() {
+            [] if running => Some("Running".to_string()),
+            [] => None,
+            [j] if row.kind == RowKind::Agent => Some(format!("{} · {}", j.status(), j.seconds)),
+            [j] => Some(format!("{} {} · {}", single_line(&j.name), j.status().to_lowercase(), j.seconds)),
+            jobs => Some(count(jobs.len(), "active job", "active jobs")),
+        };
+        let facts =
+            [failed.then_some("Failed".to_string()), activity].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        Self {
+            row: Some(row),
+            own,
+            children,
+            detail: None,
+            compact: row.kind != RowKind::Turn,
+            what: What::Group(Rc::new(Heading { label, subject, facts, failed, running }), 0),
+            required,
+            has_open_detail,
+            barrier: false,
+            calls,
+            failed,
+            running,
+            live,
+        }
+    }
+}
+
+/// Pin each active job to one retained launch, not to every status/wait call that mentions it.
+fn jobs(
+    v: &AgentView,
+    tool_rows: &HashMap<String, BlockId>,
+    by_call: &HashMap<&str, BlockId>,
+) -> (HashMap<BlockId, Vec<LiveJob>>, Vec<LiveJob>) {
+    let mut at = HashMap::<_, Vec<_>>::new();
+    let mut loose = Vec::new();
+    let now = SystemTime::now();
+    for j in v.jobs.iter().filter(|j| j.state.is_active()) {
+        let job = LiveJob {
+            name: j.name.clone(),
+            state: j.state.clone(),
+            kind: j.kind,
+            seconds: run_time(job_secs(j, now)),
+            // Usage and activity affect the card's height, independently of its running clock.
+            snapshot: Rc::new(v.job_row(j, j.started)),
+            output_rows: v.job_out.get(&j.name).map_or(0, |text| text.lines().count()),
+        };
+        let anchor = tool_rows.get(&j.name).or_else(|| j.call.as_deref().and_then(|id| by_call.get(id)));
+        if let Some(id) = anchor {
+            at.entry(*id).or_default().push(job);
+        } else {
+            loose.push(job);
+        }
+    }
+    (at, loose)
+}
+
+fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
+    let mut by_call = HashMap::new();
+    let mut launches = HashMap::new();
+    let mut names_by_call = HashMap::<&str, HashSet<&str>>::new();
+    let mut failed_calls = HashSet::new();
+    for job in &v.jobs {
+        if let Some(call) = job.call.as_deref() {
+            names_by_call.entry(call).or_default().insert(job.name.as_str());
+            if job.state == SubagentState::Failed {
+                failed_calls.insert(call);
+            }
+        }
+    }
+    for e in v.entries() {
+        if let Some(Key::Call(c)) = &e.key {
+            by_call.insert(c.as_str(), e.id);
+        }
+        if let Block::Job(JobBlock::Row { name, state, call: Some(call), .. }) = &e.block {
+            names_by_call.entry(call).or_default().insert(name);
+            if *state == SubagentState::Failed {
+                failed_calls.insert(call);
+            }
+        }
+        // AgentView replaces a bash launch with its result in place.
+        if let Block::Result { blocks, .. } = &e.block {
+            for b in blocks {
+                if let ToolBlock::BashBackground { id } = b {
+                    launches.insert(id.clone(), e.id);
+                }
+            }
+        }
+    }
+    let (mut attached, loose) = jobs(v, &launches, &by_call);
+    let active: HashMap<_, _> =
+        attached.values().flatten().chain(&loose).map(|job| (job.name.clone(), job.clone())).collect();
+    let make_entry = |e: &Entry, live: Vec<LiveJob>| {
+        let call = match &e.key {
+            Some(Key::Call(call)) => Some(call.as_str()),
+            _ => None,
+        };
+        let linked = call
+            .and_then(|call| names_by_call.get(call))
+            .filter(|jobs| jobs.len() == 1)
+            .and_then(|jobs| jobs.iter().next().copied());
+        Node::entry(v, st, e, live, linked, call.is_some_and(|call| failed_calls.contains(call)))
+    };
+    let mut roots = Vec::new();
+    let mut section = Vec::new();
+    let mut prompt = None;
+    let mut entries = v.entries().iter().peekable();
+    while let Some(e) = entries.next() {
+        match &e.block {
+            Block::UserPrompt { .. } => {
+                finish_turn(&mut roots, prompt, std::mem::take(&mut section), &active);
+                prompt = Some(e);
+            }
+            Block::Woken { .. } => {
+                finish_turn(&mut roots, prompt.take(), std::mem::take(&mut section), &active);
+                section.push(make_entry(e, Vec::new()));
+            }
+            Block::Todo { .. } | Block::Terminal { .. } => {}
+            Block::Thinking { secs: None, .. } => {
+                let chunks = std::iter::once(e).chain(std::iter::from_fn(|| {
+                    entries.next_if(|next| matches!(next.block, Block::Thinking { secs: None, .. }))
+                }));
+                let rows: Vec<_> = chunks.map(|e| (e.id, e.generation)).collect();
+                let shown = v.thinking_default();
+                let mut node = Node::new(What::Thoughts { rows: rows.clone(), shown });
+                node.own = rows.iter().map(|(id, _)| *id).collect();
+                node.row = Some(RowId::block(e.id));
+                node.detail = (!shown).then_some(e.fold.expanded());
+                node.compact = !shown && !e.fold.expanded();
+                section.push(node);
+            }
+            _ => {
+                let live = attached.remove(&e.id).into_iter().flatten().collect();
+                section.push(make_entry(e, live));
+            }
+        }
+    }
+    if v.stream.thinking_active() {
+        let mut node = Node::new(What::Thinking(v.stream.live_gen(), v.thinking_default()));
+        node.running = true;
+        section.push(node);
+    }
+    if v.stream.live_open() {
+        let mut node = Node::new(What::Prose(v.stream.live_gen()));
+        node.running = true;
+        section.push(node);
+    }
+    finish_turn(&mut roots, prompt, section, &active);
+    // Without a retained launch, keep the job visible but do not assign it to an unrelated turn.
+    for job in loose {
+        let mut node = Node::new(What::Job(job));
+        node.compact = matches!(&node.what, What::Job(job) if job.kind == JobKind::Bash);
+        roots.push(node);
+    }
+    roots
+}
+
+pub(super) fn single_line(text: &str) -> String {
+    text.trim()
+        .split(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(
+            |&c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'),
+        )
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn finish_turn(out: &mut Vec<Node>, prompt: Option<&Entry>, section: Vec<Node>, active: &HashMap<String, LiveJob>) {
+    let children = work_runs(section, active);
+    if let Some(Entry { id, generation, block: Block::UserPrompt { text, .. }, .. }) = prompt {
+        let text = without_image_markers(text);
+        let title = match skill_call(&text) {
+            Some(call) => {
+                format!("/skill:{} {}", single_line(call.name), single_line(call.args)).trim_end().to_string()
+            }
+            None => single_line(&text),
+        };
+        let title = if title.is_empty() { "Prompt".to_string() } else { title };
+        let row = RowId { anchor: *id, kind: RowKind::Turn };
+        let mut node = Node::group(row, title, String::new(), vec![*id], children);
+        if let What::Group(_, version) = &mut node.what {
+            *version = *generation;
+        }
+        out.push(node);
+    } else {
+        out.extend(children);
+    }
+}
+
+fn work_runs(section: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
+    let mut out = Vec::new();
+    let mut entries = section.into_iter().peekable();
+    while let Some(first) = entries.next() {
+        if !first.work() {
+            out.push(first);
+            continue;
+        }
+        let mut run = vec![first];
+        while let Some(node) = entries.next_if(Node::work) {
+            run.push(node);
+        }
+        let mut children = specialize(run, active);
+        if children.len() == 1 {
+            out.extend(children.pop());
+        } else {
+            let anchor = children[0].row.expect("retained work has a row").anchor;
+            let calls = children.iter().map(|n| n.calls).sum();
+            let title = if calls == 0 {
+                count(children.len(), "job record", "job records")
+            } else {
+                count(calls, "tool call", "tool calls")
+            };
+            out.push(Node::group(RowId { anchor, kind: RowKind::Work }, title, String::new(), Vec::new(), children));
+        }
+    }
+    out
+}
+
+fn specialize(run: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
+    let mut out = Vec::new();
+    let mut entries = run.into_iter().peekable();
+    while let Some(first) = entries.next() {
+        let anchor = first.row.expect("retained work has a row").anchor;
+        if first.explore() && entries.peek().is_some_and(Node::explore) {
+            let mut rows = vec![first];
+            while let Some(node) = entries.next_if(Node::explore) {
+                rows.push(node);
+            }
+            let label = explore_label(&rows);
+            out.push(Node::group(RowId { anchor, kind: RowKind::Explore }, label, String::new(), Vec::new(), rows));
+        } else if let Some(job) = first.job().map(str::to_string).filter(|name| !name.is_empty()) {
+            let mut rows = vec![first];
+            while let Some(node) = entries.next_if(|node| node.job() == Some(job.as_str())) {
+                rows.push(node);
+            }
+            if rows.len() == 1 {
+                out.extend(rows);
+            } else {
+                let current = active.get(&job).cloned();
+                let label = if rows.iter().filter_map(Node::p).any(|p| p.activity == Activity::Delegate)
+                    || current.as_ref().is_some_and(|j| j.kind == JobKind::Subagent)
+                {
+                    "Subagent"
+                } else {
+                    "Job"
+                };
+                let mut node = Node::group(
+                    RowId { anchor, kind: RowKind::Agent },
+                    label.to_string(),
+                    single_line(&job),
+                    Vec::new(),
+                    rows,
+                );
+                if let Some(current) = current
+                    && node.live.is_empty()
+                {
+                    // This is a current-state badge, not another job card or a rewrite of any poll row.
+                    if let What::Group(h, _) = &mut node.what {
+                        let h = Rc::make_mut(h);
+                        h.running = true;
+                        let state = format!("{} · {}", current.status(), current.seconds);
+                        h.facts = if h.failed { format!("Failed · {state}") } else { state };
+                    }
+                    node.running = true;
+                    node.live.push(current);
+                }
+                out.push(node);
+            }
+        } else {
+            out.push(first);
+        }
+    }
+    out
+}
+
+fn explore_label(rows: &[Node]) -> String {
+    let mut reads = 0;
+    let mut searches = 0;
+    let mut paths = HashSet::new();
+    let mut all_paths = true;
+    for p in rows.iter().filter_map(Node::p) {
+        match p.activity {
+            Activity::Read => {
+                reads += 1;
+                all_paths &= !p.subject.is_empty();
+                paths.insert(p.subject.as_str());
+            }
+            Activity::Search => searches += 1,
+            _ => {}
+        }
+    }
+    let read = if all_paths {
+        format!("Read {}", count(paths.len(), "file", "files"))
+    } else {
+        format!("Ran {}", count(reads, "read", "reads"))
+    };
+    let search = count(searches, "search", "searches");
+    match (reads, searches) {
+        (0, _) => format!("Ran {search}"),
+        (_, 0) => read,
+        (_, _) => format!("{read} and ran {search}"),
+    }
+}
+
+fn descendants(node: &Node, sources: &mut Vec<BlockId>, rows: &mut Vec<RowId>) {
+    sources.extend(&node.own);
+    for child in &node.children {
+        rows.extend(child.row);
+        descendants(child, sources, rows);
+    }
+}
+
+fn flatten(
+    node: Node,
+    st: &TranscriptState,
+    ancestors: &mut Vec<RowId>,
+    all: bool,
+    out: &mut Vec<UnitKey>,
+    prev: &mut Option<bool>,
+) {
+    let mut sources = Vec::new();
+    let mut hidden = Vec::new();
+    descendants(&node, &mut sources, &mut hidden);
+    let turn = node.row.is_some_and(|r| r.kind == RowKind::Turn);
+    let group = matches!(node.what, What::Group(..));
+    let expanded = if group && !node.children.is_empty() {
+        let keep = node.has_open_detail
+            || st.cursor.is_some_and(|row| hidden.contains(&row))
+            || st.scroll_anchor.is_some_and(|row| hidden.contains(&row))
+            || st.selected.iter().any(|row| sources.contains(&row.anchor));
+        let explicit = node.row.and_then(|row| st.folds.get(&row)).copied();
+        Some(node.required || explicit.unwrap_or(turn || node.running || keep))
+    } else {
+        node.detail
+    };
+    let top = match *prev {
+        None => 0.0,
+        Some(_) if turn => metrics::TURN_GAP,
+        Some(true) if node.compact => metrics::GRID,
+        Some(_) => metrics::PARA_GAP,
+    };
+    *prev = Some(node.compact);
+    let summary = match &node.what {
+        What::Group(h, _) => Some(Rc::<str>::from(h.summary())),
+        _ => None,
+    };
+    let row = node.row;
+    out.push(UnitKey {
+        refs: st.refs_epoch,
+        what: node.what,
+        top,
+        row,
+        own: node.own.into(),
+        sources: sources.into(),
+        ancestors: ancestors.clone().into(),
+        expanded,
+        required: node.required,
+        summary,
+        hidden: if expanded == Some(false) { hidden.into() } else { Rc::from([]) },
+        live: node.live.into(),
+    });
+    if all || expanded == Some(true) {
+        ancestors.extend(row);
+        for child in node.children {
+            flatten(child, st, ancestors, all, out, prev);
+        }
+        if row.is_some() {
+            ancestors.pop();
+        }
+    }
+}
+
+pub(super) fn project(v: &AgentView, st: &TranscriptState, all: bool) -> Vec<UnitKey> {
+    let mut out = Vec::new();
+    let mut prev = None;
+    for n in outline(v, st) {
+        flatten(n, st, &mut Vec::new(), all, &mut out, &mut prev);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{all_keys, keys, set_open, unit_index};
+    use super::*;
+    use mu_base::events::{AgentEvent, SubagentStatus};
+    use mu_base::tool::ToolOutput;
+    use serde_json::{Value, json};
+
+    fn start(v: &mut AgentView, id: &str, name: &str, args: Value) -> BlockId {
+        v.on_event(AgentEvent::ToolStart { id: id.into(), name: name.into(), args, builtin: true });
+        v.entries().last().unwrap().id
+    }
+
+    fn end(v: &mut AgentView, id: &str, name: &str, output: ToolOutput) {
+        v.on_event(AgentEvent::ToolEnd { id: id.into(), name: name.into(), output });
+    }
+
+    fn call(v: &mut AgentView, id: &str, name: &str, args: Value, output: ToolOutput) -> BlockId {
+        let block = start(v, id, name, args);
+        end(v, id, name, output);
+        block
+    }
+
+    #[test]
+    fn exploration_counts_distinct_files_and_stops_at_prose() {
+        let mut v = AgentView::new(false, false);
+        let a = call(&mut v, "a", "read", json!({"path":"x"}), ToolOutput::ok("x\nfirst"));
+        let b = call(&mut v, "b", "read", json!({"path":"x"}), ToolOutput::ok("x\nsecond"));
+        let c = call(&mut v, "c", "grep", json!({"pattern":"p"}), ToolOutput::ok("x: p"));
+        let reply = v.push_block(Block::prose("Explanation", true));
+        let after = call(&mut v, "d", "read", json!({"path":"y"}), ToolOutput::ok("y\ntext"));
+        let st = TranscriptState::default();
+        let visible = keys(&v, &st);
+        assert_eq!(
+            visible.iter().filter_map(UnitKey::row).map(|row| row.kind).collect::<Vec<_>>(),
+            [RowKind::Explore, RowKind::Block, RowKind::Block]
+        );
+        assert_eq!(visible[0].summary(), Some("Read 1 file and ran 1 search"));
+        assert_eq!(visible[0].sources(), [a, b, c]);
+        assert_eq!(visible[1].row(), Some(RowId::block(reply)));
+        assert_eq!(visible[2].row(), Some(RowId::block(after)));
+        assert_eq!(all_keys(&v, &st)[1].parent(), visible[0].row());
+    }
+
+    #[test]
+    fn closing_a_turn_keeps_marks_and_reports_its_failed_descendant() {
+        let mut v = AgentView::new(false, false);
+        v.on_event(AgentEvent::user_prompt("Check the files\nWith tests"));
+        let prompt = v.entries()[0].id;
+        let good = call(&mut v, "a", "read", json!({"path":"a"}), ToolOutput::ok("a\ntext"));
+        let bad = call(&mut v, "b", "read", json!({"path":"b"}), ToolOutput::err("no such file"));
+        let row = RowId::block(bad);
+        let mut st = TranscriptState { cursor: Some(row), marked: Rc::new(HashSet::from([row])), ..Default::default() };
+        let turn = RowId { anchor: prompt, kind: RowKind::Turn };
+        assert_eq!(keys(&v, &st).last().unwrap().row(), Some(row));
+        set_open(&mut v, &mut st, turn, false);
+        let visible = keys(&v, &st);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].sources(), [prompt, good, bad]);
+        assert_eq!(visible[0].summary(), Some("Check the files · Failed"));
+        assert_eq!(st.cursor, Some(turn));
+        assert!(st.marked.contains(&row));
+        assert!(visible[0].hidden.contains(&row));
+        assert_eq!(unit_index(&visible, bad), Some(0));
+
+        set_open(&mut v, &mut st, row, true);
+        let visible = keys(&v, &st);
+        assert_eq!(visible.last().unwrap().row(), Some(row));
+        assert_eq!(visible.last().unwrap().expanded(), Some(true));
+    }
+
+    #[test]
+    fn parallel_read_and_command_keep_separate_rows_and_output() {
+        let mut v = AgentView::new(false, false);
+        let read = start(&mut v, "read", "read", json!({"path":"a"}));
+        let bash = start(&mut v, "bash", "bash", json!({"command":"echo ready"}));
+        v.on_event(AgentEvent::ToolOutput { id: "bash".into(), chunk: "ready\n".into() });
+        let st = TranscriptState::default();
+        let leaves = |v: &AgentView| {
+            keys(v, &st).into_iter().filter_map(|k| k.row().filter(|r| r.kind == RowKind::Block)).collect::<Vec<_>>()
+        };
+        let rows = [RowId::block(read), RowId::block(bash)];
+        assert_eq!(leaves(&v), rows);
+        assert!(matches!(&v.entry(bash).unwrap().block, Block::Call(c) if c.live.tail(1) == ["ready"]));
+
+        // The batch publishes results in call order even if the command has already printed output.
+        end(&mut v, "read", "read", ToolOutput::ok("a\ntext"));
+        assert_eq!(leaves(&v), rows);
+        end(&mut v, "bash", "bash", ToolOutput::ok("ready"));
+        let all: Vec<_> = all_keys(&v, &st).into_iter().filter_map(|k| k.row()).collect();
+        assert_eq!(&all[1..], rows.as_slice());
+        assert_eq!(keys(&v, &st)[0].sources(), [read, bash]);
+    }
+
+    #[test]
+    fn completing_work_does_not_close_the_readers_path() {
+        let mut v = AgentView::new(false, false);
+        let a = start(&mut v, "a", "read", json!({"path":"a"}));
+        let b = start(&mut v, "b", "read", json!({"path":"b"}));
+        let mut st = TranscriptState::default();
+        let child = RowId::block(b);
+        let group = keys(&v, &st)[0].row().unwrap();
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(true));
+        st.scroll_anchor = Some(child);
+        end(&mut v, "a", "read", ToolOutput::ok("a\ntext"));
+        end(&mut v, "b", "read", ToolOutput::ok("b\ntext"));
+        let visible = keys(&v, &st);
+        assert_eq!(visible[0].row(), Some(group));
+        assert_eq!(visible[0].sources(), [a, b]);
+        assert_eq!(visible.last().unwrap().row(), Some(child));
+        st.scroll_anchor = None;
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(false));
+        set_open(&mut v, &mut st, group, true);
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(true));
+    }
+
+    #[test]
+    fn timeout_text_does_not_replace_current_job_state_or_duplicate_the_job_card() {
+        let mut v = AgentView::new(false, false);
+        let launch =
+            call(&mut v, "launch", "task", json!({"tasks":[{"name":"Drive","task":"Check"}]}), ToolOutput::ok(""));
+        let wait = call(&mut v, "wait", "wait", json!({"ids":["Drive"]}), ToolOutput::ok("Timed out waiting"));
+        let status = call(&mut v, "poll", "job_status", json!({"id":"Drive"}), ToolOutput::ok("Running"));
+        v.on_event(AgentEvent::Jobs(vec![SubagentStatus {
+            name: "Drive".into(),
+            agent: "task".into(),
+            tools: 1,
+            last: String::new(),
+            state: SubagentState::Running,
+            kind: JobKind::Subagent,
+            cwd: "/".into(),
+            task: "Check".into(),
+            started: SystemTime::now(),
+            ended: None,
+            delivered: false,
+            note: None,
+            session: None,
+            model: None,
+            changes: None,
+            progress: None,
+            ports: Vec::new(),
+            call: Some("launch".into()),
+            result_line: None,
+        }]));
+        v.subagent_usage("Drive", Some(0.25), Some(100), Some(90));
+        let visible = keys(&v, &TranscriptState::default());
+        assert_eq!(visible[0].row(), Some(RowId { anchor: launch, kind: RowKind::Agent }));
+        assert!(matches!(
+            visible[1].live[0].snapshot.as_ref(),
+            JobBlock::Row { tokens: Some(100), context: Some(90), .. }
+        ));
+        assert_eq!(visible[0].sources(), [launch, wait, status]);
+        assert!(visible[0].summary().unwrap().starts_with("Subagent Drive · Running"));
+        assert_eq!(visible.iter().skip(1).map(|k| k.live.len()).sum::<usize>(), 1);
+        assert!(matches!(&visible[2].what, What::Tool(_, _, p) if !p.failed && p.activity == Activity::Wait));
+    }
+
+    #[test]
+    fn empty_unknown_result_has_no_disclosure() {
+        let mut v = AgentView::new(false, false);
+        let id = call(&mut v, "a", "custom_tool", json!({}), ToolOutput::ok(""));
+        let visible = keys(&v, &TranscriptState::default());
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].row(), Some(RowId::block(id)));
+        assert_eq!(visible[0].expanded(), None);
+        assert_eq!(visible[0].summary(), None);
+    }
+}

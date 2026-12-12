@@ -12,12 +12,13 @@ impl SessionView {
 }
 
 impl SessionView {
-    /// Tells the list what the transcript's units are now: units that came, went or changed above or below what
-    /// the reader sees are spliced in or out, so the reader's place holds (the list keeps it by unit, not by pixel).
-    pub(super) fn sync_units(&mut self) {
+    pub(super) fn sync_units(&mut self) -> bool {
+        let top = (!self.list.is_following_tail()).then(|| self.list.logical_scroll_top());
+        let top_row = top.and_then(|top| self.unit_keys.get(top.item_ix)).and_then(UnitKey::row);
+        self.transcript.scroll_anchor = top_row;
         let keys = if self.agent.catching_up { Vec::new() } else { transcript::keys(&self.agent, &self.transcript) };
         if keys == self.unit_keys {
-            return;
+            return false;
         }
         let old = &self.unit_keys;
         let most = old.len().min(keys.len());
@@ -29,15 +30,60 @@ impl SessionView {
         } else {
             self.list.splice(gone, came.len());
         }
+        if let Some((mut top, row)) = top.zip(top_row)
+            && let Some(next) = crate::cursor::visible_row(row, old, &keys)
+            && let Some(index) = crate::cursor::index(&keys, next)
+        {
+            top.item_ix = index;
+            if row != next {
+                top.offset_in_item = gpui::px(0.);
+            }
+            if self.list.logical_scroll_top() != top {
+                self.list.scroll_to(top);
+            }
+        }
+        if let Some(cursor) = &mut self.cursor {
+            cursor.reconcile(&self.agent, &self.transcript, old, &keys);
+        }
+        self.transcript.folds.retain(|row, _| self.agent.entry(row.anchor).is_some());
         self.unit_keys = keys;
+        self.sync_cursor_style();
+        true
     }
 
-    /// Brings the transcript cursor's block into the viewport.
-    pub(super) fn reveal_cursor(&mut self) {
-        let Some(id) = self.cursor.as_ref().and_then(|c| c.at) else { return };
+    pub(super) fn reset_outline(&mut self) {
+        self.cursor = None;
+        self.pointer = Default::default();
+        self.transcript.folds.clear();
+        self.transcript.hover = None;
+        self.transcript.scroll_anchor = None;
+        *self.transcript.live.borrow_mut() = None;
+        self.transcript.wanted.borrow_mut().clear();
+        self.unit_keys.clear();
+        self.list.reset(0);
+        self.sync_cursor_style();
+    }
+
+    pub(super) fn fold_row(&mut self, row: RowId, open: bool) {
+        transcript::set_open(&mut self.agent, &mut self.transcript, row, open);
         self.sync_units();
-        let Some(i) = transcript::unit_index(&self.unit_keys, id) else { return };
-        // The list follows the end while it is there; the cursor's block is wanted wherever it is.
+    }
+
+    pub(super) fn reveal_source(&mut self, id: BlockId) -> Option<RowId> {
+        let row = RowId::block(id);
+        if crate::cursor::index(&self.unit_keys, row).is_some() {
+            return Some(row);
+        }
+        let all = transcript::all_keys(&self.agent, &self.transcript);
+        let key = crate::cursor::index(&all, row).map(|i| &all[i])?;
+        self.transcript.folds.extend(key.ancestors().into_iter().map(|ancestor| (ancestor, true)));
+        self.sync_units();
+        Some(row)
+    }
+
+    pub(super) fn reveal_cursor(&mut self) {
+        let Some(row) = self.cursor.as_ref().and_then(|c| c.at) else { return };
+        let Some(i) = crate::cursor::index(&self.unit_keys, row) else { return };
         self.list.pause_following_tail();
         self.list.scroll_to_reveal_item(i);
     }
@@ -64,6 +110,7 @@ impl SessionView {
                         ux::gone::update(&weak, cx, |this, cx| {
                             if this.list.is_following_tail() == this.agent.browsing() {
                                 this.sync_history();
+                                this.sync_units();
                                 cx.notify();
                             }
                         });
@@ -80,7 +127,6 @@ impl SessionView {
     /// The unit `ix` of the list, for the list to measure and paint.
     fn render_unit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _frame = crate::guard::Render::begin();
-        self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
         let toggle = Self::toggle_fn(cx);
         let c =
             ViewCtx { t: &self.t, focused: self.focused, dimmed: self.dimmed, hints: self.hints.then_some(&*self.km) };
@@ -133,10 +179,13 @@ impl SessionView {
 
     fn toggle_fn(cx: &mut Context<Self>) -> Toggle {
         let weak: WeakEntity<Self> = cx.weak_entity();
-        Rc::new(move |id, _window, cx: &mut App| {
+        Rc::new(move |row, _window, cx: &mut App| {
             ux::gone::update(&weak, cx, |s, cx| {
-                transcript::toggle(&mut s.agent, id);
-                cx.notify();
+                let Some(i) = crate::cursor::index(&s.unit_keys, row) else { return };
+                if let Some(open) = s.unit_keys[i].expanded() {
+                    s.fold_row(row, !open);
+                    cx.notify();
+                }
             });
         })
     }
@@ -145,15 +194,6 @@ impl SessionView {
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _frame = crate::guard::Render::begin();
-        // Reading back or returning to the end changes what the window may hold.
-        if self.list.is_following_tail() == self.agent.browsing() {
-            self.sync_history();
-        }
-        if self.list.is_following_tail() {
-            self.transcript.new_output = false;
-        }
-        self.sync_units();
-        self.sync_marks();
         self.focused = self.focus.contains_focused(window, cx) || self.composer.read(cx).has_focus(window, cx);
         let focused = self.focused;
         let mode = self.key_mode();

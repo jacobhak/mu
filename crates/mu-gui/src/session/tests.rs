@@ -1798,6 +1798,7 @@ fn perf_budget_in_a_long_session(cx: &mut TestAppContext) {
         now += FRAME;
         view.update(vcx, |v, cx| {
             v.agent.tick(now);
+            v.sync_units();
             cx.notify();
         });
         let t = Instant::now();
@@ -1816,6 +1817,7 @@ fn perf_budget_in_a_long_session(cx: &mut TestAppContext) {
         now += FRAME;
         view.update(vcx, |v, cx| {
             v.agent.tick(now);
+            v.sync_units();
             cx.notify();
         });
     }
@@ -2045,8 +2047,8 @@ fn the_transcript_cursor_is_the_reply_context_and_its_keys_are_the_keymaps(cx: &
     vcx.run_until_parked();
     let at = |vcx: &mut VisualTestContext| {
         view.read_with(vcx, |v, _| {
-            let id = v.cursor.as_ref().and_then(|c| c.at)?;
-            v.agent.entries().iter().position(|e| e.id == id)
+            let row = v.cursor.as_ref().and_then(|c| c.at)?;
+            crate::cursor::index(&v.unit_keys, row)
         })
     };
     vcx.simulate_keystrokes("ctrl-r");
@@ -2061,6 +2063,33 @@ fn the_transcript_cursor_is_the_reply_context_and_its_keys_are_the_keymaps(cx: &
     assert_eq!(at(vcx), Some(4));
     vcx.simulate_keystrokes("escape");
     view.read_with(vcx, |v, _| assert!(v.cursor.is_none() && v.key_mode() == "chat", "Esc leaves the cursor"));
+}
+
+#[gpui::test]
+fn a_reply_jump_reveals_its_folded_turn(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    event(vcx, &view, AgentEvent::user_prompt("question"));
+    event(vcx, &view, AgentEvent::Text("answer".into()));
+    event(vcx, &view, AgentEvent::BlockEnd);
+    event(vcx, &view, AgentEvent::user_prompt("next question"));
+    let (turn, reply) = view.read_with(vcx, |v, _| {
+        let turn = RowId { anchor: v.agent.entries()[0].id, kind: transcript::RowKind::Turn };
+        let reply = v.agent.entries().iter().find(|e| matches!(e.block, Block::Prose { .. })).unwrap().id;
+        (turn, RowId::block(reply))
+    });
+    view.update_in(vcx, |v, window, cx| {
+        v.fold_row(turn, false);
+        assert!(crate::cursor::index(&v.unit_keys, reply).is_none());
+        v.enter_cursor();
+        v.settle(window, cx);
+    });
+    vcx.simulate_keystrokes("shift-tab");
+    view.update_in(vcx, |v, _, _| {
+        assert_eq!(v.transcript.cursor, Some(reply));
+        assert!(crate::cursor::index(&v.unit_keys, reply).is_some());
+        v.fold_row(turn, false);
+        assert_eq!(v.transcript.cursor, Some(turn));
+    });
 }
 
 /// A chip is a pop-up button: a click opens its picker, a click on a row chooses, and a draft's settings (what its
@@ -2460,7 +2489,7 @@ fn pointer_text_selection_copies_characters_words_and_transitions_across_blocks(
     view.update_in(vcx, |v, window, cx| {
         v.touch(Touch::Text(prompt_id, TextTouch::Over { span: 1, offset: 3, word: 0..5, len: 17 }), window, cx);
         assert!(v.transcript.text_selection.is_none(), "cross-block drag clears in-block selection");
-        assert!(v.transcript.selected.contains(&prompt_id) && v.transcript.selected.contains(&prose_id));
+        assert!([prompt_id, prose_id].iter().all(|id| v.transcript.selected.iter().any(|r| r.anchor == *id)));
         assert!(v.copy_selection(cx), "cross-block selection copies both blocks");
     });
     assert_eq!(vcx.read_from_clipboard().and_then(|c| c.text()), Some("first prompt here\n\nalpha beta gamma".into()));

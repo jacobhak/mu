@@ -24,7 +24,7 @@ use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus}
 use crate::views::floating;
 use crate::views::request::{self, Click, Press};
 use crate::views::session as tile;
-use crate::views::transcript::{self, Toggle, TranscriptState, UnitKey};
+use crate::views::transcript::{self, RowId, Toggle, TranscriptState, UnitKey};
 use crate::views::{ViewCtx, dim, mono, separator};
 use gpui::prelude::*;
 use gpui::{
@@ -419,7 +419,18 @@ impl SessionView {
         this.list.set_scroll_handler(move |_, window, cx| {
             let weak = weak.clone();
             window.defer(cx, move |_, cx| {
-                ux::gone::update(&weak, cx, |this, cx| this.page_if_needed(cx));
+                ux::gone::update(&weak, cx, |this, cx| {
+                    this.sync_history();
+                    let changed = this.sync_units();
+                    this.page_if_needed(cx);
+                    let clear_pill = this.list.is_following_tail() && this.transcript.new_output;
+                    if clear_pill {
+                        this.transcript.new_output = false;
+                    }
+                    if changed || clear_pill {
+                        cx.notify();
+                    }
+                });
             });
         });
         this.settle(window, cx);
@@ -1720,6 +1731,17 @@ impl SessionView {
     fn toggle_expanded(&mut self) {
         let f = Fold::from(!self.agent.default_fold.expanded());
         self.agent.set_default_fold(f);
+        self.transcript.folds.retain(|row, _| row.kind != transcript::RowKind::Block);
+        if f.expanded() {
+            for key in transcript::all_keys(&self.agent, &self.transcript) {
+                if key.expanded() == Some(true)
+                    && let Some(entry) = key.row().and_then(|row| self.agent.entry(row.anchor))
+                    && transcript::presentation::present(&entry.block).is_some_and(|p| p.detail)
+                {
+                    self.transcript.folds.extend(key.ancestors().into_iter().map(|row| (row, true)));
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ what was submitted
@@ -1939,10 +1961,12 @@ impl SessionView {
 
     fn notice(&mut self, text: &str) {
         self.agent.local(Block::Notice { text: text.to_string(), tone: NoticeTone::Info });
+        self.sync_units();
     }
 
     pub fn error(&mut self, text: &str) {
         self.agent.local(Block::Error { text: text.to_string() });
+        self.sync_units();
     }
 
     /// The composer shows bullets while a setup flow takes a secret, and what it holds again after.
@@ -2137,6 +2161,7 @@ impl SessionView {
                 cx.background_executor().timer(every).await;
                 let more = this.update_in(cx, |this, _, cx| {
                     this.agent.tick(Instant::now());
+                    this.sync_units();
                     let more = this.pace() != Pace::Still;
                     this.animating = more;
                     cx.notify();

@@ -267,6 +267,10 @@ impl SessionView {
         let streams = !matches!(e, AgentEvent::Status(_));
         let call_delta = matches!(e, AgentEvent::ToolCallDelta { .. });
         let caught_up = matches!(e, AgentEvent::Replay(false));
+        if matches!(e, AgentEvent::Replay(true)) {
+            self.reset_outline();
+            self.child_usage.clear();
+        }
         if matches!(e, AgentEvent::UserPrompt { .. }) {
             self.first_echoed();
         }
@@ -358,7 +362,7 @@ impl SessionView {
             Effect::Notify(_) | Effect::JobOutput(_) => {}
             Effect::JobsChanged => self.follow_child_usage(window, cx),
             Effect::Restarted => {
-                self.cursor = None;
+                self.reset_outline();
                 self.reply = None;
                 self.child_usage.clear();
             }
@@ -383,6 +387,7 @@ impl SessionView {
                                 this.agent.local_image(block, index, None);
                             }
                         }
+                        this.sync_units();
                         cx.notify();
                     });
                 })

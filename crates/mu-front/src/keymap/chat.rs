@@ -22,6 +22,7 @@ binds! {
     TOGGLE_GROW = "chat", "toggle_grow", ["ctrl+shift+g"];
     EDIT_EXTERNAL = "chat", "edit_external", ["ctrl+g"];
     REPLY = "chat", "reply", ["ctrl+r"];
+    BROWSE_TRANSCRIPT = "chat", "browse_transcript", ["ctrl+shift+r"];
     JOBS = "chat", "jobs", ["alt+j"];
     JOB_CANCEL = "chat", "job_cancel", ["alt+k"];
     JOB_NEXT = "chat", "job_next", ["alt+down"];

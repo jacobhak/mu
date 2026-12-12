@@ -3,11 +3,11 @@
 //! them, and a right click opens the context menu (`views::context`).
 
 use super::{SessionEvent, SessionView};
-use crate::cursor::text_of;
+use crate::cursor::{self, row_text, text_of};
 use crate::views::context::{Item, Press};
 use crate::views::markdown::{self, TextPos, TextRange, TextTouch};
 use crate::views::output::Output;
-use crate::views::transcript::{BlockTextSelection, Touch, user_prompt_markdown};
+use crate::views::transcript::{BlockTextSelection, RowId, Touch, UnitKey, user_prompt_markdown};
 use gpui::{ClipboardItem, Context, Pixels, Point, Window};
 use mu_front::block::{Block, BlockId, ImageRef};
 use mu_front::text::markdown::Markdown;
@@ -44,6 +44,7 @@ pub(super) struct Pointer {
     anchor: Option<Vec<BlockId>>,
     /// The unit it reached since.
     head: Option<Vec<BlockId>>,
+    rows: HashSet<RowId>,
     /// Character/word selection anchor inside one block.
     text_anchor: Option<TextAnchor>,
     /// Character/word selection head inside the same block.
@@ -71,8 +72,21 @@ impl Pointer {
 impl SessionView {
     pub(super) fn touch(&mut self, touch: Touch, window: &mut Window, cx: &mut Context<Self>) {
         match touch {
+            Touch::Row(row) => {
+                if let Some(cursor) = &mut self.cursor {
+                    cursor.point(row);
+                    self.sync_cursor_style();
+                    cx.notify();
+                }
+                return;
+            }
             Touch::Down(ids) => {
                 self.pointer.menu = None;
+                if let Some(row) = self.hit_row(&ids)
+                    && let Some(cursor) = &mut self.cursor
+                {
+                    cursor.point(row);
+                }
                 self.pointer.anchor = Some(ids);
                 self.pointer.head = None;
                 self.pointer.text_anchor = None;
@@ -94,6 +108,11 @@ impl SessionView {
             Touch::Text(block, text_touch) => match text_touch {
                 TextTouch::Down { span, offset, click_count, word, len } => {
                     self.pointer.menu = None;
+                    if let Some(row) = self.hit_row(&[block])
+                        && let Some(cursor) = &mut self.cursor
+                    {
+                        cursor.point(row);
+                    }
                     self.pointer.anchor = Some(vec![block]);
                     self.pointer.head = None;
                     let (unit, head) = match click_count {
@@ -132,7 +151,7 @@ impl SessionView {
             Touch::Menu(ids, at) => {
                 let Some(block) = ids.first().copied() else { return };
                 let keep_text = self.transcript.text_selection.is_some_and(|s| s.block == block);
-                if !keep_text && !self.transcript.selected.contains(&block) {
+                if !keep_text && !self.transcript.selected.iter().any(|r| r.anchor == block) {
                     self.pointer.text_anchor = None;
                     self.pointer.text_head = None;
                     self.pointer.anchor = None;
@@ -141,7 +160,8 @@ impl SessionView {
                 self.pointer.menu = Some(Menu { at, block });
             }
         }
-        self.sync_selection();
+        self.capture_pointer_rows();
+        self.sync_cursor_style();
         cx.notify();
     }
 
@@ -172,39 +192,43 @@ impl SessionView {
         (!range.is_empty()).then_some(BlockTextSelection { block: a.block, range })
     }
 
-    /// The blocks between the anchor and the head, as the entries now stand.
-    fn selection(&self) -> Vec<BlockId> {
-        if self.text_selection().is_some() {
-            return Vec::new();
-        }
-        let (Some(anchor), Some(head)) = (&self.pointer.anchor, &self.pointer.head) else { return Vec::new() };
-        let entries = self.agent.entries();
-        let at = |ids: &[BlockId]| entries.iter().position(|e| ids.contains(&e.id));
-        let (Some(a), Some(h)) = (at(anchor), at(head)) else { return Vec::new() };
-        let last = |ids: &[BlockId]| entries.iter().rposition(|e| ids.contains(&e.id)).unwrap_or(0);
-        let (lo, hi) = (a.min(h), last(anchor).max(last(head)).max(a).max(h));
-        entries[lo..=hi.min(entries.len() - 1)].iter().map(|e| e.id).collect()
+    /// Match a row's own source IDs first; for text within an
+    /// aggregated row choose the deepest visible row containing its source.
+    fn hit_row(&self, ids: &[BlockId]) -> Option<RowId> {
+        let keys = self.unit_keys.iter().rev();
+        keys.clone()
+            .find(|k| k.row().is_some() && k.ids().as_slice() == ids)
+            .or_else(|| {
+                let id = ids.first()?;
+                keys.filter(|k| k.row().is_some()).find(|k| k.sources().contains(id))
+            })
+            .and_then(UnitKey::row)
     }
 
-    /// Puts the selection where the transcript draws it.
-    pub(super) fn sync_selection(&mut self) {
-        let text_sel = self.text_selection();
-        if self.transcript.text_selection != text_sel {
-            self.transcript.text_selection = text_sel;
+    fn capture_pointer_rows(&mut self) {
+        self.pointer.rows.clear();
+        if self.text_selection().is_some() {
+            return;
         }
-        let ids: HashSet<BlockId> = self.selection().into_iter().collect();
+        let (Some(anchor), Some(head)) = (&self.pointer.anchor, &self.pointer.head) else { return };
+        let at = |ids: &[BlockId]| cursor::index(&self.unit_keys, self.hit_row(ids)?);
+        let (Some(a), Some(h)) = (at(anchor), at(head)) else { return };
+        self.pointer.rows = self.unit_keys[a.min(h)..=a.max(h)].iter().filter_map(UnitKey::row).collect();
+    }
+
+    pub(super) fn sync_cursor_style(&mut self) {
+        self.transcript.cursor = self.cursor.as_ref().and_then(|c| c.at);
+        let marks = self.cursor.as_ref().map(|c| &c.marks);
+        match marks {
+            Some(marks) if *self.transcript.marked != *marks => self.transcript.marked = Rc::new(marks.clone()),
+            None if !self.transcript.marked.is_empty() => self.transcript.marked = Rc::default(),
+            _ => {}
+        }
+        self.transcript.text_selection = self.text_selection();
+        let range = self.cursor.iter().flat_map(|c| &c.range);
+        let ids = self.pointer.rows.iter().chain(range).copied().collect();
         if *self.transcript.selected != ids {
             self.transcript.selected = Rc::new(ids);
-        }
-    }
-
-    /// Puts the cursor's marks where the transcript draws them.
-    pub(super) fn sync_marks(&mut self) {
-        let marks = self.cursor.as_ref().map_or(&[][..], |c| c.marks.as_slice());
-        let same =
-            self.transcript.marked.len() == marks.len() && marks.iter().all(|m| self.transcript.marked.contains(m));
-        if !same {
-            self.transcript.marked = Rc::new(marks.iter().copied().collect());
         }
     }
 
@@ -242,7 +266,7 @@ impl SessionView {
             return;
         }
         self.pointer = Default::default();
-        self.sync_selection();
+        self.sync_cursor_style();
         cx.notify();
     }
 
@@ -266,8 +290,11 @@ impl SessionView {
                 return vec![text];
             }
         }
-        let selected = &self.transcript.selected;
-        self.agent.entries().iter().filter(|e| selected.contains(&e.id)).filter_map(|e| text_of(&e.block)).collect()
+        self.unit_keys
+            .iter()
+            .filter(|key| key.row().is_some_and(|row| self.pointer.rows.contains(&row)))
+            .filter_map(|key| row_text(&self.agent, key))
+            .collect()
     }
 
     /// Cmd+C with blocks selected: their text goes to the clipboard. `false` when nothing is selected, and the key

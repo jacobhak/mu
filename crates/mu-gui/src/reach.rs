@@ -60,6 +60,7 @@ const PALETTE_ONLY: &[(&[Id], &str)] = &[
         &[("chat", "pop_queue"), ("chat", "edit_external"), ("chat", "toggle_todo"), ("chat", "preview_attachment")],
         "composer and overlay actions, on the session's keys",
     ),
+    (&[("chat", "browse_transcript")], "keyboard navigation of the session transcript"),
 ];
 
 /// Chat binds that are the composer engine's own keys (`mu-front` `composer.rs`): the field reads them, no action

@@ -265,6 +265,78 @@ fn picture_png() -> Vec<u8> {
         .unwrap();
     png
 }
+#[gpui::test]
+fn browse_transcript_explores_and_copies_folded_work(cx: &mut TestAppContext) {
+    const COMMAND: &str = "echo outline-check-passed";
+    const REPLY: &str = "The outline check passed.";
+    let say: Say = Arc::new(|body| {
+        if is_title_request(body) {
+            return text_reply("Outline check");
+        }
+        match body.matches("\"type\":\"tool_result\"").count() {
+            0 => tool_reply("outline-read-a", "read", &json!({"path": "outline.md"})),
+            1 => tool_reply("outline-read-b", "read", &json!({"path": "keyboard.md"})),
+            2 => tool_reply("outline-search", "grep", &json!({"pattern": "transcript_alias", "path": "bindings.toml"})),
+            3 => tool_reply("outline-check", "bash", &json!({"command": COMMAND})),
+            _ => text_reply(REPLY),
+        }
+    });
+    let env = Env::new("[permissions]\nmode = \"yolo\"\n", say);
+    std::fs::write(env.work.join("outline.md"), "Browse completed work.\n").unwrap();
+    std::fs::write(env.work.join("keyboard.md"), "The shortcut opens Browse Transcript.\n").unwrap();
+    std::fs::write(env.work.join("bindings.toml"), "transcript_alias = 'browse'\n").unwrap();
+
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "Read the outline and verify the keyboard notes.");
+    app.wait_for("the completed reply", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.agent().busy() && v.transcript_text().contains(REPLY))
+    });
+
+    // Clear the clipboard before each probe so a key that did nothing cannot pass with stale text.
+    let copy = |app: &mut App, keys: &str| {
+        app.vcx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+        app.press(keys);
+        app.clipboard().unwrap_or_default()
+    };
+    app.press("ctrl-shift-r end");
+    assert_eq!(copy(&mut app, "y"), REPLY);
+    let work = copy(&mut app, "up y");
+    assert!(work.starts_with("4 tool calls"), "expected one compact work row: {work:?}");
+    assert!(work.lines().count() == 1 && !work.contains(COMMAND), "summary, not output: {work:?}");
+    let command = format!("$ {COMMAND}\noutline-check-passed");
+    let subtree = copy(&mut app, "shift-y");
+    let source_pos =
+        |source: &str| subtree.find(source).unwrap_or_else(|| panic!("missing {source:?} from subtree: {subtree:?}"));
+    let sources = ["outline.md", "keyboard.md", "transcript_alias", command.as_str()].map(source_pos);
+    assert!(sources.windows(2).all(|pair| pair[0] < pair[1]), "sources stay in transcript order: {subtree:?}");
+    assert_eq!(subtree.matches(command.as_str()).count(), 1, "the command and its output appear once");
+    assert!(
+        !subtree.contains("4 tool calls") && !subtree.contains("Read 2 files") && !subtree.contains(REPLY),
+        "only the source records: {subtree:?}"
+    );
+    assert_eq!(copy(&mut app, "down y"), REPLY, "closed work has no hidden cursor stops");
+
+    assert_eq!(copy(&mut app, "up right y"), work, "expand without descending");
+    let exploration = copy(&mut app, "right y");
+    assert!(
+        exploration.starts_with("Read 2 files and ran 1 search"),
+        "the first child summarizes the adjacent reads and search: {exploration:?}"
+    );
+    assert_eq!(copy(&mut app, "right right left y"), exploration, "enter exploration, then go back to its row");
+    app.press("left");
+    let selection = format!("{exploration}\n\n{command}");
+    assert_eq!(copy(&mut app, "shift-down y"), selection, "the range takes the summary and the command");
+    assert_eq!(copy(&mut app, "shift-up y"), exploration, "reversing direction shrinks the range");
+
+    app.press("shift-down space up up z");
+    assert_eq!(copy(&mut app, "y"), selection, "marks survive folding their ancestor");
+    assert_eq!(copy(&mut app, "shift-y"), subtree, "subtree copy ignores marks");
+    assert_eq!(copy(&mut app, "down shift-y"), REPLY, "folding work hides its descendants again");
+    app.press("enter");
+    let quoted = format!("> {exploration}\n\n> $ echo outline-check-passed\n> outline-check-passed\n\n");
+    app.vcx.read_entity(&view, |v, cx| assert_eq!(v.composer_text(cx), quoted));
+}
 
 #[gpui::test]
 fn a_pasted_picture_is_sent_shown_as_a_thumbnail_and_opens_like_quick_look(cx: &mut TestAppContext) {

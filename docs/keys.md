@@ -51,6 +51,7 @@ The defaults below are what mu does without any `[keys]` section.
 | `toggle_grow` | `ctrl+shift+g` | The desktop app's composer: grow or shrink the field. |
 | `edit_external` | `ctrl+g` | Edit the line in `$EDITOR`. |
 | `reply` | `ctrl+r` | The reply picker. |
+| `browse_transcript` | `ctrl+shift+r` | Desktop: navigate and select transcript rows. |
 | `jobs` | `alt+j` | The jobs panel. |
 | `job_cancel` | `alt+k` | Cancel the marked job. |
 | `job_next`, `job_prev` | `alt+down`, `alt+up` | Mark the next or previous job. |
@@ -158,7 +159,7 @@ Counts (`3j`, `3[`) are typed digits, not binds.
 | `block_prev`, `block_next` | `{` / `}` | Previous or next block. |
 | `prev_reply`, `next_reply` | `[`, `shift+tab`, `ctrl+alt+[` / `]`, `tab`, `ctrl+alt+]` | Older or newer reply (`ctrl+alt` is how some terminals report AltGr). |
 
-The desktop app's transcript cursor reads these too (the terminal's reply picker ignores them):
+In **Browse Transcript**, up and down move between visible rows. Left collapses a row or goes to its parent. Right expands a row or enters its first child. Shift+Up/Down extends a range. Space marks a row or the range. Copy and quote use a group's summary; `Y` copies its retained contents instead. These actions are specific to the desktop transcript:
 
 | Action | Default | |
 |---|---|---|

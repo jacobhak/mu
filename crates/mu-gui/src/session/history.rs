@@ -74,6 +74,7 @@ impl SessionView {
                         this.agent.local(Block::Error { text: format!("cannot read earlier history: {why}") });
                     }
                 }
+                this.sync_units();
                 cx.notify();
             });
         })
