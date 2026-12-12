@@ -481,6 +481,18 @@ pub static BUILTINS: &[Builtin] = &[
         def: Some(|| tool_def("chart", chart::description(), chart::schema())),
         call: dispatch!("chart", |_t, a: chart::Args| chart::run(a)),
     },
+    Builtin {
+        name: "name_session",
+        access: Access::Read,
+        def: Some(|| {
+            tool_def(
+                "name_session",
+                "Name an untitled top-level session. Call alongside your first action, without delaying the user's task. Use 3–6 concrete words, at most 48 characters, and never include secrets.",
+                json!({"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}),
+            )
+        }),
+        call: dispatch!("name_session", |_t, a: NameSessionArgs| name_session(a)),
+    },
     // Offered per session (modes, jobs, custom agents), so no static definition. A mode's exit tool
     // is not here: `Tools::call` routes it by the active mode.
     Builtin {
@@ -526,6 +538,21 @@ pub static BUILTINS: &[Builtin] = &[
         call: dispatch!("yield", |t, a: yield_::Args| t.yield_result(a)),
     },
 ];
+
+#[derive(serde::Deserialize)]
+struct NameSessionArgs {
+    title: String,
+}
+
+fn name_session(args: NameSessionArgs) -> ToolOutput {
+    let title = args.title.trim();
+    if args.title.chars().any(char::is_control) || title.is_empty() || title.chars().count() > 48 {
+        return ToolOutput::err("Title must be nonblank, at most 48 characters, and contain no control characters.");
+    }
+    let mut out = ToolOutput::ok("Session title accepted.");
+    out.details = Some(json!({"title": title}));
+    out
+}
 
 /// The built-ins the shell arm of the tool experiment does not offer.
 pub const SHELL_ARM_DROPPED: [&str; 3] = ["grep", "glob", "write"];
@@ -632,7 +659,10 @@ mod table_tests {
     #[test]
     fn one_table_drives_names_definitions_and_dispatch() {
         let names: Vec<String> = Tools::definitions().into_iter().map(|d| d.name).collect();
-        assert_eq!(names, ["read", "write", "edit", "bash", "grep", "glob", "set_cwd", "todo", "ask", "chart"]);
+        assert_eq!(
+            names,
+            ["read", "write", "edit", "bash", "grep", "glob", "set_cwd", "todo", "ask", "chart", "name_session"]
+        );
         assert!(is_builtin("task") && is_builtin("enter_mode") && is_builtin("wait"));
         assert!(!is_builtin("propose_plan"), "an exit tool belongs to a mode, not the table");
         assert!(!names.contains(&"wait".to_string()), "wait is session-only");

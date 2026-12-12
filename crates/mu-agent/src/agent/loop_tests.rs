@@ -835,6 +835,76 @@ fn delegated_roles_reach_the_top_level_prompt_and_task_schema_only() {
     });
 }
 
+fn name_session_script(title: &str) -> Vec<Result<Message, ProviderError>> {
+    vec![
+        Ok(assistant(
+            vec![Block::ToolCall {
+                id: "name".into(),
+                name: "name_session".into(),
+                arguments: json!({"title": title}),
+            }],
+            StopReason::ToolUse,
+        )),
+        Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+    ]
+}
+
+#[test]
+fn name_session_sets_the_live_title_and_persists_it() {
+    run(async {
+        let title = "Fix flaky session tests";
+        let (mut a, _rx) = agent(name_session_script(title));
+        assert!(a.tool_defs().iter().any(|d| d.name == "name_session"));
+        assert_eq!(a.snapshot().title, None);
+
+        a.turn(Some("Investigate the flaky tests".into())).await;
+        assert!(!results(&a)[0].0);
+        assert_eq!(a.snapshot().title.as_deref(), Some(title));
+
+        let path = a.session.as_ref().unwrap().path.clone();
+        a.end_session().await;
+        a.reset_conversation();
+        assert!(a.load_session(&path).await);
+        assert_eq!(a.snapshot().title.as_deref(), Some(title));
+    });
+}
+
+#[test]
+fn name_session_does_not_replace_an_existing_title() {
+    run(async {
+        let title = "My investigation";
+        let (mut a, _rx) = agent(name_session_script("Replacement title"));
+        assert!(a.ensure_session().await);
+        let session = a.session.as_mut().unwrap();
+        session.set_title(title, TitleSource::User);
+        let path = session.path.clone();
+        a.end_session().await;
+        a.reset_conversation();
+        assert!(a.load_session(&path).await);
+        assert_eq!(a.snapshot().title.as_deref(), Some(title));
+
+        a.turn(Some("Investigate the flaky tests".into())).await;
+        assert_eq!(a.snapshot().title.as_deref(), Some(title));
+        let loaded = mu_session::session::format::load(&path).unwrap();
+        assert_eq!(loaded.title.as_deref(), Some(title));
+    });
+}
+
+#[test]
+fn name_session_is_unavailable_to_subagents() {
+    run(async {
+        let (mut a, _rx) = agent_run(
+            name_session_script("Subagent title"),
+            Configs::default(),
+            RunConfig { subagent: true, ..Default::default() },
+        );
+        assert!(!a.tool_defs().iter().any(|d| d.name == "name_session"));
+
+        a.turn(Some("Investigate the flaky tests".into())).await;
+        assert_eq!(a.snapshot().title, None);
+    });
+}
+
 fn bash_call(id: &str, args: serde_json::Value) -> Block {
     Block::ToolCall { id: id.into(), name: "bash".into(), arguments: args }
 }
