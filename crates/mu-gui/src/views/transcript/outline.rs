@@ -180,11 +180,11 @@ impl Node {
                 _ => false,
             };
             let is_call = matches!(&e.block, Block::Call(_));
-            let default = e.fold.expanded() || is_call || p.running || !node.live.is_empty();
+            let default = e.fold.expanded() || is_call || p.running;
             node.running |= matches!(&e.block, Block::Tool(_)) && p.running;
             node.has_open_detail = p.detail && e.fold.expanded();
             let open = st.folds.get(&row).copied().unwrap_or(default);
-            node.detail = (p.detail || !node.live.is_empty()).then_some(open || required);
+            node.detail = p.detail.then_some(open || required);
             node.compact =
                 node.detail != Some(true) && !matches!(&e.block, Block::Result { images, .. } if !images.is_empty());
             node.what = What::Tool(id, e.generation, Rc::new(p));
@@ -234,14 +234,14 @@ impl Node {
     }
 }
 
-/// Pin each active job to one retained launch, not to every status/wait call that mentions it.
+/// Launches keep status badges; the cards follow the transcript in job-list order.
 fn jobs(
     v: &AgentView,
     tool_rows: &HashMap<String, BlockId>,
     by_call: &HashMap<&str, BlockId>,
 ) -> (HashMap<BlockId, Vec<LiveJob>>, Vec<LiveJob>) {
     let mut at = HashMap::<_, Vec<_>>::new();
-    let mut loose = Vec::new();
+    let mut cards = Vec::new();
     let now = SystemTime::now();
     for j in v.jobs.iter().filter(|j| j.state.is_active()) {
         let job = LiveJob {
@@ -255,12 +255,11 @@ fn jobs(
         };
         let anchor = tool_rows.get(&j.name).or_else(|| j.call.as_deref().and_then(|id| by_call.get(id)));
         if let Some(id) = anchor {
-            at.entry(*id).or_default().push(job);
-        } else {
-            loose.push(job);
+            at.entry(*id).or_default().push(job.clone());
         }
+        cards.push(job);
     }
-    (at, loose)
+    (at, cards)
 }
 
 fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
@@ -295,9 +294,8 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
             }
         }
     }
-    let (mut attached, loose) = jobs(v, &launches, &by_call);
-    let active: HashMap<_, _> =
-        attached.values().flatten().chain(&loose).map(|job| (job.name.clone(), job.clone())).collect();
+    let (mut attached, cards) = jobs(v, &launches, &by_call);
+    let active = cards.iter().map(|job| (job.name.clone(), job.clone())).collect();
     let make_entry = |e: &Entry, live: Vec<LiveJob>| {
         let call = match &e.key {
             Some(Key::Call(call)) => Some(call.as_str()),
@@ -354,12 +352,7 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
         section.push(node);
     }
     finish_turn(&mut roots, prompt, section, &active);
-    // Without a retained launch, keep the job visible but do not assign it to an unrelated turn.
-    for job in loose {
-        let mut node = Node::new(What::Job(job));
-        node.compact = matches!(&node.what, What::Job(job) if job.kind == JobKind::Bash);
-        roots.push(node);
-    }
+    roots.extend(cards.into_iter().map(|job| Node::new(What::Job(job))));
     roots
 }
 
@@ -745,6 +738,26 @@ mod tests {
         assert!(visible[0].summary().unwrap().starts_with("Subagent Drive · Running"));
         assert_eq!(visible.iter().skip(1).map(|k| k.live.len()).sum::<usize>(), 1);
         assert!(matches!(&visible[2].what, What::Tool(_, _, p) if !p.failed && p.activity == Activity::Wait));
+
+        let mut st = TranscriptState::default();
+        set_open(&mut v, &mut st, visible[0].row().unwrap(), false);
+        call(&mut v, "build", "bash", json!({"command":"make", "async":true}), ToolOutput::ok(""));
+        let mut build = v.jobs[0].clone();
+        build.name = "Build".into();
+        build.kind = JobKind::Bash;
+        build.call = Some("build".into());
+        v.on_event(AgentEvent::Jobs(vec![v.jobs[0].clone(), build.clone()]));
+        let reply = v.push_block(Block::prose("Checking both results", true));
+        let visible = keys(&v, &st);
+        let tail = &visible[unit_index(&visible, reply).unwrap() + 1..];
+        assert_eq!(tail.len(), 2);
+        assert!(matches!(&tail[0].what, What::Job(j) if j.name == "Drive"));
+        assert!(matches!(&tail[1].what, What::Job(j) if j.name == "Build"));
+        build.state = SubagentState::Done;
+        v.on_event(AgentEvent::Jobs(vec![v.jobs[0].clone(), build]));
+        let visible = keys(&v, &st);
+        assert!(matches!(&visible.last().unwrap().what, What::Job(j) if j.name == "Drive"));
+        assert_eq!(visible.iter().filter(|k| matches!(k.what, What::Job(_))).count(), 1);
     }
 
     #[test]

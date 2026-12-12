@@ -367,7 +367,7 @@ fn draw_unit(
         What::Entry(..) => e.map_or_else(|| div().into_any_element(), |e| entry(cx, e, here)),
         What::Tool(_, _, p) => e.map_or_else(|| div().into_any_element(), |e| tool_row(cx, here, key, e, p, cursor)),
         What::Group(h, _) => group_row(cx, here, key, e, h, cursor, hidden_marks),
-        What::Job(job) => job_row(cx, here, job, false),
+        What::Job(job) => job_row(cx, here, job),
         What::Thoughts { rows, shown } => {
             let rows: Vec<_> = rows.iter().filter_map(|(id, _)| cx.v.entry(*id)).collect();
             thoughts(cx, &rows, *shown, here)
@@ -537,12 +537,7 @@ fn tool_row(cx: &Cx<'_>, here: &Here, key: &UnitKey, e: &Entry, p: &Presentation
     }
     if key.expanded == Some(true) {
         let body = tool_detail(cx, here, e);
-        col = col.child(div().pl(pt(ty::BODY.line + metrics::STACK)).min_w_0().child(body).children(
-            key.live.iter().enumerate().map(|(i, job)| {
-                let card = Here { group: format!("{}-job-{i}", here.group), on: here.on };
-                job_row(cx, &card, job, true)
-            }),
-        ));
+        col = col.child(div().pl(pt(ty::BODY.line + metrics::STACK)).min_w_0().child(body));
     }
     col.into_any_element()
 }
@@ -566,7 +561,7 @@ fn has_command_well(block: &Block) -> bool {
     }
 }
 
-fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob, show_detail: bool) -> AnyElement {
+fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
     let status = cx.v.jobs.iter().find(|j| j.name == job.name && j.state.is_active());
     let now = SystemTime::now();
     if job.kind == JobKind::Subagent {
@@ -589,7 +584,7 @@ fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob, show_detail: bool) -> AnyEle
         running: true,
     };
     let head = outline_head(cx, here, None, &heading, Icon::Terminal, false, false);
-    let body = status.filter(|_| show_detail).map(|j| {
+    let body = status.map(|j| {
         let out = cx.v.job_out.get(&j.name).map(String::as_str);
         let d = JobBlock::details(j, now, out, cx.st.limits.bash_tail);
         details(cx, here, &d)
