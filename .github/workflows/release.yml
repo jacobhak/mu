@@ -4,6 +4,11 @@ on:
     tags: ['mu-*']
   # Dry run: builds and tests both platforms without publishing a release.
   workflow_dispatch:
+    inputs:
+      release_cache:
+        description: Use the release cache (requires a ref allowed by mu-release-cache)
+        type: boolean
+        default: false
 # Builds only read the repository; the release job below adds what publishing needs.
 permissions:
   contents: read
@@ -18,6 +23,8 @@ jobs:
     # A hung step otherwise holds the runner for GitHub's 6 h default.
     timeout-minutes: 60
     container: ubuntu:22.04
+    # The job container does not inherit the ARC runner's compiler cache.
+    environment: ${{ (github.event_name == 'push' || inputs.release_cache) && 'mu-release-cache' || '' }}
     env:
       # The container installs shellcheck below, so here a missing one is a failure.
       MU_REQUIRE_SHELLCHECK: 1
@@ -39,9 +46,35 @@ jobs:
       # (scripts/shellcheck.sh's `git ls-files`) fails with "dubious ownership".
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: rustup toolchain install
+      - name: Install sccache
+        if: github.event_name == 'push' || inputs.release_cache
+        run: |
+          curl -fsSL -o /tmp/sccache.tar.gz https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-unknown-linux-musl.tar.gz
+          echo '178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80  /tmp/sccache.tar.gz' | sha256sum -c -
+          tar xzf /tmp/sccache.tar.gz -C /usr/local/bin --strip-components=1 sccache-v0.21.0-x86_64-unknown-linux-musl/sccache
+      - name: Start the Linux release cache
+        if: github.event_name == 'push' || inputs.release_cache
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          SCCACHE_BUCKET: mu-release-sccache
+          SCCACHE_ENDPOINT: https://minio.minio.svc.cluster.local
+          SCCACHE_REGION: us-east-1
+          SCCACHE_S3_USE_SSL: 'true'
+          SCCACHE_IDLE_TIMEOUT: '0'
+        run: |
+          test -n "$AWS_ACCESS_KEY_ID" && test -n "$AWS_SECRET_ACCESS_KEY" || exit 1
+          export SSL_CERT_FILE=/tmp/release-ca.crt
+          cat /etc/ssl/certs/ca-certificates.crt /var/run/secrets/kubernetes.io/serviceaccount/ca.crt > "$SSL_CERT_FILE"
+          sccache --start-server
+          echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
       - run: scripts/ci-checks.sh
+      - if: env.RUSTC_WRAPPER == 'sccache'
+        run: sccache --show-stats && sccache --zero-stats
       - run: cargo build --release --workspace --locked
       - run: scripts/build-mcp-http.sh build
+      - if: always() && env.RUSTC_WRAPPER == 'sccache'
+        run: sccache --show-stats
       - run: scripts/package.sh linux-x64
       - run: scripts/package-gui.sh
       - uses: actions/upload-artifact@v4
