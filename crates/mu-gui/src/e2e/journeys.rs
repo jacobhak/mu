@@ -1042,6 +1042,15 @@ fn fleet_env() -> Env {
     Env::with_fleet("[permissions]\nmode = \"ask\"\n", model())
 }
 
+#[gpui::test]
+fn a_remote_release_offers_review_without_installing(cx: &mut TestAppContext) {
+    let env = fleet_env();
+    let mut app = App::launch(cx);
+    app.wait_for("Review software updates", |app| app.bounds("software").is_some());
+    app.click("software");
+    assert!(!env.home.join("old-updated").exists());
+}
+
 /// The Updates card lists a remote whose agents run an older build; its `Update` runs the remote's update command
 /// off the window's thread, and the card goes once the next poll finds nothing stale.
 #[gpui::test]

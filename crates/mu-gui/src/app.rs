@@ -254,6 +254,7 @@ pub fn open_main_window(
     let sources = cfg.mu.sessions.effective_sources();
     shell.update(cx, |s, cx| {
         s.set_sources(sources, cx);
+        s.enable_updates(cfg.mu.update.check, cx);
         s.start_prs(cfg.mu.github.enabled, cx);
     });
     if let Some((_, Err(why))) = &workspace {

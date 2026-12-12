@@ -32,6 +32,7 @@ pub fn scenes() -> Vec<Scene> {
         build,
     };
     vec![
+        s("Updates", false, |t, _, _| crate::updates::scene(t).into_any_element()),
         s("accounts", false, accounts),
         s("models, second host", false, models_second_host),
         s("web search", false, web_search),

@@ -276,7 +276,11 @@ impl Env {
             );
             let stale =
                 |n: u32| json!({"remote": "stale", "update": [stale_update.display().to_string()], "stale_agents": n});
-            let old = json!({"remote": "old", "update": [old_update.display().to_string()]});
+            let status = script(
+                "old-status",
+                format!("echo '{}'", json!({"version":"1", "update":{"status":"available","tag":"2"}})),
+            );
+            let old = json!({"remote": "old", "update": [old_update.display().to_string()], "status":[status.display().to_string()]});
             let old_row = json!({"id": "oldagent", "cwd": "/tmp", "started": 1, "title": "Old agent", "host": "old",
                                  "attach": [old_attach.display().to_string()]});
             let fleet_source = script(

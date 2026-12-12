@@ -137,6 +137,7 @@ pub struct UpdateOpts {
     pub force: bool,
     /// `--upstream [TOOL]`: only the upstream omp/pi, not mu.
     pub upstream: Option<Option<String>>,
+    pub runtime: Option<String>,
 }
 
 impl UpdateOpts {
@@ -147,6 +148,9 @@ impl UpdateOpts {
         }
         if self.force {
             a.push("--force".into());
+        }
+        if let Some(runtime) = &self.runtime {
+            a.extend(["--runtime".into(), runtime.clone()]);
         }
         if let Some(tool) = &self.upstream {
             a.push("--upstream".into());
@@ -774,7 +778,9 @@ esac
     #[test]
     fn verb_arguments_follow_mu_updates_and_restarts_flags() {
         assert!(UpdateOpts::default().args().is_empty());
-        let u = UpdateOpts { tag: Some("t".into()), force: true, upstream: None };
+        let runtime = UpdateOpts { runtime: Some("claude".into()), ..Default::default() };
+        assert_eq!(runtime.args(), ["--runtime", "claude"]);
+        let u = UpdateOpts { tag: Some("t".into()), force: true, ..Default::default() };
         assert_eq!(u.args(), ["--tag", "t", "--force"]);
         let any = UpdateOpts { upstream: Some(None), ..Default::default() };
         assert_eq!(any.args(), ["--upstream"]);

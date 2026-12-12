@@ -123,6 +123,9 @@ enum Cmd {
         /// Only bring the remote's omp and pi (or the named one) to their pins; `mu` and the agents stay as they are.
         #[arg(long, value_name = "omp|pi", num_args = 0..=1, conflicts_with_all = ["tag", "force"])]
         upstream: Option<Option<String>>,
+        /// Update only this configured runtime; leave agents running.
+        #[arg(long, value_parser = ["claude", "antigravity"], conflicts_with_all = ["tag", "force", "upstream"], requires = "name")]
+        runtime: Option<String>,
         /// Seconds a busy agent may take to end its turn before it is restarted.
         #[arg(long, value_name = "SECONDS")]
         wait: Option<u64>,
@@ -238,9 +241,9 @@ fn dispatch() -> Result<i32> {
         Some(Cmd::Check { name, full, agent }) => rows::check(&name, full, agent.as_deref()),
         Some(Cmd::Rows { name }) => rows::rows(name.as_deref()),
         Some(Cmd::Status { name, json }) => fleet::status(name.as_deref(), json),
-        Some(Cmd::Update { name, all: _, tag, force, no_restart, upstream, wait, json }) => {
-            let opts = adapter::UpdateOpts { tag, force, upstream };
-            let restart = !no_restart && opts.upstream.is_none();
+        Some(Cmd::Update { name, all: _, tag, force, no_restart, upstream, runtime, wait, json }) => {
+            let opts = adapter::UpdateOpts { tag, force, upstream, runtime };
+            let restart = !no_restart && opts.upstream.is_none() && opts.runtime.is_none();
             fleet::update(name.as_deref(), &opts, restart, wait, json)
         }
         Some(Cmd::Restart { name, id, all: _, stale, wait, json }) => {

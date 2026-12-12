@@ -44,6 +44,7 @@ mod shots;
 mod theme;
 mod tile_views;
 mod tiling;
+mod updates;
 mod ux;
 mod views;
 mod watch;

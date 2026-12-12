@@ -664,6 +664,7 @@ const DESTRUCTIVE_PRIMITIVES: &[&str] = &[
     "stop_agent_spawned(",
     "cancel_agent(",
     "run_blocking(",
+    "install_software(",
     "terminate_group(",
     "start_kill(",
     "remove_file(",

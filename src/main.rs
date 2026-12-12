@@ -77,7 +77,8 @@ fn subcommand(sub: Sub) -> Result<i32> {
             Ok(review_cli::run_cli(review_cli::CliOpts { base, plan, focus, out, markdown }, &std::env::current_dir()?))
         }
         Sub::Deliver(a) => Ok(deliver::run_cli(a, &std::env::current_dir()?)),
-        Sub::Update { check, json, force, tag, upstream } => update::run(check, force, tag, json, upstream),
+        Sub::Update { runtime: Some(name), .. } => update::runtimes::install(&name),
+        Sub::Update { check, json, force, tag, upstream, .. } => update::run(check, force, tag, json, upstream),
         Sub::Auth { cmd } => cli::auth::run(cmd),
         Sub::Providers { cmd } => cli::providers::run(cmd),
         Sub::Web { cmd } => cli::web::run(cmd),

@@ -2,6 +2,7 @@
 //! an authenticated `gh` when the repo is private.
 //! Releases are tagged `mu-YYYYMMDD-<sha>`; the installed build knows its own sha.
 
+pub mod runtimes;
 use anyhow::{Result, bail};
 use mu_common::paths;
 use std::process::{Command, Stdio};
@@ -469,7 +470,13 @@ pub fn run(
         let tools = upstream_status();
         if json {
             let gateway = serde_json::json!({"omp": gateway_status("omp"), "pi": gateway_status("pi")});
-            println!("{}", status_json(&st, &tools, gateway));
+            let mut status = status_json(&st, &tools, gateway);
+            status["runtimes"] = runtimes::check();
+            println!("{status}");
+            // Status consumers discard stdout on failure. Runtime results are independent of GitHub.
+            if status["runtimes"].as_object().is_some_and(|tools| !tools.is_empty()) {
+                return Ok(0);
+            }
         } else {
             println!("{}", st.describe());
             for line in tools.iter().filter_map(Upstream::behind_line) {

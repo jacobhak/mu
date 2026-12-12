@@ -92,6 +92,9 @@ pub enum Sub {
         /// Bring the installed omp and pi (or just the named one) to the pins this build embeds, leaving mu itself alone.
         #[arg(long, value_name = "omp|pi", num_args = 0..=1, conflicts_with_all = ["check", "force", "tag"])]
         upstream: Option<Option<String>>,
+        /// Run the configured CLI's own updater, leaving mu alone.
+        #[arg(long, value_parser = ["claude", "antigravity"], conflicts_with_all = ["check", "force", "tag", "upstream"])]
+        runtime: Option<String>,
     },
     /// Provider API keys and the ChatGPT sign-in: `mu auth add|login|logout|list|rm|test`. A provider
     /// with a key or a sign-in is used directly, without omp.
