@@ -8,7 +8,7 @@ Never report a `-p <crate>` failure as pre-existing without verifying or fixing 
 
 Every worktree builds into its own `target/`; never share a target dir between worktrees. `scripts/start.sh` sets up sccache for the new worktree in its git-ignored `.cargo/local.toml`. Everything that changes what is built lives in tracked files (the dev profile, `.cargo/config.toml`), never in a CI environment or a wrapper. A worktree with an untracked `.cargo/config.toml` that blocks a rebase: `mv .cargo/config.toml .cargo/local.toml` first. A worktree with a `target` symlink into `.mu-target`: `rm` the symlink.
 
-PR checks run on the PR merged with `main`; if CI fails on files you didn't touch, merge `origin/main`, fix, and push.
+PR checks test the merge with `main`. For failures outside the diff, compare with CI on the tested base commit before attributing them to the PR.
 
 The desktop app, `crates/mu-gui`, is a workspace member that `scripts/ci-checks.sh` leaves out of clippy and the tests (`--exclude mu-gui`): GPUI needs system libraries on Linux (listed in `.github/runner/Dockerfile`) and a long build. `scripts/gui-checks.sh` (clippy `-D warnings`, tests, and `--shots` renders for `-p mu-gui`) runs in the `gui-linux` and `macos` jobs of `ci.yml` when GUI-relevant paths change. The rules for changing the app are in `crates/mu-gui/AGENTS.md`. cargo-deny still covers its dependency tree. On macOS it builds with only the Command Line Tools, because `gpui-pre-platform`'s `runtime_shaders` feature compiles the Metal shaders at run time.
 
