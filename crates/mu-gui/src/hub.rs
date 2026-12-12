@@ -46,6 +46,7 @@ pub struct Hub {
     /// `[sessions] sources`, which each poll reads.
     sources: Vec<Vec<String>>,
     polling: bool,
+    poll_asked: Option<Instant>,
     /// When the session files were last scanned for the list's "Recent" (a scan reads every project's directory, so
     /// it runs less often than the poll).
     recent_at: Option<Instant>,
@@ -112,6 +113,7 @@ impl Hub {
             roster: Roster::default(),
             sources: Vec::new(),
             polling: false,
+            poll_asked: None,
             recent_at: None,
             ticker: None,
             watch,
@@ -162,6 +164,10 @@ impl Hub {
         &self.roster
     }
 
+    pub fn poll_asked(&self) -> Instant {
+        self.poll_asked.unwrap_or_else(Instant::now)
+    }
+
     pub fn watch(&self) -> &Entity<Watch> {
         &self.watch
     }
@@ -200,6 +206,7 @@ impl Hub {
             return;
         }
         self.polling = true;
+        self.poll_asked = Some(Instant::now());
         #[cfg(test)]
         {
             self.polls += 1;
@@ -221,6 +228,7 @@ impl Hub {
     /// listed agents no window shows, and the windows are told.
     pub fn polled(&mut self, (local, remote, recent): Polled, cx: &mut Context<Self>) {
         self.polling = false;
+        self.roster.local_listed = local.is_ok();
         let had_recent = recent.is_some();
         if let Some(recent) = recent {
             self.roster.recent = recent;
@@ -239,6 +247,8 @@ impl Hub {
             Err(why) => self.roster.note = Some(why),
         }
         self.roster.remote = remote.rows;
+        self.roster.client_evidence = remote.client_evidence;
+        self.roster.complete_hosts = remote.complete_hosts;
         self.roster.actions = remote.actions;
         self.roster.targets = remote.targets;
         self.roster.maintain = remote.maintain;

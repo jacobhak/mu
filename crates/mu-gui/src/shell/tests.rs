@@ -519,9 +519,7 @@ fn opening_a_listed_agent_focuses_the_tile_that_shows_it_in_whichever_tab(cx: &m
     let a = session_tab(&shell, vcx);
     session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
     let b = session_tab(&shell, vcx);
-    shell.update(vcx, |s, _| {
-        s.opened.insert(b, "far/r1".into());
-    });
+    session_of(&shell, vcx, b).update(vcx, |v, _| v.bind(crate::binding::Target::remote("far/r1", saved("r1"))));
     assert_eq!(shell.read_with(vcx, |s, cx| s.session_of_row("far/r1", cx)), Some(b));
     assert_eq!(shell.read_with(vcx, |s, cx| s.session_of_row("agent-a", cx)), Some(a));
     let sessions = shell.read_with(vcx, |s, _| s.sessions.len());
@@ -662,6 +660,193 @@ fn a_remote_rows_attach_line_runs_with_its_helper_and_its_state_key() {
     let bare = serde_json::from_str::<SourceRow>(r#"{"id":"r2","host":"far"}"#).unwrap().row("far").0;
     let why = remote_link(&home, &bare).err().expect("a row with no attach command has no link");
     assert!(why.contains("no way to open it"), "{why}");
+}
+
+fn saved(id: &str) -> SavedSession {
+    SavedSession {
+        file: format!("remote/far/{id}.jsonl").into(),
+        cwd: "/w".into(),
+        attach: Some(SavedAttach { command: "true".into(), helper: None, state_key: None, host: Some("far".into()) }),
+    }
+}
+
+/// Focuses a tile for a listed remote agent whose stop command touches `mark`.
+fn remote_tile(shell: &Entity<Shell>, vcx: &mut VisualTestContext, mark: &std::path::Path, busy: bool) -> SessionKey {
+    let line = serde_json::json!({
+        "id": "r1", "host": "far", "attach": ["true"], "clients": [], "running": busy,
+        "stop": ["/bin/sh", "-c", format!("touch '{}'", mark.display())],
+    });
+    let (row, actions) = serde_json::from_value::<SourceRow>(line).unwrap().row("far");
+    session_tab(shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.roster.remote = vec![row];
+        s.roster.actions.insert(("far".into(), "r1".into()), actions);
+        let k = s.new_session(window, cx);
+        s.sessions[&k].update(cx, |v, _| v.bind(crate::binding::Target::remote("far/r1", saved("r1"))));
+        s.tab_mut().split(Some(Axis::Row), ViewKind::Session(k));
+        s.after_change(window, cx);
+        k
+    })
+}
+
+#[gpui::test]
+fn stop_agent_in_a_tile_on_a_remote_agent_runs_the_rows_stop(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let dir = mu_testutil::tmp();
+    let mark = dir.path().join("stopped");
+    remote_tile(&shell, vcx, &mark, false);
+    let note = shell.update_in(vcx, |s, window, cx| {
+        s.note = None;
+        s.window_action("stop_agent", window, cx);
+        s.note.as_ref().map(ToString::to_string)
+    });
+    assert_eq!(note, None, "a remote tile has an agent to stop");
+    vcx.run_until_parked();
+    assert!(mark.exists(), "the row's stop ran");
+}
+
+fn close_tile(shell: &Entity<Shell>, vcx: &mut VisualTestContext) {
+    shell.update_in(vcx, |s, window, cx| {
+        s.window_action("close_tile", window, cx);
+    });
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn closing_the_last_tile_on_an_idle_agent_asks_whether_to_stop_it(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let dir = mu_testutil::tmp();
+    let mark = dir.path().join("stopped");
+    remote_tile(&shell, vcx, &mark, false);
+    close_tile(&shell, vcx);
+    assert!(vcx.has_pending_prompt(), "the default asks");
+    vcx.simulate_prompt_answer("Keep Running");
+    vcx.run_until_parked();
+    assert!(!mark.exists(), "Keep Running leaves the agent running");
+
+    remote_tile(&shell, vcx, &mark, false);
+    close_tile(&shell, vcx);
+    vcx.simulate_prompt_answer("Stop Agent");
+    vcx.run_until_parked();
+    assert!(mark.exists(), "Stop Agent stops it");
+}
+
+#[gpui::test]
+fn confirming_a_close_keeps_an_agent_a_new_poll_marks_busy(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let dir = mu_testutil::tmp();
+    let mark = dir.path().join("stopped");
+    for (running, waiting) in [(true, false), (false, true)] {
+        remote_tile(&shell, vcx, &mark, false);
+        close_tile(&shell, vcx);
+        assert!(vcx.has_pending_prompt(), "the agent was idle at close");
+
+        let (hub, remote) = shell.read_with(vcx, |s, _| {
+            let mut rows = s.roster.remote.clone();
+            rows[0].live.running = running;
+            rows[0].live.waiting = waiting;
+            let remote = Remote { rows, actions: s.roster.actions.clone(), ..Remote::default() };
+            (s.hub.clone(), remote)
+        });
+        hub.update(vcx, |h, cx| h.polled((Ok(Vec::new()), remote, None), cx));
+        vcx.run_until_parked();
+        vcx.simulate_prompt_answer("Stop Agent");
+        vcx.run_until_parked();
+        assert!(!mark.exists(), "confirmation must keep a busy agent (running={running}, waiting={waiting})");
+    }
+}
+
+#[gpui::test]
+fn closing_a_tab_stops_its_idle_agent_but_keeps_its_busy_agent(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let dir = mu_testutil::tmp();
+    let mark = dir.path().join("stopped");
+    shell.update(vcx, |s, _| s.opts.gui.close_agent = mu_base::config::CloseAgent::Stop);
+
+    let remaining = session_tab(&shell, vcx);
+    for busy in [true, false] {
+        remote_tile(&shell, vcx, &mark, busy);
+        shell.update_in(vcx, |s, window, cx| {
+            s.window_action("close_tab", window, cx);
+            assert_eq!(s.tabs.len(), 1, "Close Tab should remove the remote agent's tab");
+            assert_eq!(s.focused_session(), Some(remaining), "the other tab remains open");
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.has_pending_prompt(), "Stop does not ask");
+        assert_eq!(mark.exists(), !busy, "Close Tab should only stop idle agents");
+    }
+}
+
+#[gpui::test]
+fn close_agent_keep_and_stop_do_as_they_say_without_asking(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let dir = mu_testutil::tmp();
+    let mark = dir.path().join("stopped");
+    shell.update(vcx, |s, _| s.opts.gui.close_agent = mu_base::config::CloseAgent::Keep);
+    remote_tile(&shell, vcx, &mark, false);
+    close_tile(&shell, vcx);
+    assert!(!vcx.has_pending_prompt() && !mark.exists(), "keep: nothing asked, nothing stopped");
+
+    shell.update(vcx, |s, _| s.opts.gui.close_agent = mu_base::config::CloseAgent::Stop);
+    remote_tile(&shell, vcx, &mark, false);
+    close_tile(&shell, vcx);
+    assert!(!vcx.has_pending_prompt() && mark.exists(), "stop: stopped without a question");
+}
+
+#[gpui::test]
+fn closing_a_tile_keeps_an_agent_shown_in_another_window(cx: &mut TestAppContext) {
+    let _env = crate::e2e::Env::new("", std::sync::Arc::new(|_| crate::e2e::text_reply("hello")));
+    let mut first = crate::e2e::App::launch(cx);
+    let mut second = first.open_window(cx, None);
+    let dir = mu_testutil::tmp();
+    let mark = dir.path().join("stopped");
+    remote_tile(&second.shell, &mut second.vcx, &mark, false);
+    remote_tile(&first.shell, &mut first.vcx, &mark, false);
+    first.shell.update(&mut first.vcx, |s, _| s.opts.gui.close_agent = mu_base::config::CloseAgent::Stop);
+    close_tile(&first.shell, &mut first.vcx);
+    assert!(!mark.exists(), "an agent shown in another window must keep running");
+    second.shell.update(&mut second.vcx, |s, _| s.opts.gui.close_agent = mu_base::config::CloseAgent::Stop);
+    close_tile(&second.shell, &mut second.vcx);
+    assert!(mark.exists(), "closing the last tile stops the idle agent");
+}
+
+#[gpui::test]
+fn closing_a_tile_on_a_busy_agent_leaves_it_running_and_asks_nothing(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let dir = mu_testutil::tmp();
+    let mark = dir.path().join("stopped");
+    shell.update(vcx, |s, _| s.opts.gui.close_agent = mu_base::config::CloseAgent::Stop);
+    remote_tile(&shell, vcx, &mark, true);
+    close_tile(&shell, vcx);
+    assert!(!vcx.has_pending_prompt() && !mark.exists(), "a turn that runs is not stopped by closing its tile");
+}
+
+#[gpui::test]
+fn a_tile_whose_agent_the_polls_stop_listing_says_it_is_gone(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    session_of(&shell, vcx, key).update(vcx, |v, _| v.set_agent_id("gone-1".into()));
+    let poll = |listed: bool, shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        let hub = shell.read_with(vcx, |s, _| s.hub.clone());
+        let local = if listed { Ok(Vec::new()) } else { Err("mu agent list failed".to_string()) };
+        hub.update(vcx, |h, cx| h.polled((local, Remote::default(), None), cx));
+        vcx.run_until_parked();
+        session_of(shell, vcx, key).read_with(vcx, |v, _| v.phase())
+    };
+    for _ in 0..5 {
+        assert_ne!(poll(false, &shell, vcx), crate::binding::Phase::Exited, "a failed list says nothing");
+    }
+    let mut phase = crate::binding::Phase::Attaching;
+    for _ in 0..=crate::binding::MISSES {
+        phase = poll(true, &shell, vcx);
+    }
+    assert_eq!(phase, crate::binding::Phase::Exited, "an agent no answered list shows is gone");
+    let note = shell.update_in(vcx, |s, window, cx| {
+        s.note = None;
+        s.window_action("stop_agent", window, cx);
+        s.note.as_ref().map(ToString::to_string)
+    });
+    assert!(note.is_some_and(|n| n.contains("not running")), "a gone agent is not stopped again");
 }
 
 #[test]

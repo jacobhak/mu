@@ -206,7 +206,7 @@ impl Render for SessionView {
         });
         self.menu.exited = matches!(self.conn, Some(ConnState::Exited { .. }));
         self.menu.can_restart = self.can_restart();
-        self.menu.has_agent = self.draft.is_none() && self.agent_id.is_some() && !self.ended;
+        self.menu.has_agent = self.draft.is_none() && self.binding.is_some() && !matches!(self.phase(), Phase::Exited);
         // An ask whose options have artifacts: in layout A the artifact is the tile's body and the header names it;
         // in layout B it is a pane beside the tile.
         let in_tile = self.ask_with_artifacts() && self.ask_layout == AskLayout::Tile;

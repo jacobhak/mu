@@ -41,16 +41,26 @@ fn control_dir_in(runtime: Option<&str>) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// ssh's options up to the host: no prompts, and one shared connection when there is a private directory for
-/// its socket.
+/// Server keepalives let the attach client detect a silent transport failure and reconnect.
+const ALIVE_EVERY: &str = "ServerAliveInterval=15";
+const ALIVE_MISSES: &str = "ServerAliveCountMax=3";
+
+// Bump the socket version when master options change: clients cannot reconfigure a running master.
+const SOCKET_PREFIX: &str = "v2-";
+
+fn control_path(dir: &Path) -> PathBuf {
+    dir.join(format!("{SOCKET_PREFIX}%C"))
+}
+
 fn options() -> Vec<String> {
-    let mut o: Vec<String> = ["-T", "-o", "BatchMode=yes"].map(String::from).to_vec();
+    let mut o: Vec<String> =
+        ["-T", "-o", "BatchMode=yes", "-o", ALIVE_EVERY, "-o", ALIVE_MISSES].map(String::from).to_vec();
     if let Ok(dir) = control_dir() {
         o.extend([
             "-o".into(),
             "ControlMaster=auto".into(),
             "-o".into(),
-            format!("ControlPath={}/%C", dir.display()),
+            format!("ControlPath={}", control_path(&dir).display()),
             "-o".into(),
             "ControlPersist=10m".into(),
         ]);
@@ -87,10 +97,67 @@ pub fn forward(host: &str, port: u16, local: u16) -> Result<Vec<Vec<String>>> {
     Ok(vec![argv(host, "true"), add])
 }
 
-pub fn unforward(host: &str, port: u16, local: u16) -> Result<Vec<String>> {
-    let mut a = options();
-    a.extend(["-O".into(), "cancel".into(), "-L".into(), forward_spec(port, local), host.to_string()]);
-    Ok(a)
+/// Fall back to the unversioned socket if cancellation fails: a live master need not own this forward.
+pub fn unforward(host: &str, port: u16, local: u16, run: impl FnMut(Vec<String>) -> Result<String>) -> Result<()> {
+    unforward_in(&control_dir()?, host, port, local, run)
+}
+
+fn unforward_in(
+    dir: &Path,
+    host: &str,
+    port: u16,
+    local: u16,
+    mut run: impl FnMut(Vec<String>) -> Result<String>,
+) -> Result<()> {
+    // Let OpenSSH resolve %C with the real host configuration. Run the cancels without that configuration
+    // so its LocalForward, RemoteForward or DynamicForward entries are not also cancelled.
+    let config = run(vec![
+        "-G".into(),
+        "-T".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        format!("ControlPath={}", control_path(dir).display()),
+        "--".into(),
+        host.into(),
+    ])?;
+    let hash = config
+        .lines()
+        .find_map(|line| line.strip_prefix("controlpath "))
+        .map(Path::new)
+        .and_then(|path| path.strip_prefix(dir).ok())
+        .and_then(Path::to_str)
+        .and_then(|name| name.strip_prefix(SOCKET_PREFIX))
+        .filter(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("ssh did not resolve a control socket in the private directory")?;
+    let current = dir.join(format!("{SOCKET_PREFIX}{hash}"));
+    let mut cancel = |path: &Path| {
+        let path = path.to_str().context("ssh control socket path is not UTF-8")?;
+        if path.contains("${") {
+            bail!("ssh control socket path contains a variable reference");
+        }
+        run(vec![
+            "-F".into(),
+            "/dev/null".into(),
+            "-T".into(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-S".into(),
+            path.replace('%', "%%"),
+            "-O".into(),
+            "cancel".into(),
+            "-L".into(),
+            forward_spec(port, local),
+            "--".into(),
+            host.into(),
+        ])
+    };
+    if let Err(current_error) = cancel(&current)
+        && let Err(legacy_error) = cancel(&dir.join(hash))
+    {
+        bail!("current ssh master: {current_error:#}\nlegacy ssh master: {legacy_error:#}");
+    }
+    Ok(())
 }
 
 pub fn read(path: &str) -> String {
@@ -248,22 +315,35 @@ mod tests {
     fn argv_never_prompts_and_shares_one_connection() {
         let a = argv("devbox", "mu agent list --json");
         assert_eq!(a[..3], ["-T", "-o", "BatchMode=yes"]);
+        assert_eq!(a[3..7], ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"], "a dead link ends");
         // The runner's own profile (MU_PROFILE) goes to the remote too; `the_active_profile_goes_to_the_remote_mu`
         // covers that line.
         let remote = under_profile(crate::paths::profile().as_deref(), "mu agent list --json");
         assert_eq!(a[a.len() - 2..], ["devbox".to_string(), remote]);
         let dir = control_dir().unwrap();
         assert_eq!(
-            a[3..a.len() - 2],
+            a[7..a.len() - 2],
             [
                 "-o".to_string(),
                 "ControlMaster=auto".into(),
                 "-o".into(),
-                format!("ControlPath={}/%C", dir.display()),
+                format!("ControlPath={}/v2-%C", dir.display()),
                 "-o".into(),
                 "ControlPersist=10m".into(),
             ]
         );
+    }
+
+    #[test]
+    fn commands_and_forwards_use_a_new_socket_for_keepalives() {
+        let legacy = format!("ControlPath={}/%C", control_dir().unwrap().display());
+        let command = argv("devbox", "mu agent list --json");
+        let path = command.iter().find(|arg| arg.starts_with("ControlPath=")).unwrap();
+        assert_ne!(path, &legacy, "must not reuse a master without keepalives");
+
+        for args in forward("devbox", 3000, 4001).unwrap() {
+            assert!(args.contains(path));
+        }
     }
 
     #[test]
@@ -272,8 +352,57 @@ mod tests {
         assert_eq!(calls[0], argv("devbox", "true"));
         let add = &calls[1];
         assert_eq!(add[add.len() - 5..], ["-O", "forward", "-L", "127.0.0.1:4001:localhost:3000", "devbox"]);
-        let cancel = unforward("devbox", 3000, 4001).unwrap();
-        assert_eq!(cancel[cancel.len() - 5..], ["-O", "cancel", "-L", "127.0.0.1:4001:localhost:3000", "devbox"]);
+    }
+
+    #[test]
+    fn cancel_tries_the_current_master_then_the_legacy_owner() {
+        let dir = Path::new("/tmp/private");
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let current = format!("/tmp/private/v2-{hash}");
+        let legacy = format!("/tmp/private/{hash}");
+
+        for (owner, expected) in [
+            (Some(current.as_str()), vec![current.as_str()]),
+            (Some(legacy.as_str()), vec![current.as_str(), legacy.as_str()]),
+            (None, vec![current.as_str(), legacy.as_str()]),
+        ] {
+            let mut attempted = Vec::new();
+            let result = unforward_in(dir, "devbox", 3000, 4001, |args| {
+                if args[0] == "-G" {
+                    assert!(attempted.is_empty());
+                    assert!(args.iter().any(|arg| arg == "ControlPath=/tmp/private/v2-%C"));
+                    return Ok(format!("host devbox\ncontrolpath {current}\n"));
+                }
+                assert_eq!(&args[..2], ["-F", "/dev/null"]);
+                assert_eq!(&args[7..], ["-O", "cancel", "-L", "127.0.0.1:4001:localhost:3000", "--", "devbox"]);
+                assert_eq!(args[5], "-S");
+                let socket = &args[6];
+                attempted.push(socket.clone());
+                if Some(socket.as_str()) == owner {
+                    Ok(String::new())
+                } else {
+                    bail!("port not forwarded on {socket}");
+                }
+            });
+            assert_eq!(attempted.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+            match owner {
+                Some(_) => result.unwrap(),
+                None => {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains(&current) && err.contains(&legacy), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_refuses_a_socket_outside_the_private_directory() {
+        let err = unforward_in(Path::new("/tmp/private"), "devbox", 3000, 4001, |args| {
+            assert_eq!(args[0], "-G", "must not run a cancellation");
+            Ok("controlpath /tmp/other/v2-0123456789abcdef0123456789abcdef01234567\n".into())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("private directory"));
     }
 
     #[test]

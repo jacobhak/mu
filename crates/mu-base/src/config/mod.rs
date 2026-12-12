@@ -10,7 +10,7 @@ mod retry;
 
 pub use edit::{Edit, Setting, edit_config};
 
-pub use mu::{AgentGroup, AgentScope, AskLayout, JumpCount, MuGui, OpenSession, Word};
+pub use mu::{AgentGroup, AgentScope, AskLayout, CloseAgent, JumpCount, MuGui, OpenSession, Word};
 pub use mu::{
     Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
     NotifyKind,

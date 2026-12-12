@@ -483,10 +483,10 @@ mod tests {
                 started: 5,
                 title: Some("t".into()),
                 owner: None,
-                client: Some(ClientInfo { host: "laptop".into(), since: 3, observer: false }),
+                client: Some(ClientInfo { host: "laptop".into(), since: 3, client_id: None, observer: false }),
                 clients: vec![
-                    ClientInfo { host: "laptop".into(), since: 3, observer: false },
-                    ClientInfo { host: "phone".into(), since: 4, observer: true },
+                    ClientInfo { host: "laptop".into(), since: 3, client_id: None, observer: false },
+                    ClientInfo { host: "phone".into(), since: 4, client_id: None, observer: true },
                 ],
                 running: true,
                 waiting: true,

@@ -117,6 +117,15 @@ fn a_busy_agent_is_asked_about_and_taken_over_when_the_user_says_so() {
         let (first, second) = (read(d, "first"), read(d, "second"));
         assert!(first.contains("\"take\":false"), "{first}");
         assert!(second.contains("\"take\":true"), "{second}");
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+        let id = session.client_id().unwrap();
+        assert_eq!(first["hello"]["client"], id);
+        assert_eq!(second["hello"]["client"], id, "the bridge keeps its id when retrying");
+        let other_dir = mu_testutil::tmp();
+        let mut other = Session::start(script(other_dir.path(), "cat >/dev/null")).unwrap();
+        until(&mut other, connected).await;
+        assert_ne!(other.client_id(), Some(id), "a separate bridge has a separate id");
     });
 }
 

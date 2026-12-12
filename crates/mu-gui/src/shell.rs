@@ -5,6 +5,7 @@
 //! `let _ = this.update(..)` in a task: the error is the shell or its window having closed while the task waited, and
 //! then there is nothing left to update.
 
+use crate::binding::Target;
 use crate::bridge::{HostProxy, Session};
 use crate::guard;
 use crate::hosts::{HostConn, HostOut};
@@ -263,11 +264,8 @@ pub struct Shell {
     _hub: Subscription,
     /// The connections to the hosts' processes (`mu host --stdio`), by host name; started on first use.
     hosts: BTreeMap<String, HostConn>,
-    /// The sessions the list opened, by the row they were opened on (a remote row has no agent id here).
+    /// Row keys for Recent sessions that have not yet been bound to an agent.
     opened: BTreeMap<SessionKey, String>,
-    /// How to open again the tiles that show an agent of a remote: what the workspace saves of them, which a later
-    /// poll that no longer lists the row cannot take away.
-    remote_tiles: BTreeMap<SessionKey, SavedSession>,
     /// Draft sessions displaced from a tile when switching to another session: kept alive so neither the draft nor
     /// its composer text is lost, and listed in the sidebar until explicitly closed or promoted to a live agent.
     parked_drafts: BTreeSet<SessionKey>,
@@ -276,6 +274,10 @@ pub struct Shell {
     composer_drafts: HashMap<String, String>,
     /// The remotes whose update runs now.
     updating: BTreeSet<String>,
+    /// Sessions whose tile the user closed, until `release` sees whether any tile still shows them.
+    closing: BTreeSet<SessionKey>,
+    /// Candidates for `[gui] close_agent`, checked against remaining tiles before prompting or stopping.
+    closed: Vec<Closed>,
     /// Sessions whose agent is being started (a resume), and since when: the workspace is not written until each
     /// has told its session file (or half a minute has passed), as its tile has no agent to be saved by before.
     starting: BTreeMap<SessionKey, Instant>,
@@ -311,6 +313,13 @@ pub struct Shell {
     home: Home,
     /// The pull requests of the sessions (`shell/prs.rs`).
     prs: prs::Prs,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Closed {
+    row: String,
+    title: String,
+    host: String,
 }
 
 /// A split being resized: its place in the tile tree, its direction, and its bounds as the last frame drew them.
@@ -369,10 +378,11 @@ impl Shell {
             _hub,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
-            remote_tiles: BTreeMap::new(),
             parked_drafts: BTreeSet::new(),
             composer_drafts: HashMap::new(),
             updating: BTreeSet::new(),
+            closing: BTreeSet::new(),
+            closed: Vec::new(),
             starting: BTreeMap::new(),
             restarting: BTreeMap::new(),
             persist: false,
@@ -500,10 +510,11 @@ impl Shell {
             _hub,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
-            remote_tiles: BTreeMap::new(),
             parked_drafts: BTreeSet::new(),
             composer_drafts: HashMap::new(),
             updating: BTreeSet::new(),
+            closing: BTreeSet::new(),
+            closed: Vec::new(),
             starting: BTreeMap::new(),
             restarting: BTreeMap::new(),
             persist: false,
@@ -743,25 +754,24 @@ impl Shell {
         if !self.roster.remote.iter().any(|r| watch::row_key(r) == row_key) {
             self.roster.remote.push(row);
         }
-        self.opened.insert(key, row_key);
         if let Some(saved) = saved {
-            self.bind_remote(key, saved, cx);
+            self.bind_remote(key, &row_key, saved, cx);
         }
         self.attach_link(key, None, link, Role::Control, window, cx);
         self.push_listing(cx);
         Ok(())
     }
 
-    fn bind_remote(&mut self, key: SessionKey, saved: SavedSession, cx: &mut Context<Self>) {
+    fn bind_remote(&self, key: SessionKey, row: &str, saved: SavedSession, cx: &mut Context<Self>) {
         if let Some(view) = self.sessions.get(&key) {
             view.update(cx, |v, _| {
                 if let Some(host) = saved.attach.as_ref().and_then(|a| a.host.clone()) {
                     v.set_host_name(host);
                 }
                 v.set_cwd(saved.cwd.clone());
+                v.bind(Target::remote(row, saved));
             });
         }
-        self.remote_tiles.insert(key, saved);
     }
 
     /// The agent `id` in a session tile, attaching one first unless a session already has it. The caller puts the key
@@ -899,7 +909,7 @@ impl Shell {
     ) -> bool {
         match started {
             Ok(session) => {
-                let restartable = self.is_restartable_remote(key);
+                let restartable = self.is_restartable_remote(key, cx);
                 if let Some(view) = self.sessions.get(&key).cloned() {
                     let updatable = self.offers_update(view.read(cx).host_name());
                     view.update(cx, |v, cx| {
@@ -970,6 +980,7 @@ impl Shell {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.share_left_bar();
         self.release(cx);
+        self.settle_closed(window, cx);
         self.ensure_views(window, cx);
         let visible = self.visible_sessions();
         self.unread.retain(|k| !visible.contains(k));
@@ -1067,8 +1078,13 @@ impl Shell {
         for (k, view) in &self.sessions {
             if !live.contains(k) {
                 let s = view.read(cx);
+                if self.closing.contains(k)
+                    && let Some(closed) = self.idle_agent_of(s)
+                {
+                    self.closed.push(closed);
+                }
                 let text = s.composer_text(cx);
-                let row_key = self.opened.get(k).cloned().or_else(|| s.agent_id().map(str::to_string));
+                let row_key = self.opened.get(k).cloned().or_else(|| s.row_key());
                 if let Some(rk) = row_key {
                     if text.is_empty() {
                         self.composer_drafts.remove(&rk);
@@ -1082,13 +1098,13 @@ impl Shell {
             self.setup_key = None;
             self.setup = Setup::new(self.km.clone());
         }
+        self.closing.clear();
         self.sessions.retain(|k, _| live.contains(k));
         self.starting.retain(|k, _| live.contains(k));
         self.restarting.retain(|k, _| live.contains(k));
         self.session_subs.retain(|k, _| live.contains(k));
         self.waiting.retain(|k, _| live.contains(k));
         self.opened.retain(|k, _| live.contains(k));
-        self.remote_tiles.retain(|k, _| live.contains(k));
         self.unread.retain(|k| live.contains(k));
         if self.float.is_some_and(|k| !live.contains(&k)) {
             self.float = None;
@@ -1785,6 +1801,7 @@ impl Shell {
         let removed = self.tabs.remove(self.active);
         for s in removed.sessions() {
             self.parked_drafts.remove(&s);
+            self.closing.insert(s);
         }
         self.active = self.active.min(self.tabs.len() - 1);
         Ok(())
@@ -1971,8 +1988,8 @@ impl Shell {
     }
 
     /// Whether the remote tile `key` can restart its dead agent via its remote's `new --resume` command.
-    pub(super) fn is_restartable_remote(&self, key: SessionKey) -> bool {
-        let Some(saved) = self.remote_tiles.get(&key) else { return false };
+    pub(super) fn is_restartable_remote(&self, key: SessionKey, cx: &App) -> bool {
+        let Some(saved) = self.saved_remote_of(key, cx) else { return false };
         let has_id = saved.file.file_stem().is_some_and(|s| !s.is_empty());
         let host = saved.attach.as_ref().and_then(|a| a.host.as_deref());
         has_id && host.is_some_and(|h| self.roster.targets.contains_key(h))
@@ -1982,7 +1999,7 @@ impl Shell {
     fn restart_agent(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
         let stamp = Instant::now();
         self.restarting.insert(key, stamp);
-        if let Some(saved) = self.remote_tiles.get(&key).cloned() {
+        if let Some(saved) = self.saved_remote_of(key, cx) {
             return self.restart_remote_agent(key, stamp, saved, window, cx);
         }
         let target = self.sessions.get(&key).and_then(|v| v.read(cx).restart_target());
@@ -2105,7 +2122,7 @@ impl Shell {
 
     /// The session `key` attaches to its agent again, as its controller (a detached tile's `Attach`).
     fn reattach(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(a) = self.remote_tiles.get(&key).and_then(|s| s.attach.as_ref()) {
+        if let Some(a) = self.saved_remote_of(key, cx).and_then(|s| s.attach) {
             let link = attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref());
             self.attach_link(key, None, link, Role::Observe, window, cx);
             return;
@@ -2113,6 +2130,10 @@ impl Shell {
         let Some(id) = self.sessions.get(&key).and_then(|v| v.read(cx).agent_id().map(str::to_string)) else { return };
         let link = launch::link_to(&self.mu(), &id);
         self.attach_link(key, Some(id), link, Role::Control, window, cx);
+    }
+
+    pub(super) fn saved_remote_of(&self, key: SessionKey, cx: &App) -> Option<SavedSession> {
+        self.sessions.get(&key)?.read(cx).target()?.saved().cloned()
     }
 
     /// Shows why an action did nothing, in the status bar.
@@ -2132,19 +2153,11 @@ impl Shell {
             Focus::Tile(_) => {
                 let closing = self.tab().focused_view().and_then(ViewKind::session);
                 if let Err(why) = self.tab_mut().close_tile() {
-                    if self.tabs.len() > 1 {
-                        let removed = self.tabs.remove(self.active);
-                        for s in removed.sessions() {
-                            self.parked_drafts.remove(&s);
-                        }
-                        self.active = self.active.min(self.tabs.len() - 1);
-                        Ok(())
-                    } else {
-                        Err(Refusal::new(why))
-                    }
+                    if self.tabs.len() > 1 { self.close_tab() } else { Err(Refusal::new(why)) }
                 } else {
                     if let Some(k) = closing {
                         self.parked_drafts.remove(&k);
+                        self.closing.insert(k);
                     }
                     Ok(())
                 }
@@ -2321,7 +2334,6 @@ impl Shell {
         self.waiting.clear();
         self.unread.clear();
         self.opened.clear();
-        self.remote_tiles.clear();
         self.parked_drafts.clear();
         self.composer_drafts.clear();
         self.starting.clear();

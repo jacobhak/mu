@@ -308,8 +308,8 @@ mod tests {
     /// The row of one agent with every field set, as the desktop app's `launch::AgentRow` reads it.
     #[test]
     fn the_row_is_the_golden_the_app_reads() {
-        let laptop = ClientInfo { host: "laptop".into(), since: 1_700_000_000, observer: false };
-        let phone = ClientInfo { host: "phone".into(), since: 1_700_000_001, observer: true };
+        let laptop = ClientInfo { host: "laptop".into(), since: 1_700_000_000, client_id: None, observer: false };
+        let phone = ClientInfo { host: "phone".into(), since: 1_700_000_001, client_id: None, observer: true };
         let s = LiveSession {
             path: "/s/2026-11-30T10-00-00_0192f3a1-aaaa.jsonl".into(),
             pid: 1,

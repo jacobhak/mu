@@ -43,7 +43,7 @@ Exit codes for every verb: `0` is success; `64` is "not supported here", which o
 
 A call that passes its time limit is killed with its process group. `forward` must not leave a process holding `stdout` or `stderr` open, or `mu-remote` waits for it.
 
-**`list` fields.** `id` is required. `kind` is `agent` or `worker` (default `agent`); the rest are as `mu agent list --json` prints them: `cwd`, `started` (unix seconds), `title`, `client` (`{"host","since"}`), `waiting`, `locked`. Unknown fields are ignored.
+**`list` fields.** `id` is required. `kind` is `agent` or `worker` (default `agent`). Use `mu agent list --json` for agent fields, including `client` and the optional `clients` list. Preserve `client_id` when reported, and omit `clients` if the connections are unknown rather than returning an empty list. Unknown fields are ignored.
 
 **`start --dir PATH`.** `PATH` is where the caller wants the checkout. An adapter may place it elsewhere, as long as `connect`, `fetch` and `stop` find the worker (or agent) by the ID `start` printed. A worker's `PATH` is under the remote's `work_dir` setting (default `/work`) when it has one.
 

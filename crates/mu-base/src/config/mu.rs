@@ -67,6 +67,8 @@ pub struct MuGui {
     pub ask_layout: AskLayout,
     /// The desktop app's size, as a percentage of its natural size (Cmd/Ctrl +, − and 0).
     pub zoom: u16,
+    #[serde(deserialize_with = "lenient")]
+    pub close_agent: CloseAgent,
 }
 
 impl Default for MuGui {
@@ -82,8 +84,23 @@ impl Default for MuGui {
             min_tile_width: 500,
             ask_layout: AskLayout::Tile,
             zoom: 100,
+            close_agent: CloseAgent::Ask,
         }
     }
+}
+
+/// `[gui] close_agent` applies only to agents listed as idle when their last tile closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseAgent {
+    /// The app asks whether to stop it.
+    #[default]
+    Ask,
+    Keep,
+    Stop,
+}
+
+impl Word for CloseAgent {
+    const WORDS: &'static [(&'static str, Self)] = &[("ask", Self::Ask), ("keep", Self::Keep), ("stop", Self::Stop)];
 }
 
 /// `[gui] ask_layout`.
@@ -202,8 +219,12 @@ mod gui_tests {
                 min_tile_width: 640,
                 ask_layout: AskLayout::Tile,
                 zoom: 125,
+                close_agent: CloseAgent::Ask,
             }
         );
+        assert_eq!(read("[gui]\nclose_agent = \"keep\"").close_agent, CloseAgent::Keep);
+        assert_eq!(read("[gui]\nclose_agent = \"stop\"").close_agent, CloseAgent::Stop);
+        assert_eq!(read("[gui]\nclose_agent = \"never\"").close_agent, CloseAgent::Ask);
         assert_eq!(read("[gui]\nask_layout = \"beside\"").ask_layout, AskLayout::Beside);
         assert_eq!(read("[gui]\nask_layout = \"left\"").ask_layout, AskLayout::Tile);
         assert_eq!(read("[gui]\nagent_list = \"everything\"").agent_list, AgentScope::Tab);

@@ -98,7 +98,7 @@ fn all_notify_edits(n: MuNotify, kind: NotifyKind, on: bool) -> Vec<Edit<'static
     .collect()
 }
 
-/// Sets a choice's word (`[gui] agent_list`, `agent_group`, `jump_counts`, `open_session`).
+/// Sets a choice's word (a key of `[gui]`, `Choice::key`).
 pub fn write_choice(path: &Path, c: Choice, word: &'static str) -> Result<(), String> {
     write(path, &[Edit { table: &["gui"], key: c.key(), value: Some(Setting::Str(word)) }])
 }

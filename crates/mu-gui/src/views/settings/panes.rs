@@ -118,6 +118,7 @@ pub fn actions(m: &Model) -> Vec<Msg> {
                 Msg::Toggle(Switch::ShortcutHints),
                 Msg::Cycle(Choice::OpenSession),
                 Msg::Begin(Field::MinTileWidth),
+                Msg::Cycle(Choice::CloseAgent),
                 Msg::Cycle(Choice::AskLayout),
             ]);
         }
@@ -660,6 +661,7 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
                         p.gui.min_tile_width.to_string(),
                         cur.next_selected(),
                     ),
+                    choice(t, ask, m, "Closing an idle agent's tile", Choice::CloseAgent, cur.next_selected()),
                 ],
             ),
         ))

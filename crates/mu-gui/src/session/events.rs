@@ -234,6 +234,9 @@ impl SessionView {
         let host = self.host_name.clone();
         match end {
             Ended::Over => {
+                // A detached tile cannot receive the event that would clear its turn state.
+                self.agent.running = false;
+                self.agent.catching_up = false;
                 if !matches!(self.conn, Some(ConnState::Exited { .. })) {
                     self.conn = Some(ConnState::Detached { host });
                 }

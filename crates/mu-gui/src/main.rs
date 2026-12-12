@@ -6,6 +6,7 @@
 
 mod app;
 mod assets;
+mod binding;
 mod bridge;
 mod child;
 mod cursor;

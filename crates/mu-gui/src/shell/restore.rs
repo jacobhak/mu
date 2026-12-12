@@ -22,11 +22,14 @@ impl Shell {
         let files = RefCell::new(BTreeMap::new());
         let agent_of = |k: SessionKey| -> Option<String> {
             // A tile on a remote's agent is named by its list row, and saved with how to attach to it again.
-            if let (Some(saved), Some(id)) = (self.remote_tiles.get(&k), self.opened.get(&k)) {
-                files.borrow_mut().insert(id.clone(), saved.clone());
-                return Some(id.clone());
-            }
             let v = self.sessions.get(&k)?.read(cx);
+            if let Some(target) = v.target()
+                && let Some(saved) = target.saved()
+            {
+                let id = target.row_key();
+                files.borrow_mut().insert(id.clone(), saved.clone());
+                return Some(id);
+            }
             let id = v.agent_id()?.to_string();
             let file = v.agent().status.session_path.clone()?;
             let cwd = v.cwd().to_path_buf();
@@ -99,10 +102,7 @@ impl Shell {
 
     /// The agents this window has a tile or a session on: what another window opening the same layout leaves out.
     pub(crate) fn shown_agents(&self, cx: &App) -> BTreeSet<String> {
-        self.sessions
-            .iter()
-            .filter_map(|(k, v)| self.opened.get(k).cloned().or_else(|| v.read(cx).agent_id().map(str::to_string)))
-            .collect()
+        self.sessions.iter().filter_map(|(k, v)| self.opened.get(k).cloned().or_else(|| v.read(cx).row_key())).collect()
     }
 
     /// Says `text` in the status bar.
@@ -122,8 +122,7 @@ impl Shell {
     ) -> SessionKey {
         let key = self.new_session(window, cx);
         let Some(a) = &saved.attach else { return key };
-        self.opened.insert(key, id.to_string());
-        self.bind_remote(key, saved.clone(), cx);
+        self.bind_remote(key, id, saved.clone(), cx);
         let link = attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref());
         self.attach_link(key, None, link, Role::Observe, window, cx);
         key
@@ -221,6 +220,51 @@ fn bar_of(bar: &Option<Bar>, on: bool, agent_of: &dyn Fn(SessionKey) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn a_bound_remote_tile_is_left_out_of_a_parked_layout(cx: &mut gpui::TestAppContext) {
+        let dir = mu_testutil::tmp();
+        let home = Home::at(dir.path());
+        cx.update(gpui_component::init);
+        let (shell, vcx) = cx.add_window_view(|window, cx| {
+            Shell::new(
+                Rc::new(Keymap::defaults()),
+                Theme::build(0),
+                AgentOptions {
+                    show_thinking: true,
+                    smooth: false,
+                    fold: Fold::Folded,
+                    notify: MuNotify::default(),
+                    draft: DraftSettings::default(),
+                    gui: MuGui::default(),
+                },
+                Layouts::empty(),
+                home,
+                window,
+                cx,
+            )
+        });
+        shell.update_in(vcx, |s, window, cx| {
+            let row = "/usr/local/bin/agent-source/abc";
+            let saved = SavedSession {
+                file: "remote/abc.jsonl".into(),
+                cwd: "/w".into(),
+                attach: Some(crate::workspace::SavedAttach {
+                    command: "true".into(),
+                    helper: None,
+                    state_key: None,
+                    host: Some("/usr/local/bin/agent-source".into()),
+                }),
+            };
+            let key = s.new_session(window, cx);
+            s.sessions[&key].update(cx, |v, _| v.bind(Target::remote(row, saved)));
+            s.tabs.push(Tab::new(ViewKind::Session(key)));
+
+            let parked = s.workspace_snapshot(window, cx);
+            assert_eq!(parked.tabs[0].root, Some(LayoutNode::Session { agent: row.into() }));
+            assert!(parked.without_agents(&s.shown_agents(cx)).is_none(), "the remote tile is already shown");
+        });
+    }
 
     #[test]
     fn a_workspace_snapshot_names_each_tab_and_leaves_out_drafts() {

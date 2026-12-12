@@ -8,6 +8,7 @@
 //! poll at worst.
 //!
 //! `let _ = this.update(..)` in a task: the error is the list having closed while the task waited.
+use crate::binding::{Seen, Target};
 use crate::bridge::{Session, SessionOut};
 use crate::launch::{self, AgentRow};
 use crate::ux;
@@ -15,11 +16,11 @@ use crate::views::agents::{Row, state_of};
 use gpui::{Context, EventEmitter, Task};
 use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::AgentEvent;
-use mu_base::live::id_of;
+use mu_base::live::{ClientInfo, id_of};
 use mu_base::prlink::{GithubRepo, PrLink};
 use mu_base::wire::{History, Role};
 use mu_front::bell::{self, WokenBell};
-use mu_front::host::sessions::{Actions, LiveRow, Maintain};
+use mu_front::host::sessions::{Actions, ClientEvidence, LiveRow, Maintain};
 use mu_session::session::list::SessionInfo;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -317,11 +318,55 @@ pub struct Roster {
     /// The commands that update or describe a remote's `mu`, and how many of its agents run an older build, by
     /// remote name.
     pub maintain: HashMap<String, Maintain>,
+    /// Connection evidence from all source rows for each (host, id).
+    pub client_evidence: HashMap<(String, String), ClientEvidence>,
+    /// Remotes that explicitly marked a complete agent listing this poll.
+    pub complete_hosts: HashSet<String>,
+    /// Whether the last poll listed this machine's agents (`mu agent list` answered).
+    pub local_listed: bool,
     /// Why the last poll failed, if it did; the list keeps the rows it had.
     pub note: Option<String>,
     /// The newest session files of every project, newest first: the ended sessions the list shows, and when its
     /// live agents last wrote.
     pub recent: Vec<SessionInfo>,
+}
+
+impl Roster {
+    /// What the last poll found of `target` and the tile's active bridge.
+    pub fn seen(&self, target: &Target, client_id: Option<&str>) -> Seen {
+        let ours = |client: Option<&ClientInfo>, clients: &[ClientInfo], complete: bool| {
+            let id = client_id.filter(|id| !id.is_empty())?;
+            let mut unknown = !complete;
+            for c in client.into_iter().chain(clients) {
+                match c.client_id.as_deref() {
+                    Some(found) if found == id => return Some(true),
+                    None | Some("") => unknown = true,
+                    Some(_) => {}
+                }
+            }
+            (!unknown).then_some(false)
+        };
+        match target {
+            Target::Local { id } if self.local_listed => match self.local.iter().find(|a| &a.id == id) {
+                Some(a) => Seen::Listed { ours: ours(a.client.as_ref(), &a.clients, true) },
+                None => Seen::Absent,
+            },
+            Target::Local { .. } => Seen::Unknown,
+            Target::Remote { host, id, .. } => {
+                let key = (host.clone(), id.clone());
+                if let Some(evidence) = self.client_evidence.get(&key) {
+                    let ours = client_id.filter(|id| !id.is_empty()).and_then(|id| evidence.contains(id));
+                    Seen::Listed { ours }
+                } else if let Some(r) = self.remote.iter().find(|r| remote_key(r) == key) {
+                    Seen::Listed { ours: ours(r.live.client.as_ref(), &r.live.clients, false) }
+                } else if self.complete_hosts.contains(host) {
+                    Seen::Absent
+                } else {
+                    Seen::Unknown
+                }
+            }
+        }
+    }
 }
 
 /// How many session files one scan reads.
@@ -771,7 +816,7 @@ mod tests {
             abort: false,
             waiting,
             locked,
-            client: Some(ClientInfo { host: "laptop".into(), since: 1, observer: false }),
+            client: Some(ClientInfo { host: "laptop".into(), since: 1, client_id: None, observer: false }),
             clients: Vec::new(),
             running,
         };
@@ -787,6 +832,82 @@ mod tests {
             state_key: None,
             actions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_poll_says_whether_a_tiles_agent_runs_and_whether_its_bridge_is_connected() {
+        let saved =
+            crate::workspace::SavedSession { file: "remote/far/r1.jsonl".into(), cwd: "/w".into(), attach: None };
+        let far = Target::remote("far/r1", saved);
+        let here = Target::Local { id: "a".into() };
+        let mut roster =
+            Roster { local: vec![local("a", None, false, false)], local_listed: true, ..Roster::default() };
+        let ours = Some("aec079de-bbeb-44a7-a5c9-222302358bea");
+        let other = Some("9914d06b-13b6-4871-9c6c-459adf893569");
+        let present = Seen::Listed { ours: Some(true) };
+        let missing = Seen::Listed { ours: Some(false) };
+        let unknown = Seen::Listed { ours: None };
+        assert_eq!(roster.seen(&here, ours), missing, "nobody is connected");
+        assert_eq!(roster.seen(&here, None), unknown, "the tile has no bridge");
+        let observer = |id: Option<&str>| ClientInfo {
+            host: "laptop".into(),
+            since: 1,
+            client_id: id.map(str::to_string),
+            observer: true,
+        };
+        roster.local[0].clients = vec![observer(ours), observer(other)];
+        assert_eq!(roster.seen(&here, ours), present, "an observer counts");
+        roster.local[0].clients.remove(0);
+        assert_eq!(roster.seen(&here, ours), missing, "the other connection has the same hostname");
+        assert_eq!(roster.seen(&here, other), present);
+        let mut binding = crate::binding::Binding::new(here.clone());
+        let at = Instant::now();
+        for n in 0..crate::binding::MISSES {
+            let poll = at + Duration::from_secs(u64::from(n));
+            let act = binding.observe(crate::binding::Phase::Live, roster.seen(&here, ours), poll, poll);
+            let expected = if n + 1 == crate::binding::MISSES {
+                crate::binding::Act::Reconnect
+            } else {
+                crate::binding::Act::Keep
+            };
+            assert_eq!(act, expected);
+        }
+        roster.local[0].clients.push(observer(None));
+        assert_eq!(roster.seen(&here, ours), unknown, "an unidentified connection could be ours");
+        assert_eq!(roster.seen(&here, other), present, "a positive match is still evidence");
+        roster.local.clear();
+        assert_eq!(roster.seen(&here, ours), Seen::Absent);
+        roster.local_listed = false;
+        assert_eq!(roster.seen(&here, ours), Seen::Unknown, "a list that failed says nothing");
+
+        assert_eq!(roster.seen(&far, ours), Seen::Unknown);
+        roster.targets.insert("far".into(), vec!["new".into()]);
+        assert_eq!(roster.seen(&far, ours), Seen::Unknown, "start capability is not a listing");
+        roster.targets.clear();
+        roster.maintain.insert("far".into(), Maintain { status: Some(vec!["status".into()]), ..Maintain::default() });
+        assert_eq!(roster.seen(&far, ours), Seen::Unknown, "maintenance capability is not a listing");
+        roster.maintain.clear();
+        roster.remote.push(remote_row("another", false, false, false));
+        assert_eq!(roster.seen(&far, ours), Seen::Unknown, "another agent is not a complete listing");
+        roster.complete_hosts.insert("elsewhere".into());
+        assert_eq!(roster.seen(&far, ours), Seen::Unknown, "the marker must name the agent's host");
+        roster.complete_hosts.insert("far".into());
+        assert_eq!(roster.seen(&far, ours), Seen::Absent, "a complete listing that omits the agent");
+        roster.remote = vec![remote_row("r1", false, false, false)];
+        assert_eq!(roster.seen(&far, ours), unknown, "a host marker does not list the agent's connections");
+        let mut binding = crate::binding::Binding::new(far.clone());
+        for n in 0..crate::binding::MISSES {
+            let poll = at + Duration::from_secs(u64::from(n));
+            assert_eq!(
+                binding.observe(crate::binding::Phase::Live, roster.seen(&far, ours), poll, poll),
+                crate::binding::Act::Keep,
+            );
+        }
+        let remote = &mut roster.remote[0].live;
+        remote.client.as_mut().unwrap().client_id = other.map(str::to_string);
+        remote.clients = vec![observer(other)];
+        assert_eq!(roster.seen(&far, ours), unknown, "a row outside a poll cannot rule out a client");
+        assert_eq!(roster.seen(&far, other), present, "the controller is also a connection");
     }
 
     #[test]

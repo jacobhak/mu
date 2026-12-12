@@ -148,7 +148,7 @@ fn now_secs() -> i64 {
 
 fn agent_rows() -> Vec<AgentRow> {
     let n = now_secs();
-    let client = |host: &str| Some(ClientInfo { host: host.into(), since: n - 900, observer: false });
+    let client = |host: &str| Some(ClientInfo { host: host.into(), since: n - 900, client_id: None, observer: false });
     vec![
         AgentRow {
             id: "a1".into(),

@@ -37,7 +37,10 @@ case $cmd in
     echo "$name|$kind|$launcher|Running" >> "$FAKE/pods.tsv"
     ;;
   wait) [ ! -f "$FAKE/wait-fails" ] || { echo "timed out waiting" >&2; exit 1; } ;;
-  get) [ ! -f "$FAKE/pods.tsv" ] || cat "$FAKE/pods.tsv" ;;
+  get)
+    [ ! -f "$FAKE/get-fails" ] || exit 1
+    [ ! -f "$FAKE/pods.tsv" ] || cat "$FAKE/pods.tsv"
+    ;;
   delete)
     echo "$2" >> "$FAKE/deletes"
     [ ! -f "$FAKE/pods.tsv" ] || { grep -v "^$2|" "$FAKE/pods.tsv" > "$FAKE/pods.new" || true; mv "$FAKE/pods.new" "$FAKE/pods.tsv"; }
@@ -52,6 +55,7 @@ case $cmd in
     done
     args=("${args[@]:1}")
     echo "$pod ${args[*]}" >> "$FAKE/execs"
+    [ ! -f "$FAKE/exec-fails-$pod" ] || exit 1
     mkdir -p "$FAKE/pod/home" "$FAKE/pod/root"
     cd "$FAKE/pod"
     export HOME=$FAKE/pod/home FAKE_POD=$pod
@@ -306,6 +310,20 @@ adapter connect a1 || true
 has "$FAKE/calls" 'exec -i mu-agent-1 -- mu-remote bridge a1'
 adapter connect nope && fail "connect to an unknown id succeeded"
 has "$T/err" 'no pod runs nope'
+
+# An incomplete list must fail without publishing even the rows collected before the failure.
+touch "$FAKE/exec-fails-w9"
+adapter list && fail "list succeeded when exec failed on w9"
+[ ! -s "$T/out" ] || fail "failed list leaked rows: $(cat "$T/out")"
+has "$T/err" 'pod w9'
+rm "$FAKE/exec-fails-w9"
+touch "$FAKE/get-fails"
+adapter list && fail "list succeeded when pod discovery failed"
+[ ! -s "$T/out" ] || fail "failed discovery printed rows: $(cat "$T/out")"
+has "$T/err" 'namespace ns'
+fresh
+adapter list || fail "empty list failed: $(cat "$T/err")"
+[ ! -s "$T/out" ] || fail "empty list printed rows: $(cat "$T/out")"
 
 # read and write: files through kubectl exec; write creates parents and never overwrites.
 fresh

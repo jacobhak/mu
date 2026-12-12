@@ -710,7 +710,7 @@ fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppC
 /// to take control back, and an answer of Take Control makes the tile the controller again.
 #[gpui::test]
 fn a_tile_another_connection_took_the_agent_from_asks_before_any_command_takes_it_back(cx: &mut TestAppContext) {
-    use mu_base::wire::{ClientLine, History, Role, WIRE, to_line};
+    use mu_base::wire::{ClientLine, History, MIN_WIRE, Role, WIRE, to_line};
     use std::process::Stdio;
     let env = env();
     let mut app = App::launch(cx);
@@ -730,7 +730,7 @@ fn a_tile_another_connection_took_the_agent_from_asks_before_any_command_takes_i
         .expect("mu attach");
     let hello = ClientLine::Hello {
         wire: WIRE,
-        min_wire: None,
+        min_wire: Some(MIN_WIRE),
         version: "test".into(),
         reconnect: false,
         host: "other".into(),
@@ -1195,6 +1195,115 @@ fn a_stopped_local_agent_can_be_restarted_in_place(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn two_polls_missing_the_tiles_uuid_reconnect_and_catch_up(cx: &mut TestAppContext) {
+    use crate::binding::Phase;
+    use mu_base::events::AgentEvent;
+    use mu_base::wire::{AgentLine, WIRE, WireEvent, to_line};
+
+    let env = env();
+    let write = |name, text: &str| std::fs::write(env.home.join(name), text).expect("write reconnect fixture");
+    // Keep serving the original pipe until the bridge drops it. There is no EOF or user action to trigger retry.
+    write(
+        "attach",
+        r#"
+cd "$1" || exit 1
+IFS= read -r hello || exit 1
+if [ -e hellos ]; then replay=replay-again; else replay=replay-first; fi
+printf '%s\n' "$hello" >> hellos
+cat hello
+IFS= read -r settle || exit 1
+cat settle "$replay"
+# Drain client input without closing the protocol's stdout.
+while IFS= read -r ignored; do :; done
+"#,
+    );
+    let host = json!({"home": "/tmp", "profile_home": "/tmp", "tmp": "/tmp", "cwd": "/tmp"});
+    let line = |message| to_line(&message) + "\n";
+    write("hello", &line(AgentLine::Hello { wire: WIRE, min_wire: None, version: "test".into(), host }));
+    write("settle", &line(AgentLine::HostReply { id: u64::MAX - 1, result: Err("no such call".into()) }));
+    for (file, text) in [("replay-first", "original history"), ("replay-again", "history from reconnect")] {
+        let prompt = WireEvent::Event(AgentEvent::user_prompt(text));
+        write(file, &(line(AgentLine::Event(prompt)) + &line(AgentLine::Event(WireEvent::CaughtUp))));
+    }
+
+    // Publish both misses together so even a ticker poll between test assertions gets the next miss.
+    write(
+        "source",
+        r#"
+cd "$1" || exit 1
+if [ -d misses ]; then
+    for miss in misses/first misses/second; do
+        if [ -f "$miss" ]; then
+            mv "$miss" "$miss.served" || exit 1
+            exec cat "$miss.served"
+        fi
+    done
+fi
+exec cat row
+"#,
+    );
+    let argv = |script| json!(["/bin/sh", env.home.join(script), env.home.path()]);
+    write("config.toml", &format!("[sessions]\nsources = [{}]\n", argv("source")));
+    let put_row = |file, title, clients: Value| {
+        let row = json!({"id": "reconnect-agent", "cwd": "/tmp", "started": 1, "title": title,
+                         "host": "far", "attach": argv("attach"), "clients": clients});
+        write("row-tmp", &format!("{row}\n"));
+        std::fs::rename(env.home.join("row-tmp"), env.home.join(file)).expect("publish the listing atomically");
+    };
+    // Until the fixture knows the tile's UUID, the source has no client evidence, not an empty client list.
+    put_row("row", "Initial listing", Value::Null);
+    let hellos = || {
+        std::fs::read_to_string(env.home.join("hellos"))
+            .expect("the attach recorded its hello")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a client hello"))
+            .collect::<Vec<_>>()
+    };
+
+    let mut app = App::launch(cx);
+    let hub = app.shell.read_with(&app.vcx, |s, _| s.hub());
+    let listed = |app: &mut App, title: &str| {
+        app.vcx.read_entity(&hub, |h, _| h.roster().remote.iter().any(|row| row.title.as_deref() == Some(title)))
+    };
+    let poll = |app: &mut App| hub.update(&mut app.vcx, |h, cx| h.poll(cx));
+    app.wait_for("the agent's first listing", |app| listed(app, "Initial listing"));
+    send(&mut app, "/remote attach reconnect-agent");
+    let view = app.newest_session();
+    let caught_up = |app: &mut App, text: &str| {
+        app.vcx.read_entity(&view, |v, _| v.phase() == Phase::Live && v.transcript_text().contains(text))
+    };
+    app.wait_for("the original catch-up", |app| caught_up(app, "original history"));
+    let first = hellos();
+    assert_eq!(first.len(), 1);
+    let first = &first[0]["hello"];
+    let id = first["client"].as_str().expect("a client id in the first hello");
+    uuid::Uuid::parse_str(id).expect("the client id is a UUID");
+    assert_eq!(first["reconnect"], false);
+    let host = first["host"].as_str().expect("a host in the first hello");
+    let client = |id: &str| json!({"host": host, "since": 1, "client_id": id, "observer": true});
+    let other = uuid::Uuid::new_v4().to_string();
+    assert_ne!(other, id);
+    put_row("row", "Tile listed", json!([client(id), client(&other)]));
+    poll(&mut app);
+    app.wait_for("a healthy poll with the tile live", |app| {
+        listed(app, "Tile listed") && caught_up(app, "original history")
+    });
+    assert_eq!(hellos().len(), 1, "the original connection is still open before the misses");
+
+    std::fs::create_dir(env.home.join("queued-misses")).expect("the staged poll listings");
+    put_row("queued-misses/first", "First miss", json!([client(&other)]));
+    put_row("queued-misses/second", "Second miss", json!([client(&other)]));
+    std::fs::rename(env.home.join("queued-misses"), env.home.join("misses")).expect("publish both misses at once");
+    poll(&mut app);
+    app.wait_for("the same tile to catch up after the second miss", |app| caught_up(app, "history from reconnect"));
+    assert!(env.home.join("misses/first.served").exists() && env.home.join("misses/second.served").exists());
+    let all = hellos();
+    assert_eq!(all.len(), 2, "the two misses triggered exactly one new handshake");
+    assert_eq!(all[1]["hello"]["reconnect"], true);
+    assert_eq!(all[1]["hello"]["client"], id, "the reconnect reused the tile's UUID");
+}
+
 /// Killing a local agent abruptly (`SIGKILL`) drops the pipe into `Reconnecting` with `Restart`; pressing Return
 /// stops the retry loop and restarts the agent in place on the same session.
 #[gpui::test]
@@ -1226,6 +1335,49 @@ fn a_killed_local_agent_can_be_restarted_from_reconnecting(cx: &mut TestAppConte
     app.wait_for("the reply after restart", |app| {
         app.vcx.read_entity(&view, |v, _| v.transcript_text().matches("hello from the fake").count() >= 2)
     });
+}
+
+#[gpui::test]
+fn a_detached_tile_whose_agent_is_gone_says_it_exited(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "hi");
+    app.wait_for("the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = env.agents().remove(0).id;
+    let rec: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(env.home.join("run").join(format!("{id}.json"))).expect("owner record"),
+    )
+    .expect("owner json");
+    let pid = rec["pid"].as_i64().expect("agent pid") as i32;
+    // SAFETY: kills the test's own detached agent process.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    app.wait_for("reconnecting dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("reconnecting")));
+    app.press("escape");
+    app.wait_for("the detached dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("Detached")));
+    app.wait_for("the polls to find the agent gone", |app| {
+        app.vcx.read_entity(&view, |v, _| v.dock_line().contains("exited"))
+    });
+    assert!(app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("no longer running")));
+    assert_eq!(app.vcx.read_entity(&view, |v, _| v.phase()), crate::binding::Phase::Exited);
+}
+
+#[gpui::test]
+fn stop_agent_in_a_tile_stops_its_remote_agent(cx: &mut TestAppContext) {
+    let env = remote_env();
+    let mut app = App::launch(cx);
+    draft_on(&mut app, "here", env.work.path());
+    let view = app.session();
+    send(&mut app, "hi remote");
+    app.wait_for("the remote reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    app.wait_for("the agent's row", |app| app.shell.read_with(&app.vcx, |s, _| !s.remote_agent_ids().is_empty()));
+    view.update_in(&mut app.vcx, |_, _, cx| cx.emit(crate::session::SessionEvent::StopAgent));
+    app.wait_for("the remote agent to stop", |_| env.agents().is_empty());
+    app.wait_for("the exited dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("exited")));
 }
 
 /// Stopping a remote agent leaves the tile in `Exited` with `Restart`; pressing Return runs `new --resume <id>` on
