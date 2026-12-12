@@ -427,6 +427,7 @@ mod tests {
         use crate::auth::chatgpt::{Account, DIRECT_SCOPE, Tokens};
         use crate::auth::store::Store;
         use std::rc::Rc;
+        mu_testutil::home();
         assert!(api_key_defs().all(|d| d.id != "openai-chatgpt"));
         let d = std::env::temp_dir().join(format!("mu-chatgpt-route-{}", uuid::Uuid::new_v4()));
         let store = Store::at(d.join("auth.json"));
@@ -463,6 +464,15 @@ mod tests {
         assert!(p.direct_models().unwrap().iter().any(|m| m.id == "openai-chatgpt/gpt-5.5"));
         let (u, _) = p.resolve("openai-chatgpt/gpt-future-9").unwrap();
         assert_eq!((u.native, u.thinking.mode), (true, ThinkingMode::None));
+        chatgpt_models::seed(
+            "sub-test-1",
+            r#"{"models":[
+            {"slug":"gpt-future-9","visibility":"list","context_window":272000,"max_context_window":872000},
+            {"slug":"gpt-5.5","visibility":"list","context_window":300000}
+        ]}"#,
+        );
+        assert_eq!(p.resolve("openai-chatgpt/gpt-future-9").unwrap().0.context_window, 272_000);
+        assert_eq!(p.resolve("openai-chatgpt/gpt-5.5").unwrap().0.context_window, 300_000);
         store.chatgpt_sign_out().unwrap();
         let e = p.resolve("openai-chatgpt/gpt-5.5").unwrap_err().to_string();
         assert!(e.contains("mu auth login openai-chatgpt"), "{e}");

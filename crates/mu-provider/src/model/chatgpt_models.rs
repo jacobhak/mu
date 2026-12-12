@@ -18,6 +18,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct Listed {
     pub slug: String,
     pub name: String,
+    pub context_window: Option<u32>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -71,7 +72,10 @@ pub fn parse(body: &str) -> Vec<Listed> {
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .map_or_else(|| slug.clone(), str::to_string);
-                    Some(Listed { slug, name })
+                    // max_context_window is an opt-in ceiling, not the account's default.
+                    let context_window =
+                        m["context_window"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
+                    Some(Listed { slug, name, context_window })
                 })
                 .collect()
         })
@@ -133,6 +137,16 @@ pub async fn refresh(store: &Store) -> Result<usize> {
 }
 
 #[cfg(test)]
+pub(crate) fn seed(subject: &str, body: &str) {
+    static CACHE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CACHE_TEST.lock().unwrap();
+    assert!(update(|f| {
+        f.fetched_at.insert(key(subject), mu_base::message::now_ms());
+        f.models.insert(key(subject), parse(body));
+    }));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -148,8 +162,8 @@ mod tests {
         assert_eq!(
             v,
             vec![
-                Listed { slug: "gpt-6.1-sol".into(), name: "GPT-6.1 Sol".into() },
-                Listed { slug: "gpt-6-mini".into(), name: "gpt-6-mini".into() },
+                Listed { slug: "gpt-6.1-sol".into(), name: "GPT-6.1 Sol".into(), context_window: Some(400_000) },
+                Listed { slug: "gpt-6-mini".into(), name: "gpt-6-mini".into(), context_window: None },
             ]
         );
         assert!(parse("not json").is_empty() && parse("{}").is_empty());
@@ -160,10 +174,7 @@ mod tests {
         mu_testutil::home();
         let (a, b) = ("sub-alpha-0001", "sub-beta-0002");
         assert!(stale(a));
-        let mut f = File::default();
-        f.fetched_at.insert(key(a), mu_base::message::now_ms());
-        f.models.insert(key(a), parse(BODY));
-        assert!(update(|x| *x = f));
+        seed(a, BODY);
         assert_eq!(cached(a).len(), 2);
         assert!(cached(b).is_empty(), "another account sees nothing");
         assert!(!stale(a) && stale(b));

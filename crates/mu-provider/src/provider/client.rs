@@ -224,6 +224,18 @@ impl Providers {
                     }
                 };
             }
+            if p == chatgpt::PROVIDER_ID {
+                let account = self.store.chatgpt_account().filter(|a| a.plan_usage())?;
+                let mut spec = direct_spec(p, m)?;
+                if let Some(window) = crate::model::chatgpt_models::cached(&account.subject)
+                    .into_iter()
+                    .find(|row| row.slug == m)
+                    .and_then(|row| row.context_window)
+                {
+                    spec.context_window = window;
+                }
+                return Some(spec);
+            }
             self.is_direct(p).then(|| direct_spec(p, m)).flatten()
         };
         let resolved = models::resolve(sel, &self.cfg, self.gw_models.borrow().as_deref(), &direct);
