@@ -539,6 +539,54 @@ pub fn motion(key: &Key, letters: bool) -> Option<Move> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum UsageAction {
+    Tab(usize),
+    NextTab,
+    PrevTab,
+    Range(usize),
+    Refresh,
+}
+
+pub(crate) fn usage_action(key: &Key) -> Option<UsageAction> {
+    if is_back_tab(key) {
+        return Some(UsageAction::PrevTab);
+    }
+    if key.mods != Mods::NONE {
+        return None;
+    }
+    Some(match key.code {
+        KeyCode::Tab => UsageAction::NextTab,
+        KeyCode::Char('l') => UsageAction::Tab(0),
+        KeyCode::Char('c') => UsageAction::Tab(1),
+        KeyCode::Char('t') => UsageAction::Tab(2),
+        KeyCode::Char(n @ '1'..='4') => UsageAction::Range(n as usize - '1' as usize),
+        KeyCode::Char('r') => UsageAction::Refresh,
+        _ => return None,
+    })
+}
+
+/// Scrolls a view using the app's standard non-editing motion keys.
+pub(crate) fn scroll_handle_key(handle: &gpui::ScrollHandle, ev: &gpui::KeyDownEvent) -> bool {
+    let Some(mv) = key_of(&ev.keystroke).and_then(|k| motion(&k, true)) else { return false };
+    let cur = handle.offset();
+    let max_y = f32::from(handle.max_offset().y).max(0.0);
+    let step = 48.0_f32;
+    let page = 240.0_f32;
+    let next_y: f32 = match mv {
+        Move::Down => f32::from(cur.y) - step,
+        Move::Up => f32::from(cur.y) + step,
+        Move::PageDown | Move::HalfDown => f32::from(cur.y) - page,
+        Move::PageUp | Move::HalfUp => f32::from(cur.y) + page,
+        Move::Top => 0.0,
+        Move::Bottom => -max_y,
+        Move::Left | Move::Right => return false,
+    };
+    let clamped = next_y.clamp(-max_y, 0.0);
+    handle.set_offset(gpui::point(cur.x, gpui::px(clamped)));
+    true
+}
+
 /// A chord in the Emacs-style names `ux::copy::keys` draws for the platform (`s-p` is Cmd+P).
 pub fn mac_chord(c: &Chord) -> String {
     let Key { code, mods } = c.key();

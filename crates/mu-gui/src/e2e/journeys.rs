@@ -7,10 +7,10 @@ mod role_failover;
 mod transcript_context;
 
 #[gpui::test]
-fn usage_opens_from_the_palette_and_shows_a_sessionless_hosts_usage(cx: &mut TestAppContext) {
-    use mu_base::wire::{AgentLine, WIRE, to_line};
+fn usage_is_operable_by_keyboard_and_shows_a_sessionless_hosts_usage(cx: &mut TestAppContext) {
+    use mu_base::wire::{AgentLine, ClientLine, WIRE, to_line};
     use mu_common::text::sh_quote;
-    use mu_front::host::usage::{UsageReply, UsageStats, UsageTotals};
+    use mu_front::host::usage::{USAGE, UsageArgs, UsageModel, UsageRange, UsageReply, UsageStats, UsageTotals};
     use mu_front::host::{HostInfo, encode};
 
     let hello = to_line(&AgentLine::Hello {
@@ -25,7 +25,14 @@ fn usage_opens_from_the_palette_and_shows_a_sessionless_hosts_usage(cx: &mut Tes
             result: Ok(encode(&UsageReply {
                 host: "usage-host".into(),
                 stats: UsageStats {
-                    totals: UsageTotals { replies: 1, cost: 0.5, ..Default::default() },
+                    totals: UsageTotals { replies: 60, cost: 30.0, input: 6_000, ..Default::default() },
+                    models: (0..60)
+                        .map(|i| UsageModel {
+                            model: format!("model-{i}"),
+                            provider: "anthropic".into(),
+                            totals: UsageTotals { replies: 1, cost: 0.5, input: 100, ..Default::default() },
+                        })
+                        .collect(),
                     ..Default::default()
                 },
                 limits: None,
@@ -34,24 +41,62 @@ fn usage_opens_from_the_palette_and_shows_a_sessionless_hosts_usage(cx: &mut Tes
         })
     };
     let host = format!(
-        "read -r hello; printf '%s\\n' {}; read -r cached; printf '%s\\n' {}; read -r fresh; printf '%s\\n' {}",
+        "read -r hello; printf '%s\\n' {}; read -r cached; printf '%s\\n' {}; \
+         read -r fresh; printf '%s\\n' \"$fresh\" >> \"$MU_HOME/usage-requests\"; printf '%s\\n' {}",
         sh_quote(&hello),
         sh_quote(&reply(u64::MAX - 1)),
         sh_quote(&reply(u64::MAX - 2)),
     );
     let sources = json!([["/usr/bin/printf", "%s\\n", json!({"remote": "usage-host", "host": host}).to_string()]]);
     let env = Env::new(&format!("[sessions]\nsources = {sources}\n"), model());
+    let requests = env.home.join("usage-requests");
+    let completed = |range| {
+        std::fs::read_to_string(&requests)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<ClientLine>(line).ok())
+            .filter_map(|line| match line {
+                ClientLine::Host { call, args, .. } if call == USAGE => serde_json::from_value::<UsageArgs>(args).ok(),
+                _ => None,
+            })
+            .filter(|args| args.range == range && args.refresh_limits)
+            .count()
+    };
     let mut app = App::launch(cx);
     app.press("alt-x");
     app.type_text("Usage");
     app.press("enter");
-    app.wait_for("Usage limits", |app| app.bounds("usage-limits").is_some());
-    app.click("usage-tab-1");
-    app.wait_for("Cost table from the sessionless host", |app| app.bounds("usage-by-model").is_some());
-    app.click("usage-range-0");
-    app.click("usage-tab-2");
-    app.wait_for("Tokens table after changing the range", |app| {
-        app.bounds("usage-tokens").is_some()
+    app.wait_for("Usage limits with the default range loaded", |app| {
+        completed(UsageRange::Days7) == 1
+            && app.bounds("usage-limits").is_some()
+            && app.bounds("usage-refreshing").is_none()
+    });
+    app.press("tab");
+    app.wait_for("Cost table from the sessionless host", |app| {
+        app.bounds("usage-cost").is_some() && app.bounds("usage-by-model").is_some()
+    });
+    app.press("shift-tab");
+    app.wait_for("Shift+Tab goes back to Limits", |app| app.bounds("usage-limits").is_some());
+    app.press("c");
+    app.wait_for("C selects Cost", |app| app.bounds("usage-cost").is_some());
+    app.press("1 t");
+    app.wait_for("Tokens table after changing to 24h", |app| {
+        completed(UsageRange::Hours24) == 1
+            && app.bounds("usage-tokens").is_some()
+            && app.bounds("usage-by-model").is_some()
+            && app.bounds("usage-refreshing").is_none()
+    });
+    let top = app.bounds("usage-by-model").expect("the Tokens table").origin.y;
+    app.press("down");
+    app.wait_for("Usage scrolls down", |app| app.bounds("usage-by-model").is_some_and(|b| b.origin.y < top));
+    app.press("home");
+    app.wait_for("Usage scrolls back to the top", |app| {
+        app.bounds("usage-by-model").is_some_and(|b| b.origin.y == top)
+    });
+    app.press("r");
+    app.wait_for("Usage refreshes without changing the tab or range", |app| {
+        completed(UsageRange::Hours24) == 2
+            && app.bounds("usage-tokens").is_some()
             && app.bounds("usage-by-model").is_some()
             && app.bounds("usage-refreshing").is_none()
     });
@@ -60,6 +105,11 @@ fn usage_opens_from_the_palette_and_shows_a_sessionless_hosts_usage(cx: &mut Tes
     app.shell.update(&mut app.vcx, |_, cx| cx.notify());
     app.vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(crate::pane::draws("usage-panel"), built, "a shell redraw should not rebuild Usage");
+    app.press("escape");
+    app.wait_for("Escape closes Usage", |app| app.bounds("usage").is_none());
+    app.press("r");
+    let draft = app.newest_session();
+    app.vcx.read_entity(&draft, |v, cx| assert_eq!(v.composer_text(cx), "r"));
     assert!(env.agents().is_empty());
 }
 

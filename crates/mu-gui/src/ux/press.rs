@@ -12,7 +12,7 @@ use gpui::{
 use std::ops::Range;
 use std::sync::Arc;
 
-/// How a clickable control is reached from the keyboard: every `pressable_fill` and `pressable_down` requires one.
+/// The keyboard action equivalent to a click. This describes the route; the owning view must wire it.
 #[derive(Clone, Copy, Debug)]
 pub enum KeyRoute {
     /// A keymap binding (`&mu_front::keymap::...`).

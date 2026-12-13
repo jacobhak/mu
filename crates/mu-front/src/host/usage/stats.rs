@@ -19,6 +19,7 @@ pub struct UsageTotals {
     /// Replies with tokens but no recorded or estimated price.
     #[serde(default)]
     pub unpriced_replies: u64,
+    /// Input excluding the separately counted cache reads and writes.
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
@@ -28,10 +29,18 @@ pub struct UsageTotals {
 }
 
 impl UsageTotals {
-    /// Fraction of prompt tokens read from cache; None when no prompt tokens were recorded.
+    pub fn total_input_tokens(&self) -> u128 {
+        u128::from(self.input) + u128::from(self.cache_read) + u128::from(self.cache_write)
+    }
+
+    pub fn total_tokens(&self) -> u128 {
+        self.total_input_tokens() + u128::from(self.output)
+    }
+
+    /// Fraction of all input tokens read from cache; None when no input was recorded.
     pub fn cache_hit_rate(&self) -> Option<f64> {
-        let prompt = self.input as f64 + self.cache_read as f64;
-        (prompt > 0.0).then_some(self.cache_read as f64 / prompt)
+        let prompt = self.total_input_tokens();
+        (prompt > 0).then_some(self.cache_read as f64 / prompt as f64)
     }
 
     pub fn accumulate(&mut self, other: Self) {
@@ -121,4 +130,19 @@ pub(super) fn merge_stats(stats: impl IntoIterator<Item = UsageStats>) -> UsageS
         }
     }
     merged.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_accounting_includes_cache_writes_as_misses() {
+        let totals = UsageTotals { input: 20, output: 7, cache_read: 50, cache_write: 30, ..Default::default() };
+        assert_eq!(totals.total_input_tokens(), 100);
+        assert_eq!(totals.total_tokens(), 107);
+        assert_eq!(totals.cache_hit_rate(), Some(0.5));
+        assert_eq!(UsageTotals { cache_write: 30, ..Default::default() }.cache_hit_rate(), Some(0.0));
+        assert_eq!(UsageTotals { output: 7, ..Default::default() }.cache_hit_rate(), None);
+    }
 }

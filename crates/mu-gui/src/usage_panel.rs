@@ -1,10 +1,11 @@
 use crate::bridge::HostProxy;
+use crate::keys::{self, UsageAction};
 use crate::pane::Pane;
 use crate::theme::Theme;
 use crate::ux::gone;
 use crate::views::usage::{self, Actions, Data, RANGES, TABS, Tab};
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, StyleRefinement, Task, Window};
+use gpui::{AnyElement, Context, Entity, KeyDownEvent, ScrollHandle, StyleRefinement, Task, Window};
 use mu_common::paths::Home;
 use mu_front::host::usage::{
     MergedUsage, USAGE, UsageArgs, UsageRange, UsageReply, merge_usage,
@@ -58,6 +59,7 @@ pub(crate) struct UsagePanel {
     range: UsageRange,
     reports: Reports,
     pane: Entity<Pane<Self>>,
+    scroll: ScrollHandle,
     request: Option<Task<()>>,
 }
 
@@ -73,6 +75,7 @@ impl UsagePanel {
             range: UsageRange::Days7,
             reports: Reports::default(),
             pane: Pane::new("usage-panel", &cx.entity(), Self::draw, cx),
+            scroll: ScrollHandle::new(),
             request: None,
         };
         panel.query(cx);
@@ -119,25 +122,49 @@ impl UsagePanel {
         cx.notify();
     }
 
+    fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.scroll.set_offset(gpui::Point::default());
+            cx.notify();
+        }
+    }
+
+    fn cycle_tab(&mut self, step: usize, cx: &mut Context<Self>) {
+        let i = self.tab.index();
+        self.select_tab(TABS[(i + step) % TABS.len()], cx);
+    }
+
+    fn select_range(&mut self, range: UsageRange, cx: &mut Context<Self>) {
+        if self.range != range {
+            self.range = range;
+            self.scroll.set_offset(gpui::Point::default());
+            self.query(cx);
+        }
+    }
+
+    pub(crate) fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        match keys::key_of(&ev.keystroke).as_ref().and_then(keys::usage_action) {
+            Some(UsageAction::Tab(i)) => self.select_tab(TABS[i], cx),
+            Some(UsageAction::NextTab) => self.cycle_tab(1, cx),
+            Some(UsageAction::PrevTab) => self.cycle_tab(TABS.len() - 1, cx),
+            Some(UsageAction::Range(i)) => self.select_range(RANGES[i], cx),
+            Some(UsageAction::Refresh) => self.query(cx),
+            _ if keys::scroll_handle_key(&self.scroll, ev) => cx.notify(),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
     fn draw(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = cx.weak_entity();
         let range = tab.clone();
         let actions = Actions {
             tab: Rc::new(move |i, _, cx| {
-                gone::update(&tab, cx, |this, cx| {
-                    if this.tab != TABS[i] {
-                        this.tab = TABS[i];
-                        cx.notify();
-                    }
-                });
+                gone::update(&tab, cx, |this, cx| this.select_tab(TABS[i], cx));
             }),
             range: Rc::new(move |i, _, cx| {
-                gone::update(&range, cx, |this, cx| {
-                    if this.range != RANGES[i] {
-                        this.range = RANGES[i];
-                        this.query(cx);
-                    }
-                });
+                gone::update(&range, cx, |this, cx| this.select_range(RANGES[i], cx));
             }),
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
@@ -159,6 +186,7 @@ impl UsagePanel {
                 scope: &self.scope,
             },
             actions,
+            &self.scroll,
         )
     }
 }

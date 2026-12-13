@@ -182,12 +182,12 @@ The agent's `[notify]` command (`notify_command`) runs only while no connection 
 
 ## Usage
 
-Open **Usage** from the Command Palette, the **mu → Usage** menu on macOS, or `/usage` from the composer. It opens in its own tab and does not require a running agent.
+Open **Usage** from the Command Palette, the **mu → Usage** menu on macOS, or `/usage` from the composer. It opens in its own tab and does not require a running agent. With Usage focused, press `l`, `c`, or `t` to go directly to Limits, Cost, or Tokens, or use Tab and Shift+Tab to cycle. Use `1`–`4` for the history range, Up/Down to scroll, `r` to refresh, and Escape to close Usage. See [Usage shortcuts](keys.md#usage-focused-desktop-tile).
 
 - **Limits** shows account quotas, with usage and reset times where reported. Cached limits appear while mu refreshes them.
-- **Cost** shows estimated USD spend over time and by model, with a count of any unpriced replies excluded from the total. **Tokens** includes those replies and shows input, output, cache read and cache write totals, the cache hit rate, and a per-model breakdown. Both tabs offer **24h**, **7d**, **30d**, and **90d** ranges. Charts use hourly buckets for 24h and daily buckets for longer ranges, in UTC.
+- **Cost** shows estimated USD spend over time and by model, with a count of any unpriced replies excluded from the total. **Tokens** includes those replies and shows total input, output, cache reads and cache writes, the cache hit rate, and a per-model breakdown. Cache reads and writes are included in total input, and the hit rate is cache reads divided by total input. Both tabs offer **24h**, **7d**, **30d**, and **90d** ranges. Charts use hourly buckets for 24h and daily buckets for longer ranges, in UTC.
 
-Usage combines this computer with discovered remote hosts that report usage for the window's profile. Host errors appear above the data. Close and reopen the Usage tab to refresh and return to the default 7-day range. See [`/usage`](usage.md) for quota sources and [the remote plugin](../plugins/remote/README.md#profile-usage) for remote requirements.
+Usage combines this computer with discovered remote hosts that report usage for the window's profile. Host errors appear above the data. Reopening Usage starts at the default 7-day range. See [`/usage`](usage.md) for quota sources and [the remote plugin](../plugins/remote/README.md#profile-usage) for remote requirements.
 
 ## Pull requests
 

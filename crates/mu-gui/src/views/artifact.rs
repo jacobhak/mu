@@ -91,7 +91,13 @@ pub fn caption(a: &Artifact, part: Option<Part>) -> String {
 
 /// The A, B, C… switch: which option's artifact is up. A letter is the option's, and the highlight follows the click.
 pub fn switcher(t: &Theme, options: usize, selected: usize, on_select: super::SegSelect) -> Div {
-    segmented_click(t, &LETTERS[..options.min(LETTERS.len())], selected, on_select)
+    segmented_click(
+        t,
+        &LETTERS[..options.min(LETTERS.len())],
+        selected,
+        |_| press::KeyRoute::Nav("Use Move Up or Move Down in the question to highlight its option"),
+        on_select,
+    )
 }
 
 /// A pane's header: its title, and whatever trails.

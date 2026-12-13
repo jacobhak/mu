@@ -259,6 +259,8 @@ impl Shell {
                 let on_seg: crate::views::SegSelect = Rc::new(move |i, window, cx| {
                     ux::gone::update(&weak, cx, |this, cx| this.bar_select(side, i, window, cx));
                 });
+                // Directional window focus moves between views once focus is in this sidebar.
+                let route = |_| press::KeyRoute::Nav("Focus this sidebar, then use Focus Up or Focus Down");
                 div()
                     .flex()
                     .flex_col()
@@ -268,7 +270,7 @@ impl Shell {
                         div()
                             .flex_none()
                             .p(pt(metrics::PAD))
-                            .child(crate::views::segmented_click(t, &labels, sel, on_seg).w_full()),
+                            .child(crate::views::segmented_click(t, &labels, sel, route, on_seg).w_full()),
                     )
                     .child(section(sel, &bar.views[sel], cx))
                     .into_any_element()

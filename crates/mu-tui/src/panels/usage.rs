@@ -249,14 +249,10 @@ impl UsagePanel {
                 }
             }
             Metric::Tokens => {
-                out.push(vec![paint(
-                    format!("{} input · {} output", view::tokens(totals.input), view::tokens(totals.output)),
-                    Role::Strong,
-                )]);
+                let [input, output, cache_read, cache_write] = view::token_columns(totals);
+                out.push(vec![paint(format!("{input} total input · {output} output"), Role::Strong)]);
                 out.push(plain(format!(
-                    "{} cache read · {} cache write · {} hit",
-                    view::tokens(totals.cache_read),
-                    view::tokens(totals.cache_write),
+                    "{cache_read} cache read · {cache_write} cache write · {} hit",
                     view::percent(totals.cache_hit_rate())
                 )));
             }
@@ -288,11 +284,10 @@ impl UsagePanel {
                 }
             }
             Metric::Tokens => {
-                out.push(table_row("Model", "    Input    Output    Cache R    Cache W", width, Role::Faint));
+                out.push(table_row("Model", "Total input    Output    Cache R    Cache W", width, Role::Faint));
                 for row in view::token_rows(stats) {
-                    let t = row.totals;
-                    let [i, o, r, w] = [t.input, t.output, t.cache_read, t.cache_write].map(view::tokens);
-                    out.push(table_row(&row.label, &format!("{i:>9} {o:>9} {r:>10} {w:>10}"), width, Role::Strong));
+                    let [i, o, r, w] = view::token_columns(row.totals);
+                    out.push(table_row(&row.label, &format!("{i:>11} {o:>9} {r:>10} {w:>10}"), width, Role::Strong));
                 }
             }
         }
@@ -470,10 +465,12 @@ mod tests {
         assert!(cost.find("openai/large").unwrap() < cost.find("anthropic/large").unwrap(), "{cost}");
         p.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
         let tokens = render(&mut p);
-        assert!(
-            tokens.contains("50% hit") && tokens.contains("anthropic/small") && tokens.contains("openai/small"),
-            "{tokens}"
-        );
+        assert!(tokens.contains("2K total input · 500 output") && tokens.contains("49% hit"), "{tokens}");
+        assert!(tokens.contains("Total input"), "{tokens}");
+        for model in ["anthropic/small", "openai/small"] {
+            let row = tokens.lines().find(|line| line.starts_with(model)).unwrap();
+            assert_eq!(row.split_whitespace().collect::<Vec<_>>(), [model, "1K", "250", "500", "20"]);
+        }
         p.on_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
         assert_eq!(p.take_query().unwrap().1, UsageRange::Days90);
         assert!(!render(&mut p).contains("openai/small"));

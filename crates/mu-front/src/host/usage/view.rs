@@ -62,7 +62,7 @@ pub fn cost_rows(stats: &UsageStats) -> (Vec<CostRow>, Vec<CostRow>) {
 /// Model rows ordered by descending total tokens (including cache reads and writes), then label.
 pub fn token_rows(stats: &UsageStats) -> Vec<CostRow> {
     let mut rows = model_rows(stats);
-    rows.sort_by(|a, b| total_tokens(&b.totals).cmp(&total_tokens(&a.totals)).then_with(|| a.label.cmp(&b.label)));
+    rows.sort_by(|a, b| b.totals.total_tokens().cmp(&a.totals.total_tokens()).then_with(|| a.label.cmp(&b.label)));
     rows
 }
 
@@ -79,13 +79,6 @@ fn model_rows(stats: &UsageStats) -> Vec<CostRow> {
             CostRow { label, totals: model.totals }
         })
         .collect()
-}
-
-fn total_tokens(totals: &UsageTotals) -> u128 {
-    u128::from(totals.input)
-        + u128::from(totals.output)
-        + u128::from(totals.cache_read)
-        + u128::from(totals.cache_write)
 }
 
 pub fn cost(usd: f64) -> String {
@@ -105,8 +98,13 @@ pub fn unpriced_note(count: u64) -> Option<String> {
     (count > 0).then(|| format!("Total excludes {count} unpriced {reply}."))
 }
 
-pub fn tokens(count: u64) -> String {
-    crate::units::format_number(count)
+pub fn tokens(count: u128) -> String {
+    crate::units::format_number(count.min(u128::from(u64::MAX)) as u64)
+}
+
+/// Formatted total input, output, cache read and cache write, in display order.
+pub fn token_columns(totals: UsageTotals) -> [String; 4] {
+    [totals.total_input_tokens(), totals.output.into(), totals.cache_read.into(), totals.cache_write.into()].map(tokens)
 }
 
 pub fn percent(fraction: Option<f64>) -> String {
@@ -227,7 +225,7 @@ pub fn series(stats: &UsageStats, range: UsageRange, now: i64, metric: Metric) -
         if (first..=last).contains(&index) {
             values[(index - first) as usize] = match metric {
                 Metric::Cost => bucket.totals.cost,
-                Metric::Tokens => total_tokens(&bucket.totals) as f64,
+                Metric::Tokens => bucket.totals.total_tokens() as f64,
             };
         }
     }

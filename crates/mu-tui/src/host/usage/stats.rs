@@ -399,7 +399,7 @@ mod tests {
                 cost: 0.25 + priced,
             }
         );
-        assert_eq!(stats.cache_hit_rate(), Some(6.0 / 27.0));
+        assert_eq!(stats.cache_hit_rate(), Some(6.0 / 30.0));
         assert_eq!(stats.providers["anthropic"].replies, 2);
         assert_eq!(stats.providers["test"].cost, 0.0);
         assert_eq!(stats.providers["test"].unpriced_replies, 1);
