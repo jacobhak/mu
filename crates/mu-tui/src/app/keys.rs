@@ -1484,6 +1484,39 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn busy_turn_allows_roles_hotkeys_bare_cd_and_model_switch() {
+        use mu_base::config::Configs;
+        let (mut app, mut commands) = test_app_with_commands(std::env::temp_dir().join("mu-unused-history.jsonl"));
+        let cfg = Rc::new(Configs::from_models_toml("[sets.main]\ndefault = \"a/old:high\"\n"));
+        let gateway = mu_provider::provider::endpoint::GatewaySource::new(app.plugins.gateway_start());
+        app.use_providers(Rc::new(test_providers(cfg, gateway)));
+        app.agent.running = true;
+
+        app.submit(UserInput::from("/roles"), false);
+        assert!(matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. })), "/roles opens while busy");
+
+        app.dialogs.shown = None;
+        app.on_terminal(press(KeyCode::Char('m'), KeyModifiers::ALT));
+        assert!(matches!(app.dialogs.shown, Some(Overlay::ModelRoles { .. })), "Alt+M opens while busy");
+
+        app.dialogs.shown = None;
+        app.submit(UserInput::from("/hotkeys"), false);
+        assert!(transcript_text(&app).contains("Alt+M"), "/hotkeys prints while busy");
+
+        app.submit(UserInput::from("/cd"), false);
+        assert!(transcript_text(&app).contains(&app.cwd.display().to_string()), "bare /cd prints cwd while busy");
+        assert!(commands.try_recv().is_err());
+
+        app.submit(UserInput::from("/cd /tmp"), false);
+        assert!(transcript_text(&app).contains(mu_front::commands::BUSY), "/cd <dir> is refused while busy");
+        assert!(commands.try_recv().is_err());
+
+        app.submit(UserInput::from("/model @default"), false);
+        assert!(matches!(commands.try_recv(), Ok(Command::SetModel(id)) if id == "@default"));
+        assert!(transcript_text(&app).contains("switching to @default at the next step"));
+    }
+
+    #[test]
     fn late_model_lists_only_fill_their_own_picker() {
         use mu_provider::provider::custom::{CustomModel, CustomProvider};
         let (mut app, _commands) = test_app_with_commands(std::env::temp_dir().join("mu-unused-history.jsonl"));

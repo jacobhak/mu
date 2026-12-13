@@ -634,23 +634,23 @@ fn a_long_plan_in_the_dock_scrolls(cx: &mut TestAppContext) {
     assert_eq!(focus(vcx), mu_front::review::Focus::Actions, "Down at the end of the document moves to the actions");
 }
 
-/// A model picked from its chip during a turn is refused, as `/model` is in the terminal; thinking is not.
+/// A model picked from its chip during a turn is accepted and sent to apply at the next step.
 #[gpui::test]
-fn the_model_chip_is_refused_during_a_turn_as_the_slash_command_is(cx: &mut TestAppContext) {
+fn the_model_chip_switches_at_the_next_step_during_a_turn(cx: &mut TestAppContext) {
+    use crate::bridge::SessionIn;
     use crate::views::composer::Chip;
     let (view, vcx) = setup(cx);
+    let (session, mut rx) = Session::channel();
     view.update_in(vcx, |v, window, cx| {
+        v.session = Some(session);
         v.agent.running = true;
         v.chose(Chip::Model, "anthropic/other", window, cx);
         v.chose(Chip::Thinking, "low", window, cx);
     });
+    assert!(matches!(rx.try_recv(), Ok(SessionIn::Command(Command::SetModel(m))) if m == "anthropic/other"));
+    assert!(matches!(rx.try_recv(), Ok(SessionIn::Command(Command::SetThinking(_)))));
     let said = view.read_with(vcx, |v, _| notices(v));
-    assert!(said.iter().any(|n| n == mu_front::commands::BUSY), "the model switch is refused: {said:?}");
-    assert_eq!(
-        said.iter().filter(|n| n.contains("Not connected")).count(),
-        1,
-        "only thinking got as far as sending (this tile has no agent): {said:?}"
-    );
+    assert!(said.iter().any(|n| n.contains("Switching to anthropic/other at the next step")), "{said:?}");
 }
 
 /// "Approve and execute" continues on the role the model control names: the review is docked with the host's
@@ -1167,9 +1167,9 @@ fn slash_arguments_reach_setup_and_remote_busy_commands_are_refused(cx: &mut Tes
     for line in ["roles @writer", "login provider", "logout provider", "mcp test server"] {
         view.update_in(vcx, |v, window, cx| v.slash(line, window, cx));
     }
-    assert_eq!(commands.borrow().len(), 8);
+    assert_eq!(commands.borrow().len(), 12, "remote setup commands run while a turn is active");
     view.read_with(vcx, |v, _| {
-        assert_eq!(notices(v).iter().filter(|n| n.as_str() == mu_front::commands::BUSY).count(), 4);
+        assert!(!notices(v).iter().any(|n| n.as_str() == mu_front::commands::BUSY));
     });
     view.update_in(vcx, |v, window, cx| v.slash("copy invalid", window, cx));
     view.read_with(vcx, |v, _| assert!(notices(v).iter().any(|n| n == "Usage: /copy [code|cmd|link|local]")));
@@ -1261,13 +1261,21 @@ fn model_retry_review_deliver_cd_and_refresh_send_their_commands(cx: &mut TestAp
     assert!(matches!(next_cmd(&mut rx), Command::Review(Some(f)) if f == "check edge cases"));
     view.read_with(vcx, |v, _| assert!(v.agent.running, "/review starts a turn"));
 
-    // Non-busy_ok commands are refused while a turn runs; /refresh queues with a notice.
-    for cmd in ["model", "model @writer", "retry", "review", "deliver p1", "cd /tmp"] {
+    // Non-busy_ok commands are refused while a turn runs; /model and /refresh queue with a notice,
+    // and bare /cd prints the working directory.
+    for cmd in ["retry", "review", "deliver p1", "cd /tmp", "fork", "rewind"] {
         let before = view.read_with(vcx, |v, _| notices(v).len());
         view.update_in(vcx, |v, window, cx| v.slash(cmd, window, cx));
         let said = view.read_with(vcx, |v, _| notices(v).split_off(before));
         assert!(said.iter().any(|t| t == mu_front::commands::BUSY), "/{cmd} while busy: {said:?}");
     }
+    view.update_in(vcx, |v, window, cx| v.slash("cd", window, cx));
+    view.read_with(vcx, |v, _| assert_eq!(notices(v).last().unwrap(), "/work/repo"));
+    view.update_in(vcx, |v, window, cx| v.slash("model @writer", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::SetModel(id) if id == "@writer"));
+    view.read_with(vcx, |v, _| {
+        assert!(notices(v).iter().any(|t| t.contains("Switching to @writer at the next step")));
+    });
     view.update_in(vcx, |v, window, cx| v.slash("refresh", window, cx));
     assert!(matches!(next_cmd(&mut rx), Command::RefreshStatus));
     view.read_with(vcx, |v, _| {

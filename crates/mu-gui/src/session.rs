@@ -1343,17 +1343,13 @@ impl SessionView {
         let mut words = line.trim().trim_start_matches('/').splitn(2, char::is_whitespace);
         let name = words.next().unwrap_or("");
         let arg = words.next().unwrap_or("").trim();
+        if let Some(why) = mu_front::commands::busy_refusal(name, arg, self.agent.running) {
+            return self.notice(why);
+        }
         if self.slash_arguments(name, arg, cx) {
             return;
         }
         match (name, arg.is_empty()) {
-            // A flow on another machine's agent runs through the session, which a turn keeps busy; one on this
-            // machine runs through the host process, which no turn touches.
-            ("login" | "logout" | "web" | "mcp" | "roles", _)
-                if self.agent.running && self.host_name != mu_common::host::name() =>
-            {
-                self.notice(mu_front::commands::BUSY)
-            }
             // A subcommand that needs a server, typed without one, picks it from the list.
             ("mcp", _)
                 if matches!(arg, "" | "remove" | "rm" | "enable" | "disable" | "reconnect" | "test" | "login") =>
@@ -1369,7 +1365,6 @@ impl SessionView {
             ("logout", true) => cx.emit(SessionEvent::Setup(setup::Start::Logout)),
             ("memory", true) => cx.emit(SessionEvent::Setup(setup::Start::Memory)),
             ("roles", true) => cx.emit(SessionEvent::Setup(setup::Start::Models)),
-            ("model", _) if self.agent.running => self.notice(mu_front::commands::BUSY),
             ("model", true) => self.composer.update(cx, |c, cx| c.toggle_chip(Chip::Model, window, cx)),
             ("model", false) => self.chose(Chip::Model, arg, window, cx),
             ("modelset", true) => cx.emit(SessionEvent::Setup(setup::Start::ModelSets)),
@@ -1404,7 +1399,6 @@ impl SessionView {
                 self.pick_deliver = false;
                 self.command(Command::ListPlans);
             }
-            ("deliver", _) if self.agent.running => self.notice(mu_front::commands::BUSY),
             ("deliver", true) => {
                 if self.command(Command::ListPlans) {
                     self.pick_deliver = true;
@@ -1416,11 +1410,9 @@ impl SessionView {
             ("rewind", _) => {
                 self.command(Command::ListRewind);
             }
-            ("retry", true) if self.agent.running => self.notice(mu_front::commands::BUSY),
             ("retry", true) => {
                 self.send(Command::Retry);
             }
-            ("review", _) if self.agent.running => self.notice(mu_front::commands::BUSY),
             ("review", _) => {
                 if self.send(Command::Review((!arg.is_empty()).then(|| arg.to_string()))) {
                     self.agent.running = true;
@@ -1430,7 +1422,6 @@ impl SessionView {
                 let dir = self.cwd().display().to_string();
                 self.notice(&dir);
             }
-            ("cd", false) if self.agent.running => self.notice(mu_front::commands::BUSY),
             ("cd", false) => {
                 let path = self
                     .agent
@@ -1459,7 +1450,6 @@ impl SessionView {
             _ if mu_front::commands::find(name).is_some() => {
                 self.notice(&format!("/{name} is not available in the desktop app"))
             }
-            _ if self.agent.running => self.notice(mu_front::commands::BUSY),
             _ => self.expand_slash(name, arg, line, cx),
         }
     }
@@ -1475,12 +1465,19 @@ impl SessionView {
             ux::gone::update(&this, cx, |this, cx| {
                 match reply.and_then(|v| serde_json::from_value::<Expanded>(v).map_err(|e| e.to_string())) {
                     Ok(Expanded::Prompt(text)) => {
-                        if this.send(Command::Prompt(UserInput { text, images: Vec::new(), command: Some(shown) })) {
+                        let input = UserInput { text, images: Vec::new(), command: Some(shown) };
+                        if this.agent.running {
+                            this.send(Command::Steer(input));
+                        } else if this.send(Command::Prompt(input)) {
                             this.agent.running = true;
                         }
                     }
                     Ok(Expanded::Mode { name, prompt }) => {
-                        this.send(Command::Mode { name, prompt });
+                        if this.agent.running {
+                            this.notice(mu_front::commands::BUSY);
+                        } else {
+                            this.send(Command::Mode { name, prompt });
+                        }
                     }
                     Ok(Expanded::UnknownSkill) => {
                         this.error(&format!("Unknown skill {}", name.trim_start_matches("skill:")))
@@ -1983,7 +1980,7 @@ impl SessionView {
             Chip::Thinking => "thinking",
             Chip::Mode => "permissions",
         };
-        if let Some(why) = mu_front::commands::busy_refusal(name, self.agent.running) {
+        if let Some(why) = mu_front::commands::busy_refusal(name, "", self.agent.running) {
             return self.notice(why);
         }
         let command = match chip {
@@ -1993,6 +1990,9 @@ impl SessionView {
         };
         match command {
             Some(c) => {
+                if matches!(chip, Chip::Model) && self.agent.running {
+                    self.notice(&format!("Switching to {value} at the next step"));
+                }
                 self.send(c);
             }
             None => self.error(&format!("\"{value}\" is not a value this setting takes")),

@@ -68,9 +68,6 @@ impl App {
     }
 
     pub(super) fn cmd_roles(&mut self, arg: &str) {
-        if self.agent.running {
-            return self.notice("busy — Esc to abort first");
-        }
         if arg.is_empty() {
             self.open_model_roles(None);
         } else if let Some(role) = arg
@@ -85,7 +82,7 @@ impl App {
 
     fn user_bash(&mut self, cmd: &str, include: bool) {
         if self.agent.running {
-            return self.notice("busy — Esc to abort first");
+            return self.notice(mu_front::commands::BUSY);
         }
         if cmd.is_empty() {
             return;
@@ -117,7 +114,7 @@ impl App {
 
     fn slash(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(char::is_whitespace).map_or((cmd, ""), |(n, a)| (n, a.trim()));
-        if let Some(why) = mu_front::commands::busy_refusal(name, self.agent.running) {
+        if let Some(why) = mu_front::commands::busy_refusal(name, arg, self.agent.running) {
             return self.notice(why);
         }
         if let Some(b) = commands::find(name) {
@@ -131,7 +128,13 @@ impl App {
                 Ok(Expanded::Prompt(text)) => {
                     app.send_prompt(UserInput { text, images: Vec::new(), command: Some(format!("/{shown}")) }, false)
                 }
-                Ok(Expanded::Mode { name, prompt }) => app.send(Command::Mode { name, prompt }),
+                Ok(Expanded::Mode { name, prompt }) => {
+                    if app.agent.running {
+                        app.notice(mu_front::commands::BUSY);
+                    } else {
+                        app.send(Command::Mode { name, prompt });
+                    }
+                }
                 Ok(Expanded::UnknownSkill) => {
                     app.error(&format!("unknown skill {}", name.trim_start_matches("skill:")))
                 }
@@ -151,6 +154,9 @@ impl App {
         if arg.is_empty() {
             self.request_models();
         } else {
+            if self.agent.running {
+                self.notice(&format!("switching to {arg} at the next step"));
+            }
             self.send(Command::SetModel(arg.into()));
         }
     }

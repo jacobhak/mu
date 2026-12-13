@@ -1997,8 +1997,7 @@ impl Shell {
     }
 
     /// Starts a setup flow on `host` (the Settings window's rows), in the focused session when it is on that host,
-    /// else the first one there. On this machine it runs through the host process, so it does not wait for a turn; on
-    /// another machine it runs through an idle session's agent, and a session that runs a turn refuses.
+    /// else the first one there. Host calls run independently of turns on both local and remote agents.
     pub fn setup_on_host(
         &mut self,
         host: &str,
@@ -2008,20 +2007,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let focused = self.focused_session();
-        let cands: Vec<(SessionKey, bool)> = self
-            .sessions
-            .iter()
-            .filter(|(_, v)| v.read(cx).host_name() == host)
-            .map(|(k, v)| (*k, v.read(cx).agent().running))
-            .collect();
-        let key = if host == mu_common::host::name() {
-            focused
-                .filter(|k| cands.iter().any(|(c, _)| c == k))
-                .or_else(|| cands.first().map(|(k, _)| *k))
-                .ok_or_else(|| format!("Open a session on {host} first."))?
-        } else {
-            pick_on_host(&cands, focused, host)?
-        };
+        let cands: Vec<SessionKey> =
+            self.sessions.iter().filter(|(_, v)| v.read(cx).host_name() == host).map(|(k, _)| *k).collect();
+        let key = pick_on_host(&cands, focused, host)?;
         self.focus_session(key, window, cx);
         self.start_setup(key, start, item, window, cx);
         Ok(())
@@ -2749,17 +2737,13 @@ fn saved_remote(row: &LiveRow) -> Option<SavedSession> {
     })
 }
 
-/// The session a setup flow starts on, from the host's sessions `(key, running)`: the focused one when it is idle,
-/// else the first idle one.
-fn pick_on_host(cands: &[(SessionKey, bool)], focused: Option<SessionKey>, host: &str) -> Result<SessionKey, String> {
-    if cands.is_empty() {
-        return Err(format!("Open a session on {host} first."));
-    }
-    let idle = |k: &SessionKey| cands.iter().any(|(c, running)| c == k && !running);
+/// The session a setup flow starts on, from the host's sessions: the focused one when it is on that host,
+/// else the first one there.
+fn pick_on_host(cands: &[SessionKey], focused: Option<SessionKey>, host: &str) -> Result<SessionKey, String> {
     focused
-        .filter(idle)
-        .or_else(|| cands.iter().find(|(_, running)| !running).map(|(k, _)| *k))
-        .ok_or_else(|| format!("The session on {host} is busy: Esc to abort first."))
+        .filter(|k| cands.contains(k))
+        .or_else(|| cands.first().copied())
+        .ok_or_else(|| format!("Open a session on {host} first."))
 }
 
 /// The text a key types, when it types one: no Ctrl or Cmd, and no control character. Option types characters on
