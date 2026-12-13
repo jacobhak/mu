@@ -376,7 +376,7 @@ pub fn system_prompt_antigravity(i: &PromptInput<'_>) -> String {
     };
     let mut s = format!(
         "# mu Runtime\n\
-You are running inside `mu`. Prefer `mcp_mu_*` tools (such as {examples}) over Antigravity's built-in tools; permission requests for non-`mcp_mu_*` tools are denied by `mu`.\n",
+You are running inside `mu`. Use only the `mu` MCP server's tools (such as {examples}). With `call_mcp_tool`, use ServerName `mu` and the unprefixed ToolName (e.g. `read` for `mcp_mu_read`). Built-in tools such as `read_file` are denied.\n",
     );
     if i.ask {
         s.push_str(

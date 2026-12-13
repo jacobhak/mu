@@ -329,6 +329,13 @@ fn extract_mu_mcp_tool_name(req: &PermissionRequest) -> Option<&str> {
         let name = rest.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | ',')).next()?;
         (!name.is_empty()).then_some(name)
     }
+    if req.name.as_deref() == Some("call_mcp_tool") {
+        let input = req.raw_input.as_ref()?;
+        if input.get("ServerName")?.as_str()? != MCP_SERVER_NAME {
+            return None;
+        }
+        return input.get("ToolName")?.as_str().filter(|name| !name.is_empty());
+    }
     if let Some(name) = req.name.as_deref() {
         return parse(name);
     }
@@ -1169,6 +1176,7 @@ impl Agent {
         {
             return PermissionDecision::Selected(opt_id.to_string());
         }
+        self.notice("Antigravity tool request denied. Only permitted tools on the mu MCP server can run.");
         req.find_option(&["reject_once", "reject_always"])
             .map(|id| PermissionDecision::Selected(id.to_string()))
             .unwrap_or(PermissionDecision::Cancelled)
@@ -1285,6 +1293,14 @@ mod tests {
                 PermissionOption { option_id: "r".into(), name: "Reject".into(), kind: "reject_once".into() },
             ],
         };
+        let mut wrapped = mk(Some("call_mcp_tool"), "mcp_mu_read");
+        assert_eq!(extract_mu_mcp_tool_name(&wrapped), None);
+        wrapped.raw_input = Some(json!({"ServerName":"other", "ToolName":"read"}));
+        assert_eq!(extract_mu_mcp_tool_name(&wrapped), None);
+        wrapped.raw_input = Some(json!({"ServerName":"mu", "ToolName":"read"}));
+        assert_eq!(extract_mu_mcp_tool_name(&wrapped), Some("read"));
+        wrapped.name = Some("run_command".into());
+        assert_eq!(extract_mu_mcp_tool_name(&wrapped), None);
         assert_eq!(extract_mu_mcp_tool_name(&mk(Some("mcp_mu_read"), "Run mcp_mu_read")), Some("read"));
         assert_eq!(extract_mu_mcp_tool_name(&mk(Some("run_command"), "Run mcp_mu_read")), None);
         assert_eq!(extract_mu_mcp_tool_name(&mk(None, "Run mcp_mu_read")), Some("read"));
@@ -1362,7 +1378,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":7001,"method":"session/request_permission","params":{{"sessionId":"ag-sess-1","toolCall":{{"toolCallId":"tc-builtin","title":"run_command","kind":"execute"}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"reject","name":"Reject","kind":"reject_once"}}]}}}}\n'
       IFS= read -r reply1
       printf '%s\n' "$reply1" >> "$LOG"
-      printf '{{"jsonrpc":"2.0","id":7002,"method":"session/request_permission","params":{{"sessionId":"ag-sess-1","toolCall":{{"toolCallId":"tc-mu","title":"mcp_mu_read","kind":"other"}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"reject","name":"Reject","kind":"reject_once"}}]}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":7002,"method":"session/request_permission","params":{{"sessionId":"ag-sess-1","toolCall":{{"toolCallId":"tc-mu","name":"call_mcp_tool","title":"MCP Tool bash","kind":"execute","rawInput":{{"ServerName":"mu","ToolName":"bash","Arguments":{{"command":"pwd"}}}}}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"reject","name":"Reject","kind":"reject_once"}}]}}}}\n'
       IFS= read -r reply2
       printf '%s\n' "$reply2" >> "$LOG"
       printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ag-sess-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"pondering"}}}}}}}}\n'
@@ -1394,6 +1410,7 @@ done
             a.turn(Some("hello antigravity".into())).await;
             let evs = drain(&mut rx);
             assert!(evs.iter().any(|e| matches!(e, AgentEvent::Thinking(t) if t == "pondering")));
+            assert!(evs.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("tool request denied"))));
             assert!(evs.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "AG_REPLY_OK")));
             assert_eq!(a.antigravity_checkpoint.as_ref().map(|c| c.session_id.as_str()), Some("ag-sess-1"));
 
@@ -1402,7 +1419,7 @@ done
             assert!(log.contains("\"http://127.0.0.1:"), "must attach loopback HTTP MCP server");
             assert!(log.contains("Bearer "), "must attach per-process bearer token");
             assert!(log.contains("\"id\":7001") && log.contains("\"optionId\":\"reject\""), "builtin must be rejected");
-            assert!(log.contains("\"id\":7002") && log.contains("\"optionId\":\"allow\""), "mcp_mu_* must be allowed");
+            assert!(log.contains("\"id\":7002") && log.contains("\"optionId\":\"allow\""), "expected wrapped bash");
 
             a.shutdown_antigravity().await;
             let _ = std::fs::remove_dir_all(&dir);
