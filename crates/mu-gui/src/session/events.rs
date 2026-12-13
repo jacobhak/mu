@@ -493,6 +493,7 @@ impl SessionView {
         if root.is_none() && children.is_empty() {
             return;
         }
+        let keep_polling = self.window_active && children.iter().any(|c| c.running);
         let args = json!(TreeArgs { root, children });
         self.tree_spend = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -510,6 +511,9 @@ impl SessionView {
                     {
                         break;
                     }
+                }
+                if !keep_polling {
+                    break;
                 }
                 cx.background_executor().timer(CHILD_USAGE_POLL).await;
             }

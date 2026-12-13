@@ -340,12 +340,12 @@ pub struct StillGlyphs;
 
 impl Global for StillGlyphs {}
 
-/// Frames a second the loader is presented at. Uncapped it follows the display (up to 120 Hz); measured in the
-/// real window, 30 halves the CPU of a tile waiting on the model, and a lower rate saves little more.
-const SPIN_FPS: f32 = 30.0;
+/// Frames a second the loader is presented at while the window is active.
+const SPIN_FPS: f32 = 12.0;
 
-/// An icon. The loader turns once a second, moved by the window's compositor on the scene it already has: a spin
-/// that re-rendered the view every frame (`with_animation`) redrew the whole window at the display's rate.
+/// An icon. The loader turns once a second while the window is active, moved by the window's compositor on the scene
+/// it already has: a spin that re-rendered the view every frame (`with_animation`) redrew the whole window at the
+/// display's rate.
 #[derive(IntoElement)]
 pub struct Glyph {
     svg: Svg,
@@ -357,11 +357,17 @@ impl Glyph {
         self.svg = self.svg.text_color(color);
         self
     }
+
+    /// Draws the icon at rest (no compositor rotation).
+    pub fn still(mut self) -> Self {
+        self.spin = false;
+        self
+    }
 }
 
 impl RenderOnce for Glyph {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        if self.spin && !cx.has_global::<StillGlyphs>() {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.spin && window.is_window_active() && !cx.has_global::<StillGlyphs>() {
             self.svg
                 .with_timed_transformation(
                     TimedTransformation::rotation(Duration::from_secs(1), Transformation::default())
@@ -385,7 +391,8 @@ pub fn icon(i: Icon, s: TextStyle, color: Hsla) -> Glyph {
     Glyph { svg, spin: i == Icon::Loader }
 }
 
-/// An agent's state as an icon whose shape, not only its colour, tells the states apart.
+/// An agent's state as an icon whose shape, not only its colour, tells the states apart. Drawn at rest so background
+/// agent rows do not keep the GPU spinning.
 pub fn state_icon(t: &Theme, state: AgentState, s: TextStyle) -> Glyph {
     let (i, c) = match state {
         AgentState::NeedsYou => (Icon::Flag, t.warn),
@@ -394,7 +401,7 @@ pub fn state_icon(t: &Theme, state: AgentState, s: TextStyle) -> Glyph {
         AgentState::Finished => (Icon::CircleCheck, t.ok),
         AgentState::Failed => (Icon::CircleX, t.err),
     };
-    icon(i, s, c)
+    icon(i, s, c).still()
 }
 
 /// `state_icon` inside a list row: on the focused accent selection it takes the selection's text colour.
@@ -722,5 +729,13 @@ mod tests {
         ed.row = 1;
         ed.col = 1;
         assert_eq!(caret_byte(&ed), "åäö\nh".len());
+    }
+
+    #[test]
+    fn state_icon_draws_running_at_rest() {
+        let t = Theme::build(0);
+        assert!(icon(Icon::Loader, ty::BODY, t.accent).spin);
+        assert!(!icon(Icon::Loader, ty::BODY, t.accent).still().spin);
+        assert!(!state_icon(&t, AgentState::Running, ty::BODY).spin);
     }
 }

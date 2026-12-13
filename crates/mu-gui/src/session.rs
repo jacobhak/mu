@@ -294,6 +294,8 @@ pub struct SessionView {
     animating: bool,
     /// The tile is on screen (a tile of another tab ticks nothing).
     visible: bool,
+    /// The window holding this tile is active (an inactive window pauses animations and timers).
+    window_active: bool,
     /// No timers: a scene draws the state as it is.
     pub(crate) still: bool,
     timer: Option<Task<()>>,
@@ -404,6 +406,7 @@ impl SessionView {
             focused: false,
             animating: false,
             visible: true,
+            window_active: true,
             still: false,
             timer: None,
             drain_task: None,
@@ -2353,7 +2356,7 @@ impl SessionView {
 
     /// How fast the frame loop must run now.
     pub(crate) fn pace(&self) -> Pace {
-        if !self.visible {
+        if !self.visible || !self.window_active {
             Pace::Still
         } else if self.agent.revealing() {
             Pace::Reveal
@@ -2376,6 +2379,26 @@ impl SessionView {
             }
             self.follow_spend(window, cx);
             self.animate(window, cx);
+        }
+    }
+
+    /// The window became active or inactive: an inactive window pauses timers and redraws cached panes at rest so
+    /// compositor spinners stop submitting GPU frames.
+    pub fn set_window_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        if active && self.visible {
+            let now = Instant::now();
+            self.agent.tick(now);
+            self.tick_reconnect(now);
+            self.sync_units();
+            self.animate(window, cx);
+        }
+        self.follow_spend(window, cx);
+        if self.visible {
+            cx.notify();
         }
     }
 

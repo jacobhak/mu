@@ -109,14 +109,26 @@ impl Shell {
     /// window. A poll runs off the UI thread, and none starts while another runs.
     pub fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.activation = Some(cx.observe_window_activation(window, move |this, window, cx| {
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            if active {
                 windows::touch(cx, window.window_handle().window_id());
                 this.take_app(cx);
                 this.poll(cx);
                 this.focus_default(window, cx);
             }
+            this.on_window_activation(active, window, cx);
         }));
         self.hub.update(cx, |h, cx| h.start(cx));
+    }
+
+    /// Tells the shell and its sessions when the window gains or loses focus, so spinners and frame timers pause in
+    /// the background and cached panes redraw when focus returns.
+    fn on_window_activation(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let views: Vec<Entity<SessionView>> = self.sessions.values().cloned().collect();
+        for view in views {
+            view.update(cx, |v, cx| v.set_window_active(active, window, cx));
+        }
+        cx.notify();
     }
 
     /// Asks the profile's hub for a poll now, unless one runs.
