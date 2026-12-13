@@ -45,9 +45,9 @@ const CHANGE_RULE: &str = "NEVER use `sed`, `perl`, `awk`, `python`, `node`, her
 
 const SHELL_CHANGE_RULE: &str = "NEVER use `sed`, `perl`, `awk`, `python`, `node` or `echo >` through `bash` to change existing files, singly or in bulk; MUST use `edit`.";
 
-const SCOUT_TOOLS: &str = "You have exactly `read`, `grep`, `glob`, `web_search` and `fetch`. Rules above that name `bash`, `edit`, `write` or `todo` do not apply to you. A question only a shell could answer (line counts, git history, build or test output): say so in one line instead of trying the command.";
+const SCOUT_TOOLS: &str = "You have exactly `read`, `grep`, `glob`, `web_search` and `fetch`. Rules above that name `bash`, `edit` or `write` do not apply to you. A question only a shell could answer (line counts, git history, build or test output): say so in one line instead of trying the command.";
 
-const SHELL_SCOUT_TOOLS: &str = "You have exactly `read`, `bash`, `web_search` and `fetch`. Your `bash` runs only read-only commands such as `rg`, `fd`, `ls`, `cat`, `head` and `wc`, with no `cd`, redirects or variable assignments: pass paths instead. Read line ranges with `read`. Rules above that name `edit`, `write` or `todo` do not apply to you. A question only a build or test run could answer: say so in one line instead of trying the command.";
+const SHELL_SCOUT_TOOLS: &str = "You have exactly `read`, `bash`, `web_search` and `fetch`. Your `bash` runs only read-only commands such as `rg`, `fd`, `ls`, `cat`, `head` and `wc`, with no `cd`, redirects or variable assignments: pass paths instead. Read line ranges with `read`. Rules above that name `edit` or `write` do not apply to you. A question only a build or test run could answer: say so in one line instead of trying the command.";
 
 /// Fills the placeholders whose text depends on the tool set: in `system.md` and in the built-in
 /// agents' prompts (`scout.md`, `task.md`, `review-lead.md`).
