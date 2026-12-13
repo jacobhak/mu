@@ -216,6 +216,19 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `settings` | `cmd+,`, `ctrl+shift+,` | Open the Settings window (or bring it to the front). |
 | `quit` | `cmd+q`, `ctrl+x ctrl+c` | End the app, after the alert when agents are busy. |
 
+For a sidebar with more than one view, focus the sidebar, then use `focus_up` and `focus_down` to move between its views.
+
+## Usage (focused desktop tile)
+
+| Keys | |
+|---|---|
+| `l`, `c`, `t` | Select Limits, Cost, or Tokens. |
+| `tab`, `shift+tab` | Cycle the Usage tabs forward or backward. |
+| `1`, `2`, `3`, `4` | Set the history range to 24 hours, 7 days, 30 days, or 90 days. |
+| Up / Down, `k` / `j` | Scroll the selected view. Page Up / Page Down scroll farther; Home / End jump to the beginning or end. |
+| `r` | Refresh Usage without changing tabs or ranges. |
+| Escape | Close the focused Usage tile. The usual window shortcuts still work. |
+
 ## palette (the desktop app's palette, once open)
 
 Choosing a row goes through `select`; these are the palette's own.
@@ -245,6 +258,8 @@ Text typed into a picker's filter, the free-text row or a note goes through the 
 | `context_down` | `pagedown` | Scroll it down. |
 
 Shortcuts on a dialog's rows (`y`, `n`, digits and the letters some pickers give their rows) are not bindable.
+
+In the desktop app, `move_up` and `move_down` also switch the artifact preview by highlighting another option in the question.
 
 ### overlay
 

@@ -577,8 +577,14 @@ pub fn switch(t: &Theme, on: bool) -> Div {
 pub type SegSelect = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 /// A clickable segmented control: clicking segment `i` invokes `on_select(i, window, cx)`.
-pub fn segmented_click(t: &Theme, labels: &[&'static str], selected: usize, on_select: SegSelect) -> Div {
-    segmented_click_named(t, "seg", labels, selected, on_select)
+pub fn segmented_click(
+    t: &Theme,
+    labels: &[&'static str],
+    selected: usize,
+    route: impl Fn(usize) -> press::KeyRoute,
+    on_select: SegSelect,
+) -> Div {
+    segmented_click_named(t, "seg", labels, selected, route, on_select)
 }
 
 /// A segmented control with stable IDs and debug selectors of the form `<id>-<index>`.
@@ -587,6 +593,7 @@ fn segmented_click_named(
     id: &'static str,
     labels: &[&'static str],
     selected: usize,
+    route: impl Fn(usize) -> press::KeyRoute,
     on_select: SegSelect,
 ) -> Div {
     let inset = (metrics::CONTROL_H - metrics::CONTROL_H_SM) / 2.0;
@@ -613,7 +620,7 @@ fn segmented_click_named(
                     .when(i == selected, |d| d.bg(t.raised).text_color(t.label).shadow_sm())
                     .child(*l),
                 None,
-                press::KeyRoute::Bind(&mu_front::keymap::WINDOW_FOCUS_DOWN),
+                route(i),
                 move |_, window, cx| on_select(i, window, cx),
             )
             .debug_selector(move || format!("{id}-{i}"))

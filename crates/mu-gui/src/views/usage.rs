@@ -1,10 +1,10 @@
 //! Renders profile usage from a snapshot; the owning pane handles queries and selection.
 use super::{Icon, SegSelect, card, chart, icon, meta, row, segmented_click_named, separator, small, text};
 use crate::theme::{Theme, metrics, ty};
-use crate::ux::{Note, copy, note_line};
+use crate::ux::{Note, copy, note_line, press};
 use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, SharedString, div, relative};
+use gpui::{AnyElement, Div, ScrollHandle, SharedString, div, relative};
 use mu_base::chart::{Chart, Kind, Series};
 use mu_front::host::usage::view::{self as usage, HostNote, Metric, Severity};
 use mu_front::host::usage::{AccountLimits, LimitsSource, MergedUsage, UsageLimit, UsageRange, UsageTotals};
@@ -22,6 +22,10 @@ pub const TABS: [Tab; 3] = [Tab::Limits, Tab::Cost, Tab::Tokens];
 pub const RANGES: [UsageRange; 4] = [UsageRange::Hours24, UsageRange::Days7, UsageRange::Days30, UsageRange::Days90];
 
 impl Tab {
+    pub fn index(self) -> usize {
+        TABS.iter().position(|tab| *tab == self).expect("all usage tabs")
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Limits => "Limits",
@@ -47,17 +51,33 @@ pub struct Actions {
     pub range: SegSelect,
 }
 
-pub fn render(t: &Theme, data: &Data<'_>, actions: Actions) -> AnyElement {
-    let selected_tab = TABS.iter().position(|tab| *tab == data.tab).expect("all usage tabs");
+pub fn render(t: &Theme, data: &Data<'_>, actions: Actions, scroll: &ScrollHandle) -> AnyElement {
+    let selected_tab = data.tab.index();
     let selected_range = RANGES.iter().position(|range| *range == data.range).expect("all usage ranges");
     let bar = line()
         .flex_wrap()
         .px(pt(metrics::PAD_WIDE))
         .pb(pt(metrics::PAD))
-        .child(segmented_click_named(t, "usage-tab", &TABS.map(Tab::label), selected_tab, actions.tab))
+        .child(segmented_click_named(
+            t,
+            "usage-tab",
+            &TABS.map(Tab::label),
+            selected_tab,
+            |i| press::KeyRoute::Nav(["L", "C", "T"][i]),
+            actions.tab,
+        ))
         .children((data.tab != Tab::Limits).then(|| {
-            segmented_click_named(t, "usage-range", &RANGES.map(usage::range_label), selected_range, actions.range)
+            segmented_click_named(
+                t,
+                "usage-range",
+                &RANGES.map(usage::range_label),
+                selected_range,
+                |i| press::KeyRoute::Nav(["1", "2", "3", "4"][i]),
+                actions.range,
+            )
         }));
+    let range_hint = if data.tab == Tab::Limits { "" } else { " · 1–4 range" };
+    let hint = format!("L/C/T or Tab switch tabs{range_hint} · {} scroll · R refresh · Esc close", copy::keys("↑ / ↓"));
     let body = match data.tab {
         Tab::Limits => limits(t, data),
         Tab::Cost => history(t, data, Metric::Cost),
@@ -72,6 +92,7 @@ pub fn render(t: &Theme, data: &Data<'_>, actions: Actions) -> AnyElement {
         .bg(t.window)
         .child(header(t, data.scope))
         .child(bar)
+        .child(meta(t).px(pt(metrics::PAD_WIDE)).pb(pt(metrics::PAD)).child(hint))
         .child(separator(t))
         .child(
             div()
@@ -79,6 +100,7 @@ pub fn render(t: &Theme, data: &Data<'_>, actions: Actions) -> AnyElement {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(scroll)
                 .child(col().p(pt(metrics::PAD_WIDE)).children(notices(t, data)).child(body)),
         )
         .into_any_element()
@@ -188,17 +210,11 @@ fn quota(t: &Theme, limit: &UsageLimit, source: LimitsSource, now: i64) -> Div {
         .children(limit.status.as_ref().map(|status| small(t).child(copy::sentence(status).into_owned())))
 }
 
-fn total_tokens(t: UsageTotals) -> u128 {
-    u128::from(t.input) + u128::from(t.output) + u128::from(t.cache_read) + u128::from(t.cache_write)
-}
-
 fn history(t: &Theme, data: &Data<'_>, metric: Metric) -> Div {
     let stats = &data.merged.stats;
     let (title, total, selector) = match metric {
         Metric::Cost => ("Estimated cost", format!("{} USD", usage::cost(stats.totals.cost)), "usage-cost"),
-        Metric::Tokens => {
-            ("Total tokens", usage::tokens(total_tokens(stats.totals).min(u128::from(u64::MAX)) as u64), "usage-tokens")
-        }
+        Metric::Tokens => ("Total tokens", usage::tokens(stats.totals.total_tokens()), "usage-tokens"),
     };
     let section =
         col().debug_selector(move || selector.into()).child(line().child(heading(t, title)).child(heading(t, total)));
@@ -224,12 +240,13 @@ fn history(t: &Theme, data: &Data<'_>, metric: Metric) -> Div {
 
 fn token_summary(t: &Theme, totals: UsageTotals) -> Div {
     let hit = usage::percent(totals.cache_hit_rate());
+    let [input, output, cache_read, cache_write] = usage::token_columns(totals);
     line().flex_wrap().children(
         [
-            ("Input", usage::tokens(totals.input)),
-            ("Output", usage::tokens(totals.output)),
-            ("Cache read", usage::tokens(totals.cache_read)),
-            ("Cache write", usage::tokens(totals.cache_write)),
+            ("Total input", input),
+            ("Output", output),
+            ("Cache read", cache_read),
+            ("Cache write", cache_write),
             ("Cache hit rate", hit),
         ]
         .map(|(label, number)| small(t).child(format!("{label}: {number}"))),
@@ -265,7 +282,7 @@ fn model_table(t: &Theme, data: &Data<'_>, metric: Metric) -> Div {
     let mut models: Vec<_> = data.merged.stats.models.iter().collect();
     match metric {
         Metric::Cost => models.sort_by(|a, b| b.totals.cost.total_cmp(&a.totals.cost)),
-        Metric::Tokens => models.sort_by_key(|m| Reverse(total_tokens(m.totals))),
+        Metric::Tokens => models.sort_by_key(|m| Reverse(m.totals.total_tokens())),
     }
     let table_row = |model: Div, provider: Div, numbers: Vec<Div>| {
         row(t, false, false)
@@ -275,7 +292,7 @@ fn model_table(t: &Theme, data: &Data<'_>, metric: Metric) -> Div {
     };
     let labels: &[&str] = match metric {
         Metric::Cost => &["Cost (USD)", "Replies"],
-        Metric::Tokens => &["Input", "Output", "Cache read", "Cache write"],
+        Metric::Tokens => &["Total input", "Output", "Cache read", "Cache write"],
     };
     card(t)
         .p(pt(metrics::PAD))
@@ -295,9 +312,7 @@ fn model_table(t: &Theme, data: &Data<'_>, metric: Metric) -> Div {
                         small(t).child(u.replies.to_string()),
                     ]
                 }
-                Metric::Tokens => [u.input, u.output, u.cache_read, u.cache_write]
-                    .map(|n| small(t).text_color(t.label).child(usage::tokens(n)))
-                    .into(),
+                Metric::Tokens => usage::token_columns(u).map(|n| small(t).text_color(t.label).child(n)).into(),
             };
             [
                 separator(t),

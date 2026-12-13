@@ -116,6 +116,34 @@ const RAW_POINTER_HANDLER: Rule = Rule {
     },
 };
 
+const FOCUS_BINDING_AS_CONTROL_ROUTE: Rule = Rule {
+    name: "focus-binding-as-control-route",
+    intent: "a control's KeyRoute must perform the same action as the pointer handler; moving tile focus is not activation",
+    reason_names: &[],
+    scan: |src| {
+        src.find_all("KeyRoute::Bind", true)
+            .into_iter()
+            .filter_map(|at| {
+                let rest = &src.code[at + "KeyRoute::Bind".len()..];
+                let args = rest.trim_start();
+                args.starts_with('(').then_some((at, src.code.len() - args.len()))
+            })
+            .filter_map(|(at, open)| {
+                let end = src.balanced(open)?;
+                src.code[open..end]
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|name| {
+                        matches!(
+                            name,
+                            "WINDOW_FOCUS_UP" | "WINDOW_FOCUS_DOWN" | "WINDOW_FOCUS_LEFT" | "WINDOW_FOCUS_RIGHT"
+                        )
+                    })
+                    .then(|| Hit { line: src.line_of(at) })
+            })
+            .collect()
+    },
+};
+
 const CURSOR_WITHOUT_HANDLER: Rule = Rule {
     name: "cursor-without-handler",
     intent: "the pointer cursor comes from `ux::press`, which also takes the handler",
@@ -562,6 +590,7 @@ const RULE_NAMES: &[&str] = &[
     "dead-code",
     "swallowed-error",
     "raw-pointer-handler",
+    "focus-binding-as-control-route",
     "cursor-without-handler",
     "hover-without-handler",
     "literal-colour",
@@ -615,6 +644,7 @@ gate! {
     dead_code => DEAD_CODE,
     swallowed_error => SWALLOWED_ERROR,
     raw_pointer_handler => RAW_POINTER_HANDLER,
+    focus_binding_as_control_route => FOCUS_BINDING_AS_CONTROL_ROUTE,
     cursor_without_handler => CURSOR_WITHOUT_HANDLER,
     hover_without_handler => HOVER_WITHOUT_HANDLER,
     literal_colour => LITERAL_COLOUR,
@@ -857,6 +887,7 @@ fn every_rule_is_named_for_allows() {
         &DEAD_CODE,
         &SWALLOWED_ERROR,
         &RAW_POINTER_HANDLER,
+        &FOCUS_BINDING_AS_CONTROL_ROUTE,
         &CURSOR_WITHOUT_HANDLER,
         &HOVER_WITHOUT_HANDLER,
         &LITERAL_COLOUR,
@@ -930,6 +961,22 @@ fn the_rules_catch_what_they_name() {
     assert_eq!((RAW_BUTTON.scan)(&raw).len(), 1);
     assert!((RAW_BUTTON.scan)(&Source::parse("src/ux/buttons.rs", "fn a() { button(t, \"x\", true); }\n")).is_empty());
     assert_eq!(exposures(&src), [("src/x.rs".to_string(), "text_field".to_string())]);
+}
+
+#[test]
+fn a_focus_binding_does_not_activate_a_control() {
+    let src = Source::parse(
+        "src/views/x.rs",
+        "let bad = press::KeyRoute::Bind(&mu_front::keymap::WINDOW_FOCUS_DOWN);\n\
+         let also_bad = press::KeyRoute::Bind(\n\
+             &WINDOW_FOCUS_UP,\n\
+         );\n\
+         let ok = press::KeyRoute::Bind(&WINDOW_NEXT_TAB);\n\
+         let focus_hint = key_hint(&WINDOW_FOCUS_RIGHT);\n\
+         // let commented = press::KeyRoute::Bind(&WINDOW_FOCUS_LEFT);\n",
+    );
+    let lines: Vec<_> = (FOCUS_BINDING_AS_CONTROL_ROUTE.scan)(&src).iter().map(|h| h.line).collect();
+    assert_eq!(lines, [1, 2]);
 }
 
 #[test]

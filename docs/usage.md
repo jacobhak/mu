@@ -59,6 +59,8 @@ The list is `<profile home>/context/trusted.json`, an array of canonical directo
 
 `/usage` opens the current profile's usage panel without an active session. **Limits** shows cached account quotas while mu refreshes them from the gateway and `agy usage`. Mu keeps the latest reading for each identifiable account. For a native ChatGPT sign-in, see [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage); mu does not fetch limits for that sign-in. **Cost** and **Tokens** combine recorded usage from this computer and remote hosts that report usage for the same profile. A model shows — for cost if all its replies are unpriced. Errors from hosts mu discovers appear alongside the available data.
 
+In **Tokens**, **Total input** includes uncached input, cache reads and cache writes, both in the overview and for each model. The cache columns are part of total input, not additional tokens. Total tokens (including the chart) are total input plus output. Cache hit rate is cache reads divided by total input; it is unavailable when no input was recorded.
+
 Use **l**, **c**, **t**, or **Tab** to switch tabs, **1–4** to select 24h, 7d, 30d, or 90d, **r** to refresh, and **Esc** to close. Scroll with the arrow keys or **j**/**k**.
 
 `/refresh` (or `/refresh status`) refreshes Git status and requests a fresh gateway quota reading (or `agy usage` for an `antigravity/*` model) without starting a model turn. Quota updates arrive asynchronously; native models do not use gateway quota. During a turn the refresh is queued until the turn finishes.

@@ -886,27 +886,6 @@ impl TileView {
         }
     }
 
-    /// Keyboard scrolling helper for `ScrollHandle`-backed views. Returns true if the key was handled.
-    fn scroll_handle_key(handle: &gpui::ScrollHandle, ev: &KeyDownEvent) -> bool {
-        let Some(mv) = keys::key_of(&ev.keystroke).and_then(|k| keys::motion(&k, true)) else { return false };
-        let cur = handle.offset();
-        let max_y = f32::from(handle.max_offset().y).max(0.0);
-        let step = 48.0_f32;
-        let page = 240.0_f32;
-        let next_y: f32 = match mv {
-            keys::Move::Down => f32::from(cur.y) - step,
-            keys::Move::Up => f32::from(cur.y) + step,
-            keys::Move::PageDown | keys::Move::HalfDown => f32::from(cur.y) - page,
-            keys::Move::PageUp | keys::Move::HalfUp => f32::from(cur.y) + page,
-            keys::Move::Top => 0.0,
-            keys::Move::Bottom => -max_y,
-            keys::Move::Left | keys::Move::Right => return false,
-        };
-        let clamped = next_y.clamp(-max_y, 0.0);
-        handle.set_offset(gpui::point(cur.x, gpui::px(clamped)));
-        true
-    }
-
     fn on_scroll_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = keys::key_of(&ev.keystroke);
         if key.as_ref().is_some_and(|k| self.km.hit(&keymap::VIEW_CLOSE, k)) {
@@ -914,7 +893,7 @@ impl TileView {
             cx.emit(TileEvent::Close);
             return;
         }
-        if Self::scroll_handle_key(&self.scroll, ev) {
+        if keys::scroll_handle_key(&self.scroll, ev) {
             cx.stop_propagation();
             cx.notify();
         }
@@ -1001,7 +980,7 @@ impl TileView {
                 _ => {}
             }
         }
-        if Self::scroll_handle_key(&self.scroll, ev) {
+        if keys::scroll_handle_key(&self.scroll, ev) {
             cx.stop_propagation();
             cx.notify();
         }
@@ -1105,9 +1084,20 @@ impl TileView {
                     .child(jobs::view_with(&c, self.wide, &rows, &self.jobs, Some(&self.jobs_scroll)))
                     .into_any_element()
             }
-            ViewKind::Usage => {
-                div().size_full().min_h_0().track_focus(&self.focus).children(self.usage.clone()).into_any_element()
-            }
+            ViewKind::Usage => div()
+                .size_full()
+                .min_h_0()
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if keys::stroke_is(&ev.keystroke, Prim::Cancel) {
+                        cx.stop_propagation();
+                        cx.emit(TileEvent::Close);
+                    } else if let Some(usage) = &this.usage {
+                        usage.update(cx, |panel, cx| panel.on_key(ev, cx));
+                    }
+                }))
+                .children(self.usage.clone())
+                .into_any_element(),
             ViewKind::PullRequests => div()
                 .size_full()
                 .min_h_0()
