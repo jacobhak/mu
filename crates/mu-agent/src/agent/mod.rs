@@ -531,9 +531,8 @@ impl Agent {
         self.install_antigravity_quota();
         self.sync_model_state();
         let providers = self.ports.providers.clone();
-        tokio::task::spawn_local(async move {
-            providers.refresh_direct_models(false).await;
-        });
+        let mut discovery = tokio::task::spawn_local(async move { providers.refresh_direct_models(false).await });
+        let mut discovering = true;
         self.refresh_external().await;
         self.emit_status();
         let mut title_rx = self.title.rx.take().expect("run once");
@@ -555,6 +554,14 @@ impl Agent {
                 let idle = self.idle_compact_pending();
                 tokio::select! {
                 c = q.rx.recv() => match c { Some(c) => c, None => break },
+                result = &mut discovery, if discovering => {
+                    discovering = false;
+                    if matches!(result, Ok(1..)) {
+                        self.refresh_model_meta();
+                        self.emit_status();
+                    }
+                    continue;
+                }
                 Some((sid, t)) = title_rx.recv() => {
                     self.apply_title(&sid, t);
                     continue;

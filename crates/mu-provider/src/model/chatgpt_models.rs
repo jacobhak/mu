@@ -33,6 +33,20 @@ struct File {
     models: BTreeMap<String, Vec<Listed>>,
 }
 
+impl File {
+    fn record(&mut self, k: String, rows: Vec<Listed>) {
+        let now = mu_base::message::now_ms();
+        if complete(&rows) {
+            self.fetched_at.insert(k.clone(), now);
+            self.failed_at.remove(&k);
+        } else {
+            // Partial listings stay usable but get the shorter failure backoff.
+            self.failed_at.insert(k.clone(), now);
+        }
+        self.models.insert(k, rows);
+    }
+}
+
 fn cache() -> mu_base::jsoncache::JsonCache {
     mu_base::jsoncache::JsonCache::new(mu_common::paths::profile_home().join("chatgpt-models.json"))
 }
@@ -51,11 +65,16 @@ pub fn cached(subject: &str) -> Vec<Listed> {
     load().models.get(&key(subject)).cloned().unwrap_or_default()
 }
 
-/// No fetch yet, or the last one is over a day old. A failed fetch is due again after an hour.
+fn complete(rows: &[Listed]) -> bool {
+    !rows.is_empty() && rows.iter().all(|m| matches!(m.context_window, Some(1..)))
+}
+
+/// Only complete lists qualify for the daily refresh interval.
 pub fn stale(subject: &str) -> bool {
     let f = load();
     let k = key(subject);
-    mu_base::jsoncache::due(f.failed_at.get(&k).copied(), f.fetched_at.get(&k).copied())
+    let last_ok = f.fetched_at.get(&k).copied().filter(|_| f.models.get(&k).is_some_and(|rows| complete(rows)));
+    mu_base::jsoncache::due(f.failed_at.get(&k).copied(), last_ok)
 }
 
 /// Maps a `/models` body to its `visibility == "list"` models, in server order.
@@ -105,6 +124,10 @@ pub async fn fetch(store: &Store) -> Result<Vec<Listed>, String> {
 }
 
 fn update(change: impl FnOnce(&mut File)) -> bool {
+    #[cfg(test)]
+    static CACHE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(test)]
+    let _guard = CACHE_TEST.lock().unwrap();
     let mut file = load();
     change(&mut file);
     serde_json::to_string(&file).map(|t| cache().save_private(&t)).unwrap_or(false)
@@ -118,11 +141,7 @@ pub async fn refresh(store: &Store) -> Result<usize> {
     match fetch(store).await {
         Ok(rows) if !rows.is_empty() => {
             let n = rows.len();
-            update(|f| {
-                f.fetched_at.insert(k.clone(), mu_base::message::now_ms());
-                f.failed_at.remove(&k);
-                f.models.insert(k, rows);
-            });
+            update(|f| f.record(k, rows));
             Ok(n)
         }
         Ok(_) => {
@@ -138,8 +157,6 @@ pub async fn refresh(store: &Store) -> Result<usize> {
 
 #[cfg(test)]
 pub(crate) fn seed(subject: &str, body: &str) {
-    static CACHE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = CACHE_TEST.lock().unwrap();
     assert!(update(|f| {
         f.fetched_at.insert(key(subject), mu_base::message::now_ms());
         f.models.insert(key(subject), parse(body));
@@ -177,6 +194,12 @@ mod tests {
         seed(a, BODY);
         assert_eq!(cached(a).len(), 2);
         assert!(cached(b).is_empty(), "another account sees nothing");
+        assert!(stale(a), "a recent list missing a window needs a refresh");
+        assert!(update(|f| f.record(key(a), parse(BODY))));
+        assert!(!stale(a), "a partial response backs off instead of polling on every start");
+        assert_eq!(cached(a).len(), 2);
+        let full = parse(r#"{"models":[{"slug":"astra","visibility":"list","context_window":272000}]}"#);
+        assert!(update(|f| f.record(key(a), full)));
         assert!(!stale(a) && stale(b));
         let text = std::fs::read_to_string(mu_common::paths::profile_home().join("chatgpt-models.json")).unwrap();
         assert!(!text.contains(a), "the file names no account");
