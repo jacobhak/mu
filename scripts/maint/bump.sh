@@ -32,12 +32,6 @@ sha7="$(git ls-remote https://github.com/can1357/oh-my-pi "refs/tags/v$ver^{}" "
   awk '/\^\{\}$/ { p = substr($1, 1, 7) } !/\^\{\}$/ { t = substr($1, 1, 7) } END { print (p != "" ? p : t) }')"
 [ -z "$sha7" ] || sed -i -E "s/release v[0-9][0-9.]* \(commit [0-9a-f]+\)/release v$ver (commit $sha7)/" THIRD-PARTY-NOTICES.md
 sed -i -E "/can1357\/oh-my-pi/ s/(rev|tag) = \"[^\"]*\"/tag = \"v$ver\"/" Cargo.toml
-# A timeout is the network; any other failure is a manifest the new tag no longer satisfies, which the fixer can repair.
-rc=0
-CARGO_NET_GIT_FETCH_WITH_CLI=true timeout 600 cargo fetch || rc=$?
-case "$rc" in
-  0) ;;
-  124) exit 124 ;;
-  *) exit 76 ;;
-esac
+# Offload applies the lockfile diff to this worktree. Only a Cargo failure goes to the fixer.
+timeout 600 offload run -- sh -c 'CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch || exit 76' || exit $?
 "$wt/scripts/maint/gen-catalog.sh" "$ver"

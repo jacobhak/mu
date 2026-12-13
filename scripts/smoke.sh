@@ -40,9 +40,9 @@ cleanup() { tmux kill-session -t "$tm" 2>/dev/null; kill_daemons; rm -rf "$MU_HO
 trap cleanup EXIT
 
 screen() { tmux capture-pane -pt "$tm" -S -200; }
-wait_for() { # pattern timeout_s
+wait_for() { # pattern timeout_s [grep mode]
   local end=$((SECONDS + ${2:-30}))
-  while ((SECONDS < end)); do screen | grep -qF -- "$1" && return 0; sleep 0.5; done
+  while ((SECONDS < end)); do screen | grep -q "${3:--F}" -- "$1" && return 0; sleep 0.5; done
   return 1
 }
 # No turn runs: the status line (the last one drawn) shows μ where a running turn shows its spinner.
@@ -84,6 +84,11 @@ check "task: two scouts" test "$(grep -l parentSession "$state"/sessions/*/*.jso
 # TUI
 tmux new -d -s "$tm" -x 150 -y 40 "cd $work && MU_HOME=$MU_HOME MU_PROFILE=$profile $mu --model @smol; echo EXIT=\$?; sleep 120"
 wait_for "μ" 20 || bad "tui starts"
+# A profile's external @-imports can put a trust picker in front of the composer.
+if screen | grep -qF 'Allow context files to import from outside the project?'; then
+  tmux send-keys -t "$tm" Escape
+  wait_for '❯ type here' 5 || bad "dismiss context trust"
+fi
 tmux send-keys -t "$tm" 'run bash: sleep 8; echo done. Then reply FIN.' Enter
 # Steer while that turn is certainly running. Waiting for the bash card first races the model's reply
 # (it may hand `sleep 8` to a background job and answer at once), and the steer would arrive as a
@@ -91,7 +96,8 @@ tmux send-keys -t "$tm" 'run bash: sleep 8; echo done. Then reply FIN.' Enter
 tmux send-keys -t "$tm" 'also run date' Enter
 check "steer shows in queue bar" wait_for "↳ steer: also run date" 5
 wait_for "\$ sleep 8" 30
-check "steer reaches the model" wait_for "\$ date" 60
+# The model can append date to the original shell command instead of making a second call.
+check "steer reaches the model" wait_for '\$ (.*[;&|] *)?date([[:space:];&|]|$)' 60 -E
 # The steer sent `sleep 8` to the background; its result wakes a turn of its own. Both must be over
 # before the next prompt, or it would join a running turn instead of starting one.
 wait_for "job results delivered: bg_1" 60

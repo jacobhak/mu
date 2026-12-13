@@ -40,6 +40,18 @@ bump_what() {
   case "${#w[@]}" in 1) echo "${w[0]}" ;; *) echo "${w[0]} and ${w[1]}" ;; esac
 }
 
+# Call in a condition so ordinary check failures can be classified by the caller.
+run_check() {
+  local wt="$1" dir="$2" rc=0
+  "$here/check.sh" "$wt" "$dir" 9>&- > "$dir/check.out" 2>&1 || rc=$?
+  if [ "$rc" = 75 ]; then
+    log "ERROR: check.sh infrastructure failure (exit 75); see $dir/check.out and stage logs" >&2
+    echo infrastructure-error > "$RUN/result"
+    exit 75
+  fi
+  return "$rc"
+}
+
 # failing_tail <rundir>: check.txt plus the tail of the first failing stage's log
 failing_tail() {
   local dir="$1" stage
@@ -80,7 +92,7 @@ nightly() {
   checked_sha="$(git -C "$wt" rev-parse HEAD)"
   mkdir -p "$RUN/main"
   log "baseline check of ${checked_sha:0:7}"
-  if ! "$here/check.sh" "$wt" "$RUN/main" 9>&- > "$RUN/main/check.out" 2>&1; then
+  if ! run_check "$wt" "$RUN/main"; then
     result=s0
     log "baseline red"
     local body="$RUN/s0-issue.md" branch
@@ -96,7 +108,7 @@ P
     local green=0
     if [ "$rc" = 0 ] && tree_changed "$fixwt"; then
       mkdir -p "$RUN/fix"
-      if "$here/check.sh" "$fixwt" "$RUN/fix" 9>&- > "$RUN/fix/check.out" 2>&1; then green=1; fi
+      if run_check "$fixwt" "$RUN/fix"; then green=1; fi
     fi
     if [ "$green" = 1 ]; then
       local title
@@ -152,6 +164,8 @@ P
   if [ "$go" = 1 ]; then
     rc=0; ( bump_flow "$pinned" "$latest" "$branch" "$pr" "$had" "$pi_pinned" "$pi_latest" "$pi_had" ) & wait $! || rc=$?
     [ -f "$RUN/result" ] && result="$(cat "$RUN/result")"
+    # The bump runs in a subshell, so its infrastructure abort must also stop the parent.
+    if [ "$rc" = 75 ] && [ "$result" = infrastructure-error ]; then exit 75; fi
     if [ "$rc" != 0 ]; then result=bump-error; log "bump flow failed (exit $rc)"; fi
   fi
 
@@ -210,7 +224,7 @@ bump_flow() {
   if [ "$pinfail" = 1 ]; then
     printf 'bump FAILED\nbuild skipped\ntest skipped\ncontract skipped\nsmoke skipped\n' > "$RUN/bump/check.txt"
     cp "$RUN/bump.log" "$RUN/bump/bump.log"
-  elif "$here/check.sh" "$bwt" "$RUN/bump" 9>&- > "$RUN/bump/check.out" 2>&1; then
+  elif run_check "$bwt" "$RUN/bump"; then
     green=1
   elif [ "$(tr '\n' ' ' < "$RUN/bump/check.txt")" = "build ok test ok contract ok smoke FAILED " ]; then
     # The smoke stage drives a live model and flakes; nothing for the fixer to repair from a log alone.
@@ -288,7 +302,7 @@ P
       git -C "$bwt" commit -q -m "Adapt to $what" -m "$fixout"
       if [ "$pinfail" = 0 ]; then
         mkdir -p "$RUN/bump-fixed"
-        if "$here/check.sh" "$bwt" "$RUN/bump-fixed" 9>&- > "$RUN/bump-fixed/check.out" 2>&1; then
+        if run_check "$bwt" "$RUN/bump-fixed"; then
           green=1
         else
           green=0

@@ -29,6 +29,7 @@ if [ "${MU_CI_SKIP_RUST:-0}" != "1" ]; then
   # The terminal UI's tests again with every command and event sent through the wire form (see mu_base::wire).
   MU_WIRE_LOOPBACK=1 cargo test -p mu-tui -p mu-front --lib --locked
   scripts/build-mcp-http.sh test
+  if command -v jq > /dev/null 2>&1; then scripts/maint/check.test.sh; fi
 fi
 scripts/install.test.sh
 scripts/ci-paths.test.sh
