@@ -263,9 +263,15 @@ impl Render for SessionView {
         let press: Click = Rc::new(move |press, window, cx: &mut App| {
             ux::gone::update(&weak, cx, |s, cx| s.dock_press(press, window, cx));
         });
-        let dock: Option<AnyElement> =
-            request::dock_with(&c, &self.dialogs, &self.km, Some(&press), Some(&self.dock_scroll))
-                .or_else(|| self.child_line().map(|(line, mode)| floating::editing(&c, &line, mode, Some(act))));
+        let dock: Option<AnyElement> = request::dock_with(
+            &c,
+            &self.dialogs,
+            &self.km,
+            Some(&press),
+            Some(&self.dock_scroll),
+            Some(&self.choice_scroll),
+        )
+        .or_else(|| self.child_line().map(|(line, mode)| floating::editing(&c, &line, mode, Some(act))));
         // A wire mismatch: its banner under the header, and the transcript dimmed beneath it.
         let banner = request::banner(&c, &self.dialogs, Some(&press));
         let still = ViewCtx { dimmed: self.dimmed || banner.is_some(), ..c };

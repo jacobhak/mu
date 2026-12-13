@@ -133,14 +133,25 @@ pub fn surface(t: &Theme, shown: &Shown<'_>, handlers: Option<&Handlers>) -> Div
         Shown::Nothing => centred(t, "This option has nothing to look at"),
         Shown::Loading(what) => centred(t, what),
         Shown::Failed(why) => centred(t, why),
-        Shown::Image(file) => well(t).p(pt(metrics::PAD)).child(
-            div()
+        Shown::Image(file) => {
+            let picture = div()
                 .relative()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .child(img(file.to_path_buf()).absolute().size_full().object_fit(ObjectFit::Contain)),
-        ),
+                .child(img(file.to_path_buf()).absolute().size_full().object_fit(ObjectFit::Contain));
+            let frame = well(t).p(pt(metrics::PAD));
+            let Some(h) = handlers else { return frame.child(picture) };
+            let open = h.open.clone();
+            let picture = press::pressable_fill(
+                "artifact-image",
+                picture,
+                None,
+                press::KeyRoute::Nav("Space"),
+                move |_, window, cx| open(window, cx),
+            );
+            frame.child(press::tip(picture, "Quick Look (Space)"))
+        }
         Shown::Document { md, part, scroll } => document(t, md, *part, scroll, handlers),
         Shown::Link { artifact, card } => open_card(t, artifact, *card, handlers),
     }

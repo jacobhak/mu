@@ -188,7 +188,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("new_window_profile", "New Window with Profile…"),
     ("next_window", "Window: next"),
     ("close_window", "Window: close"),
-    ("split", "Tile: split"),
+    ("split", "Session: new"),
     ("split_right", "Tile: split right"),
     ("split_down", "Tile: split down"),
     ("close_tile", "Tile: close"),
@@ -781,7 +781,7 @@ mod tests {
     #[test]
     fn rows_keep_the_listing_order_within_a_section_and_full_rows_carry_the_kind_prefix() {
         let p = full(vec![action("split_down", ""), action("split_right", ""), action("split", "")]);
-        assert_eq!(labels(&p), ["Tile: split down", "Tile: split right", "Tile: split"]);
+        assert_eq!(labels(&p), ["Tile: split down", "Tile: split right", "Session: new"]);
         let p =
             full(vec![Item::Layout { name: "review".into(), detail: "3 tiles".into() }, Item::View { name: "jobs" }]);
         assert_eq!(labels(&p), ["Layout: review", "View: jobs"]);

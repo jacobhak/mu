@@ -15,17 +15,10 @@ enum AgentTarget {
     Remote((String, String)),
 }
 
-/// Whether a tab of `columns` columns can take one more while each stays `min` points wide, in a window of `width`
-/// points less the bars that are open (each with its divider).
-pub(super) fn fits(width: f32, bars: (bool, bool), columns: usize, min: usize) -> bool {
-    let mut room = width;
-    if bars.0 {
-        room -= metrics::LEFT_BAR_W + metrics::DIVIDER;
-    }
-    if bars.1 {
-        room -= metrics::RIGHT_BAR_W + metrics::DIVIDER;
-    }
-    room / (columns + 1) as f32 >= min as f32
+/// Whether a tab of `columns` columns can take one more while each stays `min` points wide beside the open bars.
+pub(super) fn fits(width: f32, bars: [Option<f32>; 2], columns: usize, min: usize) -> bool {
+    let bars = bars.into_iter().flatten().map(|w| w + metrics::DIVIDER).sum::<f32>();
+    (width - bars) / (columns + 1) as f32 >= min as f32
 }
 
 impl Shell {
@@ -641,15 +634,27 @@ impl Shell {
         if tab.right.as_ref().is_some_and(|b| b.views.contains(&kind)) {
             return tab.set_focus(Focus::Bar(Side::Right));
         }
+        self.place_session(kind, how.unwrap_or(self.opts.gui.open_session), true, window, cx);
+    }
+
+    /// Place a session that is not already shown. Only opening an existing session can reuse an empty draft.
+    pub(super) fn place_session(
+        &mut self,
+        kind: ViewKind,
+        how: OpenSession,
+        reuse_blank: bool,
+        window: &Window,
+        cx: &App,
+    ) {
         let target = self.open_target();
-        let blank = self.is_blank_draft(self.tab().tiles.get(&target), cx);
-        match how.unwrap_or(self.opts.gui.open_session) {
+        let blank = reuse_blank && self.is_blank_draft(self.tab().tiles.get(&target), cx);
+        match how {
             OpenSession::Fit if blank => self.replace_tile(target, kind, cx),
             OpenSession::Fit => {
                 let tab = self.tab();
-                let (left, right) = (tab.left_on && tab.left.is_some(), tab.right_on && tab.right.is_some());
                 let width = f32::from(window.viewport_size().width) / crate::zoom::factor(window);
-                if fits(width, (left, right), tab.columns(), self.opts.gui.min_tile_width) {
+                let bars = [self.visible_left_bar_width(tab, width), Self::right_bar_width(tab)];
+                if fits(width, bars, tab.columns(), self.opts.gui.min_tile_width) {
                     self.tab_mut().fit(kind);
                 } else {
                     self.push_tab(kind);

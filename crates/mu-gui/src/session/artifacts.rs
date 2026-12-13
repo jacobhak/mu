@@ -212,6 +212,17 @@ impl SessionView {
         cx.notify();
     }
 
+    pub(super) fn preview_artifact(&self, cx: &mut Context<Self>) -> bool {
+        let Some((i, _, Some(a))) = self.shown_option() else { return false };
+        if a.kind != ArtifactKind::Image || !matches!(self.artifacts.held.get(&a.blob), Some(Held::File(_))) {
+            return false;
+        }
+        let image =
+            ImageRef { mime: a.mime_type, bytes: a.bytes, data: format!("blob:sha256:{}", a.blob), blob: a.blob };
+        cx.emit(SessionEvent::QuickLook { image, number: i + 1, block: None });
+        true
+    }
+
     /// Space and Shift+Space on a document: a screenful down or up, and at the end of the part the next or the
     /// previous part. Whether the key was the artifact's.
     pub(super) fn page_document(&mut self, later: bool, cx: &mut Context<Self>) -> bool {
@@ -360,7 +371,13 @@ impl SessionView {
                         let (weak, x) = (weak.clone(), x.clone());
                         Rc::new(move |_, cx: &mut App| {
                             let x = x.clone();
-                            ux::gone::update(&weak, cx, |this, cx| this.open_artifact(x, cx));
+                            ux::gone::update(&weak, cx, |this, cx| {
+                                if x.kind == ArtifactKind::Image {
+                                    this.preview_artifact(cx);
+                                } else {
+                                    this.open_artifact(x, cx);
+                                }
+                            });
                         })
                     },
                     earlier: {

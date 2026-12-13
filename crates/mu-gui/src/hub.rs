@@ -9,6 +9,7 @@
 use crate::guard;
 use crate::launch::{self, AgentRow};
 use crate::notify::{Event, Notifier, Seen};
+use crate::places::DraftHost;
 use crate::shell::{SessionKey, Shell};
 use crate::ux;
 use crate::watch::{self, Roster, Watch, WatchEvent};
@@ -44,6 +45,7 @@ pub struct Hub {
     pub(crate) home: Home,
     pub(crate) software: crate::updates::Software,
     roster: Roster,
+    pub(crate) last_used_host: DraftHost,
     /// `[sessions] sources`, which each poll reads.
     sources: Vec<Vec<String>>,
     polling: bool,
@@ -112,6 +114,7 @@ impl Hub {
         Self {
             home,
             roster: Roster::default(),
+            last_used_host: DraftHost::default(),
             software: Default::default(),
             sources: Vec::new(),
             polling: false,

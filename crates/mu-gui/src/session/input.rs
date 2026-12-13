@@ -116,10 +116,15 @@ impl SessionView {
     }
 
     fn scroll_dock(&self, delta_y: f32) {
-        let cur = self.dock_scroll.offset();
-        let max_y = f32::from(self.dock_scroll.max_offset().y).max(0.0);
+        Self::scroll_by(&self.dock_scroll, delta_y);
+    }
+
+    fn scroll_by(scroll: &gpui::ScrollHandle, delta_y: f32) -> bool {
+        let cur = scroll.offset();
+        let max_y = f32::from(scroll.max_offset().y).max(0.0);
         let clamped = (f32::from(cur.y) + delta_y).clamp(-max_y, 0.0);
-        self.dock_scroll.set_offset(gpui::point(cur.x, gpui::px(clamped)));
+        scroll.set_offset(gpui::point(cur.x, gpui::px(clamped)));
+        gpui::px(clamped) != cur.y
     }
 
     /// The window's and the session's bound actions. The composer's own keys never reach here.
@@ -162,13 +167,22 @@ impl SessionView {
     }
 
     pub(super) fn dock_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if keys::is(&key, Prim::Space)
+            && matches!(&self.dialogs.shown, Some(Dock::Ask(a)) if !a.select().is_typing())
+            && self.preview_artifact(cx)
+        {
+            return true;
+        }
         let Some(shown) = self.dialogs.shown.take() else { return false };
         match shown {
             Dock::Ask(a) => {
-                if keys::is(&key, Prim::PageUp) {
-                    self.scroll_dock(180.0);
-                } else if keys::is(&key, Prim::PageDown) {
-                    self.scroll_dock(-180.0);
+                if keys::is(&key, Prim::PageUp) || keys::is(&key, Prim::PageDown) {
+                    let direction = if keys::is(&key, Prim::PageUp) { 1.0 } else { -1.0 };
+                    let has_context = a.question().context.as_ref().is_some_and(|s| !s.trim().is_empty());
+                    if !(has_context && Self::scroll_by(&self.dock_scroll, direction * 180.0)) && a.strip().is_some() {
+                        let height = f32::from(self.choice_scroll.bounds().size.height);
+                        Self::scroll_by(&self.choice_scroll, direction * height * 0.9);
+                    }
                 }
                 // Space pages a document through: a screenful, then the next part; with Shift, back.
                 let paging = a.strip().is_some()
@@ -178,7 +192,14 @@ impl SessionView {
                     self.dialogs.shown = Some(Dock::Ask(a));
                     return true;
                 }
+                let before = a.select().sel;
                 let (mut rest, _said) = (*a).key(key, &self.km);
+                if let Some(next) = &rest
+                    && next.strip().is_some()
+                    && next.select().sel != before
+                {
+                    self.choice_scroll.scroll_to_item(next.select().sel);
+                }
                 if let Some(artifact) = rest.as_mut().and_then(AskState::take_open) {
                     self.open_artifact(artifact, cx);
                 }

@@ -117,6 +117,7 @@ pub mod metrics {
     /// The width of the buttons in the agent list's Updates card, so they line up.
     pub const UPDATE_BUTTON_W: f32 = 96.0;
     pub const LEFT_BAR_W: f32 = 260.0;
+    pub const LEFT_BAR_MIN_W: f32 = 180.0;
     pub const RIGHT_BAR_W: f32 = 300.0;
     /// The right bar while it shows the PR panel: wide enough for a check's name, its log link and `Send to agent`.
     pub const PR_BAR_W: f32 = 380.0;
