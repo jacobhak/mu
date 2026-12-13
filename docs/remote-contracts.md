@@ -23,10 +23,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 31 | - |
+| - | wire | 32 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":31,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":32,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -35,7 +35,9 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
 
-Wire history: 31 adds optional `client_id` to connection records in `Role` events and live session rows.
+Wire history: 32 adds the `usage` host call for profile statistics (including unpriced replies) and cached subscription limits. Its arguments are `range` (`"24h"`, `"7d"`, `"30d"`, or `"90d"`) and optional `refresh_limits` (default `false`). Set `refresh_limits` to `true` to request fresh limits from the gateway and Antigravity.
+
+31 adds optional `client_id` to connection records in `Role` events and live session rows.
 
 30 adds `repo` (`{host, owner, name}` for the GitHub repository named by `origin`, or null) and `pr_links` (`[{host, owner, name, number, url, source, linked_at}]`) to the status snapshot.
 
@@ -130,6 +132,8 @@ Connection objects in `client` and `clients` may include the attach hello's `cli
 **Starting an agent.** A line with no `id`, a `remote` (a name, which `/remote` takes) and a `new` argument vector says that agents can be started there: `{"remote":"devbox","new":["prog","new","devbox"]}`. `/remote new NAME [ARGS…]` runs `new` with the words after the name appended (each as one argument, with no shell), in the session's directory, with `MU_SOURCES_CONTRACT` set and a 300 s limit. The desktop app also passes `--resume ID` (and `--dir PATH` when known) to `new` to restart an exited remote agent on the same session: if an agent already holds `ID`, the command returns its row rather than starting a second one. The first line it prints must be a row for the new agent, as above, with `attach` (and `helper`, `state_key`, `stop`, … when it has them): mu hands the terminal to `mu --attach` with it. Without `attach` mu shows the row's `hint`. On failure the first line of stderr is shown. A source should print the line only for a remote that answers and that it may start agents on; a name two sources both give goes to the later one.
 
 **Updating a remote.** The same line may carry `update` and `status` argument vectors and `stale_agents`: `{"remote":"devbox","new":[…],"update":["prog","update","devbox"],"status":["prog","status","devbox","--json"],"stale_agents":2}`. `/remote update [NAME|--all] [FLAGS…]` runs `update` (for every remote that offers it with `--all`, or with no name) and `/remote status [NAME]` runs `status`, each with the words after the name appended, then `--json` unless it is there, with `MU_SOURCES_CONTRACT` set and a 30 minute limit. Each prints one JSON line (the first line of stdout is used, also when the command fails): `update` `{"remote","status":"updated"|"up_to_date"|"upstream"|"unsupported"|"skipped"|"failed","from","to","reason","restart":{"restarted","skipped_waiting","failed","agents"}|null}`, `status` the object `mu update --check --json` prints (`version`, `wire`, `min_wire`, `update`, `upstream`, `gateway`) plus `remote`, `agents` and `stale_agents`. `stale_agents` counts the remote's agents that run an older build than the `mu` installed there, from the agent list the line is made from (no network call). A row may carry `version` (the build its agent runs) and `stale`. A program that does not know the fields ignores them.
+
+**Profile usage.** An id-less capability line may carry `host`, an argument vector or shell command that opens a `mu host --stdio` stream. If no `host` command is advertised, `/usage` can use a live agent's `attach` stream as a non-attending observer. Either stream must negotiate wire 32 or newer and report the same profile as the client.
 
 **Complete agent listing.** `mu-remote rows` adds `"list_complete":true` to the `remote` capability line only after its adapter successfully lists that trusted remote. The marker covers all agent rows for that exact remote name in this poll, including a successful empty listing; it does not cover workers or client connections. mu recognizes only a literal JSON `true` on a line with a nonblank string `remote` and no `id`, from a source command that succeeds.
 

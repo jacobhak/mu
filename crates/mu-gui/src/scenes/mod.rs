@@ -19,6 +19,7 @@ pub mod settings;
 pub mod setup;
 pub mod shell;
 pub mod transcript;
+pub mod usage;
 pub mod views;
 
 use crate::theme::Theme;
@@ -61,5 +62,6 @@ pub fn all() -> Vec<Scene> {
     all.extend(floating::scenes());
     all.extend(agents::scenes());
     all.extend(setup::scenes());
+    all.extend(usage::scenes());
     all
 }

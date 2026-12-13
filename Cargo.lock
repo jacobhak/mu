@@ -7198,6 +7198,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "ratatui-core",
  "ratatui-widgets",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_yaml_ng",

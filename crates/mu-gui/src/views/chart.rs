@@ -127,7 +127,7 @@ fn chart_header(t: &Theme, title: Option<&str>, series: &[Series]) -> Option<gpu
     Some(head)
 }
 
-fn xy_view(t: &Theme, c: &Chart) -> AnyElement {
+fn xy_view(t: &Theme, c: &Chart, utc_pattern: Option<&str>) -> AnyElement {
     let xb = bounds(c.series.iter().flat_map(|s| s.points.iter().map(|p| p.0)));
     let yb = bounds(c.series.iter().flat_map(|s| s.points.iter().map(|p| p.1)));
     let plot_h = (c.height as f32 * ROW_PX).clamp(MIN_PLOT_H, MAX_PLOT_H);
@@ -137,7 +137,12 @@ fn xy_view(t: &Theme, c: &Chart) -> AnyElement {
     let x_labels: Vec<String> = match c.kind {
         Kind::Time => {
             let span = xb[1] - xb[0];
-            ticks(xb[0], xb[1], 3, |v| format_time(v, span))
+            ticks(xb[0], xb[1], 3, |v| match utc_pattern {
+                Some(pattern) => jiff::Timestamp::from_second(v.round() as i64)
+                    .map(|ts| ts.to_zoned(jiff::tz::TimeZone::UTC).strftime(pattern).to_string())
+                    .unwrap_or_else(|_| format_num(v)),
+                None => format_time(v, span),
+            })
         }
         _ => ticks(xb[0], xb[1], 5, format_num),
     };
@@ -318,10 +323,15 @@ fn spark_view(t: &Theme, c: &Chart) -> AnyElement {
 /// Render a validated `Chart` natively in GPUI.
 pub fn view(t: &Theme, c: &Chart) -> AnyElement {
     match c.kind {
-        Kind::Line | Kind::Scatter | Kind::Time => xy_view(t, c),
+        Kind::Line | Kind::Scatter | Kind::Time => xy_view(t, c, None),
         Kind::Bar => bar_view(t, c),
         Kind::Spark => spark_view(t, c),
     }
+}
+
+/// Render UTC bucket timestamps, with dates for daily buckets and 24-hour times for hourly buckets.
+pub(super) fn utc_time_view(t: &Theme, c: &Chart, hourly: bool) -> AnyElement {
+    xy_view(t, c, Some(if hourly { "%H:%M" } else { "%m-%d" }))
 }
 
 #[cfg(test)]

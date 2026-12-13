@@ -6,6 +6,63 @@ use gpui::{TestAppContext, px};
 mod role_failover;
 mod transcript_context;
 
+#[gpui::test]
+fn usage_opens_from_the_palette_and_shows_a_sessionless_hosts_usage(cx: &mut TestAppContext) {
+    use mu_base::wire::{AgentLine, WIRE, to_line};
+    use mu_common::text::sh_quote;
+    use mu_front::host::usage::{UsageReply, UsageStats, UsageTotals};
+    use mu_front::host::{HostInfo, encode};
+
+    let hello = to_line(&AgentLine::Hello {
+        wire: WIRE,
+        min_wire: None,
+        version: "test".into(),
+        host: encode(&HostInfo::default()),
+    });
+    let reply = |id| {
+        to_line(&AgentLine::HostReply {
+            id,
+            result: Ok(encode(&UsageReply {
+                host: "usage-host".into(),
+                stats: UsageStats {
+                    totals: UsageTotals { replies: 1, cost: 0.5, ..Default::default() },
+                    ..Default::default()
+                },
+                limits: None,
+                limits_error: None,
+            })),
+        })
+    };
+    let host = format!(
+        "read -r hello; printf '%s\\n' {}; read -r cached; printf '%s\\n' {}; read -r fresh; printf '%s\\n' {}",
+        sh_quote(&hello),
+        sh_quote(&reply(u64::MAX - 1)),
+        sh_quote(&reply(u64::MAX - 2)),
+    );
+    let sources = json!([["/usr/bin/printf", "%s\\n", json!({"remote": "usage-host", "host": host}).to_string()]]);
+    let env = Env::new(&format!("[sessions]\nsources = {sources}\n"), model());
+    let mut app = App::launch(cx);
+    app.press("alt-x");
+    app.type_text("Usage");
+    app.press("enter");
+    app.wait_for("Usage limits", |app| app.bounds("usage-limits").is_some());
+    app.click("usage-tab-1");
+    app.wait_for("Cost table from the sessionless host", |app| app.bounds("usage-by-model").is_some());
+    app.click("usage-range-0");
+    app.click("usage-tab-2");
+    app.wait_for("Tokens table after changing the range", |app| {
+        app.bounds("usage-tokens").is_some()
+            && app.bounds("usage-by-model").is_some()
+            && app.bounds("usage-refreshing").is_none()
+    });
+    let built = crate::pane::draws("usage-panel");
+    assert!(built > 0);
+    app.shell.update(&mut app.vcx, |_, cx| cx.notify());
+    app.vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(crate::pane::draws("usage-panel"), built, "a shell redraw should not rebuild Usage");
+    assert!(env.agents().is_empty());
+}
+
 /// The fake model: a prompt that says `run it` calls `bash` (which asks), the result of a call is answered, and
 /// anything else gets a greeting.
 fn model() -> Say {
@@ -31,6 +88,15 @@ fn model() -> Say {
 
 fn env() -> Env {
     Env::new("[permissions]\nmode = \"ask\"\n", model())
+}
+
+#[gpui::test]
+fn typed_usage_opens_the_view_from_a_draft(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    send(&mut app, "/usage");
+    app.wait_for("Usage from a draft", |app| app.bounds("usage-limits").is_some());
+    assert!(env.agents().is_empty(), "/usage starts no agent");
 }
 
 /// Sends `text` from the composer.

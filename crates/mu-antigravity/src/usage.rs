@@ -83,31 +83,57 @@ struct ReportBucket {
 
 /// The buckets of `group` in the JSON `agy usage --json` printed.
 pub fn parse(json: &str, group: Group) -> Option<Vec<Bucket>> {
-    let report: Report = serde_json::from_str(json).ok()?;
-    let groups = report.command?.data?.groups;
-    let mut out: Vec<Bucket> = Vec::new();
-    for b in groups.into_iter().flat_map(|g| g.buckets) {
-        if !b.id.starts_with(group.bucket_prefix()) {
-            continue;
-        }
-        let Some(remaining_fraction) = b.remaining_fraction.filter(|f| f.is_finite()) else { continue };
-        let resets_at =
-            b.reset_time.and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t.as_second()).filter(|s| *s > 0);
-        out.push(Bucket { window: b.window, remaining_fraction: remaining_fraction.clamp(0.0, 1.0), resets_at });
-    }
+    let out: Vec<_> =
+        report_buckets(json)?.filter(|b| b.id.starts_with(group.bucket_prefix())).filter_map(to_bucket).collect();
     (!out.is_empty()).then_some(out)
+}
+
+fn report_buckets(json: &str) -> Option<impl Iterator<Item = ReportBucket>> {
+    let data = serde_json::from_str::<Report>(json).ok()?.command?.data?;
+    Some(data.groups.into_iter().flat_map(|g| g.buckets))
+}
+
+fn to_bucket(b: ReportBucket) -> Option<Bucket> {
+    let remaining_fraction = b.remaining_fraction.filter(|f| f.is_finite())?.clamp(0.0, 1.0);
+    let resets_at =
+        b.reset_time.and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t.as_second()).filter(|s| *s > 0);
+    Some(Bucket { window: b.window, remaining_fraction, resets_at })
 }
 
 /// Runs `<command> usage --json` and returns the buckets of `group`.
 pub async fn fetch(command: &Path, group: Group) -> Result<Vec<Bucket>> {
-    let mut child = Command::new(command)
+    let body = run(command, false).await?.context("no `agy usage` output")?;
+    parse(&body, group).context("`agy usage` reported no quota for the model group")
+}
+
+/// Reads quotas for both model groups in one invocation. Returns `None` if the executable is missing.
+pub async fn fetch_all(command: &Path) -> Result<Option<Vec<(Group, Bucket)>>> {
+    let Some(body) = run(command, true).await? else { return Ok(None) };
+    parse_all(&body).map(Some).context("`agy usage` reported no quota")
+}
+
+fn parse_all(json: &str) -> Option<Vec<(Group, Bucket)>> {
+    let out: Vec<_> = report_buckets(json)?
+        .filter_map(|b| {
+            let group = [Group::Gemini, Group::ThirdParty].into_iter().find(|g| b.id.starts_with(g.bucket_prefix()))?;
+            Some((group, to_bucket(b)?))
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+async fn run(command: &Path, skip_missing: bool) -> Result<Option<String>> {
+    let child = Command::new(command)
         .args(["usage", "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("failed to spawn {}", command.display()))?;
+        .spawn();
+    if skip_missing && child.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    let mut child = child.with_context(|| format!("failed to spawn {}", command.display()))?;
     let mut stdout = child.stdout.take().context("no stdout")?;
     let run = async {
         let mut body = String::new();
@@ -120,7 +146,7 @@ pub async fn fetch(command: &Path, group: Group) -> Result<Vec<Bucket>> {
     if !status.success() {
         bail!("`agy usage` exited with {status}");
     }
-    parse(&body, group).context("`agy usage` reported no quota for the model group")
+    Ok(Some(body))
 }
 
 /// Fraction used, `0.0..=100.0`, for display.

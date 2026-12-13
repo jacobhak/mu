@@ -199,7 +199,11 @@ fn lines_of(name: &str, r: &Remote, exe: &Path) -> Vec<Value> {
     let Ok(found) = adapter.list(Some(ANSWER_TIMEOUT)) else { return Vec::new() };
     let key = r.state_key.is_some().then(|| adapter.state_key_path());
     let stale = found.iter().filter(|a| a.is_agent() && a.stale).count();
-    let mut out = vec![target(name, exe, stale)];
+    let mut capability = target(name, exe, stale);
+    if adapter.offers_host() {
+        capability["host"] = json!([exe.to_string_lossy(), "host", name]);
+    }
+    let mut out = vec![capability];
     out.extend(found.iter().filter(|a| a.is_agent()).map(|a| row(name, exe, a, key.as_deref())));
     out
 }

@@ -72,6 +72,8 @@ pub enum ViewKind {
     Session(SessionKey),
     /// The agent list.
     Agents,
+    /// Usage across the window's profile.
+    Usage,
     /// The jobs of the session the focus has reached.
     Jobs { session: SessionKey },
     /// The session's pull request: its checks, reviews, comments and stack. It follows the last focused session.
@@ -94,7 +96,7 @@ impl ViewKind {
     /// The session the view shows, if it shows one.
     pub fn session(&self) -> Option<SessionKey> {
         match self {
-            ViewKind::Agents => None,
+            ViewKind::Agents | ViewKind::Usage => None,
             ViewKind::Session(s) => Some(*s),
             ViewKind::Jobs { session }
             | ViewKind::Pr { session }
@@ -140,6 +142,7 @@ impl ViewKind {
         match self {
             ViewKind::Session(_) => "Session",
             ViewKind::Agents => "Agent list",
+            ViewKind::Usage => "Usage",
             ViewKind::Jobs { .. } => "Jobs",
             ViewKind::Pr { .. } => "Pull request",
             ViewKind::Review { .. } => "Review",
@@ -1135,6 +1138,11 @@ impl Shell {
             let view = cx.new(|cx| TileView::new(kind.clone(), t, km, cx));
             let (hints, counts) = (self.opts.gui.shortcut_hints, self.opts.gui.jump_counts);
             view.update(cx, |v, cx| v.set_hints(hints, counts, cx));
+            if kind == ViewKind::Usage {
+                let host = self.local_host(window, cx);
+                let home = self.home.clone();
+                view.update(cx, |v, cx| v.start_usage(home, host, cx));
+            }
             let sub = cx
                 .subscribe_in(&view, window, |this, _, ev: &TileEvent, window, cx| this.on_tile_event(ev, window, cx));
             self.views.push(Held { kind, view, _sub: sub });
@@ -2209,6 +2217,18 @@ impl Shell {
 
     /// Puts the named view in the focused tile. It shows the session the picker named, else the last one focused.
     fn open_view(&mut self, name: &str, target: Option<SessionKey>, cx: &App) {
+        if name == "usage" {
+            if let Some(i) = self.tabs.iter().position(|tab| tab.tiles.values().any(|k| *k == ViewKind::Usage)) {
+                self.active = i;
+                if let Some(id) = self.tab().tiles.iter().find_map(|(id, k)| (*k == ViewKind::Usage).then_some(*id)) {
+                    self.tab_mut().set_focus(Focus::Tile(id));
+                }
+            } else {
+                self.push_tab(ViewKind::Usage);
+                self.tab_mut().name = Some("Usage".into());
+            }
+            return;
+        }
         let Some(session) = target.or(self.tab().last_session) else {
             self.note = Some("no session to show".into());
             return;
@@ -2226,6 +2246,11 @@ impl Shell {
         if !self.put_focused(kind, cx) {
             self.note = Some("no tile is focused to show the view in".into());
         }
+    }
+
+    pub(crate) fn show_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_view("usage", None, cx);
+        self.after_change(window, cx);
     }
 
     /// Pins the focused review, plan or files view to its session, or unpins it.

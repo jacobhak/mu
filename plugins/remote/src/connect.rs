@@ -1,6 +1,4 @@
-//! `connect`, `bridge` and `key`: the encrypted channel to an agent. `connect` runs on the client machine
-//! between `mu --attach` (plain lines) and the adapter's `connect` (sealed lines); `bridge` runs on the
-//! remote, ends the channel and pipes to `mu attach --stdio`, or to a worker's socket.
+//! The bridge terminates the encrypted stream for agents and profile hosts. Workers terminate their own streams.
 
 use crate::adapter::Adapter;
 use crate::config::Config;
@@ -10,6 +8,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+pub(crate) const HOST_BRIDGE: &str = "--host";
+
+pub(crate) fn pin_subject(id: &str) -> String {
+    if id == HOST_BRIDGE { "profile host".into() } else { format!("agent {id}") }
+}
 
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(60);
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
@@ -47,7 +51,17 @@ pub fn connect(name: &str, id: &str) -> Result<i32> {
     let cfg = Config::load()?;
     let (name, remote) = cfg.pick(Some(name))?;
     let adapter = Adapter::from_config(name, remote)?;
-    let mut child = adapter.connect(id)?;
+    run_connect(adapter.connect(id)?, name, id)
+}
+
+pub fn host(name: &str) -> Result<i32> {
+    let cfg = Config::load()?;
+    let (name, remote) = cfg.pick(Some(name))?;
+    let adapter = Adapter::from_config(name, remote)?;
+    run_connect(adapter.connect_host()?, name, HOST_BRIDGE)
+}
+
+fn run_connect(mut child: std::process::Child, name: &str, id: &str) -> Result<i32> {
     let rt = runtime()?;
     let out = rt.block_on(connect_stream(&mut child, name, id));
     drop(child.stdin.take());
@@ -78,32 +92,34 @@ async fn connect_stream(child: &mut std::process::Child, name: &str, id: &str) -
 
     let mut hs = secure::Handshake::initiator(&secure::client_key().map_err(msg)?).map_err(msg)?;
     put(&mut to_adapter, &hs.write().map_err(msg)?).await.context("the adapter's connect ended at once")?;
+    let subject = pin_subject(id);
     let first = tokio::time::timeout(HANDSHAKE_WAIT, from_adapter.next_line())
         .await
-        .map_err(|_| anyhow!("agent {id} on {name} did not answer within {}s", HANDSHAKE_WAIT.as_secs()))?;
+        .map_err(|_| anyhow!("{subject} on {name} did not answer within {}s", HANDSHAKE_WAIT.as_secs()))?;
     let reply = match first {
         Some(crate::rpc::Line::Value(v)) if v.is_string() => v,
-        Some(_) => bail!("the stream to agent {id} on {name} is not a mu-remote bridge: is mu-remote installed there?"),
+        Some(_) => bail!("the stream to {subject} on {name} is not a mu-remote bridge: is mu-remote installed there?"),
         None => {
             let _ = tokio::time::timeout(Duration::from_secs(1), errors).await;
-            bail!("the stream to agent {id} on {name} ended without an answer");
+            bail!("the stream to {subject} on {name} ended without an answer");
         }
     };
     hs.read(&reply).map_err(msg)?;
-    let key = hs.remote_key().context("the agent showed no key")?;
+    let key = hs.remote_key().with_context(|| format!("the {subject} showed no key"))?;
     match secure::check_pin(&secure::pins_path(), name, id, &key).map_err(msg)? {
         Pinned::Known => {}
         Pinned::First { same_as: None } => eprintln!(
-            "first contact with agent {id} on {name}: its key is {}, now pinned. Compare it with `mu-remote key` run \
+            "first contact with {subject} on {name}: its key is {}, now pinned. Compare it with `mu-remote key` run \
              there; a later change is refused.",
             secure::fingerprint(&key)
         ),
         Pinned::First { same_as: Some(other) } => eprintln!(
-            "first contact with agent {id} on {name}: its key is {}, the same as agent {other}'s; now pinned",
-            secure::fingerprint(&key)
+            "first contact with {subject} on {name}: its key is {}, the same as {}'s; now pinned",
+            secure::fingerprint(&key),
+            pin_subject(&other)
         ),
         Pinned::NewKey { known } => eprintln!(
-            "first contact with agent {id} on {name}: its key {} is not one this remote showed before (it showed {}); \
+            "first contact with {subject} on {name}: its key {} is not one this remote showed before (it showed {}); \
              compare it with `mu-remote key` run there, now pinned",
             secure::fingerprint(&key),
             known.join(", ")
@@ -112,7 +128,7 @@ async fn connect_stream(child: &mut std::process::Child, name: &str, id: &str) -
     put(&mut to_adapter, &hs.write().map_err(msg)?).await?;
     let (mut sealer, mut opener, _) = hs.finish().map_err(msg)?;
 
-    let up = async {
+    let up = async move {
         let mut stdin = BufReader::new(tokio::io::stdin());
         let mut buf = Vec::new();
         while let Some(line) = read_plain(&mut stdin, &mut buf).await {
@@ -137,9 +153,16 @@ async fn connect_stream(child: &mut std::process::Child, name: &str, id: &str) -
             }
         }
     };
+    tokio::pin!(down);
     tokio::select! {
-        _ = up => Ok(()),
-        r = down => r,
+        _ = up => {
+            if id == HOST_BRIDGE {
+                tokio::time::timeout(CLOSE_WAIT, down).await.unwrap_or(Ok(()))
+            } else {
+                Ok(())
+            }
+        }
+        r = &mut down => r,
     }
 }
 
@@ -148,13 +171,16 @@ pub fn key() -> Result<i32> {
     Ok(0)
 }
 
-pub fn bridge(id: &str) -> Result<i32> {
+pub fn bridge(id: Option<&str>) -> Result<i32> {
     let rt = runtime()?;
     let out = rt.block_on(async {
-        match crate::worker::socket_of(id) {
-            Some(socket) => to_worker(&socket).await,
-            None => to_agent(id).await,
+        if let Some(id) = id {
+            match crate::worker::socket_of(id) {
+                Some(socket) => return to_worker(&socket).await,
+                None => return to_mu(&["attach", "--stdio", id]).await,
+            }
         }
+        to_mu(&["host", "--stdio"]).await
     });
     rt.shutdown_background();
     out.map(|()| 0)
@@ -193,7 +219,7 @@ async fn to_worker(socket: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-async fn to_agent(id: &str) -> Result<()> {
+async fn to_mu(args: &[&str]) -> Result<()> {
     let key = secure::bridge_key().map_err(msg)?;
     let mut lines = Framed::new(BufReader::new(tokio::io::stdin()));
     let mut stdout = tokio::io::stdout();
@@ -204,20 +230,20 @@ async fn to_agent(id: &str) -> Result<()> {
             .map_err(msg)?;
 
     let mut child = tokio::process::Command::new(crate::paths::mu_program())
-        .args(["attach", "--stdio", id])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("cannot run mu attach --stdio")?;
-    let (Some(mut agent_in), Some(agent_out)) = (child.stdin.take(), child.stdout.take()) else {
-        bail!("mu attach pipes missing");
+        .with_context(|| format!("cannot run mu {}", args.join(" ")))?;
+    let (Some(mut mu_in), Some(mu_out)) = (child.stdin.take(), child.stdout.take()) else {
+        bail!("mu stdio pipes missing");
     };
-    let up = async {
+    let up = async move {
         loop {
             match secure::next_line(&mut lines, &mut opener).await {
                 Ok(Some(line)) => {
-                    if put(&mut agent_in, &line).await.is_err() {
+                    if put(&mut mu_in, &line).await.is_err() {
                         return;
                     }
                 }
@@ -226,7 +252,7 @@ async fn to_agent(id: &str) -> Result<()> {
         }
     };
     let down = async {
-        let mut reader = BufReader::new(agent_out);
+        let mut reader = BufReader::new(mu_out);
         let mut buf = Vec::new();
         while let Some(line) = read_plain(&mut reader, &mut buf).await {
             if secure::write_line(&mut stdout, &mut sealer, &line).await.is_err() || stdout.flush().await.is_err() {
@@ -234,13 +260,16 @@ async fn to_agent(id: &str) -> Result<()> {
             }
         }
     };
-    let channel_ended = tokio::select! {
-        _ = up => true,
-        _ = down => false,
-    };
-    drop(agent_in);
-    if channel_ended && tokio::time::timeout(CLOSE_WAIT, child.wait()).await.is_err() {
-        let _ = child.kill().await;
+    tokio::pin!(down);
+    tokio::select! {
+        _ = up => {
+            if args.starts_with(&["host"]) {
+                let _ = tokio::time::timeout(CLOSE_WAIT, down).await;
+            } else {
+                let _ = tokio::time::timeout(CLOSE_WAIT, child.wait()).await;
+            }
+        }
+        _ = &mut down => {}
     }
     let _ = child.kill().await;
     Ok(())

@@ -71,7 +71,8 @@ The image comes from `plugins/remote/Dockerfile`, built from mu's repository roo
 | `mu-remote [NAME] [--resume ID \| -c] [--model M]` | pick or start an agent on NAME and attach to it |
 | `mu-remote new NAME [--model M] [--dir PATH]` | start an agent on NAME, in `PATH` there when given (no repository is sent), and print a session-source row for it (what mu's `/remote new` runs) |
 | `mu-remote connect NAME ID` | the encrypted stream to agent ID, for `mu --attach` |
-| `mu-remote bridge ID` | on the remote: the far end of `connect` |
+| `mu-remote host NAME` | open a profile host stream on NAME, with plain lines on stdin and stdout |
+| `mu-remote bridge ID` or `mu-remote bridge --host` | on the remote: the far end of `connect` or `host` |
 | `mu-remote key` | this machine's bridge key fingerprint |
 | `mu-remote launch NAME [--check]` | mu's `[task] launcher` (`--check` validates config, adapter and trust locally without starting a worker) |
 | `mu-remote worker run \| bundle \| stop` | the remote end of a launched task (run by adapters) |
@@ -94,6 +95,10 @@ The image comes from `plugins/remote/Dockerfile`, built from mu's repository roo
 ### Keeping remotes current
 
 `mu-remote status` shows which `mu` each remote runs, whether a newer release exists, whether its omp and pi are at the pins that `mu` embeds, whether its gateway daemons run an old binary, and how many of its agents still run an older build (it asks each remote, so it can take a while; `mu-remote list` stays fast). `mu-remote update` runs `mu update` on each trusted remote at once (or on NAME) and, unless `--no-restart` or `--upstream` is given, then `mu agent restart --stale` there: an idle agent restarts at once, a busy one when its turn ends (up to `--wait`, default 600 s), and one that waits for an answer is left paused and reported as skipped. Each remote ends as `updated`, `up to date`, `unsupported` (the adapter has no `update`: the `pod` adapter, whose images are immutable), `skipped` (not trusted) or `failed`; the exit status is 1 when any failed. `mu-remote restart` is the second half on its own. A remote's `mu` must be new enough to have `mu agent restart`; an older one still updates, and `status` describes it from `mu --version` and `mu contracts`. In mu, `/remote update` and `/remote status` run the same.
+
+## Profile usage
+
+After a successful listing, `mu-remote rows` advertises a [profile host command](../../docs/remote-contracts.md) for trusted `ssh` and `local` remotes, even with no agents. The remote must support `mu-remote bridge --host`. Pod and custom adapters do not advertise a host command.
 
 ### Files and ports
 

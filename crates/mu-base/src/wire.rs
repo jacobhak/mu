@@ -53,10 +53,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 29: `tail_read` replies include `context`, the latest assistant input tokens in the delta, including caches.
 /// 30: `StatusSnapshot` carries the session's GitHub `repo` and its linked PRs (`pr_links`).
 /// 31: connection records in `Role` and live session rows may include their handshake `client_id`.
+/// 32: `usage` returns profile statistics (including unpriced replies) and subscription limits.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 31;
+pub const WIRE: u32 = 32;
 
 /// The oldest wire this build still speaks (see `WIRE`).
 pub const MIN_WIRE: u32 = 26;

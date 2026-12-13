@@ -38,6 +38,7 @@ pub mod review;
 pub mod sessions;
 pub mod startup;
 pub mod state;
+mod usage;
 pub mod web;
 
 pub use mu_front::host::{

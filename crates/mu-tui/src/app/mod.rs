@@ -34,6 +34,7 @@ mod slash;
 mod transcript_golden;
 mod transfer;
 mod ui_msgs;
+mod usage;
 mod web;
 
 use self::agent::Agent;
@@ -453,7 +454,7 @@ pub async fn run(init: AppInit) -> i32 {
             Some(m) = ui_rx.recv() => app.on_ui(m),
             Some(p) = async { match pushed.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => app.on_pushed(p),
             _ = tick.tick(), if app.busy() => app.on_tick(),
-            _ = clock.tick(), if app.schedule_pending() => app.screen.dirty = true,
+            _ = clock.tick(), if app.schedule_pending() || matches!(app.dialogs.shown, Some(Overlay::Usage { .. })) => app.screen.dirty = true,
             Ok(()) = gh_changes.changed() => app.screen.dirty = true,
             // The footer turns `cache cold` when the cache's TTL passes, with nothing else to redraw it.
             () = async { match cache_expiry { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => app.screen.dirty = true,

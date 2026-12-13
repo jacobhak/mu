@@ -126,7 +126,7 @@ fn complete_theme(_: &CompleteCtx) -> (Vec<String>, Vec<String>) {
         .unzip()
 }
 
-pub(super) static HANDLERS: [Handler; 42] = [
+pub(super) static HANDLERS: [Handler; 43] = [
     cmd("exit", |a, _| a.quit()),
     cmd("quit", |a, _| a.quit()),
     cmd("detach", |a, _| a.cmd_detach()),
@@ -164,6 +164,7 @@ pub(super) static HANDLERS: [Handler; 42] = [
     cmd("image", App::image_cmd),
     cmd("upload", App::upload_cmd),
     cmd("jobs", App::jobs_cmd).complete(|_| strings(&["kill"])),
+    cmd("usage", |a, _| a.open_usage()),
     cmd("agents", App::agents_cmd).complete(complete_agents),
     cmd("remote", App::remote_cmd).complete(complete_remote),
     cmd("schedule", App::schedule_cmd).complete(|_| strings(&["list", "cancel"])),

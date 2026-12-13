@@ -66,6 +66,7 @@ pub enum Text {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum System {
     Updates,
+    Usage,
     Hide,
     HideOthers,
     ShowAll,
@@ -79,6 +80,7 @@ impl System {
     const fn name(self) -> &'static str {
         match self {
             System::Updates => "updates",
+            System::Usage => "usage",
             System::Hide => "hide",
             System::HideOthers => "hide_others",
             System::ShowAll => "show_all",
@@ -92,6 +94,7 @@ impl System {
     pub fn of(name: &str) -> Option<System> {
         [
             System::Updates,
+            System::Usage,
             System::Hide,
             System::HideOthers,
             System::ShowAll,
@@ -110,6 +113,15 @@ pub fn run_system(op: System, cx: &mut App) {
         System::Updates => cx.defer(|cx| {
             if let Some(shell) = crate::windows::active(cx).and_then(|entry| entry.shell()) {
                 shell.update(cx, |s, cx| s.software_updates(cx));
+            }
+        }),
+        System::Usage => cx.defer(|cx| {
+            if let Some(entry) = crate::windows::active(cx)
+                && let Some(shell) = entry.shell()
+            {
+                crate::ux::gone::window(&entry.handle, cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| shell.show_usage(window, cx));
+                });
             }
         }),
         System::Hide => cx.hide(),
@@ -175,6 +187,7 @@ pub const MENUS: &[Menu] = &[
             i("Settings…", k("window", "settings")),
             i("Software Updates…", Target::System(System::Updates)),
             i("Switch Profile…", k("window", "switch_profile")),
+            i("Usage", Target::System(System::Usage)),
             s("Hide mu", Target::System(System::Hide)),
             i("Hide Others", Target::System(System::HideOthers)),
             i("Show All", Target::System(System::ShowAll)),

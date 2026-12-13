@@ -42,6 +42,7 @@ enum Kind {
 pub struct Adapter {
     name: String,
     kind: Kind,
+    host_stream: bool,
     settings: String,
     trusted: bool,
     state_key: Option<String>,
@@ -344,6 +345,7 @@ impl Adapter {
         Ok(Self {
             name: name.to_string(),
             kind,
+            host_stream: matches!(r.adapter.trim(), "ssh" | "local"),
             settings: r.settings_json(),
             trusted: r.trusted,
             state_key: r.state_key.clone(),
@@ -636,14 +638,39 @@ impl Adapter {
         parse_list(&self.capture("list", cmd, timeout, &mut |_| {})?)
     }
 
+    pub fn offers_host(&self) -> bool {
+        self.trusted && self.host_stream
+    }
+
+    pub fn connect_host(&self) -> Result<Child> {
+        if !self.trusted {
+            return Err(self.untrusted_agent());
+        }
+        if !self.host_stream {
+            bail!("remote {} does not support a profile host stream", self.name);
+        }
+        let cmd = self.bridge_command(crate::connect::HOST_BRIDGE)?;
+        self.spawn_connect(cmd)
+    }
+
+    fn bridge_command(&self, id: &str) -> Result<Command> {
+        self.command("connect", &[id.to_string()], || Ok(ssh::connect(id)))
+    }
+
     /// `connect ID`, not yet spawned: the caller sets the stdio and owns the stream.
     pub fn connect_command(&self, id: &str) -> Result<Command> {
-        self.command("connect", &[id.to_string()], || Ok(ssh::connect(id)))
+        if id == crate::connect::HOST_BRIDGE {
+            bail!("reserved agent id: {id}");
+        }
+        self.bridge_command(id)
     }
 
     /// Spawns `connect ID` with piped stdio.
     pub fn connect(&self, id: &str) -> Result<Child> {
-        let mut cmd = self.connect_command(id)?;
+        self.spawn_connect(self.connect_command(id)?)
+    }
+
+    fn spawn_connect(&self, mut cmd: Command) -> Result<Child> {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         spawn(&mut cmd).with_context(|| format!("cannot run adapter `{}`", self.program()))
     }

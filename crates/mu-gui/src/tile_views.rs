@@ -122,6 +122,7 @@ pub struct TileView {
     /// The PR panel, for a `ViewKind::Pr` view, and its events.
     pr: Option<Entity<PrPanel>>,
     _pr_sub: Option<Subscription>,
+    usage: Option<Entity<crate::usage_panel::UsagePanel>>,
 }
 
 impl TileView {
@@ -166,6 +167,9 @@ impl TileView {
         }
         if let Some(pr) = &self.pr {
             pr.update(cx, |p, cx| p.set_theme(t.clone(), cx));
+        }
+        if let Some(usage) = &self.usage {
+            usage.update(cx, |p, cx| p.set_theme(t.clone(), cx));
         }
         self.t = t;
         cx.notify();
@@ -232,7 +236,18 @@ impl TileView {
             tasks: Vec::new(),
             pr,
             _pr_sub: pr_sub,
+            usage: None,
         }
+    }
+
+    pub(crate) fn start_usage(
+        &mut self,
+        home: mu_common::paths::Home,
+        host: crate::bridge::HostProxy,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.t.clone();
+        self.usage = Some(cx.new(|cx| crate::usage_panel::UsagePanel::new(t, home, host, cx)));
     }
 
     /// Where the PR panel reads its PR from (`None`: PR features are off).
@@ -998,6 +1013,9 @@ impl TileView {
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_jobs_detail_key(ev, cx)))
                     .child(jobs::view_with(&c, self.wide, &rows, &self.jobs, Some(&self.jobs_scroll)))
                     .into_any_element()
+            }
+            ViewKind::Usage => {
+                div().size_full().min_h_0().track_focus(&self.focus).children(self.usage.clone()).into_any_element()
             }
             ViewKind::Pr { .. } => match &self.pr {
                 Some(pr) => div()

@@ -468,14 +468,25 @@ pub struct HostCalls<'a> {
 
 impl Calls for HostCalls<'_> {
     async fn call(&mut self, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.call_with_timeout(name, args, HELLO_WAIT).await
+    }
+}
+
+impl HostCalls<'_> {
+    pub async fn call_with_timeout(
+        &mut self,
+        name: &str,
+        args: serde_json::Value,
+        wait: Duration,
+    ) -> Result<serde_json::Value, String> {
         // Far from the ids the host hands out, so a late reply cannot be taken for one of its own.
         self.next += 1;
         let id = u64::MAX - self.next;
         let line = ClientLine::Host { id, call: name.to_string(), args };
         self.conn.out.send(line).map_err(|_| "the connection to the agent is closed".to_string())?;
         loop {
-            match tokio::time::timeout(HELLO_WAIT, self.conn.lines.recv()).await {
-                Err(_) => return Err(format!("the agent did not answer {name} within {}s", HELLO_WAIT.as_secs())),
+            match tokio::time::timeout(wait, self.conn.lines.recv()).await {
+                Err(_) => return Err(format!("the agent did not answer {name} within {}s", wait.as_secs())),
                 Ok(None) => return Err("the agent closed the connection".to_string()),
                 Ok(Some(AgentLine::HostReply { id: reply, result })) if reply == id => return result,
                 Ok(Some(other)) => self.conn.backlog.push_back(other),

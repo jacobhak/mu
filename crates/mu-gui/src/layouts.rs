@@ -93,6 +93,7 @@ pub fn leaf(kind: &ViewKind, agent_of: &dyn Fn(SessionKey) -> Option<String>) ->
     Some(match kind {
         ViewKind::Session(s) => LayoutNode::Session { agent: agent_of(*s)? },
         ViewKind::Agents => LayoutNode::Agents,
+        ViewKind::Usage => return None,
         ViewKind::Jobs { .. } => LayoutNode::Jobs,
         ViewKind::Pr { .. } => LayoutNode::Pr,
         ViewKind::Review { session, pinned } => {

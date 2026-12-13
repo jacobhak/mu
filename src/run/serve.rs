@@ -93,6 +93,7 @@ enum Inbox {
 /// One connection the agent serves.
 struct Conn {
     id: u64,
+    wire: u32,
     /// The client's own id, the same across its connections.
     who: String,
     host: String,
@@ -612,6 +613,7 @@ impl Server {
         }
         let conn = Conn {
             id,
+            wire: hello.wire,
             who: hello.client,
             host: hello.host,
             since,
@@ -720,6 +722,10 @@ impl Server {
             }
             ClientLine::Host { id, call, args } => {
                 let reply = move |result| to_line(&AgentLine::HostReply { id, result });
+                if let Some(error) = mu_front::host::usage::wire_error(&call, conn.wire) {
+                    let _ = writer.send(reply(Err(error)));
+                    return;
+                }
                 match self.host.call(&call, args) {
                     mu_tui::host::Answer::Ready(r) => {
                         let _ = writer.send(reply(r));

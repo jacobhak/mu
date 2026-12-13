@@ -97,6 +97,10 @@ pub async fn serve<H: Host + 'static>(
                     Decoded::Line(ClientLine::Detach) => break,
                     Decoded::Line(ClientLine::Host { id, call, args }) => {
                         let reply = move |result| to_line(&AgentLine::HostReply { id, result });
+                        if let Some(error) = mu_front::host::usage::wire_error(&call, wire) {
+                            let _ = out.send(reply(Err(error)));
+                            continue;
+                        }
                         match host.call(&call, args) {
                             Answer::Ready(r) => {
                                 drain(&mut pushed, &out);

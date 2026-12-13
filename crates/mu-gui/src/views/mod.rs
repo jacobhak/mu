@@ -49,6 +49,7 @@ pub mod settings;
 pub mod setup;
 pub mod subagent;
 pub mod transcript;
+pub mod usage;
 
 /// What every view is given besides its own state.
 pub struct ViewCtx<'a> {
@@ -570,6 +571,17 @@ pub type SegSelect = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 /// A clickable segmented control: clicking segment `i` invokes `on_select(i, window, cx)`.
 pub fn segmented_click(t: &Theme, labels: &[&'static str], selected: usize, on_select: SegSelect) -> Div {
+    segmented_click_named(t, "seg", labels, selected, on_select)
+}
+
+/// A segmented control with stable IDs and debug selectors of the form `<id>-<index>`.
+fn segmented_click_named(
+    t: &Theme,
+    id: &'static str,
+    labels: &[&'static str],
+    selected: usize,
+    on_select: SegSelect,
+) -> Div {
     let inset = (metrics::CONTROL_H - metrics::CONTROL_H_SM) / 2.0;
     div()
         .flex()
@@ -582,7 +594,7 @@ pub fn segmented_click(t: &Theme, labels: &[&'static str], selected: usize, on_s
         .children(labels.iter().enumerate().map(|(i, l)| {
             let on_select = on_select.clone();
             press::pressable_fill(
-                press::item_id("seg", i),
+                press::item_id(id, i),
                 small(t)
                     .flex()
                     .flex_1()
@@ -597,6 +609,7 @@ pub fn segmented_click(t: &Theme, labels: &[&'static str], selected: usize, on_s
                 press::KeyRoute::Bind(&mu_front::keymap::WINDOW_FOCUS_DOWN),
                 move |_, window, cx| on_select(i, window, cx),
             )
+            .debug_selector(move || format!("{id}-{i}"))
         }))
 }
 
