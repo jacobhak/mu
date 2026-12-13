@@ -2,9 +2,12 @@
 //! references that were looked at. A plain state machine behind a lock; every time-dependent step takes `now`.
 use super::linker::{RefInfo, RefKey, RefKind, RefState};
 use crate::limits;
+use mu_base::config::NotifyKind;
 use mu_base::prlink::PrLink;
-use mu_github::{PrState, PrSummary, Repo, StackEntry, badge_state, current_pr, derive_stacks};
-use std::collections::HashMap;
+use mu_github::{
+    ChecksRollup, PrState, PrSummary, Repo, ReviewDecision, StackEntry, badge_state, current_pr, derive_stacks,
+};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
@@ -73,9 +76,44 @@ impl SessionPrs {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrNotice {
+    pub kind: NotifyKind,
+    pub detail: String,
+    pub repo: Repo,
+    pub number: u64,
+}
+
+fn pr_notices<'a>(old: &'a SessionPrs, new: &'a SessionPrs) -> impl Iterator<Item = PrNotice> + 'a {
+    new.prs
+        .iter()
+        .flat_map(move |pr| {
+            let before = old.prs.iter().find(|p| p.number == pr.number && p.repo.same_as(&pr.repo));
+            let Some(before) = before else { return [None, None, None] };
+            let checks = pr.state.is_live() && pr.checks == ChecksRollup::Failing && before.checks != pr.checks;
+            let review = match pr.review {
+                ReviewDecision::Approved => Some("approved"),
+                ReviewDecision::ChangesRequested => Some("changes requested"),
+                _ => None,
+            };
+            let detail = || format!("{}#{}", pr.repo.name, pr.number);
+            let notice = |kind, detail| PrNotice { kind, detail, repo: pr.repo.clone(), number: pr.number };
+            [
+                checks.then(|| notice(NotifyKind::PrChecksFailed, detail())),
+                review
+                    .filter(|_| pr.state.is_live() && before.review != pr.review)
+                    .map(|decision| notice(NotifyKind::PrReview, format!("{}: {decision}", detail()))),
+                (pr.state == PrState::Merged && before.state != PrState::Merged)
+                    .then(|| notice(NotifyKind::PrMerged, detail())),
+            ]
+        })
+        .flatten()
+}
+
 struct Entry {
     input: SessionPrInput,
     prs: Option<SessionPrs>,
+    notices: VecDeque<PrNotice>,
     /// When it is next asked for; `None` while a fetch is out or when it never is.
     next_due: Option<Instant>,
 }
@@ -221,7 +259,8 @@ impl Core {
         }
         let Some(e) = g.sessions.get_mut(key) else {
             if g.sessions.len() < limits::PR_WATCHED_MAX {
-                g.sessions.insert(key.to_string(), Entry { input, prs: None, next_due: Some(now) });
+                g.sessions
+                    .insert(key.to_string(), Entry { input, prs: None, notices: VecDeque::new(), next_due: Some(now) });
                 drop(g);
                 self.wake.notify_one();
             }
@@ -235,6 +274,7 @@ impl Core {
         let settled = e.prs.as_ref().is_some_and(SessionPrs::settled);
         if place_changed {
             e.prs = None;
+            e.notices.clear();
         }
         let now_due = place_changed || links_changed || pushed || (focus_gained && !settled);
         e.input = input;
@@ -262,6 +302,18 @@ impl Core {
 
     pub fn snapshot(&self, key: &str) -> Option<SessionPrs> {
         self.lock().sessions.get(key)?.prs.clone()
+    }
+
+    pub(super) fn take_notices(&self) -> Vec<(String, VecDeque<PrNotice>)> {
+        let mut g = self.lock();
+        let mut notices: Vec<_> = g
+            .sessions
+            .iter_mut()
+            .filter(|(_, e)| !e.notices.is_empty())
+            .map(|(key, e)| (key.clone(), std::mem::take(&mut e.notices)))
+            .collect();
+        notices.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        notices
     }
 
     pub fn set_known_repos(&self, repos: &[Repo]) {
@@ -296,6 +348,14 @@ impl Core {
         if let Some(prs) = prs {
             let new = SessionPrs::new(prs);
             changed = e.prs.as_ref() != Some(&new);
+            if changed && let Some(old) = &e.prs {
+                for notice in pr_notices(old, &new) {
+                    if e.notices.len() == limits::PR_NOTICE_MAX {
+                        drop(e.notices.pop_front());
+                    }
+                    e.notices.push_back(notice);
+                }
+            }
             e.prs = Some(new);
         }
         if e.next_due.is_none() {

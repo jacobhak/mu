@@ -6,7 +6,7 @@ use crate::theme::{Theme, metrics, mono as mono_family};
 use crate::ux::press;
 use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, ElementId, Hsla, StyledText, TextRun, div, font};
+use gpui::{AnyElement, Div, ElementId, Hsla, StyledText, TextRun, div, font};
 use mu_front::layout::LayoutCx;
 use mu_front::style::{Attrs, Role, Span};
 use mu_front::text::diffview;
@@ -119,6 +119,61 @@ fn is_number(s: &str) -> bool {
     !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
 }
 
+pub(crate) struct ReviewRows {
+    rows: Vec<(Row, diffview::Address)>,
+    width: usize,
+}
+
+impl ReviewRows {
+    pub(crate) fn new(patch: &str, path: &str) -> Self {
+        let lang = path.rsplit_once('.').map_or("", |(_, ext)| ext);
+        let cx = LayoutCx::new(0, markdown::syntax()).expanded(true);
+        let rows: Vec<_> = diffview::review_rows(patch, lang, &cx)
+            .into_iter()
+            .map(|(line, at)| (row(&line), at))
+            .filter(|(r, _)| !matches!(r, Row::Note(s) if is_file_header(s)))
+            .collect();
+        let width =
+            rows.iter().flat_map(|(_, at)| [at.left, at.right]).flatten().max().map_or(1, |n| n.to_string().len());
+        Self { rows, width }
+    }
+
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = diffview::Address> + '_ {
+        self.rows.iter().map(|(_, at)| *at)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn address(&self, index: usize) -> Option<diffview::Address> {
+        self.rows.get(index).map(|(_, address)| *address)
+    }
+
+    pub(crate) fn render(&self, t: &Theme, index: usize, selected: bool) -> AnyElement {
+        let key = press::item_id("review-row", index);
+        let (r, at) = &self.rows[index];
+        let Row::Code { kind, code, .. } = r else { return row_el(t, &key, r, index) };
+        let width = self.width;
+        let number = |n: Option<usize>, fg| {
+            let digits = n.map_or_else(String::new, |n| n.to_string());
+            div()
+                .flex_none()
+                .w(pt(metrics::GRID * (width + 2) as f32))
+                .px(pt(metrics::GRID))
+                .text_right()
+                .text_color(if selected { t.on_selection } else { fg })
+                .child(digits)
+        };
+        let gutter = div()
+            .flex()
+            .flex_none()
+            .child(number(at.left, if *kind == Kind::Del { t.err } else { t.tertiary }))
+            .child(number(at.right, if *kind == Kind::Add { t.ok } else { t.tertiary }));
+        code_row(t, &key, *kind, gutter, code, selected).into_any_element()
+    }
+}
+
 fn row_el(t: &Theme, key: &ElementId, r: &Row, at: usize) -> AnyElement {
     match r {
         Row::Note(s) if s.starts_with('…') => {
@@ -128,36 +183,37 @@ fn row_el(t: &Theme, key: &ElementId, r: &Row, at: usize) -> AnyElement {
             mono(t).flex_none().w_full().whitespace_nowrap().text_color(t.tertiary).child(s.clone()).into_any_element()
         }
         Row::Code { kind, gutter, code } => {
-            let band = match kind {
-                Kind::Add => Some(t.add_line),
-                Kind::Del => Some(t.del_line),
-                Kind::Context => None,
-            };
-            let span = if *kind == Kind::Del { t.del_span } else { t.add_span };
             let gutter_fg = match kind {
                 Kind::Add if gutter.starts_with('+') => t.ok,
                 Kind::Del => t.err,
                 _ => t.tertiary,
             };
-            mono(t)
-                .flex()
-                .flex_none()
-                .w_full()
-                .whitespace_nowrap()
-                .when_some(band, |d, c| d.bg(c))
-                .child(div().flex_none().px(pt(metrics::GRID)).text_color(gutter_fg).child(gutter.clone()))
-                .child(press::truncated(
-                    press::child_id(key.clone(), format!("code{at}")),
-                    div().flex_1().child(code_text(t, code, span)),
-                    code.iter().map(|p| p.text.as_str()).collect::<String>(),
-                ))
+            let gutter = div().flex_none().px(pt(metrics::GRID)).text_color(gutter_fg).child(gutter.clone());
+            code_row(t, &press::child_id(key.clone(), format!("code{at}")), *kind, gutter, code, false)
                 .into_any_element()
         }
     }
 }
 
+fn code_row(t: &Theme, key: &ElementId, kind: Kind, gutter: Div, code: &[Piece], selected: bool) -> Div {
+    let band = match kind {
+        _ if selected => Some(t.selection),
+        Kind::Add => Some(t.add_line),
+        Kind::Del => Some(t.del_line),
+        Kind::Context => None,
+    };
+    let span = if kind == Kind::Del { t.del_span } else { t.add_span };
+    mono(t).flex().flex_none().w_full().whitespace_nowrap().when_some(band, |d, c| d.bg(c)).child(gutter).child(
+        press::truncated(
+            key.clone(),
+            div().flex_1().child(code_text(t, code, span, selected)),
+            code.iter().map(|p| p.text.as_str()).collect::<String>(),
+        ),
+    )
+}
+
 /// A code row's text: each piece in its syntax colour, the changed pieces on the stronger band.
-fn code_text(t: &Theme, code: &[Piece], span: Hsla) -> StyledText {
+fn code_text(t: &Theme, code: &[Piece], span: Hsla, selected: bool) -> StyledText {
     let s: String = code.iter().map(|p| p.text.as_str()).collect();
     if s.is_empty() {
         return StyledText::new(" ");
@@ -168,8 +224,14 @@ fn code_text(t: &Theme, code: &[Piece], span: Hsla) -> StyledText {
         .map(|p| TextRun {
             len: p.text.len(),
             font: font(mono_family()),
-            color: if p.changed { t.text } else { hue(t, p.role) },
-            background_color: p.changed.then_some(span),
+            color: if selected {
+                t.on_selection
+            } else if p.changed {
+                t.text
+            } else {
+                hue(t, p.role)
+            },
+            background_color: (p.changed && !selected).then_some(span),
             underline: None,
             strikethrough: None,
         })

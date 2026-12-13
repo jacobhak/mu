@@ -19,12 +19,39 @@ pub struct Run {
 
 /// The keymap contexts the app reads. The others are the terminal's: `wizard`, `terminal`, and `app` and
 /// `jobs_confirm` (Ctrl-C and the kill-all answer, which the app has the alert for).
-pub const CONTEXTS: [&str; 9] =
-    ["chat", "editor", "jobs", "jobs_input", "reply", "review", "select", "window", "palette"];
+pub const CONTEXTS: [&str; 14] = [
+    "chat",
+    "editor",
+    "jobs",
+    "jobs_input",
+    "reply",
+    "review",
+    "select",
+    "window",
+    "palette",
+    "pr",
+    "pr_diff",
+    "pr_write",
+    "pr_diff_write",
+    "pull_requests",
+];
 
 /// The contexts some element sets with `key_context`: GPUI routes their keys as a `Run`. The rest of `CONTEXTS` is
 /// read straight off the keystroke (`editor` by the composer's engine, `review` by the dock).
-pub const ROUTED: [&str; 7] = ["chat", "jobs", "jobs_input", "reply", "select", "window", "palette"];
+pub const ROUTED: [&str; 12] = [
+    "chat",
+    "jobs",
+    "jobs_input",
+    "reply",
+    "select",
+    "window",
+    "palette",
+    "pr",
+    "pr_diff",
+    "pr_write",
+    "pr_diff_write",
+    "pull_requests",
+];
 
 /// Whether the app acts on `b`: its context is read, and it is not a chat bind that only plain letters reach (they
 /// are typed into the composer, never bound: the TUI's `k` and `x` on a marked job). A bind with no key left is the
@@ -94,9 +121,12 @@ pub const WINDOW_ACTIONS: &[&str] = &[
     "toggle_left_bar",
     "toggle_right_bar",
     "focus_left_bar",
+    "focus_right_bar",
     "cycle_agent_scope",
     "cycle_agent_group",
     "open_view",
+    "show_pr",
+    "show_pull_requests",
     "pin_view",
     "save_layout",
     "switch_layout",
@@ -130,7 +160,59 @@ pub fn handled(ctx: &str, name: &str) -> bool {
     match ctx {
         "window" => WINDOW_ACTIONS.contains(&name),
         "chat" => CHAT_ACTIONS.contains(&name),
+        "pr" => pr_command(name).is_some(),
+        "pr_write" => pr_write_command(name).is_some(),
+        "pr_diff" | "pr_diff_write" => mu_front::keymap::Action::from_id(ctx, name).is_some(),
         _ => false,
+    }
+}
+
+/// The panel command a `pr` action names, whether invoked by a scoped key or a menu item.
+pub(crate) fn pr_command(name: &str) -> Option<crate::pr_panel::Command> {
+    use crate::pr_panel::Command;
+    Some(match name {
+        "merge" => Command::Merge,
+        "merge_options" => Command::MergeOptions,
+        "method_squash" => Command::Method(mu_github::MergeMethod::Squash),
+        "method_merge" => Command::Method(mu_github::MergeMethod::Merge),
+        "method_rebase" => Command::Method(mu_github::MergeMethod::Rebase),
+        "commit_title" => Command::CommitTitle,
+        "commit_message" => Command::CommitMessage,
+        "auto_merge" => Command::AutoMerge,
+        "delete_after" => Command::DeleteAfter,
+        "delete_branch" => Command::DeleteBranch,
+        "update_branch" => Command::UpdateBranch,
+        "reopen" => Command::Reopen,
+        "draft" => Command::Draft,
+        "edit" => Command::Edit,
+        "merge_stack" => Command::MergeStack,
+        "close" => Command::Close,
+        "ready" => Command::Ready,
+        "rerun" => Command::Rerun,
+        "send" => Command::Send,
+        "open" => Command::Open,
+        "refresh" => Command::Refresh,
+        "copy_url" => Command::CopyUrl,
+        "rebase_stack" => Command::RebaseStack,
+        "activate" => Command::Activate,
+        "back" => Command::Back,
+        "toggle_passing" => Command::TogglePassing,
+        "files" => Command::Files,
+        "conversation" => Command::Conversation,
+        "reply" => Command::Reply,
+        "resolve" => Command::Resolve,
+        "send_review" => Command::SendReview,
+        "dismiss_review" => Command::DismissReview,
+        _ => return None,
+    })
+}
+
+pub(crate) fn pr_write_command(name: &str) -> Option<crate::pr_panel::Command> {
+    use crate::pr_panel::Command;
+    match name {
+        "post" => Some(Command::WriteReviewText),
+        "cancel" => Some(Command::CancelReviewText),
+        _ => None,
     }
 }
 
@@ -577,7 +659,7 @@ pub fn plan(km: &Keymap) -> Vec<Planned> {
 /// `k` and `x` (cancel a marked job) are of this kind; they are gated on a state the app has no part in.
 fn types_text(ctx: &str, s: &Seq) -> bool {
     let Key { code, mods } = s.chords()[0].key();
-    matches!(ctx, "chat" | "editor")
+    matches!(ctx, "chat" | "editor" | "pr_write" | "pr_diff_write")
         && matches!(code, KeyCode::Char(_))
         && !(mods.contains(Mods::CTRL) || mods.contains(Mods::ALT) || mods.contains(Mods::SUPER))
 }

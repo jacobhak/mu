@@ -195,17 +195,21 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `focus_left`, `focus_down` | `cmd+alt+left`, `ctrl+shift+h`, `ctrl+x left` / `cmd+alt+down`, `ctrl+shift+j`, `ctrl+x down` | |
 | `focus_up`, `focus_right` | `cmd+alt+up`, `ctrl+shift+up`, `ctrl+x up` / `cmd+alt+right`, `ctrl+shift+l`, `ctrl+x right` | `ctrl+shift+k` is the full palette. |
 | `swap_left`, `swap_down`, `swap_up`, `swap_right` | `ctrl+x shift+left`, `ctrl+x shift+down`, `ctrl+x shift+up`, `ctrl+x shift+right` | Swap the tile with its neighbour. |
-| `taller`, `shorter` | `ctrl+x ^` / `ctrl+x -` | |
-| `narrower`, `wider` | `ctrl+x {` / `ctrl+x }` | |
+| `taller`, `shorter` | `ctrl+x ^` / `ctrl+x -` | Resize the focused tile vertically. |
+| `narrower`, `wider` | `ctrl+x {` / `ctrl+x }` | Resize the focused tile or sidebar horizontally. |
 | `zoom` | `ctrl+x 1` | Zoom the tile, or zoom back. |
 | `zoom_window` | `cmd+ctrl+m`, `ctrl+shift+m`, `ctrl+x z` | Maximize the window, or restore it. A double click on the tab bar does the same. |
 | `zoom_in` | `cmd+=`, `cmd++`, `ctrl+shift+=`, `ctrl+shift++` | Make everything in the app bigger, in steps of 10% up to 300% (`[gui] zoom`). |
 | `zoom_out` | `cmd+-`, `ctrl+shift+-`, `ctrl+shift+_` | Make everything in the app smaller, down to 50%. |
 | `zoom_reset` | `ctrl+x =` | Back to the app's actual size, 100%. |
-| `toggle_left_bar`, `toggle_right_bar` | `cmd+b`, `ctrl+shift+b`, `ctrl+x [` / `ctrl+x ]` | |
+| `toggle_left_bar` | `cmd+b`, `ctrl+shift+b`, `ctrl+x [` | |
+| `toggle_right_bar` | `cmd+alt+b`, `ctrl+shift+alt+b`, `ctrl+x ]` | |
 | `focus_left_bar` | `cmd+0`, `ctrl+shift+0`, `ctrl+x s` | Open (if hidden) and focus the left sidebar directly. |
+| `focus_right_bar` | `cmd+alt+0`, `ctrl+shift+alt+0`, `ctrl+x ctrl+s` | Open (if hidden) and focus the right sidebar directly. |
 | `cycle_agent_scope`, `cycle_agent_group` | `ctrl+x f` / `ctrl+x g` | Cycle the sidebar filter or grouping from anywhere in the window. |
-| `open_view` | `ctrl+x v` | Open a view (agent list, review, jobs, plan, files) in the tile. |
+| `open_view` | `ctrl+x v` | Open the view picker, which includes Pull request (right sidebar) and Pull requests (dedicated tab). |
+| `show_pr` | `ctrl+x ctrl+p` | Show the focused session's pull request panel. |
+| `show_pull_requests` | `ctrl+x ctrl+r` | Open or focus the Pull Requests tab. |
 | `pin_view` | `ctrl+x p` | Pin the view to its session, or unpin it. |
 | `save_layout`, `switch_layout` | `ctrl+x r w` / `ctrl+x r j` | |
 | `switch_profile` | `ctrl+x P` | Switch to another profile (or create one). |
@@ -293,6 +297,104 @@ Contexts the terminal never reads.
 | `memory` | `save` | `macos:cmd+s`, `ctrl+s` | Save the memory file. |
 | `rename` | `keep` | `enter` | Keep the tab name being typed. |
 | `rename` | `cancel` | `esc` | Revert the tab name. |
+
+## pr (the desktop app's pull request panel)
+
+| Action | Default | |
+|---|---|---|
+| `merge` | `m` | Confirm a merge, or add the pull request to a required queue. |
+| `merge_options` | `.` | Open or close the merge options. |
+| `method_squash` | `1` | Select squash and merge. |
+| `method_merge` | `2` | Select a merge commit. |
+| `method_rebase` | `3` | Select rebase and merge. |
+| `commit_title` | `t` | Focus the merge commit title. |
+| `commit_message` | `T` | Focus the merge commit message. |
+| `auto_merge` | `A` | Enable or disable auto-merge. |
+| `delete_after` | `D` | Toggle branch deletion after merge. |
+| `delete_branch` | `d` | Confirm deletion of a closed or merged PR's branch. |
+| `update_branch` | `u` | Update a branch that is behind its base. |
+| `reopen` | `O` | Reopen a closed, unmerged pull request. |
+| `draft` | `v` | Convert the pull request to a draft. |
+| `edit` | `e` | Edit the pull request. |
+| `merge_stack` | `M` | Merge the stack. |
+| `close` | `x` | Close the pull request. |
+| `ready` | `alt+r` | Mark the draft as ready for review. |
+| `rerun` | `alt+shift+r` | Re-run failed checks. |
+| `send` | `a` | Send the selected failing check, comment or thread to the session's agent. |
+| `open` | `o` | Open the pull request, or the selected check log, linked issue or more-on-GitHub row. |
+| `refresh` | `g` | Refresh the pull request details. |
+| `copy_url` | `y` | Copy the pull request URL. |
+| `rebase_stack` | `B` | Ask the agent to rebase the stack. |
+| `activate` | `enter` | Activate the highlighted control or pin the selected stack PR. |
+| `back` | `backspace` | Return from a pinned PR to the session's default PR. |
+| `toggle_passing` | `space` | Toggle the selected description, passing-checks or review thread fold. |
+| `files` | `f` | Open the pull request's Files Changed tile. |
+| `conversation` | `C` | Write a conversation comment. |
+| `reply` | `r` | Reply to the selected review thread. |
+| `resolve` | `R` | Resolve or reopen the selected review thread. |
+| `send_review` | `F` | Send unresolved review threads together to the agent. |
+| `dismiss_review` | `X` | Enter a reason to dismiss the selected review. |
+
+## pr_write (the PR panel's review editor)
+
+| Action | Default | |
+|---|---|---|
+| `post` | `macos:super+enter`, `ctrl+enter` | Post the comment or confirm review dismissal. |
+| `cancel` | `esc` | Cancel editing. |
+
+## pull_requests (the desktop app's Pull Requests list)
+
+| Action | Default | |
+|---|---|---|
+| `up` | `up`, `k` | Move up in the results. |
+| `down` | `down`, `j` | Move down in the results. |
+| `next` | `tab`, `shift+tab` | Switch between the two searches. |
+| `review_requested` | `1` | Show PRs requesting your review. |
+| `my_prs` | `2` | Show your open PRs. |
+| `open` | `enter` | Open the owning session, or pin the selected PR if it has no owner. |
+| `browser` | `o` | Open the selected PR on GitHub. |
+| `refresh` | `g` | Refresh both searches. |
+
+## pr_diff (the desktop app's focused PR diff tile)
+
+| Action | Default | |
+|---|---|---|
+| `up` | `up`, `k` | Move up in the file list or diff. |
+| `down` | `down`, `j` | Move down in the file list or diff. |
+| `focus` | `tab`, `shift+tab` | Switch focus between the file list and the diff. |
+| `select` | `enter` | Load the selected file's diff. |
+| `viewed` | `v` | Mark the selected file viewed or unviewed. |
+| `scope` | `s` | Cycle the diff scope. |
+| `prev_commit` | `[` | Show the previous commit in the one-commit scope. |
+| `next_commit` | `]` | Show the next commit in the one-commit scope. |
+| `next_thread` | `n` | Go to the next review thread. |
+| `prev_thread` | `p` | Go to the previous review thread. |
+| `fold` | `space` | Fold or unfold the selected section of the diff. |
+| `open` | `o` | Open the selected file on GitHub. |
+| `close` | `q`, `esc` | Close the PR diff tile. |
+| `comment` | `c` | Write a comment on the selected line or range. |
+| `range` | `V` | Toggle range selection; use the usual up/down keys to extend it. |
+| `range_up` | `shift+up` | Extend the selected range up. |
+| `range_down` | `shift+down` | Extend the selected range down. |
+| `reply` | `r` | Reply to the selected thread. |
+| `resolve` | `R` | Resolve or reopen the selected thread. |
+| `review` | `S` | Open the submit-review form. |
+| `discard` | `D` | Confirm discarding the pending review. |
+| `delete_comment` | `d` | Confirm deleting the selected pending comment. |
+
+## pr_diff_write (the diff's review editor)
+
+| Action | Default | |
+|---|---|---|
+| `approve` | `ctrl+1` | Select Approve. |
+| `request_changes` | `ctrl+2` | Select Request changes. |
+| `review_comment` | `ctrl+3` | Select Comment. |
+| `post` | `macos:super+enter`, `ctrl+enter` | Add the pending comment, post the reply, or submit the review. |
+| `cancel` | `esc` | Cancel editing. |
+
+In the diff review form, `Tab`/`Shift+Tab` move between the text and buttons. On a button, `←`/`→` move between controls and `Enter`/`Space` activate it.
+
+In the PR edit form, `Tab`/`Shift+Tab` move between fields, `↑`/`↓` and `Enter` choose from a picker, `Esc` closes the picker or cancels editing, and `Cmd+Enter`/`Ctrl+Enter` saves. On the form buttons, `←`/`→` move between buttons and `Enter`/`Space` activate the selected button. In a merge commit field, `Esc` returns focus to the panel without discarding the text.
 
 ## wizards (login, custom providers, MCP)
 

@@ -50,7 +50,7 @@ const PALETTE_ONLY: &[(&[Id], &str)] = &[
     ),
     (
         &[("window", "taller"), ("window", "shorter"), ("window", "wider"), ("window", "narrower")],
-        "resizing a tile is by key chord (a divider drags)",
+        "resizing is by key chord or by dragging a divider",
     ),
     (
         &[("window", "cycle_agent_scope"), ("window", "cycle_agent_group")],
@@ -169,7 +169,10 @@ fn toggle_items_show_their_state() {
     let toggles: Vec<_> = MENUS
         .iter()
         .flat_map(|m| m.items)
-        .filter(|i| matches!(i.target, Target::Key(_, n) if n.starts_with("toggle_")))
+        // Passing checks are a panel-local disclosure, not a window or session display switch.
+        .filter(
+            |i| matches!(i.target, Target::Key(c, n) if n.starts_with("toggle_") && (c, n) != ("pr", "toggle_passing")),
+        )
         .collect();
     assert!(toggles.len() >= 4, "the sidebars and the two display switches toggle");
     for item in &toggles {

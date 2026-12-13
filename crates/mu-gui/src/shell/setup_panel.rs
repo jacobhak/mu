@@ -80,6 +80,7 @@ impl Shell {
         }
         self.opts.gui = cfg.mu.gui;
         let notify = cfg.mu.notify;
+        self.notifier.set_switches(notify);
         self.hub.update(cx, |h, cx| h.set_notify(notify, cx));
         let hints = self.opts.gui.shortcut_hints;
         for s in self.sessions.values() {

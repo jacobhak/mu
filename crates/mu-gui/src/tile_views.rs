@@ -22,6 +22,7 @@ use crate::views::line::{Line, LineEvent};
 use crate::views::memory::{self, MemoryFile, Outcome as MemoryOutcome};
 use crate::views::output::{self, Output};
 use crate::views::plan::{self, Scope};
+use crate::views::pr::pulls;
 use crate::views::review::{self, Branch, FileDiff};
 use crate::views::subagent::{self, Sub};
 use crate::views::transcript::{self, RowId, Toggle, TranscriptState, UnitKey};
@@ -55,7 +56,15 @@ pub enum TileEvent {
     Agents(AgentOutcome),
     /// The PR panel asks for a prompt to go to an agent of `session`'s window (a check or a comment to address, a
     /// stack to rebase).
-    Pr { session: SessionKey, ev: PrEvent },
+    Pr {
+        session: SessionKey,
+        ev: PrEvent,
+    },
+    PrReview {
+        session: SessionKey,
+        detail: std::sync::Arc<mu_github::PrDetail>,
+    },
+    Pulls(pulls::Event),
 }
 
 impl EventEmitter<TileEvent> for TileView {}
@@ -121,8 +130,11 @@ pub struct TileView {
     tasks: Vec<Task<()>>,
     /// The PR panel, for a `ViewKind::Pr` view, and its events.
     pr: Option<Entity<PrPanel>>,
+    pr_diff: Option<Entity<crate::pr_diff::PrDiff>>,
     _pr_sub: Option<Subscription>,
     usage: Option<Entity<crate::usage_panel::UsagePanel>>,
+    pulls: Option<Entity<pulls::Pulls>>,
+    _pulls_sub: Option<Subscription>,
 }
 
 impl TileView {
@@ -171,6 +183,9 @@ impl TileView {
         if let Some(usage) = &self.usage {
             usage.update(cx, |p, cx| p.set_theme(t.clone(), cx));
         }
+        if let Some(pulls) = &self.pulls {
+            pulls.update(cx, |p, cx| p.set_theme(t.clone(), cx));
+        }
         self.t = t;
         cx.notify();
     }
@@ -185,6 +200,9 @@ impl TileView {
         if self.hints != on || self.jump_counts != counts {
             self.hints = on;
             self.jump_counts = counts;
+            if let Some(diff) = &self.pr_diff {
+                diff.update(cx, |diff, cx| diff.set_hints(self.km.clone(), on, cx));
+            }
             cx.notify();
         }
     }
@@ -196,6 +214,10 @@ impl TileView {
             let (t, scroll) = (t.clone(), scroll.clone());
             cx.new(|cx| PrPanel::new(t, scroll, cx))
         });
+        let pulls = (kind == ViewKind::PullRequests).then(|| cx.new(|cx| pulls::Pulls::new(t.clone(), cx)));
+        let pulls_sub = pulls
+            .as_ref()
+            .map(|view| cx.subscribe(view, |_, _, ev: &pulls::Event, cx| cx.emit(TileEvent::Pulls(ev.clone()))));
         let session = kind.session();
         let pr_sub = pr.as_ref().zip(session).map(|(p, session)| {
             cx.subscribe(p, move |_, _, ev: &PrEvent, cx| cx.emit(TileEvent::Pr { session, ev: ev.clone() }))
@@ -235,8 +257,11 @@ impl TileView {
             review_at: 0,
             tasks: Vec::new(),
             pr,
+            pr_diff: None,
             _pr_sub: pr_sub,
             usage: None,
+            pulls,
+            _pulls_sub: pulls_sub,
         }
     }
 
@@ -264,14 +289,38 @@ impl TileView {
         }
     }
 
-    /// The PR panel, for the tests.
-    #[cfg(test)]
+    pub(crate) fn pulls(&self) -> Option<Entity<pulls::Pulls>> {
+        self.pulls.clone()
+    }
+
     pub(crate) fn pr_panel(&self) -> Option<Entity<PrPanel>> {
         self.pr.clone()
     }
 
+    pub(crate) fn set_pr_diff(&mut self, diff: Entity<crate::pr_diff::PrDiff>, cx: &mut Context<Self>) {
+        diff.update(cx, |d, cx| d.set_hints(self.km.clone(), self.hints, cx));
+        if let ViewKind::PrDiff { session } = self.kind {
+            self._pr_sub = Some(cx.subscribe(&diff, move |_, _, ev: &crate::pr_diff::ReviewUpdated, cx| {
+                cx.emit(TileEvent::PrReview { session, detail: std::sync::Arc::new(ev.0.clone()) });
+            }));
+        }
+        self.pr_diff = Some(diff);
+        cx.notify();
+    }
+
+    pub(crate) fn pr_diff(&self) -> Option<Entity<crate::pr_diff::PrDiff>> {
+        self.pr_diff.clone()
+    }
+
     /// Gives GPUI keyboard focus to this tile view (its editor/line input when active, else its own focus handle).
     pub fn focus_view(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(diff) = &self.pr_diff {
+            let focus = diff.read(cx).focus_handle();
+            if !focus.contains_focused(window, cx) && !diff.update(cx, |d, cx| d.focus_review_input(window, cx)) {
+                window.focus(&focus, cx);
+            }
+            return;
+        }
         if let Some(m) = &self.memory {
             if !m.input.focused(window, cx) {
                 m.input.focus(window, cx);
@@ -394,6 +443,11 @@ impl TileView {
         self.wide = wide;
         match self.kind {
             ViewKind::Agents if focused != was_focused => self.sync_agent_selection(),
+            ViewKind::PullRequests => {
+                if let Some(pulls) = &self.pulls {
+                    pulls.update(cx, |p, cx| p.focus(focused, cx));
+                }
+            }
             ViewKind::Plan { .. } => self.sync_plan(cx),
             ViewKind::Pr { .. } => {
                 if let Some(pr) = &self.pr {
@@ -866,6 +920,43 @@ impl TileView {
         }
     }
 
+    fn on_pr_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pr) = &self.pr {
+            if keys::key_of(&ev.keystroke).as_ref().is_some_and(|k| keys::is(k, Prim::Cancel))
+                && pr.update(cx, |p, cx| p.merge_escape(window, cx))
+            {
+                cx.stop_propagation();
+                return;
+            }
+            if pr.read(cx).pr_text_focused(window, cx) {
+                return;
+            }
+        }
+        if let Some(motion) = keys::key_of(&ev.keystroke).as_ref().and_then(|k| keys::motion(k, true))
+            && let Some(pr) = &self.pr
+            && pr.update(cx, |p, cx| p.move_cursor(motion, cx))
+        {
+            cx.stop_propagation();
+        } else {
+            self.on_scroll_key(ev, cx);
+        }
+    }
+
+    fn on_pr_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = match run.ctx {
+            "pr" => keys::pr_command(run.name),
+            "pr_write" => keys::pr_write_command(run.name),
+            _ => None,
+        };
+        if let (Some(cmd), Some(pr)) = (cmd, &self.pr)
+            && (run.ctx == "pr_write" || !pr.read(cx).pr_text_focused(window, cx))
+        {
+            pr.update(cx, |p, cx| p.on_command(cmd, window, cx));
+        } else {
+            cx.propagate();
+        }
+    }
+
     fn on_review_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = keys::key_of(&ev.keystroke);
         // gate: allow(swallowed-error) a read that failed has no files to move over: the view shows why
@@ -1017,13 +1108,56 @@ impl TileView {
             ViewKind::Usage => {
                 div().size_full().min_h_0().track_focus(&self.focus).children(self.usage.clone()).into_any_element()
             }
+            ViewKind::PullRequests => div()
+                .size_full()
+                .min_h_0()
+                .track_focus(&self.focus)
+                .key_context("pull_requests")
+                .on_action(cx.listener(|this, run: &Run, _, cx| {
+                    if run.ctx == "pull_requests"
+                        && let Some(pulls) = &this.pulls
+                    {
+                        pulls.update(cx, |p, cx| p.key(run.name, cx));
+                    } else {
+                        cx.propagate();
+                    }
+                }))
+                .children(self.pulls.clone())
+                .into_any_element(),
             ViewKind::Pr { .. } => match &self.pr {
                 Some(pr) => div()
                     .size_full()
                     .min_h_0()
                     .track_focus(&self.focus)
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_scroll_key(ev, cx)))
+                    .key_context("pr")
+                    .on_action(cx.listener(|this, run: &Run, window, cx| this.on_pr_run(run, window, cx)))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_pr_key(ev, window, cx)))
                     .child(pr.clone())
+                    .into_any_element(),
+                None => self.empty("No pull request"),
+            },
+            ViewKind::PrDiff { .. } => match &self.pr_diff {
+                Some(diff) => div()
+                    .size_full()
+                    .min_h_0()
+                    .key_context("pr_diff")
+                    .on_action(cx.listener(|this, run: &Run, window, cx| {
+                        use mu_front::keymap::Action;
+                        if let Some(action) = Action::from_id(run.ctx, run.name)
+                            && let Some(diff) = &this.pr_diff
+                        {
+                            if run.ctx == "pr_diff_write"
+                                || (action != Action::PrDiffClose && !diff.read(cx).writing_focused(window, cx))
+                            {
+                                diff.update(cx, |diff, cx| diff.action(action, window, cx));
+                            } else {
+                                cx.propagate();
+                            }
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .child(diff.clone())
                     .into_any_element(),
                 None => self.empty("No pull request"),
             },

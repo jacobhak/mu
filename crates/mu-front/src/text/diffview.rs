@@ -18,12 +18,20 @@ enum Row<'a> {
     Code {
         kind: Kind,
         num: Option<usize>,
+        address: Address,
         code: &'a str,
     },
     /// A hunk boundary: `@@ … @@` or omp-edit's empty gap row.
     Gap,
     /// File headers, `\ No newline at end of file` and anything else that is not code.
     Note(&'a str),
+}
+
+/// The exact left and right line numbers in a unified patch. Notes have neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Address {
+    pub left: Option<usize>,
+    pub right: Option<usize>,
 }
 
 /// Splits omp-edit's `12|code` into the number and the code.
@@ -40,16 +48,21 @@ fn hunk_start(l: &str) -> Option<(usize, usize)> {
     Some((num(parts.next(), '-')?, num(parts.next(), '+')?))
 }
 
-fn parse(diff: &str) -> Vec<Row<'_>> {
+fn parse(diff: &str, numbered_rows: bool) -> Vec<Row<'_>> {
     let mut rows = Vec::new();
     // Unified-diff line counters; `None` until a hunk header gives them.
     let mut at: Option<(usize, usize)> = None;
     let mut in_hunk = false;
+    let mut saw_code = false;
     for l in diff.lines() {
         if l.starts_with("@@") {
             in_hunk = true;
             at = hunk_start(l);
-            if rows.iter().any(|r| matches!(r, Row::Code { .. })) {
+            if !numbered_rows {
+                rows.push(Row::Note(l));
+                continue;
+            }
+            if saw_code {
                 rows.push(Row::Gap);
             }
             continue;
@@ -72,24 +85,25 @@ fn parse(diff: &str) -> Vec<Row<'_>> {
                 continue;
             }
         };
-        let (num, code) = match numbered(rest) {
+        let address = match at {
+            Some((old, new)) => {
+                Address { left: (kind != Kind::Added).then_some(old), right: (kind != Kind::Removed).then_some(new) }
+            }
+            None => Address::default(),
+        };
+        let explicit = numbered_rows && !in_hunk;
+        let (num, code) = match explicit.then(|| numbered(rest)).flatten() {
             Some((n, code)) => (Some(n), code),
             None => {
-                let n = at.map(|(old, new)| if kind == Kind::Removed { old } else { new });
                 if let Some((old, new)) = at.as_mut() {
-                    match kind {
-                        Kind::Context => {
-                            *old += 1;
-                            *new += 1;
-                        }
-                        Kind::Added => *new += 1,
-                        Kind::Removed => *old += 1,
-                    }
+                    *old = old.saturating_add(usize::from(kind != Kind::Added));
+                    *new = new.saturating_add(usize::from(kind != Kind::Removed));
                 }
-                (n, rest)
+                (address.right.or(address.left), rest)
             }
         };
-        rows.push(Row::Code { kind, num, code });
+        saw_code = true;
+        rows.push(Row::Code { kind, num, address, code });
     }
     while matches!(rows.last(), Some(Row::Gap)) {
         rows.pop();
@@ -200,7 +214,7 @@ fn emphasize(code: &str, role: Role, range: Option<&Range<usize>>) -> Line {
 
 /// The added and removed line counts of `diff`.
 pub fn counts(diff: &str) -> (usize, usize) {
-    let parsed = parse(diff);
+    let parsed = parse(diff, true);
     let count = |k: Kind| parsed.iter().filter(|r| matches!(r, Row::Code { kind, .. } if *kind == k)).count();
     (count(Kind::Added), count(Kind::Removed))
 }
@@ -208,11 +222,21 @@ pub fn counts(diff: &str) -> (usize, usize) {
 /// Card rows for `diff`, highlighted as `lang` (a name or file extension; empty for none), with the
 /// added and removed line counts.
 pub fn rows(diff: &str, lang: &str, cx: &LayoutCx) -> (Vec<Line>, usize, usize) {
-    let parsed = parse(diff);
+    let (rows, adds, dels) = styled_rows(diff, lang, cx, false);
+    (rows.into_iter().map(|(line, _)| line).collect(), adds, dels)
+}
+
+/// Review rows keep hunk headers and the exact coordinates from the unified patch.
+pub fn review_rows(diff: &str, lang: &str, cx: &LayoutCx) -> Vec<(Line, Address)> {
+    styled_rows(diff, lang, cx, true).0
+}
+
+fn styled_rows(diff: &str, lang: &str, cx: &LayoutCx, review: bool) -> (Vec<(Line, Address)>, usize, usize) {
+    let parsed = parse(diff, !review);
     let count = |k: Kind| parsed.iter().filter(|r| matches!(r, Row::Code { kind, .. } if *kind == k)).count();
     let (adds, dels) = (count(Kind::Added), count(Kind::Removed));
     // A new file (only added rows) reads as a listing: numbers and code, no signs.
-    let listing = adds > 0 && adds == parsed.iter().filter(|r| matches!(r, Row::Code { .. })).count();
+    let listing = !review && adds > 0 && adds == parsed.iter().filter(|r| matches!(r, Row::Code { .. })).count();
     let hl = highlighted(&parsed, lang, cx.syntax);
     let emph = emphasis(&parsed);
     let width = parsed
@@ -224,18 +248,18 @@ pub fn rows(diff: &str, lang: &str, cx: &LayoutCx) -> (Vec<Line>, usize, usize) 
         .max();
     let w = width.unwrap_or(0);
     let faint = |text: String| Span::new(text).fg(Role::Faint);
-    let mut out: Vec<Line> = Vec::new();
+    let mut out = Vec::new();
     for (i, r) in parsed.iter().enumerate() {
-        let (kind, num, code) = match r {
+        let (kind, num, address, code) = match r {
             Row::Gap => {
-                out.push(vec![faint(format!("{}⋯", " ".repeat(w + 1)))]);
+                out.push((vec![faint(format!("{}⋯", " ".repeat(w + 1)))], Address::default()));
                 continue;
             }
             Row::Note(n) => {
-                out.push(vec![faint(n.to_string())]);
+                out.push((vec![faint(n.to_string())], Address::default()));
                 continue;
             }
-            Row::Code { kind, num, code } => (*kind, *num, *code),
+            Row::Code { kind, num, address, code } => (*kind, *num, *address, *code),
         };
         let (sign, role) = match kind {
             Kind::Context => (' ', Role::Faint),
@@ -261,13 +285,13 @@ pub fn rows(diff: &str, lang: &str, cx: &LayoutCx) -> (Vec<Line>, usize, usize) 
             });
             row.extend(code_line);
         }
-        out.push(row);
+        out.push((row, address));
     }
     let cut = cx.limits.diff_cut;
     if !cx.expanded && out.len() > cut {
         let more = out.len() - cut;
         out.truncate(cut);
-        out.push(vec![faint(format!("… {more} more lines"))]);
+        out.push((vec![faint(format!("… {more} more lines"))], Address::default()));
     }
     (out, adds, dels)
 }
@@ -293,6 +317,20 @@ mod tests {
         let (ls, adds, dels) = rows(" 9|a\n-10|b\n+10|c\n 11|d\n\n 40|e", "", true);
         assert_eq!((adds, dels), (1, 1));
         assert_eq!(texts(&ls), ["  9│a", "-10│b", "+10│c", " 11│d", "   ⋯", " 40│e"]);
+    }
+
+    #[test]
+    fn review_keeps_both_coordinates_and_does_not_consume_numbered_code() {
+        let syntax = Syntax::new();
+        let cx = LayoutCx::new(80, &syntax).expanded(true);
+        let patch = "@@ -9,2 +11,2 @@\n 7|context\n-old\n+123|new\n@@ -30 +90 @@\n same";
+        let rows = review_rows(patch, "", &cx);
+        assert_eq!(rows[1].1, Address { left: Some(9), right: Some(11) });
+        assert!(line_text(&rows[1].0).ends_with("7|context"));
+        assert_eq!(rows[2].1, Address { left: Some(10), right: None });
+        assert_eq!(rows[3].1, Address { left: None, right: Some(12) });
+        assert!(line_text(&rows[3].0).ends_with("123|new"));
+        assert_eq!(rows[5].1, Address { left: Some(30), right: Some(90) });
     }
 
     #[test]

@@ -29,6 +29,7 @@ mod palette;
 mod pane;
 mod places;
 mod pr_act;
+mod pr_diff;
 mod pr_panel;
 mod quit;
 #[cfg(test)]

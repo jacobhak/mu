@@ -460,6 +460,33 @@ fn a_notice_marks_a_hidden_session_unread_and_focusing_it_reads_it(cx: &mut Test
 }
 
 #[gpui::test]
+fn a_pr_notification_click_opens_that_pr_in_the_owning_sessions_panel(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let owner = session_tab(&shell, vcx);
+    let other = session_tab(&shell, vcx);
+    let repo = mu_github::Repo { host: "github.com".into(), owner: "acme".into(), name: "mu".into() };
+    shell.update_in(vcx, |s, window, cx| {
+        s.use_prs(mu_front::github::PrService::fixed(), window, cx);
+        s.opened.insert(owner, "pr-owner".into());
+        assert_eq!(s.tab().focused_view(), Some(&ViewKind::Session(other)));
+        let click = notify::Click::Pr {
+            row: "pr-owner".into(),
+            pr: (repo.clone(), 215),
+            profile_generation: s.profile_generation,
+        };
+        s.notification_clicked(click, window, cx);
+        assert_eq!(s.tab().last_session, Some(owner));
+        assert_eq!(s.tab().focused_view(), Some(&ViewKind::Pr { session: owner }));
+    });
+    let panel = shell
+        .read_with(vcx, |s, cx| {
+            s.views.iter().find(|h| h.kind == ViewKind::Pr { session: owner }).and_then(|h| h.view.read(cx).pr_panel())
+        })
+        .expect("the PR panel");
+    panel.read_with(vcx, |p, _| assert_eq!(p.pinned(), Some(&(repo, 215)), "a stacked PR's notice opens that PR"));
+}
+
+#[gpui::test]
 fn a_session_list_opens_in_the_palette_and_its_pick_goes_to_that_session(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     let key = session_tab(&shell, vcx);
@@ -1372,6 +1399,27 @@ fn focus_left_bar_opens_and_focuses_the_sidebar_and_bars_do_not_dim(cx: &mut Tes
 }
 
 #[gpui::test]
+fn focus_right_bar_opens_and_focuses_the_sidebar(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        assert!(!s.tab().right_on);
+        assert!(s.window_action("focus_right_bar", window, cx));
+        assert!(s.tab().right_on);
+        assert_eq!(s.tab().focus, Focus::Bar(Side::Right));
+        assert!(matches!(s.tab().focused_view(), Some(ViewKind::Jobs { session }) if *session == key));
+
+        s.window_action("focus_right_bar", window, cx);
+        assert!(s.note.as_ref().is_some_and(|n| n.as_str().contains("already")));
+        assert_eq!(s.tab().focus, Focus::Bar(Side::Right));
+
+        s.window_action("toggle_right_bar", window, cx);
+        assert!(!s.tab().right_on);
+        assert!(matches!(s.tab().focus, Focus::Tile(_)));
+    });
+}
+
+#[gpui::test]
 fn sidebar_filter_and_grouping_controls_update_the_listing(cx: &mut TestAppContext) {
     use crate::views::agents::Head;
     use mu_base::config::{AgentGroup, AgentScope};
@@ -1538,15 +1586,15 @@ fn a_row_carries_its_sessions_pr_only_while_pr_features_are_on(cx: &mut TestAppC
         s.roster.local.push(row);
         assert!(s.listing(cx).rows.iter().all(|r| r.pr.is_none()), "no PR features until the service is ready");
     });
-    shell.update_in(vcx, |s, _, cx| {
-        s.use_prs(service, cx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.use_prs(service, window, cx);
         let listing = s.listing(cx);
         let mark = listing.rows.iter().find(|r| r.key == "a").and_then(|r| r.pr.clone()).expect("the row's PR");
         assert_eq!((mark.number, mark.state), (214, PrState::Merged));
         assert!(listing.has_prs());
     });
-    shell.update_in(vcx, |s, _, cx| {
-        s.use_prs(PrService::disabled(), cx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.use_prs(PrService::disabled(), window, cx);
         assert!(s.listing(cx).rows.iter().all(|r| r.pr.is_none()), "a service that is off shows nothing");
     });
 }
@@ -1559,7 +1607,7 @@ fn the_pr_badge_toggles_the_panel_in_the_right_bar_and_a_shell_redraw_does_not_b
     use mu_front::github::PrService;
     let (shell, vcx) = setup(cx);
     let key = session_tab(&shell, vcx);
-    shell.update_in(vcx, |s, _, cx| s.use_prs(PrService::fixed(), cx));
+    shell.update_in(vcx, |s, window, cx| s.use_prs(PrService::fixed(), window, cx));
     let session = session_of(&shell, vcx, key);
     let open = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
         shell.read_with(vcx, |s, _| {
@@ -1581,6 +1629,106 @@ fn the_pr_badge_toggles_the_panel_in_the_right_bar_and_a_shell_redraw_does_not_b
     assert!(!open(&shell, vcx), "a second press closes it");
 }
 
+#[gpui::test]
+fn pull_requests_filters_opens_owners_or_pins_and_does_not_rebuild_on_shell_redraw(cx: &mut TestAppContext) {
+    let (shell, _, vcx) = app_window(cx);
+    let owner = session_tab(&shell, vcx);
+    let owned = crate::pr_panel::tests_kit::open().summary;
+    let pr = mu_base::prlink::parse_pr_url(&owned.url).unwrap();
+    let links = vec![pr.link(mu_base::prlink::LinkSource::Tool, String::new())];
+    session_of(&shell, vcx, owner).update_in(vcx, |v, window, cx| {
+        let status = mu_base::events::StatusSnapshot { pr_links: links, ..Default::default() };
+        v.on_out(SessionOut::Event(AgentEvent::Status(status)), window, cx);
+    });
+    let mut unowned = owned.clone();
+    unowned.number += 1;
+    unowned.url = format!("https://github.com/acme/mu/pull/{}", unowned.number);
+    unowned.head_ref = "not-the-session-branch".into();
+    act(vcx, "window", "show_pull_requests");
+    let pulls = shell.read_with(vcx, |s, cx| s.pulls_view(cx).unwrap());
+    pulls.update(vcx, |p, cx| p.replace([vec![owned.clone()], vec![unowned.clone()]], cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let built = crate::pane::draws("pull-requests");
+    assert!(built > 0);
+    pulls.update(vcx, |p, cx| p.replace([vec![owned.clone()], vec![unowned.clone()]], cx));
+    shell.update(vcx, |_, cx| cx.notify());
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(crate::pane::draws("pull-requests"), built);
+    assert_eq!(pulls.read_with(vcx, |p, _| p.selected().unwrap().number), owned.number);
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(pulls.read_with(vcx, |p, _| p.selected().unwrap().number), unowned.number);
+    vcx.simulate_keystrokes("enter");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("pr-back").is_some());
+    act(vcx, "window", "show_pull_requests");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.simulate_keystrokes("1 enter");
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab().focused_view().cloned()), Some(ViewKind::Session(owner)));
+}
+
+#[gpui::test]
+fn the_files_key_opens_a_review_tile_beside_the_panel_and_escape_closes_it(cx: &mut TestAppContext) {
+    let (shell, _, vcx) = app_window(cx);
+    let session = session_tab(&shell, vcx);
+    let panel = shell.update_in(vcx, |s, window, cx| {
+        let service = mu_front::github::PrService::fixed();
+        let detail = crate::pr_panel::tests_kit::open();
+        service.set_prs("review", mu_front::github::SessionPrInput::default(), vec![detail.summary]);
+        s.opened.insert(session, "review".into());
+        s.use_prs(service, window, cx);
+        let kind = s.show_pr().expect("PR panel");
+        s.tab_mut().set_focus(Focus::Bar(Side::Right));
+        s.after_change(window, cx);
+        s.views.iter().find(|h| h.kind == kind).and_then(|h| h.view.read(cx).pr_panel()).unwrap()
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.run_until_parked();
+    panel.update(vcx, |p, cx| p.show(crate::pr_panel::tests_kit::open(), vec![], cx));
+    shell.update_in(vcx, |s, window, cx| s.focus_now(window, cx));
+    vcx.simulate_keystrokes("f");
+    vcx.run_until_parked();
+    assert!(panel.read_with(vcx, |p, _| p.note().is_none()), "{:?}", panel.read_with(vcx, |p, _| p.note().cloned()));
+    shell.read_with(vcx, |s, cx| {
+        let kind = ViewKind::PrDiff { session };
+        assert_eq!(s.tab().focused_view(), Some(&kind));
+        assert!(s.views.iter().any(|h| h.kind == kind && h.view.read(cx).pr_diff().is_some()));
+        assert!(s.tab().right_on);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    shell.update_in(vcx, |s, window, cx| s.focus_now(window, cx));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert!(!s.tab().tiles.values().any(|v| matches!(v, ViewKind::PrDiff { .. })));
+        assert!(s.tab().right_on);
+    });
+}
+
+#[gpui::test]
+fn pr_panel_merge_options_update_the_menu_without_refreshing_the_shell(cx: &mut TestAppContext) {
+    use crate::pr_panel::{PrEvent, tests_kit};
+    use mu_front::github::PrService;
+
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    shell.update_in(vcx, |s, window, cx| s.use_prs(PrService::fixed(), window, cx));
+    session_of(&shell, vcx, key).update(vcx, |_, cx| cx.emit(SessionEvent::TogglePr));
+    let panel = shell
+        .read_with(vcx, |s, cx| {
+            s.views.iter().find(|h| h.kind == ViewKind::Pr { session: key }).and_then(|h| h.view.read(cx).pr_panel())
+        })
+        .expect("the PR panel");
+    panel.update(vcx, |p, cx| p.show(tests_kit::open(), Vec::new(), cx));
+
+    let redraws = Rc::new(std::cell::Cell::new(0));
+    let counted = redraws.clone();
+    vcx.update(|_, cx| cx.observe(&shell, move |_, _| counted.set(counted.get() + 1)).detach());
+    panel.update(vcx, |_, cx| cx.emit(PrEvent::MergeOptionsChanged));
+
+    let methods = vcx.update(|_, cx| crate::menus::shown(cx).and_then(|marks| marks.methods));
+    assert_eq!(methods.expect("the menu shows merge methods").allowed, [true, false, true]);
+    assert_eq!(redraws.get(), 0, "updating the menu must not refresh PR sources");
+}
 /// A prompt from the PR panel goes to an agent: a check or a comment to the session the panel follows, a stack's
 /// rebase to the session that owns the stack's lowest open PR, whichever tile it is in; the panel says who got it.
 #[gpui::test]
@@ -1628,7 +1776,7 @@ fn the_panels_prompts_reach_the_agents_that_own_the_pr(cx: &mut TestAppContext) 
         });
         inboxes.push(rx);
     }
-    shell.update_in(vcx, |s, _, cx| s.use_prs(PrService::fixed(), cx));
+    shell.update_in(vcx, |s, window, cx| s.use_prs(PrService::fixed(), window, cx));
     // The panel of b.
     session_of(&shell, vcx, b).update(vcx, |_, cx| cx.emit(SessionEvent::TogglePr));
     let panel = shell
@@ -1745,13 +1893,15 @@ fn window_state(s: &Shell) -> String {
         })
         .collect();
     format!(
-        "{tabs:?} {} {:?} {:?} {} {} {:?}",
+        "{tabs:?} {} {:?} {:?} {} {} {:?} {} {:?}",
         s.active,
         s.opts.gui.agent_list,
         s.opts.gui.agent_group,
         s.opts.gui.zoom,
         s.palette.is_some(),
-        s.float
+        s.float,
+        s.left_bar_width,
+        s.right_bar_width
     )
 }
 
@@ -1831,7 +1981,7 @@ fn the_refusals_of_the_window_actions_name_their_reason(cx: &mut TestAppContext)
         tab.set_focus(Focus::Bar(Side::Left));
         s.tabs = vec![tab];
     });
-    for (name, word) in [("close_tile", "sidebar"), ("split", "sidebar"), ("zoom", "sidebar"), ("taller", "sidebar")] {
+    for (name, word) in [("close_tile", "sidebar"), ("split", "sidebar"), ("zoom", "sidebar"), ("taller", "width")] {
         let note = note_of(name, &shell, vcx).unwrap_or_else(|| panic!("{name} with a sidebar focused says why"));
         assert!(note.contains(word), "{name}: {note}");
         assert!(shell.read_with(vcx, |s, _| s.tabs[0].left_on), "{name} leaves the sidebar shown");

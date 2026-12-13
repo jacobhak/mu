@@ -125,17 +125,14 @@ impl Shell {
     fn drag_to(&mut self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let Some(drag) = &self.drag else { return };
         let (path, axis, b) = match drag {
-            Drag::LeftBar { start_x, width } => {
-                let tab = self.tab();
+            Drag::LeftBar { start_x, width } | Drag::RightBar { start_x, width } => {
+                let left = matches!(drag, Drag::LeftBar { .. });
+                let side = if left { Side::Left } else { Side::Right };
                 let scale = crate::zoom::factor(window);
                 let viewport = f32::from(window.viewport_size().width) / scale;
-                if self.visible_left_bar_width(tab, viewport).is_some() {
-                    let desired = width + f32::from(at.x - *start_x) / scale;
-                    let width = Self::clamp_left_bar_width(tab, viewport, desired);
-                    if width != self.left_bar_width {
-                        self.left_bar_width = width;
-                        cx.notify();
-                    }
+                let delta = f32::from(at.x - *start_x) / scale;
+                if self.set_bar_width(side, viewport, width + if left { delta } else { -delta }) {
+                    cx.notify();
                 }
                 return;
             }
@@ -175,25 +172,46 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(super) fn visible_left_bar_width(&self, tab: &Tab, viewport: f32) -> Option<f32> {
-        tab.left.as_ref().filter(|bar| tab.left_on && !bar.views.is_empty())?;
-        Some(Self::clamp_left_bar_width(tab, viewport, self.left_bar_width))
+    pub(super) fn bar_widths(&self, tab: &Tab, viewport: f32) -> [Option<f32>; 2] {
+        let left = tab.left.as_ref().is_some_and(|bar| tab.left_on && !bar.views.is_empty());
+        let right = tab.right.as_ref().filter(|bar| tab.right_on && !bar.views.is_empty());
+        let room = (viewport - metrics::DIVIDER * f32::from(u8::from(left) + u8::from(right.is_some()))).max(0.0);
+        let right = right.map(|bar| {
+            let default = if bar.views.iter().any(|v| matches!(v, ViewKind::Pr { .. })) {
+                metrics::PR_BAR_W
+            } else {
+                metrics::RIGHT_BAR_W
+            };
+            let reserve = if left { metrics::BAR_MIN_W.min(room / 3.0) } else { 0.0 };
+            Self::clamp_bar_width(room, reserve, self.right_bar_width.unwrap_or(default))
+        });
+        let left = left.then(|| Self::clamp_bar_width(room, right.unwrap_or(0.0), self.left_bar_width));
+        [left, right]
     }
 
-    pub(super) fn right_bar_width(tab: &Tab) -> Option<f32> {
-        let bar = tab.right.as_ref().filter(|bar| tab.right_on && !bar.views.is_empty())?;
-        Some(if bar.views.iter().any(|v| matches!(v, ViewKind::Pr { .. })) {
-            metrics::PR_BAR_W
-        } else {
-            metrics::RIGHT_BAR_W
-        })
+    fn clamp_bar_width(room: f32, other: f32, width: f32) -> f32 {
+        // Leave the center at least as wide as either sidebar.
+        let max = ((room - other) / 2.0).min(room - 2.0 * other).max(0.0);
+        width.clamp(metrics::BAR_MIN_W.min(max), max)
     }
 
-    fn clamp_left_bar_width(tab: &Tab, viewport: f32, width: f32) -> f32 {
-        let right = Self::right_bar_width(tab).map_or(0.0, |w| w + metrics::DIVIDER);
-        // Leave at least as much room for the center as for the sidebar, even in narrow or zoomed windows.
-        let max = (viewport - right - metrics::DIVIDER).max(0.0) / 2.0;
-        width.clamp(metrics::LEFT_BAR_MIN_W.min(max), max)
+    pub(super) fn set_bar_width(&mut self, side: Side, viewport: f32, desired: f32) -> bool {
+        let [left, right] = self.bar_widths(self.tab(), viewport);
+        let (current, other) = match side {
+            Side::Left => (left, right),
+            Side::Right => (right, left),
+        };
+        let Some(current) = current else { return false };
+        let room = viewport - metrics::DIVIDER * if other.is_some() { 2.0 } else { 1.0 };
+        let width = Self::clamp_bar_width(room, other.unwrap_or(0.0), desired);
+        if width == current {
+            return false;
+        }
+        match side {
+            Side::Left => self.left_bar_width = width,
+            Side::Right => self.right_bar_width = Some(width),
+        }
+        true
     }
 
     /// A bar holds one view, or several stacked or tabbed. The view that takes the keys is the bar's selected one.
@@ -258,7 +276,10 @@ impl Shell {
         };
         Some(
             panel()
-                .when(side == Side::Left, |d| d.debug_selector(|| "left-sidebar".into()))
+                .debug_selector(move || match side {
+                    Side::Left => "left-sidebar".into(),
+                    Side::Right => "right-sidebar".into(),
+                })
                 .w(pt(w))
                 .h_full()
                 .flex_none()
@@ -609,7 +630,8 @@ impl Render for Shell {
         };
         let viewport = f32::from(window.viewport_size().width) / crate::zoom::factor(window);
         let mut body = div().flex().flex_row().flex_1().min_h_0().border_y_1().border_color(t.separator);
-        if let Some(width) = self.visible_left_bar_width(tab, viewport)
+        let [left, right] = self.bar_widths(tab, viewport);
+        if let Some(width) = left
             && let Some(bar) = self.render_bar(tab, Side::Left, width, cx)
         {
             let handle = self.handle(Axis::Row, "left-sidebar-divider", cx, move |ev| Drag::LeftBar {
@@ -619,10 +641,14 @@ impl Render for Shell {
             body = body.child(bar).child(handle);
         }
         body = body.child(div().flex_1().min_w_0().h_full().bg(t.window).child(main));
-        if let Some(width) = Self::right_bar_width(tab)
+        if let Some(width) = right
             && let Some(bar) = self.render_bar(tab, Side::Right, width, cx)
         {
-            body = body.child(divider(&t, Axis::Row)).child(bar);
+            let handle = self.handle(Axis::Row, "right-sidebar-divider", cx, move |ev| Drag::RightBar {
+                start_x: ev.position.x,
+                width,
+            });
+            body = body.child(handle).child(bar);
         }
 
         let root = div()
@@ -657,13 +683,21 @@ impl Render for Shell {
                     } else {
                         this.menu_slash(&text, window, cx);
                     }
-                } else if run.ctx == "window" && !app_owned {
+                } else if (run.ctx == "window" && !app_owned)
+                    || (matches!(run.ctx, "pr" | "pr_write" | "pr_diff" | "pr_diff_write")
+                        && keys::handled(run.ctx, run.name))
+                {
                     if modal {
                         this.note = Some("Close the open panel first (Esc), then try again.".into());
                         cx.notify();
                         return;
                     }
-                    if !this.window_action(run.name, window, cx) {
+                    let handled = match run.ctx {
+                        "pr" | "pr_write" => this.run_pr_action(run.name, window, cx),
+                        "pr_diff" | "pr_diff_write" => this.run_pr_diff_action(run.name, window, cx),
+                        _ => this.window_action(run.name, window, cx),
+                    };
+                    if !handled {
                         cx.propagate();
                     }
                 } else {

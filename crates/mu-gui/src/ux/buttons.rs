@@ -7,7 +7,7 @@ use crate::keys::{self, Prim};
 use crate::theme::{Theme, metrics};
 use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{App, Div, SharedString, Window, div};
+use gpui::{AnyElement, App, Div, SharedString, Window, div};
 use mu_front::keys::Key;
 use std::rc::Rc;
 
@@ -82,6 +82,17 @@ pub struct ButtonItem<A> {
 
 /// What a click on a button calls; a row drawn with none is not clickable (a scene).
 pub type OnPress<A> = Rc<dyn Fn(A, &mut Window, &mut App)>;
+
+/// A push button in a mixed list whose cursor is owned by the list, not by `ButtonFocus`.
+pub fn list_control(
+    t: &Theme,
+    label: &'static str,
+    primary: bool,
+    decorate: impl FnOnce(Div) -> Div,
+    press: impl FnOnce(Div) -> AnyElement,
+) -> AnyElement {
+    press(decorate(crate::views::button(t, label, primary)))
+}
 
 /// The buttons, trailing. In a focused surface the active one is the accent-filled button; in an unfocused one all
 /// are plain, as macOS draws the default button of an inactive window.

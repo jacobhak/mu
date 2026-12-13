@@ -3,6 +3,7 @@
 use super::tests_kit as kit;
 use mu_front::github::{ChecksRollup, PrState, PrSummary, ReviewDecision, SessionPrInput};
 use mu_github::fake::{Fake, Req, Resp};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,12 @@ pub(crate) struct Pr {
     pub sha: String,
     pub state: &'static str,
     pub draft: bool,
+    pub title: Option<String>,
+    pub behind: bool,
+    pub conversation: Vec<String>,
+    pub thread: Option<(bool, Vec<String>)>,
+    pub can_dismiss: bool,
+    pub dismissal: Option<String>,
 }
 
 /// The PRs the fake GitHub holds, and the one whose merge it refuses.
@@ -27,8 +34,19 @@ impl World {
         let prs = prs
             .iter()
             .map(|(n, head, base)| {
-                let pr =
-                    Pr { head: head.to_string(), base: base.to_string(), sha: sha(*n), state: "OPEN", draft: false };
+                let pr = Pr {
+                    head: head.to_string(),
+                    base: base.to_string(),
+                    sha: sha(*n),
+                    state: "OPEN",
+                    draft: false,
+                    title: None,
+                    behind: false,
+                    conversation: Vec::new(),
+                    thread: None,
+                    can_dismiss: false,
+                    dismissal: None,
+                };
                 (*n, pr)
             })
             .collect();
@@ -54,14 +72,17 @@ pub(crate) fn sha(n: u64) -> String {
 }
 
 fn node(n: u64, p: &Pr) -> String {
-    format!(
-        r#"{{"number":{n},"title":"PR {n}","url":"https://github.com/acme/mu/pull/{n}","state":"{}","isDraft":{},
-        "headRefName":"{}","headRepositoryOwner":{{"login":"acme"}},"baseRefName":"{}","headRefOid":"{}",
-        "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"CHANGES_REQUESTED",
-        "updatedAt":"2026-01-01T00:00:00Z",
-        "commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{"state":"FAILURE"}}}}}}]}}}}"#,
-        p.state, p.draft, p.head, p.base, p.sha
-    )
+    serde_json::json!({
+        "id": format!("PR_{n}"), "number": n,
+        "title": p.title.clone().unwrap_or_else(|| format!("PR {n}")),
+        "url": format!("https://github.com/acme/mu/pull/{n}"), "state": p.state, "isDraft": p.draft,
+        "headRefName": p.head, "headRepositoryOwner": {"login":"acme"},
+        "baseRefName": p.base, "headRefOid": p.sha, "viewerCanEnableAutoMerge": true,
+        "mergeable": "MERGEABLE", "mergeStateStatus": if p.behind { "BEHIND" } else { "CLEAN" },
+        "reviewDecision": "CHANGES_REQUESTED", "updatedAt": "2026-01-01T00:00:00Z",
+        "commits": {"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}
+    })
+    .to_string()
 }
 
 fn detail_node(n: u64, p: &Pr) -> String {
@@ -73,10 +94,33 @@ fn detail_node(n: u64, p: &Pr) -> String {
       ]}}}}]},
       "log":{"nodes":[{"commit":{"oid":"c1c1c1c1c1","messageHeadline":"first"}}]},
       "reviews":{"nodes":[{"author":{"login":"mara-k"},"state":"CHANGES_REQUESTED","submittedAt":"2026-01-02T00:00:00Z"}]},
-      "reviewRequests":{"nodes":[]},
-      "comments":{"nodes":[{"author":{"login":"mara-k"},"createdAt":"2026-01-02T00:00:00Z","body":"Please **rename** it"}]},
-      "reviewThreads":{"nodes":[]}"#;
-    format!("{}{extra}}}", base.strip_suffix('}').unwrap())
+      "reviewRequests":{"nodes":[]}"#;
+    let mut node: Value = serde_json::from_str(&format!("{}{extra}}}", base.strip_suffix('}').unwrap())).unwrap();
+    let comment = |body: &str| {
+        json!({
+            "author": {"login": "mara-k"}, "createdAt": "2026-01-02T00:00:00Z", "body": body,
+        })
+    };
+    let comments = std::iter::once("Please **rename** it").chain(p.conversation.iter().map(String::as_str));
+    node["comments"] = json!({"nodes": comments.map(comment).collect::<Vec<_>>()});
+    let thread = p.thread.iter().map(|(resolved, replies)| {
+        let comments = std::iter::once("Please check the spelling").chain(replies.iter().map(String::as_str));
+        json!({
+            "id": "thread-1", "path": "src/chips.rs", "line": 12, "diffSide": "RIGHT", "isResolved": resolved,
+            "comments": {"nodes": comments.map(comment).collect::<Vec<_>>()},
+        })
+    });
+    node["reviewThreads"] = json!({"nodes": thread.collect::<Vec<_>>()});
+    if p.can_dismiss {
+        node["reviews"]["nodes"][0]["databaseId"] = json!(31);
+        if p.dismissal.is_some() {
+            node["reviews"]["nodes"][0]["state"] = json!("DISMISSED");
+        }
+        node["reviews"]["nodes"].as_array_mut().unwrap().push(json!({
+            "author": {"login": "another-reviewer"}, "state": "COMMENTED", "submittedAt": "2026-01-03T00:00:00Z",
+        }));
+    }
+    node.to_string()
 }
 
 fn graphql(data: &str) -> Resp {
@@ -91,9 +135,11 @@ pub(crate) fn serve(world: Arc<World>) -> Fake {
             let vars = &body["variables"];
             if query.contains("squashMergeAllowed") {
                 let n = vars["k"].as_u64().unwrap_or(0);
-                let pr = detail_node(n, &world.pr(n));
+                let snapshot = world.pr(n);
+                let pr = detail_node(n, &snapshot);
+                let permission = if snapshot.can_dismiss { "WRITE" } else { "READ" };
                 return graphql(&format!(
-                    r#"{{"repository":{{"squashMergeAllowed":true,"mergeCommitAllowed":false,"rebaseMergeAllowed":true,"pullRequest":{pr}}}}}"#
+                    r#"{{"repository":{{"viewerPermission":"{permission}","autoMergeAllowed":true,"squashMergeCommitTitle":"PR_TITLE","squashMergeAllowed":true,"mergeCommitAllowed":true,"rebaseMergeAllowed":true,"pullRequest":{pr}}}}}"#
                 ));
             }
             if query.contains("p0:pullRequest") {
@@ -101,12 +147,56 @@ pub(crate) fn serve(world: Arc<World>) -> Fake {
                 return graphql(&format!(r#"{{"repository":{{"p0":{}}}}}"#, node(n, &world.pr(n))));
             }
             if query.contains("markPullRequestReadyForReview") {
+                let mut prs = world.prs.lock().unwrap();
+                let pr = prs.values_mut().find(|p| p.draft).expect("a draft to mark ready");
+                pr.draft = false;
                 return graphql(r#"{"markPullRequestReadyForReview":{"pullRequest":{"id":"x"}}}"#);
+            }
+            for name in ["unresolveReviewThread", "resolveReviewThread", "addPullRequestReviewThreadReply"] {
+                if query.contains(name) {
+                    let input = &vars["input"];
+                    let thread = if name == "addPullRequestReviewThreadReply" {
+                        &input["pullRequestReviewThreadId"]
+                    } else {
+                        &input["threadId"]
+                    };
+                    assert_eq!(thread, "thread-1");
+                    let mut prs = world.prs.lock().unwrap();
+                    let (resolved, replies) =
+                        prs.values_mut().find_map(|p| p.thread.as_mut()).expect("a review thread");
+                    if name == "addPullRequestReviewThreadReply" {
+                        replies.push(input["body"].as_str().unwrap().to_string());
+                    } else {
+                        *resolved = name == "resolveReviewThread";
+                    }
+                    return graphql(&format!(r#"{{"{name}":{{"clientMutationId":null}}}}"#));
+                }
+            }
+            if query.contains("enablePullRequestAutoMerge") {
+                return graphql(r#"{"enablePullRequestAutoMerge":{"clientMutationId":null}}"#);
+            }
+            if query.contains("choices:") {
+                return graphql(r#"{"repository":{"choices":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}"#);
             }
             return graphql(r#"{"repository":{"pullRequest":{"id":"PR_1"}}}"#);
         }
         let n: u64 = req.path.split('/').nth(5).and_then(|s| s.parse().ok()).unwrap_or(0);
         match req.method.as_str() {
+            "POST" if req.path.starts_with("/repos/acme/mu/issues/") && req.path.ends_with("/comments") => {
+                world.set(n, |p| p.conversation.push(body["body"].as_str().unwrap().to_string()));
+                Resp::new(201, "{}")
+            }
+            "GET" if req.path.contains("/actions/runs?") => {
+                Resp::ok(r#"{"workflow_runs":[{"id":42,"workflow_id":7,"run_number":1,"conclusion":"failure"}]}"#)
+            }
+            "PUT" if req.path.ends_with("/reviews/31/dismissals") => {
+                world.set(n, |p| p.dismissal = Some(body["message"].as_str().unwrap().to_string()));
+                Resp::ok("{}")
+            }
+            "PUT" if req.path.ends_with("/update-branch") => {
+                world.set(n, |p| p.behind = false);
+                Resp::new(202, "{}")
+            }
             "PUT" if world.refuse_merge == Some(n) => {
                 Resp::new(405, r#"{"message":"Required status check is failing"}"#)
             }
@@ -115,6 +205,12 @@ pub(crate) fn serve(world: Arc<World>) -> Fake {
                 Resp::ok(r#"{"sha":"mergedsha","merged":true}"#)
             }
             "PATCH" => {
+                if let Some(title) = body["title"].as_str() {
+                    world.set(n, |p| p.title = Some(title.to_string()));
+                }
+                if body["state"] == "open" {
+                    world.set(n, |p| p.state = "OPEN");
+                }
                 if let Some(to) = body["base"].as_str() {
                     world.set(n, |p| p.base = to.to_string());
                 }
@@ -140,7 +236,15 @@ pub(crate) fn writes(fake: &Fake) -> Vec<(String, String, serde_json::Value)> {
 /// PR `n` as the service's poll would have read it from the table.
 pub(crate) fn snapshot_of(world: &World, n: u64) -> PrSummary {
     let p = world.pr(n);
-    let state = if p.state == "MERGED" { PrState::Merged } else { PrState::Open };
+    let state = if p.state == "MERGED" {
+        PrState::Merged
+    } else if p.state == "CLOSED" {
+        PrState::Closed
+    } else if p.draft {
+        PrState::Draft
+    } else {
+        PrState::Open
+    };
     let mut s = kit::summary(n, &format!("PR {n}"), &p.head, &p.base, state);
     s.head_sha = p.sha;
     s.checks = ChecksRollup::Failing;

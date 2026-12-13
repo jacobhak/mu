@@ -60,7 +60,7 @@ pub enum Tag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
-    /// A keymap action of the `window` context, with its binding for the platform (see `key_label`).
+    /// A keymap action, with its binding for the platform (see `key_label`).
     Action {
         ctx: &'static str,
         name: &'static str,
@@ -89,6 +89,10 @@ pub enum Item {
     /// A view for the focused tile, by the name the shell opens it under (`VIEWS`).
     View {
         name: &'static str,
+    },
+    Reference {
+        number: usize,
+        info: mu_front::github::RefInfo,
     },
     /// A row of a narrowed list: `value` is what choosing it returns (a session's path, a plan's id, a rewind
     /// point's id, a copied text, a file's path).
@@ -119,6 +123,7 @@ pub enum Outcome {
     /// A new window on the profile (`None` is the default one).
     OpenWindow(Option<String>),
     OpenView(&'static str),
+    OpenReference(mu_front::github::RefInfo),
     Picked(Kind, String),
 }
 
@@ -146,7 +151,7 @@ pub struct Palette {
 }
 
 /// The views the shell opens in a tile: name, label and detail as the view picker shows them.
-pub const VIEWS: [(&str, &str, &str); 8] = [
+pub const VIEWS: [(&str, &str, &str); 9] = [
     ("session", "Session", "the last session focused"),
     ("agents", "Agent list", "every session, grouped by project"),
     ("jobs", "Jobs", "background jobs and their results"),
@@ -155,10 +160,12 @@ pub const VIEWS: [(&str, &str, &str); 8] = [
     ("files", "Files", "touched and mentioned files, and the outline"),
     ("pr", "Pull request", "the session's PR: checks, reviews, comments, stack"),
     ("usage", "Usage", "profile limits, costs and tokens"),
+    ("pull_requests", "Pull requests", "review requests and your open GitHub pull requests"),
 ];
 
 /// The label of each `window` action, as the full palette shows it.
 const ACTION_LABELS: &[(&str, &str)] = &[
+    ("show_pull_requests", "Show Pull Requests"),
     ("agent_palette", term::AGENT_PALETTE),
     ("full_palette", term::PALETTE),
     ("next_request", "Next request waiting on you"),
@@ -206,8 +213,8 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("swap_right", "Tile: swap right"),
     ("taller", "Tile: taller"),
     ("shorter", "Tile: shorter"),
-    ("narrower", "Tile: narrower"),
-    ("wider", "Tile: wider"),
+    ("narrower", "Narrower"),
+    ("wider", "Wider"),
     ("zoom", "Tile: zoom"),
     ("zoom_window", "Window: zoom"),
     ("zoom_in", "Window: zoom in"),
@@ -216,6 +223,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("toggle_left_bar", "Sidebar: toggle left"),
     ("toggle_right_bar", "Sidebar: toggle right"),
     ("focus_left_bar", "Sidebar: focus left"),
+    ("focus_right_bar", "Sidebar: focus right"),
     ("cycle_agent_scope", "Sidebar: cycle filter"),
     ("cycle_agent_group", "Sidebar: cycle grouping"),
     ("open_view", "Tile: open a view"),
@@ -268,6 +276,7 @@ impl Section {
             Item::Agent { .. } => Section::Agents,
             Item::Layout { .. } => Section::Layouts,
             Item::Profile { .. } | Item::View { .. } | Item::Pick { .. } => Section::Views,
+            Item::Reference { .. } => Section::Actions,
         }
     }
 }
@@ -434,6 +443,7 @@ impl Palette {
             }
             Item::Profile { name, .. } => Outcome::SwitchProfile(name.clone()),
             Item::View { name } => Outcome::OpenView(name),
+            Item::Reference { info, .. } => Outcome::OpenReference(info.clone()),
             Item::Pick { kind, value, .. } => Outcome::Picked(*kind, value.clone()),
         }
     }
@@ -464,6 +474,7 @@ impl Palette {
                     (label.to_string(), detail.to_string())
                 }
             }
+            Item::Reference { number, info } => (format!("Open reference {number}: {}", info.title), info.url.clone()),
             Item::Pick { label, detail, .. } => (label.clone(), detail.clone()),
         }
     }
@@ -481,20 +492,35 @@ fn agent_label(row: &AgentRow) -> String {
     crate::watch::session_title(row.title.as_deref(), "").unwrap_or_else(|| crate::watch::NEW_SESSION.into())
 }
 
-fn action_label(name: &str) -> &'static str {
+fn action_label(ctx: &str, name: &str) -> &'static str {
+    if let Some(item) = crate::menus::PR_ITEMS
+        .iter()
+        .chain(crate::menus::PR_DIFF_ITEMS)
+        .find(|i| matches!(i.target, crate::menus::Target::Key(c, n) if (c, n) == (ctx, name)))
+    {
+        return item.label;
+    }
     ACTION_LABELS.iter().find(|(n, _)| *n == name).map_or("", |(_, l)| *l)
 }
 
 // ---------------------------------------------------------------- item lists
 
-/// The `window` and `chat` actions, with their bindings as `keymap` resolves them (so `[keys]` overrides show).
+/// The palette's actions when no PR diff tile has focus.
+#[cfg(any(test, feature = "shots"))]
 pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
+    actions_for(km, mac, false)
+}
+
+/// The full palette's actions for the focus it was opened from, with resolved `[keys]` overrides.
+pub fn actions_for(km: &Keymap, mac: bool, pr_diff_focused: bool) -> Vec<Item> {
     keymap::all()
-        .filter(|b| matches!(b.ctx, "window" | "chat") && crate::keys::handled(b.ctx, b.name))
+        .filter(|b| {
+            (!matches!(b.ctx, "pr_diff" | "pr_diff_write") || pr_diff_focused) && crate::keys::handled(b.ctx, b.name)
+        })
         .map(|b| Item::Action {
             ctx: b.ctx,
             name: b.name,
-            label: action_label(b.name),
+            label: action_label(b.ctx, b.name),
             keys: crate::keys::primary_label(km, b, mac),
         })
         .collect()
@@ -702,7 +728,7 @@ mod tests {
     }
 
     fn action(name: &'static str, keys: &str) -> Item {
-        Item::Action { ctx: "window", name, label: action_label(name), keys: keys.into() }
+        Item::Action { ctx: "window", name, label: action_label("window", name), keys: keys.into() }
     }
 
     fn slash(command: &str, description: &str) -> Item {
@@ -739,8 +765,10 @@ mod tests {
     }
 
     #[test]
-    fn every_window_action_is_labelled_and_bound_once() {
-        let items = actions(&km(), true);
+    fn every_action_is_labelled_and_bound_once() {
+        let map = km();
+        let items = actions_for(&map, true, true);
+        assert_eq!(items.len() - actions(&map, true).len(), mu_front::keymap::Action::ALL.len() - 1);
         assert!(!items.is_empty());
         for it in &items {
             let Item::Action { name, label, .. } = it else { panic!("only actions") };
@@ -1027,10 +1055,27 @@ mod tests {
     #[test]
     fn the_views_picker_opens_the_view_it_names() {
         let mut p = Palette::new(Mode::Narrow(Kind::Views), views());
-        assert_eq!(labels(&p), ["Session", "Agent list", "Jobs", "Review", "Plan", "Files", "Pull request", "Usage"]);
+        assert_eq!(
+            labels(&p),
+            ["Session", "Agent list", "Jobs", "Review", "Plan", "Files", "Pull request", "Usage", "Pull requests"]
+        );
         p.on_action("palette", "next");
         p.on_action("palette", "next");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::OpenView("jobs")));
+    }
+
+    #[test]
+    fn a_numbered_reference_can_be_filtered_and_opened_from_the_palette() {
+        use mu_front::github::{PrState, RefInfo, RefKind};
+        let info = RefInfo {
+            kind: RefKind::Pr(PrState::Open),
+            title: "Keep the outbox".into(),
+            url: "https://github.com/acme/mu/pull/214".into(),
+        };
+        let mut p = full(vec![action("split", ""), Item::Reference { number: 2, info: info.clone() }]);
+        p.type_text("open reference 2");
+        assert_eq!(labels(&p), ["Open reference 2: Keep the outbox"]);
+        assert_eq!(p.on_action("palette", "run"), Some(Outcome::OpenReference(info)));
     }
 
     #[test]

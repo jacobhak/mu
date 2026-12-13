@@ -51,6 +51,8 @@ pub const CHILD_USAGE_FINAL_READS: usize = 16;
 /// change. Merged and closed ones are never polled.
 pub const PR_POLL_FOCUSED: Duration = Duration::from_secs(30);
 pub const PR_POLL_OTHER: Duration = Duration::from_secs(120);
+pub const PR_SEARCH_INTERVAL: Duration = Duration::from_secs(120);
+pub const PR_SEARCH_LIMIT: u32 = 30;
 
 /// How long the PR service waits before it looks for a GitHub token again after finding none (or one GitHub
 /// refused), when it is asked for work.
@@ -58,6 +60,9 @@ pub const TOKEN_RETRY: Duration = Duration::from_secs(60);
 
 /// The most sessions whose pull requests are watched at once.
 pub const PR_WATCHED_MAX: usize = 256;
+
+/// Pending PR notices per watched session.
+pub const PR_NOTICE_MAX: usize = 32;
 
 /// The most references (`#12`, a commit) whose state is remembered per process, least recently shown first out.
 pub const REF_CACHE: usize = 1024;
@@ -74,5 +79,16 @@ pub const REF_QUEUE: usize = 240;
 
 /// The most repositories remembered as places `repo#12` may name.
 pub const KNOWN_REPOS_MAX: usize = 64;
+
+/// The largest review patch rendered automatically; larger patches require an explicit action.
+pub const PR_DIFF_PREVIEW_LINES: usize = 160;
+pub const PR_DIFF_PREVIEW_BYTES: usize = 48 * 1024;
+
+/// Hard local limits even when explicitly loading a large patch. The remainder is available on GitHub.
+pub const PR_DIFF_MAX_LINES: usize = 1200;
+pub const PR_DIFF_MAX_BYTES: usize = 256 * 1024;
+
+/// Maximum files shown in a PR diff scope (GitHub may independently cap its response).
+pub const PR_DIFF_FILES: usize = 400;
 
 pub const UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);

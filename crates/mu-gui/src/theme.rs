@@ -117,7 +117,7 @@ pub mod metrics {
     /// The width of the buttons in the agent list's Updates card, so they line up.
     pub const UPDATE_BUTTON_W: f32 = 96.0;
     pub const LEFT_BAR_W: f32 = 260.0;
-    pub const LEFT_BAR_MIN_W: f32 = 180.0;
+    pub const BAR_MIN_W: f32 = 180.0;
     pub const RIGHT_BAR_W: f32 = 300.0;
     /// The right bar while it shows the PR panel: wide enough for a check's name, its log link and `Send to agent`.
     pub const PR_BAR_W: f32 = 380.0;
@@ -206,6 +206,8 @@ const LIGHTNESS: &[(&str, &str, f32, Option<f32>)] = &[
     ("catppuccin-latte", "label", 0.343, None),
     ("catppuccin-latte", "secondary", 0.139, None),
     ("catppuccin-latte", "tertiary", 0.55, Some(1.0)),
+    ("catppuccin-latte", "ok", 0.34, None),
+    ("catppuccin-latte", "warn", 0.40, None),
     ("flexoki-light", "tertiary", 0.52, Some(1.0)),
 ];
 
@@ -417,8 +419,8 @@ impl Theme {
             text_selection_unfocused: alpha(ink, s.unemphasized),
             accent: h(accent),
             switch_knob: gpui::white(),
-            ok: h(green),
-            warn: h(pal.get("yellow")),
+            ok: lightened(name, "ok", h(green)),
+            warn: lightened(name, "warn", h(pal.get("yellow"))),
             err: h(red),
             merged: h(MERGED
                 .iter()
@@ -484,6 +486,17 @@ mod tests {
         let c = gpui::Rgba::from(c);
         let m = |top: f32, below: u8| ((top * c.a + (below as f32 / 255.0) * (1.0 - c.a)) * 255.0).round() as u8;
         (m(c.r, under.0), m(c.g, under.1), m(c.b, under.2))
+    }
+
+    #[test]
+    fn latte_pr_status_ink_holds_contrast_on_its_fills() {
+        let t = Theme::build(PALETTES.iter().position(|(name, _)| *name == "catppuccin-latte").unwrap());
+        let window = flatten(t.window, (0, 0, 0));
+        for (ink, fill) in [(t.ok, t.ok_soft), (t.warn, t.fill_faint)] {
+            let bg = flatten(fill, window);
+            let ratio = contrast(flatten(ink, bg), bg);
+            assert!(ratio >= 3.0, "status text contrast {ratio:.2}:1 < 3:1");
+        }
     }
 
     /// WCAG contrast of every text role on every surface it sits on, in every palette: body text (`text`, `label`)

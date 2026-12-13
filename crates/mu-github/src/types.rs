@@ -63,6 +63,24 @@ pub struct CheckItem {
     /// One line: the check's own title, else a word for its conclusion.
     pub summary: String,
     pub started_at: String,
+    pub required: bool,
+    pub completed_at: String,
+    #[serde(default)]
+    pub annotations: Vec<CheckAnnotation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckAnnotation {
+    pub path: String,
+    pub line: u32,
+    pub message: String,
+    pub url: String,
+}
+
+impl CheckAnnotation {
+    pub fn label(&self) -> String {
+        format!("{}:{}: {}", self.path, self.line, self.message)
+    }
 }
 
 /// One item per workflow and name, the latest start winning; failures first, then by name.
@@ -97,9 +115,15 @@ pub enum ReviewVerdict {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
+    #[serde(default)]
+    pub database_id: Option<u64>,
+    /// Whether to offer dismissal; GitHub also checks branch restrictions on write.
+    #[serde(default)]
+    pub viewer_can_dismiss: bool,
     pub author: String,
     pub verdict: ReviewVerdict,
     pub submitted_at: String,
+    pub body: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -108,6 +132,26 @@ pub enum Mergeable {
     Behind,
     Conflicts,
     Unknown,
+    Blocked,
+    Unstable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrFile {
+    pub filename: String,
+    pub previous_filename: Option<String>,
+    pub additions: u32,
+    pub deletions: u32,
+    /// GitHub omits patches for some files, including binary files.
+    pub patch: Option<String>,
+    pub blob_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrFiles {
+    pub files: Vec<PrFile>,
+    /// The endpoint's file limit was reached; GitHub may have omitted more files.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,18 +172,80 @@ pub struct PrSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
+    pub id: String,
+    pub database_id: Option<u64>,
     pub author: String,
     pub created_at: String,
     pub body: String,
     /// Set on review comments.
     pub path: Option<String>,
     pub line: Option<u32>,
+    pub is_outdated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DiffSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReviewEvent {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewLine {
+    pub path: String,
+    /// Zero for a file-level comment fetched from GitHub (not a writable line anchor).
+    pub line: u32,
+    pub side: DiffSide,
+    pub start: Option<(u32, DiffSide)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingComment {
+    pub id: String,
+    pub anchor: ReviewLine,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReview {
+    pub id: String,
+    pub comments: Vec<PendingComment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewedState {
+    Viewed,
+    Unviewed,
+    Dismissed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub original_line: Option<u32>,
+    pub side: DiffSide,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub diff_hunk: String,
+    pub comments: Vec<Comment>,
+    pub omitted_comments: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Commit {
     pub sha: String,
     pub headline: String,
+    pub author: String,
+    pub committed_at: String,
+    pub checks: ChecksRollup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -164,6 +270,62 @@ impl MergeMethod {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeOptions {
+    pub allow_auto_merge: bool,
+    pub requires_queue: bool,
+    pub delete_branch_on_merge: bool,
+    pub head_in_same_repo: bool,
+    pub head_exists: bool,
+    pub node_id: String,
+    pub head_owner: String,
+    pub merge_commit_title: String,
+    pub merge_commit_message: String,
+    pub squash_merge_commit_title: String,
+    pub squash_merge_commit_message: String,
+    /// Headline and body of each commit, oldest first (all commits for COMMIT_MESSAGES).
+    pub commit_messages: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AutoMerge<'a> {
+    pub method: MergeMethod,
+    pub title: Option<&'a str>,
+    pub message: Option<&'a str>,
+    pub head_sha: &'a str,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EditChoices {
+    pub branches: Vec<String>,
+    pub labels: Vec<String>,
+    pub users: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrEdit {
+    pub title: String,
+    pub body: String,
+    pub base: String,
+    /// User logins or `organization/team-slug` for existing team requests.
+    pub reviewers: Vec<String>,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+}
+
+impl From<&PrDetail> for PrEdit {
+    fn from(detail: &PrDetail) -> Self {
+        Self {
+            title: detail.summary.title.clone(),
+            body: detail.body.clone(),
+            base: detail.summary.base_ref.clone(),
+            reviewers: detail.requested_reviewers.clone(),
+            labels: detail.labels.iter().map(|label| label.name.clone()).collect(),
+            assignees: detail.assignees.clone(),
+        }
+    }
+}
+
 /// One PR of a stack to merge: the head the user saw, and the commit title the confirm showed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StackStep {
@@ -180,20 +342,118 @@ pub struct StackMerge {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Label {
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosingIssue {
+    pub number: u64,
+    pub title: String,
+    pub state: IssueState,
+    pub url: String,
+}
+
+/// Items outside the fetched pages, before any deduplication.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Omitted {
+    /// Conversation comments only; review threads have a separate count.
+    pub comments: usize,
+    pub threads: usize,
+    pub commits: usize,
+    pub checks: usize,
+    pub reviews: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrDetail {
+    #[serde(default)]
+    pub viewer_is_author: bool,
+    #[serde(default)]
+    pub pending_review: Option<PendingReview>,
+    /// GraphQL node ID.
+    pub id: String,
+    /// Commit the authenticated viewer last submitted a review on, if any.
+    pub last_review_commit: Option<String>,
     pub summary: PrSummary,
     pub body: String,
+    pub author: String,
+    pub created_at: String,
+    pub labels: Vec<Label>,
+    pub assignees: Vec<String>,
+    pub milestone: Option<String>,
+    pub closing_issues: Vec<ClosingIssue>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub changed_files: u64,
+    pub auto_merge: Option<MergeMethod>,
+    pub is_in_merge_queue: bool,
     pub checks: Vec<CheckItem>,
     /// Latest verdict per reviewer.
     pub reviews: Vec<Review>,
     pub requested_reviewers: Vec<String>,
-    /// Conversation and review comments, oldest first.
+    /// Conversation comments, oldest first.
     pub comments: Vec<Comment>,
+    pub threads: Vec<Thread>,
     pub commits: Vec<Commit>,
     pub allowed_merge_methods: Vec<MergeMethod>,
+    #[serde(default)]
+    pub merge_options: MergeOptions,
+    pub omitted: Omitted,
 }
 
 impl PrDetail {
+    pub fn merge_message(&self, method: MergeMethod) -> (String, String) {
+        let options = &self.merge_options;
+        let pr = &self.summary;
+        match method {
+            MergeMethod::Rebase => (String::new(), String::new()),
+            MergeMethod::Merge => {
+                let title = if options.merge_commit_title == "PR_TITLE" {
+                    pr.title.clone()
+                } else {
+                    let owner = if options.head_owner.is_empty() { &pr.repo.owner } else { &options.head_owner };
+                    format!("Merge pull request #{} from {owner}/{}", pr.number, pr.head_ref)
+                };
+                let body = match options.merge_commit_message.as_str() {
+                    "BLANK" => String::new(),
+                    "PR_BODY" => self.body.clone(),
+                    _ => pr.title.clone(),
+                };
+                (title, body)
+            }
+            MergeMethod::Squash => {
+                let single = if options.commit_messages.len() == 1 && self.omitted.commits == 0 {
+                    options.commit_messages.first()
+                } else {
+                    None
+                };
+                let headline = single
+                    .filter(|_| options.squash_merge_commit_title != "PR_TITLE")
+                    .map_or(pr.title.as_str(), |(title, _)| title);
+                let title = format!("{headline} (#{})", pr.number);
+                let body =
+                    match options.squash_merge_commit_message.as_str() {
+                        "BLANK" => String::new(),
+                        "PR_BODY" => self.body.clone(),
+                        _ => match single {
+                            Some((_, body)) => body.clone(),
+                            None => options
+                                .commit_messages
+                                .iter()
+                                .map(|(title, body)| {
+                                    if body.is_empty() { format!("* {title}") } else { format!("* {title}\n\n{body}") }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n"),
+                        },
+                    };
+                (title, body)
+            }
+        }
+    }
+
     pub fn default_merge_method(&self) -> Option<MergeMethod> {
         MergeMethod::preferred(&self.allowed_merge_methods)
     }
@@ -233,6 +493,9 @@ mod tests {
             url: None,
             summary: String::new(),
             started_at: at.into(),
+            required: false,
+            completed_at: String::new(),
+            annotations: Vec::new(),
         }
     }
 

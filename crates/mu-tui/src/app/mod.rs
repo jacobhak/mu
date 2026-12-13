@@ -455,7 +455,12 @@ pub async fn run(init: AppInit) -> i32 {
             Some(p) = async { match pushed.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => app.on_pushed(p),
             _ = tick.tick(), if app.busy() => app.on_tick(),
             _ = clock.tick(), if app.schedule_pending() || matches!(app.dialogs.shown, Some(Overlay::Usage { .. })) => app.screen.dirty = true,
-            Ok(()) = gh_changes.changed() => app.screen.dirty = true,
+            Ok(()) = gh_changes.changed() => {
+                if app.github.take_bell(&switches, app.agent.catching_up) {
+                    app.ring();
+                }
+                app.screen.dirty = true;
+            },
             // The footer turns `cache cold` when the cache's TTL passes, with nothing else to redraw it.
             () = async { match cache_expiry { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => app.screen.dirty = true,
             _ = tokio::time::sleep_until(due.into()), if app.screen.wants_draw() => {}

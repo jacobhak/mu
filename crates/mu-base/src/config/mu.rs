@@ -486,11 +486,23 @@ pub struct MuNotify {
     pub job_done: bool,
     /// An agent's state is sealed and needs unlocking.
     pub locked: bool,
+    pub pr_checks_failed: bool,
+    pub pr_review: bool,
+    pub pr_merged: bool,
 }
 
 impl Default for MuNotify {
     fn default() -> Self {
-        Self { request: true, turn_end: true, turn_failed: false, job_done: false, locked: false }
+        Self {
+            request: true,
+            turn_end: true,
+            turn_failed: false,
+            job_done: false,
+            locked: false,
+            pr_checks_failed: true,
+            pr_review: true,
+            pr_merged: false,
+        }
     }
 }
 
@@ -502,6 +514,9 @@ pub enum NotifyKind {
     TurnFailed,
     JobDone,
     Locked,
+    PrChecksFailed,
+    PrReview,
+    PrMerged,
 }
 
 impl MuNotify {
@@ -518,6 +533,9 @@ impl MuNotify {
             NotifyKind::TurnFailed => self.turn_failed,
             NotifyKind::JobDone => self.job_done,
             NotifyKind::Locked => self.locked,
+            NotifyKind::PrChecksFailed => self.pr_checks_failed,
+            NotifyKind::PrReview => self.pr_review,
+            NotifyKind::PrMerged => self.pr_merged,
         }
     }
 }

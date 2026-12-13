@@ -359,6 +359,7 @@ impl SessionView {
                 // gate: allow(swallowed-error) a notification without a detail line shows none: an empty string
                 NotifyKind::TurnFailed => self.last_error().unwrap_or_default(),
                 NotifyKind::JobDone | NotifyKind::Locked => String::new(),
+                NotifyKind::PrChecksFailed | NotifyKind::PrReview | NotifyKind::PrMerged => String::new(),
             };
             cx.emit(SessionEvent::Notify { kind: *kind, detail });
         }

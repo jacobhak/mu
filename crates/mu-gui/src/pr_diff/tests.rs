@@ -1,0 +1,323 @@
+use super::*;
+use crate::e2e::poll;
+use gpui::prelude::*;
+use gpui::{TestAppContext, VisualTestContext, div};
+use mu_github::fake::{Fake, Resp};
+use mu_github::{Client, Token};
+use serde_json::json;
+use std::time::Duration;
+
+fn run(tile: &Entity<PrDiff>, cx: &mut VisualTestContext, action: Action) {
+    tile.update_in(cx, |tile, window, cx| tile.action(action, window, cx));
+}
+
+#[test]
+fn exact_sides_and_original_coordinates_select_different_rows() {
+    let detail = sample::detail();
+    let files = sample::files();
+    let patch = Patch::new(&files.files[2], &detail.threads, false);
+    let current = patch.threads.iter().find(|(_, i)| *i == 0).unwrap().0;
+    let outdated = patch.threads.iter().find(|(_, i)| *i == 1).unwrap().0;
+    let rows = patch.rows.unwrap();
+    assert_eq!(rows.address(current), Some(Address { left: None, right: Some(89) }));
+    assert_eq!(rows.address(outdated), Some(Address { left: Some(88), right: None }));
+    assert_eq!(rows.address(1), Some(Address { left: Some(87), right: Some(87) }));
+}
+
+#[test]
+fn a_large_patch_keeps_whole_utf8_lines_and_is_loaded_explicitly() {
+    assert_eq!(patch_prefix("a\nℤ\nz", 3, 4), "a\n");
+    let mut file = sample::files().files.remove(0);
+    file.patch =
+        Some(format!("@@ -0,0 +1,{} @@\n{}", limits::PR_DIFF_MAX_LINES, "+line\n".repeat(limits::PR_DIFF_MAX_LINES)));
+    let preview = Patch::new(&file, &[], false);
+    assert!(preview.large);
+    assert_eq!(preview.row_count(), limits::PR_DIFF_PREVIEW_LINES);
+    let expanded = Patch::new(&file, &[], true);
+    assert!(expanded.limited);
+    assert_eq!(expanded.row_count(), limits::PR_DIFF_MAX_LINES);
+}
+
+#[gpui::test]
+fn repeated_window_redraws_do_not_rebuild_the_diff_pane_and_line_moves_keep_its_rows(cx: &mut TestAppContext) {
+    struct Host(Entity<PrDiff>);
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+    cx.update(gpui_component::init);
+    let (host, vcx) = cx.add_window_view(|_, cx| Host(cx.new(|cx| sample::tile(Theme::build(0), cx))));
+    let tile = host.read_with(vcx, |host, _| host.0.clone());
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let before = crate::pane::draws("pr-diff");
+    assert!(before > 0);
+    for _ in 0..3 {
+        host.update(vcx, |_, cx| cx.notify());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert_eq!(crate::pane::draws("pr-diff"), before);
+    let before = tile.read_with(vcx, |tile, _| (tile.line, tile.patch.lines.as_ptr()));
+    run(&tile, vcx, Action::PrDiffUp);
+    let after = tile.read_with(vcx, |tile, _| (tile.line, tile.patch.lines.as_ptr()));
+    assert_ne!(before.0, after.0);
+    assert_eq!(before.1, after.1, "moving the cursor must not prepare the patch again");
+}
+
+#[gpui::test]
+fn viewed_success_advances_and_a_stale_scope_response_cannot_replace_the_patch(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    cx.executor().allow_parking();
+    let fake = Fake::spawn(|req| {
+        if req.path == "/graphql" {
+            let body = req.json();
+            if body["query"].as_str().is_some_and(|query| query.contains("markFileAsViewed")) {
+                assert_eq!(body["variables"]["path"], "src/transport.rs");
+                assert_eq!(body["variables"]["id"], "PR_214");
+                return Resp::ok(r#"{"data":{"markFileAsViewed":{"pullRequest":{"id":"PR_214"}}}}"#);
+            }
+            return Resp::ok(
+                r#"{"data":{"repository":{"pullRequest":{"files":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}"#,
+            );
+        }
+        let files = sample::files()
+            .files
+            .into_iter()
+            .map(|file| {
+                json!({
+                    "filename": file.filename, "additions": file.additions, "deletions": file.deletions,
+                    "patch": file.patch, "blob_url": file.blob_url,
+                })
+            })
+            .collect::<Vec<_>>();
+        if req.path.contains("/commits/") {
+            Resp::ok(&json!({"files": &files[2..3]}).to_string())
+        } else {
+            Resp::ok(&json!(files).to_string())
+        }
+    });
+    let client = Client::with_api(Token::new("tok").unwrap(), &fake.url).unwrap();
+    cx.update(|cx| assert!(crate::keys::install(cx, &Default::default()).is_empty()));
+    let (host, vcx) = cx.add_window_view(move |window, cx| {
+        let kind = crate::shell::ViewKind::PrDiff { session: crate::shell::SessionKey(1) };
+        let theme = Theme::build(0);
+        let diff = cx.new(|cx| {
+            PrDiff::new(
+                PrService::fixed_with(client),
+                crate::pr_panel::tests_kit::repo(),
+                sample::detail(),
+                theme.clone(),
+                cx,
+            )
+        });
+        let mut host =
+            crate::tile_views::TileView::new(kind, theme, std::rc::Rc::new(mu_front::keymap::Keymap::defaults()), cx);
+        host.set_pr_diff(diff, cx);
+        host.focus_view(window, cx);
+        host
+    });
+    let tile = host.read_with(vcx, |host, _| host.pr_diff().unwrap());
+    let wait = |vcx: &mut VisualTestContext, what, done: fn(&PrDiff) -> bool| {
+        poll(
+            vcx,
+            |vcx| vcx,
+            Duration::from_secs(20),
+            what,
+            |vcx| tile.read_with(vcx, |tile, _| done(tile)),
+            |_| String::new(),
+        );
+    };
+    wait(vcx, "files and viewed state", |tile| tile.viewed_reason().is_none());
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.simulate_keystrokes("j v");
+    wait(vcx, "selection to advance", |tile| tile.file == Some(2) && !tile.writing);
+    assert!(tile.read_with(vcx, |tile, _| tile.is_viewed(&tile.files[1])));
+    let previous = tile.read_with(vcx, |tile, _| tile.generation);
+    vcx.simulate_keystrokes("s");
+    wait(vcx, "commit patch", |tile| !tile.loading && tile.files.len() == 1);
+    tile.update(vcx, |tile, cx| tile.files_loaded(previous, Ok(sample::files()), cx));
+    assert!(tile.read_with(vcx, |tile, _| {
+        tile.selected_file().is_some_and(|file| file.filename == "src/outbox.rs") && tile.viewed_reason().is_some()
+    }));
+}
+
+#[gpui::test]
+fn keyboard_range_comment_stays_pending_until_the_review_is_submitted(cx: &mut TestAppContext) {
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    cx.update(gpui_component::init);
+    cx.executor().allow_parking();
+    let state = Mutex::new((Value::Null, false));
+    let fake = Fake::spawn(move |req| {
+        if req.path.contains("/files?") {
+            let files = sample::files()
+                .files
+                .into_iter()
+                .map(|file| {
+                    json!({
+                        "filename": file.filename, "additions": file.additions, "deletions": file.deletions,
+                        "patch": file.patch, "blob_url": file.blob_url,
+                    })
+                })
+                .collect::<Vec<_>>();
+            return Resp::ok(&json!(files).to_string());
+        }
+        assert_eq!(req.path, "/graphql");
+        let body = req.json();
+        let query = body["query"].as_str().unwrap();
+        let input = &body["variables"]["input"];
+        let mut state = state.lock().unwrap();
+        let (thread, submitted) = &mut *state;
+        let data = if query.contains("AddPullRequestReviewInput") {
+            assert_eq!(input["pullRequestId"], "PR_214");
+            let line = &input["threads"][0];
+            assert_eq!(
+                line,
+                &json!({"path":"src/outbox.rs", "line":89, "side":"RIGHT", "startLine":88,
+                "startSide":"RIGHT", "body":"Cover reconnect here"})
+            );
+            *thread = json!({"id":"thread-1", "line":89, "startLine":88, "diffSide":"RIGHT", "startDiffSide":"RIGHT",
+                "path":"src/outbox.rs", "comments":{"nodes":[{"id":"comment-1", "state":"PENDING",
+                    "body":line["body"], "pullRequestReview":{"id":"draft"}}]}});
+            json!({"addPullRequestReview":{"clientMutationId":null}})
+        } else if query.contains("SubmitPullRequestReviewInput") {
+            assert_eq!(input, &json!({"pullRequestReviewId":"draft", "event":"APPROVE", "body":"Please add a test"}));
+            thread["comments"]["nodes"][0]["state"] = json!("SUBMITTED");
+            *submitted = true;
+            json!({"submitPullRequestReview":{"clientMutationId":null}})
+        } else if query.contains("viewerLatestReview") {
+            let latest = (!thread.is_null() && !*submitted).then(|| {
+                json!({"id":"draft", "state":"PENDING",
+                "comments":{"totalCount":1}})
+            });
+            let threads = (!thread.is_null()).then(|| thread.clone()).into_iter().collect::<Vec<_>>();
+            json!({"repository":{"pullRequest":{"number":214, "state":"OPEN", "id":"PR_214", "headRefOid": sample::detail().summary.head_sha,
+                "viewerLatestReview":latest, "reviewThreads":{"nodes":threads}}}})
+        } else {
+            json!({"repository":{"pullRequest":{"files":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}}}})
+        };
+        Resp::ok(&json!({"data":data}).to_string())
+    });
+    let client = Client::with_api(Token::new("tok").unwrap(), &fake.url).unwrap();
+    cx.update(|cx| assert!(crate::keys::install(cx, &Default::default()).is_empty()));
+    let (host, vcx) = cx.add_window_view(move |window, cx| {
+        let kind = crate::shell::ViewKind::PrDiff { session: crate::shell::SessionKey(1) };
+        let theme = Theme::build(0);
+        let diff = cx.new(|cx| {
+            PrDiff::new(
+                PrService::fixed_with(client),
+                crate::pr_panel::tests_kit::repo(),
+                sample::detail(),
+                theme.clone(),
+                cx,
+            )
+        });
+        let mut host =
+            crate::tile_views::TileView::new(kind, theme, std::rc::Rc::new(mu_front::keymap::Keymap::defaults()), cx);
+        host.set_pr_diff(diff, cx);
+        host.focus_view(window, cx);
+        host
+    });
+    let tile = host.read_with(vcx, |host, _| host.pr_diff().unwrap());
+    let wait = |vcx: &mut VisualTestContext, what, done: fn(&PrDiff) -> bool| {
+        poll(
+            vcx,
+            |vcx| vcx,
+            Duration::from_secs(20),
+            what,
+            |vcx| tile.read_with(vcx, |tile, _| done(tile)),
+            |_| String::new(),
+        );
+    };
+    let draw = |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.draw(cx).clear(cx));
+    wait(vcx, "files to load", |tile| tile.files.len() == 4);
+    draw(vcx);
+    vcx.simulate_keystrokes("j j enter j j shift-down c");
+    draw(vcx);
+    vcx.simulate_input("Do not post this");
+    vcx.simulate_keystrokes("escape");
+    assert!(tile.read_with(vcx, |tile, _| tile.draft.is_none() && tile.pending_comments().is_empty()));
+    draw(vcx);
+    vcx.simulate_keystrokes("c");
+    draw(vcx);
+    vcx.simulate_input("Cover reconnect here");
+    vcx.simulate_keystrokes("ctrl-enter");
+    wait(vcx, "range comment to appear inline as pending", |tile| {
+        tile.draft.is_none()
+            && tile.pending_comments().first().is_some_and(|c| c.body == "Cover reconnect here")
+            && tile.patch.pending.values().any(|rows| rows.contains(&0))
+    });
+    run(&tile, vcx, Action::PrDiffDeleteComment);
+    assert_eq!(vcx.pending_prompt().unwrap().0, "Delete pending comment?");
+    vcx.simulate_prompt_answer("Cancel");
+    run(&tile, vcx, Action::PrDiffDiscard);
+    assert_eq!(vcx.pending_prompt().unwrap().0, "Discard pending review?");
+    vcx.simulate_prompt_answer("Cancel");
+    draw(vcx);
+    vcx.simulate_keystrokes("shift-s");
+    draw(vcx);
+    vcx.simulate_input("Please add a test");
+    vcx.simulate_keystrokes("tab enter ctrl-enter");
+    wait(vcx, "submitted comment to replace the pending review", |tile| {
+        tile.draft.is_none()
+            && tile.detail.pending_review.is_none()
+            && tile.detail.threads.iter().any(|t| t.comments.iter().any(|c| c.body == "Cover reconnect here"))
+    });
+    assert_eq!(
+        fake.requests()
+            .iter()
+            .filter(|req| req.json()["query"].as_str().is_some_and(|q| q.starts_with("mutation")))
+            .count(),
+        2
+    );
+}
+
+#[gpui::test]
+fn keyboard_cannot_approve_the_viewers_own_pr(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    cx.update(|cx| assert!(crate::keys::install(cx, &Default::default()).is_empty()));
+    let (host, vcx) = cx.add_window_view(|window, cx| {
+        let kind = crate::shell::ViewKind::PrDiff { session: crate::shell::SessionKey(1) };
+        let theme = Theme::build(0);
+        let diff = cx.new(|cx| {
+            let mut tile = sample::tile(theme.clone(), cx);
+            tile.detail.viewer_is_author = true;
+            tile
+        });
+        let mut host =
+            crate::tile_views::TileView::new(kind, theme, std::rc::Rc::new(mu_front::keymap::Keymap::defaults()), cx);
+        host.set_pr_diff(diff, cx);
+        host.focus_view(window, cx);
+        host
+    });
+    let tile = host.read_with(vcx, |host, _| host.pr_diff().unwrap());
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.simulate_keystrokes("shift-s");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.simulate_keystrokes("ctrl-1");
+    assert!(tile.read_with(vcx, |tile, _| {
+        tile.write_error.as_ref().is_some_and(|note| note.text.contains("your own pull request"))
+            && matches!(
+                tile.draft.as_ref().map(|d| &d.kind),
+                Some(write::DraftKind::Submit(mu_github::ReviewEvent::Comment))
+            )
+    }));
+}
+#[gpui::test]
+fn a_reverse_range_is_ordered_and_does_not_cross_a_hunk(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (tile, vcx) = cx.add_window_view(|_, cx| sample::tile(Theme::build(0), cx));
+    tile.update(vcx, |tile, _| {
+        let file = tile.file.unwrap();
+        tile.files[file].patch = Some("@@ -1 +1,2 @@\n a\n+b\n@@ -10 +11 @@\n c".into());
+        tile.rebuild_patch();
+        let row = tile.patch.lines[1].0;
+        tile.select_line(row, None);
+        tile.extend_range(true).unwrap();
+        assert_eq!(tile.line, Some(row), "a range stops at the hunk break");
+        tile.extend_range(false).unwrap();
+        let anchor = tile.line_anchor().unwrap();
+        assert_eq!((anchor.start, anchor.line, anchor.side), (Some((1, DiffSide::Right)), 2, DiffSide::Right));
+    });
+}

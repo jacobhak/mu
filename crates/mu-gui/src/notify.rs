@@ -1,6 +1,5 @@
 //! OS notifications: one per `[notify]` event the user is not looking at, titled with the
-//! session, subtitled with its host, and saying what happened. A click sends the session back to the shell, which
-//! focuses it. The OS sits behind `Poster`, so the rules and the wording are tested without it.
+//! session, subtitled with its host, and saying what happened. A click sends its target back to the shell.
 
 use crate::shell::SessionKey;
 use crate::ux;
@@ -67,6 +66,9 @@ pub fn describe(event: &Event) -> Notification {
         NotifyKind::JobDone if detail.is_empty() => "A background job finished".into(),
         NotifyKind::JobDone => format!("Job {detail} finished"),
         NotifyKind::Locked => "State locked: unlock to continue".into(),
+        NotifyKind::PrChecksFailed => format!("PR {detail}: checks failed"),
+        NotifyKind::PrReview => format!("PR {detail}"),
+        NotifyKind::PrMerged => format!("PR {detail}: merged"),
     };
     let title = if event.title.is_empty() { "mu" } else { event.title.as_str() };
     Notification { title: title.into(), subtitle: event.host.clone(), body }
@@ -135,15 +137,26 @@ impl Poster for Quiet {
     fn post(&self, _: &Notification, _: Box<dyn FnOnce() + Send>) {}
 }
 
-/// Posts the events the rules allow. A click sends the session to `clicks`; the shell reads them.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Click {
+    Session(SessionKey),
+    /// A PR of the session in list row `row`; clicking opens that PR, not the session's current one.
+    Pr {
+        row: String,
+        pr: (mu_github::Repo, u64),
+        profile_generation: u64,
+    },
+}
+
+/// Posts the events the rules allow and forwards clicks to the shell.
 pub struct Notifier {
     switches: MuNotify,
     poster: Box<dyn Poster>,
-    clicks: UnboundedSender<SessionKey>,
+    clicks: UnboundedSender<Click>,
 }
 
 impl Notifier {
-    pub fn new(switches: MuNotify, poster: Box<dyn Poster>, clicks: UnboundedSender<SessionKey>) -> Self {
+    pub fn new(switches: MuNotify, poster: Box<dyn Poster>, clicks: UnboundedSender<Click>) -> Self {
         Self { switches, poster, clicks }
     }
 
@@ -162,6 +175,10 @@ impl Notifier {
     /// The entry point for every source of notifications (the session's events, and the watchers that follow other
     /// agents). Posts `event` for `session` when `wanted` says so, and returns whether it did.
     pub fn handle(&self, session: SessionKey, event: &Event, seen: Seen) -> bool {
+        self.handle_target(Click::Session(session), event, seen)
+    }
+
+    pub fn handle_target(&self, target: Click, event: &Event, seen: Seen) -> bool {
         if !wanted(&self.switches, event.kind, seen) {
             return false;
         }
@@ -169,7 +186,7 @@ impl Notifier {
         self.poster.post(
             &describe(event),
             Box::new(move || {
-                ux::gone::send(clicks.send(session));
+                ux::gone::send(clicks.send(target));
             }),
         );
         true
@@ -275,7 +292,25 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing is clicked yet");
         let click = fake.clicks.lock().unwrap().pop().unwrap();
         click();
-        assert_eq!(rx.try_recv().ok(), Some(key));
+        assert_eq!(rx.try_recv().ok(), Some(Click::Session(key)));
+    }
+
+    #[test]
+    fn pr_notices_follow_focus_and_click_through_to_the_owner() {
+        let fake = Fake::default();
+        let (tx, mut rx) = unbounded_channel();
+        let notifier = Notifier::new(MuNotify::default(), Box::new(fake.clone()), tx);
+        let repo = mu_github::Repo { host: "github.com".into(), owner: "acme".into(), name: "mu".into() };
+        let target = || Click::Pr { row: "owner".into(), pr: (repo.clone(), 1), profile_generation: 1 };
+        let failure = event(NotifyKind::PrChecksFailed, "mu#1");
+        assert!(!notifier.handle_target(target(), &failure, seen(true, true, false)));
+        assert!(!notifier.handle_target(target(), &failure, seen(false, false, true)));
+        assert!(!notifier.handle_target(target(), &event(NotifyKind::PrMerged, "mu#1"), seen(false, false, false)));
+        assert!(notifier.handle_target(target(), &failure, seen(true, false, false)));
+        assert_eq!(fake.posted.lock().unwrap().len(), 1);
+        assert_eq!(fake.posted.lock().unwrap()[0].body, "PR mu#1: checks failed");
+        fake.clicks.lock().unwrap().pop().unwrap()();
+        assert_eq!(rx.try_recv().ok(), Some(target()));
     }
 
     #[test]

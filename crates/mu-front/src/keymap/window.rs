@@ -89,9 +89,11 @@ binds! {
 
     // Bars.
     WINDOW_TOGGLE_LEFT_BAR = "window", "toggle_left_bar", ["cmd+b", "ctrl+shift+b", "ctrl+x ["];
-    WINDOW_TOGGLE_RIGHT_BAR = "window", "toggle_right_bar", ["ctrl+x ]"];
+    WINDOW_TOGGLE_RIGHT_BAR = "window", "toggle_right_bar", ["cmd+alt+b", "ctrl+shift+alt+b", "ctrl+x ]"];
     /// Open (if hidden) and focus the left sidebar directly.
     WINDOW_FOCUS_LEFT_BAR = "window", "focus_left_bar", ["cmd+0", "ctrl+shift+0", "ctrl+x s"];
+    /// Open (if hidden) and focus the right sidebar directly.
+    WINDOW_FOCUS_RIGHT_BAR = "window", "focus_right_bar", ["cmd+alt+0", "ctrl+shift+alt+0", "ctrl+x ctrl+s"];
     /// Cycle the agent list scope filter (All / Live / Tab / Project).
     WINDOW_CYCLE_AGENT_SCOPE = "window", "cycle_agent_scope", ["ctrl+x f"];
     /// Cycle the agent list grouping (State / Project / Flat).
@@ -100,6 +102,9 @@ binds! {
     // Views and layouts.
     /// Open a view (agent list, review, jobs, plan, files) in the focused tile.
     WINDOW_OPEN_VIEW = "window", "open_view", ["ctrl+x v"];
+    /// Show the focused session's pull request panel.
+    WINDOW_SHOW_PR = "window", "show_pr", ["ctrl+x ctrl+p"];
+    WINDOW_SHOW_PULL_REQUESTS = "window", "show_pull_requests", ["ctrl+x ctrl+r"];
     /// Pin the view to its session, or unpin it.
     WINDOW_PIN_VIEW = "window", "pin_view", ["ctrl+x p"];
     WINDOW_SAVE_LAYOUT = "window", "save_layout", ["ctrl+x r w"];

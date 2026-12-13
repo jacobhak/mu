@@ -36,11 +36,39 @@ pub struct Style {
 pub struct Refs {
     src: Arc<dyn RefSource>,
     waiting: AtomicBool,
+    on_pr: Option<OpenPr>,
 }
+
+type OpenPr = Rc<dyn Fn(mu_base::prlink::PrTarget, &mut Window, &mut App)>;
 
 impl Refs {
     pub fn new(src: Arc<dyn RefSource>) -> Rc<Refs> {
-        Rc::new(Refs { src, waiting: AtomicBool::new(false) })
+        Rc::new(Refs { src, waiting: AtomicBool::new(false), on_pr: None })
+    }
+
+    pub fn with_prs(src: Arc<dyn RefSource>, on_pr: OpenPr) -> Rc<Self> {
+        Rc::new(Refs { src, waiting: AtomicBool::new(false), on_pr: Some(on_pr) })
+    }
+
+    pub fn chips(self: &Rc<Self>, t: &Theme, md: &Markdown) -> Vec<RefInfo> {
+        let mut cur = Cur {
+            t,
+            ev: &md.doc.0,
+            pos: 0,
+            linked: true,
+            web_only: false,
+            refs: Some(Self::new(self.src.clone())),
+            look: Look::body(t, false),
+            key: 0,
+            para: 0,
+            select: None,
+        };
+        let mut spans = Vec::new();
+        while cur.pos < cur.ev.len() {
+            cur.collect_spans(&mut spans, false);
+            cur.pos += 1;
+        }
+        spans.into_iter().flat_map(|(_, p)| p.chips.into_iter().map(|c| c.info)).collect()
     }
 
     /// Whether a reference was waiting for an answer since this was last asked.
@@ -50,25 +78,28 @@ impl Refs {
 }
 
 /// `Refs` as the linker reads it, noting the lookups that have no answer yet.
-struct Watching<'a>(&'a Refs);
+struct Watching<'a> {
+    src: &'a dyn RefSource,
+    waiting: &'a AtomicBool,
+}
 
 impl RefSource for Watching<'_> {
     fn session_repo(&self) -> Option<mu_front::github::Repo> {
-        self.0.src.session_repo()
+        self.src.session_repo()
     }
 
     fn known_repos(&self) -> Vec<mu_front::github::Repo> {
-        self.0.src.known_repos()
+        self.src.known_repos()
     }
 
     fn dir(&self) -> Option<PathBuf> {
-        self.0.src.dir()
+        self.src.dir()
     }
 
     fn lookup(&self, key: &mu_front::github::RefKey) -> RefState {
-        let state = self.0.src.lookup(key);
+        let state = self.src.lookup(key);
         if matches!(state, RefState::Unknown | RefState::Pending) {
-            self.0.waiting.store(true, Ordering::Relaxed);
+            self.waiting.store(true, Ordering::Relaxed);
         }
         state
     }
@@ -220,7 +251,7 @@ pub fn selected_text(md: &Markdown, linked: bool, refs: Option<&Refs>, range: Te
     };
     let mut spans = Vec::new();
     while cur.pos < cur.ev.len() {
-        cur.collect_spans(&mut spans);
+        cur.collect_spans(&mut spans, true);
         cur.pos += 1;
     }
     let mut parts = Vec::new();
@@ -403,7 +434,7 @@ impl Inline {
     /// The references that exist become chips, unless they are in code or in a link.
     fn link_refs(&mut self, refs: &Refs) {
         let mut marks = Vec::new();
-        for l in link_references(&self.text, &Watching(refs)) {
+        for l in link_references(&self.text, &Watching { src: refs.src.as_ref(), waiting: &refs.waiting }) {
             if covered(&self.segs, &l.range) {
                 continue;
             }
@@ -719,7 +750,8 @@ impl<'a> Cur<'a> {
                 n += 1;
                 let id = crate::ux::press::child_id(base.clone(), n.to_string());
                 let lit = item_selection(selected.as_ref(), &(seg_at..at)).is_some();
-                let chip = chip_el(t, id, &p.chips[seg.sty.chip as usize - 1], text, lit);
+                let on_pr = self.refs.as_ref().and_then(|r| r.on_pr.clone());
+                let chip = chip_el(t, id, &p.chips[seg.sty.chip as usize - 1], text, lit, on_pr);
                 // A chip has no characters to point at: a press lands before it, a drag over it after it.
                 let seg_end = at;
                 let at_chip: OffsetAt = Rc::new(move |_, down| if down { seg_at } else { seg_end });
@@ -766,7 +798,7 @@ impl<'a> Cur<'a> {
     }
 
     /// Walks the same block/span structure as `blocks` and records each text with its span for `selected_text`.
-    fn collect_spans(&mut self, out: &mut Vec<(u64, Inline)>) {
+    fn collect_spans(&mut self, out: &mut Vec<(u64, Inline)>, code: bool) {
         while let Some(e) = self.cur() {
             let start = self.pos;
             match e {
@@ -782,12 +814,15 @@ impl<'a> Cur<'a> {
                 }
                 Ev::Start(Open::BlockQuote) | Ev::Start(Open::Container) => {
                     self.pos += 1;
-                    self.collect_spans(out);
+                    self.collect_spans(out, code);
                     self.close();
                 }
                 Ev::Start(Open::CodeBlock(lang)) => {
                     self.pos += 1;
                     let body = self.code_body();
+                    if !code {
+                        continue;
+                    }
                     self.para += 1; // matches the code block id increment in `blocks`
                     let lines = highlighted(lang, &body);
                     for line in lines.iter() {
@@ -815,7 +850,7 @@ impl<'a> Cur<'a> {
                                     }
                                     _ => {}
                                 }
-                                self.collect_spans(out);
+                                self.collect_spans(out, code);
                                 self.close();
                             }
                             Ev::End(_) => break,
@@ -1088,8 +1123,8 @@ fn chip_tip(c: &Chip) -> String {
 }
 
 /// A reference in prose: its glyph and its label in the state's colour, no pill, underlined under the pointer. A
-/// click opens its page; the tooltip says what it is.
-fn chip_el(t: &Theme, id: ElementId, c: &Chip, written: &str, selected: bool) -> AnyElement {
+/// click opens the reference; the tooltip says what it is.
+fn chip_el(t: &Theme, id: ElementId, c: &Chip, written: &str, selected: bool, on_pr: Option<OpenPr>) -> AnyElement {
     let label = c.display.clone().unwrap_or_else(|| written.to_string());
     let mut el = div()
         .when(selected, |d| d.bg(t.text_selection))
@@ -1105,13 +1140,30 @@ fn chip_el(t: &Theme, id: ElementId, c: &Chip, written: &str, selected: bool) ->
         _ => el.child(label),
     };
     let link = c.link.clone();
+    let kind = c.info.kind;
     let chip = crate::ux::press::pressable_link(
         id,
         el,
-        crate::ux::press::KeyRoute::Nav("none: a chip is a link, like the transcript's other links"),
-        move |_, _, cx| open_link(&link, cx),
+        crate::ux::press::KeyRoute::Nav("Full palette: Open reference by number"),
+        move |ev, window, cx| {
+            if let Some(run) = &on_pr
+                && let Some(target) = chip_target(kind, &link, &ev.modifiers(), cx.platform_info().is_mac())
+            {
+                run(target, window, cx);
+            } else {
+                open_link(&link, cx);
+            }
+        },
     );
     crate::ux::press::tip(chip, chip_tip(c)).into_any_element()
+}
+
+fn chip_target(kind: RefKind, url: &str, mods: &gpui::Modifiers, mac: bool) -> Option<mu_base::prlink::PrTarget> {
+    if matches!(kind, RefKind::Pr(_)) && !(if mac { mods.platform } else { mods.control }) {
+        mu_base::prlink::parse_pr_url(url)
+    } else {
+        None
+    }
 }
 
 /// The run of text `sty` makes, `len` bytes long.
@@ -1278,6 +1330,18 @@ fn open_link(url: &str, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr_chip_clicks_distinguish_github_from_the_panel() {
+        let pr = RefKind::Pr(mu_front::github::PrState::Open);
+        let url = "https://github.com/acme/mu/pull/214";
+        let plain = gpui::Modifiers::none();
+        assert_eq!(chip_target(pr, url, &plain, true).unwrap().number, 214);
+        assert_eq!(chip_target(pr, url, &plain, false).unwrap().number, 214);
+        assert!(chip_target(pr, url, &gpui::Modifiers { platform: true, ..plain }, true).is_none());
+        assert!(chip_target(pr, url, &gpui::Modifiers { control: true, ..plain }, false).is_none());
+        assert!(chip_target(RefKind::Commit, url, &plain, true).is_none());
+    }
 
     /// The inline run of the first paragraph of `src`.
     fn inline_of(src: &str, linked: bool) -> Inline {

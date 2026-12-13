@@ -151,7 +151,7 @@ mod tests {
             [NotifyKind::Request, NotifyKind::TurnEnd, NotifyKind::TurnFailed, NotifyKind::JobDone, NotifyKind::Locked];
         let defaults = MuNotify::default();
         assert_eq!(ALL.map(|k| gate(k, &defaults, false).is_some()), [true, true, false, false, false]);
-        let all = MuNotify { request: true, turn_end: true, turn_failed: true, job_done: true, locked: true };
+        let all = MuNotify { turn_failed: true, job_done: true, locked: true, ..defaults };
         for k in ALL {
             assert_eq!(gate(k, &all, false), Some(k));
             assert_eq!(gate(k, &all, true), None, "{k:?} while catching up");
