@@ -164,6 +164,8 @@ pub enum SessionEvent {
     },
     /// The draft gave up waiting for its agent: whatever the start makes is not attached.
     CancelStart,
+    /// The user confirmed a host in the draft's picker.
+    PickedHost(DraftHost),
     /// A narrowed list for the palette (`/resume`, `/plans`, `/rewind`, `/copy`, `/open`).
     Picker {
         kind: Kind,
@@ -306,6 +308,7 @@ pub struct SessionView {
     child: Option<Running>,
     /// Scroll handle for the active request dock's document or context card.
     dock_scroll: gpui::ScrollHandle,
+    choice_scroll: gpui::ScrollHandle,
     /// Scroll handle for this tile's todo overlay.
     todo_scroll: gpui::ScrollHandle,
     _subs: Vec<Subscription>,
@@ -404,6 +407,7 @@ impl SessionView {
             home,
             child: None,
             dock_scroll: gpui::ScrollHandle::new(),
+            choice_scroll: gpui::ScrollHandle::new(),
             todo_scroll: gpui::ScrollHandle::new(),
             _subs: subs,
         };
@@ -591,7 +595,8 @@ impl SessionView {
             Some(tile::Open::Host) => {
                 let Some(host) = d.places.hosts().into_iter().nth(n) else { return };
                 d.dir = d.places.dir_on(&host, &d.local_dir);
-                d.host = host;
+                d.host = host.clone();
+                cx.emit(SessionEvent::PickedHost(host));
                 self.close_place(window, cx);
             }
             Some(tile::Open::Folder) => {

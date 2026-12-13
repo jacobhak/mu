@@ -1919,11 +1919,14 @@ mod opening {
 
     #[test]
     fn fit_needs_room_for_one_more_column_beside_the_open_bars() {
-        assert!(fits(1500.0, (false, false), 2, 500));
-        assert!(!fits(1500.0, (false, false), 3, 500));
-        assert!(fits(1500.0, (true, false), 1, 500), "(1500 - 261) / 2");
-        assert!(!fits(1500.0, (true, false), 2, 500), "(1500 - 261) / 3");
-        assert!(!fits(1500.0, (true, true), 1, 500), "(1500 - 261 - 301) / 2");
+        let left = Some(metrics::LEFT_BAR_W);
+        let right = Some(metrics::RIGHT_BAR_W);
+        assert!(fits(1500.0, [None, None], 2, 500));
+        assert!(!fits(1500.0, [None, None], 3, 500));
+        assert!(fits(1500.0, [left, None], 1, 500), "(1500 - 261) / 2");
+        assert!(!fits(1500.0, [left, None], 2, 500), "(1500 - 261) / 3");
+        assert!(!fits(1500.0, [left, right], 1, 500), "(1500 - 261 - 301) / 2");
+        assert!(!fits(1500.0, [Some(500.0), None], 1, 500), "a wider sidebar leaves less room to split");
     }
 
     #[gpui::test]

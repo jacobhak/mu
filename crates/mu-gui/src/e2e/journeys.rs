@@ -540,6 +540,40 @@ fn dragging_a_divider_resizes_its_split_and_stays_within_the_limits(cx: &mut Tes
 }
 
 #[gpui::test]
+fn dragging_the_left_sidebar_resizes_it_and_keeps_room_for_the_session(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    app.press("ctrl-x s");
+    let handle = |app: &mut App| app.bounds("left-sidebar-divider").expect("the open sidebar has a resize handle");
+    let width = |app: &mut App| app.bounds("left-sidebar").expect("the sidebar is open").size.width;
+    let start = width(&mut app);
+    let from = handle(&mut app).center();
+    app.drag(from, gpui::point(from.x + px(100.0), from.y));
+    let wider = width(&mut app);
+    assert!((f32::from(wider - start) - 100.0).abs() < 2.0, "the sidebar follows the drag");
+
+    let viewport = app.vcx.update(|window, _| window.viewport_size().width);
+    let from = handle(&mut app).center();
+    app.drag(from, gpui::point(viewport - px(2.0), from.y));
+    let widest = width(&mut app);
+    assert!(widest > wider && f32::from(widest) <= f32::from(viewport) / 2.0, "growing leaves room for the session");
+
+    let at = handle(&mut app).center();
+    app.drag(gpui::point(at.x + px(60.0), at.y), gpui::point(at.x + px(120.0), at.y));
+    assert_eq!(width(&mut app), widest, "a drag started in the session does not resize the sidebar");
+
+    let from = handle(&mut app).center();
+    app.drag(from, gpui::point(px(2.0), from.y));
+    let narrow = width(&mut app);
+    assert!(narrow > px(100.0) && narrow < start, "shrinking leaves a usable sidebar");
+
+    app.press("ctrl-x [");
+    assert!(app.bounds("left-sidebar-divider").is_none(), "a hidden sidebar has no resize handle");
+    app.press("ctrl-x [");
+    assert_eq!(width(&mut app), narrow, "reopening the sidebar restores its width");
+}
+
+#[gpui::test]
 fn an_agent_that_does_not_start_gives_the_message_back_and_says_why(cx: &mut TestAppContext) {
     let env = env();
     env.agents_fail_to_start("no agent for you");
@@ -868,6 +902,117 @@ fn draft_on(app: &mut App, host: &str, dir: &std::path::Path) {
     app.press("enter");
     let want = (crate::places::DraftHost::Remote(host.to_string()), dir.to_path_buf());
     assert_eq!(app.vcx.read_entity(&view, |v, _| v.draft_place()), Some(want), "the draft is where it was sent");
+}
+
+#[gpui::test]
+fn a_new_draft_preselects_the_last_host_picked(cx: &mut TestAppContext) {
+    use crate::places::DraftHost;
+    use crate::views::session::row_id;
+
+    let _env = remote_env();
+    let mut app = App::launch(cx);
+    app.wait_for("the remote to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == "here"))
+    });
+    let first = app.session();
+    let host = |app: &App, view: &Entity<SessionView>| app.vcx.read_entity(view, |v, _| v.draft_place().unwrap().0);
+    assert_eq!(host(&app, &first), DraftHost::Local);
+    app.click("place-host");
+    let rows = app.vcx.read_entity(&first, |v, _| v.place_rows());
+    let here = rows.iter().position(|name| name == "here").unwrap();
+    app.wait_for("the remote row", |app| app.bounds(row_id(here)).is_some());
+    app.click(row_id(here));
+
+    let remote = DraftHost::Remote("here".into());
+    app.press("cmd-t");
+    let next = app.newest_session();
+    assert_eq!(host(&app, &next), remote);
+    app.click("place-host");
+    app.wait_for("the host picker", |app| app.bounds(row_id(1)).is_some());
+    app.press("enter");
+    assert_eq!(host(&app, &next), remote, "Return confirms the preselected remote");
+
+    app.press("cmd-t");
+    app.click("place-host");
+    app.wait_for("the local row", |app| app.bounds(row_id(0)).is_some());
+    app.click(row_id(0));
+    app.press("cmd-t");
+    let next = app.newest_session();
+    assert_eq!(host(&app, &next), DraftHost::Local, "picking this machine replaces the remembered remote");
+    assert_eq!(host(&app, &first), remote, "a later choice does not move an existing draft");
+}
+
+#[gpui::test]
+fn a_new_draft_falls_back_to_this_machine_when_the_last_host_is_unlisted(cx: &mut TestAppContext) {
+    use crate::places::DraftHost;
+    use crate::views::session::row_id;
+
+    let env = env();
+    let listing = env.home.join("draft-host-listing");
+    let remote = json!({"remote": "preferred", "new": ["/bin/false"]});
+    let other = json!({"remote": "other", "new": ["/bin/false"]});
+    let feeds = json!([["/bin/cat", listing]]);
+    std::fs::write(env.home.join("config.toml"), format!("[sessions]\nsources = {feeds}\n")).unwrap();
+    std::fs::write(&listing, format!("{other}\n{remote}\n")).unwrap();
+    let mut app = App::launch(cx);
+    app.wait_for("both hosts to be listed", |app| app.shell.read_with(&app.vcx, |s, _| s.remote_targets().len() == 2));
+    app.click("place-host");
+    app.wait_for("the preferred row", |app| app.bounds(row_id(2)).is_some());
+    app.click(row_id(2));
+    let first = app.session();
+    let preferred = DraftHost::Remote("preferred".into());
+    let host = |app: &App, view: &Entity<SessionView>| app.vcx.read_entity(view, |v, _| v.draft_place().unwrap().0);
+    assert_eq!(host(&app, &first), preferred);
+
+    std::fs::write(&listing, format!("{other}\n")).unwrap();
+    app.wait_for("only the other remote to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_targets() == ["other"])
+    });
+    app.press("cmd-t");
+    let next = app.newest_session();
+    assert_eq!(
+        app.vcx.read_entity(&next, |v, _| v.draft_place()),
+        Some((DraftHost::Local, crate::launch::start_dir())),
+        "an unavailable preference starts a local draft in the local folder, not on another remote"
+    );
+
+    std::fs::write(&listing, format!("{other}\n{remote}\n")).unwrap();
+    app.wait_for("the preferred remote to return", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_targets().len() == 2)
+    });
+    app.press("cmd-t");
+    let next = app.newest_session();
+    assert_eq!(host(&app, &next), preferred, "falling back did not forget the user's choice");
+}
+
+#[gpui::test]
+fn a_new_draft_remembers_the_host_of_an_older_draft_that_started(cx: &mut TestAppContext) {
+    use crate::places::DraftHost;
+    use crate::views::session::row_id;
+
+    let _env = remote_env();
+    let mut app = App::launch(cx);
+    let older = app.session();
+    app.wait_for("the remote to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == "here"))
+    });
+    app.press("cmd-t");
+    app.click("place-host");
+    app.wait_for("the remote row", |app| app.bounds(row_id(1)).is_some());
+    app.click(row_id(1));
+    app.press("cmd-w");
+
+    send(&mut app, "hello");
+    app.wait_for("the older local draft's reply", |app| {
+        app.vcx.read_entity(&older, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    app.press("cmd-t");
+    let next = app.newest_session();
+    assert_eq!(
+        app.vcx.read_entity(&next, |v, _| v.draft_place().unwrap().0),
+        DraftHost::Local,
+        "starting the older draft supersedes the remembered remote"
+    );
 }
 
 /// A remote agent's request is answered from its tile, and the agent started where the draft said, not recorded as

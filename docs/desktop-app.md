@@ -31,6 +31,8 @@ On a first launch the app opens one window with one tab (a later launch, with wi
 
 **The host.** Setting up providers, reading Settings, the start-up offers and the review and files views need the agent's host, not an agent. For this machine the app starts `mu host --stdio` with the first tile and answers those calls from it, so they work in a draft, with no agent, and while a turn runs. For an agent on another machine they go through that agent's own connection, and a running turn on it keeps them busy ("busy — Esc to abort first"). The host holds no session and exits with the app.
 
+New drafts start on the host last chosen or used to start a session in this profile while the app is running. If that host is unavailable, the draft starts on this machine.
+
 **One I/O thread.** Every connection the app makes (a session, an observer, the host) is a task on one I/O thread, so the thread count does not grow with the number of agents listed.
 
 **Memory.** A tile never holds a whole conversation. The limits are fixed (they are not settings, so they cannot be loosened by accident) and live in `crates/mu-front/src/limits.rs`:
@@ -111,6 +113,8 @@ An option of the agent's `ask` can carry an artifact: an image, a markdown or pl
 - `tile` (the default): the artifact fills the session's tile body, with the highlighted option's name and an A/B/C switcher in the tile header.
 - `beside`: the artifact has its own pane beside the session tile and follows the highlight; its × closes it until the highlight moves.
 
+Option descriptions wrap. Scroll the choices to read longer ones. Click a picture or press Space to open it in **Quick Look**. Zoom and pan to inspect a sketch, then press Esc to return without answering.
+
 ← / → move the highlight (as does a click on the switcher), a digit picks an option, Tab adds a note, Space and Shift+Space page through a long document, and `o` (`overlay.open_artifact`) opens a page in the browser, or a file in the system's app: the file itself when the agent runs on this machine, and for an agent on another machine a copy of it, which the card's **Open a Copy** button makes too. A page is never opened by itself. A link in a document is clickable only when it is a web address. The app refuses to open a file whose extension, or the extension of the file a symlink resolves to, is `app`, `command`, `desktop`, `terminal`, `scpt`, `workflow`, `jar`, `dmg`, `pkg`, `exe`, `bat`, `cmd`, `com`, `msi`, `ps1`, `lnk`, `url`, `webloc`, `inetloc`, `sh`, `bash`, `zsh`, `fish`, `py`, `pl`, `rb`, `js`, `applescript`, `osascript`, `run`, `bin` or `appimage` (`NEVER_OPEN`); it opens any other file, so the system's app for that type decides what happens. A document is read from disk a page at a time (`ARTIFACT_PAGE_BYTES`, 64 KB); an image is at most 5 MB and a document at most 8 MB. For an agent on another machine the app fetches the image or document through the host (`image_bytes`) when the question arrives. The terminal shows no strip: the option's preview names the artifact, and `o` opens a web page or a file on the machine mu runs on; for a file of a remote agent the terminal only shows the path, and its hint does not offer `o`.
 
 ## Agent list, observers and remote agents
@@ -124,11 +128,15 @@ The agent list lists `mu agent list --json` (refreshed every 2 s and when the wi
 - `split`: a split of the focused tile.
 - `tab`: a new tab.
 
+New Session follows the same placement setting, without reusing an empty draft under `fit`, `split` or `tab`. Explicit split and new-tab commands keep their own placement.
+
 An untouched empty draft (no text, no attachments, nothing sent) is filled in place by `fit` and `split`, and by `tab` when it is its tab's only tile, rather than left beside the session; a draft with text is never overwritten. One-off overrides: Cmd-click (Ctrl-click on Linux) or `Cmd+Enter` / `Ctrl+Enter` opens in a new tab, Alt-click or `Alt+Enter` in a split, Shift-click or `Shift+Enter` in the focused tile (`jobs.open_tab`, `jobs.open_split`, `jobs.open_replace`). Both settings are in Settings under Appearance.
 
 While the sidebar is unfocused, its selection highlight follows the active tab's focused session (no row is highlighted when that session is not listed). Focusing the sidebar starts the keyboard cursor on that same row.
 
 The left sidebar belongs to the window: it is shown or hidden the same in every tab, a new tab shows it as the others do, and a focus on it stays on it when you switch tabs. The right sidebar is per tab. A `workspace.json` from an older version, which kept the left sidebar per tab, restores the active tab's.
+
+Drag the right edge of the left sidebar to resize it across the window's tabs. Fit uses the space left after resizing.
 
 `[gui] agent_group = "project"` groups the cards under one folder line per project (folder name, a chevron that folds it, and the row count while folded); the cards then leave the project name out, and `project_rows` cuts a folder at "Show more". As a tile the list is a table with a Project column (not when grouped).
 

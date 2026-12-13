@@ -73,7 +73,7 @@ fn selector((kind, n): (&'static str, usize)) -> String {
 /// The dock above the composer for the session's dialogs; `None` when none is shown.
 #[cfg(feature = "shots")]
 pub fn dock(c: &ViewCtx, d: &Dialogs<Dock>, km: &Keymap, click: Option<&Click>) -> Option<AnyElement> {
-    dock_with(c, d, km, click, None)
+    dock_with(c, d, km, click, None, None)
 }
 
 pub fn dock_with(
@@ -82,11 +82,12 @@ pub fn dock_with(
     km: &Keymap,
     click: Option<&Click>,
     scroll: Option<&gpui::ScrollHandle>,
+    choices: Option<&gpui::ScrollHandle>,
 ) -> Option<AnyElement> {
     let shown = d.shown.as_ref()?;
     let queue = dock::place(d);
     let body = match shown {
-        Dock::Ask(a) => ask(c, a, queue, click, scroll),
+        Dock::Ask(a) => ask(c, a, queue, click, scroll, choices),
         Dock::Approve(a) => approval(c, a, queue, click),
         Dock::Review(r) => review(c, r, queue, click, scroll),
         Dock::Secret(s) => secret(c, s, queue, click),
@@ -337,12 +338,19 @@ enum Kind {
     Confirm,
 }
 
-fn ask(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>, scroll: Option<&gpui::ScrollHandle>) -> Div {
+fn ask(
+    c: &ViewCtx,
+    a: &AskState,
+    queue: Queue,
+    click: Option<&Click>,
+    scroll: Option<&gpui::ScrollHandle>,
+    choices: Option<&gpui::ScrollHandle>,
+) -> Div {
     if a.on_review() {
         return ask_review(c, a, queue, click);
     }
     if let Some(flow) = a.strip() {
-        return ask_strip(c, a, flow, queue, click, scroll);
+        return ask_strip(c, a, flow, queue, click, scroll, choices);
     }
     let t = c.t;
     let q = a.question();
@@ -444,6 +452,7 @@ fn ask_strip(
     queue: Queue,
     click: Option<&Click>,
     scroll: Option<&gpui::ScrollHandle>,
+    choices: Option<&gpui::ScrollHandle>,
 ) -> Div {
     let t = c.t;
     let q = a.question();
@@ -480,33 +489,19 @@ fn ask_strip(
             checked: false,
             recommended: q.recommended == Some(i),
         };
-        let fg = |normal| row_fg(t, state.selected, c.focused, normal);
-        let mut name = div().flex().items_center().gap(pt(metrics::GRID)).min_w_0().child(press::truncated(
-            press::child_id("choice-label", keys::pick_hint(i)),
-            div().min_w_0().child(o.label.clone()),
-            o.label.clone(),
-        ));
-        if state.recommended {
-            name = name.child(small(t).flex_none().text_color(fg(t.secondary)).child("Recommended"));
-        }
-        let mut label = div().flex_1().min_w_0().flex().flex_col().child(name);
-        if let Some(d) = o.description.as_deref().filter(|d| !d.is_empty()) {
-            label = label.child(press::truncated(
-                press::child_id("choice-description", keys::pick_hint(i)),
-                small(t).min_w_0().text_color(fg(t.secondary)).child(d.to_string()),
-                d.to_string(),
-            ));
-        }
-        let r = row(t, state.selected, c.focused)
-            .py(pt(metrics::GRID))
-            .when(flow == StripFlow::Row, |r| r.flex_1().min_w_0())
-            .child(label)
-            .child(shortcut(t, &keys::pick_hint(i)).text_color(fg(t.secondary)));
+        let r = option_row(c, Kind::Single, i, o, state)
+            .when(flow == StripFlow::Row, |r| r.flex_1().min_w(pt(metrics::BANNER_TEXT_MIN_W)));
         pressable(r, ("dock-row", i), Press::Row(i), click)
     };
     let mut options = div()
+        .id("ask-strip")
         .flex()
-        .when(flow == StripFlow::Column, |d| d.flex_col())
+        .flex_col()
+        .overflow_y_scroll()
+        .when_some(choices, |d, h| d.track_scroll(h))
+        .min_h_0()
+        .max_h(pt(metrics::ROW_H * 6.0))
+        .when(flow == StripFlow::Row, |d| d.flex_row().flex_wrap())
         .gap(pt(metrics::GRID))
         .children(q.options.iter().enumerate().map(|(i, o)| cell(i, o)));
     // Other and Skip follow the options, as in the dialog.
@@ -514,7 +509,7 @@ fn ask_strip(
     let mut at = q.options.len();
     if let Some(label) = sel.free.as_deref() {
         let free = free_row(c, label, &sel.text, cur == Some(Row::Free), sel.mode == Mode::Text)
-            .when(flow == StripFlow::Row, |r| r.flex_1().min_w_0());
+            .when(flow == StripFlow::Row, |r| r.flex_1().min_w(pt(metrics::BANNER_TEXT_MIN_W)));
         options = options.child(pressable(free, ("dock-row", at), Press::Row(at), click));
         at += 1;
     }
@@ -529,7 +524,7 @@ fn ask_strip(
     let note = sel.note.text();
     let note_on = sel.mode == Mode::Note;
     let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on));
-    div().flex().flex_col().gap(pt(metrics::STACK)).child(top).child(options).children(note)
+    div().flex().flex_col().min_h_0().gap(pt(metrics::STACK)).child(top.flex_none()).child(options).children(note)
 }
 
 struct OptionState {
@@ -542,7 +537,8 @@ fn option_row(c: &ViewCtx, kind: Kind, i: usize, o: &AskOption, state: OptionSta
     let t = c.t;
     let selected = state.selected;
     let fg = |normal| row_fg(t, selected, c.focused, normal);
-    let mut name = div().flex().items_center().gap(pt(metrics::GRID)).child(div().child(o.label.clone()));
+    let mut name =
+        div().flex().flex_wrap().items_center().gap(pt(metrics::GRID)).child(div().min_w_0().child(o.label.clone()));
     if state.recommended {
         name = name.child(small(t).text_color(fg(t.secondary)).child("Recommended"));
     }

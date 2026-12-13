@@ -2625,6 +2625,42 @@ mod artifacts {
     }
 
     #[gpui::test]
+    fn a_long_sketch_choice_wraps_and_click_or_space_previews_without_answering(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let (_dir, image) = artifact("sketch.png", PNG);
+        let (mut ask, mut rx) = ask(&["Compact", "Inline"], vec![Some(image.clone()), Some(image.clone())]);
+        let AgentEvent::Ask { questions, .. } = &mut ask else { unreachable!() };
+        questions[0].options[0].description = Some("Keep this explanation readable in a narrow tile. ".repeat(30));
+        let previews = Rc::new(RefCell::new(Vec::new()));
+        let seen = previews.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let SessionEvent::QuickLook { image, number, .. } = ev {
+                    seen.borrow_mut().push((*number, image.data.clone()));
+                }
+            })
+        });
+        event(vcx, &view, ask);
+        vcx.run_until_parked();
+        draw(vcx);
+        let row = vcx.debug_bounds("dock-row-0").unwrap();
+        press(vcx, &view, KeyCode::PageDown);
+        draw(vcx);
+        assert!(
+            vcx.debug_bounds("dock-row-0").unwrap().origin.y < row.origin.y,
+            "page down reveals more of the choice"
+        );
+        let picture = vcx.debug_bounds("artifact-surface").unwrap();
+        vcx.simulate_click(picture.center(), gpui::Modifiers::none());
+        press(vcx, &view, KeyCode::Right);
+        press(vcx, &view, KeyCode::Char(' '));
+        let seen = previews.borrow();
+        assert_eq!(seen.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2]);
+        assert!(seen.iter().all(|(_, data)| mu_base::image::blob_hash(data) == Some(image.blob.as_str())));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[gpui::test]
     fn three_images_fill_the_tile_and_the_arrows_follow_them_until_a_digit_answers(cx: &mut TestAppContext) {
         let (view, vcx) = setup(cx);
         let held: Vec<_> = (1..=3u8).map(|n| artifact(&format!("{n}.png"), &[PNG, &[n; 40]].concat())).collect();

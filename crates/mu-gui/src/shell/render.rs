@@ -71,7 +71,12 @@ impl Shell {
                 let first = part(a, false, *ratio, cx);
                 let second = part(b, true, 1.0 - ratio, cx);
                 let bounds = Rc::new(Cell::new(Bounds::default()));
-                let handle = self.handle(*axis, path.clone(), bounds.clone(), cx);
+                let (split_axis, split_path, split_bounds) = (*axis, path.clone(), bounds.clone());
+                let handle = self.handle(split_axis, "split-divider", cx, move |_| Drag::Split {
+                    path: split_path.clone(),
+                    axis: split_axis,
+                    bounds: split_bounds.clone(),
+                });
                 let measure = {
                     let bounds = bounds.clone();
                     gpui::canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full()
@@ -86,9 +91,15 @@ impl Shell {
         }
     }
 
-    /// A split's divider: a hairline with a few points either side that take the pointer, which turns to the resize
+    /// A divider: a hairline with a small grab area that takes the pointer, which turns to the resize
     /// cursor over it (NSSplitView's thin style: nothing else changes).
-    fn handle(&self, axis: Axis, path: Vec<bool>, bounds: Rc<Cell<Bounds<Pixels>>>, cx: &mut Context<Self>) -> Div {
+    fn handle(
+        &self,
+        axis: Axis,
+        selector: &'static str,
+        cx: &mut Context<Self>,
+        start: impl Fn(&MouseDownEvent) -> Drag + 'static,
+    ) -> Div {
         let t = &self.theme;
         const GRAB: f32 = 3.0;
         let line = divider(t, axis);
@@ -102,19 +113,35 @@ impl Shell {
             Axis::Col => line.absolute().bottom_0().left_0(),
         };
         press::surface_down(
-            h.debug_selector(|| "split-divider".to_string()).child(line),
-            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                this.drag = Some(Drag { path: path.clone(), axis, bounds: bounds.clone() });
+            h.debug_selector(move || selector.to_string()).child(line),
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.drag = Some(start(ev));
                 cx.stop_propagation();
             }),
         )
     }
 
-    /// The pointer moved with a divider held: its split takes the pointer's place as its ratio.
-    fn drag_to(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+    /// The pointer moved with a divider held.
+    fn drag_to(&mut self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let Some(drag) = &self.drag else { return };
-        let b = drag.bounds.get();
-        let (from, size, pos) = match drag.axis {
+        let (path, axis, b) = match drag {
+            Drag::LeftBar { start_x, width } => {
+                let tab = self.tab();
+                let scale = crate::zoom::factor(window);
+                let viewport = f32::from(window.viewport_size().width) / scale;
+                if self.visible_left_bar_width(tab, viewport).is_some() {
+                    let desired = width + f32::from(at.x - *start_x) / scale;
+                    let width = Self::clamp_left_bar_width(tab, viewport, desired);
+                    if width != self.left_bar_width {
+                        self.left_bar_width = width;
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            Drag::Split { path, axis, bounds } => (path, *axis, bounds.get()),
+        };
+        let (from, size, pos) = match axis {
             Axis::Row => (b.origin.x, b.size.width, at.x),
             Axis::Col => (b.origin.y, b.size.height, at.y),
         };
@@ -123,7 +150,7 @@ impl Shell {
             return;
         }
         let ratio = (f32::from(pos) - f32::from(from)) / size;
-        let path = drag.path.clone();
+        let path = path.clone();
         if self.tab_mut().set_ratio(&path, ratio) {
             cx.notify();
         }
@@ -148,8 +175,29 @@ impl Shell {
             .into_any_element()
     }
 
+    pub(super) fn visible_left_bar_width(&self, tab: &Tab, viewport: f32) -> Option<f32> {
+        tab.left.as_ref().filter(|bar| tab.left_on && !bar.views.is_empty())?;
+        Some(Self::clamp_left_bar_width(tab, viewport, self.left_bar_width))
+    }
+
+    pub(super) fn right_bar_width(tab: &Tab) -> Option<f32> {
+        let bar = tab.right.as_ref().filter(|bar| tab.right_on && !bar.views.is_empty())?;
+        Some(if bar.views.iter().any(|v| matches!(v, ViewKind::Pr { .. })) {
+            metrics::PR_BAR_W
+        } else {
+            metrics::RIGHT_BAR_W
+        })
+    }
+
+    fn clamp_left_bar_width(tab: &Tab, viewport: f32, width: f32) -> f32 {
+        let right = Self::right_bar_width(tab).map_or(0.0, |w| w + metrics::DIVIDER);
+        // Leave at least as much room for the center as for the sidebar, even in narrow or zoomed windows.
+        let max = (viewport - right - metrics::DIVIDER).max(0.0) / 2.0;
+        width.clamp(metrics::LEFT_BAR_MIN_W.min(max), max)
+    }
+
     /// A bar holds one view, or several stacked or tabbed. The view that takes the keys is the bar's selected one.
-    fn render_bar(&self, tab: &Tab, side: Side, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_bar(&self, tab: &Tab, side: Side, w: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (bar, on) = match side {
             Side::Left => (tab.left.as_ref(), tab.left_on),
             Side::Right => (tab.right.as_ref(), tab.right_on),
@@ -158,11 +206,6 @@ impl Shell {
         let sel = bar.selected.min(bar.views.len().checked_sub(1)?);
         let t = &self.theme;
         let bar_focused = tab.focus == Focus::Bar(side);
-        let w = match side {
-            Side::Left => metrics::LEFT_BAR_W,
-            Side::Right if bar.views.iter().any(|v| matches!(v, ViewKind::Pr { .. })) => metrics::PR_BAR_W,
-            Side::Right => metrics::RIGHT_BAR_W,
-        };
         let section = |i: usize, kind: &ViewKind, cx: &mut Context<Self>| {
             let focused = bar_focused && i == sel;
             panel()
@@ -215,6 +258,7 @@ impl Shell {
         };
         Some(
             panel()
+                .when(side == Side::Left, |d| d.debug_selector(|| "left-sidebar".into()))
                 .w(pt(w))
                 .h_full()
                 .flex_none()
@@ -396,7 +440,7 @@ impl Shell {
         let idle_keys = (self.note.is_none() && pending.is_empty())
             .then(|| {
                 use mu_front::keymap::{WINDOW_AGENT_PALETTE, WINDOW_FULL_PALETTE, WINDOW_SPLIT};
-                [("Commands", &WINDOW_FULL_PALETTE), ("Agents", &WINDOW_AGENT_PALETTE), ("Split", &WINDOW_SPLIT)]
+                [("Commands", &WINDOW_FULL_PALETTE), ("Agents", &WINDOW_AGENT_PALETTE), ("New Session", &WINDOW_SPLIT)]
                     .into_iter()
                     .filter_map(|(what, b)| c.hint_label(b).map(|k| format!("{k} {what}")))
                     .collect::<Vec<_>>()
@@ -563,16 +607,23 @@ impl Render for Shell {
             Some(z) => self.render_leaf(z, tab, &rects, cx),
             None => self.render_node(&tab.root, &mut Vec::new(), tab, &rects, cx),
         };
-        let body = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h_0()
-            .border_y_1()
-            .border_color(t.separator)
-            .when_some(self.render_bar(tab, Side::Left, cx), |d, b| d.child(b).child(divider(&t, Axis::Row)))
-            .child(div().flex_1().min_w_0().h_full().bg(t.window).child(main))
-            .when_some(self.render_bar(tab, Side::Right, cx), |d, b| d.child(divider(&t, Axis::Row)).child(b));
+        let viewport = f32::from(window.viewport_size().width) / crate::zoom::factor(window);
+        let mut body = div().flex().flex_row().flex_1().min_h_0().border_y_1().border_color(t.separator);
+        if let Some(width) = self.visible_left_bar_width(tab, viewport)
+            && let Some(bar) = self.render_bar(tab, Side::Left, width, cx)
+        {
+            let handle = self.handle(Axis::Row, "left-sidebar-divider", cx, move |ev| Drag::LeftBar {
+                start_x: ev.position.x,
+                width,
+            });
+            body = body.child(bar).child(handle);
+        }
+        body = body.child(div().flex_1().min_w_0().h_full().bg(t.window).child(main));
+        if let Some(width) = Self::right_bar_width(tab)
+            && let Some(bar) = self.render_bar(tab, Side::Right, width, cx)
+        {
+            body = body.child(divider(&t, Axis::Row)).child(bar);
+        }
 
         let root = div()
             .key_context("window")
@@ -625,11 +676,14 @@ impl Render for Shell {
                 let numbering = crate::keys::holds_modifiers_of(&this.km, &mu_front::keymap::WINDOW_AGENT_1, held);
                 this.number_hints(numbering, cx);
             }))
-            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 if ev.dragging() {
-                    this.drag_to(ev.position, cx);
+                    this.drag_to(ev.position, window, cx);
+                } else {
+                    this.drag = None;
                 }
-            }));
+            }))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|this, _, _, _| this.drag = None));
         // A click on blank space focuses the shell's own handle: the composer takes the keys back. A held
         // divider lets go.
         press::surface_up(

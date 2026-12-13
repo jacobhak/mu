@@ -242,7 +242,7 @@ pub const MENUS: &[Menu] = &[
             i("Minimize", Target::System(System::Minimize)),
             i("Zoom", k("window", "zoom_window")),
             s("Next Window", k("window", "next_window")),
-            s("Split", k("window", "split")),
+            s("New Session", k("window", "split")),
             i("Split Right", k("window", "split_right")),
             i("Split Down", k("window", "split_down")),
             s("Focus Next Tile", k("window", "focus_next")),

@@ -187,7 +187,7 @@ The terminal never reads these. The frequent actions sit on the platform's modif
 | `new_window_profile` | none | Open a window on a profile you pick (the palette's "New Window with Profile…"). |
 | `next_window` | `ctrl+x 5 o` | Bring the next window forward, wrapping. |
 | `close_window` | `ctrl+x 5 0` | Close the window; its agents keep running. Closing the last window quits on Linux and not on macOS (see the desktop app's Quit). |
-| `split` | `cmd+d`, `ctrl+shift+d`, `ctrl+x enter` | Split the tile in the spiral order. |
+| `split` | `cmd+d`, `ctrl+shift+d`, `ctrl+x enter` | New Session, placed according to `[gui] open_session`. |
 | `split_right`, `split_down` | `cmd+shift+\`, `ctrl+x 3` / `cmd+shift+-`, `ctrl+x 2` | |
 | `close_tile` | `cmd+w`, `ctrl+shift+w`, `ctrl+x 0` | |
 | `stop_agent` | `cmd+shift+w`, `ctrl+x S` | Stop the focused tile's agent (asks first; its conversation stays on disk). |

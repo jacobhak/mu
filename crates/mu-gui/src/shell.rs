@@ -302,6 +302,7 @@ pub struct Shell {
     layouts: Layouts,
     /// The divider under the pointer's button, while it is dragged.
     drag: Option<Drag>,
+    left_bar_width: f32,
     /// The setup panel's text field when the screen has one that is not a secret.
     setup_line: Option<Entity<Line>>,
     _setup_line_sub: Option<Subscription>,
@@ -322,11 +323,10 @@ struct Closed {
     host: String,
 }
 
-/// A split being resized: its place in the tile tree, its direction, and its bounds as the last frame drew them.
-struct Drag {
-    path: Vec<bool>,
-    axis: Axis,
-    bounds: Rc<Cell<Bounds<Pixels>>>,
+/// The target and starting geometry of a resize gesture.
+enum Drag {
+    Split { path: Vec<bool>, axis: Axis, bounds: Rc<Cell<Bounds<Pixels>>> },
+    LeftBar { start_x: Pixels, width: f32 },
 }
 
 impl Focusable for Shell {
@@ -371,7 +371,7 @@ impl Shell {
             notifier: Notifier::new(notify_switches, Box::new(notify::Os), clicks_tx),
             clicks: Some(clicks),
             unread: BTreeSet::new(),
-            roster: Roster::default(),
+            roster: hub.read(cx).roster().clone(),
             fixed_rows: None,
             agent_shape: AgentShape::default(),
             hub,
@@ -396,6 +396,7 @@ impl Shell {
             offers: VecDeque::new(),
             layouts,
             drag: None,
+            left_bar_width: metrics::LEFT_BAR_W,
             setup_line: None,
             _setup_line_sub: None,
             rename_before: None,
@@ -528,6 +529,7 @@ impl Shell {
             offers: VecDeque::new(),
             layouts: Layouts::empty(),
             drag: None,
+            left_bar_width: metrics::LEFT_BAR_W,
             setup_line: None,
             _setup_line_sub: None,
             rename_before: None,
@@ -592,6 +594,14 @@ impl Shell {
             view.update(cx, |v, cx| v.make_draft(settings, Some(host), window, cx));
         }
         self.feed_places(cx);
+        let preferred = &self.hub.read(cx).last_used_host;
+        if let DraftHost::Remote(name) = preferred
+            && self.roster.targets.contains_key(name)
+            && let Some(view) = self.sessions.get(&key)
+        {
+            let preferred = preferred.clone();
+            view.update(cx, |v, cx| v.set_draft_host(preferred, None, cx));
+        }
         key
     }
 
@@ -1313,6 +1323,7 @@ impl Shell {
     fn on_session_event(&mut self, key: SessionKey, ev: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             SessionEvent::StartAgent { start, cwd, host } => {
+                self.hub.update(cx, |hub, _| hub.last_used_host = host.clone());
                 let stamp = Instant::now();
                 self.starting.insert(key, stamp);
                 self.start_draft(key, stamp, start.clone(), cwd.clone(), host.clone(), window, cx)
@@ -1320,6 +1331,9 @@ impl Shell {
             SessionEvent::CancelStart => {
                 self.starting.remove(&key);
                 self.restarting.remove(&key);
+            }
+            SessionEvent::PickedHost(host) => {
+                self.hub.update(cx, |hub, _| hub.last_used_host = host.clone());
             }
             SessionEvent::Picker { kind, items } => {
                 self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
@@ -1596,7 +1610,12 @@ impl Shell {
             return Err(Refusal::new("A sidebar has the focus: move to a tile to split it."));
         }
         let key = self.new_draft(window, cx);
-        self.tab_mut().split(axis, ViewKind::Session(key));
+        let kind = ViewKind::Session(key);
+        if axis.is_some() {
+            self.tab_mut().split(axis, kind);
+        } else {
+            self.place_session(kind, self.opts.gui.open_session, false, window, cx);
+        }
         Ok(())
     }
 

@@ -152,6 +152,67 @@ fn a_settings_edit_applies_to_its_profiles_windows_only(cx: &mut TestAppContext)
     assert!(!config_of(&other).contains("tokyo-night"), "{}", config_of(&other));
 }
 
+#[gpui::test]
+fn changing_fit_to_new_tab_places_the_next_new_session_in_its_own_tab(cx: &mut TestAppContext) {
+    use super::model::Choice;
+    use crate::views::settings::Pane;
+
+    let env = env();
+    let home = env.home();
+    write(&home, "[gui]\nopen_session = \"fit\"\nmin_tile_width = 200\n");
+    let mut app = App::launch(cx);
+    let sessions = |app: &App| app.shell.read_with(&app.vcx, |s, _| s.session_views().len());
+    app.press("ctrl-x enter");
+    assert_eq!((tabs(&mut app), sessions(&app)), (1, 2), "Fit makes room beside the first draft");
+    app.press("ctrl-x 0");
+    assert_eq!((tabs(&mut app), sessions(&app)), (1, 1), "leave only the untouched initial draft");
+
+    app.press(SETTINGS_KEY);
+    app.wait_for("the Settings window", |app| settings_of(app, None).is_some());
+    let settings = settings_of(&mut app, None).expect("the Settings window");
+    let mut prefs = gpui::VisualTestContext::from_window(settings.into(), cx);
+    prefs.simulate_keystrokes("ctrl-tab ctrl-tab ctrl-tab ctrl-tab ctrl-tab");
+    let row = settings
+        .update(&mut prefs, |s, _, _| {
+            assert_eq!(s.pane, Pane::Appearance);
+            assert_eq!(s.prefs.word(Choice::OpenSession), "fit");
+            s.pane_actions().iter().position(|msg| *msg == Msg::Cycle(Choice::OpenSession)).expect("Open a session")
+        })
+        .expect("Settings is open");
+    prefs.simulate_keystrokes(&"down ".repeat(row));
+    for word in ["replace", "split", "tab"] {
+        prefs.simulate_keystrokes("enter");
+        app.wait_for("Settings to apply the selected placement", |_| {
+            settings.update(&mut prefs, |s, _, _| s.prefs.word(Choice::OpenSession) == word).unwrap()
+        });
+    }
+    assert!(config_of(&home).contains("open_session = \"tab\""));
+    prefs.simulate_keystrokes("escape");
+    bring_forward(&mut app);
+
+    app.press("ctrl-x enter");
+    assert_eq!((tabs(&mut app), sessions(&app)), (2, 2), "New tab does not split or replace the current draft");
+    let draft = app.newest_session();
+    assert!(draft.read_with(&app.vcx, |v, _| v.is_draft()));
+    assert!(env.agents().is_empty(), "creating drafts does not start agents");
+    app.type_text("hello from the new tab");
+    app.press("enter");
+    app.wait_for("the new tab's agent to reply", |app| {
+        draft.read_with(&app.vcx, |v, _| v.transcript_text().lines().any(|line| line == "hello"))
+    });
+}
+
+#[gpui::test]
+fn an_explicit_directional_split_stays_in_the_tab_with_new_tab_placement(cx: &mut TestAppContext) {
+    let env = env();
+    write(&env.home(), "[gui]\nopen_session = \"tab\"\n");
+    let mut app = App::launch(cx);
+    app.press("ctrl-x 3");
+    let sessions = app.shell.read_with(&app.vcx, |s, _| s.session_views().len());
+    assert_eq!((tabs(&mut app), sessions), (1, 2), "Split Right makes a draft in the same tab");
+    assert!(env.agents().is_empty());
+}
+
 /// The app's keys are those of the window the user is in: another profile's `[keys]` bind and unbind as its window
 /// comes forward and goes back.
 #[gpui::test]
