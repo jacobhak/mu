@@ -8,6 +8,7 @@
 //! The environment is the process's, so the tests run one at a time (`Env`).
 
 mod journeys;
+mod tree_spend;
 
 use crate::launch::{self, AgentRow};
 use crate::session::SessionView;

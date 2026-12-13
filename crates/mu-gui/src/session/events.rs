@@ -3,7 +3,7 @@
 use super::*;
 use crate::ux::secret::Secret;
 use mu_base::events::{JobKind, SubagentState, SubagentStatus};
-use mu_front::host::sessions::{SESSION_COST, TAIL_READ, TailArgs, TailDelta};
+use mu_front::host::sessions::{SESSION_COST, Spend, SubagentRef, TAIL_READ, TREE_COST, TailArgs, TailDelta, TreeArgs};
 use mu_front::limits::{CHILD_USAGE_FINAL_READS, CHILD_USAGE_POLL};
 
 #[derive(Clone, Copy, Default)]
@@ -26,6 +26,15 @@ impl ChildUsage {
     }
 }
 
+async fn usage_read<T: serde::de::DeserializeOwned>(
+    host: &HostProxy,
+    name: &str,
+    args: serde_json::Value,
+) -> Option<T> {
+    // gate: allow(swallowed-error) a busy reader or missing session leaves the last known estimate in place
+    host.call(name, args).await.ok().and_then(|v| serde_json::from_value(v).ok())
+}
+
 impl UsageTail {
     fn append(&mut self, delta: TailDelta) {
         if delta.reset {
@@ -44,8 +53,7 @@ impl UsageTail {
     async fn read(&mut self, host: &HostProxy, path: &Path) -> Option<bool> {
         let args =
             json!(TailArgs { path: path.to_owned(), offset: self.offset, caught_up: self.caught_up, messages: false });
-        // gate: allow(swallowed-error) a child's session may not exist yet; keep the last known usage
-        let delta: TailDelta = host.call(TAIL_READ, args).await.ok().and_then(|v| serde_json::from_value(v).ok())?;
+        let delta: TailDelta = usage_read(host, TAIL_READ, args).await?;
         let progressed = delta.reset || self.offset != delta.offset;
         self.append(delta);
         Some(progressed)
@@ -61,9 +69,7 @@ impl UsageTail {
                 _ => break,
             }
         }
-        let reply = host.call(SESSION_COST, json!(path)).await;
-        // gate: allow(swallowed-error) an incomplete tail can only show the host's cost estimate, if available
-        let cost = reply.ok().and_then(|v| serde_json::from_value(v).ok());
+        let cost = usage_read(host, SESSION_COST, json!(path)).await;
         ChildUsage { cost, ..ChildUsage::default() }
     }
 }
@@ -253,6 +259,7 @@ impl SessionView {
             }
         }
         self.ended = true;
+        self.tree_spend = None;
         self.child_usage.retain(|_, read| read.final_read);
     }
 
@@ -270,6 +277,7 @@ impl SessionView {
         let streams = !matches!(e, AgentEvent::Status(_));
         let call_delta = matches!(e, AgentEvent::ToolCallDelta { .. });
         let caught_up = matches!(e, AgentEvent::Replay(false));
+        let new_root = matches!(&e, AgentEvent::Status(s) if s.session_path != self.agent.status.session_path);
         if matches!(e, AgentEvent::Replay(true)) {
             self.reset_outline();
             self.child_usage.clear();
@@ -296,6 +304,7 @@ impl SessionView {
                         self.session = None;
                         self.drain_task = None;
                         self.ended = true;
+                        self.tree_spend = None;
                         self.child_usage.retain(|_, read| read.final_read);
                         self.agent.running = false;
                         self.agent.catching_up = false;
@@ -323,6 +332,11 @@ impl SessionView {
         }
         for f in fx {
             self.apply(f, window, cx);
+        }
+        if new_root {
+            self.agent.subagent_cost = 0.0;
+            self.agent.child_costs.clear();
+            self.follow_spend(window, cx);
         }
         if caught_up {
             self.follow_child_usage(window, cx);
@@ -365,6 +379,7 @@ impl SessionView {
             Effect::Notify(_) | Effect::JobOutput(_) => {}
             Effect::JobsChanged => self.follow_child_usage(window, cx),
             Effect::Restarted => {
+                self.tree_spend = None;
                 self.reset_outline();
                 self.reply = None;
                 self.child_usage.clear();
@@ -453,7 +468,49 @@ impl SessionView {
         }
     }
 
+    /// The host also finds descendants absent from the job list, including those from an earlier run.
+    pub(super) fn follow_spend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_spend = None;
+        if !self.visible || self.ended || self.agent.catching_up {
+            return;
+        }
+        let Some(host) = self.host.clone() else { return };
+        let root = self.agent.status.session_path.as_deref().map(PathBuf::from);
+        let children: Vec<_> = self
+            .agent
+            .jobs
+            .iter()
+            .filter(|j| j.kind == JobKind::Subagent)
+            .filter_map(|j| Some(SubagentRef { path: j.session.clone()?, running: j.state == SubagentState::Running }))
+            .collect();
+        if root.is_none() && children.is_empty() {
+            return;
+        }
+        let args = json!(TreeArgs { root, children });
+        self.tree_spend = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                if let Some(spend) = usage_read::<Spend>(&host, TREE_COST, args.clone()).await {
+                    let costs = spend.costs.into_iter().collect();
+                    if this
+                        .update_in(cx, |this, _, cx| {
+                            if this.agent.subagent_cost != spend.total || this.agent.child_costs != costs {
+                                this.agent.subagent_cost = spend.total;
+                                this.agent.child_costs = costs;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(CHILD_USAGE_POLL).await;
+            }
+        }));
+    }
+
     fn follow_child_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_spend(window, cx);
         let running: Vec<_> = self
             .agent
             .jobs

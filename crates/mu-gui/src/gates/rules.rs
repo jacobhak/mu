@@ -808,7 +808,7 @@ fn the_crate_has_source_to_scan() {
 }
 
 /// The `allow(swallowed-error)` lines in the shipped source. Lower it when one goes; it never rises.
-const SWALLOW_ALLOWS: usize = 90;
+const SWALLOW_ALLOWS: usize = 89;
 
 fn swallow_allows(srcs: &[Source]) -> usize {
     srcs.iter()

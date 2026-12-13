@@ -91,6 +91,8 @@ A window holds tabs; a tab holds a tree of tiles. Split, close, move focus, swap
 
 The composer is the same editor as the terminal's (the `editor` and `chat` keys in [keys.md](keys.md)); its text field is the app's own text engine, so the mouse, selection and the system's input methods work. A program that needs a terminal (`$EDITOR`) runs in a terminal tile; a GUI `$VISUAL` is launched and waited for.
 
+When subagent spend is available, the session footer shows it after the session's own cost: `$3.10 (+0.25)` means the session spent $3.10 and its subagents, including descendants, spent another $0.25. If only subagents spent anything, the session amount is `$0.00`; if neither spent anything, the footer omits the cost.
+
 ### In a transcript
 
 - **Live jobs.** Active subagents and background commands stay at the end of the transcript. Subagent tool history starts folded; open the group to inspect the calls. When a job finishes, its live card disappears and its result stays in history.

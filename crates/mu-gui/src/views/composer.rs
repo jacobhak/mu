@@ -882,6 +882,7 @@ pub fn bar_facts(agent: &AgentView, now: Instant) -> BarFacts {
         .filter(|(n, _)| *n > 0)
         .map(|(n, mark)| format!(" {mark}{n}"))
         .collect();
+    let sub = agent.subagent_cost;
     BarFacts {
         timer: agent
             .running
@@ -893,7 +894,13 @@ pub fn bar_facts(agent: &AgentView, now: Instant) -> BarFacts {
         branch: format!("{branch}{counts}"),
         used: s.context_tokens.unwrap_or(0),
         size: s.context_window,
-        cost: if s.cost > 0.0 { format!("${:.2}", s.cost) } else { String::new() },
+        cost: if sub > 0.0 {
+            format!("${:.2} (+{sub:.2})", s.cost)
+        } else if s.cost > 0.0 {
+            format!("${:.2}", s.cost)
+        } else {
+            String::new()
+        },
     }
 }
 
@@ -1621,6 +1628,15 @@ mod tests {
         assert_eq!(f.timer, None, "no timer while idle");
         assert_eq!(window_label(1_000_000), "1M");
         assert_eq!(window_label(200_000), "200k");
+
+        agent.status.subscription = true;
+        assert_eq!(bar_facts(&agent, Instant::now()).cost, "$3.10", "GUI keeps the dollar label for subscriptions");
+        agent.subagent_cost = 0.25;
+        assert_eq!(bar_facts(&agent, Instant::now()).cost, "$3.10 (+0.25)");
+        agent.status.cost = 0.0;
+        assert_eq!(bar_facts(&agent, Instant::now()).cost, "$0.00 (+0.25)");
+        agent.subagent_cost = 0.0;
+        assert!(bar_facts(&agent, Instant::now()).cost.is_empty());
     }
 
     #[test]
