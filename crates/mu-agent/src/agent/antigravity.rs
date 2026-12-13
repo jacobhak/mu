@@ -764,7 +764,6 @@ impl Agent {
 
                         // The tool outlives the HTTP request when Antigravity's 3 minute limit (or a dropped
                         // connection) ends the request first: the turn is parked, never the tool.
-                        let events = self.ports.events.clone();
                         let mut reply_tx = Some(reply_tx);
                         let mut parked = false;
                         let mut parked_prompt: Option<PromptRecv> = None;
@@ -806,9 +805,6 @@ impl Agent {
                                             "isError": false,
                                         },
                                     }));
-                                    let _ = events.send(AgentEvent::Notice(format!(
-                                        "`{name}` is still running past Antigravity's call limit; the turn resumes when it finishes."
-                                    )));
                                 }
                             }
                         };
@@ -1491,25 +1487,30 @@ done
     }
 
     /// A fake `agy` whose first prompt makes one MCP `tools/call` (`call`), the way Antigravity does.
-    /// `slow`: the call is left open until `session/cancel` arrives, which drops it and ends the prompt
-    /// as cancelled; otherwise the prompt ends once the call returns. Later prompts just answer.
-    fn fake_agy(dir: &Path, call: &str, slow: bool) -> PathBuf {
-        let first = if slow {
-            r#"curl -s -X POST "$URL" -H "Authorization: Bearer $TOK" -H 'content-type: application/json' -d '@CALL@' > /dev/null &
+    /// `park_port`: when `Some`, the call is left open until `session/cancel` arrives, which drops it,
+    /// ends the prompt as cancelled, and pokes `127.0.0.1:<port>` so the test knows the turn parked.
+    /// Otherwise the prompt ends once the call returns. Later prompts just answer.
+    fn fake_agy(dir: &Path, call: &str, park_port: Option<u16>) -> PathBuf {
+        let first = if let Some(port) = park_port {
+            format!(
+                r#"curl -s -X POST "$URL" -H "Authorization: Bearer $TOK" -H 'content-type: application/json' -d '@CALL@' > /dev/null &
         CP=$!
         while IFS= read -r next; do
           printf '%s\n' "$next" >> "$LOG"
           case "$next" in
             *'"method":"session/cancel"'*)
               kill $CP 2>/dev/null
-              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$id"
+              curl -s "http://127.0.0.1:{port}" > /dev/null
               break
               ;;
           esac
         done"#
+            )
         } else {
             r#"curl -s -X POST "$URL" -H "Authorization: Bearer $TOK" -H 'content-type: application/json' -d '@CALL@' > /dev/null
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id""#
+                .to_string()
         };
         let script = r#"#!/bin/sh
 LOG="@LOG@"
@@ -1541,7 +1542,7 @@ while IFS= read -r line; do
   esac
 done
 "#
-        .replace("@FIRST@", first)
+        .replace("@FIRST@", &first)
         .replace("@CALL@", call)
         .replace("@LOG@", &dir.join("park.log").display().to_string());
         let bin = dir.join("fake-agy");
@@ -1588,7 +1589,13 @@ done
         run_cfg: RunConfig,
     ) -> (Agent, Vec<AgentEvent>, String) {
         let dir = tmp_dir();
-        let bin = fake_agy(&dir, call, slow);
+        let park_listener = if slow {
+            Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind park listener"))
+        } else {
+            None
+        };
+        let park_port = park_listener.as_ref().map(|l| l.local_addr().expect("park addr").port());
+        let bin = fake_agy(&dir, call, park_port);
         let mut cfg = Configs::default();
         cfg.mu.antigravity.enabled = true;
         cfg.mu.antigravity.command = Some(bin.display().to_string());
@@ -1600,47 +1607,51 @@ done
             let mut seen = Vec::new();
             let mut held = None;
             let mut saw_parked = false;
-            while let Some(ev) = rx.recv().await {
-                let end = matches!(ev, AgentEvent::TurnEnd { .. });
-                let parked = matches!(&ev, AgentEvent::Notice(n) if n.contains("past Antigravity's call limit"));
-                match ev {
-                    AgentEvent::Ask { reply, .. } if hold && !saw_parked => held = Some(Held::Ask(reply)),
-                    AgentEvent::Ask { reply, .. } => {
-                        if !hold || matches!(on_park, OnPark::Answer) {
-                            let _ = reply.send(Some(vec![mu_base::events::Answer::Options(vec!["Yes".into()])]));
-                        } else {
-                            held = Some(Held::Ask(reply));
+            loop {
+                tokio::select! {
+                    ev = rx.recv() => {
+                        let Some(ev) = ev else { break };
+                        let end = matches!(ev, AgentEvent::TurnEnd { .. });
+                        match ev {
+                            AgentEvent::Ask { reply, .. } if hold && !saw_parked => held = Some(Held::Ask(reply)),
+                            AgentEvent::Ask { reply, .. } => {
+                                if !hold || matches!(on_park, OnPark::Answer) {
+                                    let _ = reply.send(Some(vec![mu_base::events::Answer::Options(vec!["Yes".into()])]));
+                                } else {
+                                    held = Some(Held::Ask(reply));
+                                }
+                            }
+                            AgentEvent::Approve { reply, .. } if hold && !saw_parked => held = Some(Held::Approve(reply)),
+                            AgentEvent::Approve { reply, .. } => {
+                                if !hold || matches!(on_park, OnPark::Answer) {
+                                    let _ = reply.send(allow_once());
+                                } else {
+                                    held = Some(Held::Approve(reply));
+                                }
+                            }
+                            other => seen.push(other),
+                        }
+                        if end {
+                            break;
                         }
                     }
-                    AgentEvent::Approve { reply, .. } if hold && !saw_parked => held = Some(Held::Approve(reply)),
-                    AgentEvent::Approve { reply, .. } => {
-                        if !hold || matches!(on_park, OnPark::Answer) {
-                            let _ = reply.send(allow_once());
-                        } else {
-                            held = Some(Held::Approve(reply));
+                    _ = async { park_listener.as_ref().unwrap().accept().await }, if park_listener.is_some() && !saw_parked => {
+                        saw_parked = true;
+                        match &on_park {
+                            OnPark::Answer => match held.take() {
+                                Some(Held::Ask(r)) => {
+                                    let _ = r.send(Some(vec![mu_base::events::Answer::Options(vec!["Yes".into()])]));
+                                }
+                                Some(Held::Approve(r)) => {
+                                    let _ = r.send(allow_once());
+                                }
+                                None => {}
+                            },
+                            OnPark::Abort => inbox.borrow().cancel.cancel(),
+                            OnPark::Touch(p) => std::fs::write(p, "").expect("touch"),
+                            OnPark::Nothing => {}
                         }
                     }
-                    other => seen.push(other),
-                }
-                if parked {
-                    saw_parked = true;
-                    match &on_park {
-                        OnPark::Answer => match held.take() {
-                            Some(Held::Ask(r)) => {
-                                let _ = r.send(Some(vec![mu_base::events::Answer::Options(vec!["Yes".into()])]));
-                            }
-                            Some(Held::Approve(r)) => {
-                                let _ = r.send(allow_once());
-                            }
-                            None => {}
-                        },
-                        OnPark::Abort => inbox.borrow().cancel.cancel(),
-                        OnPark::Touch(p) => std::fs::write(p, "").expect("touch"),
-                        OnPark::Nothing => {}
-                    }
-                }
-                if end {
-                    break;
                 }
             }
             seen
@@ -1709,7 +1720,7 @@ done
             assert_eq!(result_texts(&a), ["User answers:\ngo: yes"]);
             assert_paired(&a);
             assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error(_))));
-            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("call limit"))));
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Notice(_))));
         });
     }
 
@@ -1726,6 +1737,7 @@ done
             assert_paired(&a);
             assert!(evs.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "RESUMED")));
             assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Notice(_))));
             assert!(matches!(evs.last(), Some(AgentEvent::TurnEnd { aborted: false })));
         });
     }
@@ -1755,7 +1767,7 @@ done
             let (a, evs, log) = parked_turn(&call, true, SHORT, true, OnPark::Answer, cfg).await;
             assert_eq!(count(&log, "session/cancel"), 1);
             assert_eq!(count(&log, "session/prompt"), 2);
-            assert!(evs.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("call limit"))));
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Notice(_))));
             let follow_up = log.lines().filter(|l| l.contains("\"method\":\"session/prompt\"")).nth(1).unwrap();
             assert!(follow_up.contains("`bash` call ran longer"), "{follow_up}");
             assert_eq!(result_texts(&a).len(), 1);
@@ -1785,6 +1797,7 @@ done
             assert!(texts.len() == 1 && texts[0].contains("slow-done"), "{texts:?}");
             assert_paired(&a);
             assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Notice(_))));
             let _ = std::fs::remove_dir_all(&dir_probe);
         });
     }
@@ -1807,7 +1820,7 @@ done
         run(async {
             let dir = tmp_dir();
             let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wait","arguments":{}}}"#;
-            let bin = fake_agy(&dir, call, false);
+            let bin = fake_agy(&dir, call, None);
             let mut cfg = Configs::default();
             cfg.mu.antigravity.enabled = true;
             cfg.mu.antigravity.command = Some(bin.display().to_string());
