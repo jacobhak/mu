@@ -46,7 +46,7 @@ impl Frame {
         let bar = px_in(window, BAR);
         let half = point(size.width, (size.height - bar).max(px_in(window, 1.))) * 0.5;
         let actual = point(px(width as f32), px(height as f32)) / window.scale_factor();
-        let fit = (2. * (half.x / actual.x).min(half.y / actual.y)).min(1.);
+        let fit = 2. * (half.x / actual.x).min(half.y / actual.y);
         Self { centre: half + point(px(0.), bar), half, actual, fit }
     }
 
@@ -101,7 +101,7 @@ impl Viewer {
         let scale = match action {
             Zoom::Fit => None,
             Zoom::Actual => Some(1.),
-            Zoom::By(f) => Some((old * f).clamp(frame.fit.min(0.05), 32.)),
+            Zoom::By(f) => Some((old * f).clamp(frame.fit.min(0.05), frame.fit.max(32.))),
         };
         let new = scale.unwrap_or(frame.fit);
         let anchor = at.unwrap_or(frame.centre) - frame.centre;
