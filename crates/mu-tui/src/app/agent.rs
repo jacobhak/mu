@@ -162,8 +162,10 @@ impl Agent {
         if v.compacting {
             out.push(styled(format!("{spin} Compacting context…"), |_| theme::get().fg(Role::Warn)));
         }
-        if let Some((until, attempt, max)) = v.retry_wait.filter(|(u, ..)| *u > Instant::now()) {
-            let left = mu_base::events::wait_text(until - Instant::now());
+        if let Some((id, left)) = v.retry_countdown()
+            && let Some(Block::Retry { attempt, max, .. }) = v.entry(id).map(|e| &e.block)
+        {
+            let left = mu_base::events::wait_text(left);
             let text = format!("{spin} Retrying in {left} (attempt {attempt}/{max}) · Esc cancels");
             out.push(styled(trunc(&text, w), |_| theme::get().fg(Role::Warn)));
         }
@@ -473,23 +475,20 @@ mod tests {
     }
 
     #[test]
-    fn a_long_retry_wait_counts_down_until_it_ends() {
+    fn a_short_retry_counts_down_in_the_live_rows_without_reprinting_in_scrollback() {
         let mut a = agent();
-        let retry = |attempt, secs| AgentEvent::Retry {
-            attempt,
-            max_attempts: 3,
-            delay: Duration::from_secs(secs),
-            reason: "429".into(),
-        };
-        a.on_event(retry(1, 3600), W);
-        assert!(pending(&a).contains("retrying in 1h"));
-        assert!(live(&a).contains("Retrying in 59m") && live(&a).contains("(attempt 1/3)"), "{}", live(&a));
-        assert!(live(&a).contains("Esc cancels"), "{}", live(&a));
-        a.on_event(AgentEvent::TurnEnd { aborted: true }, W);
+        let now = Instant::now();
+        let e = AgentEvent::Retry { attempt: 1, max_attempts: 3, delay: Duration::from_secs(4), reason: "429".into() };
+        a.view.on_event_at(e, now);
+        a.lay_out(W);
+        let scrollback = pending(&a);
+        assert!(scrollback.contains("retrying in 4s"));
+        assert!(live(&a).contains("Retrying in 4s (attempt 1/3) · Esc cancels"), "{}", live(&a));
+        a.tick(now + Duration::from_secs(2), W);
+        assert!(live(&a).contains("Retrying in 2s"), "{}", live(&a));
+        a.tick(now + Duration::from_secs(4), W);
         assert!(!live(&a).contains("Retrying"));
-        // A short wait only gets the notice.
-        a.on_event(retry(1, 4), W);
-        assert!(!live(&a).contains("Retrying"));
+        assert_eq!(pending(&a), scrollback);
     }
 
     #[test]

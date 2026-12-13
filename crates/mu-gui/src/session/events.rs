@@ -277,6 +277,7 @@ impl SessionView {
         let streams = !matches!(e, AgentEvent::Status(_));
         let call_delta = matches!(e, AgentEvent::ToolCallDelta { .. });
         let caught_up = matches!(e, AgentEvent::Replay(false));
+        let replay = matches!(e, AgentEvent::Replay(_));
         let new_root = matches!(&e, AgentEvent::Status(s) if s.session_path != self.agent.status.session_path);
         if matches!(e, AgentEvent::Replay(true)) {
             self.reset_outline();
@@ -310,11 +311,13 @@ impl SessionView {
                         self.agent.catching_up = false;
                         self.conn = Some(ConnState::Exited { host, can_restart: self.can_restart() });
                     } else {
+                        self.reconnect_at = Instant::now().checked_add(Duration::from_secs(info.secs));
                         self.conn =
                             Some(ConnState::Reconnecting { host, secs: info.secs, can_restart: self.can_restart() });
                     }
                 }
             }
+            None if matches!(self.conn, Some(ConnState::Reconnecting { .. })) && !replay => {}
             None if !matches!(
                 self.conn,
                 Some(

@@ -33,7 +33,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 /// Applies a disclosure from a row's header and redraws.
 pub type Toggle = Rc<dyn Fn(RowId, &mut Window, &mut App)>;
@@ -202,7 +202,7 @@ pub struct UnitKey {
 
 #[derive(Clone, Debug, PartialEq)]
 enum What {
-    Entry(BlockId, u64),
+    Entry(BlockId, u64, Option<Duration>),
     Tool(BlockId, u64, Rc<Presentation>),
     Group(Rc<Heading>, u64),
     Job(LiveJob),
@@ -257,7 +257,7 @@ pub fn render_unit(
 ) -> AnyElement {
     let Some(key) = keys.get(ix) else { return div().into_any_element() };
     let entry = match &key.what {
-        What::Entry(id, _) | What::Tool(id, ..) => v.entry(*id),
+        What::Entry(id, ..) | What::Tool(id, ..) => v.entry(*id),
         What::Group(..) => key.row.filter(|r| r.kind == RowKind::Turn).and_then(|r| v.entry(r.anchor)),
         _ => None,
     };
@@ -345,7 +345,7 @@ fn draw_unit(
     hidden_marks: bool,
 ) -> AnyElement {
     match &key.what {
-        What::Entry(..) => e.map_or_else(|| div().into_any_element(), |e| entry(cx, e, here)),
+        What::Entry(_, _, left) => e.map_or_else(|| div().into_any_element(), |e| entry(cx, e, here, *left)),
         What::Tool(_, _, p) => e.map_or_else(|| div().into_any_element(), |e| tool_row(cx, here, key, e, p, cursor)),
         What::Group(h, _) => group_row(cx, here, key, e, h, cursor, hidden_marks),
         What::Job(job) => job_row(cx, here, job),
@@ -470,7 +470,7 @@ fn group_row(
             .min_w_0()
             .gap(pt(metrics::STACK))
             .child(disclosure(cx, here, key))
-            .child(div().flex_1().min_w_0().child(entry(cx, e, here)))
+            .child(div().flex_1().min_w_0().child(entry(cx, e, here, None)))
             .into_any_element();
     }
     let glyph = match row.kind {
@@ -731,14 +731,14 @@ fn one_line(e: &Entry) -> bool {
 }
 
 /// One entry, drawn as its kind shows.
-fn entry(cx: &Cx<'_>, e: &Entry, here: &Here) -> AnyElement {
+fn entry(cx: &Cx<'_>, e: &Entry, here: &Here, retry_left: Option<Duration>) -> AnyElement {
     match &e.block {
         Block::UserPrompt { text, images, .. } => user(cx, e.id, text, images).into_any_element(),
         Block::Prose { md, linked } => prose(cx, Some(e.id), md, *linked),
         Block::Thinking { md, secs } => thinking(cx, e, md, *secs, here),
         Block::Notice { text, tone } => notice(cx, Sentence::new(text), *tone),
         Block::Woken { jobs, notify } => woken(cx, *jobs, *notify),
-        Block::Retry { attempt, max, reason, delay, until } => retry(cx, *attempt, *max, reason, *delay, *until),
+        Block::Retry { attempt, max, reason, delay } => retry(cx, *attempt, *max, reason, *delay, retry_left),
         Block::Compaction(c) => compaction(cx, *c),
         // The agent's list is drawn over the tile (`todo_overlay`), not in the column.
         Block::Todo { .. } => div().into_any_element(),
@@ -751,12 +751,6 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here) -> AnyElement {
         // The live pty is drawn at its call (`call`); the entry marks where the terminal is in the transcript.
         Block::Terminal { .. } => div().into_any_element(),
     }
-}
-
-/// The text of a retry: the wait left, counted down from `until` while the wait runs.
-fn retry_text(attempt: u32, max: u32, delay: Duration, reason: &str, until: Option<Instant>, now: Instant) -> Sentence {
-    let left = until.map_or(delay, |u| u.saturating_duration_since(now));
-    Sentence::new(&mu_base::events::retry_notice(attempt, max, left, reason))
 }
 
 /// Selection hook for one block's markdown text, when the transcript accepts pointer touches.
@@ -883,10 +877,19 @@ fn woken(cx: &Cx<'_>, jobs: bool, notify: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn retry(cx: &Cx<'_>, attempt: u32, max: u32, reason: &str, delay: Duration, until: Option<Instant>) -> AnyElement {
+fn retry(cx: &Cx<'_>, attempt: u32, max: u32, reason: &str, delay: Duration, left: Option<Duration>) -> AnyElement {
+    use mu_base::events::{retry_notice, wait_text};
     let t = cx.t;
-    let text = retry_text(attempt, max, delay, reason, until, Instant::now());
-    icon_row(t, Icon::Retry, t.tertiary, t.secondary, sentences(text)).into_any_element()
+    let text = match left {
+        Some(left) => Sentence::new(&retry_notice(attempt, max, left, reason)),
+        None => Sentence::new(&format!("Retry delay: {} ({reason}) [attempt {attempt}/{max}]", wait_text(delay))),
+    };
+    icon_row(t, Icon::Retry, t.tertiary, t.secondary, sentences(text))
+        .debug_selector(move || match left {
+            Some(left) => format!("retry-countdown-{}", left.as_secs()),
+            None => "retry-history".into(),
+        })
+        .into_any_element()
 }
 
 fn compaction(cx: &Cx<'_>, c: Compaction) -> AnyElement {
@@ -1518,15 +1521,5 @@ mod tests {
         v.set_thinking_default(true);
         v.set_thinking_default(false);
         assert_eq!(keys(&v, &st)[0].expanded(), Some(false));
-    }
-
-    #[test]
-    fn a_retry_counts_down_from_the_end_of_its_wait() {
-        let now = Instant::now();
-        let text = retry_text(2, 5, Duration::from_secs(12), "overloaded", Some(now + Duration::from_secs(8)), now);
-        let text = text.as_str();
-        assert!(text.contains("8s") && text.contains("overloaded") && text.contains("2/5"), "{text}");
-        assert!(text.starts_with(char::is_uppercase), "{text}");
-        assert!(retry_text(2, 5, Duration::from_secs(12), "overloaded", None, now).as_str().contains("12s"));
     }
 }

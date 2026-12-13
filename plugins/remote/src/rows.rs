@@ -196,7 +196,9 @@ fn lines_of(name: &str, r: &Remote, exe: &Path) -> Vec<Value> {
     if !adapter.trusted() {
         return Vec::new();
     }
-    let Ok(found) = adapter.list(Some(ANSWER_TIMEOUT)) else { return Vec::new() };
+    let Ok(found) = adapter.list(Some(ANSWER_TIMEOUT)) else {
+        return vec![json!({"remote": name, "list_failed": true})];
+    };
     let key = r.state_key.is_some().then(|| adapter.state_key_path());
     let stale = found.iter().filter(|a| a.is_agent() && a.stale).count();
     let mut capability = target(name, exe, stale);
@@ -208,7 +210,7 @@ fn lines_of(name: &str, r: &Remote, exe: &Path) -> Vec<Value> {
     out
 }
 
-/// A `[sessions] sources` command. A remote that is unreachable or not trusted adds no rows.
+/// A `[sessions] sources` command. A trusted remote that fails to list reports the failure without agent rows.
 pub fn rows(name: Option<&str>) -> Result<i32> {
     check_contract(std::env::var("MU_SOURCES_CONTRACT").ok().as_deref())?;
     let cfg = Config::load()?;
@@ -325,7 +327,8 @@ mod tests {
         assert_eq!((r[0]["version"].as_str(), r[0]["stale"].as_bool()), (Some("0.9.0"), Some(true)));
         assert_eq!((r[1]["version"].as_str(), r[1]["stale"].as_bool()), (None, Some(false)));
         assert!(lines_of("far", &program(&adapter, false), exe).is_empty(), "untrusted: no rows, no new");
-        assert!(lines_of("far", &program(&dir.join("nope"), true), exe).is_empty(), "unreachable: no rows, no new");
+        let unreachable = lines_of("far", &program(&dir.join("nope"), true), exe);
+        assert_eq!(unreachable, [json!({"remote": "far", "list_failed": true})]);
         assert!(r[0]["clients"].is_null(), "an agent list that does not say who is connected says nothing");
     }
 
@@ -337,7 +340,8 @@ mod tests {
         assert_eq!(lines[0]["remote"], "far");
         assert_eq!(lines[0]["list_complete"], true);
         assert!(lines[0].get("id").is_none());
-        assert!(lines_of("far", &program(Path::new("/usr/bin/false"), true), exe).is_empty());
+        let failed = lines_of("far", &program(Path::new("/usr/bin/false"), true), exe);
+        assert_eq!(failed, [json!({"remote": "far", "list_failed": true})]);
     }
 
     #[test]

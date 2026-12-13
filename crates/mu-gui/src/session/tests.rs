@@ -782,6 +782,13 @@ fn a_dropped_connection_shows_its_state_in_the_dock(cx: &mut TestAppContext) {
         assert!(matches!(v.dialogs.shown, Some(Dock::Connection(..))), "the state is the dock");
         assert!(!v.request_docked(), "but no request");
     });
+    view.update(vcx, |v, _| {
+        let deadline = v.reconnect_at.unwrap();
+        v.tick_reconnect(deadline - Duration::from_secs(1));
+        assert!(v.dock_line().ends_with("reconnecting in 1s"));
+        v.tick_reconnect(deadline);
+        assert!(v.dock_line().ends_with("reconnecting…"));
+    });
     event(
         vcx,
         &view,
@@ -799,6 +806,8 @@ fn a_dropped_connection_shows_its_state_in_the_dock(cx: &mut TestAppContext) {
     });
     event(vcx, &view, AgentEvent::Replay(false));
     view.read_with(vcx, |v, _| assert!(v.conn.is_none(), "live again"));
+    event(vcx, &view, AgentEvent::Notice("dropping the connection; reconnecting now…".into()));
+    view.read_with(vcx, |v, _| assert!(v.dock_line().ends_with("reconnecting…")));
 }
 
 #[gpui::test]

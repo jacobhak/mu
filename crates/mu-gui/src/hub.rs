@@ -16,9 +16,9 @@ use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, WeakEntity};
 use mu_base::config::MuNotify;
 use mu_common::paths::Home;
-use mu_front::host::sessions::{Remote, remote_rows};
+use mu_front::host::sessions::{LiveRow, Remote, remote_rows};
 use mu_session::session::list::{SessionInfo, list_recent_in};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,8 @@ pub struct Hub {
     pub(crate) last_used_host: DraftHost,
     /// `[sessions] sources`, which each poll reads.
     sources: Vec<Vec<String>>,
+    /// Last-known agent rows, including unlisted rows, owned by the command that supplied them.
+    remote_history: BTreeMap<Vec<String>, Vec<LiveRow>>,
     polling: bool,
     poll_asked: Option<Instant>,
     /// When the session files were last scanned for the list's "Recent" (a scan reads every project's directory, so
@@ -117,6 +119,7 @@ impl Hub {
             last_used_host: DraftHost::default(),
             software: Default::default(),
             sources: Vec::new(),
+            remote_history: BTreeMap::new(),
             polling: false,
             poll_asked: None,
             recent_at: None,
@@ -179,6 +182,7 @@ impl Hub {
 
     /// Takes in `[sessions] sources` (call before `start`) and the `[notify]` switches.
     pub fn configure(&mut self, sources: Vec<Vec<String>>, notify: MuNotify, cx: &mut Context<Self>) {
+        self.remote_history.retain(|source, _| sources.contains(source));
         self.sources = sources;
         self.set_notify(notify, cx);
     }
@@ -223,8 +227,19 @@ impl Hub {
             self.recent_at = Some(Instant::now());
         }
         cx.spawn(async move |this, cx| {
+            let configured = sources.clone();
             let polled = guard::spawn(cx.background_executor(), move || fetch(&mu, &sources, scan)).await;
-            ux::gone::update(&this, cx, |h, cx| h.polled(polled, cx));
+            ux::gone::update(&this, cx, |h, cx| {
+                if h.sources == configured {
+                    h.polled(polled, cx);
+                } else {
+                    h.polling = false;
+                    if scan {
+                        h.recent_at = None;
+                    }
+                    h.poll(cx);
+                }
+            });
         })
         .detach();
     }
@@ -251,6 +266,7 @@ impl Hub {
             }
             Err(why) => self.roster.note = Some(why),
         }
+        self.update_remote_rows(&remote);
         self.roster.remote = remote.rows;
         self.roster.client_evidence = remote.client_evidence;
         self.roster.complete_hosts = remote.complete_hosts;
@@ -270,6 +286,35 @@ impl Hub {
         let mu = launch::Mu::new(&self.home);
         self.watch.update(cx, |w, cx| w.sync(&listed, &mu, Instant::now(), cx));
         cx.emit(HubEvent::Polled);
+    }
+
+    fn update_remote_rows(&mut self, remote: &Remote) {
+        let mut shown: HashSet<_> = remote.rows.iter().map(watch::remote_key).collect();
+        let mut unlisted = Vec::new();
+        let mut previous = std::mem::take(&mut self.remote_history);
+        for (source, poll) in &remote.sources {
+            let mut rows = std::mem::take(previous.entry(source.clone()).or_default());
+            let fresh = if let Some(poll) = poll {
+                let fresh = &remote.rows[poll.rows.clone()];
+                if poll.failed_hosts.is_empty() {
+                    rows.clear();
+                } else {
+                    let keys: HashSet<_> = fresh.iter().map(watch::remote_key).collect();
+                    rows.retain(|row| {
+                        poll.failed_hosts.contains(row.host_label()) && !keys.contains(&watch::remote_key(row))
+                    });
+                }
+                fresh
+            } else {
+                &[]
+            };
+            unlisted.extend(rows.iter().filter(|row| shown.insert(watch::remote_key(row))).cloned());
+            rows.extend_from_slice(fresh);
+            if !rows.is_empty() {
+                self.remote_history.insert(source.clone(), rows);
+            }
+        }
+        self.roster.remote_unlisted = unlisted;
     }
 
     /// An observer's facts changed: the windows' lists read them again. A notification of a watched agent goes to the

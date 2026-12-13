@@ -395,3 +395,46 @@ fn program_screen(c: &ViewCtx, rows: &[String]) -> AnyElement {
     }
     dim(c, div().flex().flex_col().flex_1().min_h_0().child(screen)).into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn a_short_model_retry_counts_down_in_the_cached_transcript(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        mu_testutil::home();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let agent = AgentView::new(true, false);
+            SessionView::new(agent, Rc::new(Keymap::defaults()), Theme::build(0), Home::from_env(), window, cx)
+        });
+        let now = Instant::now();
+        view.update(vcx, |v, cx| {
+            v.agent.on_event_at(
+                AgentEvent::Retry { attempt: 2, max_attempts: 3, delay: Duration::from_secs(4), reason: "429".into() },
+                now,
+            );
+            v.sync_units();
+            assert_eq!(v.pace(), Pace::Clock);
+            cx.notify();
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("retry-countdown-4").is_some());
+        let built = crate::pane::draws("transcript");
+
+        // The animation loop does these three operations on each tick. Feed it explicit times.
+        for (elapsed, selector) in [(1, "retry-countdown-3"), (4, "retry-history")] {
+            view.update(vcx, |v, cx| {
+                v.agent.tick(now + Duration::from_secs(elapsed));
+                assert!(v.sync_units(), "a changed retry row must be remeasured");
+                cx.notify();
+            });
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(vcx.debug_bounds(selector).is_some(), "{selector} was not drawn");
+        }
+        assert!(vcx.debug_bounds("retry-countdown-3").is_none());
+        view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Still));
+        assert!(crate::pane::draws("transcript") > built);
+    }
+}

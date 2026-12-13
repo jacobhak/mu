@@ -1,7 +1,7 @@
 //! `mu agent` and `mu attach`: the real binary, a private `MU_HOME` and cwd, a fake Anthropic API, and a
 //! scripted client speaking the wire lines over the agent's Unix socket.
 use mu_base::events::Command as AgentCommand;
-use mu_base::wire::{ClientLine, MIN_WIRE, Role, WIRE, WireCommand, to_line};
+use mu_base::wire::{ClientLine, MIN_WIRE, RECEIPT_WIRE, Role, WIRE, WireCommand, to_line};
 use mu_testutil::{Reply, block_on, fake_server};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -190,6 +190,15 @@ impl Client {
         panic!("the stream ended before the line was seen: {out:?}");
     }
 
+    fn message(&mut self, id: u64, command: AgentCommand) {
+        self.send(&ClientLine::Message { id, command });
+    }
+
+    fn receipt(&mut self, id: u64, accepted: bool) {
+        let reply = self.until(|v| v.get("receipt").is_some()).pop().unwrap();
+        assert_eq!(reply, json!({"receipt": {"id": id, "accepted": accepted}}));
+    }
+
     fn command(&mut self, c: AgentCommand) {
         self.send(&ClientLine::Command(WireCommand::Command(c)));
     }
@@ -257,6 +266,97 @@ fn an_agent_prints_its_socket_and_serves_a_prompt_then_exits_on_exit() {
     assert!(c.next().is_none(), "the connection closes with the agent");
     assert!(agent.wait_exit().success());
     assert!(!agent.socket.exists(), "the socket goes with the agent");
+}
+
+#[test]
+fn reliable_messages_retry_after_disconnect_without_repeating_prompts() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut observer = Client::connect(&agent.socket);
+    observer.send(&hello_as(WIRE, "observer", false, Role::Observe, true));
+    observer.until(caught_up);
+    let mut first = Client::connect(&agent.socket);
+    first.send(&hello_line(WIRE, "driver", false));
+    let first_hello = first.until(caught_up).remove(0);
+    let process_token = first_hello["hello"]["host"]["process_token"].as_str().unwrap();
+    assert!(!process_token.is_empty());
+    for (id, text) in [(7, "first input"), (8, "second input")] {
+        first.message(id, AgentCommand::Prompt(text.into()));
+        let seen = observer.until(|v| event_is(v, "TurnEnd"));
+        assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == text), "{seen:?}");
+        assert!(seen.iter().all(|v| v.get("receipt").is_none()), "receipts go only to the sender");
+    }
+    // Lose the receipts: drain and discard the old connection's unread lines before reconnecting.
+    first.send(&ClientLine::Detach);
+    while first.next().is_some() {}
+
+    let mut again = Client::connect(&agent.socket);
+    let mut hello = hello_line(WIRE, "driver", false);
+    let ClientLine::Hello { reconnect, .. } = &mut hello else { unreachable!() };
+    *reconnect = true;
+    again.send(&hello);
+    let replay = again.until(caught_up);
+    assert!(replay.iter().all(|v| v.get("receipt").is_none()), "receipts are not replayed");
+    assert_eq!(replay[0]["hello"]["host"]["process_token"], process_token);
+    for (id, text) in [(7, "first input"), (8, "second input")] {
+        again.message(id, AgentCommand::Prompt(text.into()));
+        again.receipt(id, true);
+    }
+    again.message(9, AgentCommand::Prompt("new input".into()));
+    again.receipt(9, true);
+    let seen = observer.until(|v| event_is(v, "TurnEnd"));
+    let prompts: Vec<_> = seen.iter().filter_map(|v| v["event"]["Event"]["UserPrompt"]["text"].as_str()).collect();
+    assert_eq!(prompts, ["new input"], "the retries must not enqueue another prompt: {seen:?}");
+}
+
+#[test]
+fn reliable_messages_require_control_and_rejected_ids_do_not_advance_the_sequence() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut first = Client::connect(&agent.socket);
+    first.send(&hello_line(WIRE, "first", false));
+    first.until(caught_up);
+    first.message(1, AgentCommand::Prompt("first client".into()));
+    first.receipt(1, true);
+    first.until(|v| event_is(v, "TurnEnd"));
+
+    let mut second = Client::connect(&agent.socket);
+    second.send(&hello_line(WIRE, "second", true));
+    second.until(caught_up);
+    first.message(1, AgentCommand::Prompt("demoted retry".into()));
+    first.receipt(1, false);
+    first.message(100, AgentCommand::Prompt("demoted input".into()));
+    first.receipt(100, false);
+    second.message(100, AgentCommand::Exit);
+    second.receipt(100, false);
+    second.message(1, AgentCommand::Prompt("second client".into()));
+    second.receipt(1, true);
+    let seen = first.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "second client"), "{seen:?}");
+
+    let mut again = Client::connect(&agent.socket);
+    again.send(&hello_line(WIRE, "first", true));
+    again.until(caught_up);
+    again.message(2, AgentCommand::Prompt("first client again".into()));
+    again.receipt(2, true);
+    let seen = first.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "first client again"), "{seen:?}");
+}
+
+#[test]
+fn an_older_wire_uses_bare_commands_without_receipts() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut c = Client::connect(&agent.socket);
+    let hello = c.hello_on(RECEIPT_WIRE - 1);
+    assert_eq!(hello["hello"]["wire"], RECEIPT_WIRE - 1);
+    c.until(caught_up);
+    c.message(1, AgentCommand::Prompt("not negotiated".into()));
+    c.command(AgentCommand::Prompt("bare command".into()));
+    let seen = c.until(|v| event_is(v, "TurnEnd"));
+    let prompts: Vec<_> = seen.iter().filter_map(|v| v["event"]["Event"]["UserPrompt"]["text"].as_str()).collect();
+    assert_eq!(prompts, ["bare command"], "{seen:?}");
+    assert!(seen.iter().all(|v| v.get("receipt").is_none()), "{seen:?}");
 }
 
 #[test]
@@ -543,7 +643,8 @@ fn a_session_is_taken_over_through_the_agent_and_reached_by_a_tunnel() {
     // A session with one exchange in it, whose agent has ended.
     let mut first = Agent::start(&home, &cwd, &[]);
     let mut c = Client::connect(&first.socket);
-    c.hello();
+    let first_hello = c.hello();
+    let first_token = first_hello["hello"]["host"]["process_token"].as_str().unwrap();
     c.until(caught_up);
     c.command(AgentCommand::Prompt("an earlier question".into()));
     c.until(|v| event_is(v, "TurnEnd"));
@@ -588,11 +689,22 @@ fn a_session_is_taken_over_through_the_agent_and_reached_by_a_tunnel() {
         got
     };
     assert!(tunnelled[0].get("hello").is_some(), "the second agent answers the nested hello: {tunnelled:?}");
+    let replacement_token = tunnelled[0]["hello"]["host"]["process_token"].as_str().unwrap();
+    assert_ne!(replacement_token, first_token, "resuming a session starts a fresh receipt ledger");
     assert!(
         tunnelled.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "an earlier question"),
         "and replays the conversation taken over: {tunnelled:?}"
     );
 
+    let message = ClientLine::Message { id: 1, command: AgentCommand::FollowUp("through the tunnel".into()) };
+    tunnel(&mut c, &to_line(&message));
+    loop {
+        let line = next_tunnelled(&mut c);
+        if line.get("receipt").is_some() {
+            assert_eq!(line, json!({"receipt": {"id": 1, "accepted": true}}));
+            break;
+        }
+    }
     // End the nested agent through the tunnel, then close it.
     tunnel(&mut c, &to_line(&ClientLine::Command(WireCommand::Command(AgentCommand::Exit))));
     let closed = c.until(|v| v.get("tunnelClose").is_some()).pop().unwrap();
@@ -680,7 +792,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":32,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":33,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 

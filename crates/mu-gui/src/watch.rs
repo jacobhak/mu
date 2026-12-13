@@ -311,6 +311,8 @@ pub fn plan(watched: &[(String, Option<Instant>)], listed: &[(String, bool)], no
 pub struct Roster {
     pub local: Vec<AgentRow>,
     pub remote: Vec<LiveRow>,
+    /// Last-known rows for failed remote listings, for display only, never evidence of liveness.
+    pub remote_unlisted: Vec<LiveRow>,
     /// The commands of the remote rows, by (host, id): what the list's actions run.
     pub actions: HashMap<(String, String), Actions>,
     /// The command that starts an agent on each remote, by remote name: what a draft on that host runs.
@@ -359,7 +361,9 @@ impl Roster {
                     Seen::Listed { ours }
                 } else if let Some(r) = self.remote.iter().find(|r| remote_key(r) == key) {
                     Seen::Listed { ours: ours(r.live.client.as_ref(), &r.live.clients, false) }
-                } else if self.complete_hosts.contains(host) {
+                } else if self.complete_hosts.contains(host)
+                    && !self.remote_unlisted.iter().any(|r| remote_key(r) == key)
+                {
                     Seen::Absent
                 } else {
                     Seen::Unknown
@@ -478,7 +482,7 @@ pub fn rows(
             recent: false,
         }
     });
-    let remote = roster.remote.iter().map(|r| {
+    let remote = roster.remote.iter().chain(&roster.remote_unlisted).map(|r| {
         let host = r.host_label().to_string();
         // A remote agent's tile is known by the row that opened it.
         let tile = shown.get(&row_key(r));

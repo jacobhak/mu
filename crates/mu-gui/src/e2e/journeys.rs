@@ -1135,6 +1135,113 @@ fn a_remote_agents_request_is_answered_from_its_tile(cx: &mut TestAppContext) {
     assert!(env.started().ids().is_empty(), "an agent a remote started is not the app's to stop on quit");
 }
 
+#[gpui::test]
+fn the_sidebar_keeps_remote_agents_when_the_host_disconnects(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = remote_env();
+    let offline = env.home.join("offline");
+    let adapter = env.home.join("remote-state/bin/mu-remote-local");
+    let real = adapter.with_extension("real");
+    std::fs::rename(&adapter, &real).unwrap();
+    std::fs::write(
+        &adapter,
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then echo 'no route to host' >&2; exit 1; fi\nexec '{}' \"$@\"\n",
+            offline.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::launch(cx);
+    draft_on(&mut app, "here", env.work.path());
+    send(&mut app, "hello");
+    let view = app.session();
+    app.wait_for("the remote reply", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    let id = env.agents().remove(0).id;
+    let key = format!("here/{id}");
+    let list = list_of_all(&mut app);
+    let shown = |app: &App| app.vcx.read_entity(&list, |l, _| l.agents_shown());
+    let reachable = |app: &App| app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == "here"));
+    app.wait_for("a poll to list the remote agent in the sidebar", |app| {
+        let listed = app.shell.read_with(&app.vcx, |s, cx| {
+            s.hub().read(cx).roster().remote.iter().any(|r| crate::watch::row_key(r) == key)
+        });
+        listed && shown(app).contains(&key)
+    });
+
+    std::fs::write(&offline, "").unwrap();
+    app.wait_for("the poll that cannot reach the remote", |app| !reachable(app));
+    let rows = shown(&app);
+    assert!(rows.contains(&key), "a failed remote listing hid {key} from the sidebar: {rows:?}");
+
+    crate::guard::background(|| launch::stop_agent(&env.mu(), &id)).unwrap();
+    std::fs::remove_file(offline).unwrap();
+    app.wait_for("a successful empty listing to clear the row", |app| reachable(app) && !shown(app).contains(&key));
+}
+
+#[gpui::test]
+fn a_failed_source_keeps_only_its_own_sidebar_rows(cx: &mut TestAppContext) {
+    let env = env();
+    let failing = env.home.join("failing-list");
+    let healthy = env.home.join("healthy-list");
+    let command = |path: &std::path::Path| vec!["/bin/cat".to_string(), path.to_string_lossy().into_owned()];
+    let sources = json!([command(&failing), command(&healthy)]);
+    std::fs::write(env.home.join("config.toml"), format!("[sessions]\nsources = {sources}\n")).unwrap();
+    let retained = json!({"host": "far", "id": "retained", "title": "Retained"});
+    let fresh = json!({"host": "near", "id": "fresh", "title": "Fresh"});
+    let cleared = json!({"host": "near", "id": "cleared", "title": "Cleared"});
+    std::fs::write(&failing, format!("{retained}\n{fresh}\n")).unwrap();
+    std::fs::write(&healthy, format!("{cleared}\n")).unwrap();
+
+    let mut app = App::launch(cx);
+    let hub = app.shell.read_with(&app.vcx, |s, _| s.hub());
+    let list = list_of_all(&mut app);
+    let shown = |app: &App, key: &str| app.vcx.read_entity(&list, |l, _| l.agents_shown().iter().any(|r| r == key));
+    let listed = |app: &App, key: &str| {
+        app.vcx.read_entity(&hub, |h, _| h.roster().remote.iter().any(|r| crate::watch::row_key(r) == key))
+    };
+    app.wait_for("all three agents in the sidebar", |app| {
+        ["far/retained", "near/fresh", "near/cleared"].into_iter().all(|key| shown(app, key))
+    });
+
+    let failed = json!({"remote": "far", "list_failed": true});
+    let replacement = env.home.join("next-list");
+    std::fs::write(&replacement, format!("{failed}\n{fresh}\n")).unwrap();
+    std::fs::rename(&replacement, &failing).unwrap();
+    app.wait_for("the host failure to leave its row unlisted", |app| {
+        !listed(app, "far/retained") && shown(app, "far/retained")
+    });
+
+    // Nonzero exit exercises the same capture result as a timeout, without waiting for the deadline.
+    std::fs::remove_file(&failing).unwrap();
+    std::fs::write(&healthy, "").unwrap();
+    app.wait_for("the failed command and the other command's empty listing", |app| {
+        !listed(app, "near/fresh") && !shown(app, "near/cleared")
+    });
+    assert!(shown(&app, "far/retained"), "the source failure dropped an already retained row");
+    assert!(shown(&app, "near/fresh"), "the source failure dropped a previously fresh row");
+
+    std::fs::write(&failing, "").unwrap();
+    app.wait_for("successful empty output to replace the failed source's history", |app| {
+        !shown(app, "far/retained") && !shown(app, "near/fresh")
+    });
+
+    std::fs::write(&failing, format!("{fresh}\n")).unwrap();
+    app.wait_for("the source's row to return", |app| listed(app, "near/fresh"));
+    std::fs::remove_file(&failing).unwrap();
+    app.wait_for("the row to be retained again", |app| !listed(app, "near/fresh") && shown(app, "near/fresh"));
+    hub.update(&mut app.vcx, |h, cx| {
+        h.configure(vec![command(&healthy)], Default::default(), cx);
+        h.poll(cx);
+    });
+    app.wait_for("the removed source's row to disappear", |app| !shown(app, "near/fresh"));
+}
+
 /// `/remote` from a composer: `new` makes a draft on the remote, `notify` reaches the agent and `stop` ends it.
 #[gpui::test]
 fn the_remote_command_starts_notifies_and_stops_an_agent_on_a_remote(cx: &mut TestAppContext) {

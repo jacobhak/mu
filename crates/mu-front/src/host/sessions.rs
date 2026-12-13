@@ -8,6 +8,7 @@ use mu_common::paths::Home;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -392,6 +393,7 @@ impl SourceRow {
 struct SourceListing {
     rows: Vec<(LiveRow, Actions, bool)>,
     complete_hosts: HashSet<String>,
+    failed_hosts: HashSet<String>,
 }
 
 fn source_listing(source: &str, out: &str) -> SourceListing {
@@ -408,10 +410,12 @@ fn source_listing(source: &str, out: &str) -> SourceListing {
             && v.get("id").is_none()
             && let Some(remote) = v.get("remote")
         {
-            if v.get("list_complete").and_then(serde_json::Value::as_bool) == Some(true)
-                && let Some(host) = remote.as_str().filter(|host| !host.trim().is_empty())
-            {
-                listing.complete_hosts.insert(host.to_string());
+            if let Some(host) = remote.as_str().filter(|host| !host.trim().is_empty()) {
+                if v.get("list_complete").and_then(serde_json::Value::as_bool) == Some(true) {
+                    listing.complete_hosts.insert(host.to_string());
+                } else if v.get("list_failed").and_then(serde_json::Value::as_bool) == Some(true) {
+                    listing.failed_hosts.insert(host.to_string());
+                }
             }
         } else {
             rejected = true;
@@ -525,6 +529,15 @@ pub struct Remote {
     pub client_evidence: HashMap<(String, String), ClientEvidence>,
     /// Remotes whose complete listing was explicitly marked this poll.
     pub complete_hosts: HashSet<String>,
+    /// Per-command results. A failed command maps to `None`; an empty successful listing has an empty range.
+    pub sources: HashMap<Vec<String>, Option<SourcePoll>>,
+}
+
+pub struct SourcePoll {
+    /// This source's slice of `Remote::rows`.
+    pub rows: Range<usize>,
+    /// Hosts for which this source reported failure without a complete listing.
+    pub failed_hosts: HashSet<String>,
 }
 
 /// Runs every source at once and collects what they print. A source that fails or is slow adds none.
@@ -535,16 +548,23 @@ pub async fn remote_rows(home: &Home, sources: &[Vec<String>]) -> Remote {
         runs.spawn(async move {
             let mut cmd = home.tokio_command(&argv[0]);
             cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
-            let out = mu_base::process::run_capture(cmd, SOURCE_WAIT).await.unwrap_or_default();
-            (source_listing(&argv[0], &out), source_targets(&out), source_maintain(&out), source_hosts(&out))
+            let out = mu_base::process::run_capture(cmd, SOURCE_WAIT).await;
+            (argv, out)
         });
     }
     let mut remote = Remote::default();
     while let Some(done) = runs.join_next().await {
-        let (listing, news, maintain, hosts) = done.unwrap_or_default();
-        remote.host_commands.extend(hosts);
-        remote.maintain.extend(maintain);
+        let Ok((argv, out)) = done else { continue };
+        let Some(out) = out else {
+            remote.sources.insert(argv, None);
+            continue;
+        };
+        let mut listing = source_listing(&argv[0], &out);
+        listing.failed_hosts.retain(|host| !listing.complete_hosts.contains(host));
+        remote.host_commands.extend(source_hosts(&out));
+        remote.maintain.extend(source_maintain(&out));
         remote.complete_hosts.extend(listing.complete_hosts);
+        let start = remote.rows.len();
         for (row, a, listed) in listing.rows {
             if let Some(host) = &row.host {
                 let id = row.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -560,7 +580,9 @@ pub async fn remote_rows(home: &Home, sources: &[Vec<String>]) -> Remote {
             }
             remote.rows.push(row);
         }
-        remote.targets.extend(news);
+        let poll = SourcePoll { rows: start..remote.rows.len(), failed_hosts: listing.failed_hosts };
+        remote.sources.insert(argv, Some(poll));
+        remote.targets.extend(source_targets(&out));
     }
     remote
 }

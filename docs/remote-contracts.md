@@ -23,10 +23,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 32 | - |
+| - | wire | 33 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":32,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":33,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -35,7 +35,15 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
 
-Wire history: 32 adds the `usage` host call for profile statistics (including unpriced replies) and cached subscription limits. Its arguments are `range` (`"24h"`, `"7d"`, `"30d"`, or `"90d"`) and optional `refresh_limits` (default `false`). Set `refresh_limits` to `true` to request fresh limits from the gateway and Antigravity.
+Wire history: 33 adds acknowledged delivery on agent connections. A controller can send `{"message":{"id":N,"command":…}}` for `Prompt`, `FollowUp`, `Steer` or `Interrupt`. The agent answers that connection with `{"receipt":{"id":N,"accepted":true|false}}`. Other commands, request answers and host calls keep their existing forms.
+
+The client uses a nonempty hello `client` ID unique to its message sequence, keeps it on reconnect, and sends new `u64` message IDs in increasing order. A retry uses the original ID and command. The running agent tracks the highest ID it enqueued for each client: an eligible message at or below that ID gets `accepted: true` without being enqueued again. An ineligible message (including one from a connection without control) or a new message that cannot be enqueued gets `accepted: false` and does not advance that ID. A receipt means enqueueing, not execution or completion; the remembered IDs do not survive an agent process restart.
+
+The agent’s `hello.host.process_token` identifies the lifetime of the receipt ledger. The client retries automatically only when the new connection reports the same nonempty token. A resumed session can have the same session ID but a different process token.
+
+Below negotiated wire 33, the client uses bare commands without receipts. `mu host --stdio` remains host-call only and ignores message lines, even at wire 33. Attach transports and tunnels carry message and receipt lines unchanged.
+
+32 adds the `usage` host call for profile statistics (including unpriced replies) and cached subscription limits. Its arguments are `range` (`"24h"`, `"7d"`, `"30d"`, or `"90d"`) and optional `refresh_limits` (default `false`). Set `refresh_limits` to `true` to request fresh limits from the gateway and Antigravity.
 
 31 adds optional `client_id` to connection records in `Role` events and live session rows.
 
@@ -136,6 +144,8 @@ Connection objects in `client` and `clients` may include the attach hello's `cli
 **Profile usage.** An id-less capability line may carry `host`, an argument vector or shell command that opens a `mu host --stdio` stream. If no `host` command is advertised, `/usage` can use a live agent's `attach` stream as a non-attending observer. Either stream must negotiate wire 32 or newer and report the same profile as the client.
 
 **Complete agent listing.** `mu-remote rows` adds `"list_complete":true` to the `remote` capability line only after its adapter successfully lists that trusted remote. The marker covers all agent rows for that exact remote name in this poll, including a successful empty listing; it does not cover workers or client connections. mu recognizes only a literal JSON `true` on a line with a nonblank string `remote` and no `id`, from a source command that succeeds.
+
+If a trusted remote fails to list, `mu-remote rows` emits `{"remote":"name","list_failed":true}` instead. This lets the desktop app keep the last rows visible without treating them as current evidence or advertising a start command. An untrusted remote emits neither marker.
 
 If a nonblank line is neither a valid agent row nor a JSON object with `remote` and no `id`, mu discards all completeness markers from that command's output. This includes agent rows rejected for malformed fields such as `clients`. Valid agent rows and commands are still usable, and markers from other source commands are unaffected. A missing agent row means the agent is absent only when its host has a retained completeness marker. Without the marker, a missing row is unknown, even when the source reports other agents or start or maintenance commands for the same host. Older consumers ignore the optional field; the sources contract stays at 2.
 
