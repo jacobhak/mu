@@ -21,6 +21,22 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+fn folded_history(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let mut running = sub("Phase1Core", SubagentState::Running, Some("launch"), None);
+    running.last = "bash offload run -- cargo test --locked --quiet -p mu-front -p mu-base -p mu-tui".into();
+    let mut v = build(
+        false,
+        vec![
+            start("launch", "task", json!({"tasks":[{"name":"Phase1Core","task":"Check"}]})),
+            end("launch", "task", ToolOutput::ok("")),
+            AgentEvent::Jobs(vec![running]),
+            start("wait", "wait", json!({})),
+        ],
+    );
+    v.subagent_usage("Phase1Core", Some(2.88), Some(1600000), Some(74800));
+    draw(t, &v, &TranscriptState::default(), false)
+}
+
 const W: f32 = 760.0;
 const H: f32 = 980.0;
 
@@ -64,6 +80,14 @@ fn workers(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 
 pub fn scenes() -> Vec<Scene> {
     vec![
+        Scene {
+            area: "Transcript",
+            name: "Folded subagent history",
+            width: 560.,
+            height: 300.,
+            light: false,
+            build: folded_history,
+        },
         Scene { area: "Transcript", name: "Subagent cards", width: 560., height: 440., light: false, build: workers },
         Scene {
             area: "Transcript",

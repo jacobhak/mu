@@ -91,9 +91,9 @@ The composer is the same editor as the terminal's (the `editor` and `chat` keys 
 
 ### In a transcript
 
-- **Live jobs.** Active subagents and background commands stay at the end of the transcript, even if you collapse the tools that started them. When a job finishes, its live card disappears and its result stays in history.
+- **Live jobs.** Active subagents and background commands stay at the end of the transcript. Subagent tool history starts folded; open the group to inspect the calls. When a job finishes, its live card disappears and its result stays in history.
 
-- **Bash commands.** A running command is shown in full above its live output. Expand a finished bash card to see its complete command and output; long command lines wrap.
+- **Tool calls.** Groups and details stay folded by default, even while output streams. Open a group to see its calls. Expand a bash command to see the full command and live output. Finishing a call doesn’t close details you opened.
 
 - **Selecting and copying.** Dragging inside a text block selects characters (double-click selects a word, triple-click selects the paragraph or code line), and dragging across blocks selects whole blocks (tinted); the platform's copy key (Cmd+C) copies the selection. With nothing selected, Cmd+C is the composer's. There is no copy button.
 - **Quote part of a reply**: `Ctrl+R` opens the [reply picker](reply-picker.md) on the latest finished reply. You can also right-click an assistant block and choose **Pick Reply…**. Click a sentence to mark or unmark it, drag across words to select them, then click **Quote** or press Enter.

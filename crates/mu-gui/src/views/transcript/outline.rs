@@ -179,11 +179,9 @@ impl Node {
                 }
                 _ => false,
             };
-            let is_call = matches!(&e.block, Block::Call(_));
-            let default = e.fold.expanded() || is_call || p.running;
             node.running |= matches!(&e.block, Block::Tool(_)) && p.running;
-            node.has_open_detail = p.detail && e.fold.expanded();
-            let open = st.folds.get(&row).copied().unwrap_or(default);
+            let open = st.folds.get(&row).copied().unwrap_or(e.fold.expanded());
+            node.has_open_detail = p.detail && open;
             node.detail = p.detail.then_some(open || required);
             node.compact =
                 node.detail != Some(true) && !matches!(&e.block, Block::Result { images, .. } if !images.is_empty());
@@ -207,7 +205,17 @@ impl Node {
                 live.push(job.clone());
             }
         }
+        // The separate subagent cards already show progress. Keep unrelated active tools visible.
+        let history = matches!(row.kind, RowKind::Work | RowKind::Agent)
+            && !live.is_empty()
+            && live.iter().all(|j| j.kind == JobKind::Subagent)
+            && children
+                .iter()
+                .filter(|n| n.running)
+                .all(|n| !n.live.is_empty() || n.p().is_some_and(|p| p.activity == Activity::Wait));
+        let running = running && !history;
         let activity = match live.as_slice() {
+            _ if history => None,
             [] if running => Some("Running".to_string()),
             [] => None,
             [j] if row.kind == RowKind::Agent => Some(format!("{} · {}", j.status(), j.seconds)),
@@ -533,7 +541,7 @@ fn flatten(
             || st.scroll_anchor.is_some_and(|row| hidden.contains(&row))
             || st.selected.iter().any(|row| sources.contains(&row.anchor));
         let explicit = node.row.and_then(|row| st.folds.get(&row)).copied();
-        Some(node.required || explicit.unwrap_or(turn || node.running || keep))
+        Some(node.required || explicit.unwrap_or(turn || keep))
     } else {
         node.detail
     };
@@ -661,8 +669,12 @@ mod tests {
         let bash = start(&mut v, "bash", "bash", json!({"command":"echo ready"}));
         v.on_event(AgentEvent::ToolOutput { id: "bash".into(), chunk: "ready\n".into() });
         let st = TranscriptState::default();
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(false));
         let leaves = |v: &AgentView| {
-            keys(v, &st).into_iter().filter_map(|k| k.row().filter(|r| r.kind == RowKind::Block)).collect::<Vec<_>>()
+            all_keys(v, &st)
+                .into_iter()
+                .filter_map(|k| k.row().filter(|r| r.kind == RowKind::Block))
+                .collect::<Vec<_>>()
         };
         let rows = [RowId::block(read), RowId::block(bash)];
         assert_eq!(leaves(&v), rows);
@@ -678,6 +690,19 @@ mod tests {
     }
 
     #[test]
+    fn streaming_output_respects_manual_disclosure() {
+        let mut v = AgentView::new(false, false);
+        let mut st = TranscriptState::default();
+        let row = RowId::block(start(&mut v, "a", "bash", json!({"command":"echo ready"})));
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(false));
+        v.on_event(AgentEvent::ToolOutput { id: "a".into(), chunk: "ready\n".into() });
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(false));
+        set_open(&mut v, &mut st, row, true);
+        end(&mut v, "a", "bash", ToolOutput::ok("ready"));
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(true));
+    }
+
+    #[test]
     fn completing_work_does_not_close_the_readers_path() {
         let mut v = AgentView::new(false, false);
         let a = start(&mut v, "a", "read", json!({"path":"a"}));
@@ -685,7 +710,7 @@ mod tests {
         let mut st = TranscriptState::default();
         let child = RowId::block(b);
         let group = keys(&v, &st)[0].row().unwrap();
-        assert_eq!(keys(&v, &st)[0].expanded(), Some(true));
+        assert_eq!(keys(&v, &st)[0].expanded(), Some(false));
         st.scroll_anchor = Some(child);
         end(&mut v, "a", "read", ToolOutput::ok("a\ntext"));
         end(&mut v, "b", "read", ToolOutput::ok("b\ntext"));
@@ -730,12 +755,17 @@ mod tests {
         v.subagent_usage("Drive", Some(0.25), Some(100), Some(90));
         let visible = keys(&v, &TranscriptState::default());
         assert_eq!(visible[0].row(), Some(RowId { anchor: launch, kind: RowKind::Agent }));
+        assert_eq!(visible[0].summary().unwrap(), "Subagent Drive");
+        assert_eq!(visible.len(), 2);
+        assert!(matches!(visible[1].what, What::Job(_)));
+        let mut st = TranscriptState::default();
+        set_open(&mut v, &mut st, visible[0].row().unwrap(), true);
+        let visible = keys(&v, &st);
         assert!(matches!(
             visible[1].live[0].snapshot.as_ref(),
             JobBlock::Row { tokens: Some(100), context: Some(90), .. }
         ));
         assert_eq!(visible[0].sources(), [launch, wait, status]);
-        assert!(visible[0].summary().unwrap().starts_with("Subagent Drive · Running"));
         assert_eq!(visible.iter().skip(1).map(|k| k.live.len()).sum::<usize>(), 1);
         assert!(matches!(&visible[2].what, What::Tool(_, _, p) if !p.failed && p.activity == Activity::Wait));
 

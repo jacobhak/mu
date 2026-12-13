@@ -126,25 +126,6 @@ impl TranscriptState {
     }
 }
 
-/// Folds or expands the block `id`. A subagent row folds with its call's rows, so they stay in one state.
-#[cfg(test)]
-pub fn toggle(v: &mut AgentView, id: BlockId) {
-    let Some(e) = v.entry(id) else { return };
-    let to = if e.fold.expanded() { Fold::Folded } else { Fold::Expanded };
-    let ids: Vec<BlockId> = match &e.block {
-        Block::Job(JobBlock::Row { call: Some(c), .. }) => v
-            .entries()
-            .iter()
-            .filter(|x| matches!(&x.block, Block::Job(JobBlock::Row { call: Some(d), .. }) if d == c))
-            .map(|x| x.id)
-            .collect(),
-        _ => vec![id],
-    };
-    for i in ids {
-        v.set_fold(i, to);
-    }
-}
-
 /// Apply a disclosure at the outline level. Opening retained detail also reveals its path.
 pub fn set_open(v: &mut AgentView, st: &mut TranscriptState, row: RowId, open: bool) {
     let keys = all_keys(v, st);
