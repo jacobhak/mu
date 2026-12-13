@@ -20,11 +20,9 @@ pub fn roles(set: &str, path: &str, rows: Vec<Row>, host: Option<String>) -> Pan
     })
 }
 
-/// The model a role uses: the models the providers list, with `note` (the providers' error, when one did not read)
-/// above them.
-pub fn model(role: &str, rows: Vec<Row>, selected: usize, note: &str, host: Option<String>) -> Panel {
+pub fn choices(title: String, rows: Vec<Row>, selected: usize, note: &str, host: Option<String>) -> Panel {
     Panel::List(List {
-        common: Common { title: format!("Model for {role}"), host, status: None, notes: vec![note.into()] },
+        common: Common { title, host, status: None, notes: vec![note.into()] },
         rows,
         selected,
         blocks: Vec::new(),

@@ -4,8 +4,8 @@ use super::*;
 use crate::views::setup::{Control, Panel};
 use mu_base::roles::{self, RoleView};
 use mu_front::host::models::{
-    EDIT_CUSTOM_ROLE, EDIT_ROLE, MODEL_ROWS, NEW_SET, REFRESH_SOURCE, REFRESH_SOURCES, ROLE_TABLE, RoleTable,
-    SET_TABLE, SWITCH_SET,
+    EDIT_CUSTOM_ROLE, EDIT_CUSTOM_ROLE_WITH_FAILOVER, EDIT_ROLE_WITH_FAILOVER, MODEL_ROWS, NEW_SET, REFRESH_SOURCE,
+    REFRESH_SOURCES, ROLE_TABLE, RoleTable, SET_TABLE, SWITCH_SET,
 };
 use serde_json::json;
 use std::path::Path;
@@ -90,7 +90,7 @@ fn the_roles_list_names_the_set_and_the_file_and_ends_with_new_role() {
     let rows = list(&s);
     assert_eq!(rows[0].0, "@default");
     assert!(rows[0].1.starts_with("anthropic/opus:high"), "{rows:?}");
-    assert_eq!(rows.last().unwrap().0, "New role…");
+    assert_eq!(rows.last().unwrap().0, "Failover settings…");
     let Some(Panel::List(l)) = s.panel() else { panic!() };
     assert_eq!(l.common.notes, ["Saved configuration · set main", "/m/models.toml"]);
     assert_eq!(l.common.host.as_deref(), Some("laptop"));
@@ -106,7 +106,7 @@ fn a_roles_form_has_its_model_and_thinking_and_clear_when_assigned() {
     assert_eq!(shown(control(&s, "Model")), "anthropic/opus");
     assert_eq!(shown(control(&s, "Thinking")), "high");
     assert!(matches!(control(&s, "Clear assignment"), Control::Value { chevron: false, .. }));
-    assert_eq!(f.stops(), 5, "model, thinking, clear, Cancel, Save");
+    assert_eq!(f.stops(), 6, "model, thinking, failover, clear, Cancel, Save");
 }
 
 #[test]
@@ -130,8 +130,8 @@ fn choosing_a_model_keeps_the_thinking_suffix_and_save_writes_it() {
     let save = form(&s).stops() - 1;
     let acts = s.choose(Some(save));
     let (_, name, args) = only_call(&acts);
-    assert_eq!(name, EDIT_ROLE);
-    assert_eq!(args, json!({"set": "main", "role": "default", "model": "gw/x:high"}));
+    assert_eq!(name, EDIT_ROLE_WITH_FAILOVER);
+    assert_eq!(args, json!({"set": "main", "role": "default", "model": "gw/x:high", "chain": []}));
     let acts = answer(&mut s, &acts, Value::Null);
     assert_eq!(only_call(&acts).1, ROLE_TABLE, "the table is read again after a write");
     let acts = answer(&mut s, &acts, table(vec![view("default", Some("gw/x:high"), false)]));
@@ -206,11 +206,11 @@ fn clearing_an_assignment_saves_a_null_model_and_says_cleared() {
     let mut s = driver();
     open(&mut s, vec![view("task", Some("a/b"), false)]);
     s.choose(Some(0));
-    s.choose(Some(2));
+    s.choose(Some(3));
     let save = form(&s).stops() - 1;
     let acts = s.choose(Some(save));
     let (_, name, args) = only_call(&acts);
-    assert_eq!((name, args["model"].clone()), (EDIT_ROLE, Value::Null));
+    assert_eq!((name, args["model"].clone()), (EDIT_ROLE_WITH_FAILOVER, Value::Null));
     let acts = answer(&mut s, &acts, Value::Null);
     let acts = answer(&mut s, &acts, table(vec![view("task", None, false)]));
     assert!(say(&acts, "cleared @task in set main"));
@@ -225,7 +225,7 @@ fn an_unchanged_role_is_not_written_and_cancel_discards_the_draft() {
     assert!(s.choose(Some(n - 1)).is_empty(), "Save with nothing changed writes nothing");
     assert!(matches!(s.panel(), Some(Panel::List(_))));
     s.choose(Some(0));
-    s.choose(Some(2));
+    s.choose(Some(3));
     assert!(s.cancel().is_empty(), "Esc leaves the form");
     s.choose(Some(0));
     assert_eq!(shown(control(&s, "Model")), "a/b", "the draft was dropped");
@@ -238,7 +238,7 @@ fn a_custom_role_edits_its_fallbacks_description_and_delegation_and_saves_them_t
     s.choose(Some(1));
     assert_eq!(shown(control(&s, "Fallbacks")), "None · nothing is tried before @task's chain");
     // Fallbacks: add @default, back.
-    s.choose(Some(2));
+    s.choose(Some(3));
     let names: Vec<String> = list(&s).into_iter().map(|r| r.0).collect();
     assert_eq!(names, ["@default", "Done"]);
     s.choose(Some(0));
@@ -246,10 +246,10 @@ fn a_custom_role_edits_its_fallbacks_description_and_delegation_and_saves_them_t
     s.choose(Some(1));
     assert_eq!(shown(control(&s, "Fallbacks")), "@default");
     // Delegate toggles in place.
-    s.choose(Some(4));
+    s.choose(Some(5));
     assert_eq!(shown(control(&s, "Delegate")), "true");
     // Description is a field.
-    s.choose(Some(3));
+    s.choose(Some(4));
     let Some(Panel::Field(f)) = s.panel() else { panic!("a field") };
     assert_eq!((f.label.as_str(), f.common.title.as_str()), ("Description", "Describe @review"));
     for c in "Reviews a diff".chars() {
@@ -261,7 +261,7 @@ fn a_custom_role_edits_its_fallbacks_description_and_delegation_and_saves_them_t
     let save = form(&s).stops() - 1;
     let acts = s.choose(Some(save));
     let (_, name, args) = only_call(&acts);
-    assert_eq!(name, EDIT_CUSTOM_ROLE);
+    assert_eq!(name, EDIT_CUSTOM_ROLE_WITH_FAILOVER);
     assert_eq!(args["meta"], json!({"description": "Reviews a diff", "fallback": ["default"], "delegate": true}),);
 }
 
@@ -270,7 +270,7 @@ fn esc_in_the_description_field_goes_back_to_the_form_unchanged() {
     let mut s = driver();
     open(&mut s, vec![view("review", Some("c/d"), true)]);
     s.choose(Some(0));
-    s.choose(Some(3));
+    s.choose(Some(4));
     s.type_text(Some("x"));
     s.cancel();
     assert_eq!(shown(control(&s, "Description")), "None");
@@ -325,7 +325,7 @@ fn a_new_role_is_named_in_a_field_and_vanishes_if_the_edit_is_left() {
     assert_eq!(form(&s).common.title, "Edit @writer");
     assert!(shown(control(&s, "Model")).starts_with("Not assigned"));
     s.cancel();
-    assert_eq!(list(&s).len(), 2, "the unsaved role is gone: @default and New role");
+    assert_eq!(list(&s).len(), 3, "only @default and the two actions remain");
 }
 
 #[test]

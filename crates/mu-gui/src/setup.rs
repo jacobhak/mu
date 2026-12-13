@@ -221,6 +221,7 @@ enum Input {
     RoleName,
     /// A custom role's description.
     RoleDescription,
+    FailoverThreshold,
     /// A new model set's name.
     SetName,
 }
@@ -672,7 +673,9 @@ impl Setup {
                     let fx = self.slot.custom_key_cancelled();
                     self.apply(fx)
                 }
-                input @ (Input::RoleName | Input::RoleDescription | Input::SetName) => self.models_text_cancel(input),
+                input @ (Input::RoleName | Input::RoleDescription | Input::FailoverThreshold | Input::SetName) => {
+                    self.models_text_cancel(input)
+                }
             };
         }
         match self.pick.take() {
@@ -1400,7 +1403,7 @@ impl Setup {
                 let fx = self.slot.custom_key(&key);
                 self.apply(fx)
             }
-            Input::RoleName | Input::RoleDescription | Input::SetName => {
+            Input::RoleName | Input::RoleDescription | Input::FailoverThreshold | Input::SetName => {
                 self.models_text(t.input, t.value.expose_for_send())
             }
         }
@@ -1534,7 +1537,9 @@ impl Setup {
             Input::Command => login::command(&title.replace(" API key", ""), value, None),
             Input::Text => mcp::text("Add an MCP server", &t.label, value, "", None),
             Input::CustomText | Input::CustomKey => custom::text(&title, &t.label, value, None),
-            Input::RoleName | Input::RoleDescription | Input::SetName => self.models_field(t.input, &t.label, value),
+            Input::RoleName | Input::RoleDescription | Input::FailoverThreshold | Input::SetName => {
+                self.models_field(t.input, &t.label, value)
+            }
         }
     }
 

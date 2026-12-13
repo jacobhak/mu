@@ -256,8 +256,8 @@ fn models_roles() -> Panel {
 }
 
 fn models_model() -> Panel {
-    models::model(
-        &role("task"),
+    models::choices(
+        format!("Model for {}", role("task")),
         vec![
             row("sonnet-5", "200k context · reasoning", true),
             row("opus-5", "1M context · reasoning", false),
