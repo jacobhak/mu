@@ -433,21 +433,21 @@ fn bash_command_well_wraps_and_can_be_opened_without_output(cx: &mut TestAppCont
         AgentEvent::ToolStart { id: "b".into(), name: "bash".into(), args: json!({"command": command}), builtin: true },
     );
     vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("bash-command").is_none(), "running command starts folded");
+    assert!(vcx.debug_bounds("bash-summary").is_some(), "a folded card names its command in the header");
+    view.update_in(vcx, |v, window, cx| {
+        let id = v.agent.entries()[0].id;
+        v.fold_row(RowId::block(id), true);
+        v.settle(window, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
     let running = vcx.debug_bounds("bash-command").expect("running command is visible");
     assert!(f32::from(running.size.height) > 40.0, "long command wraps: {running:?}");
     let mut output = ToolOutput::ok("");
     output.meta = Some(ToolMeta::Bash(BashMeta::default()));
     event(vcx, &view, AgentEvent::ToolEnd { id: "b".into(), name: "bash".into(), output });
     vcx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(vcx.debug_bounds("bash-command").is_none(), "finished command starts folded");
-    assert!(vcx.debug_bounds("bash-summary").is_some(), "a folded card names its command in the header");
-    view.update_in(vcx, |v, window, cx| {
-        let id = v.agent.entries()[0].id;
-        transcript::toggle(&mut v.agent, id);
-        v.settle(window, cx);
-    });
-    vcx.update(|window, cx| window.draw(cx).clear(cx));
-    let expanded = vcx.debug_bounds("bash-command").expect("command can be expanded without output");
+    let expanded = vcx.debug_bounds("bash-command").expect("command stays open after completion without output");
     assert_eq!(expanded.size.height, running.size.height);
     assert!(vcx.debug_bounds("bash-summary").is_none(), "an open card shows its command once, in the well");
 }
@@ -480,7 +480,8 @@ fn streamed_bash_arguments_update_the_card_before_tool_start(cx: &mut TestAppCon
         let (_, call) = v.agent.open_calls()[0];
         assert_eq!(call.args["command"], "echo first\nsecond");
     });
-    assert!(vcx.debug_bounds("bash-command").is_some(), "streamed command is drawn before the tool starts");
+    assert!(vcx.debug_bounds("bash-summary").is_some(), "streamed command updates the summary");
+    assert!(vcx.debug_bounds("bash-command").is_none(), "streaming does not open the command");
 }
 
 #[gpui::test]
