@@ -87,6 +87,7 @@ impl App {
     /// the oldest approval (those whose turn is over are dropped).
     pub(super) fn open_next_dialog(&mut self) {
         self.dialogs.open_next();
+        self.service_usage();
     }
 
     /// An approval on screen gives way to another dialog: it goes back to the front of the queue

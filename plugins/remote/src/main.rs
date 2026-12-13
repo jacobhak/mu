@@ -65,9 +65,17 @@ enum Cmd {
     /// The stream to agent ID on remote NAME, for `mu --attach`: the adapter's `connect`, then the encrypted
     /// channel. Plain lines on stdin and stdout.
     Connect { name: String, id: String },
+    /// The current profile's host stream on trusted remote NAME. Plain lines on stdin and stdout.
+    Host { name: String },
     /// On the remote: the far end of `connect`. Ends the encrypted channel and pipes to `mu attach --stdio ID`
     /// (or, for a worker's launch id, to the worker's socket).
-    Bridge { id: String },
+    Bridge {
+        #[arg(required_unless_present = "host")]
+        id: Option<String>,
+        /// Bridge to `mu host --stdio` instead of an agent.
+        #[arg(long, conflicts_with = "id")]
+        host: bool,
+    },
     /// Print the fingerprint of this machine's bridge key, to compare with the one `connect` pins.
     Key,
     /// A `[task] launcher`: runs the task of the environment (`MU_TASK_*`) as a worker on remote NAME.
@@ -223,7 +231,8 @@ fn dispatch() -> Result<i32> {
         None => client::run(cli.name, cli.resume, cli.continue_latest, cli.model),
         Some(Cmd::New { name, model, dir, resume }) => client::new_agent(&name, model, dir, resume),
         Some(Cmd::Connect { name, id }) => connect::connect(&name, &id),
-        Some(Cmd::Bridge { id }) => connect::bridge(&id),
+        Some(Cmd::Host { name }) => connect::host(&name),
+        Some(Cmd::Bridge { id, .. }) => connect::bridge(id.as_deref()),
         Some(Cmd::Key) => connect::key(),
         Some(Cmd::Launch { name, check }) => {
             if check {

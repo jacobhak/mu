@@ -33,7 +33,7 @@ impl Command {
     }
 }
 
-pub static COMMANDS: [Command; 42] = [
+pub static COMMANDS: [Command; 43] = [
     cmd("exit", "Exit mu"),
     cmd("quit", "Exit mu"),
     cmd("detach", "Leave the agent running and close this client").busy_ok(),
@@ -70,6 +70,7 @@ pub static COMMANDS: [Command; 42] = [
     cmd("image", "Attach an image file").needs_arg().busy_ok(),
     cmd("upload", "Send files of this machine to the agent's session (when attached)").needs_arg().busy_ok(),
     cmd("jobs", "Show background jobs and other mu sessions").busy_ok(),
+    cmd("usage", "Show profile costs, tokens and provider limits").busy_ok(),
     cmd("agents", "List mu agents here and on other machines [stop | cancel | notify | attach <id> …]").busy_ok(),
     cmd(
         "remote",
@@ -139,7 +140,7 @@ mod tests {
 
     #[test]
     fn commands_that_work_bare_do_not_wait_for_an_argument() {
-        for name in ["permissions", "mcp", "model", "jobs", "copy", "theme", "open"] {
+        for name in ["permissions", "mcp", "model", "jobs", "usage", "copy", "theme", "open"] {
             assert!(!find(name).unwrap().needs_arg, "/{name} runs without an argument");
         }
         for name in ["rename", "image", "upload", "schedule"] {
@@ -170,6 +171,7 @@ mod tests {
                 "image",
                 "upload",
                 "jobs",
+                "usage",
                 "agents",
                 "remote",
                 "schedule"

@@ -1,6 +1,7 @@
 //! `mu host --stdio`: the real binary as a host process, a private `MU_HOME`, and a scripted client speaking the
 //! agent's wire lines over its stdin and stdout. It answers host calls and holds no session.
 use mu_base::wire::WIRE;
+use mu_front::host::usage::{USAGE, USAGE_WIRE, UsageArgs, UsageRange, UsageReply};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -142,6 +143,40 @@ fn a_host_only_connection_answers_host_calls_and_creates_no_session_or_owner_rec
     assert_eq!(files(&run), 0, "no owner record");
     let listed = mu(&home, &cwd).args(["agent", "list", "--json"]).output().unwrap();
     assert!(String::from_utf8_lossy(&listed.stdout).trim().is_empty(), "not an agent: {listed:?}");
+}
+
+#[test]
+fn usage_returns_cached_limits_without_a_session_or_gateway() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    std::fs::create_dir(home.join("usage")).unwrap();
+    std::fs::write(home.join("usage/limits.json"), br#"{"fetched_at":123,"accounts":[]}"#).unwrap();
+    let mut host = HostProc::start(&home, &cwd);
+    host.hello(true);
+    let args = UsageArgs { range: UsageRange::Hours24, refresh_limits: false };
+    let result = host.call(1, USAGE, serde_json::to_value(args).unwrap());
+    let reply: UsageReply = serde_json::from_value(result["Ok"].clone()).unwrap();
+    assert_eq!(reply.stats.totals.replies, 0);
+    assert_eq!(reply.limits.unwrap().fetched_at, 123);
+    assert_eq!(reply.limits_error, None);
+    assert!(!reply.host.is_empty());
+
+    let args = UsageArgs { refresh_limits: true, ..args };
+    let result = host.call(2, USAGE, serde_json::to_value(args).unwrap());
+    let reply: UsageReply = serde_json::from_value(result["Ok"].clone()).unwrap();
+    assert_eq!(reply.limits.unwrap().fetched_at, 123);
+    assert!(reply.limits_error.unwrap().contains("no gateway"));
+}
+
+#[test]
+fn usage_refuses_old_wire_without_ending_the_connection() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let mut host = HostProc::start(&home, &cwd);
+    host.send(json!({"hello": {"wire": USAGE_WIRE - 1, "version": "test", "host_only": true}}));
+    let hello = host.next().unwrap();
+    assert_eq!(hello["hello"]["wire"], USAGE_WIRE - 1, "{hello}");
+    let result = host.call(1, USAGE, json!({"range": "24h", "refresh_limits": false}));
+    assert!(result["Err"].as_str().unwrap().contains("usage requires wire"));
+    assert!(host.call(2, "completions", Value::Null)["Ok"]["entries"].is_array());
 }
 
 #[test]

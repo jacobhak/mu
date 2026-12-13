@@ -146,7 +146,7 @@ pub struct Palette {
 }
 
 /// The views the shell opens in a tile: name, label and detail as the view picker shows them.
-pub const VIEWS: [(&str, &str, &str); 7] = [
+pub const VIEWS: [(&str, &str, &str); 8] = [
     ("session", "Session", "the last session focused"),
     ("agents", "Agent list", "every session, grouped by project"),
     ("jobs", "Jobs", "background jobs and their results"),
@@ -154,6 +154,7 @@ pub const VIEWS: [(&str, &str, &str); 7] = [
     ("plan", "Plan", "the plan document"),
     ("files", "Files", "touched and mentioned files, and the outline"),
     ("pr", "Pull request", "the session's PR: checks, reviews, comments, stack"),
+    ("usage", "Usage", "profile limits, costs and tokens"),
 ];
 
 /// The label of each `window` action, as the full palette shows it.
@@ -505,7 +506,7 @@ pub fn actions(km: &Keymap, mac: bool) -> Vec<Item> {
 pub const APP_COMMANDS: &[&str] = &[
     "login", "logout", "web", "mcp", "context", "roles", "model", "modelset", "theme", "memory", "resume", "plans",
     "deliver", "rewind", "retry", "review", "cd", "refresh", "session", "skills", "plugins", "copy", "rename", "fork",
-    "compact", "image", "upload", "open", "remote", "schedule",
+    "compact", "image", "upload", "open", "remote", "schedule", "usage",
 ];
 
 pub fn normalize_model_commands(entries: &mut [Command]) {
@@ -1026,7 +1027,7 @@ mod tests {
     #[test]
     fn the_views_picker_opens_the_view_it_names() {
         let mut p = Palette::new(Mode::Narrow(Kind::Views), views());
-        assert_eq!(labels(&p), ["Session", "Agent list", "Jobs", "Review", "Plan", "Files", "Pull request"]);
+        assert_eq!(labels(&p), ["Session", "Agent list", "Jobs", "Review", "Plan", "Files", "Pull request", "Usage"]);
         p.on_action("palette", "next");
         p.on_action("palette", "next");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::OpenView("jobs")));

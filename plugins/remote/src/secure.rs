@@ -124,6 +124,21 @@ pub enum Pinned {
 /// Compares `key`, the key agent `id` of remote `remote` showed, with the one pinned in `file`; pins it
 /// when there is none. A different key is an error that says so.
 pub fn check_pin(file: &Path, remote: &str, id: &str, key: &[u8]) -> Result<Pinned, String> {
+    let lock = (|| -> std::io::Result<_> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(dir) = file.parent() {
+            crate::fs::create_private_dir(dir)?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(file.with_extension("lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    })();
+    let _lock = lock.map_err(|e| format!("cannot lock {}: {e}", file.display()))?;
     let mut pins: BTreeMap<String, BTreeMap<String, String>> = match std::fs::read_to_string(file) {
         Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{}: {e}", file.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
@@ -135,9 +150,9 @@ pub fn check_pin(file: &Path, remote: &str, id: &str, key: &[u8]) -> Result<Pinn
         Some(old) => {
             let was = STANDARD.decode(old).map(|k| fingerprint(&k)).unwrap_or_else(|_| old.clone());
             Err(format!(
-                "the key of agent {id} on remote {remote} is not the one pinned: it was {was}, it now shows {}. \
-                 Refusing to connect: someone may sit between you and the agent. If the agent's profile was \
-                 reset on purpose, remove the entry from {}",
+                "the key of {} on remote {remote} is not the one pinned: it was {was}, it now shows {}. \
+                 Refusing to connect: if the remote was reset on purpose, remove the entry from {}",
+                crate::connect::pin_subject(id),
                 fingerprint(key),
                 file.display()
             ))
@@ -154,7 +169,7 @@ pub fn check_pin(file: &Path, remote: &str, id: &str, key: &[u8]) -> Result<Pinn
             }
             pins.entry(remote.to_string()).or_default().insert(id.to_string(), now);
             let text = serde_json::to_string_pretty(&pins).map_err(|e| e.to_string())?;
-            crate::fs::write_private(file, text.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+            crate::fs::write_atomic(file, text.as_bytes(), 0o600).map_err(|e| format!("{}: {e}", file.display()))?;
             Ok(if known.is_empty() || same_as.is_some() { Pinned::First { same_as } } else { Pinned::NewKey { known } })
         }
     }

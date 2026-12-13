@@ -13,6 +13,8 @@ Every remote is **untrusted** unless its `[remote.NAME]` says `trusted = true`.
 remote NAME is not trusted to run a main agent (set trusted = true on a remote you control)
 ```
 
+`mu-remote host NAME` refuses untrusted remotes without invoking the adapter.
+
 ## Files and ports
 
 The helper verbs of `mu --attach` (`mu-remote helper`: `read`, `write`, `forward`, `unforward`) run only for a trusted remote. On any other the helper exits 1 with `remote NAME is not trusted` and the adapter is never called.

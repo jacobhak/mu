@@ -456,6 +456,21 @@ fn source_maintain(out: &str) -> Vec<(String, Maintain)> {
         .collect()
 }
 
+fn source_hosts(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).ok()?;
+            if v.get("id").is_some() {
+                return None;
+            }
+            let name = v.get("remote")?.as_str()?.trim();
+            (!name.is_empty()).then_some(())?;
+            let host = Words::deserialize(v.get("host")?).ok()?;
+            Some((name.into(), host.line()?))
+        })
+        .collect()
+}
+
 /// The combined connection evidence of the source rows for one agent.
 #[derive(Clone, Debug)]
 pub struct ClientEvidence {
@@ -504,6 +519,8 @@ pub struct Remote {
     pub actions: HashMap<(String, String), Actions>,
     pub targets: HashMap<String, Vec<String>>,
     pub maintain: HashMap<String, Maintain>,
+    /// Session-independent host streams advertised by a source.
+    pub host_commands: HashMap<String, String>,
     /// Connection evidence from all rows for each (host, id).
     pub client_evidence: HashMap<(String, String), ClientEvidence>,
     /// Remotes whose complete listing was explicitly marked this poll.
@@ -519,12 +536,13 @@ pub async fn remote_rows(home: &Home, sources: &[Vec<String>]) -> Remote {
             let mut cmd = home.tokio_command(&argv[0]);
             cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
             let out = mu_base::process::run_capture(cmd, SOURCE_WAIT).await.unwrap_or_default();
-            (source_listing(&argv[0], &out), source_targets(&out), source_maintain(&out))
+            (source_listing(&argv[0], &out), source_targets(&out), source_maintain(&out), source_hosts(&out))
         });
     }
     let mut remote = Remote::default();
     while let Some(done) = runs.join_next().await {
-        let (listing, news, maintain) = done.unwrap_or_default();
+        let (listing, news, maintain, hosts) = done.unwrap_or_default();
+        remote.host_commands.extend(hosts);
         remote.maintain.extend(maintain);
         remote.complete_hosts.extend(listing.complete_hosts);
         for (row, a, listed) in listing.rows {

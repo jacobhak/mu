@@ -55,6 +55,94 @@ fn the_local_adapter_passes_the_full_check() {
     assert!(out.contains("files: skipped"), "{out}");
 }
 
+#[tokio::test]
+async fn rows_opens_profile_usage_without_an_agent_and_refuses_a_changed_key() {
+    use serde_json::{Value, json};
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = common::tmp();
+    let config = home.join("remote.toml");
+    let state = home.join("state");
+    std::fs::write(&config, "[remote.here]\nadapter = 'local'\ntrusted = true\n[remote.other]\nadapter = 'local'\n")
+        .unwrap();
+    let mr = Path::new(env!("CARGO_BIN_EXE_mu-remote"));
+    let path = std::env::join_paths(
+        std::iter::once(mr.parent().unwrap().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap();
+    let mu = common::mu_bin();
+    let command = |exe: &Path| {
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(&*home)
+            .env("PATH", &path)
+            .env("HOME", &*home)
+            .env("MU_HOME", home.join("mu"))
+            .env("MU_TEST_HOME", home.join("mu"))
+            .env("MU_PROFILE", "usage-test")
+            .env("MU_REMOTE_HOME", &state)
+            .env("MU_REMOTE_CONFIG", &config)
+            .env("MU_REMOTE_MU", &mu)
+            .env("MU_SOURCES_CONTRACT", "2");
+        cmd
+    };
+    let installed = command(mr).args(["install-adapter", "local"]).output().unwrap();
+    assert!(installed.status.success(), "{}", String::from_utf8_lossy(&installed.stderr));
+    let rows = command(mr).arg("rows").output().unwrap();
+    assert!(rows.status.success(), "{}", String::from_utf8_lossy(&rows.stderr));
+    let rows: Vec<Value> =
+        String::from_utf8(rows.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(rows.len(), 1, "no agents or untrusted remotes: {rows:?}");
+    assert_eq!(rows[0]["remote"], "here");
+    assert_eq!(rows[0]["host"], json!([mr, "host", "here"]));
+    let rejected = command(mr).args(["host", "other"]).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("not trusted to run a main agent"));
+
+    let argv: Vec<String> = serde_json::from_value(rows[0]["host"].clone()).unwrap();
+    let open = || {
+        let mut cmd = tokio::process::Command::from(command(Path::new(&argv[0])));
+        cmd.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        cmd
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut child = open().spawn().unwrap();
+        let mut tx = child.stdin.take().unwrap();
+        let mut rx = BufReader::new(child.stdout.take().unwrap()).lines();
+        tx.write_all(b"{\"hello\":{\"wire\":32,\"version\":\"test\",\"host_only\":true}}\n").await.unwrap();
+        let hello: Value = serde_json::from_str(&rx.next_line().await.unwrap().expect("host hello")).unwrap();
+        assert_eq!(hello["hello"]["wire"], 32, "{hello}");
+        assert_eq!(hello["hello"]["host"]["profile"], "usage-test");
+        let request = json!({"host":{"id":1,"call":"usage","args":{"range":"24h","refresh_limits":false}}});
+        tx.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        loop {
+            let line = rx.next_line().await.unwrap().expect("usage reply");
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["hostReply"]["id"] == 1 {
+                assert!(reply["hostReply"]["result"]["Ok"]["stats"].is_object(), "{reply}");
+                break;
+            }
+        }
+        drop(tx);
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        std::fs::remove_file(state.join("keys/bridge.key")).unwrap();
+        let mut changed = open().spawn().unwrap();
+        let stdin = changed.stdin.take();
+        let out = changed.wait_with_output().await.unwrap();
+        drop(stdin);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("the key of profile host on remote here is not the one pinned"), "{err}");
+    })
+    .await
+    .expect("host exchange timed out");
+}
+
 #[test]
 fn the_local_adapter_stops_cancels_and_messages_an_agent() {
     let mr = Path::new(env!("CARGO_BIN_EXE_mu-remote"));

@@ -51,6 +51,8 @@ The last four verbs are what [`mu-remote helper`](../README.md#files-and-ports) 
 
 `connect` carries an opaque byte stream of lines: it must not interpret or buffer it. `mu-remote bridge` on the far side ends the [encrypted channel](channel.md) next to the agent (or the worker), so the adapter, the API server and every hop in between see only ciphertext.
 
+The `ssh` and `local` adapters accept `connect --host` in place of `connect ID` and run `mu-remote bridge --host`. See [the channel](channel.md) for how the bridge handles that stream.
+
 ### Negotiation and stability
 
 `version` prints `{"contract":N}`; `mu-remote` accepts 1 and 2 and refuses any other number with a message that names both. The number goes up when an adapter written for the old one could break: a removed or renamed verb, flag or field, a changed meaning, a new required input. An optional addition keeps the number and is listed here. A new environment variable is such an addition, so an adapter ignores variables it does not know and `mu-remote` ignores fields it does not know. Contract 2 added `forward`, `unforward`, `read`, `write` and `MU_REMOTE_CONTRACT`. `stop` of an agent, `cancel` and `notify` were added to contract 2 as optional verbs (exit 64 if not supported), and so were `status`, `update` and `restart`; `list` lines may also carry `version` (the mu build an agent runs) and `stale`.

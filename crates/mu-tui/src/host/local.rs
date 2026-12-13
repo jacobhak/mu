@@ -103,6 +103,7 @@ impl LocalHost {
         super::custom::register(&mut registry);
         super::mcp::register(&mut registry);
         super::sessions::register(&mut registry);
+        super::usage::register(&mut registry);
         super::plans::register(&mut registry);
         super::files::register(&mut registry);
         super::images::register(&mut registry);

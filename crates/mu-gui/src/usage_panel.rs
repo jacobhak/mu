@@ -1,0 +1,234 @@
+use crate::bridge::HostProxy;
+use crate::pane::Pane;
+use crate::theme::Theme;
+use crate::ux::gone;
+use crate::views::usage::{self, Actions, Data, RANGES, TABS, Tab};
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, Entity, StyleRefinement, Task, Window};
+use mu_common::paths::Home;
+use mu_front::host::usage::{
+    MergedUsage, USAGE, UsageArgs, UsageRange, UsageReply, merge_usage,
+    remote::{self, Issue},
+};
+use mu_front::host::{decode, encode};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::task::JoinSet;
+
+#[derive(Default)]
+struct Reports {
+    replies: BTreeMap<Option<String>, UsageReply>,
+    errors: BTreeMap<Option<String>, Issue>,
+    merged: MergedUsage,
+    busy: bool,
+}
+
+impl Reports {
+    fn receive(&mut self, report: Report) -> bool {
+        match report {
+            Some((name, result)) => self.answer(name, result),
+            None => std::mem::take(&mut self.busy),
+        }
+    }
+
+    fn answer(&mut self, name: Option<String>, result: Result<UsageReply, Issue>) -> bool {
+        match result {
+            Ok(reply) => {
+                let cleared_error = self.errors.remove(&name).is_some();
+                if self.replies.get(&name) != Some(&reply) {
+                    self.replies.insert(name, reply);
+                    self.merged = merge_usage(self.replies.values().cloned());
+                    return true;
+                }
+                cleared_error
+            }
+            Err(why) => self.errors.insert(name, why.clone()).as_ref() != Some(&why),
+        }
+    }
+}
+
+pub(crate) struct UsagePanel {
+    theme: Theme,
+    home: Home,
+    host: HostProxy,
+    scope: String,
+    tab: Tab,
+    range: UsageRange,
+    reports: Reports,
+    pane: Entity<Pane<Self>>,
+    request: Option<Task<()>>,
+}
+
+impl UsagePanel {
+    pub(crate) fn new(theme: Theme, home: Home, host: HostProxy, cx: &mut Context<Self>) -> Self {
+        let scope = format!("Profile: {}", home.profile().unwrap_or("default"));
+        let mut panel = Self {
+            theme,
+            home,
+            host,
+            scope,
+            tab: Tab::Limits,
+            range: UsageRange::Days7,
+            reports: Reports::default(),
+            pane: Pane::new("usage-panel", &cx.entity(), Self::draw, cx),
+            request: None,
+        };
+        panel.query(cx);
+        panel
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
+    fn query(&mut self, cx: &mut Context<Self>) {
+        self.request = None;
+        self.reports = Reports { busy: true, ..Reports::default() };
+        let (tx, mut rx) = unbounded_channel();
+        let (home, host, range) = (self.home.clone(), self.host.clone(), self.range);
+        match crate::io::connect(move || async move {
+            tokio::select! {
+                _ = tx.closed() => {},
+                () = query_all(home, host, range, tx.clone()) => {},
+            }
+        }) {
+            Ok(()) => {
+                self.request = Some(cx.spawn(async move |this, cx| {
+                    while let Some(report) = rx.recv().await {
+                        gone::update(&this, cx, |this, cx| {
+                            if this.reports.receive(report) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                    gone::update(&this, cx, |this, cx| {
+                        if std::mem::take(&mut this.reports.busy) {
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            Err(e) => {
+                self.reports.busy = false;
+                self.reports.errors.insert(None, Issue::Failed(e.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn draw(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let tab = cx.weak_entity();
+        let range = tab.clone();
+        let actions = Actions {
+            tab: Rc::new(move |i, _, cx| {
+                gone::update(&tab, cx, |this, cx| {
+                    if this.tab != TABS[i] {
+                        this.tab = TABS[i];
+                        cx.notify();
+                    }
+                });
+            }),
+            range: Rc::new(move |i, _, cx| {
+                gone::update(&range, cx, |this, cx| {
+                    if this.range != RANGES[i] {
+                        this.range = RANGES[i];
+                        this.query(cx);
+                    }
+                });
+            }),
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let issues = self.reports.errors.iter().map(|(key, issue)| {
+            let host = self.reports.replies.get(key).map(|reply| reply.host.as_str()).filter(|host| !host.is_empty());
+            (host.or(key.as_deref()).unwrap_or("This computer"), issue)
+        });
+        let limits_errors = if self.tab == Tab::Limits { self.reports.merged.limits_errors.as_slice() } else { &[] };
+        let notes = mu_front::host::usage::view::host_notes(issues, limits_errors);
+        usage::render(
+            &self.theme,
+            &Data {
+                tab: self.tab,
+                range: self.range,
+                merged: &self.reports.merged,
+                busy: self.reports.busy,
+                notes: &notes,
+                now,
+                scope: &self.scope,
+            },
+            actions,
+        )
+    }
+}
+
+impl Render for UsagePanel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Pane::element(&self.pane, StyleRefinement::default().size_full())
+    }
+}
+
+// `None` follows the last report, after every host task has returned.
+type Report = Option<(Option<String>, Result<UsageReply, Issue>)>;
+
+async fn query_all(home: Home, host: HostProxy, range: UsageRange, tx: UnboundedSender<Report>) {
+    let mut tasks = JoinSet::new();
+    let local = tx.clone();
+    tasks.spawn_local(async move {
+        for refresh_limits in [false, true] {
+            let args = UsageArgs { range, refresh_limits };
+            let reply = tokio::time::timeout(Duration::from_secs(75), host.call(USAGE, encode(&args))).await;
+            let result = decode(reply.unwrap_or_else(|_| Err("Usage request timed out".into()))).map_err(Issue::Failed);
+            let failed = result.is_err();
+            gone::send(local.send(Some((None, result))));
+            if failed {
+                break;
+            }
+        }
+    });
+    for (name, target) in remote::discover(&home).await {
+        let (tx, home) = (tx.clone(), home.clone());
+        tasks.spawn_local(remote::query_link(home, target, range, move |result, _| {
+            gone::send(tx.send(Some((Some(name.clone()), result))));
+        }));
+    }
+    while let Some(result) = tasks.join_next().await {
+        if let Err(e) = result {
+            gone::send(tx.send(Some((Some("Usage".into()), Err(Issue::Failed(e.to_string()))))));
+        }
+    }
+    gone::send(tx.send(None));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mu_front::host::usage::{UsageStats, UsageTotals};
+
+    #[test]
+    fn fresh_reports_replace_cached_totals_and_an_error_keeps_prior_data() {
+        let reply = |host: &str, cost| UsageReply {
+            host: host.into(),
+            stats: UsageStats { totals: UsageTotals { cost, ..Default::default() }, ..Default::default() },
+            limits: None,
+            limits_error: None,
+        };
+        let local = None;
+        let remote = Some("remote".into());
+        let mut reports = Reports { busy: true, ..Reports::default() };
+        assert!(reports.answer(local, Ok(reply("local", 2.0))));
+        assert!(reports.answer(remote.clone(), Ok(reply("remote", 4.0))));
+        assert_eq!(reports.merged.stats.totals.cost, 6.0);
+        assert!(reports.answer(None, Ok(reply("local", 3.0))));
+        assert!(reports.answer(remote.clone(), Err(Issue::Failed("offline".into()))));
+        assert_eq!(reports.merged.stats.totals.cost, 7.0);
+        assert_eq!(reports.errors.get(&remote), Some(&Issue::Failed("offline".into())));
+        assert!(reports.busy);
+        assert!(reports.receive(None));
+        assert!(!reports.busy);
+        assert!(reports.answer(remote.clone(), Ok(reply("remote", 4.0))));
+        assert!(reports.errors.is_empty());
+        assert!(!reports.answer(remote, Ok(reply("remote", 4.0))));
+    }
+}

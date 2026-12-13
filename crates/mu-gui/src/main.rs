@@ -45,6 +45,7 @@ mod theme;
 mod tile_views;
 mod tiling;
 mod updates;
+mod usage_panel;
 mod ux;
 mod views;
 mod watch;

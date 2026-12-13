@@ -1289,6 +1289,8 @@ impl SessionView {
                 cx.emit(SessionEvent::Setup(setup::Start::Mcp))
             }
             ("context", true) => cx.emit(SessionEvent::SetupCommand { name: "context".into(), arg: String::new() }),
+            ("usage", true) => cx.emit(SessionEvent::OpenView("usage")),
+            ("usage", false) => self.notice("Usage: /usage"),
             ("login", true) => cx.emit(SessionEvent::Setup(setup::Start::Login)),
             ("login", false) if arg == "chatgpt" => cx.emit(SessionEvent::Setup(setup::Start::ChatGpt)),
             ("web", true) => cx.emit(SessionEvent::Setup(setup::Start::Web)),

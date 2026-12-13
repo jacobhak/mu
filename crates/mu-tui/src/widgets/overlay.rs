@@ -14,6 +14,7 @@ use crate::panels::jobs_panel::{JobsPanel, JobsResult};
 use crate::panels::model_roles::{RoleEditor, RoleEditorAction};
 use crate::panels::reply::{ReplyPicker, ReplyResult};
 use crate::panels::theme_picker::{ThemeAction, ThemePicker};
+use crate::panels::usage::UsagePanel;
 use crate::term::input::key_of;
 use crate::widgets::frame::free_rows;
 use crate::widgets::picker::{HasSelect, Pick, Picker};
@@ -165,6 +166,9 @@ pub enum Overlay {
     Jobs {
         st: Box<JobsPanel>,
     },
+    Usage {
+        st: Box<UsagePanel>,
+    },
     /// `/memory`: the memory files and notes, then the history. Empty while the list loads.
     Memory {
         pick: Picker<MemoryPick>,
@@ -226,7 +230,8 @@ macro_rules! picker_select {
             | Overlay::Approve(_)
             | Overlay::Review { .. }
             | Overlay::Reply { .. }
-            | Overlay::Jobs { .. } => None,
+            | Overlay::Jobs { .. }
+            | Overlay::Usage { .. } => None,
         }
     };
 }
@@ -454,6 +459,7 @@ impl Overlay {
             Overlay::Review { review, .. } => review.render(w, free_rows(rows, used), km),
             Overlay::Reply { st } => st.render(w, free_rows(rows, used), km),
             Overlay::Jobs { st } => st.render(w, free_rows(rows, used), std::time::SystemTime::now(), km),
+            Overlay::Usage { st } => st.render(w, free_rows(rows, used), jiff::Timestamp::now().as_millisecond()),
             Overlay::Ask(a) => {
                 let avail = free_rows(rows, used);
                 if w < 4 || avail < 6 || a.on_review() {
@@ -581,6 +587,7 @@ impl Overlay {
                 ReplyResult::Close => (None, None),
                 ReplyResult::Quote(q) => (None, Some(OverlayEvent::Quote(q))),
             },
+            Overlay::Usage { mut st } => (st.on_key(k).then_some(Overlay::Usage { st }), None),
             Overlay::Jobs { mut st } => match st.on_key(k, km) {
                 JobsResult::Pending => (Some(Overlay::Jobs { st }), None),
                 JobsResult::Close => (None, None),

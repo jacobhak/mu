@@ -35,6 +35,7 @@ pub mod review;
 pub mod sessions;
 pub mod startup;
 pub mod state;
+pub mod usage;
 pub mod web;
 
 use serde::Serialize;

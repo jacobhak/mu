@@ -57,6 +57,10 @@ An import that lies outside those directories is skipped, and mu offers to trust
 
 The list is `<profile home>/context/trusted.json`, an array of canonical directory paths. An entry whose directory no longer exists is ignored. `/`, your home directory and any directory that contains it (which would take in `~/.ssh`) cannot be trusted; trust a narrower directory such as `~/code/notes`. The desktop app offers the trust at start and has the same `/context` ([desktop app](desktop-app.md)).
 
+`/usage` opens the current profile's usage panel without an active session. **Limits** shows cached account quotas while mu refreshes them from the gateway and `agy usage`. Mu keeps the latest reading for each identifiable account. For a native ChatGPT sign-in, see [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage); mu does not fetch limits for that sign-in. **Cost** and **Tokens** combine recorded usage from this computer and remote hosts that report usage for the same profile. A model shows — for cost if all its replies are unpriced. Errors from hosts mu discovers appear alongside the available data.
+
+Use **l**, **c**, **t**, or **Tab** to switch tabs, **1–4** to select 24h, 7d, 30d, or 90d, **r** to refresh, and **Esc** to close. Scroll with the arrow keys or **j**/**k**.
+
 `/refresh` (or `/refresh status`) refreshes Git status and requests a fresh gateway quota reading (or `agy usage` for an `antigravity/*` model) without starting a model turn. Quota updates arrive asynchronously; native models do not use gateway quota. During a turn the refresh is queued until the turn finishes.
 
 `/copy` opens a picker of recent replies, code blocks and bash commands; `/copy code`, `/copy cmd` and `/copy link` copy the latest one directly. `/copy local` copies the path of the session's `local://` directory (creating it first, so you can `cd` there before anything is written); `/session` prints that path too. Under tmux the text goes through `tmux load-buffer -w`; otherwise via OSC 52, plus `wl-copy`/`xclip` when a local display exists.

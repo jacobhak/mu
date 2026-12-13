@@ -158,6 +158,15 @@ An agent accepts any number of connections. Each has a role: **control** or **ob
 
 The agent's `[notify]` command (`notify_command`) runs only while no connection is attending; the app's own connections attend.
 
+## Usage
+
+Open **Usage** from the Command Palette, the **mu → Usage** menu on macOS, or `/usage` from the composer. It opens in its own tab and does not require a running agent.
+
+- **Limits** shows account quotas, with usage and reset times where reported. Cached limits appear while mu refreshes them.
+- **Cost** shows estimated USD spend over time and by model, with a count of any unpriced replies excluded from the total. **Tokens** includes those replies and shows input, output, cache read and cache write totals, the cache hit rate, and a per-model breakdown. Both tabs offer **24h**, **7d**, **30d**, and **90d** ranges. Charts use hourly buckets for 24h and daily buckets for longer ranges, in UTC.
+
+Usage combines this computer with discovered remote hosts that report usage for the window's profile. Host errors appear above the data. Close and reopen the Usage tab to refresh and return to the default 7-day range. See [`/usage`](usage.md) for quota sources and [the remote plugin](../plugins/remote/README.md#profile-usage) for remote requirements.
+
 ## Pull requests
 
 The app shows the pull requests of a session on GitHub. It needs a token (`GH_TOKEN`, `GITHUB_TOKEN` or `gh auth login`, looked for at start and, while there is none, again at most once a minute when the app asks for pull requests, so a login made later takes effect without a restart); without one, or with `[github] enabled = false` in [config.md](config.md), none of what follows is drawn and nothing is read from GitHub. A change of `[github] enabled` takes effect at the next start.
