@@ -6,14 +6,13 @@
 if [ -f "$MAINT/config.env" ]; then set -a; . "$MAINT/config.env"; set +a; fi
 : "${CLONE:=$MAINT/mu}"
 : "${OMPSRC:=$MAINT/oh-my-pi}"
-: "${CARGO_TARGET_DIR:=$MAINT/target}"
 : "${MU:=$HOME/.mu/bin/mu}"
 : "${MU_MAINT_MONTHLY_USD:=40}"
 : "${MU_MAINT_TRIAGE_USD:=1.5}"
 : "${MU_MAINT_FIX_USD:=5}"
 : "${MU_MAINT_DIGEST_USD:=2}"
 : "${MU_MAINT_DRY_RUN:=0}"
-export MAINT CLONE OMPSRC CARGO_TARGET_DIR MU OMP_REPO
+export MAINT CLONE OMPSRC MU OMP_REPO
 REPO=jacobhak/mu
 OMP_REPO=can1357/oh-my-pi
 MODE="${MODE:-adhoc}"
