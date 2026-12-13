@@ -320,17 +320,21 @@ fn the_context_menu_copies_a_block_and_quotes_it_in_the_reply(cx: &mut TestAppCo
 const PICTURE_WIDTH: u32 = 2400;
 const PICTURE_HEIGHT: u32 = 2000;
 
-fn picture_png() -> Vec<u8> {
+fn png_of(width: u32, height: u32) -> Vec<u8> {
     use image::ImageEncoder as _;
 
-    let picture = image::GrayImage::from_fn(PICTURE_WIDTH, PICTURE_HEIGHT, |x, y| {
+    let picture = image::GrayImage::from_fn(width, height, |x, y| {
         image::Luma([if (x / 100 + y / 100) % 2 == 0 { 64 } else { 192 }])
     });
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(picture.as_raw(), PICTURE_WIDTH, PICTURE_HEIGHT, image::ExtendedColorType::L8)
+        .write_image(picture.as_raw(), width, height, image::ExtendedColorType::L8)
         .unwrap();
     png
+}
+
+fn picture_png() -> Vec<u8> {
+    png_of(PICTURE_WIDTH, PICTURE_HEIGHT)
 }
 #[gpui::test]
 fn folded_tool_group_reports_how_many_calls_failed(cx: &mut TestAppContext) {
@@ -546,6 +550,50 @@ fn an_image_attached_by_path_opens_in_full_window_quick_look(cx: &mut TestAppCon
     app.wait_for("the picture again", |app| app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 1));
     app.press("backspace");
     app.wait_for("Backspace to remove it", |app| app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 0));
+}
+
+#[gpui::test]
+fn a_small_image_fits_to_the_window_in_quick_look(cx: &mut TestAppContext) {
+    const W: u32 = 200;
+    const H: u32 = 100;
+    let env = env();
+    std::fs::write(env.work.path().join("small.png"), png_of(W, H)).unwrap();
+    let mut app = App::launch(cx);
+    send(&mut app, "/image small.png");
+    app.wait_for("the small picture tile", |app| app.bounds("attachment-0").is_some());
+
+    app.click("attachment-0");
+    app.wait_for("the fitted picture in Quick Look", |app| app.bounds("quicklook-image").is_some());
+    let (viewport, scale) = app.vcx.update(|w, _| (w.viewport_size(), w.scale_factor()));
+    let picture = |app: &mut App| app.bounds("quicklook-image").expect("the picture is drawn");
+    let fit = picture(&mut app);
+    let actual = gpui::size(px(W as f32 / scale), px(H as f32 / scale));
+    let bar_btn = app.bounds("quicklook-fit").expect("Fit button");
+    let canvas_h = viewport.height - (bar_btn.top() + bar_btn.bottom());
+
+    assert!(fit.size.width > actual.width, "Fit scales a small picture up to the window, not capped at 100%");
+    let fills_w = f32::from(viewport.width - fit.size.width).abs() < 1.;
+    let fills_h = f32::from(canvas_h - fit.size.height).abs() < 1.;
+    assert!(
+        fills_w || fills_h,
+        "Fit fills the canvas width or height (got {:?} in {:?}x{:?})",
+        fit.size,
+        viewport.width,
+        canvas_h
+    );
+
+    let is_actual = |app: &mut App| {
+        let size = picture(app).size;
+        f32::from(size.width - actual.width).abs() < 1. && f32::from(size.height - actual.height).abs() < 1.
+    };
+    app.click("quicklook-actual");
+    app.wait_for("1:1 to show actual pixels", is_actual);
+    app.click("quicklook-fit");
+    app.wait_for("Fit to scale the small picture back up to the window", |app| picture(app) == fit);
+    app.press("1");
+    app.wait_for("1 to show actual pixels", is_actual);
+    app.press("0");
+    app.wait_for("0 to restore Fit", |app| picture(app) == fit);
 }
 
 #[gpui::test]
