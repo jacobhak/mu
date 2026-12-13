@@ -204,6 +204,8 @@ pub enum SessionEvent {
     OpenView(&'static str),
     /// The session bar's PR badge: the window opens the PR panel for this session, or closes it.
     TogglePr,
+    /// `/reload`: reload the window's config from disk as well as the agent's.
+    ReloadConfig,
     OpenPrRef(mu_base::prlink::PrTarget),
     /// The tile menu's `Stop Agent`: stops the agent.
     StopAgent,
@@ -1036,6 +1038,21 @@ impl SessionView {
         }
     }
 
+    pub fn set_show_thinking(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.agent.stream.show_thinking() != show {
+            self.agent.set_thinking_default(show);
+            cx.notify();
+        }
+    }
+
+    pub fn set_smooth_streaming(&mut self, smooth: bool) {
+        self.agent.set_smooth_streaming(smooth);
+    }
+
+    pub fn set_default_fold(&mut self, fold: Fold) {
+        self.agent.set_default_fold(fold);
+    }
+
     /// The app's theme changed (`/theme`): the tile draws with it from the next frame.
     pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
         self.t = t;
@@ -1436,6 +1453,10 @@ impl SessionView {
                 } else if self.send(Command::RefreshStatus) && self.agent.running {
                     self.notice("Status refresh queued until the current turn finishes");
                 }
+            }
+            ("reload", true) => {
+                cx.emit(SessionEvent::ReloadConfig);
+                self.send(Command::ReloadConfig);
             }
             ("session", true) => self.show_session(),
             ("skills", true) => self.load_skills(cx),

@@ -7,6 +7,7 @@ use std::cell::RefCell;
 mod edit;
 mod mu;
 mod retry;
+pub mod watch;
 
 pub use edit::{Edit, Setting, edit_config};
 
@@ -731,6 +732,32 @@ impl Configs {
         Self::load_in(&paths::Home::from_env())
     }
 
+    /// Reloads `config.toml` and `models.toml`, returning `Err` if any existing file cannot be
+    /// read or fails TOML syntax parsing so the caller can keep its previous working config.
+    pub fn try_reload() -> Result<Self, Vec<String>> {
+        Self::try_reload_in(&paths::Home::from_env())
+    }
+
+    /// `try_reload` for the profile `home` names.
+    pub fn try_reload_in(home: &paths::Home) -> Result<Self, Vec<String>> {
+        let mut errors = Vec::new();
+        for p in watch::watched_files(home) {
+            match std::fs::read_to_string(&p) {
+                Ok(text) => {
+                    if let Err(e) = text.parse::<toml::Table>() {
+                        errors.push(format!("{}: {e}", p.display()));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{}: {e}", p.display())),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(Self::load_in(home))
+    }
+
     /// `load` for the profile `home` names: its config files, omp's files and `models.toml`.
     pub fn load_in(home: &paths::Home) -> Self {
         let mut warnings = Vec::new();
@@ -1293,5 +1320,35 @@ mod tests {
         assert!(!skills.enable_claude_user);
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("skills"));
+    }
+
+    #[test]
+    fn try_reload_rejects_malformed_toml_and_loads_valid_changes() {
+        let root = std::env::temp_dir().join(format!("mu-try-reload-{}", uuid::Uuid::new_v4()));
+        let home = paths::Home::at(root.clone());
+        let dir = home.mu_home().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join("config.toml"), "[ask]\nnudge = false\n").unwrap();
+        let cfg = Configs::try_reload_in(&home).unwrap();
+        assert!(!cfg.mu.ask.nudge);
+
+        std::fs::write(dir.join("config.toml"), "[ask\nnot valid toml = =").unwrap();
+        let errs = Configs::try_reload_in(&home).unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("config.toml"), "{errs:?}");
+
+        std::fs::write(dir.join("config.toml"), "[ask]\nnudge = true\n").unwrap();
+        std::fs::write(dir.join("models.toml"), "= bad =").unwrap();
+        let errs = Configs::try_reload_in(&home).unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("models.toml"), "{errs:?}");
+
+        std::fs::write(dir.join("models.toml"), "[sets.main]\ndefault = \"anthropic/claude\"\n").unwrap();
+        let cfg = Configs::try_reload_in(&home).unwrap();
+        assert!(cfg.mu.ask.nudge);
+        assert_eq!(cfg.role("default").as_deref(), Some("anthropic/claude"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

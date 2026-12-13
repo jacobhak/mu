@@ -126,7 +126,7 @@ fn complete_theme(_: &CompleteCtx) -> (Vec<String>, Vec<String>) {
         .unzip()
 }
 
-pub(super) static HANDLERS: [Handler; 44] = [
+pub(super) static HANDLERS: [Handler; 45] = [
     cmd("exit", |a, _| a.quit()),
     cmd("quit", |a, _| a.quit()),
     cmd("detach", |a, _| a.cmd_detach()),
@@ -148,6 +148,7 @@ pub(super) static HANDLERS: [Handler; 44] = [
     cmd("compact", App::cmd_compact),
     cmd("review", App::cmd_review),
     cmd("refresh", App::cmd_refresh),
+    cmd("reload", App::cmd_reload),
     cmd("session", App::cmd_session),
     cmd("rename", App::cmd_rename),
     cmd("todo", |a, _| a.show_todo()),

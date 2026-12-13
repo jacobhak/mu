@@ -28,7 +28,7 @@ fn ghost(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             "text": text,
             "cwd": l.cwd(),
             "assistant": assistant,
-            "threshold": l.providers.cfg.mu.predict.threshold,
+            "threshold": l.providers.cfg().mu.predict.threshold,
         });
         let plugins = l.plugins.clone();
         async move {
@@ -48,7 +48,7 @@ fn completions(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             Ok(ids) => (ids, None),
             Err(e) => (Vec::new(), Some(e)),
         };
-        Ok(Completions { entries: command_entries(&l.ctx(), &l.providers.cfg, &ids), error })
+        Ok(Completions { entries: command_entries(&l.ctx(), &l.providers.cfg(), &ids), error })
     })
 }
 
@@ -95,7 +95,7 @@ fn plugins(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 /// Tells the prediction plugin about a prompt that was sent (when prediction is on).
 fn observe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |text: String| {
-        if l.providers.cfg.mu.predict.enabled {
+        if l.providers.cfg().mu.predict.enabled {
             let params = serde_json::json!({ "text": text, "cwd": l.cwd() });
             let plugins = l.plugins.clone();
             tokio::task::spawn_local(async move {

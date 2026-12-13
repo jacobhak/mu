@@ -56,10 +56,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 32: `usage` returns profile statistics (including unpriced replies) and subscription limits.
 /// 33: `Message` and `Receipt` acknowledge ordered user input across reconnects to a running agent.
 /// 34: `session_move` on standalone host streams.
+/// 35: `Command::ReloadConfig` (`/reload`).
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 34;
+pub const WIRE: u32 = 35;
 
 /// The first wire that supports `ClientLine::Message` and `AgentLine::Receipt` on agent connections.
 pub const RECEIPT_WIRE: u32 = 33;
@@ -984,6 +985,7 @@ mod tests {
             Command::KillJobs(None),
             Command::RefreshTools,
             Command::ReloadContext,
+            Command::ReloadConfig,
             Command::Exit,
             Command::ListPlans,
             Command::OpenPlan("p".into()),

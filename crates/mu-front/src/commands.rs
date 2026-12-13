@@ -33,7 +33,7 @@ impl Command {
     }
 }
 
-pub static COMMANDS: [Command; 44] = [
+pub static COMMANDS: [Command; 45] = [
     cmd("exit", "Exit mu"),
     cmd("quit", "Exit mu"),
     cmd("detach", "Leave the agent running and close this client").busy_ok(),
@@ -55,6 +55,7 @@ pub static COMMANDS: [Command; 44] = [
     cmd("compact", "Compact the context [focus]; runs at the next step if busy").busy_ok(),
     cmd("review", "Review changes against the approved plan [focus]"),
     cmd("refresh", "Refresh Git and gateway quota status").busy_ok(),
+    cmd("reload", "Reload config.toml and models.toml from disk").busy_ok(),
     cmd("session", "Show the session file, title and local:// directory").busy_ok(),
     cmd("rename", "Rename this session").needs_arg().busy_ok(),
     cmd("move", "Move this session and its Git workspace to a trusted remote or local").needs_arg(),
@@ -172,6 +173,7 @@ mod tests {
                 "permissions",
                 "compact",
                 "refresh",
+                "reload",
                 "session",
                 "rename",
                 "todo",

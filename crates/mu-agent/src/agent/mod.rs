@@ -14,7 +14,7 @@ pub use state::RunConfig;
 use state::{
     CompactionFlow, Costs, Mailbox, Memo, ModelChain, ModelState, PlanFlow, Ports, SharedInbox, TitleState, new_inbox,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 mod inbox;
 use inbox::{inbox_cmd, promote_queued, report_dropped, steer_now};
 #[cfg(test)]
@@ -40,6 +40,7 @@ use crate::plans;
 use crate::policy::ToolPolicy;
 use crate::prompt::{self, PromptInput};
 use mu_base::ask_nudge;
+use mu_base::config::{Configs, watch::ConfigWatcher};
 use mu_base::events::{AgentEvent, Command, EventTx, ModeAction, PlanMeta, QueueState, StatusSnapshot};
 use mu_base::git;
 use mu_base::mem;
@@ -49,6 +50,7 @@ use mu_base::models::{ModelSpec, Thinking};
 use mu_base::permissions::PermissionMode;
 use mu_base::secrets;
 use mu_base::tool::{ToolDef, ToolMeta, ToolOutput};
+use mu_common::paths::Home;
 use mu_provider::model::cost::CostLedger;
 use mu_provider::model::pricing;
 use mu_provider::provider::client::Providers;
@@ -83,6 +85,7 @@ pub struct Agent {
     plan: PlanFlow,
     mail: Mailbox,
     run: RunConfig,
+    pending_config: PendingConfig,
     costs: Costs,
     compaction: CompactionFlow,
     memo: Memo,
@@ -223,6 +226,24 @@ struct Queue {
     events: EventTx,
     live: Rc<std::cell::Cell<Thinking>>,
     perms: Rc<Permissions>,
+    reload: Option<ConfigReload>,
+    config_changes: Option<UnboundedReceiver<()>>,
+}
+
+impl Queue {
+    fn reload_config(&self, report: bool) {
+        if let Some(reload) = &self.reload {
+            reload.apply(report);
+        }
+    }
+
+    fn config_changed(&mut self, changed: Option<()>) {
+        if changed.is_some() {
+            self.reload_config(false);
+        } else {
+            self.config_changes = None;
+        }
+    }
 }
 
 /// Reports a new mode to the front end and the transcript.
@@ -231,14 +252,15 @@ fn announce_mode(events: &EventTx, m: PermissionMode) {
     let _ = events.send(AgentEvent::Notice(format!("permissions: {}", m.as_str())));
 }
 
-/// Runs `fut` (a turn) while still reading commands. Commands that are safe mid-turn (`KillJobs`)
-/// take effect at once, so `/jobs kill` works mid-turn; the rest queue in `backlog`.
+/// Runs `fut` while accepting commands and config changes. Commands that need exclusive
+/// access to the agent queue in `backlog`.
 async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> T {
     tokio::pin!(fut);
     let mut open = true;
     let out = loop {
         tokio::select! {
             res = &mut fut => break res,
+            changed = recv_opt(&mut q.config_changes) => q.config_changed(changed),
             c = q.rx.recv(), if open => match c {
                 Some(Command::KillJobs(id)) => {
                     let n = q.jobs.as_ref().map_or(0, |j| j.kill(id.as_deref()));
@@ -249,6 +271,7 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
                     q.perms.set_mode(m);
                     announce_mode(&q.events, m);
                 }
+                Some(Command::ReloadConfig) => q.reload_config(true),
                 Some(Command::Compact(focus)) => {
                     q.inbox.borrow_mut().compact = Some(focus);
                 }
@@ -334,7 +357,7 @@ impl Agent {
         tools.set_skills(i.ctx.skills.iter().map(|s| (s.name.clone(), s.dir.clone())).collect());
         tools.set_context_page(prompt::context_page(&i.ctx));
         // The flag wins over inheritance, which wins over the config.
-        let permissions = Rc::new(Permissions::new(&i.providers.cfg.mu.permissions));
+        let permissions = Rc::new(Permissions::new(&i.providers.cfg().mu.permissions));
         if let Some(v) = &i.run.inherited_permissions {
             permissions.apply_inherited(v);
         }
@@ -344,7 +367,7 @@ impl Agent {
         tools.permissions = permissions;
         tools.launch = i.run.task_launch.clone();
         tools.mirror = i.run.mirror_session;
-        tools.tool_arm.set(new_tool_arm(&i.run, &i.providers.cfg));
+        tools.tool_arm.set(new_tool_arm(&i.run, &i.providers.cfg()));
         let budget = (i.run.subagent && (i.run.request_budget > 0 || i.run.cost_cap > 0.0))
             .then(|| budget::Budget::new(i.run.request_budget, i.run.budget_notice, i.run.cost_cap));
         let (title_tx, title_rx) = unbounded_channel();
@@ -353,7 +376,7 @@ impl Agent {
             models.extend(fallbacks.iter().filter(|s| *s != &i.model.id).cloned());
             (models.len() > 1).then_some(ModelChain { models, index: 0, threshold_ms: *threshold_ms })
         } else {
-            i.run.model_selector.as_deref().and_then(|s| model_chain(&i.providers.cfg, s, &i.model.id))
+            i.run.model_selector.as_deref().and_then(|s| model_chain(&i.providers.cfg(), s, &i.model.id))
         };
         Self {
             tools,
@@ -392,6 +415,7 @@ impl Agent {
                 announced: HashSet::new(),
             },
             run: i.run,
+            pending_config: Rc::default(),
             costs: Costs {
                 cost: CostLedger::default(),
                 quota: Rc::default(),
@@ -517,7 +541,7 @@ impl Agent {
             bash: self.policy().permits("bash"),
             shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
         });
-        let gh = self.ports.providers.cfg.mu.github;
+        let gh = self.ports.providers.cfg().mu.github;
         let prompt = if gh.enabled && gh.draft && self.policy().permits("bash") {
             format!("{prompt}\n\nOpen every pull request you create (`gh pr create`) as a draft (`--draft`).")
         } else {
@@ -526,7 +550,22 @@ impl Agent {
         secrets::redact(&prompt, &self.cwd).text
     }
 
-    pub async fn run(mut self, rx: UnboundedReceiver<Command>) {
+    pub async fn run(self, rx: UnboundedReceiver<Command>) {
+        let home = Home::from_env();
+        let watch = ConfigWatcher::start_parts(&home).ok();
+        let (_guard, changes) = match watch {
+            Some((guard, changes)) => (Some(guard), Some(changes)),
+            None => (None, None),
+        };
+        self.run_with_config_changes(rx, home, changes).await;
+    }
+
+    async fn run_with_config_changes(
+        mut self,
+        rx: UnboundedReceiver<Command>,
+        home: Home,
+        config_changes: Option<UnboundedReceiver<()>>,
+    ) {
         {
             let mut quota = self.costs.quota.borrow_mut();
             quota.enabled = !self.ports.providers.is_relayed();
@@ -550,8 +589,11 @@ impl Agent {
             live: self.model.live_thinking.clone(),
             inbox: self.ports.inbox.clone(),
             perms: self.tools.permissions.clone(),
+            reload: Some(self.config_reload(home)),
+            config_changes,
         };
         loop {
+            self.sync_reloaded_config();
             let cmd = if let Some(c) = q.backlog.pop_front() {
                 c
             } else {
@@ -572,6 +614,10 @@ impl Agent {
                 }
                 Some(()) = recv_opt(&mut wake_rx) => {
                     drive(self.turn(None), &mut q).await;
+                    continue;
+                }
+                changed = recv_opt(&mut q.config_changes) => {
+                    q.config_changed(changed);
                     continue;
                 }
                 () = async {
@@ -696,6 +742,7 @@ impl Agent {
             }
             Command::RefreshTools => self.refresh_tool_defs(),
             Command::ReloadContext => self.reload_context(),
+            Command::ReloadConfig => q.reload_config(true),
             Command::ListPlans => self.list_plans().await,
             Command::OpenPlan(id) => {
                 // The dialog runs under `drive`, so Esc and cancel reach it.
@@ -729,5 +776,139 @@ impl Agent {
             }
         }
         true
+    }
+
+    fn config_reload(&self, home: Home) -> ConfigReload {
+        ConfigReload {
+            home,
+            providers: self.ports.providers.clone(),
+            plugins: self.ports.plugins.clone(),
+            events: self.ports.events.clone(),
+            perms: self.tools.permissions.clone(),
+            pin_permission_mode: self.run.permission_mode.is_some(),
+            last_status: self.costs.last_status.clone(),
+            pending: self.pending_config.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn reload_config_in(&mut self, home: &Home, report: bool) {
+        self.config_reload(home.clone()).apply(report);
+        self.sync_reloaded_config();
+    }
+
+    fn sync_reloaded_config(&mut self) {
+        let Some(old) = self.pending_config.borrow_mut().take() else { return };
+        let new = self.ports.providers.cfg();
+        if !self.run.subagent
+            && (old.mu.task.launcher != new.mu.task.launcher || old.mu.task.launch != new.mu.task.launch)
+        {
+            let launch = (!new.mu.task.launcher.is_empty() && !new.mu.task.launch.is_empty()).then(|| {
+                mu_tools::tools::subagent::WorkerLaunch {
+                    launcher: new.mu.task.launcher.clone(),
+                    kinds: new.mu.task.launch.clone(),
+                }
+            });
+            self.run.task_launch = launch.clone();
+            self.tools.launch = launch;
+        }
+        if old.mu.experiment.tools != new.mu.experiment.tools {
+            self.tools.tool_arm.set(new_tool_arm(&self.run, &new));
+        }
+        if let Some(sel) = self.run.model_selector.as_deref() {
+            let chain = model_chain(&new, sel, &self.model.model.id);
+            if chain != model_chain(&old, sel, &self.model.model.id) {
+                self.model.chain = chain;
+            }
+        }
+        if old.mu.github != new.mu.github {
+            self.emit_status();
+        }
+    }
+}
+
+/// The baseline for settings that need exclusive access to `Agent`, applied at a safe boundary.
+type PendingConfig = Rc<RefCell<Option<Rc<Configs>>>>;
+
+struct ConfigReload {
+    home: Home,
+    providers: Rc<Providers>,
+    plugins: Rc<PluginHost>,
+    events: EventTx,
+    perms: Rc<Permissions>,
+    pin_permission_mode: bool,
+    last_status: Rc<RefCell<Option<StatusSnapshot>>>,
+    pending: PendingConfig,
+}
+
+impl ConfigReload {
+    fn notice(&self, s: impl Into<String>) {
+        let _ = self.events.send(AgentEvent::Notice(s.into()));
+    }
+
+    fn apply(&self, report: bool) {
+        let new_cfg = match Configs::try_reload_in(&self.home) {
+            Ok(c) => c,
+            Err(errs) => {
+                for e in errs {
+                    self.notice(format!("config reload failed: {e}"));
+                }
+                return;
+            }
+        };
+        let new = Rc::new(new_cfg);
+        let old = self.providers.set_cfg(new.clone());
+
+        let old_mode = self.perms.mode();
+        self.perms.reload(&old.mu.permissions, &new.mu.permissions);
+        // An explicit override wins over the file without undoing a later in-session mode change.
+        if self.pin_permission_mode {
+            self.perms.set_mode(old_mode);
+        }
+        let mode = self.perms.mode();
+        if mode != old_mode {
+            if let Some(s) = self.last_status.borrow_mut().as_mut() {
+                s.permissions = mode;
+                let _ = self.events.send(AgentEvent::Status(s.clone()));
+            }
+            let _ = self.events.send(AgentEvent::PermissionMode(mode));
+        }
+
+        if old.mu.edit != new.mu.edit
+            && let Err(e) = mu_tools::tools::edit::set_mode(&new.mu.edit.mode)
+        {
+            self.notice(format!("warning: {e}"));
+        }
+        if old.mu.secrets != new.mu.secrets
+            && let Err(e) = mu_base::secrets::configure(new.mu.secrets.env.clone())
+        {
+            self.notice(format!("warning: {e}"));
+        }
+        if old.mu.gateway != new.mu.gateway {
+            self.plugins.set_gateway_plugin(new.mu.gateway.plugin.clone());
+        }
+        if old.mu.mcp != new.mu.mcp {
+            match mu_tools::plugin::manifest::Lifetime::parse(&new.mu.mcp.lifetime) {
+                Some(l) => self.plugins.set_mcp_lifetime(l),
+                None if new.mu.mcp.lifetime.is_empty() => {
+                    self.plugins.set_mcp_lifetime(mu_tools::plugin::manifest::Lifetime::Session);
+                }
+                None => self
+                    .notice(format!("warning: [mcp] lifetime `{}` is not valid; using session", new.mu.mcp.lifetime)),
+            }
+        }
+        if old.mu.agent.state_key != new.mu.agent.state_key
+            || old.mu.agent.state_key_file != new.mu.agent.state_key_file
+            || old.mu.agent.state_key_command != new.mu.agent.state_key_command
+        {
+            self.notice("warning: [agent] state_key changes take effect after restarting the agent");
+        }
+        for w in &new.warnings {
+            self.notice(format!("warning: {w}"));
+        }
+        self.pending.borrow_mut().get_or_insert(old);
+        if report {
+            self.notice("reloaded config");
+        }
     }
 }

@@ -288,7 +288,7 @@ mod tests {
             assert!(matches!(cmds.try_recv(), Ok(Command::RefreshModel)));
             assert!(cmds.try_recv().is_err(), "nothing selects a model or edits a role");
             assert_eq!(app.agent.status.model_id, "");
-            assert_eq!(app.services.providers.cfg.role("default").as_deref(), Some("a/old"));
+            assert_eq!(app.services.providers.cfg().role("default").as_deref(), Some("a/old"));
 
             // The discovered listing is cached, so both pickers show it.
             app.request_models();
@@ -684,7 +684,7 @@ mod tests {
             let saved = app.services.providers.custom_registry().get("modal").unwrap().expect("saved");
             assert_eq!(saved.models["org/model"].context_window, Some(65536), "the listed limits");
             assert!(matches!(cmds.try_recv(), Ok(Command::RefreshModel)));
-            assert_eq!(app.services.providers.cfg.role("default").as_deref(), Some("a/old"));
+            assert_eq!(app.services.providers.cfg().role("default").as_deref(), Some("a/old"));
             app.request_models();
             settle(&mut app, &mut ui, |a| screen(a).contains("modal/org/model")).await;
             assert!(screen(&app).contains("modal/org/model"), "{}", screen(&app));

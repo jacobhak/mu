@@ -80,6 +80,8 @@ pub enum Command {
     RefreshTools,
     /// The `@`-import trust list changed: read the context files again (the directory stays).
     ReloadContext,
+    /// Reload `config.toml` and `models.toml` from disk (`/reload`).
+    ReloadConfig,
     Exit,
     /// List the repository's pending plans.
     ListPlans,

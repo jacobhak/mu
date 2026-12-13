@@ -167,7 +167,7 @@ impl Session {
         // the model it names, as `--model @role` does.
         let agents: Vec<(&str, &[String])> =
             self.ctx.agents.iter().map(|a| (a.name.as_str(), a.model.as_slice())).collect();
-        let mut models: Vec<Value> = roles::views(&self.providers.cfg, &agents)
+        let mut models: Vec<Value> = roles::views(&self.providers.cfg(), &agents)
             .into_iter()
             .filter_map(|r| {
                 let v = r.value.as_ref()?;

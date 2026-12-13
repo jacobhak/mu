@@ -274,7 +274,8 @@ impl Agent {
 
     /// Resolve the configured `claude` binary and optional `CLAUDE_CONFIG_DIR`.
     pub(super) fn resolve_claude_env(&self) -> Result<(PathBuf, Option<PathBuf>), String> {
-        let cfg = &self.ports.providers.cfg.mu.claude;
+        let cfg_snap = self.ports.providers.cfg();
+        let cfg = &cfg_snap.mu.claude;
         if !cfg.enabled {
             return Err("Claude Code runtime is disabled (`[claude] enabled = false` in config.toml)".into());
         }

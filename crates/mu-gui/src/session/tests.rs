@@ -1278,6 +1278,8 @@ fn model_retry_review_deliver_cd_and_refresh_send_their_commands(cx: &mut TestAp
     });
     view.update_in(vcx, |v, window, cx| v.slash("refresh", window, cx));
     assert!(matches!(next_cmd(&mut rx), Command::RefreshStatus));
+    view.update_in(vcx, |v, window, cx| v.slash("reload", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::ReloadConfig));
     view.read_with(vcx, |v, _| {
         assert!(notices(v).iter().any(|t| t.contains("Status refresh queued")));
     });

@@ -588,6 +588,8 @@ fn kill_jobs_is_handled_mid_turn_and_other_commands_queue() {
             events: etx,
             live,
             perms: Rc::default(),
+            reload: None,
+            config_changes: None,
         };
         drive(crate::testing::long_turn(), &mut q).await;
         assert!(matches!(erx.try_recv(), Ok(AgentEvent::Notice(m)) if m.contains("killed")));
@@ -3007,6 +3009,81 @@ fn read_tool_end_event_preserves_image_attachments() {
             .expect("read ToolEnd event");
         assert_eq!(images.len(), 1, "{images:?}");
         assert_eq!(images[0].mime_type, "image/png");
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn reload_config_keeps_permission_mode_for_explicit_cli_override() {
+    run(async {
+        let dir = tmp_dir();
+        let home = mu_common::paths::Home::at(dir.clone());
+        std::fs::create_dir_all(home.mu_home()).unwrap();
+        let path = home.mu_home().join("config.toml");
+        let run_cfg = RunConfig { permission_mode: Some(PermissionMode::Ask), ..Default::default() };
+        let (mut a, _rx) = agent_in(vec![], Configs::default(), run_cfg, dir.clone());
+        assert_eq!(a.tools.permissions.mode(), PermissionMode::Ask);
+        assert!(a.tools.permissions.readonly_bash());
+
+        std::fs::write(&path, "[permissions]\nmode = \"edits\"\nreadonly_bash = false\n").unwrap();
+        a.reload_config_in(&home, false);
+        assert_eq!(a.ports.providers.cfg().mu.permissions.mode, PermissionMode::Edits);
+        assert_eq!(a.tools.permissions.mode(), PermissionMode::Ask);
+        assert!(!a.tools.permissions.readonly_bash());
+
+        // A later in-session toggle also survives a change to the file's mode.
+        a.tools.permissions.set_mode(PermissionMode::Edits);
+        std::fs::write(&path, "[permissions]\nmode = \"yolo\"\n").unwrap();
+        a.reload_config_in(&home, true);
+        assert_eq!(a.tools.permissions.mode(), PermissionMode::Edits);
+
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn reload_config_updates_runtime_and_preserves_old_on_malformed_toml() {
+    run(async {
+        let dir = tmp_dir();
+        let home = mu_common::paths::Home::at(dir.clone());
+        std::fs::create_dir_all(home.mu_home()).unwrap();
+        let (mut a, mut rx) = agent_in(vec![], Configs::default(), RunConfig::default(), dir.clone());
+        assert!(a.ports.providers.cfg().mu.ask.nudge);
+
+        // Reload valid config.toml + models.toml.
+        std::fs::write(
+            home.mu_home().join("config.toml"),
+            "[ask]\nnudge = false\n[permissions]\nmode = \"ask\"\n[agent]\nstate_key = \"ssh\"\n",
+        )
+        .unwrap();
+        std::fs::write(home.mu_home().join("models.toml"), "[sets.main]\ndefault = \"anthropic/claude-sonnet-5-5\"\n")
+            .unwrap();
+        a.reload_config_in(&home, true);
+        let events = drain(&mut rx);
+        assert!(!a.ports.providers.cfg().mu.ask.nudge);
+        assert_eq!(a.tools.permissions.mode(), mu_base::permissions::PermissionMode::Ask);
+        assert_eq!(a.ports.providers.cfg().role("default").as_deref(), Some("anthropic/claude-sonnet-5-5"));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice(s) if s.contains("state_key"))));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice(s) if s == "reloaded config")));
+
+        // Toggle permission mode in-session, then reload unrelated change: session toggle stays.
+        a.tools.permissions.set_mode(mu_base::permissions::PermissionMode::Edits);
+        std::fs::write(
+            home.mu_home().join("config.toml"),
+            "[ask]\nnudge = true\n[permissions]\nmode = \"ask\"\n[agent]\nstate_key = \"ssh\"\n",
+        )
+        .unwrap();
+        a.reload_config_in(&home, false);
+        assert!(a.ports.providers.cfg().mu.ask.nudge);
+        assert_eq!(a.tools.permissions.mode(), mu_base::permissions::PermissionMode::Edits);
+
+        // Malformed config keeps previous working config and emits a notice.
+        std::fs::write(home.mu_home().join("config.toml"), "[ask\nnot valid = =").unwrap();
+        a.reload_config_in(&home, false);
+        let events = drain(&mut rx);
+        assert!(a.ports.providers.cfg().mu.ask.nudge);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice(s) if s.contains("config reload failed"))));
+
         let _ = std::fs::remove_dir_all(dir);
     });
 }

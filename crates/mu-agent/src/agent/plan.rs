@@ -7,7 +7,7 @@ impl Agent {
     /// anything else must resolve.
     fn selector_usable(&self, sel: &str) -> bool {
         match sel.strip_prefix('@') {
-            Some(role) => self.ports.providers.cfg.role(role).is_some(),
+            Some(role) => self.ports.providers.cfg().role(role).is_some(),
             None => self.ports.providers.resolve(sel).is_ok(),
         }
     }
@@ -67,7 +67,7 @@ impl Agent {
                 selector: current.clone(),
             });
         }
-        let cfg = &self.ports.providers.cfg;
+        let cfg = self.ports.providers.cfg();
         for role in cfg.role_cycle() {
             let selector = format!("@{role}");
             let Ok((spec, _)) = self.ports.providers.resolve(&selector) else { continue };

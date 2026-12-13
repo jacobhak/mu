@@ -28,7 +28,7 @@ fn elapsed_text(secs: u64) -> String {
 impl Agent {
     /// The custom roles the model may pick for a `task`'s `model`; only the top-level session has them.
     pub(super) fn delegated_roles(&self) -> Vec<(String, String)> {
-        if self.run.subagent { Vec::new() } else { mu_base::roles::delegated(&self.ports.providers.cfg) }
+        if self.run.subagent { Vec::new() } else { mu_base::roles::delegated(&self.ports.providers.cfg()) }
     }
 
     pub fn tool_defs(&self) -> Vec<ToolDef> {
@@ -346,6 +346,7 @@ impl Agent {
             Ok(a) => args = a,
             Err(b) => blocked = Some(b),
         }
+        self.sync_reloaded_config();
         let builtin = self.tools.runs_builtin(name);
         self.emit(AgentEvent::ToolStart { id: id.into(), name: name.into(), args: args.clone(), builtin });
         let denied = self.policy().check_call(name, &args).err().or_else(|| secrets::guard(name, &args).err());

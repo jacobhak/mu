@@ -66,38 +66,87 @@ impl Shell {
     /// does, not at the next start. The app's keys and menus change with it only when this is the window the user is
     /// in; another window takes them when it comes forward.
     pub fn apply_config(&mut self, cfg: &Configs, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_theme(cfg.gui_theme_source(), window, cx);
+        let mut changed = false;
+        let theme_source = cfg.gui_theme_source();
+        if theme_source != self.last_theme_source {
+            self.last_theme_source = theme_source.to_string();
+            self.apply_theme(theme_source, window, cx);
+            changed = true;
+        }
         let zoomed = crate::zoom::clamp(cfg.mu.gui.zoom) != crate::zoom::clamp(self.opts.gui.zoom);
-        // The warnings (an unknown action, a clash) are Settings' own to show: its Keys pane lists them.
-        let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
-        self.km = km.clone();
-        self.setup.keys_are(km.clone());
-        for s in self.sessions.values() {
-            s.update(cx, |s, cx| s.set_keymap(km.clone(), cx));
+        let keys_changed = cfg.mu.keys != self.last_keys;
+        if keys_changed {
+            // The warnings (an unknown action, a clash) are Settings' own to show: its Keys pane lists them.
+            let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
+            self.km = km.clone();
+            self.setup.keys_are(km.clone());
+            for s in self.sessions.values() {
+                s.update(cx, |s, cx| s.set_keymap(km.clone(), cx));
+            }
+            for h in &self.views {
+                h.view.update(cx, |v, _| v.set_keymap(km.clone()));
+            }
+            self.last_keys = cfg.mu.keys.clone();
+            changed = true;
         }
-        for h in &self.views {
-            h.view.update(cx, |v, _| v.set_keymap(km.clone()));
+        if self.opts.gui != cfg.mu.gui {
+            self.opts.gui = cfg.mu.gui;
+            let hints = self.opts.gui.shortcut_hints;
+            for s in self.sessions.values() {
+                s.update(cx, |s, cx| s.set_hints(hints, cx));
+                s.update(cx, |s, cx| s.set_ask_layout(cfg.mu.gui.ask_layout, cx));
+            }
+            let counts = self.opts.gui.jump_counts;
+            for h in &self.views {
+                h.view.update(cx, |v, cx| v.set_hints(hints, counts, cx));
+            }
+            changed = true;
         }
-        self.opts.gui = cfg.mu.gui;
         let notify = cfg.mu.notify;
-        self.notifier.set_switches(notify);
-        self.hub.update(cx, |h, cx| h.set_notify(notify, cx));
-        let hints = self.opts.gui.shortcut_hints;
-        for s in self.sessions.values() {
-            s.update(cx, |s, cx| s.set_hints(hints, cx));
-            s.update(cx, |s, cx| s.set_ask_layout(cfg.mu.gui.ask_layout, cx));
+        if self.opts.notify != notify {
+            self.opts.notify = notify;
+            self.notifier.set_switches(notify);
+            changed = true;
         }
-        let counts = self.opts.gui.jump_counts;
-        for h in &self.views {
-            h.view.update(cx, |v, cx| v.set_hints(hints, counts, cx));
+        let show_thinking = !cfg.gui_hides_thinking();
+        if self.opts.show_thinking != show_thinking {
+            self.opts.show_thinking = show_thinking;
+            for s in self.sessions.values() {
+                s.update(cx, |s, cx| s.set_show_thinking(show_thinking, cx));
+            }
+            changed = true;
         }
+        let smooth = cfg.smooth_streaming();
+        if self.opts.smooth != smooth {
+            self.opts.smooth = smooth;
+            for s in self.sessions.values() {
+                s.update(cx, |s, _| s.set_smooth_streaming(smooth));
+            }
+        }
+        let fold = match cfg.mu.display.fold {
+            Some(mu_base::config::DisplayFold::Expanded) => mu_front::block::Fold::Expanded,
+            _ => mu_front::block::Fold::Folded,
+        };
+        if self.opts.fold != fold {
+            self.opts.fold = fold;
+            for s in self.sessions.values() {
+                s.update(cx, |s, _| s.set_default_fold(fold));
+            }
+        }
+        self.opts.draft = crate::session::DraftSettings::from_config(cfg);
+        let sources = cfg.mu.sessions.effective_sources();
+        self.hub.update(cx, |h, cx| h.configure(sources, notify, cx));
+        self.enable_updates(cfg.mu.update.check, cx);
+        self.start_prs(cfg.mu.github.enabled, window, cx);
         if zoomed {
             crate::zoom::refresh(cx);
         }
-        if crate::windows::is_front(cx, window) {
+        if (keys_changed || zoomed) && crate::windows::is_front(cx, window) {
             self.take_app(cx);
         }
-        self.after_change(window, cx);
+        if changed || zoomed {
+            self.after_change(window, cx);
+        }
     }
 
     /// The window shows the palette `name` (`/theme`'s preview, its choice, or Esc's restore): the shell, the sessions

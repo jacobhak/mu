@@ -162,7 +162,7 @@ pub struct PluginHost {
     /// Every advertised MCP tool name, so a later listing can tell a clash.
     pub(super) seen: RefCell<std::collections::HashSet<String>>,
     /// The lifetime of an MCP server added after startup.
-    pub(super) mcp_lifetime: Lifetime,
+    pub(super) mcp_lifetime: Cell<Lifetime>,
     /// Built-in tool names: a plugin or MCP tool may not take one.
     pub(super) reserved: fn(&str) -> bool,
     /// Tools a relayed process offers whose plugin is on its parent: calls go over the relay.
@@ -242,7 +242,7 @@ impl PluginHost {
             shared,
             warnings,
             seen: RefCell::new(seen),
-            mcp_lifetime,
+            mcp_lifetime: Cell::new(mcp_lifetime),
             reserved,
             relay_tools: RefCell::new(Vec::new()),
             relay_allow: RefCell::new(None),
@@ -253,6 +253,11 @@ impl PluginHost {
     /// Names the plugin that serves as the gateway (`[gateway] plugin`); `None` is the default pick.
     pub fn set_gateway_plugin(&self, name: Option<String>) {
         *self.shared.gateway_plugin.borrow_mut() = name.filter(|n| !n.is_empty());
+    }
+
+    /// Updates the lifetime used for MCP server processes (`[mcp] lifetime`).
+    pub fn set_mcp_lifetime(&self, lifetime: Lifetime) {
+        self.mcp_lifetime.set(lifetime);
     }
 
     /// Takes the `relayModels` of a task payload; absent or unparsable means none.
@@ -333,7 +338,7 @@ impl PluginHost {
     pub(super) fn lifetime_of(&self, slot: &Slot) -> Lifetime {
         match &slot.kind {
             Kind::Native { manifest } => manifest.lifetime,
-            Kind::Mcp(_) => self.mcp_lifetime,
+            Kind::Mcp(_) => self.mcp_lifetime.get(),
         }
     }
 

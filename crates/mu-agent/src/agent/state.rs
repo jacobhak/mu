@@ -108,7 +108,7 @@ pub(super) struct Ports {
     pub(super) deliver: DeliverFn,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ModelChain {
     pub(super) models: Vec<String>,
     pub(super) index: usize,

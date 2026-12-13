@@ -119,7 +119,7 @@ fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 rows.push(ModelRow { id: m.id, kind: ModelKind::Direct { provider: m.provider, key: m.key } });
             }
         }
-        for m in cached_claude_models(&providers.cfg) {
+        for m in cached_claude_models(&providers.cfg()) {
             let id = format!("{}/{}", mu_base::models::CLAUDE_CODE_PROVIDER, m.value);
             if !listed(&rows, &id) {
                 rows.push(ModelRow {
@@ -128,7 +128,7 @@ fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 });
             }
         }
-        for m in cached_antigravity_models(&providers.cfg) {
+        for m in cached_antigravity_models(&providers.cfg()) {
             let id = format!("{}/{}", mu_base::models::ANTIGRAVITY_PROVIDER, m.id);
             if !listed(&rows, &id) {
                 rows.push(ModelRow { id, kind: ModelKind::Runtime { runtime: "Antigravity".into(), detail: m.name } });
@@ -141,20 +141,20 @@ fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             let native = g.id.split_once('/').map(|(p, _)| p).filter(|p| providers.is_direct(p)).map(String::from);
             rows.push(ModelRow { id: g.id, kind: ModelKind::Gateway { native, context_length: g.context_length } });
         }
-        for id in providers.cfg.listed_models() {
+        for id in providers.cfg().listed_models() {
             if !listed(&rows, &id) {
                 rows.push(ModelRow { id, kind: ModelKind::Listed });
             }
         }
-        Ok(ModelRows { roles: role_views(&providers.cfg, &l.ctx()), rows, error })
+        Ok(ModelRows { roles: role_views(&providers.cfg(), &l.ctx()), rows, error })
     })
 }
 
 fn role_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
-        let cfg = &l.providers.cfg;
+        let cfg = l.providers.cfg();
         let set = cfg.active_set().unwrap_or_else(|| MAIN_SET.into());
-        let roles = role_views(cfg, &l.ctx());
+        let roles = role_views(&cfg, &l.ctx());
         let failover = roles.iter().map(|r| (r.name.clone(), cfg.failover_chain(&set, &r.name))).collect();
         Ok(RoleTable { set, path: models_path(), roles, failover, wait_threshold: cfg.failover_wait_threshold_text() })
     })
@@ -164,7 +164,7 @@ fn role_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 fn plan_tiers(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
         let providers = &l.providers;
-        let cfg = &providers.cfg;
+        let cfg = &providers.cfg();
         let mut out = Vec::new();
         for r in cfg.role_cycle() {
             match cfg.role(&r) {
@@ -185,10 +185,10 @@ fn plan_tiers(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 fn refresh_sources(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
         let mut out = vec!["gateway".to_string()];
-        if l.providers.cfg.mu.claude.enabled {
+        if l.providers.cfg().mu.claude.enabled {
             out.push(mu_base::models::CLAUDE_CODE_PROVIDER.to_string());
         }
-        if l.providers.cfg.mu.antigravity.enabled {
+        if l.providers.cfg().mu.antigravity.enabled {
             out.push(mu_base::models::ANTIGRAVITY_PROVIDER.to_string());
         }
         if let Ok(custom) = l.providers.custom_registry().snapshot() {
@@ -205,7 +205,7 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let providers = l.providers.clone();
         async move {
             if source == mu_base::models::CLAUDE_CODE_PROVIDER {
-                let cfg = &providers.cfg;
+                let cfg = &providers.cfg();
                 if !cfg.mu.claude.enabled {
                     return Ok(None);
                 }
@@ -224,7 +224,7 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 return Ok(None);
             }
             if source == mu_base::models::ANTIGRAVITY_PROVIDER {
-                let cfg = &providers.cfg;
+                let cfg = &providers.cfg();
                 if !cfg.mu.antigravity.enabled {
                     return Ok(None);
                 }
@@ -264,7 +264,7 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 /// `()`: probe Claude Code CLI readiness on the agent host (and refresh cached models when ready).
 fn claude_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |(): ()| {
-        let cfg = l.providers.cfg.clone();
+        let cfg = l.providers.cfg();
         async move {
             if !cfg.mu.claude.enabled {
                 return Ok(mu_claude::Readiness::Error {
@@ -292,7 +292,7 @@ fn claude_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 /// `()`: probe Antigravity ACP readiness on the agent host (and refresh cached models when ready).
 fn antigravity_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |(): ()| {
-        let cfg = l.providers.cfg.clone();
+        let cfg = l.providers.cfg();
         async move {
             if !cfg.mu.antigravity.enabled {
                 return Ok(mu_antigravity::Readiness::Error {
@@ -319,36 +319,36 @@ fn antigravity_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 }
 
 fn edit_failover(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |a: EditFailover| l.providers.cfg.edit_failover(&a.set, &a.role, &a.chain, &a.threshold))
+    ready(args, |a: EditFailover| l.providers.cfg().edit_failover(&a.set, &a.role, &a.chain, &a.threshold))
 }
 
 fn edit_role(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |a: EditRole| l.providers.cfg.edit_role(&a.set, &a.role, a.model.as_deref()))
+    ready(args, |a: EditRole| l.providers.cfg().edit_role(&a.set, &a.role, a.model.as_deref()))
 }
 
 fn edit_custom_role(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |a: EditCustomRole| l.providers.cfg.edit_custom_role(&a.set, &a.role, a.model.as_deref(), &a.meta))
+    ready(args, |a: EditCustomRole| l.providers.cfg().edit_custom_role(&a.set, &a.role, a.model.as_deref(), &a.meta))
 }
 
 fn edit_role_with_failover(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: EditRoleWithFailover| {
-        l.providers.cfg.edit_role_with_failover(&a.set, &a.role, a.model.as_deref(), &a.chain)
+        l.providers.cfg().edit_role_with_failover(&a.set, &a.role, a.model.as_deref(), &a.chain)
     })
 }
 
 fn edit_custom_role_with_failover(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |a: EditCustomRoleWithFailover| {
-        l.providers.cfg.edit_custom_role_with_failover(&a.set, &a.role, a.model.as_deref(), &a.meta, &a.chain)
+        l.providers.cfg().edit_custom_role_with_failover(&a.set, &a.role, a.model.as_deref(), &a.meta, &a.chain)
     })
 }
 
 fn edit_failover_threshold(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |threshold: String| l.providers.cfg.edit_failover_threshold(&threshold))
+    ready(args, |threshold: String| l.providers.cfg().edit_failover_threshold(&threshold))
 }
 
 fn set_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
-        let cfg = &l.providers.cfg;
+        let cfg = l.providers.cfg();
         let active = cfg.active_set();
         let models = cfg.models.borrow();
         let sets = cfg
@@ -368,7 +368,7 @@ fn set_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 /// `(name, mode)`: makes `name` the active set; `mode` is the session's active mode, if any.
 fn switch_set(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(name, mode): (String, Option<String>)| {
-        let cfg = &l.providers.cfg;
+        let cfg = l.providers.cfg();
         cfg.switch_set(&name)?;
         let mode_model = mode.and_then(|m| {
             l.ctx()
@@ -387,15 +387,15 @@ fn switch_set(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 
 /// `name`: the set the new one was copied from.
 fn new_set(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |name: String| l.providers.cfg.new_set(&name))
+    ready(args, |name: String| l.providers.cfg().new_set(&name))
 }
 
 fn delete_set(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |name: String| l.providers.cfg.delete_set(&name))
+    ready(args, |name: String| l.providers.cfg().delete_set(&name))
 }
 
 fn rename_set(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |r: Rename| l.providers.cfg.rename_set(&r.old, &r.new))
+    ready(args, |r: Rename| l.providers.cfg().rename_set(&r.old, &r.new))
 }
 
 /// `()`: what can be copied now, from omp and from pi, with the lines that list it.
@@ -419,7 +419,7 @@ fn offers(l: &Rc<Local>) -> Vec<ImportOffer> {
 /// never over an existing file; pi's into mu's files, leaving anything mu already has.
 fn import_models(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |source: Option<String>| {
-        let cfg = &l.providers.cfg;
+        let cfg = l.providers.cfg();
         let source = match source.as_deref() {
             Some(s @ ("omp" | "pi")) => s.to_string(),
             Some(other) => return Err(format!("unknown import source `{other}`: omp or pi")),
@@ -448,7 +448,7 @@ fn import_models(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         if resolved.is_empty() {
             return Err(format!("nothing to import from pi:\n{}", resolved.lines.join("\n")));
         }
-        let done = resolved.apply(cfg, registry, store, false);
+        let done = resolved.apply(&cfg, registry, store, false);
         Ok(Imported {
             lines: resolved.lines,
             path: models_path(),

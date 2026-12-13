@@ -289,7 +289,7 @@ pub(super) fn estimate_tokens(text: &str) -> u64 {
 
 impl Agent {
     pub fn thresholds(&self) -> (u64, u64) {
-        let th = self.ports.providers.cfg.thresholds();
+        let th = self.ports.providers.cfg().thresholds();
         window_and_threshold(self.model.model.context_window, lookup(&th, &self.model.model.id))
     }
 
@@ -342,7 +342,8 @@ impl Agent {
     /// subagents. Only the timers (idle, or during tool calls) act on it: a request never compacts for
     /// it, since by then the deadline has passed unseen.
     pub(super) fn autocompact_state(&self) -> Idle {
-        let cfg = &self.ports.providers.cfg.mu.autocompact;
+        let cfg_snap = self.ports.providers.cfg();
+        let cfg = &cfg_snap.mu.autocompact;
         let Some(after_idle) = cfg.after_idle() else { return Idle::Off };
         if self.compaction.since == 0 {
             return Idle::Off;
@@ -405,7 +406,7 @@ impl Agent {
         let state = self.autocompact_state();
         let delay = state.wait()?;
         let (Idle::Waiting { anchor: at_ms, .. } | Idle::Due { anchor: at_ms }) = state else { return None };
-        let after_idle = self.ports.providers.cfg.mu.autocompact.after_idle()?;
+        let after_idle = self.ports.providers.cfg().mu.autocompact.after_idle()?;
         if self.messages.len() < 2 {
             return None;
         }

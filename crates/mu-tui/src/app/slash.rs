@@ -235,6 +235,11 @@ impl App {
         self.send(Command::Review((!arg.is_empty()).then(|| arg.to_string())));
     }
 
+    pub(super) fn cmd_reload(&mut self, _arg: &str) {
+        self.reload_config(true);
+        self.send(Command::ReloadConfig);
+    }
+
     pub(super) fn cmd_refresh(&mut self, arg: &str) {
         if !(arg.is_empty() || arg == "status") {
             return self.error("usage: /refresh [status]");

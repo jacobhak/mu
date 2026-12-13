@@ -38,7 +38,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseDownEvent, Pixels, Point,
     Render, Subscription, WeakEntity, Window, WindowControlArea, div,
 };
-use mu_base::config::{AgentGroup, AgentScope, Configs, DisplayFold, MuGui, MuNotify, NotifyKind, OpenSession};
+use mu_base::config::{AgentGroup, AgentScope, Configs, MuGui, MuNotify, NotifyKind, OpenSession};
 use mu_base::events::Command;
 use mu_base::wire::Role;
 use mu_common::paths::{self, Home};
@@ -349,6 +349,10 @@ pub struct Shell {
     home: Home,
     /// The pull requests of the sessions (`shell/prs.rs`).
     prs: prs::Prs,
+    /// Last `[theme] source` applied from `config.toml`, so unrelated config reloads keep `/theme`.
+    last_theme_source: String,
+    /// Last `[keys]` applied from `config.toml`, to skip rebuilding keymaps on unrelated edits.
+    last_keys: mu_base::config::MuKeys,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -386,6 +390,7 @@ impl Shell {
         let setup = Setup::new(km.clone());
         let notify_switches = opts.notify;
         let (hub, _hub) = Self::join_hub(&home, notify_switches, window, cx);
+        let last_theme_source = theme.name.to_string();
         Self {
             km,
             theme,
@@ -440,6 +445,8 @@ impl Shell {
             profile_generation: 0,
             home,
             prs: prs::Prs::off(),
+            last_theme_source,
+            last_keys: Default::default(),
         }
     }
 
@@ -452,12 +459,25 @@ impl Shell {
     ) -> (Entity<Hub>, Subscription) {
         let weak = cx.weak_entity();
         let hub = Hub::join(cx, home, notify, weak);
-        let sub = cx.subscribe_in(&hub, window, |this, _, ev: &HubEvent, window, cx| match ev {
+        let sub = cx.subscribe_in(&hub, window, |this, hub, ev: &HubEvent, window, cx| match ev {
             HubEvent::Polled => this.on_polled(window, cx),
             HubEvent::Changed => {
                 this.sync_prs(cx);
                 this.push_listing(cx);
                 cx.notify();
+            }
+            HubEvent::ConfigReloaded => {
+                let res = hub.read(cx).reloaded_config().cloned();
+                match res {
+                    Some(Ok(cfg)) => this.apply_config(&cfg, window, cx),
+                    Some(Err(errs)) => {
+                        if let Some(first) = errs.first() {
+                            this.note = Some(format!("config reload failed: {first}").into());
+                            cx.notify();
+                        }
+                    }
+                    None => {}
+                }
             }
         });
         (hub, sub)
@@ -520,6 +540,7 @@ impl Shell {
             gui: MuGui::default(),
         };
         let (hub, _hub) = Self::join_hub(&Home::from_env(), opts.notify, window, cx);
+        let last_theme_source = theme.name.to_string();
         let mut s = Self {
             km,
             theme,
@@ -574,6 +595,8 @@ impl Shell {
             profile_generation: 0,
             home: Home::from_env(),
             prs: prs::Prs::off(),
+            last_theme_source,
+            last_keys: Default::default(),
         };
         s.after_change(window, cx);
         s
@@ -1426,6 +1449,9 @@ impl Shell {
             SessionEvent::TogglePr => {
                 self.tab_mut().toggle_pr(key);
                 self.after_change(window, cx);
+            }
+            SessionEvent::ReloadConfig => {
+                self.hub.update(cx, |h, cx| h.reload_config(cx));
             }
             SessionEvent::HostFileWritten(path) => {
                 for held in &self.views {
@@ -2519,27 +2545,7 @@ impl Shell {
                 }
                 let (cfg, layouts, workspace, mut problems) = loaded;
                 this.layouts = layouts;
-                let sources = cfg.mu.sessions.effective_sources();
-                let fold = match cfg.mu.display.fold {
-                    Some(DisplayFold::Expanded) => Fold::Expanded,
-                    _ => Fold::Folded,
-                };
-                let zoom_was = this.opts.gui.zoom;
-                this.opts = AgentOptions {
-                    show_thinking: !cfg.gui_hides_thinking(),
-                    smooth: cfg.smooth_streaming(),
-                    fold,
-                    notify: cfg.mu.notify,
-                    draft: DraftSettings::from_config(&cfg),
-                    gui: cfg.mu.gui,
-                };
-                this.hub.update(cx, |h, cx| h.configure(sources, cfg.mu.notify, cx));
-                this.enable_updates(cfg.mu.update.check, cx);
-                this.start_prs(cfg.mu.github.enabled, window, cx);
                 this.apply_config(&cfg, window, cx);
-                if crate::zoom::clamp(zoom_was) != crate::zoom::clamp(this.opts.gui.zoom) {
-                    crate::zoom::refresh(cx);
-                }
                 let restored = match &workspace {
                     Some((saved, Ok(live))) => this.restore_workspace(saved, live, window, cx),
                     Some((_, Err(why))) => {

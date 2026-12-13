@@ -976,19 +976,43 @@ fn the_zoom_keys_scale_the_window_and_stop_at_the_bounds(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn apply_config_updates_display_settings_without_clobbering_in_session_theme(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let mut cfg = mu_base::config::Configs::default();
+    cfg.mu.display.hide_thinking_block = Some(false);
+    cfg.mu.display.fold = Some(mu_base::config::DisplayFold::Expanded);
+    cfg.mu.display.smooth_streaming = Some(false);
+    shell.update_in(vcx, |s, window, cx| s.apply_config(&cfg, window, cx));
+    shell.read_with(vcx, |s, _| {
+        assert!(s.opts.show_thinking);
+        assert!(!s.opts.smooth);
+        assert_eq!(s.opts.fold, mu_front::block::Fold::Expanded);
+    });
+}
+
+#[gpui::test]
 fn left_bar_keys_fire_once_even_after_config_reinstalls(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     session_tab(&shell, vcx);
-    // Re-apply config twice so keys::install runs multiple times.
     let cfg = mu_base::config::Configs::default();
+    let mut custom = mu_base::config::Configs::default();
+    custom
+        .mu
+        .keys
+        .0
+        .entry("window".into())
+        .or_default()
+        .insert("rename_tab".into(), mu_base::config::KeySpec::One("ctrl+shift+y".into()));
     shell.update_in(vcx, |s, window, cx| {
-        s.apply_config(&cfg, window, cx);
+        crate::keys::install(cx, &cfg.mu.keys);
+        // Change an unrelated binding and restore it so both reloads rebind the map.
+        s.apply_config(&custom, window, cx);
         s.apply_config(&cfg, window, cx);
     });
-    // Park two drafts in the left bar so `S` triggers the draft discard alert and `j` moves selection.
+    // Leave room for a duplicate `j` to overshoot the next draft.
     shell.update_in(vcx, |s, window, cx| {
         let settings = s.opts.draft.clone();
-        for text in ["first draft", "second draft"] {
+        for text in ["first draft", "second draft", "third draft"] {
             let k = s.new_session(window, cx);
             s.sessions[&k].update(cx, |v, cx| {
                 v.make_draft(settings.clone(), None, window, cx);
@@ -1007,7 +1031,7 @@ fn left_bar_keys_fire_once_even_after_config_reinstalls(cx: &mut TestAppContext)
     vcx.simulate_prompt_answer("Cancel");
     assert!(!vcx.has_pending_prompt(), "a single S press must not open multiple alerts");
 
-    // A single `j` moves the selection by one row, not once per keys::install.
+    // A single `j` moves the selection by one row, not once per rebind.
     let list = shell.read_with(vcx, |s, _| s.agent_list()).expect("the agent list");
     assert_eq!(vcx.read_entity(&list, |l, _| l.agents_state().at), 0);
     vcx.simulate_keystrokes("j");
@@ -2311,7 +2335,7 @@ mod opening {
             started,
         };
         let list = shell.update_in(vcx, |s, window, cx| {
-            s.apply_config(&mu_base::config::Configs::default(), window, cx);
+            crate::keys::install(cx, &mu_base::config::MuKeys::default());
             s.opts.gui.agent_list = mu_base::config::AgentScope::All;
             s.new_tab(window, cx);
             let t = agent(s, window, cx, "t");

@@ -17,6 +17,8 @@ fn queue(rx: UnboundedReceiver<Command>, inbox: &SharedInbox, events: EventTx) -
         events,
         live: Rc::new(Cell::new(Thinking::Off)),
         perms: Rc::default(),
+        reload: None,
+        config_changes: None,
     }
 }
 

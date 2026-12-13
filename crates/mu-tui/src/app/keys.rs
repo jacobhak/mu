@@ -796,6 +796,8 @@ pub(super) mod tests {
             opened: Default::default(),
             forwards: Default::default(),
             github: super::github::Github::off(),
+            github_resub: false,
+            client_cfg: super::ClientConfig::default(),
         };
         (app, cmd_rx)
     }

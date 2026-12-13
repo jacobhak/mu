@@ -33,12 +33,12 @@ fn startup(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let mut warnings: Vec<String> = l.plugins.warnings.clone();
         warnings.extend(store.permission_warning());
         warnings.extend(store.check().err().map(|e| e.to_string()));
-        let import_offer = l.providers.cfg.import_offer.borrow().as_ref().map(|o| ImportOffer {
+        let import_offer = l.providers.cfg().import_offer.borrow().as_ref().map(|o| ImportOffer {
             source: omp(),
             lines: o.lines.clone(),
             models_path: models_path(),
         });
-        let pi_import_offer = l.providers.cfg.pi_import_offer.borrow().as_ref().and_then(|plan| {
+        let pi_import_offer = l.providers.cfg().pi_import_offer.borrow().as_ref().and_then(|plan| {
             let r = pi_import::resolve(plan, l.providers.custom_registry(), store, false);
             (!r.is_empty()).then(|| ImportOffer { source: "pi".into(), lines: r.lines, models_path: models_path() })
         });
@@ -67,7 +67,7 @@ fn startup(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             pi_import_offer,
             untrusted_mcp,
             refused_imports: super::context::refused_of(&l.ctx()),
-            predict: l.providers.cfg.mu.predict.enabled,
+            predict: l.providers.cfg().mu.predict.enabled,
         })
     })
 }

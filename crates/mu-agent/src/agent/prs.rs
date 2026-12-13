@@ -27,7 +27,7 @@ pub(super) async fn refresh_repo(
 
 impl Agent {
     pub(super) fn github_enabled(&self) -> bool {
-        self.ports.providers.cfg.mu.github.enabled
+        self.ports.providers.cfg().mu.github.enabled
     }
 
     /// Reads the origin repository if the directory or branch changed, and records it with the links.

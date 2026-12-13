@@ -6883,6 +6883,7 @@ dependencies = [
  "libc",
  "mu-common",
  "mu-testutil",
+ "notify",
  "serde",
  "serde_json",
  "serde_yaml_ng",

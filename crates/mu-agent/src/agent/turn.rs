@@ -267,7 +267,7 @@ impl Agent {
     /// The end-of-turn `ask` reminder may fire: `ask` is offered to this run, and the current user
     /// turn has neither called `ask` nor been reminded yet.
     fn ask_nudge_due(&self) -> bool {
-        if !self.ports.providers.cfg.mu.ask.nudge || self.run.subagent || !self.policy().permits("ask") {
+        if !self.ports.providers.cfg().mu.ask.nudge || self.run.subagent || !self.policy().permits("ask") {
             return false;
         }
         for e in self.messages.entries().iter().rev() {
@@ -413,6 +413,7 @@ impl Agent {
         cancel: &CancellationToken,
         answering_reminder: bool,
     ) -> (Result<Message, ProviderError>, bool) {
+        self.sync_reloaded_config();
         let chain = self.model.chain.clone();
         let mut candidate = self.model.model.clone();
         let mut index = chain.as_ref().map_or(0, |c| c.index);

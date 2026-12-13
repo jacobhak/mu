@@ -15,7 +15,7 @@ fn query(local: &Rc<Local>, args: Value) -> Answer {
     let profile = local.profile_home.clone();
     let peek = local.providers.gateway_peek_fn();
     let start = local.plugins.gateway_start();
-    let agy_config = local.providers.cfg.mu.antigravity.command.clone();
+    let agy_config = local.providers.cfg().mu.antigravity.command.clone();
     pending(args, move |args: UsageArgs| async move {
         let now = jiff::Timestamp::now().as_millisecond();
         let stats_home = profile.clone();

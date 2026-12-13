@@ -23,10 +23,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 34 | - |
+| - | wire | 35 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":34,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":35,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -35,7 +35,9 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
 
-Wire history: 34 adds `session_move` on standalone `mu host --stdio` connections. Source calls are `export`, `read`, and `archive`; destination calls are `begin`, `write`, `install`, optional `start` (local), and `verify`. On startup failure `rollback` archives a stopped, unchanged destination copy. Chunks are base64. Disconnecting discards in-memory buffers, not an installed copy. Snapshot export requires matching mu versions.
+Wire history: 35 adds `Command::ReloadConfig` (`/reload`) so a client can ask a running agent to reload `config.toml` and `models.toml` from disk.
+
+34 adds `session_move` on standalone `mu host --stdio` connections. Source calls are `export`, `read`, and `archive`; destination calls are `begin`, `write`, `install`, optional `start` (local), and `verify`. On startup failure `rollback` archives a stopped, unchanged destination copy. Chunks are base64. Disconnecting discards in-memory buffers, not an installed copy. Snapshot export requires matching mu versions.
 
 33 adds acknowledged delivery on agent connections. A controller can send `{"message":{"id":N,"command":…}}` for `Prompt`, `FollowUp`, `Steer` or `Interrupt`. The agent answers that connection with `{"receipt":{"id":N,"accepted":true|false}}`. Other commands, request answers and host calls keep their existing forms.
 
