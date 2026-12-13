@@ -97,6 +97,9 @@ pub enum ConnState {
     Restarting {
         host: String,
     },
+    Moving {
+        destination: String,
+    },
     /// The agent did not start; the message is back in the composer.
     StartFailed {
         host: String,
@@ -142,6 +145,7 @@ impl ConnState {
             ConnState::Detached { host } => format!("Detached · the agent on {host} keeps running"),
             ConnState::Starting { host } => format!("Starting an agent on {host}…"),
             ConnState::Restarting { host } => format!("Restarting the agent on {host}…"),
+            ConnState::Moving { destination } => format!("Moving the session to {destination}…"),
             ConnState::StartFailed { host, why } => format!("The agent did not start on {host}: {why}"),
             ConnState::WireMismatch { host, mismatch, can_update } => Self::mismatch_line(host, mismatch, *can_update),
         };
@@ -158,6 +162,7 @@ impl ConnState {
             ConnState::Exited { can_restart: false, .. } => (&["Close Tile"], Some("New Agent")),
             ConnState::Detached { .. } => (&["Close Tile"], Some("Attach")),
             ConnState::Starting { .. } | ConnState::Restarting { .. } => (&["Cancel"], None),
+            ConnState::Moving { .. } => (&[], None),
             ConnState::StartFailed { .. } => (&["Close Tile"], Some("Try Again")),
             ConnState::WireMismatch { can_update: true, .. } => (&["Retry"], Some("Update")),
             ConnState::WireMismatch { can_update: false, .. } => (&[], Some("Retry")),

@@ -143,6 +143,11 @@ impl Session {
         HostProxy(self.input.clone())
     }
 
+    /// Resolves once the bridge has finished and released the connection.
+    pub async fn closed(&self) {
+        self.input.closed().await;
+    }
+
     /// The session's output, once: the caller drains it (a GPUI task does). Later calls get a closed receiver.
     pub fn take_output(&mut self) -> UnboundedReceiver<SessionOut> {
         std::mem::replace(&mut self.output, unbounded_channel().1)

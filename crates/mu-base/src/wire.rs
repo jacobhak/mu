@@ -55,10 +55,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 31: connection records in `Role` and live session rows may include their handshake `client_id`.
 /// 32: `usage` returns profile statistics (including unpriced replies) and subscription limits.
 /// 33: `Message` and `Receipt` acknowledge ordered user input across reconnects to a running agent.
+/// 34: `session_move` on standalone host streams.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 33;
+pub const WIRE: u32 = 34;
 
 /// The first wire that supports `ClientLine::Message` and `AgentLine::Receipt` on agent connections.
 pub const RECEIPT_WIRE: u32 = 33;

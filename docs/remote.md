@@ -30,6 +30,23 @@ The agent ends on `/quit` or Ctrl-D in a client, on `SIGTERM`, `SIGHUP` or `SIGI
 
 `/remote` is the same for the agents on your remotes only, and starts one: `/remote new NAME [ARGS…]` runs the `new` command of the session source that offers remote `NAME`, with the words you typed appended (for `mu-remote`, `--model M`), in the session's directory, and attaches to the agent it starts when it comes up. `/remote` with no argument lists the agents (host, id, state, who is attached, age, directory, title) and the remotes that can start one; typing `/remote ` or `/agents ` asks the sources for the agents in the background (at most every 10 s), and the completion menu then offers their ids after `stop`, `cancel`, `notify` and `attach`, and the remote names after `new`, each with the same details; `stop`, `cancel`, `notify` and `attach` work as for `/agents`. `/remote update [NAME|--all] [--no-restart] [--upstream [omp|pi]]` brings `mu` on a remote (every remote, without a name) to the latest release and then restarts the agents there that still run the old build: an idle agent at once, a busy one when its turn ends, one that waits for an answer stays paused and is reported. `/remote status [NAME]` says which `mu` a remote runs and how many of its agents are behind. Both run the `update` and `status` commands of the source's remote line (`mu-remote update` and `mu-remote status` for `mu-remote rows`; see [remote-contracts.md](remote-contracts.md#d-session-sources-contract-2)). A source offers `new` with a line of its own (see [remote-contracts.md](remote-contracts.md#d-session-sources-contract-2)); `mu-remote rows` does for each trusted remote that answers.
 
+## Move a session
+
+Use `/move devbox` to move an idle session to a trusted named remote, or `/move local` to bring it back. The client can also relay a move between two named remotes. Both hosts must run the same mu version and profile, and the destination needs model access. Use a remote that advertises a host connection and, for destinations, agent startup (such as a trusted SSH or local adapter in `mu-remote`). An arbitrary `--attach` command is not a named remote.
+
+For a closed session use the full id:
+
+```sh
+mu move SESSION_ID devbox --attach
+mu move SESSION_ID local --from devbox --attach
+```
+
+Without `--attach`, the destination agent stays running and the CLI prints a command to join it. `--json` prints the destination session row instead. The CLI starts the transfer without prompting.
+
+**Check what you're sending.** A move copies the transcript, session files, referenced attachments, Git history reachable from HEAD, and staged, unstaged, and non-ignored untracked files. It does not copy profile settings, sign-ins, Git remotes, other refs, or ignored untracked files. Finish jobs before moving; running processes do not transfer. Encrypted session state, shallow clones, and submodules are unsupported. The combined encoded snapshot must fit in 512 MiB.
+
+Each move creates a checkout under the destination profile's `workspaces/` and leaves the old checkout alone. After the destination agent starts, mu archives the source session in `archived-sessions/` under its profile. If a move fails, check for both a running agent and a saved session at the destination before retrying. An installed copy can remain even if the agent did not start. Do not resume both copies.
+
 ## Attach
 
 ```sh

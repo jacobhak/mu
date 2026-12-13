@@ -6,11 +6,14 @@
 use anyhow::{Result, bail};
 use mu_base::config::Configs;
 use mu_base::wire::{ClientAdapter, Role};
+use mu_common::{paths, text::sh_quote};
 pub use mu_front::attach::Link;
 use mu_front::attach::{Join, Refused, Who, Wires, connect, drive, settle_state, since_text};
+use mu_front::mcp::cmd::split_words;
 use mu_front::unlock::Terminal;
 use mu_tui::host::remote::RemoteHost;
 use mu_tui::host::{Host, HostInfo};
+use std::path::Path;
 use std::rc::Rc;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -111,12 +114,61 @@ fn read_key() -> Result<u8> {
     }
 }
 
+fn same_program(actual: &str, configured: &Path) -> bool {
+    let actual = Path::new(actual);
+    if !actual.is_absolute() {
+        return false;
+    }
+    let configured = if configured.components().count() == 1 {
+        let Some(path) = std::env::var_os("PATH") else { return false };
+        let Some(p) = std::env::split_paths(&path).map(|dir| dir.join(configured)).find(|p| p.is_file()) else {
+            return false;
+        };
+        p
+    } else {
+        configured.to_path_buf()
+    };
+    actual == configured.as_path()
+        || actual.canonicalize().ok().is_some_and(|p| configured.canonicalize().ok() == Some(p))
+}
+
+/// Recognize only the literal attach commands emitted by local moves and configured mu-remote sources.
+/// Splitting shell words alone would also accept expansion, continuations and other shell syntax.
+fn move_source(command: &str, mu: &Path, sources: &[Vec<String>]) -> Option<String> {
+    let words = split_words(command).ok()?;
+    let [program, verb, third, id] = words.as_slice() else { return None };
+    if id.starts_with('-') || !mu_session::session::list::valid_id(id) {
+        return None;
+    }
+    let p = sh_quote(program);
+    if verb == "attach" && third == "--stdio" && command == format!("{p} attach --stdio {id}") {
+        return same_program(program, mu).then(|| "local".into());
+    }
+    if verb != "connect" || third == "local" || mu_front::migration::validate(third, id, "local").is_err() {
+        return None;
+    }
+    let (name, id) = (sh_quote(third), sh_quote(id));
+    if command != format!("{p} connect {name} {id}") && command != format!("{p} 'connect' {name} {id}") {
+        return None;
+    }
+    sources
+        .iter()
+        .any(|args| {
+            matches!(args.as_slice(), [exe, rows, ..] if rows == "rows"
+            && Path::new(exe).file_name().is_some_and(|name| name == "mu-remote")
+            && same_program(program, Path::new(exe)))
+        })
+        .then(|| third.clone())
+}
+
 /// Runs the UI over `link`; `pick_session` opens the session picker (of the agent's sessions) first.
 pub fn run(link: Link, pick_session: bool) -> Result<i32> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         bail!("mu: interactive mode needs a terminal; use -p");
     }
     let cfgs = Configs::load();
+    let source =
+        paths::self_exe().ok().and_then(|exe| move_source(&link.command, &exe, &cfgs.mu.sessions.effective_sources()));
     let rt = mu_base::runtime::current_thread_runtime()?;
     let local = tokio::task::LocalSet::new();
     let who = Who {
@@ -124,7 +176,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
         client: uuid::Uuid::new_v4().to_string(),
         version: env!("MU_VERSION").into(),
     };
-    local.block_on(&rt, async move {
+    let outcome = local.block_on(&rt, async move {
         let (notice_tx, notice_rx) = unbounded_channel::<String>();
         let mut join = Join {
             reconnect: false,
@@ -141,7 +193,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
                 Err(Refused::Wire(m)) => bail!("{m}"),
                 Err(Refused::Busy { host, since }) => {
                     if join.take || !ask_key(&host, since)? {
-                        return Ok(0);
+                        return Ok(mu_tui::app::RunOutcome::Exit(0));
                     }
                     join.take = true;
                 }
@@ -167,6 +219,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
         let host: Rc<dyn Host> = host;
         Ok(mu_tui::app::run(mu_tui::app::AppInit {
             host,
+            move_source: source,
             cmd_tx,
             ev_rx,
             notice_rx,
@@ -184,5 +237,40 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
             github: cfgs.mu.github.enabled,
         })
         .await)
-    })
+    });
+    drop(local);
+    drop(rt);
+    super::finish_tui(outcome?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_recognizes_local_relocation_attach_on_this_executable_only() {
+        let mu = Path::new("/bin dir/mu");
+        let command = "'/bin dir/mu' attach --stdio session-1";
+        assert_eq!(move_source(command, mu, &[]).as_deref(), Some("local"));
+        assert!(move_source(command, Path::new("/other/mu"), &[]).is_none());
+        assert!(move_source("'/bin dir/mu' attach --socket /some/socket", mu, &[]).is_none());
+    }
+
+    #[test]
+    fn move_recognizes_both_named_remote_launch_forms_but_not_arbitrary_pipes() {
+        let mu = Path::new("/bin/mu");
+        let sources = vec![vec!["/bin/mu-remote".into(), "rows".into()]];
+        for command in ["'/bin/mu-remote' connect 'buildbox' 'abc'", "'/bin/mu-remote' 'connect' 'buildbox' 'abc'"] {
+            assert_eq!(move_source(command, mu, &sources).as_deref(), Some("buildbox"));
+            assert!(move_source(command, mu, &[]).is_none());
+        }
+        for command in [
+            "'/unconfigured/mu-remote' connect 'buildbox' 'abc'",
+            "'/bin/mu-remote' connect 'buildbox' 'abc'; other",
+            "\"/bin/mu-remote\" connect \"$TARGET\" 'abc'",
+            "ssh a mu attach --stdio abc",
+        ] {
+            assert!(move_source(command, mu, &sources).is_none(), "{command}");
+        }
+    }
 }

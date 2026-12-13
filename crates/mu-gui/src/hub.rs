@@ -272,6 +272,7 @@ impl Hub {
         self.roster.complete_hosts = remote.complete_hosts;
         self.roster.actions = remote.actions;
         self.roster.targets = remote.targets;
+        self.roster.trusted_hosts = remote.host_commands.into_keys().collect();
         self.roster.maintain = remote.maintain;
         self.check_software(cx);
         let tiled: Vec<String> =

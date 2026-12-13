@@ -154,6 +154,12 @@ Opening a remote row runs that row's `attach` command, with the source's attach 
 
 `/remote` works from any tile's composer: bare it shows the agent list; `new <remote> [folder]` opens a tab with a draft on that remote (its first message starts the agent); `stop <id>` stops the agent through the row's own `stop` action; `cancel <id>` runs the row's `cancel` action after a native alert (**Stop Turn**; a remote row does not say whether a turn runs, so cancel always asks); `notify <id> <text>` sends the text through the source's `notify` command and says what it answered in the tile; `attach <id>` opens the agent; `update [<remote>]` runs the remote's update (every remote that offers one with no name; see below). An id is the one the list shows for the remote's agent, `remote/id`, or the start of either when only one agent has it. `/agents` is not in the app.
 
+### Moving a session
+
+Type `/move NAME` in the composer to move to a trusted named remote, or `/move local` to return to this computer. The tile must control an idle agent in a Git checkout. **Move Session** stops the source agent. Once the destination agent starts, mu archives the original session and opens the destination in the tile.
+
+See [Move a session](remote.md#move-a-session) for what transfers and how to check for a destination copy after a failure.
+
 ### Software updates
 
 Open **mu > Software Updates…** or type `/remote updates`. The app checks at launch and daily while open, including newly accessible remotes that offer `status`. Set `[update] check = false` to check only on request. The agent list offers **Review…** when updates are available. **Check Again** refreshes versions. **Update** and **Update All** ask before installing; remote mu updates can restart agents. Restart the app after updating local mu.

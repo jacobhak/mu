@@ -91,6 +91,9 @@ impl SessionView {
     /// One message from the bridge, without the settling that follows a change: a replay's messages come in
     /// batches and settle once.
     pub(super) fn take_out(&mut self, out: SessionOut, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.conn, Some(ConnState::Moving { .. })) {
+            return;
+        }
         match out {
             SessionOut::Connected(info) => self.connected(info, window, cx),
             SessionOut::Event(e) => self.on_event(e, window, cx),

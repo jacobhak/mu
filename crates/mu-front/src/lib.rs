@@ -26,6 +26,7 @@ pub mod keys;
 pub mod layout;
 pub mod limits;
 pub mod mcp;
+pub mod migration;
 pub mod open;
 pub mod palette;
 pub mod partial_json;

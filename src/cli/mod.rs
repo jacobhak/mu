@@ -184,6 +184,20 @@ pub enum Sub {
     },
     /// Print the version of each contract that programs reaching other machines use (docs/remote-contracts.md), as one JSON line.
     Contracts,
+    /// Transfer a closed session and its Git workspace to a trusted named remote or local.
+    Move {
+        /// Full session id.
+        id: String,
+        destination: String,
+        #[arg(long, default_value = "local")]
+        from: String,
+        /// Attach to the moved session in this terminal.
+        #[arg(long, conflicts_with = "json")]
+        attach: bool,
+        /// Print the destination agent as a session row.
+        #[arg(long)]
+        json: bool,
+    },
     /// A host process: answers a front end's host calls (models, keys, sign-ins, MCP, sessions, files) with no
     /// session behind it, over the lines of an agent's socket on stdin and stdout. The desktop app starts one per
     /// host; it ends when the connection does.

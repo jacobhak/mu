@@ -532,7 +532,7 @@ pub fn actions_for(km: &Keymap, mac: bool, pr_diff_focused: bool) -> Vec<Item> {
 pub const APP_COMMANDS: &[&str] = &[
     "login", "logout", "web", "mcp", "context", "roles", "model", "modelset", "theme", "memory", "resume", "plans",
     "deliver", "rewind", "retry", "review", "cd", "refresh", "session", "skills", "plugins", "copy", "rename", "fork",
-    "compact", "image", "upload", "open", "remote", "schedule", "usage",
+    "compact", "image", "upload", "open", "remote", "move", "schedule", "usage",
 ];
 
 pub fn normalize_model_commands(entries: &mut [Command]) {

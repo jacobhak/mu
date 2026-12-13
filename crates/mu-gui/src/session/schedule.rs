@@ -17,6 +17,10 @@ pub(super) struct Schedule {
 }
 
 impl Schedule {
+    pub(super) fn pending(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
     fn add(&mut self, due: Instant, text: String) -> u64 {
         self.next_id += 1;
         let at = self.entries.partition_point(|entry| entry.due <= due);
