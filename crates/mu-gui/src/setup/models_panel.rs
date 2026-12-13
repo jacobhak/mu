@@ -16,7 +16,8 @@ use mu_base::roles::{self, RoleView};
 use mu_front::flow::Tag;
 use mu_front::host::decode;
 use mu_front::host::models::{
-    EDIT_CUSTOM_ROLE, EDIT_ROLE, EditCustomRole, EditRole, MODEL_ROWS, ModelKind, ModelRows, NEW_SET, REFRESH_SOURCE,
+    EDIT_CUSTOM_ROLE, EDIT_CUSTOM_ROLE_WITH_FAILOVER, EDIT_FAILOVER_THRESHOLD, EDIT_ROLE_WITH_FAILOVER, EditCustomRole,
+    EditCustomRoleWithFailover, EditRoleWithFailover, MODEL_ROWS, ModelKind, ModelRows, NEW_SET, REFRESH_SOURCE,
     REFRESH_SOURCES, ROLE_TABLE, RoleTable, SET_TABLE, SWITCH_SET, SetTable, Switched,
 };
 use serde_json::{Value, json};
@@ -27,7 +28,15 @@ pub(super) struct Roles {
     set: String,
     path: PathBuf,
     roles: Vec<RoleView>,
+    failover: std::collections::BTreeMap<String, Vec<String>>,
+    threshold: String,
     edit: Option<Edit>,
+}
+
+impl From<RoleTable> for Roles {
+    fn from(t: RoleTable) -> Self {
+        Self { set: t.set, path: t.path, roles: t.roles, failover: t.failover, threshold: t.wait_threshold, edit: None }
+    }
 }
 
 /// A role's draft: what it was, and what Save would write.
@@ -37,6 +46,7 @@ struct Edit {
     added: bool,
     original: Option<String>,
     draft: Option<String>,
+    chain: Vec<String>,
     /// A custom role's `[roles.<name>]` settings.
     meta: Option<RoleMeta>,
     meta_original: Option<RoleMeta>,
@@ -49,7 +59,9 @@ pub(super) enum Screen {
     /// The role's form: what each stop does.
     Form(Vec<Stop>),
     /// The models the providers list, by id.
-    Models(Vec<String>),
+    Models(Target, Vec<String>),
+    Failover,
+    Alternative(usize, Vec<Change>),
     Thinking,
     /// The roles the edited one may fall back to.
     Fallbacks(Vec<String>),
@@ -58,9 +70,22 @@ pub(super) enum Screen {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Primary,
+    Alternative,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Change {
+    Move(usize),
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stop {
     Model,
     Thinking,
+    Failover,
     Fallbacks,
     Description,
     Delegate,
@@ -75,7 +100,8 @@ pub(super) enum Stop {
 pub(super) enum Call {
     /// The roles table.
     Table,
-    Rows,
+    Rows(Target),
+    Threshold,
     Saved {
         role: String,
         set: String,
@@ -124,7 +150,7 @@ impl Setup {
         match call {
             Call::Table => match decode::<RoleTable>(r) {
                 Ok(t) => {
-                    self.roles = Some(Roles { set: t.set, path: t.path, roles: t.roles, edit: None });
+                    self.roles = Some(t.into());
                     if let Some(aim) = self.aim.take() {
                         self.models_text(Input::RoleName, &aim)
                     } else {
@@ -136,21 +162,32 @@ impl Setup {
             },
             Call::Reload(notice) => match decode::<RoleTable>(r) {
                 Ok(t) => {
-                    self.roles = Some(Roles { set: t.set, path: t.path, roles: t.roles, edit: None });
+                    self.roles = Some(t.into());
                     self.show_roles(None);
                     vec![Act::Say(notice), Act::RefreshCommands]
                 }
                 Err(e) => self.fail(format!("Cannot read the model roles: {e}")),
             },
-            Call::Rows => match decode::<ModelRows>(r) {
+            Call::Rows(target) => match decode::<ModelRows>(r) {
                 Ok(rows) => {
-                    if self.show_models(rows) {
+                    if self.show_models(target, rows) {
                         self.start_models_refresh()
                     } else {
                         Vec::new()
                     }
                 }
                 Err(e) => self.fail(format!("Cannot list models: {e}")),
+            },
+            Call::Threshold => match decode::<()>(r) {
+                Ok(()) => self.ask(
+                    Pending::Models(Call::Reload("Saved global failover threshold".into())),
+                    ROLE_TABLE,
+                    Value::Null,
+                ),
+                Err(e) => {
+                    self.show_roles(Some(format!("Could not save the threshold: {e}")));
+                    Vec::new()
+                }
             },
             Call::Saved { role, set, cleared } => match decode::<()>(r) {
                 Ok(()) => {
@@ -233,6 +270,7 @@ impl Setup {
         let Some(r) = &self.roles else { return };
         let mut rows: Vec<_> = r.roles.iter().map(|v| row(&copy::role(&v.name), &v.row(), false)).collect();
         rows.push(row("New role…", "", false));
+        rows.push(row("Failover settings…", &format!("Global wait threshold: {}", r.threshold), false));
         let panel = models::roles(&r.set, &r.path.display().to_string(), rows, None);
         self.show(panel, Pick::Models(Screen::Roles));
         self.status = error.map(|line| Status { tone: Tone::Err, line: line.into() });
@@ -244,7 +282,9 @@ impl Setup {
         let role = &r.roles[at];
         let meta = role.custom.then(|| role.meta());
         let value = role.value.clone();
-        r.edit = Some(Edit { at, added, original: value.clone(), draft: value, meta_original: meta.clone(), meta });
+        let chain = r.failover.get(&role.name).map_or_else(Vec::new, Clone::clone);
+        r.edit =
+            Some(Edit { at, added, original: value.clone(), draft: value, chain, meta_original: meta.clone(), meta });
         self.show_edit(0, None);
     }
 
@@ -297,9 +337,20 @@ impl Setup {
             label: label.into(),
             control: Control::Value { text, chevron },
         };
-        let mut stops = vec![Stop::Model, Stop::Thinking];
-        let mut groups =
-            vec![Group { title: None, rows: vec![popup("Model", model_detail), popup("Thinking", thinking)] }];
+        let mut stops = vec![Stop::Model, Stop::Thinking, Stop::Failover];
+        let alternatives = match e.chain.len() {
+            0 => "No alternatives".into(),
+            1 => e.chain[0].clone(),
+            n => copy::count(n, "alternative", "alternatives"),
+        };
+        let mut groups = vec![Group {
+            title: None,
+            rows: vec![
+                popup("Model", model_detail),
+                popup("Thinking", thinking),
+                value("Rate-limit failover", alternatives, true),
+            ],
+        }];
         if let Some(meta) = &e.meta {
             let chain = if meta.fallback.is_empty() {
                 "None · nothing is tried before @task's chain".to_string()
@@ -379,6 +430,42 @@ impl Setup {
         );
     }
 
+    fn show_failover(&mut self, selected: usize) {
+        let Some(r) = &self.roles else { return };
+        let Some(e) = &r.edit else { return };
+        let title = format!("Rate-limit failover for @{}", r.roles[e.at].name);
+        let mut rows = vec![row("Add model…", "", false)];
+        for (i, model) in e.chain.iter().enumerate() {
+            rows.push(row(&format!("{} · {model}", i + 1), "Move or remove", false));
+        }
+        rows.push(row("Done", "Return to role", false));
+        let note = if e.draft.is_some() {
+            "Tried in order. Save the role to apply changes."
+        } else {
+            "Until assigned, this role uses its fallback’s failover settings."
+        };
+        self.show(models::choices(title, rows, selected, note, None), Pick::Models(Screen::Failover));
+    }
+
+    fn show_alternative(&mut self, at: usize) {
+        let Some(e) = self.roles.as_ref().and_then(|r| r.edit.as_ref()) else { return };
+        let Some(model) = e.chain.get(at) else {
+            self.show_edit(2, None);
+            return;
+        };
+        let mut actions = Vec::new();
+        if at > 0 {
+            actions.push((row("Move up", "", false), Change::Move(at - 1)));
+        }
+        if at + 1 < e.chain.len() {
+            actions.push((row("Move down", "", false), Change::Move(at + 1)));
+        }
+        actions.push((row("Remove", "From this role’s alternatives", false), Change::Remove));
+        let (rows, changes) = actions.into_iter().unzip();
+        let panel = models::choices(model.clone(), rows, 0, "Rate-limit failover", None);
+        self.show(panel, Pick::Models(Screen::Alternative(at, changes)));
+    }
+
     fn start_models_refresh(&mut self) -> Vec<Act> {
         self.models_refresh += 1;
         let tag = Tag::unowned(REFRESH_SOURCES_STEP).noted(&self.models_refresh.to_string());
@@ -386,7 +473,8 @@ impl Setup {
     }
 
     pub(super) fn models_refresh_reply(&mut self, step: u32, note: &str, r: Result<Value, String>) -> Vec<Act> {
-        if note != self.models_refresh.to_string() || !matches!(self.pick, Some(Pick::Models(Screen::Models(_)))) {
+        let Some(Pick::Models(Screen::Models(target, _))) = self.pick else { return Vec::new() };
+        if note != self.models_refresh.to_string() {
             return Vec::new();
         }
         let token = self.models_refresh.to_string();
@@ -405,7 +493,7 @@ impl Setup {
             }
             REFRESH_ROWS_STEP => match decode::<ModelRows>(r) {
                 Ok(rows) => {
-                    self.show_models(rows);
+                    self.show_models(target, rows);
                     Vec::new()
                 }
                 Err(e) => self.fail(format!("Could not refresh the model list: {e}")),
@@ -414,15 +502,19 @@ impl Setup {
         }
     }
 
-    fn show_models(&mut self, rows: ModelRows) -> bool {
+    fn show_models(&mut self, target: Target, rows: ModelRows) -> bool {
         let Some((r, e)) = self.roles.as_ref().and_then(|r| r.edit.as_ref().map(|e| (r, e))) else { return false };
         let highlighted = match (&self.pick, &self.screen) {
-            (Some(Pick::Models(Screen::Models(prev))), Some(Panel::List(l))) => prev.get(l.selected).cloned(),
+            (Some(Pick::Models(Screen::Models(_, prev))), Some(Panel::List(l))) => prev.get(l.selected).cloned(),
             _ => None,
         };
-        let current = e.draft.as_deref().map(|v| split_level(v).0).filter(|m| !m.is_empty());
+        let current =
+            e.draft.as_deref().map(|v| split_level(v).0).filter(|m| !m.is_empty() && target == Target::Primary);
         let (mut ids, mut shown) = (Vec::new(), Vec::new());
         for m in rows.rows {
+            if target == Target::Alternative && e.chain.contains(&m.id) {
+                continue;
+            }
             let detail = match &m.kind {
                 ModelKind::Direct { provider, key } => {
                     key.map_or_else(|| native_label(provider).to_string(), |k| login::state_word(k).to_string())
@@ -453,14 +545,20 @@ impl Setup {
             .or_else(|| current.as_deref().and_then(|c| ids.iter().position(|m| m == c)))
             .unwrap_or(0);
         let note = rows.error.unwrap_or_else(|| {
-            if ids.is_empty() {
+            if ids.is_empty() && target == Target::Alternative && !e.chain.is_empty() {
+                "No more models available.".into()
+            } else if ids.is_empty() {
                 "No models available; use /login to configure a provider".into()
             } else {
                 "Listed by the providers you have keys for.".into()
             }
         });
         let name = format!("@{}", r.roles[e.at].name);
-        self.show(models::model(&name, shown, at, &note, None), Pick::Models(Screen::Models(ids)));
+        let title = match target {
+            Target::Primary => format!("Model for {name}"),
+            Target::Alternative => format!("Add alternative for {name}"),
+        };
+        self.show(models::choices(title, shown, at, &note, None), Pick::Models(Screen::Models(target, ids)));
         true
     }
 
@@ -468,9 +566,11 @@ impl Setup {
     pub(super) fn models_choose(&mut self, screen: Screen, i: usize, shown: Option<Panel>) -> Vec<Act> {
         match screen {
             Screen::Roles => {
-                let n = self.roles.as_ref().map_or(0, |r| r.roles.len());
-                if i < n {
+                let Some(r) = &self.roles else { return Vec::new() };
+                if i < r.roles.len() {
                     self.open_edit(i, false);
+                } else if i > r.roles.len() {
+                    self.typed = Some(Self::threshold_field(&r.threshold));
                 } else {
                     self.typed = Some(Typed {
                         input: Input::RoleName,
@@ -482,7 +582,36 @@ impl Setup {
                 Vec::new()
             }
             Screen::Form(stops) => self.form_stop(stops.get(i).copied(), i, shown),
-            Screen::Models(ids) => {
+            Screen::Failover if i == 0 => {
+                self.ask(Pending::Models(Call::Rows(Target::Alternative)), MODEL_ROWS, Value::Null)
+            }
+            Screen::Failover => {
+                self.show_alternative(i - 1);
+                Vec::new()
+            }
+            Screen::Alternative(at, changes) => {
+                let Some(e) = self.roles.as_mut().and_then(|r| r.edit.as_mut()) else { return Vec::new() };
+                let selected = match changes[i] {
+                    Change::Move(to) => {
+                        e.chain.swap(at, to);
+                        to + 1
+                    }
+                    Change::Remove => {
+                        e.chain.remove(at);
+                        at.min(e.chain.len()) + 1
+                    }
+                };
+                self.show_failover(selected);
+                Vec::new()
+            }
+            Screen::Models(Target::Alternative, ids) => {
+                if let (Some(id), Some(e)) = (ids.get(i), self.roles.as_mut().and_then(|r| r.edit.as_mut())) {
+                    e.chain.push(id.clone());
+                }
+                self.show_failover(0);
+                Vec::new()
+            }
+            Screen::Models(Target::Primary, ids) => {
                 if let (Some(id), Some(e)) = (ids.get(i), self.roles.as_mut().and_then(|r| r.edit.as_mut())) {
                     let suffix = e
                         .draft
@@ -510,7 +639,7 @@ impl Setup {
             }
             Screen::Fallbacks(choices) => {
                 let Some(choice) = choices.get(i).cloned() else {
-                    self.show_edit(2, None);
+                    self.show_edit(3, None);
                     return Vec::new();
                 };
                 if let Some(meta) = self.roles.as_mut().and_then(|r| r.edit.as_mut()).and_then(|e| e.meta.as_mut()) {
@@ -545,7 +674,11 @@ impl Setup {
     fn form_stop(&mut self, stop: Option<Stop>, at: usize, shown: Option<Panel>) -> Vec<Act> {
         let Some(stop) = stop else { return Vec::new() };
         match stop {
-            Stop::Model => self.ask(Pending::Models(Call::Rows), MODEL_ROWS, Value::Null),
+            Stop::Model => self.ask(Pending::Models(Call::Rows(Target::Primary)), MODEL_ROWS, Value::Null),
+            Stop::Failover => {
+                self.show_failover(0);
+                Vec::new()
+            }
             Stop::Thinking => {
                 if self.roles.as_ref().and_then(|r| r.edit.as_ref()).is_some_and(|e| e.draft.is_some()) {
                     self.show_thinking();
@@ -617,22 +750,26 @@ impl Setup {
     fn save_edit(&mut self) -> Vec<Act> {
         let Some(r) = &self.roles else { return Vec::new() };
         let Some(e) = &r.edit else { return Vec::new() };
-        if e.draft == e.original && e.meta == e.meta_original {
+        let name = &r.roles[e.at].name;
+        let original = r.failover.get(name).map_or(&[][..], Vec::as_slice);
+        if e.draft == e.original && e.meta == e.meta_original && e.chain == original {
             self.cancel_edit();
             return Vec::new();
         }
-        let (set, role) = (r.set.clone(), r.roles[e.at].name.clone());
-        let (model, cleared) = (e.draft.clone(), e.draft.is_none());
+        let (set, role, chain) = (r.set.clone(), name.clone(), e.chain.clone());
+        let (model, cleared) = (e.draft.clone(), e.original.is_some() && e.draft.is_none());
         let call = Pending::Models(Call::Saved { role: role.clone(), set: set.clone(), cleared });
         match e.meta.clone() {
             Some(meta) => {
-                let args = serde_json::to_value(EditCustomRole { set, role, model, meta }).unwrap_or(Value::Null);
+                let args = serde_json::to_value(EditCustomRoleWithFailover { set, role, model, meta, chain })
+                    .unwrap_or(Value::Null);
                 // gate: allow(destructive-without-confirmed) the form's own Save of what the user just edited; deleting a role asks
-                self.ask(call, EDIT_CUSTOM_ROLE, args)
+                self.ask(call, EDIT_CUSTOM_ROLE_WITH_FAILOVER, args)
             }
             None => {
-                let args = serde_json::to_value(EditRole { set, role, model }).unwrap_or(Value::Null);
-                self.ask(call, EDIT_ROLE, args)
+                let args =
+                    serde_json::to_value(EditRoleWithFailover { set, role, model, chain }).unwrap_or(Value::Null);
+                self.ask(call, EDIT_ROLE_WITH_FAILOVER, args)
             }
         }
     }
@@ -655,12 +792,23 @@ impl Setup {
                 self.screen = None;
             }
             Screen::Form(_) => self.cancel_edit(),
-            Screen::Models(_) | Screen::Thinking | Screen::Fallbacks(_) => self.show_edit(0, None),
+            Screen::Models(Target::Primary, _) | Screen::Thinking | Screen::Fallbacks(_) => self.show_edit(0, None),
+            Screen::Models(Target::Alternative, _) => self.show_failover(0),
+            Screen::Alternative(at, _) => self.show_failover(at + 1),
+            Screen::Failover => self.show_edit(2, None),
         }
         Vec::new()
     }
 
-    /// Enter in a field of the models panel: a new role's name, a description, a new set's name.
+    fn threshold_field(value: &str) -> Typed {
+        Typed {
+            input: Input::FailoverThreshold,
+            label: "Wait threshold for all roles and sets (e.g. 30s or 2m)".into(),
+            value: Entry::plain(value),
+            note: None,
+        }
+    }
+
     pub(super) fn models_text(&mut self, input: Input, text: &str) -> Vec<Act> {
         match input {
             Input::RoleName => {
@@ -685,8 +833,16 @@ impl Setup {
                     let text = text.trim().to_string();
                     meta.description = (!text.is_empty()).then_some(text);
                 }
-                self.show_edit(3, None);
+                self.show_edit(4, None);
                 Vec::new()
+            }
+            Input::FailoverThreshold => {
+                let text = text.trim();
+                if mu_base::config::parse_duration(text).is_none() {
+                    self.typed = Some(Self::threshold_field(text));
+                    return self.fail("Enter a duration such as 30s or 2m".into());
+                }
+                self.ask(Pending::Models(Call::Threshold), EDIT_FAILOVER_THRESHOLD, json!(text))
             }
             Input::SetName => {
                 let name = text.trim().to_string();
@@ -699,8 +855,8 @@ impl Setup {
     /// Esc in one of those fields: back to the screen it was opened from.
     pub(super) fn models_text_cancel(&mut self, input: Input) -> Vec<Act> {
         match input {
-            Input::RoleName => self.show_roles(None),
-            Input::RoleDescription => self.show_edit(3, None),
+            Input::RoleName | Input::FailoverThreshold => self.show_roles(None),
+            Input::RoleDescription => self.show_edit(4, None),
             _ => return self.sets_start(),
         }
         Vec::new()
@@ -726,6 +882,13 @@ impl Setup {
     /// The field a models input shows.
     pub(super) fn models_field(&self, input: Input, label: &str, value: &Entry) -> Panel {
         let title = match input {
+            Input::FailoverThreshold => {
+                let mut panel = mcp::text("Failover settings", label, value, "30s", None);
+                if let Panel::Field(f) = &mut panel {
+                    f.buttons.primary = Some("Save");
+                }
+                return panel;
+            }
             Input::RoleName => "New role".to_string(),
             Input::RoleDescription => self
                 .roles

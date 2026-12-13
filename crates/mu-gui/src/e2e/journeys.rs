@@ -3,6 +3,7 @@
 use super::*;
 use gpui::{TestAppContext, px};
 
+mod role_failover;
 mod transcript_context;
 
 /// The fake model: a prompt that says `run it` calls `bash` (which asks), the result of a call is answered, and
