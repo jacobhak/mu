@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Publishes offload's base image for this repository: the CI runner image plus one layer holding the checkout's
-# target/ and cargo's registry and git caches, at their absolute paths. A job that runs in that image starts as an
-# incremental build from main. Run from main's CI after the checks, in the checkout they ran in; REGISTRY names the
-# registry (no scheme) that holds arc-mu-runner and offload-base/mu. Each architecture's CI job publishes
+# Publishes offload's base image for this repository: the CI runner image plus two disjoint layers holding the
+# checkout's target/ and cargo's registry and git caches at their absolute paths:
+#   1. deps layer (offload-base/mu:deps-<arch>): cargo's registry and git caches plus third-party crates under
+#      target/debug/build/. Reused across merges when the base image, toolchain, config and Cargo manifests match.
+#   2. workspace layer (offload-base/mu:main-<arch>): workspace crates and top-level binaries under target/.
+# A job that runs in that image starts as an incremental build from main, and offload nodes only pull the smaller
+# workspace layer on normal merges. Run from main's CI after the checks, in the checkout they ran in; REGISTRY names
+# the registry (no scheme) that holds arc-mu-runner and offload-base/mu. Each architecture's CI job publishes
 # offload-base/mu:main-<arch>, and `publish-offload-base.sh index` makes the multi-arch main from them. A replaced
 # manifest is deleted so the registry's daily garbage collection can free its blobs.
 set -euo pipefail
@@ -22,11 +26,15 @@ esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-curl -fsSL -o "$work/crane.tar.gz" \
-  "https://github.com/google/go-containerregistry/releases/download/$crane_version/go-containerregistry_Linux_$crane_arch.tar.gz"
-echo "$crane_sha256  $work/crane.tar.gz" | sha256sum --check --quiet
-tar -C "$work" -xzf "$work/crane.tar.gz" crane
-crane=$work/crane
+if [ -n "${CRANE_BIN:-}" ]; then
+  crane=$CRANE_BIN
+else
+  curl -fsSL -o "$work/crane.tar.gz" \
+    "https://github.com/google/go-containerregistry/releases/download/$crane_version/go-containerregistry_Linux_$crane_arch.tar.gz"
+  echo "$crane_sha256  $work/crane.tar.gz" | sha256sum --check --quiet
+  tar -C "$work" -xzf "$work/crane.tar.gz" crane
+  crane=$work/crane
+fi
 
 image=$REGISTRY/offload-base/mu
 
@@ -66,31 +74,141 @@ if [ "${1:-}" = index ]; then
   exit 0
 fi
 
-paths=()
-for p in "$GITHUB_WORKSPACE/target" "$cargo_home/registry" "$cargo_home/git"; do
-  [ -d "$p" ] && paths+=("${p#/}")
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    shasum -a 256 | awk '{print $1}'
+  fi
+}
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+if [ -n "${MU_OFFLOAD_WORKSPACE_CRATES:-}" ]; then
+  ws_crates=$MU_OFFLOAD_WORKSPACE_CRATES
+else
+  ws_crates=$(
+    {
+      cargo metadata --no-deps --format-version=1 --offline | jq -r '.packages[].name'
+      if [ -f "$GITHUB_WORKSPACE/plugins/mcp-http/Cargo.toml" ]; then
+        cargo metadata --manifest-path "$GITHUB_WORKSPACE/plugins/mcp-http/Cargo.toml" --no-deps --format-version=1 --offline | jq -r '.packages[].name'
+      fi
+    } | LC_ALL=C sort -u
+  )
+fi
+
+is_ws_crate() {
+  local name=$1
+  printf '%s\n' "$ws_crates" | grep -Fqx "$name"
+}
+
+# Partition target/, registry/ and git/ into two disjoint layers: deps vs workspace.
+deps_paths=()
+ws_paths=()
+for p in "$cargo_home/registry" "$cargo_home/git"; do
+  [ -d "$p" ] && deps_paths+=("${p#/}")
 done
-[ "${#paths[@]}" -gt 0 ] || { echo "publish-offload-base: nothing to publish" >&2; exit 1; }
+target_dir=$GITHUB_WORKSPACE/target
+if [ -d "$target_dir" ]; then
+  [ -e "$target_dir/CACHEDIR.TAG" ] && deps_paths+=("${target_dir#/}/CACHEDIR.TAG")
+  while IFS= read -r -d '' entry; do
+    base_name=$(basename "$entry")
+    case "$base_name" in
+      debug | CACHEDIR.TAG) ;;
+      *) ws_paths+=("${entry#/}") ;;
+    esac
+  done < <(find "$target_dir" -mindepth 1 -maxdepth 1 -print0)
+  if [ -d "$target_dir/debug" ]; then
+    while IFS= read -r -d '' entry; do
+      base_name=$(basename "$entry")
+      [ "$base_name" = build ] && continue
+      ws_paths+=("${entry#/}")
+    done < <(find "$target_dir/debug" -mindepth 1 -maxdepth 1 -print0)
+  fi
+  if [ -d "$target_dir/debug/build" ]; then
+    while IFS= read -r -d '' entry; do
+      crate_name=$(basename "$entry")
+      if is_ws_crate "$crate_name"; then
+        ws_paths+=("${entry#/}")
+      else
+        deps_paths+=("${entry#/}")
+      fi
+    done < <(find "$target_dir/debug/build" -mindepth 1 -maxdepth 1 -print0)
+  fi
+fi
+
+[ "${#deps_paths[@]}" -gt 0 ] || [ "${#ws_paths[@]}" -gt 0 ] || { echo "publish-offload-base: nothing to publish" >&2; exit 1; }
 
 # The checkout path and its parents below $HOME go in as directory entries of their own, owned by the CI user:
 # extracting the layer would create them as root, and a job could not write its checkout there.
 dirs=()
 d=$GITHUB_WORKSPACE
 case $d in "$HOME"/*) while [ "$d" != "$HOME" ]; do dirs=("${d#/}" ${dirs[@]+"${dirs[@]}"}); d=$(dirname "$d"); done ;; esac
+for p in "$target_dir" "$target_dir/debug" "$target_dir/debug/build"; do
+  [ -d "$p" ] && dirs+=("${p#/}")
+done
 
-# Fast parallel gzip when pigz is present; otherwise fast gzip (-1) to avoid 4–5 min of single-core compression.
-compress=(gzip -1)
-command -v pigz >/dev/null 2>&1 && compress=(pigz -1)
+# Fast parallel gzip when pigz is present; -6 trims ~160 MB off target/ vs -1 for ~12 s extra CPU on main.
+compress=(gzip -6)
+command -v pigz >/dev/null 2>&1 && compress=(pigz -6)
 
-tar -C / --owner="$(id -u)" --group="$(id -g)" --numeric-owner \
-  -I "${compress[*]}" -cf "$work/layer.tar.gz" \
-  --no-recursion ${dirs[@]+"${dirs[@]}"} --recursion "${paths[@]}"
-du -h "$work/layer.tar.gz"
+pack_layer() {
+  local out=$1
+  shift
+  tar -C / --owner="$(id -u)" --group="$(id -g)" --numeric-owner \
+    -I "${compress[*]}" -cf "$out" \
+    --no-recursion ${dirs[@]+"${dirs[@]}"} --recursion "$@"
+  du -h "$out"
+}
 
 base=$REGISTRY/arc-mu-runner$suffix@$("$crane" digest "$REGISTRY/arc-mu-runner$suffix:latest")
-old=$("$crane" digest "$image:main-$arch" || true)
 
-"$crane" append --platform "linux/$arch" --base "$base" -f "$work/layer.tar.gz" -t "$image:main-$arch"
+deps_key=$(
+  {
+    printf 'v1\n%s\n%s\n' "$base" "$GITHUB_WORKSPACE"
+    git -C "$GITHUB_WORKSPACE" ls-files '*Cargo.toml' '*Cargo.lock' rust-toolchain.toml .cargo/config.toml | LC_ALL=C sort | while IFS= read -r f; do
+      [ -f "$GITHUB_WORKSPACE/$f" ] || continue
+      printf '%s %s\n' "$f" "$(sha256_file "$GITHUB_WORKSPACE/$f")"
+    done
+  } | sha256_stdin
+)
+
+deps_tag=$image:deps-$arch
+cached_key=$("$crane" config "$deps_tag" 2>/dev/null | jq -r '.config.Labels["org.mu.deps-key"] // empty' || true)
+if [ -n "$cached_key" ] && [ "$cached_key" = "$deps_key" ]; then
+  deps_base=$image@$("$crane" digest "$deps_tag")
+  echo "publish-offload-base: reusing deps layer ($deps_tag, key=${deps_key:0:12})"
+elif [ "${#deps_paths[@]}" -gt 0 ]; then
+  old_deps=$("$crane" digest "$deps_tag" 2>/dev/null || true)
+  pack_layer "$work/deps.tar.gz" "${deps_paths[@]}"
+  "$crane" append --platform "linux/$arch" --base "$base" -f "$work/deps.tar.gz" -t "$deps_tag"
+  unlabeled_deps=$("$crane" digest "$deps_tag")
+  "$crane" mutate --label "org.mu.deps-key=$deps_key" -t "$deps_tag" "$deps_tag"
+  deps_digest=$("$crane" digest "$deps_tag")
+  deps_base=$image@$deps_digest
+  if [ -n "$unlabeled_deps" ] && [ "$unlabeled_deps" != "$deps_digest" ]; then
+    "$crane" delete "$image@$unlabeled_deps" || true
+  fi
+  if [ -n "$old_deps" ] && [ "$old_deps" != "$deps_digest" ] && [ "$old_deps" != "$unlabeled_deps" ]; then
+    "$crane" delete "$image@$old_deps" || true
+  fi
+else
+  deps_base=$base
+fi
+
+old=$("$crane" digest "$image:main-$arch" 2>/dev/null || true)
+if [ "${#ws_paths[@]}" -gt 0 ]; then
+  pack_layer "$work/workspace.tar.gz" "${ws_paths[@]}"
+  "$crane" append --platform "linux/$arch" --base "$deps_base" -f "$work/workspace.tar.gz" -t "$image:main-$arch"
+else
+  "$crane" copy "$deps_base" "$image:main-$arch"
+fi
 new=$("$crane" digest "$image:main-$arch")
 
 # The current main index may still list the replaced manifest; the index step deletes it once main moves on.

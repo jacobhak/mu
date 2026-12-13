@@ -6,10 +6,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # The end-to-end tests (crates/mu-gui/src/e2e) run the real `mu`, and `mu-remote` for the remote journeys: build them
-# first and hand the tests their paths.
-cargo build -p mu -p mu-remote --locked
-export MU_BIN="$PWD/target/debug/mu"
-export MU_REMOTE_BIN="$PWD/target/debug/mu-remote"
+# first and hand the tests their paths, unless the caller already built up-to-date binaries (avoids a second full
+# workspace build when feature sets differ from `cargo test --workspace --exclude mu-gui`).
+if [ -z "${MU_BIN:-}" ] || [ -z "${MU_REMOTE_BIN:-}" ]; then
+  cargo build -p mu -p mu-remote --locked
+  export MU_BIN="${MU_BIN:-$PWD/target/debug/mu}"
+  export MU_REMOTE_BIN="${MU_REMOTE_BIN:-$PWD/target/debug/mu-remote}"
+fi
 
 cargo clippy -p mu-gui --all-targets --locked -- -D warnings
 # The scenes of `mu-gui --shots` (headless review renders) are only built with this feature.

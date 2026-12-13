@@ -36,6 +36,7 @@ scripts/ci-paths.test.sh
 # The release and pod tests are skipped with a note when jq is missing; MU_REQUIRE_JQ=1 makes that a failure.
 if command -v jq > /dev/null 2>&1; then
   scripts/release-nightly.test.sh
+  scripts/publish-offload-base.test.sh
   plugins/remote/scripts/test-pod-run.sh
 else
   echo "jq: not installed" >&2
