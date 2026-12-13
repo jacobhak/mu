@@ -152,5 +152,15 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 debug = false
 
+# These two crates dominate dev binary size (312 MB of unoptimized rlibs linked into 5 binaries);
+# sccache and the offload deps layer cache them across builds.
+[profile.dev.package.omp-builtins]
+opt-level = "s"
+debug = false
+
+[profile.dev.package.omp-shell]
+opt-level = "s"
+debug = false
+
 [profile.release]
 strip = true

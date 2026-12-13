@@ -110,13 +110,23 @@ fn regular_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn stopped(profile: &Path, id: &str) -> Result<(PathBuf, File)> {
+struct SessionLock(File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // A forked child can keep this file description alive until exec.
+        let _ = try_flock(&self.0, libc::LOCK_UN);
+    }
+}
+
+fn stopped(profile: &Path, id: &str) -> Result<(PathBuf, SessionLock)> {
     let path = find(profile, id)?.with_context(|| format!("session {id} not found (use its full id)"))?;
     let file = regular_file(&path)?;
     try_flock(&file, libc::LOCK_EX).with_context(|| format!("session {id} must be stopped before moving it"))?;
-    let meta = file.metadata()?;
+    let lock = SessionLock(file);
+    let meta = lock.0.metadata()?;
     ensure!(optional_meta(&path)?.is_some_and(|m| m.ino() == meta.ino() && m.dev() == meta.dev()), "session moved");
-    Ok((path, file))
+    Ok((path, lock))
 }
 
 fn budget(left: &mut usize, bytes: &[u8]) -> Result<()> {
@@ -307,8 +317,8 @@ fn encode(bundle: &Bundle) -> Result<Vec<u8>> {
 
 pub(super) fn export(home: &Home, id: &str) -> Result<(PathBuf, Vec<u8>, String)> {
     let profile = check_profile(home, id)?;
-    let (path, file) = stopped(&profile, id)?;
-    let (cwd, bundle) = snapshot(home, &profile, id, &path, &file)?;
+    let (path, session_lock) = stopped(&profile, id)?;
+    let (cwd, bundle) = snapshot(home, &profile, id, &path, &session_lock.0)?;
     let bytes = encode(&bundle)?;
     let fingerprint = hash(&bytes);
     Ok((cwd, bytes, fingerprint))
@@ -442,8 +452,8 @@ pub(super) fn archive(home: &Home, id: &str, fingerprint: &str) -> Result<PathBu
     let lock_dir = profile.join("move-locks");
     private_dir(&lock_dir)?;
     let _lock = mu_common::fs::FileLock::exclusive(&lock_dir.join(id))?;
-    let (path, file) = stopped(&profile, id)?;
-    let (_, bundle) = snapshot(home, &profile, id, &path, &file)?;
+    let (path, session_lock) = stopped(&profile, id)?;
+    let (_, bundle) = snapshot(home, &profile, id, &path, &session_lock.0)?;
     ensure!(hash(&encode(&bundle)?) == fingerprint, "source session changed since export; not archiving it");
     let base = profile.join("archived-sessions");
     private_dir(&base)?;
@@ -585,11 +595,28 @@ mod tests {
         try_flock(&open, libc::LOCK_EX).unwrap();
         assert!(export(&home, ID).is_err());
         assert!(archive(&home, ID, &fingerprint).is_err());
-        drop(open);
+        try_flock(&open, libc::LOCK_UN).unwrap();
         write(&local, b"after export");
-        assert!(archive(&home, ID, &fingerprint).is_err());
+        let err = archive(&home, ID, &fingerprint).unwrap_err();
+        assert!(err.to_string().contains("source session changed since export"));
         assert!(path.exists());
         assert_eq!(fs::read(local).unwrap(), b"after export");
+    }
+
+    #[test]
+    fn releases_session_lock_while_a_duplicate_descriptor_is_open() {
+        let tmp = mu_testutil::tmp();
+        let home = Home::at(tmp.path());
+        source(&home);
+        let (_, lock) = stopped(&home.profile_home(), ID).unwrap();
+        // Like an inherited fd before exec, a dup shares the locked file description.
+        let inherited = lock.0.try_clone().unwrap();
+        let err = export(&home, ID).unwrap_err();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::WouldBlock);
+
+        drop(lock);
+        export(&home, ID).unwrap();
+        drop(inherited);
     }
 
     #[test]

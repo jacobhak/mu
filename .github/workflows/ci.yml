@@ -26,6 +26,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+          # PRs keep the runner image's pre-built target/ (from offload-base/mu:main); pushes to main clean
+          # target/ so publish-offload-base.sh never accumulates stale hashes.
+          clean: ${{ github.event_name != 'pull_request' }}
       - name: check changed paths
         if: github.event_name == 'pull_request'
         id: paths
@@ -106,6 +109,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+          clean: false
       - name: check changed paths
         id: paths
         run: |
@@ -114,7 +118,16 @@ jobs:
       - if: steps.paths.outputs.gui == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy
       - if: steps.paths.outputs.gui == 'true'
-        run: scripts/gui-checks.sh
+        run: |
+          # On a GUI-only PR, reuse main's pre-built mu and mu-remote when the runner image matches main (HEAD^1).
+          base_sha=$(git rev-parse --short=12 HEAD^1 2>/dev/null || true)
+          if [ "${{ steps.paths.outputs.core }}" != "true" ] && [ -n "$base_sha" ] \
+            && [ -x "$PWD/target/debug/mu" ] && [ -x "$PWD/target/debug/mu-remote" ] \
+            && "$PWD/target/debug/mu" --version | grep -Fq "($base_sha)"; then
+            export MU_BIN="$PWD/target/debug/mu"
+            export MU_REMOTE_BIN="$PWD/target/debug/mu-remote"
+          fi
+          scripts/gui-checks.sh
       - if: always() && steps.paths.outputs.gui == 'true'
         run: sccache --show-stats || true
       # The scenes the check rendered, for the reviewer to look at.
@@ -144,6 +157,13 @@ jobs:
           printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
       - if: steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true' || steps.paths.outputs.scripts == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy
+      - name: test Mac target snapshots
+        if: steps.paths.outputs.scripts == 'true'
+        run: scripts/ci-mac-target.test.sh
+      # PR-only APFS snapshot; release.yml never restores or saves it.
+      - name: restore Mac target snapshot
+        if: steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true'
+        run: scripts/ci-mac-target.sh restore
       - name: run ci checks
         if: steps.paths.outputs.core == 'true'
         run: scripts/ci-checks.sh
@@ -152,7 +172,15 @@ jobs:
         run: MU_CI_SKIP_RUST=1 scripts/ci-checks.sh
       - name: run gui checks
         if: steps.paths.outputs.gui == 'true'
-        run: scripts/gui-checks.sh
+        env:
+          MU_SHOTS_DIR: ${{ runner.temp }}/mu-shots
+        run: |
+          # When ci-checks.sh already ran for this commit, reuse the mu and mu-remote binaries it built.
+          if [ "${{ steps.paths.outputs.core }}" = "true" ] && [ -x "$PWD/target/debug/mu" ] && [ -x "$PWD/target/debug/mu-remote" ]; then
+            export MU_BIN="$PWD/target/debug/mu"
+            export MU_REMOTE_BIN="$PWD/target/debug/mu-remote"
+          fi
+          scripts/gui-checks.sh
       # Verify the app bundle builds and its signature holds when packaging/bundle inputs change
       # (a debug build: the release one is the release job's).
       - name: check app bundle
@@ -162,5 +190,8 @@ jobs:
           MU_PACKAGE_PROFILE=debug scripts/build-mcp-http.sh build
           MU_PACKAGE_PROFILE=debug scripts/package-gui.sh
           codesign -v dist/mu.app
+      - name: save Mac target snapshot
+        if: success() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
+        run: scripts/ci-mac-target.sh save
       - if: always() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
         run: sccache --show-stats || true
