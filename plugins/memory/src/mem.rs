@@ -183,10 +183,20 @@ impl Mem {
     }
 
     /// `edit`, telling an op the store rejects from a failure of the machinery around it.
-    pub async fn edit_classified(&self, mut ops: Vec<Op>, cwd: &Path, prefix: &str) -> Result<Edited, EditError> {
+    pub async fn edit_classified(&self, ops: Vec<Op>, cwd: &Path, prefix: &str) -> Result<Edited, EditError> {
+        self.edit_with_history(ops, cwd, prefix, self.prepare()).await
+    }
+
+    async fn edit_with_history(
+        &self,
+        mut ops: Vec<Op>,
+        cwd: &Path,
+        prefix: &str,
+        prepare: impl Future<Output = bool>,
+    ) -> Result<Edited, EditError> {
         let redacted = redact_ops(&mut ops, cwd);
         let _guard = self.lock().await.map_err(EditError::Failed)?;
-        let history = self.prepare().await;
+        let history = prepare.await;
         let current = self.load().map_err(EditError::Failed)?;
         let (next, outcome) = store::apply(&current, &ops, &self.cfg.caps).map_err(EditError::Rejected)?;
         if outcome.changed() {
@@ -346,14 +356,24 @@ mod tests {
             for i in 0..6 {
                 let (m, d) = (m.clone(), d.clone());
                 tasks.push(tokio::spawn(async move {
-                    m.edit(vec![add(File::Project, &format!("entry {i}"))], &d, "t").await.unwrap();
+                    // Exercise the no-history path: six real Git transactions can outlast the lock deadline.
+                    let prepare = async {
+                        assert!(FileLock::try_exclusive(&m.state_dir().join("lock")).unwrap().is_none());
+                        false
+                    };
+                    let ops = vec![add(File::Project, &format!("entry {i}"))];
+                    m.edit_with_history(ops, &d, "t", prepare).await.unwrap().state.project.len()
                 }));
             }
+            let mut sizes = Vec::new();
             for t in tasks {
-                t.await.unwrap();
+                sizes.push(t.await.unwrap());
             }
-            assert_eq!(m.load().unwrap().project.len(), 6);
-            assert_eq!(gitx::log(&m.root, 20).await.unwrap().len(), 7);
+            sizes.sort_unstable();
+            assert_eq!(sizes, [1, 2, 3, 4, 5, 6]);
+            let mut entries = m.load().unwrap().project;
+            entries.sort();
+            assert_eq!(entries, ["entry 0", "entry 1", "entry 2", "entry 3", "entry 4", "entry 5"]);
         });
     }
 
