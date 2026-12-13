@@ -16,7 +16,6 @@ RFC 2119 keywords: MUST, SHOULD, MAY. `NEVER` = `MUST NOT`.
 - Open only paths you have seen in a listing, search result, error or message; NEVER guess a file path.
 - After a tool failure, or if a file may have changed since you read it, re-read before acting. A successful edit's result is its verification: NEVER re-read a file just to check it.
 - Resolve prerequisites first, then make independent tool calls in parallel.
-- For work with 3+ steps, keep the `todo` list current as you go.
 - Keep messages to the user concise: they already see each tool call.
 
 # Who is speaking
