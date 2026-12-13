@@ -274,7 +274,14 @@ mod tests {
     async fn a_missing_artifact_fails_the_call_before_anything_is_asked() {
         let tools = files(&[]);
         let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        };
         let a = parse(json!({"questions": [{"id": "pick", "question": "?", "options": [
             {"label": "A", "artifact": "gone.png"}, {"label": "B"}
         ]}]}));

@@ -51,6 +51,39 @@ mod tests {
     }
 
     #[test]
+    fn command_secret_approval_can_scroll_past_line_forty_without_losing_indentation() {
+        use mu_base::permissions::{ApprovalRequest, SecretRequest};
+        let cwd = "/home/test/work tree";
+        let req = ApprovalRequest {
+            tool: "bash".into(),
+            call_id: "call".into(),
+            title: "bash: command".into(),
+            reason: "One-time secret".into(),
+            body: format!("{}  echo done\n", ":\n".repeat(45)),
+            from: None,
+            grant: None,
+            models: vec![],
+            secret: Some(Box::new(SecretRequest {
+                label: "Token".into(),
+                env: "TOKEN".into(),
+                cwd: cwd.into(),
+                host: "devbox".into(),
+            })),
+        };
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let km = Keymap::defaults();
+        let mut approval = mu_front::approve::ApproveState::new(req, tx);
+        let start = texts(&approval.select().render(80, 14, &km).0);
+        assert!(start.iter().any(|line| line.contains(cwd)), "{start:?}");
+        for _ in 0..50 {
+            approval = approval.key(key(KeyCode::PageDown), &km).0.expect("still asking");
+        }
+        let end = texts(&approval.select().render(80, 14, &km).0);
+        assert!(end.iter().any(|line| line == "  echo done"), "{end:?}");
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    }
+
+    #[test]
     fn context_scroll_clamps_and_reverses_after_resize() {
         let km = Keymap::defaults();
         let context = (0..12).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");

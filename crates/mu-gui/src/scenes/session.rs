@@ -292,6 +292,7 @@ fn approval(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
         from: Some("CheckMacOS".into()),
         grant: None,
         models: Vec::new(),
+        secret: None,
     };
     let (reply, answer) = oneshot::channel::<ApprovalDecision>();
     // The scene keeps the request open: a dropped answer would close the dock.

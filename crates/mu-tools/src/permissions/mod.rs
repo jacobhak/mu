@@ -281,6 +281,7 @@ impl Permissions {
                         from: None,
                         grant: None,
                         models: Vec::new(),
+                        secret: None,
                     }))
                 }
                 _ => Verdict::Deny(format!("Mode `{mode}` cannot be entered by the model.")),
@@ -295,6 +296,36 @@ impl Permissions {
             && guard::removes_root_or_home(a, grant::home_dir().as_deref().and_then(Path::to_str))
         {
             return Verdict::Deny(guard::REFUSAL.into());
+        }
+        if name == "bash"
+            && let Some(secret_val) = args.get("secret").filter(|v| !v.is_null())
+        {
+            let (label, env) = match crate::tools::shell::bash::parse_secret_arg(secret_val) {
+                Ok(pair) => pair,
+                Err(msg) => return Verdict::Deny(msg),
+            };
+            if let Verdict::Deny(msg) = self.verdict(&gate, &call, name, args) {
+                return Verdict::Deny(msg);
+            }
+            let Some(cwd) = call.bash_dir.to_str().filter(|_| call.bash_dir.is_absolute()) else {
+                return Verdict::Deny("Not run: cannot show the command's absolute working directory.".into());
+            };
+            return Verdict::Ask(Box::new(ApprovalRequest {
+                tool: name.to_string(),
+                call_id: String::new(),
+                title: format!("{name}: {}", summary(name, args)),
+                reason: format!("Pass {label} as {env} for this run only"),
+                body: body(name, args),
+                from: None,
+                grant: None,
+                models: Vec::new(),
+                secret: Some(Box::new(mu_base::permissions::SecretRequest {
+                    label,
+                    env,
+                    cwd: cwd.into(),
+                    host: mu_common::host::name(),
+                })),
+            }));
         }
         self.verdict(&gate, &call, name, args)
     }
@@ -351,6 +382,7 @@ impl Permissions {
             from: None,
             grant,
             models: Vec::new(),
+            secret: None,
         }))
     }
 }
@@ -1159,6 +1191,59 @@ mod tests {
         p.reload(&same_mode, &new_mode);
         assert_eq!(p.mode(), PermissionMode::Edits);
         assert!(p.readonly_bash());
+    }
+
+    #[test]
+    fn bash_secret_always_asks_without_a_grant_and_respects_deny_rules() {
+        let (p, t) = setup(PermissionMode::Yolo);
+        let call = |secret: Value| p.check(&t, "bash", &json!({"command": "gh pr checks 482", "secret": secret}));
+
+        // Even in yolo mode, a secret-bearing command asks with no grant.
+        let Verdict::Ask(req) = call(json!({"label": "GitHub token", "env": "GH_TOKEN"})) else {
+            panic!("expected Verdict::Ask in yolo mode");
+        };
+        assert!(req.grant.is_none(), "a command secret is never remembered");
+        let s = req.secret.expect("secret request attached");
+        assert_eq!(s.label, "GitHub token");
+        assert_eq!(s.env, "GH_TOKEN");
+        assert!(!s.cwd.is_empty());
+
+        // An allow rule does not bypass the secret prompt.
+        p.session.borrow_mut().0.push(allow("gh *"));
+        assert!(matches!(call(json!({"label": "GitHub token", "env": "GH_TOKEN"})), Verdict::Ask(_)));
+
+        // A deny rule denies without prompting for a secret.
+        p.session.borrow_mut().0.push(("bash".into(), Rule { pattern: "gh *".into(), action: Action::Deny }));
+        assert!(matches!(call(json!({"label": "GitHub token", "env": "GH_TOKEN"})), Verdict::Deny(_)));
+
+        // Reserved or invalid env names and empty labels are denied.
+        let (p, t) = setup(PermissionMode::Yolo);
+        for bad in [
+            json!({"label": "", "env": "GH_TOKEN"}),
+            json!({"label": "Token", "env": "PATH"}),
+            json!({"label": "Token", "env": "LD_PRELOAD"}),
+            json!({"label": "Token", "env": "MU_HOME"}),
+            json!({"label": "Token", "env": "123BAD"}),
+        ] {
+            assert!(
+                matches!(p.check(&t, "bash", &json!({"command": "echo hi", "secret": bad})), Verdict::Deny(_)),
+                "expected deny for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_secret_requests_the_full_command_and_absolute_directory() {
+        let (p, t) = setup(PermissionMode::Yolo);
+        let command = format!("{}  printf '%s\\n' \"$GH_TOKEN\" >/dev/null\n", ":\n".repeat(45));
+        let args = json!({
+            "command": command,
+            "cwd": "~/work tree",
+            "secret": {"label": "GitHub token", "env": "GH_TOKEN"}
+        });
+        let Verdict::Ask(req) = p.check(&t, "bash", &args) else { panic!("expected a command secret prompt") };
+        assert_eq!(req.body, command);
+        assert_eq!(Path::new(&req.secret.unwrap().cwd), t.abs("~/work tree"));
     }
 
     #[test]

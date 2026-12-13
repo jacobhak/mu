@@ -71,6 +71,7 @@ fn approval(tool: &str, body: &str) -> ApprovalRequest {
         from: None,
         grant: None,
         models: Vec::new(),
+        secret: None,
     }
 }
 
@@ -549,6 +550,64 @@ fn an_approval_docks_and_the_dock_keys_answer_it(cx: &mut TestAppContext) {
     assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { scope: ApprovalScope::Once, .. })));
     assert!(view.read_with(vcx, |v, _| !v.request_docked()), "answered: the dock closes");
     assert!(view.read_with(vcx, |v, _| v.wants_composer()), "and the composer has the keys back");
+}
+
+#[gpui::test]
+fn a_command_secret_docks_masks_input_and_sends_once(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (tx, mut rx) = oneshot::channel();
+    let mut req = approval("bash", "gh pr checks 482");
+    req.body = format!("{}echo done\n", ":\n".repeat(45));
+    req.secret = Some(Box::new(mu_base::permissions::SecretRequest {
+        label: "GitHub token".into(),
+        env: "GH_TOKEN".into(),
+        cwd: "/home/test/code/web".into(),
+        host: "This Mac".into(),
+    }));
+    event(vcx, &view, AgentEvent::Approve { request: req, reply: tx });
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_name()), "command_secret");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("command-secret-details").is_some());
+    assert!(view.read_with(vcx, |v, _| f32::from(v.dock_scroll.max_offset().y)) > 0.0);
+    key(vcx, &view, Key::plain(KeyCode::PageDown));
+    assert!(view.read_with(vcx, |v, _| f32::from(v.dock_scroll.offset().y)) < 0.0);
+    assert!(rx.try_recv().is_err(), "scrolling the command does not approve it");
+    // Empty Return does not submit.
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    assert!(rx.try_recv().is_err(), "empty submit is ignored");
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_name()), "command_secret");
+    // Type a secret, backspace one char, retype, then Return.
+    for c in "ghp_tok9".chars() {
+        key(vcx, &view, Key::plain(KeyCode::Char(c)));
+    }
+    key(vcx, &view, Key::plain(KeyCode::Backspace));
+    key(vcx, &view, Key::plain(KeyCode::Char('X')));
+    key(vcx, &view, Key::plain(KeyCode::Enter));
+    match rx.try_recv() {
+        Ok(ApprovalDecision::Allow { scope: ApprovalScope::Once, secret: Some(s), .. }) => {
+            assert_eq!(s.expose(), "ghp_tokX");
+        }
+        other => panic!("expected Allow with secret, got {other:?}"),
+    }
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_name()), "none");
+}
+
+#[gpui::test]
+fn a_command_secret_cancels_on_escape(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (tx, mut rx) = oneshot::channel();
+    let mut req = approval("bash", "gh pr checks 482");
+    req.secret = Some(Box::new(mu_base::permissions::SecretRequest {
+        label: "GitHub token".into(),
+        env: "GH_TOKEN".into(),
+        cwd: "~/code/web".into(),
+        host: "This Mac".into(),
+    }));
+    event(vcx, &view, AgentEvent::Approve { request: req, reply: tx });
+    key(vcx, &view, Key::plain(KeyCode::Char('x')));
+    key(vcx, &view, Key::plain(KeyCode::Esc));
+    assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
+    assert_eq!(view.read_with(vcx, |v, _| v.dock_name()), "none");
 }
 
 #[gpui::test]

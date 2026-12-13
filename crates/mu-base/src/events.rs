@@ -840,7 +840,7 @@ pub enum AgentEvent {
 pub fn decision_line(d: &ApprovalDecision) -> String {
     use crate::permissions::ApprovalScope;
     match d {
-        ApprovalDecision::Allow { scope, note, patterns, model } => {
+        ApprovalDecision::Allow { scope, note, patterns, model, .. } => {
             let mut s = match scope {
                 ApprovalScope::Once => "allow once".to_string(),
                 ApprovalScope::Session => "allow for this session".into(),

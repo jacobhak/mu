@@ -554,6 +554,7 @@ mod tests {
                 ],
             }),
             models: Vec::new(),
+            secret: None,
         }
     }
 
@@ -898,5 +899,40 @@ mod tests {
         });
         assert!((app.agent.subagent_cost - 0.25).abs() < 1e-9);
         assert!(!app.agent.spend.asked);
+    }
+
+    #[test]
+    fn command_secret_approval_masks_input_and_sends_secret_once() {
+        use crossterm::event::KeyCode;
+        let mut app = test_app(std::env::temp_dir().join("mu-secret-approve.jsonl"));
+        let mut req = approval("bash", "gh pr checks 482");
+        req.grant = None;
+        req.secret = Some(Box::new(mu_base::permissions::SecretRequest {
+            label: "GitHub token".into(),
+            env: "GH_TOKEN".into(),
+            cwd: "~/code/web".into(),
+            host: "devbox".into(),
+        }));
+        let mut rx = open_approval(&mut app, req);
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))));
+        // Empty Enter does not submit.
+        press(&mut app, KeyCode::Enter);
+        assert!(rx.try_recv().is_err(), "empty enter must not submit");
+        assert!(matches!(app.dialogs.shown, Some(Overlay::Approve(_))));
+        // Type a secret and verify it is masked in the overlay.
+        for c in "s3cr3t!".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        if let Some(Overlay::Approve(a)) = &app.dialogs.shown {
+            assert!(a.select().text.masked, "secret input is masked");
+        }
+        press(&mut app, KeyCode::Enter);
+        match rx.try_recv() {
+            Ok(ApprovalDecision::Allow { scope: ApprovalScope::Once, secret: Some(s), .. }) => {
+                assert_eq!(s.expose(), "s3cr3t!");
+            }
+            other => panic!("expected Allow with secret, got {other:?}"),
+        }
+        assert!(app.dialogs.shown.is_none());
     }
 }

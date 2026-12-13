@@ -1364,7 +1364,7 @@ fn propose_call(id: &str, slug: &str) -> Block {
 }
 
 fn allow_once() -> ApprovalDecision {
-    ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None }
+    ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None, secret: None }
 }
 
 /// Answers every approval with `answer()` and parks every plan review; returns the approval
@@ -1445,6 +1445,7 @@ fn enter_mode_offers_the_cycle_roles_and_the_one_picked_replaces_the_modes_model
             note: None,
             patterns: None,
             model: Some("@slow".into()),
+            secret: None,
         };
         let turn = a.turn(Some("go".to_string().into()));
         let ((), (asked, _)) = futures_util::future::join(turn, answer_plans(rx, pick_slow)).await;
@@ -1631,7 +1632,7 @@ fn a_read_only_mode_refuses_the_tree_in_its_own_words() {
         a.cwd = tmp_dir();
         a.enter_mode("design", false).await;
         let args = json!({"path": "src/x", "content": "x"});
-        let out = a.exec_tool("w1", "write", &args, &CancellationToken::new(), None).await;
+        let out = a.exec_tool("w1", "write", &args, &CancellationToken::new(), None, None).await;
         assert!(out.is_error);
         assert_eq!(
             out.text,

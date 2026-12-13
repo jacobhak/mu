@@ -235,7 +235,8 @@ impl OutputSink {
     pub fn push(&self, s: &str) {
         let i = &self.0;
         if let Some(call) = i.call.borrow().as_ref() {
-            let _ = i.events.send(AgentEvent::ToolOutput { id: call.clone(), chunk: s.to_string() });
+            let chunk = mu_base::secrets::redact(s, &i.cwd).text;
+            let _ = i.events.send(AgentEvent::ToolOutput { id: call.clone(), chunk });
         }
         {
             let mut b = i.buf.borrow_mut();

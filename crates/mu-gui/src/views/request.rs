@@ -15,11 +15,11 @@ use crate::ux::Sentence;
 use crate::ux::buttons::{ButtonFocus, ButtonItem};
 use crate::ux::press;
 use crate::zoom::pt;
-use dock::{ApproveStep, ConnState, Dock, ReviewDock, SecretState, SecretStatus};
+use dock::{ApproveStep, CommandSecretState, ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Window, div};
 use mu_base::events::{AskOption, PreviewKind};
-use mu_front::approve::ApproveState;
+use mu_front::approve::{ApproveState, approval_literal};
 use mu_front::ask::{AskState, StripFlow};
 use mu_front::dialogs::Dialogs;
 use mu_front::editor::Editor;
@@ -91,6 +91,7 @@ pub fn dock_with(
         Dock::Approve(a) => approval(c, a, queue, click),
         Dock::Review(r) => review(c, r, queue, click, scroll),
         Dock::Secret(s) => secret(c, s, queue, click),
+        Dock::CommandSecret(s) => command_secret(c, s, queue, click, scroll),
         // A wire mismatch is the tile's banner (`banner`), not the dock.
         Dock::Connection(ConnState::WireMismatch { .. }, _) => return None,
         Dock::Connection(s, focus) => connection(c, s, *focus, click),
@@ -739,6 +740,76 @@ fn model_control(t: &Theme, rv: &Review) -> Div {
 }
 
 // ---------------------------------------------------------------- passphrase and connection
+
+fn command_secret(
+    c: &ViewCtx,
+    s: &CommandSecretState,
+    queue: Queue,
+    click: Option<&Click>,
+    scroll: Option<&gpui::ScrollHandle>,
+) -> Div {
+    let t = c.t;
+    let label = approval_literal(&s.secret.label, false);
+    let command = approval_literal(&s.req.body, true);
+    let cwd = approval_literal(&s.secret.cwd, false);
+    let mut body = div().flex().flex_col().min_h_0().gap(pt(metrics::STACK)).child(top_line(
+        c,
+        queue,
+        text(t, ty::HEADLINE).child("Run with a secret?"),
+    ));
+    if let Some(from) = &s.req.from {
+        body = body.child(meta(t).flex_none().child(format!("from {}", approval_literal(from, false))));
+    }
+    if !s.secret.host.is_empty() {
+        body = body.child(meta(t).flex_none().child(format!("Host: {}", approval_literal(&s.secret.host, false))));
+    }
+    body.child(
+        card(t)
+            .id("command-secret-details")
+            .debug_selector(|| "command-secret-details".into())
+            .min_w_0()
+            .min_h_0()
+            .max_h(pt(metrics::ROW_H * 6.0))
+            .overflow_scroll()
+            .when_some(scroll, |d, h| d.track_scroll(h))
+            .p(pt(metrics::GRID))
+            .child(
+                mono(t)
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .whitespace_nowrap()
+                    .child(div().child(format!("Working directory: {cwd}")))
+                    .child(div().child("Command:"))
+                    .children(
+                        command
+                            .split('\n')
+                            .map(|line| div().child(if line.is_empty() { " " } else { line }.to_owned())),
+                    ),
+            ),
+    )
+    .child(super::separator(t))
+    .child(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(pt(metrics::GRID))
+            .child(ui(t).child(label.clone()))
+            .child(meta(t).child(s.secret.env.clone())),
+    )
+    .child(text_field(t, &s.text.bullets(), &label, c.focused).flex_none())
+    .child(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(pt(metrics::GRID))
+            .child(meta(t).child("One run only. Not saved in chat."))
+            .child(button_row(c, &["Cancel"], Some("Run Once"), true, s.buttons, click)),
+    )
+}
 
 fn secret(c: &ViewCtx, s: &SecretState, queue: Queue, click: Option<&Click>) -> Div {
     let t = c.t;

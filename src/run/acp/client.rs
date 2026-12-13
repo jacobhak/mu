@@ -124,7 +124,7 @@ pub(super) fn approval_decision(result: &Value) -> ApprovalDecision {
         Some("global") => ApprovalScope::Global,
         _ => return ApprovalDecision::Deny { note: None },
     };
-    ApprovalDecision::Allow { scope, note: None, patterns: None, model: None }
+    ApprovalDecision::Allow { scope, note: None, patterns: None, model: None, secret: None }
 }
 
 pub(super) async fn approve_tool(
@@ -133,6 +133,10 @@ pub(super) async fn approve_tool(
     req: ApprovalRequest,
     reply: oneshot::Sender<ApprovalDecision>,
 ) {
+    if req.secret.is_some() {
+        let _ = reply.send(ApprovalDecision::Unavailable);
+        return;
+    }
     let rx = rpc.request("session/request_permission", approval_request(&sid, &req));
     let decision = match rx.await {
         Ok(Ok(v)) => approval_decision(&v),
@@ -348,6 +352,7 @@ mod tests {
                 wider: Vec::new(),
             }),
             models: Vec::new(),
+            secret: None,
         };
         let ids = |v: &Value| -> Vec<String> {
             v["options"].as_array().unwrap().iter().map(|o| o["optionId"].as_str().unwrap().to_string()).collect()

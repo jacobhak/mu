@@ -1578,6 +1578,7 @@ done
             note: None,
             patterns: None,
             model: None,
+            secret: None,
         }
     }
 

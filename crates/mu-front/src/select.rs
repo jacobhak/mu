@@ -236,11 +236,19 @@ impl Select {
         self
     }
 
+    /// Masks the free-text input with bullets so typed secrets are never shown.
+    pub fn masked(mut self) -> Self {
+        self.text.masked = true;
+        self
+    }
+
     /// Opens the free-text row for editing with `s` already typed, and its cursor at the end. Unlike
     /// `prefill_text` the row is live, so Enter submits and Esc returns to the list.
     pub fn edit_text(mut self, s: &str) -> Self {
         if self.free.is_some() {
+            let masked = self.text.masked;
             self.text = Editor::from_text(s);
+            self.text.masked = masked;
             self.sel = self.items.len();
             self.mode = Mode::Text;
         }
@@ -444,7 +452,14 @@ impl Select {
     pub fn on_paste(&mut self, s: &str) {
         let text = editor::normalize_paste(s);
         match self.mode {
-            Mode::Text => self.text.insert_str(&text),
+            Mode::Text => {
+                if self.text.masked {
+                    let single: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                    self.text.insert_str(&single);
+                } else {
+                    self.text.insert_str(&text);
+                }
+            }
             Mode::Note => self.note.insert_str(&text),
             Mode::List if self.filterable => {
                 self.filter.insert_str(&text.replace('\n', " "));

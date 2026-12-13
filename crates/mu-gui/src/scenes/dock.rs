@@ -39,6 +39,7 @@ pub fn scenes() -> Vec<Scene> {
         build,
     };
     vec![
+        s("command secret", 280.0, false, command_secret_scene),
         s("approval, bash with a grant", 300.0, true, approval_push),
         s("approval, typed pattern", 300.0, false, approval_pattern),
         s("approval, note on a choice", 340.0, false, approval_note),
@@ -154,6 +155,7 @@ fn request(
                 .collect(),
         }),
         models,
+        secret: None,
     }
 }
 
@@ -519,6 +521,29 @@ fn detached(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     connection(t, ConnState::Detached { host: "devbox".into() })
 }
 
+fn command_secret_scene(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let (tx, _rx) = oneshot::channel();
+    let secret = mu_base::permissions::SecretRequest {
+        label: "GitHub token".into(),
+        env: "GH_TOKEN".into(),
+        cwd: "~/code/web".into(),
+        host: "This Mac".into(),
+    };
+    let req = ApprovalRequest {
+        tool: "bash".into(),
+        call_id: "c1".into(),
+        title: "bash: gh pr checks 482 --repo acme/web".into(),
+        reason: "Pass GitHub token as GH_TOKEN for this run only".into(),
+        body: "gh pr checks 482 --repo acme/web".into(),
+        from: None,
+        grant: None,
+        models: Vec::new(),
+        secret: Some(Box::new(secret.clone())),
+    };
+    let mut state = crate::views::dock::CommandSecretState::new(req, secret, tx);
+    state.text.push_str("ghp_exampletoken");
+    frame(t, &shown(Dock::CommandSecret(Box::new(state))), true, false)
+}
 fn passphrase(t: &Theme, status: SecretStatus) -> AnyElement {
     let (tx, _rx) = oneshot::channel();
     let ask = SecretAsk { prompt: "passphrase for ~/.ssh/id_ed25519:".into(), reply: tx };

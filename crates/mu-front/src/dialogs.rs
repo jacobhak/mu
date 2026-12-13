@@ -172,6 +172,7 @@ mod tests {
             from: None,
             grant: None,
             models: Vec::new(),
+            secret: None,
         }
     }
 

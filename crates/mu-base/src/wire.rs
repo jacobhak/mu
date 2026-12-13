@@ -57,10 +57,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 33: `Message` and `Receipt` acknowledge ordered user input across reconnects to a running agent.
 /// 34: `session_move` on standalone host streams.
 /// 35: `Command::ReloadConfig` (`/reload`).
+/// 36: `ApprovalRequest::secret` and `ApprovalDecision::Allow::secret` for one-time command secrets.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 35;
+pub const WIRE: u32 = 36;
 
 /// The first wire that supports `ClientLine::Message` and `AgentLine::Receipt` on agent connections.
 pub const RECEIPT_WIRE: u32 = 33;
@@ -1178,6 +1179,7 @@ mod tests {
                 note: None,
                 patterns: Some(vec!["x".into()]),
                 model: Some("@slow".into()),
+                secret: None,
             },
             ApprovalDecision::Deny { note: Some("no".into()) },
             ApprovalDecision::Unavailable,
@@ -1196,6 +1198,7 @@ mod tests {
             from: None,
             grant: None,
             models: Vec::new(),
+            secret: None,
         }
     }
 
@@ -1377,7 +1380,13 @@ mod tests {
         let Some(AgentEvent::Approve { request, reply }) = ui_ev.recv().await else { panic!("no approval") };
         assert_eq!(request.tool, "bash");
         reply
-            .send(ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None })
+            .send(ApprovalDecision::Allow {
+                scope: ApprovalScope::Once,
+                note: None,
+                patterns: None,
+                model: None,
+                secret: None,
+            })
             .unwrap();
         assert!(matches!(ui_ev.recv().await, Some(AgentEvent::TurnEnd { aborted: false })));
         ui_cmd.send(Command::Exit).unwrap();

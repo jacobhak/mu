@@ -815,7 +815,7 @@ impl Agent {
                 {
                     let Some(i) = reads.next_if(|&i| i < barrier).or_else(|| execs.next()) else { break };
                     let p = &items[i];
-                    let fut = self.exec_tool(&p.id, &p.name, &p.args, &call, wait.clone());
+                    let fut = self.exec_tool(&p.id, &p.name, &p.args, &call, wait.clone(), None);
                     running.push(async move { (i, fut.await) });
                 }
                 let Some((i, out)) = running.next().await else { break };

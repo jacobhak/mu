@@ -299,6 +299,7 @@ impl Agent {
             call_id: id.clone(),
             mode: self.active_mode().cloned(),
             wait_interrupt: None,
+            command_secret: None,
         };
         let mut out = self.tools.call("bash", &args, &ctx).await;
         let hits = self.redact_output(&mut out, false);
@@ -348,6 +349,20 @@ impl Agent {
         }
         self.sync_reloaded_config();
         let builtin = self.tools.runs_builtin(name);
+        if blocked.is_none() && builtin && name == "bash" && !args["secret"].is_null() {
+            if args["pty"].as_bool() == Some(true) {
+                blocked = Some("Not run: command secrets cannot be used with pty.".into());
+            } else if args["cwd"].is_null() || args["cwd"].is_string() {
+                // The live shell may change directories between approval and launch.
+                let cwd = self.tools.bash_dir(args["cwd"].as_str(), false, args["async"].as_bool() == Some(true));
+                match cwd.canonicalize().ok().and_then(|p| p.into_os_string().into_string().ok()) {
+                    Some(path) => args["cwd"] = Value::String(path),
+                    None => {
+                        blocked = Some("Not run: cannot resolve the working directory for this command secret.".into());
+                    }
+                }
+            }
+        }
         self.emit(AgentEvent::ToolStart { id: id.into(), name: name.into(), args: args.clone(), builtin });
         let denied = self.policy().check_call(name, &args).err().or_else(|| secrets::guard(name, &args).err());
         (args, blocked.or(denied).map(ToolOutput::err))
@@ -364,7 +379,7 @@ impl Agent {
     }
 
     /// Acts on a verdict: asks the user for an `Ask`. Returns the output of a call that must not run,
-    /// and the user's note on an approved one.
+    /// the user's note on an approved one, and any one-time command secret supplied for this run.
     pub(super) async fn settle_verdict(
         &mut self,
         id: &str,
@@ -372,9 +387,10 @@ impl Agent {
         args: &Value,
         verdict: Verdict,
         cancel: &CancellationToken,
-    ) -> (Option<ToolOutput>, Option<String>) {
+    ) -> (Option<ToolOutput>, Option<String>, Option<(String, mu_common::secret::Secret)>) {
         let mut user_note = None;
         let mut stop = None;
+        let mut command_secret = None;
         match verdict {
             Verdict::Allow => {}
             Verdict::Deny(msg) => stop = Some(ToolOutput::err(msg)),
@@ -386,39 +402,85 @@ impl Agent {
                 }
                 let grant = req.grant.clone();
                 let reason = req.reason.clone();
+                let secret_req = req.secret.clone();
+                if let Some(secret) = &secret_req {
+                    // Callers that bypass open_tool must still supply the exact directory the gate used.
+                    let error = if args["pty"].as_bool() == Some(true) {
+                        Some("Not run: command secrets cannot be used with pty.")
+                    } else if args["cwd"].as_str() != Some(secret.cwd.as_str())
+                        || !std::path::Path::new(&secret.cwd).is_absolute()
+                    {
+                        Some("Not run: command secrets require an explicit approved working directory.")
+                    } else {
+                        None
+                    };
+                    if let Some(error) = error {
+                        return (Some(ToolOutput::err(error)), None, None);
+                    }
+                }
                 match self.approve(req, cancel).await {
-                    ApprovalDecision::Allow { scope, note, patterns, model } => {
-                        if name == "enter_mode" {
-                            self.plan.entry_model = model;
-                        }
-                        if scope != ApprovalScope::Once
-                            && let Some(g) = grant
-                        {
-                            match self.tools.permissions.remember(&g.picked(patterns), scope, true) {
-                                Ok(GrantOutcome::AlreadyCovered(why)) => {
-                                    self.notice(format!("approval not saved: already covered ({why})"));
+                    ApprovalDecision::Allow { scope, note, patterns, model, secret } => {
+                        if let Some(sreq) = secret_req {
+                            match secret {
+                                Some(val) if !val.is_empty() => {
+                                    command_secret = Some((sreq.env, val));
                                 }
-                                Ok(GrantOutcome::Written) => {}
-                                Err(e) => self.notice(format!("could not save the approval: {e}")),
+                                Some(_) => {
+                                    stop = Some(ToolOutput::err("Not run: no secret was entered."));
+                                }
+                                None => {
+                                    stop = Some(ToolOutput::err(
+                                        "Not run: this client cannot prompt for a command secret (update mu, or use pty).",
+                                    ));
+                                }
                             }
+                        } else {
+                            if name == "enter_mode" {
+                                self.plan.entry_model = model;
+                            }
+                            if scope != ApprovalScope::Once
+                                && let Some(g) = grant
+                            {
+                                match self.tools.permissions.remember(&g.picked(patterns), scope, true) {
+                                    Ok(GrantOutcome::AlreadyCovered(why)) => {
+                                        self.notice(format!("approval not saved: already covered ({why})"));
+                                    }
+                                    Ok(GrantOutcome::Written) => {}
+                                    Err(e) => self.notice(format!("could not save the approval: {e}")),
+                                }
+                            }
+                            user_note = note;
                         }
-                        user_note = note;
                     }
                     ApprovalDecision::Deny { note: Some(n) } => {
-                        stop = Some(ToolOutput::err(format!("Not run: the user denied this {name} call: {n}")));
+                        let msg = if secret_req.is_some() {
+                            "Not run: the user denied this command secret request.".into()
+                        } else {
+                            format!("Not run: the user denied this {name} call: {n}")
+                        };
+                        stop = Some(ToolOutput::err(msg));
                     }
                     ApprovalDecision::Deny { note: None } => {
                         cancel.cancel();
-                        stop = Some(ToolOutput::err("Not run: the user denied this call."));
+                        let msg = if secret_req.is_some() {
+                            "Not run: the user cancelled the secret prompt."
+                        } else {
+                            "Not run: the user denied this call."
+                        };
+                        stop = Some(ToolOutput::err(msg));
                     }
                     ApprovalDecision::Unavailable => {
-                        stop =
-                            Some(ToolOutput::err(approval_unavailable(name, &reason, self.tools.permissions.mode())));
+                        let msg = if secret_req.is_some() {
+                            "Not run: cannot prompt for a command secret in this session (no interactive UI).".into()
+                        } else {
+                            approval_unavailable(name, &reason, self.tools.permissions.mode())
+                        };
+                        stop = Some(ToolOutput::err(msg));
                     }
                 }
             }
         }
-        (stop, user_note)
+        (stop, user_note, command_secret)
     }
 
     /// A token for the call(s) about to run: the turn's token plus the one an `Interrupt` cancels.
@@ -448,6 +510,7 @@ impl Agent {
         args: &Value,
         cancel: &CancellationToken,
         wait: Option<CancellationToken>,
+        command_secret: Option<(String, mu_common::secret::Secret)>,
     ) -> ToolOutput {
         let ctx = ToolCtx {
             events: self.ports.events.clone(),
@@ -455,10 +518,13 @@ impl Agent {
             call_id: id.into(),
             mode: self.active_mode().cloned(),
             wait_interrupt: wait,
+            command_secret,
         };
+        let secret_call = ctx.command_secret.is_some();
         use futures_util::FutureExt;
         match std::panic::AssertUnwindSafe(self.tools.call(name, args, &ctx)).catch_unwind().await {
             Ok(o) => o,
+            Err(_) if secret_call => ToolOutput::err("Command secret tool call failed."),
             Err(p) => {
                 let msg = p
                     .downcast_ref::<&str>()
@@ -489,7 +555,7 @@ impl Agent {
                     Some(v) => v,
                     None => self.verdict_for(name, &args).await,
                 };
-                let (stop, note) = self.settle_verdict(id, name, &args, verdict, cancel).await;
+                let (stop, note, command_secret) = self.settle_verdict(id, name, &args, verdict, cancel).await;
                 user_note = note;
                 match stop {
                     Some(o) => o,
@@ -497,7 +563,9 @@ impl Agent {
                         // Only the call itself is interruptible: the approval above is not.
                         let guard = self.wait_guard(name, &args);
                         let call = self.call_token(cancel);
-                        let mut out = self.exec_tool(id, name, &args, &call, guard.as_ref().map(|g| g.token())).await;
+                        let mut out = self
+                            .exec_tool(id, name, &args, &call, guard.as_ref().map(|g| g.token()), command_secret)
+                            .await;
                         Self::mark_interrupted(&call, cancel, &mut out);
                         out
                     }

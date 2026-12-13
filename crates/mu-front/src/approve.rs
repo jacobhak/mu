@@ -6,7 +6,7 @@ use crate::dialogs::Said;
 use crate::keymap::{self, Keymap};
 use crate::keys::{Key, KeyCode, Mods};
 use crate::select::{Hint, Item, Select, SelectResult};
-use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope, SecretRequest};
 
 pub struct ApproveState {
     req: ApprovalRequest,
@@ -26,12 +26,43 @@ enum Step {
     Pattern(Select),
     /// Where to remember the patterns picked above.
     Scope { patterns: Vec<String>, sel: Select },
+    /// One-time command secret entry.
+    Secret(Select),
 }
 
 impl ApproveState {
     pub fn new(req: ApprovalRequest, reply: oneshot::Sender<ApprovalDecision>) -> Self {
-        let sel = Self::width_picker(&req);
-        Self { req, step: Some(Step::Width(sel)), note: None, reply: Some(reply), said: None }
+        let step = if let Some(secret) = &req.secret {
+            Step::Secret(Self::secret_picker(&req, secret))
+        } else {
+            Step::Width(Self::width_picker(&req))
+        };
+        Self { req, step: Some(step), note: None, reply: Some(reply), said: None }
+    }
+
+    fn secret_picker(req: &ApprovalRequest, secret: &SecretRequest) -> Select {
+        let mut context = String::new();
+        if let Some(from) = &req.from {
+            context.push_str(&format!("from {}\n", approval_literal(from, false)));
+        }
+        if !secret.host.is_empty() {
+            context.push_str(&format!("Host: {}\n", approval_literal(&secret.host, false)));
+        }
+        context.push_str(&format!("Working directory: {}\n\n", approval_literal(&secret.cwd, false)));
+        context.push_str("Command:\n");
+        context.push_str(&approval_literal(&req.body, true));
+        context.push_str(&format!("\n\nPassed as {} for this run only. Not saved in chat.", secret.env));
+        Select::new("Run with a secret?", Vec::new())
+            .context(&context)
+            .free_text(&approval_literal(&secret.label, false))
+            .masked()
+            .edit_text("")
+            .hint(
+                Hint::of(&[("Enter", "run once")])
+                    .then_action(&keymap::SELECT_CANCEL, "cancel")
+                    .then_action(&keymap::SELECT_CONTEXT_UP, "up")
+                    .then_action(&keymap::SELECT_CONTEXT_DOWN, "down"),
+            )
     }
 
     /// The widths on offer: the exact grant, then each named one above it.
@@ -117,14 +148,14 @@ impl ApproveState {
     /// The picker on screen, whichever step it is.
     pub fn select(&self) -> &Select {
         match self.step.as_ref().expect("an approval dialog always has a step") {
-            Step::Width(sel) | Step::Pattern(sel) => sel,
+            Step::Width(sel) | Step::Pattern(sel) | Step::Secret(sel) => sel,
             Step::Scope { sel, .. } => sel,
         }
     }
 
     pub fn select_mut(&mut self) -> &mut Select {
         match self.step.as_mut().expect("an approval dialog always has a step") {
-            Step::Width(sel) | Step::Pattern(sel) => sel,
+            Step::Width(sel) | Step::Pattern(sel) | Step::Secret(sel) => sel,
             Step::Scope { sel, .. } => sel,
         }
     }
@@ -156,6 +187,7 @@ impl ApproveState {
             Step::Width(sel) => self.width_key(k, sel, km),
             Step::Pattern(sel) => self.pattern_key(k, sel, km),
             Step::Scope { patterns, sel } => self.scope_key(k, patterns, sel, km),
+            Step::Secret(sel) => self.secret_key(k, sel, km),
         }
     }
 
@@ -209,12 +241,22 @@ impl ApproveState {
     ) -> Option<Self> {
         let models = self.req.models.len();
         match row {
-            Some(0) => {
-                self.answer(ApprovalDecision::Allow { scope: ApprovalScope::Once, note, patterns: None, model: None })
-            }
+            Some(0) => self.answer(ApprovalDecision::Allow {
+                scope: ApprovalScope::Once,
+                note,
+                patterns: None,
+                model: None,
+                secret: None,
+            }),
             Some(i) if i <= models => {
                 let model = Some(self.req.models[i - 1].selector.clone());
-                self.answer(ApprovalDecision::Allow { scope: ApprovalScope::Once, note, patterns: None, model })
+                self.answer(ApprovalDecision::Allow {
+                    scope: ApprovalScope::Once,
+                    note,
+                    patterns: None,
+                    model,
+                    secret: None,
+                })
             }
             Some(i) if i == models + widths.len() + 1 => self.answer(ApprovalDecision::Deny { note }),
             Some(i) => {
@@ -297,7 +339,30 @@ impl ApproveState {
             Some(2) => ApprovalScope::Global,
             _ => return self.answer(ApprovalDecision::Deny { note }),
         };
-        self.answer(ApprovalDecision::Allow { scope, note, patterns: Some(patterns), model: None })
+        self.answer(ApprovalDecision::Allow { scope, note, patterns: Some(patterns), model: None, secret: None })
+    }
+
+    fn secret_key(mut self, k: Key, mut sel: Select, km: &Keymap) -> Option<Self> {
+        match sel.on_key(k, km) {
+            SelectResult::Text(text) => {
+                if text.is_empty() {
+                    self.step = Some(Step::Secret(sel));
+                    return Some(self);
+                }
+                self.answer(ApprovalDecision::Allow {
+                    scope: ApprovalScope::Once,
+                    note: None,
+                    patterns: None,
+                    model: None,
+                    secret: Some(mu_common::secret::Secret::new(text)),
+                })
+            }
+            SelectResult::Cancelled | SelectResult::Back => self.answer(ApprovalDecision::Deny { note: None }),
+            _ => {
+                self.step = Some(Step::Secret(sel));
+                Some(self)
+            }
+        }
     }
 
     /// The turn it belonged to ended before it was answered.
@@ -311,6 +376,24 @@ impl ApproveState {
     }
 }
 
+/// Show control bytes and bidi formatting as visible escapes, not as UI instructions.
+/// Keep literal backslashes distinguishable from those escapes.
+pub fn approval_literal(text: &str, multiline: bool) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '\n' if multiline => out.push(c),
+            '\n' | '\r' | '\t' | '\\' => out.extend(c.escape_debug()),
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' => {
+                out.extend(c.escape_unicode());
+            }
+            c if c.is_control() => out.extend(c.escape_unicode()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// The body as at most 40 lines.
 fn truncated(body: &str) -> String {
     const MAX: usize = 40;
@@ -319,5 +402,16 @@ fn truncated(body: &str) -> String {
         body.to_string()
     } else {
         format!("{}\n… ({} more lines)", lines[..MAX].join("\n"), lines.len() - MAX)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::approval_literal;
+
+    #[test]
+    fn approval_details_do_not_interpret_terminal_controls_or_drop_whitespace() {
+        let cmd = "  printf '%s\\n'\tfoo\r\n\x1b[2J\u{202e}\n";
+        assert_eq!(approval_literal(cmd, true), "  printf '%s\\\\n'\\tfoo\\r\n\\u{1b}[2J\\u{202e}\n");
+        assert_eq!(approval_literal("/tmp/dir\nname", false), "/tmp/dir\\nname");
     }
 }

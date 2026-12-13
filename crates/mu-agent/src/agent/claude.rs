@@ -1008,7 +1008,7 @@ impl Agent {
             return ToolOutput::err(e);
         }
         let verdict = self.verdict_for(name, &args).await;
-        let (stop, _) = self.settle_verdict(tool_use_id, name, &args, verdict, cancel).await;
+        let (stop, _, command_secret) = self.settle_verdict(tool_use_id, name, &args, verdict, cancel).await;
         if let Some(o) = stop {
             return o;
         }
@@ -1020,6 +1020,7 @@ impl Agent {
             call_id: tool_use_id.to_string(),
             mode: self.active_mode().cloned(),
             wait_interrupt: None,
+            command_secret,
         };
         let mut out = if let Some(rt) = self.claude.as_mut() {
             let sub_tools = rt.subagent_tools.entry(agent_id.to_string()).or_insert_with(|| Tools::new(cwd, plugins));

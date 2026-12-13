@@ -97,6 +97,7 @@ fn request(shell: &Entity<Shell>, vcx: &mut VisualTestContext, key: SessionKey, 
         from: None,
         grant: None,
         models: Vec::new(),
+        secret: None,
     };
     let (reply, answer) = oneshot::channel::<ApprovalDecision>();
     std::mem::forget(answer);
