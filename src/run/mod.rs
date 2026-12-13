@@ -355,9 +355,11 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
             Armed::Agent { resumed } => {
                 signals::cancel_turn_on_sigusr1(handle.cmd.clone());
                 host.set_interactive();
+                let providers_serve = providers_ui.clone();
                 let local = mu_tui::host::local::LocalHost::new(providers_ui, ctx_ui, host.clone(), cwd_ui);
                 let init = serve::Init {
                     host: Rc::new(local),
+                    providers: Some(providers_serve),
                     cmd: handle.cmd,
                     ev: handle.ev,
                     notices: notice_rx,

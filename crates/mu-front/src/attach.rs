@@ -312,6 +312,7 @@ fn takes_control(c: &Command) -> bool {
             | Command::RefreshStatus
             | Command::RefreshTools
             | Command::ReloadContext
+            | Command::ReloadConfig
             | Command::ListPlans
             | Command::ListRewind
             | Command::OpenPlan(_)

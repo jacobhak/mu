@@ -317,6 +317,10 @@ impl Stream {
             self.commit_stable_thinking();
         }
     }
+
+    pub fn set_smooth(&mut self, smooth: bool) {
+        self.smooth = smooth;
+    }
 }
 
 #[cfg(test)]

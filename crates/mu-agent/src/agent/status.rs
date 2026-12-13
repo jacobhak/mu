@@ -279,7 +279,7 @@ impl Agent {
                 return;
             }
             if spec.is_antigravity()
-                && self.ports.providers.cfg.model_limits(&spec.id).and_then(|l| l.context_window).is_none()
+                && self.ports.providers.cfg().model_limits(&spec.id).and_then(|l| l.context_window).is_none()
                 && let Some(sz) = self.antigravity_context_window()
             {
                 spec.context_window = sz;
@@ -378,7 +378,7 @@ impl Agent {
     pub(crate) fn set_model(&mut self, sel: &str) {
         match self.ports.providers.resolve(sel) {
             Ok((spec, level)) => {
-                self.model.chain = model_chain(&self.ports.providers.cfg, sel, &spec.id);
+                self.model.chain = model_chain(&self.ports.providers.cfg(), sel, &spec.id);
                 if let Some(s) = self.session.as_mut() {
                     s.model_change(&spec.id);
                     s.custom("model_chain", json!(self.model.chain));

@@ -66,7 +66,7 @@ fn set_cwd(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |cwd: PathBuf| {
         let seq = l.set_cwd(cwd.clone());
         let l = l.clone();
-        let skills_user = l.providers.cfg.omp.skills.enable_claude_user;
+        let skills_user = l.providers.cfg().omp.skills.enable_claude_user;
         async move {
             let loaded = tokio::task::spawn_blocking(move || {
                 let untrusted = config::untrusted_files(&cwd, &paths::omp_agent_dir()).len();

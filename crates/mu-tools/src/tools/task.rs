@@ -294,7 +294,7 @@ impl Tools {
         let relayed_here = std::env::var("MU_TASK_RELAY").is_ok_and(|v| v == "1")
             || self.plugins.providers().is_some_and(|p| p.is_relayed());
         let relayed = relayed_here || specs.iter().any(|(_, agent, ..)| remote(agent).is_some());
-        let max_cost = self.plugins.providers().map_or(0.0, |p| p.cfg.mu.task.max_cost);
+        let max_cost = self.plugins.providers().map_or(0.0, |p| p.cfg().mu.task.max_cost);
         let relay = relayed.then(|| RelayServer {
             plugins: self.plugins.clone(),
             permissions: self.permissions.clone(),

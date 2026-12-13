@@ -161,6 +161,22 @@ struct App {
     /// Ports forwarded here for the jobs that listen on them; removed with the job or at exit.
     forwards: transfer::Forwards,
     github: github::Github,
+    github_resub: bool,
+    client_cfg: ClientConfig,
+}
+
+#[derive(Default)]
+pub(super) struct ClientConfig {
+    theme: mu_base::config::MuTheme,
+    keys: mu_base::config::MuKeys,
+    notify: bool,
+    switches: mu_base::config::MuNotify,
+    hide_thinking: bool,
+    smooth_streaming: bool,
+    display: mu_base::config::MuDisplay,
+    status_levels: mu_base::config::MuStatus,
+    hyperlinks: bool,
+    github: bool,
 }
 
 /// `run` is never called by a test, which builds its `App` and the handles itself.
@@ -295,6 +311,18 @@ pub async fn run(init: AppInit) -> RunOutcome {
     } = init;
     crate::text::line::set_hyperlinks(hyperlinks);
     crate::chat::blocks::set_limits(mu_front::layout::Limits::of(&display));
+    let client_cfg = ClientConfig {
+        theme: theme.clone(),
+        keys: keys.clone(),
+        notify,
+        switches,
+        hide_thinking,
+        smooth_streaming,
+        display,
+        status_levels,
+        hyperlinks,
+        github,
+    };
     let mut theme_warnings = theme::init(&theme);
     let (keys, key_warnings) = crate::keymap::Keymap::build(&keys);
     theme_warnings.extend(key_warnings);
@@ -378,6 +406,8 @@ pub async fn run(init: AppInit) -> RunOutcome {
         opened: Default::default(),
         forwards: Default::default(),
         github: github::Github::new(github),
+        github_resub: false,
+        client_cfg,
     };
     let (cols, rows) = app.screen.renderer.size();
     app.agent.set_size(cols, rows);
@@ -422,6 +452,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
     };
     let mut pushed = app.host.pushed();
     let mut gh_changes = app.github.subscribe();
+    let mut config_watch = mu_base::config::watch::ConfigWatcher::start(&app.move_home).ok();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     // The countdown above the composer while a prompt waits for its time.
     let mut clock = tokio::time::interval(Duration::from_secs(1));
@@ -480,11 +511,19 @@ pub async fn run(init: AppInit) -> RunOutcome {
             _ = tick.tick(), if app.busy() => app.on_tick(),
             _ = clock.tick(), if app.schedule_pending() || matches!(app.dialogs.shown, Some(Overlay::Usage { .. })) => app.screen.dirty = true,
             Ok(()) = gh_changes.changed() => {
-                if app.github.take_bell(&switches, app.agent.catching_up) {
+                if app.github.take_bell(&app.client_cfg.switches, app.agent.catching_up) {
                     app.ring();
                 }
                 app.screen.dirty = true;
             },
+            Some(()) = async {
+                match config_watch.as_mut() {
+                    Some(w) => w.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                app.reload_config(false);
+            }
             // The footer turns `cache cold` when the cache's TTL passes, with nothing else to redraw it.
             () = async { match cache_expiry { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => app.screen.dirty = true,
             _ = tokio::time::sleep_until(due.into()), if app.screen.wants_draw() => {}
@@ -494,6 +533,9 @@ pub async fn run(init: AppInit) -> RunOutcome {
                     None => std::future::pending().await,
                 }
             } => break,
+        }
+        if std::mem::take(&mut app.github_resub) {
+            gh_changes = app.github.subscribe();
         }
         app.sync_key_flow();
     }
@@ -680,5 +722,91 @@ impl App {
         self.screen.last_draw = Instant::now();
         self.screen.dirty = self.agent.revealing();
         Ok(())
+    }
+
+    /// Reloads the TUI's client config (`config.toml`) from disk, applying only changed sections
+    /// so in-session overrides (such as `/theme`) are preserved when unrelated keys change.
+    pub(super) fn reload_config(&mut self, report: bool) {
+        let cfg = match mu_base::config::Configs::try_reload_in(&self.move_home) {
+            Ok(c) => c,
+            Err(errs) => {
+                for e in errs {
+                    if report {
+                        self.error(&format!("config reload failed: {e}"));
+                    } else {
+                        self.notice(&format!("config reload failed: {e}"));
+                    }
+                }
+                return;
+            }
+        };
+        let mut dirty = false;
+
+        if cfg.mu.theme != self.client_cfg.theme {
+            for w in theme::init(&cfg.mu.theme) {
+                self.notice(&format!("warning: {w}"));
+            }
+            self.client_cfg.theme = cfg.mu.theme.clone();
+            dirty = true;
+        }
+        if cfg.mu.keys != self.client_cfg.keys {
+            let (km, key_warnings) = crate::keymap::Keymap::build(&cfg.mu.keys);
+            for w in key_warnings {
+                self.notice(&format!("warning: {w}"));
+            }
+            self.keys = km;
+            self.client_cfg.keys = cfg.mu.keys.clone();
+            dirty = true;
+        }
+        if cfg.omp.completion.notify != self.client_cfg.notify {
+            self.screen.notify = cfg.omp.completion.notify;
+            self.client_cfg.notify = cfg.omp.completion.notify;
+        }
+        if cfg.mu.notify != self.client_cfg.switches {
+            self.agent.set_notify(cfg.mu.notify);
+            self.client_cfg.switches = cfg.mu.notify;
+        }
+        let hide_thinking = cfg.hide_thinking_block();
+        if hide_thinking != self.client_cfg.hide_thinking {
+            self.agent.set_thinking_default(!hide_thinking);
+            self.client_cfg.hide_thinking = hide_thinking;
+            dirty = true;
+        }
+        let smooth = cfg.smooth_streaming();
+        if smooth != self.client_cfg.smooth_streaming {
+            self.agent.set_smooth_streaming(smooth);
+            self.client_cfg.smooth_streaming = smooth;
+        }
+        if cfg.mu.display != self.client_cfg.display {
+            crate::chat::blocks::set_limits(mu_front::layout::Limits::of(&cfg.mu.display));
+            if cfg.mu.display.fold != self.client_cfg.display.fold {
+                let fold = match cfg.mu.display.fold {
+                    Some(mu_base::config::DisplayFold::Expanded) => mu_front::block::Fold::Expanded,
+                    _ => mu_front::block::Fold::Folded,
+                };
+                self.agent.set_default_fold(fold);
+            }
+            self.client_cfg.display = cfg.mu.display;
+            dirty = true;
+        }
+        if cfg.mu.display.hyperlinks != self.client_cfg.hyperlinks {
+            crate::text::line::set_hyperlinks(cfg.mu.display.hyperlinks);
+            self.client_cfg.hyperlinks = cfg.mu.display.hyperlinks;
+            dirty = true;
+        }
+        if cfg.mu.status != self.client_cfg.status_levels {
+            self.screen.status_levels = cfg.mu.status;
+            self.client_cfg.status_levels = cfg.mu.status;
+            dirty = true;
+        }
+        if cfg.mu.github.enabled != self.client_cfg.github {
+            self.github = github::Github::new(cfg.mu.github.enabled);
+            self.client_cfg.github = cfg.mu.github.enabled;
+            self.github_resub = true;
+            dirty = true;
+        }
+        if dirty {
+            self.screen.dirty = true;
+        }
     }
 }

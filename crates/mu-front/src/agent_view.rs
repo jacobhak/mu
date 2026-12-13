@@ -290,6 +290,15 @@ impl AgentView {
         self
     }
 
+    pub fn set_notify(&mut self, cfg: MuNotify) {
+        self.notify_cfg = cfg;
+    }
+
+    pub fn set_smooth_streaming(&mut self, smooth: bool) {
+        self.fresh.1 = smooth;
+        self.stream.set_smooth(smooth);
+    }
+
     /// Where blocks start folded or expanded (`[display] fold`), here and after a replay.
     pub fn with_fold(mut self, fold: Fold) -> Self {
         self.start_fold = fold;

@@ -346,7 +346,8 @@ impl Agent {
     /// Lets the quota tracker read Antigravity's limits through `agy usage`. The program is found at
     /// each read, so installing it mid-session works.
     pub(super) fn install_antigravity_quota(&self) {
-        let cfg = &self.ports.providers.cfg.mu.antigravity;
+        let cfg_snap = self.ports.providers.cfg();
+        let cfg = &cfg_snap.mu.antigravity;
         let base_dir = mu_common::paths::Home::from_env().profile_home();
         let source = quota_source(cfg.command.clone(), base_dir, cfg.enabled);
         self.costs.quota.borrow_mut().set_local(Some(source));
@@ -406,7 +407,8 @@ impl Agent {
     }
 
     pub(super) fn resolve_antigravity_env(&self) -> Result<(PathBuf, Option<PathBuf>, Option<String>), String> {
-        let cfg = &self.ports.providers.cfg.mu.antigravity;
+        let cfg_snap = self.ports.providers.cfg();
+        let cfg = &cfg_snap.mu.antigravity;
         if !cfg.enabled {
             return Err("Antigravity runtime is disabled (`[antigravity] enabled = false` in config.toml)".into());
         }
@@ -1135,7 +1137,7 @@ impl Agent {
                 let mut changed = false;
                 let msg_len = self.messages.len();
                 let explicit_window =
-                    self.ports.providers.cfg.model_limits(&self.model.model.id).and_then(|l| l.context_window);
+                    self.ports.providers.cfg().model_limits(&self.model.model.id).and_then(|l| l.context_window);
                 if let Some(rt) = self.antigravity.as_mut() {
                     if used > 0 {
                         rt.context_used = Some((used, msg_len));

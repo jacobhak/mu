@@ -45,7 +45,8 @@ impl RelayAllow {
     /// The models of a task that runs on `role` (its fallback chain included) and the `smol` role a
     /// worker titles its session with. `extra` are the model selectors of the task's agent file.
     pub fn for_task(p: &Providers, role: &str, extra: &[String]) -> Self {
-        let cfg = &p.cfg;
+        let cfg_rc = p.cfg();
+        let cfg = &*cfg_rc;
         let mut roles: Vec<String> = Vec::new();
         let mut selectors: Vec<String> = Vec::new();
         let mut add = |r: &str| {

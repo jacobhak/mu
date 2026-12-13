@@ -351,7 +351,7 @@ impl Default for MuGithub {
 /// Each prints JSON lines in the shape of `mu agent list --json`, plus `host` and `hint` (and
 /// optionally `attach`, a command that opens the row); see docs/remote-contracts.md. Unset, the list is
 /// `mu-remote rows` when mu-remote is installed; any list, `[]` included, replaces that.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuSessions {
     pub sources: Option<Vec<Vec<String>>>,
@@ -381,7 +381,7 @@ fn default_sources(beside: Option<&std::path::Path>, path: Option<&std::ffi::OsS
 
 /// `[keys.<context>]`: `action = "chord"` or `action = ["chord", ...]`. The UI owns the context and
 /// action names and the chord syntax (docs/keys.md); this only carries the table.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct MuKeys(pub std::collections::BTreeMap<String, std::collections::BTreeMap<String, KeySpec>>);
 
@@ -603,7 +603,7 @@ impl Default for MuAsk {
 /// `mu --headless`; any other kind, and every kind when either is empty, runs here. `max_cost` is
 /// the most (USD) the model calls a launched worker makes through its parent may cost, per worker; 0
 /// turns the cap off.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct MuTask {
     pub soft_request_budget: u32,
@@ -627,7 +627,7 @@ impl Default for MuTask {
 /// session resumes like any other. `state_key = "ssh"` encrypts the agent's credentials at rest under a key a
 /// client unlocks with its SSH key; `state_key_file` and `state_key_command` give an unattended 32-byte key
 /// instead (the file wins), and imply encryption.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuAgent {
     pub notify_command: Option<String>,
@@ -647,7 +647,7 @@ pub enum StateKey {
 }
 
 /// `[mcp]`: `lifetime` of MCP server processes (`session`, `idle:10m`, `call`); default `session`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuMcp {
     pub lifetime: String,
@@ -655,14 +655,14 @@ pub struct MuMcp {
 
 /// `[gateway]`: `plugin` names the installed plugin that serves as the gateway; unset, the first
 /// loaded plugin with `provider = "gateway"`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuGateway {
     pub plugin: Option<String>,
 }
 
 /// `[edit]`: `mode = "hashline"` (default) or `"sloppy"` (find/replace by text, no tags).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuEdit {
     pub mode: String,
@@ -725,7 +725,7 @@ impl ToolsExperiment {
 }
 
 /// `[update]`: `check = false` turns off the daily release check at startup.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuUpdate {
     pub check: bool,
@@ -739,14 +739,14 @@ impl Default for MuUpdate {
 
 /// `[secrets]`: `env` names extra environment variables whose values count as secrets. Redaction
 /// itself cannot be turned off.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuSecrets {
     pub env: Vec<String>,
 }
 
 /// `[display]`: settings that otherwise come from omp's `config.yml`.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuDisplay {
     /// Hide the model's thinking blocks; unset follows omp's `hideThinkingBlock`.
@@ -806,7 +806,7 @@ fn lenient_fold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Display
 }
 
 /// `[theme]`: palette source, accent and card style.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuTheme {
     /// Bundled or ~/.mu/themes name | "terminal" | "omarchy" | path to a colors.toml. Default "tokyo-night".
     pub source: String,

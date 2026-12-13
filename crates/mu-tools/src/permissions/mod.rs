@@ -79,7 +79,7 @@ struct Project {
 /// The per-session permission state, shared by the agent and `Tools`.
 pub struct Permissions {
     mode: Cell<PermissionMode>,
-    readonly_bash: bool,
+    readonly_bash: Cell<bool>,
     global: RefCell<RuleSet>,
     project: RefCell<Option<Project>>,
     session: RefCell<RuleSet>,
@@ -90,7 +90,7 @@ impl Default for Permissions {
     fn default() -> Self {
         Self {
             mode: Cell::new(PermissionMode::Yolo),
-            readonly_bash: true,
+            readonly_bash: Cell::new(true),
             global: RefCell::new(RuleSet::default()),
             project: RefCell::new(None),
             session: RefCell::new(RuleSet::default()),
@@ -103,7 +103,7 @@ impl Permissions {
     pub fn new(cfg: &MuPermissions) -> Self {
         Self {
             mode: Cell::new(cfg.mode),
-            readonly_bash: cfg.readonly_bash,
+            readonly_bash: Cell::new(cfg.readonly_bash),
             global: RefCell::new(cfg.rules.clone()),
             project: RefCell::new(None),
             session: RefCell::new(RuleSet::default()),
@@ -130,7 +130,18 @@ impl Permissions {
     }
 
     pub fn readonly_bash(&self) -> bool {
-        self.readonly_bash
+        self.readonly_bash.get()
+    }
+
+    /// Applies reloaded `[permissions]` config: updates `mode` only when the configured mode
+    /// actually changed (preserving in-session toggles), updates `readonly_bash`, and replaces
+    /// global rules while keeping session and project grants.
+    pub fn reload(&self, old: &MuPermissions, new: &MuPermissions) {
+        if new.mode != old.mode {
+            self.mode.set(new.mode);
+        }
+        self.readonly_bash.set(new.readonly_bash);
+        *self.global.borrow_mut() = new.rules.clone();
     }
 
     /// Resolves the project root, its key and its stored grants, once.
@@ -236,7 +247,7 @@ impl Permissions {
         };
         Gate {
             mode: self.mode.get(),
-            readonly_bash: self.readonly_bash,
+            readonly_bash: self.readonly_bash.get(),
             root,
             mu_home: physical(&paths::mu_home()),
             rules: [
@@ -1129,6 +1140,25 @@ mod tests {
         let Verdict::Ask(req) = verdict(&p, &t, "FOO=1 cargo test") else { panic!() };
         assert!(req.grant.is_none(), "an assignment is never covered by a grant");
         std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn reload_preserves_session_mode_toggle_unless_config_mode_changed() {
+        let old = MuPermissions { mode: PermissionMode::Ask, readonly_bash: true, rules: RuleSet::default() };
+        let p = Permissions::new(&old);
+        p.set_mode(PermissionMode::Yolo);
+
+        // Unrelated config reload (mode stayed Ask) keeps the in-session Yolo toggle.
+        let same_mode = MuPermissions { mode: PermissionMode::Ask, readonly_bash: false, rules: RuleSet::default() };
+        p.reload(&old, &same_mode);
+        assert_eq!(p.mode(), PermissionMode::Yolo);
+        assert!(!p.readonly_bash());
+
+        // Changing [permissions] mode on disk updates the runtime mode.
+        let new_mode = MuPermissions { mode: PermissionMode::Edits, readonly_bash: true, rules: RuleSet::default() };
+        p.reload(&same_mode, &new_mode);
+        assert_eq!(p.mode(), PermissionMode::Edits);
+        assert!(p.readonly_bash());
     }
 
     #[test]

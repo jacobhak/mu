@@ -30,7 +30,7 @@ pub(super) fn refused_of(ctx: &Context) -> Vec<RefusedImport> {
 async fn reload(l: &Rc<Local>) -> Result<Vec<RefusedImport>, String> {
     let cwd = l.cwd();
     let seq = l.set_cwd(cwd.clone());
-    let skills_user = l.providers.cfg.omp.skills.enable_claude_user;
+    let skills_user = l.providers.cfg().omp.skills.enable_claude_user;
     let ctx = tokio::task::spawn_blocking(move || load_context(&cwd, skills_user))
         .await
         .map_err(|e| format!("cannot reload the context: {e}"))?;

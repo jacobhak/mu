@@ -61,6 +61,121 @@ async fn turn_answered(
 }
 
 #[test]
+fn automatic_reload_changes_permissions_before_the_next_call_of_an_active_turn() {
+    run_active_reload(false);
+}
+
+#[test]
+fn explicit_reload_updates_permissions_during_the_turn_without_replacing_the_cli_mode() {
+    run_active_reload(true);
+}
+
+fn run_active_reload(explicit: bool) {
+    run(async {
+        let dir = crate::testing::tmp_dir();
+        let home = Home::at(dir.clone());
+        std::fs::create_dir_all(home.mu_home()).unwrap();
+        let config = home.mu_home().join("config.toml");
+        let models = home.profile_home().join("models.toml");
+        std::fs::write(&config, "[ask]\nnudge = false\n[permissions]\nmode = 'ask'\n").unwrap();
+        let run_cfg = if explicit { ask() } else { RunConfig::default() };
+        let script = vec![
+            Ok(assistant(
+                vec![
+                    bash_call("pause", "touch permission-pause"),
+                    bash_call("next", "ls"),
+                    bash_call("blocked", "pwd"),
+                ],
+                StopReason::ToolUse,
+            )),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ];
+        let (a, mut events) = agent_in(script, Configs::load_in(&home), run_cfg, &dir);
+        let (cmd, rx) = unbounded_channel();
+        let (changed, changes) = unbounded_channel();
+        let task = tokio::task::spawn_local(a.run_with_config_changes(rx, home, (!explicit).then_some(changes)));
+        cmd.send(Command::Prompt("go".into())).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let reply = loop {
+                match events.recv().await.unwrap() {
+                    AgentEvent::Approve { request, reply } => {
+                        assert_eq!(request.call_id, "pause");
+                        break reply;
+                    }
+                    AgentEvent::TurnEnd { .. } => panic!("expected a call paused for approval"),
+                    _ => {}
+                }
+            };
+            std::fs::write(
+                &config,
+                "[ask]\nnudge = false\n[permissions]\nmode = 'yolo'\nreadonly_bash = false\n\
+                 [permissions.rules]\nbash = { 'pwd' = 'deny' }\n",
+            )
+            .unwrap();
+            if explicit {
+                cmd.send(Command::ReloadConfig).unwrap();
+            } else {
+                // A valid mode change must not take effect alongside a malformed models.toml.
+                std::fs::write(&models, "[sets.main\n").unwrap();
+                changed.send(()).unwrap();
+                loop {
+                    match events.recv().await.unwrap() {
+                        AgentEvent::Notice(s) if s.contains("config reload failed") => break,
+                        AgentEvent::PermissionMode(m) => panic!("malformed reload changed mode to {m:?}"),
+                        _ => {}
+                    }
+                }
+                std::fs::remove_file(models).unwrap();
+                changed.send(()).unwrap();
+            }
+            loop {
+                match events.recv().await.unwrap() {
+                    AgentEvent::Notice(s) if explicit && s == "reloaded config" => break,
+                    AgentEvent::PermissionMode(PermissionMode::Yolo) if !explicit => break,
+                    AgentEvent::TurnEnd { .. } => panic!("turn ended before the reload"),
+                    _ => {}
+                }
+            }
+            let deny = || ApprovalDecision::Deny { note: Some("not needed".into()) };
+            reply.send(deny()).unwrap();
+            let mut saw_next = false;
+            let mut saw_blocked = false;
+            let mut asked_next = false;
+            loop {
+                match events.recv().await.unwrap() {
+                    AgentEvent::Approve { request, reply } => {
+                        assert!(explicit, "automatic reload should have switched the gate to yolo");
+                        assert_eq!(request.call_id, "next");
+                        asked_next = true;
+                        reply.send(deny()).unwrap();
+                    }
+                    AgentEvent::ToolEnd { id, output, .. } if id == "next" => {
+                        saw_next = true;
+                        assert_eq!(output.is_error, explicit, "{}", output.text);
+                    }
+                    AgentEvent::ToolEnd { id, output, .. } if id == "blocked" => {
+                        saw_blocked = true;
+                        assert!(output.is_error && output.text.contains("permission rule"), "{}", output.text);
+                    }
+                    AgentEvent::TurnEnd { aborted } => {
+                        assert!(!aborted);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_next && saw_blocked);
+            assert_eq!(asked_next, explicit);
+            cmd.send(Command::Exit).unwrap();
+            task.await.unwrap();
+        })
+        .await
+        .expect("reload and the second call must happen while the original turn is active");
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
+#[test]
 fn a_deny_with_a_note_does_not_run_the_call_and_the_turn_goes_on() {
     run(async {
         let script = vec![

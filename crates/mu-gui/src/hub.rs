@@ -35,6 +35,8 @@ pub enum HubEvent {
     Polled,
     /// A followed agent's status changed: the list reads it again.
     Changed,
+    /// `config.toml` or `models.toml` changed on disk (or `/reload` ran).
+    ConfigReloaded,
 }
 
 /// What one poll read: this machine's agents (or why they could not be listed), the session sources' rows, and the
@@ -56,6 +58,8 @@ pub struct Hub {
     /// it runs less often than the poll).
     recent_at: Option<Instant>,
     ticker: Option<Task<()>>,
+    config_watch: Option<Task<()>>,
+    reloaded: Option<Result<std::rc::Rc<mu_base::config::Configs>, Vec<String>>>,
     watch: Entity<Watch>,
     _watch: Subscription,
     /// Posts the notifications of the followed agents; the windows' sessions post their own.
@@ -124,6 +128,8 @@ impl Hub {
             poll_asked: None,
             recent_at: None,
             ticker: None,
+            config_watch: None,
+            reloaded: None,
             watch,
             _watch,
             notifier: Self::notifier(notify),
@@ -180,6 +186,64 @@ impl Hub {
         &self.watch
     }
 
+    pub fn reloaded_config(&self) -> Option<&Result<std::rc::Rc<mu_base::config::Configs>, Vec<String>>> {
+        self.reloaded.as_ref()
+    }
+
+    /// Reloads `config.toml` and `models.toml` off the UI thread and notifies every window on this profile.
+    pub fn reload_config(&mut self, cx: &mut Context<Self>) {
+        let home = self.home.clone();
+        cx.spawn(async move |this, cx| {
+            let res =
+                guard::spawn(cx.background_executor(), move || mu_base::config::Configs::try_reload_in(&home)).await;
+            ux::gone::update(&this, cx, |h, cx| {
+                h.reloaded = Some(res.map(std::rc::Rc::new));
+                cx.emit(HubEvent::ConfigReloaded);
+            });
+        })
+        .detach();
+    }
+
+    fn start_config_watch(&mut self, cx: &mut Context<Self>) {
+        if self.config_watch.is_some() {
+            return;
+        }
+        let home = self.home.clone();
+        self.config_watch = Some(cx.spawn(async move |this, cx| {
+            let start_home = home.clone();
+            let started = guard::spawn(cx.background_executor(), move || {
+                mu_base::config::watch::ConfigWatcher::start_parts(&start_home)
+            })
+            .await;
+            let (_guard, mut rx) = match started {
+                Ok(parts) => parts,
+                Err(e) => {
+                    ux::gone::update(&this, cx, |h, cx| {
+                        h.reloaded = Some(Err(vec![format!("cannot watch config files: {e}")]));
+                        cx.emit(HubEvent::ConfigReloaded);
+                    });
+                    return;
+                }
+            };
+            while rx.recv().await.is_some() {
+                let reload_home = home.clone();
+                let res = guard::spawn(cx.background_executor(), move || {
+                    mu_base::config::Configs::try_reload_in(&reload_home)
+                })
+                .await;
+                if this
+                    .update(cx, |h, cx| {
+                        h.reloaded = Some(res.map(std::rc::Rc::new));
+                        cx.emit(HubEvent::ConfigReloaded);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
     /// Takes in `[sessions] sources` (call before `start`) and the `[notify]` switches.
     pub fn configure(&mut self, sources: Vec<Vec<String>>, notify: MuNotify, cx: &mut Context<Self>) {
         self.remote_history.retain(|source, _| sources.contains(source));
@@ -206,6 +270,7 @@ impl Hub {
                 }
             }));
         }
+        self.start_config_watch(cx);
         self.poll(cx);
     }
 

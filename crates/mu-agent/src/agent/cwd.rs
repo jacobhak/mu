@@ -35,7 +35,7 @@ impl Agent {
     }
 
     fn restores_cwd(&self) -> bool {
-        self.ports.providers.cfg.mu.cwd.restore && !self.tools.mirror && self.cwd != self.origin_cwd
+        self.ports.providers.cfg().mu.cwd.restore && !self.tools.mirror && self.cwd != self.origin_cwd
     }
 
     /// `/new`: back to the directory the agent started in, unless `[cwd] restore` is off.
@@ -57,7 +57,7 @@ impl Agent {
 
     /// Derives the context (AGENTS.md, rules, skills, commands, agents) for `dir` again.
     fn load_context(&mut self, dir: &Path) {
-        let ctx = Context::load_for(dir, &self.ports.providers.cfg);
+        let ctx = Context::load_for(dir, &self.ports.providers.cfg());
         for w in &ctx.warnings {
             self.notice(format!("warning: {w}"));
         }

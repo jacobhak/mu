@@ -91,7 +91,7 @@ pub(super) fn no_gateway() -> endpoint::GatewaySource {
 }
 
 pub struct Providers {
-    pub cfg: Rc<Configs>,
+    cfg: RefCell<Rc<Configs>>,
     pub(super) client: OnceCell<reqwest::Client>,
     pub(super) gw_models: RefCell<Option<Vec<GatewayModel>>>,
     /// `gw_models` came from the running gateway, not the on-disk cache.
@@ -110,6 +110,16 @@ pub struct Providers {
 }
 
 impl Providers {
+    /// The current configuration snapshot.
+    pub fn cfg(&self) -> Rc<Configs> {
+        self.cfg.borrow().clone()
+    }
+
+    /// Replaces the configuration snapshot and returns the previous one.
+    pub fn set_cfg(&self, cfg: Rc<Configs>) -> Rc<Configs> {
+        self.cfg.replace(cfg)
+    }
+
     /// Looks up a running gateway without starting one; for the quota tracker.
     pub fn gateway_peek_fn(&self) -> endpoint::PeekFn {
         self.gateway.peek_fn()
@@ -144,7 +154,7 @@ impl Providers {
     ) -> Self {
         let registry = Registry::at(store.path().with_file_name("providers.toml"));
         Self {
-            cfg,
+            cfg: RefCell::new(cfg),
             client: OnceCell::new(),
             gw_models: RefCell::new(load_cache()),
             gw_fresh: std::cell::Cell::new(false),
@@ -238,7 +248,8 @@ impl Providers {
             }
             self.is_direct(p).then(|| direct_spec(p, m)).flatten()
         };
-        let resolved = models::resolve(sel, &self.cfg, self.gw_models.borrow().as_deref(), &direct);
+        let cfg = self.cfg();
+        let resolved = models::resolve(sel, &cfg, self.gw_models.borrow().as_deref(), &direct);
         if locked.get() {
             return Err(mu_common::sealed::SealedError::Locked.into());
         }
@@ -392,7 +403,8 @@ impl Providers {
                 _ = cancel.cancelled() => return Err(ProviderError::Aborted),
             }
         }
-        let max_attempts = self.cfg.mu.retry.max_attempts();
+        let cfg = self.cfg();
+        let max_attempts = cfg.mu.retry.max_attempts();
         let mut attempt = 1;
         let mut rekeyed = false;
         loop {
@@ -400,12 +412,12 @@ impl Providers {
                 Err(ProviderError::RateLimit { msg, retry_after }) => {
                     let retry_after = retry_after.or_else(|| retry::hint(&msg));
                     if let Some(limit) = threshold {
-                        let retry_limit = self.cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req));
+                        let retry_limit = cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req));
                         if retry_after.is_none_or(|d| d > limit || d > retry_limit) || attempt >= max_attempts {
                             return Err(ProviderError::RateLimit { msg, retry_after });
                         }
                     } else {
-                        let limit = self.cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req));
+                        let limit = cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req));
                         if let Some(e) = retry::too_long(retry_after, limit) {
                             return Err(e);
                         }
@@ -425,7 +437,7 @@ impl Providers {
                     // A relayed error carries its wait in the text; it is held to the same limit as a header.
                     let retry_after = retry_after.or_else(|| retry::hint(&msg));
                     if retry_after.is_some() {
-                        let limit = self.cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req));
+                        let limit = cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req));
                         if let Some(e) = retry::too_long(retry_after, limit) {
                             return Err(e);
                         }
@@ -467,7 +479,7 @@ impl Providers {
         let limit = if resp.status().is_success() {
             Duration::ZERO
         } else {
-            self.cfg.mu.retry.policy(&req.model.provider).limit(retry::context_fill(req))
+            self.cfg().mu.retry.policy(&req.model.provider).limit(retry::context_fill(req))
         };
         let resp = check_status(resp, &route, self.store.path(), rekeyed, limit, cancel, failover).await?;
         let result = pump_sse(resp, format.decoder(req), &route, cancel, ev).await;
@@ -807,9 +819,11 @@ mod chatgpt_route_tests {
                 }
                 let (api, seen) = fake_server(vec![reply]).await;
                 let (auth, _) = fake_server(vec![refresh_reply()]).await;
-                let (mut p, d) = plan(&auth, &api);
+                let (p, d) = plan(&auth, &api);
                 if let Some(wait) = max_wait {
-                    Rc::get_mut(&mut p.cfg).unwrap().mu.retry.max_wait = Some(wait.into());
+                    let mut c = Configs::default();
+                    c.mu.retry.max_wait = Some(wait.into());
+                    p.set_cfg(Rc::new(c));
                 }
                 let (spec, _) = p.resolve("openai-chatgpt/gpt-5.5").unwrap();
                 let msgs = [Message::user("ping")];
@@ -1149,8 +1163,8 @@ mod native_route_tests {
             ];
             for (toml, retry) in configs {
                 let (base, _) = fake_server(vec![reply()]).await;
-                let (mut p, d2) = providers(entry("test-key", &base));
-                p.cfg = Rc::new(Configs { mu: MuConfig { retry, ..Default::default() }, ..Default::default() });
+                let (p, d2) = providers(entry("test-key", &base));
+                p.set_cfg(Rc::new(Configs { mu: MuConfig { retry, ..Default::default() }, ..Default::default() }));
                 let (spec, _) = p.resolve("anthropic/claude-sonnet-5-5").unwrap();
                 let msgs = [Message::user("ping")];
                 let req = Request {

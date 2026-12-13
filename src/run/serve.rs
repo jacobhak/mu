@@ -44,6 +44,7 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 pub struct Init {
     pub host: Rc<dyn Host>,
+    pub providers: Option<Rc<mu_provider::provider::client::Providers>>,
     pub cmd: UnboundedSender<Command>,
     pub ev: UnboundedReceiver<AgentEvent>,
     /// Plugin and start-up notices; nobody reads them, so they go to stderr.
@@ -136,6 +137,8 @@ struct Server {
     hosted: Option<ClientInfo>,
     /// Open tunnels, by id: where the client's lines for each go.
     tunnels: HashMap<u64, UnboundedSender<String>>,
+    providers: Option<Rc<mu_provider::provider::client::Providers>>,
+    last_cfg: Option<Rc<mu_base::config::Configs>>,
     config: MuAgent,
     notify: MuNotify,
     /// `[agent] idle_stop`, when set and valid.
@@ -263,6 +266,8 @@ impl Server {
             process_token: uuid::Uuid::new_v4().to_string(),
             hosted: None,
             tunnels: HashMap::new(),
+            providers: None,
+            last_cfg: None,
             config,
             notify,
             idle_stop,
@@ -368,6 +373,28 @@ impl Server {
             owner::set_attention(|a| a.waiting = flag);
         }
         self.idle();
+    }
+
+    /// Picks up `[agent]` and `[notify]` changes after the agent reloads `config.toml`.
+    fn sync_config(&mut self) {
+        let Some(p) = &self.providers else { return };
+        let cfg = p.cfg();
+        if self.last_cfg.as_ref().is_some_and(|prev| Rc::ptr_eq(prev, &cfg)) {
+            return;
+        }
+        if cfg.mu.agent.idle_stop != self.config.idle_stop {
+            self.idle_stop = cfg.mu.agent.idle_stop.as_deref().and_then(|s| {
+                let d = parse_duration(s);
+                if d.is_none() {
+                    eprintln!("mu agent: idle_stop {s:?} is not a duration; the agent does not stop when idle");
+                }
+                d
+            });
+            self.idle();
+        }
+        self.config = cfg.mu.agent.clone();
+        self.notify = cfg.mu.notify;
+        self.last_cfg = Some(cfg);
     }
 
     /// Starts or clears the idle clock of `idle_stop`: idle is no turn, nothing waiting and no connection.
@@ -903,9 +930,11 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
 }
 
 pub async fn run(init: Init) -> i32 {
-    let Init { host, cmd, mut ev, mut notices, resumed, config, notify, deferred_model } = init;
+    let Init { host, providers, cmd, mut ev, mut notices, resumed, config, notify, deferred_model } = init;
     let (replies_tx, mut replies) = unbounded_channel::<(u64, String)>();
     let mut server = Server::new(host, cmd, config, notify, replies_tx);
+    server.last_cfg = providers.as_ref().map(|p| p.cfg());
+    server.providers = providers;
     server.deferred_model = deferred_model;
     server.sealed = mu_common::sealed::is_initialised(&paths::profile_home());
     // Before the socket exists: whoever reads the first line may signal at once.
@@ -960,6 +989,7 @@ pub async fn run(init: Init) -> i32 {
     let mut next_id = 0u64;
     let mut asked_to_stop = false;
     loop {
+        server.sync_config();
         let expiry = server.next_expiry();
         let idle_at = server.idle_deadline();
         tokio::select! {
