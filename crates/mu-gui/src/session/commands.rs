@@ -11,13 +11,6 @@ impl SessionView {
         {
             return false;
         }
-        if matches!(name, "login" | "logout" | "mcp" | "roles")
-            && self.agent.running
-            && self.host_name != mu_common::host::name()
-        {
-            self.notice(mu_front::commands::BUSY);
-            return true;
-        }
         if name == "copy" {
             if arg == "local" {
                 self.copy_local(cx);

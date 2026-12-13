@@ -547,7 +547,12 @@ impl App {
             OverlayEvent::ContextTrust(true, dirs) => self.trust_context_dirs(Some(dirs)),
             OverlayEvent::ContextTrust(false, _) => {}
             OverlayEvent::MoveSession { request, path, cwd } => self.confirm_move(request, &path, &cwd),
-            OverlayEvent::SetModel(id) => self.send(Command::SetModel(id)),
+            OverlayEvent::SetModel(id) => {
+                if self.agent.running {
+                    self.notice(&format!("switching to {id} at the next step"));
+                }
+                self.send(Command::SetModel(id));
+            }
             OverlayEvent::LoadRoleModels => self.request_role_models(),
             OverlayEvent::SaveThreshold { threshold } => {
                 self.flows.model_request_seq += 1;

@@ -252,6 +252,9 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
                 Some(Command::Compact(focus)) => {
                     q.inbox.borrow_mut().compact = Some(focus);
                 }
+                Some(Command::SetModel(sel)) => {
+                    q.inbox.borrow_mut().model = Some(sel);
+                }
                 Some(Command::Cancel) => {
                     // Esc drops a compaction queued for this turn along with the turn itself.
                     let n = q.backlog.len();

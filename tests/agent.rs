@@ -2237,7 +2237,7 @@ fn a_follower_that_does_not_attend_does_not_keep_an_idle_agent_alive() {
 }
 
 #[test]
-fn a_model_switch_takes_effect_idle_and_after_a_running_turn() {
+fn a_model_switch_takes_effect_idle_and_at_the_next_step_of_a_turn() {
     let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
     let cwd = mu_testutil::tmp();
     let agent = ask_mode_agent(&home, &cwd, "");
@@ -2256,7 +2256,5 @@ fn a_model_switch_takes_effect_idle_and_after_a_running_turn() {
     c.command(AgentCommand::SetModel(MODEL.into()));
     c.send(&ClientLine::Command(allow()));
     let seen = c.until(|v| event_is(v, "TurnEnd"));
-    assert!(!seen.is_empty());
-    let seen = c.until(|v| v["event"]["Event"]["Status"]["model_id"] == MODEL);
-    assert_eq!(status_model(&seen).as_deref(), Some(MODEL), "{seen:?}");
+    assert_eq!(status_model(&seen).as_deref(), Some(MODEL), "model switched before TurnEnd: {seen:?}");
 }

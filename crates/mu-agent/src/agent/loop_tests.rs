@@ -2340,6 +2340,55 @@ fn mid_turn_compact_runs_at_next_tool_round_boundary() {
 }
 
 #[test]
+fn mid_turn_set_model_applies_before_the_next_step() {
+    run(async {
+        let script = vec![
+            Ok(assistant(
+                vec![Block::ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({ "path": "Cargo.toml" }),
+                }],
+                StopReason::ToolUse,
+            )),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ];
+        let (a, mut rx) = agent_with(script, Configs::default());
+        let (tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Command::Prompt("read cargo".to_string().into())).unwrap();
+
+        let tx_bg = tx.clone();
+        let watcher = tokio::task::spawn_local(async move {
+            let mut events = Vec::new();
+            let mut sent_model = false;
+            while let Some(ev) = rx.recv().await {
+                if !sent_model && matches!(ev, AgentEvent::ToolStart { .. }) {
+                    tx_bg.send(Command::SetModel("anthropic/switched".into())).unwrap();
+                    sent_model = true;
+                }
+                let done = matches!(ev, AgentEvent::TurnEnd { .. });
+                events.push(ev);
+                if done {
+                    tx_bg.send(Command::Exit).unwrap();
+                    break;
+                }
+            }
+            events
+        });
+
+        a.run(cmd_rx).await;
+        let events = watcher.await.unwrap();
+        let tool_end = events.iter().position(|e| matches!(e, AgentEvent::ToolEnd { .. })).expect("tool end");
+        let switched = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::Status(s) if s.model_id == "anthropic/switched"))
+            .expect("model status updated");
+        let turn_end = events.iter().position(|e| matches!(e, AgentEvent::TurnEnd { .. })).expect("turn end");
+        assert!(tool_end < switched && switched < turn_end, "model switched before the next step");
+    });
+}
+
+#[test]
 fn manual_compact_honors_small_context_and_recompact_with_focus() {
     run(async {
         let script = vec![

@@ -44,27 +44,27 @@ pub static COMMANDS: [Command; 44] = [
     cmd("fork", "Continue in a copy of this session; the original stays as it is"),
     cmd("rewind", "Go back to before an earlier prompt, or to after an earlier reply"),
     cmd("retry", "Resend the last request after a failed or aborted turn"),
-    cmd("roles", "Edit saved model roles [@role]"),
-    cmd("model", "Switch this session's model"),
-    cmd("modelset", "Switch model sets [name | new | delete | rename | import]"),
-    cmd("login", "Sign in with ChatGPT, add an API key, or add a custom endpoint"),
-    cmd("logout", "Remove a stored API key, or sign out of ChatGPT"),
-    cmd("web", "Choose the web search backend"),
+    cmd("roles", "Edit saved model roles [@role]").busy_ok(),
+    cmd("model", "Switch this session's model; applies at the next step if busy").busy_ok(),
+    cmd("modelset", "Switch model sets [name | new | delete | rename | import]").busy_ok(),
+    cmd("login", "Sign in with ChatGPT, add an API key, or add a custom endpoint").busy_ok(),
+    cmd("logout", "Remove a stored API key, or sign out of ChatGPT").busy_ok(),
+    cmd("web", "Choose the web search backend").busy_ok(),
     cmd("thinking", "Set the thinking level").busy_ok(),
     cmd("permissions", "Show or set tool permissions: ask, edits or yolo").busy_ok(),
     cmd("compact", "Compact the context [focus]; runs at the next step if busy").busy_ok(),
     cmd("review", "Review changes against the approved plan [focus]"),
     cmd("refresh", "Refresh Git and gateway quota status").busy_ok(),
     cmd("session", "Show the session file, title and local:// directory").busy_ok(),
-    cmd("rename", "Rename this session").needs_arg(),
+    cmd("rename", "Rename this session").needs_arg().busy_ok(),
     cmd("move", "Move this session and its Git workspace to a trusted remote or local").needs_arg(),
     cmd("todo", "Show the todo list").busy_ok(),
     cmd("skills", "List skills").busy_ok(),
     cmd("plugins", "List plugins").busy_ok(),
     cmd("theme", "Pick a colour theme, previewed live, and save it [name]").busy_ok(),
-    cmd("mcp", "Manage MCP servers (picker; or add, import, remove, enable, test…)"),
-    cmd("context", "Directories context files may @-import from [trust [dir] | untrust dir | list]"),
-    cmd("hotkeys", "Show key bindings"),
+    cmd("mcp", "Manage MCP servers (picker; or add, import, remove, enable, test…)").busy_ok(),
+    cmd("context", "Directories context files may @-import from [trust [dir] | untrust dir | list]").busy_ok(),
+    cmd("hotkeys", "Show key bindings").busy_ok(),
     cmd("copy", "Copy a reply, code block or command").busy_ok(),
     cmd("reply", "Quote parts of the last reply into the composer").busy_ok(),
     cmd("open", "Open a file of the agent's machine here [path]; no path lists touched or mentioned files").busy_ok(),
@@ -80,7 +80,7 @@ pub static COMMANDS: [Command; 44] = [
     .busy_ok(),
     cmd("schedule", "Send a prompt later [<delay> <prompt> | list | cancel [N|all]]").needs_arg().busy_ok(),
     cmd("plans", "Approve, refine or drop a parked plan"),
-    cmd("memory", "Show and edit memory: files, notes and history; revert a commit"),
+    cmd("memory", "Show and edit memory: files, notes and history; revert a commit").busy_ok(),
     cmd("deliver", "Implement, review and commit a parked plan in a worktree [id]"),
 ];
 
@@ -111,12 +111,17 @@ pub const CONTEXT_SUBCOMMANDS: [(&str, &str); 4] = [
 ];
 
 /// What a front end says when a command that needs an idle session is given during a turn.
-pub const BUSY: &str = "busy — Esc to abort first";
+pub const BUSY: &str = "a turn is running — wait for it to finish, or Esc to abort";
 
-/// The refusal for running `/name` while a turn is in progress: a built-in that may not run then, or any command
-/// that is not a built-in (a skill, a user command). `None` when it may run.
-pub fn busy_refusal(name: &str, running: bool) -> Option<&'static str> {
-    (running && !find(name).is_some_and(|c| c.busy_ok)).then_some(BUSY)
+/// The refusal for running `/name arg` while a turn is in progress: a built-in that needs an idle
+/// session is refused. Non-built-ins (skills, custom commands) return `None` so the front end can
+/// expand them first — prompt expansions steer the running turn, while mode switches are refused.
+pub fn busy_refusal(name: &str, arg: &str, running: bool) -> Option<&'static str> {
+    if !running {
+        return None;
+    }
+    let c = find(name)?;
+    if c.busy_ok || (name == "cd" && arg.trim().is_empty()) { None } else { Some(BUSY) }
 }
 
 pub fn find(name: &str) -> Option<&'static Command> {
@@ -157,15 +162,25 @@ mod tests {
             [
                 "detach",
                 "reconnect",
+                "roles",
+                "model",
+                "modelset",
+                "login",
+                "logout",
+                "web",
                 "thinking",
                 "permissions",
                 "compact",
                 "refresh",
                 "session",
+                "rename",
                 "todo",
                 "skills",
                 "plugins",
                 "theme",
+                "mcp",
+                "context",
+                "hotkeys",
                 "copy",
                 "reply",
                 "open",
@@ -175,8 +190,27 @@ mod tests {
                 "usage",
                 "agents",
                 "remote",
-                "schedule"
+                "schedule",
+                "memory",
             ]
         );
+    }
+
+    #[test]
+    fn busy_refusal_allows_read_only_config_bare_cd_and_custom_commands() {
+        assert_eq!(busy_refusal("new", "", false), None);
+        assert_eq!(busy_refusal("new", "", true), Some(BUSY));
+        assert_eq!(busy_refusal("model", "", true), None);
+        assert_eq!(busy_refusal("model", "@writer", true), None);
+        assert_eq!(busy_refusal("roles", "", true), None);
+        assert_eq!(busy_refusal("roles", "@default", true), None);
+        assert_eq!(busy_refusal("hotkeys", "", true), None);
+        assert_eq!(busy_refusal("cd", "", true), None);
+        assert_eq!(busy_refusal("cd", "   ", true), None);
+        assert_eq!(busy_refusal("cd", "/tmp", true), Some(BUSY));
+        assert_eq!(busy_refusal("context", "list", true), None);
+        assert_eq!(busy_refusal("memory", "", true), None);
+        assert_eq!(busy_refusal("skill:review", "", true), None);
+        assert_eq!(busy_refusal("my-prompt", "arg", true), None);
     }
 }

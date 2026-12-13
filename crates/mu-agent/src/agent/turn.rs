@@ -190,6 +190,7 @@ impl Agent {
         if !self.turn_msgs.is_empty() {
             self.turn_end_hook().await;
         }
+        self.apply_pending_model();
         if let Some(s) = &self.session {
             s.sync();
         }
@@ -281,16 +282,25 @@ impl Agent {
         true
     }
 
+    /// Applies a `/model` requested mid-turn, if one is pending.
+    fn apply_pending_model(&mut self) {
+        let sel = self.ports.inbox.borrow_mut().model.take();
+        if let Some(sel) = sel {
+            self.set_model(&sel);
+        }
+    }
+
     /// Runs requests until the pass ends: one per tool round, plus the retry after an overflow.
     async fn run_loop(&mut self, cancel: &CancellationToken) -> Flow {
-        if self.model.model.is_claude_code() {
-            return self.run_claude_loop(cancel).await;
-        }
-        if self.model.model.is_antigravity() {
-            return self.run_antigravity_loop(cancel).await;
-        }
         let mut st = LoopState::default();
         loop {
+            self.apply_pending_model();
+            if self.model.model.is_claude_code() {
+                return self.run_claude_loop(cancel).await;
+            }
+            if self.model.model.is_antigravity() {
+                return self.run_antigravity_loop(cancel).await;
+            }
             if let Some(focus) = self.take_compact() {
                 self.run_manual_compact_step(focus.as_deref(), cancel).await;
                 if cancel.is_cancelled() {

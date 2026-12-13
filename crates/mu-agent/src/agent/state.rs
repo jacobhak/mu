@@ -80,6 +80,8 @@ pub(super) struct Inbox {
     pub(super) urgent: bool,
     /// A `/compact [focus]` queued mid-turn; runs at the next tool-round boundary (or turn end).
     pub(super) compact: Option<Option<String>>,
+    /// A `/model <sel>` queued mid-turn; applies at the next step boundary (or turn end).
+    pub(super) model: Option<String>,
 }
 
 pub(super) type SharedInbox = Rc<RefCell<Inbox>>;
@@ -93,6 +95,7 @@ pub(super) fn new_inbox() -> SharedInbox {
         tool_cancel: CancellationToken::new(),
         urgent: false,
         compact: None,
+        model: None,
     }))
 }
 

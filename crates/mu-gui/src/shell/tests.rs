@@ -877,13 +877,12 @@ fn a_tile_whose_agent_the_polls_stop_listing_says_it_is_gone(cx: &mut TestAppCon
 }
 
 #[test]
-fn a_setup_flow_starts_on_an_idle_session_of_the_host() {
+fn a_setup_flow_starts_on_the_hosts_session() {
     let (a, b) = (SessionKey(1), SessionKey(2));
-    assert_eq!(pick_on_host(&[(a, false), (b, false)], Some(b), "h"), Ok(b), "the focused one");
-    assert_eq!(pick_on_host(&[(a, false), (b, true)], Some(b), "h"), Ok(a), "a busy focused one is skipped");
-    assert_eq!(pick_on_host(&[(a, false)], None, "h"), Ok(a));
+    assert_eq!(pick_on_host(&[a, b], Some(b), "h"), Ok(b), "the focused one");
+    assert_eq!(pick_on_host(&[a, b], None, "h"), Ok(a), "the first one when none focused");
+    assert_eq!(pick_on_host(&[a], Some(b), "h"), Ok(a), "focused on another host falls back to first");
     assert_eq!(pick_on_host(&[], None, "far"), Err("Open a session on far first.".into()));
-    assert!(pick_on_host(&[(a, true)], Some(a), "h").unwrap_err().contains("busy"));
 }
 
 /// Every window action the app offers (the keymap's, the palette's, the menus') has an arm in the shell, or is the

@@ -249,6 +249,21 @@ fn compact_queues_in_the_inbox_during_a_turn() {
 }
 
 #[test]
+fn set_model_queues_in_the_inbox_during_a_turn() {
+    run(async {
+        let (tx, rx) = unbounded_channel();
+        let (events, _erx) = unbounded_channel();
+        let inbox = new_inbox();
+        let mut q = queue(rx, &inbox, events);
+        tx.send(Command::SetModel("openai/first".into())).unwrap();
+        tx.send(Command::SetModel("openai/second".into())).unwrap();
+        drive(crate::testing::long_turn(), &mut q).await;
+        assert_eq!(inbox.borrow().model.as_deref(), Some("openai/second"));
+        assert!(q.backlog.is_empty());
+    });
+}
+
+#[test]
 fn cancel_drops_a_queued_compact_but_keeps_other_backlog() {
     run(async {
         let (tx, rx) = unbounded_channel();
