@@ -1,6 +1,7 @@
+use super::autocompact::{self, Idle};
 use super::{Agent, inbox, secrets};
 use mu_base::config::Threshold;
-use mu_base::events::{AgentEvent, CACHE_TTL_MS};
+use mu_base::events::AgentEvent;
 use mu_base::message::{Block, Message, UserInput, is_dismissal, text_of};
 use mu_base::models::ModelSpec;
 use mu_provider::provider::client::Providers;
@@ -167,19 +168,8 @@ fn extract_title(s: &str) -> Option<String> {
     (!t.is_empty() && !t.eq_ignore_ascii_case("none")).then(|| t.chars().take(100).collect())
 }
 
-/// How long from `now_ms` until `lead` before a cache last written at `at_ms` expires.
-/// Zero once the expiry is within `lead` or already past.
-pub(crate) fn idle_compact_delay(at_ms: i64, now_ms: i64, lead: Duration) -> Duration {
-    let expiry = at_ms + CACHE_TTL_MS;
-    let due = expiry.saturating_sub(i64::try_from(lead.as_millis()).unwrap_or(i64::MAX));
-    Duration::from_millis(u64::try_from(due.saturating_sub(now_ms)).unwrap_or(0))
-}
-
-/// Whether a cache last written at `at_ms` has expired by wall-clock `now_ms`. Timers measure
-/// monotonic time, which stands still while the machine sleeps, so one that fires must re-check
-/// this: compacting an already expired cache saves nothing.
-pub(crate) fn cache_expired(at_ms: i64, now_ms: i64) -> bool {
-    now_ms >= at_ms + CACHE_TTL_MS
+fn idle_notice(tokens: u64) -> String {
+    format!("idle: compacting the {}k token context", tokens / 1000)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -348,38 +338,23 @@ impl Agent {
         })
     }
 
-    /// When to compact ahead of prompt cache expiry (`[autocompact]`): the reply timestamp and the
-    /// wait (zero when already within `before_cache_expiry` or expired). Applies uniformly across
-    /// providers and subagents. `None` when off, already compacted since that reply, or under
-    /// `min_tokens`.
-    pub(super) fn idle_compact_due(&self) -> Option<(i64, Duration)> {
+    /// Where `[autocompact]` stands for the newest reply. Applies uniformly across providers and
+    /// subagents. Only the timers (idle, or during tool calls) act on it: a request never compacts for
+    /// it, since by then the deadline has passed unseen.
+    pub(super) fn autocompact_state(&self) -> Idle {
         let cfg = &self.ports.providers.cfg.mu.autocompact;
-        let lead = cfg.lead()?;
+        let Some(after_idle) = cfg.after_idle() else { return Idle::Off };
         if self.compaction.since == 0 {
-            return None;
+            return Idle::Off;
         }
-        let at_ms = self.autocompact_anchor_ms()?;
-        if self.compaction.idle_done == Some(at_ms) {
-            return None;
+        let Some(anchor) = self.autocompact_anchor_ms() else { return Idle::Off };
+        if self.compaction.idle_done == Some(anchor) {
+            return Idle::Done;
         }
         if self.context_tokens() <= cfg.min_tokens {
-            return None;
+            return Idle::Off;
         }
-        let delay = idle_compact_delay(at_ms, mu_base::message::now_ms(), lead);
-        Some((at_ms, delay))
-    }
-
-    /// `idle_compact_due` for a timer that compacts while idle or during tool calls: `None` once the
-    /// cache has expired, since there is nothing left to save. The next request still compacts an
-    /// expired cache first (`autocompact_due_now`).
-    pub(super) fn idle_compact_pending(&self) -> Option<(i64, Duration)> {
-        self.idle_compact_due().filter(|(at_ms, _)| !cache_expired(*at_ms, mu_base::message::now_ms()))
-    }
-
-    /// Whether `[autocompact]` is due right now (cache within `before_cache_expiry` or expired).
-    pub(super) fn autocompact_due_now(&self) -> Option<i64> {
-        let (at_ms, delay) = self.idle_compact_due()?;
-        delay.is_zero().then_some(at_ms)
+        autocompact::timing(anchor, after_idle, mu_base::message::now_ms())
     }
 
     /// Compacts and reports a failure once, remembering the context size it failed at.
@@ -390,14 +365,11 @@ impl Agent {
         }
     }
 
-    /// Runs an `[autocompact]` pass inside an active turn (before the next request), recording
-    /// `idle_done` so the same reply is never retried in a loop.
-    pub(super) async fn run_autocompact(&mut self, cache_at_ms: i64, cancel: &CancellationToken) {
-        self.compaction.idle_done = Some(cache_at_ms);
-        self.notice(format!(
-            "prompt cache expires soon: compacting the {}k token context",
-            self.context_tokens() / 1000
-        ));
+    /// Runs the `[autocompact]` pass for the reply at `anchor`, recording `idle_done` so the same
+    /// reply is never retried in a loop.
+    pub(super) async fn run_autocompact(&mut self, anchor: i64, cancel: &CancellationToken) {
+        self.compaction.idle_done = Some(anchor);
+        self.notice(idle_notice(self.context_tokens()));
         match self.compact(None, cancel).await {
             Outcome::Done | Outcome::Skipped(_) => {}
             Outcome::Failed(e) => self.report_compaction_failure(e, cancel),
@@ -428,9 +400,12 @@ impl Agent {
     }
 
     /// Starts a timer that runs `[autocompact]` in the background if foreground tool calls or waits
-    /// outlast `before_cache_expiry`. Cancelled with zero cost when the calls finish sooner.
+    /// outlast `after_idle`. Cancelled with zero cost when the calls finish sooner.
     pub(super) fn start_bg_autocompact(&self, turn_cancel: &CancellationToken) -> Option<BgCompaction> {
-        let (at_ms, delay) = self.idle_compact_pending()?;
+        let state = self.autocompact_state();
+        let delay = state.wait()?;
+        let (Idle::Waiting { anchor: at_ms, .. } | Idle::Due { anchor: at_ms }) = state else { return None };
+        let after_idle = self.ports.providers.cfg.mu.autocompact.after_idle()?;
         if self.messages.len() < 2 {
             return None;
         }
@@ -461,14 +436,11 @@ impl Agent {
                 () = tokio::time::sleep(delay) => {}
                 () = cancel_task.cancelled() => return Err("cancelled".into()),
             }
-            if cache_expired(at_ms, mu_base::message::now_ms()) {
-                return Err("cache expired".into());
+            if autocompact::timing(at_ms, after_idle, mu_base::message::now_ms()) != (Idle::Due { anchor: at_ms }) {
+                return Err("idle deadline missed".into());
             }
             started_task.set(true);
-            let _ = events.send(AgentEvent::Notice(format!(
-                "prompt cache expires soon: compacting the {}k token context",
-                before / 1000
-            )));
+            let _ = events.send(AgentEvent::Notice(idle_notice(before)));
             let _ = events.send(AgentEvent::Compacting);
             summarize_chunks(&summarizer, &plugins, &chunks, prev, None, &cancel_task).await
         });
@@ -721,13 +693,13 @@ impl Agent {
         queued
     }
 
-    /// The compaction `idle_compact_due` scheduled, for the cache that dates from `cache_at_ms`. It runs
-    /// once per cache whatever the outcome, so a failure is not retried in a loop.
-    pub(super) async fn idle_compact(&mut self, cache_at_ms: i64) -> Vec<UserInput> {
+    /// The compaction `autocompact_state` scheduled for the reply at `anchor`, run while idle. It runs
+    /// once per reply whatever the outcome, so a failure is not retried in a loop.
+    pub(super) async fn idle_compact(&mut self, anchor: i64) -> Vec<UserInput> {
         let cancel = CancellationToken::new();
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
         self.emit_turn_start();
-        self.run_autocompact(cache_at_ms, &cancel).await;
+        self.run_autocompact(anchor, &cancel).await;
         let queued =
             if cancel.is_cancelled() { Vec::new() } else { inbox::take_queued(&self.ports.inbox, &self.ports.events) };
         self.emit(AgentEvent::TurnEnd { aborted: cancel.is_cancelled() });
@@ -774,18 +746,6 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].starts_with("[User]: aaa") && chunks[0].contains("chars elided"));
         assert!(chunks_within(&[], 1000).is_empty());
-    }
-
-    #[test]
-    fn idle_compaction_lands_the_lead_before_the_cache_expires() {
-        let now = 1_000_000;
-        let lead = Duration::from_secs(60);
-        assert_eq!(idle_compact_delay(now, now, lead), Duration::from_secs(240));
-        assert_eq!(idle_compact_delay(now - 100_000, now, lead), Duration::from_secs(140));
-        assert_eq!(idle_compact_delay(now - 250_000, now, lead), Duration::ZERO, "expiry within the lead");
-        assert_eq!(idle_compact_delay(now - CACHE_TTL_MS, now, lead), Duration::ZERO, "already expired");
-        assert!(!cache_expired(now - CACHE_TTL_MS + 1, now));
-        assert!(cache_expired(now - CACHE_TTL_MS, now));
     }
 
     #[test]

@@ -344,6 +344,13 @@ fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
     check_retry(&retry, warn);
     let mut status: MuStatus = parse(section("status"), "status", warn);
     check_status(&mut status, warn);
+    if section("autocompact").get("before_cache_expiry").is_some() {
+        warn.push(
+            "config.toml: [autocompact] before_cache_expiry is no longer read; set after_idle, the idle time after \
+             which a session is compacted (such as \"4m\")"
+                .to_string(),
+        );
+    }
     let autocompact: MuAutocompact = parse(section("autocompact"), "autocompact", warn);
     check_autocompact(&autocompact, warn);
     MuConfig {
@@ -964,19 +971,18 @@ mod tests {
     }
 
     #[test]
-    fn autocompact_is_off_by_default_and_needs_a_lead_shorter_than_the_cache_ttl() {
+    fn autocompact_is_off_by_default_and_needs_a_positive_idle_time() {
         use std::time::Duration;
         let d = toml::from_str::<MuConfig>("").unwrap().autocompact;
-        assert_eq!((d.lead(), d.min_tokens), (None, 200_000));
-        let a = toml::from_str::<MuConfig>("[autocompact]\nbefore_cache_expiry = \"1m\"\nmin_tokens = 150000")
-            .unwrap()
-            .autocompact;
-        assert_eq!((a.lead(), a.min_tokens), (Some(Duration::from_secs(60)), 150_000));
-        for bad in ["soon", "5m", "1h"] {
-            let a = MuAutocompact { before_cache_expiry: Some(bad.into()), ..MuAutocompact::default() };
+        assert_eq!((d.after_idle(), d.min_tokens), (None, 200_000));
+        let a =
+            toml::from_str::<MuConfig>("[autocompact]\nafter_idle = \"55m\"\nmin_tokens = 150000").unwrap().autocompact;
+        assert_eq!((a.after_idle(), a.min_tokens), (Some(Duration::from_secs(55 * 60)), 150_000));
+        for bad in ["soon", "0s"] {
+            let a = MuAutocompact { after_idle: Some(bad.into()), ..MuAutocompact::default() };
             let mut w = Vec::new();
             check_autocompact(&a, &mut w);
-            assert_eq!((a.lead(), w.len()), (None, 1), "{bad}: {w:?}");
+            assert_eq!((a.after_idle(), w.len()), (None, 1), "{bad}: {w:?}");
         }
         let mut w = Vec::new();
         check_autocompact(&a, &mut w);
@@ -1096,15 +1102,18 @@ mod tests {
     }
 
     #[test]
-    fn the_removed_wait_sections_warn_and_other_sections_still_load() {
+    fn the_removed_settings_warn_and_other_sections_still_load() {
         let path = mu_testutil::home().join("config.toml");
         let text = "[bash]\nwait_sleep_secs = 0\n[experimental]\ninterruptible_wait = true\n\
+                    [autocompact]\nbefore_cache_expiry = \"1m\"\nmin_tokens = 1000\n\
                     [ask]\nnudge = false\n[bell]\nattention = false\n";
         std::fs::write(&path, text).unwrap();
         let mut warnings = Vec::new();
         let config = load_mu(&paths::Home::from_env(), &mut warnings);
         assert!(!config.ask.nudge && !config.bell.attention, "other sections still load");
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!((config.autocompact.after_idle(), config.autocompact.min_tokens), (None, 1000));
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("before_cache_expiry is no longer read")), "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("[bash] is no longer read")), "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("[experimental] is no longer read")), "{warnings:?}");
         std::fs::remove_file(path).unwrap();
